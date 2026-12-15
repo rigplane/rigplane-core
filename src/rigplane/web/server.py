@@ -134,6 +134,7 @@ from ..sdr import (
 )
 from ..sdr.runtime import build_source
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource, iq_scope_capabilities
+from ..sdr.types import IqFailureReason, IqSourceError
 from ..scope.hub import ScopeHub
 from ..scope.models import ScopeTarget, SourceCapabilities, SourceKind
 from ..runtime.radio_scope_source import RadioScopeSource, radio_scope_capabilities
@@ -1511,6 +1512,7 @@ class WebServer:
             )
         self._iq_scope_source: IqFftSource | None = None
         self._iq_scope_construction_error: str | None = None
+        self._iq_scope_construction_reason: IqFailureReason | None = None
         self._has_audio = (
             CAP_AUDIO in radio.capabilities if radio is not None else False
         )
@@ -2015,6 +2017,13 @@ class WebServer:
             )
         except Exception as exc:
             self._iq_scope_construction_error = str(exc)
+            self._iq_scope_construction_reason = (
+                exc.reason
+                if isinstance(exc, IqSourceError)
+                else "binding_missing"
+                if isinstance(exc, ImportError)
+                else "unknown"
+            )
             raise
         loop = asyncio.get_running_loop()
 
@@ -2032,6 +2041,7 @@ class WebServer:
         hub.register("iq_fft", source)
         self._iq_scope_source = source
         self._iq_scope_construction_error = None
+        self._iq_scope_construction_reason = None
 
     def register_scope_handler(self, handler: "ScopeHandler") -> None:
         self._scope_handlers.add(handler)
@@ -2081,7 +2091,16 @@ class WebServer:
                 and last_frame is not None
                 and last_frame >= activated_at
             )
+            # The first-frame grace counts from stream activation when the device
+            # opened inside the start window, so a slow open does not eat it. An
+            # activation after the window already lapsed does not restart it.
             last = last_frame if last_frame is not None else source.started_at
+            if (
+                last_frame is None
+                and activated_at is not None
+                and activated_at - source.started_at <= source.start_grace_s
+            ):
+                last = activated_at
             grace = FRAME_STALE_S if current_frame else source.start_grace_s
             if last_frame is not None and not current_frame:
                 state = "reconnecting"
@@ -2099,11 +2118,23 @@ class WebServer:
             else False,
             "overflowCount": source.overflow_count if source is not None else 0,
             "overflowPerMin": source.overflow_per_min if source is not None else 0,
+            "reasonCode": source.failure_reason
+            if source is not None
+            else self._iq_scope_construction_reason,
             "lastError": last_error,
         }
 
     def _sdr_status_key(self) -> tuple[object, ...]:
         return tuple(self._sdr_status_payload().values())
+
+    async def _sdr_status_monitor(self) -> None:
+        last_key: tuple[object, ...] | None = None
+        while True:
+            await asyncio.sleep(1.0)
+            key = self._sdr_status_key()
+            if key != last_key:
+                self._broadcast_state_update()
+                last_key = key
 
     def _primary_vfo_freq_and_tx(self) -> tuple[int | None, bool, float | None]:
         snapshot = self.command_state_store.snapshot()
@@ -3963,6 +3994,8 @@ class WebServer:
         self._attach_audio_session_listener()
         self._attach_reconnect_status_listener()
         await start_web_server(self)
+        if self._config.sdr_config is not None:
+            self._spawn(self._sdr_status_monitor())
         deferred_bridge = self._deferred_bridge_start
         if deferred_bridge is not None:
             # MOR-3078: the CLI armed a deferred auto-start while the

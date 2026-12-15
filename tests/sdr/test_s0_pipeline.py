@@ -149,6 +149,32 @@ async def test_watchdog_uses_activation_and_measured_startup_grace(
         await source.stop()
 
 
+async def test_first_frame_grace_counts_from_an_activation_inside_the_start_window(
+    virtual_clock,
+) -> None:
+    from rigplane.web.server import WebConfig, WebServer
+
+    class ActivatedFake(FakeIqSource):
+        stream_activated_at: float | None = None
+        startup_high_water_s = 0.0
+
+    provider = ActivatedFake()
+    source = IqFftSource(provider, start_worker=False)
+    server = WebServer(None, WebConfig())
+    server._iq_scope_source = source
+    await source.start()
+    try:
+        await virtual_clock.elapse(15)
+        provider.stream_activated_at = virtual_clock()
+        await virtual_clock.elapse(19)
+        # 34 s after start, 19 s after activation: still inside the grace.
+        assert server._sdr_status_payload()["state"] == "starting"
+        await virtual_clock.elapse(2)
+        assert server._sdr_status_payload()["state"] == "reconnecting"
+    finally:
+        await source.stop()
+
+
 def test_reader_stats_are_produced_by_source() -> None:
     provider = FakeIqSource(center_freq_hz=14_000_000)
     provider.open()

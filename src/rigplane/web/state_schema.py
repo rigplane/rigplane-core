@@ -33,11 +33,12 @@ live request path.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from rigplane.core.serial_open import SerialOpenOsError
+from rigplane.sdr.types import IqFailureReason
 
 __all__ = [
     "VfoSlotPublic",
@@ -576,6 +577,16 @@ class SdrStatusPublic(_Strict):
     txFrozen: bool
     overflowCount: int
     overflowPerMin: int
+    # Keep producer validation closed; json2ts receivers tolerate future codes.
+    reasonCode: IqFailureReason | None = Field(
+        default=None,
+        json_schema_extra={
+            "tsType": " | ".join(
+                [f'"{reason}"' for reason in get_args(IqFailureReason)]
+                + ["string", "null"]
+            )
+        },
+    )
     lastError: str | None = None
 
 
