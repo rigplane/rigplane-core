@@ -26,8 +26,10 @@ from rigplane.sdr import fake, iq_scope, scope_source
 from rigplane.sdr.fake import FakeIqSource
 from rigplane.sdr.soapy_source import SoapyIqSource
 from rigplane.sdr.types import (
+    IQ_FAILURE_MESSAGES,
     IqFailureReason,
     IqSourceError,
+    IqSourceFacts,
     SdrConfig,
 )
 from rigplane.scope.models import Subscription, View
@@ -423,6 +425,54 @@ async def test_http_ws_status_bounds_unactivated_start_loss_backoff_and_recovery
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("driver_key", "options", "detail"),
+    [
+        ("SDRplay", {"antenna": "bad"}, IQ_FAILURE_MESSAGES["invalid_setting"]),
+        ("SDRplay", {"agc_setpoint_dbfs": -30.5}, "whole dBFS"),
+        (
+            "SDRplay",
+            {"agc_setpoint_dbfs": -61.0, "sample_rate_hz": 8_064_000},
+            "minimum",
+        ),
+        ("other", {"agc_setpoint_dbfs": -30.0}, "no setpoint setting"),
+    ],
+)
+async def test_invalid_typed_setting_reaches_http_and_ws_after_scope_subscription(
+    driver_key, options, detail, virtual_clock, sdr_status_server
+):
+    harness = _FakeSoapyHarness()
+    harness.driver_key = driver_key
+    harness.antennas = ("Antenna A",)
+    with _soapy_module(harness.install()):
+        provider = SoapyIqSource(
+            SdrConfig(device_args="driver=remote,remote:driver=sdrplay", **options),
+            clock=virtual_clock,
+        )
+    server = await sdr_status_server(provider)
+    control = Channel()
+    handler = ControlHandler(control, None, "test", "IC-7610", server=server)
+    control_task = asyncio.create_task(handler.run())
+    try:
+        await assert_status(server, control, "disabled")
+        scope, scope_task = await subscribe(server)
+        try:
+            await await_until(lambda: provider.failure_reason == "invalid_setting")
+            await virtual_clock.elapse(1.0)
+            document = await assert_status(server, control, "error")
+            assert document["reasonCode"] == "invalid_setting"
+            assert detail in document["lastError"]
+            assert not harness.named("setupStream")
+            assert "usableBandwidthHz" not in document and "levels" not in document
+        finally:
+            scope.incoming.put_nowait(None)
+            await scope_task
+    finally:
+        control.incoming.put_nowait(None)
+        await control_task
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("restart_after_live_frame", [False, True])
 async def test_http_ws_start_grace_without_live_frames_in_current_lifecycle(
     restart_after_live_frame, virtual_clock, sdr_status_server
@@ -462,15 +512,24 @@ async def test_http_ws_start_grace_without_live_frames_in_current_lifecycle(
 
 @pytest.mark.asyncio
 async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip(
-    virtual_clock, monkeypatch, tmp_path
+    virtual_clock, monkeypatch, tmp_path, sdr_status_server
 ):
     monkeypatch.setattr(fake, "time", SimpleNamespace(monotonic=virtual_clock))
     monkeypatch.setattr(iq_scope, "time", SimpleNamespace(monotonic=virtual_clock))
     virtual_clock.scope_to(monkeypatch, scope_source)
     _stub_dirs(monkeypatch, tmp_path)
-    provider = FakeIqSource(sample_rate_hz=48_000)
-    server = make_server(provider)
+    provider = FakeIqSource(
+        sample_rate_hz=48_000,
+        tones=((0, 0),),
+        noise_floor_dbfs=-float("inf"),
+        gains={"IFGR": 30},
+        facts_by_rate={48_000: IqSourceFacts(usable_bandwidth_hz=40_000)},
+    )
+    server = await sdr_status_server(provider)
     scope, scope_task = await subscribe(server)
+    control = Channel()
+    handler = ControlHandler(control, None, "test", "IC-7610", server=server)
+    control_task = asyncio.create_task(handler.run())
     source = server._iq_scope_source
     detach = source.on_frame(lambda _frame: virtual_clock.advance(0.004))
     try:
@@ -490,7 +549,18 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
 
         # Skip over the already scheduled probe deadline, then dispatch it.
         virtual_clock.advance(1.5)
+        provider.pump(1)
         await virtual_clock.elapse(0)
+        await await_until(
+            lambda: ws_statuses(control) and "levels" in ws_statuses(control)[-1]
+        )
+        document = await assert_status(server, control, "streaming")
+        assert document["usableBandwidthHz"] == 40_000
+        assert document["levels"] == {
+            "gains": {"IFGR": 30.0},
+            "clipPct": 100.0,
+            "rmsDbfs": 0.0,
+        }
         runtime = (await http(server, "/api/v1/runtime")).response_json
         assert "scopePipeline" in runtime
         assert "link" not in runtime["scopePipeline"]
@@ -520,6 +590,12 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
             report = json.loads(stats_bytes)
             assert report["source"]["overflow_events"] == 3
             assert report["source"]["time_to_first_sample_s"] == pytest.approx(0.25)
+            assert report["source"]["usable_bandwidth_hz"] == 40_000
+            assert report["source"]["levels"] == {
+                "gains": {"IFGR": 30.0},
+                "clip_pct": 100.0,
+                "rms_dbfs": 0.0,
+            }
             assert report["engine"]["frames_rendered"] > 0
             assert report["engine"]["tick_max_s"] is not None
             assert report["event_loop_lag_max_s"] >= 0.5
@@ -542,5 +618,5 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
     finally:
         detach()
         scope.incoming.put_nowait(None)
-        await scope_task
-        await server._diagnostics.stop()
+        control.incoming.put_nowait(None)
+        await asyncio.gather(scope_task, control_task)

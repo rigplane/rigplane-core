@@ -10,11 +10,20 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections.abc import Mapping
+from dataclasses import asdict
 from typing import Any, Callable, Sequence
 
 from rigplane.scope.stats import SourceStats, SourceStatsRecorder
 
-from .types import IqBlock, IqRetune, IqSourceFacts, IqSourceSpec
+from .types import (
+    IqBlock,
+    IqLevelMeter,
+    IqRetune,
+    IqSourceFacts,
+    IqSourceSpec,
+    IqSourceStatsSnapshot,
+)
 
 __all__ = ["FakeIqSource", "PacedFakeIqSource"]
 
@@ -49,6 +58,8 @@ class FakeIqSource:
         background_interval_s: When not ``None``, ``open()`` starts a
             daemon reader thread that emits one block per interval.
         facts: Source tuning facts; default is independent tuning.
+        facts_by_rate: Optional per-rate overrides for usable bandwidth, DC and antennas.
+        gains: Reported gain elements; enables the IQ meter when supplied.
     """
 
     def __init__(
@@ -64,12 +75,17 @@ class FakeIqSource:
         background_interval_s: float | None = None,
         facts: IqSourceFacts | None = None,
         resolved_spec: IqSourceSpec | None = None,
+        facts_by_rate: Mapping[int, IqSourceFacts] | None = None,
+        gains: Mapping[str, float] | None = None,
     ) -> None:
         np = _import_numpy()
         self._np = np
         self._rng = np.random.default_rng(seed)
 
         self._facts = facts if facts is not None else IqSourceFacts()
+        self._facts_by_rate = dict(facts_by_rate or {})
+        self._gains = None if gains is None else dict(gains)
+        self._levels = IqLevelMeter()
         self._resolved_spec = resolved_spec
         self._center_freq = int(center_freq_hz)
         self._sample_rate = int(sample_rate_hz)
@@ -101,12 +117,24 @@ class FakeIqSource:
         return self._resolved_spec
 
     def source_stats(self) -> SourceStats:
-        return self._reader_stats.snapshot()
+        stats = self._reader_stats.snapshot()
+        if self._gains is None and not self._facts_by_rate:
+            return stats
+        return IqSourceStatsSnapshot(
+            **asdict(stats),
+            usable_bandwidth_hz=self.facts.usable_bandwidth_hz
+            if self._is_open
+            else None,
+            levels=self._levels.snapshot(time.monotonic(), self._gains)
+            if self._is_open and self._gains is not None
+            else None,
+        )
 
     def open(self) -> None:
         """Open the source; starts the background thread when configured."""
         if self._is_open:
             return
+        self._levels = IqLevelMeter()
         self._is_open = True
         self._reader_stats.activate(time.monotonic())
         if self._background_interval_s is not None:
@@ -134,8 +162,8 @@ class FakeIqSource:
 
     @property
     def facts(self) -> IqSourceFacts:
-        """Return the source facts supplied at construction."""
-        return self._facts
+        """Return the configured facts for the current rate."""
+        return self._facts_by_rate.get(self._sample_rate, self._facts)
 
     # -- IqSource configuration ----------------------------------------------
 
@@ -150,6 +178,8 @@ class FakeIqSource:
 
     def set_sample_rate(self, hz: int) -> None:
         """Set the sample rate reported by emitted blocks."""
+        if hz != self._sample_rate:
+            self._levels = IqLevelMeter()
         self._sample_rate = int(hz)
 
     @property
@@ -218,7 +248,7 @@ class FakeIqSource:
         # A slaved source with centre 0 has an unknown frequency (see
         # IqSource.set_center_freq); drop the block instead of publishing
         # a bogus 0 Hz centre.
-        if self._facts.tuning == "slaved" and center_freq_hz == 0:
+        if self.facts.tuning == "slaved" and center_freq_hz == 0:
             return
         block = IqBlock(
             samples=self._generate_samples(),
@@ -230,6 +260,8 @@ class FakeIqSource:
         self._reader_stats.read(block.timestamp_s, len(block.samples))
         if block.overflow:
             self._reader_stats.overflow()
+        if self._gains is not None:
+            self._levels.read(block)
         if callback is not None:
             callback(block)
 

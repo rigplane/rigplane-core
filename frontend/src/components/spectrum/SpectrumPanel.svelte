@@ -177,6 +177,7 @@
       case 'remote_connection_refused':
       case 'no_device':
       case 'device_busy':
+      case 'invalid_setting':
       case 'stream_stalled':
       case 'unknown':
         return `core.overlay.sdrReason.${reason}`;

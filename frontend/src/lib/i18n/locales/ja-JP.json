@@ -161,6 +161,7 @@
   "core.overlay.sdrReason.remote_connection_refused": "SoapyRemote サーバーのアドレスと稼働状態を確認してください。接続が拒否されました。",
   "core.overlay.sdrReason.no_device": "IQ デバイスを接続し、プロバイダーが検出できるか確認してください。",
   "core.overlay.sdrReason.device_busy": "IQ デバイスを使用中の別のアプリを終了するか、受信ポートを解放してください。",
+  "core.overlay.sdrReason.invalid_setting": "この IQ デバイスにはそのアンテナまたは設定がありません。デバイスの一覧から有効なものを選んでください。",
   "core.overlay.sdrReason.stream_stalled": "IQ デバイスと接続を確認してください。IQ サンプルを待っています。",
   "core.overlay.sdrReason.unknown": "デバイスとプロバイダーサービスを確認してください。IQ プロバイダーは原因を特定できませんでした。",
   "core.overlay.scopeHiddenOnRadio": "無線機がパノラマデータを送信していません",
