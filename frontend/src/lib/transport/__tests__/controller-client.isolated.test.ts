@@ -167,11 +167,35 @@ describe('controller protocol v1 client', () => {
     await expect(managed.command('force_off')).resolves.toBe('accepted');
     expect(fetcher.mock.calls.at(-1)?.[1]).toMatchObject({
       method: 'POST', redirect: 'error',
-      headers: { 'X-RigPlane-Controller': key, 'Content-Type': 'application/json' },
+      headers: { 'X-RigPlane-Controller': key, 'content-type': 'application/json' },
       body: JSON.stringify({ operation: 'force_off' }),
     });
     await controllerClient.release();
   });
+
+  it.each(([
+    { 'X-RIGPLANE-CONTROLLER': 'stale', 'Content-Type': 'application/json' },
+    [['X-RIGPLANE-CONTROLLER', 'stale'], ['Content-Type', 'application/json']],
+    new Headers({ 'X-RIGPLANE-CONTROLLER': 'stale', 'Content-Type': 'application/json' }),
+  ] satisfies HeadersInit[]).map((headers) => ({ headers })))(
+    'replaces a stale credential and preserves caller headers ($headers)', async ({ headers }) => {
+      const fetcher = api({ ...grant, controller_role: 'auxiliary' });
+      vi.stubGlobal('fetch', fetcher);
+      const { ControllerClient } = await import('../controller-client');
+      const client = new ControllerClient();
+      await client.prepare();
+      const reply = response({ ok: true });
+      fetcher.mockResolvedValueOnce(reply);
+      const init: RequestInit = { method: 'POST', headers, body: '{}' };
+      expect(await client.request('/api/v1/eibi/fetch', init)).toBe(reply);
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(fetcher.mock.calls[2]).toEqual(['/api/v1/eibi/fetch', {
+        ...init, headers: { 'content-type': 'application/json', 'X-RigPlane-Controller': key },
+      }]);
+      expect(new Headers(headers).get('X-RigPlane-Controller')).toBe('stale');
+      await client.release();
+    },
+  );
 
   it('expires on missing primary acknowledgements and fences before notifying consumers', async () => {
     vi.stubGlobal('fetch', api());

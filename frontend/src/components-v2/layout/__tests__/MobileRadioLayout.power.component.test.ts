@@ -288,7 +288,9 @@ describe('MOR-4299 mobile radio power', () => {
         expect(fetchMock).not.toHaveBeenCalled();
         tap(button('[data-testid="confirm-dialog-confirm"]'));
         await vi.waitFor(() => assertRequest(which));
-        await tick();
+        await vi.waitFor(() => {
+          expect(document.querySelector('[data-testid="confirm-dialog-confirm"]')).toBeNull();
+        });
         socket.simulateMessage(JSON.stringify({ type: 'state_update', data: radioPowerGolden[which].envelope }));
         flushSync();
         expect(runtime.radioPowerOn, which).toBe(which === 'turnOn');

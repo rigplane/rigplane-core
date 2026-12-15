@@ -195,18 +195,12 @@ export class ControllerClient {
     if (!this.session) return rawApiFetch(path, init);
     const epoch = this.epoch;
     const send = () => {
-      if (!init?.headers || (!(init.headers instanceof Headers) && !Array.isArray(init.headers))) {
-        const headers: Record<string, string> = { ...init?.headers };
-        if (this.session) {
-          for (const name of Object.keys(headers)) {
-            if (name.toLowerCase() === 'x-rigplane-controller') delete headers[name];
-          }
-        }
-        return rawApiFetch(path, { ...init, headers: { ...headers, ...this.headers() } });
+      const headers: Record<string, string> = {};
+      new Headers(init?.headers).forEach((value, name) => { headers[name] = value; });
+      if (this.session) {
+        delete headers['x-rigplane-controller'];
       }
-      const headers = new Headers(init?.headers);
-      for (const [name, value] of Object.entries(this.headers())) headers.set(name, value);
-      return rawApiFetch(path, { ...init, headers });
+      return rawApiFetch(path, { ...init, headers: { ...headers, ...this.headers() } });
     };
     const response = await send();
     const error = await ControllerClientError.fromResponse(response);
