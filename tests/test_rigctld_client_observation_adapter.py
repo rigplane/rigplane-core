@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from fake_rigctld import FakeRigctldServer
+from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
 from rigplane._poller_types import (
     CommandQueue,
     EnableScope,
@@ -63,6 +63,122 @@ _MEDIUM_INTERVAL, _SLOW_INTERVAL = resolve_external_rigctld_poll_intervals(
 
 def _clock() -> float:
     return 50.0
+
+
+@pytest.mark.parametrize(
+    "host,expected", [("localhost", "localhost:4532"), ("::1", "[::1]:4532")]
+)
+def test_rigctld_startup_banner_shows_endpoint(host, expected, capsys):
+    from rigplane.cli import _print_startup_banner
+
+    radio = RigctldClientRadio(host=host, port=4532)
+    _print_startup_banner(radio=radio)
+    assert f"External rigctld at {expected}" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["FT-891", "FT-450D", "IC-7300"])
+async def test_optional_rigctld_refusals_preserve_frequency_and_diagnostics(
+    model: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    behavior = FakeRigctldBehavior(
+        malformed_responses={"l RF": b"RPRT -9\n", "l AF": b"RPRT -9\n"}
+    )
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, model=model)
+        await radio.connect()
+        try:
+            adapter = RigctldClientObservationAdapter(radio, clock=_clock)
+            first = await adapter.read_freq_mode_controls()
+            second = await adapter.read_freq_mode_controls()
+            for batch in (first, second):
+                assert [observation.value for observation in batch] == [
+                    14_074_000, "USB", 2400
+                ]
+            assert server.commands_seen.count("l RF") == 1
+            assert server.commands_seen.count("l AF") == 1
+            scheduler = getattr(radio, "_acquisition_scheduler")
+            diagnostics = scheduler.diagnostics()["readRefusals"]
+            for name, command in (("rf_gain", "l RF"), ("af_level", "l AF")):
+                entry = diagnostics[f"receiver.main.operator_controls.{name}"]
+                assert entry["status"] == "unavailable"
+                assert entry["command"] == command
+                assert entry["frame"] == "RPRT -9"
+                assert "RPRT -9" in entry["detail"]
+                assert sum(command in record.message for record in caplog.records) == 1
+            slow = await adapter.read_slow_controls()
+            assert {item.path.name for item in slow} == {"preamp", "att", "nb", "nr"}
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_optional_rigctld_controls_remain_available_when_supported() -> None:
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, model="Dummy")
+        await radio.connect()
+        try:
+            observations = await RigctldClientObservationAdapter(
+                radio, clock=_clock
+            ).read_freq_mode_controls()
+            assert [item.value for item in observations] == [
+                14_074_000, "USB", 2400, pytest.approx(128 / 255),
+                pytest.approx(76 / 255),
+            ]
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_poller_publishes_frequency_and_mode_with_refused_levels() -> None:
+    behavior = FakeRigctldBehavior(
+        malformed_responses={"l RF": b"RPRT -9\n", "l AF": b"RPRT -9\n"}
+    )
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            published = []
+            poller = radio.create_observation_poller(callback=published.extend)
+            await poller._poll_medium()
+            values = {item.path.name: item.value for item in published}
+            assert values["freq_hz"] == 14_074_000
+            assert values["mode"] == "USB"
+            assert values["filter_width"] == 2400
+            assert "rf_gain" not in values
+            assert "af_level" not in values
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_slow_refusals_are_isolated_and_retried_after_backoff() -> None:
+    now = [50.0]
+    behavior = FakeRigctldBehavior(
+        malformed_responses={"l PREAMP": b"RPRT -9\n", "u NB": b"RPRT -9\n"}
+    )
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            adapter = RigctldClientObservationAdapter(radio, clock=lambda: now[0])
+            first = await adapter.read_slow_controls()
+            assert {item.path.name for item in first} == {
+                "rf_gain", "af_level", "att", "nr"
+            }
+            await adapter.read_slow_controls()
+            assert server.commands_seen.count("l PREAMP") == 1
+            assert server.commands_seen.count("u NB") == 1
+            behavior.malformed_responses.clear()
+            now[0] += 1000
+            recovered = await adapter.read_slow_controls()
+            assert {item.path.name for item in recovered} == {
+                "rf_gain", "af_level", "preamp", "att", "nb", "nr"
+            }
+            scheduler = getattr(radio, "_acquisition_scheduler")
+            assert scheduler.diagnostics()["readRefusals"] == {}
+        finally:
+            await radio.disconnect()
 
 
 class _NoopCommandExecutor:

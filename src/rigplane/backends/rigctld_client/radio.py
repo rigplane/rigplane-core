@@ -577,16 +577,26 @@ async def _read_drained_slow_control_readbacks(
     from ..._poller_types import SetAttenuator, SetNB, SetNR, SetPreamp
 
     commands = tuple(entry.command for entry in entries)
-    observations: list[Observation] = []
+    reads = []
     if any(isinstance(command, SetPreamp) for command in commands):
-        observations.append(await adapter.read_preamp())
+        reads.append((
+            FieldPath.receiver("main", "operator_controls", "preamp"),
+            "l PREAMP", adapter.read_preamp,
+        ))
     if any(isinstance(command, SetAttenuator) for command in commands):
-        observations.append(await adapter.read_attenuator())
+        reads.append((
+            FieldPath.receiver("main", "operator_controls", "att"),
+            "l ATT", adapter.read_attenuator,
+        ))
     if any(isinstance(command, SetNB) for command in commands):
-        observations.append(await adapter.read_nb())
+        reads.append((
+            FieldPath.receiver("main", "operator_toggles", "nb"), "u NB", adapter.read_nb,
+        ))
     if any(isinstance(command, SetNR) for command in commands):
-        observations.append(await adapter.read_nr())
-    return tuple(observations)
+        reads.append((
+            FieldPath.receiver("main", "operator_toggles", "nr"), "u NR", adapter.read_nr,
+        ))
+    return await adapter._optional_controls(tuple(reads))  # noqa: SLF001
 
 
 def _readback_correlation_for_entry(
