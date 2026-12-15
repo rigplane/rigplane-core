@@ -1697,6 +1697,9 @@ def _global_specs() -> tuple[FieldSpec, ...]:
                         ("since_ms", "int"),
                         ("last_error", "str"),
                         ("scope_hidden", "bool"),
+                        # MOR-5640: why the panorama is hidden — the 0x27
+                        # 0x10 / 0x27 0x11 readbacks, or silence with both ON.
+                        ("scope_hidden_cause", "str"),
                     ),
                 ),
             )

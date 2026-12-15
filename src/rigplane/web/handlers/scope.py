@@ -12,11 +12,14 @@ from rigplane.scope.models import GrantedSubscription, ScopeTarget
 from rigplane.ws import WS_OP_TEXT
 
 from ..protocol import (  # noqa: TID251
+    ScopeEnableResult,
     decode_json,
+    decode_scope_enable,
     decode_scope_subscription,
     decode_scope_target,
     decode_scope_unsubscribe,
     encode_json,
+    encode_scope_enable_result,
     encode_scope_granted,
 )
 from ..transport import Connection  # noqa: TID251
@@ -41,6 +44,7 @@ class ScopeHandler:
         self._ws = ws
         self._server = server
         self._streams: dict[ScopeTarget, _Stream] = {}
+        self._unknown_control_types: set[str] = set()
         # MOR-4532: the last requestSeq whose follow width was applied (per
         # connection: the client allocates one rising number across all its
         # targets) and, per target, the highest one sent as settled. A fresh
@@ -94,11 +98,38 @@ class ScopeHandler:
         if failure is not None:
             raise failure
 
+    async def _enable(self) -> None:
+        """The operator's explicit "turn the panorama on" (MOR-5640).
+
+        Reads 0x27 0x10 (panel scope) and 0x27 0x11 (waveform output) and
+        re-sends the enable only for what reads OFF — the deliberate user
+        action that MAY write ``scope_on`` though the radio-is-authority
+        adoption governs automatic writes. The automatic menu guard is
+        untouched: it binds only the monitor's and the reconnect's writes.
+        """
+        session = (
+            self._server._radio_scope_session if self._server is not None else None
+        )
+        if session is None:
+            raise ValueError("scope control is unavailable")
+        state = await session.user_enable()
+        await self._ws.send_text(
+            encode_scope_enable_result(
+                ScopeEnableResult(
+                    scope_on=state.scope_on,
+                    output_on=state.output_on,
+                    enabled=not state.scope_on or not state.output_on,
+                )
+            )
+        )
+
     async def _handle_control(self, text: str) -> None:
         target: ScopeTarget | None = None
         try:
             message = decode_json(text)
             kind = message.get("type")
+            if not isinstance(kind, str):
+                raise ValueError("missing or invalid scope control type")
             if kind == "ping":
                 await self._ws.send_text(encode_json({"type": "pong"}))
             elif kind == "unsubscribe":
@@ -108,6 +139,9 @@ class ScopeHandler:
                     pass
                 target = decode_scope_unsubscribe(text)
                 await self._unsubscribe(target)
+            elif kind == "enable":
+                decode_scope_enable(text)
+                await self._enable()
             elif kind == "subscribe":
                 try:
                     target = decode_scope_target(text)
@@ -146,6 +180,10 @@ class ScopeHandler:
                     await self._unsubscribe(target)
                     raise
                 stream.sender = asyncio.create_task(self._sender(subscription, grant))
+            else:
+                if kind not in self._unknown_control_types:
+                    self._unknown_control_types.add(kind)
+                    logger.info("scope control type %r not supported; ignoring", kind)
         except Exception as exc:
             error: dict[str, object] = {"type": "error", "message": str(exc)}
             if target is not None:
