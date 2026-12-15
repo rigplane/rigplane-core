@@ -1,6 +1,7 @@
 """Regenerate the language-neutral fixtures with the production encoder."""
 
 import json
+import math
 from dataclasses import replace
 from pathlib import Path
 
@@ -90,7 +91,77 @@ def enable_documents() -> dict[str, object]:
     }
 
 
+def levels_contract_document() -> dict[str, object]:
+    cases = []
+    base = {
+        "level_max": ScopeLevels.LEVEL_MAX_MAX,
+        "db_floor": -130.0,
+        "db_per_step": 1.5,
+    }
+    values = {
+        "level_max": (
+            ScopeLevels.LEVEL_MAX_MIN - 1,
+            ScopeLevels.LEVEL_MAX_MIN,
+            ScopeLevels.LEVEL_MAX_MIN + 1,
+            ScopeLevels.LEVEL_MAX_MAX - 1,
+            ScopeLevels.LEVEL_MAX_MAX,
+            ScopeLevels.LEVEL_MAX_MAX + 1,
+            1.5,
+            math.nan,
+            math.inf,
+            -math.inf,
+        ),
+        "db_floor": (0.0, -130.0, math.nan, math.inf, -math.inf),
+        "db_per_step": (
+            ScopeLevels.DB_PER_STEP_MIN_EXCLUSIVE,
+            ScopeLevels.DB_PER_STEP_MIN_EXCLUSIVE - 1,
+            2**-149,
+            1.5,
+            math.nan,
+            math.inf,
+            -math.inf,
+        ),
+    }
+    for field, boundaries in values.items():
+        for value in boundaries:
+            levels = {**base, field: value}
+            try:
+                ScopeLevels(**levels)
+            except ValueError:
+                accepted = False
+            else:
+                accepted = True
+            maximum = levels["level_max"]
+            wire_representable = type(maximum) is int and (
+                ScopeLevels.LEVEL_MAX_MIN <= maximum <= ScopeLevels.LEVEL_MAX_MAX
+            )
+            cases.append(
+                {
+                    "name": f"{field}={value}",
+                    "levels": {
+                        key: str(number) if not math.isfinite(number) else number
+                        for key, number in levels.items()
+                    },
+                    "accepted": accepted,
+                    # An out-of-domain integer cannot exist in a uint8 TLV.
+                    "wireRepresentable": wire_representable,
+                }
+            )
+    return {
+        "levelMax": {
+            "min": ScopeLevels.LEVEL_MAX_MIN,
+            "max": ScopeLevels.LEVEL_MAX_MAX,
+        },
+        "dbPerStep": {"exclusiveMin": ScopeLevels.DB_PER_STEP_MIN_EXCLUSIVE},
+        "finiteFields": list(ScopeLevels.FINITE_FIELDS),
+        "cases": cases,
+    }
+
+
 def generate(destination: Path) -> None:
+    destination.joinpath("levels-contract.json").write_text(
+        json.dumps(levels_contract_document(), indent=2, allow_nan=False) + "\n"
+    )
     destination.joinpath("enable-control.json").write_text(
         json.dumps(enable_documents(), separators=(",", ":")) + "\n"
     )

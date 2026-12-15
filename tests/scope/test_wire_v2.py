@@ -29,6 +29,7 @@ from rigplane_testkit.scope_golden import scope_golden_document
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "scope-wire"
 NON_FRAME_DOCUMENTS = {
+    "levels-contract.json",
     "enable-control.json",
     "scope-off-state.json",
     "output-off-state.json",
@@ -284,7 +285,7 @@ def test_fixture_generator_is_reproducible(tmp_path):
         for wire in FIXTURES.glob("*.bin")
         for path in (wire, wire.with_suffix(".json"))
     }
-    assert "enable-control.json" in generated_names
+    assert {"enable-control.json", "levels-contract.json"} <= generated_names
     for generated in tmp_path.iterdir():
         assert generated.read_bytes() == (FIXTURES / generated.name).read_bytes()
 
