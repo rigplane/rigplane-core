@@ -2924,9 +2924,7 @@ async def test_replay_joins_its_server_retirement_before_the_probe(
     async def command(
         writer: Any, reader: Any, cmd: str, extra_lines: int = 0
     ) -> list[str]:
-        return {"f": ["14074000"], "m": ["USB", "0"], "t": ["0"]}.get(
-            cmd, ["RPRT 0"]
-        )
+        return {"f": ["14074000"], "m": ["USB", "0"], "t": ["0"]}.get(cmd, ["RPRT 0"])
 
     async def sample(elapsed: float) -> soak_driver.ProcessSample:
         fds = 20 + int(socket_open) + leaked
