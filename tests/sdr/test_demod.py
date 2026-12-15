@@ -272,10 +272,7 @@ def test_fm_tone_rates_and_chunk_independence(
     signal = np.asarray(
         np.exp(
             1j
-            * (
-                2 * np.pi * offset * t
-                + deviation / 1000 * np.sin(2 * np.pi * 1000 * t)
-            )
+            * (2 * np.pi * offset * t + deviation / 1000 * np.sin(2 * np.pi * 1000 * t))
         ),
         dtype=np.complex64,
     )
@@ -393,7 +390,10 @@ def test_wfm_mono_rejects_pilot_and_stereo_subcarrier() -> None:
     phase = sum(
         deviation / hz * np.sin(2 * np.pi * hz * t)
         for hz, deviation in [
-            (1000, 30_000), (19_000, 6750), (37_000, 5000), (39_000, 5000)
+            (1000, 30_000),
+            (19_000, 6750),
+            (37_000, 5000),
+            (39_000, 5000),
         ]
     )
     signal = np.asarray(np.exp(1j * phase), dtype=np.complex64)

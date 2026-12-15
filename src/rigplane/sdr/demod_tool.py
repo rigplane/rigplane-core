@@ -27,9 +27,7 @@ def main() -> None:
     parser.add_argument(
         "--offset", type=float, required=True, help="tuning offset in Hz"
     )
-    parser.add_argument(
-        "--mode", choices=tuple(MODES), required=True
-    )
+    parser.add_argument("--mode", choices=tuple(MODES), required=True)
     parser.add_argument(
         "--bandwidth", type=float, required=True, help="bandwidth in Hz"
     )

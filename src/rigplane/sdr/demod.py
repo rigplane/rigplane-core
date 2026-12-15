@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 
@@ -223,15 +223,19 @@ class Demodulator:
             return np.empty(0, dtype=np.float64)
         detector = self._spec.detector
         if detector == "cw":
-            indices = self._cw_samples + np.arange(iq.size)
+            indices: np.ndarray[Any, np.dtype[np.intp]] = self._cw_samples + np.arange(
+                iq.size
+            )
             self._cw_samples += iq.size
-            return (
+            audio: np.ndarray[Any, np.dtype[np.float64]] = (
                 iq * np.exp(2j * np.pi * self.cw_tone_hz * indices / self._rate)
             ).real
+            return audio
         if detector == "product":
             return iq.real
         if detector == "envelope":
-            return np.abs(iq)
+            envelope: np.ndarray[Any, np.dtype[np.float32]] = np.abs(iq)
+            return envelope
         previous = np.concatenate((np.asarray([self._previous]), iq[:-1]))
         multiplex = np.angle(iq * np.conj(previous)) * (
             self._rate / (2 * math.pi * self._spec.deviation_hz)
@@ -243,14 +247,17 @@ class Demodulator:
         """Mono extraction; extension point for later WFM pilot/stereo decoding."""
         assert self._audio_filter is not None
         audio, _ = self._audio_filter.process(multiplex)
-        return audio.real
+        mono: np.ndarray[Any, np.dtype[np.float64]] = audio.real
+        return mono
 
     def _frames(self, *, partial: bool = False) -> list[np.ndarray]:
         frames: list[np.ndarray] = []
         while self._audio_pending.size >= FRAME_SAMPLES or (
             partial and self._audio_pending.size
         ):
-            audio = self._audio_pending[:FRAME_SAMPLES].astype(np.float64)
+            audio: np.ndarray[Any, np.dtype[np.float64]] = self._audio_pending[
+                :FRAME_SAMPLES
+            ].astype(np.float64)
             self._audio_pending = self._audio_pending[FRAME_SAMPLES:]
             if self._spec.detector == "envelope":
                 # The slow DC estimate is updated once per 20 ms frame.
@@ -259,9 +266,9 @@ class Demodulator:
             if self._deemphasis_alpha:
                 alpha = self._deemphasis_alpha
                 for i in range(audio.size):
-                    self._deemphasis_state = (
-                        (1 - alpha) * audio[i] + alpha * self._deemphasis_state
-                    )
+                    self._deemphasis_state = (1 - alpha) * audio[
+                        i
+                    ] + alpha * self._deemphasis_state
                     audio[i] = self._deemphasis_state
             if self.agc:
                 rms = float(np.sqrt(np.mean(audio * audio)))
