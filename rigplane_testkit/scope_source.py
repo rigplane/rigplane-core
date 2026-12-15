@@ -14,6 +14,7 @@ from rigplane.scope.models import (
     SourceKind,
     View,
     ViewRequest,
+    intersect_coverage,
 )
 
 
@@ -91,10 +92,19 @@ class FakeViewRenderingSource:
     def render(self, request: RenderRequest) -> RenderedFrame:
         resolved = self.resolve_view(request.view)
         view = View(resolved.start_hz + 1, resolved.end_hz + 1)
-        coverage = Coverage(view.start_hz + 1, view.end_hz - 1)
-        pixels = bytes((int(view.start_hz) + i) % 128 for i in range(request.width))
+        coverage = intersect_coverage(view, self.coverage)
+        pixels = (
+            bytes((int(view.start_hz) + i) % 128 for i in range(request.width))
+            if coverage is not None
+            else None
+        )
         frame = NativeFrame(
-            None, coverage, pixels, db_per_pixel=0.5, db_floor=-100, level_max=128
+            None,
+            coverage or self.coverage,
+            pixels,
+            db_per_pixel=0.5,
+            db_floor=-100,
+            level_max=128,
         )
         rendered = RenderedFrame(request, view, frame)
         for callback in tuple(self.render_callbacks):

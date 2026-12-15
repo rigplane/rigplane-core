@@ -16,18 +16,19 @@ from .models import (
     NativeFrame,
     RenderedFrame,
     RenderRequest,
-    Resolution,
-    ScopeLevels,
     RequestState,
+    Resolution,
+    ScopeDemand,
+    ScopeLevels,
     ScopeSample,
     ScopeSourcePlugin,
-    ScopeDemand,
     ScopeTarget,
     ScopeWireFrame,
     SourceCapabilities,
     Subscription,
     View,
     ViewRenderingSource,
+    intersect_coverage,
 )
 from .resample import max_hold
 
@@ -73,14 +74,6 @@ async def _finish(operation: Awaitable[None]) -> None:
     task.result()
     if cancelled:
         raise asyncio.CancelledError
-
-
-def _intersection(view: View, coverage: Coverage | None) -> Coverage | None:
-    if coverage is None:
-        return None
-    start = max(view.start_hz, coverage.start_hz)
-    end = min(view.end_hz, coverage.end_hz)
-    return Coverage(start, end) if start < end else None
 
 
 _Delivery = TypeVar("_Delivery")
@@ -431,7 +424,7 @@ class ScopeHub:
                 # in-view crop.
                 grant.coverage
                 if isinstance(request.view, FollowView)
-                else _intersection(grant.view, grant.coverage),
+                else intersect_coverage(grant.view, grant.coverage),
                 # Fixed sources cap the grant at the observed native width.
                 min(request.width, native_width)
                 if caps.resolution == "fixed" and native_width is not None
@@ -543,6 +536,7 @@ class ScopeHub:
         ]
         if not clients:
             return
+        coverage = rendered.coverage
         seq = source.sequences.get(frame.receiver, 0) + 1
         source.sequences[frame.receiver] = seq
         levels = (
@@ -561,8 +555,8 @@ class ScopeHub:
                         frame.receiver,
                         view.start_hz,
                         view.end_hz,
-                        frame.coverage.start_hz,
-                        frame.coverage.end_hz,
+                        coverage.start_hz if coverage else view.start_hz,
+                        coverage.end_hz if coverage else view.start_hz,
                         request.width,
                         frame.pixels,
                         frame.out_of_range,
@@ -577,7 +571,7 @@ class ScopeHub:
             if state == "pending" and source.plugin.view_settled(frame.receiver):
                 state = "settled"
             client.granted = replace(
-                grant, view=view, coverage=frame.coverage, request_state=state
+                grant, view=view, coverage=coverage, request_state=state
             )
             if not client._has_rendered:
                 # A queued canonical line belongs to the fallback period.
@@ -675,7 +669,7 @@ class ScopeHub:
                     view = source.plugin.resolve_view(
                         client._request.view, frame.receiver
                     )
-                    coverage = _intersection(view, frame.coverage)
+                    coverage = intersect_coverage(view, frame.coverage)
                 else:
                     view = source.plugin.resolve_follow(
                         client._request.view, frame.coverage, frame.receiver
@@ -683,7 +677,7 @@ class ScopeHub:
                     coverage = frame.coverage
             else:
                 view = client._canonical_view
-                coverage = _intersection(view, frame.coverage)
+                coverage = intersect_coverage(view, frame.coverage)
             client.granted = replace(grant, view=view, coverage=coverage)
             if grant.max_fps == 0:
                 # Passive attach (MOR-4385): the grant tracks the source
@@ -693,7 +687,7 @@ class ScopeHub:
             # The wire frame always carries the in-view intersection
             # (ScopeWireFrame requires coverage inside view) while the
             # grant above keeps the truthful native coverage.
-            wire_coverage = _intersection(view, frame.coverage)
+            wire_coverage = intersect_coverage(view, frame.coverage)
             has_levels = (
                 "ext" in client._request.features
                 and frame.level_max is not None

@@ -74,6 +74,14 @@ class Coverage(View):
     pass
 
 
+def intersect_coverage(view: View, coverage: Coverage | None) -> Coverage | None:
+    if coverage is None:
+        return None
+    start = max(view.start_hz, coverage.start_hz)
+    end = min(view.end_hz, coverage.end_hz)
+    return Coverage(start, end) if start < end else None
+
+
 @dataclass(frozen=True)
 class FollowView:
     follow: Literal["vfo"]
@@ -220,6 +228,8 @@ class NativeFrame:
 
 @dataclass(frozen=True)
 class RenderedFrame:
+    """A view render. A pixel-free frame may carry the native capture bounds."""
+
     request: RenderRequest
     view: View
     frame: NativeFrame
@@ -231,6 +241,8 @@ class RenderedFrame:
             or not isinstance(self.frame, NativeFrame)
         ):
             raise ValueError("rendered frame needs a typed request, view and frame")
+        if self.frame.pixels is None:
+            return
         if not (
             self.view.start_hz
             <= self.frame.coverage.start_hz
@@ -238,11 +250,15 @@ class RenderedFrame:
             <= self.view.end_hz
         ):
             raise ValueError("rendered coverage must be inside view")
-        if (
-            self.frame.pixels is not None
-            and len(self.frame.pixels) != self.request.width
-        ):
+        if len(self.frame.pixels) != self.request.width:
             raise ValueError("rendered pixels must match requested width")
+
+    @property
+    def coverage(self) -> Coverage | None:
+        """The covered part of the view, or None when the capture misses it."""
+        if self.frame.pixels is not None:
+            return self.frame.coverage
+        return intersect_coverage(self.view, self.frame.coverage)
 
 
 @runtime_checkable

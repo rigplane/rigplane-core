@@ -1,11 +1,13 @@
+import asyncio
 import logging
-import threading
 from dataclasses import replace
 
+import aiohttp
 import pytest
 
 from rigplane.scope.hub import ScopeHub
 from rigplane.scope.models import (
+    Coverage,
     FollowView,
     RenderRequest,
     ScopeLevels,
@@ -14,18 +16,14 @@ from rigplane.scope.models import (
     Subscription,
     View,
 )
-from rigplane.web.handlers.scope import ScopeHandler, scope_source_caps
 from rigplane.web.protocol import (
-    ScopeSourceCaps,
     decode_scope_frame_v2,
     decode_scope_granted,
     encode_scope_frame_v2,
     encode_scope_subscription,
 )
-from rigplane.web.server import WebServer
+from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.scope_source import FakeViewRenderingSource
-
-from tests.web.test_scope_hub_channel import Socket
 
 
 REQUEST = Subscription("test", None, FollowView("vfo", 100), 8, 60)
@@ -42,9 +40,6 @@ async def test_distinct_render_requests_share_one_encode_each(virtual_clock):
     hub = ScopeHub(encoder=encode)
     source = FakeViewRenderingSource()
     hub.register("test", source)
-    assert scope_source_caps(hub)["test"] == ScopeSourceCaps(
-        resolution="view", spanChoicesHz=[], minSpanHz=10, maxSpanHz=1000, maxFps=30
-    )
 
     first, second, other = [
         await hub.subscribe(request)
@@ -84,46 +79,116 @@ async def test_distinct_render_requests_share_one_encode_each(virtual_clock):
     assert source.render_callbacks == []
 
 
-async def test_resubscribe_regrants_width_and_restores_fallback(virtual_clock):
-    server = WebServer(None)
+async def _receive_frame(ws: aiohttp.ClientWebSocketResponse) -> ScopeWireFrame:
+    return decode_scope_frame_v2(await ws.receive_bytes(timeout=2))
+
+
+async def test_websockets_deliver_rendered_views_and_recover_after_retune():
+    server = WebServer(None, WebConfig(host="127.0.0.1", port=0))
     source = FakeViewRenderingSource()
-    server.scope_hub.register("test", source)
-    ws = Socket()
-    handler = ScopeHandler(ws, server)
-    target = ScopeTarget("test", None)
-    request = replace(REQUEST, features=("ext",))
+    server.scope_hub.register("iq_fft", source)
+    request = replace(
+        REQUEST, source_id="iq_fft", view=View(200, 300), features=("ext",)
+    )
+    await server.start()
     try:
-        await handler._handle_control(encode_scope_subscription(request))
-        assert decode_scope_granted(ws.text[-1]).width == 8
-        source.emit_native()
-        await virtual_clock.elapse(0)
-        assert decode_scope_frame_v2(ws.binary[-1]).pixels == bytes([7]) * 8
+        assert server._server is not None
+        port = server._server.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}/api/v1"
+        async with aiohttp.ClientSession() as client:
+            async with client.get(f"{url}/capabilities") as response:
+                assert response.status == 200
+                capabilities = await response.json()
+            assert "ext" in capabilities["scopeFeatures"]
+            assert capabilities["scopeSourceCaps"]["iq_fft"] == {
+                "resolution": "view",
+                "spanChoicesHz": [],
+                "minSpanHz": 10,
+                "maxSpanHz": 1000,
+                "maxFps": 30,
+            }
+            async with (
+                client.ws_connect(f"{url}/scope") as extended,
+                client.ws_connect(f"{url}/scope") as legacy,
+            ):
+                for ws, sub in (
+                    (extended, request),
+                    (legacy, replace(request, features=())),
+                ):
+                    await ws.send_str(encode_scope_subscription(sub))
+                    grant = decode_scope_granted(await ws.receive_str(timeout=2))
+                    assert (grant.width, grant.max_fps) == (8, 30)
+                    assert grant.view == request.view
 
-        previous = RenderRequest(request.view, 8)
-        thread = threading.Thread(target=source.render, args=(previous,))
-        thread.start()
-        thread.join()
-        await virtual_clock.elapse(0.1)
-        assert decode_scope_frame_v2(ws.binary[-1]).levels == ScopeLevels(
-            128, -100, 0.5
-        )
-        count = len(ws.binary)
-        source.emit_native()
-        await virtual_clock.elapse(0.1)
-        assert len(ws.binary) == count
+                source.emit_native()
+                for ws in (extended, legacy):
+                    assert (await _receive_frame(ws)).pixels == bytes([7]) * 8
 
-        stepped = replace(request, width=6, max_fps=10)
-        await handler._handle_control(encode_scope_subscription(stepped))
-        grant = decode_scope_granted(ws.text[-1])
-        assert grant.width == 6 and grant.max_fps == 10
-        assert source.requests[-1] == (RenderRequest(stepped.view, 6),)
-        source.render(previous)
-        source.emit_native()
-        await virtual_clock.elapse(0.1)
-        assert len(ws.binary) == count + 1
-        assert decode_scope_frame_v2(ws.binary[-1]).pixels == bytes([7]) * 6
+                previous = RenderRequest(request.view, 8)
+                rendered = await asyncio.to_thread(source.render, previous)
+                levels = ScopeLevels(128, -100, 0.5)
+                peers = ((extended, levels), (legacy, None))
+                for ws, expected_levels in peers:
+                    frame = await _receive_frame(ws)
+                    assert (
+                        frame.pixels is not None
+                        and frame.pixels == rendered.frame.pixels
+                    )
+                    assert frame.levels == expected_levels
+                    assert (frame.view_start_hz, frame.view_end_hz) == (
+                        rendered.view.start_hz,
+                        rendered.view.end_hz,
+                    )
+
+                source.coverage = Coverage(1100, 2100)
+                source.emit_native()
+                source.render(previous)
+                for ws, expected_levels in peers:
+                    blank = await _receive_frame(ws)
+                    assert (blank.view_start_hz, blank.view_end_hz) == (
+                        rendered.view.start_hz,
+                        rendered.view.end_hz,
+                    )
+                    assert (
+                        blank.coverage_start_hz
+                        == blank.coverage_end_hz
+                        == blank.view_start_hz
+                    )
+                    assert blank.width == 8 and blank.pixels is None
+                    assert blank.levels == expected_levels
+
+                source.coverage = Coverage(251, 1000)
+                recovered = source.render(previous)
+                for ws, expected_levels in peers:
+                    frame = await _receive_frame(ws)
+                    assert (
+                        frame.pixels is not None
+                        and frame.pixels == recovered.frame.pixels
+                    )
+                    assert (frame.coverage_start_hz, frame.coverage_end_hz) == (
+                        251,
+                        recovered.view.end_hz,
+                    )
+                    assert frame.levels == expected_levels
+
+                stepped = replace(request, width=6, max_fps=10)
+                await extended.send_str(encode_scope_subscription(stepped))
+                grant = decode_scope_granted(await extended.receive_str(timeout=2))
+                assert (grant.width, grant.max_fps) == (6, 10)
+                resized = RenderRequest(request.view, 6)
+                assert set(source.requests[-1]) == {previous, resized}
+                old_width = source.render(previous)
+                assert (await _receive_frame(legacy)).pixels == old_width.frame.pixels
+                source.emit_native()
+                fallback = await _receive_frame(extended)
+                assert fallback.pixels == bytes([0, 0, 0, 7, 7, 7])
+                assert fallback.width == 6 and fallback.levels is None
+                rendered = source.render(resized)
+                frame = await _receive_frame(extended)
+                assert frame.width == 6 and frame.pixels == rendered.frame.pixels
+                assert frame.levels == levels
     finally:
-        await handler._unsubscribe(target)
+        await server.stop()
 
 
 async def test_observed_width_regrant_updates_render_demand(virtual_clock):
