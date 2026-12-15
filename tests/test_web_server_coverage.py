@@ -515,6 +515,8 @@ async def test_managed_tx_start_still_registers_reconnect_recovery_pass() -> Non
             description="scope re-enable queued by reconnect",
         )
 
+        radio.get_scope_session_state.return_value = (True, True)
+        await srv._radio_scope_session.reconcile()
         radio._fetch_initial_state.assert_awaited_once()
         radio.enable_scope.assert_awaited_once()
         assert srv._radio_scope_session.enabled
@@ -3616,6 +3618,8 @@ async def test_on_radio_reconnect_enables_scope_without_waiting_for_broadcast() 
         description="scope re-enable queued by reconnect",
     )
 
+    radio.get_scope_session_state.return_value = (True, True)
+    await srv._radio_scope_session.reconcile()
     radio.enable_scope.assert_awaited_once()
     assert srv._radio_scope_session.enabled
     assert radio.radio_ready is False  # gate was bypassed, not flipped
@@ -3766,6 +3770,8 @@ async def test_scope_health_monitor_unconfirmed_session_does_not_reenable(
         # performs exactly the one withheld re-enable write, and the monitor
         # then holds the converged state without a duplicate.
         await session.set_ready(True)
+        radio.get_scope_session_state.return_value = (True, True)
+        await session.reconcile()
         assert radio.enable_scope.await_count == 1
         assert len(queued) == 1
         assert session.enabled

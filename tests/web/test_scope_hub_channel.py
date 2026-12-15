@@ -1011,7 +1011,9 @@ async def test_reconnect_waiting_behind_last_close_cannot_revive_output(monkeypa
         assert await await_until(lambda: len(session._lock._waiters or ()) == 2)
         release.set()
         await asyncio.gather(first, close, second)
+        await session.reconcile()
         assert changes == [True, False]
+        assert radio.get_scope_session_state.return_value[1] is False
         assert session.active is False
         assert session.enabled is False
     finally:
@@ -1066,6 +1068,8 @@ async def test_scope_enable_success_starts_new_health_grace(
         await server._radio_scope_session.set_ready(True)
     else:
         await server._refetch_and_reenable()
+    radio.get_scope_session_state.return_value = (True, True)
+    await server._radio_scope_session.reconcile()
     assert server._radio_scope_session.enabled is True
     assert server._radio_scope_session.health(civ_flowing=True).hidden is False
 

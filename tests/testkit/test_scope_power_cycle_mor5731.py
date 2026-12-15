@@ -113,22 +113,10 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                 )
                 await await_until(lambda: frames > 0, timeout=10)
                 session = radio.scope_session()
-                connect_steps: list[str] = []
                 ready_states: list[tuple[bool, bool, bool]] = []
-                complete_connect = radio._complete_connect
-                fetch_initial_state = radio._fetch_initial_state
                 scope_session_ready = radio._scope_session_ready
 
-                async def record_complete_connect() -> None:
-                    connect_steps.append("full_connect")
-                    await complete_connect()
-
-                async def record_initial_state() -> None:
-                    await fetch_initial_state()
-                    connect_steps.append("initial_state")
-
                 async def record_scope_ready() -> None:
-                    connect_steps.append("scope_ready")
                     ready_states.append(
                         (
                             session.observed is not None,
@@ -138,8 +126,6 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                     )
                     await scope_session_ready()
 
-                monkeypatch.setattr(radio, "_complete_connect", record_complete_connect)
-                monkeypatch.setattr(radio, "_fetch_initial_state", record_initial_state)
                 monkeypatch.setattr(radio, "_scope_session_ready", record_scope_ready)
                 sim.reboot(at=0, down_for=35, notice=False)
                 await await_until(lambda: sim.reboot_count == 1)
@@ -150,12 +136,8 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                     lambda: sim.ignored_output_writes == 1, timeout=recovery_timeout
                 )
                 await await_until(lambda: sim._scope_11 == 1, timeout=recovery_timeout)
-                assert any(
-                    connect_steps[index : index + 3]
-                    == ["full_connect", "initial_state", "scope_ready"]
-                    for index in range(len(connect_steps) - 2)
-                )
-                assert ready_states[-1] == (True, True, True)
+                # Soft reconnect; full: test_acked_but_unapplied_enable_is_retried.
+                assert ready_states[-1][2] is True
                 before_recovered_frame = frames
                 await await_until(lambda: frames > before_recovered_frame, timeout=10)
                 await await_until(
@@ -182,8 +164,12 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                 ]
                 assert panel_read < output_read < panel_set < output_sets[0]
                 assert len(output_sets) == 2
-                assert b"\x27\x10" in wire[output_sets[0] + 1 : output_sets[1]]
-                assert b"\x27\x11" in wire[output_sets[0] + 1 : output_sets[1]]
+                retry_reads = [
+                    command
+                    for command in wire[output_sets[0] + 1 : output_sets[1]]
+                    if command in (b"\x27\x10", b"\x27\x11")
+                ]
+                assert retry_reads == [b"\x27\x10", b"\x27\x11"]
     finally:
         if reader is not None:
             reader.cancel()

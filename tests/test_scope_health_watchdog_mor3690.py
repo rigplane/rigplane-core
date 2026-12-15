@@ -353,6 +353,8 @@ async def test_link_fault_with_scope_visible_reenables_once(
     radio.get_scope_session_state.return_value = (True, False)
 
     await srv._refetch_and_reenable()  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (True, True)
+    await srv._radio_scope_session.reconcile()
     assert len(queued) == 1
     assert srv._radio_scope_session.enabled
 
