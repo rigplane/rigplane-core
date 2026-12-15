@@ -542,10 +542,6 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
         provider.set_overflow(False)
         await virtual_clock.elapse(0.25)
         provider.pump(5)
-        source.producer.on_canonical(lambda _line: None)
-        source.producer.on_render(lambda _plan, _line: None)
-        view = View(provider.center_freq_hz - 6000, provider.center_freq_hz + 6000)
-        source.producer.set_plans((RenderPlan(RenderRequest(view, 256), view, 256),))
         source.producer.process_pending()
         await await_until(lambda: scope.binary)
         frame = decode_scope_frame_v2(scope.binary[-1])
@@ -583,7 +579,7 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
         assert measured.engine.tick_max_s == pytest.approx(0.004)
         assert measured.engine.active_plans[-2:] == (
             EnginePlan("canonical", 4096),
-            EnginePlan("direct", 1024),
+            EnginePlan("direct", 256),
         )
         assert measured.event_loop_lag_max_s is not None
         assert measured.event_loop_lag_max_s >= 0.5
@@ -610,7 +606,7 @@ async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip
             assert report["engine"]["tick_max_s"] is not None
             assert report["engine"]["active_plans"][-1] == {
                 "path": "direct",
-                "fft_size": 1024,
+                "fft_size": 256,
             }
             assert report["engine"]["degraded"] is None
             assert report["event_loop_lag_max_s"] >= 0.5
