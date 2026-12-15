@@ -113,9 +113,7 @@ class _Writer:
             self.state = replace(self.state, **{name: value})
 
 
-async def _demanded_session(
-    clock: VirtualClock, writer: _Writer
-) -> ScopeSession:
+async def _demanded_session(clock: VirtualClock, writer: _Writer) -> ScopeSession:
     session = ScopeSession(
         writer.read,
         writer.write,
@@ -252,9 +250,7 @@ async def test_all_zero_verdict_follows_only_pixel_bearing_frames(
     writer = _Writer()
     session = await _demanded_session(virtual_clock, writer)
     session.on_frame(_zero_scope_frame())
-    session.on_frame(
-        ScopeFrame(0, 0, 14_000_000, 14_350_000, b"", True)
-    )
+    session.on_frame(ScopeFrame(0, 0, 14_000_000, 14_350_000, b"", True))
     assert session.hidden_diagnostics().last_frames_all_zero is True
     session.on_frame(_live_scope_frame())
     assert session.hidden_diagnostics().last_frames_all_zero is False
@@ -469,9 +465,7 @@ async def test_waveform_output_off_publishes_the_output_off_cause(
 
     assert _scope_hidden_verdict(srv) is True
     assert _scope_hidden_cause(srv) == "output_off"
-    assert srv.build_public_state()["radioHealth"]["scopeHiddenCause"] == (
-        "output_off"
-    )
+    assert srv.build_public_state()["radioHealth"]["scopeHiddenCause"] == ("output_off")
     assert "0x27 0x11 reads off" in caplog.text
 
 

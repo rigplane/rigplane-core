@@ -580,7 +580,9 @@ class ScopeSession:
         hidden = now - last > silence
         self._hidden_at = now if hidden else None
         return ScopeSessionHealth(
-            hidden, self._last_frame_at, self._out_of_range,
+            hidden,
+            self._last_frame_at,
+            self._out_of_range,
             "silent" if hidden else None,
         )
 
@@ -595,9 +597,7 @@ class ScopeSession:
         if now is None:
             now = self._clock()
         elapsed = (
-            None
-            if self._last_frame_at is None
-            else max(0.0, now - self._last_frame_at)
+            None if self._last_frame_at is None else max(0.0, now - self._last_frame_at)
         )
         return ScopeHiddenDiagnostics(
             self._scope_on_readback,
