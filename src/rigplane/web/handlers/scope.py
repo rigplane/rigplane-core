@@ -177,8 +177,6 @@ class ScopeHandler:
                     await self._unsubscribe(target)
                     raise
                 stream.sender = asyncio.create_task(self._sender(subscription, grant))
-            else:
-                raise ValueError("missing or unsupported scope control type")
         except Exception as exc:
             error: dict[str, object] = {"type": "error", "message": str(exc)}
             if target is not None:
