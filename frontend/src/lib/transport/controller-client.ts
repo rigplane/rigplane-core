@@ -196,7 +196,7 @@ export class ControllerClient {
     const epoch = this.epoch;
     const send = () => {
       if (!init?.headers || (!(init.headers instanceof Headers) && !Array.isArray(init.headers))) {
-        const headers = { ...init?.headers };
+        const headers: Record<string, string> = { ...init?.headers };
         if (this.session) {
           for (const name of Object.keys(headers)) {
             if (name.toLowerCase() === 'x-rigplane-controller') delete headers[name];

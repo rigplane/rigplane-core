@@ -124,9 +124,7 @@ async def test_http_acquisition_is_atomic_anonymous_and_mode_is_local_only(stati
     )
     assert denied.status == 403
     server._controller_enforcement_ready = False
-    refused = await request(
-        server, "POST", "/api/v1/controller/mode", {"mode": "remote"}
-    )
+    refused = await request(server, "POST", "/api/v1/controller/mode", {"mode": "remote"})
     assert refused.status == 503
     server._controller_enforcement_ready = True
     armed = await request(server, "POST", "/api/v1/controller/mode", {"mode": "remote"})
@@ -211,9 +209,7 @@ async def test_expired_session_media_upgrade_refusal_carries_code_and_is_logged(
 @pytest.mark.parametrize("mode", ["local", "remote"])
 @pytest.mark.parametrize("path", ["/api/v1/audio", "/api/v1/scope"])
 async def test_reauth_controller_and_media_documents(station, monkeypatch, mode, path):
-    wire = json.loads(
-        (Path(__file__).parent / "fixtures/host-api-v3-wire.json").read_text()
-    )
+    wire = json.loads((Path(__file__).parent / "fixtures/host-api-v3-wire.json").read_text())
     server, _ = station
     if mode == "remote":
         await server._controller.set_mode("remote")
@@ -304,9 +300,7 @@ async def test_media_upgrade_refusals_are_throttled_in_the_log(station, path, ca
     with caplog.at_level(logging.WARNING, logger="rigplane.web.server"):
         for _ in range(3):
             writer = Writer()
-            await server._handle_websocket(
-                asyncio.StreamReader(), writer, path, headers
-            )
+            await server._handle_websocket(asyncio.StreamReader(), writer, path, headers)
             assert writer.status == 403
     refusals = [r for r in caplog.records if "websocket upgrade" in r.message]
     assert len(refusals) == 1
@@ -347,10 +341,7 @@ async def test_grouped_ws_echoes_only_valid_protocol_and_binds_currency(
         {"controller_role": ["auxiliary"]},
     )
     assert writer.status == 101
-    assert (
-        b"Sec-WebSocket-Protocol: rigplane-controller-v1." + key.encode()
-        in writer.buffer
-    )
+    assert b"Sec-WebSocket-Protocol: rigplane-controller-v1." + key.encode() in writer.buffer
     assert b"Sec-WebSocket-Protocol: unused" not in writer.buffer
     assert captured[0].remote and not captured[0].primary
     assert not server._controller_handler_tasks
@@ -362,9 +353,7 @@ async def test_mutable_http_admin_and_raw_transactions_cannot_bypass_lease(stati
     for path in ("/api/v1/commands", "/api/v1/commands/batch", "/api/v1/radio/connect"):
         assert (await request(server, "POST", path, {})).status == 403
     assert (
-        await request(
-            server, "PUT", "/api/v1/managed-transmit/tot", {"seconds": 30}, key
-        )
+        await request(server, "PUT", "/api/v1/managed-transmit/tot", {"seconds": 30}, key)
     ).status == 403
     assert (await request(server, "GET", "/api/v1/state")).status == 200
     radio = SimpleNamespace(send_civ_transaction=AsyncMock())
@@ -397,9 +386,7 @@ async def test_eibi_refresh_writes_catalogue_cache_for_current_controller(
     server, _ = station
     cache, raw, download = eibi_catalogue
     key = (await remote(server))[0] if mode == "remote" else None
-    response = await request(
-        server, "POST", "/api/v1/eibi/fetch", {"force": False}, key=key
-    )
+    response = await request(server, "POST", "/api/v1/eibi/fetch", {"force": False}, key=key)
     assert response.status == 200
     assert response.payload["status"] == "ok"
     assert response.payload["station_count"] == 1
@@ -427,9 +414,7 @@ async def test_eibi_refresh_exception_is_typed_and_logged(
     fetch.assert_awaited_once_with(force=False)
 
 
-async def test_eibi_refresh_upstream_failure_is_typed_and_logged(
-    station, eibi_catalogue, caplog
-):
+async def test_eibi_refresh_upstream_failure_is_typed_and_logged(station, eibi_catalogue, caplog):
     server, _ = station
     cache, _, download = eibi_catalogue
     key, _ = await remote(server)
@@ -455,9 +440,7 @@ def test_eibi_download_is_bounded_and_closes_response(monkeypatch, size):
     open_url = Mock(return_value=response)
     monkeypatch.setattr(eibi_module, "urlopen", open_url)
     if size <= 32:
-        assert eibi_module._download_url("http://www.eibispace.de/dx/test.csv") == (
-            b"x" * size
-        )
+        assert eibi_module._download_url("http://www.eibispace.de/dx/test.csv") == (b"x" * size)
     else:
         with pytest.raises(ValueError, match="EiBi download exceeds size limit"):
             eibi_module._download_url("http://www.eibispace.de/dx/test.csv")
@@ -500,9 +483,7 @@ async def test_remote_eibi_refresh_requires_current_controller_credential(
     else:
         server._controller.revoke()
         await server._controller.settle()
-    response = await request(
-        server, "POST", "/api/v1/eibi/fetch", {"force": True}, key=key
-    )
+    response = await request(server, "POST", "/api/v1/eibi/fetch", {"force": True}, key=key)
     assert response.status == 403
     assert response.payload == {"error": "controller_invalid"}
     download.assert_not_called()
@@ -672,9 +653,7 @@ async def test_refused_or_failed_close_never_claims_ready_rx(station, result):
     await server._controller.settle()
     assert server._controller.status()["state"] == "blocked"
     assert server._controller_audio_cleanup
-    assert (
-        await request(server, "POST", "/api/v1/controller", {"kind": "browser"})
-    ).status == 503
+    assert (await request(server, "POST", "/api/v1/controller", {"kind": "browser"})).status == 503
     with pytest.raises(ControllerError):
         server._controller.credential(key)
 
@@ -730,9 +709,7 @@ async def test_revocation_during_session_convergence_drops_the_inflight_frame(
         await converge()
 
     monkeypatch.setattr(radio.audio_session, "_converge_for_push", delayed_converge)
-    frame = asyncio.create_task(
-        handler._handle_tx_audio(_pcm_tx_frame(b"old-generation"))
-    )
+    frame = asyncio.create_task(handler._handle_tx_audio(_pcm_tx_frame(b"old-generation")))
     try:
         await asyncio.wait_for(entered.wait(), 2)
         server._controller.revoke()
@@ -833,29 +810,22 @@ async def test_same_owner_ptt_off_on_drops_old_pcm_without_replacing_audio_lease
         assert lease is not None and not lease.released
         with server._controller.bind(primary):
             assert (
-                await asyncio.wait_for(managed.ptt_down("native"), 2)
-                is ManagedTxOutcome.ACCEPTED
+                await asyncio.wait_for(managed.ptt_down("native"), 2) is ManagedTxOutcome.ACCEPTED
             )
         before = await asyncio.wait_for(managed.snapshot(), 2)
         assert before.state.intent.kind is ManagedTxIntentKind.PTT
         assert before.state.intent.owner_token == "native"
-        frame = asyncio.create_task(
-            handler._handle_tx_audio(_pcm_tx_frame(b"old-ptt-interval"))
-        )
+        frame = asyncio.create_task(handler._handle_tx_audio(_pcm_tx_frame(b"old-ptt-interval")))
         await asyncio.wait_for(entered.wait(), 2)
         assert not frame.done()
         assert radio.pushed == []
 
-        assert (
-            await asyncio.wait_for(managed.ptt_up("native"), 2)
-            is ManagedTxOutcome.ACCEPTED
-        )
+        assert await asyncio.wait_for(managed.ptt_up("native"), 2) is ManagedTxOutcome.ACCEPTED
         off = await asyncio.wait_for(managed.snapshot(), 2)
         assert off.state.intent.kind is ManagedTxIntentKind.RX
         with server._controller.bind(primary):
             assert (
-                await asyncio.wait_for(managed.ptt_down("native"), 2)
-                is ManagedTxOutcome.ACCEPTED
+                await asyncio.wait_for(managed.ptt_down("native"), 2) is ManagedTxOutcome.ACCEPTED
             )
         after = await asyncio.wait_for(managed.snapshot(), 2)
         assert after.state.intent == before.state.intent
@@ -870,9 +840,7 @@ async def test_same_owner_ptt_off_on_drops_old_pcm_without_replacing_audio_lease
         release.set()
         await asyncio.wait_for(frame, 2)
         assert b"old-ptt-interval" not in radio.pushed
-        await asyncio.wait_for(
-            handler._handle_tx_audio(_pcm_tx_frame(b"fresh-ptt-interval")), 2
-        )
+        await asyncio.wait_for(handler._handle_tx_audio(_pcm_tx_frame(b"fresh-ptt-interval")), 2)
         assert radio.pushed == [b"fresh-ptt-interval"]
     finally:
         release.set()

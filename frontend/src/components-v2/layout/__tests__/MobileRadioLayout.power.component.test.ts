@@ -269,11 +269,16 @@ describe('MOR-4299 mobile radio power', () => {
     vi.stubGlobal('WebSocket', MockWebSocket); instances.length = 0;
     client.connect('ws://test/api/v1/ws'); const socket = instances[0]; socket.simulateOpen();
     try {
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(stateGoldens['IC-7610'].capabilities)));
       socket.simulateMessage(JSON.stringify({ type: 'state_update', data: stateGoldens['IC-7610'].allObserved }));
       socket.simulateMessage(JSON.stringify({ type: 'state_update', data: {
         ...radioPowerGolden.turnOn.envelope, revision: 100000, transportSeq: 100000,
         stateRevision: 100000, observationSeq: 100000,
       } }));
+      await vi.waitFor(() => {
+        expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/v1/capabilities']);
+        expect(runtime.radioPowerOn).toBe(true);
+      });
       setCapabilities({ ...capsWith(['power_control']), powerOnCommand: true });
       mountMobileWithAppPlan(); mountHosts(); tap(button('.m-settings-btn'));
       for (const which of ['turnOff', 'turnOn'] as const) {

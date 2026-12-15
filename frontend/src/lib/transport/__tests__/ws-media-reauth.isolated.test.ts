@@ -4,7 +4,7 @@
  * tests/test_web_controller.py::test_reauth_controller_and_media_documents.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import hostWire from '../../../../../../tests/fixtures/host-api-v3-wire.json';
+import hostWire from '../../../../../tests/fixtures/host-api-v3-wire.json';
 import { MockWebSocket, instances } from './support/fake-ws-backend';
 
 class ControllerSocket extends MockWebSocket {

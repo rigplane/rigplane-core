@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RxAudioFocus, RxPlaybackDiagnostics, RxPlayer } from '../rx-player';
 import type { TxCaptureFailure } from '../tx-mic';
-import hostWire from '../../../../../../tests/fixtures/host-api-v3-wire.json';
+import hostWire from '../../../../../tests/fixtures/host-api-v3-wire.json';
 import { scopeWire } from '../../runtime/__tests__/scope-wire-fixture';
 import stateWire from '../../transport/__tests__/fixtures/state-wire-goldens.json';
 import { MockWebSocket, instances } from '../../transport/__tests__/support/fake-ws-backend';
@@ -219,6 +219,14 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     expect(env.notices).toEqual([kind === 'audio' ? 'audioRefusedNoReason' : 'scopeRefusedNoReason']);
     await vi.advanceTimersByTimeAsync(2500); socket(kind).simulateClose(); await settle();
     expect(posts).toBe(2); expect(env.notices).toHaveLength(1);
+    const { clearCapabilities } = await import('../../stores/capabilities.svelte');
+    const retired = socket(kind);
+    clearCapabilities(); await settle(); env.publish(); await settle();
+    const restarted = socket(kind);
+    expect(restarted).not.toBe(retired);
+    expect(restarted.protocol).toBe(token(KEY2));
+    restarted.simulateClose(); await settle();
+    expect(posts).toBe(2); expect(env.notices).toHaveLength(1);
   });
 
   it.each([['local', 'audio'], ['local', 'scope'], ['remote', 'audio'], ['remote', 'scope']] as const)('%s %s retains the final claim refusal notification after production teardown', async (selectedMode, kind) => {
@@ -232,13 +240,16 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     expect(posts).toBe(2); expect(env.notices).toHaveLength(1);
   });
 
-  it.each(['audio', 'scope'] as const)('%s retains a healthy remote grant and its heartbeat on a transient handshake failure', async kind => {
+  it.each([['local', 'audio'], ['local', 'scope'], ['remote', 'audio'], ['remote', 'scope']] as const)('%s %s retains a healthy grant and its heartbeat on a transient handshake failure', async (selectedMode, kind) => {
+    mode = selectedMode;
     const env = await demand(kind);
+    const epoch = env.controllerClient.epoch;
     const primary = socket('ws'); const sent = primary.sent.length;
     refuseClaim = true;
     socket(kind).simulateClose(); await settle();
     await vi.advanceTimersByTimeAsync(2100);
     expect(posts).toBe(1); expect(env.controllerClient.headers()).toEqual({ 'X-RigPlane-Controller': KEY1 });
+    expect(env.controllerClient.epoch).toBe(epoch);
     expect(primary.readyState).toBe(MockWebSocket.OPEN); expect(primary.sent.length).toBeGreaterThan(sent);
     expect(env.notices).toEqual([]);
   });
