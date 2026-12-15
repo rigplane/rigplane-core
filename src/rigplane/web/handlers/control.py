@@ -1762,9 +1762,10 @@ class ControlHandler:
             def finish(response: asyncio.Task[None]) -> None:
                 self._recall_response_tasks.discard(response)
                 queued.set()
-                if not response.cancelled() and (
-                    exc := response.exception()
-                ) is not None:
+                if (
+                    not response.cancelled()
+                    and (exc := response.exception()) is not None
+                ):
                     logger.debug(
                         "control: failed to send recall response", exc_info=exc
                     )
