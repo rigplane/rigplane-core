@@ -21,6 +21,7 @@ from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
 from ...core.priority_exchange import ExchangeTier
 from ...core.radio_protocol import RadioIdentity, RadioIdentityStatus, RelativeVfoState
+from ...core.radio_transport import RadioTransport
 from ...core.serial_open import SerialOpenOsError, serial_open_details
 from ...core.state_diagnostics import UNKNOWN_STATUS
 from ...core.tx_observation import TxStateReading
@@ -45,6 +46,7 @@ from ...radio_state import RadioState
 from ...core.radio_owned_modes import ModeWriteEvidence
 from ...runtime.callable_support import supports_callable
 from ...runtime._connection_state import RadioConnectionState
+from ...runtime.frequency_readback import FrequencyReadback
 from ...runtime.local_tx_work import LocalTxWorkRunner
 from ...runtime.memory_slot_lock import memory_slot_operation
 from ...runtime.managed_tx_fence import TxAbortFence
@@ -287,6 +289,7 @@ class YaesuCatRadio:
         # stays paired with the KY that plays it.
         self._cw_text_lock = asyncio.Lock()
         self._mode_lock = asyncio.Lock()
+        self._frequency_readback = FrequencyReadback()
         self._memory_select_lock = asyncio.Lock()
         # Bumped by stop_cw_text and the managed CW abort: a send admitted
         # under an older generation can no longer write KM or KY.
@@ -1747,13 +1750,28 @@ class YaesuCatRadio:
             freq: Frequency in Hz (e.g. ``14_074_000``).
             receiver: 0 = main (VFO-A), 1 = sub (VFO-B).
         """
-        async with self._mode_lock:
-            cmd = "set_freq" if receiver == 0 else "set_freq_sub"
-            await self._write(cmd, freq=freq)
-            if receiver == 0:
-                self._state.main.freq = freq
-            else:
-                self._state.sub.freq = freq
+        slot = 0 if receiver == 0 else 1
+        cmd = "set_freq" if slot == 0 else "set_freq_sub"
+        target = self._state.main if slot == 0 else self._state.sub
+        if self.profile.vfo_readback_for_transport(RadioTransport.SERIAL) != "absolute":
+            async with self._mode_lock:
+                await self._write(cmd, freq=freq)
+                target.freq = freq
+            return
+
+        with self._frequency_readback.request(slot) as superseded:
+            async with self._mode_lock:
+                await self._write(cmd, freq=freq)
+                observed = await FrequencyReadback.settle(
+                    freq, lambda: self.read_freq(slot), superseded=superseded
+                )
+                if observed is None:
+                    return
+                if observed != freq:
+                    raise CommandError(
+                        f"VFO {'AB'[slot]} requested {freq} Hz but reads {observed} Hz"
+                    )
+                target.freq = observed
 
     # -- Mode ---------------------------------------------------------------
 
@@ -2067,18 +2085,20 @@ class YaesuCatRadio:
                 raise
             if after_ack is not None:
                 after_ack()
-            for attempt in range(5):
-                observed = await self._relative_readback(
+            observed = await FrequencyReadback.settle(
+                freq_hz,
+                lambda: self._relative_readback(
                     "frequency", lambda: self.read_freq(receiver)
+                ),
+            )
+            if observed != freq_hz:
+                raise CommandError(
+                    "relative frequency readback did not match the request"
                 )
-                if observed == freq_hz:
-                    await self._require_main_relative_role()
-                    if after_readback is not None:
-                        after_readback()
-                    return observed
-                if attempt < 4:
-                    await asyncio.sleep(0.05)
-            raise CommandError("relative frequency readback did not match the request")
+            await self._require_main_relative_role()
+            if after_readback is not None:
+                after_readback()
+            return freq_hz
 
     # -- Data mode ---------------------------------------------------------
 

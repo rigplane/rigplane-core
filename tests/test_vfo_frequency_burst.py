@@ -1,0 +1,268 @@
+"""MOR-5751 frequency bursts through the native backends and shipped profiles."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.commands import CONTROLLER_ADDR, parse_civ_frame
+from rigplane.core.exceptions import CommandError
+from rigplane.core.types import CivFrame, bcd_decode, bcd_encode
+from rigplane.profiles.rig_loader import load_rig
+from rigplane.runtime.radio import CoreRadio
+from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
+
+_RIGS = Path(__file__).resolve().parents[1] / "rigs"
+_ABSOLUTE_RIGS = ("g7250", "ft991a")
+_INITIAL_A = 14_000_000
+_INITIAL_B = 7_100_000
+_TARGETS = (14_010_000, 14_020_000, 14_030_000)
+_RADIO_LAG_S = 0.125
+
+
+class LaggingFrequency:
+    def __init__(self, clock: VirtualClock) -> None:
+        self.clock = clock
+        self.selected = 0
+        self.hz = [_INITIAL_A, _INITIAL_B]
+        self.writes: list[tuple[int, int]] = []
+        self.reads: list[tuple[int, int]] = []
+        self.pending: list[tuple[float, int, int]] = []
+        self.ignored_hz: int | None = None
+
+    def write(self, slot: int, hz: int) -> None:
+        self.writes.append((slot, hz))
+        if hz != self.ignored_hz:
+            self.pending.append((self.clock.now + _RADIO_LAG_S, slot, hz))
+
+    def read(self, slot: int) -> int:
+        while self.pending and self.pending[0][0] <= self.clock.now:
+            _, written_slot, hz = self.pending.pop(0)
+            self.hz[written_slot] = hz
+        observed = self.hz[slot]
+        self.reads.append((slot, observed))
+        return observed
+
+
+def _civ_radio(
+    rig: str, fake: LaggingFrequency, monkeypatch: pytest.MonkeyPatch
+) -> CoreRadio:
+    profile = load_rig(_RIGS / f"{rig}.toml").to_profile()
+    radio = CoreRadio("127.0.0.1", profile=profile)
+
+    async def exchange(frame: bytes, **_: object) -> CivFrame:
+        sent = parse_civ_frame(frame)
+        addr = sent.to_addr
+        match sent.command:
+            case 0x03:
+                return CivFrame(
+                    CONTROLLER_ADDR,
+                    addr,
+                    0x03,
+                    data=bcd_encode(fake.read(fake.selected)),
+                )
+            case 0x05:
+                fake.write(fake.selected, bcd_decode(sent.data))
+            case 0x07:
+                fake.selected = sent.data[0]
+            case 0x25:
+                slot = sent.data[0]
+                if len(sent.data) == 1:
+                    return CivFrame(
+                        CONTROLLER_ADDR,
+                        addr,
+                        0x25,
+                        data=bytes([slot]) + bcd_encode(fake.read(slot)),
+                    )
+                fake.write(slot, bcd_decode(sent.data[1:]))
+            case _:
+                raise AssertionError(f"unexpected CI-V command {sent}")
+        return CivFrame(CONTROLLER_ADDR, addr, 0xFB)
+
+    monkeypatch.setattr(radio, "_check_connected", lambda: None)
+    monkeypatch.setattr(radio, "_send_civ_raw", exchange)
+    return radio
+
+
+def _cat_radio(
+    fake: LaggingFrequency, monkeypatch: pytest.MonkeyPatch
+) -> YaesuCatRadio:
+    radio = YaesuCatRadio("/dev/fixture", profile=load_rig(_RIGS / "ft991a.toml"))
+
+    async def write(command: str) -> None:
+        assert command[:2] in ("FA", "FB") and command.endswith(";")
+        fake.write("AB".index(command[1]), int(command[2:-1]))
+
+    async def query(command: str) -> str:
+        assert command in ("FA;", "FB;")
+        hz = fake.read("AB".index(command[1]))
+        return f"{command[:2]}{hz:09d}"
+
+    monkeypatch.setattr(radio, "_require_connected", lambda: None)
+    monkeypatch.setattr(radio._transport, "write", write)
+    monkeypatch.setattr(radio._transport, "query", query)
+    return radio
+
+
+async def _absolute_radio(
+    rig: str, fake: LaggingFrequency, monkeypatch: pytest.MonkeyPatch
+) -> CoreRadio | YaesuCatRadio:
+    if rig == "ft991a":
+        return _cat_radio(fake, monkeypatch)
+    radio = _civ_radio(rig, fake, monkeypatch)
+    await radio.set_vfo_slot("A")
+    return radio
+
+
+@pytest.mark.parametrize("rig", _ABSOLUTE_RIGS)
+@virtual_clock
+async def test_burst_verifies_latest_after_radio_settles(
+    clock: VirtualClock, rig: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LaggingFrequency(clock)
+    radio = await _absolute_radio(rig, fake, monkeypatch)
+    first = asyncio.create_task(radio.set_freq(_TARGETS[0]))
+    await clock.elapse(0)
+    assert fake.writes == [(0, _TARGETS[0])]
+    first_waited = not first.done()
+
+    second = asyncio.create_task(radio.set_freq(_TARGETS[1]))
+    latest = asyncio.create_task(radio.set_freq(_TARGETS[2]))
+    await clock.elapse(_RADIO_LAG_S)
+    earlier_writes_finished = first.done() and second.done()
+    latest_waited = not latest.done()
+    saw_target_before_settle = (0, _TARGETS[2]) in fake.reads
+
+    await clock.elapse(1)
+    await await_until(latest.done, description="final tuning command")
+    results = await asyncio.gather(first, second, latest, return_exceptions=True)
+    assert all(result is None for result in results), results
+    assert first_waited and earlier_writes_finished
+    assert latest_waited and not saw_target_before_settle
+    assert fake.writes[-1] == (0, _TARGETS[2])
+    assert fake.reads[-1] == (0, _TARGETS[2])
+    assert fake.hz == [_TARGETS[2], _INITIAL_B]
+
+
+@virtual_clock
+async def test_cat_absolute_slots_verify_independently(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LaggingFrequency(clock)
+    radio = _cat_radio(fake, monkeypatch)
+    fake.ignored_hz = _TARGETS[0]
+
+    tune_a = asyncio.create_task(radio.set_freq(_TARGETS[0], receiver=0))
+    await clock.elapse(0)
+    tune_b = asyncio.create_task(radio.set_freq(_TARGETS[1], receiver=1))
+    await clock.elapse(1)
+
+    slot_a, slot_b = await asyncio.gather(tune_a, tune_b, return_exceptions=True)
+    assert isinstance(slot_a, CommandError)
+    assert slot_b is None
+    assert fake.hz == [_INITIAL_A, _TARGETS[1]]
+
+
+@virtual_clock
+async def test_cancelled_pending_tune_leaves_previous_verification_in_place(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LaggingFrequency(clock)
+    radio = await _absolute_radio("g7250", fake, monkeypatch)
+
+    first = asyncio.create_task(radio.set_freq(_TARGETS[0]))
+    await clock.elapse(0)
+    cancelled = asyncio.create_task(radio.set_freq(_TARGETS[1]))
+    await clock.elapse(0)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    await clock.elapse(1)
+    await first
+
+    assert fake.writes == [(0, _TARGETS[0])]
+    assert fake.reads[-1] == (0, _TARGETS[0])
+
+
+@pytest.mark.parametrize("rig", _ABSOLUTE_RIGS)
+@virtual_clock
+async def test_burst_reports_a_mismatch_on_the_last_write(
+    clock: VirtualClock, rig: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LaggingFrequency(clock)
+    radio = await _absolute_radio(rig, fake, monkeypatch)
+    fake.ignored_hz = _TARGETS[2]
+
+    first = asyncio.create_task(radio.set_freq(_TARGETS[0]))
+    await clock.elapse(0)
+    latest = asyncio.create_task(radio.set_freq(_TARGETS[2]))
+    await clock.elapse(1)
+
+    early, final = await asyncio.gather(first, latest, return_exceptions=True)
+    assert early is None
+    assert isinstance(final, CommandError)
+    assert str(_TARGETS[2]) in str(final)
+    assert str(_TARGETS[0]) in str(final)
+
+
+@virtual_clock
+async def test_burst_reports_a_real_selected_slot_change(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LaggingFrequency(clock)
+    radio = await _absolute_radio("g7250", fake, monkeypatch)
+
+    first = asyncio.create_task(radio.set_freq(_TARGETS[0]))
+    await clock.elapse(0)
+    latest = asyncio.create_task(radio.set_freq(_TARGETS[2]))
+    fake.selected = 1
+    await clock.elapse(1)
+
+    early, final = await asyncio.gather(first, latest, return_exceptions=True)
+    assert early is None
+    assert isinstance(final, CommandError)
+    assert str(final) == (
+        f"VFO A took {_TARGETS[2]} Hz but the selected VFO reads {_INITIAL_B} Hz: "
+        "the VFO selection changed on the radio"
+    )
+    assert fake.read(1) == _INITIAL_B
+
+
+@pytest.mark.parametrize("selected", (0, 1))
+@virtual_clock
+async def test_lagging_probe_leaves_the_unselected_frequency_intact(
+    clock: VirtualClock, selected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LaggingFrequency(clock)
+    fake.hz[1] = _INITIAL_A
+    fake.selected = selected
+    radio = _civ_radio("g7250", fake, monkeypatch)
+
+    tune = asyncio.create_task(radio.set_freq(_TARGETS[0]))
+    await clock.elapse(1)
+    await tune
+
+    assert fake.writes[-1] == (selected, _TARGETS[0])
+    assert fake.hz[selected] == _TARGETS[0]
+    assert fake.hz[1 - selected] == _INITIAL_A
+
+
+@virtual_clock
+async def test_selected_unselected_tuning_keeps_plain_ack_path(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LaggingFrequency(clock)
+    radio = _civ_radio("ic7300", fake, monkeypatch)
+
+    tunes = asyncio.gather(*(radio.set_freq(hz) for hz in _TARGETS))
+    await clock.elapse(0)
+
+    assert tunes.done()
+    await tunes
+    assert fake.writes == [(0, hz) for hz in _TARGETS]
+    assert fake.reads == []
+    await clock.elapse(_RADIO_LAG_S)
+    assert await radio.get_freq(bypass_cache=True) == _TARGETS[2]

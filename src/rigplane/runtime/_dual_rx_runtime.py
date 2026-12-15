@@ -62,6 +62,7 @@ from rigplane.runtime.callable_support import (
     split_tx_routes_unselected_selector,
     unselected_selector_is_sub,
 )
+from rigplane.runtime.frequency_readback import FrequencyReadback
 
 # CI-V command byte for VFO select / equal / swap (0x07).
 _CMD_VFO = 0x07
@@ -543,37 +544,59 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         radio acknowledged; otherwise the radio is asked: the selected
         frequency (``get_freq``) names the slot holding it, and when both slots
         hold it, writing A and reading the selected frequency back tells (A is
-        restored if it was not the selected one). Every write must then read
-        back as the selected frequency. Frequency writes run one at a time, so
-        a probe never mistakes another write's readback for its own.
+        restored if it was not the selected one). Frequency writes run one at
+        a time. A newer request for the same selection supersedes verification
+        of an older write, while the latest write must read back as selected.
         """
-        async with self._absolute_frequency_lock:
-            civ_epoch = self._civ_epoch
-            epoch = self._vfo_selection_epoch
-            try:
-                written = await self._route_and_write_absolute_slot(
-                    freq_hz, civ_epoch=civ_epoch, selection_epoch=epoch
-                )
-            except BaseException:
-                self._remember_absolute_slot(
-                    None, civ_epoch=civ_epoch, selection_epoch=epoch
-                )
-                raise
-            if written is not None:
-                slot, ack = written
-                self._remember_absolute_slot(
-                    slot,
-                    civ_epoch=civ_epoch,
-                    selection_epoch=epoch,
-                    frame=ack,
-                    written_hz=freq_hz,
-                )
+        civ_epoch = self._civ_epoch
+        epoch = self._vfo_selection_epoch
+        with self._absolute_frequency_readback.request(
+            (civ_epoch, epoch)
+        ) as superseded:
+            async with self._absolute_frequency_lock:
+                try:
+                    written = await self._route_and_write_absolute_slot(
+                        freq_hz,
+                        civ_epoch=civ_epoch,
+                        selection_epoch=epoch,
+                        superseded=superseded,
+                    )
+                except BaseException:
+                    self._remember_absolute_slot(
+                        None, civ_epoch=civ_epoch, selection_epoch=epoch
+                    )
+                    raise
+                if written is not None:
+                    slot, ack = written
+                    self._remember_absolute_slot(
+                        slot,
+                        civ_epoch=civ_epoch,
+                        selection_epoch=epoch,
+                        frame=ack,
+                        written_hz=None if superseded() else freq_hz,
+                    )
 
     async def _route_and_write_absolute_slot(
-        self, freq_hz: int, *, civ_epoch: int, selection_epoch: int
+        self,
+        freq_hz: int,
+        *,
+        civ_epoch: int,
+        selection_epoch: int,
+        superseded: Callable[[], bool],
     ) -> tuple[str, CivFrame] | None:
-        """The written and verified slot with the write's ACK; None when
-        nothing was written."""
+        """Return the verified slot and its ACK when there is one to publish."""
+
+        def selection_current() -> bool:
+            return self._civ_epoch == civ_epoch and not self._vfo_selection_epoch_moved(
+                selection_epoch
+            )
+
+        def require_selection() -> None:
+            if not selection_current():
+                raise CommandError(
+                    "the VFO selection changed during the frequency write"
+                )
+
         slot = self._absolute_vfo_slot
         if slot is None:
             selected = await self._read_selected_frequency()
@@ -587,32 +610,53 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
             if slot_a != slot_b:
                 slot = "A" if selected == slot_a else "B"
             elif freq_hz == selected:
+                require_selection()
                 return None
             else:
+                require_selection()
                 try:
                     probe_ack = await self._write_absolute_slot_frequency("A", freq_hz)
-                    probed = await self._read_selected_frequency()
+                    probed = await FrequencyReadback.settle(
+                        freq_hz, self._read_selected_frequency
+                    )
+                    if probed == freq_hz:
+                        return "A", probe_ack
+                    if await self._read_absolute_slot_frequency("A") != freq_hz:
+                        raise CommandError(
+                            f"VFO A did not take {freq_hz} Hz during the selection probe"
+                        )
                 except BaseException:
                     # The probe's own failure is the one reported; a failed
                     # restoration is logged by the helper.
                     with suppress(Exception):
                         await self._restore_absolute_slot_frequency("A", slot_a)
                     raise
-                if probed == freq_hz:
-                    return "A", probe_ack
                 await self._restore_absolute_slot_frequency("A", slot_a)
                 slot = "B"
-        if self._civ_epoch != civ_epoch or self._vfo_selection_epoch_moved(
-            selection_epoch
-        ):
-            raise CommandError("the VFO selection changed during the frequency write")
+        require_selection()
         ack = await self._write_absolute_slot_frequency(slot, freq_hz)
-        observed = await self._read_selected_frequency()
-        if observed != freq_hz:
-            raise CommandError(
+
+        def mismatch(observed: int) -> CommandError:
+            return CommandError(
                 f"VFO {slot} took {freq_hz} Hz but the selected VFO reads "
                 f"{observed} Hz: the VFO selection changed on the radio"
             )
+
+        async def read_selected() -> int:
+            observed = await self._read_selected_frequency()
+            if observed != freq_hz and not selection_current():
+                raise mismatch(observed)
+            return observed
+
+        observed = await FrequencyReadback.settle(
+            freq_hz,
+            read_selected,
+            superseded=lambda: selection_current() and superseded(),
+        )
+        if observed is None:
+            return None
+        if observed != freq_hz:
+            raise mismatch(observed)
         return slot, ack
 
     async def _restore_absolute_slot_frequency(self, slot: str, freq_hz: int) -> None:
