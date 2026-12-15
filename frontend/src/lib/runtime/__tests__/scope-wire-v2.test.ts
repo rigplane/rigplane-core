@@ -1,10 +1,11 @@
 import {
-  loadScopeControlGolden, loadScopeEnableGolden, loadScopeWireGolden,
+  loadScopeControlGolden, loadScopeEnableGolden, loadScopeLevelsContract, loadScopeWireGolden,
   scopeWire, scopeWireGoldenFrame, scopeWireGoldenNames as names,
 } from './scope-wire-fixture';
 import { describe, expect, it } from 'vitest';
 import { ingressScopeFrame, parseCurrentScopeFrame, parseScopeGranted } from '../adapters/scope-adapter';
 import type { ScopeLevels } from '../scope-frame';
+import { validScopeLevels } from '../scope-frame';
 import { encodeScopeEnable, encodeScopeEnableResult, parseScopeEnable, parseScopeEnableResult } from '../scope-view';
 
 describe('shared enable control documents (MOR-5640)', () => {
@@ -137,6 +138,19 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
   const levelsFrame = () => scopeWire({ source: 'iq_fft', receiver: null, extension: [{ type: 0x01, levels: LEVELS }] });
   const EXT_LENGTH = 56 + 'scope'.length, TLV_TYPE = EXT_LENGTH + 2, LEVEL_MAX = TLV_TYPE + 2;
 
+  it.each(loadScopeLevelsContract().cases)('matches the producer levels domain: $name', boundary => {
+    const { levels } = boundary;
+    expect(validScopeLevels(levels)).toBe(boundary.accepted);
+    // setUint8 would wrap 256 to zero: only byte-representable cases have a wire verdict.
+    if (!boundary.wireRepresentable) return;
+    const result = parseCurrentScopeFrame(scopeWire({ extension: [{ type: 0x01, levels }] }), context);
+    if (boundary.accepted) {
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.reason);
+      expect(result.frame.levels).toEqual({ ...levels, dbFloor: Math.fround(levels.dbFloor), dbPerStep: Math.fround(levels.dbPerStep) });
+    } else expect(result).toEqual({ ok: false, reason: 'extension' });
+  });
+
   it('decodes the design layout: device id, levels, then the bins without copying', () => {
     const buffer = designFrame();
     const result = parseCurrentScopeFrame(buffer, context);
@@ -181,7 +195,6 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
     ['a TLV header is cut', (wire: DataView) => wire.setUint16(EXT_LENGTH, 1, true)],
     ['a TLV value overruns the area', (wire: DataView) => wire.setUint8(TLV_TYPE + 1, 10)],
     ['the levels TLV has another length', (wire: DataView) => { wire.setUint16(EXT_LENGTH, 10, true); wire.setUint8(TLV_TYPE + 1, 8); }],
-    ['level_max is zero', (wire: DataView) => wire.setUint8(LEVEL_MAX, 0)],
     ['a dB value is not a number', (wire: DataView) => wire.setFloat32(LEVEL_MAX + 1, NaN, true)],
   ] as const)('rejects a frame whose extension area is malformed: %s', (_name, mutate) => {
     const buffer = levelsFrame(); mutate(new DataView(buffer));

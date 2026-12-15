@@ -18,10 +18,10 @@ const SCOPE_PANORAMA_STALL_MS = 3_000;
 
 /**
  * MOR-5509 S1 (design 3.7): a frame from a newer sender that this client
- * cannot read — a flag bit or a source kind it does not know — is dropped
- * and the live trace stays. Every other malformed frame still clears it.
+ * cannot read — a flag, source kind or malformed extension — is dropped
+ * and the live trace stays.
  */
-const NEWER_SENDER_PARSE_REASONS: ReadonlySet<ScopeParseError> = new Set(['flags', 'source']);
+const NEWER_SENDER_PARSE_REASONS: ReadonlySet<ScopeParseError> = new Set(['flags', 'source', 'extension']);
 
 /**
  * One shared stream per source: pixels reach renderers through `subscribe`
@@ -69,6 +69,7 @@ export class ScopeStream {
   private accepted = 0;
   private geometryAccepted = 0;
   private disposed = false;
+  private extensionWarningLogged = false;
 
   constructor(
     private readonly source: ScopeMessageSource,
@@ -284,6 +285,10 @@ export class ScopeStream {
   ingress(ingressed: ScopeIngressResult, receivedAt?: number): void {
     if (this.disposed || this.detach === null) return;
     if (!ingressed.ok) {
+      if (ingressed.reason === 'extension' && !this.extensionWarningLogged) {
+        this.extensionWarningLogged = true;
+        console.warn('Scope stream skipped an invalid extension');
+      }
       if (NEWER_SENDER_PARSE_REASONS.has(ingressed.reason)) return;
       this.reset(); this.malformed?.(ingressed.reason); return;
     }

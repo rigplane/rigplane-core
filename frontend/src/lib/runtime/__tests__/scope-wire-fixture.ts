@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ScopeFrame, ScopeLevels } from '../scope-frame';
+import type { ScopeGranted, ScopeSubscribeMessage } from '../scope-view';
 
 /**
  * MOR-5509 S1: one record of the v2 extension area (design 3.7) — the levels
@@ -86,6 +87,23 @@ export const scopeFixtures = {
 
 
 const goldenRoot = resolve(process.cwd(), '../tests/fixtures/scope-wire');
+export function loadScopeLevelsContract(): {
+  cases: { name: string; levels: ScopeLevels;
+    accepted: boolean; wireRepresentable: boolean }[];
+} {
+  const document = JSON.parse(readFileSync(resolve(goldenRoot, 'levels-contract.json'), 'utf8')) as {
+    cases: { name: string; levels: { level_max: number | string; db_floor: number | string; db_per_step: number | string };
+      accepted: boolean; wireRepresentable: boolean }[];
+  };
+  const number = (value: number | string) => typeof value === 'number' ? value
+    : value === 'nan' ? NaN : value === 'inf' ? Infinity : -Infinity;
+  return { cases: document.cases.map(boundary => ({ ...boundary, levels: {
+    levelMax: number(boundary.levels.level_max),
+    dbFloor: number(boundary.levels.db_floor),
+    dbPerStep: number(boundary.levels.db_per_step),
+  } })) };
+}
+
 export function loadScopeEnableGolden(): Record<string, Record<string, unknown>> {
   return JSON.parse(readFileSync(resolve(goldenRoot, 'enable-control.json'), 'utf8'));
 }
@@ -152,6 +170,24 @@ export function loadScopeReply(name: string): Record<string, unknown> {
   const reply = replies[name];
   if (reply === undefined) throw new Error(`no scope reply named ${name}`);
   return reply.granted;
+}
+
+export type IqScopeReplay = {
+  tunedHz: number;
+  capabilities: Record<string, unknown>;
+  initialSubscribe: ScopeSubscribeMessage;
+  initialGrant: ScopeGranted;
+  subscribe: ScopeSubscribeMessage;
+  messages: ScopeGranted[];
+  frame: ScopeWireGolden;
+};
+
+/** Paired with tests/web/test_iq_scope_replay_fixture.py over the real HTTP/WS server. */
+export function loadIqScopeReplay(): { replay: IqScopeReplay; buffer: ArrayBuffer } {
+  const root = resolve(process.cwd(), '../tests/fixtures/scope-iq-replay');
+  const bytes = readFileSync(resolve(root, 'zoom-levels.bin'));
+  return { replay: JSON.parse(readFileSync(resolve(root, 'zoom-levels.json'), 'utf8')) as IqScopeReplay,
+    buffer: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer };
 }
 
 export type AudioScopeGolden = {

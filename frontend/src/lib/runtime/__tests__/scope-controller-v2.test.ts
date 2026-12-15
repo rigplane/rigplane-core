@@ -1,7 +1,7 @@
 import { get } from 'svelte/store';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ScopeController } from '../scope-controller.svelte';
-import { scopeWire } from './scope-wire-fixture';
+import { loadScopeLevelsContract, scopeWire } from './scope-wire-fixture';
 import { WsChannel } from '$lib/transport/ws-client';
 import { instances, MockWebSocket } from '$lib/transport/__tests__/support/fake-ws-backend';
 import { scopeSubscriptionSurface } from '../scope-view';
@@ -285,7 +285,42 @@ describe('MOR-5509 S1: feature negotiation and unknown flags (design 3.7)', () =
     expect(hardware.latest('radio:0')?.seq).toBe(6);
     await owner.hardwareScopeDriver.stop(handle);
   });
-  it('asks a surface that states no rate for min(20, the source ceiling), and keeps the rate a surface states (MOR-5509 S1)', async () => {
+  it('skips invalid levels, warns once, preserves the live trace and accepts the next frame', async () => {
+    const { port, change, owner } = controller(undefined);
+    const hardware = owner.stream('hardware');
+    hardware.setSubscription(request('radio', 0));
+    const handle = await owner.hardwareScopeDriver.start(); change('connected');
+    try {
+      port.receive(scopeWire({ sourceId: 'radio' }));
+      const live = hardware.latest('radio:0');
+      const geometry = get(hardware.geometry);
+      const receipts: TraceReceipt[] = [];
+      const detach = owner.subscribeTraceReceipt(receipt => receipts.push(receipt));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const invalid = loadScopeLevelsContract().cases.filter(boundary => boundary.wireRepresentable && !boundary.accepted);
+      expect(invalid.length).toBeGreaterThan(1);
+      for (const { levels } of invalid) {
+        expect(() => port.receive(scopeWire({ sourceId: 'radio', seq: 5, extension: [{ type: 0x01, levels }] }))).not.toThrow();
+        expect(hardware.latest('radio:0')).toBe(live);
+        expect(get(hardware.geometry)).toBe(geometry);
+      }
+      expect(warn).toHaveBeenCalledExactlyOnceWith('Scope stream skipped an invalid extension');
+      expect(receipts).toEqual([]);
+      expect(owner.snapshotHealth('hardware').frameSeen).toBe(true);
+      port.receive(scopeWire({ sourceId: 'radio', seq: 6 }));
+      expect(hardware.latest('radio:0')?.seq).toBe(6);
+      detach();
+    } finally {
+      await owner.hardwareScopeDriver.stop(handle);
+    }
+  });
+
+  it.each([
+    { name: 'source ceiling below 20 without an override', ceiling: 10, override: undefined, fps: 10 },
+    { name: 'explicit surface override', ceiling: 30, override: 7, fps: 7 },
+    { name: 'source ceiling above 20', ceiling: 30, override: undefined, fps: 20 },
+    { name: 'legacy default without source caps', ceiling: null, override: undefined, fps: 20 },
+  ])('requests the $name rate (MOR-5509 S1)', async ({ ceiling, override, fps }) => {
     const previous = getCapabilities();
     const facts: CanvasSurfaceFacts = { cssW: 390, cssH: 50, backingW: 390, backingH: 50, pixelScale: 1, visible: true };
     const { port, change } = channel(); const owner = new ScopeController(() => port as unknown as WsChannel);
@@ -295,16 +330,16 @@ describe('MOR-5509 S1: feature negotiation and unknown flags (design 3.7)', () =
     const expected = (maxFps: number) => [{ sourceId: 'radio', receiver: 0, view: request('radio', 0).view, width: 390, maxFps, requestSeq: 0 }];
     try {
       // Faked through the real capabilities parser, as the server's document arrives.
-      expect(setCapabilities(validateCapabilities({ ...structuredClone(ic7300),
-        scopeSourceCaps: { radio: { resolution: 'fixed', spanChoicesHz: [], minSpanHz: null, maxSpanHz: null, maxFps: 30 } } }))).toBe(true);
+      const capabilities: Record<string, unknown> = structuredClone(ic7300);
+      delete capabilities.scopeSourceCaps;
+      expect(setCapabilities(validateCapabilities({ ...capabilities,
+        ...(ceiling === null ? {} : { scopeSourceCaps: { radio: { resolution: 'fixed', spanChoicesHz: [], minSpanHz: null, maxSpanHz: null, maxFps: ceiling } } }) }))).toBe(true);
       const handle = await owner.hardwareScopeDriver.start(); change('connected');
-      const capped = surface(10);
-      expect(hardware.subscriptions).toEqual(expected(10));
-      capped.destroy();
-      const own = surface();
-      // The radio's ceiling is 30; the display rate of track 1 stays 20 (Revision 5).
-      expect(hardware.subscriptions).toEqual(expected(20));
-      own.destroy();
+      const mounted = override === undefined ? surface() : surface(override);
+      expect(hardware.subscriptions).toEqual(expected(fps));
+      expect(port.sendRaw.mock.calls.map(([message]) => message).filter(message => message.type === 'subscribe'))
+        .toEqual(expected(fps).map(subscription => ({ type: 'subscribe', ...subscription })));
+      mounted.destroy();
       await owner.hardwareScopeDriver.stop(handle);
     } finally {
       // The fast pool shares module state between files: leave the store as found.

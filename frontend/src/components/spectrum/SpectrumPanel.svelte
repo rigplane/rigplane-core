@@ -1275,7 +1275,9 @@
   // the frame for a later grid. Without a TLV the legacy guess per source
   // kind stays: 160 for audio FFT, 80 for the rest.
   let frameLevelMax = $state.raw<number | null>(null);
-  let sampleAmplitudeMax = $derived(frameLevelMax ?? (audioFft ? 160 : 80));
+  // A zero maximum is a degenerate scale: zero stays at the floor, with a
+  // one-byte rendering denominator so neither renderer divides by zero.
+  let sampleAmplitudeMax = $derived(Math.max(1, frameLevelMax ?? (audioFft ? 160 : 80)));
 
   let spectrumOptions = $derived<SpectrumOptions>({
     ...defaultSpectrumOptions,

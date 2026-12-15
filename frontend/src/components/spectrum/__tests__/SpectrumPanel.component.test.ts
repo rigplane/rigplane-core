@@ -14,15 +14,19 @@ import { RecordedPath, recordCanvasLayers } from '$lib/renderers/__tests__/canva
  * documents the real journey produced from the trimmed hardware wave —
  * tests/fixtures/scope-scroll-c/*.bin, replayed by
  * tests/test_scroll_c_span_preset_wire_mor4452.py::test_trimmed_scroll_c_wave_streams_the_span_preset_window.
+ * MOR-5509: IQ capabilities, zoom requests, grants and levels frame share
+ * tests/fixtures/scope-iq-replay/zoom-levels.{json,bin}, replayed by
+ * tests/web/test_iq_scope_replay_fixture.py::test_iq_zoom_levels_fixture_is_what_the_real_server_sends.
  * Malformed grants are parser-rejection cases in scope-wire-v2.test.ts.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 import { createRawSnippet, mount, unmount, flushSync } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
+import { get } from 'svelte/store';
 import * as svelteClient from 'svelte/internal/client';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { scopeWire, audioScopeGoldenNames, loadAudioScopeGolden, loadScopeReply, loadScrollCScopeGolden } from '../../../lib/runtime/__tests__/scope-wire-fixture';
+import { scopeWire, audioScopeGoldenNames, loadAudioScopeGolden, loadIqScopeReplay, loadScopeLevelsContract, loadScopeReply, loadScrollCScopeGolden } from '../../../lib/runtime/__tests__/scope-wire-fixture';
 import { EMPTY_SCOPE_PASSBAND_DISPLAY, projectScopePassbandDisplay,
   type ScopePassbandDisplay, type ScopePassbandDisplayInput, type ScopePassbandDiagnostics } from '$lib/runtime/adapters/scope-passband-display';
 import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
@@ -37,7 +41,7 @@ import { projectPeerSplitDisplay } from '../../../semantic/radio-display-model';
 import AudioSpectrumPanel from '../../../components-v2/panels/audio-scope/AudioSpectrumPanel.svelte';
 import VfoSurface from '../../../semantic/VfoSurface.svelte';
 import {
-  type ScopeFrame, type SpectrumAuthority, type SpectrumFilterRule } from '$lib/runtime/adapters/scope-adapter';
+  scopeSlotKey, type ScopeFrame, type SpectrumAuthority, type SpectrumFilterRule } from '$lib/runtime/adapters/scope-adapter';
 import type { FilterWidthDisplay, ScopeControlsViewModel } from '../../../semantic/radio-view-model';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
 import { ScopeRenderTrace, type TraceReceipt } from '$lib/runtime/scope-render-trace';
@@ -269,10 +273,12 @@ type FakeScopeChannel = {
   onStateChange(handler: (state: string) => void): () => void;
   onSessionTransition(handler: (transition: { state: string; epoch: number }) => void): () => void;
   fire(bytes: Uint8Array<ArrayBuffer>): void;
+  fireMessage(message: unknown): void;
   setState(next: string): void;
 };
 function makeFakeScopeChannel(): FakeScopeChannel {
   const binary = new Set<(buffer: ArrayBuffer) => void>();
+  const messages = new Set<(message: unknown) => void>();
   const states = new Set<(state: string) => void>();
   const sessions = new Set<(transition: { state: string; epoch: number }) => void>();
   let epoch = 0;
@@ -293,11 +299,13 @@ function makeFakeScopeChannel(): FakeScopeChannel {
       for (const update of states) update('disconnected');
       for (const update of sessions) update({ state: 'disconnected', epoch: channel.sessionEpoch });
     }),
-    sendRaw: vi.fn(() => true), onMessage: () => () => {},
+    sendRaw: vi.fn(() => true),
+    onMessage(handler) { messages.add(handler); return () => { messages.delete(handler); }; },
     onBinary(handler) { binary.add(handler); return () => { binary.delete(handler); }; },
     onStateChange(handler) { states.add(handler); return () => { states.delete(handler); }; },
     onSessionTransition(handler) { sessions.add(handler); return () => { sessions.delete(handler); }; },
     fire(bytes: Uint8Array<ArrayBuffer>) { for (const handler of binary) handler(bytes.buffer); },
+    fireMessage(message: unknown) { for (const handler of messages) handler(message); },
     setState(next: string) {
       (channel as { transport?: string }).transport = next;
       const transition = { state: next, epoch: channel.sessionEpoch };
@@ -1668,22 +1676,64 @@ describe('SpectrumPanel component', () => {
     expect(subscriptionOf(target).maxFps).toBe(20);
   });
 
-  it('draws a frame against the level scale it states, and against the legacy guess when it states none (MOR-5509 S1)', async () => {
-    runtimeHarness.state.currentCaps = { ...structuredClone(IC7300_CAPABILITIES), scopeSource: 'sdr' };
-    const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
-    // IQ bytes run 0..160; without the levels TLV the client can only guess 0..80 (today's clipped top half).
-    expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleAmplitudeMax: 80 });
+  it('replays the real IQ handler zoom subscription, grant and levels in both renderers (MOR-5509 S1)', async () => {
+    const { replay, buffer } = loadIqScopeReplay();
+    const caps = validateCapabilities({ ...structuredClone(IC7300_CAPABILITIES), ...replay.capabilities });
+    expect(setCapabilities(caps)).toBe(true);
+    runtimeHarness.state.currentCaps = caps;
+    authorityHarness.state.current = authority({ frequencyHz: replay.tunedHz });
+    const target = mountPanel();
+    await flushWaterfallPaint();
+    const channel = harnessChannels.scope;
+    const sent = () => (channel.sendRaw as Mock).mock.calls.map(([message]) => message as Record<string, unknown>)
+      .filter(message => message.type === 'subscribe');
+    expect(sent()).toEqual([replay.initialSubscribe]);
+    channel.fireMessage(replay.initialGrant);
+    flushSync();
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click();
+    flushSync();
+    expect(sent()).toEqual([replay.initialSubscribe, replay.subscribe]);
+    for (const message of replay.messages) channel.fireMessage(message);
+    flushSync();
+    const grant = replay.messages.at(-1)!;
+    expect(get(scopeControllerHarness.stream('hardware').granted)).toEqual(grant);
     const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
-    harnessChannels.scope.fire(new Uint8Array(scopeWire({ source: 'iq_fft', sourceId: 'iq_fft', receiver: null,
-      viewStartHz: 14_000_000, viewEndHz: 14_100_000, pixels: new Uint8Array(475).fill(64),
-      extension: [{ type: 0x01, levels: { levelMax: 160, dbFloor: -130, dbPerStep: 1.5 } }] })));
+    channel.fire(new Uint8Array(buffer));
     flushSync(); await flushWaterfallPaint();
-    expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleAmplitudeMax: 160 });
-    expect(update.mock.calls.at(-1)![0].sampleAmplitudeMax).toBe(160);
-    // A later frame without the TLV keeps the scale the stream stated; it never flips back mid-trace.
-    emitFrame({ sequence: 2 }); await flushWaterfallPaint();
-    expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleAmplitudeMax: 160 });
-    expect(update.mock.calls.at(-1)![0].sampleAmplitudeMax).toBe(160);
+    expect(scopeControllerHarness.stream('hardware').latest(scopeSlotKey(replay.frame.source_id, replay.frame.receiver))?.levels).toEqual({
+      levelMax: replay.frame.levels!.level_max,
+      dbFloor: replay.frame.levels!.db_floor,
+      dbPerStep: replay.frame.levels!.db_per_step,
+    });
+    const options = {
+      centerHz: (grant.view.startHz + grant.view.endHz) / 2,
+      spanHz: grant.view.endHz - grant.view.startHz,
+      sampleAmplitudeMax: replay.frame.levels!.level_max,
+    };
+    expect(spectrumRendererHarness.lastOptions).toMatchObject(options);
+    expect(update.mock.calls.at(-1)![0]).toMatchObject(options);
+    expect(sent()).toEqual([replay.initialSubscribe, replay.subscribe]);
+    update.mockRestore();
+  });
+
+  it.each(
+    loadScopeLevelsContract().cases.filter(boundary => boundary.accepted && boundary.name.startsWith('level_max=')),
+  )('renders the accepted $name with a finite, positive scale', async ({ levels }) => {
+    const target = mountPanel(); emitFrame(); await flushWaterfallPaint();
+    expect(subscriptionOf(target).sourceId).toBe('radio');
+    expect(spectrumRendererHarness.lastOptions.sampleAmplitudeMax).toBe(80);
+    const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+    harnessChannels.scope.fire(new Uint8Array(scopeWire({ sourceId: 'radio', seq: 2,
+      extension: [{ type: 0x01, levels }] })));
+    flushSync(); await flushWaterfallPaint();
+    const expected = levels.levelMax === 0 ? 1 : levels.levelMax;
+    expect(spectrumRendererHarness.lastOptions.sampleAmplitudeMax).toBe(expected);
+    expect(update.mock.calls.at(-1)![0].sampleAmplitudeMax).toBe(expected);
+    // Frames without a TLV retain the last advertised scale.
+    emitFrame({ sequence: 3 }); await flushWaterfallPaint();
+    expect(spectrumRendererHarness.lastOptions.sampleAmplitudeMax).toBe(expected);
+    expect(update.mock.calls.at(-1)![0].sampleAmplitudeMax).toBe(expected);
+    update.mockRestore();
   });
 
   function subscriptionOf(target: HTMLElement): { sourceId: string; receiver: number | null; maxFps: number } {

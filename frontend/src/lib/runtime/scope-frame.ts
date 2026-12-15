@@ -11,6 +11,11 @@ export interface ScopeLevels {
   readonly dbPerStep: number;
 }
 
+export function validScopeLevels(levels: ScopeLevels): boolean {
+  return Number.isInteger(levels.levelMax) && levels.levelMax >= 0 && levels.levelMax <= 255
+    && Number.isFinite(levels.dbFloor) && Number.isFinite(levels.dbPerStep) && levels.dbPerStep > 0;
+}
+
 export interface ScopeFrame {
   readonly source: 'radio' | 'audio_fft' | 'iq_fft';
   readonly sourceId: string;
@@ -87,7 +92,7 @@ function parseScopeExtension(wire: DataView, start: number): { ok: true; levels?
       const levelMax = wire.getUint8(offset);
       const dbFloor = wire.getFloat32(offset + 1, true);
       const dbPerStep = wire.getFloat32(offset + 5, true);
-      if (levelMax === 0 || !Number.isFinite(dbFloor) || !Number.isFinite(dbPerStep)) return malformed;
+      if (!validScopeLevels({ levelMax, dbFloor, dbPerStep })) return malformed;
       levels = Object.freeze({ levelMax, dbFloor, dbPerStep });
     }
     offset += length;
