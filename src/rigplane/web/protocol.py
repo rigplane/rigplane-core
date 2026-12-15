@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import struct
 from collections.abc import Mapping
-from typing import Any, TypedDict
+from dataclasses import dataclass
+from typing import Any, Literal, TypedDict
 
 from rigplane.scope.models import (
     Coverage,
     FollowView,
     GrantedSubscription,
+    ScopeLevels,
     ScopeTarget,
     ScopeWireFrame,
     SourceKind,
@@ -19,6 +21,7 @@ from rigplane.scope.models import (
 )
 
 __all__ = [
+    "ScopeSourceCaps",
     "ScopeSourceCapabilities",
     "MSG_TYPE_AUDIO_RX",
     "MSG_TYPE_AUDIO_TX",
@@ -38,7 +41,21 @@ __all__ = [
     "decode_scope_unsubscribe",
     "encode_scope_granted",
     "decode_scope_granted",
+    "ScopeEnableRequest",
+    "ScopeEnableResult",
+    "encode_scope_enable",
+    "decode_scope_enable",
+    "encode_scope_enable_result",
+    "decode_scope_enable_result",
 ]
+
+
+class ScopeSourceCaps(TypedDict):
+    resolution: Literal["fixed", "view"]
+    spanChoicesHz: list[float]
+    minSpanHz: float | None
+    maxSpanHz: float | None
+    maxFps: float
 
 
 class ScopeSourceCapabilities(TypedDict):
@@ -48,6 +65,8 @@ class ScopeSourceCapabilities(TypedDict):
     # half-width (Icom CI-V) preset appears as twice its number. The client
     # reads span_choices_hz[i] as the native width with no further ×2.
     span_choices_hz: list[int]
+    scopeFeatures: list[str]
+    scopeSourceCaps: dict[str, ScopeSourceCaps]
 
 
 # Message type constants
@@ -147,12 +166,24 @@ def encode_scope_frame_v2(frame: ScopeWireFrame) -> bytes:
     Identity travels with each message, requiring no external source registry.
     """
     source_id: bytes = frame.source_id.encode("ascii")
+    device_id = frame.device_id.encode("ascii") if frame.device_id else b""
+    device_identity = bytes([len(device_id)]) + device_id if device_id else b""
     pixels: bytes = frame.pixels if frame.pixels is not None else b""
+    extension = b""
+    if frame.levels is not None:
+        levels = frame.levels
+        tlv = struct.pack(
+            "<BBBff", 1, 9, levels.level_max, levels.db_floor, levels.db_per_step
+        )
+        extension = struct.pack("<H", len(tlv)) + tlv
     return (
         SCOPE_V2_HEADER.pack(
             MSG_TYPE_SCOPE_V2,
             _SOURCE_KINDS.index(frame.source),
-            int(frame.out_of_range) | (2 if frame.pixels is not None else 0),
+            int(frame.out_of_range)
+            | (2 if frame.pixels is not None else 0)
+            | (4 if device_id else 0)
+            | (8 if extension else 0),
             len(source_id),
             65535 if frame.receiver is None else frame.receiver,
             frame.width,
@@ -165,6 +196,8 @@ def encode_scope_frame_v2(frame: ScopeWireFrame) -> bytes:
             frame.coverage_end_hz,
         )
         + source_id
+        + device_identity
+        + extension
         + pixels
     )
 
@@ -188,13 +221,46 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
         low,
         high,
     ) = SCOPE_V2_HEADER.unpack_from(data)
-    if msg != MSG_TYPE_SCOPE_V2 or source >= len(_SOURCE_KINDS) or flags & ~3:
+    if msg != MSG_TYPE_SCOPE_V2 or source >= len(_SOURCE_KINDS) or flags & ~15:
         raise ValueError("invalid v2 message type, source or flags")
-    offset = SCOPE_V2_HEADER_SIZE + length
+    source_end = SCOPE_V2_HEADER_SIZE + length
+    offset = source_end
+    device_id = None
+    if flags & 4:
+        if len(data) <= offset:
+            raise ValueError("missing device identity")
+        device_length = data[offset]
+        device_start = offset + 1
+        offset = device_start + device_length
+        try:
+            device_id = data[device_start:offset].decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ValueError("invalid device identity") from exc
+    levels = None
+    if flags & 8:
+        if offset + 2 > len(data):
+            raise ValueError("missing extension length")
+        ext_len = struct.unpack_from("<H", data, offset)[0]
+        offset += 2
+        end_ext = offset + ext_len
+        if end_ext > len(data):
+            raise ValueError("truncated extension")
+        while offset < end_ext:
+            if offset + 2 > end_ext:
+                raise ValueError("truncated TLV header")
+            kind, size = data[offset : offset + 2]
+            offset += 2
+            if offset + size > end_ext:
+                raise ValueError("truncated TLV")
+            if kind == 1:
+                if size != 9 or levels is not None:
+                    raise ValueError("invalid levels TLV")
+                levels = ScopeLevels(*struct.unpack_from("<Bff", data, offset))
+            offset += size
     if len(data) != offset + (width if flags & 2 else 0):
         raise ValueError("invalid v2 message length")
     try:
-        source_id = data[SCOPE_V2_HEADER_SIZE:offset].decode("ascii")
+        source_id = data[SCOPE_V2_HEADER_SIZE:source_end].decode("ascii")
     except UnicodeDecodeError as exc:
         raise ValueError("invalid source ID") from exc
     return ScopeWireFrame(
@@ -211,6 +277,8 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
         epoch,
         seq,
         None if stamp == -1 else stamp,
+        device_id,
+        levels,
     )
 
 
@@ -223,15 +291,66 @@ def _scope_view_json(view: View | FollowView) -> dict[str, Any]:
 def _parse_scope_view(value: Any) -> View | FollowView:
     if not isinstance(value, dict):
         raise ValueError("view must be an object")
-    if set(value) == {"follow", "spanHz"}:
+    if {"follow", "spanHz"} <= set(value):
         return FollowView(value["follow"], value["spanHz"])
-    if set(value) == {"startHz", "endHz"}:
+    if {"startHz", "endHz"} <= set(value):
         return View(value["startHz"], value["endHz"])
     raise ValueError("invalid view fields")
 
 
 _SUBSCRIPTION_FIELDS = {"type", "sourceId", "receiver", "view", "width", "maxFps"}
 _GRANTED_FIELDS = {"type", "sourceId", "receiver", "view", "coverage", "width", "fps"}
+
+
+@dataclass(frozen=True)
+class ScopeEnableRequest:
+    pass
+
+
+@dataclass(frozen=True)
+class ScopeEnableResult:
+    scope_on: bool
+    output_on: bool
+    enabled: bool
+
+    def __post_init__(self) -> None:
+        if any(
+            type(value) is not bool
+            for value in (self.scope_on, self.output_on, self.enabled)
+        ):
+            raise ValueError("scope enable result fields must be booleans")
+
+
+def encode_scope_enable(request: ScopeEnableRequest) -> str:
+    if not isinstance(request, ScopeEnableRequest):
+        raise ValueError("expected a scope enable request")
+    return encode_json({"type": "enable"})
+
+
+def decode_scope_enable(text: str) -> ScopeEnableRequest:
+    obj = decode_json(text)
+    if obj.get("type") != "enable":
+        raise ValueError("invalid scope enable request type")
+    return ScopeEnableRequest()
+
+
+def encode_scope_enable_result(result: ScopeEnableResult) -> str:
+    return encode_json(
+        {
+            "type": "enable_result",
+            "scopeOn": result.scope_on,
+            "outputOn": result.output_on,
+            "enabled": result.enabled,
+        }
+    )
+
+
+def decode_scope_enable_result(text: str) -> ScopeEnableResult:
+    obj = decode_json(text)
+    required = {"type", "scopeOn", "outputOn", "enabled"}
+    if not required.issubset(obj) or obj["type"] != "enable_result":
+        raise ValueError("invalid scope enable result fields")
+    return ScopeEnableResult(obj["scopeOn"], obj["outputOn"], obj["enabled"])
 
 
 def encode_scope_subscription(request: Subscription) -> str:
@@ -245,18 +364,20 @@ def encode_scope_subscription(request: Subscription) -> str:
     }
     if request.request_seq is not None:
         document["requestSeq"] = request.request_seq
+    if request.features:
+        document["features"] = list(request.features)
     return encode_json(document)
 
 
 def decode_scope_subscription(text: str) -> Subscription:
     obj = decode_json(text)
-    if (
-        set(obj) not in (_SUBSCRIPTION_FIELDS, _SUBSCRIPTION_FIELDS | {"requestSeq"})
-        or obj["type"] != "subscribe"
-    ):
+    if not _SUBSCRIPTION_FIELDS <= set(obj) or obj["type"] != "subscribe":
         raise ValueError("invalid subscription fields")
     if "requestSeq" in obj and obj["requestSeq"] is None:
         raise ValueError("requestSeq must be an integer when present")
+    features = obj.get("features", [])
+    if not isinstance(features, list) or any(not isinstance(f, str) for f in features):
+        raise ValueError("features must be an array of strings")
     return Subscription(
         obj["sourceId"],
         obj["receiver"],
@@ -264,6 +385,7 @@ def decode_scope_subscription(text: str) -> Subscription:
         obj["width"],
         obj["maxFps"],
         obj.get("requestSeq"),
+        tuple(features),
     )
 
 
@@ -303,11 +425,7 @@ def encode_scope_granted(granted: GrantedSubscription) -> str:
 
 def decode_scope_granted(text: str) -> GrantedSubscription:
     obj = decode_json(text)
-    if (
-        set(obj)
-        not in (_GRANTED_FIELDS, _GRANTED_FIELDS | {"requestSeq", "requestState"})
-        or obj["type"] != "granted"
-    ):
+    if not _GRANTED_FIELDS <= set(obj) or obj["type"] != "granted":
         raise ValueError("invalid granted fields")
     if "requestSeq" in obj and obj["requestSeq"] is None:
         raise ValueError("requestSeq must be an integer when present")

@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,9 +9,194 @@ import pytest
 from rigplane.sdr import FakeIqSource, scope_source
 from rigplane.sdr.controller import SdrScopeController, TX_HOLD_S
 from rigplane.sdr.scope_source import IqFftSource
-from rigplane.sdr.types import SdrConfig
+from rigplane.sdr.protocol import IqFailureSource
+from rigplane.sdr.types import (
+    IqFailureReason,
+    IqRetune,
+    IqSourceError,
+    SdrConfig,
+    SoapySourceSpec,
+)
 from rigplane.scope.models import Coverage, FollowView, View
 from rigplane.testing.timing import VirtualClock
+
+
+class FailingProvider(FakeIqSource):
+    failure_reason: IqFailureReason | None = None
+    failure_detail: str | None = None
+
+
+@pytest.mark.parametrize("reason", ["device_busy", "stream_stalled"])
+async def test_provider_failure_contract_and_recovery(reason: IqFailureReason):
+    provider = FailingProvider(center_freq_hz=10_000_000, sample_rate_hz=48000)
+    assert isinstance(provider, IqFailureSource)
+    source = IqFftSource(provider, start_worker=False)
+    await source.start()
+    try:
+        provider.failure_reason = reason
+        provider.failure_detail = "provider stopped delivering IQ"
+        assert source.failure_reason == reason
+        assert source.failure_detail == provider.failure_detail
+        assert source.last_error == provider.failure_detail
+        provider.failure_reason = None
+        assert source.failure_detail is None
+        assert source.last_error is None
+        provider.failure_detail = None
+        provider.pump(1)
+        source.producer.process_pending()
+        assert source.failure_reason is None
+        assert source.failure_detail is None
+        assert source.last_error is None
+    finally:
+        await source.stop()
+
+
+async def test_partial_failure_surface_is_not_a_failure_contract():
+    class PartialProvider(FakeIqSource):
+        failure_reason = "stream_stalled"
+
+    provider = PartialProvider(center_freq_hz=10_000_000)
+    assert not isinstance(provider, IqFailureSource)
+    source = IqFftSource(provider, start_worker=False)
+    await source.start()
+    try:
+        assert source.failure_reason is None
+        assert source.failure_detail is None
+        assert source.last_error is None
+    finally:
+        await source.stop()
+
+
+async def test_replacement_clears_failed_open_reason_and_compatibility_error():
+    class BusyProvider(FakeIqSource):
+        def open(self):
+            raise IqSourceError("device_busy")
+
+    source = IqFftSource(BusyProvider(), start_worker=False)
+    with pytest.raises(IqSourceError) as failed:
+        await source.start()
+    assert source.failure_reason == "device_busy"
+    assert source.failure_detail == str(failed.value)
+    assert source.last_error == str(failed.value)
+    await source.stop()
+    assert source.failure_reason == "device_busy"
+    replacement = IqFftSource(
+        FakeIqSource(center_freq_hz=10_000_000),
+        device_id="replacement",
+        start_worker=False,
+    )
+    source.replace_provider(replacement)
+    assert source.failure_reason is None
+    assert source.failure_detail is None
+    assert source.last_error is None
+    assert source.device_id == "replacement"
+    await source.start()
+    try:
+        assert source.failure_reason is None
+        assert source.last_error is None
+    finally:
+        await source.stop()
+
+
+async def test_successful_retry_clears_failure_before_first_frame():
+    class BusyOnce(FakeIqSource):
+        failed = False
+
+        def open(self):
+            if not self.failed:
+                self.failed = True
+                raise IqSourceError("device_busy")
+            super().open()
+
+    source = IqFftSource(BusyOnce(), start_worker=False)
+    with pytest.raises(IqSourceError):
+        await source.start()
+    await source.start()
+    try:
+        assert source.failure_reason is None
+        assert source.failure_detail is None
+        assert source.last_error is None
+        assert source.last_live_frame_at is None
+    finally:
+        await source.stop()
+
+
+async def test_lazy_provider_factory_and_resolved_spec_follow_replacement():
+    spec = SoapySourceSpec(SdrConfig("driver=fake"))
+    provider = FakeIqSource(center_freq_hz=10_000_000, resolved_spec=spec)
+    built = []
+
+    def factory():
+        built.append(provider)
+        return provider
+
+    source = IqFftSource(None, provider_factory=factory, start_worker=False)
+    original_id = source.device_id
+    assert source.sample_rate_hz == 0 and source.resolved_spec is None
+    assert not built and not provider.is_open
+    for _ in range(2):
+        await source.start()
+        try:
+            assert source.resolved_spec == spec
+            assert source.device_id == original_id
+            assert built == [provider]
+        finally:
+            await source.stop()
+    replacement = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
+    source.replace_provider(
+        IqFftSource(
+            None,
+            provider_factory=lambda: replacement,
+            start_worker=False,
+            device_id="lazy-replacement",
+        )
+    )
+    assert source.resolved_spec is None
+    await source.start()
+    try:
+        assert replacement.is_open and not provider.is_open
+        assert source.sample_rate_hz == 48000
+        assert source.device_id == "lazy-replacement"
+    finally:
+        await source.stop()
+
+
+@pytest.mark.timeout(10)
+async def test_external_retune_updates_follow_and_old_provider_events_are_ignored(
+    virtual_clock,
+):
+    provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48000)
+    source = controlled_source(provider, virtual_clock)
+    await source.start()
+    try:
+        event = IqRetune(23_000_000, "USB")
+        provider.retune_externally(event)
+        await virtual_clock.elapse(0)
+        assert source.external_retune == event
+        assert source.resolve_view(FollowView("vfo", 20000)) == View(
+            22_990_000, 23_010_000
+        )
+        mode_only = replace(event, mode="LSB")
+        provider.retune_externally(mode_only)
+        await virtual_clock.elapse(0)
+        assert source.external_retune == mode_only
+        source.on_radio_state(14_100_000, False)
+        assert provider.center_freq_hz == 23_000_000
+        source.on_radio_state(14_200_000, False)
+        await virtual_clock.elapse(0.151)
+        assert source.external_retune is None
+        assert provider.center_freq_hz == 22_188_000
+        delayed = provider._retune_callback
+        await source.stop()
+        replacement_provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48000)
+        source.replace_provider(controlled_source(replacement_provider, virtual_clock))
+        await source.start()
+        delayed(IqRetune(99_000_000, "AM"))
+        await virtual_clock.elapse(0)
+        assert source.external_retune is None
+        assert replacement_provider.center_freq_hz == 22_088_000
+    finally:
+        await source.stop()
 
 
 def controlled_source(
@@ -337,9 +523,38 @@ async def test_new_iq_geometry_discards_old_fft_average(center, rate):
     await reference.start()
     reference_provider.pump(1)
     reference.producer.process_pending()
-    assert frames[-1] == expected[-1]
+    assert replace(frames[-1], device_id=None) == replace(expected[-1], device_id=None)
     await source.stop()
     await reference.stop()
+
+
+async def test_replaced_producer_cannot_relabel_its_delayed_frame():
+    from rigplane.scope import ScopeFrame
+
+    first = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
+    source = IqFftSource(first, start_worker=False, device_id="device-a")
+    frames = []
+    source.on_frame(frames.append)
+    await source.start()
+    delayed = source.producer._callback
+    first.pump(1)
+    source.producer.process_pending()
+    assert frames[-1].device_id == "device-a"
+    await source.stop()
+    second = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
+    source.replace_provider(
+        IqFftSource(second, start_worker=False, device_id="device-b")
+    )
+    await source.start()
+    try:
+        frames.clear()
+        delayed(ScopeFrame(0, 0, 9_976_000, 10_024_000, bytes(689), False))
+        assert frames == []
+        second.pump(1)
+        source.producer.process_pending()
+        assert frames[-1].device_id == "device-b"
+    finally:
+        await source.stop()
 
 
 @pytest.mark.parametrize("narrow_first", [False, True])

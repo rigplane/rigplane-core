@@ -13,6 +13,7 @@
   and the tooltip text carry the same facts machine- and human-readably.
 -->
 <script module lang="ts">
+  import { t } from '$lib/i18n';
   import type { SdrStatusPublic } from '$lib/types/state';
 
   /** Which source feeds the central spectrum: the label union this badge
@@ -55,10 +56,12 @@
     sdr: SdrStatusPublic | null,
   ): string {
     const label = scopeSourceLabel(source);
-    if (source !== 'sdr' || sdr === null) return `Scope source: ${label}`;
-    const parts = [`${label} ${sdr.state}`];
+    if (source !== 'sdr' || sdr === null) return t('core.scope.sourceBadge.source', { source: label });
+    const parts = [`${label} ${t(`core.scope.sourceBadge.state.${sdr.state}`)}`];
     if (sdr.lastError !== null && sdr.lastError !== '') parts.push(sdr.lastError);
-    return `Scope source: ${parts.join(' — ')}`;
+    const drops = sdr.overflowPerMin ?? 0;
+    if (drops > 0) parts.push(t('core.scope.sourceBadge.overloaded', { drops }));
+    return t('core.scope.sourceBadge.source', { source: parts.join(' — ') });
   }
 </script>
 
@@ -71,6 +74,9 @@
 
   let tone = $derived(source === 'sdr' && sdr !== null ? sdrStateTone(sdr.state) : 'neutral');
   let text = $derived(source !== null ? scopeSourceBadgeText(source, sdr) : '');
+  let drops = $derived(
+    sdr?.overflowPerMin ?? 0,
+  );
 </script>
 
 {#if source !== null}
@@ -83,7 +89,15 @@
     role="status"
     aria-label={text}
     title={text}
-  >{scopeSourceLabel(source)}</span>
+  >{scopeSourceLabel(source)}{#if source === 'sdr' && sdr?.state === 'starting'}
+      — {t('core.scope.sourceBadge.starting')}
+    {:else if source === 'sdr' && sdr?.state === 'reconnecting'}
+      — {t('core.scope.sourceBadge.reconnecting')}
+    {:else if source === 'sdr' && sdr?.state === 'error'}
+      — {sdr.lastError ?? t('core.scope.sourceBadge.unavailable')}
+    {/if}{#if source === 'sdr' && drops > 0}
+      — {t('core.scope.sourceBadge.overloaded', { drops })}
+    {/if}</span>
 {/if}
 
 <style>

@@ -30,6 +30,27 @@ export interface ScopeConfig {
   defaultSpan: number;
 }
 
+/** MOR-5509 S1 (design 3.3): how a source delivers a view — `fixed`: one native line the hub projects; `view`: it renders each demanded view. */
+export type ScopeResolution = 'fixed' | 'view';
+
+/**
+ * MOR-5509 S1 (design 3.7): one panorama source's published facts, keyed by
+ * source id (`radio`, `audio_fft`, `iq_fft`). The panorama's zoom limits and
+ * requested frame rate read this, not the radio's profile.
+ */
+export interface ScopeSourceCap {
+  /** Absent on a server that predates it. A newer server may send a value this client does not know; it is kept, never rejected. */
+  resolution?: ScopeResolution;
+  /** Full view widths in Hz the source steps through — the radio's presets; empty for a source without presets. */
+  spanChoicesHz: readonly number[];
+  /** Narrowest follow span the source renders in Hz; null when `spanChoicesHz` governs or it states none. */
+  minSpanHz: number | null;
+  /** Widest follow span the source renders in Hz; null when `spanChoicesHz` governs or it states none. */
+  maxSpanHz: number | null;
+  /** Highest frame rate the source delivers, in frames per second. */
+  maxFps: number;
+}
+
 export interface AudioConfig {
   sampleRate: number;
   channels: number;
@@ -305,6 +326,10 @@ export interface Capabilities {
   scopeDefaultSourceId?: 'radio' | 'audio_fft' | 'iq_fft' | null;
   scopeSource?: string | null;  // "hardware", "audio_fft", or null
   audioFftAvailable?: boolean;  // true when audio FFT scope is available (even with hardware scope)
+  /** MOR-5509 S1: scope subscription features this server understands (`"ext"`, …). Absent on older servers; the client asks only for those it uses. Unknown strings are kept. */
+  scopeFeatures?: readonly string[];
+  /** MOR-5509 S1: each scope source's own facts by source id (`ScopeSourceCap`). Absent on older servers, which publish only the radio's `span_choices_hz`. */
+  scopeSourceCaps?: Readonly<Record<string, ScopeSourceCap>>;
   scopeConfig?: ScopeConfig;
   /** Scope REF adjustable range (MOR-3694), from the profile's `[scope]`
    *  section, published under the profile fields' own names. Present only
@@ -616,6 +641,38 @@ function normalizeBreakInChoices(raw: Record<string, unknown>): void {
   raw.breakInChoices = Object.freeze(choices);
 }
 
+/** MOR-5509 S1: a positive finite span in Hz, or null when the source states no limit. */
+function optionalPositiveSpan(value: unknown, path: string): void {
+  if (value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)) {
+    invalid(path, 'a positive number or null');
+  }
+}
+
+/**
+ * MOR-5509 S1 (design 3.7): each scope source's published facts. Keys are
+ * source ids. A key this client does not know inside an entry is ignored — a
+ * newer server may add a fact; a known key with a wrong type is a payload
+ * fault like every other field here.
+ */
+function validateScopeSourceCaps(value: unknown): void {
+  const caps = requireRecord(value, '$.scopeSourceCaps');
+  for (const [sourceId, entry] of Object.entries(caps)) {
+    const path = `$.scopeSourceCaps.${sourceId}`;
+    const cap = requireRecord(entry, path);
+    if ('resolution' in cap) requireString(cap.resolution, `${path}.resolution`);
+    const choices = cap.spanChoicesHz;
+    if (!Array.isArray(choices)) invalid(`${path}.spanChoicesHz`, 'an array');
+    choices.forEach((span, index) => {
+      if (typeof span !== 'number' || !Number.isFinite(span) || span <= 0
+        || (index > 0 && span <= choices[index - 1])) invalid(`${path}.spanChoicesHz`, 'positive increasing widths');
+    });
+    optionalPositiveSpan(cap.minSpanHz, `${path}.minSpanHz`);
+    optionalPositiveSpan(cap.maxSpanHz, `${path}.maxSpanHz`);
+    const maxFps = cap.maxFps;
+    if (typeof maxFps !== 'number' || !Number.isFinite(maxFps) || maxFps <= 0) invalid(`${path}.maxFps`, 'a positive number');
+  }
+}
+
 export function validateCapabilities(value: unknown): Capabilities {
   const raw = requireRecord(value, '$');
 
@@ -642,6 +699,9 @@ export function validateCapabilities(value: unknown): Capabilities {
         || (index > 0 && span <= choices[index - 1])) invalid('$.span_choices_hz', 'positive increasing integer widths');
     });
   }
+  // MOR-5509 S1: both keys are additive; unknown feature strings and entry keys are kept.
+  if ('scopeFeatures' in raw) requireStringArray(raw.scopeFeatures, '$.scopeFeatures');
+  if ('scopeSourceCaps' in raw) validateScopeSourceCaps(raw.scopeSourceCaps);
   normalizeNotchWidthChoices(raw);
   normalizeBreakInChoices(raw);
 

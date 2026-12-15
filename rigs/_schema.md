@@ -101,8 +101,9 @@ additional serial device under a nested hub still refuses with
 
 An omitted `[usb]` gives `usb_identity = None`. Omitted or empty lists default
 to empty (an empty set for `audio_codec`, an empty tuple for `serial_functions`):
-no codec filter for `audio_codec`, and the strict single-serial
-rule for `serial_functions`. Either list may be supplied alone.
+no codec filter for `audio_codec`. When both lists are empty, multiple serial
+owners can pair only if the shared rule finds a unique codec pair; otherwise it
+retains the serial ambiguity refusal (MOR-5708). Either list may be supplied alone.
 `RigConfig.to_profile` copies the identity to `RadioProfile`.
 See `docs/internals/usb-audio-pairing.md` for the complete rule.
 

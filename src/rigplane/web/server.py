@@ -95,6 +95,7 @@ from ..diagnostics.redaction import redact_credentials, redact_tokens
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
 from ..core.tx_observation import (
+    OBSERVED_PTT_PATH,
     ObservedPtt,
     TxMeterLog,
     project_observed_ptt,
@@ -132,12 +133,19 @@ from ..sdr import (
     SoapySourceSpec,
 )
 from ..sdr.runtime import build_source
-from ..sdr.scope_source import FRAME_STALE_S, IqFftSource
+from ..sdr.scope_source import FRAME_STALE_S, IqFftSource, iq_scope_capabilities
+from ..sdr.types import IqFailureReason, IqSourceError
 from ..scope.hub import ScopeHub
-from ..scope.models import ScopeTarget, SourceKind
-from ..runtime.radio_scope_source import RadioScopeSource
+from ..scope.models import ScopeTarget, SourceCapabilities, SourceKind
+from ..runtime.radio_scope_source import RadioScopeSource, radio_scope_capabilities
 from .scope_sources import WebScopePcmTap  # noqa: TID251
-from ..runtime.scope_session import ScopeSession, ScopeSessionProvider
+from ..runtime.scope_session import (
+    ScopeHiddenCause,
+    ScopeHiddenDiagnostics,
+    ScopeSession,
+    ScopeSessionProvider,
+)
+from ..diagnostics.breadcrumbs import add_breadcrumb
 from ..audio.scope_source import AudioFftSource
 from ..radio_state import RadioState
 from ..capabilities import CAP_AUDIO
@@ -163,6 +171,7 @@ from .api_contract import (  # noqa: TID251
     ConnectionSessionRecord,
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
+    UnappliedWritesCapability,
 )
 from .handlers.scope_summary import (  # noqa: TID251
     ScopeSummaryQuery,
@@ -193,6 +202,7 @@ from .handlers.audio import (  # noqa: TID251
 )
 from .handlers.control import _consume_normalized_level_unit  # noqa: TID251
 from .handlers.rigctl import OpenRigctlChannel, RigctlChannelHandler  # noqa: TID251
+from .handlers.scope import SCOPE_FEATURES, scope_source_caps  # noqa: TID251
 from ..core.host_guard import (  # noqa: TID251
     MISDIRECTED_BODY,
     ORIGIN_FORBIDDEN_BODY,
@@ -1503,6 +1513,7 @@ class WebServer:
             )
         self._iq_scope_source: IqFftSource | None = None
         self._iq_scope_construction_error: str | None = None
+        self._iq_scope_construction_reason: IqFailureReason | None = None
         self._has_audio = (
             CAP_AUDIO in radio.capabilities if radio is not None else False
         )
@@ -1619,6 +1630,9 @@ class WebServer:
         # Unsubscribes the managed TX authority invalidation listener on stop.
         self._managed_tx_change_unsubscribe: Callable[[], None] | None = None
         self._scope_hidden_published: bool | None = None
+        # MOR-5640: the published cause behind the hidden verdict (None =
+        # never published or published-clear, both reading "no cause leaf").
+        self._scope_hidden_cause_published: str | None = None
         from .band_plan import DEFAULT_BAND_PLANS_DIR, BandPlanRegistry  # noqa: TID251
 
         self._band_plan = BandPlanRegistry(
@@ -2009,6 +2023,13 @@ class WebServer:
             )
         except Exception as exc:
             self._iq_scope_construction_error = str(exc)
+            self._iq_scope_construction_reason = (
+                exc.reason
+                if isinstance(exc, IqSourceError)
+                else "binding_missing"
+                if isinstance(exc, ImportError)
+                else "unknown"
+            )
             raise
         loop = asyncio.get_running_loop()
 
@@ -2026,6 +2047,7 @@ class WebServer:
         hub.register("iq_fft", source)
         self._iq_scope_source = source
         self._iq_scope_construction_error = None
+        self._iq_scope_construction_reason = None
 
     def register_scope_handler(self, handler: "ScopeHandler") -> None:
         self._scope_handlers.add(handler)
@@ -2068,18 +2090,27 @@ class WebServer:
         )
         state = "error" if last_error is not None else "disabled"
         if source is not None and source.active and source.started_at is not None:
-            last_frame = (
-                self._scope_hub.health("iq_fft").last_frame_at
-                if self._scope_hub is not None
-                else None
+            activated_at = source.stream_activated_at
+            last_frame = source.last_live_frame_at
+            current_frame = (
+                activated_at is not None
+                and last_frame is not None
+                and last_frame >= activated_at
             )
-            current_frame = last_frame is not None and last_frame >= source.started_at
-            last = (
-                max(source.started_at, last_frame)
-                if last_frame is not None
-                else source.started_at
-            )
-            if asyncio.get_running_loop().time() - last > FRAME_STALE_S:
+            # The first-frame grace counts from stream activation when the device
+            # opened inside the start window, so a slow open does not eat it. An
+            # activation after the window already lapsed does not restart it.
+            last = last_frame if last_frame is not None else source.started_at
+            if (
+                last_frame is None
+                and activated_at is not None
+                and activated_at - source.started_at <= source.start_grace_s
+            ):
+                last = activated_at
+            grace = FRAME_STALE_S if current_frame else source.start_grace_s
+            if last_frame is not None and not current_frame:
+                state = "reconnecting"
+            elif last is not None and asyncio.get_running_loop().time() - last > grace:
                 state = "reconnecting"
             else:
                 state = "streaming" if current_frame else "starting"
@@ -2092,20 +2123,37 @@ class WebServer:
             if self._iq_scope_source
             else False,
             "overflowCount": source.overflow_count if source is not None else 0,
+            "overflowPerMin": source.overflow_per_min if source is not None else 0,
+            "reasonCode": source.failure_reason
+            if source is not None
+            else self._iq_scope_construction_reason,
             "lastError": last_error,
         }
 
     def _sdr_status_key(self) -> tuple[object, ...]:
         return tuple(self._sdr_status_payload().values())
 
-    def _primary_vfo_freq_and_tx(self) -> tuple[int | None, bool]:
+    async def _sdr_status_monitor(self) -> None:
+        last_key: tuple[object, ...] | None = None
+        while True:
+            await asyncio.sleep(1.0)
+            key = self._sdr_status_key()
+            if key != last_key:
+                self._broadcast_state_update()
+                last_key = key
+
+    def _primary_vfo_freq_and_tx(self) -> tuple[int | None, bool, float | None]:
         snapshot = self.command_state_store.snapshot()
         frequency = self._active_primary_freq_mode_value(snapshot, "freq_hz")
         freq_hz = frequency if isinstance(frequency, int) and frequency > 0 else None
-        tx_active = (
-            self.tx_active_hint() or project_observed_ptt(snapshot) is ObservedPtt.ON
-        )
-        return freq_hz, tx_active
+        observed_ptt = project_observed_ptt(snapshot)
+        tx_active = self.tx_active_hint() or observed_ptt is ObservedPtt.ON
+        rx_until_s: float | None = None
+        if not tx_active and observed_ptt is ObservedPtt.OFF:
+            field = snapshot.field(OBSERVED_PTT_PATH)
+            if field.max_age is not None:
+                rx_until_s = field.last_observed_monotonic + field.max_age
+        return freq_hz, tx_active, rx_until_s
 
     def _update_iq_radio_state(self) -> None:
         source = self._iq_scope_source
@@ -3065,6 +3113,7 @@ class WebServer:
         # so the monitor's next verdict (even an unchanged one) republishes
         # instead of being deduplicated against a cleared store (MOR-4014).
         self._scope_hidden_published = None
+        self._scope_hidden_cause_published = None
 
     def _build_radio_health(self) -> dict[str, Any]:
         """Build radio health and advance the health revision on transitions."""
@@ -3649,6 +3698,7 @@ class WebServer:
             return False
 
     _SCOPE_HIDDEN_PATH = FieldPath.parse("health.health.scope_hidden")
+    _SCOPE_HIDDEN_CAUSE_PATH = FieldPath.parse("health.health.scope_hidden_cause")
 
     def _scope_health_source(self) -> SourceMetadata:
         """Source qualifier for the scope-health state facts (MOR-3690)."""
@@ -3678,32 +3728,102 @@ class WebServer:
         return now - float(last) <= self._scope_health_interval
 
     def _publish_scope_hidden(
-        self, hidden: bool, *, now: float, detail: str = ""
+        self,
+        hidden: bool,
+        *,
+        now: float,
+        cause: ScopeHiddenCause | None = None,
+        diagnostics: ScopeHiddenDiagnostics | None = None,
+        detail: str = "",
     ) -> None:
-        """Publish a change in the typed scope visibility facts."""
-        if self._scope_hidden_published is hidden:
-            return
-        self._scope_hidden_published = hidden
-        self.command_state_store.apply_current(
-            Observation(
-                path=self._SCOPE_HIDDEN_PATH,
-                value=hidden,
-                source=self._scope_health_source(),
-                timestamp_monotonic=now,
+        """Publish a change in the typed scope visibility facts.
+
+        MOR-5640: alongside the MOR-4014 bool the CAUSE is a fact of its
+        own (``radioHealth.scopeHiddenCause``): the panel scope reading
+        OFF, the waveform output reading OFF, or the radio silent with
+        both ON. A flip to hidden is logged at info and leaves a
+        breadcrumb carrying the last 0x27 0x10 / 0x27 0x11 readbacks, the
+        age of the newest frame and whether the newest pixel-bearing
+        frames were all-zero.
+        """
+        cause = cause if hidden else None
+        flipped_to_hidden = hidden and self._scope_hidden_published is not True
+        changed = False
+        if self._scope_hidden_published is not hidden:
+            self._scope_hidden_published = hidden
+            self.command_state_store.apply_current(
+                Observation(
+                    path=self._SCOPE_HIDDEN_PATH,
+                    value=hidden,
+                    source=self._scope_health_source(),
+                    timestamp_monotonic=now,
+                )
             )
-        )
+            changed = True
+        if cause != self._scope_hidden_cause_published:
+            self._scope_hidden_cause_published = cause
+            self.command_state_store.apply_current(
+                Observation(
+                    path=self._SCOPE_HIDDEN_CAUSE_PATH,
+                    value=cause,
+                    source=self._scope_health_source(),
+                    timestamp_monotonic=now,
+                )
+            )
+            changed = True
+        if not changed:
+            return
         # Announce the fact to connected clients now: nothing else would, on a
         # radio whose polled values are not changing (MOR-4014).
         self._broadcast_state_update()
+        if hidden and diagnostics is not None:
+            elapsed = diagnostics.seconds_since_frame
+            evidence = (
+                f"0x27 0x10={diagnostics.scope_on} "
+                f"0x27 0x11={diagnostics.output_on}"
+                f", last frame "
+                f"{'never seen' if elapsed is None else f'{elapsed:.1f}s ago'}"
+                f", all-zero={diagnostics.last_frames_all_zero}"
+            )
+            detail = f"{detail}, {evidence}" if detail else evidence
+        if not hidden:
+            message = "scope frames present"
+        elif cause == "scope_off":
+            message = "off on the radio (0x27 0x10 reads off)"
+        elif cause == "output_off":
+            message = "waveform output off on the radio (0x27 0x11 reads off)"
+        else:
+            message = "hidden on the radio (menu), not re-enabling"
         logger.info(
             "scope-health: scope %s%s",
-            (
-                "hidden on the radio (menu), not re-enabling"
-                if hidden
-                else "scope frames present"
-            ),
+            message,
             f" ({detail})" if detail else "",
         )
+        if flipped_to_hidden:
+            add_breadcrumb(
+                category="scope.health",
+                message=f"scope {message}",
+                level="info",
+                data={
+                    "cause": cause,
+                    "scope_on_readback": (
+                        diagnostics.scope_on if diagnostics is not None else None
+                    ),
+                    "output_on_readback": (
+                        diagnostics.output_on if diagnostics is not None else None
+                    ),
+                    "seconds_since_frame": (
+                        diagnostics.seconds_since_frame
+                        if diagnostics is not None
+                        else None
+                    ),
+                    "last_frames_all_zero": (
+                        diagnostics.last_frames_all_zero
+                        if diagnostics is not None
+                        else None
+                    ),
+                },
+            )
 
     async def _scope_health_monitor(self) -> None:
         """Publish typed session visibility facts."""
@@ -3726,7 +3846,12 @@ class WebServer:
                     link_ready=self._radio_ready(),
                 )
                 if fact.hidden is not None:
-                    self._publish_scope_hidden(fact.hidden, now=now)
+                    self._publish_scope_hidden(
+                        fact.hidden,
+                        now=now,
+                        cause=fact.cause,
+                        diagnostics=session.hidden_diagnostics(now=now),
+                    )
         except asyncio.CancelledError:
             pass
 
@@ -3875,6 +4000,8 @@ class WebServer:
         self._attach_audio_session_listener()
         self._attach_reconnect_status_listener()
         await start_web_server(self)
+        if self._config.sdr_config is not None:
+            self._spawn(self._sdr_status_monitor())
         deferred_bridge = self._deferred_bridge_start
         if deferred_bridge is not None:
             # MOR-3078: the CLI armed a deferred auto-start while the
@@ -4893,6 +5020,8 @@ class WebServer:
     async def _serve_runtime(
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
     ) -> None:
+        from .runtime_contract import encode_runtime_measurements  # noqa: TID251
+
         radio = self._radio
         body = json.dumps(
             {
@@ -4919,6 +5048,11 @@ class WebServer:
                 "connection": self._runtime_connection_payload(),
                 "civIngress": self._runtime_civ_ingress_payload(),
                 "stateAcquisition": self._state_acquisition_diagnostics_payload(),
+                **encode_runtime_measurements(
+                    self._iq_scope_source.pipeline_stats()
+                    if self._iq_scope_source is not None
+                    else None
+                ),
                 # Additive TX safety evidence (MOR-1015): owner, phase, lease,
                 # watchdog, durable OFF obligation and uncertain shutdown, read
                 # from the supervisor rather than re-derived from the poller's
@@ -5114,8 +5248,13 @@ class WebServer:
     def _scope_source_capabilities(
         self, profile: "RadioProfile | None"
     ) -> ScopeSourceCapabilities:
+        sources: dict[str, SourceCapabilities] = {}
         facts = ScopeSourceCapabilities(
-            scopeSources=[], scopeDefaultSourceId=None, span_choices_hz=[]
+            scopeSources=[],
+            scopeDefaultSourceId=None,
+            span_choices_hz=[],
+            scopeFeatures=list(SCOPE_FEATURES),
+            scopeSourceCaps={},
         )
         available = facts["scopeSources"]
         if (
@@ -5124,13 +5263,23 @@ class WebServer:
             and profile.scope_span_presets_hz
         ):
             available.append("radio")
+            sources["radio"] = radio_scope_capabilities(profile)
             # MOR-4385: real VIEW widths (twice a ±half-width Icom
             # preset), the same conversion the scope source publishes.
             facts["span_choices_hz"] = list(profile.scope_span_view_widths_hz)
         if self._audio_scope_source is not None:
             available.append("audio_fft")
+            sources["audio_fft"] = self._audio_scope_source.capabilities()
         if self._config.sdr_config is not None:
             available.append("iq_fft")
+            sources["iq_fft"] = (
+                self._iq_scope_source.capabilities()
+                if self._iq_scope_source is not None
+                else iq_scope_capabilities()
+            )
+        facts["scopeSourceCaps"] = scope_source_caps(
+            self._scope_hub if self._scope_hub is not None else sources
+        )
         facts["scopeDefaultSourceId"] = self._default_scope_source(available)
         return facts
 
@@ -5213,6 +5362,16 @@ class WebServer:
             },
         }
         if profile is not None:
+            unapplied_writes = (
+                profile.transport_capability_gaps.unapplied_writes_for_transport(
+                    control_transport_of(self._radio)
+                )
+            )
+            if unapplied_writes:
+                write_capability: UnappliedWritesCapability = {
+                    "unappliedWrites": dict(unapplied_writes)
+                }
+                payload.update(write_capability)
             freq_ranges = [
                 {
                     "start": r.start,
@@ -7922,7 +8081,13 @@ class WebServer:
         config_dir, log_dir = self._resolve_diagnostic_dirs()
         try:
             result = await self._diagnostics.handle_preview(
-                body_dict, self._radio, config_dir, log_dir
+                body_dict,
+                self._radio,
+                config_dir,
+                log_dir,
+                scope_pipeline=self._iq_scope_source.pipeline_stats()
+                if self._iq_scope_source is not None
+                else None,
             )
         except _ClientError as exc:
             await _send_diag_error(writer, exc.status, exc.code, exc.message)

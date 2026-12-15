@@ -355,6 +355,7 @@ export interface RadioHealthPublic {
   lastError: string | null;
   osError?: SerialOpenOsError | null;
   scopeHidden?: boolean | null;
+  scopeHiddenCause?: ("scope_off" | "output_off" | "silent") | null;
 }
 export interface SerialOpenOsError {
   kind: "posix" | "win32";
@@ -401,6 +402,20 @@ export interface SdrStatusPublic {
   spanHz: number;
   txFrozen: boolean;
   overflowCount: number;
+  overflowPerMin?: number;
+  reasonCode?:
+    | "binding_missing"
+    | "native_loader_failed"
+    | "module_missing"
+    | "vendor_api_missing"
+    | "vendor_api_unavailable"
+    | "remote_connection_refused"
+    | "no_device"
+    | "device_busy"
+    | "stream_stalled"
+    | "unknown"
+    | string
+    | null;
   lastError: string | null;
 }
 /**
