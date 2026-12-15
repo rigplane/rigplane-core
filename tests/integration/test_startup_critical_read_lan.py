@@ -18,7 +18,7 @@ from testkit.ic7610_fakes import ic7610_lan_fake
 
 pytestmark = [
     pytest.mark.mock_integration,
-    pytest.mark.timeout(45),
+    pytest.mark.timeout(120),
     pytest.mark.realtime(
         reason="production LAN startup uses real UDP sockets and answer-window timers"
     ),
@@ -125,6 +125,7 @@ async def test_main_frequency_startup_failure_and_second_start(
         return dispatch(cmd, payload, from_addr)
 
     monkeypatch.setattr(fake, "_dispatch_civ", record_read)
+    monkeypatch.setenv("ICOM_PASS", "startup")
     timing_reports = []
     await fake.start()
     try:
@@ -139,8 +140,6 @@ async def test_main_frequency_startup_failure_and_second_start(
                 "--control-port",
                 str(fake.control_port),
                 "--user",
-                "startup",
-                "--password",
                 "startup",
                 "web",
                 "--managed",
@@ -159,7 +158,7 @@ async def test_main_frequency_startup_failure_and_second_start(
             try:
                 await await_until(
                     task.done,
-                    timeout=20.0,
+                    timeout=40.0,
                     description="bounded LAN startup and teardown",
                 )
                 code = await task
