@@ -18,6 +18,7 @@ from rigplane.diagnostics.contributors import (
     InvocationContributor,
     LogsContributor,
     RadioContributor,
+    ScopePipelineContributor,
     StateContributor,
     SystemContributor,
 )
@@ -36,6 +37,7 @@ _BUILT_IN_CONTRIBUTORS: list[type["DiagnosticContributor"]] = [
     DependenciesContributor,
     ConfigContributor,
     RadioContributor,
+    ScopePipelineContributor,
     AudioContributor,
     LogsContributor,
     StateContributor,

@@ -12,9 +12,11 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
+from rigplane.scope.stats import SourceStats, SourceStatsRecorder
+
 from .types import IqBlock, IqRetune, IqSourceFacts, IqSourceSpec
 
-__all__ = ["FakeIqSource"]
+__all__ = ["FakeIqSource", "PacedFakeIqSource"]
 
 
 def _import_numpy() -> Any:
@@ -86,6 +88,7 @@ class FakeIqSource:
         self._callback: Callable[[IqBlock], None] | None = None
         self._retune_callback: Callable[[IqRetune], None] | None = None
         self._is_open = False
+        self._reader_stats = SourceStatsRecorder()
         self._overflow = False
         self._sample_index = 0
         self._stop_event = threading.Event()
@@ -97,11 +100,15 @@ class FakeIqSource:
     def resolved_spec(self) -> IqSourceSpec | None:
         return self._resolved_spec
 
+    def source_stats(self) -> SourceStats:
+        return self._reader_stats.snapshot()
+
     def open(self) -> None:
         """Open the source; starts the background thread when configured."""
         if self._is_open:
             return
         self._is_open = True
+        self._reader_stats.activate(time.monotonic())
         if self._background_interval_s is not None:
             self._stop_event.clear()
             self._thread = threading.Thread(
@@ -220,6 +227,9 @@ class FakeIqSource:
             timestamp_s=time.monotonic(),
             overflow=self._overflow,
         )
+        self._reader_stats.read(block.timestamp_s, len(block.samples))
+        if block.overflow:
+            self._reader_stats.overflow()
         if callback is not None:
             callback(block)
 
@@ -246,3 +256,63 @@ class FakeIqSource:
             acc += 1j * self._rng.standard_normal(count) * per_component
 
         return acc.astype(np.complex64)
+
+
+class PacedFakeIqSource(FakeIqSource):
+    """Model a device ring whose samples arrive independently of the reader.
+
+    ``pump_due`` also permits deterministic tests with an injected clock.
+    The reader loses the oldest blocks when the finite device ring fills.
+    """
+
+    def __init__(
+        self,
+        *,
+        buffer_blocks: int = 16,
+        clock: Callable[[], float] = time.monotonic,
+        background: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        if type(buffer_blocks) is not int or buffer_blocks <= 0:
+            raise ValueError("buffer_blocks must be a positive integer")
+        if "background_interval_s" in kwargs:
+            raise ValueError("paced source controls its own reader interval")
+        super().__init__(**kwargs)
+        if self._sample_rate <= 0 or self._block_size <= 0:
+            raise ValueError("sample rate and block size must be positive")
+        self._capacity = buffer_blocks
+        self._clock = clock
+        self._background = background
+        self._next_block_at = 0.0
+
+    def open(self) -> None:
+        if self._is_open:
+            return
+        self._next_block_at = self._clock() + self._block_size / self._sample_rate
+        super().open()
+        if self._background:
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._paced_loop, daemon=True)
+            self._thread.start()
+
+    def pump_due(self) -> int:
+        if not self._is_open:
+            raise RuntimeError("paced source is not open")
+        now = self._clock()
+        interval = self._block_size / self._sample_rate
+        if now < self._next_block_at:
+            return 0
+        due = int((now - self._next_block_at) / interval) + 1
+        self._next_block_at += due * interval
+        lost = max(0, due - self._capacity)
+        self._sample_index += lost * self._block_size
+        self._overflow = lost > 0
+        for _ in range(min(due, self._capacity)):
+            self._emit_block()
+            self._overflow = False
+        return min(due, self._capacity)
+
+    def _paced_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self.pump_due()
+            self._stop_event.wait(max(0.0, self._next_block_at - self._clock()))

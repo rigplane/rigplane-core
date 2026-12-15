@@ -1674,6 +1674,7 @@
     "device": "",
     "lastError": null,
     "overflowCount": 0,
+    "overflowPerMin": 0,
     "sampleRateHz": 0,
     "spanHz": 0,
     "state": "disabled",
