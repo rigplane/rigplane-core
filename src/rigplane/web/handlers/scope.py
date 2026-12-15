@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from rigplane.scope.hub import HubSubscription
-from rigplane.scope.models import GrantedSubscription, ScopeTarget
+from rigplane.scope.hub import HubSubscription, ScopeHub
+from rigplane.scope.models import GrantedSubscription, ScopeTarget, SourceCapabilities
 from rigplane.ws import WS_OP_TEXT
 
 from ..protocol import (  # noqa: TID251
@@ -23,7 +24,6 @@ from ..protocol import (  # noqa: TID251
 from ..transport import Connection  # noqa: TID251
 
 if TYPE_CHECKING:
-    from rigplane.scope.hub import ScopeHub
     from ..server import WebServer  # noqa: TID251
 
 __all__ = ["SCOPE_FEATURES", "ScopeHandler", "ScopeSourceCaps", "scope_source_caps"]
@@ -31,11 +31,19 @@ logger = logging.getLogger(__name__)
 SCOPE_FEATURES = ("ext",)
 
 
-def scope_source_caps(hub: ScopeHub) -> dict[str, ScopeSourceCaps]:
-    """Build the capability contract from registered source capabilities."""
+def scope_source_caps(
+    sources: ScopeHub | Mapping[str, SourceCapabilities],
+) -> dict[str, ScopeSourceCaps]:
+    capabilities: Mapping[str, SourceCapabilities]
+    if isinstance(sources, ScopeHub):
+        capabilities = {
+            source_id: sources.capabilities(source_id)
+            for source_id in sources.source_ids()
+        }
+    else:
+        capabilities = sources
     result: dict[str, ScopeSourceCaps] = {}
-    for source_id in hub.source_ids():
-        caps = hub.capabilities(source_id)
+    for source_id, caps in capabilities.items():
         result[source_id] = ScopeSourceCaps(
             resolution="fixed",
             spanChoicesHz=list(caps.span_choices_hz),
