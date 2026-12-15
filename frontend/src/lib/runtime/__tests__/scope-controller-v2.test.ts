@@ -483,3 +483,4 @@ describe('scope attach failures', () => {
     port.refuse('controller_invalid');
     expect(notify).toHaveBeenCalledTimes(2);
   });
+});

@@ -10,7 +10,7 @@
  * stays silent.
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import type { RxAudioFocus, RxPlayer } from '../rx-player';
+import type { RxAudioFocus, RxPlaybackDiagnostics, RxPlayer } from '../rx-player';
 import type { TxCaptureFailure } from '../tx-mic';
 import type { AudioControllerBinding } from '../audio-manager';
 
@@ -20,6 +20,12 @@ const { rxStart, rxStop, rxFlush } = vi.hoisted(() => ({
   rxStop: vi.fn(),
   rxFlush: vi.fn(),
 }));
+
+const playback: RxPlaybackDiagnostics = {
+  schemaVersion: 1, contextState: 'running', sampleRate: 48000, receivedFrames: 0,
+  validFrames: 0, decodedFrames: 0, pcmPeak: null, scheduledFrames: 0, suspendedDrops: 0,
+  resumeOutcome: 'resolved', lastResumeError: null,
+};
 
 type ConsumedRxPlayer = Pick<RxPlayer,
   'start' | 'stop' | 'flush' | 'setJitterBounds' | 'stats' | 'diagnosticSnapshot'
@@ -32,7 +38,9 @@ vi.mock('../rx-player', () => ({
     stop = rxStop;
     flush = rxFlush;
     setJitterBounds = vi.fn();
-    stats = vi.fn(() => ({ underruns: 0, bufferDepthMs: 0, droppedFrames: 2, playback: null }));
+    stats = vi.fn((): ReturnType<RxPlayer['stats']> => ({
+      underruns: 0, bufferDepthMs: 0, droppedFrames: 2, playback,
+    }));
     diagnosticSnapshot = vi.fn(() => null);
     setFocus = vi.fn();
     setSplitStereo = vi.fn();

@@ -199,7 +199,8 @@ async def test_expired_session_media_upgrade_refusal_carries_code_and_is_logged(
     assert writer.payload == {"error": "controller_invalid"}
     assert key not in writer.buffer.decode()
     refusal = [
-        record for record in caplog.records
+        record
+        for record in caplog.records
         if "controller_invalid" in record.message and path in record.message
     ]
     assert len(refusal) == 1
@@ -219,12 +220,16 @@ async def test_media_upgrade_refusals_are_throttled_in_the_log(station, path, ca
     with caplog.at_level(logging.WARNING, logger="rigplane.web.server"):
         for _ in range(3):
             writer = Writer()
-            await server._handle_websocket(asyncio.StreamReader(), writer, path, headers)
+            await server._handle_websocket(
+                asyncio.StreamReader(), writer, path, headers
+            )
             assert writer.status == 403
     refusals = [r for r in caplog.records if "websocket upgrade" in r.message]
     assert len(refusals) == 1
 
 
+@pytest.mark.parametrize(
+    "path,name",
     [
         ("/api/v1/ws", "ControlHandler"),
         ("/api/v1/audio", "AudioHandler"),
