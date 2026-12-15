@@ -168,9 +168,7 @@ async def test_reconnect_read_preserves_user_enable_intent(
     assert not session._reread_pending
 
 
-@pytest.mark.parametrize(
-    "state", [ScopeState(False, False), ScopeState(True, False)]
-)
+@pytest.mark.parametrize("state", [ScopeState(False, False), ScopeState(True, False)])
 async def test_acked_but_unapplied_enable_is_retried(
     virtual_clock, state: ScopeState
 ) -> None:
@@ -257,9 +255,7 @@ async def test_reconnect_read_failure_retries_without_writing(
     assert flags.events.count("read") == 2
 
 
-@pytest.mark.parametrize(
-    "state", [ScopeState(False, False), ScopeState(True, False)]
-)
+@pytest.mark.parametrize("state", [ScopeState(False, False), ScopeState(True, False)])
 async def test_persistent_refusal_reads_once_per_tick(
     virtual_clock, state: ScopeState
 ) -> None:
@@ -397,9 +393,7 @@ async def test_completed_restore_clears_pending_reread(virtual_clock) -> None:
 
 
 @pytest.mark.parametrize("apply", [False, True], ids=["refusing", "applying"])
-@pytest.mark.parametrize(
-    "state", [ScopeState(False, False), ScopeState(True, False)]
-)
+@pytest.mark.parametrize("state", [ScopeState(False, False), ScopeState(True, False)])
 async def test_monitor_publishes_enabling_before_verifying_flags(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
@@ -456,9 +450,7 @@ async def test_monitor_publishes_enabling_before_verifying_flags(
     await _run_monitor(srv, scenario())
 
 
-@pytest.mark.parametrize(
-    "state", [ScopeState(False, False), ScopeState(True, False)]
-)
+@pytest.mark.parametrize("state", [ScopeState(False, False), ScopeState(True, False)])
 async def test_monitor_reproves_reconnect_until_flags_apply(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
