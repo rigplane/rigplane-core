@@ -1,8 +1,10 @@
+import asyncio
 import runpy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import aiohttp
 import numpy as np
 import pytest
 
@@ -22,7 +24,9 @@ from rigplane.scope.models import (
 )
 from rigplane.sdr.fake import FakeIqSource
 from rigplane.sdr.scope_source import IqFftSource
+from rigplane.testing.timing import await_until
 from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_frame_v2
+from rigplane.web.server import WebConfig, WebServer
 
 from tests.scope.test_audio_scope_source import Tap
 from tests.scope.test_radio_scope_source import Writer
@@ -31,6 +35,102 @@ from tests.scope.test_radio_scope_source import Writer
 REFERENCE_DECODE = runpy.run_path(
     str(Path(__file__).parents[1] / "fixtures/scope-wire/reference_decoder.py")
 )["decode"]
+
+
+@pytest.mark.timeout(15)
+async def test_scope_websocket_negotiates_levels_per_client(virtual_clock):
+    provider = FakeIqSource(
+        center_freq_hz=14_100_000,
+        sample_rate_hz=48_000,
+        tones=[(1500, -6)],
+    )
+    source = IqFftSource(provider, start_worker=False)
+    native = []
+    source.on_frame(native.append)
+    server = WebServer(None, WebConfig(host="127.0.0.1", port=0))
+    server.scope_hub.register("iq_fft", source)
+
+    async def receive(ws):
+        pending = asyncio.create_task(ws.receive())
+        try:
+            await await_until(
+                pending.done, description="scope WebSocket message delivery"
+            )
+            return pending.result()
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+    try:
+        server._server = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
+        url = f"http://127.0.0.1:{server.port}/api/v1/scope"
+        request = {
+            "type": "subscribe",
+            "sourceId": "iq_fft",
+            "receiver": None,
+            "view": {"startHz": 14_098_000, "endHz": 14_102_000},
+            "width": 64,
+            "maxFps": 20,
+        }
+        async with aiohttp.ClientSession() as client:
+            async with (
+                client.ws_connect(url) as legacy,
+                client.ws_connect(url) as extended,
+            ):
+                await legacy.send_json(request)
+                await extended.send_json(
+                    {
+                        **request,
+                        "features": ["ext", "unknown-future-feature"],
+                        "unknownSubscribeKey": {"ignored": True},
+                    }
+                )
+                for ws in (legacy, extended):
+                    message = await receive(ws)
+                    assert message.type is aiohttp.WSMsgType.TEXT, message
+                    assert message.json()["type"] == "granted", message.data
+
+                for seq in (1, 2):
+                    await virtual_clock.elapse(0.1)
+                    provider.pump(1)
+                    source.producer.process_pending()
+                    assert len(native) == seq
+                    old_message = await receive(legacy)
+                    new_message = await receive(extended)
+                    assert old_message.type is aiohttp.WSMsgType.BINARY, old_message
+                    assert new_message.type is aiohttp.WSMsgType.BINARY, new_message
+                    old_wire = old_message.data
+                    new_wire = new_message.data
+                    old_frame = REFERENCE_DECODE(old_wire)
+                    new_frame = REFERENCE_DECODE(new_wire)
+                    assert old_wire[2] == 0x02
+                    assert new_wire[2] == 0x0A
+                    assert "levels" not in old_frame
+                    assert native[-1].level_max == 160
+                    assert new_frame["levels"] == {
+                        "level_max": 160,
+                        "db_floor": pytest.approx(native[-1].db_floor),
+                        "db_per_step": pytest.approx(native[-1].db_per_pixel),
+                    }
+                    assert new_frame["seq"] == seq
+                    assert new_frame["source"] == new_frame["source_id"] == "iq_fft"
+                    assert new_frame["width"] == 64
+                    assert new_frame["pixels"] is not None
+                    assert len(new_frame["pixels"]) == 64
+                    assert any(new_frame["pixels"])
+                    assert old_frame == {
+                        key: value
+                        for key, value in new_frame.items()
+                        if key != "levels"
+                    }
+                    assert len(old_wire) == 56 + len("iq_fft") + 64
+                    assert old_wire == encode_scope_frame_v2(
+                        replace(decode_scope_frame_v2(new_wire), levels=None)
+                    )
+    finally:
+        await server.stop()
+    assert not provider.is_open
+    assert not source.active
 
 
 @pytest.mark.parametrize("kind", ["iq_fft", "upper", "lower", "both"])
