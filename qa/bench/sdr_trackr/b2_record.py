@@ -46,8 +46,8 @@ def main():
     result = {'status': 'dry-run', **plan}
     if a.dry_run:
         print(json.dumps(result, indent=2)); receipt.append(a.receipt, result); return
-    device = None; stream = c.c_void_p(); active = False
-    count = overflow = size = 0; digest = hashlib.sha256()
+    device = None; stream = None; active = False
+    count = overflow = timeouts = size = 0; digest = hashlib.sha256()
     result = {'status': 'error', **plan}
     try:
         root = Path.home() / 'rigplane-sdr-test/RigPlane Pro TEST ONLY.app/Contents/Resources'
@@ -69,9 +69,11 @@ def main():
         check(fn('setGainMode', i, [v,i,z,c.c_bool])(device,1,0,a.gain_mode == 'auto'), 'set gain mode')
         if a.gain is not None: check(fn('setGain', i, [v,i,z,d])(device,1,0,a.gain), 'set gain')
         ch = (z * 1)(0)
-        check(fn('setupStream', i, [v,c.POINTER(v),i,c.c_char_p,c.POINTER(z),z,c.POINTER(Kwargs)])(
-            device,c.byref(stream),1,b'CF32',ch,1,None), 'setup stream')
-        if not stream.value: raise RuntimeError('setupStream returned a null stream')
+        stream = fn('setupStream', v, [v,i,c.c_char_p,c.POINTER(z),z,c.POINTER(Kwargs)])(
+            device,1,b'CF32',ch,1,None)
+        if not stream:
+            error = fn('lastError', c.c_char_p, [])()
+            raise RuntimeError('setup stream: ' + (error.decode('utf-8', errors='replace') if error else 'unknown Soapy error'))
         check(fn('activateStream', i, [v,v,i,c.c_longlong,z])(device,stream,0,0,0), 'activate stream'); active = True
         result['start_time'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         target = int(a.seconds * a.rate); block = max(1, int(a.rate * .02)); buf = (c.c_float * (block * 2))()
@@ -80,6 +82,8 @@ def main():
         with output.open('wb') as iq_file:
             while count < target:
                 n = read(device,stream,buffers,min(block,target-count),c.byref(flags),c.byref(when),1000000)
+                if n == -1:
+                    timeouts += 1; print(f'RX timeout: {timeouts}', flush=True); continue
                 if n == -4:
                     overflow += 1; print(f'RX overflow: {overflow}', flush=True); continue
                 if n <= 0: raise RuntimeError(f'readStream failed: {n}')
@@ -89,11 +93,11 @@ def main():
     except BaseException as e:
         result['error'] = str(e); raise
     finally:
-        if device and stream.value:
+        if device and stream:
             if active: fn('deactivateStream', i, [v,v,i,c.c_longlong])(device,stream,0,0)
             fn('closeStream', i, [v,v])(device,stream)
         if device: fn('unmake', i, [v])(device)
-        result.update(sample_count=count, overflow_count=overflow, bytes=size, sha256=digest.hexdigest())
+        result.update(sample_count=count, overflow_count=overflow, timeout_count=timeouts, bytes=size, sha256=digest.hexdigest())
         Path(a.metadata).write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
         receipt.append(a.receipt, result)
     print(json.dumps(result, indent=2))
