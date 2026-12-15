@@ -266,10 +266,12 @@ class RigctldClientObservationAdapter:
     async def read_freq_mode_controls(self) -> tuple[Observation, ...]:
         observations = [await self.read_freq(), *(await self.read_mode())]
         observations.extend(
-            await self._optional_controls((
-                (_RF_GAIN, "l RF", self.read_rf_gain),
-                (_AF_LEVEL, "l AF", self.read_af_level),
-            ))
+            await self._optional_controls(
+                (
+                    (_RF_GAIN, "l RF", self.read_rf_gain),
+                    (_AF_LEVEL, "l AF", self.read_af_level),
+                )
+            )
         )
         return tuple(observations)
 
@@ -363,14 +365,16 @@ class RigctldClientObservationAdapter:
         )
 
     async def read_slow_controls(self) -> tuple[Observation, ...]:
-        return await self._optional_controls((
-            (_RF_GAIN, "l RF", self.read_rf_gain),
-            (_AF_LEVEL, "l AF", self.read_af_level),
-            (_PREAMP, "l PREAMP", self.read_preamp),
-            (_ATT, "l ATT", self.read_attenuator),
-            (_NB, "u NB", self.read_nb),
-            (_NR, "u NR", self.read_nr),
-        ))
+        return await self._optional_controls(
+            (
+                (_RF_GAIN, "l RF", self.read_rf_gain),
+                (_AF_LEVEL, "l AF", self.read_af_level),
+                (_PREAMP, "l PREAMP", self.read_preamp),
+                (_ATT, "l ATT", self.read_attenuator),
+                (_NB, "u NB", self.read_nb),
+                (_NR, "u NR", self.read_nr),
+            )
+        )
 
     async def _optional_controls(
         self,

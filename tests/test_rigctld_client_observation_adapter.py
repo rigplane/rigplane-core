@@ -93,7 +93,9 @@ async def test_optional_rigctld_refusals_preserve_frequency_and_diagnostics(
             second = await adapter.read_freq_mode_controls()
             for batch in (first, second):
                 assert [observation.value for observation in batch] == [
-                    14_074_000, "USB", 2400
+                    14_074_000,
+                    "USB",
+                    2400,
                 ]
             assert server.commands_seen.count("l RF") == 1
             assert server.commands_seen.count("l AF") == 1
@@ -122,7 +124,10 @@ async def test_optional_rigctld_controls_remain_available_when_supported() -> No
                 radio, clock=_clock
             ).read_freq_mode_controls()
             assert [item.value for item in observations] == [
-                14_074_000, "USB", 2400, pytest.approx(128 / 255),
+                14_074_000,
+                "USB",
+                2400,
+                pytest.approx(128 / 255),
                 pytest.approx(76 / 255),
             ]
         finally:
@@ -164,7 +169,10 @@ async def test_slow_refusals_are_isolated_and_retried_after_backoff() -> None:
             adapter = RigctldClientObservationAdapter(radio, clock=lambda: now[0])
             first = await adapter.read_slow_controls()
             assert {item.path.name for item in first} == {
-                "rf_gain", "af_level", "att", "nr"
+                "rf_gain",
+                "af_level",
+                "att",
+                "nr",
             }
             await adapter.read_slow_controls()
             assert server.commands_seen.count("l PREAMP") == 1
@@ -173,7 +181,12 @@ async def test_slow_refusals_are_isolated_and_retried_after_backoff() -> None:
             now[0] += 1000
             recovered = await adapter.read_slow_controls()
             assert {item.path.name for item in recovered} == {
-                "rf_gain", "af_level", "preamp", "att", "nb", "nr"
+                "rf_gain",
+                "af_level",
+                "preamp",
+                "att",
+                "nb",
+                "nr",
             }
             scheduler = getattr(radio, "_acquisition_scheduler")
             assert scheduler.diagnostics()["readRefusals"] == {}
