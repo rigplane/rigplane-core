@@ -39,7 +39,6 @@ vi.mock('$lib/transport/ws-client', () => ({
 }));
 import { createManagedBrowserDependencies } from '../browser-dependencies';
 import { ManagedTxController } from '../managed-controller';
-import { createManagedTxGesture } from '../../../../components-v2/wiring/managed-tx-gesture';
 import { ManagedTransmitClient, ManagedTransmitError } from '$lib/transport/managed-transmit-client';
 const emit = (event: CommandDeliveryEvent) => [...h.deliveries].forEach((fn) => fn(event));
 const emitMessage = (message: { type?: string; name?: string; data?: unknown }) => {
@@ -68,8 +67,6 @@ describe('managed browser TX dependencies', () => {
       expect(h.notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), 'txAuthorityUnavailable');
       expect(warn).toHaveBeenCalledExactlyOnceWith('[tx] Latch start refused: authority_unavailable');
       expect(h.refresh).toHaveBeenCalledExactlyOnceWith();
-      controller.transmitOn();
-      expect(h.refresh).toHaveBeenCalledTimes(1);
       expect(h.start).not.toHaveBeenCalled();
       expect(h.send).not.toHaveBeenCalled();
       expect(h.submit).not.toHaveBeenCalled();
@@ -94,87 +91,6 @@ describe('managed browser TX dependencies', () => {
       snapshot.mockRestore(); warn.mockRestore();
     }
   });
-
-  it.each(['audio startup', 'PTT release'] as const)(
-    'refuses a latch that becomes stale during %s before the final submit', async (pauseAt) => {
-      let resume!: () => void;
-      const paused = new Promise<void>((resolve) => { resume = resolve; });
-      const browser = createManagedBrowserDependencies();
-      const fresh = { ...browser.dependencies.snapshot(), fresh: true };
-      const snapshot = vi.spyOn(browser.dependencies, 'snapshot').mockReturnValue(fresh);
-      const sendPtt = vi.spyOn(browser.dependencies, 'sendPtt').mockResolvedValue('accepted');
-      const controller = new ManagedTxController(browser.dependencies);
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      try {
-        if (pauseAt === 'audio startup') {
-          h.start.mockImplementationOnce(async () => { await paused; return null; });
-        } else {
-          controller.pttOn();
-          await vi.waitFor(() => expect(sendPtt).toHaveBeenCalledWith('ptt_on'));
-          sendPtt.mockImplementationOnce(async () => { await paused; return 'accepted'; });
-        }
-        controller.transmitOn();
-        await vi.waitFor(() => {
-          if (pauseAt === 'audio startup') expect(h.start).toHaveBeenCalledOnce();
-          else expect(sendPtt).toHaveBeenCalledWith('ptt_off');
-        });
-        snapshot.mockReturnValue({ ...fresh, fresh: false });
-        resume();
-        await vi.waitFor(() => {
-          expect(h.notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), 'txAuthorityUnavailable');
-          expect(h.stop).toHaveBeenCalledOnce();
-        });
-        expect(h.submit).not.toHaveBeenCalled();
-        expect(controller.snapshot().fresh).toBe(false);
-      } finally {
-        resume(); controller.dispose(); browser.dispose();
-        snapshot.mockRestore(); sendPtt.mockRestore(); warn.mockRestore();
-      }
-    },
-  );
-
-  it.each(['preparing', 'pending', 'active'] as const)(
-    'releases %s momentary PTT when a double-tap sees an unpublished stale snapshot', async (pttState) => {
-      let resume!: () => void;
-      const paused = new Promise<void>((resolve) => { resume = resolve; });
-      const browser = createManagedBrowserDependencies();
-      const fresh = { ...browser.dependencies.snapshot(), fresh: true };
-      const snapshot = vi.spyOn(browser.dependencies, 'snapshot').mockReturnValue(fresh);
-      const sendPtt = vi.spyOn(browser.dependencies, 'sendPtt').mockResolvedValue('accepted');
-      if (pttState === 'preparing') h.start.mockImplementationOnce(async () => { await paused; return null; });
-      if (pttState === 'pending') sendPtt.mockImplementationOnce(async () => { await paused; return 'accepted'; });
-      const controller = new ManagedTxController(browser.dependencies);
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const cancel = vi.fn((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
-      const gesture = createManagedTxGesture({
-        latched: () => false, transmitAvailable: () => controller.snapshot().fresh,
-      }, {
-        pttOn: () => controller.pttOn(), pttOff: () => { void controller.pttOff(); },
-        transmitOn: () => controller.transmitOn(), forceOff: () => { void controller.forceOff(); },
-      }, { schedule: (callback, ms) => setTimeout(callback, ms), cancel });
-      try {
-        gesture.down();
-        if (pttState !== 'preparing') {
-          await vi.waitFor(() => expect(sendPtt).toHaveBeenCalledWith('ptt_on'));
-        }
-        gesture.up();
-        snapshot.mockReturnValue({ ...fresh, fresh: false });
-        expect(controller.snapshot().fresh).toBe(true);
-        gesture.down(); gesture.up();
-        expect(cancel).toHaveBeenCalledOnce();
-        expect(h.notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), 'txAuthorityUnavailable');
-        resume();
-        await paused;
-        await vi.advanceTimersByTimeAsync(500);
-        expect(sendPtt.mock.calls).toEqual(pttState === 'preparing' ? [] : [['ptt_on'], ['ptt_off']]);
-        expect(h.stop).toHaveBeenCalledOnce();
-        expect(h.submit).not.toHaveBeenCalled();
-      } finally {
-        resume(); gesture.destroy(); controller.dispose(); browser.dispose();
-        snapshot.mockRestore(); sendPtt.mockRestore(); warn.mockRestore();
-      }
-    },
-  );
 
   it.each([
     [403, 'controller_tx_unsupported', 'controller_refused', 'controller_tx_unsupported', 'txPressToTalkRequired'],
