@@ -46,6 +46,9 @@ def test_builtin_descriptor_parameters_and_defaults():
         "invert_spectrum": IqParameter("invert_spectrum", "boolean", False),
         "span_hz": IqParameter("span_hz", "integer", nullable=True, minimum=1),
         "extra_settings": IqParameter("extra_settings", "string_map", nullable=True),
+        "antenna": IqParameter("antenna", "string", nullable=True),
+        "agc": IqParameter("agc", "boolean", nullable=True),
+        "agc_setpoint_dbfs": IqParameter("agc_setpoint_dbfs", "number", nullable=True),
     }
     udp = {p.name: p for p in descriptors["xiegu_udp"].parameters}
     assert udp == {
