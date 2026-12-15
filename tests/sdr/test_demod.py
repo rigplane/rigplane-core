@@ -15,6 +15,7 @@ import pytest
 
 from rigplane.sdr.demod import AUDIO_RATE, MODES, Demodulator
 from rigplane.sdr.demod_core import DemodCore
+from rigplane.sdr.demod_tool import DemodMetrics, StageTiming
 from rigplane.sdr.iq_scope import _kaiser_lowpass
 from rigplane.sdr.types import IqBlock
 from rigplane.testing.timing import VirtualClock
@@ -49,9 +50,28 @@ def sinad(audio: np.ndarray, hz: float) -> float:
     basis = np.column_stack(
         (np.sin(2 * np.pi * hz * t), np.cos(2 * np.pi * hz * t), np.ones(len(t)))
     )
-    fit = basis @ np.linalg.lstsq(basis, audio, rcond=None)[0]
+    coefficients = np.linalg.lstsq(basis, audio, rcond=None)[0]
+    fit = basis @ coefficients
+    desired = basis[:, :2] @ coefficients[:2]
+    power = float(np.mean(desired**2))
+    if power <= 1e-24:
+        return float("-inf")
     noise = audio - fit
-    return float(10 * np.log10(np.mean(fit**2) / max(np.mean(noise**2), 1e-30)))
+    return float(10 * np.log10(power / max(np.mean(noise**2), 1e-30)))
+
+
+@pytest.mark.parametrize("offset", [0.0, 0.25, -0.25])
+def test_sinad_rejects_constant_audio(offset: float) -> None:
+    quality = sinad(np.full(AUDIO_RATE, offset), 1000)
+    assert quality == float("-inf")
+    assert quality <= 10
+    assert 100 * 10 ** (-quality / 20) >= 10
+
+
+def test_sinad_ignores_dc_offset() -> None:
+    t = np.arange(AUDIO_RATE) / AUDIO_RATE
+    audio = 0.2 * np.sin(2 * np.pi * 1000 * t) + 0.02 * np.cos(2 * np.pi * 2300 * t)
+    assert sinad(audio + 3, 1000) == pytest.approx(sinad(audio, 1000), abs=1e-8)
 
 
 def measure_quality(factory: Factory) -> dict[str, float]:
@@ -172,7 +192,11 @@ def test_arbitrary_blocks_and_lsb() -> None:
 
 
 def test_cli_wav_and_json(tmp_path: Path) -> None:
-    samples = np.ones(96_000 // 5, dtype="<c8")
+    t = np.arange(RATE // 5) / RATE
+    samples = np.asarray(
+        0.5 * (1 + 0.3 * np.cos(2 * np.pi * 1000 * t)) * np.exp(2j * np.pi * 7000 * t),
+        dtype="<c8",
+    )
     source = tmp_path / "signal.cf32"
     samples.tofile(source)
     wav = tmp_path / "signal.wav"
@@ -188,7 +212,7 @@ def test_cli_wav_and_json(tmp_path: Path) -> None:
             "--center",
             "10000000",
             "--offset",
-            "0",
+            "7000",
             "--mode",
             "AM",
             "--bandwidth",
@@ -200,17 +224,143 @@ def test_cli_wav_and_json(tmp_path: Path) -> None:
         text=True,
         check=True,
     )
-    metrics = json.loads(result.stdout)
-    assert metrics["signal_seconds"] == 0.105
-    assert set(metrics["cpu_seconds"]) == {"core", "modes"}
-    assert set(metrics["cpu_seconds_per_signal_second"]) == {
-        "core",
-        "modes",
-    }
+    metrics = DemodMetrics.from_json(result.stdout)
+    assert metrics.signal_seconds == 0.105
+    for seconds, ratio in (
+        (metrics.cpu_seconds.core, metrics.cpu_seconds_per_signal_second.core),
+        (metrics.cpu_seconds.modes, metrics.cpu_seconds_per_signal_second.modes),
+    ):
+        assert seconds >= 0
+        assert ratio == pytest.approx(seconds / metrics.signal_seconds)
     assert wav.read_bytes()[:4] == b"RIFF"
     with wave.open(str(wav)) as audio:
         assert audio.getframerate() == AUDIO_RATE
         assert audio.getnframes() == 5760
+        assert audio.getnchannels() == 1
+        assert audio.getsampwidth() == 2
+        pcm = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2") / 32767
+    assert_pcm_tone(pcm[1920:4800], 1000, 0.02)
+
+
+def assert_pcm_tone(audio: np.ndarray, hz: float, minimum: float) -> None:
+    spectrum = np.abs(np.fft.rfft((audio - np.mean(audio)) * np.hanning(len(audio))))
+    frequencies = np.fft.rfftfreq(len(audio), 1 / AUDIO_RATE)
+    assert abs(frequencies[np.argmax(spectrum)] - hz) <= AUDIO_RATE / len(audio)
+    assert tone_amplitude(audio, hz) > minimum
+
+
+@pytest.mark.parametrize("link", ["hard", "symbolic"])
+def test_cli_rejects_same_inode(tmp_path: Path, link: str) -> None:
+    source = tmp_path / "capture.cf32"
+    original = np.asarray([0.5 + 0.25j] * 1920, dtype="<c8").tobytes()
+    source.write_bytes(original)
+    output = tmp_path / "result.wav"
+    if link == "hard":
+        output.hardlink_to(source)
+    else:
+        output.symlink_to(source)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rigplane.sdr.demod_tool",
+            str(source),
+            str(output),
+            "--sample-rate",
+            str(RATE),
+            "--center",
+            "10000000",
+            "--offset",
+            "0",
+            "--mode",
+            "AM",
+            "--bandwidth",
+            "8000",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert source.read_bytes() == original
+    assert result.returncode != 0
+    assert "input and output must be different files" in result.stderr
+
+
+def test_cli_flush_preserves_final_cw_burst(tmp_path: Path) -> None:
+    t = np.arange(RATE // 5) / RATE
+    source = tmp_path / "burst.cf32"
+    np.asarray(0.2 * (t >= 0.19) * np.exp(2j * np.pi * 5400 * t), dtype="<c8").tofile(
+        source
+    )
+    output = tmp_path / "burst.wav"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rigplane.sdr.demod_tool",
+            str(source),
+            str(output),
+            "--sample-rate",
+            str(RATE),
+            "--center",
+            "10000000",
+            "--offset",
+            "5000",
+            "--mode",
+            "CW",
+            "--bandwidth",
+            "1200",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert DemodMetrics.from_json(result.stdout).signal_seconds == 0.2
+    with wave.open(str(output)) as audio:
+        pcm = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2") / 32767
+    tail = pcm[AUDIO_RATE // 5 :]
+    assert tail.size >= 960
+    assert_pcm_tone(tail, 1100, 0.01)
+
+
+def test_metrics_json_round_trip() -> None:
+    metrics = DemodMetrics(2.0, StageTiming(0.2, 0.4), StageTiming(0.1, 0.2))
+    assert DemodMetrics.from_json(metrics.to_json()) == metrics
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "[]",
+        "{}",
+        '{"signal_seconds": 1}',
+        *[
+            json.dumps(
+                {
+                    "signal_seconds": signal,
+                    "cpu_seconds": timing,
+                    "cpu_seconds_per_signal_second": ratio,
+                }
+            )
+            for signal, timing, ratio in [
+                (True, {"core": 0.1, "modes": 0.2}, {"core": 0.1, "modes": 0.2}),
+                ("1", {"core": 0.1, "modes": 0.2}, {"core": 0.1, "modes": 0.2}),
+                (1, {"core": 0.1}, {"core": 0.1, "modes": 0.2}),
+                (1, {"core": "0.1", "modes": 0.2}, {"core": 0.1, "modes": 0.2}),
+                (1, {"core": 0.1, "modes": 0.2}, {"core": 0.1}),
+                (1, {"core": 0.1, "modes": 0.2}, {"core": 0.1, "modes": False}),
+                (
+                    float("nan"),
+                    {"core": 0.1, "modes": 0.2},
+                    {"core": 0.1, "modes": 0.2},
+                ),
+            ]
+        ],
+    ],
+)
+def test_metrics_json_rejects_invalid_contract(payload: str) -> None:
+    with pytest.raises(ValueError):
+        DemodMetrics.from_json(payload)
 
 
 @pytest.mark.parametrize("rate", [48_000, 100_000, 2_000_000])
@@ -253,7 +403,10 @@ def test_flush_partial_frame_and_end_of_stream() -> None:
     assert not receiver.process(IqBlock(samples, 10_000_000, RATE, 0.0))
     frames = receiver.flush()
     assert len(frames) == 1 and frames[0].shape == (960,)
-    assert np.any(frames[0][:500]) and np.all(frames[0][500:] == 0)
+    assert np.any(frames[0][:500])
+    assert np.any(frames[0][500:600])
+    assert np.all(frames[0][900:] == 0)
+    assert receiver.input_samples == len(samples)
     assert receiver.flush() == []
     with pytest.raises(ValueError, match="flushed"):
         receiver.process(IqBlock(samples, 10_000_000, RATE, 0.0))
@@ -305,7 +458,9 @@ def test_fm_tone_rates_and_chunk_independence(
     _, split = receive(7919)
     np.testing.assert_allclose(split, reference, atol=2e-6, rtol=0)
     assert receiver.audio_rate_hz == AUDIO_RATE == MODES[mode].audio_rate_hz
-    assert len(reference) == AUDIO_RATE // 5
+    assert AUDIO_RATE // 5 < len(reference) <= AUDIO_RATE // 5 + 2 * 960
+    assert len(reference) % 960 == 0
+    assert receiver.input_samples == len(signal)
     audio = reference[4800:8640]
     spectrum = np.abs(np.fft.rfft(audio * np.hanning(len(audio))))
     dominant = np.fft.rfftfreq(len(audio), 1 / AUDIO_RATE)[np.argmax(spectrum)]
@@ -348,10 +503,22 @@ def test_fm_deemphasis_response(
 
 @pytest.mark.parametrize("mode", ["NFM", "WFM"])
 def test_cli_fm_modes(tmp_path: Path, mode: str) -> None:
+    rate = 2_000_000
+    t = np.arange(rate // 5) / rate
+    deviation = 40_000 if mode == "WFM" else 3000
     source = tmp_path / "signal.cf32"
-    np.ones(40_000, dtype="<c8").tofile(source)
+    np.asarray(
+        np.exp(
+            1j
+            * (
+                2 * np.pi * -350_000 * t
+                + deviation / 1000 * np.sin(2 * np.pi * 1000 * t)
+            )
+        ),
+        dtype="<c8",
+    ).tofile(source)
     wav = tmp_path / "signal.wav"
-    subprocess.run(
+    result = subprocess.run(
         [
             sys.executable,
             "-m",
@@ -363,7 +530,7 @@ def test_cli_fm_modes(tmp_path: Path, mode: str) -> None:
             "--center",
             "100000000",
             "--offset",
-            "0",
+            "-350000",
             "--mode",
             mode,
             "--bandwidth",
@@ -373,9 +540,15 @@ def test_cli_fm_modes(tmp_path: Path, mode: str) -> None:
         text=True,
         check=True,
     )
+    assert DemodMetrics.from_json(result.stdout).signal_seconds == 0.2
     with wave.open(str(wav)) as audio:
         assert audio.getframerate() == AUDIO_RATE
-        assert audio.getnframes() == 960
+        assert AUDIO_RATE // 5 < audio.getnframes() <= AUDIO_RATE // 5 + 2 * 960
+        assert audio.getnframes() % 960 == 0
+        assert audio.getnchannels() == 1
+        assert audio.getsampwidth() == 2
+        pcm = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2") / 32767
+    assert_pcm_tone(pcm[4800:8640], 1000, 0.05)
 
 
 @pytest.mark.parametrize("deemphasis_us", [-1, float("nan"), float("inf")])

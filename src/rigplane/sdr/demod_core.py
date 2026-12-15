@@ -57,16 +57,15 @@ class DemodCore:
             _translate(np, taps, 2 * math.pi * offset_hz / sample_rate_hz),
             first_factor,
         )
+        self.tail_input_samples = int(taps.size) - 1
         self._rotation = -2 * math.pi * offset_hz * first_factor / sample_rate_hz
-        self._second = (
-            None
-            if first_factor == self.factor
-            else _DecimStage(
-                np,
-                _kaiser_lowpass(np, sample_rate_hz / first_factor, passed, stop),
-                self.factor // first_factor,
+        self._second: _DecimStage | None = None
+        if first_factor != self.factor:
+            second_taps = _kaiser_lowpass(
+                np, sample_rate_hz / first_factor, passed, stop
             )
-        )
+            self.tail_input_samples += (int(second_taps.size) - 1) * first_factor
+            self._second = _DecimStage(np, second_taps, self.factor // first_factor)
 
     def process(self, samples: npt.NDArray[np.complex64]) -> npt.NDArray[np.complex64]:
         """Process one IQ block, preserving FIR history and oscillator phase."""

@@ -131,16 +131,17 @@ class Demodulator:
                 np, self._rate, edge * 0.85, min(edge * 1.15, self._rate * 0.49)
             )
         self._channel = _DecimStage(np, taps, 1)
-        self._audio_filter = (
-            _DecimStage(
-                np,
-                _kaiser_lowpass(
-                    np, self._rate, spec.audio_passband_hz, spec.audio_stopband_hz
-                ),
-                1,
+        tail_samples = int(taps.size) - 1
+        self._audio_filter: _DecimStage | None = None
+        if spec.audio_passband_hz:
+            audio_taps = _kaiser_lowpass(
+                np, self._rate, spec.audio_passband_hz, spec.audio_stopband_hz
             )
-            if spec.audio_passband_hz
-            else None
+            self._audio_filter = _DecimStage(np, audio_taps, 1)
+            tail_samples += int(audio_taps.size) - 1
+        self._drain_input_samples = (
+            self._core.tail_input_samples
+            + (tail_samples + math.ceil(self._resample_step)) * self._core.factor
         )
         self._deemphasis_alpha = (
             math.exp(-1 / (self.audio_rate_hz * deemphasis_us * 1e-6))
@@ -194,8 +195,11 @@ class Demodulator:
         if self._finished:
             raise ValueError("demodulator has been flushed")
         self.input_samples += block.samples.size
+        return self._process_samples(block.samples)
+
+    def _process_samples(self, samples: np.ndarray) -> list[np.ndarray]:
         start = time.process_time()
-        baseband = self._core.process(block.samples)
+        baseband = self._core.process(samples)
         self.cpu_seconds["core"] += time.process_time() - start
         start = time.process_time()
         filtered, _ = self._channel.process(baseband)
@@ -207,14 +211,17 @@ class Demodulator:
         return frames
 
     def flush(self) -> list[np.ndarray]:
-        """Emit the last partial audio frame, padded with zeros; finish the stream."""
+        """Drain the FIR pipeline and pad the final frame; finish the stream."""
         if self._finished:
             return []
         self._finished = True
-        if not self._audio_pending.size:
+        if not self.input_samples:
             return []
+        frames = self._process_samples(
+            np.zeros(self._drain_input_samples, dtype=np.complex64)
+        )
         start = time.process_time()
-        frames = self._frames(partial=True)
+        frames.extend(self._frames(partial=True))
         self.cpu_seconds["modes"] += time.process_time() - start
         return frames
 
