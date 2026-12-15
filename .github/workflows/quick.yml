@@ -669,7 +669,7 @@ jobs:
         # would fail collection on a clean runner before this contract runs.
         run: >-
           uv run --no-project --with pytest --with 'pyyaml>=6'
-          pytest --noconftest tests/test_workflow_hidden_artifacts.py tests/test_shadow_mapped_tests.py
+          pytest --noconftest tests/test_workflow_hidden_artifacts.py tests/test_shadow_mapped_tests.py tests/test_workflow_mypy_version.py
 
       - name: Doc link gate contract tests
         if: needs.classify.outputs.ci == 'true'
