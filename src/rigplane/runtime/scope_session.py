@@ -27,7 +27,7 @@ ScopeValue: TypeAlias = bool | int | ScopeFixedEdge
 # MOR-5640: why the panorama is hidden though it is demanded. ``scope_off``
 # is the radio's panel scope (0x27 0x10) reading OFF, ``output_off`` the
 # waveform output (0x27 0x11) reading OFF. ``silent`` covers stopped frames
-# (MOR-3690) or recovery without non-zero pixels before its deadline.
+# (MOR-3690) or recovery without a frame before its deadline.
 ScopeHiddenCause: TypeAlias = Literal["scope_off", "output_off", "silent"]
 
 
@@ -525,15 +525,12 @@ class ScopeSession:
         # observation that settles the request (MOR-4532, Change C).
         self._settling.discard((frame.receiver, "span"))
         self._last_frame_at = self._clock()
+        if self._recovery_at is not None and self._last_frame_at > self._recovery_at:
+            self._recovery_at = self._recovery_deadline = None
         self._out_of_range = frame.out_of_range
         if frame.pixels:
-            # MOR-5640: blank frames keep arriving on the LAN Icoms while
-            # the radio sits in its menu — remember whether the newest
-            # pixel-bearing frame was one of them. An empty payload is not
-            # blank evidence and leaves the verdict alone.
+            # MOR-5640: retain the newest pixel-bearing frame's diagnostics.
             self._last_frames_all_zero = not any(frame.pixels)
-            if not self._last_frames_all_zero:
-                self._recovery_at = self._recovery_deadline = None
 
     def on_civ_activity(self, previous: float | None, now: float) -> None:
         if (
@@ -585,9 +582,10 @@ class ScopeSession:
             self._enabled_at = now
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         demanded = any(d.active for d in self._demands.values())
-        if demanded and (
-            self._recovery_at is not None
-            or (self._recovery_deadline is not None and now < self._recovery_deadline)
+        if (
+            demanded
+            and self._recovery_at is not None
+            and (self._recovery_deadline is None or now < self._recovery_deadline)
         ):
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         if self._unverified_writes == 1:
@@ -961,12 +959,16 @@ class ScopeSession:
                     self._unverified_writes = 0
             force_enable = (
                 self._recovery_at is not None
+                and self._recovery_deadline is None
                 and panel
                 and output
                 and self._clock() - self._recovery_at >= SCOPE_RECOVERY_SILENCE_SECONDS
             )
-            if self._recovery_at is not None and (force_enable or self._reread_pending):
-                self._recovery_at = None
+            if (
+                self._recovery_at is not None
+                and self._recovery_deadline is None
+                and (force_enable or self._reread_pending)
+            ):
                 self._recovery_deadline = (
                     self._clock() + SCOPE_RECOVERY_FRAME_WAIT_SECONDS
                 )

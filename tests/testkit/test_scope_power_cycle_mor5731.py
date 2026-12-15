@@ -18,6 +18,7 @@ from rigplane.runtime.scope_session import (
     ScopeSession,
     ScopeState,
 )
+from rigplane.scope import ScopeFrame
 from rigplane.scope.models import FollowView, ScopeDemand, Subscription
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.protocol import (
@@ -262,7 +263,6 @@ class _RetainedFlagsScopeRadio(ScopeControlSimulator):
         self.commands.append(payload)
         answer = super()._dispatch_scope(payload, from_addr)
         if payload == b"\x11\x01":
-            self.blank = False
             self.stopped = False
         return answer
 
@@ -333,7 +333,7 @@ async def _retained_flags_session(
     ids=[p[0] for p in _PROFILES],
 )
 @pytest.mark.parametrize("frame_state", ["live", "blank", "stopped"])
-async def test_retained_on_flags_recover_only_without_nonzero_frames(
+async def test_retained_on_flags_recover_only_without_frame_arrival(
     model: str,
     address: int,
     frame_state: str,
@@ -348,8 +348,8 @@ async def test_retained_on_flags_recover_only_without_nonzero_frames(
     caplog.clear()
     epoch = radio._state_store.provider_generation
     virtual_clock.advance(SCOPE_RECOVERY_SILENCE_SECONDS + 1)
-    needs_enable = frame_state != "live"
-    sim.cycle(blank=needs_enable, stopped=frame_state == "stopped")
+    needs_enable = frame_state == "stopped"
+    sim.cycle(blank=frame_state != "live", stopped=needs_enable)
     await radio._civ_runtime._route_civ_frame(
         parse_civ_frame(sim._civ_nak(0xE0, address)), generation=radio._civ_epoch
     )
@@ -365,7 +365,9 @@ async def test_retained_on_flags_recover_only_without_nonzero_frames(
 
     await sim.deliver_frames(radio)
     if frame_state != "stopped":
-        assert session.hidden_diagnostics().last_frames_all_zero is needs_enable
+        assert session.hidden_diagnostics().last_frames_all_zero is (
+            frame_state == "blank"
+        )
     await sim.flow_for(radio, virtual_clock, SCOPE_RECOVERY_SILENCE_SECONDS + 1)
     await session.reconcile()
     if needs_enable:
@@ -378,8 +380,9 @@ async def test_retained_on_flags_recover_only_without_nonzero_frames(
         assert "scope_on=True output_on=True" in caplog.text
         assert "desired_scope_on=True desired_output_on=True" in caplog.text
         assert " at=" in caplog.text
+        virtual_clock.advance(0.05)
         await sim.deliver_frames(radio)
-        assert session.hidden_diagnostics().last_frames_all_zero is False
+        assert session.hidden_diagnostics().last_frames_all_zero is True
     else:
         assert sim.commands == [b"\x10", b"\x11"]
 
@@ -390,6 +393,86 @@ async def test_retained_on_flags_recover_only_without_nonzero_frames(
         assert session.health(civ_flowing=True).hidden is False
     assert sim.commands == before
     assert session._desired[0, "scope_on"] is True
+    assert session._recovery_at is session._recovery_deadline is None
+    assert "event=scope_guard_refused" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("model", "address"),
+    [(p[0], p[1]) for p in _PROFILES],
+    ids=[p[0] for p in _PROFILES],
+)
+async def test_all_zero_frames_keep_flowing_through_notified_civ_gap(
+    model: str,
+    address: int,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="rigplane.runtime.scope_session")
+    sim, radio, session = await _retained_flags_session(
+        model, address, virtual_clock, monkeypatch
+    )
+    sim.blank = True
+    gap_started = virtual_clock()
+    for _ in range(int((SCOPE_RECOVERY_SILENCE_SECONDS + 1) * 20)):
+        virtual_clock.advance(0.05)
+        await sim.deliver_frames(radio)
+        assert session.health(civ_flowing=True).hidden is False
+
+    session.on_civ_activity(gap_started, virtual_clock())
+    assert session._recovery_at == virtual_clock()
+    assert session.health(civ_flowing=True).hidden is None
+    await session.reconcile()
+    assert sim.commands == [b"\x10", b"\x11"]
+    for _ in range(
+        int(
+            (SCOPE_RECOVERY_SILENCE_SECONDS + SCOPE_RECOVERY_FRAME_WAIT_SECONDS + 1)
+            * 20
+        )
+    ):
+        virtual_clock.advance(0.05)
+        await sim.deliver_frames(radio)
+        await session.reconcile()
+        assert session.health(civ_flowing=True).hidden is False
+        assert session.hidden_diagnostics().last_frames_all_zero is True
+        assert sim.commands == [b"\x10", b"\x11"]
+    assert session._recovery_at is session._recovery_deadline is None
+    assert "event=scope_guard_refused" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("model", "address"),
+    [(p[0], p[1]) for p in _PROFILES],
+    ids=[p[0] for p in _PROFILES],
+)
+@pytest.mark.parametrize("pixels", [b"", bytes(475), b"\x01"])
+async def test_recovery_requires_frame_arrival_after_start(
+    model: str,
+    address: int,
+    pixels: bytes,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sim, radio, session = await _retained_flags_session(
+        model, address, virtual_clock, monkeypatch
+    )
+    virtual_clock.advance(SCOPE_RECOVERY_SILENCE_SECONDS + 1)
+    await sim.deliver_reply(radio)
+    await session.reconcile()
+    started = virtual_clock()
+    frame = ScopeFrame(0, 1, 14_000_000, 14_350_000, pixels, False)
+    session.on_frame(frame)
+    assert session._recovery_at == started
+    assert session.health(civ_flowing=True).hidden is None
+    virtual_clock.advance(0.05)
+    session.on_frame(frame)
+    assert session._last_frame_at == virtual_clock()
+    assert session._recovery_at is session._recovery_deadline is None
+    assert session.health(civ_flowing=True).hidden is False
+    await sim.flow_for(radio, virtual_clock, SCOPE_RECOVERY_SILENCE_SECONDS + 1)
+    await session.reconcile()
+    assert sim.commands == [b"\x10", b"\x11"]
 
 
 @pytest.mark.parametrize(
@@ -409,23 +492,32 @@ async def test_recovery_wait_is_bounded_and_does_not_keep_writing(
         model, address, virtual_clock, monkeypatch
     )
     virtual_clock.advance(SCOPE_RECOVERY_SILENCE_SECONDS + 1)
-    sim.cycle(blank=True)
-    await sim.deliver_frames(radio)
+    sim.cycle(blank=True, stopped=True)
+    await sim.deliver_reply(radio)
     await session.reconcile()
     await sim.flow_for(radio, virtual_clock, SCOPE_RECOVERY_SILENCE_SECONDS + 1)
     await session.reconcile()
     before = list(sim.commands)
     assert before == [b"\x10", b"\x11", b"\x10\x01", b"\x11\x01"]
-    # An ACK is insufficient: this radio continues to produce only zeros.
-    sim.blank = True
+    sim.stopped = True
     await sim.flow_for(radio, virtual_clock, SCOPE_RECOVERY_FRAME_WAIT_SECONDS - 1)
     assert session.health(civ_flowing=True).hidden is None
+    assert "event=scope_guard_refused" not in caplog.text
     await sim.flow_for(radio, virtual_clock, 2)
     fact = session.health(civ_flowing=True)
     assert fact.hidden is True and fact.cause == "silent"
     assert session.menu_guard_active()
-    assert "event=scope_guard_refused" in caplog.text
-    assert "cause=silent" in caplog.text
+    guard_events = [
+        record
+        for record in caplog.records
+        if "event=scope_guard_refused" in record.getMessage()
+    ]
+    assert len(guard_events) == 1
+    assert guard_events[0].levelname == "INFO"
+    event = guard_events[0].getMessage()
+    assert "cause=silent" in event
+    assert "scope_on=True output_on=True" in event
+    assert "desired_scope_on=True desired_output_on=True" in event
     for _ in range(3):
         virtual_clock.advance(1)
         await sim.deliver_frames(radio)
@@ -433,10 +525,42 @@ async def test_recovery_wait_is_bounded_and_does_not_keep_writing(
         assert session.health(civ_flowing=True).hidden is True
     assert sim.commands == before
 
-    sim.blank = False
+    sim.stopped = False
     await sim.deliver_frames(radio)
+    assert session.hidden_diagnostics().last_frames_all_zero is True
     assert session.health(civ_flowing=True).hidden is False
     assert not session.menu_guard_active()
+
+
+@pytest.mark.parametrize(
+    ("model", "address"),
+    [(p[0], p[1]) for p in _PROFILES],
+    ids=[p[0] for p in _PROFILES],
+)
+async def test_front_panel_stall_without_civ_gap_is_silent_without_write(
+    model: str,
+    address: int,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="rigplane.runtime.scope_session")
+    sim, radio, session = await _retained_flags_session(
+        model, address, virtual_clock, monkeypatch
+    )
+    sim.cycle(blank=True, stopped=True)
+    await sim.flow_for(radio, virtual_clock, SCOPE_RECOVERY_SILENCE_SECONDS + 1)
+    fact = session.health(civ_flowing=True)
+    assert fact.hidden is True and fact.cause == "silent"
+    assert session.menu_guard_active()
+    assert session._recovery_at is session._recovery_deadline is None
+    assert "event=scope_guard_refused" in caplog.text
+    assert "cause=silent" in caplog.text
+    for _ in range(3):
+        await sim.flow_for(radio, virtual_clock, 1)
+        await session.reconcile()
+        assert session.health(civ_flowing=True).hidden is True
+    assert sim.commands == []
 
 
 @pytest.mark.parametrize(
