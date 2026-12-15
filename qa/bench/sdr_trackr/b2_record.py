@@ -18,6 +18,51 @@ class Kwargs(c.Structure):
                 ('vals', c.POINTER(c.c_char_p))]
 
 
+def open_rx(rate, freq, gain_mode, gain, soapy_lib, state):
+    """Open the same RX stream for recording and continuous measurements.
+
+    State is updated as resources are acquired so callers can always close it.
+    """
+    root = Path.home() / 'rigplane-sdr-test/RigPlane Pro TEST ONLY.app/Contents/Resources'
+    libs = glob.glob(str(root / '**/libSoapySDR.0.9.dylib'), recursive=True)
+    path = soapy_lib or (libs[0] if len(libs) == 1 else None)
+    if not path: raise RuntimeError('Supply --soapy-lib; bundled library was not uniquely located')
+    modules = glob.glob(str(root / '**/lib*SDRplay*.so'), recursive=True) + glob.glob(str(root / '**/lib*sdrplay*.so'), recursive=True)
+    if modules: os.environ.setdefault('SOAPY_SDR_PLUGIN_PATH', os.path.dirname(modules[0]))
+    lib = c.CDLL(path, mode=c.RTLD_GLOBAL)
+    def fn(name, ret, args):
+        f = getattr(lib, 'SoapySDRDevice_' + name); f.restype = ret; f.argtypes = args; return f
+    state['fn'] = fn
+    v, i, z, d = c.c_void_p, c.c_int, c.c_size_t, c.c_double
+    device = fn('makeStrArgs', v, [c.c_char_p])(b'driver=sdrplay')
+    if not device: raise RuntimeError('Unable to open SDRplay')
+    state['device'] = device
+    def check(code, action):
+        if code != 0: raise RuntimeError(f'{action}: Soapy error {code}')
+    check(fn('setSampleRate', i, [v,i,z,d])(device,1,0,rate), 'set rate')
+    check(fn('setFrequency', i, [v,i,z,d,c.POINTER(Kwargs)])(device,1,0,freq,None), 'set frequency')
+    check(fn('setGainMode', i, [v,i,z,c.c_bool])(device,1,0,gain_mode == 'auto'), 'set gain mode')
+    if gain is not None: check(fn('setGain', i, [v,i,z,d])(device,1,0,gain), 'set gain')
+    ch = (z * 1)(0)
+    stream = fn('setupStream', v, [v,i,c.c_char_p,c.POINTER(z),z,c.POINTER(Kwargs)])(
+        device,1,b'CF32',ch,1,None)
+    if not stream:
+        error = fn('lastError', c.c_char_p, [])()
+        raise RuntimeError('setup stream: ' + (error.decode('utf-8', errors='replace') if error else 'unknown Soapy error'))
+    state['stream'] = stream
+    check(fn('activateStream', i, [v,v,i,c.c_longlong,z])(device,stream,0,0,0), 'activate stream')
+    state['active'] = True
+    return fn, device, stream
+
+
+def close_rx(state):
+    fn = state.get('fn'); device = state.get('device'); stream = state.get('stream')
+    if device and stream:
+        if state.get('active'): fn('deactivateStream', c.c_int, [c.c_void_p,c.c_void_p,c.c_int,c.c_longlong])(device,stream,0,0)
+        fn('closeStream', c.c_int, [c.c_void_p,c.c_void_p])(device,stream)
+    if device: fn('unmake', c.c_int, [c.c_void_p])(device)
+
+
 def main():
     p = argparse.ArgumentParser(description='Stream CF32 RX samples to an output directory')
     p.add_argument('--seconds', type=float, required=True); p.add_argument('--rate', type=float, required=True)
@@ -46,35 +91,12 @@ def main():
     result = {'status': 'dry-run', **plan}
     if a.dry_run:
         print(json.dumps(result, indent=2)); receipt.append(a.receipt, result); return
-    device = None; stream = None; active = False
+    state = {}
     count = overflow = timeouts = size = 0; digest = hashlib.sha256()
     result = {'status': 'error', **plan}
     try:
-        root = Path.home() / 'rigplane-sdr-test/RigPlane Pro TEST ONLY.app/Contents/Resources'
-        libs = glob.glob(str(root / '**/libSoapySDR.0.9.dylib'), recursive=True)
-        path = a.soapy_lib or (libs[0] if len(libs) == 1 else None)
-        if not path: raise RuntimeError('Supply --soapy-lib; bundled library was not uniquely located')
-        modules = glob.glob(str(root / '**/lib*SDRplay*.so'), recursive=True) + glob.glob(str(root / '**/lib*sdrplay*.so'), recursive=True)
-        if modules: os.environ.setdefault('SOAPY_SDR_PLUGIN_PATH', os.path.dirname(modules[0]))
-        lib = c.CDLL(path, mode=c.RTLD_GLOBAL)
-        def fn(name, ret, args):
-            f = getattr(lib, 'SoapySDRDevice_' + name); f.restype = ret; f.argtypes = args; return f
-        v, i, z, d = c.c_void_p, c.c_int, c.c_size_t, c.c_double
-        device = fn('makeStrArgs', v, [c.c_char_p])(b'driver=sdrplay')
-        if not device: raise RuntimeError('Unable to open SDRplay')
-        def check(code, action):
-            if code != 0: raise RuntimeError(f'{action}: Soapy error {code}')
-        check(fn('setSampleRate', i, [v,i,z,d])(device,1,0,a.rate), 'set rate')
-        check(fn('setFrequency', i, [v,i,z,d,c.POINTER(Kwargs)])(device,1,0,a.freq,None), 'set frequency')
-        check(fn('setGainMode', i, [v,i,z,c.c_bool])(device,1,0,a.gain_mode == 'auto'), 'set gain mode')
-        if a.gain is not None: check(fn('setGain', i, [v,i,z,d])(device,1,0,a.gain), 'set gain')
-        ch = (z * 1)(0)
-        stream = fn('setupStream', v, [v,i,c.c_char_p,c.POINTER(z),z,c.POINTER(Kwargs)])(
-            device,1,b'CF32',ch,1,None)
-        if not stream:
-            error = fn('lastError', c.c_char_p, [])()
-            raise RuntimeError('setup stream: ' + (error.decode('utf-8', errors='replace') if error else 'unknown Soapy error'))
-        check(fn('activateStream', i, [v,v,i,c.c_longlong,z])(device,stream,0,0,0), 'activate stream'); active = True
+        fn, device, stream = open_rx(a.rate, a.freq, a.gain_mode, a.gain, a.soapy_lib, state)
+        v, i, z = c.c_void_p, c.c_int, c.c_size_t
         result['start_time'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         target = int(a.seconds * a.rate); block = max(1, int(a.rate * .02)); buf = (c.c_float * (block * 2))()
         buffers = (v * 1)(c.cast(buf, v)); flags = i(); when = c.c_longlong()
@@ -93,10 +115,7 @@ def main():
     except BaseException as e:
         result['error'] = str(e); raise
     finally:
-        if device and stream:
-            if active: fn('deactivateStream', i, [v,v,i,c.c_longlong])(device,stream,0,0)
-            fn('closeStream', i, [v,v])(device,stream)
-        if device: fn('unmake', i, [v])(device)
+        close_rx(state)
         result.update(sample_count=count, overflow_count=overflow, timeout_count=timeouts, bytes=size, sha256=digest.hexdigest())
         Path(a.metadata).write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
         receipt.append(a.receipt, result)
