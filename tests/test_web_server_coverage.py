@@ -463,6 +463,11 @@ async def test_managed_tx_start_still_registers_reconnect_recovery_pass() -> Non
     post-soft-reconnect state refetch and scope re-enable.
     """
     radio = _ManagedTxStateNotifyRadio()
+
+    async def apply_enable(**kwargs: Any) -> None:
+        radio.get_scope_session_state.return_value = (True, True)
+
+    radio.enable_scope.side_effect = apply_enable
     radio.state_cache = MagicMock()
     radio.disconnect = AsyncMock()
     radio.connected = True
@@ -502,6 +507,7 @@ async def test_managed_tx_start_still_registers_reconnect_recovery_pass() -> Non
         await srv._radio_scope_session.set_output(True)
         radio.enable_scope.reset_mock()
         await radio._fetch_initial_state()
+        radio.get_scope_session_state.return_value = (True, False)
         radio._reconnect_callback()
         await await_until(
             lambda: radio.enable_scope.await_count == 1,
