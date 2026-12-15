@@ -23,6 +23,10 @@ _REFUSED = {
 
 
 @pytest.mark.asyncio
+@pytest.mark.realtime(
+    reason="polls a real loopback web server and a real fake-rigctld socket; "
+    "the state arrives over real I/O, not a clock"
+)
 @pytest.mark.parametrize("profile_file", ["ft991a.toml", "ftx1.toml"])
 async def test_web_survives_optional_rigctld_read_refusals(profile_file: str) -> None:
     # Exercise two shipped model profiles with the same refusal scenario; the
