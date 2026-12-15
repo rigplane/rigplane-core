@@ -7,10 +7,19 @@ import asyncio
 import aiohttp
 import pytest
 
+from rigplane.commands import parse_civ_frame
+from rigplane.core.types import CivFrame
+from rigplane.profiles import resolve_radio_profile
+from rigplane.runtime import _civ_rx
 from rigplane.runtime.radio import IcomRadio
-from rigplane.runtime.scope_session import ScopeState
-from rigplane.scope.models import FollowView, Subscription
-from rigplane.testing.timing import await_until
+from rigplane.runtime.scope_session import (
+    SCOPE_RECOVERY_FRAME_WAIT_SECONDS,
+    SCOPE_RECOVERY_SILENCE_SECONDS,
+    ScopeSession,
+    ScopeState,
+)
+from rigplane.scope.models import FollowView, ScopeDemand, Subscription
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.protocol import (
     ScopeEnableRequest,
     decode_scope_enable_result,
@@ -20,6 +29,8 @@ from rigplane.web.protocol import (
 )
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.icom.scope_control import ScopeControlSimulator
+from rigplane_testkit.icom.simulator import _blank_scope_wave
+from rigplane_testkit.leaked_radio_guard import fake_connected
 
 _PROFILES = [("IC-7610", 0x98, b"\x98"), ("IC-7300", 0x94, b"\x94")]
 
@@ -232,3 +243,230 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
             finally:
                 await sim.stop()
     assert all(frame[4:-1] != b"\x1c\x00\x01" for frame in sim.civ_frames_received)
+
+
+class _RetainedFlagsScopeRadio(ScopeControlSimulator):
+    def __init__(self, address: int, clock: VirtualClock) -> None:
+        super().__init__(radio_addr=address, scope_stream=True, clock=clock)
+        self.commands: list[bytes] = []
+        self.blank = False
+        self.stopped = False
+
+    def cycle(self, *, blank: bool, stopped: bool = False) -> None:
+        self._scope_10 = self._scope_11 = 1
+        self.blank = blank
+        self.stopped = stopped
+        self.commands.clear()
+
+    def _dispatch_scope(self, payload: bytes, from_addr: int) -> bytes | None:
+        self.commands.append(payload)
+        answer = super()._dispatch_scope(payload, from_addr)
+        if payload == b"\x11\x01":
+            self.blank = False
+            self.stopped = False
+        return answer
+
+    async def deliver_frames(self, radio: IcomRadio) -> None:
+        if self.stopped:
+            return
+        for raw in self._scope_templates[0]:
+            await radio._civ_runtime._route_civ_frame(
+                parse_civ_frame(_blank_scope_wave(raw) if self.blank else raw),
+                generation=radio._civ_epoch,
+            )
+
+    async def flow_for(
+        self, radio: IcomRadio, clock: VirtualClock, seconds: float
+    ) -> None:
+        for _ in range(int(seconds)):
+            clock.advance(1)
+            await self.deliver_reply(radio)
+            await self.deliver_frames(radio)
+
+    async def deliver_reply(self, radio: IcomRadio) -> None:
+        reply = self._dispatch_civ(0x03, b"", 0xE0)
+        assert reply is not None
+        await radio._civ_runtime._route_civ_frame(
+            parse_civ_frame(reply), generation=radio._civ_epoch
+        )
+
+
+async def _retained_flags_session(
+    model: str,
+    address: int,
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_RetainedFlagsScopeRadio, IcomRadio, ScopeSession]:
+    sim = _RetainedFlagsScopeRadio(address, clock)
+    sim.profile = resolve_radio_profile(model=model)
+    radio = IcomRadio("unused", model=model)
+    fake_connected(radio)
+    monkeypatch.setattr(radio, "_check_connected", lambda: None)
+    clock.scope_to(monkeypatch, _civ_rx)
+
+    async def send(raw: bytes, **kwargs: object) -> CivFrame:
+        request = parse_civ_frame(raw)
+        assert request.command == 0x27
+        assert request.sub is not None
+        answer = sim._dispatch_civ(
+            request.command, bytes([request.sub]) + request.data, request.from_addr
+        )
+        assert answer is not None
+        frame = parse_civ_frame(answer)
+        await radio._civ_runtime._route_civ_frame(frame, generation=radio._civ_epoch)
+        return frame
+
+    monkeypatch.setattr(radio, "_send_civ_raw", send)
+    session = radio.scope_session()
+    monkeypatch.setattr(session, "_clock", clock)
+    await session.set_output(True)
+    await session.user_enable()
+    await sim.deliver_frames(radio)
+    assert session.hidden_diagnostics().last_frames_all_zero is False
+    sim.commands.clear()
+    return sim, radio, session
+
+
+@pytest.mark.parametrize(
+    ("model", "address"),
+    [(p[0], p[1]) for p in _PROFILES],
+    ids=[p[0] for p in _PROFILES],
+)
+@pytest.mark.parametrize("frame_state", ["live", "blank", "stopped"])
+async def test_retained_on_flags_recover_only_without_nonzero_frames(
+    model: str,
+    address: int,
+    frame_state: str,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("DEBUG", logger="rigplane.runtime.scope_session")
+    sim, radio, session = await _retained_flags_session(
+        model, address, virtual_clock, monkeypatch
+    )
+    caplog.clear()
+    epoch = radio._state_store.provider_generation
+    virtual_clock.advance(SCOPE_RECOVERY_SILENCE_SECONDS + 1)
+    needs_enable = frame_state != "live"
+    sim.cycle(blank=needs_enable, stopped=frame_state == "stopped")
+    await radio._civ_runtime._route_civ_frame(
+        parse_civ_frame(sim._civ_nak(0xE0, address)), generation=radio._civ_epoch
+    )
+    assert not session._reread_pending
+    # The first valid reply after silence, with no transport reconnect.
+    await sim.deliver_reply(radio)
+    assert radio._state_store.provider_generation == epoch
+    assert session._reread_pending
+    await session.reconcile()
+    assert sim.commands == [b"\x10", b"\x11"]
+    assert not session._reread_pending
+    assert session.health(civ_flowing=True).hidden is None
+
+    await sim.deliver_frames(radio)
+    if frame_state != "stopped":
+        assert session.hidden_diagnostics().last_frames_all_zero is needs_enable
+    await sim.flow_for(radio, virtual_clock, SCOPE_RECOVERY_SILENCE_SECONDS + 1)
+    await session.reconcile()
+    if needs_enable:
+        assert sim.commands == [b"\x10", b"\x11", b"\x10\x01", b"\x11\x01"]
+        assert session.health(civ_flowing=True).hidden is None
+        assert "event=scope_recovery_started" in caplog.text
+        assert "event=scope_flags_read at=" in caplog.text
+        assert "event=scope_flag_write at=" in caplog.text
+        assert "event=scope_flag_write_acked at=" in caplog.text
+        assert "scope_on=True output_on=True" in caplog.text
+        assert "desired_scope_on=True desired_output_on=True" in caplog.text
+        assert " at=" in caplog.text
+        await sim.deliver_frames(radio)
+        assert session.hidden_diagnostics().last_frames_all_zero is False
+    else:
+        assert sim.commands == [b"\x10", b"\x11"]
+
+    before = list(sim.commands)
+    for _ in range(3):
+        await sim.deliver_frames(radio)
+        await session.reconcile()
+        assert session.health(civ_flowing=True).hidden is False
+    assert sim.commands == before
+    assert session._desired[0, "scope_on"] is True
+
+
+@pytest.mark.parametrize(
+    ("model", "address"),
+    [(p[0], p[1]) for p in _PROFILES],
+    ids=[p[0] for p in _PROFILES],
+)
+async def test_recovery_wait_is_bounded_and_does_not_keep_writing(
+    model: str,
+    address: int,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="rigplane.runtime.scope_session")
+    sim, radio, session = await _retained_flags_session(
+        model, address, virtual_clock, monkeypatch
+    )
+    virtual_clock.advance(SCOPE_RECOVERY_SILENCE_SECONDS + 1)
+    sim.cycle(blank=True)
+    await sim.deliver_frames(radio)
+    await session.reconcile()
+    await sim.flow_for(radio, virtual_clock, SCOPE_RECOVERY_SILENCE_SECONDS + 1)
+    await session.reconcile()
+    before = list(sim.commands)
+    assert before == [b"\x10", b"\x11", b"\x10\x01", b"\x11\x01"]
+    # An ACK is insufficient: this radio continues to produce only zeros.
+    sim.blank = True
+    await sim.flow_for(radio, virtual_clock, SCOPE_RECOVERY_FRAME_WAIT_SECONDS - 1)
+    assert session.health(civ_flowing=True).hidden is None
+    await sim.flow_for(radio, virtual_clock, 2)
+    fact = session.health(civ_flowing=True)
+    assert fact.hidden is True and fact.cause == "silent"
+    assert session.menu_guard_active()
+    assert "event=scope_guard_refused" in caplog.text
+    assert "cause=silent" in caplog.text
+    for _ in range(3):
+        virtual_clock.advance(1)
+        await sim.deliver_frames(radio)
+        await session.reconcile()
+        assert session.health(civ_flowing=True).hidden is True
+    assert sim.commands == before
+
+    sim.blank = False
+    await sim.deliver_frames(radio)
+    assert session.health(civ_flowing=True).hidden is False
+    assert not session.menu_guard_active()
+
+
+@pytest.mark.parametrize(
+    ("model", "address"),
+    [(p[0], p[1]) for p in _PROFILES],
+    ids=[p[0] for p in _PROFILES],
+)
+@pytest.mark.parametrize("release", [False, True], ids=["paused", "released"])
+async def test_pending_power_cycle_recovery_cannot_revive_withdrawn_output(
+    model: str,
+    address: int,
+    release: bool,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sim, radio, session = await _retained_flags_session(
+        model, address, virtual_clock, monkeypatch
+    )
+    virtual_clock.advance(SCOPE_RECOVERY_SILENCE_SECONDS + 1)
+    sim.cycle(blank=True)
+    await sim.deliver_reply(radio)
+    await session.reconcile()
+    assert session.health(civ_flowing=True).hidden is None
+    sim.commands.clear()
+
+    await session.set_demand(ScopeDemand(0 if release else 1, 0))
+    await session.flush_pending_restore()
+    await sim.flow_for(radio, virtual_clock, SCOPE_RECOVERY_FRAME_WAIT_SECONDS + 1)
+    await session.reconcile()
+
+    assert not session.enabled
+    assert b"\x10\x01" not in sim.commands
+    assert b"\x11\x01" not in sim.commands
