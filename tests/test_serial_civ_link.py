@@ -505,21 +505,12 @@ async def test_retired_worker_exits_after_cancel_resistant_drain_error(
     pending = asyncio.create_task(link.send_written(_ON))
     tasks = [pending]
     try:
-        await await_until(
-            lambda: writer.drain_started.is_set(),
-            description="writer takes the keyed write",
-        )
+        await writer.drain_started.wait()
         pending.cancel()
-        await await_until(
-            lambda: writer.cancel_resisted.is_set(),
-            description="drain resists the cancellation",
-        )
+        await writer.cancel_resisted.wait()
         _install_replacement(link, newer)
         gate.set()
-        await await_until(
-            lambda: pending.done() and old_worker.done(),
-            description="retired error path left worker or sender unfinished",
-        )
+        await asyncio.gather(pending, old_worker, return_exceptions=True)
         assert pending.cancelled()
         assert writer.closed
         assert writer.writes == [_wire(_ON)]
@@ -527,7 +518,6 @@ async def test_retired_worker_exits_after_cancel_resistant_drain_error(
         assert link.ready
         off = asyncio.create_task(link.send_written(_OFF))
         tasks.append(off)
-        await await_until(off.done, description="replacement writer drains OFF")
         await off
         assert newer.writes == [_wire(_OFF)]
     finally:

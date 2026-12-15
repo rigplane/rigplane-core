@@ -435,7 +435,6 @@ IC-7610 parity matrix (issue #139, 2026-03-06): 134 implemented, 0 partial, 0 mi
 
 ## License Notes
 
-- wfview: **GPLv3** — used only as reference for understanding the protocol
-- Our code: **MIT** — clean independent implementation, not copy-paste
-- We don't copy wfview code, only study the packet format and protocol logic
-- This is legal: protocol reverse engineering for interoperability is protected by law (EU Directive 2009/24/EC, US DMCA interoperability exception)
+- Our code: **MIT**
+- RigPlane's Icom LAN support was informed by studying [wfview](https://wfview.org/) and its
+  reverse-engineering work; we credit wfview and its authors.
