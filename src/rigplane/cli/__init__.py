@@ -44,6 +44,7 @@ import wave
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from rigplane.sdr.types import IqSourceSpec
     from rigplane.web.handlers.audio import ListeningPipelineFactory
 
 logger = logging.getLogger(__name__)
@@ -583,6 +584,7 @@ class _RigplaneArgumentParser(argparse.ArgumentParser):
         try:
             parsed = super().parse_args(args, namespace)
             _validate_usb_capture_args(self, parsed)
+            _validate_iq_source_args(self, parsed)
         except SystemExit as exc:
             if exc.code != 0:
                 _print_common_cli_hint(argv)
@@ -592,6 +594,37 @@ class _RigplaneArgumentParser(argparse.ArgumentParser):
         _apply_managed_runtime_defaults(parsed)
         _warn_web_host_ambiguity(parsed)
         return parsed
+
+
+def _iq_source_arg(value: str) -> "IqSourceSpec":
+    from rigplane.sdr.runtime import parse_iq_source_spec
+
+    try:
+        selection = json.loads(value)
+        if not isinstance(selection, dict):
+            raise ValueError("expected an object with kind and params")
+        if set(selection) != {"kind", "params"}:
+            raise ValueError("expected exactly kind and params")
+        kind = selection["kind"]
+        params = selection["params"]
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError("kind must be a non-empty string")
+        if not isinstance(params, dict):
+            raise ValueError("params must be an object")
+        return parse_iq_source_spec(kind, params)
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+        raise argparse.ArgumentTypeError(f"invalid IQ selection: {exc}") from None
+
+
+def _validate_iq_source_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    if getattr(args, "iq_source", None) is None:
+        return
+    for name in vars(args):
+        if name == "scope_source" or name.startswith("sdr_"):
+            flag = "--" + name.replace("_", "-")
+            parser.error(f"--iq-source cannot be combined with {flag}")
 
 
 def _validate_usb_capture_args(
@@ -1771,69 +1804,81 @@ def _build_parser() -> argparse.ArgumentParser:
             "https://station.example)"
         ),
     )
-    sdr_group = web_p.add_argument_group("SDR panadapter scope")
-    sdr_group.add_argument(
-        "--scope-source",
-        choices=["auto", "hardware", "sdr", "audio_fft"],
-        default=argparse.SUPPRESS,
-        metavar="SOURCE",
-        help="Scope source for /api/v1/scope (default: auto = SDR when "
-        "--sdr-device given, else hardware, else audio FFT)",
-    )
-    sdr_group.add_argument(
-        "--sdr-device",
-        default=argparse.SUPPRESS,
-        metavar="ARGS",
-        help="SoapySDR device args, e.g. driver=remote,remote=127.0.0.1",
-    )
-    sdr_group.add_argument(
-        "--sdr-sample-rate",
-        type=int,
-        default=argparse.SUPPRESS,
-        metavar="HZ",
-        help="SDR complex sample rate in Hz (default: 2.4 Msps)",
-    )
-    sdr_group.add_argument(
-        "--sdr-gain",
-        default=argparse.SUPPRESS,
-        metavar="DB|auto",
-        help="SDR hardware gain in dB or auto (default: auto)",
-    )
-    sdr_group.add_argument(
-        "--sdr-span-hz",
-        type=int,
-        default=argparse.SUPPRESS,
-        metavar="HZ",
-        help="SDR display span in Hz (default: rate/4; must be <= 0.6 x rate)",
-    )
-    sdr_group.add_argument(
-        "--sdr-ppm",
-        type=float,
-        default=argparse.SUPPRESS,
-        metavar="PPM",
-        help="SDR frequency error correction in ppm",
-    )
-    sdr_group.add_argument(
-        "--sdr-offset-hz",
-        type=int,
-        default=argparse.SUPPRESS,
-        metavar="HZ",
-        help="Shift the SDR tuning to VFO + HZ (default 0 = antenna tap; "
-        "not a working IF-tap setting yet)",
-    )
-    sdr_group.add_argument(
-        "--sdr-invert",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Flip the SDR frequency axis (IF taps are not supported yet)",
-    )
-    sdr_group.add_argument(
-        "--sdr-setting",
-        action="append",
-        default=argparse.SUPPRESS,
-        metavar="KEY=VAL",
-        help="SoapySDR driver setting, repeatable (e.g. direct_samp=2)",
-    )
+
+    def _add_sdr_flags(sp: argparse.ArgumentParser) -> None:
+        sdr_group = sp.add_argument_group("SDR panadapter scope")
+        sdr_group.add_argument(
+            "--iq-source",
+            type=_iq_source_arg,
+            default=None,
+            metavar="JSON",
+            help="Typed IQ selection: an object with kind and params; "
+            "cannot be combined with --scope-source or --sdr-*",
+        )
+        sdr_group.add_argument(
+            "--scope-source",
+            choices=["auto", "hardware", "sdr", "audio_fft"],
+            default=argparse.SUPPRESS,
+            metavar="SOURCE",
+            help="Scope source for /api/v1/scope (default: auto = SDR when "
+            "--sdr-device given, else hardware, else audio FFT)",
+        )
+        sdr_group.add_argument(
+            "--sdr-device",
+            default=argparse.SUPPRESS,
+            metavar="ARGS",
+            help="SoapySDR device args, e.g. driver=remote,remote=127.0.0.1",
+        )
+        sdr_group.add_argument(
+            "--sdr-sample-rate",
+            type=int,
+            default=argparse.SUPPRESS,
+            metavar="HZ",
+            help="SDR complex sample rate in Hz (default: 2.4 Msps)",
+        )
+        sdr_group.add_argument(
+            "--sdr-gain",
+            default=argparse.SUPPRESS,
+            metavar="DB|auto",
+            help="SDR hardware gain in dB or auto (default: auto)",
+        )
+        sdr_group.add_argument(
+            "--sdr-span-hz",
+            type=int,
+            default=argparse.SUPPRESS,
+            metavar="HZ",
+            help="SDR display span in Hz (default: rate/4; must be <= 0.6 x rate)",
+        )
+        sdr_group.add_argument(
+            "--sdr-ppm",
+            type=float,
+            default=argparse.SUPPRESS,
+            metavar="PPM",
+            help="SDR frequency error correction in ppm",
+        )
+        sdr_group.add_argument(
+            "--sdr-offset-hz",
+            type=int,
+            default=argparse.SUPPRESS,
+            metavar="HZ",
+            help="Shift the SDR tuning to VFO + HZ (default 0 = antenna tap; "
+            "not a working IF-tap setting yet)",
+        )
+        sdr_group.add_argument(
+            "--sdr-invert",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Flip the SDR frequency axis (IF taps are not supported yet)",
+        )
+        sdr_group.add_argument(
+            "--sdr-setting",
+            action="append",
+            default=argparse.SUPPRESS,
+            metavar="KEY=VAL",
+            help="SoapySDR driver setting, repeatable (e.g. direct_samp=2)",
+        )
+
+    _add_sdr_flags(web_p)
 
     station_p = sub.add_parser(
         "station",
@@ -1935,6 +1980,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable UDP discovery responder (enabled by default on port 8470)",
     )
     _add_webrtc_flags(station_p)
+    _add_sdr_flags(station_p)
     station_p.set_defaults(
         managed_runtime=True,
         web_bridge=None,
@@ -4950,32 +4996,34 @@ async def _cmd_web(
     trusted_origins = getattr(args, "trusted_origins", None)
     if trusted_origins:
         config_kwargs["trusted_origins"] = tuple(trusted_origins)
-    # SDR panadapter scope (MOR-3157) with the RIGPLANE_SDR_* env
-    # fallback (MOR-3201): a given CLI flag wins over the environment.
     from rigplane.sdr.runtime import resolve_legacy_sdr_options
 
-    try:
-        scope_source, legacy_spec = resolve_legacy_sdr_options(
-            scope_source=getattr(args, "scope_source", None),
-            device_args=getattr(args, "sdr_device", None),
-            sample_rate_hz=getattr(args, "sdr_sample_rate", None),
-            gain=getattr(args, "sdr_gain", None),
-            span_hz=getattr(args, "sdr_span_hz", None),
-            ppm=getattr(args, "sdr_ppm", None),
-            freq_offset_hz=getattr(args, "sdr_offset_hz", None),
-            invert_spectrum=getattr(args, "sdr_invert", None),
-            settings=getattr(args, "sdr_setting", None),
-        )
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    if scope_source == "sdr" and legacy_spec is None:
-        msg = "--scope-source sdr requires --sdr-device (or RIGPLANE_SDR_DEVICE)."
-        print(f"Error: {msg}", file=sys.stderr)
-        return 1
-    config_kwargs["scope_source"] = scope_source
-    if legacy_spec is not None:
-        config_kwargs["sdr_config"] = legacy_spec.config
+    iq_source = getattr(args, "iq_source", None)
+    if iq_source is not None:
+        config_kwargs["iq_source"] = iq_source
+    else:
+        try:
+            scope_source, legacy_spec = resolve_legacy_sdr_options(
+                scope_source=getattr(args, "scope_source", None),
+                device_args=getattr(args, "sdr_device", None),
+                sample_rate_hz=getattr(args, "sdr_sample_rate", None),
+                gain=getattr(args, "sdr_gain", None),
+                span_hz=getattr(args, "sdr_span_hz", None),
+                ppm=getattr(args, "sdr_ppm", None),
+                freq_offset_hz=getattr(args, "sdr_offset_hz", None),
+                invert_spectrum=getattr(args, "sdr_invert", None),
+                settings=getattr(args, "sdr_setting", None),
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if scope_source == "sdr" and legacy_spec is None:
+            msg = "--scope-source sdr requires --sdr-device (or RIGPLANE_SDR_DEVICE)."
+            print(f"Error: {msg}", file=sys.stderr)
+            return 1
+        config_kwargs["scope_source"] = scope_source
+        if legacy_spec is not None:
+            config_kwargs["sdr_config"] = legacy_spec.config
     # R59/MOR-2425: a radio that cannot name itself is left unnamed. Omitting
     # the key keeps WebConfig's ``_RADIO_MODEL_UNSPECIFIED`` sentinel, which
     # the server already treats as "nothing identifies the radio"

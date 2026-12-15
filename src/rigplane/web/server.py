@@ -135,7 +135,7 @@ from ..sdr import (
 )
 from ..sdr.runtime import build_source
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource, iq_scope_capabilities
-from ..sdr.types import IqFailureReason, IqSourceError
+from ..sdr.types import IqDisplayConfig, IqFailureReason, IqSourceError
 from ..scope.hub import ScopeHub
 from ..scope.models import ScopeTarget, SourceCapabilities, SourceKind
 from ..runtime.radio_scope_source import RadioScopeSource, radio_scope_capabilities
@@ -1153,10 +1153,6 @@ class WebConfig:
     # above; it never bypasses any other guard. Repeatable via the CLI's
     # --trusted-origin flag; invalid entries fail construction.
     trusted_origins: tuple[str, ...] = ()
-    # Scope source (MOR-3157): "auto" picks the SDR when sdr_config is
-    # present, else hardware, else audio FFT; explicit overrides.
-    # sdr_source_factory is the injectable test factory (default
-    # SoapyIqSource, lazily).
     scope_source: str = "auto"
     sdr_config: SdrConfig | None = None
     iq_source: IqSourceSpec | None = None
@@ -1166,6 +1162,8 @@ class WebConfig:
     band_plans_dir: pathlib.Path | None = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.iq_source, SoapySourceSpec) and self.sdr_config is None:
+            self.sdr_config = self.iq_source.config
         if self.sdr_config is not None:
             if self.iq_source is None:
                 self.iq_source = SoapySourceSpec(self.sdr_config)
@@ -1186,9 +1184,10 @@ class WebConfig:
                 f"scope_source must be auto/hardware/sdr/audio_fft, "
                 f"got {self.scope_source!r}"
             )
-        if self.scope_source == "sdr" and self.sdr_config is None:
+        if self.scope_source == "sdr" and self.iq_source is None:
             raise ValueError(
-                "scope_source='sdr' requires an SDR device (pass --sdr-device)"
+                "scope_source='sdr' requires an IQ source "
+                "(pass --iq-source or --sdr-device)"
             )
 
 
@@ -2014,14 +2013,18 @@ class WebServer:
 
     def _register_iq_scope_source(self, hub: ScopeHub) -> None:
         config = self._config.sdr_config
-        if config is None or self._iq_scope_source is not None:
+        iq_source = self._config.iq_source
+        if iq_source is None or self._iq_scope_source is not None:
             return
         factory = self._config.sdr_source_factory
-        iq_source = self._config.iq_source
-        assert iq_source is not None
+        display_config: SdrConfig | IqDisplayConfig = (
+            config if config is not None else IqDisplayConfig()
+        )
         try:
             provider = (
-                factory(config) if factory is not None else build_source(iq_source)
+                factory(config)
+                if factory is not None and config is not None
+                else build_source(iq_source)
             )
         except Exception as exc:
             self._iq_scope_construction_error = str(exc)
@@ -2036,13 +2039,15 @@ class WebServer:
         loop = asyncio.get_running_loop()
 
         def controller_factory(sink: IqScopeSink) -> SdrScopeController:
-            controller = SdrScopeController(provider, sink, config, clock=loop.time)
+            controller = SdrScopeController(
+                provider, sink, display_config, clock=loop.time
+            )
             controller.on_radio_state(*self._primary_vfo_freq_and_tx())
             return controller
 
         source = IqFftSource(
             provider,
-            invert_spectrum=config.invert_spectrum,
+            invert_spectrum=display_config.invert_spectrum,
             controller_factory=controller_factory,
             loop=loop,
         )
@@ -2084,6 +2089,7 @@ class WebServer:
 
     def _sdr_status_payload(self) -> dict[str, Any]:
         config = self._config.sdr_config
+        iq_source = self._config.iq_source
         source = self._iq_scope_source
         last_error = (
             source.last_error
@@ -2118,8 +2124,16 @@ class WebServer:
                 state = "streaming" if current_frame else "starting"
         return {
             "state": state,
-            "device": config.device_args if config else "",
-            "sampleRateHz": config.sample_rate_hz if config else 0,
+            "device": config.device_args
+            if config is not None
+            else iq_source.kind
+            if iq_source is not None
+            else "",
+            "sampleRateHz": config.sample_rate_hz
+            if config is not None
+            else source.sample_rate_hz
+            if source is not None
+            else 0,
             "spanHz": (config.span_hz or 0) if config else 0,
             "txFrozen": self._iq_scope_source.tx_frozen
             if self._iq_scope_source
@@ -4007,7 +4021,7 @@ class WebServer:
         self._attach_audio_session_listener()
         self._attach_reconnect_status_listener()
         await start_web_server(self)
-        if self._config.sdr_config is not None:
+        if self._config.iq_source is not None:
             self._spawn(self._sdr_status_monitor())
         deferred_bridge = self._deferred_bridge_start
         if deferred_bridge is not None:
@@ -5277,7 +5291,7 @@ class WebServer:
         if self._audio_scope_source is not None:
             available.append("audio_fft")
             sources["audio_fft"] = self._audio_scope_source.capabilities()
-        if self._config.sdr_config is not None:
+        if self._config.iq_source is not None:
             available.append("iq_fft")
             sources["iq_fft"] = (
                 self._iq_scope_source.capabilities()
@@ -5353,7 +5367,7 @@ class WebServer:
             ),
             "scopeSource": None,
             **self._scope_source_capabilities(profile),
-            "sdrAvailable": self._config.sdr_config is not None,
+            "sdrAvailable": self._config.iq_source is not None,
             "audioFftAvailable": self._audio_scope_source is not None,
             "scopeConfig": {
                 "centerMode": True,
