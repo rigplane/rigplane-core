@@ -1,61 +1,134 @@
 #!/usr/bin/env python3
-# Build: cc -O2 -shared -fPIC b9_core.c -lm -o /tmp/trackr-core.dylib
-# Run: python b9_core_cpu.py --iq capture.cf32 --rate 2000000 --offset 250000 --library /tmp/trackr-core.dylib --out b9.json
+"""Compare the actual DemodCore cascade to C using its exact complex64 taps.
+
+Build: cc -O2 -shared -fPIC b9_core.c -lm -o /tmp/trackr-core.dylib
+The C implementation is an arithmetic reference, not optimized production DSP.
+"""
 import argparse
 import ctypes as c
 import json
-import math
 from pathlib import Path
-import statistics
 import time
+
 import numpy as np
 import receipt
+from rigplane.sdr.demod import MODES
+from rigplane.sdr.demod_core import DemodCore
 
-class State(c.Structure):
-    _fields_ = [('phase',c.c_double),('samples',c.c_uint64),('re',c.c_double*33),('im',c.c_double*33)]
+
+class Stage(c.Structure):
+    _fields_ = [('count', c.c_uint64), ('history', c.c_void_p),
+                ('length', c.c_size_t), ('factor', c.c_uint)]
+
+
+class CCore:
+    def __init__(self, library, rate, offset, width):
+        ref = DemodCore(rate, offset, width)
+        self.output_rate_hz = ref.output_rate_hz
+        self.rotation = ref._rotation
+        self.lib = c.CDLL(str(Path(library).resolve()))
+        self.func = self.lib.trackr_stage_process
+        self.func.argtypes = [c.POINTER(Stage), c.c_void_p, c.c_size_t,
+                              c.c_void_p, c.c_void_p, c.c_double]
+        self.func.restype = c.c_size_t
+        self.stages = []
+        for source in (ref._filter, ref._second):
+            if source is None:
+                continue
+            # _rev is the reversed complex64 array used by the actual numpy dot.
+            taps = np.ascontiguousarray(source._rev[::-1])
+            history = np.zeros(taps.size, dtype=np.complex64)
+            state = Stage(0, history.ctypes.data, taps.size, source._factor)
+            self.stages.append((state, taps, history))
+
+    def process(self, samples):
+        for index, (state, taps, _history) in enumerate(self.stages):
+            out = np.empty((len(samples) + state.factor - 1) // state.factor + 1,
+                           dtype=np.complex64)
+            n = self.func(c.byref(state), samples.ctypes.data, len(samples),
+                          out.ctypes.data, taps.ctypes.data,
+                          self.rotation if index == 0 else 0.0)
+            samples = out[:n]
+        return samples
+
+
+def width_for(mode, bandwidth):
+    spec = MODES[mode]
+    return bandwidth if spec.sideband else bandwidth / 2
+
+
+def compare(iq, rate, offset, mode, bandwidth, library, block):
+    width = width_for(mode, bandwidth)
+    numpy_core = DemodCore(rate, offset, width)
+    c_core = CCore(library, rate, offset, width)
+    maximum = 0.0
+    max_reference = 0.0
+    matched = 0
+    # Absolute plus relative tolerance permits float32 accumulation differences.
+    atol, rtol = 2e-4, 2e-4
+    for start in range(0, len(iq), block):
+        samples = iq[start:start + block]
+        a, b = numpy_core.process(samples), c_core.process(samples)
+        if a.shape != b.shape:
+            raise ValueError('C and numpy output lengths differ')
+        if len(a):
+            err = np.abs(a - b)
+            maximum = max(maximum, float(np.max(err)))
+            max_reference = max(max_reference, float(np.max(np.abs(a))))
+            if not np.all(err <= atol + rtol * np.abs(a)):
+                raise ValueError('C core mismatch: max absolute error %.9g (atol=%g, rtol=%g)' % (maximum, atol, rtol))
+        matched += len(a)
+    duration = len(iq) / rate
+    times = {}
+    for name in ('numpy-core', 'c-core'):
+        runs = []
+        for _ in range(3):
+            core = (DemodCore(rate, offset, width) if name == 'numpy-core'
+                    else CCore(library, rate, offset, width))
+            count = 0
+            begin = time.process_time()
+            for start in range(0, len(iq), block):
+                count += len(core.process(iq[start:start + block]))
+            elapsed = time.process_time() - begin
+            if count != matched:
+                raise ValueError('timed output length differs from verified output')
+            runs.append(elapsed)
+        best = min(runs)
+        times[name] = {'status': 'ok', 'scope': 'core only', 'cpu_seconds_runs': runs,
+                       'cpu_seconds': best, 'cpu_percent_one_core': best / duration * 100,
+                       'realtime_factor': best / duration, 'output_rate_hz': core.output_rate_hz,
+                       'output_samples': count}
+    return {'candidates': times, 'verification': {'status': 'pass',
+            'max_abs_error': maximum, 'max_reference_abs': max_reference,
+            'atol': atol, 'rtol': rtol, 'samples_compared': matched,
+            'criterion': 'abs(c - numpy) <= atol + rtol * abs(numpy)'},
+            'taps': 'complex64 DemodCore stage._rev reversed to forward order; same factors and zero initial history'}
+
 
 def main():
-    p = argparse.ArgumentParser(description='Compare portable FIR decimation arithmetic')
-    p.add_argument('--iq', required=True); p.add_argument('--rate', type=float, required=True)
-    p.add_argument('--offset', type=float, required=True); p.add_argument('--library', required=True); p.add_argument('--out',required=True)
-    receipt.argument(p); a = p.parse_args(); result = {'status':'error'}
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--iq', required=True); p.add_argument('--rate', type=int, required=True)
+    p.add_argument('--offset', type=float, required=True); p.add_argument('--mode', required=True, type=str.upper, choices=MODES)
+    p.add_argument('--bandwidth', type=float); p.add_argument('--library', required=True)
+    p.add_argument('--out', required=True); receipt.argument(p); a = p.parse_args()
+    result = {'status': 'error'}
     try:
-        if a.rate < 48000 or abs(a.offset) >= a.rate / 2: raise ValueError('rate or offset is outside supported range')
         size = Path(a.iq).stat().st_size
-        if not size or size % 8: raise ValueError('IQ must contain whole nonempty CF32 samples')
-        iq = np.memmap(a.iq, dtype='<c8', mode='r'); dec = max(1, round(a.rate/48000))
-        # Both implementations use these exact taps and initial zero history.
-        t = np.arange(33,dtype=np.float64)-16
-        taps = np.sinc(t/dec) * np.hamming(33); taps /= taps.sum(); taps = np.ascontiguousarray(taps)
-        lib = c.CDLL(a.library); kernel = lib.trackr_core
-        kernel.argtypes = [c.POINTER(State),c.c_void_p,c.c_size_t,c.c_void_p,c.c_void_p,c.c_uint,c.c_double]
-        kernel.restype = c.c_size_t
-        step = -2*math.pi*a.offset/a.rate; duration = len(iq)/a.rate
-        def trial(kind, compare=False):
-            state = State(); hist = np.zeros(32,dtype=np.complex128); phase = 0.; worst = 0.; start = time.process_time()
-            for base in range(0,len(iq),32768):
-                x = np.asarray(iq[base:base+32768],dtype=np.complex64)
-                if kind == 'c' or compare:
-                    out = np.empty((len(x)+dec-1)//dec+1,dtype=np.complex64)
-                    n = kernel(c.byref(state),x.ctypes.data,len(x),out.ctypes.data,taps.ctypes.data,dec,step)
-                    out = out[:n]
-                if kind == 'numpy' or compare:
-                    angles = phase + np.arange(len(x))*step
-                    mixed = x.astype(np.complex128)*np.exp(1j*angles)
-                    phase = math.fmod(phase + len(x)*step,2*math.pi)
-                    combined = np.concatenate((hist,mixed)); hist = combined[-32:].copy()
-                    filtered = np.convolve(combined,taps,mode='valid')
-                    ref = filtered[(-base)%dec::dec].astype(np.complex64)
-                    if compare and len(ref): worst = max(worst,float(np.max(np.abs(ref-out))))
-            return time.process_time()-start, worst
-        times = {k:[trial(k)[0]/duration for _ in range(3)] for k in ('numpy','c')}
-        _, difference = trial('numpy',True)
-        result = {'status':'reference_only','rate':a.rate,'offset':a.offset,'samples':len(iq),'output_rate':a.rate/dec,
-                  'seconds_cpu_per_second':times,'median':{k:statistics.median(v) for k,v in times.items()},
-                  'max_abs_error':difference,'filter_taps':33,
-                  'limitation':'This is a paired NumPy/C reference kernel, not a measurement of RigPlane. The 33-tap filter is not validated for anti-alias performance at these decimation ratios.'}
-        text = json.dumps(result,indent=2,allow_nan=False); Path(a.out).write_text(text+'\n',encoding='utf-8'); print(text)
-    except BaseException as e:
-        result = {'status':'error','error':str(e)}; raise
-    finally: receipt.append(a.receipt,result)
-if __name__ == '__main__': main()
+        if not size or size % 8 or a.rate < 48000:
+            raise ValueError('invalid rate or nonempty CF32 input required')
+        iq = np.fromfile(a.iq, dtype='<c8').astype(np.complex64, copy=False)
+        bandwidth = a.bandwidth if a.bandwidth is not None else MODES[a.mode].channel_bandwidth_hz
+        result = compare(iq, a.rate, a.offset, a.mode, bandwidth, a.library, max(1, round(a.rate * .02)))
+        result.update(status='ok', input={'file': a.iq, 'rate': a.rate, 'offset': a.offset,
+                      'mode': a.mode, 'bandwidth': bandwidth, 'samples': len(iq), 'signal_seconds': len(iq) / a.rate})
+        text = json.dumps(result, indent=2, allow_nan=False)
+        Path(a.out).write_text(text + '\n', encoding='utf-8'); print(text)
+    except Exception as exc:
+        result = {'status': 'error', 'error': str(exc)}
+        raise
+    finally:
+        receipt.append(a.receipt, result)
+
+
+if __name__ == '__main__':
+    main()

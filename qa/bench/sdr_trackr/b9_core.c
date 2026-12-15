@@ -1,38 +1,43 @@
-/* Portable complex mixer and FIR decimator; interleaved CF32 input and output. */
+/* C99 streaming equivalent of DemodCore's FIR stages and output NCO.
+ * Taps are interleaved complex float32, in forward (not reversed) order.
+ * Caller supplies zeroed history, one ring per stage, and preserves state.
+ * Build: cc -O2 -shared -fPIC b9_core.c -lm -o /tmp/trackr-core.dylib
+ */
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
-    double phase;
-    uint64_t samples;
-    double re[33], im[33];
-} core_state;
+    uint64_t count;
+    float *history;
+    size_t length;
+    unsigned factor;
+} trackr_stage;
 
-size_t trackr_core(core_state *s, const float *in, size_t n, float *out,
-                   const double *taps, unsigned decimation, double step)
+size_t trackr_stage_process(trackr_stage *s, const float *input, size_t n,
+                            float *output, const float *taps, double rotation)
 {
     size_t written = 0;
-    const double tau = 6.283185307179586476925286766559;
-    for (size_t i = 0; i < n; i++) {
-        const size_t pos = (size_t)(s->samples % 33);
-        const double cs = cos(s->phase), sn = sin(s->phase);
-        s->re[pos] = in[2*i]*cs - in[2*i+1]*sn;
-        s->im[pos] = in[2*i]*sn + in[2*i+1]*cs;
-        if (s->samples % decimation == 0) {
-            double r = 0, q = 0;
-            for (size_t k = 0; k < 33; k++) {
-                size_t j = (pos + 33 - k) % 33;
-                r += taps[k] * s->re[j];
-                q += taps[k] * s->im[j];
+    for (size_t i = 0; i < n; ++i) {
+        size_t pos = (size_t)(s->count % s->length);
+        s->history[2 * pos] = input[2 * i];
+        s->history[2 * pos + 1] = input[2 * i + 1];
+        if (s->count % s->factor == 0) {
+            double re = 0.0, im = 0.0;
+            for (size_t k = 0; k < s->length; ++k) {
+                size_t j = (pos + s->length - k) % s->length;
+                double xr = s->history[2*j], xi = s->history[2*j+1];
+                double tr = taps[2*k], ti = taps[2*k+1];
+                re += xr*tr - xi*ti;
+                im += xr*ti + xi*tr;
             }
-            out[2*written] = (float)r;
-            out[2*written+1] = (float)q;
-            written++;
+            double angle = rotation * (double)(s->count / s->factor);
+            double cs = cos(angle), sn = sin(angle);
+            output[2*written] = (float)(re*cs - im*sn);
+            output[2*written+1] = (float)(re*sn + im*cs);
+            ++written;
         }
-        s->samples++;
-        s->phase += step;
-        if (s->phase > tau || s->phase < -tau) s->phase = fmod(s->phase, tau);
+        ++s->count;
     }
     return written;
 }
