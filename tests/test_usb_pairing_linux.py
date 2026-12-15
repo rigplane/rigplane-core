@@ -369,7 +369,9 @@ async def test_real_linux_reader_reports_typed_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(_usb_raw_linux, "_read_asound_cards", timed_out)
     result = _usb_raw_linux.read_raw_linux(timeout_s=5)
     assert reader_overrun(result.unavailable) == "timeout"
-    driver = usb_driver.UsbAudioDriver(backend=backend, serial_port=LINUX_PORT, usb_identity=identity)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port=LINUX_PORT, usb_identity=identity
+    )
     with pytest.raises(WindowsAudioTopologyError) as raised:
         await driver.start_rx(lambda _frame: None)
     detail = usb_driver.classify_audio_start_failure(raised.value)

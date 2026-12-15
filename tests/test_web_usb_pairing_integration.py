@@ -1204,8 +1204,12 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
     start = {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
     try:
         await radio.connect()
-        server._server = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
-        reader_ws, writer, _ = await _ws_connect("127.0.0.1", server.port, "/api/v1/audio")
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader_ws, writer, _ = await _ws_connect(
+            "127.0.0.1", server.port, "/api/v1/audio"
+        )
         await _ws_send_text(writer, json.dumps(start))
         async with asyncio.timeout(5):
             while True:
@@ -1217,8 +1221,12 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
                     break
         driver = radio._serial_audio_driver
         driver._capture_open_timeout = 0.8
-        await _ws_send_text(writer, json.dumps({"type": "audio_stop", "direction": "rx"}))
-        await await_until(lambda: radio.audio_session.rx_demand == 0 and not driver.rx_running)
+        await _ws_send_text(
+            writer, json.dumps({"type": "audio_stop", "direction": "rx"})
+        )
+        await await_until(
+            lambda: radio.audio_session.rx_demand == 0 and not driver.rx_running
+        )
         if missing_endpoint:
             backend._devices = [d for d in backend._devices if int(d.id) != 1]
         pending = True

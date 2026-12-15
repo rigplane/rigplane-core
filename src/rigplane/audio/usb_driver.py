@@ -20,7 +20,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import count
 from threading import Lock
 from typing import Any, Callable, Coroutine, Iterator, Literal
@@ -1910,9 +1910,13 @@ class UsbAudioDriver:
                 if isinstance(records, (RawLinux, RawMacos)):
                     failure = reader_overrun(records.unavailable)
                     if failure == "pool_saturated":
-                        raise AudioWorkerPoolSaturatedError("USB topology pool saturated")
+                        raise AudioWorkerPoolSaturatedError(
+                            "USB topology pool saturated"
+                        )
                     if failure == "timeout":
-                        raise AudioCaptureOpenTimeoutError("USB topology reader timed out")
+                        raise AudioCaptureOpenTimeoutError(
+                            "USB topology reader timed out"
+                        )
             except AudioCaptureOpenTimeoutError as exc:
                 read_check = "device_tree_read_budget_exceeded"
                 records = empty
@@ -1987,6 +1991,13 @@ class UsbAudioDriver:
         except (AudioDeviceSelectionError, WindowsAudioTopologyError) as exc:
             if isinstance(exc, AudioTopologyUnavailableError):
                 exc.pairing_check = read_check
+            elif (
+                isinstance(exc, WindowsAudioTopologyError)
+                and records is empty
+                and overrun is not None
+                and exc.refusal.pairing_check == "device_tree_unavailable"
+            ):
+                exc.refusal = replace(exc.refusal, pairing_check=read_check)
             setattr(exc, "tree_overrun", overrun)
             raise
         except AudioWorkerPoolSaturatedError as exc:

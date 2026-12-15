@@ -770,7 +770,9 @@ async def test_real_macos_reader_reports_nested_pool_saturation(monkeypatch, sat
     driver = usb_driver.UsbAudioDriver(backend=backend, serial_port=MAC_PORT)
     with pytest.raises(WindowsAudioTopologyError) as raised:
         await driver.start_rx(lambda _frame: None)
-    overrun = usb_driver.classify_audio_start_failure(raised.value).tree_overrun
+    detail = usb_driver.classify_audio_start_failure(raised.value)
+    assert detail.pairing_check == "device_tree_read_budget_exceeded"
+    overrun = detail.tree_overrun
     assert overrun is not None
     assert overrun.cause == ("pool_saturated" if saturated else "native_pending")
     assert overrun.duration_ms >= 0

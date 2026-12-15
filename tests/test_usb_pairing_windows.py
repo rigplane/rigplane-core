@@ -1116,7 +1116,9 @@ async def test_public_refusal_subclass_matches_wire_reason(
     assert not backend.rx_streams
 
 
-async def test_pending_tree_at_deadline_reuses_cache(monkeypatch, virtual_clock, caplog):
+async def test_pending_tree_at_deadline_reuses_cache(
+    monkeypatch, virtual_clock, caplog
+):
     from rigplane.audio import usb_driver
 
     backend, _ = _inject_windows(monkeypatch, _w1_session())
