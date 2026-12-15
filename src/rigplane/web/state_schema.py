@@ -46,6 +46,7 @@ __all__ = [
     "FixedEdgePublic",
     "ScopeControlsPublic",
     "FieldStatusPublic",
+    "UnavailableReasonPublic",
     "KnownTxTargetPublic",
     "UnknownTxTargetPublic",
     "TxTargetPublic",
@@ -239,6 +240,22 @@ class ScopeControlsPublic(_Strict):
     fixedEdge: FixedEdgePublic | None = None
 
 
+class UnavailableReasonPublic(_Strict):
+    """Profile-declared reason an ``available_when`` condition excludes the
+    field (MOR-5710).
+
+    ``code`` is a catalog token the frontend resolves under
+    ``core.disabledReason.*``; ``limitHz`` is its optional numeric parameter
+    (e.g. the 60000000 of an FTX-1 ATT ceiling, rendered "60 MHz"). Served
+    only while the profile's clauses read false and the failing ones are the
+    numeric-bound clauses the reason vocabulary describes
+    (``acquisition_scheduler.resolve_available_when``).
+    """
+
+    code: str
+    limitHz: int | None = None
+
+
 class FieldStatusPublic(_Strict):
     """Per-field freshness / availability entry (snapshot path only).
 
@@ -246,6 +263,8 @@ class FieldStatusPublic(_Strict):
     ``source`` and ``quality``. A declared read failure adds a
     ``message`` to its unobserved entry. ``unavailableMode`` carries the mode
     that contradicts a profile availability condition.
+    ``unavailableReason`` carries the profile's own wording for an
+    ``available_when`` gap (MOR-5710).
 
     ``available`` and ``stale`` come from an observed entry's freshness
     (``runtime_helpers._freshness_availability``). ``missing``,
@@ -265,6 +284,7 @@ class FieldStatusPublic(_Strict):
     availability: Literal["missing", "available", "stale", "unavailable", "undeclared"]
     message: str | None = None
     unavailableMode: str | None = None
+    unavailableReason: UnavailableReasonPublic | None = None
     lastObservedMonotonic: float | None = None
     maxAge: float | None = None
     source: dict[str, object] | None = None

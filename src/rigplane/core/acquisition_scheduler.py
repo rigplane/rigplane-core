@@ -26,6 +26,7 @@ from rigplane.core.state_acquisition_policy import (
     MeterCoalescingPolicy,
     RadioAcquisitionProfile,
     ReconciliationPriority,
+    UnavailableReason,
     acquisition_policy_for_class,
     fit_to_budget,
 )
@@ -3240,6 +3241,7 @@ def resolve_available_when(
     snapshot: StateSnapshot,
     *,
     mode_blocked_fields: dict[FieldPath, str | None] | None = None,
+    unavailable_reasons: dict[FieldPath, UnavailableReason] | None = None,
 ) -> dict[FieldPath, bool | None]:
     """Resolve each conditional field's declared availability in ``snapshot``.
 
@@ -3252,6 +3254,13 @@ def resolve_available_when(
     When supplied, ``mode_blocked_fields`` records the mode that excludes a field,
     or ``None`` for a reading older than the last mode change. This leaves
     acquisition free to refresh the latter as soon as the mode allows it.
+
+    When supplied, ``unavailable_reasons`` records each excluded field's
+    profile-declared :class:`UnavailableReason` — but only while the clauses
+    that fail are exactly the numeric-bound (``min``/``max``) ones the reason
+    vocabulary describes (MOR-5710). A field excluded by an identity clause
+    (e.g. FTX-1 ATT's ``active == "MAIN"`` while SUB is active) carries no
+    profile wording: the bound reason would misreport why.
     """
 
     resolved: dict[FieldPath, bool | None] = {}
@@ -3290,6 +3299,23 @@ def resolve_available_when(
             field = _clause_source(snapshot, path)
             if field is not None and field.last_observed_monotonic < mode_change:
                 mode_blocked_fields[path] = None
+        if (
+            unavailable_reasons is not None
+            and policy.unavailable_reason is not None
+            and state is False
+        ):
+            failing = [
+                clause
+                for clause in policy.available_when
+                if (source := _clause_source(snapshot, clause.field)) is not None
+                and not availability_clause_holds(clause, source.value)
+            ]
+            if failing and all(
+                AvailabilityOperator(str(clause.operator))
+                in (AvailabilityOperator.MIN, AvailabilityOperator.MAX)
+                for clause in failing
+            ):
+                unavailable_reasons[path] = policy.unavailable_reason
         resolved[path] = state
     return resolved
 

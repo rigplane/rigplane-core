@@ -448,6 +448,7 @@
   "core.disabledReason.unobserved": "まだ観測されていません",
   "core.disabledReason.mutuallyExclusiveControl": "無効: 別の制御がアクティブです",
   "core.disabledReason.receiverLacksControl": "このレシーバーでは使用できません",
+  "core.disabledReason.aboveFrequency": "{limit}を超えると使用できません",
   "glossary.callsign": "コールサイン",
   "glossary.squelch": "スケルチ",
   "glossary.bandPlan": "バンドプラン",

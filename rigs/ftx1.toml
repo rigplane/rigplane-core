@@ -502,6 +502,10 @@ available_when = [
     { field = "receiver.main.active.freq_mode.freq_hz", max = 60000000 },
     { field = "global.slow_state.active", equals = "MAIN" },
 ]
+# MOR-5710: served while the 60 MHz bound is what excludes the field, so the
+# greyed ATT control can say why. Not served while the `active` clause is the
+# blocker (SUB active) — that story is `receiver-lacks-control`'s.
+unavailable_reason = { code = "aboveFrequency", limit_hz = 60000000 }
 
 [state_acquisition.field_policies."receiver.main.operator_controls.preamp"]
 cadence_seconds = 1.0

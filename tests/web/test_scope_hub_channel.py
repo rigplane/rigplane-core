@@ -992,12 +992,15 @@ async def test_reconnect_waiting_behind_last_close_cannot_revive_output(monkeypa
         changes.append(True)
         held.set()
         await release.wait()
+        radio.get_scope_session_state.return_value = (True, True)
 
     async def disable(**kwargs):
         changes.append(False)
+        radio.get_scope_session_state.return_value = (True, False)
 
     radio.enable_scope.side_effect = enable
     radio.disable_scope.side_effect = disable
+    radio.get_scope_session_state.return_value = (True, False)
     first = asyncio.create_task(server._refetch_and_reenable())
     close = second = None
     try:
@@ -1009,6 +1012,7 @@ async def test_reconnect_waiting_behind_last_close_cannot_revive_output(monkeypa
         release.set()
         await asyncio.gather(first, close, second)
         assert changes == [True, False]
+        assert radio.get_scope_session_state.return_value[1] is False
         assert session.active is False
         assert session.enabled is False
     finally:
@@ -1055,13 +1059,18 @@ async def test_scope_enable_success_starts_new_health_grace(
 ):
     from test_web_server_coverage import _virtual_scope_server
 
-    server, _, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+    server, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
     await virtual_clock.elapse(100)
+    radio.get_scope_session_state.return_value = (True, False)
     await server._radio_scope_session.invalidate()
     if enable_path == "deferred":
         await server._radio_scope_session.set_ready(True)
     else:
         await server._refetch_and_reenable()
+    assert server._radio_scope_session.enabled is True
+    assert server._radio_scope_session.health(civ_flowing=True).hidden is None
+    radio.get_scope_session_state.return_value = (True, True)
+    await server._radio_scope_session.reconcile()
     assert server._radio_scope_session.enabled is True
     assert server._radio_scope_session.health(civ_flowing=True).hidden is False
 

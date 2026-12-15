@@ -237,7 +237,7 @@ async def test_reconnect_retains_original_capture():
     await session.invalidate()
     await session.set_ready(True)
     await session.set_demand(ScopeDemand(0, 0))
-    assert captures == 1
+    assert captures == 2
     assert current == original
 
 

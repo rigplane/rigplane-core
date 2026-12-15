@@ -14,6 +14,9 @@ For every profile in ``rigs/*.toml``, a ``WebServer`` built with no radio and
   (FTX-1): capabilities and full envelopes from one CW-to-USB CAT session
   that refuses ``MG;`` in CW and answers in USB. ``refusedMicGainFieldStatus``
   is the refusal envelope's public field-status row.
+- ``attAboveLimit`` / ``attRecovered`` (FTX-1): MAIN at 432 MHz, then
+  14.074 MHz with an ATT readback, served by ``WebServer._serve_state``
+  and carried in the matching full WS envelopes.
 - ``polledSquelch*`` (MOR-3630): for every Icom CI-V profile that polls the
   receiver ``squelch`` level, the capabilities body and the ``full`` envelope
   the web server builds around a real ``IcomRadio`` after one polled CI-V
@@ -645,12 +648,86 @@ async def _build_mic_gain_goldens(config: WebConfig) -> dict[str, Any]:
             server.command_state_store.apply_current(observation)
         recovered = _full_envelope(server)
 
+        # MOR-5710: share HTTP-handler responses with the frontend ATT replay.
+        source = SourceMetadata(source="poll_response", provider="yaesu_cat")
+        store = server.command_state_store
+        store.apply_current(
+            Observation(
+                path=FieldPath.global_("slow_state", "active"),
+                value="MAIN",
+                source=source,
+                timestamp_monotonic=clock.now,
+            )
+        )
+        freq = FieldPath.active("main", "freq_mode", "freq_hz")
+        store.apply_current(
+            Observation(
+                path=freq,
+                value=432_000_000,
+                source=source,
+                timestamp_monotonic=clock.now,
+                max_age=2.0,
+            )
+        )
+        att_above_limit = await _capture_http_state_envelope(server)
+
+        store.apply_current(
+            Observation(
+                path=freq,
+                value=14_074_000,
+                source=source,
+                timestamp_monotonic=clock.now,
+                max_age=2.0,
+            )
+        )
+        store.apply_current(
+            Observation(
+                path=FieldPath.receiver("main", "operator_controls", "att"),
+                value=int(await radio.read_attenuator(0)),
+                source=source,
+                timestamp_monotonic=clock.now,
+                max_age=2.0,
+            )
+        )
+        att_recovered = await _capture_http_state_envelope(server)
+
     return {
         "micGainCapabilities": capabilities,
         "micGainRefused": refused,
         "micGainRecovered": recovered,
         "refusedMicGainFieldStatus": refused["data"]["fieldStatus"]["micGain"],
+        "attAboveLimit": att_above_limit,
+        "attRecovered": att_recovered,
     }
+
+
+async def _capture_http_state_envelope(server: WebServer) -> dict[str, Any]:
+    listener = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
+    try:
+        host, port = listener.sockets[0].getsockname()[:2]
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            writer.write(
+                b"GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(), timeout=5.0)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        listener.close()
+        await listener.wait_closed()
+    head, _, body = raw.partition(b"\r\n\r\n")
+    if head.split(b"\r\n", 1)[0] != b"HTTP/1.1 200 OK":
+        raise RuntimeError(f"state request failed: {head!r}")
+    response = json.loads(body)
+    _pin_volatile(response)
+    envelope = _full_envelope(server)
+    if envelope["data"] != response:
+        raise RuntimeError("HTTP state differs from the WS full-state body")
+    envelope["data"] = response
+    return envelope
 
 
 def _build_profile_goldens(model: str) -> dict[str, Any]:
