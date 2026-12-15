@@ -39,7 +39,7 @@ def main():
             f = getattr(lib, 'SoapySDR' + name); f.restype = ret; f.argtypes = args; return f
         ptr, sz, integer = c.c_void_p, c.c_size_t, c.c_int
         make = fn('Device_makeStrArgs', ptr, [c.c_char_p]); unmake = fn('Device_unmake', integer, [ptr])
-        free = fn('_free', None, [ptr]); strings_clear = fn('Strings_clear', None, [c.POINTER(c.c_char_p), sz])
+        free = fn('_free', None, [ptr]); strings_clear = fn('Strings_clear', None, [c.POINTER(c.POINTER(c.c_char_p)), sz])
         device = make(b'driver=sdrplay')
         if not device: raise RuntimeError('SoapySDRDevice_makeStrArgs failed')
         try:
@@ -56,7 +56,7 @@ def main():
                 values = f(device, 1, 0, c.byref(n))
                 try: return [convert(values[i]) for i in range(n.value)]
                 finally:
-                    if values: (clear(values, n.value) if clear else free(values))
+                    if values: (clear(c.byref(values), n.value) if clear else free(values))
             data['antennas'] = array('listAntennas', c.c_char_p, string, strings_clear)
             data['bandwidths'] = array('listBandwidths', c.c_double, float)
             data['sample_rates'] = array('listSampleRates', c.c_double, float)
