@@ -39,7 +39,7 @@ def main():
             f = getattr(lib, 'SoapySDR' + name); f.restype = ret; f.argtypes = args; return f
         ptr, sz, integer = c.c_void_p, c.c_size_t, c.c_int
         make = fn('Device_makeStrArgs', ptr, [c.c_char_p]); unmake = fn('Device_unmake', integer, [ptr])
-        free = fn('free', None, [ptr]); strings_clear = fn('Strings_clear', None, [c.POINTER(c.c_char_p), sz])
+        free = fn('_free', None, [ptr]); strings_clear = fn('Strings_clear', None, [c.POINTER(c.c_char_p), sz])
         device = make(b'driver=sdrplay')
         if not device: raise RuntimeError('SoapySDRDevice_makeStrArgs failed')
         try:
