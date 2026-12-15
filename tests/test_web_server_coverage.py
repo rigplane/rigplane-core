@@ -3593,6 +3593,12 @@ async def test_on_radio_reconnect_enables_scope_without_waiting_for_broadcast() 
     srv.scope_hub
     await srv._radio_scope_session.set_output(True)
     radio.enable_scope.reset_mock()
+
+    async def apply_enable(**kwargs: Any) -> None:
+        radio.get_scope_session_state.return_value = (True, True)
+
+    radio.enable_scope.side_effect = apply_enable
+    radio.get_scope_session_state.return_value = (True, False)  # came back OFF
     srv._on_radio_reconnect()  # noqa: SLF001
     # The scope re-enable is what must not wait: the Web reacquire queues
     # it directly. MOR-4382: the initial fetch is the radio layer's, and
