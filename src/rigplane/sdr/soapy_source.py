@@ -6,14 +6,33 @@ The only module that imports ``SoapySDR``, lazily through
 
 from __future__ import annotations
 
+import asyncio
+import errno
+import json
 import logging
+import sys
+import tempfile
 import threading
 import time
+from collections import Counter
+from collections.abc import Mapping
+from contextlib import suppress
+from dataclasses import asdict, replace
+from importlib import import_module
+from pathlib import Path
 from typing import Any, Callable
 
 from rigplane.core._optional_deps import _require_numpy, _require_soapysdr
+from rigplane.scope.stats import SourceStats, SourceStatsRecorder
 
-from .types import IqBlock, IqSourceFacts, SdrConfig
+from .descriptors import (
+    IqDevicePath,
+    IqDiscoveryReason,
+    IqParameterValue,
+    IqProviderDiscovery,
+)
+from .protocol import IqSourceStats, IqStartupTiming
+from .types import IqBlock, IqFailureReason, IqSourceError, IqSourceFacts, SdrConfig
 
 __all__ = ["SoapyIqSource"]
 
@@ -24,6 +43,198 @@ _CLOSE_JOIN_TIMEOUT_S = 5.0
 # frequency_range_hz() result before the first successful connect:
 # permissive, so pre-connect callers never see an out-of-range answer.
 _PERMISSIVE_RANGE_HZ = (0, 6_000_000_000)
+
+
+def _sdrplay_api_unavailable(message: str) -> bool:
+    text = message.casefold()
+    return "sdrplay_api_servicenotresponding" in text or (
+        "sdrplay_api_open" in text and ("failed" in text or "error" in text)
+    )
+
+
+def _inspect_soapy(device_args: str, rate: int | None = None) -> IqProviderDiscovery:
+    try:
+        soapy = import_module("SoapySDR")
+    except ModuleNotFoundError as exc:
+        return IqProviderDiscovery(
+            "binding_missing" if exc.name == "SoapySDR" else "native_loader_failed",
+            "not_probed",
+        )
+    except Exception:  # noqa: BLE001 - the binding raises a plain Exception on ABI mismatch
+        return IqProviderDiscovery("native_loader_failed", "not_probed")
+
+    filters = dict(soapy.KwargsFromString(device_args))
+    driver = filters.get("driver")
+    drivers: set[str] = set()
+    failed = False
+    reason: IqDiscoveryReason | None = None
+    for path in soapy.listModules():
+        load_error = soapy.loadModule(path)
+        entries = dict(soapy.getLoaderResult(path))
+        drivers.update(name for name, error in entries.items() if not error)
+        failed |= any(
+            error for name, error in entries.items() if driver in (None, name)
+        )
+        sdrplay_module = "sdrplaysupport" in Path(path).name.casefold()
+        if load_error and (driver is None or (driver == "sdrplay" and sdrplay_module)):
+            failed = True
+            if sdrplay_module and any(
+                "sdrplay_api" in line
+                and any(
+                    token in line
+                    for token in ("not loaded", "not found", "no such file")
+                )
+                for line in load_error.casefold().splitlines()
+            ):
+                reason = "vendor_api_missing"
+    drivers.discard("null")
+    if (driver is not None and driver not in drivers) or not drivers:
+        return IqProviderDiscovery(
+            "native_loader_failed" if failed else "module_missing",
+            "not_probed",
+            reason=reason,
+        )
+
+    try:
+        matches = soapy.Device.enumerate(filters)
+    except OSError as exc:
+        return IqProviderDiscovery(
+            "available", "busy" if exc.errno == errno.EBUSY else "error", reason=reason
+        )
+    except RuntimeError as exc:
+        if _sdrplay_api_unavailable(str(exc)):
+            reason = "vendor_api_unavailable"
+        return IqProviderDiscovery("available", "error", reason=reason)
+
+    rows: list[tuple[str, IqDevicePath]] = []
+    for match in matches:
+        observed = dict(match)
+        params = {**filters, **observed}
+        if params.get("driver") not in drivers:
+            continue
+        label = params.get("label") or params.get("driver") or "SoapySDR"
+        if "," in label and len(params) > 2:
+            params.pop("label", None)
+        args = soapy.KwargsToString(params)
+        if dict(soapy.KwargsFromString(args)) == params:
+            serial = observed.get("serial")
+            is_remote = "remote" in (driver, params["driver"])
+            remote_endpoint = (
+                params.get("remote")
+                if params["driver"] == "remote"
+                and observed.get("remote:driver") == "sdrplay"
+                else None
+            )
+            hardware_name = params.get("hardware")
+            physical_id = None
+            preference = 0
+            if (
+                serial
+                and (
+                    remote_endpoint or (not is_remote and params["driver"] == "sdrplay")
+                )
+                and any(
+                    "rspduo" in name.casefold() for name in (label, hardware_name or "")
+                )
+            ):
+                physical_id = f"soapy:sdrplay:rspduo:{serial}"
+                preference = int(params.get("mode") == "ST")
+                label = f"SDRplay RSPduo ({serial})"
+                hardware_name = "RSPduo"
+                if remote_endpoint:
+                    remote_identity = json.dumps((remote_endpoint, serial))
+                    physical_id = f"soapy:remote:sdrplay:rspduo:{remote_identity}"
+                    label = f"{label} at {remote_endpoint}"
+            elif is_remote:
+                serial = None
+            config: dict[str, IqParameterValue] = {"device_args": args}
+            if rate is not None:
+                config["sample_rate_hz"] = rate
+            rows.append(
+                (
+                    args,
+                    IqDevicePath(
+                        "soapy",
+                        label,
+                        config,
+                        sample_rate_hz=rate,
+                        physical_id=physical_id,
+                        hardware_name=hardware_name,
+                        serial=serial,
+                        preference=preference,
+                    ),
+                )
+            )
+
+    counts = Counter(args for args, _ in rows)
+    unique = tuple(path for args, path in rows if counts[args] == 1)
+    if unique:
+        return IqProviderDiscovery("available", "found", unique, reason=reason)
+    return IqProviderDiscovery(
+        "available", "error" if matches or reason else "empty", reason=reason
+    )
+
+
+def _discovery_main() -> None:
+    from .runtime import apply_remote_only_env
+
+    args, rate, root = json.load(sys.stdin)
+    apply_remote_only_env(args, create_root=lambda: root)
+    result = _inspect_soapy(args, rate)
+    if result.availability == "available" and result.state != "busy":
+        with Path(root, "native.log").open(encoding="utf-8", errors="replace") as log:
+            if any(_sdrplay_api_unavailable(line) for line in log):
+                result = replace(
+                    result,
+                    state="found" if result.paths else "error",
+                    reason="vendor_api_unavailable",
+                )
+    Path(root, "result.json").write_text(json.dumps(asdict(result)), encoding="utf-8")
+
+
+async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
+    if getattr(sys, "frozen", False):
+        return IqProviderDiscovery(
+            "unknown", "not_probed", reason="packaged_probe_unavailable"
+        )
+    args = params.get("device_args", "")
+    rate = params.get("sample_rate_hz")
+    if not isinstance(args, str):
+        raise ValueError("device_args: expected string")
+    if rate is not None and (type(rate) is not int or rate <= 0):
+        raise ValueError("sample_rate_hz: expected positive integer")
+    # Keep probing independent of the live process's Soapy plugin loader.
+    with tempfile.TemporaryDirectory(prefix="rigplane-iq-probe-") as root:
+        with Path(root, "native.log").open("wb") as log:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "from rigplane.sdr.soapy_source import _discovery_main; _discovery_main()",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=log,
+                stderr=log,
+            )
+        try:
+            await process.communicate(json.dumps((args, rate, root)).encode())
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            raise
+        if process.returncode:
+            return IqProviderDiscovery("unknown", "error")
+        result = json.loads(Path(root, "result.json").read_text("utf-8"))
+    return IqProviderDiscovery(
+        result["availability"],
+        result["state"],
+        tuple(
+            IqDevicePath(
+                **{**path, "capabilities": IqSourceFacts(**path["capabilities"])}
+            )
+            for path in result["paths"]
+        ),
+        reason=result["reason"],
+    )
 
 
 class _SoapySession:
@@ -98,7 +309,7 @@ class _SoapySession:
             logger.debug("closeStream failed", exc_info=True)
 
 
-class SoapyIqSource:
+class SoapyIqSource(IqStartupTiming, IqSourceStats):
     """SoapySDR device as an :class:`~rigplane.sdr.protocol.IqSource`.
 
     All device I/O — the initial open included — happens on a daemon
@@ -176,6 +387,35 @@ class SoapyIqSource:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._callback_warned = False
+        self._stream_activated_at: float | None = None
+        self._first_sample_delay_s: float | None = None
+        self._startup_high_water_s = 0.0
+        self._reader_stats = SourceStatsRecorder()
+        self._failure_reason: IqFailureReason | None = None
+        self._failure_detail: str | None = None
+
+    @property
+    def failure_reason(self) -> IqFailureReason | None:
+        with self._lock:
+            return self._failure_reason
+
+    @property
+    def failure_detail(self) -> str | None:
+        with self._lock:
+            return self._failure_detail
+
+    @property
+    def stream_activated_at(self) -> float | None:
+        with self._lock:
+            return self._stream_activated_at
+
+    @property
+    def startup_high_water_s(self) -> float:
+        with self._lock:
+            return self._startup_high_water_s
+
+    def source_stats(self) -> SourceStats:
+        return self._reader_stats.snapshot()
 
     # -- IqSource lifecycle ---------------------------------------------------
 
@@ -283,6 +523,24 @@ class SoapyIqSource:
                 saw_live_read = self._stream_loop(session)
             except Exception as exc:  # noqa: BLE001 - any device error reconnects
                 if not self._stop.is_set():
+                    with self._lock:
+                        self._failure_reason = (
+                            exc.reason
+                            if isinstance(exc, IqSourceError)
+                            else "device_busy"
+                            if isinstance(exc, OSError) and exc.errno == errno.EBUSY
+                            else "no_device"
+                            if isinstance(exc, OSError)
+                            and exc.errno in (errno.ENODEV, errno.ENXIO)
+                            else "remote_connection_refused"
+                            if isinstance(exc, ConnectionRefusedError)
+                            else "vendor_api_unavailable"
+                            if _sdrplay_api_unavailable(str(exc))
+                            else "stream_stalled"
+                            if session is not None
+                            else "unknown"
+                        )
+                        self._failure_detail = str(exc)
                     if warned:
                         logger.debug("SoapySDR still failing (%s); retrying", exc)
                     else:
@@ -294,6 +552,8 @@ class SoapyIqSource:
             finally:
                 if session is not None:
                     session.close()
+                with self._lock:
+                    self._stream_activated_at = None
             if saw_live_read:
                 if warned:
                     logger.info("SoapySDR stream recovered")
@@ -325,6 +585,10 @@ class SoapyIqSource:
         )
         session.apply_config(*self._config_snapshot())
         session.open_stream(sdr.SOAPY_SDR_CF32)
+        with self._lock:
+            self._stream_activated_at = self._clock()
+            self._first_sample_delay_s = None
+            self._reader_stats.activate(self._stream_activated_at)
 
         ranges = device.getFrequencyRange(sdr.SOAPY_SDR_RX, 0)
         with self._lock:
@@ -354,7 +618,8 @@ class SoapyIqSource:
             generation, center, rate, gain = self._config_snapshot()
             session.apply_config(generation, center, rate, gain)
 
-            result = session.read(self._buffer, self._block_size, self._read_timeout_us)
+            read_size = min(self._block_size, max(1, int(rate * 0.02)))
+            result = session.read(self._buffer, read_size, self._read_timeout_us)
             ret = result.ret
             if ret == sdr.SOAPY_SDR_TIMEOUT or ret == 0:
                 saw_live_read = True
@@ -362,11 +627,27 @@ class SoapyIqSource:
             if ret == sdr.SOAPY_SDR_OVERFLOW:
                 saw_live_read = True
                 pending_overflow = True
+                self._reader_stats.overflow()
                 continue
             if ret < 0:
                 raise RuntimeError(f"readStream returned {ret}")
             saw_live_read = True
 
+            with self._lock:
+                self._failure_reason = None
+                self._failure_detail = None
+                if (
+                    self._first_sample_delay_s is None
+                    and self._stream_activated_at is not None
+                ):
+                    self._first_sample_delay_s = (
+                        self._clock() - self._stream_activated_at
+                    )
+                    self._startup_high_water_s = max(
+                        self._startup_high_water_s, self._first_sample_delay_s
+                    )
+
+            self._reader_stats.read(self._clock(), ret)
             block = IqBlock(
                 samples=self._buffer[:ret].copy(),
                 center_freq_hz=center or 0,

@@ -48,6 +48,7 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
 from rigplane.runtime.controller_authority import ControllerAuthority
+from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
@@ -1573,6 +1574,9 @@ class _CommandReply:
     result: object = None
     error: str | None = None
     message: str | None = None
+    #: The managed-PTT refusal vocabulary (``ManagedTxRefusalReason``) when
+    #: the server gave one.
+    code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1597,7 +1601,10 @@ def _parse_tx_reply(text: str) -> _CommandReply | _HeartbeatReply | None:
         error, message = data.get("error"), data.get("message")
         if not isinstance(error, str) or not isinstance(message, str):
             raise ValueError("invalid command response error/message")
-        return _CommandReply(command_id, ok, error=error, message=message)
+        code = data.get("code")
+        if code is not None and not isinstance(code, str):
+            raise ValueError("invalid command response code")
+        return _CommandReply(command_id, ok, error=error, message=message, code=code)
     if data.get("type") == "controller_heartbeat":
         generation = data.get("generation")
         if type(generation) is not int:
@@ -1623,6 +1630,9 @@ class _TxSessionClient:
         self._heartbeat_replies: deque[asyncio.Future[_HeartbeatReply | None]] = deque()
         self.key = ""
         self._next_id = 0
+        # The refusal code of the last refused command, when the server
+        # named one.
+        self.refusal_code: str | None = None
 
     async def open(self) -> None:
         self._http = aiohttp.ClientSession(
@@ -1708,6 +1718,7 @@ class _TxSessionClient:
         assert self._ws is not None
         self._next_id += 1
         command_id = f"soak-{self._next_id}"
+        self.refusal_code = None
         if self._reader is None or self._reader.done():
             return False
         reply: asyncio.Future[_CommandReply | None] = (
@@ -1719,6 +1730,7 @@ class _TxSessionClient:
                 {"type": "cmd", "id": command_id, "name": name, "params": params or {}}
             )
             data = await asyncio.wait_for(reply, timeout=timeout_s)
+            self.refusal_code = data.code if data is not None and not data.ok else None
             return data is not None and data.ok
         finally:
             self._responses.pop(command_id, None)
@@ -1733,6 +1745,13 @@ class _TxSessionClient:
         ):
             pass
 
+    async def stop_heartbeat(self) -> None:
+        """End the background beat; the lease then runs out TTL_MS after the last renewal."""
+        if self._heartbeat is not None:
+            self._heartbeat.cancel()
+            await asyncio.gather(self._heartbeat, return_exceptions=True)
+            self._heartbeat = None
+
     async def renew(self) -> None:
         """Renew the lease once and wait for the answer, best effort.
 
@@ -1740,10 +1759,7 @@ class _TxSessionClient:
         its full TTL_MS from the moment the server processed this beat; a
         session that is gone or whose link is dead is left alone.
         """
-        if self._heartbeat is not None:
-            self._heartbeat.cancel()
-            await asyncio.gather(self._heartbeat, return_exceptions=True)
-            self._heartbeat = None
+        await self.stop_heartbeat()
         if self._ws is None or self._ws.closed:
             return
         with contextlib.suppress(Exception):
@@ -1751,10 +1767,7 @@ class _TxSessionClient:
 
     async def close(self) -> None:
         """Drop the link; closing the HTTP session sends no WebSocket close."""
-        if self._heartbeat is not None:
-            self._heartbeat.cancel()
-            await asyncio.gather(self._heartbeat, return_exceptions=True)
-            self._heartbeat = None
+        await self.stop_heartbeat()
         await self.stop_reader()
         if self._http is not None:
             with contextlib.suppress(Exception):
@@ -2141,21 +2154,41 @@ class SoakDriver:
         for client in clients:
             await client.open()
         writes_before = self._ptt_on_writes()
-        outcomes = await asyncio.gather(
-            *(client.command("ptt_on") for client in clients)
-        )
+        # Both leases beat while the pair waits: the wait can outlast a lease
+        # (the release debt of a slow readback runs to about 10 s, TTL_MS is
+        # 6 s), and a session that expired would turn a cleared release into a
+        # violation. The holder's beat ends below, where its story starts.
+        for client in clients:
+            client.start_heartbeat()
+        # A cycle can open while the previous transmission's release is
+        # still being confirmed (a slow TX readback keeps the release debt
+        # past the unkey): both keys are then refused with
+        # ``release_in_progress``, which says nothing about two simultaneous
+        # keys. Like the other session's key below, the pair waits for that
+        # release; a double refusal for any other reason is reported at once.
+        for _ in range(50):
+            outcomes = await asyncio.gather(
+                *(client.command("ptt_on") for client in clients)
+            )
+            if any(outcomes) or not all(
+                client.refusal_code == ManagedTxRefusalReason.RELEASE_IN_PROGRESS
+                for client in clients
+            ):
+                break
+            await asyncio.sleep(0.2)
         if sorted(outcomes) != [False, True]:
             problems.append(f"simultaneous keys answered {outcomes}")
         if True not in outcomes:
             return
         holder = clients[outcomes.index(True)]
         other = clients[outcomes.index(True) ^ 1]
+        # The other session keeps renewing its lease (started above) while the
+        # holder's story unfolds; the holder's lease runs out on its own where
+        # the mode leaves it silent.
+        await holder.stop_heartbeat()
         if mode == "half_open":
             await holder.stop_reader()
         self._tx_keyed = True
-        # The other session renews its lease while the holder's story unfolds;
-        # the holder's lease runs out on its own where the mode leaves it silent.
-        other.start_heartbeat()
         if not await self._wait_ptt(True, 5.0):
             problems.append("the radio was never keyed")
         if self._ptt_on_writes() - writes_before != 1:

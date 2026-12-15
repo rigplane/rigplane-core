@@ -34,6 +34,7 @@ from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
     SourceMetadata,
+    VfoSlot,
 )
 from rigplane.radio_state import RadioState
 from rigplane.rigctld.state_cache import StateCache
@@ -257,7 +258,7 @@ class TestSetBandBSRRecall:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(30)
-    async def test_bsr_readback_stages_until_initial_pair_is_complete(
+    async def test_bsr_readback_publishes_the_selected_pair_before_unselected(
         self, virtual_clock: VirtualClock
     ) -> None:
         radio = _make_radio(model="IC-7300")
@@ -283,7 +284,12 @@ class TestSetBandBSRRecall:
             )
             await asyncio.gather(execute_task, return_exceptions=True)
 
-        assert poller._state_store.snapshot().fields == ()  # noqa: SLF001
+        # MOR-5463: the selected pair is published without the unselected one.
+        selected_only = poller._state_store.snapshot()  # noqa: SLF001
+        assert {field.path.slot for field in selected_only.fields} == {VfoSlot.ACTIVE}
+        assert selected_only.field("receiver.0.active.freq_mode.freq_hz").value == (
+            7207000
+        )
         observed_at = virtual_clock()
         source = SourceMetadata(
             source="poll_response",
@@ -558,7 +564,9 @@ class TestFtx1BandStackingCodes:
             ("6m", 50_000_000, 54_000_000, 50_125_000),
             ("4m", 70_000_000, 70_500_000, 70_200_000),
             ("2m", 144_000_000, 148_000_000, 146_520_000),
-            ("70cm", 430_000_000, 450_000_000, 446_000_000),
+            # MOR-5396: the 70 cm TX row starts at the Region 2
+            # allocation edge (420 MHz); the radio decides (informational).
+            ("70cm", 420_000_000, 450_000_000, 446_000_000),
         ],
     )
     def test_vhf_uhf_band_boundaries(

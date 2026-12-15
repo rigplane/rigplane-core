@@ -39,6 +39,7 @@ from rigplane.audio.lan_stream import (
     AudioStream,
     parse_audio_packet,
 )
+from rigplane.audio.usb_driver import _is_silent_frame
 from rigplane.core.transport import IcomTransport
 from rigplane.scope import ScopeFrame
 from rigplane.validation.registry import CheckSpec, get_spec
@@ -94,6 +95,14 @@ RX_RMS_TOLERANCE = 0.05
 # a tiny fraction of full scale: it catches a dead/silent RX path (all-zero or
 # placeholder-only delivery) without demanding any particular band noise level.
 LIVE_RX_RMS_MIN = 1.0
+
+_UNPERMITTED_CAPTURE_SKIP_REASON = (
+    "skipped: the host delivered only digital zeros because this process has "
+    "no OS microphone permission for the local audio device it captured RX "
+    "audio from; the radio's audio was never measured"
+)
+"""Evidence ``reason`` of a live probe that could not measure an unpermitted
+local capture (MOR-5507)."""
 
 # Scope-presence probe parameters (regression guard for the MOR-512/528
 # adaptive in-band auto-range). The synthetic VFO center is arbitrary —
@@ -222,6 +231,43 @@ def _probe_result(
     )
 
 
+def _probe_skip(
+    check_id: str, *, evidence: dict[str, object], started_at: str
+) -> CheckResult:
+    """Build a SKIP :class:`CheckResult` for a probe from its registry spec."""
+    spec = _probe_spec(check_id)
+    return CheckResult(
+        check_id=spec.check_id,
+        capability=spec.capability,
+        level=spec.level,
+        status=CheckStatus.SKIP,
+        declaration=CapabilityDeclaration.SUPPORTED,
+        summary=spec.summary,
+        evidence=evidence,
+        started_at=started_at,
+        finished_at=_utcnow_iso(),
+    )
+
+
+def _is_unpermitted_capture(
+    frames: Sequence[bytes | None], unpermitted_local_capture: bool
+) -> bool:
+    """True when an *unpermitted* local capture delivered nothing but zeros.
+
+    ``unpermitted_local_capture`` is the caller's statement that this process
+    has no OS microphone permission AND the window came from a local audio
+    device (MOR-5507): macOS hands such a capture bit-exact zeros instead of
+    audio. On top of that the window must hold at least one frame, no gap
+    placeholder and no empty frame, and every frame must be bit-exact zero by
+    the USB driver's own test (``usb_driver._is_silent_frame``, the watchdog
+    behind ``UsbAudioDriver.rx_silent``). Anything else keeps its measured
+    verdict: a quiet but non-zero window, or no frames at all, still fails.
+    """
+    if not unpermitted_local_capture or not frames:
+        return False
+    return all(frame is not None and _is_silent_frame(frame) for frame in frames)
+
+
 # ---------------------------------------------------------------------------
 # T4 / MOR-639 — RX-RMS probe
 # ---------------------------------------------------------------------------
@@ -300,6 +346,7 @@ async def run_rx_rms_check_on_frames(
     frames: Sequence[bytes | None],
     *,
     min_rms: float = LIVE_RX_RMS_MIN,
+    unpermitted_local_capture: bool = False,
 ) -> CheckResult:
     """Run the RX-RMS probe against LIVE captured RX PCM (MOR-668).
 
@@ -310,6 +357,13 @@ async def run_rx_rms_check_on_frames(
     non-silent (RMS >= ``min_rms``) — a dead/silent RX path fails with
     ``failure_domain="audio"``. Gap placeholders (``None`` frames from jitter
     loss) are dropped before measurement.
+
+    With ``unpermitted_local_capture`` (MOR-5507) a window that is nothing
+    but bit-exact zeros is SKIP with that reason instead of FAIL: the host
+    gave a process without microphone permission zeros in place of audio, so
+    the window says nothing about the radio. See
+    :func:`_is_unpermitted_capture` for what else that requires; every other
+    window, including an empty one, keeps the verdict measured here.
 
     The caller (the CLI hardware path) owns opening/closing the live session;
     this function is pure measurement over the captured bytes.
@@ -329,6 +383,9 @@ async def run_rx_rms_check_on_frames(
         "rms": round(rms, 6),
         "min_rms": min_rms,
     }
+    if _is_unpermitted_capture(frames, unpermitted_local_capture):
+        evidence["reason"] = _UNPERMITTED_CAPTURE_SKIP_REASON
+        return _probe_skip("audio.rx.rms", evidence=evidence, started_at=started_at)
     error = (
         None
         if passed
@@ -613,6 +670,8 @@ async def run_scope_presence_check(
 
 async def run_scope_presence_check_on_frames(
     frames: Sequence[bytes | None],
+    *,
+    unpermitted_local_capture: bool = False,
 ) -> CheckResult:
     """Run the scope-presence probe against LIVE captured RX PCM (MOR-668).
 
@@ -625,10 +684,27 @@ async def run_scope_presence_check_on_frames(
     ``failure_domain=scope_waterfall``. Gap placeholders (``None``) are
     dropped. SKIPs when numpy (the FFT dependency) is unavailable.
 
+    With ``unpermitted_local_capture`` (MOR-5507) a window that is nothing
+    but bit-exact zeros is SKIP with that reason instead of FAIL, on the same
+    terms as :func:`run_rx_rms_check_on_frames`: both probes read the same
+    captured frames, so a window the host filled with zeros measures nothing
+    in either. The zeros are not fed to the scope.
+
     The caller (the CLI hardware path) owns the live session lifecycle; this
     function only feeds the already-captured bytes through the scope.
     """
     started_at = _utcnow_iso()
+    if _is_unpermitted_capture(frames, unpermitted_local_capture):
+        return _probe_skip(
+            "scope.fft.presence",
+            evidence={
+                "live": True,
+                "reason": _UNPERMITTED_CAPTURE_SKIP_REASON,
+                "frames_received": len(frames),
+                "gap_frames": sum(1 for frame in frames if not frame),
+            },
+            started_at=started_at,
+        )
     spec = _probe_spec("scope.fft.presence")
     scope = _make_fft_scope()
     if scope is None:

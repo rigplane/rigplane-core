@@ -85,7 +85,7 @@ function liveCaps(extraTags: readonly string[] = []): Capabilities {
   return {
     stateContractVersion: 1, providerGeneration: PROVIDER_GENERATION,
     model: 'fixture', scope: false, audio: true, tx: true,
-    capabilities: ['pbt', 'filter_width', 'filter_shape', ...extraTags],
+    capabilities: ['pbt', 'filter_width', 'filter_width_readback', 'filter_shape', ...extraTags],
     receivers: 2, vfoScheme: 'main_sub',
     freqRanges: [{ start: 1800000, end: 54000000, label: 'HF+6m',
       bands: [{ name: '20m', start: 14000000, end: 14350000, default: 14195000 }] }],

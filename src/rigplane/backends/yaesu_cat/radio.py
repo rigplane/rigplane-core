@@ -48,6 +48,8 @@ from ...runtime._connection_state import RadioConnectionState
 from ...runtime.local_tx_work import LocalTxWorkRunner
 from ...runtime.memory_slot_lock import memory_slot_operation
 from ...runtime.managed_tx_fence import TxAbortFence
+from ...runtime.startup_steps import startup_step
+from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -226,6 +228,8 @@ class YaesuCatRadio:
             await radio.set_ptt(True)
             s = await radio.get_s_meter()
     """
+
+    managed_tx_transport_lifecycle_owned = True
 
     # Yaesu CAT ``PC`` command takes a watt value (0-999, three-digit
     # padded), not a raw 0-255 scale. Inspected by upper layers to
@@ -465,7 +469,8 @@ class YaesuCatRadio:
             if generation != self._identity_generation:
                 return
             try:
-                await self._transport.connect()
+                with startup_step("transport-open"):
+                    await self._transport.connect()
             except (CatTransportError, OSError) as exc:
                 cause = exc if isinstance(exc, OSError) else exc.__cause__
                 if not isinstance(cause, OSError):
@@ -490,9 +495,12 @@ class YaesuCatRadio:
         )
         self._identity_gate_running = True
         try:
-            answered = await self._read_identity_answer()
-            if answered is None:
-                answered = await self._sweep_identity_bauds(connect_bauds, generation)
+            with startup_step("identity-probe"):
+                answered = await self._read_identity_answer()
+                if answered is None:
+                    answered = await self._sweep_identity_bauds(
+                        connect_bauds, generation
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -540,22 +548,25 @@ class YaesuCatRadio:
 
     async def disconnect(self) -> None:
         """Close the serial port."""
-        self._waiting_for_serial_port = False
-        self.last_error = None
-        self._transport.last_valid_frame_monotonic = None
-        self._cancel_identity_reread()
-        self._identity_generation += 1
-        self._connection_identity = None
-        self._mode_write_evidence.reset()
-        self._audio_reestablish_generation = None
-        await self._audio_driver.stop_rx()
-        await self._audio_driver.stop_tx()
-        async with self._serial_open_lock:
-            await self._transport.close()
-            self._transport.serial_open_os_error = None
-        health = getattr(self._transport, "_link_health", None)
-        if health is not None:
-            health.end_session()
+        async with release_managed_tx_before_retirement(
+            self, eligible=self._transport.io_available
+        ):
+            self._waiting_for_serial_port = False
+            self.last_error = None
+            self._transport.last_valid_frame_monotonic = None
+            self._cancel_identity_reread()
+            self._identity_generation += 1
+            self._connection_identity = None
+            self._mode_write_evidence.reset()
+            self._audio_reestablish_generation = None
+            await self._audio_driver.stop_rx()
+            await self._audio_driver.stop_tx()
+            async with self._serial_open_lock:
+                await self._transport.close()
+                self._transport.serial_open_os_error = None
+            health = getattr(self._transport, "_link_health", None)
+            if health is not None:
+                health.end_session()
 
     async def __aenter__(self) -> "YaesuCatRadio":
         await self.connect()
@@ -804,6 +815,17 @@ class YaesuCatRadio:
             )
             self._start_identity_reread()
             return False
+        generation = self._identity_generation
+        writer = self._transport._writer
+        composition = getattr(self, "_managed_tx_composition", None)
+        if (
+            composition is not None
+            and writer is not None
+            and writer is self._transport._writer
+            and generation == self._identity_generation
+            and self.connected
+        ):
+            await composition.transport_ready(writer)
         await self._seed_state_from_if()
         return True
 
@@ -2236,6 +2258,12 @@ class YaesuCatRadio:
                 ActuationOperation.TRANSMIT_ON,
             ):
                 raise ManagedTxActuationRefused(ManagedTxRefusalReason.OTHER) from exc
+            return ActuationResult.REJECTED
+        except CommandRejectedError:
+            # MOR-5656: "?;" to KY P1 0 means nothing is playing, so the
+            # stop has nothing to stop. Other refusals stay rejected.
+            if operation is AbortOperation.STOP_CW:
+                return ActuationResult.ACCEPTED
             return ActuationResult.REJECTED
         except CommandError:
             return ActuationResult.REJECTED
@@ -4511,7 +4539,11 @@ class YaesuCatRadio:
         # Ends every send admitted before this stop, then writes the stop
         # unfenced (stopping never keys).
         self._end_earlier_cw_text_sends()
-        await self._write("send_cw", type=self._cw_text_memory_type_code(), mem="0")
+        try:
+            await self._write("send_cw", type=self._cw_text_memory_type_code(), mem="0")
+        except CommandRejectedError:
+            # MOR-5656: "?;" means nothing is playing -- nothing to stop.
+            logger.debug("CW stop refused by the radio: nothing to stop")
 
     def _end_earlier_cw_text_sends(self) -> None:
         """End every send_cw_text admitted before now (MOR-3678)."""

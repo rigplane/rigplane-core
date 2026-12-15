@@ -23,8 +23,10 @@ identity. Context plus app ID does not prove which workflow made the decision. T
 non-authoritative role explicit; no protection-switch command targets them.
 
 The quick v2 workflow is metadata-only and runs its two jobs on the self-hosted light pool. It never checks out or executes pull-request
-or fork code and never reads a candidate artifact, log, or cache. Its `pull_request_target` path initializes opened,
-reopened, synchronized, ready, draft, and base-edited pull requests; title- and body-only edits are no-ops. Its
+or fork code and never reads a candidate artifact, log, or cache. Since 2026-12-07 its only trigger is the
+`workflow_run` completion of the canonical legacy `Tests (quick)` workflow: the `pull_request_target` path was removed
+after GitHub started blocking the event by default in public repositories without an applicable Actions event policy
+on 2026-12-02 (every such run ended in `startup_failure` before any job started). Its
 `workflow_run` path consumes completed runs from the canonical legacy `Tests (quick)` workflow and ignores main pushes. A completed release-target run (base `release/**`, MOR-4647) is out of domain: the leg skips green and publishes nothing, before the main-only binding assessment.
 
 The read-only producer and status publisher independently run `.github/scripts/quick-v2-metadata-policy-v1.js: assess`.
@@ -60,10 +62,13 @@ the earlier rules only; it does not implement these two additions.
 
 The trusted base classifier predicts whether substantive `quick` must run. Workflow-level success with that job skipped
 is unknown/failure. The legacy run has six job groups: `classify`, the build-tier halves `quick-frontend` and `quick-python`,
-each half's sharded matrix tier (`quick-frontend-e2e (visual|journey-1..3)` and `quick-python-tests (1)`–`(7)`, MOR-4373; the journey
-legs are the MOR-4685 `--shard=i/n` split),
+each half's sharded matrix tier (`quick-frontend-e2e (visual|journey-1..3)` and `quick-python-tests`, MOR-4373),
 and the `quick` aggregator on the light pool. Each tier appears either as its full leg set (each leg once, on its assigned
-pool) or as the single skipped entry a job-level-skipped matrix collapses to. A base `frontend` route requires
+pool) or as the single skipped entry a job-level-skipped matrix collapses to. The journey legs use the MOR-4685
+`--shard=i/n` split. The Python tier runs six duration-balanced shards as `quick-python-tests (1)`–`(6)` on Python 3.11
+(MOR-5314) and runs shard 1 of the same partition on the release validate interpreters as
+`quick-python-tests (1-py3.12)` and `(1-py3.13)` (MOR-5174).
+A base `frontend` route requires
 `quick-frontend` and its e2e legs to have run, and a base `ci` route requires `quick-python`; a base `core` route pins
 neither, because it also covers unknown roots that select no half and no tier (the suite tier runs only on the classifier's
 core route, which the aggregator's own check enforces). Stale head/base, fork, cancellation, changed control, incomplete pagination, ambiguous association,

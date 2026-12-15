@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
+from importlib import import_module
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,7 +17,12 @@ from rigplane.core.civ import CivRequestKey
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.commands.bound import BoundCommands
 from rigplane.commands.commander import IcomCommander, Priority
-from rigplane.core.exceptions import ConnectionError, StaleBeforeWireError, TimeoutError
+from rigplane.core.exceptions import (
+    CommandError,
+    ConnectionError,
+    StaleBeforeWireError,
+    TimeoutError,
+)
 from rigplane.core.tx_observation import TX_READ_DEADLINE_SECONDS, TxStateReading
 from rigplane.core.types import CivFrame
 from rigplane.runtime.managed_tx_effect_lane import (
@@ -76,6 +83,45 @@ def _token() -> EffectToken:
 
 def test_icom_radio_satisfies_managed_tx_actuator_protocol() -> None:
     assert isinstance(_profile_bound_radio(), ManagedTxActuator)
+
+
+@pytest.mark.asyncio
+async def test_manual_cw_stop_ng_is_an_idempotent_success(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    radio = IcomRadio("", model="IC-7300")
+    radio._check_connected = lambda: None
+    radio._send_civ_raw = AsyncMock(
+        return_value=parse_civ_frame(
+            build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFA)
+        )
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="rigplane.runtime.radio"):
+        await radio.stop_cw_text()
+
+    radio._send_civ_raw.assert_awaited_once_with(
+        bytes.fromhex("fe fe 94 e0 17 ff fd"), priority=Priority.IMMEDIATE
+    )
+    assert any(
+        record.levelno == logging.DEBUG and "nothing to stop" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_cw_send_ng_remains_an_error() -> None:
+    radio = IcomRadio("", model="IC-7300")
+    radio._check_connected = lambda: None
+    radio._send_civ_expect = AsyncMock(
+        return_value=parse_civ_frame(
+            build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFA)
+        )
+    )
+
+    with pytest.raises(CommandError, match="Radio rejected CW text"):
+        await radio.send_cw_text("CQ")
 
 
 @pytest.mark.asyncio
@@ -291,18 +337,23 @@ async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next(
     runs on one virtual clock, so a slow loop cannot move the second unkey past
     the answer window. The past-window product path is MOR-5293's follow-up.
     """
-    from rigplane.backends import _icom_serial_base
-    from rigplane.core import civ as civ_module
-    from rigplane.runtime import _civ_rx, radio as radio_module
+    from rigplane.core.civ import PttReplyLedger
 
-    for module in (radio_module, civ_module, _civ_rx, _icom_serial_base):
+    # The legacy shim can replace a parent package's module attribute.
+    for name in (
+        "rigplane.runtime.radio",
+        "rigplane.core.civ",
+        "rigplane.runtime._civ_rx",
+        "rigplane.backends._icom_serial_base",
+    ):
+        module = import_module(name)
         virtual_clock.scope_to(monkeypatch, module)
         # Keep sleeps on the same loop clock as wait()/wait_for().
         monkeypatch.setattr(module, "asyncio", asyncio)
     link = _FakeSerialCivLink(ptt_off_answer=None)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.5
-    radio._civ_runtime._ptt_ledger = civ_module.PttReplyLedger(
+    radio._civ_runtime._ptt_ledger = PttReplyLedger(
         clock=virtual_clock, answer_window=radio._civ_get_timeout
     )
     unkey = radio._commands.ptt_off(to_addr=radio._radio_addr)

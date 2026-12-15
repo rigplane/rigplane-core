@@ -101,7 +101,7 @@ function liveCaps(): Capabilities {
   return {
     model: 'fixture', scope: false, audio: true, tx: true,
     capabilities: [
-      'audio', 'tx', 'filter_width', 'preamp',
+      'audio', 'tx', 'filter_width', 'filter_width_readback', 'preamp',
       // MOR-2588: the MAIN-scoped declared-field tag a real single-receiver
       // server serves when it declares the polled preamp field; without it the
       // adapter marks MAIN's preamp receiver-lacks-control and the control

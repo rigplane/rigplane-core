@@ -516,6 +516,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             set(jobs),
             {
                 "classify",
+                "shadow-mapped-upload",
                 "quick-frontend",
                 "quick-frontend-e2e",
                 "quick-python",
@@ -630,14 +631,15 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         body = quick.split("\njobs:\n", 1)[1]
         jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
         shard_matrix = re.search(
-            r"^        shard: \[([\d, ]+)\]$", jobs["quick-python-tests"], re.M
+            r"^        shard: \[(.+)\]$", jobs["quick-python-tests"], re.M
         )
         self.assertIsNotNone(shard_matrix)
         assert shards is not None and shard_matrix is not None
-        self.assertEqual(
-            [int(value) for value in shard_matrix.group(1).split(",")],
-            list(range(1, int(shards.group(1)) + 1)),
-        )
+        shard_count = int(shards.group(1))
+        self.assertEqual(shard_count, 6)  # MOR-5314
+        entries = json.loads(f"[{shard_matrix.group(1)}]")
+        # The publish workflow contract pins the release interpreter legs.
+        self.assertEqual(entries[:shard_count], list(range(1, shard_count + 1)))
         group_matrix = re.search(
             r"^        group: \[([a-z0-9-, ]+)\]$", jobs["quick-frontend-e2e"], re.M
         )
@@ -681,7 +683,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn(
             '-p pytest_shard --shard "$SHARD/$QUICK_PYTHON_SHARDS"', tests_job
         )
-        self.assertIn("SHARD: ${{ matrix.shard }}", tests_job)
+        self.assertIn('echo "SHARD=$SHARD" >> "$GITHUB_ENV"', tests_job)
         self.assertIn("worker-diagnostics-quick-${{ matrix.shard }}", tests_job)
         # MOR-4685: the journey legs shard Playwright the same way — the
         # shard index is stripped from the leg name and every leg shifts all
@@ -948,8 +950,15 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             with self.subTest(test_read_negation=path):
                 self.assertEqual(quick.count(f'      - "!{path}"'), 1)
 
-        self.assertIn("pull_request_target:", docs_quick)
-        self.assertNotIn("\n  pull_request:\n", docs_quick)
+        self.assertIn("\n  pull_request:\n", docs_quick)
+        self.assertNotIn("pull_request_target:", docs_quick)
+        # A fork head gets a read-only token, so the status call would
+        # fail: the job skips fork heads instead of ending red.
+        self.assertIn(
+            "if: github.event.pull_request.head.repo.full_name"
+            " == github.repository",
+            docs_quick,
+        )
         self.assertIn("contents: read", docs_quick)
         self.assertIn("ref: baseSha", docs_quick)
         self.assertNotIn("github.workflow_sha", docs_quick)
@@ -1131,11 +1140,12 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                     all(self.ignored_by_block(path, block) for block in blocks)
                 )
 
-    def test_docs_only_does_not_trigger_citation_job(self) -> None:
+    def test_docs_prs_trigger_citation_job(self) -> None:
+        # MOR-5654: docs-only PRs must run the informational citation/link gate.
         citation = DOC_CITATION_YML.read_text(encoding="utf-8")
 
-        self.assertNotIn('      - "**/*.md"', citation)
-        self.assertNotIn('      - "docs/**"', citation)
+        self.assertEqual(citation.count('      - "**/*.md"'), 1)
+        self.assertEqual(citation.count('      - "docs/**"'), 1)
         self.assertEqual(
             citation.count('      - ".github/scripts/check-doc-citations.sh"'), 1
         )
@@ -1178,22 +1188,30 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             with self.subTest(workflow=path.name):
                 self.assertIn(release_pr, path.read_text(encoding="utf-8"))
 
-        # The heavy and trusted-token workflows stay main-only. visual.yml is
+        # The heavy workflows stay main-only. visual.yml is
         # a self-hosted ARM64 pixel-diff build job; docs-only-quick.yml
         # publishes the required `quick` context, which no unprotected
         # release branch requires; the two v2 observers are never required
-        # checks (docs/internals/base-controlled-required-gates.md: their
-        # observation domain is live main), so no gate needs them to finish
-        # on a release PR.
+        # checks (docs/internals/base-controlled-required-gates.md), so no
+        # gate needs them to finish on a release PR.
         for path, trigger in (
             (VISUAL_YML, "\n  pull_request:\n"),
-            (DOCS_QUICK_YML, "\n  pull_request_target:\n"),
-            (QUICK_V2_YML, "\n  pull_request_target:\n"),
-            (GATE_V2_YML, "\n  pull_request_target:\n"),
+            (DOCS_QUICK_YML, "\n  pull_request:\n"),
         ):
             text = path.read_text(encoding="utf-8")
             with self.subTest(workflow=path.name, main_only=True):
                 self.assertIn(f"{trigger}    branches: [main]\n", text)
+                self.assertNotIn("release/**", text)
+        # The two v2 observers lost their pull_request_target trigger on
+        # 2026-12-07 (GitHub blocks the event by default in public
+        # repositories without an applicable Actions event policy). They stay
+        # off release PRs by event type instead of a branches filter:
+        # neither uses pull_request nor pull_request_target.
+        for path in (QUICK_V2_YML, GATE_V2_YML):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(workflow=path.name, no_pr_triggers=True):
+                self.assertNotIn("\n  pull_request:\n", text)
+                self.assertNotIn("\n  pull_request_target:\n", text)
                 self.assertNotIn("release/**", text)
 
         # The required review gate has no branch filter at all, so it already

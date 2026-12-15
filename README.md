@@ -154,10 +154,9 @@ scopes into the open-core shell.
 
 ## License
 
-MIT — see [LICENSE](https://github.com/rigplane/rigplane-core/blob/main/LICENSE). Protocol knowledge derived from the
-[wfview](https://wfview.org/) project's reverse-engineering work; this is
-an independent clean-room implementation, not a derivative of wfview's
-GPLv3 code. Icom™ and IC-* product names are registered trademarks of
+MIT — see [LICENSE](https://github.com/rigplane/rigplane-core/blob/main/LICENSE). RigPlane's Icom LAN support
+was informed by studying [wfview](https://wfview.org/) and its reverse-engineering
+work; we credit wfview and its authors. Icom™ and IC-* product names are registered trademarks of
 [Icom Incorporated](https://www.icomjapan.com/), used here for nominative
 fair-use compatibility identification only — this project is not affiliated
 with, endorsed by, or sponsored by Icom.

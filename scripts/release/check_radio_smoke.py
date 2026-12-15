@@ -12,8 +12,10 @@ validate: schema 1, matching ``kind``, ``core_version`` equal to the tag
 version, ``git_sha`` equal to the tagged commit, ``verdict == "PASS"``, a
 parseable non-future ``generated_at`` — plus, for the TX fragment, all five
 sequences PASS with no stuck TX, no release debt and the radio back in RX,
-and for the RX fragment a non-empty all-PASS ``radios`` map. Every violation
-prints one line to stderr; the exit status is non-zero if any exist.
+and for the RX fragment a non-empty all-PASS ``radios`` map plus a
+delivered-frame count on every listed ``audio_rows`` entry (MOR-5313).
+Every violation prints one line to stderr; the exit status is non-zero
+if any exist.
 
 Stdlib only; needs Python >= 3.11 (tomllib). In CI it runs through
 ``uv run --no-project python`` on the matrix interpreter because the
@@ -24,7 +26,7 @@ MOR-3998: receipts naming a candidate also validate for the final when checks 0-
 all hold — one ``rc:`` line each, any git/parse error fails closed: (0) same candidate;
 (1) tag resolves via ``refs/tags/`` and is an ancestor; (2) only identical-mode edits
 of the three version files; (3) TOML revisions parse and match past the claimed version;
-(4) final changelog has the final heading, no rc heading. Body is not checked.
+(4) changelog edits are limited to the release heading and compare links.
 """
 
 from __future__ import annotations
@@ -57,7 +59,8 @@ def _check_python_version(version: tuple[int, ...] = sys.version_info) -> int | 
 if _check_python_version() is not None:
     sys.exit(2)
 
-import tomllib  # noqa: E402 — after the version guard so a wrong interpreter fails clearly
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import promotion_proof  # noqa: E402
 
 SCHEMA = 1
 
@@ -110,17 +113,48 @@ def _validate_tx(payload: dict[str, Any]) -> list[str]:
     return violations
 
 
+def _validate_rx_audio(payload: dict[str, Any]) -> list[str]:
+    """MOR-5313: every claimed RX audio row carries a delivered-frame count."""
+    if "audio_rows" not in payload:
+        return []
+    audio = payload["audio_rows"]
+    if not isinstance(audio, dict):
+        return [f"audio_rows must be an object, got {audio!r}"]
+    violations = []
+    for name in sorted(audio):
+        entry = audio[name]
+        if not isinstance(entry, dict):
+            violations.append(f'audio_rows["{name}"] must be an object, got {entry!r}')
+            continue
+        verdict = entry.get("verdict")
+        if verdict not in ("PASS", "FAIL", "NA"):
+            violations.append(
+                f'audio_rows["{name}"].verdict must be "PASS", "FAIL" or "NA", got {verdict!r}'
+            )
+        frames = entry.get("frames_received")
+        if isinstance(frames, bool) or not isinstance(frames, int) or frames < 0:
+            violations.append(
+                f'audio_rows["{name}"].frames_received must be an integer >= 0, got {frames!r}'
+            )
+        elif verdict == "PASS" and frames < 1:
+            violations.append(
+                f'audio_rows["{name}"] claims "PASS" with {frames} delivered frames'
+            )
+    return violations
+
+
 def _validate_rx(payload: dict[str, Any]) -> list[str]:
     radios = payload.get("radios")
     if not isinstance(radios, dict):
         return [f"radios must be an object, got {radios!r}"]
     if not radios:
         return ["radios must list at least one radio, got an empty map"]
-    return [
+    violations = [
         f'radios["{name}"] must be "PASS", got {verdict!r}'
         for name, verdict in sorted(radios.items())
         if verdict != "PASS"
     ]
+    return violations + _validate_rx_audio(payload)
 
 
 def _validate(
@@ -172,10 +206,6 @@ def _read_fragment(path: Path) -> tuple[Any, str | None]:
         return None, f"malformed JSON in {path}: {exc}"
 
 
-# The only paths a version-only rc-to-final commit may touch (MOR-3998).
-_ALLOWED_RC_PATHS = frozenset((b"pyproject.toml", b"uv.lock", b"docs/CHANGELOG.md"))
-
-
 def _is_hex_sha(value: Any) -> bool:
     """True for a 40-character hex commit sha."""
     try:
@@ -204,28 +234,6 @@ def _git(repo: str, *args: str) -> tuple[int, bytes, str]:
         return 127, b"", f"cannot run git: {exc}"
     stderr = completed.stderr.decode("utf-8", errors="replace").strip()
     return completed.returncode, completed.stdout, stderr
-
-
-def _toml_at(
-    repo: str, rev: str, path: str, side: str
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Return ``(parsed TOML document, None)`` or ``(None, one rc: line)``."""
-    code, out, err = _git(repo, "show", f"{rev}:{path}")
-    if code != 0:
-        return None, f"rc: cannot read {path} ({side}) in {repo}"
-    try:
-        return tomllib.loads(out.decode("utf-8")), None
-    except ValueError:
-        return None, f"rc: cannot parse {path} ({side}) in {repo}"
-
-
-def _lock_entry(document: dict[str, Any], project: str) -> dict[str, Any] | None:
-    """The single ``[[package]]`` entry named ``project``, else None."""
-    packages = document.get("package")
-    if not isinstance(packages, list):
-        return None
-    hits = [e for e in packages if isinstance(e, dict) and e.get("name") == project]
-    return hits[0] if len(hits) == 1 else None
 
 
 def _resolve_candidate(
@@ -258,7 +266,6 @@ def _prove_version_only(
 ) -> list[str]:
     """Checks 1-4: prove FINAL differs from the candidate only in the version."""
     candidate_version, candidate_sha = candidate
-    final = (final_version, final_sha)
     tag = f"v{candidate_version}"
     code, resolved, err = _git(
         repo, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"
@@ -271,118 +278,14 @@ def _prove_version_only(
     code, _, _ = _git(repo, "merge-base", "--is-ancestor", candidate_sha, final_sha)
     if code != 0:
         return [f"rc: {tag} is no ancestor of the final {final_sha}"]
-    lines = _prove_tree(repo, candidate_sha, final_sha, tag)
-    lines += _prove_toml_versions(repo, candidate, final)
-    lines += _prove_changelog_headings(repo, candidate, final)
-    return lines
-
-
-def _prove_tree(repo: str, candidate_sha: str, final_sha: str, tag: str) -> list[str]:
-    """Check 2: only identical-mode edits of the three version files."""
-    code, out, err = _git(
+    result = promotion_proof.prove_promotion(
         repo,
-        "diff-tree",
-        "-r",
-        "--raw",
-        "--no-renames",
-        "--no-abbrev",
-        "-z",
         candidate_sha,
         final_sha,
-        "--",
+        candidate_version=candidate_version,
+        final_version=final_version,
     )
-    if code != 0:
-        return [f"rc: cannot diff candidate..final in {repo}"]
-    entries = out.split(b"\x00")
-    if entries[-1:] != [b""] or len(entries) % 2 != 1:
-        return [f"rc: cannot parse diff-tree output in {repo}"]
-    lines: list[str] = []
-    for index in range(0, len(entries) - 1, 2):
-        info, path = entries[index], entries[index + 1]
-        fields = info.split(b" ")
-        good = (
-            len(fields) == 5
-            and fields[4] == b"M"
-            and fields[0:2] == [b":100644", b"100644"]
-            and path in _ALLOWED_RC_PATHS
-        )
-        if not good:
-            status = (
-                fields[4].decode("ascii", errors="replace") if len(fields) == 5 else "?"
-            )
-            name = path.decode("utf-8", errors="replace")
-            lines.append(f"rc: {name} ({status}) is not a version-only change")
-    return lines
-
-
-def _prove_toml_versions(
-    repo: str, cand: tuple[str, str], final: tuple[str, str]
-) -> list[str]:
-    """Check 3: the TOML documents match past the one version each side claims."""
-    candidate_version, candidate_sha = cand
-    final_version, final_sha = final
-    lines: list[str] = []
-    cand_py, error = _toml_at(repo, candidate_sha, "pyproject.toml", "candidate")
-    final_py, error2 = _toml_at(repo, final_sha, "pyproject.toml", "final")
-    if error is not None or error2 is not None:
-        return [error or error2]
-    cand_p, final_p = cand_py.get("project"), final_py.get("project")
-    if not isinstance(cand_p, dict) or not isinstance(final_p, dict):
-        return ["rc: pyproject.toml has no [project] table at one of the commits"]
-    project = final_p.get("name")
-    if not isinstance(project, str) or cand_p.get("name") != project:
-        return ["rc: pyproject.toml [project] name is missing or differs"]
-    cand_v, final_v = cand_p.get("version"), final_p.get("version")
-    if cand_v != candidate_version:
-        lines.append(f"rc: pyproject.toml rc {cand_v!r} != {candidate_version!r}")
-    if final_v != final_version:
-        lines.append(f"rc: pyproject.toml final {final_v!r} != {final_version!r}")
-    if (cand_v, final_v) == (candidate_version, final_version):
-        del cand_p["version"], final_p["version"]
-        if cand_py != final_py:
-            lines.append("rc: pyproject.toml differs past the version")
-    cand_lock, error = _toml_at(repo, candidate_sha, "uv.lock", "candidate")
-    final_lock, error2 = _toml_at(repo, final_sha, "uv.lock", "final")
-    if error is not None or error2 is not None:
-        return [*lines, error or error2]
-    cand_e, final_e = _lock_entry(cand_lock, project), _lock_entry(final_lock, project)
-    if cand_e is None or final_e is None:
-        return [*lines, f"rc: uv.lock has no single {project!r} package entry"]
-    cand_lv, final_lv = cand_e.get("version"), final_e.get("version")
-    if cand_lv != candidate_version:
-        lines.append(f"rc: uv.lock rc {cand_lv!r} != {candidate_version!r}")
-    if final_lv != final_version:
-        lines.append(f"rc: uv.lock final {final_lv!r} != {final_version!r}")
-    if (cand_lv, final_lv) == (candidate_version, final_version):
-        del cand_e["version"], final_e["version"]
-        if cand_lock != final_lock:
-            lines.append(f"rc: uv.lock differs past the {project} version")
-    return lines
-
-
-def _prove_changelog_headings(
-    repo: str, cand: tuple[str, str], final: tuple[str, str]
-) -> list[str]:
-    """Check 4: the final headings name the final, not the candidate."""
-    candidate_version, candidate_sha = cand
-    final_version, final_sha = final
-    blobs = []
-    for rev, side in ((candidate_sha, "candidate"), (final_sha, "final")):
-        code, blob, err = _git(repo, "show", f"{rev}:docs/CHANGELOG.md")
-        if code != 0:
-            return [f"rc: cannot read CHANGELOG.md ({side}) in {repo}"]
-        # errors="replace" never raises: undecodable bytes cannot fake the headings.
-        blobs.append(blob.decode("utf-8", errors="replace"))
-    cand_text, final_text = blobs
-    cand_heading, final_heading = f"## [{candidate_version}]", f"## [{final_version}]"
-    lines: list[str] = []
-    if not any(line.startswith(cand_heading) for line in cand_text.splitlines()):
-        lines.append(f"rc: CHANGELOG.md candidate lacks {cand_heading!r}")
-    if not any(line.startswith(final_heading) for line in final_text.splitlines()):
-        lines.append(f"rc: CHANGELOG.md final lacks {final_heading!r}")
-    if any(line.startswith(cand_heading) for line in final_text.splitlines()):
-        lines.append(f"rc: CHANGELOG.md final still has {cand_heading!r}")
-    return lines
+    return result.violations
 
 
 def _check_pair(

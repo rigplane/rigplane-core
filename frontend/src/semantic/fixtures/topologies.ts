@@ -272,6 +272,12 @@ export function withModeFilter(fixture: RadioViewModel): RadioViewModel {
     filterWidthDisplay: { state: 'known', hz: 2400, stale: false },
     filterWidthMin: known(50),
     filterWidthMax: known(3600),
+    // MOR-5172 review round: "fully observed" means a radio with a REAL
+    // width write (e.g. IC-7300/FTX-1), so this base fixture defaults the
+    // write-presentation gate to true — tests exercising the read-only
+    // (G7250/X6200-shaped, no `filter_width`) case override it explicitly
+    // in the consuming test file.
+    filterWidthControlStructural: true,
   };
   return { ...fixture, modeFilter };
 }
@@ -462,14 +468,12 @@ export function withAntenna(fixture: RadioViewModel): RadioViewModel {
 /**
  * Applies a fully-observed `cwKeyer` group (MOR-1262 slice 9A, MOR-1296) to
  * any topology fixture — same composable-axis story as `withScan`/`withBand`
- * above, with one SAFETY-CRITICAL difference it cannot opt out of: break-in
- * keys the transmitter, and `validateRadioViewModel` rejects a model carrying
- * a structurally-available `breakIn` under a non-`'allowed'` `txPermit`
- * unless the matching `disabledReasons` entry is present. So this helper adds
- * that entry for exactly the fixtures that need it (`1/ab`, whose txPermit is
- * unknown), rather than quietly weakening the invariant to keep a fixture
- * valid. `breakIn` is `'semi'`, not `'off'`: a fixture whose keyer is idle
- * would make every fail-closed consumer path unobservable.
+ * above. MOR-5396: break-in is an ordinary setting, so this helper adds NO
+ * `cwKeyer.breakIn` disabled reason whatever the fixture's `txPermit` is —
+ * the band table is information and never disables the control (until then
+ * it added the entry for `1/ab`, whose permit is unknown). `breakIn` is
+ * `'semi'`, not `'off'`: a fixture whose keyer is idle would make the armed
+ * posture unobservable.
  */
 export function withCwKeyer(fixture: RadioViewModel): RadioViewModel {
   const avail: Availability = { structural: true, operational: true };
@@ -483,10 +487,7 @@ export function withCwKeyer(fixture: RadioViewModel): RadioViewModel {
     apf: known(0),
     twinPeak: known(false),
   };
-  const disabledReasons = fixture.txPermit.status === 'allowed'
-    ? fixture.disabledReasons
-    : [...fixture.disabledReasons, { field: 'cwKeyer.breakIn', code: 'tx-target-unknown' as const }];
-  return { ...fixture, cwKeyer, disabledReasons };
+  return { ...fixture, cwKeyer };
 }
 
 export function withScan(fixture: RadioViewModel): RadioViewModel {

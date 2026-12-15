@@ -90,6 +90,7 @@ function modeFilterView(): RadioViewModel {
       filterWidth: unknown(),
       filterWidthMin: unknown(),
       filterWidthMax: unknown(),
+      filterWidthControlStructural: true,
     },
     band: {
       currentBand: { status: 'unknown' },
@@ -440,6 +441,7 @@ describe('DualSdrFace', () => {
         filterWidth: unknown(),
         filterWidthMin: unknown(),
         filterWidthMax: unknown(),
+        filterWidthControlStructural: true,
       },
     } as unknown as RadioViewModel;
   }

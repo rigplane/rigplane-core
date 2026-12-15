@@ -16,6 +16,12 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
+import type { ControllerClient } from '$lib/transport/controller-client';
+
+type ControllerBoundary = Pick<ControllerClient,
+  'remote' | 'active' | 'epoch' | 'session' | 'role' | 'prepare' | 'waitForPrimary'
+  | 'release' | 'lose' | 'onLoss' | 'onChange' | 'current' | 'protocols'
+  | 'assertHostAction' | 'recover' | 'attached'>;
 
 // ── Shared fake boundaries. Hoisted: vi.resetModules() re-runs mock
 //    factories per test, and assertions must keep seeing the same fn
@@ -49,9 +55,11 @@ const fakes = vi.hoisted(() => ({
 const controller = vi.hoisted(() => {
   const lossHandlers: Array<() => void> = [];
   return {
-    remote: false,
+    remote: false as boolean,
     active: true,
     epoch: 7,
+    session: false,
+    role: 'primary',
     prepare: vi.fn(async () => {}),
     waitForPrimary: vi.fn(async () => {}),
     release: vi.fn(async () => {}),
@@ -64,8 +72,10 @@ const controller = vi.hoisted(() => {
     current: vi.fn(() => true),
     protocols: vi.fn(() => [] as string[]),
     assertHostAction: vi.fn(),
+    recover: vi.fn<ControllerClient['recover']>().mockResolvedValue(false),
+    attached: vi.fn<ControllerClient['attached']>(),
     lossHandlers,
-  };
+  } satisfies ControllerBoundary & { lossHandlers: Array<() => void> };
 });
 
 vi.mock('$lib/audio/rx-player', () => ({

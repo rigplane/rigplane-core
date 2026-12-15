@@ -6,7 +6,7 @@ schedulers should acquire it. They intentionally do not implement scheduling.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final
@@ -37,6 +37,7 @@ __all__ = [
     "SLOW_RECEIVER_DEMOTION_PATH",
     "RadioAcquisitionProfile",
     "ReconciliationPriority",
+    "UnavailableReason",
     "acquisition_policy_for_class",
     "acquisition_policy_for_class_with_demotion",
     "fit_to_budget",
@@ -567,6 +568,51 @@ class AvailabilityClause:
         )
 
 
+_REASON_CODE_ALPHABET = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class UnavailableReason:
+    """Operator-facing reason a profile gives for an ``available_when`` gap.
+
+    ``code`` is a catalog token the frontend resolves under
+    ``core.disabledReason.*`` (same reason-code-on-the-wire pattern as the
+    toast contract); ``limit_hz`` is its optional numeric parameter — e.g.
+    the 60000000 of an ``aboveFrequency`` ceiling, rendered "60 MHz".
+    """
+
+    code: str
+    limit_hz: int | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.code, str)
+            or not self.code
+            or not self.code[0].isalpha()
+            or any(ch not in _REASON_CODE_ALPHABET for ch in self.code)
+        ):
+            raise ValueError(f"code must be a catalog token: {self.code!r}")
+        if self.limit_hz is not None:
+            limit = _strict_int(self.limit_hz, label="limit_hz")
+            if limit <= 0:
+                raise ValueError("limit_hz must be positive")
+            object.__setattr__(self, "limit_hz", limit)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"code": self.code, "limitHz": self.limit_hz}
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> UnavailableReason:
+        _reject_unknown_keys(
+            value,
+            allowed=frozenset({"code", "limitHz"}),
+            label="unavailable reason",
+        )
+        return cls(code=str(value["code"]), limit_hz=value.get("limitHz"))
+
+
 @dataclass(frozen=True, slots=True)
 class AcquisitionPolicy:
     """Scheduler-facing policy for acquiring one or more fields."""
@@ -591,6 +637,11 @@ class AcquisitionPolicy:
     available_when: tuple[AvailabilityClause, ...] = ()
     #: Automatic reads for receive-side status can yield the link to TX.
     rx_only: bool = False
+    #: MOR-5710: the profile's own explanation for an ``available_when``
+    #: gap, served on the field's status entry so a disabled control can say
+    #: why (e.g. ATT above 60 MHz on the FTX-1). ``None`` keeps the legacy
+    #: message-less ``unavailable`` entry.
+    unavailable_reason: UnavailableReason | None = None
 
     def __post_init__(self) -> None:
         cadence = _optional_positive_float(
@@ -628,6 +679,12 @@ class AcquisitionPolicy:
             if not isinstance(clause, AvailabilityClause):
                 raise ValueError("available_when must hold AvailabilityClause entries")
         object.__setattr__(self, "available_when", clauses)
+        if self.unavailable_reason is not None and not isinstance(
+            self.unavailable_reason, UnavailableReason
+        ):
+            raise ValueError("unavailable_reason must be an UnavailableReason")
+        if self.unavailable_reason is not None and not clauses:
+            raise ValueError("unavailable_reason requires available_when clauses")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -647,6 +704,11 @@ class AcquisitionPolicy:
             ),
             "txOnly": self.tx_only,
             "availableWhen": [clause.to_dict() for clause in self.available_when],
+            **(
+                {"unavailableReason": self.unavailable_reason.to_dict()}
+                if self.unavailable_reason is not None
+                else {}
+            ),
             **({"rxOnly": True} if self.rx_only else {}),
         }
 
@@ -665,6 +727,7 @@ class AcquisitionPolicy:
                     "txOnly",
                     "rxOnly",
                     "availableWhen",
+                    "unavailableReason",
                 }
             ),
             label="acquisition policy",
@@ -705,6 +768,11 @@ class AcquisitionPolicy:
             available_when=tuple(
                 AvailabilityClause.from_dict(clause)
                 for clause in value.get("availableWhen", ())
+            ),
+            unavailable_reason=(
+                None
+                if value.get("unavailableReason") is None
+                else UnavailableReason.from_dict(value["unavailableReason"])
             ),
         )
 
@@ -921,6 +989,32 @@ class RadioAcquisitionProfile:
     def pollable_paths(self) -> tuple[FieldPath, ...]:
         return tuple(
             capability.path for capability in self.capabilities if capability.can_poll
+        )
+
+    def without_paths(self, paths: Iterable[FieldPath]) -> RadioAcquisitionProfile:
+        """This profile minus the capabilities and policies of *paths*.
+
+        Returns ``self`` when none of *paths* is declared, so a caller that
+        drops nothing keeps the identical object.
+        """
+        drop = frozenset(paths)
+        if drop.isdisjoint(self._capabilities_by_path) and drop.isdisjoint(
+            self.field_policies
+        ):
+            return self
+        return RadioAcquisitionProfile(
+            provider=self.provider,
+            capabilities=tuple(
+                capability
+                for capability in self.capabilities
+                if capability.path not in drop
+            ),
+            default_policy=self.default_policy,
+            field_policies={
+                path: policy
+                for path, policy in self.field_policies.items()
+                if path not in drop
+            },
         )
 
     def unavailable_paths(self) -> tuple[FieldPath, ...]:

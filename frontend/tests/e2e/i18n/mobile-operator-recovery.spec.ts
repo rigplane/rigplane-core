@@ -14,6 +14,9 @@ const { sub: _unusedSub, ...singleReceiverState } = mockState;
 // same pattern `mobile-unread-smeter.spec.ts` uses for its S-meter leaf.
 // The shared `./fixtures` mock deliberately declares neither: other specs
 // in this pack must keep seeing the chips structurally absent.
+// MOR-5172: the BW chip is a READ-side width fact and gates on the
+// loader-derived `filter_width_readback` tag, which a real IC-7300 server
+// serves beside the write-side `filter_width`; this spec states both.
 function observedLeaf(leaf: string) {
   return {
     storePath: `main.${leaf}`, observed: true,
@@ -35,7 +38,7 @@ const state = {
 const capabilities = { ...mockCapabilities, model: 'IC-7300', receivers: 1,
   vfoScheme: 'ab', vfoReadback: 'selected_unselected', audioTx: true, audioTxRoute: 'usb',
   audioTxRequiredModInputSource: null,
-  capabilities: ['scope', 'audio', 'tx', 'filter_width', 'agc', 'nb', 'nr'] } satisfies Capabilities;
+  capabilities: ['scope', 'audio', 'tx', 'filter_width', 'filter_width_readback', 'agc', 'nb', 'nr'] } satisfies Capabilities;
 const managedTransmit = {
   schemaVersion: 1, sampledAt: '2026-09-05T02:00:21.182Z',
   managedTransmit: { status: 'available', intent: { kind: 'rx' }, releaseRequired: false,

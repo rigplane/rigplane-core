@@ -14,14 +14,16 @@
  *       delegates to the existing fail-closed `cw_auto_tune` intent and never
  *       emits a managed TX intent. Exactly one `<RxTxSurface>` remains the key/unkey
  *       authority (MOR-1262 decomposition R9), and it is untouched here.
- *   (b) The break-in gate survives the real adapter: a radio whose TX target is
- *       unobserved (permit `unknown`) reaches the surface with the control
- *       disabled and the recorded reason rendered — the deliberate fail-closed
- *       over-disable of MOR-1296 O2.
- *   (c) NO SECOND PERMIT: the whole composed tree resolves break-in from the
- *       ONE `txPermit`; moving the radio out of band flips the gate with no
- *       band-plan lookup anywhere in the CW path. The sourceless exception is
- *       pinned against the shared seam document
+ *   (b) BREAK-IN IS AN ORDINARY SETTING (MOR-5396; owner, 2026-12-07: the app
+ *       does not limit transmit, only the radio does): a radio whose TX
+ *       target is unobserved or outside the listed ranges reaches the surface
+ *       with the control ENABLED, and the real `set_break_in` leaves through
+ *       the real command path. Until MOR-5396 this was the "break-in gate",
+ *       the deliberate fail-closed over-disable of MOR-1296 O2.
+ *   (c) NO SECOND PERMIT: the composed tree reads NO permit for break-in at
+ *       all — there is no band-plan lookup anywhere in the CW path, and
+ *       moving the TX target in or out of the listed ranges changes nothing.
+ *       The sourceless shape is still pinned against the shared seam document
  *       `../../../lib/transport/__tests__/fixtures/sourceless-break-in-seam.json`
  *       (Python companion: `tests/web/test_sourceless_break_in_seam.py`,
  *       which replays the same request through the real handler + CI-V fake
@@ -175,6 +177,7 @@ import { desktopV2Layout, sdrTestLayout } from '../../../presentation/layouts/de
 import { readWorkspace } from '../../../presentation/workspace/contract';
 import { resolveSurfacePlan, SURFACE_PLAN_CONTEXT_KEY } from '../../../presentation/workspace/resolution';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
+import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
 
 /**
  * The command names that KEY or cause a carrier. Not one of these may leave
@@ -852,43 +855,51 @@ describe('RX-assisted frequency correction wires only the existing safe capabili
   });
 });
 
-/* ── (b)(c) the break-in gate through the real adapter ─────────── */
+/* ── (b)(c) break-in through the real adapter: an ordinary setting ── */
 
-describe('break-in is gated on the ONE txPermit, end to end', () => {
-  it.each([
-    ['an unobserved TX target', { txTarget: { status: 'unknown', reason: 'not-observed' } }, 'tx-target-unknown'],
-    ['an out-of-band TX target', { txTarget: { status: 'known', receiver: 'MAIN', slot: 'A', frequencyHz: 7100000 } }, 'out-of-band'],
-  ] as const)('disables every break-in choice under %s', (_label, over, code) => {
-    useState(liveState(over as Partial<ServerState>));
+describe('break-in is an ordinary setting end to end — never gated on the txPermit (MOR-5396)', () => {
+  /** Both shapes that used to disable break-in. The radio's only TX band is
+   *  20 m (14.000–14.350), so 7.100 is outside the listed ranges. */
+  const NON_ALLOWED = [
+    ['an unobserved TX target', { txTarget: { status: 'unknown', reason: 'not-observed' } }, 'unknown'],
+    ['an out-of-band TX target', { txTarget: { status: 'known', receiver: 'MAIN', slot: 'A', frequencyHz: 7100000 } }, 'denied'],
+  ] as const;
+
+  it.each(NON_ALLOWED)('keeps every break-in choice enabled under %s', (_label, over, status) => {
+    const state = liveState(over as Partial<ServerState>);
+    useState(state);
+    // Precondition through the REAL adapter: the model really carries the
+    // non-allowed permit, and records no break-in disable for it.
+    const view = toRadioViewModel(state, h.caps as Capabilities);
+    expect(view?.txPermit.status).toBe(status);
+    expect(view?.disabledReasons.some((r) => r.field === 'cwKeyer.breakIn')).toBe(false);
     render();
     for (const choice of ['off', 'semi', 'full']) {
-      expect(el(`break-in-${choice}`)!.hasAttribute('disabled')).toBe(true);
+      expect(el(`break-in-${choice}`)!.hasAttribute('disabled')).toBe(false);
     }
-    expect(el('break-in')!.dataset.permitted).toBe('false');
-    expect(el('break-in-blocked')!.dataset.reason).toBe(code);
-    expect(el('break-in-blocked')!.textContent).toContain('TX not permitted');
+    expect(el('break-in-blocked')).toBeNull();
   });
 
-  /**
-   * MUTATION KILLED: a second permit derivation, or the `unknown` case being
-   * "fixed" to fail open. The handler is driven past `disabled` with a real
-   * bubbling click, so this cannot pass on the attribute alone.
-   */
-  it.each([
-    ['unknown', { txTarget: { status: 'unknown', reason: 'not-observed' } }],
-    ['denied', { txTarget: { status: 'known', receiver: 'MAIN', slot: 'A', frequencyHz: 7100000 } }],
-  ] as const)('sends no set_break_in under a %s permit, even bypassing disabled', (_l, over) => {
+  // The handler half, with a real bubbling click: the real `set_break_in`
+  // must leave through the real command path (surface handler → intent →
+  // command bus), with no key-class command beside it.
+  it.each(NON_ALLOWED)('sends set_break_in under a %s, with the absolute wire mode', (_label, over) => {
     useState(liveState(over as Partial<ServerState>));
     render();
-    for (const choice of ['off', 'semi', 'full']) press(el(`break-in-${choice}`)!);
-    flushSync();
-    expect(commands()).not.toContain('set_break_in');
+    for (const [choice, mode] of [['off', 0], ['full', 2]] as const) {
+      vi.mocked(sendCommand).mockClear();
+      press(el(`break-in-${choice}`)!);
+      flushSync();
+      expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_break_in', { mode }, expect.any(String));
+    }
+    expect(txHarness.trace()).toEqual([]);
   });
 
-  // MUTATION KILLED: a permit read from the band plan / `defaultHz` rather than
-  // the live TX target. Only the target frequency moves between these two
-  // renders; the band table and every CW fact are identical.
-  it('flips the gate on the LIVE TX-target frequency alone', () => {
+  // MUTATION KILLED: a permit read from anywhere at all — the band plan,
+  // `defaultHz`, the TX target. Only the TX-target frequency moves between
+  // these two renders; the band table and every CW fact are identical, and
+  // break-in does not move with it.
+  it('does not move with the LIVE TX-target frequency', () => {
     render();
     expect(el('break-in-full')!.hasAttribute('disabled')).toBe(false);
     unmount(component!);
@@ -897,8 +908,8 @@ describe('break-in is gated on the ONE txPermit, end to end', () => {
       txTarget: { status: 'known', receiver: 'MAIN', slot: 'A', frequencyHz: 14400000 },
     } as unknown as Partial<ServerState>));
     render();
-    expect(el('break-in-full')!.hasAttribute('disabled')).toBe(true);
-    expect(el('break-in-blocked')!.dataset.reason).toBe('out-of-band');
+    expect(el('break-in-full')!.hasAttribute('disabled')).toBe(false);
+    expect(el('break-in-blocked')).toBeNull();
   });
 
   it('sends set_break_in with the absolute wire mode when permitted', () => {
@@ -909,24 +920,21 @@ describe('break-in is gated on the ONE txPermit, end to end', () => {
   });
 
   /**
-   * MOR-4433 RED (gate round 1, P1-1): a sourceless profile — `unsupported`
-   * target, permit unknown for exactly that reason, bands configured — must
-   * arm break-in through the SAME narrow exception the adapter records.
+   * MOR-4433: a sourceless profile — `unsupported` target, permit unknown for
+   * exactly that reason, bands configured — arms break-in.
    * MOR-4473: the permit shape comes from the shared seam document and the
    * emitted command must equal the document's request verbatim (the Python
    * companion `tests/web/test_sourceless_break_in_seam.py` replays that same
    * request through the real handler and asserts the reply and public
    * state). Clicks the real surface and asserts the real `set_break_in`
    * command is emitted through the real command path (surface handler →
-   * intent → command bus), with no key-class command beside it. Fails before
-   * the renderer/handler exception, passes after.
+   * intent → command bus), with no key-class command beside it.
    */
-  it('RED: arms break-in on a sourceless profile and emits set_break_in', () => {
+  it('arms break-in on a sourceless profile and emits set_break_in', () => {
     useState(liveState({
       txTarget: { ...SEAM.txTarget },
     } as Partial<ServerState>));
     render();
-    expect(el('break-in')!.dataset.permitted).toBe('true');
     expect(el('break-in-full')!.hasAttribute('disabled')).toBe(false);
     press(el('break-in-full')!);
     flushSync();

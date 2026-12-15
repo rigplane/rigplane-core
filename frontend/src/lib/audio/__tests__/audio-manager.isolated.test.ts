@@ -965,9 +965,10 @@ describe('AudioManager TX failure notifications (MOR-1783)', () => {
     serverText(ws, refusal);
     serverText(ws, refusal);
 
+    // A frame with no category gets the unclassified advice (MOR-5389).
     expect(notifyOperator).toHaveBeenCalledTimes(1);
     expect(notifyOperator).toHaveBeenCalledWith(
-      'error', expect.not.stringContaining('private detail'), 'rxAudioStartFailed',
+      'error', expect.not.stringContaining('private detail'), 'rxAudioStartFailedOther',
     );
     expect(audioManager.rxEnabled).toBe(false);
     expect(audioManager.txEnabled).toBe(txActive);

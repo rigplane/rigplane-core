@@ -186,7 +186,7 @@ const liveCaps = (): Capabilities => ({
   model: 'fixture', scope: true, audio: true, tx: true,
   capabilities: ['audio', 'tx', 'dual_rx', 'tuner', 'dual_watch', 'af_level', 'rf_gain',
     'squelch', 'attenuator', 'preamp', 'digisel', 'ip_plus', 'antenna', 'rx_antenna', 'nb',
-    'nr', 'notch', 'apf', 'twin_peak', 'pbt', 'filter_width', 'filter_shape', 'split',
+    'nr', 'notch', 'apf', 'twin_peak', 'pbt', 'filter_width', 'filter_width_readback', 'filter_shape', 'split',
     'ssb_tx_bw', 'cw', 'break_in', 'rit', 'xit', 'meters', 'data_mode', 'scope', 'vox',
     'mod_input_routing', 'agc', 'power_control', 'dial_lock', 'scan', 'tuning_step',
     'compressor', 'monitor', 'drive_gain', 'if_shift', 'memory'],

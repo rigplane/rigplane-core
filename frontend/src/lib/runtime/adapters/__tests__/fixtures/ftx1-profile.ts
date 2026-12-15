@@ -22,6 +22,9 @@
  * (pinned by `tests/web/test_state_wire_goldens.py`). MOR-3782 updates the
  * `freqRanges` Gen row (30 kHz - 174 MHz) and adds the UHF RX row
  * (400 - 470 MHz) by hand to mirror the same change in `rigs/ftx1.toml`.
+ * MOR-5172 appends the loader-derived `filter_width_readback` tag to the
+ * capabilities list (the capture predates the derivation; every FTX-1
+ * server at HEAD emits it, so producer and consumer stay in agreement).
  */
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';

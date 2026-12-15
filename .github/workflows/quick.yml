@@ -77,9 +77,10 @@ concurrency:
 env:
   # MOR-4373: one constant per sharded matrix tier. The matrix lists further
   # down are literal; the pins in .github/scripts/quick-path-filters.test.py
-  # tie each list to its constant, and the quick-v2 observer pins the leg
-  # names they produce.
-  QUICK_PYTHON_SHARDS: "7"
+  # tie the plain Python shards and frontend legs to their constants. The
+  # release-interpreter legs use the same Python shard count. The quick-v2
+  # observer pins the leg names.
+  QUICK_PYTHON_SHARDS: "6"
   QUICK_FRONTEND_E2E_LEGS: "visual journey-1 journey-2 journey-3"
   # MOR-4685: the journey leg is itself sharded `playwright --shard=i/n`
   # (the timeout evidence: Core #4765 run 45210645465 cut the leg at 53 of 77
@@ -99,6 +100,7 @@ jobs:
       docs: ${{ steps.paths.outputs.docs }}
       web: ${{ steps.paths.outputs.web }}
       reuse: ${{ steps.reuse.outputs.reuse }}
+      shadow_report: ${{ steps.shadow-mapped.outputs.report }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -121,6 +123,21 @@ jobs:
           --repo .
           --base "$QUICK_BASE_SHA"
           --head "$QUICK_HEAD_SHA"
+
+      - name: Record mapped-test shadow (MOR-5324)
+        id: shadow-mapped
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          QUICK_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          report=$(timeout 20s python3 -B .github/scripts/shadow_mapped_tests.py \
+            --repo . --base "$QUICK_BASE_SHA" --head "$QUICK_HEAD_SHA" \
+            --event "$GITHUB_EVENT_NAME" \
+            --summary-file "$GITHUB_STEP_SUMMARY")
+          printf 'report=%s\n' "$report" >> "$GITHUB_OUTPUT"
 
       # MOR-3878: the first entry of a merge group is its pull request on the
       # current main. When that tree is byte-identical to the tree of the PR
@@ -148,6 +165,27 @@ jobs:
         run: |
           python3 trusted/.github/scripts/queue-tree-reuse.py --check quick \
             || echo "reuse=false" >> "$GITHUB_OUTPUT"
+
+  shadow-mapped-upload:
+    needs: classify
+    if: github.event_name == 'pull_request'
+    continue-on-error: true
+    runs-on: [self-hosted, Linux, light]
+    timeout-minutes: 3
+    steps:
+      - name: Write mapped-test shadow
+        env:
+          SHADOW_REPORT: ${{ needs.classify.outputs.shadow_report }}
+        run: printf '%s\n' "$SHADOW_REPORT" > "$RUNNER_TEMP/shadow-mapped-tests.json"
+
+      - name: Upload mapped-test shadow
+        if: needs.classify.outputs.shadow_report != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: shadow-mapped-tests
+          path: ${{ runner.temp }}/shadow-mapped-tests.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The frontend and Python halves run as parallel jobs on separate build
   # runners (MOR-3875). In series a core+frontend run took ~28-30 minutes and
@@ -638,7 +676,7 @@ jobs:
         # would fail collection on a clean runner before this contract runs.
         run: >-
           uv run --no-project --with pytest --with 'pyyaml>=6'
-          pytest --noconftest tests/test_workflow_hidden_artifacts.py
+          pytest --noconftest tests/test_workflow_hidden_artifacts.py tests/test_shadow_mapped_tests.py tests/test_workflow_mypy_version.py
 
       - name: Doc link gate contract tests
         if: needs.classify.outputs.ci == 'true'
@@ -688,7 +726,9 @@ jobs:
 
       - name: Type-check web boundary
         if: needs.classify.outputs.core == 'true' && needs.classify.outputs.frontend == 'true'
-        run: uv run mypy --strict src/rigplane/web
+        run: |
+          # numpy 2.5 stubs use `type` statements: check with the interpreter's own version (MOR-5699)
+          uv run mypy --strict --python-version "$(uv run python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" src/rigplane/web
 
       - name: Web Python subset (frontend-only changes)
         # Core selection already runs all of tests/ below — in
@@ -698,14 +738,17 @@ jobs:
           uv run pytest tests/web tests/test_web_*.py -n auto --maxprocesses 4
           --tb=short --timeout=300 --timeout-method=thread
 
-  # The heavy pytest tier of quick-python (MOR-4373), sharded over the crc32
-  # partition in .github/scripts/pytest_shard.py (loaded with -p pytest_shard,
-  # the same PYTHONPATH the worker diagnostics ride). Only the core route
+  # The heavy pytest tier of quick-python uses the duration-balanced
+  # partition (MOR-5314) in .github/scripts/pytest_shard.py (loaded with
+  # -p pytest_shard, the same PYTHONPATH as worker diagnostics). Only the core route
   # selects it: a ci-only change still runs quick-python's control tests but
   # not the suite, and the web subset stays in quick-python. Deliberately no
-  # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(7)`,
+  # `name:` template: GitHub names the legs `quick-python-tests (1)`..`(6)`,
   # and a job-level skip collapses the matrix to ONE entry named
-  # `quick-python-tests`; the quick-v2 observer accepts both shapes.
+  # `quick-python-tests`; the quick-v2 observer accepts both shapes. MOR-5174:
+  # the matrix also carries one fixed shard on each interpreter the release
+  # validate uses (3.12, 3.13), as the `quick-python-tests (1-py3.12)` and
+  # `(1-py3.13)` legs.
   quick-python-tests:
     needs: classify
     if: >-
@@ -731,18 +774,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pinned equal to env.QUICK_PYTHON_SHARDS by
-        # quick-path-filters.test.py.
-        shard: [1, 2, 3, 4, 5, 6, 7]
+        # quick-path-filters.test.py pins the plain shards to QUICK_PYTHON_SHARDS.
+        # test_publish_workflow_contract.py pins the extra legs to the
+        # publish.yml validate matrix. Encoding the version in the shard label
+        # preserves the plain leg names the quick-v2 observer expects.
+        shard: [1, 2, 3, 4, 5, 6, "1-py3.12", "1-py3.13"]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.
     env:
-      # Pin uv to the project's minimum Python. Without this, `uv run`
-      # satisfies requires-python=">=3.11" with the newest interpreter on
-      # the runner (3.13), so the "Python 3.11" job silently tested 3.13
-      # (MOR-590).
-      UV_PYTHON: "3.11"
       DBUS_SESSION_BUS_ADDRESS: 'disabled:'
       FC_FONTATIONS: '1'
       VK_ICD_FILENAMES: ''
@@ -753,6 +793,24 @@ jobs:
           # Architecture debt guards compare HEAD with the reachable PR base.
           fetch-depth: 2
 
+      # MOR-590: uv must be pinned to an explicit interpreter. Unpinned, `uv
+      # sync` and `uv run` satisfy requires-python=">=3.11" with the newest
+      # interpreter on the runner (3.13), so a leg silently tests the wrong
+      # version. A plain shard is the suite on the project's minimum, 3.11;
+      # a `1-py3.12` / `1-py3.13` leg is shard 1 on that interpreter, using
+      # the same QUICK_PYTHON_SHARDS partition (MOR-5174). This step sets
+      # both values for every leg. tests/test_publish_workflow_contract.py
+      # prevents SHARD and UV_PYTHON overrides.
+      - name: Resolve the shard and the interpreter
+        run: |
+          leg="${{ matrix.shard }}"
+          case "$leg" in
+            *-py*) SHARD="${leg%%-*}"; UV_PYTHON="${leg##*-py}" ;;
+            *) SHARD="$leg"; UV_PYTHON=3.11 ;;
+          esac
+          echo "SHARD=$SHARD" >> "$GITHUB_ENV"
+          echo "UV_PYTHON=$UV_PYTHON" >> "$GITHUB_ENV"
+
       - name: Install uv
         if: needs.classify.outputs.core == 'true' || needs.classify.outputs.web == 'true' || needs.classify.outputs.ci == 'true'
         uses: astral-sh/setup-uv@v8.1.0
@@ -762,9 +820,9 @@ jobs:
             pyproject.toml
             uv.lock
 
-      - name: Set up Python 3.11
+      - name: Set up Python
         if: needs.classify.outputs.core == 'true' || needs.classify.outputs.web == 'true'
-        run: uv python install 3.11
+        run: uv python install "$UV_PYTHON"
 
       - name: Install dependencies
         if: needs.classify.outputs.core == 'true' || needs.classify.outputs.web == 'true'
@@ -787,7 +845,6 @@ jobs:
           # MOR-4924: the durable failures file, next to the tee'd terminal
           # summary and the junit XML below; the upload step ships all three.
           RIGPLANE_FAILURES_FILE: pytest-failures-${{ matrix.shard }}.txt
-          SHARD: ${{ matrix.shard }}
         run: |
           # Without pipefail the pipe's exit status is tee's (always 0), so
           # pytest failures were swallowed and the step reported success.

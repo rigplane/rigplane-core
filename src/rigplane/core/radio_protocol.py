@@ -65,6 +65,7 @@ from .types import AudioCodec, BreakInMode, Mode, RepeaterShiftDirection
 if TYPE_CHECKING:
     from ._state_cache import StateCache
     from .acquisition_scheduler import AcquisitionPriority, EnsureFreshResult
+    from .state_acquisition_policy import RadioAcquisitionProfile
     from .state_pipeline_contracts import CommandSource, FieldPath, Observation
     from .state_store import StateStore
     from rigplane.audio_bus import AudioBus
@@ -131,6 +132,7 @@ __all__ = [
     "TransmitStateReadable",
     "UsbAudioCapable",
     "ProviderOwnedStateCapable",
+    "ProviderAcquisitionProfileCapable",
     "MemoryCapable",
     "MemoryReadCapable",
     "RadioIdentity",
@@ -1393,6 +1395,15 @@ class ProviderOwnedStateCapable(Protocol):
     def has_provider_owned_state(self) -> bool:
         """``True`` when this backend serves its own state contract and the
         web layer must not require a RigPlane profile for it."""
+        ...
+
+
+@runtime_checkable
+class ProviderAcquisitionProfileCapable(Protocol):
+    """Backend supplies the acquisition contract for its own reads."""
+
+    def provider_acquisition_profile(self) -> RadioAcquisitionProfile:
+        """Return the acquisition contract implemented by this provider."""
         ...
 
 

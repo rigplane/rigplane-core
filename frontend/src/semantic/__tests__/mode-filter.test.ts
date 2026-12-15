@@ -167,7 +167,27 @@ describe('modeFilter (MOR-1262 slice 4A)', () => {
     expect(knownValue(validated.filterWidth)).toBe(2400);
     expect(knownValue(validated.filterWidthMin)).toBe(50);
     expect(knownValue(validated.filterWidthMax)).toBe(3600);
+    // MOR-5172 review round: the write-presentation sibling round-trips
+    // as its own boolean — never re-derived from the width field.
+    expect(validated.filterWidthControlStructural).toBe(true);
   });
+
+  it('rejects a modeFilter without the required filterWidthControlStructural key', () => {
+    const withMf = withModeFilter(base);
+    const without = { ...withMf.modeFilter } as Record<string, unknown>;
+    delete without.filterWidthControlStructural;
+    expect(() => validateRadioViewModel({ ...withMf, modeFilter: without })).toThrow(TypeError);
+  });
+
+  it.each([undefined, null, 0, 1, 'yes'])(
+    'rejects a non-boolean filterWidthControlStructural %j with a precise path',
+    (value) => {
+      const withMf = withModeFilter(base);
+      const malformed = { ...withMf, modeFilter: { ...withMf.modeFilter, filterWidthControlStructural: value } };
+      expect(() => validateRadioViewModel(malformed))
+        .toThrow(/\.modeFilter\.filterWidthControlStructural/);
+    },
+  );
 });
 
 describe('modeFilter.filterWidthDisplay (MOR-3677)', () => {

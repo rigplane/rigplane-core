@@ -41,6 +41,7 @@ from rigplane.core.state_acquisition_policy import (
     MeterCoalescingPolicy,
     RadioAcquisitionProfile,
     ReconciliationPriority,
+    UnavailableReason,
     acquisition_policy_for_class,
 )
 from rigplane.core.state_pipeline_contracts import (
@@ -303,6 +304,24 @@ def test_a_narrowed_dispatch_view_claims_the_queued_request() -> None:
     seat = object()
     assert scheduler.try_claim(view, claimant=seat, provider_generation=0)
     assert scheduler.claim_is_current(view, claimant=seat, provider_generation=0)
+
+
+@pytest.mark.parametrize("name", ["freq_hz", "mode"])
+def test_only_the_active_freq_mode_pair_is_startup_critical(name: str) -> None:
+    """MOR-5291: A/B slot leaves and unselected readings are optional.
+
+    The live tuning pair is the ACTIVE (or slotless) frequency and mode; a
+    refused or unanswered slot or unselected read must not abort web startup.
+    """
+    from rigplane.core.state_pipeline_contracts import startup_critical_path
+
+    assert startup_critical_path(FieldPath.active("0", "freq_mode", name))
+    assert startup_critical_path(FieldPath.receiver("0", "freq_mode", name))
+    assert not startup_critical_path(FieldPath.unselected("0", "freq_mode", name))
+    for slot in ("A", "B"):
+        assert not startup_critical_path(
+            FieldPath.vfo_slot("0", slot, "freq_mode", name)
+        )
 
 
 def test_refused_path_leaves_the_startup_set_unless_safety_critical() -> None:
@@ -4669,6 +4688,62 @@ def test_a_field_without_clauses_is_absent_from_the_resolution() -> None:
     )
 
     assert resolve_available_when(profile, _snapshot_of({_AVAIL_MODE: "USB"})) == {}
+
+
+# MOR-5710: the profile's unavailable_reason is recorded only while the
+# numeric-bound clauses are what excludes the field — an identity blocker
+# (FTX-1 ATT's `active == "MAIN"` while SUB is active) must not inherit the
+# bound's wording.
+_REASON = UnavailableReason(code="aboveFrequency", limit_hz=60_000_000)
+_REASON_FREQ = FieldPath.active("main", "freq_mode", "freq_hz")
+_REASON_ACTIVE = FieldPath.global_("slow_state", "active")
+
+
+def _reason_profile() -> RadioAcquisitionProfile:
+    return _profile(
+        (_REASON_FREQ, _REASON_ACTIVE, _AVAIL_TARGET),
+        field_policies={
+            _AVAIL_TARGET: AcquisitionPolicy(
+                available_when=(
+                    AvailabilityClause(
+                        field=_REASON_FREQ, operator="max", value=60_000_000
+                    ),
+                    AvailabilityClause(
+                        field=_REASON_ACTIVE, operator="equals", value="MAIN"
+                    ),
+                ),
+                unavailable_reason=_REASON,
+            )
+        },
+    )
+
+
+def test_unavailable_reason_is_recorded_only_for_bound_failures() -> None:
+    profile = _reason_profile()
+
+    # MAIN active at 432 MHz: the 60 MHz bound is what excludes the field.
+    reasons: dict[FieldPath, UnavailableReason] = {}
+    snapshot = _snapshot_of({_REASON_FREQ: 432_000_000, _REASON_ACTIVE: "MAIN"})
+    assert resolve_available_when(profile, snapshot, unavailable_reasons=reasons) == {
+        _AVAIL_TARGET: False
+    }
+    assert reasons == {_AVAIL_TARGET: _REASON}
+
+    # SUB active: the identity clause blocks — the bound reason would lie.
+    reasons = {}
+    snapshot = _snapshot_of({_REASON_FREQ: 14_074_000, _REASON_ACTIVE: "SUB"})
+    assert resolve_available_when(profile, snapshot, unavailable_reasons=reasons) == {
+        _AVAIL_TARGET: False
+    }
+    assert reasons == {}
+
+    # Both clauses hold: nothing to explain.
+    reasons = {}
+    snapshot = _snapshot_of({_REASON_FREQ: 14_074_000, _REASON_ACTIVE: "MAIN"})
+    assert resolve_available_when(profile, snapshot, unavailable_reasons=reasons) == {
+        _AVAIL_TARGET: True
+    }
+    assert reasons == {}
 
 
 def _fm_absent_scheduler() -> AcquisitionScheduler:

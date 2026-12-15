@@ -355,6 +355,7 @@ export interface RadioHealthPublic {
   lastError: string | null;
   osError?: SerialOpenOsError | null;
   scopeHidden?: boolean | null;
+  scopeHiddenCause?: ("scope_off" | "output_off" | "silent") | null;
 }
 export interface SerialOpenOsError {
   kind: "posix" | "win32";
@@ -401,6 +402,20 @@ export interface SdrStatusPublic {
   spanHz: number;
   txFrozen: boolean;
   overflowCount: number;
+  overflowPerMin?: number;
+  reasonCode?:
+    | "binding_missing"
+    | "native_loader_failed"
+    | "module_missing"
+    | "vendor_api_missing"
+    | "vendor_api_unavailable"
+    | "remote_connection_refused"
+    | "no_device"
+    | "device_busy"
+    | "stream_stalled"
+    | "unknown"
+    | string
+    | null;
   lastError: string | null;
 }
 /**
@@ -420,6 +435,8 @@ export interface AudioReceivePublic {
  *
  * Exhausted LAN repair uses ``stage=rx_recovery``,
  * ``code=core_rx_restore_failed``, ``reason=retries_exhausted``.
+ * Every RX-start failure carries ``detail`` (MOR-5389); a failure without
+ * one omits the key, and it is never ``null``.
  */
 export interface AudioReceiveFailurePublic {
   stage: string;
@@ -428,6 +445,7 @@ export interface AudioReceiveFailurePublic {
   message?: string | null;
   holder?: string | null;
   candidates?: AudioDeviceCandidatePublic[];
+  detail?: AudioStartFailureDetailPublic;
 }
 /**
  * One offered audio device of an RX-start failure record.
@@ -441,12 +459,39 @@ export interface AudioDeviceCandidatePublic {
   nearRadio: boolean;
 }
 /**
+ * Why an RX-start failure happened behind its category (MOR-5389):
+ * the internal reason, and what the OS lists (``None`` when no list was
+ * taken). ``pairingCheck`` can give a more specific cause for a pairing
+ * refusal.
+ */
+export interface AudioStartFailureDetailPublic {
+  reason: string;
+  candidates: AudioCandidateSummaryPublic[] | null;
+  pairingCheck?: string;
+  treeReadCause?: "native_pending" | "powershell_fallback" | "pool_saturated";
+  treeReadDurationMs?: number;
+  treeSource?: "last_good";
+  treeAgeMs?: number;
+}
+/**
+ * One device the OS lists for the radio, without its id, name or path
+ * (MOR-5389): what an RX-start failure ``detail`` may describe.
+ */
+export interface AudioCandidateSummaryPublic {
+  direction: string;
+  hostApi: string;
+  nearRadio: boolean;
+  nameClass: string;
+}
+/**
  * Per-field freshness / availability entry (snapshot path only).
  *
  * Observed entries can add ``lastObservedMonotonic``, ``maxAge``,
  * ``source`` and ``quality``. A declared read failure adds a
  * ``message`` to its unobserved entry. ``unavailableMode`` carries the mode
  * that contradicts a profile availability condition.
+ * ``unavailableReason`` carries the profile's own wording for an
+ * ``available_when`` gap (MOR-5710).
  *
  * ``available`` and ``stale`` come from an observed entry's freshness
  * (``runtime_helpers._freshness_availability``). ``missing``,
@@ -466,12 +511,28 @@ export interface FieldStatusPublic {
   availability: "missing" | "available" | "stale" | "unavailable" | "undeclared";
   message?: string | null;
   unavailableMode?: string | null;
+  unavailableReason?: UnavailableReasonPublic | null;
   lastObservedMonotonic?: number | null;
   maxAge?: number | null;
   source?: {
     [k: string]: unknown;
   } | null;
   quality?: string[];
+}
+/**
+ * Profile-declared reason an ``available_when`` condition excludes the
+ * field (MOR-5710).
+ *
+ * ``code`` is a catalog token the frontend resolves under
+ * ``core.disabledReason.*``; ``limitHz`` is its optional numeric parameter
+ * (e.g. the 60000000 of an FTX-1 ATT ceiling, rendered "60 MHz"). Served
+ * only while the profile's clauses read false and the failing ones are the
+ * numeric-bound clauses the reason vocabulary describes
+ * (``acquisition_scheduler.resolve_available_when``).
+ */
+export interface UnavailableReasonPublic {
+  code: string;
+  limitHz: number | null;
 }
 /**
  * WS ``state_update`` delta/full envelope (``_delta_encoder.py``).

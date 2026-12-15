@@ -51,6 +51,10 @@ __all__ = [
     "SelectedVfoReadFallback",
     "PowerOnByCommand",
     "PowerOnByCommandByTransport",
+    "FilterWidthEncodingByTransport",
+    "VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS",
+    "VfoReadback",
+    "VfoReadbackByTransport",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
     "CwTextSpec",
@@ -451,6 +455,19 @@ class IqLanSpec:
     tune_min_hz: int
     tune_max_hz: int
 
+    def wire_params(self) -> dict[str, int]:
+        """Serialize the profile facts at the typed IQ parser boundary."""
+        return {
+            "radio_port": self.radio_port,
+            "receive_port": self.receive_port,
+            "sample_rate_hz": self.sample_rate_hz,
+            "samples_per_datagram": self.samples_per_datagram,
+            "center_offset_hz": self.center_offset_hz,
+            "usable_bandwidth_hz": self.usable_bandwidth_hz,
+            "tune_min_hz": self.tune_min_hz,
+            "tune_max_hz": self.tune_max_hz,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class TransportCapabilityGaps:
@@ -474,6 +491,8 @@ class TransportCapabilityGaps:
     lan: frozenset[str] = frozenset()
     serial: frozenset[str] = frozenset()
     remote: frozenset[str] = frozenset()
+    # Command names are write operations; the matching reads remain available.
+    not_applied: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     def for_transport(self, transport: RadioTransport) -> frozenset[str]:
         """The gap set applying to *transport* (empty for UNKNOWN)."""
@@ -484,6 +503,12 @@ class TransportCapabilityGaps:
         if transport is RadioTransport.REMOTE:
             return self.remote
         return frozenset()
+
+    def unapplied_writes_for_transport(
+        self, transport: RadioTransport
+    ) -> Mapping[str, str]:
+        """Write commands known not to apply, with reasons for this link."""
+        return self.not_applied.get(transport.value, {})
 
 
 @dataclass(frozen=True)
@@ -505,6 +530,75 @@ class PowerOnByCommandByTransport:
         if transport is RadioTransport.LAN:
             return self.lan
         return "unsupported"
+
+
+#: Encodings a ``[filters].encoding_by_transport`` entry may name (MOR-5172).
+#: Both belong to the segmented-index family: the index byte is packed BCD
+#: (``segmented_bcd_index``, the Icom default) or plain binary
+#: (``segmented_binary_index``); the segment tables under
+#: ``[filters.width.*]`` are shared unchanged. ``table_index`` is the Yaesu
+#: CAT family and is not a CI-V transport override.
+VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS: frozenset[str] = frozenset(
+    {"segmented_bcd_index", "segmented_binary_index"}
+)
+
+
+@dataclass(frozen=True)
+class FilterWidthEncodingByTransport:
+    """``[filters].encoding_by_transport`` per control transport (MOR-5172).
+
+    Some firmware answers the same CI-V width-index read with a different
+    byte encoding per link: the Xiegu G7250 V1.0.1 answers 1A 03 with the
+    index in packed BCD over USB serial (0x33 = 33) and in plain binary over
+    LAN (0x21 = 33) — LIVE 2026-11-09 (MOR-4352) and LIVE LAN 2026-12-02
+    (MOR-5172). A field left ``None`` keeps the profile-level
+    ``[filters].encoding`` for that transport; the transports with no entry
+    (``remote``, ``unknown``) always keep it, so existing profiles and
+    backends without a transport identity keep today's behaviour.
+
+    The typed contract the loader validates into — not raw dict keys.
+    """
+
+    serial: str | None = None
+    lan: str | None = None
+
+    def for_transport(self, transport: RadioTransport) -> str | None:
+        """The override for *transport* (``None`` = profile-level encoding)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return None
+
+
+#: Values ``[vfo].readback`` and ``[vfo].readback_by_transport`` may name.
+VfoReadback: TypeAlias = Literal["absolute", "selected_unselected", "none"]
+
+
+@dataclass(frozen=True)
+class VfoReadbackByTransport:
+    """``[vfo].readback_by_transport`` per control transport (MOR-5463).
+
+    Some firmware gives CI-V 0x25/0x26 selectors a different meaning per
+    link: the Xiegu G7250 V1.0.1 addresses VFO A/B over LAN and
+    selected/unselected over USB serial (bench sweep 2026-12-07,
+    MOR-5458). A field left ``None`` keeps the profile-level
+    ``[vfo].readback`` for that transport; ``remote``/``unknown`` always
+    keep it, so profiles without the table behave exactly as before.
+
+    The typed contract the loader validates into — not raw dict keys.
+    """
+
+    serial: VfoReadback | None = None
+    lan: VfoReadback | None = None
+
+    def for_transport(self, transport: RadioTransport) -> VfoReadback | None:
+        """The override for *transport* (``None`` = profile-level readback)."""
+        if transport is RadioTransport.SERIAL:
+            return self.serial
+        if transport is RadioTransport.LAN:
+            return self.lan
+        return None
 
 
 #: MOR-5004: the only reads ``[vfo.selected_vfo_read_fallback]`` may name,
@@ -648,6 +742,19 @@ class RadioProfile:
     # Published as ``powerOnByCommand`` in ``GET /api/v1/capabilities``.
     power_on_by_command: PowerOnByCommandByTransport = field(
         default_factory=PowerOnByCommandByTransport, kw_only=True
+    )
+    # MOR-5172: ``[filters].encoding_by_transport`` — per-transport overrides
+    # of ``filter_width_encoding`` for the CI-V width-index read; all-``None``
+    # (every profile without the table) keeps the base encoding on every
+    # transport.
+    filter_width_encoding_by_transport: FilterWidthEncodingByTransport = field(
+        default_factory=FilterWidthEncodingByTransport, kw_only=True
+    )
+    # MOR-5463: ``[vfo].readback_by_transport`` — per-transport overrides of
+    # ``vfo_readback``; all-``None`` (every profile without the table) keeps
+    # the base readback on every transport.
+    vfo_readback_by_transport: VfoReadbackByTransport = field(
+        default_factory=VfoReadbackByTransport, kw_only=True
     )
     # MOR-5004: ``[vfo.selected_vfo_read_fallback]``; ``None`` = no fallback.
     selected_vfo_read_fallback: SelectedVfoReadFallback | None = field(
@@ -1084,6 +1191,29 @@ class RadioProfile:
             if override is not None:
                 return override
         return self.filter_width_first_code
+
+    def filter_width_encoding_for_transport(self, transport: RadioTransport) -> str:
+        """Effective ``[filters].encoding`` for the link in use (MOR-5172).
+
+        A transport entry in ``[filters].encoding_by_transport`` wins over the
+        profile-level ``filter_width_encoding``; everything else — no entry,
+        ``remote``/``unknown`` transports (backends that predate the explicit
+        transport value) — keeps the profile-level encoding, so every profile
+        without the table behaves exactly as before.
+        """
+        override = self.filter_width_encoding_by_transport.for_transport(transport)
+        return override if override is not None else self.filter_width_encoding
+
+    def vfo_readback_for_transport(self, transport: RadioTransport) -> str:
+        """Effective ``[vfo].readback`` for the link in use (MOR-5463).
+
+        A transport entry in ``[vfo].readback_by_transport`` wins over the
+        profile-level ``vfo_readback``; everything else — no entry,
+        ``remote``/``unknown`` transports — keeps the profile-level value,
+        so every profile without the table behaves exactly as before.
+        """
+        override = self.vfo_readback_by_transport.for_transport(transport)
+        return override if override is not None else self.vfo_readback
 
     def encode_filter_width(
         self, width_hz: int, mode: str | None, *, data_mode: int = 0

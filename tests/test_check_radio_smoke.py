@@ -161,6 +161,29 @@ def test_tag_without_leading_v_matches_the_same_version(
     assert rc == 0
 
 
+def test_audio_rows_with_frame_counts_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """MOR-5313: listed audio rows pass with counts (extra keys tolerated).
+
+    A PASS row needs >= 1 delivered frame; FAIL/NA rows need a count that may
+    be zero. A receipt without the optional section still passes (existing
+    ``test_valid_pair_passes`` covers that shape unchanged).
+    """
+    rx, tx = _rx_payload(), _tx_payload()
+    rx["audio_rows"] = {
+        "g7250-lan/audio_run": {
+            "verdict": "PASS",
+            "frames_received": 32515,
+            "seconds": 300.01,
+        },
+        "g7250-lan-run1/audio_run": {"verdict": "FAIL", "frames_received": 0},
+        "ic7300-usb/audio": {"verdict": "NA", "frames_received": 0},
+    }
+    rc, stderr = _run(tmp_path, capsys, rx=rx, tx=tx)
+    assert rc == 0, f"counted audio rows must pass; stderr: {stderr}"
+
+
 def test_stdlib_only() -> None:
     tree = checker.__dict__
     assert tree, "module must load"
@@ -172,8 +195,12 @@ def test_stdlib_only() -> None:
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             imported.add(node.module.split(".")[0])
-    assert imported <= set(sys.stdlib_module_names), (
-        f"non-stdlib imports in {_SCRIPT.name}: {sorted(imported - set(sys.stdlib_module_names))}"
+    # A sibling script in scripts/release (the shared promotion proof) is not a third-party
+    # dependency: publish.yml runs this file from the checked-out directory, so it resolves.
+    siblings = {path.stem for path in _SCRIPT.parent.glob("*.py")} - {_SCRIPT.stem}
+    third_party = imported - set(sys.stdlib_module_names) - siblings
+    assert not third_party, (
+        f"non-stdlib imports in {_SCRIPT.name}: {sorted(third_party)}"
     )
 
 
@@ -305,6 +332,57 @@ VIOLATION_CASES: list[tuple[str, Mutator, list[str]]] = [
         "non-pass-radio",
         _mutate(rx__radios={"IC-7610": "PASS", "IC-705": "FAIL"}),
         ["rx:", "radios", "IC-705", "FAIL"],
+    ),
+    (
+        "audio-row-missing-frames",
+        _mutate(rx__audio_rows={"g7250-lan/audio_run": {"verdict": "PASS"}}),
+        ["rx:", "audio_rows", "frames_received"],
+    ),
+    (
+        "audio-row-zero-frames-pass",
+        _mutate(
+            rx__audio_rows={
+                "g7250-lan/audio_run": {"verdict": "PASS", "frames_received": 0}
+            }
+        ),
+        ["rx:", "audio_rows", "PASS", "0 delivered frames"],
+    ),
+    (
+        "audio-row-negative-frames",
+        _mutate(
+            rx__audio_rows={
+                "g7250-lan/audio_run": {"verdict": "FAIL", "frames_received": -1}
+            }
+        ),
+        ["rx:", "audio_rows", "frames_received"],
+    ),
+    (
+        "audio-row-bool-frames",
+        _mutate(
+            rx__audio_rows={
+                "g7250-lan/audio_run": {"verdict": "PASS", "frames_received": True}
+            }
+        ),
+        ["rx:", "audio_rows", "frames_received"],
+    ),
+    (
+        "audio-row-bad-verdict",
+        _mutate(
+            rx__audio_rows={
+                "g7250-lan/audio_run": {"verdict": "MAYBE", "frames_received": 5}
+            }
+        ),
+        ["rx:", "audio_rows", "verdict"],
+    ),
+    (
+        "audio-rows-not-object",
+        _mutate(rx__audio_rows=["not", "a", "dict"]),
+        ["rx:", "audio_rows", "object"],
+    ),
+    (
+        "audio-row-not-object",
+        _mutate(rx__audio_rows={"g7250-lan/audio_run": "PASS"}),
+        ["rx:", "audio_rows", "object"],
     ),
 ]
 
@@ -471,6 +549,7 @@ def _build_rc_repo(
     *,
     final_extra: Callable[[Path], None] | None = None,
     pyproject_fn: Callable[[str], str] | None = None,
+    candidate_changelog: str | None = None,
 ) -> tuple[Path, str, str]:
     """Real git repo: rc commit tagged ``v3.1.0rc1``, then the final commit.
 
@@ -489,7 +568,7 @@ def _build_rc_repo(
     (repo / "pyproject.toml").write_text(render_pyproject(RC_VERSION), encoding="utf-8")
     (repo / "uv.lock").write_text(_rc_uv_lock(RC_VERSION), encoding="utf-8")
     (repo / "docs" / "CHANGELOG.md").write_text(
-        _rc_changelog(RC_VERSION), encoding="utf-8"
+        _rc_changelog(candidate_changelog or RC_VERSION), encoding="utf-8"
     )
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "chore(release): bump to 3.1.0rc1")
@@ -687,8 +766,7 @@ def test_rc_receipts_fail_when_the_candidate_is_not_an_ancestor(
 # the candidate-to-final tree holds only identical-mode modifications
 # of exactly ``pyproject.toml``, ``uv.lock`` and ``docs/CHANGELOG.md``;
 # the TOML documents match past the version and the final changelog
-# carries the final heading and no rc heading. CHANGELOG body
-# integrity is not checked.
+# permits only version substitutions in changelog heading and compare links.
 
 
 def test_rc_receipts_fail_when_only_a_branch_names_the_candidate_tag(
@@ -823,10 +901,10 @@ def test_rc_receipts_fail_when_the_lock_is_unchanged_but_still_names_the_rc(
     assert any("uv.lock" in line for line in _stderr_lines(stderr)), stderr
 
 
-def test_rc_receipts_fail_when_the_final_changelog_has_no_final_heading(
+def test_rc_receipts_fail_when_heading_changes_to_unrelated_version(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The final changelog must carry a ``## [X.Y.Z]`` heading line."""
+    """A heading change to an unrelated version is not a promotion."""
 
     def extra(repo: Path) -> None:
         path = repo / "docs" / "CHANGELOG.md"
@@ -844,11 +922,20 @@ def test_rc_receipts_fail_when_the_final_changelog_has_no_final_heading(
     assert any("CHANGELOG" in line for line in _stderr_lines(stderr)), stderr
 
 
-def test_rc_receipts_fail_when_the_final_changelog_still_names_the_rc(
+def test_rc_receipts_pass_when_changelog_was_already_final(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The final changelog must not still carry the ``## [X.Y.ZrcN]`` line."""
+    repo, candidate, final = _build_rc_repo(tmp_path, candidate_changelog=VERSION)
+    rx, tx = _rc_pair(candidate)
+    rc, _, stderr = _write_and_check(
+        tmp_path, capsys, rx=rx, tx=tx, tag=TAG, sha=final, repo=repo
+    )
+    assert rc == 0, stderr
 
+
+def test_rc_receipts_pass_when_changelog_is_unchanged_rc(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     def extra(repo: Path) -> None:
         (repo / "docs" / "CHANGELOG.md").write_text(
             _rc_changelog(RC_VERSION), encoding="utf-8"
@@ -859,8 +946,7 @@ def test_rc_receipts_fail_when_the_final_changelog_still_names_the_rc(
     rc, _, stderr = _write_and_check(
         tmp_path, capsys, rx=rx, tx=tx, tag=TAG, sha=final, repo=repo
     )
-    assert rc != 0, "a final changelog still naming the rc must fail"
-    assert any("CHANGELOG" in line for line in _stderr_lines(stderr)), stderr
+    assert rc == 0, stderr
 
 
 def _multiline_string_pyproject(version: str) -> str:

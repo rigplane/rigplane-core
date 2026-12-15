@@ -93,6 +93,8 @@ _DISABLED_SDR = {
     "spanHz": 0,
     "txFrozen": False,
     "overflowCount": 0,
+    "overflowPerMin": 0,
+    "reasonCode": None,
     "lastError": None,
 }
 
@@ -113,6 +115,7 @@ async def test_sdr_status_object_disabled_without_sdr() -> None:
         "sampleRateHz": _RATE,
     }
     server._config.sdr_config = None
+    server._config.iq_source = None
     without_runtime = server.build_public_state(updated_at="t")
     assert without_runtime["sdr"] == _DISABLED_SDR
 
@@ -143,9 +146,12 @@ class _CaptureWebServer:
 
 
 async def _run_cmd_web(
-    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], *cli_flags: str
-) -> tuple[Any, dict[str, Any]]:
-    """Run ``rigplane web`` with *env* and the WebServer class replaced
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    *cli_flags: str,
+    command: str = "web",
+) -> tuple[int, WebConfig | None]:
+    """Run the web/station command with *env* and the WebServer class replaced
     by a config capturer; return ``(exit code, config)``."""
     for var in list(os.environ):
         if var.startswith("RIGPLANE_"):
@@ -154,7 +160,7 @@ async def _run_cmd_web(
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("ICOM_LOG_FILE", "off")
     with patch("sys.stderr", new_callable=io.StringIO):
-        args = _build_parser().parse_args(["web", *cli_flags])
+        args = _build_parser().parse_args([command, *cli_flags])
     args.web_rigctld = False
     captured: dict[str, Any] = {}
 
@@ -190,6 +196,7 @@ async def test_cli_env_falls_back_and_flags_win(
         "2400000",
     )
     assert code == 0
+    assert cfg is not None
     assert cfg.sdr_config == SdrConfig(
         device_args="driver=cli",  # CLI wins over RIGPLANE_SDR_DEVICE
         sample_rate_hz=2_400_000,  # CLI wins over RIGPLANE_SDR_SAMPLE_RATE
@@ -228,3 +235,32 @@ async def test_iq_source_requires_explicit_subscription_and_stops_provider():
     assert provider._is_open is True
     await subscription.close()
     assert provider._is_open is False
+
+
+async def test_sdr_wire_frame_remains_compatible_with_existing_v2_decoder():
+    from rigplane.scope.hub import ScopeHub
+    from rigplane.scope.models import Subscription, View
+    from rigplane.sdr.scope_source import IqFftSource
+    from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_frame_v2
+
+    provider = FakeIqSource(center_freq_hz=_VFO1, sample_rate_hz=_RATE, block_size=4096)
+    source = IqFftSource(provider, start_worker=False, device_id="sdr-test")
+    native = []
+    source.on_frame(native.append)
+    hub = ScopeHub(encoder=encode_scope_frame_v2)
+    hub.register("iq_fft", source)
+    sub = await hub.subscribe(
+        Subscription("iq_fft", None, View(_VFO1 - 50_000, _VFO1 + 50_000), 689, 20)
+    )
+    try:
+        provider.pump(1)
+        source.producer.process_pending()
+        wire = await asyncio.wait_for(sub.receive(), timeout=2)
+        assert native and native[-1].device_id == "sdr-test"
+        assert wire[2] & ~0x03 == 0
+        decoded = decode_scope_frame_v2(wire)
+        assert decoded.source == "iq_fft"
+        assert decoded.device_id is None
+        assert decoded.pixels is not None
+    finally:
+        await sub.close()

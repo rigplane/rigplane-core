@@ -130,7 +130,8 @@ async def test_release_readback_through_http_and_websocket(api, case, monkeypatc
     unverifiable outcome: A stays owed, the readback is never sent, and
     the release stays required. When A's answer only arrives late, after
     the newer ``ptt_off`` is on the wire (``earlier-late-read``), it lands
-    on A's own request, and the readback verifies the release.
+    on A's own request, and the readback verifies the release. In every case
+    the next key is admitted, confirmed release or not (MOR-5576).
     """
     stack, client, script, read_sent, off_sent = api
     runtime, authority = stack.radio._civ_runtime, stack.composition.authority
@@ -168,9 +169,12 @@ async def test_release_readback_through_http_and_websocket(api, case, monkeypatc
         await asyncio.wait_for(read_sent.wait(), 5)
         b = script["b"]
         assert b is not None and b.answered_by is None
-        response = await asyncio.wait_for(client.command("held", "ptt_on"), 0.2)
-        assert response.get("ok") is False
-        assert authority.snapshot_nowait().state.release_required
+        # MOR-5576: an unconfirmed release does not refuse the next key. It is
+        # admitted at once and takes its turn on the wire behind the readback.
+        held = asyncio.create_task(client.command("held", "ptt_on"))
+        async with asyncio.timeout(5):
+            while authority.tx_holder_nowait() is None:
+                await asyncio.sleep(0)
         frame = parse_civ_frame(
             build_civ_frame(
                 CONTROLLER_ADDR, stack.radio._radio_addr, 0x1C, sub=0, data=b"\x00"
@@ -183,28 +187,30 @@ async def test_release_readback_through_http_and_websocket(api, case, monkeypatc
             await runtime._route_civ_frame(
                 parse_civ_frame(reply), generation=stack.radio._civ_epoch
             )
-    assert stack.sim.ptt_on is False
-    if case == "earlier-silent-read":
+        assert (await held).get("ok") is True
+        await _wait_ptt(stack.sim, True, 1)
+    elif case == "earlier-silent-read":
+        assert stack.sim.ptt_on is False
         async with asyncio.timeout(1):
             while authority.snapshot_nowait().state.pending_effect:
                 await asyncio.sleep(0)
         assert authority.snapshot_nowait().state.release_required
-        assert not await client.key("blocked")
         assert authority._retry_due is not None
         authority._retry_due = authority._clock()
         off_sent.clear()
         await authority._process_due()
         assert off_sent.is_set()
         assert authority.snapshot_nowait().state.release_required
-        assert not await client.key("blocked-after-retry")
         assert any(entry is a for entry in ledger._owed) and a.answered_by is None
         assert script["b"] is None
+        # MOR-5576: the release stays unverifiable, and the key still goes out.
+        assert await client.key("next")
+        await _wait_ptt(stack.sim, True, 1)
     else:
+        assert stack.sim.ptt_on is False
         await _wait_released(stack.composition)
         script["armed"] = False
         assert await client.key("next")
         await _wait_ptt(stack.sim, True, 1)
-    assert [on for _, on in stack.sim.ptt_set_writes].count(True) == (
-        1 if case == "earlier-silent-read" else 2
-    )
+    assert [on for _, on in stack.sim.ptt_set_writes].count(True) == 2
     assert any(not on for _, on in stack.sim.ptt_set_writes)

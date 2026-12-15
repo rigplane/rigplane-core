@@ -417,3 +417,15 @@ def test_invalid_deadlines_fail_closed(module, timeout):
     raw = import_module(f"rigplane.audio._usb_raw_{module}")
     result = getattr(raw, f"read_raw_{module}")(timeout_s=timeout)
     assert result.unavailable
+
+
+def test_nested_sync_reader_reports_pool_saturation():
+    from rigplane.audio import usb_driver
+
+    pool = usb_driver._BoundedPortAudioPool()
+    try:
+        pool.inflight = usb_driver._CAPTURE_OPEN_MAX_WORKERS
+        with pytest.raises(usb_driver.AudioWorkerPoolSaturatedError):
+            pool.run_bounded_sync(lambda: None, timeout=1)
+    finally:
+        pool._executor.shutdown(wait=True)

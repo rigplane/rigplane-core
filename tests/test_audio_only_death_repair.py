@@ -23,20 +23,21 @@ excluded (``backend_id`` is not ``"rigplane"``). The tests below use the same
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import socket
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 
 import pytest
 
-from _audio_rx_heartbeat import await_rx_heartbeat
+from _audio_rx_heartbeat import advance_rx_silence, await_rx_heartbeat
 from rigplane.audio import AudioPacket, build_audio_packet
 from rigplane.audio.lan_stream import _RX_MIN_DELAY, _RxPlayoutBuffer
 from rigplane.audio.session import (
     AudioSessionEvent,
     AudioSessionState,
-    RX_LIVENESS_TIMEOUT_S,
 )
 from rigplane.core.exceptions import ConnectionError as CoreConnectionError
+from rigplane.runtime import _control_phase
 from rigplane.runtime._audio_recovery import AudioRecoveryState
 from rigplane.runtime._connection_state import RadioConnectionState
 from scripts.soak import soak_driver
@@ -119,6 +120,111 @@ def _kill_client_audio_only(radio: object) -> object:
     return audio_t
 
 
+def _ephemeral_port_range() -> tuple[int, int]:
+    """Kernel range handed out for ``bind(port 0)`` (MOR-5589)."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            low, high = (int(v) for v in f.read().split())
+            return low, high
+    except (OSError, ValueError):
+        # No procfs (macOS): ephemeral ports are 49152-65535.
+        return 49152, 65535
+
+
+def _claim_repair_safe_audio_port() -> tuple[int, socket.socket]:
+    """Claim a local audio port no parallel run can take (MOR-5589).
+
+    The audio repair rebinds the session's fixed ``_audio_local_port``
+    after tearing the socket down; in between, a parallel worker's
+    ``bind(port 0)`` could draw the just-freed port and fail the rebind
+    with EADDRINUSE. Ports below the ephemeral range are never handed
+    out for ``bind(port 0)``, so the gap itself is safe — but two
+    processes on one host could still claim the same below-range port
+    explicitly. The claim is therefore held with a TCP socket bound to
+    the same number for the life of the stack: TCP and UDP port spaces
+    are separate, so it never blocks the product's UDP bind, yet any
+    other claimer — same process or another — meets EADDRINUSE and
+    moves on. The kernel serializes the claims, so no lanes, slots, or
+    counters are needed. Returns the port and its holder; the holder
+    stays open until the test ends.
+    """
+    low, _ = _ephemeral_port_range()
+    port = low - 1
+    while port > 1024:
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            holder.bind(("127.0.0.1", port))
+        except OSError:
+            holder.close()
+            port -= 1
+            continue
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            holder.close()
+            port -= 1
+            continue
+        finally:
+            probe.close()
+        return port, holder
+    raise AssertionError(f"no free non-ephemeral local audio port below {low}")
+
+
+@pytest.fixture(autouse=True)
+def _repair_safe_audio_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
+    """Give every stack one claimed audio port, held for its life (MOR-5589).
+
+    Wraps ``_start_simulator_stack`` so the product's own login bind
+    takes the claimed below-ephemeral port for audio (CI-V keeps port
+    0), held across processes by a TCP socket until the test ends.
+    """
+    holders: list[socket.socket] = []
+    real_start = soak_driver._start_simulator_stack
+
+    async def _start_with_fixed_audio_port(*args: Any, **kwargs: Any) -> Any:
+        port, holder = _claim_repair_safe_audio_port()
+        holders.append(holder)
+        # Shim ``_control_phase._socket`` alone (other modules keep
+        # their own reference): binds through it are exactly the
+        # login CI-V/audio pair, so the second takes the claimed
+        # port, which the product records, advertises and reuses.
+        real_module, binds = _control_phase._socket, [0]
+
+        class _ClaimSocket(real_module.socket):  # type: ignore[misc]
+            def bind(self, addr: Any) -> None:
+                host, bport, *rest = addr
+                if bport == 0:
+                    binds[0] += 1
+                    if binds[0] % 2 == 0:
+                        addr = (host, port, *rest)
+                return super().bind(addr)
+
+        class _Shim:
+            socket = _ClaimSocket
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_module, name)
+
+        _control_phase._socket = _Shim()  # type: ignore[assignment]
+        try:
+            return await real_start(*args, **kwargs)
+        except BaseException:
+            holder.close()
+            raise
+        finally:
+            _control_phase._socket = real_module
+
+    monkeypatch.setattr(
+        soak_driver, "_start_simulator_stack", _start_with_fixed_audio_port
+    )
+    yield
+    for holder in holders:
+        holder.close()
+
+
 async def _drive_rx_silent(radio: Any, heartbeat: float | None = None) -> float:
     """Drive one ``rx_silent`` DECISION from an established heartbeat.
 
@@ -134,7 +240,7 @@ async def _drive_rx_silent(radio: Any, heartbeat: float | None = None) -> float:
     assert heartbeat is not None, "no RX heartbeat to drive silence from"
     started = max(heartbeat, session._rx_armed_at)
     decision = ManualClock(start=started)
-    decision.advance(RX_LIVENESS_TIMEOUT_S)
+    advance_rx_silence(decision)
     async with session._lock:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(session, "_monotonic", decision)
@@ -310,6 +416,14 @@ async def test_rx_silent_repairs_but_soft_reconnect_and_error_watchdog_do_not() 
             assert heartbeat is not None
             async with asyncio.timeout(RESUME_BOUND_S):
                 audio_t = _kill_client_audio_only(radio)
+                # Settle the dead leg's reader and playout before the silence
+                # decision (MOR-5548, MOR-5584): the playout timer still holds
+                # pre-death frames, and its callback can land after the episode
+                # opens, so the repair reads "frames resumed" and stops before
+                # its first teardown. ``stop_rx`` drops the held frames and
+                # cancels that timer.
+                await radio.stop_rx()
+                _drain(sub)
                 t_death = await _drive_rx_silent(radio, heartbeat)
                 assert silent_seen.is_set()
                 assert repair_tasks, "rx_silent did not start a repair task"
@@ -663,13 +777,27 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
             )
             assert heartbeat is not None
             _kill_client_audio_only(radio)
+            # Settle the dead leg's reader and playout before the silence
+            # decision (MOR-5548). The playout timer still holds pre-death
+            # frames, and on a loaded host its callback can sit ahead of the
+            # just-created repair task in the loop's ready queue. That frame
+            # lands after the episode opened, so the repair reads "frames
+            # resumed" and stops before its first teardown. ``stop_rx`` drops
+            # the held frames and cancels that timer.
+            await radio.stop_rx()
             _drain(sub)
             await _drive_rx_silent(radio, heartbeat)
             assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
             assert await await_until(
                 lambda: radio._audio_silence_repair_task is None, timeout=15.0
             ), "repair never finished"
-            assert len(teardown_calls) == 2
+            assert len(teardown_calls) == 2, (
+                f"teardowns={len(teardown_calls)} ensures={len(ensure_calls)} "
+                f"attempts={radio._audio_silence_repair_attempts} "
+                f"heartbeat={radio.audio_bus.last_rx_frame_monotonic!r} "
+                f"episode_start={radio._audio_silence_repair_episode_start_heartbeat!r} "
+                f"session={radio.audio_session.state}"
+            )
 
             # Frames flowed after the repair, so a later death opens a new
             # episode with a fresh budget and is repaired again. Require a
@@ -684,6 +812,7 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
             assert radio._audio_silence_repair_attempts == 0
 
             _kill_client_audio_only(radio)
+            await radio.stop_rx()  # settle the old playout, as above
             _drain(sub)
             await _drive_rx_silent(radio, heartbeat)
             assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
@@ -974,7 +1103,7 @@ async def test_two_rx_silent_start_one_repair_task(
                 clock = ManualClock(
                     start=max(heartbeat_before_death, session._rx_armed_at)
                 )
-                clock.advance(RX_LIVENESS_TIMEOUT_S)
+                advance_rx_silence(clock)
                 async with session._lock:
                     with monkeypatch.context() as clock_patch:
                         clock_patch.setattr(session, "_monotonic", clock)
@@ -1161,7 +1290,7 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
                 # nothing new. The decision reuses the live-established
                 # stamp above without waiting on future ingress.
                 decision = ManualClock(start=max(fresh_heartbeat, session._rx_armed_at))
-                decision.advance(RX_LIVENESS_TIMEOUT_S)
+                advance_rx_silence(decision)
                 with monkeypatch.context() as patch:
                     patch.setattr(session, "_monotonic", decision)
                     async with session._lock:
@@ -1343,7 +1472,7 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
             heartbeat = bus.last_rx_frame_monotonic
             assert heartbeat is not None, "no RX heartbeat to drive silence from"
             decision = ManualClock(start=max(heartbeat, session._rx_armed_at))
-            decision.advance(RX_LIVENESS_TIMEOUT_S)
+            advance_rx_silence(decision)
             with monkeypatch.context() as patch:
                 patch.setattr(session, "_monotonic", decision)
                 async with session._lock:

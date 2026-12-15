@@ -9,6 +9,8 @@ export interface ManagedTxDependencies {
   snapshot(): ManagedTxState;
   refresh(): Promise<void>;
   invalidate(): void;
+  /** MOR-5457: drop the retained TX claim (intentional disconnect / radio change). */
+  clearClaim?(): void;
   sendPtt(operation: PttOperation): Promise<Outcome>;
   submit(operation: ManagedOperation): Promise<Outcome>;
   onLatchRefusal?(error?: unknown): void;
@@ -76,6 +78,11 @@ export class ManagedTxController {
 
   invalidate(): void {
     this.dependencies.invalidate();
+    this.#publish();
+  }
+
+  clearClaim(): void {
+    this.dependencies.clearClaim?.();
     this.#publish();
   }
 

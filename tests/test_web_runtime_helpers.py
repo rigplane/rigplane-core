@@ -1499,14 +1499,18 @@ def _profile_payload(
     acquisition = profile.state_acquisition
     availability = None
     declared = None
+    unavailable_reasons: dict[FieldPath, Any] = {}
     if acquisition is not None:
-        availability, declared = snapshot_field_status_inputs(acquisition, snapshot)
+        availability, declared = snapshot_field_status_inputs(
+            acquisition, snapshot, unavailable_reasons=unavailable_reasons
+        )
     return build_public_state_payload_from_snapshot(
         snapshot,
         radio=None,
         receiver_count=receiver_count,
         availability=availability,
         declared=declared,
+        unavailable_reasons=unavailable_reasons,
     )
 
 
@@ -1750,6 +1754,37 @@ def test_field_status_reports_unavailable_after_the_freshness_tick_discards() ->
     status = after["main.manualNotchFreq"]
     assert status["observed"] is False
     assert status["availability"] == "unavailable"
+
+
+def test_ftx1_att_publishes_the_profile_unavailable_reason_above_60_mhz() -> None:
+    """MOR-5710: the greyed ATT control's status entry carries the profile's
+    own wording exactly while the 60 MHz bound excludes it — and NOT while
+    the `active` identity clause is the blocker (SUB selected)."""
+
+    freq = FieldPath.active("main", "freq_mode", "freq_hz")
+    active = FieldPath.global_("slow_state", "active")
+
+    store = StateStore()
+    store.apply(_observation(freq, 432_000_000, at=1.0))
+    store.apply(_observation(active, "MAIN", at=1.0))
+    status = _profile_field_status("FTX-1", store.snapshot())["main.att"]
+    assert status["availability"] == "unavailable"
+    assert status["unavailableReason"] == {
+        "code": "aboveFrequency",
+        "limitHz": 60000000,
+    }
+
+    store.apply(_observation(freq, 14_074_000, at=2.0))
+    store.apply(_observation(active, "SUB", at=2.0))
+    status = _profile_field_status("FTX-1", store.snapshot())["main.att"]
+    assert status["availability"] == "unavailable"
+    assert "unavailableReason" not in status
+
+    # Below the bound with MAIN active the field exists: no entry to explain.
+    store.apply(_observation(active, "MAIN", at=3.0))
+    status = _profile_field_status("FTX-1", store.snapshot())["main.att"]
+    assert status["availability"] == "missing"
+    assert "unavailableReason" not in status
 
 
 def test_unobserved_leaves_publish_null_with_keys_present() -> None:

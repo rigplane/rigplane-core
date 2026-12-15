@@ -81,10 +81,8 @@ const CHROMIUM_ARGS = ['--use-fake-ui-for-media-stream', '--use-fake-device-for-
 interface PageWitness {
   /** AudioBufferSource.start() calls: receive audio scheduled to play. */
   starts: number;
-  /** Explicit AudioBufferSource.stop() calls: the hold flushing queued receive audio. */
-  stops: number;
-  /** stop() calls already made when the microphone was first requested. */
-  stopsBeforeMic: number | null;
+  /** Sources still queued (not stopped, not ended) when the microphone was first requested. */
+  queuedAtMic: number | null;
   /** Sources started and not yet ended or stopped. */
   active: number;
   /** Binary frames received on /api/v1/audio sockets. */
@@ -101,19 +99,22 @@ type MicOverride = { __MIC__?: (constraints?: MediaStreamConstraints) => Promise
 async function installWitness(page: Page): Promise<void> {
   await page.addInitScript(() => {
     const witness: PageWitness & { sockets: WebSocket[] } = {
-      starts: 0, stops: 0, stopsBeforeMic: null, active: 0, rxFrames: 0, audioSockets: 0, mic: null, sockets: [],
+      starts: 0, queuedAtMic: null, active: 0, rxFrames: 0, audioSockets: 0, mic: null, sockets: [],
     };
     (window as unknown as WitnessHost).__W__ = witness;
+    // Sources started and neither stopped explicitly nor ended.
+    const queued = new Set<AudioBufferSourceNode>();
     const nativeStart = AudioBufferSourceNode.prototype.start;
     AudioBufferSourceNode.prototype.start = function (...args: [number?, number?, number?]) {
       witness.starts += 1;
       witness.active += 1;
-      this.addEventListener('ended', () => { witness.active -= 1; }, { once: true });
+      queued.add(this);
+      this.addEventListener('ended', () => { witness.active -= 1; queued.delete(this); }, { once: true });
       return nativeStart.apply(this, args);
     };
     const nativeStop = AudioBufferSourceNode.prototype.stop;
     AudioBufferSourceNode.prototype.stop = function (...args: [number?]) {
-      witness.stops += 1;
+      queued.delete(this);
       return nativeStop.apply(this, args);
     };
     const NativeWebSocket = window.WebSocket;
@@ -137,9 +138,9 @@ async function installWitness(page: Page): Promise<void> {
       configurable: true,
       writable: true,
       value: async function (this: MediaDevices, constraints?: MediaStreamConstraints) {
-        // Snapshot the explicit stop() calls so far: the TX hold must flush
-        // the queued receive sources before microphone acquisition proceeds.
-        if (witness.stopsBeforeMic === null) witness.stopsBeforeMic = witness.stops;
+        // The TX hold must flush the queued receive sources before microphone
+        // acquisition proceeds.
+        if (witness.queuedAtMic === null) witness.queuedAtMic = queued.size;
         const override = (window as unknown as MicOverride).__MIC__;
         const stream: MediaStream = await (override ? override(constraints) : nativeGetUserMedia.call(this, constraints));
         const probe = stream.getAudioTracks()[0].clone();
@@ -334,10 +335,11 @@ async function receiveMore(page: Page, count: number): Promise<void> {
  *  scheduled although receive frames keep arriving. */
 async function expectHeld(page: Page): Promise<void> {
   // With the hold's flush removed the queued sources still end by
-  // themselves, so `active` drains to 0 on its own: only the explicit stop()
-  // calls observed before the microphone request pin the flush.
-  await expect.poll(async () => (await witnessOf(page)).stopsBeforeMic).not.toBeNull();
-  expect((await witnessOf(page)).stopsBeforeMic ?? 0).toBeGreaterThan(0);
+  // themselves, so `active` drains to 0 on its own: only what is still queued
+  // at the microphone request pins the flush. An empty queue there (a late
+  // receive frame) leaves nothing to stop and is held too.
+  await expect.poll(async () => (await witnessOf(page)).queuedAtMic).not.toBeNull();
+  expect((await witnessOf(page)).queuedAtMic).toBe(0);
   await expect.poll(async () => (await witnessOf(page)).active).toBe(0);
   const held = (await witnessOf(page)).starts;
   await receiveMore(page, 10);

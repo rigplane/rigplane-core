@@ -88,7 +88,10 @@ describe('BandInstrumentHost', () => {
     const option = target.querySelector('[data-testid="external-Band-20m"]');
     expect(option?.textContent).toContain('20m');
     expect(option?.textContent).toContain('14.225 MHz');
-    expect(option?.textContent).toContain('denied');
+    // MOR-5396: the caption is information — the point sample reads
+    // "not listed", never the adapter's raw "denied".
+    expect(option?.textContent).toContain('not listed');
+    expect(option?.textContent).not.toContain('denied');
     retainedInvocations.get('Band')?.('20m');
     expect(onSelectBand).toHaveBeenCalledExactlyOnceWith('20m');
     unmount(component);

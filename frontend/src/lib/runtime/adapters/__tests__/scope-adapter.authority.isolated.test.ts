@@ -30,6 +30,7 @@ import {
   deriveIfShift, measuredPbtRawToHz, PBT_MEASURED_STEP_HZ,
 } from '$lib/radio/filter-controls';
 import { IC7300_CAPABILITIES, IC7300_STATE } from './fixtures/ic7300-profile';
+import { FTX1_CAPABILITIES, FTX1_STATE } from './fixtures/ftx1-profile';
 import { resolveLcdSpectrumFrame } from '../../../../skins/segmentline/lcd-display-contract';
 
 // MOR-3677: `lastObservedMonotonic` is part of every observed FieldStatus
@@ -105,7 +106,7 @@ function caps(overrides: Partial<Capabilities> = {}): Capabilities {
   return {
     model: 'fixture', scope: true, audio: true, tx: true,
     stateContractVersion: 1, providerGeneration: 7,
-    capabilities: ['scope', 'dual_rx', 'filter_width', 'data_mode', 'pbt', 'if_shift'],
+    capabilities: ['scope', 'dual_rx', 'filter_width', 'filter_width_readback', 'data_mode', 'pbt', 'if_shift'],
     receivers: 2, vfoScheme: 'main_sub', freqRanges: [], modes: ['USB', 'LSB'], filters: ['FIL1'],
     filterConfig: { USB: SEGMENT_RULE, LSB: SEGMENT_RULE },
     // MOR-1291: a REAL `pbt`-capable radio's capabilities payload declares
@@ -236,7 +237,7 @@ describe('MOR-1409 A06a1 canonical spectrum authority selector', () => {
     expect(toSpectrumAuthority(withStatus(state(), 'active', stale), caps()))
       .toMatchObject({ receiver: 0 });
     const sub = state({ active: 'SUB' });
-    expect(toSpectrumAuthority(sub, caps({ capabilities: ['scope', 'filter_width', 'data_mode'] }))).toBeNull();
+    expect(toSpectrumAuthority(sub, caps({ capabilities: ['scope', 'filter_width', 'filter_width_readback', 'data_mode'] }))).toBeNull();
   });
 
   it('maps valid dual MAIN/SUB to physical 0/1 with their canonical VFO facts', () => {
@@ -253,7 +254,7 @@ describe('MOR-1409 A06a1 canonical spectrum authority selector', () => {
     const s = state({ active: 'MAIN', sub: receiver(7_074_000) as ServerState['sub'] });
     const c = caps({
       receivers: 1, vfoScheme, vfoReadback,
-      capabilities: ['scope', 'filter_width', 'data_mode', 'pbt', 'if_shift'],
+      capabilities: ['scope', 'filter_width', 'filter_width_readback', 'data_mode', 'pbt', 'if_shift'],
     });
     expect(toSpectrumAuthority(s, c)).toMatchObject({ receiver: 0, frequencyHz: 14_074_000 });
   });
@@ -272,7 +273,7 @@ describe('MOR-1409 A06a1 canonical spectrum authority selector', () => {
     const s = withStatus(withStatus(state({ active: 'MAIN' }), 'active', undefined), 'main.activeSlot', undefined);
     const c = caps({
       receivers: 1, vfoScheme: 'ab', vfoReadback: 'selected_unselected',
-      capabilities: ['scope', 'filter_width', 'data_mode', 'pbt', 'if_shift'],
+      capabilities: ['scope', 'filter_width', 'filter_width_readback', 'data_mode', 'pbt', 'if_shift'],
     });
     expect(toSpectrumAuthority(s, c)).toMatchObject({ receiver: 0, frequencyHz: 14_074_000, mode: 'USB' });
   });
@@ -295,7 +296,7 @@ describe('MOR-1409 A06a1 canonical spectrum authority selector', () => {
     } as Partial<ServerState>);
     expect(toSpectrumAuthority(s, caps({
       receivers: 1, vfoScheme: 'ab', vfoReadback: 'absolute',
-      capabilities: ['scope', 'filter_width', 'data_mode', 'pbt', 'if_shift'],
+      capabilities: ['scope', 'filter_width', 'filter_width_readback', 'data_mode', 'pbt', 'if_shift'],
     }))).toBeNull();
   });
 
@@ -366,7 +367,7 @@ describe('MOR-1409 A06a1 canonical spectrum authority selector', () => {
   it('uses structural DATA-OFF only when data_mode is unsupported', () => {
     const s = withStatus(state(), 'main.dataMode', stale);
     const withoutData = caps({
-      capabilities: ['scope', 'dual_rx', 'filter_width', 'pbt', 'if_shift'],
+      capabilities: ['scope', 'dual_rx', 'filter_width', 'filter_width_readback', 'pbt', 'if_shift'],
       filterConfig: { USB: STEP_RULE },
     });
     expect(toSpectrumAuthority(s, withoutData)).toMatchObject({ dataMode: null, rule: { kind: 'step' } });
@@ -395,7 +396,7 @@ describe('MOR-1409 A06a1 canonical spectrum authority selector', () => {
    */
   it('IC-7300-shaped caps (pbt, no if_shift): ifShiftHz still derives from PBT (MOR-1494 trap)', () => {
     const icomCaps = caps({
-      capabilities: ['scope', 'dual_rx', 'filter_width', 'data_mode', 'pbt'],
+      capabilities: ['scope', 'dual_rx', 'filter_width', 'filter_width_readback', 'data_mode', 'pbt'],
     });
     const result = toSpectrumAuthority(state(), icomCaps);
     // MOR-2497 step 2: off the measured lattice at this fixture's 2400 Hz
@@ -459,7 +460,7 @@ describe('MOR-1409 A06a1 canonical spectrum authority selector', () => {
 
   it('keeps native FTX-1-style IF shift gated by its own raw observation (MOR-1649)', () => {
     const nativeCaps = caps({
-      capabilities: ['scope', 'dual_rx', 'filter_width', 'data_mode', 'if_shift'],
+      capabilities: ['scope', 'dual_rx', 'filter_width', 'filter_width_readback', 'data_mode', 'if_shift'],
     });
     const nativeState = state({ main: { ...receiver(14_074_000), ifShift: 250 } });
 
@@ -633,4 +634,24 @@ describe('MOR-2326 typed scope geometry and authority boundaries', () => {
       expect(geometry.mock.lastCall?.[0]).toBeNull();
       await controller.hardwareScopeDriver.stop(handle);
     });
+});
+
+describe('MOR-5172 FTX-1 regression: readback tag move keeps the authority', () => {
+  it('the radio-default width state still carries width, shift and rule facts', () => {
+    expect(FTX1_CAPABILITIES.capabilities).toContain('filter_width');
+    expect(FTX1_CAPABILITIES.capabilities).toContain('filter_width_readback');
+    // The capture predates generation alignment (caps 0 / state 1); pin both
+    // to the same generation, as a live server always delivers them.
+    const caps = { ...FTX1_CAPABILITIES, providerGeneration: FTX1_STATE.providerGeneration } as Capabilities;
+    const authority = toSpectrumAuthority(FTX1_STATE, caps);
+    expect(authority).not.toBeNull();
+    // The capture sits at the radio's own default (SH0000): no filter SELECT
+    // leaf is declared, but the width READING (3000 Hz), the native if_shift
+    // reading and the width rule are all read-side facts and must survive
+    // the gate's move to the readback tag.
+    expect(authority!.filterWidthHz).toBe(3000);
+    expect(authority!.ifShiftHz).toBe(0);
+    expect(authority!.rule).not.toBeNull();
+    expect(authority!.receiver).toBe(0);
+  });
 });

@@ -764,11 +764,51 @@ def _default_route_ipv4() -> str:
     return ""
 
 
+# A whole negotiation (peer connection, certificate, DTLS setup and the gather) took
+# 0.11-0.76 s in 16 runs under a 16-worker load on a WSL2 test host, and 1.03 s in the
+# one failing full run of MOR-5541. The product bounds only the gather, so this ceiling
+# is not a latency budget: it is high enough to hold on a busy host and low enough to
+# catch a real hang or a regression of the answer path. It is the ceiling the other
+# negotiation tests of this file already use (GATHER_TIMEOUT_S + 1.0).
+_NEGOTIATE_CEILING_S = GATHER_TIMEOUT_S + 1.0
+
+
+def _time_gather(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Seconds each bounded component gather took; ``negotiate()`` is not the gather.
+
+    A stopwatch around ``negotiate()`` also times the peer connection, its
+    certificate and the DTLS setup, which the gather bound does not cover.
+    The product bounds the gather itself at ``GATHER_TIMEOUT_S``: a gather
+    that waits for a server that never answers returns only when that bound
+    cuts it; one whose queries answered returns at once. Call it after the
+    offer is built: the offer's own peer connection gathers too.
+    """
+    import aioice.ice
+
+    # No policy install here: the hook to wrap is the one the manager installed
+    # in its constructor, so a manager that stopped installing it fails the
+    # default-route assertions instead of being repaired by this helper.
+    durations: list[float] = []
+    gather = aioice.ice.Connection.get_component_candidates
+
+    async def timed(self: Any, *args: Any, **kwargs: Any) -> Any:
+        started = time.monotonic()
+        try:
+            return await gather(self, *args, **kwargs)
+        finally:
+            durations.append(time.monotonic() - started)
+
+    monkeypatch.setattr(aioice.ice.Connection, "get_component_candidates", timed)
+    return durations
+
+
 @_webrtc
 @pytest.mark.realtime(
     reason="measures real ICE/STUN wall-clock time against live sockets"
 )
-async def test_multihomed_answer_fast_with_stun() -> None:
+async def test_multihomed_answer_fast_with_stun(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A responsive STUN server yields srflx candidates well within the bound.
 
     The responder binds the default-route IPv4 address (not loopback): a
@@ -789,17 +829,19 @@ async def test_multihomed_answer_fast_with_stun() -> None:
     manager = WebRtcSessionManager(None, None, "test")
     try:
         sdp, offer_type = await _offer_sdp()
-        start = time.monotonic()
+        durations = _time_gather(monkeypatch)
+        started = time.monotonic()
         result = await manager.negotiate(
             sdp,
             offer_type,
             ice_servers=[IceServer(urls=[f"stun:{stun_host}:{port}"])],
         )
-        elapsed = time.monotonic() - start
+        elapsed = time.monotonic() - started
     finally:
         transport.close()
         await manager.close_all()
-    assert elapsed <= 1.0, elapsed
+    assert durations and max(durations) < GATHER_TIMEOUT_S, durations
+    assert elapsed < _NEGOTIATE_CEILING_S, elapsed
     lines = _answer_candidate_lines(result["sdp"])
     assert any("typ srflx" in ln for ln in lines), lines
 
@@ -815,9 +857,13 @@ class _SelectiveStunResponder(_StunResponder):
     def __init__(self, allowed_sources: Container[str]) -> None:
         super().__init__()
         self._allowed = frozenset(allowed_sources)
+        # Sources whose requests were ignored: with the default-route split
+        # the second address sends none.
+        self.ignored: list[Any] = []
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
         if addr[0] not in self._allowed:
+            self.ignored.append(addr)
             return
         super().datagram_received(data, addr)
 
@@ -868,7 +914,7 @@ async def test_unreachable_second_interface_does_not_stall_gather(
     # Bind the STUN fake to the default-route address: on Windows a LAN
     # source address cannot reach a server on 127.0.0.1.
     loop = asyncio.get_running_loop()
-    transport, _ = await loop.create_datagram_endpoint(
+    transport, responder = await loop.create_datagram_endpoint(
         lambda: _SelectiveStunResponder({lan}),
         local_addr=(lan, 0),
     )
@@ -876,13 +922,14 @@ async def test_unreachable_second_interface_does_not_stall_gather(
     manager = WebRtcSessionManager(None, None, "test")
     try:
         sdp, offer_type = await _offer_sdp()
-        start = time.monotonic()
+        durations = _time_gather(monkeypatch)
+        started = time.monotonic()
         result = await manager.negotiate(
             sdp,
             offer_type,
             ice_servers=[IceServer(urls=[f"stun:{lan}:{port}"])],
         )
-        elapsed = time.monotonic() - start
+        elapsed = time.monotonic() - started
         # The host sockets of BOTH addresses belong to the real connection
         # (connectivity checks on the second interface reach live ICE
         # state), and the STUN setting cleared for the host-only call is
@@ -898,7 +945,13 @@ async def test_unreachable_second_interface_does_not_stall_gather(
     finally:
         transport.close()
         await manager.close_all()
-    assert elapsed <= 1.0, elapsed
+    # The second address never asked STUN, so nothing could stall the gather
+    # on it, and the gather itself came back under its own bound: had that
+    # address queried the silent server, the bounded wait would have run
+    # the whole GATHER_TIMEOUT_S.
+    assert responder.ignored == [], responder.ignored
+    assert durations and max(durations) < GATHER_TIMEOUT_S, durations
+    assert elapsed < _NEGOTIATE_CEILING_S, elapsed
     lines = _answer_candidate_lines(result["sdp"])
     assert sum(1 for ln in lines if "typ srflx" in ln) == 1, lines
     hosts = [ln for ln in lines if "typ host" in ln]

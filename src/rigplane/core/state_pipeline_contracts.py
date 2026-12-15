@@ -636,7 +636,13 @@ def startup_critical_path(path: FieldPath) -> bool:
     """
 
     if path.family is FieldFamily.FREQ_MODE:
-        return path.name in _STARTUP_CRITICAL_FREQ_MODE_NAMES
+        # MOR-5291: the live tuning pair is the active (or slotless) reading.
+        # A/B slot leaves and unselected readings are optional extras, so a
+        # refused or unanswered read of one must not refuse startup.
+        return (
+            path.slot in (None, VfoSlot.ACTIVE)
+            and path.name in _STARTUP_CRITICAL_FREQ_MODE_NAMES
+        )
     if path.family is FieldFamily.TX_STATE:
         return path.name in _STARTUP_CRITICAL_TX_STATE_NAMES
     return False
@@ -1691,6 +1697,9 @@ def _global_specs() -> tuple[FieldSpec, ...]:
                         ("since_ms", "int"),
                         ("last_error", "str"),
                         ("scope_hidden", "bool"),
+                        # MOR-5640: why the panorama is hidden — the 0x27
+                        # 0x10 / 0x27 0x11 readbacks, or silence with both ON.
+                        ("scope_hidden_cause", "str"),
                     ),
                 ),
             )

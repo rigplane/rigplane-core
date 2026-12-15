@@ -21,6 +21,7 @@ const mockProps = {
   currentFilter: 1,
   filterShape: 0,
   hasFilterShape: false,
+  hasFilterWidth: true,
   filterLabels: FTX1_CAPABILITIES.filters ?? [],
   filterWidth: 2400 as number,
   filterWidthMin: FTX1_CAPABILITIES.filterWidthMin ?? 50,
@@ -118,6 +119,7 @@ beforeEach(() => {
     currentFilter: 1,
     filterWidth: 2400,
     filterWidthState: null,
+    hasFilterWidth: true,
   filterConfig: (ftx1FilterConfig.SSB ?? null) as FilterModeConfig | null,
     hasIfShift: true,
   });
@@ -302,5 +304,30 @@ describe('MOR-3677 FTX-1 width area names radio-default and narrow instead of go
     const t = mountPanel();
     expect(t.querySelector('[data-width-state]')).toBeNull();
     expect(t.querySelector('.bw-value')?.textContent).toBe('');
+  });
+});
+
+describe('MOR-5172 read-only width: table slider disabled, reading kept', () => {
+  it('a USB table profile without filter_width shows the reading on a disabled slider that emits no write', () => {
+    setProps({ currentMode: 'SSB', filterWidth: 3200, hasFilterWidth: false });
+    const t = mountPanel();
+    expect(widthSlider(t).getAttribute('aria-disabled')).toBe('true');
+    pressKey(t, 'ArrowRight');
+    pressKey(t, 'ArrowLeft');
+    widthSlider(t).dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -120 }));
+    vi.advanceTimersByTime(60);
+    expect(mockHandlers.onFilterWidthChange).not.toHaveBeenCalled();
+  });
+
+  it('the table-branch Reset on a read-only profile resets IF shift but emits no width reset', () => {
+    setProps({ currentMode: 'SSB', filterWidth: 3200, hasFilterWidth: false });
+    const t = mountPanel();
+    const reset = Array.from(t.querySelectorAll('button'))
+      .find((button) => button.textContent?.trim() === 'Reset');
+    if (!reset) throw new Error('Reset button did not mount');
+    (reset as HTMLButtonElement).click();
+    flushSync();
+    expect(mockHandlers.onFilterWidthReset).not.toHaveBeenCalled();
+    expect(mockHandlers.onIfShiftChange).toHaveBeenCalledWith(0);
   });
 });

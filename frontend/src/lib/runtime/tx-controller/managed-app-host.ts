@@ -68,9 +68,15 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
       ? nextProviderGeneration
       : null;
     if (providerGeneration !== next) {
+      // MOR-5457: a generation change while the previous state was still
+      // fresh is a radio change — the retained claim belongs to the old
+      // radio and clears. A generation change arriving through a stale
+      // reconnect gap keeps the claim until positive RX evidence.
+      const wasFresh = controller.snapshot().fresh;
       providerGeneration = next;
       contextRevision++;
       controller.invalidate();
+      if (wasFresh) controller.clearClaim();
     }
     startRefresh();
   };
@@ -119,7 +125,14 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
         });
       }
     });
-    offBarrier = bindings.registerPreDisconnectBarrier(release);
+    // The pre-disconnect barrier is the intentional-disconnect signal
+    // (MOR-5457): after releasing, the retained claim clears so no lamp
+    // stays lit for a radio the user chose to leave. Lifecycle releases
+    // (page hide, blur) are not disconnects and keep the claim.
+    offBarrier = bindings.registerPreDisconnectBarrier(async () => {
+      await release();
+      controller.clearClaim();
+    });
     offLifecycle = bindings.lifecycleReleaseSource(() => { void release(); });
     setContext(contextKey, facade);
     return Object.freeze({ refreshAuthority, release, dispose });

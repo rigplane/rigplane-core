@@ -20,7 +20,7 @@ const h = vi.hoisted(() => ({
   contexts: new Map<unknown, unknown>(), factory: vi.fn(), session: undefined as SessionHandler | undefined,
   lifecycle: undefined as (() => void) | undefined, barrier: undefined as (() => Promise<void>) | undefined,
   offSession: vi.fn(), offLifecycle: vi.fn(), offBarrier: vi.fn(), offAudio: vi.fn(), disposeBrowser: vi.fn(),
-  refresh: vi.fn(async () => {}), invalidate: vi.fn(),
+  refresh: vi.fn(async () => {}), invalidate: vi.fn(), clearClaim: vi.fn(),
   sendPtt: vi.fn<(operation: 'ptt_on' | 'ptt_off') => Promise<'accepted' | 'rejected'>>(async () => 'accepted'),
   submit: vi.fn<(operation: 'transmit_on' | 'force_off') => Promise<'accepted' | 'rejected'>>(async () => 'accepted'),
   setTot: vi.fn<(configuredSeconds: number | null) => Promise<void>>(async () => {}),
@@ -56,7 +56,7 @@ beforeEach(() => {
   h.presentationTick = undefined;
   h.state = idle();
   for (const mock of [h.factory, h.offSession, h.offLifecycle, h.offBarrier, h.offAudio,
-    h.disposeBrowser, h.refresh, h.invalidate, h.sendPtt, h.submit, h.setTot, h.offPresentationTick,
+    h.disposeBrowser, h.refresh, h.invalidate, h.clearClaim, h.sendPtt, h.submit, h.setTot, h.offPresentationTick,
     h.startAudio, h.stopAudio]) mock.mockReset();
   h.refresh.mockResolvedValue(undefined);
   h.sendPtt.mockReset().mockImplementation(async (operation) => {
@@ -71,7 +71,7 @@ beforeEach(() => {
   h.setTot.mockResolvedValue(undefined);
   h.factory.mockImplementation(() => {
     const dependencies: ManagedTxDependencies = {
-      snapshot: () => h.state, refresh: h.refresh, invalidate: h.invalidate,
+      snapshot: () => h.state, refresh: h.refresh, invalidate: h.invalidate, clearClaim: h.clearClaim,
       sendPtt: h.sendPtt, submit: h.submit, setTot: h.setTot, startAudio: h.startAudio,
       stopLocalAudio: h.stopAudio,
       onAudioDied: (handler) => { h.audioDied = handler; return h.offAudio; },
@@ -194,6 +194,33 @@ describe('managed App TX host', () => {
     await flush();
     expect([h.refresh, h.sendPtt, h.submit, h.setTot, h.startAudio]
       .map((mock) => mock.mock.calls.length)).toEqual(counts);
+  });
+
+  // MOR-5457: the retained claim clears on an intentional disconnect
+  // (the pre-disconnect barrier) and on a radio change (a generation
+  // change while fresh), but not on a generation change that arrives
+  // through a stale reconnect gap.
+  it('clears the retained claim on the disconnect barrier and on a fresh radio change only', async () => {
+    const host = provideManagedAppTxHost(bindings());
+    await h.barrier!();
+    expect(h.clearClaim).toHaveBeenCalledTimes(1);
+
+    h.state = { ...idle(), fresh: false, radioTx: 'unknown' };
+    h.session!({ state: 'disconnected', epoch: 5 });
+    await flush();
+    h.clearClaim.mockClear();
+    host.refreshAuthority(3);
+    await flush();
+    expect(h.clearClaim).not.toHaveBeenCalled();
+
+    h.state = idle();
+    h.session!({ state: 'connected', epoch: 6 });
+    await flush();
+    h.clearClaim.mockClear();
+    host.refreshAuthority(5);
+    await flush();
+    expect(h.clearClaim).toHaveBeenCalledTimes(1);
+    host.dispose();
   });
 
   it('invalidates immediately across provider and control-session boundaries', async () => {

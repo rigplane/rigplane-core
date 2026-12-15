@@ -10,9 +10,11 @@
  * the companion `cw-keyer-adapter.test.ts` and `cw-keyer-purity.isolated.test.ts`).
  *
  * Mirrors the companion families' (`rit-xit.test.ts`, `scan.test.ts`)
- * kill-tests, plus one this family alone carries: the fail-closed cross-field
- * invariant tying a structurally-available `breakIn` to a `txPermit` that is
- * not `'allowed'` (safety constraint 2/3, same shape as MOR-1294's band pin).
+ * kill-tests, plus the one cross-field rule this family alone carried until
+ * MOR-5396: a structurally-available `breakIn` under a `txPermit` that is not
+ * `'allowed'`. The owner ruled on 2026-12-07 that the app does not limit
+ * transmit — only the radio does — so the contract ties break-in to nothing
+ * but its own reading; the block at the end pins that from both sides.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -223,43 +225,39 @@ describe('cwKeyer.keySpeedDomain (MOR-2475 F1)', () => {
 });
 
 /**
- * SAFETY CONSTRAINTS 2 + 3, enforced structurally by the contract itself: a
- * producer cannot ship a usable break-in fact while dropping the record that
- * TX is not permitted. This is the CW analogue of MOR-1294's band invariant,
- * and it is what makes "no second permit" checkable — the only permit in play
- * is the model's own `txPermit`.
+ * MOR-5396 — break-in is an ORDINARY SETTING in the contract too: a
+ * structurally-available `breakIn` is tied to nothing but its own reading.
+ * Until 2026-12-07 `validateRadioViewModel` REJECTED such a model under any
+ * non-`'allowed'` `txPermit` that carried no `cwKeyer.breakIn` disabled
+ * reason (MOR-1296's fail-closed half, "safety constraint 2/3"). The owner
+ * ruled that the app does not limit transmit — only the radio does — so the
+ * static band table is information and never disables the setting.
+ * "No second permit" is unchanged: `txPermit` stays the ONE model-level fact
+ * and the CW path still re-derives none of it.
  */
-describe('cwKeyer break-in / txPermit fail-closed invariant (MOR-1296)', () => {
+describe('cwKeyer break-in is an ordinary setting — the contract carries no txPermit clause (MOR-5396)', () => {
   const armed = withCwKeyer(base);
+  const unobservedTarget = {
+    ...armed,
+    txTarget: { status: 'unknown' as const, reason: 'not-observed' as const },
+    vfos: armed.vfos.map((vfo) => ({ ...vfo, isTxTarget: false })),
+  };
 
+  // Kills: the old clause coming back for any ONE status. Each non-allowed
+  // permit validates with NO disabled reason, and the reading survives.
   it.each([
     ['denied', { status: 'denied', reason: 'outside-configured-ranges' }],
     ['unknown (ranges unconfigured)', { status: 'unknown', reason: 'ranges-unconfigured' }],
     ['unknown (tx target unknown)', { status: 'unknown', reason: 'tx-target-unknown' }],
   ] as const)(
-    'rejects a structurally-available breakIn under a %s txPermit with no cwKeyer.breakIn disabled reason',
+    'accepts a structurally-available, positively read breakIn under a %s txPermit with no cwKeyer.breakIn reason',
     (_label, txPermit) => {
-      const model = {
-        ...armed,
-        txTarget: { status: 'unknown', reason: 'not-observed' },
-        txPermit,
-        vfos: armed.vfos.map((vfo) => ({ ...vfo, isTxTarget: false })),
-        disabledReasons: [],
-      };
-      expect(() => validateRadioViewModel(model)).toThrow(/cwKeyer\.breakIn/);
+      const model = { ...unobservedTarget, txPermit, disabledReasons: [] };
+      expect(() => validateRadioViewModel(model)).not.toThrow();
+      expect(validateRadioViewModel(model).cwKeyer?.breakIn.reading)
+        .toEqual({ status: 'known', value: 'semi' });
     },
   );
-
-  it('accepts the same model once the disabled reason is recorded', () => {
-    const model = {
-      ...armed,
-      txTarget: { status: 'unknown', reason: 'not-observed' },
-      txPermit: { status: 'unknown', reason: 'tx-target-unknown' },
-      vfos: armed.vfos.map((vfo) => ({ ...vfo, isTxTarget: false })),
-      disabledReasons: [{ field: 'cwKeyer.breakIn', code: 'tx-target-unknown' }],
-    };
-    expect(validateRadioViewModel(model).cwKeyer?.breakIn.reading).toEqual({ status: 'known', value: 'semi' });
-  });
 
   it('needs no reason when txPermit is positively allowed', () => {
     expect(base.txPermit.status).toBe('allowed');
@@ -269,28 +267,28 @@ describe('cwKeyer break-in / txPermit fail-closed invariant (MOR-1296)', () => {
 
   it('needs no reason when break-in is structurally absent — nothing to key with', () => {
     const model = {
-      ...armed,
-      txTarget: { status: 'unknown', reason: 'not-observed' },
+      ...unobservedTarget,
       txPermit: { status: 'unknown', reason: 'tx-target-unknown' },
-      vfos: armed.vfos.map((vfo) => ({ ...vfo, isTxTarget: false })),
       disabledReasons: [],
       cwKeyer: { ...armed.cwKeyer, breakIn: { reading: { status: 'unknown' }, availability: OFF } },
     };
     expect(() => validateRadioViewModel(model)).not.toThrow();
   });
 
-  it('an UNKNOWN break-in reading is still gated — unobserved is not evidence the key is safe', () => {
+  // An unread break-in is still an honest reading the contract accepts as
+  // `unknown`; the SURFACE keeps that control disabled (`usable()` in
+  // `CwKeyerSurface.svelte`, pinned there). The contract's own job is only to
+  // refuse a fabricated value, never to tie the field to the permit.
+  it('accepts an UNKNOWN break-in reading as its own honest shape', () => {
     const model = {
-      ...armed,
-      txTarget: { status: 'unknown', reason: 'not-observed' },
+      ...unobservedTarget,
       txPermit: { status: 'unknown', reason: 'tx-target-unknown' },
-      vfos: armed.vfos.map((vfo) => ({ ...vfo, isTxTarget: false })),
       disabledReasons: [],
       cwKeyer: {
         ...armed.cwKeyer,
         breakIn: { reading: { status: 'unknown' }, availability: { structural: true, operational: false } },
       },
     };
-    expect(() => validateRadioViewModel(model)).toThrow(/cwKeyer\.breakIn/);
+    expect(validateRadioViewModel(model).cwKeyer?.breakIn.reading).toEqual({ status: 'unknown' });
   });
 });

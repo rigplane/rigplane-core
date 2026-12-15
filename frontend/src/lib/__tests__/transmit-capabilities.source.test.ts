@@ -60,6 +60,20 @@ const text = (node: Node, source: string) => source.slice(node.start, node.end).
 // Duplicate sites are counted: adding an identical button still needs review.
 const notTx = (reason: string, count = 1) => ({ count, reason });
 const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> = {
+  "../../components/spectrum/SpectrumPanel.svelte": {
+    "button class=\"passband-resize-zone\"": notTx("Adjusts the receive filter; does not key TX.", 2),
+    "button data-testid=\"scope-turn-on\"": notTx("Enables the spectrum display; does not key TX."),
+    "button data-testid=\"zoom-fixed-ctr\"": notTx("Changes the spectrum display mode; does not key TX."),
+    "button onclick={() => scopeHandlers.onModeChange(0)}": notTx("Changes the spectrum display mode; does not key TX."),
+    "button onclick={() => setScopeDemand(!scopeDemandOn)}": notTx("Toggles the spectrum viewer; does not key TX."),
+    "button onclick={() => startTrace()}": notTx("Starts a display trace; does not key TX."),
+    "button onclick={() => startTrace(true)}": notTx("Starts a display transition trace; does not key TX."),
+    "button onclick={downloadTrace}": notTx("Downloads a display trace; does not key TX."),
+    "button onclick={stopTrace}": notTx("Stops a display trace; does not key TX."),
+  },
+  "../../AppGlobalHost.svelte": {
+    "button data-testid=\"global-tx-unkey\"": notTx("Emergency receive/release must remain reachable."),
+  },
   "../../components-v2/controls/ManagedTotControl.svelte": {
     "input data-testid=\"managed-tot-draft\"": notTx("Edits a local draft; only Save applies the transmit timeout."),
   },
@@ -77,6 +91,7 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
     "button class=\"m-ls-step-btn\"": notTx("Opens an editor; the operation controls inside carry their own markers."),
     "button class=\"m-ls-tune-btn\"": notTx("Ordinary VFO frequency/step adjustment; outside the TX-operation marker contract.", 2),
     "button class=\"m-ls-unkey\"": notTx("Emergency receive/release must remain reachable."),
+    "button data-testid=\"ptt-fab-unkey\"": notTx("Emergency receive/release must remain reachable."),
     "button class=\"m-receiver-pill\"": notTx("Selects the receiver in the UI.", 2),
     "button class=\"m-settings-btn\"": notTx("Opens an editor; the operation controls inside carry their own markers."),
     "button class=\"m-step-option\"": notTx("Ordinary VFO frequency/step adjustment; outside the TX-operation marker contract.", 2),

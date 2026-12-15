@@ -81,6 +81,18 @@ class RigctldMode:
     packet: bool = False
 
 
+def selected_mode_data_capable(profile: RadioProfile) -> bool:
+    """A selected-mode tuple can carry and verify DATA and filter."""
+    return bool(
+        profile.data_mode_count
+        and profile.set_mode_via_selected
+        and all(
+            profile.supports_command(name)
+            for name in ("get_selected_mode", "set_selected_mode", "get_selected_freq")
+        )
+    )
+
+
 def profile_mode_table(profile: RadioProfile | None) -> dict[str, RigctldMode]:
     """Resolve the names that rigctld can advertise and set."""
     if profile is None:
@@ -109,10 +121,12 @@ def profile_mode_table(profile: RadioProfile | None) -> dict[str, RigctldMode]:
         partner = entry.data_partner if entry else None
         table[name] = RigctldMode(partner or native, mask, packet=partner is not None)
 
-    if (
-        profile.data_mode_count
-        and profile.supports_command("set_data_mode")
-        and profile.supports_command("get_data_mode")
+    if profile.data_mode_count and (
+        (
+            profile.supports_command("set_data_mode")
+            and profile.supports_command("get_data_mode")
+        )
+        or selected_mode_data_capable(profile)
     ):
         paired = {mode.native for mode in table.values() if mode.packet}
         for plain, packet in HAMLIB_PACKET_MODES.items():
@@ -535,3 +549,7 @@ class RigctldConfig:
     wsjtx_data_mode: int | None = None  # explicit DATA sub-mode for packet modes
     wsjtx_data_mod_input: int | None = None  # optional DATAx modulation source
     command_rate_limit: float | None = None  # max cmds/sec per client, None=unlimited
+    ts2000: bool = False
+    ts2000_host: str = "127.0.0.1"
+    ts2000_port: int = 4533
+    rigctld_enabled: bool = True

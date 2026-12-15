@@ -314,8 +314,9 @@ def test_cli_exits_non_zero_for_a_run_too_short_to_evaluate_anything(
     status = soak_driver.main(["--duration", "3", "--report", str(report_path)])
     report = json.loads(report_path.read_text(encoding="utf-8"))
     statuses = {key: c["status"] for key, c in report["criteria"].items()}
-    assert statuses.pop("txSessions") in ("PASS", "NOT_EVALUATED")
-    assert set(statuses.values()) == {"NOT_EVALUATED"}
+    tx_sessions = statuses.pop("txSessions")
+    assert tx_sessions in ("PASS", "NOT_EVALUATED"), report["criteria"]["txSessions"]
+    assert set(statuses.values()) == {"NOT_EVALUATED"}, report["criteria"]
     assert report["error"] is None
     assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE
     assert capsys.readouterr().out.startswith("soak INCOMPLETE ")
@@ -865,6 +866,81 @@ async def test_soak_multi_session_tx_passes_in_every_end_mode_beside_a_reconnect
     assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE
 
 
+async def test_soak_multi_session_tx_waits_out_a_release_before_the_simultaneous_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pair refused because a release is still owed is not a broken invariant.
+
+    MOR-5541: back-to-back cycles (a run too short for the TX interval) met
+    the previous transmission's release still in progress on a loaded host,
+    both keys were refused with ``release_in_progress``, and the criterion
+    reported FAIL. The server's answer to that refusal is replayed here.
+    """
+    real_command = soak_driver._TxSessionClient.command
+    refused: list[str] = []
+
+    async def command(
+        self: soak_driver._TxSessionClient,
+        name: str,
+        timeout_s: float = 10.0,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> bool:
+        if name == "ptt_on" and len(refused) < 2:
+            refused.append(name)
+            self.refusal_code = "release_in_progress"
+            return False
+        return await real_command(self, name, timeout_s, params=params)
+
+    monkeypatch.setattr(soak_driver._TxSessionClient, "command", command)
+    report = await soak_driver.run_soak(
+        _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
+    )
+    assert len(refused) == 2, refused
+    tx = report["criteria"]["txSessions"]
+    assert tx["violations"] == [] and tx["status"] == "PASS", tx
+
+
+async def test_soak_multi_session_tx_keeps_both_leases_alive_while_the_pair_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wait for an owed release can outlast a lease; neither session may expire.
+
+    MOR-5541: the release debt of a slow TX readback runs to about 10 s while a
+    lease lasts 6 s. Here the lease is 2.4 s and the pair is refused for 3.2 s
+    (sixteen rounds), so a session that is not renewed during the wait expires
+    and the cycle would report a violation for a release that did clear.
+    The margins are wide on purpose: the holder's last beat is at most 0.8 s old when
+    it stops, so its lease still has about 1.6 s left for a hold of 0.2 s.
+    """
+    monkeypatch.setattr(soak_driver.ControllerAuthority, "TTL_MS", 2400)
+    monkeypatch.setattr(soak_driver.ControllerAuthority, "HEARTBEAT_MS", 800)
+    monkeypatch.setattr(soak_driver, "TX_HOLD_S", 0.2)
+    real_command = soak_driver._TxSessionClient.command
+    refused: list[str] = []
+
+    async def command(
+        self: soak_driver._TxSessionClient,
+        name: str,
+        timeout_s: float = 10.0,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> bool:
+        if name == "ptt_on" and len(refused) < 32:
+            refused.append(name)
+            self.refusal_code = "release_in_progress"
+            return False
+        return await real_command(self, name, timeout_s, params=params)
+
+    monkeypatch.setattr(soak_driver._TxSessionClient, "command", command)
+    report = await soak_driver.run_soak(
+        _smoke_config(duration_s=10.0, tx_sessions_interval_s=100.0)
+    )
+    assert len(refused) == 32, refused
+    tx = report["criteria"]["txSessions"]
+    assert tx["violations"] == [] and tx["status"] == "PASS", tx
+
+
 async def test_soak_multi_session_tx_fails_when_a_silent_holder_keeps_the_transmitter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1102,37 +1178,99 @@ async def test_soak_cancelling_during_deadline_completion_finishes_driver_tasks(
     assert leftover == []
 
 
+@pytest.mark.timeout(10, method="thread")
+@pytest.mark.parametrize("renew", [True, False], ids=["renewed", "no-renew-control"])
 async def test_soak_multi_session_tx_catches_a_leak_whatever_the_age_of_the_leases(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock, renew: bool
 ) -> None:
-    """The bad phase of the leak check, forced: leases that are old at the close.
+    """An old leaked lease must survive the driver's check after renewal.
 
-    No heartbeat runs and the hold is 4 s of an 8 s lease, so both leases
-    have about 2.5 s left when the cycle closes its clients — old enough
-    that without the close-time renew a leaked session's lease ends inside
-    the 4 s check window and the reaper can end it there: the alignment
-    that made the check flaky. The 8 s lease (the check window stays at
-    the import-derived 4 s) keeps the close well clear of the lease end on
-    a loaded runner, where the production 6 s lease left under a second;
-    the cycle must renew the leases before it closes, so the leak is still
-    there whatever the age. Only ``unkey`` can run here: with no heartbeat
-    the TX release of ``cut`` and ``half_open`` waits out the holder's
-    lease, which is also the other session's end, so neither session
-    survives to the close.
+    Exercise the real cycle cleanup and authority without socket I/O. The
+    no-renew control proves that these old leases otherwise expire before the
+    check ends, hiding the leak. Other tests cover the full TX/socket path.
     """
-    from rigplane.runtime.controller_authority import ControllerAuthority
-
-    monkeypatch.setattr(soak_driver._TxSessionClient, "start_heartbeat", lambda s: None)
-    monkeypatch.setattr(ControllerAuthority, "detach", lambda self, ticket: None)
     monkeypatch.setattr(ControllerAuthority, "TTL_MS", 8_000)
-    monkeypatch.setattr(soak_driver, "_TX_END_MODES", ("unkey",))
-    monkeypatch.setattr(soak_driver, "TX_HOLD_S", 4.0)
-    report = await soak_driver.run_soak(
-        _smoke_config(duration_s=6.0, tx_sessions_interval_s=100.0)
+    monkeypatch.setattr(soak_driver, "time", SimpleNamespace(monotonic=virtual_clock))
+
+    async def cleanup() -> None:
+        pass
+
+    controller = ControllerAuthority(
+        ready=lambda: True, cleanup=cleanup, clock=virtual_clock
     )
-    tx = report["criteria"]["txSessions"]
-    assert tx["status"] == "FAIL", tx
-    assert any("left after the cycle" in v for v in tx["violations"]), tx
+    closed: list[float] = []
+    renewed: list[float] = []
+    opened = asyncio.Event()
+    finish_steps = asyncio.Event()
+
+    class FakeClient:
+        def __init__(self, base_url: str) -> None:
+            self.ticket: Any = None
+
+        async def open(self) -> None:
+            grant = controller.acquire("pro")
+            self.ticket = controller.attach(grant["controller_key"], "primary", "test")
+
+        async def renew(self) -> None:
+            if renew:
+                controller.heartbeat(self.ticket)
+                renewed.append(virtual_clock())
+
+        async def close(self) -> None:
+            # Simulate a broken channel detach: the actual authority retains it.
+            assert controller.is_session_owner(self.ticket.tx_owner)
+            closed.append(virtual_clock())
+
+    async def steps(
+        self: soak_driver.SoakDriver, mode: str, clients: list[Any], problems: list[str]
+    ) -> None:
+        assert mode == "unkey"
+        for client in clients:
+            await client.open()
+        opened.set()
+        await finish_steps.wait()
+
+    monkeypatch.setattr(soak_driver, "_TxSessionClient", FakeClient)
+    monkeypatch.setattr(soak_driver.SoakDriver, "_tx_sessions_steps", steps)
+    monkeypatch.setattr(soak_driver, "_TX_END_MODES", ("unkey",))
+    driver = soak_driver.SoakDriver(
+        _smoke_config(tx_sessions_interval_s=100.0),
+        "http://unused",
+        "unused",
+        SimpleNamespace(ptt_on=False),
+        session_count=lambda: len(controller._sessions),
+    )
+    driver._connection_state = "connected"
+    run = asyncio.create_task(driver._tx_sessions_once())
+    try:
+        await virtual_clock.elapse(0)
+        assert opened.is_set()
+        # Leave 1.5 s of the original 8 s lease before cleanup begins.
+        await virtual_clock.elapse(6.5)
+        finish_steps.set()
+        await virtual_clock.elapse(0)
+        assert len(closed) == 2
+        assert len(renewed) == (2 if renew else 0)
+        assert not run.done()
+        await virtual_clock.elapse(soak_driver._TX_SESSION_END_S + 0.2)
+        assert run.done()
+        run.result()
+        report = driver._build_report()
+        tx = report["criteria"]["txSessions"]
+        if renew:
+            assert tx["status"] == "FAIL", tx
+            assert any("left after the cycle" in v for v in tx["violations"]), tx
+            assert report["verdict"] == "FAIL"
+            assert len(controller._sessions) == 2
+        else:
+            assert tx["status"] == "PASS", tx
+            assert tx["violations"] == [], tx
+            assert not controller._sessions
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        controller.revoke()
+        await controller.settle()
 
 
 class _TxReplySocket:
@@ -1311,14 +1449,25 @@ async def test_periodic_heartbeat_survives_delayed_reply(
         await controller.settle()
 
 
-async def test_renew_gives_a_session_its_full_lease_whatever_its_age() -> None:
+@pytest.mark.parametrize(
+    "renew_timeout_s",
+    [soak_driver._TX_RENEW_TIMEOUT_S, 0],
+    ids=["default-timeout", "reply-later-than-timeout"],
+)
+async def test_renew_gives_a_session_its_full_lease_whatever_its_age(
+    monkeypatch: pytest.MonkeyPatch,
+    renew_timeout_s: float,
+) -> None:
     """The leak check after a TX cycle must not depend on the leases' phase.
 
     The cycle renews every live lease just before it closes its clients, so a
     session that is not ended by its channel's loss stays a full ``TTL_MS``.
     Driven on a virtual clock seeded from the controller's own clock: a lease
     aged to within 1.5 s of its end is back at the full ``TTL_MS`` after
-    ``renew``, deterministically.
+    ``renew``, deterministically. ``renew`` is best effort and returns
+    silently if the reply misses ``_TX_RENEW_TIMEOUT_S``. The test therefore
+    waits for the server to apply the beat instead of assuming the reply came
+    inside ``_TX_RENEW_TIMEOUT_S``.
     """
     from rigplane.runtime.controller_authority import ControllerAuthority
 
@@ -1333,8 +1482,15 @@ async def test_renew_gives_a_session_its_full_lease_whatever_its_age() -> None:
             (session,) = controller._sessions.values()
             clock.advance((ControllerAuthority.TTL_MS - 1500) / 1000)
             assert session.deadline - clock() == pytest.approx(1.5)
+            if renew_timeout_s != soak_driver._TX_RENEW_TIMEOUT_S:
+                monkeypatch.setattr(soak_driver, "_TX_RENEW_TIMEOUT_S", renew_timeout_s)
             await client.renew()
             ttl = ControllerAuthority.TTL_MS / 1000
+            await await_until(
+                lambda: session.deadline - clock() == pytest.approx(ttl),
+                timeout=30.0,
+                description="the server applying the renewed lease deadline",
+            )
             assert session.deadline - clock() == pytest.approx(ttl)
             # A leaked session then outlives the check window by at least one
             # reaper tick, so the reaper cannot end it inside the window: the

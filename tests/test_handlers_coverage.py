@@ -24,6 +24,7 @@ from rigplane.profiles.control_domain import validate_control_raw_value
 from rigplane.audio.route import AudioConfigSource, AudioStreamContract
 from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandError
+from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.radio_protocol import AudioCapable
 from rigplane.core.state_pipeline_contracts import (
     CommandIntent,
@@ -3788,14 +3789,20 @@ async def test_send_cw_text_no_radio_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stop_cw_text_calls_radio_method() -> None:
+@pytest.mark.parametrize("reply", [0xFB, 0xFA])
+async def test_stop_cw_text_calls_radio_method(reply: int) -> None:
     """stop_cw_text invokes radio.stop_cw_text() and returns empty dict."""
-    radio = _capable_radio()
-    radio.stop_cw_text = AsyncMock()
+    radio = IcomRadio("", model="IC-7300")
+    radio._check_connected = lambda: None
+    radio._send_civ_raw = AsyncMock(
+        return_value=parse_civ_frame(
+            build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, reply)
+        )
+    )
     handler = _control_handler(radio=radio)
     result = await handler._enqueue_command("stop_cw_text", {})
     assert result == {}
-    radio.stop_cw_text.assert_awaited_once()
+    radio._send_civ_raw.assert_awaited_once()
 
 
 @pytest.mark.asyncio

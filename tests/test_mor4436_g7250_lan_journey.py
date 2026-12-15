@@ -11,8 +11,9 @@ recorded ``19 00`` answer): connect, initial frequency read, frequency
 write (``05`` is ignored by the simulator, so only the profile's ``25 00``
 write can move it), read-back on the client and on the simulator, RX audio frames at
 the client's audio callback, clean disconnect. Bounded by the virtual
-clock; the only real-time wait is the loopback delivery of already-sent
-RX frames into the client callback.
+clock, paced to real time step by step; the one wait that is pure real
+time is the loopback delivery of already-sent RX frames into the client
+callback.
 
 Every await that talks to the radio runs through :func:`_bounded`, which
 drives the virtual clock until the step finishes or a virtual deadline
@@ -32,7 +33,7 @@ import pytest
 from rigplane.backends.config import LanBackendConfig
 from rigplane.backends.factory import create_radio
 from rigplane.radio import IcomRadio
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock, _real_poll_delay, await_until
 
 from rigplane_testkit.icom import MockIcomRadio
 
@@ -59,6 +60,16 @@ async def _bounded(
     exhaustion — or an :meth:`VirtualClock.elapse` failure — cancels the step
     task and awaits it (suppressing ``CancelledError``) before raising, so no
     radio operation keeps running into teardown.
+
+    Each clock step also costs its length in REAL time (MOR-5539, the same
+    pacing as ``testkit/test_ic7300_air_capture.py``: ``_pump_clock``). The
+    radio's replies are real loopback datagrams: handing one to the client's
+    socket is the kernel's own asynchronous step, and a loaded WSL2 host
+    takes hundreds of loop turns for it. A free-running driver spends a
+    handful of turns per step, so the client's own 2 s response windows
+    (``login response timed out``, ``CI-V response timed out``) lapsed in
+    a few real milliseconds while the reply was still in the kernel. While
+    the driver waits, the loop keeps serving I/O; virtual time does not.
     """
     task = asyncio.create_task(coro)
     spent = 0.0
@@ -66,7 +77,9 @@ async def _bounded(
         while not task.done():
             if spent >= budget_s:
                 break
-            await clock.elapse(min(granule_s, budget_s - spent))
+            step_s = min(granule_s, budget_s - spent)
+            await clock.elapse(step_s)
+            await _real_poll_delay(step_s)
             spent += granule_s
         if task.done():
             return task.result()

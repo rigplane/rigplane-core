@@ -25,6 +25,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationSettled,
     EffectToken,
     ManagedTxEffect,
+    ManagedTxIntent,
     ManagedTxIntentKind,
     ManagedTxOutcome,
     ReleasePlan,
@@ -733,6 +734,74 @@ async def test_stale_old_release_acceptance_cannot_clear_replacement_debt() -> N
     assert projected.state.last_actuation.attempt_id == current.token.attempt_id
 
     await managed.force_off()
+    await managed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "old_result",
+    [ActuationResult.ACCEPTED, ActuationResult.REJECTED, ActuationResult.UNCERTAIN],
+    ids=["accepted", "rejected", "uncertain"],
+)
+async def test_rekey_while_release_pending_keeps_the_new_over(
+    old_result: ActuationResult,
+) -> None:
+    """MOR-5576: a quick re-key is admitted while our release is pending.
+
+    The late old-release settlement — success, failure or timeout — must
+    not unkey, retry against, or corrupt the new transmission: the new
+    over keeps its own release debt for a later release, link drop and
+    TOT cut.
+    """
+    managed, clock, _, _, _, lane = authority(generation=7)
+    assert await managed.ptt_down("a") is ManagedTxOutcome.ACCEPTED
+    old_on = await lane.started.get()
+    assert old_on.operation is ActuationOperation.PTT_ON
+    lane.results.append(old_result)
+    release_gate = lane.block_next()
+    release = await managed.submit_ptt(False, "a")
+    old_release = await lane.started.get()
+    assert old_release.operation is ActuationOperation.FORCE_RECEIVE
+
+    clock.now = 105.0
+    rekey = await managed.submit_ptt(True, "b")
+    assert rekey.outcome is ManagedTxOutcome.ACCEPTED
+    new_on = await lane.started.get()
+    assert new_on.operation is ActuationOperation.PTT_ON
+    assert new_on.token.effect_epoch == old_release.token.effect_epoch + 1
+    assert managed.tx_holder_nowait() == "b"
+    assert (await managed.snapshot()).state.release_required
+
+    release_gate.set()
+    await release.wait_settlement()
+    settled = await rekey.wait_settlement()
+    assert settled is not None and settled.result is ActuationResult.ACCEPTED
+    state = (await managed.snapshot()).state
+    assert state.intent == ManagedTxIntent.ptt("b")
+    assert state.release_required is True
+    assert state.pending_effect is None
+    assert state.last_error is None
+    assert state.tot_deadline_monotonic == 115.0
+
+    assert await managed.ptt_up("b") is ManagedTxOutcome.ACCEPTED
+    assert not (await managed.snapshot()).state.release_required
+    assert await managed.ptt_down("c") is ManagedTxOutcome.ACCEPTED
+    assert await managed.owner_disconnect("c") is ManagedTxOutcome.ACCEPTED
+    assert not (await managed.snapshot()).state.release_required
+    assert await managed.ptt_down("d") is ManagedTxOutcome.ACCEPTED
+    clock.now = 115.0
+    await managed._process_due()
+    assert not (await managed.snapshot()).state.release_required
+    assert [effect.operation for effect in lane.effects] == [
+        ActuationOperation.PTT_ON,
+        ActuationOperation.FORCE_RECEIVE,
+        ActuationOperation.PTT_ON,
+        ActuationOperation.FORCE_RECEIVE,
+        ActuationOperation.PTT_ON,
+        ActuationOperation.FORCE_RECEIVE,
+        ActuationOperation.PTT_ON,
+        ActuationOperation.FORCE_RECEIVE,
+    ]
     await managed.close()
 
 

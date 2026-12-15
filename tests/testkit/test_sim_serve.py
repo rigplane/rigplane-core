@@ -45,11 +45,11 @@ from rigplane_testkit.sim.serve import (
 
 from _perf_helpers import fast_connect
 from testkit.test_simulator_audio import (
-    _PT_I_AM_HERE,
     _audio_openclose,
     _await_client_seq_value,
     _claim,
     _open_audio,
+    _take_i_am_here,
     _tx_audio,
     _udp,
 )
@@ -526,8 +526,11 @@ async def _open_audio_after_elapse(
         delay,
         "audio AYT",
     )
-    iah = await _recv_queued(client, "audio IAH")
-    assert struct.unpack_from("<H", iah, 4)[0] == _PT_I_AM_HERE
+    # RX audio an earlier stream sent to a recycled local port may still be queued
+    # ahead of the reply; wait for the I-Am-Here itself (MOR-5618).
+    iah = await await_until(
+        lambda: _take_i_am_here(client), timeout=2.0, description="audio IAH"
+    )
     await _send_and_arm(
         received,
         lambda: client.send(_audio_openclose(seq=0), radio.audio_port),
@@ -673,6 +676,33 @@ async def test_audio_tx_capture_spanning_a_format_change_is_flagged(
         resp = await s.client.get("/audio/tx.wav")
         assert resp.status == 409
         assert await resp.json() == {"ok": False, "outcome": "format_mixed"}
+
+
+@pytest.mark.parametrize("response_delay", [0.0, 0.05])
+async def test_open_audio_after_elapse_skips_rx_audio_ahead_of_the_reply(
+    virtual_clock: VirtualClock, response_delay: float
+) -> None:
+    """RX audio still in flight to a recycled local port arrives ahead of the
+    I-Am-Here: the open waits for the reply behind it (MOR-5618)."""
+    async with _stack() as s:
+        radio = s.inner.backend.radio
+        radio.response_delay = response_delay
+        received = _receive_counter(radio)
+        client = await _udp()
+        try:
+            for _ in range(5):
+                client.queue.put_nowait(bytes(1388))  # type 0: an RX data packet
+            radio_id = await _open_audio_after_elapse(
+                client, radio, virtual_clock, response_delay, received
+            )
+            assert radio_id != 0
+            await await_until(
+                lambda: radio.audio_last_client_seq is not None,
+                timeout=2.0,
+                description="audio open registered",
+            )
+        finally:
+            client.close()
 
 
 async def test_audio_tx_capture_without_a_learned_format_is_flagged() -> None:
@@ -1101,7 +1131,9 @@ async def _start_sim(
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        line = json.loads(await asyncio.wait_for(proc.stdout.readline(), 20))
+        # The startup line is a real event of a child interpreter, whose
+        # import time depends on the host; the test watchdog bounds a hang.
+        line = json.loads(await proc.stdout.readline())
     except BaseException:
         # The caller never received proc: it must not leak.
         with suppress(ProcessLookupError):
@@ -1166,7 +1198,7 @@ async def test_subprocess_end_to_end(tmp_path: Path) -> None:
                 assert resp.status == 200
                 assert await resp.json() == {"ok": True}
 
-        assert await asyncio.wait_for(proc.wait(), 10) == 0
+        assert await proc.wait() == 0
         # Nothing else was ever printed on stdout; no password anywhere.
         assert await proc.stdout.read() == b""
         stderr = await proc.stderr.read()
@@ -1191,7 +1223,7 @@ async def test_signal_exits_0_and_writes_stop_record(tmp_path: Path, sig) -> Non
     proc, _line = await _start_sim("--trace", str(trace_path))
     proc.send_signal(sig)
     try:
-        assert await asyncio.wait_for(proc.wait(), 10) == 0
+        assert await proc.wait() == 0
     finally:
         await _kill_if_alive(proc)
     records = [_strict_loads(x) for x in trace_path.read_text().splitlines()]
@@ -1320,7 +1352,7 @@ async def test_subprocess_serial_end_to_end_ftx1(tmp_path: Path) -> None:
                 assert resp.status == 200
                 assert await resp.json() == {"ok": True}
 
-        assert await asyncio.wait_for(proc.wait(), 10) == 0
+        assert await proc.wait() == 0
         # Nothing else was ever printed on stdout.
         assert await proc.stdout.read() == b""
     finally:

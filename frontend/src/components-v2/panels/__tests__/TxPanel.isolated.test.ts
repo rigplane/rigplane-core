@@ -690,6 +690,45 @@ describe('PTT via the App TX controller (MOR-1011)', () => {
     expect(strip.textContent?.trim()).toBe('● TX');
   });
 
+  // MOR-5433 round 2: the PTT button follows the radio's readback, not the
+  // command. While the key is outstanding but the readback has not said on,
+  // the button reads as keying — never a bare `TX`. A radio with no declared
+  // TX readback renders the unconfirmed mark. Kill-mutation: label any
+  // readback-less held key `TX`.
+  it('reads keying until the readback says on, then TX', () => {
+    const t = mountPanel();
+    tx.emitServerSnapshot({ intent: 'ptt', observedPtt: 'off', releaseRequired: true });
+    flushSync();
+    expect(label(t)).toBe('MIC…');
+    tx.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on', releaseRequired: true });
+    flushSync();
+    expect(label(t)).toBe('TX');
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
+    flushSync();
+    expect(label(t)).toBe('PTT');
+  });
+
+  it('reads the unconfirmed mark, never bare TX, where the radio declares no TX readback', () => {
+    const t = mountPanel();
+    tx.emitServerSnapshot({
+      intent: 'transmit', observedPtt: 'unknown', txReadback: 'unsupported', releaseRequired: true,
+    });
+    flushSync();
+    expect(label(t)).toBe('TX… 🔒');
+    tx.emitServerSnapshot({
+      intent: 'transmit', observedPtt: 'on', txReadback: 'unsupported', releaseRequired: true,
+    });
+    flushSync();
+    expect(label(t)).toBe('TX 🔒');
+  });
+
+  it('reads keying for a latched key whose readback has not said on', () => {
+    const t = mountPanel();
+    tx.emitServerSnapshot({ intent: 'transmit', observedPtt: 'off', releaseRequired: true });
+    flushSync();
+    expect(label(t)).toBe('KEYING…');
+  });
+
   describe('two mounted panels', () => {
     it('shares one App-root managed facade and keeps state server-owned', () => {
       const a = mountPanel();

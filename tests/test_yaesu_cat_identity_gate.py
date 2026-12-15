@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec
 
 import aiohttp
 import pytest
@@ -44,6 +44,7 @@ from rigplane.core.serial_health import (
 from rigplane.core.serial_open import SerialOpenOsError
 from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.rig_loader import load_rig
+from rigplane.runtime.managed_tx_composition import ManagedTxCompositionPort
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.runtime_helpers import connection_reply_stamp
 from rigplane.web.server import WebConfig, WebServer
@@ -247,6 +248,33 @@ def make_radio(
 def _fast_reread(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(YaesuCatRadio, "_IDENTITY_REREAD_BACKOFF_S", (0.01,))
     monkeypatch.setattr(YaesuCatRadio, "_IDENTITY_REREAD_STEADY_S", 0.01)
+
+
+@pytest.mark.parametrize("composition_state", ["owed", "not_owed", "absent"])
+async def test_identity_answer_arms_before_if_seed(composition_state: str) -> None:
+    radio, transport = make_radio(expected_ids=("0840",))
+    await transport.connect()
+    order: list[str] = []
+    composition = create_autospec(ManagedTxCompositionPort, instance=True)
+    composition.release_required = composition_state == "owed"
+
+    async def arm(writer: object) -> None:
+        assert writer is transport._writer
+        order.append("arm")
+
+    async def seed() -> None:
+        order.append("seed")
+
+    composition.transport_ready.side_effect = arm
+    radio._managed_tx_composition = (
+        None if composition_state == "absent" else composition
+    )
+    radio._seed_state_from_if = AsyncMock(side_effect=seed)
+    try:
+        assert await radio._resolve_identity_answer("0840") is True
+        assert order == (["seed"] if composition_state == "absent" else ["arm", "seed"])
+    finally:
+        await transport.close()
 
 
 # ---------------------------------------------------------------------------

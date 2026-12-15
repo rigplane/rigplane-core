@@ -59,6 +59,7 @@ from ..capabilities import (
     CAP_FILTER_SHAPE,
     CAP_FILTER_WIDTH,
     CAP_FILTER_WIDTH_RADIO_DEFAULT,
+    CAP_FILTER_WIDTH_READBACK,
     CAP_IP_PLUS,
     CAP_MAIN_SUB_TRACKING,
     CAP_NB,
@@ -119,7 +120,6 @@ from ..core.tx_target import (
 )
 from ..profiles import RadioProfile, resolve_radio_profile
 from ..runtime._dual_rx_runtime import require_receiver_for_profile
-from ..runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED
 from ..runtime._state_queries import (
     acquisition_query_resolver_for_profile,
     scope_fixed_edge_slot,
@@ -128,7 +128,6 @@ from ..runtime._state_queries import (
 )
 from ..runtime.managed_tx_ingress import bind_managed_tx
 from ..runtime.selected_read_fallback import SelectedReadFallback
-from ..runtime.managed_tx_state import submission_refused_for_release_debt
 from ..types import AudioCodec
 from ..runtime.tx_interlock import (
     DeferredTxCommandLane,
@@ -510,28 +509,6 @@ def _post_write_receiver_id(cmd: Any) -> str:
     return "sub" if getattr(cmd, "receiver", 0) == 1 else "main"
 
 
-def _positive_tx_refused_for_release_debt(
-    exc: BaseException, entry: CommandQueueEntry
-) -> bool:
-    """Whether the failure is the expected owed-release refusal (MOR-3810).
-
-    Only the queue's admission-rejection path, proven by the entry's own
-    refused receipt — a key-down refused because the previous release is
-    still unconfirmed is routine, so it logs one line instead of a
-    traceback. Anything else keeps today's traceback.
-    """
-    if not isinstance(exc, CommandError) or str(exc) != POSITIVE_TX_ADMISSION_REJECTED:
-        return False
-    submission = entry.positive_tx_submission
-    return (
-        submission is not None
-        and submission.done()
-        and not submission.cancelled()
-        and submission.exception() is None
-        and submission_refused_for_release_debt(submission.result())
-    )
-
-
 # ``ensure_fresh``'s ``max_age`` asks "how old may the CURRENT StateStore
 # observation be and still count as fresh". A write always invalidates
 # whatever confirmed observation predates it, so this is deliberately far
@@ -614,7 +591,7 @@ class RadioPoller:
         self._fast_interval: float = (
             _FAST_INTERVAL_SERIAL if self._is_serial else _FAST_INTERVAL
         )
-        if self._profile.vfo_readback == "selected_unselected":
+        if self._vfo_readback() == "selected_unselected":
             retention_age, coherence_window = self._relative_vfo_retention_policy()
             self._state_store.configure_relative_vfo_retention(
                 generation=self._provider_generation(),
@@ -639,6 +616,7 @@ class RadioPoller:
                 fixed_edge_slot=lambda: scope_fixed_edge_slot(
                     self._profile, self._state_store.snapshot()
                 ),
+                transport=control_transport_of(self._radio),
             )
             raw_fallback = getattr(radio, "_selected_read_fallback", None)
             fallback = (
@@ -674,6 +652,20 @@ class RadioPoller:
         self._mod_input_data_modes: tuple[int, int] | None = None
         self._deferred_tx_lane = DeferredTxCommandLane()
         self._deferred_tx_entry: CommandQueueEntry | None = None
+
+    def _vfo_readback(self) -> str:
+        """Effective VFO readback for this connection (MOR-5463).
+
+        Resolved through the profile's transport-scoped data against the
+        backend actually in use — never from ``has_lan``.
+        """
+        # Annotated local: the isolated `mypy --strict src/rigplane/web` run
+        # resolves `RadioProfile` (global `follow_imports = "skip"`) to `Any`;
+        # see `_provider_generation` below.
+        readback: str = self._profile.vfo_readback_for_transport(
+            control_transport_of(self._radio)
+        )
+        return readback
 
     def _provider_generation(self) -> int:
         # Annotated local, not cast(): whole-tree `mypy src/` sees
@@ -1470,7 +1462,10 @@ class RadioPoller:
                 *(path for path in paths if self._requestable(scheduler, path)),
                 *self._geometry_readback_paths(scheduler, receiver_id),
             )
-        if type(cmd) is SetMode and CAP_FILTER_WIDTH in self._caps:
+        # Read-side gate (MOR-5172): a width reading can be scheduled for any
+        # profile whose width is OBSERVABLE, including read-only widths like
+        # the G7250's — `filter_width` remains the write-side tag.
+        if type(cmd) is SetMode and CAP_FILTER_WIDTH_READBACK in self._caps:
             filter_width = FieldPath.active(
                 _post_write_receiver_id(cmd), "freq_mode", "filter_width"
             )
@@ -1842,20 +1837,12 @@ class RadioPoller:
                         )
                     except (ConnectionError, RadioConnectionError):
                         _backoff = min(_backoff + 0.5, _MAX_BACKOFF)
-                    except Exception as exc:
-                        if _positive_tx_refused_for_release_debt(exc, entry):
-                            logger.info(
-                                "radio-poller: cmd refused: %s: "
-                                "the previous transmission is still "
-                                "being released",
-                                type(cmd).__name__,
-                            )
-                        else:
-                            logger.warning(
-                                "radio-poller: cmd error: %s",
-                                type(cmd).__name__,
-                                exc_info=True,
-                            )
+                    except Exception:
+                        logger.warning(
+                            "radio-poller: cmd error: %s",
+                            type(cmd).__name__,
+                            exc_info=True,
+                        )
                     await asyncio.sleep(self._adaptive_gap())
 
                 # Keep the disconnected log and paced probes even when the
@@ -2022,10 +2009,15 @@ class RadioPoller:
         return _active if isinstance(_active, str) else "MAIN"
 
     async def restore_scope_after_shutdown(self) -> None:
-        """Release web scope demand after the final TX safety drain."""
+        """Release web scope demand after the final TX safety drain.
+
+        A web grace may still be pending (MOR-5420): it is flushed at
+        once here, before the radio link goes away with the caller.
+        """
         session = self._radio.scope_session()
         await session.set_demand(ScopeDemand(0, 0))
         await session.set_inputs(ready=True, tx=False)
+        await session.flush_pending_restore()
         if session.restoring:
             raise CommandError("scope restore did not settle")
 
@@ -2264,7 +2256,11 @@ class RadioPoller:
                     self._on_state_event("freq_changed", {"freq": freq, "receiver": rx})
             case SetMode(mode=mode, filter_width=fw, receiver=rx):
                 self._refuse_unsupported_receiver(rx, operation="set_mode")
-                if CAP_FILTER_WIDTH in self._caps:
+                # Read-side gate (MOR-5172): a mode change can displace the
+                # width the radio reports, so the OBSERVED width facts are
+                # invalidated whenever the width is readable — including
+                # read-only widths. `filter_width` stays the write-side tag.
+                if CAP_FILTER_WIDTH_READBACK in self._caps:
                     self._state_store.discard(
                         (
                             FieldPath.active(str(rx), "freq_mode", "filter_width"),
@@ -2728,7 +2724,7 @@ class RadioPoller:
                     self._refuse_unsupported_receiver(
                         receiver, operation="select_vfo_slot"
                     )
-                    if self._profile.vfo_readback == "selected_unselected":
+                    if self._vfo_readback() == "selected_unselected":
                         await self._select_and_bind_vfo_slot(
                             slot,
                             receiver=receiver,
@@ -3730,7 +3726,7 @@ class RadioPoller:
         elif (
             self._profile.receiver_count != 1
             or self._profile.vfo_scheme != "ab"
-            or self._profile.vfo_readback != "selected_unselected"
+            or self._vfo_readback() != "selected_unselected"
         ):
             reason = "inapplicable_profile"
         else:
@@ -3836,7 +3832,7 @@ class RadioPoller:
                 FieldPath.unselected(receiver_id, "freq_mode", name)
                 for name in self._relative_vfo_fields()
             )
-            if self._profile.vfo_readback == "selected_unselected":
+            if self._vfo_readback() == "selected_unselected":
                 paths.extend(
                     FieldPath.active(receiver_id, "freq_mode", name)
                     for name in self._relative_vfo_fields()
@@ -3898,7 +3894,18 @@ class RadioPoller:
         reply through the CI-V observation path instead, so this derivation
         never runs — and must never write — for them.
         """
-        if self._profile.vfo_readback != "selected_unselected":
+        if self._vfo_readback() != "selected_unselected":
+            return UnknownTxTarget(reason="unsupported")
+        # MOR-5463: a profile that declares no split read (the G7250 sets
+        # 0x0F but reads none) can never supply the split input, so the
+        # target has no source rather than being not-yet-read.
+        acquisition = self._profile.state_acquisition
+        if (
+            acquisition is not None
+            and not acquisition.capability_for(
+                FieldPath.global_("tx_state", "split")
+            ).can_poll
+        ):
             return UnknownTxTarget(reason="unsupported")
 
         receiver, receiver_label = self._tx_target_receiver()
@@ -3992,13 +3999,14 @@ class RadioPoller:
         # method must not become a second writer for it: only a profile
         # that declares the native ``get_tx_target`` source keeps the
         # early return. Any other radio without the selected_unselected
-        # readback (G7250; Yaesu profiles meet this poller only in tests)
-        # has no tx_target source visible here, so it falls through and
+        # readback (the G7250 over LAN; Yaesu profiles meet this poller only
+        # in tests) or without a split read (the G7250 over USB) has no
+        # tx_target source visible here, so it falls through and
         # publishes ``_compute_tx_target()``'s sticky ``unsupported`` —
         # never nothing — so the projection can tell "no source" apart
         # from "not yet read" (MOR-4433).
         if (
-            self._profile.vfo_readback != "selected_unselected"
+            self._vfo_readback() != "selected_unselected"
             and self._profile.supports_command("get_tx_target")
         ):
             return
@@ -4086,6 +4094,12 @@ class RadioPoller:
             ):
                 return
 
+            # MOR-5463: the ACK makes every pre-selection tuning reading
+            # describe the other VFO; drop them so a lost readback leaves
+            # them unread (and re-polled), never served as the new VFO's.
+            self._state_store.reset_relative_vfo_retention(
+                generation=provider_generation
+            )
             self._discard_vfo_identity(receiver)
             selection_confirmed = True
             apply(FieldPath.active_slot(str(receiver)), slot)
@@ -4094,31 +4108,23 @@ class RadioPoller:
 
             if not isinstance(self._radio, RelativeVfoReadbackCapable):
                 raise CommandError("provider lacks relative VFO readback")
-            selected = await self._radio.read_relative_vfo(selected=True)
-            if (
-                generation != self._vfo_binding_generation
-                or provider_generation != self._provider_generation()
-            ):
-                return
-            unselected = await self._radio.read_relative_vfo(selected=False)
-            if (
-                generation != self._vfo_binding_generation
-                or provider_generation != self._provider_generation()
-            ):
-                return
             receiver_id = str(receiver)
-            for state, relative_slot in (
-                (selected, "selected"),
-                (unselected, "unselected"),
-            ):
+            # The selected readback is published before the unselected one is
+            # read, so an unanswered unselected read cannot withhold it.
+            for selected in (True, False):
+                state = await self._radio.read_relative_vfo(selected=selected)
+                if (
+                    generation != self._vfo_binding_generation
+                    or provider_generation != self._provider_generation()
+                ):
+                    return
                 for name in self._relative_vfo_fields():
-                    value = getattr(state, name)
-                    relative_path = (
+                    apply(
                         FieldPath.active(receiver_id, "freq_mode", name)
-                        if relative_slot == "selected"
-                        else FieldPath.unselected(receiver_id, "freq_mode", name)
+                        if selected
+                        else FieldPath.unselected(receiver_id, "freq_mode", name),
+                        getattr(state, name),
                     )
-                    apply(relative_path, value)
             self._request_post_write_readback(
                 SelectVfo(slot), selected_receiver=receiver
             )

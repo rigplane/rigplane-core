@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import sys
 import uuid
 import zipfile
@@ -345,17 +346,29 @@ async def test_metadata_invalid_raises_typed(
 async def test_network_error_on_closed_port(
     bundle_file: Path, virtual_clock: VirtualClock
 ) -> None:
-    # Port 1 is privileged + nothing listening: connection refused.
-    with pytest.raises(NetworkError):
-        await _await_upload(
-            "upload",
-            upload_bundle(
-                bundle_file,
-                _metadata_for(),
-                endpoint="http://127.0.0.1:1/v1/diagnostics/upload",
-            ),
-            30.0,
-        )
+    # MOR-5534: no fixed port is reliably "closed" — nsu-ci blackholes
+    # localhost SYNs to closed ports (even port 9 times out instead of
+    # refusing), and the frozen virtual clock disables the client's own
+    # 60 s timeout, so the upload hung past the 30 s budget instead of
+    # raising NetworkError. Hold a bound-but-never-listening socket: its
+    # port cannot be stolen mid-test and the stack refuses the connection
+    # itself, on every host.
+    refused = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        refused.bind(("127.0.0.1", 0))
+        port = refused.getsockname()[1]
+        with pytest.raises(NetworkError):
+            await _await_upload(
+                "upload",
+                upload_bundle(
+                    bundle_file,
+                    _metadata_for(),
+                    endpoint=f"http://127.0.0.1:{port}/v1/diagnostics/upload",
+                ),
+                30.0,
+            )
+    finally:
+        refused.close()
 
 
 # ---------------------------------------------------------------------------

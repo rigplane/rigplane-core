@@ -62,9 +62,27 @@ Each job:
 3. **Validate.** `rigplane validate --hardware --allow-hardware --read-only`
    with `--provider native` (or `both` on manual dispatch).
 4. **Night-to-night diff.** `scripts/bench/night_diff.py` compares tonight's
-   normalized artifact with the previous night's of the same radio, mode and
-   provider, and lists checks added, removed or changed. The step fails when
-   anything changed.
+   artifact with the previous night's of the same radio, mode and provider,
+   and lists checks added, removed or changed. The step fails (exit 1) only
+   when, against the previous night, a check was removed, or a check is `fail`
+   or `blocked` tonight and was not before (it passed, skipped, had any other
+   status, or is new); the summary names each under `Regressions:`. Listed in
+   the diff but not red: `fail -> skip`, `pass -> skip`, `fail -> blocked` and
+   declaration or failure-domain drift. A check that went from `pass` to
+   `skip` gets its own amber (`::warning::`) annotation naming it, because a
+   passing check that starts skipping can hide a regression. The verdict rule
+   is the script's own: it does not use `rigplane.validation.gating`, which is
+   unchanged and still gates releases through `rigplane validate --gate`.
+   The summary always has a line `still failing: N` and, when N > 0, the
+   checks that are `fail` or `blocked` tonight, also on a first night (no
+   previous artifact: exit 0). N > 0 is an amber annotation with that count,
+   never a red exit. With `--raw "$STATE_DIR/current.raw.json"` the summary
+   also lists tonight's skipped checks grouped by reason with their check
+   ids. The reason is read from `evidence.reason` of the raw artifact and
+   nothing else is taken from it, because it records the transport endpoint;
+   a missing raw file or a skip without a reason is not an error. The script
+   writes its annotations to stderr, because the step redirects stdout into
+   `diff.md` and the runner would not see them there.
 5. **Hardware pytest** (IC-7610 simulator leg only; needs `ICOM_HOST` on
    loopback). On read-only nights only `TestConnection` runs, because the
    shared `radio` fixture in `tests/integration/conftest.py` writes (split,
@@ -72,6 +90,37 @@ Each job:
    nights the same class list as the former hardware IC-7610 leg runs.
 6. **`rigplane diagnose`**, saved on the runner as `diagnose-latest.zip`.
 7. **Upload.** The normalized validate artifact and the diff, kept three days.
+
+## RX audio on the macOS runner
+
+The FTX-1 leg takes RX audio from the radio's local USB audio device. The
+macOS bench runner starts jobs without a GUI session, so `rigplane` has no
+microphone permission there, and macOS hands such a process bit-exact zeros
+instead of audio. Before the flag below existed, that made `audio.rx.rms`
+report `fail` with RMS exactly 0.000 every night, which says nothing about the
+radio (MOR-5507). The permission cannot be granted without the owner at the
+console.
+
+The `Validate` step therefore passes `--no-microphone-permission` on the legs
+that capture local USB audio: `NO_MICROPHONE_PERMISSION` is
+`matrix.config_kind == 'serial'`. With that declaration, `audio.rx.rms` and
+`scope.fft.presence` report `skip` with that reason when all three hold:
+
+- the leg passed the flag;
+- the capture came from a local audio device, not from LAN audio;
+- the captured window is non-empty and every frame is bit-exact zero.
+
+Everything else keeps its verdict: without the flag, over LAN audio, for a
+quiet but non-zero window, or when no frames arrived at all, a zero window
+still reports `fail`. The selector is `config_kind`, never the radio model. A
+serial leg on a runner that does have microphone permission must not carry the
+flag: there a zero window is a real finding.
+
+On the FTX-1 only `audio.rx.rms` changes; `scope.fft.presence` is
+`unsupported` for that radio. The first night after the flag was added shows
+`audio.rx.rms: status fail -> skip` in the night-to-night diff. That is not a
+regression, so the step stays green, and from the next night the two nights
+match again.
 
 ## Outcomes
 

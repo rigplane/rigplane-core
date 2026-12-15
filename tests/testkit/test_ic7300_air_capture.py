@@ -18,7 +18,7 @@ from rigplane.backends import _icom_serial_base
 from rigplane.backends.icom7610.drivers import serial_civ_link
 from rigplane.core import civ as civ_module
 from rigplane.runtime import _civ_rx
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, _real_poll_delay
 from rigplane_testkit.serial import CivSerialFake
 from rigplane_testkit.serial import civ_serial as civ_serial_module
 from rigplane_testkit.serial import recorder as recorder_module
@@ -129,9 +129,16 @@ async def _pump_clock(clock: VirtualClock) -> None:
     else would fire. Small steps keep every window far from lapsing while
     real socket I/O between the radio, the bridge and the fake flows during
     each settle.
+
+    MOR-5534: each step also costs its size in real time. A free-running
+    pump moves virtual time as fast as the loop settles, so on a loaded host
+    virtual seconds pass in tens of real milliseconds and a 2 s answer window
+    lapses before the real reply bytes arrive. Pacing keeps virtual time no
+    faster than real time, and the loop keeps serving I/O while it waits.
     """
     while True:
         await clock.elapse(0.05)
+        await _real_poll_delay(0.05)
 
 
 @pytest.mark.timeout(60)

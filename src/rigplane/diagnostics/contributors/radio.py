@@ -71,6 +71,32 @@ class RadioConnectionFacts(TypedDict):
     link_loss_episodes: int | None
 
 
+class ManagedTransmitReport(TypedDict):
+    release_required: bool
+    last_error: str | None
+    notice: str | None
+
+
+def parse_managed_transmit_report(value: object) -> ManagedTransmitReport:
+    if not isinstance(value, dict):
+        raise ValueError("managed_transmit must be an object")
+    release_required = value.get("release_required")
+    last_error = value.get("last_error")
+    notice = value.get("notice")
+    if (
+        set(value) != {"release_required", "last_error", "notice"}
+        or type(release_required) is not bool
+        or (last_error is not None and not isinstance(last_error, str))
+        or (notice is not None and not isinstance(notice, str))
+    ):
+        raise ValueError("invalid managed_transmit report")
+    return {
+        "release_required": release_required,
+        "last_error": last_error,
+        "notice": notice,
+    }
+
+
 def _connection_facts(radio: Any) -> RadioConnectionFacts:
     """Link facts for triage: state, identity answer, latest error.
 
@@ -154,5 +180,14 @@ class RadioContributor:
                 # otherwise), never a per-radio branch.
                 "connection": _connection_facts(radio),
             }
+        composition = _safe_attr(radio, "_managed_tx_composition")
+        if composition is not None:
+            state = composition.authority.snapshot_nowait().state
+            managed_transmit: ManagedTransmitReport = {
+                "release_required": state.release_required,
+                "last_error": _redact(state.last_error),
+                "notice": _redact(state.notice),
+            }
+            payload["managed_transmit"] = managed_transmit
         text = json.dumps(payload, indent=2, sort_keys=True)
         (output_dir / "radio.json").write_text(text + "\n", encoding="utf-8")

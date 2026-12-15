@@ -170,6 +170,9 @@ ALLOWLIST=(
     # localStorage snapshots (`icom-lan:*` keys) verbatim to prove the
     # migration reads/retains them byte-for-byte. Test-only, read-only.
     'frontend/src/presentation/workspace/__tests__/workspace-compatibility-verification.test.ts'
+    # MOR-5314: generated test-duration baseline for shard balancing. Its keys are existing
+    # pytest node ids, some of which spell the historical name. Test data, never shipped.
+    'tests/fixtures/pytest_durations.json'
 )
 
 # Collect all files matching brand pattern.

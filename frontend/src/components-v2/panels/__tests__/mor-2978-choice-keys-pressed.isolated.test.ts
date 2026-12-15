@@ -50,6 +50,7 @@ const mockFilterProps = {
   currentFilter: 2 as number | null,
   filterShape: 1 as number | null,
   hasFilterShape: true,
+  hasFilterWidth: true,
   filterLabels: ['FIL1', 'FIL2', 'FIL3'],
   filterWidth: 2400,
   filterWidthMin: 50,

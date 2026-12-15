@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -65,6 +66,9 @@ async def _no_provider_hook(_event: _ProviderEvent) -> None:
 @runtime_checkable
 class ManagedTxCompositionPort(Protocol):
     @property
+    def release_required(self) -> bool: ...
+
+    @property
     def authority(self) -> ManagedTxAuthority: ...
 
     @property
@@ -78,6 +82,16 @@ class ManagedTxCompositionPort(Protocol):
     async def transport_ready(self, identity: object) -> None: ...
 
     async def transport_unavailable(self, identity: object) -> None: ...
+
+    async def release_command_path(
+        self, identity: object, timeout: float, *, eligible: bool
+    ) -> None: ...
+
+    @property
+    def command_path_identity(self) -> object | None: ...
+
+    @property
+    def retiring_command_path(self) -> object | None: ...
 
     def validate_state_store(
         self, store: StateStore, *, transport_pending: bool = False
@@ -130,9 +144,16 @@ class ManagedTxComposition:
         config_path: Path,
         prepare_provider: _ProviderHook = _no_provider_hook,
         retire_provider: _ProviderHook = _no_provider_hook,
+        tx_readback_supported: bool | None = None,
     ) -> None:
         if not isinstance(actuator, ManagedTxActuator):
             raise TypeError("production managed TX requires a normalized actuator")
+        if tx_readback_supported is None:
+            # From the radio's own profile-derived capabilities, when the
+            # actuator carries them; a bare actuator reads as supported.
+            caps = getattr(actuator, "capabilities", None)
+            tx_readback_supported = "tx_readback" in caps if caps else True
+        self._tx_readback_supported = bool(tx_readback_supported)
         self._actuator = actuator
         self._prepare_provider = prepare_provider
         self._retire_provider = retire_provider
@@ -154,6 +175,7 @@ class ManagedTxComposition:
         self._unsubscribe: Callable[[], None] | None = None
         self._observation_generation: int | None = None
         self._live_transport_identity: object | None = None
+        self._retirement_deadline: tuple[object, float] | None = None
         self._stale_transport_identities: list[object] = []
         self._active_provider: _ProviderEvent | None = None
         self._events: dict[int, _ProviderEvent] = {}
@@ -169,8 +191,22 @@ class ManagedTxComposition:
         return self._authority
 
     @property
+    def release_required(self) -> bool:
+        return self._authority.snapshot_nowait().state.release_required
+
+    @property
     def local_tx_work_runner(self) -> LocalTxWorkRunner:
         return self._local_tx_work_runner
+
+    @property
+    def command_path_identity(self) -> object | None:
+        return self._live_transport_identity
+
+    @property
+    def retiring_command_path(self) -> object | None:
+        return (
+            self._live_transport_identity if self._authority.provider_retiring else None
+        )
 
     @property
     def legacy_supervisor(self) -> ManagedTxSupervisor:
@@ -209,6 +245,34 @@ class ManagedTxComposition:
             return False
         return True
 
+    def tx_readback_supported(self) -> bool:
+        """Whether the profile declares a TX-state readback (MOR-5433).
+
+        From the profile capability (``tx_readback``, derived in
+        ``rig_loader``), decided once at composition — never a model name.
+        """
+        return self._tx_readback_supported
+
+    def radio_rx_since(self, since: float) -> bool:
+        """Whether the radio reported RX in an observation newer than ``since``.
+
+        MOR-5433: the accepted-but-silent verdict's readback leg — the
+        mirror of :meth:`radio_tx_since` over the same validated field and
+        the same clock domain, shared by every backend (Icom CI-V, Yaesu
+        CAT, rigctld all feed ``tx_state.ptt``). Strictly receive: an
+        unknown, stale or missing observation reads ``False``, so a radio
+        that reports no TX state never produces a verdict.
+        """
+        store = self._state_store
+        if store is None:
+            return False
+        snapshot = store.snapshot()
+        if resolve_rf_state(snapshot) is not RfState.RX:
+            return False
+        if snapshot.field(_PTT_PATH).last_observed_monotonic <= since:
+            return False
+        return True
+
     def _provider_generation_changed(self, generation: int) -> None:
         self._observation_generation = int(generation)
         identity = self._live_transport_identity
@@ -237,15 +301,66 @@ class ManagedTxComposition:
         async with self._transition_lock:
             if self._shutdown_task is not None:
                 return
-            if self._live_transport_identity is not identity:
-                return
-            if self._active_provider is not None:
-                submission = await self._authority.submit_force_off()
-                await submission.wait_settlement()
-            self._stale_transport_identities.append(identity)
-            self._live_transport_identity = None
-            self._poison_active()
-            await self._join_transition_locked()
+            await self._release_transport_locked(identity)
+
+    async def _release_transport_locked(self, identity: object) -> None:
+        if self._live_transport_identity is not identity:
+            return
+        if self._active_provider is not None:
+            submission = await self._authority.submit_force_off()
+            await submission.wait_settlement()
+        self._stale_transport_identities.append(identity)
+        self._live_transport_identity = None
+        self._poison_active()
+        await self._join_transition_locked()
+
+    async def release_command_path(
+        self, identity: object, timeout: float, *, eligible: bool
+    ) -> None:
+        if identity is None or self._live_transport_identity is not identity:
+            if (
+                self._live_transport_identity is None
+                and self._authority.snapshot_nowait().state.release_required
+            ):
+                self._authority.note_unconfirmed_retirement()
+            return
+        self._authority.fence_provider_retirement()
+        loop = asyncio.get_running_loop()
+        retirement = self._retirement_deadline
+        if retirement is None or retirement[0] is not identity:
+            retirement = (identity, loop.time() + timeout)
+            self._retirement_deadline = retirement
+
+        async def release() -> None:
+            async with self._transition_lock:
+                shutdown = self._shutdown_task
+                if shutdown is None:
+                    await self._release_transport_locked(identity)
+                    return
+            await asyncio.shield(shutdown)
+
+        try:
+            remaining = retirement[1] - loop.time()
+            if eligible and remaining > 0:
+                await asyncio.wait_for(release(), remaining)
+        except Exception:
+            logger.warning("managed TX command-path retirement failed", exc_info=True)
+        finally:
+            if (
+                self._shutdown_task is None
+                and self._live_transport_identity is identity
+            ):
+                self._stale_transport_identities.append(identity)
+                self._live_transport_identity = None
+                try:
+                    self._poison_active()
+                except Exception:
+                    logger.warning(
+                        "managed TX provider retirement failed", exc_info=True
+                    )
+            if self._authority.snapshot_nowait().state.release_required:
+                self._authority.note_unconfirmed_retirement()
+                logger.warning("unkey unconfirmed; the radio may still be transmitting")
 
     def validate_state_store(
         self, store: StateStore, *, transport_pending: bool = False
@@ -607,6 +722,31 @@ class ManagedTxComposition:
             unsubscribe, self._unsubscribe = self._unsubscribe, None
             if unsubscribe is not None:
                 unsubscribe()
+
+
+@asynccontextmanager
+async def release_managed_tx_before_retirement(
+    radio: object, identity: object = None, *, eligible: bool
+) -> AsyncIterator[None]:
+    composition = getattr(radio, "_managed_tx_composition", None)
+    if identity is None:
+        identity = getattr(composition, "command_path_identity", None)
+    release_command_path = getattr(composition, "release_command_path", None)
+    from rigplane.runtime.radio import _MANAGED_TX_TEARDOWN_TIMEOUT_S
+
+    cancelled = None
+    try:
+        if callable(release_command_path):
+            await release_command_path(
+                identity, _MANAGED_TX_TEARDOWN_TIMEOUT_S, eligible=eligible
+            )
+    except asyncio.CancelledError as exc:
+        cancelled = exc
+    try:
+        yield
+    finally:
+        if cancelled is not None:
+            raise cancelled
 
 
 def install_managed_tx_composition(

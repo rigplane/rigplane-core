@@ -11,6 +11,7 @@ from rigplane.core.acquisition_scheduler import (
 )
 
 if TYPE_CHECKING:
+    from rigplane.core.radio_transport import RadioTransport
     from rigplane.profiles import RadioProfile
     from rigplane.web.radio_poller import RadioPoller
 
@@ -101,6 +102,7 @@ def recording_executor(
     profile: RadioProfile,
     *,
     supports_cmd29: Callable[[int, int | None], bool] | None = None,
+    transport: RadioTransport | None = None,
 ) -> tuple[IcomCivAcquisitionExecutor, list[AcquisitionQueryCase]]:
     """Create an executor whose exact one-object sender records queries."""
     sent: list[AcquisitionQueryCase] = []
@@ -113,7 +115,9 @@ def recording_executor(
     return (
         IcomCivAcquisitionExecutor(
             send_query,
-            resolve_query=acquisition_query_resolver_for_profile(profile),
+            resolve_query=acquisition_query_resolver_for_profile(
+                profile, transport=transport
+            ),
             supports_cmd29=supports_cmd29,
         ),
         sent,

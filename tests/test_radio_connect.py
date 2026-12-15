@@ -1254,7 +1254,12 @@ class TestConnectSessionRejection:
 
     @pytest.mark.asyncio
     async def test_stereo_codec_fallback_raises_on_second_rejection(self) -> None:
-        """Stereo rx_codec rejected twice → raise, no infinite loop."""
+        """Reconnect stereo rx_codec rejected twice → raise, no infinite loop.
+
+        A reconnect is outside the first-connect hold scope (MOR-5490), so
+        the global-default stereo→mono fallback's second busy reject still
+        raises the dual-codec failure here instead of entering the hold.
+        """
         radio = IcomRadio(
             "192.168.1.100",
             username="u",
@@ -1262,6 +1267,7 @@ class TestConnectSessionRejection:
             audio_codec=AudioCodec.PCM_2CH_16BIT,
             profile=_lan_profile_without_codec_preference(),
         )
+        radio._has_connected_once = True
         mt = ConnectMockTransport()
         radio._ctrl_transport = mt
 
@@ -1386,12 +1392,18 @@ class TestConnectSessionRejection:
 
     @pytest.mark.asyncio
     async def test_mono_codec_no_fallback_raises_immediately(self) -> None:
-        """Mono rx_codec + 0xFFFFFFFF → raise immediately, no retry attempted."""
+        """Operator-forced mono rx_codec + 0xFFFFFFFF → raise immediately.
+
+        The mono codec here is user-forced (explicit flag), so the MOR-5490
+        busy hold does not apply: the reject is reported at once, with no
+        retry attempted.
+        """
         radio = IcomRadio(
             "192.168.1.100",
             username="u",
             password="p",
             audio_codec=AudioCodec.PCM_1CH_16BIT,
+            audio_codec_explicit=True,
             model="IC-7610",
         )
         mt = ConnectMockTransport()
@@ -1865,13 +1877,68 @@ class TestStartupBusyHoldBudget:
         await radio.disconnect()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model",
+        ["IC-705", "IC-7300", "IC-9700", "IC-905", "IC-7610"],
+    )
+    async def test_first_busy_hold_covers_profile_codec(self, model: str) -> None:
+        """MOR-5490: one busy reject then the grant — every profile codec waits.
+
+        Mono-codec profiles (IC-705/7300/9700/905) used to raise
+        ConnectionError on the first 0xFFFFFFFF; now the shared hold
+        releases the busy-issued token, logs in again, and connects.
+        IC-7610 is the stereo control that already held.
+        """
+        radio = IcomRadio("192.168.1.100", username="u", password="p", model=model)
+        mt = ConnectMockTransport()
+        radio._ctrl_transport = mt
+        clock = _VirtualMonotonic()
+        tokens = [0x5000 + i for i in range(4)]
+        logins = [_build_login_response(token=t) for t in tokens]
+        busy_left = [1]
+        conninfo_tokens: list[int] = []
+
+        async def _status_flow() -> int:
+            if busy_left[0] > 0:
+                busy_left[0] -= 1
+                clock.advance(_REJECT_STEP_S)
+                radio._last_status_error = 0xFFFFFFFF
+                return 0
+            radio._last_status_error = 0
+            return 50001
+
+        async def _capture_conninfo(*_args: object, **_kwargs: object) -> None:
+            conninfo_tokens.append(radio._token)
+
+        send_mock = AsyncMock(side_effect=_capture_conninfo)
+        with _busy_hold_patch_stack(
+            radio,
+            clock,
+            login_responses=logins,
+            status_flow=_status_flow,
+            send_mock=send_mock,
+        ):
+            await radio.connect()
+
+        assert radio._civ_port == 50001
+        # Two attempts: one conninfo each, the second on a fresh token.
+        assert conninfo_tokens == tokens[:2]
+        # On the wire: login / token-remove / granting login — the
+        # busy-issued token is released before the next login.
+        kinds = ["login" if len(p) == 0x80 else "remove" for p in mt.sent_packets]
+        assert kinds == ["login", "remove", "login"]
+        await radio.disconnect()
+
+    @pytest.mark.asyncio
     async def test_mono_rejection_still_raises_immediately(self) -> None:
-        """Row 3 (control): a mono rejection never enters the budget loop."""
+        """Row 3 (control): an operator-forced mono rejection never enters
+        the budget loop (MOR-5490 holds only profile/default codecs)."""
         radio = IcomRadio(
             "192.168.1.100",
             username="u",
             password="p",
             audio_codec=AudioCodec.PCM_1CH_16BIT,
+            audio_codec_explicit=True,
             model="IC-7610",
         )
         mt = ConnectMockTransport()
@@ -2284,12 +2351,14 @@ class TestSessionRejectHint:
 
     @pytest.mark.asyncio
     async def test_mono_rejection_message_names_same_computer(self) -> None:
-        """Mono rx_codec + 0xFFFFFFFF → the raised message explains the code."""
+        """Operator-forced mono rx_codec + 0xFFFFFFFF → the raised message
+        explains the code (no busy hold for a user-forced codec)."""
         radio = IcomRadio(
             "192.168.1.100",
             username="u",
             password="p",
             audio_codec=AudioCodec.PCM_1CH_16BIT,
+            audio_codec_explicit=True,
             model="IC-7610",
         )
         mt = ConnectMockTransport()

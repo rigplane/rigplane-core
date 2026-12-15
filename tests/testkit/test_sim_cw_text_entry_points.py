@@ -774,10 +774,10 @@ async def test_stop_ends_pending_sends_before_they_play(
 
 
 def _km_rejected(entry: str) -> object:
-    """What a send whose KM the radio refuses with ``?;`` answers (unchanged)."""
+    """What a send whose KM the radio refuses with ``?;`` answers."""
     message = "Radio rejected command 'KM5AAA;' (returned '?;')"
     if entry == "http":
-        return (500, {"error": message})
+        return (500, {"error": "command_failed", "message": message})
     if entry == "commands":
         return (409, {"ok": False, "error": "radio_nak", "message": message})
     return {

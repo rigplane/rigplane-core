@@ -27,6 +27,56 @@ RefusalReason = Literal[
     "endpoint_names",
 ]
 
+_ALL_HOSTAPI_REFUSAL_REASONS: frozenset[RefusalReason] = frozenset(
+    {
+        "no_codec",
+        "unavailable",
+        "serial_not_found",
+        "topology_incomplete",
+        "containment_unproven",
+    }
+)
+
+
+def _list_all_hostapis(snapshot: UsbSnapshot, reason: RefusalReason) -> bool:
+    return snapshot.os != "windows" and reason in _ALL_HOSTAPI_REFUSAL_REASONS
+
+
+# Safe to publish alongside RefusalReason. The private evidence can include
+# device instance IDs and raw reader errors.
+PairingCheckFailure = Literal[
+    "device_tree_unavailable",
+    "device_tree_empty",
+    "device_tree_read_failed",
+    "device_tree_read_budget_exceeded",
+    "device_tree_read_skipped",
+    "serial_inventory_unavailable",
+    "portaudio_inventory_unavailable",
+    "endpoint_inventory_unavailable",
+    "serial_port_missing",
+    "serial_port_multiple_matches",
+    "serial_usb_owner_missing",
+    "serial_usb_node_missing",
+    "duplicate_node_ids",
+    "parent_link_missing",
+    "parent_cycle",
+    "serial_node_not_usb_device",
+    "serial_parent_is_root_hub",
+    "serial_parent_is_not_hub",
+    "no_usb_owner_for_both_flows_in_hub",
+    "portaudio_record_has_multiple_owners",
+    "no_unique_same_host_api_pair",
+]
+
+_AVAILABILITY_CHECKS: dict[str, PairingCheckFailure] = {
+    "usb": "device_tree_unavailable",
+    "windows": "device_tree_unavailable",
+    "device_tree": "device_tree_unavailable",
+    "serial_ports": "serial_inventory_unavailable",
+    "portaudio": "portaudio_inventory_unavailable",
+    "endpoints": "endpoint_inventory_unavailable",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class AudioCandidate:
@@ -82,6 +132,7 @@ class PairRefused:
     ]
     candidates: tuple[AudioCandidate, ...]
     evidence: tuple[str, ...]
+    pairing_check: PairingCheckFailure | None = None
 
 
 class WindowsAudioTopologyError(RuntimeError):
@@ -227,8 +278,10 @@ def _candidates(
     nodes: dict[str, UsbNode],
     prefer: str | None = None,
     include_unmatched: bool = False,
+    all_hostapis: bool = False,
 ) -> tuple[AudioCandidate, ...]:
     fallback: tuple[AudioCandidate, ...] = ()
+    all_candidates: list[AudioCandidate] = []
     for api in _hostapis(snapshot, prefer):
         candidates = []
         matched = False
@@ -260,6 +313,9 @@ def _candidates(
                     )
                 )
         if candidates:
+            if all_hostapis:
+                all_candidates.extend(candidates)
+                continue
             result = tuple(
                 sorted(
                     candidates,
@@ -270,6 +326,8 @@ def _candidates(
                 return result
             if not fallback:
                 fallback = result
+    if all_hostapis:
+        return tuple(sorted(all_candidates, key=lambda item: not item.near_radio))
     return fallback
 
 
@@ -284,7 +342,11 @@ def _parent_hub(nodes: dict[str, UsbNode], serial: UsbNode) -> UsbNode | None:
 
 
 def candidates_for_serial_port(
-    snapshot: UsbSnapshot, serial_port: str, *, prefer_hostapi: str | None = None
+    snapshot: UsbSnapshot,
+    serial_port: str,
+    *,
+    prefer_hostapi: str | None = None,
+    identity: UsbAudioIdentity | None = None,
 ) -> tuple[AudioCandidate, ...]:
     """On-demand candidate devices for the radio on *serial_port* (MOR-3883).
 
@@ -304,6 +366,9 @@ def candidates_for_serial_port(
         serial = nodes.get(ports[0].node.casefold())
         if serial is not None:
             hub = _parent_hub(nodes, serial)
+    result = pair(snapshot, serial_port, identity, prefer_hostapi=prefer_hostapi)
+    if isinstance(result, PairRefused) and _list_all_hostapis(snapshot, result.reason):
+        return result.candidates
     return _candidates(
         snapshot,
         hub,
@@ -313,23 +378,23 @@ def candidates_for_serial_port(
     )
 
 
-def _complete(nodes: dict[str, UsbNode]) -> bool:
+def _parent_link_failure(nodes: dict[str, UsbNode]) -> PairingCheckFailure | None:
     for node in nodes.values():
         seen = set()
         while True:
             key = node.id.casefold()
             if key in seen:
-                return False
+                return "parent_cycle"
             seen.add(key)
             if node.parent is None:
                 if node.kind not in {"controller", "root_hub", "other"}:
-                    return False
+                    return "parent_link_missing"
                 break
             parent = nodes.get(node.parent.casefold())
             if parent is None:
-                return False
+                return "parent_link_missing"
             node = parent
-    return True
+    return None
 
 
 def pair(
@@ -350,8 +415,11 @@ def pair(
     nodes = {node.id.casefold(): node for node in snapshot.usb}
     hub: UsbNode | None = None
     evidence: list[str] = []
+    serial_refusal: PairRefused | None = None
 
-    def refuse(reason: RefusalReason) -> PairRefused:
+    def refuse(
+        reason: RefusalReason, check: PairingCheckFailure | None = None
+    ) -> PairRefused:
         wire: Literal["usb_topology_unavailable", "usb_ambiguous", "usb_topology_names"]
         if reason in {"serial_ambiguous", "codec_ambiguous", "contested"}:
             wire = "usb_ambiguous"
@@ -359,6 +427,7 @@ def pair(
             wire = "usb_topology_names"
         else:
             wire = "usb_topology_unavailable"
+        all_endpoints = _list_all_hostapis(snapshot, reason)
         return PairRefused(
             reason,
             wire,
@@ -367,35 +436,51 @@ def pair(
                 hub,
                 nodes,
                 prefer_hostapi,
-                include_unmatched=snapshot.os == "windows",
+                include_unmatched=all_endpoints or snapshot.os == "windows",
+                all_hostapis=all_endpoints,
             ),
             (*evidence, "refused:" + reason),
+            check,
         )
 
-    if any(
-        item.part
-        in {"usb", "windows", "device_tree", "serial_ports", "portaudio", "endpoints"}
-        for item in snapshot.unavailable
-    ):  # rule: S0
-        evidence.extend(item.part + ":" + item.reason for item in snapshot.unavailable)
-        return refuse("unavailable")
+    for item in snapshot.unavailable:  # rule: S0
+        check = _AVAILABILITY_CHECKS.get(item.part)
+        if check is not None:
+            evidence.extend(
+                item.part + ":" + item.reason for item in snapshot.unavailable
+            )
+            return refuse("unavailable", check)
     ports = [
         port
         for port in snapshot.serial_ports
         if port.port.casefold() == serial_port.casefold()
     ]
-    if len(ports) != 1 or not ports[0].node:  # rule: S1
-        return refuse("serial_not_found")
+    if not ports:  # rule: S1
+        return refuse("serial_not_found", "serial_port_missing")
+    if len(ports) != 1:
+        return refuse("serial_not_found", "serial_port_multiple_matches")
+    if not ports[0].node:
+        return refuse("serial_not_found", "serial_usb_owner_missing")
     serial = nodes.get(ports[0].node.casefold())
-    if serial is None or len(nodes) != len(snapshot.usb):
-        return refuse("topology_incomplete")
+    if serial is None:
+        return refuse("topology_incomplete", "serial_usb_node_missing")
+    if len(nodes) != len(snapshot.usb):
+        return refuse("topology_incomplete", "duplicate_node_ids")
     evidence.append("serial:" + serial.id)
     hub = _parent_hub(nodes, serial)
     if hub is None:  # rule: S2
-        return refuse("containment_unproven")
+        if serial.kind != "device":
+            return refuse("containment_unproven", "serial_node_not_usb_device")
+        parent = nodes.get(serial.parent.casefold()) if serial.parent else None
+        if parent is None:
+            return refuse("containment_unproven", "parent_link_missing")
+        if parent.kind == "root_hub":
+            return refuse("containment_unproven", "serial_parent_is_root_hub")
+        return refuse("containment_unproven", "serial_parent_is_not_hub")
     evidence.append("hub:" + hub.id)
-    if not _complete(nodes):
-        return refuse("topology_incomplete")
+    link_failure = _parent_link_failure(nodes)
+    if link_failure is not None:
+        return refuse("topology_incomplete", link_failure)
     children = [
         node
         for node in snapshot.usb
@@ -418,24 +503,28 @@ def pair(
     }
     if serial_devices != {serial.id.casefold()}:  # rule: S3
         if not identity or not identity.serial_functions:
-            return refuse("serial_ambiguous")
-        declared_counts = Counter(
-            (function.vid, function.pid) for function in identity.serial_functions
-        )
-        observed_counts: Counter[tuple[str, str]] = Counter()
-        for device_id in serial_devices:
-            device = devices.get(device_id)
-            if (
-                device is None
-                or device.parent is None
-                or device.parent.casefold() != hub.id.casefold()
-                or (
-                    observed_counts[(device.vid, device.pid)]
-                    >= declared_counts[(device.vid, device.pid)]
-                )
-            ):
+            if identity and identity.audio_codec:
                 return refuse("serial_ambiguous")
-            observed_counts[(device.vid, device.pid)] += 1
+            # MOR-5708: defer this refusal while testing the audio pair.
+            serial_refusal = refuse("serial_ambiguous")
+        else:
+            declared_counts = Counter(
+                (function.vid, function.pid) for function in identity.serial_functions
+            )
+            observed_counts: Counter[tuple[str, str]] = Counter()
+            for device_id in serial_devices:
+                device = devices.get(device_id)
+                if (
+                    device is None
+                    or device.parent is None
+                    or device.parent.casefold() != hub.id.casefold()
+                    or (
+                        observed_counts[(device.vid, device.pid)]
+                        >= declared_counts[(device.vid, device.pid)]
+                    )
+                ):
+                    return refuse("serial_ambiguous")
+                observed_counts[(device.vid, device.pid)] += 1
     codecs = [
         node
         for key, node in devices.items()
@@ -447,9 +536,11 @@ def pair(
         == {"capture", "render"}
     ]
     if not codecs:
-        return refuse("no_codec")
+        return serial_refusal or refuse(
+            "no_codec", "no_usb_owner_for_both_flows_in_hub"
+        )
     if len(codecs) != 1:
-        return refuse("codec_ambiguous")
+        return serial_refusal or refuse("codec_ambiguous")
     codec = codecs[0]
     evidence.append("codec:" + codec.id)
     if (
@@ -516,4 +607,8 @@ def pair(
                 api.name,
                 (*evidence, "hostapi:" + api.name),
             )
-    return refuse("contested" if contested else "endpoint_names")
+    if contested:
+        return serial_refusal or refuse(
+            "contested", "portaudio_record_has_multiple_owners"
+        )
+    return serial_refusal or refuse("endpoint_names", "no_unique_same_host_api_pair")

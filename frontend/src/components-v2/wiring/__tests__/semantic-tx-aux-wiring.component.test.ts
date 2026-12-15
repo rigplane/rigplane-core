@@ -345,7 +345,7 @@ const filterCaps = (): Capabilities => ({
   ...liveCaps(true),
   capabilities: [
     ...liveCaps(true).capabilities,
-    'filter_width', 'filter_shape', 'if_shift', 'pbt', 'data_mode',
+    'filter_width', 'filter_width_readback', 'filter_shape', 'if_shift', 'pbt', 'data_mode',
   ],
   modes: ['USB', 'CW', 'FM'], filters: ['FIL1', 'FIL2', 'FIL3'],
   dataModeCount: 2,

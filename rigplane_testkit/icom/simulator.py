@@ -245,6 +245,7 @@ _SUB_ALC_METER = 0x13
 _SUB_PREAMP_STATUS = 0x02
 _SUB_DIGISEL_STATUS = 0x4E
 _SUB_PTT = 0x00
+_SUB_TUNER = 0x01
 
 # CI-V 0x1A 05 menu items modelled by the simulator, as
 # ``(item, (default, bcd_bytes))``. The four MOD-input sources (0x0091-
@@ -538,6 +539,12 @@ class MockIcomRadio(AudioPortMixin):
             receivers loaded for ``scope_stream``: True loads MAIN and SUB
             (the recorded dual window), False keeps MAIN only and never
             streams SUB, whatever the scope dual-mode byte says.
+        absolute_vfo_selectors: give the ``25``/``26`` selector byte the
+            absolute meaning (``00`` = VFO A, ``01`` = VFO B) instead of
+            selected/unselected, with ``03``/``04`` still reading the
+            selected VFO; requires ``vfo_ab``. LIVE G7250 over LAN
+            (2026-12-07, MOR-5458/MOR-5463). Default False keeps the Icom
+            selected/unselected meaning.
         scope_stream: opt-in replay of recorded ``27 00`` scope waves at
             the measured MAIN/SUB cadence. Off by default. Only complete
             frames from the committed ``scope`` window are emitted.
@@ -673,12 +680,14 @@ class MockIcomRadio(AudioPortMixin):
         clock: Callable[[], float] | None = None,
         dual_receiver: bool = False,
         vfo_ab: bool = False,
+        absolute_vfo_selectors: bool = False,
         scope_stream: bool = False,
         scope_blank_waves: bool = False,
         rx_source: RxSource | None = None,
         require_control_discovery: bool = False,
         data_capable_modes: frozenset[int] | None = None,
         civ_tx_seq_jump: int = 0,
+        open_marker_delay_s: float = 0.0,
         substream_discovery: Literal["i_am_here", "ping"] = "i_am_here",
         ignored_civ_commands: Iterable[tuple[int, int | None]] | None = None,
         span_preset_semantics: Literal["half_width", "full_width"] | None = None,
@@ -735,6 +744,7 @@ class MockIcomRadio(AudioPortMixin):
         # recorded IC-7610's (rx_write_restore window: bare GET answers
         # "0F <state>", SET 00/01 ACKs).
         self._split_on: bool = False
+        self._tuner_status: int = 0  # 0=off, 1=on, 2=tuning (0x1C 0x01)
         self._power: int = 100  # 0-255 level
         self._squelch: int = 0  # 0-255 squelch level, 0 = fully open
         self._s_meter: int = 120  # 0-255
@@ -764,6 +774,9 @@ class MockIcomRadio(AudioPortMixin):
         # selected/unselected pair, selecting the current one is idempotent.
         self._vfo_ab = vfo_ab
         self._selected_vfo_letter: str = "A"
+        if absolute_vfo_selectors and not vfo_ab:
+            raise ValueError("absolute_vfo_selectors requires vfo_ab")
+        self._absolute_vfo_selectors = absolute_vfo_selectors
         # MOR-4036: the set of CI-V mode bytes that can carry the DATA flag
         # (None = every mode, today's behaviour — unchanged for all existing
         # tests). When set, a 0x26 SET whose data byte is non-zero for a mode
@@ -774,6 +787,7 @@ class MockIcomRadio(AudioPortMixin):
         # See the ctor docstring: the open marker's sequence number carries
         # this offset; the counter itself advances by one regardless.
         self.civ_tx_seq_jump: int = civ_tx_seq_jump
+        self.open_marker_delay_s: float = open_marker_delay_s
         self._ctl_mem_menu_items = _CTL_MEM_MENU_STARTUP_ITEMS.copy()
         if radio_addr == 0xA4:
             # IC-705 lan_probe: 01 16 01 28 is USB MOD Level (two BCD bytes).
@@ -2223,12 +2237,18 @@ class MockIcomRadio(AudioPortMixin):
                 self._arm_civ_silence_after_open()
                 if not self._civ_standby:
                     civ = self._civ_frame(to=0x00, frm=self._radio_addr, cmd=0x00)
-                    self._send(
-                        proto,
-                        self._wrap_civ(civ, sender_id, seq_shift=self.civ_tx_seq_jump),
-                        addr,
-                        "civ",
+                    marker = self._wrap_civ(
+                        civ, sender_id, seq_shift=self.civ_tx_seq_jump
                     )
+                    if self.open_marker_delay_s > 0:
+                        asyncio.get_running_loop().call_later(
+                            self.open_marker_delay_s,
+                            lambda m=marker, p=proto, a=addr: (
+                                self._civ_udp is not None and self._send(p, m, a, "civ")
+                            ),
+                        )
+                    else:
+                        self._send(proto, marker, addr, "civ")
                 key = (addr, sender_id)
                 if self._civ_gap_gate(
                     key, "openclose", data, addr, sender_id, seq, proto
@@ -2750,6 +2770,12 @@ class MockIcomRadio(AudioPortMixin):
             return self._civ_frame(to, frm, cmd, data=payload)
         return reply
 
+    def _selector_is_selected(self, selector: int) -> bool:
+        """Whether a ``25``/``26`` selector byte addresses the selected VFO."""
+        if self._absolute_vfo_selectors:
+            return ("A" if selector == 0x00 else "B") == self._selected_vfo_letter
+        return selector == 0x00
+
     def _swap_selected_unselected(self) -> None:
         """Exchange the selected and unselected receiver/VFO state pairs."""
         self._frequency, self._unselected_frequency = (
@@ -2898,7 +2924,9 @@ class MockIcomRadio(AudioPortMixin):
             if len(payload) == 1 and payload[0] in (0x00, 0x01):  # GET
                 selector = payload[0]
                 freq = (
-                    self._frequency if selector == 0x00 else self._unselected_frequency
+                    self._frequency
+                    if self._selector_is_selected(selector)
+                    else self._unselected_frequency
                 )
                 return self._civ_frame(
                     to,
@@ -2908,7 +2936,7 @@ class MockIcomRadio(AudioPortMixin):
                 )
             if len(payload) == 6 and payload[0] in (0x00, 0x01):  # SET
                 freq = bcd_decode(payload[1:6])
-                if payload[0] == 0x00:
+                if self._selector_is_selected(payload[0]):
                     self._frequency = freq  # shared with 0x03/0x05
                 else:
                     self._unselected_frequency = freq
@@ -2923,7 +2951,7 @@ class MockIcomRadio(AudioPortMixin):
         if cmd == _CMD_SELECTED_MODE:
             if len(payload) == 1 and payload[0] in (0x00, 0x01):  # GET
                 selector = payload[0]
-                if selector == 0x00:
+                if self._selector_is_selected(selector):
                     body = bytes([self._mode, self._data_mode, self._filter])
                 else:
                     body = bytes(
@@ -2946,7 +2974,7 @@ class MockIcomRadio(AudioPortMixin):
                     and mode not in self._data_capable_modes
                 ):
                     return self._civ_nak(to, frm)
-                if payload[0] == 0x00:
+                if self._selector_is_selected(payload[0]):
                     self._mode = mode  # shared with 0x04/0x06
                     self._data_mode = data_mode
                     self._filter = filt
@@ -3089,6 +3117,19 @@ class MockIcomRadio(AudioPortMixin):
                 return self._civ_frame(
                     to, frm, _CMD_PTT, sub=_SUB_PTT, data=bytes([state])
                 )
+            if (
+                sub == _SUB_TUNER
+                and rest in (b"\x00", b"\x01", b"\x02")
+                and self.recorded_answers is None
+            ):
+                # 0x01 tuner/ATU SET off/on/tune. Only the SET is modelled,
+                # and only without a recorded personality mounted: the GET
+                # (and, on a recorded IC-705, the whole 1C 01 family) keeps
+                # the recorded fallthrough — the bench IC-705 refuses it
+                # with a bare FA (MOR-4058). A SET the radio accepts is
+                # confirmed FB like any applied write.
+                self._tuner_status = rest[0]
+                return self._civ_ack(to, frm)
             if self._stateful_ptt and sub == _SUB_PTT and rest in (b"\x00", b"\x01"):
                 # Opt-in stateful PTT (MOR-3251): SET on/off answers FB and
                 # flips the simulated state. Reached only after the

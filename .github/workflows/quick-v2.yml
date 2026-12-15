@@ -1,9 +1,11 @@
 name: Tests (quick v2 metadata observation)
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+  # pull_request_target was removed 2026-12-07: GitHub blocks the event by
+  # default in public repositories without an applicable Actions event policy
+  # (enforced 2026-12-02; every pull_request_target run ended in
+  # startup_failure before any job started). Observation continues on the
+  # workflow_run completion of the canonical legacy workflow.
   workflow_run:
     workflows: ["Tests (quick)"]
     types: [completed]
@@ -11,15 +13,19 @@ on:
 permissions: {}
 
 concurrency:
-  group: >-
-    quick-v2-observe-${{ github.event.pull_request.number ||
-    github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt || 'lifecycle' }}
+  # workflow_run-only since 2026-12-07 (see the `on:` comment). One group per
+  # completed legacy run; the publisher rebinds head and base immediately
+  # before the status POST, so a superseded assessment publishes nothing.
+  group: quick-v2-observe-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
   cancel-in-progress: true
 
 jobs:
   observe:
     name: Read-only legacy quick metadata observer
-    # MOR-4524: a title/body edit of a closed or merged PR observes nothing.
+    # Always true for workflow_run events (no pull_request object); a run whose
+    # pull request was closed or merged is filtered inside assess
+    # (closed_pull publishes nothing, MOR-4524). Kept as the explicit
+    # admission predicate pinned by base-controlled-gates-v1.test.js.
     if: (github.event.pull_request.state || 'open') == 'open'
     runs-on: [self-hosted, Linux, light]
     timeout-minutes: 5

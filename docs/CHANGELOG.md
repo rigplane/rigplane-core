@@ -11,12 +11,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A phone or second computer whose controller session expired at the station (Core forgets a session after 6 s without a heartbeat, e.g. while the device was locked or backgrounded) no longer loses audio and the spectrum until reload: a refused audio/scope WebSocket now re-claims the session once through the control channel's own claim and reconnects once with the fresh key, so both resume on their own. Only if that retry is also refused does the page show "Audio was refused by the station: \<reason\>. Reconnect." (or the spectrum twin), never on the first refusal and never at page load; the station also logs the refused upgrade with its closed refusal code, so the support report carries it. (MOR-5728)
+
+## [3.6.4] - 2026-12-12
+
+### Added
+
+- Programs that speak Kenwood TS-2000 CAT over TCP can read the radio through Core (receive-only): start `rigplane web` or `rigplane station` with `--ts2000` (port `--ts2000-port`, default 4533; bind host shared with rigctld and TCI via `--ingress-host`). (MOR-3958)
+- `rigplane validate --no-microphone-permission`: RX-audio checks report `skip` instead of `fail` when the host gave the process digital zeros instead of audio. (MOR-5507)
+
+### Fixed
+
+- After a quick reconnect the connect no longer reports PTT unreadable or that the radio has not answered its identity read. (MOR-5644)
+- A transmit key press is no longer refused because Core's own bookkeeping is unsure. If the transmit arm did not finish after a connect, PTT now keys normally (only a positive "the radio is transmitting" readback refuses), and every failed arm is logged with the failing step and the radio. The release (OFF command) is always written, whatever Core believes. A release that gets no readback afterwards ends as idle and leaves the notice `tx_state_unknown`. (MOR-5567)
+- Releasing PTT and pressing it again at once is no longer refused with "the previous transmission is still being released". A pending ordinary release never blocks a new key; the release is still sent first, and a late answer to the old release no longer affects the new transmission. (MOR-5576)
+- After a silent LAN session drop the radio could reconnect and be marked `disconnected` again a fraction of a second later, with every command refused as "Not connected to radio". A command arriving during the watchdog's recovery no longer starts a second recovery inside it. (MOR-5569)
+- Startup: Core now writes a begin and an end record (`rigplane.startup.step`: transport-open, identity-probe, initial-state, web-bind, audio-bridge) for each step before `runtime.started`, so a start that stalls names the step that blocked. On the managed path the audio-device hint enumeration (synchronous, no timeout) no longer runs before the runtime is ready. (MOR-5617)
+- On Windows, when automatic pairing of the radio's serial port with its USB audio codec fails with `usb_topology_unavailable`, `audioReceive.failure.detail.pairingCheck` (new optional field) names the failed check. Which device is picked does not change. (MOR-5389)
+
+## [3.6.3] - 2026-12-11
+
 ### Added
 
 - `GET /api/v1/scope/summary` reports a compact numeric summary of fresh scope frames, with
   frequency coverage, a noise floor, and relative signal peaks. (MOR-5104)
 
 - `GET /api/v1/capabilities` publishes `powerOnByCommand` (`"from_standby"` or `"unsupported"`) for the active connection's transport and `powerOnByCommandByTransport` (`serial`, `lan`): whether a power-on command turns the radio back on, from the new profile key `[power].power_on_by_command`. `from_standby` means only from standby, with the radio still powered and its USB serial port or LAN server still up; on the IC-7610 and IC-9700 power-on by command, over USB as well as LAN, also needs "Power OFF Setting (for Remote Control)" = Standby. IC-7610, IC-905 and IC-9700 report `from_standby` on serial and LAN (from Icom documentation, not bench-proven); IC-705, IC-7300, IC-7300MK2 and every non-Icom profile report `unsupported`. The IC-7300 evidence is mixed: two bench power cycles by command over USB passed, but after a later power-off by command Windows lost USB enumeration of the radio (code 43, "Device Descriptor Request Failed") until the cable was replugged, so power-on by command is not reliable over USB and stays `unsupported`. Unlike `powerOnCommand` (the command exists), this says whether it works. Clients must treat a value they do not know as `unsupported`. (MOR-5021)
+
+- `/api/v1/info` `audioReceive.failure` of an RX-start failure gains an additive `detail` object: `reason`, the internal reason behind the category (the shared USB pairing rule's own refusal, the device selection or the stream open behind it, or `unclassified`), and `candidates`, what the OS lists for the radio reduced to direction, host API, whether it sits near the radio and a closed name class — no device id, name or path. `candidates` is `null` when no list was taken and `[]` when a list was taken and is empty. The existing fields are unchanged, and so is the `/api/v1/audio` error frame. (MOR-5389)
+
+### Fixed
+
+- The Xiegu G7250's CI-V 0x25/0x26 selectors are now transport-scoped profile data (`[vfo].readback_by_transport`): over LAN they address VFO A/B as before (MOR-5291), over USB serial they address the selected/unselected VFO, so a tune after selecting VFO B over USB writes `25 00` (the selected VFO, as in v3.6.1) instead of retuning VFO A and failing the readback; the A/B rows are likewise no longer labelled from selected/unselected answers on USB. Each link polls, and web startup waits for, only the VFO readings that link can read (A/B over LAN, the unselected VFO over USB), so neither startup waits 10 s for reads that cannot be answered. Over USB the TX target is served as `unsupported`, as before, because the G7250 profile declares no split read. Only the G7250 declares the new key; every other profile keeps its `[vfo].readback` on every transport. (MOR-5463)
+- The main spectrum passband overlay now draws on radios whose filter width is readable but not settable (Xiegu G7250; the same shape as the X6200). The overlay used to require the write-side `filter_width` capability plus `if_shift` or `pbt`; it now gates on a new loader-derived `filter_width_readback` capability tag (present exactly when the profile declares `get_filter_width` and a `[filters.width]` table — never hand-listed, like `filter_width_radio_default`) and treats the passband shift as the known zero for a radio with neither `if_shift` nor `pbt` (it cannot displace the band). Every read-side width surface (overlay, spectrum authority, the width row) moved to the readback tag; every write path (`set_filter_width`, the width slider) stays on `filter_width`. (MOR-5172)
+
+- The band table no longer refuses ATU TUNE or the CW break-in setting. The transmit ranges in a radio profile are a static, hand-written table with no region, so a wrong table read `TX HERE: denied` on legal frequencies (a Yaesu FTX-1 in the USA: 75 m phone above 3.800 MHz, 40 m phone above 7.200 MHz, four of the five 60 m channels, 70 cm below 430 MHz) and refused those two actions there. The app does not limit transmit; only the radio does. The `TX HERE` row and the band-picker caption now state where the frequency sits against the ranges listed for the radio model (the mobile PTT button looks and reads the same at every frequency), and a radio model that lists no ranges states no verdict at all. An unobserved TX target on a radio that does report one still blocks TUNE and the key hint as before. (MOR-5396)
+- The web UI says what to do for every reason an RX audio stream fails to start, not only when another program holds the radio's audio device. An open that ran out of its time bound, a refused audio format and a radio that is not answering each get their own advice. A failure Core has no category for names its internal reason (the new `detail.reason`) and follows it: a saved device choice that no longer resolves asks to choose the device again, a missing device asks to choose it on the station computer, and anything else asks for a support report. An unknown category or reason gets that same advice instead of the generic line. (MOR-5389)
+- The TX chrome follows the radio's readback, not the key command. A bare `TX` lights only once the readback says the radio transmits; while the accepted key is still waiting for that answer the button and badge read as keying (`MIC…`/`KEYING…`, blank badge with the `keying` session line), never `TX`. A radio whose profile declares no TX-state observation (X6100, TX-500: the new loader-derived `tx_readback` capability tag, carried as `managedTransmit.txReadback`) renders the held key as `TX (not confirmed by the radio)`. A key the readback never answers — neither clearly receive nor clearly transmit about a second after the key — records the notice-only `tx_state_unknown` (`TX state unknown, radio not answering`), the same class as the accepted-but-silent notice: it never unkeys, refuses or blocks anything, survives the release for the support report, and the next accepted key clears it. A still-owed release keeps the previous hollow TX. A radio that reports TX but puts out no power still shows TX. (MOR-5433)
+- A first-connect LAN session reject (`0xFFFFFFFF`) now waits out the radio's cooldown for every profile- or default-selected codec, mono or stereo: a mono-codec profile (IC-705, IC-7300, IC-7300MK2, IC-9700, IC-905) no longer exits at once after a restart while the radio still holds the previous session — the shared start-up busy hold releases the token, logs in again after 30 s, and connects once the radio frees the session. A codec forced by the operator keeps the immediate error. During the hold the readiness/status text says the radio may still be closing the previous session and names the retry in seconds. (MOR-5490)
+- The transmit lamp and the UNKEY button stay on screen through a reconnect after an uncertain PTT release. Before, the web UI lost both for 1-2.4 s while the radio could still be transmitting; a stale managed-TX document is now shown as "unknown", not as nothing. (MOR-5457)
+- Dragging the panorama tunes all the way to where you dragged, even when the scope picture pauses for a moment on a slow network; before, the drag stopped partway. (MOR-5192)
+- Yaesu TCI: writing CW-U/CW-L resolves to the radio's CW mode and reads back as CW. A refusal is logged. DATA mode, TX admission and split are unchanged. (MOR-5517)
 
 ## [3.5.1] — 2026-12-01
 
@@ -5466,7 +5503,7 @@ These deprecation closures were announced in v0.19 and dropped on schedule.
 ### Added
 
 - Transport layer, authentication, CI-V commands, meters, PTT, keep-alive.
-- Clean-room Icom LAN UDP protocol implementation.
+- Icom LAN UDP protocol implementation, informed by studying wfview and its reverse-engineering work.
 
 [Unreleased]: https://github.com/rigplane/rigplane-core/compare/v3.3.0...HEAD
 [3.3.0]: https://github.com/rigplane/rigplane-core/compare/v3.2.3...v3.3.0

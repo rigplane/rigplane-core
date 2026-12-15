@@ -10,8 +10,9 @@ from __future__ import annotations
 from typing import Callable, Protocol, runtime_checkable
 
 from rigplane.scope import ScopeFrame
+from rigplane.scope.stats import SourceStats
 
-from .types import IqBlock, IqSourceFacts
+from .types import IqBlock, IqFailureReason, IqRetune, IqSourceFacts, IqSourceSpec
 
 __all__ = ["IqSource", "IqScopeSink"]
 
@@ -22,7 +23,9 @@ class IqSource(Protocol):
 
     Lifecycle: ``open()`` → configure/setters → blocks stream to the
     single ``on_block`` callback → ``close()``. The callback runs on the
-    source's own reader thread; consumers must not block it.
+    source's own reader thread; consumers must not block it. Sources that
+    observe tuning changes from another program also implement
+    :class:`IqRetuneSource`.
     """
 
     def open(self) -> None:
@@ -82,6 +85,63 @@ class IqSource(Protocol):
         not block.
         """
         ...
+
+
+@runtime_checkable
+class IqResolvedSource(Protocol):
+    """Optional acquisition readback, implemented by Soapy, UDP and the fake."""
+
+    @property
+    def resolved_spec(self) -> IqSourceSpec | None:
+        """Exact selector pinned by acquisition, or None when not established."""
+        ...
+
+
+@runtime_checkable
+class IqRetuneSource(Protocol):
+    """Optional source events. The source updates its centre and block metadata.
+
+    Report external changes independently of blocks, including mode-only
+    changes. Local setter acknowledgements are not external events.
+    """
+
+    def on_retune(self, callback: Callable[[IqRetune], None] | None) -> None: ...
+
+
+@runtime_checkable
+class IqStartGuard(Protocol):
+    """Optional interlock for providers whose acquisition can tune a radio."""
+
+    def set_start_allowed_until(self, deadline_s: float | None) -> None: ...
+
+
+@runtime_checkable
+class IqStartupTiming(Protocol):
+    """Optional reader activation and measured startup timing."""
+
+    @property
+    def stream_activated_at(self) -> float | None: ...
+
+    @property
+    def startup_high_water_s(self) -> float: ...
+
+
+@runtime_checkable
+class IqSourceStats(Protocol):
+    """Optional reader-owned pipeline measurements."""
+
+    def source_stats(self) -> SourceStats: ...
+
+
+@runtime_checkable
+class IqFailureSource(Protocol):
+    """Optional reason for an asynchronous provider failure, cleared on recovery."""
+
+    @property
+    def failure_reason(self) -> IqFailureReason | None: ...
+
+    @property
+    def failure_detail(self) -> str | None: ...
 
 
 @runtime_checkable

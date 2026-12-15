@@ -104,6 +104,34 @@ vi.mock('../tx-mic', () => ({
   },
 }));
 
+// MOR-5389: an RX refusal with no advice of its own (`other`, an unknown
+// category) reads the retained failure record through `GET /api/v1/info`.
+// That read goes through the REST seam; no other refusal path calls it.
+const infoFetch = vi.hoisted(() => vi.fn<(path: string, init?: RequestInit) => Promise<Response>>());
+vi.mock('$lib/api/api-fetch', () => ({ apiFetch: infoFetch }));
+
+const INFO_UNAVAILABLE = { ok: false, status: 503, json: async () => ({}) } as unknown as Response;
+
+/** Make `GET /api/v1/info` serve the retained `audioReceive` record. */
+function serveInfoFailure(failure: unknown, status = 200): void {
+  infoFetch.mockResolvedValue({
+    ok: status < 400,
+    status,
+    json: async () => ({ audioReceive: { schemaVersion: 1, failure } }),
+  } as Response);
+}
+/** The refusal frame of a category that has no holder and no candidates. */
+const categoryRefusal = (reason: unknown) => ({
+  type: 'error',
+  message: `audio_start: RX audio failed to start: ${String(reason)}`,
+  reason,
+});
+/** The record `rx_start_status` retains for an `other` failure. */
+const otherRecord = (detailReason: unknown) => ({
+  stage: 'rx_start', code: 'core_rx_start_failed', reason: 'other',
+  detail: { reason: detailReason, candidates: null },
+});
+
 // Spread the real store modules so every consumer deeper in the import
 // graph (Toast, frontend-runtime) finds its named exports; only the writes
 // the audio manager performs are stubbed.
@@ -505,6 +533,7 @@ describe('RX refusal reason routing (MOR-3823)', () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+    infoFetch.mockReset().mockResolvedValue(INFO_UNAVAILABLE);
     FakeWebSocket.instances = [];
     vi.stubGlobal('WebSocket', FakeWebSocket);
     vi.useFakeTimers();
@@ -667,7 +696,8 @@ describe('RX refusal reason routing (MOR-3823)', () => {
   it('a holder name never changes the toast of another reason', async () => {
     const { notify, socket } = await rig('localhost');
     serverText(socket, { ...RX_REFUSAL_FRAME, reason: 'other', holder: 'wsjtx.exe' });
-    expect(notify).toHaveBeenCalledWith('error', expect.any(String), 'rxAudioStartFailed');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), 'rxAudioStartFailedOther');
   });
 
   it('a retry after a device_in_use refusal clears the latch and can fail again', async () => {
@@ -704,17 +734,126 @@ describe('RX refusal reason routing (MOR-3823)', () => {
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
+  // MOR-5389: the categories that fell through to the generic line each say
+  // what happened and what to try, straight from the frame.
   it.each([
-    ['unknown', 'other'],
-    ['missing', undefined],
-  ])('an %s reason keeps the generic toast', async (_label, reason) => {
-    const { audio, notify, socket } = await rig('localhost');
-    serverText(socket, { ...RX_REFUSAL_FRAME, reason });
-    expect(notify).toHaveBeenCalledWith(
-      'error', expect.any(String), 'rxAudioStartFailed',
-    );
+    ['open_timeout', 'rxAudioOpenTimeout'],
+    ['format', 'rxAudioFormatUnsupported'],
+    ['radio_not_connected', 'rxAudioRadioNotConnected'],
+    ['device_access_denied', 'rxAudioAccessDenied'],
+  ])('the %s category gets its own advice without a read', async (reason, code) => {
+    const { audioManager, audio, notify, socket } = await rig('localhost');
+    serverText(socket, categoryRefusal(reason));
+    expect(notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), code);
+    expect(infoFetch).not.toHaveBeenCalled();
+    expect(audioManager.rxEnabled).toBe(false);
     expect(audio.getAudioState().rxError).toBe(true);
   });
+
+  // `other` says only that Core has no category; the advice follows the
+  // internal reason of the retained record.
+  it.each([
+    ['override_not_found', 'rxAudioDeviceChoiceStale', undefined],
+    ['no_rx_device', 'rxAudioStationDeviceNeeded', undefined],
+    ['no_tx_device', 'rxAudioStationDeviceNeeded', undefined],
+    ['topology_mismatch', 'rxAudioStationDeviceNeeded', undefined],
+    ['unclassified', 'rxAudioStartFailedOther', { reason: 'unclassified' }],
+    ['future_reason', 'rxAudioStartFailedOther', { reason: 'future_reason' }],
+  ] as const)('an `other` refusal whose record says %s gets the advice of that reason', async (detailReason, code, params) => {
+    const { audioManager, audio, notify, socket } = await rig('localhost');
+    serveInfoFailure(otherRecord(detailReason));
+    serverText(socket, categoryRefusal('other'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(infoFetch).toHaveBeenCalledExactlyOnceWith('/api/v1/info', expect.objectContaining({ redirect: 'error' }));
+    expect(notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), code, ...(params ? [params] : []));
+    expect(audioManager.rxEnabled).toBe(false);
+    expect(audio.getAudioState().rxError).toBe(true);
+  });
+
+  it('an unknown category gets the unclassified advice with the reason its record carries', async () => {
+    const { notify, socket } = await rig('localhost');
+    serveInfoFailure({
+      stage: 'rx_start', code: 'core_rx_start_failed', reason: 'future_class',
+      detail: { reason: 'future_reason', candidates: null },
+    });
+    serverText(socket, categoryRefusal('future_class'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(
+      'error', expect.any(String), 'rxAudioStartFailedOther', { reason: 'future_reason' },
+    );
+  });
+
+  const PRIVATE_DETAIL = 'USB Audio CODEC at C:\\Users\\someone, SN 1234567';
+  it.each([
+    ['the read fails', () => infoFetch.mockRejectedValue(new TypeError('Failed to fetch'))],
+    ['a non-OK answer', () => serveInfoFailure(otherRecord('unclassified'), 503)],
+    ['a body that is not JSON', () => infoFetch.mockResolvedValue({
+      ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); },
+    } as unknown as Response)],
+    ['a null body', () => infoFetch.mockResolvedValue({
+      ok: true, status: 200, json: async () => null,
+    } as unknown as Response)],
+    ['another failure\'s record', () => serveInfoFailure({
+      stage: 'rx_recovery', code: 'core_rx_restore_failed', reason: 'retries_exhausted',
+    })],
+    ['a record of another category', () => serveInfoFailure({
+      stage: 'rx_start', code: 'core_rx_start_failed', reason: 'open_timeout',
+      detail: { reason: 'open_timeout', candidates: null },
+    })],
+    ['a record without a detail', () => serveInfoFailure({
+      stage: 'rx_start', code: 'core_rx_start_failed', reason: 'other',
+    })],
+    ['a reason that is not a token', () => serveInfoFailure(otherRecord(PRIVATE_DETAIL))],
+    ['a reason that is not a string', () => serveInfoFailure(otherRecord(42))],
+  ] as const)('an `other` refusal shows the support-report advice without a reason after %s', async (_label, arrange) => {
+    arrange();
+    const { audio, notify, socket } = await rig('localhost');
+    serverText(socket, categoryRefusal('other'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), 'rxAudioStartFailedOther');
+    expect(JSON.stringify(notify.mock.calls)).not.toContain('someone');
+    expect(audio.getAudioState().rxError).toBe(true);
+  });
+
+  it('the read gives up after its bound and the advice shows without the reason', async () => {
+    infoFetch.mockImplementation((_path, init) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+    }));
+    const { notify, socket } = await rig('localhost');
+    serverText(socket, categoryRefusal('other'));
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(notify).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), 'rxAudioStartFailedOther');
+  });
+
+  it('a frame without a category gets the unclassified advice without a read', async () => {
+    const { audio, notify, socket } = await rig('localhost');
+    serverText(socket, { type: 'error', message: 'audio_start: RX audio failed to start: device busy' });
+    expect(notify).toHaveBeenCalledExactlyOnceWith('error', expect.any(String), 'rxAudioStartFailedOther');
+    expect(infoFetch).not.toHaveBeenCalled();
+    expect(audio.getAudioState().rxError).toBe(true);
+  });
+
+  it.each(['retry', 'stop'] as const)(
+    'the advice of a superseded attempt is dropped when the operator starts a %s while the record is read',
+    async (action) => {
+      let finish!: () => void;
+      infoFetch.mockImplementation(() => new Promise<Response>((resolve) => {
+        finish = () => resolve({
+          ok: true, status: 200, json: async () => ({ audioReceive: { schemaVersion: 1, failure: otherRecord('unclassified') } }),
+        } as Response);
+      }));
+      const { audioManager, notify, socket } = await rig('localhost');
+      serverText(socket, categoryRefusal('other'));
+      expect(notify).not.toHaveBeenCalled();
+      if (action === 'retry') audioManager.startRx();
+      else audioManager.stopRx();
+      finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(notify).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('RX refusal toast through the real runtime notification path (MOR-3823)', () => {
@@ -740,6 +879,7 @@ describe('RX refusal toast through the real runtime notification path (MOR-3823)
 
   beforeEach(() => {
     vi.clearAllMocks();
+    infoFetch.mockReset().mockResolvedValue(INFO_UNAVAILABLE);
     FakeWebSocket.instances = [];
     vi.stubGlobal('WebSocket', FakeWebSocket);
     // Loopback on purpose: even a localhost page must render the neutral
@@ -841,6 +981,69 @@ describe('RX refusal toast through the real runtime notification path (MOR-3823)
     flushSync();
 
     expect(renderedErrorToasts()).toEqual([text]);
+  });
+
+  // MOR-5389: the sentences of the categories that had no advice of their
+  // own, pinned per shipped locale.
+  it.each([
+    ['en-US', 'open_timeout',
+      'The radio\'s audio device did not answer in time. Unplug the USB cable and plug it back in, or restart the radio, then turn the audio on again.'],
+    ['ru-RU', 'open_timeout',
+      'Звуковое устройство радио не ответило вовремя. Отсоедините USB-кабель и подключите его снова или перезапустите радио, затем включите аудио снова.'],
+    ['ja-JP', 'open_timeout',
+      '無線機の音声デバイスが時間内に応答しませんでした。USB ケーブルを抜き差しするか、無線機を再起動してから、オーディオをもう一度オンにしてください。'],
+    ['en-US', 'format',
+      'The radio\'s audio device does not accept the audio format RigPlane asked for. Choose another audio device or sample rate for the radio, then turn the audio on again.'],
+    ['ru-RU', 'format',
+      'Звуковое устройство радио не принимает формат звука, который запросил RigPlane. Выберите для радио другое звуковое устройство или частоту дискретизации, затем включите аудио снова.'],
+    ['ja-JP', 'format',
+      '無線機の音声デバイスは、RigPlane が要求した音声フォーマットを受け付けません。無線機に別の音声デバイスまたはサンプルレートを選んでから、オーディオをもう一度オンにしてください。'],
+    ['en-US', 'radio_not_connected',
+      'The radio is not answering, so its audio could not start. Check that the radio is on and its cable is connected, then turn the audio on again.'],
+    ['ru-RU', 'radio_not_connected',
+      'Радио не отвечает, поэтому звук не удалось запустить. Проверьте, что радио включено и кабель подключён, затем включите аудио снова.'],
+    ['ja-JP', 'radio_not_connected',
+      '無線機が応答していないため、音声を開始できませんでした。無線機の電源とケーブルの接続を確認してから、オーディオをもう一度オンにしてください。'],
+  ])('renders in %s the refusal sentence of %s through the real runtime path', (locale, reason, text) => {
+    setLocale(locale as 'en-US' | 'ru-RU' | 'ja-JP');
+    app = mount(Toast, { target: host });
+    flushSync();
+
+    runtimeBoundAudioManager.startRx();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    serverText(socket, categoryRefusal(reason));
+    flushSync();
+
+    expect(renderedErrorToasts()).toEqual([text]);
+  });
+
+  it.each([
+    ['en-US', 'override_not_found',
+      'The audio device chosen for the radio was not found. Choose it again in the audio device settings on the station computer, then turn the audio on again.'],
+    ['ru-RU', 'override_not_found',
+      'Выбранное для радио звуковое устройство не найдено. Выберите его заново в настройках звуковых устройств на компьютере станции, затем включите аудио снова.'],
+    ['ja-JP', 'no_rx_device',
+      '無線機の音声デバイスを自動でペアリングできませんでした。ステーションの音声デバイスはステーションのコンピューターで選択する必要があります。ステーションを運用している方が音声デバイス設定から選択できます。'],
+    // A reason Core has no advice for: the operator is asked for a support
+    // report, and the toast names the reason after the sentence.
+    ['en-US', 'unclassified',
+      'Radio audio could not start. If it repeats, send a support report from the station. — unclassified'],
+    ['ru-RU', 'future_reason',
+      'Не удалось запустить звук радио. Если проблема повторится, отправьте отчёт для поддержки со станции. — future_reason'],
+    ['ja-JP', 'unclassified',
+      '音声を開始できませんでした。同じ問題が続く場合は、ステーションからサポートレポートを送信してください。 — unclassified'],
+  ])('renders in %s the advice an `other` refusal reads for %s', async (locale, detailReason, text) => {
+    setLocale(locale as 'en-US' | 'ru-RU' | 'ja-JP');
+    serveInfoFailure(otherRecord(detailReason));
+    app = mount(Toast, { target: host });
+    flushSync();
+
+    runtimeBoundAudioManager.startRx();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    serverText(socket, categoryRefusal('other'));
+    await vi.waitFor(() => expect(renderedErrorToasts()).toEqual([text]));
   });
 
   it.each([

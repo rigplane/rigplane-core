@@ -1,0 +1,56 @@
+{
+  "hidden": {
+    "deltaVersion": 2,
+    "freshnessRevision": 100,
+    "observationSeq": 100,
+    "providerGeneration": 0,
+    "revision": 100,
+    "set": [
+      [
+        [
+          "radioHealth",
+          "scopeHidden"
+        ],
+        true
+      ],
+      [
+        [
+          "radioHealth",
+          "scopeHiddenCause"
+        ],
+        "output_off"
+      ]
+    ],
+    "stateContractVersion": 1,
+    "stateRevision": 100,
+    "transportSeq": 100,
+    "type": "delta"
+  },
+  "recovered": {
+    "deltaVersion": 2,
+    "freshnessRevision": 101,
+    "observationSeq": 101,
+    "providerGeneration": 0,
+    "revision": 101,
+    "set": [
+      [
+        [
+          "radioHealth",
+          "scopeHidden"
+        ],
+        false
+      ],
+      [
+        [
+          "radioHealth",
+          "scopeHiddenCause"
+        ],
+        null
+      ]
+    ],
+    "stateContractVersion": 1,
+    "stateRevision": 101,
+    "transportSeq": 101,
+    "type": "delta"
+  }
+}

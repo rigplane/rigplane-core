@@ -2252,8 +2252,9 @@ class TestConcurrentClients:
         for r, w in conns:
             await _close(w)
 
+    @pytest.mark.timeout(30)
     async def test_each_client_has_unique_id(
-        self, server: RigctldServer, proto: MagicMock
+        self, server: RigctldServer, proto: MagicMock, virtual_clock: VirtualClock
     ) -> None:
         conns = [await _connect(server) for _ in range(3)]
 
@@ -2262,7 +2263,7 @@ class TestConcurrentClients:
             await w.drain()
 
         for r, _ in conns:
-            await asyncio.wait_for(r.read(4096), timeout=1.0)
+            assert await asyncio.wait_for(r.read(4096), timeout=1.0) == _RESPONSE_BYTES
 
         # Collect the sessions passed to format_response
         sessions = [call.args[2] for call in proto.format_response.call_args_list]

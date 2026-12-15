@@ -40,10 +40,13 @@ from ...runtime.managed_tx_state import (
     EffectToken,
 )
 from .transport import RigctldCommandError, RigctldTransport
+from ...runtime.startup_steps import startup_step
+from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
 if TYPE_CHECKING:
     from ..._poller_types import CommandQueue, CommandQueueEntry
     from ...core.command_service import CommandService
+    from ...core.state_acquisition_policy import RadioAcquisitionProfile
     from .observations import RigctldClientObservationAdapter
 
 logger = logging.getLogger(__name__)
@@ -575,16 +578,40 @@ async def _read_drained_slow_control_readbacks(
     from ..._poller_types import SetAttenuator, SetNB, SetNR, SetPreamp
 
     commands = tuple(entry.command for entry in entries)
-    observations: list[Observation] = []
+    reads = []
     if any(isinstance(command, SetPreamp) for command in commands):
-        observations.append(await adapter.read_preamp())
+        reads.append(
+            (
+                FieldPath.receiver("main", "operator_controls", "preamp"),
+                "l PREAMP",
+                adapter.read_preamp,
+            )
+        )
     if any(isinstance(command, SetAttenuator) for command in commands):
-        observations.append(await adapter.read_attenuator())
+        reads.append(
+            (
+                FieldPath.receiver("main", "operator_controls", "att"),
+                "l ATT",
+                adapter.read_attenuator,
+            )
+        )
     if any(isinstance(command, SetNB) for command in commands):
-        observations.append(await adapter.read_nb())
+        reads.append(
+            (
+                FieldPath.receiver("main", "operator_toggles", "nb"),
+                "u NB",
+                adapter.read_nb,
+            )
+        )
     if any(isinstance(command, SetNR) for command in commands):
-        observations.append(await adapter.read_nr())
-    return tuple(observations)
+        reads.append(
+            (
+                FieldPath.receiver("main", "operator_toggles", "nr"),
+                "u NR",
+                adapter.read_nr,
+            )
+        )
+    return await adapter._optional_controls(tuple(reads))  # noqa: SLF001
 
 
 def _readback_correlation_for_entry(
@@ -750,6 +777,8 @@ def _is_external_rigctld_readback(source: SourceMetadata) -> bool:
 class RigctldClientRadio:
     """Minimal Radio implementation backed by external Hamlib ``rigctld``."""
 
+    managed_tx_transport_lifecycle_owned = True
+
     # Provider-owned state contract (MOR-2901): this backend reports its
     # capabilities and every observed value itself, so the web layer may
     # serve it with no RigPlane profile. Backends without this marker keep
@@ -826,7 +855,8 @@ class RigctldClientRadio:
         self._transport.bind_provider_generation(advance=advance)
 
     async def connect(self) -> None:
-        await self._transport.connect()
+        with startup_step("transport-open"):
+            await self._transport.connect()
         self._intentional_disconnect = False
         # MOR-4456 P2: an explicit (re)connect — the operator's HTTP
         # disconnect/connect, power-on, or a fresh ``__aenter__`` — retires
@@ -839,10 +869,24 @@ class RigctldClientRadio:
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
         await self._probe_vfo_support()
+        composition = getattr(self, "_managed_tx_composition", None)
+        writer = getattr(self._transport, "_writer", None)
+        if composition is not None and writer is not None and self.connected:
+            await composition.transport_ready(writer)
+            current_writer = getattr(self._transport, "_writer", None)
+            if (
+                current_writer is not None
+                and current_writer is not writer
+                and self.connected
+            ):
+                await composition.transport_ready(current_writer)
 
     async def disconnect(self) -> None:
-        self._intentional_disconnect = True
-        await self._transport.close()
+        async with release_managed_tx_before_retirement(
+            self, eligible=self._transport.connected
+        ):
+            self._intentional_disconnect = True
+            await self._transport.close()
 
     async def __aenter__(self) -> "RigctldClientRadio":
         await self.connect()
@@ -875,6 +919,14 @@ class RigctldClientRadio:
     #: field — evidence comes through the daemon, so daemon reachability is
     #: never shown as radio liveness.
     liveness_source = "daemon"
+
+    def provider_acquisition_profile(self) -> RadioAcquisitionProfile:
+        """Describe the reads this provider can actually perform."""
+        from .observations import build_external_rigctld_acquisition_profile
+
+        return build_external_rigctld_acquisition_profile(
+            vfo_supported=self._vfo_supported
+        )
 
     @property
     def last_valid_frame_monotonic(self) -> float | None:

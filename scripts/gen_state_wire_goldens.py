@@ -4,7 +4,7 @@
 For every profile in ``rigs/*.toml``, a ``WebServer`` built with no radio and
 ``WebConfig(radio_model=<model>)`` produces:
 
-- ``capabilities``: the body ``WebServer._serve_capabilities`` writes;
+- ``capabilities``: the body of ``GET /api/v1/capabilities``;
 - ``allUnobserved``: ``WebServer.build_state_update_envelope(force_full=True)``
   over an empty StateStore;
 - ``allObserved``: the same call after every field path the profile's
@@ -14,6 +14,9 @@ For every profile in ``rigs/*.toml``, a ``WebServer`` built with no radio and
   (FTX-1): capabilities and full envelopes from one CW-to-USB CAT session
   that refuses ``MG;`` in CW and answers in USB. ``refusedMicGainFieldStatus``
   is the refusal envelope's public field-status row.
+- ``attAboveLimit`` / ``attRecovered`` (FTX-1): MAIN at 432 MHz, then
+  14.074 MHz with an ATT readback, served by ``WebServer._serve_state``
+  and carried in the matching full WS envelopes.
 - ``polledSquelch*`` (MOR-3630): for every Icom CI-V profile that polls the
   receiver ``squelch`` level, the capabilities body and the ``full`` envelope
   the web server builds around a real ``IcomRadio`` after one polled CI-V
@@ -33,6 +36,16 @@ For every profile in ``rigs/*.toml``, a ``WebServer`` built with no radio and
 ``_EXCLUDED_MODELS`` profiles contribute a ``capabilities`` entry only: their
 state payloads are left out to keep the committed file small.
 
+- ``connectedLan`` / ``connectedLanCapabilities`` (MOR-5172, G7250): the
+  capabilities body and the ``full`` envelope a LAN-connected server builds
+  around a real ``IcomRadio`` after the radio's own CI-V receive path
+  ingests the selected-receiver, selected frequency/mode and LAN width
+  replies (only the hardware is faked, at the frame boundary). The
+  no-radio capabilities body publishes no tags, so the
+  ``filter_width_readback`` and ``scope`` tags and the observed width exist
+  only here. The frontend companion
+  ``semantic-scope-projection.component.test.ts`` replays both documents
+  through the real ws-client and scope wiring.
 - ``slottedAbBands`` / ``slottedAbBandsCapabilities`` (MOR-4711, IC-705): the
   capabilities body and the ``full`` envelope a radio-backed server builds
   after the compatibility poller projection
@@ -98,7 +111,7 @@ from rigplane.core.state_pipeline_contracts import (  # noqa: E402
     Observation,
     SourceMetadata,
 )
-from rigplane.core.types import ToneSquelchType  # noqa: E402
+from rigplane.core.types import ToneSquelchType, bcd_encode  # noqa: E402
 from rigplane.profiles import RadioProfile, get_radio_profile  # noqa: E402
 from rigplane.profiles.rig_loader import discover_rigs  # noqa: E402
 from rigplane.radio import IcomRadio  # noqa: E402
@@ -171,19 +184,6 @@ _INT_BY_NAME = {"filter_width": 2400, "receiver": 0}
 _BOOL_BY_NAME = {"ptt": False, "filter_width_radio_default": False}
 
 
-class _CaptureWriter:
-    """The two ``StreamWriter`` methods ``_send_response`` calls."""
-
-    def __init__(self) -> None:
-        self.buffer = bytearray()
-
-    def write(self, data: bytes) -> None:
-        self.buffer.extend(data)
-
-    async def drain(self) -> None:
-        return None
-
-
 def _golden_value(path: FieldPath, value_type: str, profile: RadioProfile) -> object:
     """The observed value for one declared field path.
 
@@ -248,7 +248,7 @@ def _observe_declared(server: WebServer, profile: RadioProfile) -> None:
         )
 
 
-def _pin_volatile(payload: dict[str, Any]) -> None:
+def _pin_volatile(payload: dict[str, Any], *, pin_observations: bool = True) -> None:
     """Pin the clock-derived fields of a public-state body or a delta's changes.
 
     A delta carries only the top-level keys that changed, so each pin applies
@@ -265,14 +265,17 @@ def _pin_volatile(payload: dict[str, Any]) -> None:
     # the source (``_pinned_liveness`` freezes ``connection_liveness_payload``
     # for the whole render), because pinning it here would be too late: the
     # delta change-detection already ran on the unpinned ages.
-    for status in payload.get("fieldStatus", {}).values():
-        if "lastObservedMonotonic" in status:
-            status["lastObservedMonotonic"] = _PINNED_MONOTONIC
+    if pin_observations:
+        for status in payload.get("fieldStatus", {}).values():
+            if "lastObservedMonotonic" in status:
+                status["lastObservedMonotonic"] = _PINNED_MONOTONIC
 
 
-def _full_envelope(server: WebServer) -> dict[str, Any]:
+def _full_envelope(
+    server: WebServer, *, pin_observations: bool = True
+) -> dict[str, Any]:
     envelope = server.build_state_update_envelope(force_full=True)
-    _pin_volatile(envelope["data"])
+    _pin_volatile(envelope["data"], pin_observations=pin_observations)
     return cast("dict[str, Any]", envelope)
 
 
@@ -307,9 +310,24 @@ def _capabilities(server: WebServer) -> dict[str, Any]:
 
 
 async def _capture_capabilities(server: WebServer) -> dict[str, Any]:
-    writer = _CaptureWriter()
-    await server._serve_capabilities(cast("asyncio.StreamWriter", writer))
-    head, _, body = bytes(writer.buffer).partition(b"\r\n\r\n")
+    listener = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
+    try:
+        host, port = listener.sockets[0].getsockname()[:2]
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            writer.write(
+                b"GET /api/v1/capabilities HTTP/1.1\r\n"
+                b"Host: localhost\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), timeout=5.0)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        listener.close()
+        await listener.wait_closed()
+    head, _, body = response.partition(b"\r\n\r\n")
     status_line = head.split(b"\r\n", 1)[0]
     if status_line != b"HTTP/1.1 200 OK":
         raise RuntimeError(f"capabilities request failed: {status_line!r}")
@@ -471,6 +489,122 @@ def _build_slotted_ab_bands_goldens(model: str) -> dict[str, Any]:
     }
 
 
+# MOR-5172: the connected G7250 over LAN. The no-radio ``allObserved``
+# case cannot carry this: with no radio attached the server publishes no
+# capability tags at all, so the loader-derived ``filter_width_readback``
+# tag, the LAN ``scope`` tag and every observed width/frequency/mode/filter
+# fact below exist only when a real ``IcomRadio`` backs the server. The
+# radio is never connected — the hardware is faked at the CI-V frame
+# boundary with the shared frame builders, and each frame lands through
+# the radio's real CI-V receive path (``_update_state_cache_from_frame``,
+# the same handler the polled-squelch cases use), so the store
+# observations, the capabilities body (``GET /api/v1/capabilities``) and the
+# full envelope (``build_state_update_envelope``) are the server's own.
+# After the MOR-5291 revert, the selected frequency and mode come from
+# 0x03 and 0x04. The fixture uses 1 825 000 Hz and USB FIL2; the
+# 0x1A 0x03 LAN width is a binary index (MOR-5172), with index 28
+# resolving to 2400 Hz in the SSB table.
+_CONNECTED_G7250_FREQ_HZ = 1_825_000
+_CONNECTED_G7250_WIDTH_INDEX = 28  # LAN binary index -> 2400 Hz (SSB)
+
+
+def _build_connected_g7250_scenario(
+    slot_frequencies: tuple[int | None, int | None] | None,
+    confirmed_slot: str | None = None,
+) -> dict[str, Any]:
+    """One connected G7250 session, optionally with the 0x25 00/01 A/B replies
+    (a None slot never answered) and an acknowledged selected slot."""
+    radio = IcomRadio(_UNCONNECTED_RADIO_HOST, model="G7250")
+    server = WebServer(radio, WebConfig(radio_model="G7250"))
+
+    def ingest(command: int, sub: int | None, data: bytes) -> None:
+        frame = parse_civ_frame(
+            build_civ_frame(
+                CONTROLLER_ADDR, radio._radio_addr, command, sub=sub, data=data
+            )
+        )
+        radio._update_state_cache_from_frame(frame)
+
+    # The 0x07 0xD2 selected-receiver answer the connect flow asks for
+    # (MAIN selected), then the selected-VFO frequency/mode reads and the
+    # LAN width read — the exact replies a connected G7250 gives its
+    # poller, in poll order.
+    clock = VirtualClock(start=_PINNED_MONOTONIC)
+    with pytest.MonkeyPatch.context() as patch:
+        clock.scope_to(patch, _civ_rx)
+        clock.scope_to(patch, _server_module)
+        ingest(0x07, None, bytes([0xD2, 0]))
+        ingest(0x03, None, bcd_encode(_CONNECTED_G7250_FREQ_HZ))
+        if slot_frequencies is not None:
+            for selector, frequency in enumerate(slot_frequencies):
+                if frequency is not None:
+                    ingest(0x25, None, bytes([selector]) + bcd_encode(frequency))
+        if confirmed_slot is not None:
+            # MOR-5388: the radio's FB to `07 00/01`, published by the runtime's
+            # own selected-slot path.
+            radio._publish_absolute_slot(
+                confirmed_slot,
+                frame=parse_civ_frame(
+                    build_civ_frame(CONTROLLER_ADDR, radio._radio_addr, 0xFB)
+                ),
+            )
+        ingest(0x04, None, bytes([1, 2]))  # USB, FIL2
+        ingest(0x1A, 0x03, bytes([_CONNECTED_G7250_WIDTH_INDEX]))
+        connected = _full_envelope(server, pin_observations=False)
+        # The next width poll arrives one second after the baseline.
+        clock.advance(_SERVER_CLOCK_STEP_S)
+        ingest(0x1A, 0x03, bytes([_CONNECTED_G7250_WIDTH_INDEX]))
+        polled = _full_envelope(server, pin_observations=False)
+    return {
+        "capabilities": _capabilities(server),
+        "connected": connected,
+        "polled": polled,
+    }
+
+
+# MOR-5291: absolute 0x25 A/B frequencies beside 0x03, with no select-VFO ACK.
+# "Distinct" puts B on the 0x03 frequency, the unique match that used to be read
+# as "B is selected"; "equal" puts both slots on it.
+_G7250_SLOT_CASES: dict[str, tuple[int | None, int | None]] = {
+    "Distinct": (7_100_000, _CONNECTED_G7250_FREQ_HZ),
+    "Equal": (_CONNECTED_G7250_FREQ_HZ, _CONNECTED_G7250_FREQ_HZ),
+    # MOR-5382: only one slot has answered so far.
+    "OnlyA": (7_100_000, None),
+    "OnlyB": (None, 7_100_000),
+}
+
+# MOR-5388: an acknowledged selected slot beside the same replies. The marker
+# belongs on the confirmed slot only while 0x03 shows that slot's frequency:
+# "ConfirmedMismatch" confirms A while 0x03 shows B's frequency.
+_G7250_CONFIRMED_CASES: dict[str, tuple[tuple[int | None, int | None], str]] = {
+    "ConfirmedA": ((_CONNECTED_G7250_FREQ_HZ, 7_100_000), "A"),
+    "ConfirmedB": ((7_100_000, _CONNECTED_G7250_FREQ_HZ), "B"),
+    "ConfirmedEqualB": ((_CONNECTED_G7250_FREQ_HZ, _CONNECTED_G7250_FREQ_HZ), "B"),
+    "ConfirmedMismatch": ((7_100_000, _CONNECTED_G7250_FREQ_HZ), "A"),
+    # The acknowledgement arrives before any 0x25 answer, then one slot answers.
+    "ConfirmedNoSlots": ((None, None), "A"),
+    "ConfirmedOnlyA": ((_CONNECTED_G7250_FREQ_HZ, None), "A"),
+}
+
+
+def _build_connected_g7250_goldens() -> dict[str, Any]:
+    steady = _build_connected_g7250_scenario(None)
+    golden: dict[str, Any] = {
+        "connectedLanCapabilities": steady["capabilities"],
+        "connectedLan": steady["connected"],
+        "connectedLanPolled": steady["polled"],
+    }
+    for name, slots in _G7250_SLOT_CASES.items():
+        case = _build_connected_g7250_scenario(slots)
+        golden[f"connectedLanAbsolute{name}"] = case["connected"]
+        golden[f"connectedLanAbsolute{name}Polled"] = case["polled"]
+    for name, (slots, confirmed) in _G7250_CONFIRMED_CASES.items():
+        case = _build_connected_g7250_scenario(slots, confirmed)
+        golden[f"connectedLanAbsolute{name}"] = case["connected"]
+        golden[f"connectedLanAbsolute{name}Polled"] = case["polled"]
+    return golden
+
+
 async def _build_mic_gain_goldens(config: WebConfig) -> dict[str, Any]:
     # Reuse the startup test's radio replies at the CAT transport boundary.
     test_paths = [str(_REPO_ROOT / "tests"), str(_REPO_ROOT)]
@@ -514,12 +648,86 @@ async def _build_mic_gain_goldens(config: WebConfig) -> dict[str, Any]:
             server.command_state_store.apply_current(observation)
         recovered = _full_envelope(server)
 
+        # MOR-5710: share HTTP-handler responses with the frontend ATT replay.
+        source = SourceMetadata(source="poll_response", provider="yaesu_cat")
+        store = server.command_state_store
+        store.apply_current(
+            Observation(
+                path=FieldPath.global_("slow_state", "active"),
+                value="MAIN",
+                source=source,
+                timestamp_monotonic=clock.now,
+            )
+        )
+        freq = FieldPath.active("main", "freq_mode", "freq_hz")
+        store.apply_current(
+            Observation(
+                path=freq,
+                value=432_000_000,
+                source=source,
+                timestamp_monotonic=clock.now,
+                max_age=2.0,
+            )
+        )
+        att_above_limit = await _capture_http_state_envelope(server)
+
+        store.apply_current(
+            Observation(
+                path=freq,
+                value=14_074_000,
+                source=source,
+                timestamp_monotonic=clock.now,
+                max_age=2.0,
+            )
+        )
+        store.apply_current(
+            Observation(
+                path=FieldPath.receiver("main", "operator_controls", "att"),
+                value=int(await radio.read_attenuator(0)),
+                source=source,
+                timestamp_monotonic=clock.now,
+                max_age=2.0,
+            )
+        )
+        att_recovered = await _capture_http_state_envelope(server)
+
     return {
         "micGainCapabilities": capabilities,
         "micGainRefused": refused,
         "micGainRecovered": recovered,
         "refusedMicGainFieldStatus": refused["data"]["fieldStatus"]["micGain"],
+        "attAboveLimit": att_above_limit,
+        "attRecovered": att_recovered,
     }
+
+
+async def _capture_http_state_envelope(server: WebServer) -> dict[str, Any]:
+    listener = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
+    try:
+        host, port = listener.sockets[0].getsockname()[:2]
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            writer.write(
+                b"GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(), timeout=5.0)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        listener.close()
+        await listener.wait_closed()
+    head, _, body = raw.partition(b"\r\n\r\n")
+    if head.split(b"\r\n", 1)[0] != b"HTTP/1.1 200 OK":
+        raise RuntimeError(f"state request failed: {head!r}")
+    response = json.loads(body)
+    _pin_volatile(response)
+    envelope = _full_envelope(server)
+    if envelope["data"] != response:
+        raise RuntimeError("HTTP state differs from the WS full-state body")
+    envelope["data"] = response
+    return envelope
 
 
 def _build_profile_goldens(model: str) -> dict[str, Any]:
@@ -540,6 +748,8 @@ def _build_profile_goldens(model: str) -> dict[str, Any]:
         golden.update(_build_polled_squelch_goldens(model))
     if model == _SLOTTED_AB_MODEL:
         golden.update(_build_slotted_ab_bands_goldens(model))
+    if model == "G7250":
+        golden.update(_build_connected_g7250_goldens())
     if model == "FTX-1":
         golden.update(asyncio.run(_build_mic_gain_goldens(config)))
     return golden

@@ -1,4 +1,5 @@
-import type { ScopeGranted } from '../runtime/scope-view';
+import type { ScopeEnableResult, ScopeGranted } from '../runtime/scope-view';
+import type { AudioReceivePublic } from './state';
 
 // WebSocket protocol types
 
@@ -22,6 +23,7 @@ export interface DxSpot {
 
 // Incoming JSON message union (scope_data is binary — handled via onBinary, not here)
 export type WsIncoming =
+  | ScopeEnableResult
   | ScopeGranted
   | { type: 'dx_spot'; spot: DxSpot }
   | { type: 'dx_spots'; spots: DxSpot[] }
@@ -47,7 +49,7 @@ export type WsIncoming =
 
 // Incoming: server → client (base interface for typed sub-interfaces)
 export interface WsMessage {
-  type: 'granted' | 'dx_spot' | 'dx_spots' | 'notification' | 'ack' | 'error' | 'response' | 'hello' | 'state' | 'state_update' | 'companion_state' | 'event';
+  type: 'enable_result' | 'granted' | 'dx_spot' | 'dx_spots' | 'notification' | 'ack' | 'error' | 'response' | 'hello' | 'state' | 'state_update' | 'companion_state' | 'event';
   [key: string]: unknown;
 }
 
@@ -74,6 +76,38 @@ export interface InfoResponse {
   revision: number;
   updatedAt: string;
   uptime: number;
+  /** MOR-5389: the retained RX-start or RX-restoration failure record. */
+  audioReceive?: AudioReceivePublic | null;
+}
+
+/** /api/v1/controller: runtime/controller_authority.py: ControllerStatus. */
+export interface ControllerStatus {
+  protocol_version: 1;
+  mode: 'local' | 'remote';
+  ptt_style: 'latch' | 'momentary';
+  state: string;
+  generation: number;
+  ttl_ms: number;
+  heartbeat_ms: number;
+  remaining_ms: number;
+}
+
+export function decodeControllerStatus(value: unknown): ControllerStatus | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const status = value as Record<string, unknown>;
+  const integer = (field: unknown): field is number =>
+    typeof field === 'number' && Number.isSafeInteger(field) && field >= 0;
+  if (status.protocol_version !== 1 || (status.mode !== 'local' && status.mode !== 'remote')
+    || (status.ptt_style !== 'latch' && status.ptt_style !== 'momentary')
+    || typeof status.state !== 'string' || !integer(status.generation)
+    || !integer(status.ttl_ms) || status.ttl_ms === 0
+    || !integer(status.heartbeat_ms) || status.heartbeat_ms === 0
+    || !integer(status.remaining_ms)) return null;
+  return {
+    protocol_version: status.protocol_version, mode: status.mode, ptt_style: status.ptt_style,
+    state: status.state, generation: status.generation, ttl_ms: status.ttl_ms,
+    heartbeat_ms: status.heartbeat_ms, remaining_ms: status.remaining_ms,
+  };
 }
 
 // Command type constants

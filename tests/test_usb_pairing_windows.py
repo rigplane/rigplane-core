@@ -1,15 +1,16 @@
-"""Replay the real W1 recording without opening audio or a serial port."""
+"""Replay Windows USB topologies without opening hardware devices."""
 
 import json
-from pathlib import Path
 from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from unittest.mock import Mock
 
 from rigplane.audio._usb_adapt_windows import adapt_windows
 from rigplane.audio._usb_pairing import PairOk, PairRefused, pair
+from rigplane.audio.backend import AudioDeviceConfig
 from rigplane.core.usb_identity import UsbAudioIdentity, UsbFunctionId
 from rigplane.profiles import get_radio_profile
 
@@ -206,6 +207,26 @@ def test_s2_s5_w1_mme_pair_with_or_without_profile(snapshot, identity):
     assert result.evidence
 
 
+def test_mor5389_healthy_cfgmgr32_capture_pairs_ic7300():
+    bundle = json.loads(
+        Path("tests/fixtures/usb_audio/windows/mor5389-healthy-ic7300.json").read_text()
+    )
+    session = bundle["sessions"][0]
+    radio = session["radios"][0]
+    result = pair(
+        adapt_windows(session),
+        radio["serial_port"],
+        get_radio_profile(radio["profile"]).usb_identity,
+    )
+    assert isinstance(result, PairOk), result
+    assert (result.rx_index, result.tx_index, result.hostapi) == (
+        0,
+        1,
+        "Windows WASAPI",
+    )
+    assert result.codec_node == r"USB\VID_08BB&PID_2901\RAAAAAAAAAK"
+
+
 def test_s2_w1_wrong_codec_identity_retains_nearby_mme_candidates(snapshot):
     result = pair(
         snapshot, "COM3", UsbAudioIdentity(frozenset({UsbFunctionId("0D8C", "0016")}))
@@ -287,7 +308,7 @@ def test_declared_serial_functions_share_one_radio_hub(condition, hri_has_com_na
         identity = replace(identity, serial_functions=())
     snapshot = adapt_windows(session)
     result = pair(snapshot, "COM3", identity)
-    if condition == "pair":
+    if condition in {"pair", "no-profile"}:
         assert isinstance(result, PairOk), result
         assert (result.rx_index, result.tx_index, result.hostapi) == (1, 5, "MME")
         assert result.codec_node == r"USB\VID_0D8C&PID_0016\C"
@@ -516,12 +537,227 @@ async def test_driver_refusal_carries_candidates_and_profile_identity(monkeypatc
     assert not backend.rx_streams
 
 
+@pytest.mark.parametrize(
+    "cause", ["native_pending", "powershell_fallback", "pool_saturated"]
+)
+async def test_tree_overrun_cause_and_duration(monkeypatch, virtual_clock, cause):
+    import subprocess
+
+    from rigplane.audio import _usb_raw_windows, usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w3_session())
+
+    async def bounded(fn, *, what, **_kwargs):
+        if what == "optional USB topology":
+            virtual_clock.advance(0.125)
+            if cause == "pool_saturated":
+                raise usb_driver.AudioWorkerPoolSaturatedError("full")
+            if cause == "native_pending":
+                raise usb_driver.AudioCaptureOpenTimeoutError("pending")
+        return fn()
+
+    def fallback(_timeout):
+        notify = _usb_raw_windows._fallback_started.get()
+        assert notify is not None
+        notify()
+        raise subprocess.TimeoutExpired("powershell", 5)
+
+    monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "run_bounded", bounded)
+    monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", fallback)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port="COM3", monotonic=virtual_clock
+    )
+    with pytest.raises(usb_driver.AudioTopologyUnavailableError) as raised:
+        await driver._select_devices_bounded(direction="rx")
+    detail = usb_driver.classify_audio_start_failure(raised.value)
+    assert detail.pairing_check == "device_tree_read_budget_exceeded"
+    assert detail.tree_overrun == usb_driver.UsbTreeOverrun(cause, 125)
+
+
+@pytest.mark.parametrize("age,uses_cache", [(30, True), (601, False)])
+async def test_tree_overrun_reuses_only_recent_good_tree(
+    monkeypatch, virtual_clock, age, uses_cache, caplog
+):
+    import subprocess
+
+    from rigplane.audio import _usb_raw_windows, usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    fail = False
+
+    async def bounded(fn, *, what, **_kwargs):
+        if what == "optional USB topology" and fail:
+            virtual_clock.advance(0.125)
+        return fn()
+
+    read = _usb_raw_windows.read_raw_windows
+
+    def reader(timeout):
+        if fail:
+            raise subprocess.TimeoutExpired("topology", timeout)
+        return read(timeout)
+
+    monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "run_bounded", bounded)
+    monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", reader)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port="COM3", monotonic=virtual_clock
+    )
+    first = await driver._select_devices_bounded(direction="rx")
+    assert tuple(device.index for device in first) == (1, 5)
+    virtual_clock.advance(age)
+    fail = True
+    if uses_cache:
+        second = await driver._select_devices_bounded(direction="rx")
+        assert tuple(device.index for device in second) == tuple(
+            device.index for device in first
+        )
+        assert "source=last_good" in caplog.text
+        assert f"age_ms={age * 1000 + 125}" in caplog.text
+    else:
+        with pytest.raises(usb_driver.AudioTopologyUnavailableError) as raised:
+            await driver._select_devices_bounded(direction="rx")
+        assert usb_driver.classify_audio_start_failure(raised.value).tree_overrun == (
+            usb_driver.UsbTreeOverrun("native_pending", 125)
+        )
+
+
+async def test_cached_tree_does_not_select_missing_endpoint(monkeypatch, virtual_clock):
+    import subprocess
+
+    from rigplane.audio import _usb_raw_windows, usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    fail = False
+
+    async def bounded(fn, *, what, **_kwargs):
+        if what == "optional USB topology" and fail:
+            virtual_clock.advance(0.125)
+        return fn()
+
+    read = _usb_raw_windows.read_raw_windows
+
+    def reader(timeout):
+        if fail:
+            raise subprocess.TimeoutExpired("topology", timeout)
+        return read(timeout)
+
+    monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "run_bounded", bounded)
+    monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", reader)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port="COM3", monotonic=virtual_clock
+    )
+    rx, _ = await driver._select_devices_bounded(direction="rx")
+    backend._devices = [
+        device for device in backend._devices if int(device.id) != rx.index
+    ]
+    fail = True
+    with pytest.raises(usb_driver.AudioDeviceSelectionError) as raised:
+        await driver._select_devices_bounded(direction="rx")
+    tree = usb_driver.classify_audio_start_failure(raised.value).tree_overrun
+    assert tree == usb_driver.UsbTreeOverrun("native_pending", 125, "last_good", 125)
+    assert driver.selected_rx_device is None
+    assert driver.selected_tx_device is None
+
+
+@pytest.mark.parametrize(
+    "change", ["new_driver", "rebind", "late_read", "late_after_good", "pending"]
+)
+async def test_tree_cache_is_scoped_to_driver_port_and_in_budget_reads(
+    monkeypatch, virtual_clock, change
+):
+    import subprocess
+
+    from rigplane.audio import _usb_raw_windows, usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    mode = "late" if change == "late_read" else "good"
+
+    async def bounded(fn, *, what, timeout, **_kwargs):
+        if what == "optional USB topology":
+            if mode == "pending":
+                raise usb_driver.AudioCaptureOpenTimeoutError("pending")
+            if mode == "late":
+                result = fn()
+                virtual_clock.advance(timeout)
+                return result
+        return fn()
+
+    read = _usb_raw_windows.read_raw_windows
+
+    def reader(timeout):
+        if mode == "timeout":
+            raise subprocess.TimeoutExpired("topology", timeout)
+        return read(timeout)
+
+    monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "run_bounded", bounded)
+    monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", reader)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port="COM3", monotonic=virtual_clock
+    )
+    if change == "late_read":
+        with pytest.raises(usb_driver.AudioTopologyUnavailableError):
+            await driver._select_devices_bounded(direction="rx")
+    else:
+        await driver._select_devices_bounded(direction="rx")
+    if change == "new_driver":
+        driver = usb_driver.UsbAudioDriver(
+            backend=backend, serial_port="COM3", monotonic=virtual_clock
+        )
+    elif change == "rebind":
+        driver.set_serial_port("COM4")
+        driver.set_serial_port("COM3")
+    mode = (
+        "late"
+        if change == "late_after_good"
+        else ("pending" if change == "pending" else "timeout")
+    )
+    if change in {"late_after_good", "pending"}:
+        selected = await driver._select_devices_bounded(direction="rx")
+        assert tuple(device.index for device in selected) == (1, 5)
+    else:
+        with pytest.raises(usb_driver.AudioTopologyUnavailableError) as raised:
+            await driver._select_devices_bounded(direction="rx")
+        overrun = usb_driver.classify_audio_start_failure(raised.value).tree_overrun
+        assert overrun is not None
+        assert overrun.cause == "native_pending"
+        assert overrun.tree_source is None
+        assert driver.selected_rx_device is None
+        assert driver.selected_tx_device is None
+
+
+async def test_saturated_pool_reports_overrun_when_pairing_cannot_run(
+    monkeypatch, virtual_clock
+):
+    from rigplane.audio import usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w3_session())
+
+    async def bounded(fn, *, what, **_kwargs):
+        if what != "device enumeration" or usb_driver.bounded_portaudio_pool.inflight:
+            raise usb_driver.AudioWorkerPoolSaturatedError("full")
+        result = fn()
+        monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "inflight", 1)
+        return result
+
+    monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "inflight", 0)
+    monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "run_bounded", bounded)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port="COM3", monotonic=virtual_clock
+    )
+    with pytest.raises(usb_driver.AudioTopologyUnavailableError) as raised:
+        await driver._select_devices_bounded(direction="rx")
+    detail = usb_driver.classify_audio_start_failure(raised.value)
+    assert detail.pairing_check == "device_tree_read_budget_exceeded"
+    assert detail.tree_overrun == usb_driver.UsbTreeOverrun("pool_saturated", 0)
+
+
 async def test_empty_windows_topology_candidates_roundtrip(monkeypatch):
     from rigplane.audio import usb_driver
     from rigplane.audio.usb_driver import (
         AudioCaptureOpenTimeoutError,
         UsbAudioDriver,
         audio_start_failure_details,
+        classify_audio_start_failure,
     )
 
     session = _w3_session()
@@ -560,6 +796,10 @@ async def test_empty_windows_topology_candidates_roundtrip(monkeypatch):
         await driver.start_rx(lambda _frame: None)
     reason, choices = audio_start_failure_details(raised.value)
     assert reason == "usb_topology_unavailable"
+    assert (
+        classify_audio_start_failure(raised.value).pairing_check
+        == "device_tree_read_budget_exceeded"
+    )
     assert {(c.portaudio_index, c.direction) for c in choices} >= {
         (1, "capture"),
         (2, "capture"),
@@ -567,7 +807,8 @@ async def test_empty_windows_topology_candidates_roundtrip(monkeypatch):
         (6, "render"),
     }
     assert all(
-        c.stable_id.startswith("MME|name:") and not c.near_radio for c in choices
+        c.stable_id.startswith(c.hostapi + "|name:") and not c.near_radio
+        for c in choices
     )
     rx = next(c for c in choices if c.portaudio_index == 2 and c.direction == "capture")
     tx = next(c for c in choices if c.portaudio_index == 6 and c.direction == "render")
@@ -586,6 +827,162 @@ async def test_empty_windows_topology_candidates_roundtrip(monkeypatch):
         assert topology_reads == 2
     finally:
         await selected.stop_rx()
+
+
+def _mor5389_session(hostapi: str):
+    from rigplane.audio._portaudio_enum import HostApiRecord
+
+    # Synthetic names reproduce the counts and the single codec per host API.
+    # Combining the lists for MME exercises duplicate host-API views of the codec.
+    capture = (
+        "Microphone (USB Audio CODEC )",
+        "Microphone Array",
+        "Webcam Microphone",
+        "Headset Microphone",
+    )
+    render = (
+        "Speakers (USB Audio CODEC )",
+        "Built-in Speakers",
+        "Display Audio",
+        "Headset",
+        "Digital Output",
+    )
+    lists = {
+        "MME": (capture + ("Stereo Mix",), render + ("Virtual Speakers",)),
+        "Windows WASAPI": (capture, render),
+    }
+    session = _synthetic_session()
+    portaudio = session["raw"]["portaudio"]
+    template = portaudio["devices"][1]
+    devices = []
+    hostapis = []
+    hostapi_names = ("MME", "Windows WASAPI") if hostapi == "MME" else (hostapi,)
+    for index, name in enumerate(hostapi_names):
+        capture_names, render_names = lists[name]
+        count = len(capture_names) + len(render_names)
+        hostapis.append(asdict(HostApiRecord(index, name, count, -1, -1)))
+        for flow, names in (("capture", capture_names), ("render", render_names)):
+            for device_name in names:
+                devices.append(
+                    dict(
+                        template,
+                        index=len(devices),
+                        name=device_name,
+                        hostapi=index,
+                        max_input_channels=2 if flow == "capture" else 0,
+                        max_output_channels=2 if flow == "render" else 0,
+                    )
+                )
+    portaudio.update(devices=devices, hostapis=hostapis)
+    return session
+
+
+@pytest.mark.parametrize("model", ["IC-9700", "IC-7300", "FTX-1"])
+@pytest.mark.parametrize(
+    "condition,category,reason,check,hostapi,count",
+    [
+        (
+            "read-error",
+            "usb_topology_unavailable",
+            "unavailable",
+            "device_tree_read_failed",
+            "MME",
+            11,
+        ),
+        (
+            "empty-tree",
+            "usb_topology_unavailable",
+            "unavailable",
+            "device_tree_empty",
+            "MME",
+            11,
+        ),
+        (
+            "root-hub",
+            "usb_topology_unavailable",
+            "containment_unproven",
+            "serial_parent_is_root_hub",
+            "Windows WASAPI",
+            9,
+        ),
+        (
+            "no-com-label",
+            "usb_topology_unavailable",
+            "serial_not_found",
+            "serial_port_missing",
+            "Windows WASAPI",
+            9,
+        ),
+        (
+            "detached-endpoints",
+            "usb_topology_unavailable",
+            "no_codec",
+            "no_usb_owner_for_both_flows_in_hub",
+            "Windows WASAPI",
+            9,
+        ),
+    ],
+)
+async def test_mor5389_candidate_shape_reports_the_failed_check(
+    monkeypatch, model, condition, category, reason, check, hostapi, count
+):
+    from rigplane.audio.usb_driver import (
+        UsbAudioDriver,
+        audio_candidate_name_class,
+        classify_audio_start_failure,
+    )
+
+    session = _mor5389_session(hostapi)
+    rows = session["raw"]["windows"]["devnodes"]
+    if condition == "empty-tree":
+        rows.clear()
+    elif condition == "no-com-label":
+        rows[2]["friendly_name"] = "USB Serial"
+    elif condition == "root-hub":
+        rows[0]["instance_id"] = r"USB\ROOT_HUB30\synthetic"
+        rows[1]["parent_id"] = rows[0]["instance_id"]
+        rows[2]["parent_id"] = rows[0]["instance_id"]
+    elif condition == "detached-endpoints":
+        for endpoint in rows[4:6]:
+            endpoint["parent_id"] = "ROOT"
+    backend, _ = _inject_windows(monkeypatch, session)
+    if condition == "read-error":
+
+        def fail_read(timeout_s):
+            raise OSError("synthetic devnode read failure")
+
+        monkeypatch.setattr(
+            "rigplane.audio._usb_raw_windows.read_raw_windows", fail_read
+        )
+    driver = UsbAudioDriver(
+        AudioDeviceConfig(
+            capture_mode=(
+                "exclusive-preferred" if hostapi == "Windows WASAPI" else "shared"
+            )
+        ),
+        backend=backend,
+        serial_port="COM3",
+        usb_identity=get_radio_profile(model).usb_identity,
+    )
+    with pytest.raises(RuntimeError) as raised:
+        await driver.start_rx(lambda _frame: None)
+    detail = classify_audio_start_failure(raised.value)
+    assert (detail.reason, detail.detail_reason, detail.pairing_check) == (
+        category,
+        reason,
+        check,
+    )
+    assert detail.listed is not None
+    assert len(detail.listed) == count
+    assert all(c.hostapi == hostapi and not c.near_radio for c in detail.listed)
+    codec_directions = [
+        c.direction
+        for c in detail.listed
+        if audio_candidate_name_class(c.display_name) == "usb_audio_codec"
+    ]
+    assert sorted(codec_directions) == ["capture", "render"]
+    assert driver.selected_rx_device is driver.selected_tx_device is None
+    assert not backend.rx_streams
 
 
 @pytest.mark.parametrize("serial_name", ["Serial (COM3)", "Radio COM3"])
@@ -717,3 +1114,32 @@ async def test_public_refusal_subclass_matches_wire_reason(
     )
     assert audio_start_failure_reason(error) == category
     assert not backend.rx_streams
+
+
+async def test_pending_tree_at_deadline_reuses_cache(
+    monkeypatch, virtual_clock, caplog
+):
+    from rigplane.audio import usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    pending = False
+
+    async def bounded(fn, *, what, timeout, **_kwargs):
+        if what == "optional USB topology" and pending:
+            virtual_clock.advance(timeout)
+            raise usb_driver.AudioCaptureOpenTimeoutError("reader still pending")
+        return fn()
+
+    monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "run_bounded", bounded)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port="COM3", monotonic=virtual_clock
+    )
+    await driver.start_rx(lambda _frame: None)
+    await driver.stop_rx()
+    pending = True
+    await driver.start_rx(lambda _frame: None)
+    try:
+        assert driver.rx_running
+        assert "source=last_good" in caplog.text
+    finally:
+        await driver.stop_rx()
