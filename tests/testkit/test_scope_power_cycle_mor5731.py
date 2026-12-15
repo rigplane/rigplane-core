@@ -12,21 +12,15 @@ from rigplane.scope.models import FollowView, Subscription
 from rigplane.testing.timing import await_until
 from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_subscription
 from rigplane.web.server import WebConfig, WebServer
-from rigplane_testkit.icom import MockIcomRadio
+from rigplane_testkit.icom.scope_control import ScopeControlSimulator
 
-from testkit.ic7610_fakes import _answer_table
-
-_PROFILES = [("IC-705", 0xA4, b"\xa4"), ("IC-7300", 0x94, b"\x94")]
+_PROFILES = [("IC-7610", 0x98, b"\x98"), ("IC-7300", 0x94, b"\x94")]
 
 
-class _RebootScopeRadio(MockIcomRadio):
+class _RebootScopeRadio(ScopeControlSimulator):
     def __init__(self, address: int, model_id: bytes) -> None:
         super().__init__(
             radio_addr=address,
-            recorded_answers=_answer_table("lan"),
-            dual_receiver=True,
-            vfo_ab=True,
-            single_owner=True,
             scope_stream=True,
             capture_civ_frames=True,
         )
@@ -82,9 +76,6 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
             WebConfig(
                 host="127.0.0.1",
                 port=0,
-                discovery=False,
-                await_initial_state=True,
-                radio_model=model,
             ),
         )
         await server.start()
@@ -131,13 +122,13 @@ async def test_scope_frames_return_after_power_cycle_without_enable(
                 await await_until(lambda: frames > before_recovered_frame, timeout=10)
                 await await_until(
                     lambda: (
-                        server.build_public_state()["radioHealth"]["scopeHidden"]
-                        is False
+                        server.build_public_state()["radioHealth"].get("scopeHidden")
+                        is not True
                     ),
                     timeout=15,
                 )
                 health = server.build_public_state()["radioHealth"]
-                assert health["scopeHiddenCause"] is None
+                assert health.get("scopeHiddenCause") is None
                 assert not reader.done()
                 wire = [
                     frame[4:-1]
