@@ -130,7 +130,7 @@ asyncio.run(main())
 
 MIT — see [LICENSE](https://github.com/rigplane/rigplane-core/blob/main/LICENSE).
 
-Protocol knowledge derived from the [wfview](https://wfview.org/) project's reverse engineering work. This is an independent clean-room implementation.
+RigPlane's Icom LAN support was informed by studying [wfview](https://wfview.org/) and its reverse-engineering work; we credit wfview and its authors.
 
 !!! note "Trademark Notice"
     Icom™ and the Icom logo are registered trademarks of [Icom Incorporated](https://www.icomjapan.com/). This project is not affiliated with, endorsed by, or sponsored by Icom. Product names are used solely for identification and compatibility purposes (nominative fair use).
