@@ -160,15 +160,16 @@ async def test_http_ws_status_bounds_unactivated_start_loss_backoff_and_recovery
             source.producer.process_pending()
             await await_until(lambda: scope.binary)
             await assert_status(server, control, "streaming")
+            await virtual_clock.elapse(0.01)
             reads.put(RuntimeError("device lost"))
             await await_until(backoff_entered.is_set)
             assert provider.stream_activated_at is None
-            await assert_status(server, control, "starting")
-            await virtual_clock.elapse(20.01)
             await assert_status(server, control, "reconnecting")
             retry.set()
             await await_until(lambda: provider.stream_activated_at is not None)
             # A retry activation without live data cannot restart the loss grace.
+            await assert_status(server, control, "reconnecting")
+            await virtual_clock.elapse(20.01)
             await assert_status(server, control, "reconnecting")
             before = len(scope.binary)
             reads.put(960)
@@ -184,6 +185,40 @@ async def test_http_ws_status_bounds_unactivated_start_loss_backoff_and_recovery
             scope.incoming.put_nowait(None)
             control.incoming.put_nowait(None)
             await asyncio.gather(scope_task, control_task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart_after_live_frame", [False, True])
+async def test_http_ws_start_grace_without_live_frames_in_current_lifecycle(
+    restart_after_live_frame, virtual_clock
+):
+    provider = FakeIqSource(sample_rate_hz=48_000)
+    server = make_server(provider)
+    scope, scope_task = await subscribe(server)
+    source = server._iq_scope_source
+    control = Channel()
+    handler = ControlHandler(control, None, "test", "IC-7610", server=server)
+    control_task = asyncio.create_task(handler.run())
+    try:
+        await await_until(lambda: ws_statuses(control))
+        if restart_after_live_frame:
+            provider.pump(1)
+            source.producer.process_pending()
+            await await_until(lambda: scope.binary)
+            assert source.last_live_frame_at is not None
+            await assert_status(server, control, "streaming")
+            await source.stop()
+            await source.start()
+        assert source.last_live_frame_at is None
+        await assert_status(server, control, "starting")
+        await virtual_clock.elapse(source.start_grace_s - 0.01)
+        await assert_status(server, control, "starting")
+        await virtual_clock.elapse(0.02)
+        await assert_status(server, control, "reconnecting")
+    finally:
+        scope.incoming.put_nowait(None)
+        control.incoming.put_nowait(None)
+        await asyncio.gather(scope_task, control_task)
 
 
 @pytest.mark.asyncio

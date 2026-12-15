@@ -2073,7 +2073,9 @@ class WebServer:
             )
             last = last_frame if last_frame is not None else source.started_at
             grace = FRAME_STALE_S if current_frame else source.start_grace_s
-            if last is not None and asyncio.get_running_loop().time() - last > grace:
+            if last_frame is not None and not current_frame:
+                state = "reconnecting"
+            elif last is not None and asyncio.get_running_loop().time() - last > grace:
                 state = "reconnecting"
             else:
                 state = "streaming" if current_frame else "starting"
