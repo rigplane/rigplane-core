@@ -155,6 +155,7 @@ async def test_captured_out_of_range_is_present_not_hidden(
         assert "all-zero" not in caplog.text
         assert not srv._radio_scope_session.menu_guard_active()  # noqa: SLF001
         _feed_scope_health(srv, _live_scope_frame())  # noqa: SLF001
+        radio.get_scope_session_state.return_value = (True, False)
         await srv._refetch_and_reenable()  # noqa: SLF001
         assert len(queued) == 1
 
@@ -415,6 +416,7 @@ async def test_overlapping_reconnect_refetches_send_one_enable(
         radio.get_scope_session_state.return_value = (True, True)
 
     radio.enable_scope.side_effect = observe_and_hold
+    radio.get_scope_session_state.return_value = (True, False)
 
     first = asyncio.create_task(srv._refetch_and_reenable())  # noqa: SLF001
     second = asyncio.create_task(srv._refetch_and_reenable())  # noqa: SLF001
