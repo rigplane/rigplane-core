@@ -101,14 +101,37 @@ async def test_retry_acquires_real_iq_once_for_retained_clients(virtual_clock):
     source = IqFftSource(provider, native_width=64, start_worker=False)
     hub = ScopeHub(encoder=encode_scope_frame_v2)
     hub.register("iq", source, retry_interval=0.25)
+    hub_source = hub._sources["iq"]
     request = Subscription("iq", None, View(9_976_000, 10_024_000), 64, 20)
     wire = await hub.subscribe(request)
     native = await hub.subscribe(ScopeTarget("iq", None))
     try:
         assert provider.attempts == 1 and not provider.is_open
         assert source.failure_reason == "device_busy"
+        await await_until(
+            lambda: (
+                not provider.is_open
+                and not source._close_pending
+                and source._close_task is None
+                and hub_source.retry_task is not None
+                and getattr(hub_source.retry_task.get_coro().cr_await, "cr_code", None)
+                is asyncio.sleep.__code__
+            ),
+            description="first failed IQ attempt cleaned up and retry sleep armed",
+        )
         await virtual_clock.elapse(0.25)
         assert provider.attempts == 2 and not provider.is_open
+        await await_until(
+            lambda: (
+                not provider.is_open
+                and not source._close_pending
+                and source._close_task is None
+                and hub_source.retry_task is not None
+                and getattr(hub_source.retry_task.get_coro().cr_await, "cr_code", None)
+                is asyncio.sleep.__code__
+            ),
+            description="second failed IQ attempt cleaned up and retry sleep re-armed",
+        )
         provider.busy = False
         await virtual_clock.elapse(0.25)
         assert provider.attempts == 3 and provider.is_open
@@ -126,6 +149,90 @@ async def test_retry_acquires_real_iq_once_for_retained_clients(virtual_clock):
     assert not provider.is_open
     await virtual_clock.elapse(1)
     assert provider.attempts == 3
+
+
+@pytest.mark.timeout(10)
+async def test_retry_waits_for_real_iq_close_before_rearming_interval(virtual_clock):
+    close_entered = threading.Event()
+    release_close = threading.Event()
+
+    class BlockingCloseProvider(FakeIqSource):
+        attempts = 0
+        busy = True
+
+        def open(self):
+            self.attempts += 1
+            super().open()
+            if self.busy:
+                raise IqSourceError("device_busy")
+
+        def close(self):
+            if self.attempts == 2:
+                close_entered.set()
+                assert release_close.wait(5), "test did not release IQ close"
+            super().close()
+
+    provider = BlockingCloseProvider(center_freq_hz=10_000_000, sample_rate_hz=48000)
+    source = IqFftSource(provider, native_width=64, start_worker=False)
+    hub = ScopeHub(encoder=encode_scope_frame_v2)
+    hub.register("iq", source, retry_interval=0.25)
+    hub_source = hub._sources["iq"]
+    wire = await hub.subscribe(
+        Subscription("iq", None, View(9_976_000, 10_024_000), 64, 20)
+    )
+    native = await hub.subscribe(ScopeTarget("iq", None))
+    try:
+        assert provider.attempts == 1 and not provider.is_open
+        await await_until(
+            lambda: (
+                not provider.is_open
+                and not source._close_pending
+                and source._close_task is None
+                and hub_source.retry_task is not None
+                and getattr(hub_source.retry_task.get_coro().cr_await, "cr_code", None)
+                is asyncio.sleep.__code__
+            ),
+            description="initial failed IQ attempt cleaned up and retry sleep armed",
+        )
+        await virtual_clock.elapse(0.25)
+        await await_until(
+            close_entered.is_set,
+            description="retry entered the blocking provider close",
+        )
+        assert provider.attempts == 2 and provider.is_open
+        assert source._close_pending and source._close_task is not None
+        assert hub_source.lock.locked()
+        provider.busy = False
+        await virtual_clock.elapse(1)
+        assert provider.attempts == 2 and provider.is_open
+        assert source._close_pending and source._close_task is not None
+        assert hub_source.lock.locked()
+
+        release_close.set()
+        await await_until(
+            lambda: (
+                not provider.is_open
+                and not source._close_pending
+                and source._close_task is None
+                and hub_source.retry_task is not None
+                and getattr(hub_source.retry_task.get_coro().cr_await, "cr_code", None)
+                is asyncio.sleep.__code__
+            ),
+            description="blocked IQ close completed and retry sleep re-armed",
+        )
+        assert provider.attempts == 2
+        await virtual_clock.elapse(0.125)
+        assert provider.attempts == 2 and not provider.is_open
+        await virtual_clock.elapse(0.125)
+        assert provider.attempts == 3 and provider.is_open
+        assert source.failure_reason is None
+        await virtual_clock.elapse(1)
+        assert provider.attempts == 3
+    finally:
+        release_close.set()
+        await wire.close()
+        await native.close()
+    assert not provider.is_open
 
 
 @pytest.mark.timeout(10)

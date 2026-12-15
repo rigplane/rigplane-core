@@ -217,7 +217,7 @@ async def test_optional_instrumentation_reads_declared_provider_contract(
 async def test_stop_cleans_up_when_synchronous_revocation_raises(
     error, virtual_clock
 ) -> None:
-    failure = error() if error is asyncio.CancelledError else error("revocation failed")
+    failure = error("revocation failed")
 
     class FailingGuard(FakeIqSource):
         def set_start_allowed_until(self, deadline_s: float | None) -> None:
@@ -228,13 +228,12 @@ async def test_stop_cleans_up_when_synchronous_revocation_raises(
     await source.start()
     producer = source.producer
     provider.on_retune(lambda _event: None)
-    match = None if error is asyncio.CancelledError else "revocation failed"
-    with pytest.raises(error, match=match) as raised:
+    with pytest.raises(error, match="revocation failed") as raised:
         await source.stop()
     assert type(raised.value) is error
     assert raised.value.args == failure.args
-    if error is RuntimeError:
-        assert raised.value is failure
+    assert raised.value.args == ("revocation failed",)
+    assert raised.value is failure
     assert not provider.is_open
     assert provider._callback is None
     assert provider._retune_callback is None

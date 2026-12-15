@@ -103,7 +103,7 @@ class IqFftSource:
         self._callbacks: list[Callable[[NativeFrame], None]] = []
         self._active = False
         self._close_pending = False
-        self._close_task: asyncio.Task[None] | None = None
+        self._close_task: asyncio.Task[BaseException | None] | None = None
         self._started_at: float | None = None
         self.last_live_frame_at: float | None = None
         self._overflow_count = 0
@@ -360,7 +360,9 @@ class IqFftSource:
 
     async def stop(self, *, release: bool = True) -> None:
         if self._close_task is not None:
-            await asyncio.shield(self._close_task)
+            close_error = await asyncio.shield(self._close_task)
+            if close_error is not None:
+                raise close_error
             return
         if not self._active and not self._close_pending:
             return
@@ -388,15 +390,11 @@ class IqFftSource:
         def close() -> None:
             try:
                 try:
-                    if revocation_error is not None:
-                        raise revocation_error
+                    if isinstance(provider, IqRetuneSource):
+                        provider.on_retune(None)
                 finally:
-                    try:
-                        if isinstance(provider, IqRetuneSource):
-                            provider.on_retune(None)
-                    finally:
-                        if provider is not None:
-                            provider.on_block(None)
+                    if provider is not None:
+                        provider.on_block(None)
             finally:
                 try:
                     if provider is not None:
@@ -410,15 +408,18 @@ class IqFftSource:
 
         self._close_pending = True
 
-        async def finish_close() -> None:
+        async def finish_close() -> BaseException | None:
             try:
                 await asyncio.to_thread(close)
             finally:
                 self._close_pending = False
                 self._close_task = None
+            return revocation_error
 
         self._close_task = asyncio.create_task(finish_close())
-        await asyncio.shield(self._close_task)
+        close_error = await asyncio.shield(self._close_task)
+        if close_error is not None:
+            raise close_error
 
     def replace_provider(self, replacement: IqFftSource) -> None:
         """Apply a replacement during a hub-owned restart."""
