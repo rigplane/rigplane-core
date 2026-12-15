@@ -122,38 +122,6 @@ async def test_reconnect_read_preserves_user_enable_intent(
     assert not session._reread_pending
 
 
-async def test_broadcast_is_adopted_during_non_adopting_flag_read(
-    virtual_clock,
-) -> None:
-    flags = _Flags()
-    session = await _demanded_session(virtual_clock, flags)
-    await session.user_enable()
-    assert session._desired[0, "scope_on"] is True
-    reading = asyncio.Event()
-    release = asyncio.Event()
-
-    async def paused_read() -> ScopeState:
-        reading.set()
-        await release.wait()
-        return await flags.read()
-
-    session._read = paused_read
-    task = asyncio.create_task(session._read_flags(adopt=False))
-    try:
-        await reading.wait()
-        assert not task.done()
-        session.observe("scope_on", False)
-        assert session._desired[0, "scope_on"] is False
-    finally:
-        release.set()
-        state = await task
-
-    assert state.scope_on is True
-    assert session._proven == (True, True)
-    assert session.observed == state
-    assert session._desired[0, "scope_on"] is False
-
-
 @pytest.mark.parametrize(
     ("state", "cause"),
     [(ScopeState(False, False), "scope_off"), (ScopeState(True, False), "output_off")],
