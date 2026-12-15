@@ -9,6 +9,11 @@
  */
 
 import { RxPlayer, type RxAudioFocus, type RxPlaybackDiagnostics } from './rx-player';
+import {
+  RxSessionDiagnostics,
+  type RxSessionDiagnosticsUplink,
+  type RxStopOriginator,
+} from './rx-session-diagnostics';
 import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec } from './tx-mic';
 import { SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
 import { setAudioConnected } from '../stores/connection.svelte';
@@ -39,6 +44,10 @@ export interface AudioStatsUplink {
   playback: RxPlaybackDiagnostics;
   microphoneCaptureError: string | null;
   rxSilentWhileFed: boolean;
+  /** MOR-5732: who attached/stopped RX playback and the counters at those
+   *  moments — the no-silent-failure record the support report collects.
+   *  Closed typed fields only (see rx-session-diagnostics.ts). */
+  rxSession: RxSessionDiagnosticsUplink;
 }
 
 export interface AudioRoutingConfig {
@@ -291,6 +300,9 @@ class AudioManager {
   private _lastStatsScheduledFrames: number | null = null;
   private _rxSilentWhileFed = false;
   private _attachFailureNotified = false;
+  // MOR-5732: the bounded no-silent-failure record (attach facts + stop ring)
+  // riding every audio_stats uplink; see rx-session-diagnostics.ts.
+  private readonly _rxDiagnostics = new RxSessionDiagnostics();
   /**
    * MOR-5728: the keyed attach-refusal episode. `idle` → a keyed socket died
    * before opening: re-claim once and retry once (`armed`) → the retry also
@@ -410,6 +422,14 @@ class AudioManager {
       this.rxPlayer.setJitterBounds(audioCfg.jitterFloorMs, audioCfg.jitterCeilingMs);
     }
     this.rxPlayer.start();
+    // MOR-5732: record the attach facts (context state, sample rate, output
+    // sink class) before the first frame — the support report must show what
+    // "Live" attached to even when nothing ever plays. outputSink exists on
+    // the production player; the guard keeps older test doubles compiling.
+    const sink = typeof this.rxPlayer.outputSink === 'function'
+      ? this.rxPlayer.outputSink()
+      : { selection: 'unavailable' as const, sinkClass: 'unknown' as const };
+    this._rxDiagnostics.recordAttach(this.rxPlayer.stats().playback, sink);
     this._startRxDiagnosticOverlay();
     this.connect();
     if (this.ws?.state === 'open') {
@@ -423,9 +443,8 @@ class AudioManager {
     this.notify();
   }
 
-  stopRx(options?: { automatic?: boolean }): void {
+  stopRx(options?: { automatic?: boolean; originator?: RxStopOriginator }): void {
     this._clearRxDiagnosticOverlay();
-    this._lastRxResumeError = null;
     // A new RX session starts the silent-while-fed diff from scratch.
     this._resetRxSilentWhileFed();
     // MOR-3753: an explicit stop clears a latched refusal — including the
@@ -436,7 +455,19 @@ class AudioManager {
       setRxError(false);
       this.rxStartGeneration += 1;
     }
-    if (!this._rxEnabled) return;
+    if (!this._rxEnabled) {
+      this._lastRxResumeError = null;
+      return;
+    }
+    // MOR-5732: record WHO stopped and the counters at that moment, then
+    // uplink the final stats while the demand flag and the socket are still
+    // up — after stop() the player resets every counter. The record persists
+    // in the bounded ring, so a stop during a socket outage still reaches the
+    // server with the next post-reconnect stats.
+    const originator = options?.originator ?? (options?.automatic ? 'route_change' : 'user_toggle');
+    this._rxDiagnostics.recordStop(originator, this.rxPlayer.stats());
+    this._sendAudioStats();
+    this._lastRxResumeError = null;
     this._rxEnabled = false;
     setRxEnabled(false);
     if (this.ws?.state === 'open') {
@@ -816,6 +847,10 @@ class AudioManager {
       if (this._audioConfigPending) {
         this._flushPendingAudioConfig();
       }
+      // MOR-5732: the attach record rides an immediate stats uplink (no-op
+      // unless RX is active), not just the next periodic tick — a stop that
+      // lands before the first interval still finds the attach reported.
+      this._sendAudioStats();
       this._startStatsTimer();
       this.rxPlayer.flush();
       this.notify();
@@ -952,7 +987,8 @@ class AudioManager {
         // MOR-3753: stopRx cleared the demand, so latch the refusal itself —
         // demand alone would hide it as idle. Cleared by an explicit stop
         // or a new attempt; a failed retry re-latches.
-        this.stopRx();
+        // MOR-5732: the station's refusal is the stop's originator.
+        this.stopRx({ originator: 'server_refusal' });
         setRxError(true);
         // MOR-3823: the frame's `reason` is the publishable category. A USB
         // pairing refusal is actionable only on the station computer, but no
@@ -1221,6 +1257,24 @@ class AudioManager {
         'AudioManager: RX frames arriving but playback silent — receivedFrames ' +
         'growing while scheduledFrames stays flat (rxSilentWhileFed).',
       );
+      // MOR-5732: the same rising edge tells the operator, once per episode
+      // (the diff needs two intervals of live traffic, so a fresh page load
+      // with no demand can never raise it). The reason is a closed pair:
+      // a suspended/interrupted context vs. a stalled schedule.
+      const contextState = stats.playback?.contextState;
+      if (contextState === 'suspended' || contextState === 'interrupted') {
+        this._operatorNotifier?.(
+          'error',
+          'Audio is arriving but this computer is not playing it: the audio output is suspended.',
+          'rxAudioSilentSuspended',
+        );
+      } else {
+        this._operatorNotifier?.(
+          'error',
+          'Audio is arriving but this computer is not playing it: playback is stalled.',
+          'rxAudioSilentStalled',
+        );
+      }
     }
     this._rxSilentWhileFed = silentWhileFed;
     this._lastStatsReceivedFrames = receivedFrames;
@@ -1233,6 +1287,7 @@ class AudioManager {
       playback: stats.playback,
       microphoneCaptureError: this.txMic.lastCaptureFailureCategory,
       rxSilentWhileFed: silentWhileFed,
+      rxSession: this._rxDiagnostics.uplink(),
     };
     this.ws.send(JSON.stringify(payload));
   }
@@ -1270,7 +1325,8 @@ class AudioManager {
   destroy(options?: { automatic?: boolean }): void {
     this.capabilitiesUnsubscribe?.();
     this.capabilitiesUnsubscribe = null;
-    this.stopRx(options);
+    // MOR-5732: a teardown stop is its own originator in the record.
+    this.stopRx({ ...options, originator: 'page_unload' });
     this.stopTx(options);
     this.close();
   }

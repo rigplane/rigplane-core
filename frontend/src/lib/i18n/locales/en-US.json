@@ -227,6 +227,8 @@
   "core.statusbar.audio.retryRefused": "Audio retry was refused.",
   "core.statusbar.audio.retryFailed": "Audio retry failed. Please try again.",
   "core.toast.rxAudioResumeFailed": "Local audio could not resume. Check application sound permissions and output settings.",
+  "core.toast.rxAudioSilentSuspended": "Audio is arriving but this computer is not playing it: the audio output is suspended.",
+  "core.toast.rxAudioSilentStalled": "Audio is arriving but this computer is not playing it: playback is stalled.",
   "core.toast.rxAudioStartFailed": "Radio audio capture could not start. Check the audio diagnostics before retrying.",
   "core.toast.rxAudioDeviceInUse": "The radio's audio input is in use by another program. Close it, then turn the audio on again.",
   "core.toast.rxAudioDeviceInUseBy": "The radio's audio input is in use by {program}. Close it, then turn the audio on again.",

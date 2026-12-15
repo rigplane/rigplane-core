@@ -4801,6 +4801,7 @@ class WebServer:
             "reportedClients": None,
             "omittedClients": None,
             "clients": [],
+            "clientSessions": [],
         }
 
     def _runtime_audio_capture_payload(self) -> dict[str, Any]:

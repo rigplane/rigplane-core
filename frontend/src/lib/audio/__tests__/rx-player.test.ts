@@ -140,6 +140,23 @@ describe('local RX playback diagnostics', () => {
     p.stop();
   });
 
+  it('reports the output sink as a closed class only — never the sinkId (MOR-5732)', () => {
+    const p = new RxPlayer();
+    expect(p.outputSink()).toEqual({ selection: 'unavailable', sinkClass: 'unknown' });
+    p.start();
+    expect(p.outputSink()).toEqual({ selection: 'unsupported', sinkClass: 'unknown' });
+    ctx.setSinkId = vi.fn();
+    ctx.sinkId = '';
+    expect(p.outputSink()).toEqual({ selection: 'supported', sinkClass: 'default' });
+    ctx.sinkId = 'default';
+    expect(p.outputSink()).toEqual({ selection: 'supported', sinkClass: 'default' });
+    ctx.sinkId = 'must-not-leak';
+    expect(p.outputSink()).toEqual({ selection: 'supported', sinkClass: 'non_default' });
+    expect(JSON.stringify(p.outputSink())).not.toContain('must-not-leak');
+    p.stop();
+    expect(p.outputSink()).toEqual({ selection: 'unavailable', sinkClass: 'unknown' });
+  });
+
   it('expires decoded aggregates after two seconds without new input', () => {
     const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
     const p = new RxPlayer(true);

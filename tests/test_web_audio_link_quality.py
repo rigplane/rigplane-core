@@ -307,6 +307,7 @@ def test_playback_diagnostics_is_bounded_anonymous_and_detached() -> None:
         "reportedClients": 10,
         "omittedClients": 2,
         "clients": [PLAYBACK] * 8,
+        "clientSessions": [],
     }
     assert "private" not in json.dumps(snapshot)
     snapshot["clients"][0]["lastResumeError"] = "private-message"
@@ -329,6 +330,7 @@ def test_playback_diagnostics_missing_legacy_invalid_and_disconnected() -> None:
         "reportedClients": 0,
         "omittedClients": 0,
         "clients": [],
+        "clientSessions": [],
     }
     queue = asyncio.Queue()
     broadcaster._clients[id(queue)] = queue
@@ -351,6 +353,7 @@ def test_playback_diagnostics_missing_legacy_invalid_and_disconnected() -> None:
             "reportedClients": 0,
             "omittedClients": 0,
             "clients": [],
+            "clientSessions": [],
         }
     broadcaster.record_client_stats(queue, {"playback": PLAYBACK})
     broadcaster._drop_client(id(queue))

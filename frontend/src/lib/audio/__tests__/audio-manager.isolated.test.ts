@@ -33,6 +33,9 @@ const playback: RxPlaybackDiagnostics = {
   scheduledFrames: 0, suspendedDrops: 2, resumeOutcome: 'rejected', lastResumeError: 'NotAllowedError',
 };
 const rxStats = vi.fn((): ReturnType<RxPlayer['stats']> => ({ underruns: 3, bufferDepthMs: 140, droppedFrames: 2, playback }));
+const rxOutputSink = vi.fn((): ReturnType<RxPlayer['outputSink']> => ({
+  selection: 'unsupported', sinkClass: 'unknown',
+}));
 const txStart = vi.fn().mockResolvedValue(null);
 const txStop = vi.fn();
 const txApplyServerCodec = vi.fn(() => ({ switched: false, error: null }));
@@ -44,7 +47,7 @@ let txSend: ((data: ArrayBuffer) => void) | null = null;
 // The members AudioManager consumes, taken from the producer's own class so a
 // changed RxPlayer member fails type checking here (review round 1).
 type ConsumedRxPlayer = Pick<RxPlayer,
-  'start' | 'stop' | 'flush' | 'setJitterBounds' | 'stats' | 'diagnosticSnapshot'
+  'start' | 'stop' | 'flush' | 'setJitterBounds' | 'stats' | 'diagnosticSnapshot' | 'outputSink'
   | 'setFocus' | 'setSplitStereo' | 'setChannelGainDb'
   | 'focus' | 'splitStereo' | 'mainGainDb' | 'subGainDb' | 'volume'>;
 
@@ -57,6 +60,7 @@ vi.mock('../rx-player', () => ({
     setJitterBounds = rxSetJitterBounds;
     stats = rxStats;
     diagnosticSnapshot = rxDiagnosticSnapshot;
+    outputSink = rxOutputSink;
     setFocus = vi.fn();
     setSplitStereo = vi.fn();
     setChannelGainDb = vi.fn();
@@ -205,6 +209,15 @@ describe('candidate-only RX numeric overlay', () => {
     expect(ws.sent.map(s => JSON.parse(s as string)).filter(m => m.type === 'audio_stats')).toEqual([{
       type: 'audio_stats', underruns: 3, buffer_depth_ms: 140, dropped_frames: 2,
       playback, microphoneCaptureError: null, rxSilentWhileFed: false,
+      rxSession: {
+        schemaVersion: 1,
+        attach: {
+          contextState: playback.contextState, sampleRate: playback.sampleRate,
+          sinkSelection: 'unsupported', sinkClass: 'unknown',
+        },
+        recentStops: [],
+        stopCount: 0,
+      },
     }]);
     audioManager.stopRx();
     expect(document.querySelector('[data-rx-audio-diagnostic]')).toBeNull();
@@ -809,6 +822,15 @@ describe('AudioManager audio_stats uplink (MOR-585)', () => {
       playback,
       microphoneCaptureError: null,
       rxSilentWhileFed: false,
+      rxSession: {
+        schemaVersion: 1,
+        attach: {
+          contextState: playback.contextState, sampleRate: playback.sampleRate,
+          sinkSelection: 'unsupported', sinkClass: 'unknown',
+        },
+        recentStops: [],
+        stopCount: 0,
+      },
     }]);
 
     vi.advanceTimersByTime(3000);
@@ -1286,5 +1308,238 @@ describe('local controller session audio', () => {
       const msg = JSON.parse(raw as string);
       return msg.type === 'audio_start' && msg.direction === 'rx';
     })).toBe(true);
+  });
+});
+
+
+describe('AudioManager RX session diagnostics (MOR-5732)', () => {
+  const notify = vi.fn();
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.unstubAllGlobals();
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    vi.stubGlobal('location', { protocol: 'http:', host: 'laptop.remote.test' });
+    // The shared playback object is mutated by earlier describes; pin the
+    // canonical "playing fine" session for every test here.
+    Object.assign(playback, {
+      schemaVersion: 1, contextState: 'running', sampleRate: 48000,
+      receivedFrames: 100, validFrames: 100, decodedFrames: 98, pcmPeak: 20,
+      scheduledFrames: 96, suspendedDrops: 0, resumeOutcome: 'resolved', lastResumeError: null,
+    });
+    rxOutputSink.mockReturnValue({ selection: 'supported', sinkClass: 'non_default' });
+  });
+
+  afterEach(async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.destroy();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function sentMessages(ws: FakeWebSocket): Record<string, any>[] {
+    return ws.sent.map((s) => JSON.parse(s as string) as Record<string, any>);
+  }
+
+  function statsMessages(ws: FakeWebSocket): Record<string, any>[] {
+    return sentMessages(ws).filter((m) => m.type === 'audio_stats');
+  }
+
+  it('records the attach facts and uplinks them on attach and on every stats tick', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    // On attach (socket open) the record leaves immediately, not on the timer.
+    const immediate = statsMessages(ws);
+    expect(immediate).toHaveLength(1);
+    expect(immediate[0].rxSession).toEqual({
+      schemaVersion: 1,
+      attach: {
+        contextState: 'running', sampleRate: 48000,
+        sinkSelection: 'supported', sinkClass: 'non_default',
+      },
+      recentStops: [],
+      stopCount: 0,
+    });
+    // And every periodic low-rate tick carries it while RX is active.
+    vi.advanceTimersByTime(3000);
+    const all = statsMessages(ws);
+    expect(all).toHaveLength(3);
+    expect(all[2].rxSession.attach).toEqual(immediate[0].rxSession.attach);
+    audioManager.stopRx();
+  });
+
+  it('records a user stop with the pre-stop counters ahead of audio_stop', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    ws.sent = [];
+    audioManager.stopRx();
+    const sent = sentMessages(ws);
+    expect(sent.map((m) => m.type)).toEqual(['audio_stats', 'audio_stop']);
+    expect(sent[0].rxSession.recentStops).toEqual([{
+      seq: 1,
+      originator: 'user_toggle',
+      contextState: 'running',
+      sampleRate: 48000,
+      resumeOutcome: 'resolved',
+      lastResumeError: null,
+      receivedFrames: 100,
+      validFrames: 100,
+      decodedFrames: 98,
+      scheduledFrames: 96,
+      droppedFrames: 2,
+      suspendedDrops: 0,
+      underruns: 3,
+    }]);
+    expect(sent[0].rxSession.stopCount).toBe(1);
+    expect(audioManager.rxEnabled).toBe(false);
+  });
+
+  it('records an automatic resource-driver stop as route_change', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    ws.sent = [];
+    audioManager.stopRx({ automatic: true });
+    const stops = statsMessages(ws).at(-1)?.rxSession.recentStops;
+    expect(stops).toHaveLength(1);
+    expect(stops[0].originator).toBe('route_change');
+  });
+
+  it('records a station refusal frame as server_refusal', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    ws.sent = [];
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: 'error',
+        message: 'audio_start: RX audio failed to start: refused',
+        reason: 'radio_not_connected',
+      }),
+    });
+    expect(audioManager.rxEnabled).toBe(false);
+    const stops = statsMessages(ws).at(-1)?.rxSession.recentStops;
+    expect(stops).toHaveLength(1);
+    expect(stops[0].originator).toBe('server_refusal');
+  });
+
+  it('records teardown as page_unload', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    ws.sent = [];
+    audioManager.destroy();
+    const stops = statsMessages(ws).at(-1)?.rxSession.recentStops;
+    expect(stops).toHaveLength(1);
+    expect(stops[0].originator).toBe('page_unload');
+  });
+
+  it('keeps the stop ring bounded while stopCount keeps counting', async () => {
+    const { audioManager } = await import('../audio-manager');
+    let lastWs: FakeWebSocket | undefined;
+    for (let i = 0; i < 7; i++) {
+      audioManager.startRx();
+      lastWs = FakeWebSocket.instances.at(-1);
+      lastWs!.open();
+      audioManager.stopRx();
+    }
+    const session = statsMessages(lastWs!).at(-1)?.rxSession;
+    expect(session.stopCount).toBe(7);
+    expect(session.recentStops.map((s: any) => s.seq)).toEqual([4, 5, 6, 7]);
+    // One JSON message, no per-episode growth beyond the ring.
+    for (let i = 0; i < 20; i++) {
+      audioManager.startRx();
+      FakeWebSocket.instances.at(-1)!.open();
+      audioManager.stopRx();
+    }
+    const later = statsMessages(FakeWebSocket.instances.at(-1)!).at(-1)?.rxSession;
+    expect(later.stopCount).toBe(27);
+    expect(later.recentStops).toHaveLength(4);
+  });
+
+  it('tells the operator once per episode when frames arrive but nothing is scheduled', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.setOperatorNotifier(notify);
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    // Baseline interval: no previous sample — never on page load.
+    vi.advanceTimersByTime(1500);
+    expect(notify).not.toHaveBeenCalled();
+    // Frames keep arriving, the schedule stays flat: the episode opens.
+    playback.receivedFrames = 150;
+    vi.advanceTimersByTime(1500);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(
+      'error',
+      'Audio is arriving but this computer is not playing it: playback is stalled.',
+      'rxAudioSilentStalled',
+    );
+    // The episode continues — still one message.
+    playback.receivedFrames = 200;
+    vi.advanceTimersByTime(3000);
+    expect(notify).toHaveBeenCalledTimes(1);
+    // The schedule moves again: the episode ends quietly.
+    playback.receivedFrames = 260;
+    playback.scheduledFrames = 250;
+    vi.advanceTimersByTime(1500);
+    expect(notify).toHaveBeenCalledTimes(1);
+    // Normal playback never raises it.
+    playback.receivedFrames = 320;
+    playback.scheduledFrames = 310;
+    vi.advanceTimersByTime(3000);
+    expect(notify).toHaveBeenCalledTimes(1);
+    audioManager.stopRx();
+  });
+
+  it('names the suspended output when the context is suspended', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.setOperatorNotifier(notify);
+    playback.contextState = 'suspended';
+    audioManager.startRx();
+    FakeWebSocket.instances[0].open();
+    vi.advanceTimersByTime(1500);
+    expect(notify).not.toHaveBeenCalled();
+    playback.receivedFrames = 150;
+    vi.advanceTimersByTime(1500);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(
+      'error',
+      'Audio is arriving but this computer is not playing it: the audio output is suspended.',
+      'rxAudioSilentSuspended',
+    );
+    audioManager.stopRx();
+  });
+
+  it('carries only closed typed fields — no sink id, label or free text', async () => {
+    const { audioManager } = await import('../audio-manager');
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    audioManager.stopRx();
+    const session = statsMessages(ws).map((m) => m.rxSession).at(-1);
+    expect(Object.keys(session).sort()).toEqual(['attach', 'recentStops', 'schemaVersion', 'stopCount']);
+    expect(Object.keys(session.attach).sort())
+      .toEqual(['contextState', 'sampleRate', 'sinkClass', 'sinkSelection']);
+    expect(Object.keys(session.recentStops[0]).sort()).toEqual([
+      'contextState', 'decodedFrames', 'droppedFrames', 'lastResumeError', 'originator',
+      'receivedFrames', 'resumeOutcome', 'sampleRate', 'scheduledFrames', 'seq',
+      'suspendedDrops', 'underruns', 'validFrames',
+    ]);
+    const raw = JSON.stringify(session);
+    expect(raw).toContain('non_default');
+    for (const leak of ['sinkId', 'label', 'deviceId', 'must-not-leak', 'message']) {
+      expect(raw).not.toContain(leak);
+    }
   });
 });

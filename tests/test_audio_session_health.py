@@ -422,6 +422,7 @@ async def test_runtime_playback_exports_only_bounded_anonymous_client_reports() 
         "reportedClients": 10,
         "omittedClients": 2,
         "clients": [playback] * 8,
+        "clientSessions": [],
     }
     assert "private" not in json.dumps(data["audioPlayback"])
     # Saved JSON is detached; a later report/disconnect cannot change it.
@@ -455,6 +456,7 @@ async def test_runtime_playback_distinguishes_missing_invalid_and_unavailable() 
         "reportedClients": 0,
         "omittedClients": 0,
         "clients": [],
+        "clientSessions": [],
     }
     queue = asyncio.Queue()
     broadcaster = srv._audio_broadcaster
@@ -471,6 +473,7 @@ async def test_runtime_playback_distinguishes_missing_invalid_and_unavailable() 
             "reportedClients": 0,
             "omittedClients": 0,
             "clients": [],
+            "clientSessions": [],
         }
     # Simulate absence of the source without starting any radio/audio work.
     del srv._audio_broadcaster
@@ -488,6 +491,7 @@ async def test_runtime_playback_distinguishes_missing_invalid_and_unavailable() 
         "reportedClients": None,
         "omittedClients": None,
         "clients": [],
+        "clientSessions": [],
     }
 
 
@@ -514,3 +518,75 @@ async def test_runtime_retains_only_safe_microphone_failure_after_disconnect() -
         "lastFailureCategory": "NotFoundError",
     }
     assert "private" not in json.dumps(data["audioCapture"])
+
+
+# ---------------------------------------------------------------------------
+# MOR-5732: the client's no-silent-failure record (rxSession) reaches
+# GET /api/v1/runtime audioPlayback.clientSessions — closed fields only.
+# ---------------------------------------------------------------------------
+
+_RX_SESSION = {
+    "schemaVersion": 1,
+    "attach": {
+        "contextState": "running",
+        "sampleRate": 48000,
+        "sinkSelection": "supported",
+        "sinkClass": "non_default",
+    },
+    "recentStops": [
+        {
+            "seq": 1,
+            "originator": "user_toggle",
+            "contextState": "running",
+            "sampleRate": 48000,
+            "resumeOutcome": "not_attempted",
+            "lastResumeError": None,
+            "receivedFrames": 857,
+            "validFrames": 857,
+            "decodedFrames": 857,
+            "scheduledFrames": 0,
+            "droppedFrames": 0,
+            "suspendedDrops": 857,
+            "underruns": 0,
+        }
+    ],
+    "stopCount": 1,
+}
+
+
+async def test_runtime_exports_rx_session_record_without_identity() -> None:
+    """The support-report-readable surface: a remote client's attach facts
+    and stop record arrive over the audio_stats uplink and are exported,
+    detached and identity-free, through the real server entry point."""
+    srv = WebServer(None, WebConfig(host="127.0.0.1", port=0))
+    broadcaster = srv._audio_broadcaster
+    queue = asyncio.Queue()
+    broadcaster._clients[id(queue)] = queue
+    broadcaster.record_client_stats(
+        queue,
+        {
+            "rxSession": _RX_SESSION,
+            "deviceId": "private-device",
+            "message": "private-exception",
+        },
+    )
+    broadcaster._client_identity[id(queue)] = "private-device-session"
+    writer = _FakeWriter()
+    await srv._handle_http(writer, "GET", "/api/v1/runtime")  # noqa: SLF001
+    status, data = _response_json(writer)
+    assert status == 200
+    assert data["audioPlayback"]["clientSessions"] == [_RX_SESSION]
+    assert "private" not in json.dumps(data["audioPlayback"])
+    # The export is detached: poisoning the retained record afterwards must
+    # not rewrite what a support report already read, and the boundary
+    # revalidation must drop the poisoned field on the next read.
+    exported = json.dumps(data["audioPlayback"])
+    broadcaster._client_link_quality[id(queue)]["rxSession"]["attach"]["sinkClass"] = (
+        "private-device"
+    )
+    assert json.dumps(data["audioPlayback"]) == exported
+    writer = _FakeWriter()
+    await srv._handle_http(writer, "GET", "/api/v1/runtime")  # noqa: SLF001
+    reread = _response_json(writer)[1]["audioPlayback"]
+    assert reread["clientSessions"] == []
+    assert "private" not in json.dumps(reread)

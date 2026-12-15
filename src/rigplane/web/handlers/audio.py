@@ -141,6 +141,52 @@ _CAPTURE_ERROR_NAMES = frozenset(
     }
 )
 
+# MOR-5732: the ``rxSession`` member of ``audio_stats`` — the client's
+# no-silent-failure record (attach facts + a bounded ring of stop records:
+# who ended RX playback and the counters at that moment). Closed typed
+# fields only, mirroring the frontend's rx-session-diagnostics.ts; anything
+# outside the allowlist (labels, sink ids, free text) drops the whole field.
+_RX_SESSION_KEYS = frozenset({"schemaVersion", "attach", "recentStops", "stopCount"})
+_RX_ATTACH_KEYS = frozenset(
+    {"contextState", "sampleRate", "sinkSelection", "sinkClass"}
+)
+_RX_STOP_COUNTERS = frozenset(
+    {
+        "receivedFrames",
+        "validFrames",
+        "decodedFrames",
+        "scheduledFrames",
+        "droppedFrames",
+        "suspendedDrops",
+        "underruns",
+    }
+)
+_RX_STOP_KEYS = _RX_STOP_COUNTERS | frozenset(
+    {"seq", "originator", "contextState", "sampleRate", "resumeOutcome", "lastResumeError"}
+)
+# The frontend emits the first four; the rest are reserved for other
+# emitters of the same record (e.g. a desktop shell that can see an attach
+# refusal or a data-channel close this web client cannot).
+_RX_STOP_ORIGINATORS = frozenset(
+    {
+        "user_toggle",
+        "route_change",
+        "server_refusal",
+        "page_unload",
+        "attach_refused",
+        "channel_lost",
+        "context_suspended",
+        "player_error",
+    }
+)
+_RX_CONTEXT_STATES = frozenset(
+    {"unavailable", "running", "suspended", "closed", "interrupted", "unknown"}
+)
+_RX_RESUME_OUTCOMES = frozenset({"not_attempted", "pending", "resolved", "rejected"})
+_RX_SINK_SELECTIONS = frozenset({"supported", "unsupported", "unavailable"})
+_RX_SINK_CLASSES = frozenset({"default", "non_default", "unknown"})
+_RX_MAX_RECENT_STOPS = 4
+
 # Consecutive TX frames dropped at the codec/push boundary before the
 # operator's session gets its one-per-transmission toast (MOR-4602). At
 # the nominal browser cadence (~50 frames/s) this is a few hundred
@@ -274,11 +320,91 @@ def audio_candidate_summary(candidate: AudioCandidate) -> AudioCandidateSummaryR
 _CANDIDATES_NOT_LISTED = frozenset({"audio_library_missing", "open_timeout"})
 
 
+def _bounded_sample_rate(value: Any) -> bool:
+    """True when value is a usable sample rate or None (mirrors playback)."""
+    return value is None or (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0 < value <= 384000
+        and math.isfinite(value)
+    )
+
+
+def _bounded_rx_session(message: dict[str, Any]) -> dict[str, Any] | None:
+    """Allowlist-validate the MOR-5732 ``rxSession`` record.
+
+    Returns the detached, validated record, or None when the field is absent
+    (legacy clients) or any value falls outside the closed vocabulary — an
+    invalid record is dropped whole, never partially retained, so no label,
+    sink id or free text can ride it into retained state, the runtime
+    payload or the support-bundle log line.
+    """
+    session = message.get("rxSession")
+    if session is None:
+        return None
+    if not isinstance(session, dict) or set(session) != _RX_SESSION_KEYS:
+        return None
+    if type(session["schemaVersion"]) is not int or session["schemaVersion"] != 1:
+        return None
+    stop_count = session["stopCount"]
+    if type(stop_count) is not int or not 0 <= stop_count <= 0xFFFFFFFF:
+        return None
+    attach = session["attach"]
+    if attach is not None:
+        if not isinstance(attach, dict) or set(attach) != _RX_ATTACH_KEYS:
+            return None
+        if attach["contextState"] not in _RX_CONTEXT_STATES:
+            return None
+        if attach["sinkSelection"] not in _RX_SINK_SELECTIONS:
+            return None
+        if attach["sinkClass"] not in _RX_SINK_CLASSES:
+            return None
+        if not _bounded_sample_rate(attach["sampleRate"]):
+            return None
+    stops = session["recentStops"]
+    if not isinstance(stops, list) or len(stops) > _RX_MAX_RECENT_STOPS:
+        return None
+    bounded_stops: list[dict[str, Any]] = []
+    for stop in stops:
+        if not isinstance(stop, dict) or set(stop) != _RX_STOP_KEYS:
+            return None
+        if type(stop["seq"]) is not int or not 0 <= stop["seq"] <= 0xFFFFFFFF:
+            return None
+        if stop["originator"] not in _RX_STOP_ORIGINATORS:
+            return None
+        if stop["contextState"] not in _RX_CONTEXT_STATES:
+            return None
+        if stop["resumeOutcome"] not in _RX_RESUME_OUTCOMES:
+            return None
+        if not _bounded_sample_rate(stop["sampleRate"]):
+            return None
+        for key in _RX_STOP_COUNTERS:
+            if type(stop[key]) is not int or not 0 <= stop[key] <= 0xFFFFFFFF:
+                return None
+        error = stop["lastResumeError"]
+        if error is not None and (
+            not isinstance(error, str) or error not in _RESUME_ERROR_NAMES
+        ):
+            return None
+        if (stop["resumeOutcome"] == "rejected") != (error is not None):
+            return None
+        bounded_stops.append(dict(stop))
+    return {
+        "schemaVersion": 1,
+        "attach": None if attach is None else dict(attach),
+        "recentStops": bounded_stops,
+        "stopCount": stop_count,
+    }
+
+
 def _bounded_audio_stats(message: dict[str, Any]) -> dict[str, Any]:
     stats: dict[str, Any] = {}
     category = message.get("microphoneCaptureError")
     if isinstance(category, str) and category in _CAPTURE_ERROR_NAMES:
         stats["microphoneCaptureError"] = category
+    session = _bounded_rx_session(message)
+    if session is not None:
+        stats["rxSession"] = session
     # MOR-4740: "frames arrive, playback silent" episode flag. Strict bool
     # only; absence (legacy clients) and any other type are tolerated.
     silent = message.get("rxSilentWhileFed")
@@ -1414,14 +1540,22 @@ class AudioBroadcaster:
         Read synchronously on the server event loop. Revalidate retained data
         at this public boundary; legacy clients have no playback report. These
         counters do not establish freshness or audible speaker output.
+        ``clientSessions`` (MOR-5732) carries each reporting client's
+        no-silent-failure record (attach facts + recent stop records), the
+        same order as ``clients``, sessions without a valid record omitted.
         """
         clients: list[dict[str, Any]] = []
+        sessions: list[dict[str, Any]] = []
         reported = 0
         for client_id in self._clients:
             retained = self._client_link_quality.get(client_id)
             if not isinstance(retained, dict):
                 continue
-            playback = _bounded_audio_stats(retained).get("playback")
+            bounded = _bounded_audio_stats(retained)
+            session = bounded.get("rxSession")
+            if session is not None and len(sessions) < 8:
+                sessions.append(session)
+            playback = bounded.get("playback")
             if playback is None:
                 continue
             reported += 1
@@ -1442,6 +1576,7 @@ class AudioBroadcaster:
             "reportedClients": min(reported, 0xFFFFFFFF),
             "omittedClients": min(max(reported - len(clients), 0), 0xFFFFFFFF),
             "clients": clients,
+            "clientSessions": sessions,
         }
 
     def _adaptive_evaluate(self, client_id: int) -> None:
@@ -2140,6 +2275,10 @@ class AudioHandler:
         # MOR-4740: the "playback silent while fed" diagnostic log fires at
         # most once per session (connection), like the capture category.
         self._rx_silent_logged = False
+        # MOR-5732: per-connection dedupe for the rxSession record — the
+        # attach line logs once, each stop record once by its seq.
+        self._rx_attach_logged = False
+        self._rx_stop_seq_seen = 0
         self._frame_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._done = asyncio.Event()
         # Opus decoder for TX when radio uses PCM codec.
@@ -2378,6 +2517,9 @@ class AudioHandler:
         stats = _bounded_audio_stats(msg)
         if self._rx_active and self._broadcaster is not None:
             self._broadcaster.record_client_stats(self._frame_queue, stats)
+            session = stats.get("rxSession")
+            if session is not None:
+                self._log_rx_session(session)
             category = stats.get("microphoneCaptureError")
             if category is not None and category != self._last_logged_capture_category:
                 # This existing diagnostic log is collected in Support bundles.
@@ -2395,6 +2537,57 @@ class AudioHandler:
                     "browser RX playback silent while frames arrive (rxSilentWhileFed)"
                 )
                 self._rx_silent_logged = True
+
+    def _log_rx_session(self, session: dict[str, Any]) -> None:
+        """Log the MOR-5732 no-silent-failure record into the Core log.
+
+        Same support-bundle path as the capture/silent lines above: the logs
+        contributor collects these INFO lines. Every value was validated by
+        ``_bounded_rx_session`` before retention — closed vocabularies and
+        bounded ints only, never a label, a sink id or free text. The attach
+        line fires once per connection; each stop record fires once, keyed by
+        its per-page ``seq`` (the ring repeats the latest stops on every
+        1.5 s uplink, so dedupe is by seq, not by count).
+        """
+        attach = session.get("attach")
+        if not self._rx_attach_logged and isinstance(attach, dict):
+            logger.info(
+                "browser RX playback attached: context=%s rate=%s sink=%s selection=%s",
+                attach["contextState"],
+                attach["sampleRate"],
+                attach["sinkClass"],
+                attach["sinkSelection"],
+            )
+            self._rx_attach_logged = True
+        stops = session.get("recentStops")
+        if not isinstance(stops, list):
+            return
+        for stop in stops:
+            if not isinstance(stop, dict):
+                continue
+            seq = stop.get("seq")
+            if type(seq) is not int or seq <= self._rx_stop_seq_seen:
+                continue
+            self._rx_stop_seq_seen = seq
+            logger.info(
+                "browser RX audio stopped: seq=%d originator=%s context=%s rate=%s "
+                "received=%d valid=%d decoded=%d scheduled=%d dropped=%d "
+                "suspended=%d underruns=%d resume=%s",
+                seq,
+                stop["originator"],
+                stop["contextState"],
+                stop["sampleRate"],
+                stop["receivedFrames"],
+                stop["validFrames"],
+                stop["decodedFrames"],
+                stop["scheduledFrames"],
+                stop["droppedFrames"],
+                stop["suspendedDrops"],
+                stop["underruns"],
+                stop["lastResumeError"]
+                if stop["resumeOutcome"] == "rejected"
+                else stop["resumeOutcome"],
+            )
 
     async def _abort_tx_start(
         self, previous_facts: BrowserTxAudioFacts | None, was_active: bool

@@ -235,6 +235,23 @@ export class RxPlayer {
     return this._volume;
   }
 
+  /** MOR-5732: closed output-sink facts for the session diagnostics record —
+   *  the setSinkId capability and whether playback targets a non-default
+   *  sink. The sinkId itself is user data (the "must-not-leak" guard in
+   *  rx-player.test.ts) and never leaves the machine. */
+  outputSink(): {
+    selection: 'unavailable' | 'supported' | 'unsupported';
+    sinkClass: 'default' | 'non_default' | 'unknown';
+  } {
+    if (this.ctx === null) return { selection: 'unavailable', sinkClass: 'unknown' };
+    const ctx = this.ctx as AudioContext & { setSinkId?: unknown; sinkId?: unknown };
+    const selection = typeof ctx.setSinkId === 'function' ? 'supported' : 'unsupported';
+    const sinkId = ctx.sinkId;
+    const sinkClass = typeof sinkId !== 'string' ? 'unknown'
+      : sinkId === '' || sinkId === 'default' ? 'default' : 'non_default';
+    return { selection, sinkClass };
+  }
+
   set volume(v: number) {
     this._volume = Math.max(0, Math.min(RX_AF_LEVEL_MAX, v));
     if (this.preGain) this.preGain.gain.value = afLevelToRxGain(this._volume);
