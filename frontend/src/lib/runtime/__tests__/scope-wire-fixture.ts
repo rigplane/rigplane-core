@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ScopeFrame, ScopeLevels } from '../scope-frame';
 import type { ScopeGranted, ScopeSubscribeMessage } from '../scope-view';
+import type { WsIncoming } from '../../types/protocol';
 
 /**
  * MOR-5509 S1: one record of the v2 extension area (design 3.7) — the levels
@@ -188,6 +189,22 @@ export function loadIqScopeReplay(): { replay: IqScopeReplay; buffer: ArrayBuffe
   const bytes = readFileSync(resolve(root, 'zoom-levels.bin'));
   return { replay: JSON.parse(readFileSync(resolve(root, 'zoom-levels.json'), 'utf8')) as IqScopeReplay,
     buffer: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer };
+}
+
+type StateUpdate = Extract<WsIncoming, { type: 'state_update' }>;
+type IqPassbandReplay = {
+  capabilities: Record<string, unknown>;
+  connected: StateUpdate;
+  confirmation: StateUpdate;
+  messages: ScopeGranted[];
+  wireHex: string;
+};
+
+export function loadIqPassbandReplay(): { replay: IqPassbandReplay; buffer: ArrayBuffer } {
+  const path = resolve(process.cwd(), '../tests/fixtures/scope-iq-replay/g7250-passband.json');
+  const replay = JSON.parse(readFileSync(path, 'utf8')) as IqPassbandReplay;
+  const buffer = Uint8Array.from(Buffer.from(replay.wireHex, 'hex')).buffer;
+  return { replay, buffer };
 }
 
 export type AudioScopeGolden = {

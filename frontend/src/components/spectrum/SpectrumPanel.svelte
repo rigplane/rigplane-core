@@ -790,7 +790,7 @@
   let panoramaKeyApplied = $state<string | null>(null);
   let panoramaTargetApplied: number | null = null;
 
-  let panoramaActive = $derived(!audioFft && !isRadioOwnedWindow && spanHz > 0);
+  let panoramaActive = $derived(!audioFft && !isRadioOwnedWindow && !useProducerView && spanHz > 0);
   // MOR-2464 follow-up: the panorama target takes the freshest display-only
   // leg available. (1) The local tuning burst — the accumulator's per-gesture
   // target, paced-unsent steps included — shields the glide from the
@@ -907,7 +907,7 @@
     const follow = followSpanHz;
     const settled = followSettled;
     const requested = requestedView;
-    const fixedCrop = fixed && requested !== null && (explicitView === null
+    const fixedCrop = fixed && !producerView && requested !== null && (explicitView === null
       || requested.startHz !== explicitView.startHz || requested.endHz !== explicitView.endHz);
     const active = (panoramaActive && requested === null) || fixedCrop;
     const burst = active && authority !== null ? getTuningBurstFrequencyHz(authority.receiver) : null;
@@ -956,7 +956,7 @@
           // requested crop inside it) — a leftover CENTER follow width must
           // never replace it, or marker/passband/click math runs against a
           // window that is not the one drawn.
-          const crop = fixedCrop && confirmedHz !== null && confirmedHz !== undefined
+          const crop = producerView ? null : fixedCrop && confirmedHz !== null && confirmedHz !== undefined
             ? panView(requested!, confirmedHz - viewCenterHz(requested!), geometry.view) : requestedView;
           // MOR-4451: the follow view's confirmed leg centres on the
           // radio's CONFIRMED frequency (the spectrum authority), not the
@@ -973,6 +973,7 @@
         const confirmed = scopeView.confirmed;
         const panFrom = (hz: number | null) => hz === null || confirmed.endHz <= confirmed.startHz
           ? null : panView(confirmed, hz - viewCenterHz(confirmed), fixedCrop ? geometry?.view : undefined);
+        if (producerView) scopeView.set('gesture', null);
         scopeView.set('tuningBurst', panFrom(burst));
         scopeView.set('pending', panFrom(pending));
       } finally {
@@ -1718,7 +1719,7 @@
     const changed = dragCandidate !== null || gestureCandidateHz !== null;
     gestureCandidateHz = dragCandidate;
     if (changed && candidate !== null) vfoHandlers.onFreqChange(candidate, capture.authority.receiver, 'drag');
-    if (panoramaActive || (isRadioOwnedWindow && requestedView !== null)) {
+    if (!useProducerView && (panoramaActive || (isRadioOwnedWindow && requestedView !== null))) {
       const base = capture.view ?? untrack(() => scopeView.confirmed);
       scopeView.set('gesture', dragCandidate !== null && base.endHz > base.startHz
         ? panView(base, dragCandidate - (isRadioOwnedWindow ? viewCenterHz(base) : capture.authority.frequencyHz!),
