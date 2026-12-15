@@ -12,21 +12,28 @@ function channel() {
   const states = new Set<(state: string) => void>();
   const sessions = new Set<(session: { state: string; epoch: number }) => void>();
   const messages = new Set<(message: unknown) => void>();
+  const refusals = new Set<(reason: string | null) => void>();
   let state = 'disconnected'; let epoch = 0;
   const port = {
     get state() { return state; }, get sessionEpoch() { return epoch; },
+    // MOR-5728 surface: the refusal policy reports through onKeyedRefusal;
+    // these fakes never own a keyed refusal and count as once-connected.
+    keyedRefusalOwned: false,
+    everOpened: true,
     connect: vi.fn((_url: string) => {}), disconnect: vi.fn(() => { state = 'disconnected'; }),
     sendRaw: vi.fn((_message: Record<string, unknown>) => true),
     onBinary: vi.fn((sink: (buffer: ArrayBuffer) => void) => { binary.add(sink); return () => binary.delete(sink); }),
     onStateChange(sink: (state: string) => void) { states.add(sink); return () => states.delete(sink); },
     onSessionTransition(sink: (session: { state: string; epoch: number }) => void) { sessions.add(sink); return () => sessions.delete(sink); },
     onMessage(sink: (message: unknown) => void) { messages.add(sink); return () => messages.delete(sink); },
+    onKeyedRefusal(sink: (reason: string | null) => void) { refusals.add(sink); return () => refusals.delete(sink); },
     change(next: string) {
       state = next; if (state === 'connected') epoch++;
       states.forEach(sink => sink(state)); sessions.forEach(sink => sink({ state, epoch }));
     },
     receive(buffer: ArrayBuffer) { binary.forEach(sink => sink(buffer)); },
     message(message: unknown) { messages.forEach(sink => sink(message)); },
+    refuse(reason: string | null) { refusals.forEach(sink => sink(reason)); },
   };
   // Keep a getter distinct from the state-transition helper.
   return { port, change: port.change };
@@ -429,5 +436,51 @@ describe('scope attach failures', () => {
     } finally {
       await owner.hardwareScopeDriver.stop(await handle);
     }
+  });
+
+  it('stays silent when the first-ever attach fails (page load before the key exists)', async () => {
+    // MOR-5728: the page opens the spectrum before the controller key
+    // exists, so a first-attempt failure is legitimate and must not raise
+    // the notice; the ordinary retry keeps trying meanwhile.
+    const { handle, notify, owner } = startScope();
+    try {
+      instances[0].simulateClose();
+      expect(notify).not.toHaveBeenCalled();
+      vi.advanceTimersToNextTimer();
+      expect(instances).toHaveLength(2);
+      instances[1].simulateOpen();
+      expect(notify).not.toHaveBeenCalled();
+    } finally {
+      await owner.hardwareScopeDriver.stop(await handle);
+    }
+  });
+
+  it('renders the channel-reported final keyed refusal with the reason or without', async () => {
+    // MOR-5728: after the channel's one re-claim and one retry both failed,
+    // the refusal report carries the station's closed code (or none).
+    const { port } = channel();
+    const notify = vi.fn();
+    const owner = new ScopeController(() => port as unknown as WsChannel, undefined, notify);
+    const handle = await owner.hardwareScopeDriver.start();
+    try {
+      port.refuse('controller_invalid');
+      expect(notify).toHaveBeenCalledExactlyOnceWith(
+        'error',
+        'Spectrum was refused by the station: controller_invalid. Reconnect.',
+        'scopeRefusedByStation',
+        { reason: 'controller_invalid' },
+      );
+      port.refuse(null);
+      expect(notify).toHaveBeenLastCalledWith(
+        'error',
+        'Spectrum was refused by the station: no reason given. Reconnect.',
+        'scopeRefusedNoReason',
+      );
+    } finally {
+      await owner.hardwareScopeDriver.stop(handle);
+    }
+    // A report after the binding retired is stale and renders nothing.
+    port.refuse('controller_invalid');
+    expect(notify).toHaveBeenCalledTimes(2);
   });
 });
