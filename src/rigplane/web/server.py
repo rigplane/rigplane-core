@@ -194,6 +194,7 @@ from .handlers.audio import (  # noqa: TID251
 )
 from .handlers.control import _consume_normalized_level_unit  # noqa: TID251
 from .handlers.rigctl import OpenRigctlChannel, RigctlChannelHandler  # noqa: TID251
+from .handlers.scope import SCOPE_FEATURES, scope_source_caps  # noqa: TID251
 from ..core.host_guard import (  # noqa: TID251
     MISDIRECTED_BODY,
     ORIGIN_FORBIDDEN_BODY,
@@ -5114,7 +5115,11 @@ class WebServer:
         self, profile: "RadioProfile | None"
     ) -> ScopeSourceCapabilities:
         facts = ScopeSourceCapabilities(
-            scopeSources=[], scopeDefaultSourceId=None, span_choices_hz=[]
+            scopeSources=[],
+            scopeDefaultSourceId=None,
+            span_choices_hz=[],
+            scopeFeatures=list(SCOPE_FEATURES),
+            scopeSourceCaps=scope_source_caps(self.scope_hub),
         )
         available = facts["scopeSources"]
         if (

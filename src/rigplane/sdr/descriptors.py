@@ -110,7 +110,6 @@ class SoapyDiscoveryRule:
     preference_key: str
     preference_values: Mapping[str, int]
     required: tuple[str, ...] = ("serial",)
-    dc_blank_hz: int = 1200
 
 
 SOAPY_DISCOVERY_RULES = (

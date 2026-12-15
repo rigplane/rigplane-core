@@ -89,11 +89,8 @@ class IqSourceFacts:
     tuning: IqTuning = "independent"
     center_offset_hz: int = 0
     usable_bandwidth_hz: int | None = None
-    dc_blank_hz: int = 1200
 
     def __post_init__(self) -> None:
-        if type(self.dc_blank_hz) is not int or self.dc_blank_hz < 0:
-            raise ValueError("dc_blank_hz: must be a non-negative integer")
         if self.tuning not in ("independent", "slaved"):
             raise ValueError(f"tuning: unknown IQ source tuning {self.tuning!r}")
         if isinstance(self.center_offset_hz, bool) or not isinstance(

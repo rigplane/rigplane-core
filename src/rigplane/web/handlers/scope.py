@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING
 
 from rigplane.scope.hub import HubSubscription
 from rigplane.scope.models import GrantedSubscription, ScopeTarget
 from rigplane.ws import WS_OP_TEXT
 
 from ..protocol import (  # noqa: TID251
+    ScopeSourceCaps,
     decode_json,
     decode_scope_subscription,
     decode_scope_target,
@@ -28,14 +29,6 @@ if TYPE_CHECKING:
 __all__ = ["SCOPE_FEATURES", "ScopeHandler", "ScopeSourceCaps", "scope_source_caps"]
 logger = logging.getLogger(__name__)
 SCOPE_FEATURES = ("ext",)
-
-
-class ScopeSourceCaps(TypedDict):
-    resolution: Literal["fixed", "view"]
-    spanChoicesHz: list[float]
-    minSpanHz: float | None
-    maxSpanHz: float | None
-    maxFps: float
 
 
 def scope_source_caps(hub: ScopeHub) -> dict[str, ScopeSourceCaps]:
