@@ -239,11 +239,6 @@ Byte 4: 00 → digits 0,0 (100 MHz, 1 GHz)
 - `icomudpcivdata.cpp` — CI-V data flow
 - `icomcommander.cpp` — CI-V command encoding
 
-## Legal Note
+## Attribution
 
-Protocol reverse engineering for interoperability is protected by:
-
-- **EU Directive 2009/24/EC** (Software Directive, Article 6)
-- **US DMCA** interoperability exception (17 U.S.C. § 1201(f))
-
-This library is a clean-room implementation based on protocol understanding, not a derivative of wfview's GPLv3 code.
+RigPlane's Icom LAN support was informed by studying [wfview](https://wfview.org/) and its reverse-engineering work; we credit wfview and its authors.

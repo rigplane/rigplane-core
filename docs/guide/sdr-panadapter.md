@@ -84,7 +84,11 @@ A radio's own LAN IQ can replace a separate SDR: Xiegu UDP carries 48,000 comple
 The public state payload carries a live `sdr` object
 (`state_schema.py: SdrStatusPublic`): `state` (`disabled`, `starting`,
 `streaming`, `reconnecting`, or `error` with the message in `lastError`),
-plus `device`, `sampleRateHz`, `spanHz`, `txFrozen` and `overflowCount`.
+plus `device`, `sampleRateHz`, `spanHz`, `txFrozen`, `overflowCount` and
+`overflowPerMin` (overflows in the last 60 seconds;
+`scope_source.py: IqFftSource.overflow_per_min`). The server always sends
+`overflowPerMin`; frontend receivers treat it as optional for older servers
+(`gen_state_types.py: _REQUIRED_BY_MODEL`).
 
 ## Environment variables
 

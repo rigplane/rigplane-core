@@ -12,5 +12,26 @@
     200000,
     500000,
     1000000
-  ]
+  ],
+  "scopeFeatures": [
+    "ext"
+  ],
+  "scopeSourceCaps": {
+    "radio": {
+      "resolution": "fixed",
+      "spanChoicesHz": [
+        5000,
+        10000,
+        20000,
+        50000,
+        100000,
+        200000,
+        500000,
+        1000000
+      ],
+      "minSpanHz": null,
+      "maxSpanHz": null,
+      "maxFps": 30
+    }
+  }
 }

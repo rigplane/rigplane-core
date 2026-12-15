@@ -111,6 +111,27 @@ mode a follow span gesture drives, span-only.
 """
 
 
+_DEFAULT_MAX_FPS = 30
+
+
+def radio_scope_capabilities(
+    profile: RadioProfile, *, max_fps: float = _DEFAULT_MAX_FPS
+) -> SourceCapabilities:
+    caps = SourceCapabilities(
+        tuple(range(profile.receiver_count)),
+        ("center", "fixed") if profile.scope_fixed_edge_ranges else ("center",),
+        profile.scope_span_view_widths_hz,
+        None,
+        max_fps,
+        "profile fixed edges or center ± span/2"
+        if profile.scope_fixed_edge_ranges
+        else "center ± span/2",
+    )
+    if not caps.span_choices_hz:
+        raise ValueError("radio scope requires profile span presets")
+    return caps
+
+
 class RadioScopeSource:
     kind: Literal["radio"] = "radio"
 
@@ -119,7 +140,7 @@ class RadioScopeSource:
         profile: RadioProfile,
         writer: RadioScopeWriter,
         *,
-        max_fps: float = 30,
+        max_fps: float = _DEFAULT_MAX_FPS,
         on_mode_change: Callable[[int, int], None] | None = None,
     ) -> None:
         self._writer = writer
@@ -132,21 +153,7 @@ class RadioScopeSource:
         self._fixed_step = profile.scope_fixed_edge_step_hz
         self._presets = profile.scope_span_presets_hz
         self._preset_semantics = profile.scope_span_preset_semantics
-        self._caps = SourceCapabilities(
-            tuple(range(profile.receiver_count)),
-            ("center", "fixed") if self._fixed_ranges else ("center",),
-            # MOR-4385: published choices are real VIEW widths (end -
-            # start), so a ±half-width preset appears as twice its
-            # number and the UI steps read like the radio's own table.
-            profile.scope_span_view_widths_hz,
-            None,
-            max_fps,
-            "profile fixed edges or center ± span/2"
-            if self._fixed_ranges
-            else "center ± span/2",
-        )
-        if not self._caps.span_choices_hz:
-            raise ValueError("radio scope requires profile span presets")
+        self._caps = radio_scope_capabilities(profile, max_fps=max_fps)
         self._callbacks: list[Callable[[NativeFrame], None]] = []
         self._active = False
         self._native_widths: dict[int, int] = {}

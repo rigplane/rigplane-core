@@ -75,13 +75,15 @@ from rigplane.commands.command_spec import (
     CommandSpec,
 )
 from rigplane.profiles import (
-    selector_one_is_sub,
+    SELECTED_VFO_READ_FALLBACK_PAIRS,
+    VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
     BandInfo,
-    CwTextSpec,
     ControlDomainSpec,
     ControlLookupPoint,
-    EncodedControlChoice,
     ControlSpec,
+    CwTextSpec,
+    EncodedControlChoice,
+    FilterWidthEncodingByTransport,
     FilterWidthRule,
     FilterWidthSegment,
     FreqRangeInfo,
@@ -91,20 +93,18 @@ from rigplane.profiles import (
     MemoryProfile,
     MeterCalibrationPoint,
     ModeEntry,
-    FilterWidthEncodingByTransport,
     PowerOnByCommand,
     PowerOnByCommandByTransport,
     PowerWriteQuantum,
     RadioProfile,
     RuleSpec,
-    SELECTED_VFO_READ_FALLBACK_PAIRS,
     SelectedVfoReadFallback,
     SpanPresetSemantics,
     TransportCapabilityGaps,
     TxPolicy,
-    VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS,
     VfoReadback,
     VfoReadbackByTransport,
+    selector_one_is_sub,
 )
 
 logger = logging.getLogger(__name__)
@@ -3452,7 +3452,10 @@ _TRANSPORT_GAP_KEYS = frozenset({"lan", "serial", "remote"})
 
 
 def _parse_transport_capability_gaps(
-    filename: str, capabilities_table: dict[str, Any], features: list[str]
+    filename: str,
+    capabilities_table: dict[str, Any],
+    features: list[str],
+    commands: dict[str, CommandSpec],
 ) -> TransportCapabilityGaps:
     """Parse ``[capabilities.transport_gaps]`` (MOR-4437).
 
@@ -3472,7 +3475,39 @@ def _parse_transport_capability_gaps(
         raise RigLoadError(f"{filename}: [capabilities.transport_gaps] must be a table")
     feature_set = set(features)
     parsed: dict[str, frozenset[str]] = {}
+    unapplied: dict[str, dict[str, str]] = {}
     for transport_key, caps in raw.items():
+        if transport_key == "not_applied":
+            if not isinstance(caps, dict):
+                raise RigLoadError(
+                    f"{filename}: transport_gaps.not_applied must be a table"
+                )
+            for transport, entries in caps.items():
+                if transport not in _TRANSPORT_GAP_KEYS or not isinstance(
+                    entries, dict
+                ):
+                    raise RigLoadError(
+                        f"{filename}: transport_gaps.not_applied transport {transport!r} "
+                        "must be lan, serial or remote and contain a table"
+                    )
+                unapplied[transport] = {}
+                for command, reason in entries.items():
+                    if (
+                        not command.startswith("set_")
+                        or command not in commands
+                        or isinstance(commands[command], AbsentCommandSpec)
+                    ):
+                        raise RigLoadError(
+                            f"{filename}: transport_gaps.not_applied unknown write "
+                            f"command {command!r}"
+                        )
+                    if not isinstance(reason, str) or not reason.strip():
+                        raise RigLoadError(
+                            f"{filename}: transport_gaps.not_applied.{transport}.{command} "
+                            "reason must be a non-empty string"
+                        )
+                    unapplied[transport][command] = reason
+            continue
         if transport_key not in _TRANSPORT_GAP_KEYS:
             raise RigLoadError(
                 f"{filename}: [capabilities.transport_gaps] key "
@@ -3495,6 +3530,7 @@ def _parse_transport_capability_gaps(
         lan=parsed.get("lan", frozenset()),
         serial=parsed.get("serial", frozenset()),
         remote=parsed.get("remote", frozenset()),
+        not_applied=unapplied,
     )
 
 
@@ -3635,9 +3671,6 @@ def load_rig(path: Path) -> RigConfig:
             f"{filename}: [capabilities].rf_sql_control_model must be one of "
             f"{sorted(VALID_RF_SQL_CONTROL_MODELS)}, got {rf_sql_control_model!r}"
         )
-    transport_capability_gaps = _parse_transport_capability_gaps(
-        filename, data["capabilities"], features
-    )
     ctcss_tones_centihz = _resolve_ctcss_table(path, data, features)
 
     # Validate [validation].write_only_controls — each entry must be a declared
@@ -3881,6 +3914,9 @@ def load_rig(path: Path) -> RigConfig:
         # Apply overrides
         for key, value in overrides.items():
             commands[key] = _parse_command_value(filename, key, value)
+    transport_capability_gaps = _parse_transport_capability_gaps(
+        filename, data["capabilities"], features, commands
+    )
     # The FT answer/write map and its commands come as a pair, either way:
     # a command without the map has no declared meaning, and a map with no
     # command has no caller.

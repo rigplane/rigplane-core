@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from rigplane.scope.stats import ScopePipelineStats
+
 
 @runtime_checkable
 class DiagnosticContributor(Protocol):
@@ -47,3 +49,4 @@ class BundleContext:
     contact_callsign: str | None
     submission_id: str
     generated_at_unix: int
+    scope_pipeline: ScopePipelineStats | None = None

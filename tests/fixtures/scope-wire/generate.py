@@ -1,11 +1,18 @@
 """Regenerate the language-neutral fixtures with the production encoder."""
 
 import json
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 
-from rigplane.scope.models import ScopeWireFrame
-from rigplane.web.protocol import encode_scope_frame_v2
+from rigplane.scope.models import ScopeLevels, ScopeWireFrame
+from rigplane.web.protocol import (
+    ScopeEnableRequest,
+    ScopeEnableResult,
+    encode_scope_enable,
+    encode_scope_enable_result,
+    encode_scope_frame_v2,
+)
+from rigplane_testkit.scope_golden import scope_golden_document
 
 
 def fixtures() -> dict[str, ScopeWireFrame]:
@@ -39,6 +46,14 @@ def fixtures() -> dict[str, ScopeWireFrame]:
         "iq_fft": replace(
             base, source="iq_fft", source_id="iq:main", receiver=None, sent_at_ms=None
         ),
+        "iq_fft_levels": replace(
+            base,
+            source="iq_fft",
+            source_id="iq:main",
+            receiver=None,
+            sent_at_ms=None,
+            levels=ScopeLevels(255, -120.0, 0.5),
+        ),
         "out_of_range": replace(
             base,
             out_of_range=True,
@@ -57,11 +72,31 @@ def fixtures() -> dict[str, ScopeWireFrame]:
     }
 
 
+def enable_documents() -> dict[str, object]:
+    return {
+        "request": json.loads(encode_scope_enable(ScopeEnableRequest())),
+        "result": json.loads(
+            encode_scope_enable_result(ScopeEnableResult(False, False, True))
+        ),
+        "scope_off": json.loads(
+            encode_scope_enable_result(ScopeEnableResult(False, True, True))
+        ),
+        "output_off": json.loads(
+            encode_scope_enable_result(ScopeEnableResult(True, False, True))
+        ),
+        "already_on": json.loads(
+            encode_scope_enable_result(ScopeEnableResult(True, True, False))
+        ),
+    }
+
+
 def generate(destination: Path) -> None:
+    destination.joinpath("enable-control.json").write_text(
+        json.dumps(enable_documents(), separators=(",", ":")) + "\n"
+    )
     for name, frame in fixtures().items():
         destination.joinpath(name + ".bin").write_bytes(encode_scope_frame_v2(frame))
-        fields = asdict(frame)
-        fields["pixels"] = list(frame.pixels) if frame.pixels is not None else None
+        fields = scope_golden_document(frame)
         # One line per sidecar: pixels stay a JSON array (same contract),
         # just without the one-number-per-line pretty printing.
         destination.joinpath(name + ".json").write_text(

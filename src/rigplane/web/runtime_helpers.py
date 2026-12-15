@@ -227,6 +227,7 @@ _HEALTH_PUBLIC_PATHS = {
     "since_ms": "radioHealth.sinceMs",
     "last_error": "radioHealth.lastError",
     "scope_hidden": "radioHealth.scopeHidden",
+    "scope_hidden_cause": "radioHealth.scopeHiddenCause",
 }
 # Public ``scopeControls.<suffix>`` leaves the toolbar/LCD gate on, mapped to
 # their backend scope-control field name. The whole group is unobserved until

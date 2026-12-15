@@ -14,6 +14,16 @@ WEB_API_CONTRACT_VERSION: Final[int] = 1
 AudioRetryRefusalReason = Literal["unsupported", "not_applicable"]
 
 
+class UnappliedWritesCapability(TypedDict, total=False):
+    """Optional transport-specific write failures in the capabilities body.
+
+    Keys are command names and values explain why their writes do not apply.
+    Omission does not establish that other writes work.
+    """
+
+    unappliedWrites: dict[str, str]
+
+
 class AudioRetryResult(TypedDict):
     """Result of the structured ``audio_retry`` command."""
 
@@ -83,6 +93,40 @@ class CivIngressPayload(TypedDict):
     lost: int
     late: int
     reanchored: int
+
+
+class ScopeSourceStatsPayload(TypedDict):
+    samples_per_second: float | None
+    read_gap_max_s: float | None
+    overflow_events: int
+    time_to_first_sample_s: float | None
+
+
+class ScopeEnginePlanPayload(TypedDict):
+    path: str
+    fft_size: int
+
+
+class ScopeEngineStatsPayload(TypedDict):
+    ring_fill: int
+    ring_capacity: int
+    dropped_blocks: int
+    tick_p50_s: float | None
+    tick_p95_s: float | None
+    tick_max_s: float | None
+    late_ticks: int
+    frames_rendered: int
+    active_plans: list[ScopeEnginePlanPayload]
+
+
+class ScopePipelinePayload(TypedDict):
+    source: ScopeSourceStatsPayload | None
+    engine: ScopeEngineStatsPayload | None
+    event_loop_lag_max_s: float | None
+
+
+class RuntimeMeasurementsPayload(TypedDict):
+    scopePipeline: NotRequired[ScopePipelinePayload | None]
 
 
 class ConnectionIdentityRecord(TypedDict):
@@ -466,7 +510,8 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "lastError",
             # MOR-4205: ``CivIngressPayload`` or null.
             "civIngress",
-        )
+        ),
+        "optional": ("scopePipeline",),
     },
     "/api/v1/station": {
         "required": (
@@ -510,7 +555,7 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
         # MOR-3694: the profile's declared `[scope]` REF range, snake_case
         # as in the profile. Present only when the active profile declares
         # it; clients fail closed (disable REF stepping) without it.
-        "optional": ("ref_min_db", "ref_max_db", "ref_step_db"),
+        "optional": ("ref_min_db", "ref_max_db", "ref_step_db", "unappliedWrites"),
     },
     "/api/v1/managed-transmit": {
         "required": (

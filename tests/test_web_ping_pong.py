@@ -79,9 +79,72 @@ async def test_scope_channel_other_control_message_unanswered(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     ws = _scope_ws(json.dumps({"type": "bogus"}))
-    with caplog.at_level(logging.DEBUG, logger="rigplane.web.handlers.scope"):
+    kinds = ["bogus", "bogus", "future", "future"]
+    ws.recv.side_effect = [
+        (WS_OP_TEXT, json.dumps({"type": kind}).encode("utf-8")) for kind in kinds
+    ] + [EOFError()]
+    with caplog.at_level(logging.INFO, logger="rigplane.web.handlers.scope"):
         await ScopeHandler(ws).run()  # type: ignore[arg-type]
     ws.send_text.assert_not_awaited()
+    assert [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == "rigplane.web.handlers.scope"
+    ] == [
+        (logging.INFO, f"scope control type {kind!r} not supported; ignoring")
+        for kind in ("bogus", "future")
+    ]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"type": ["unknown"]},
+        {"type": {}},
+        {},
+        {"type": None},
+        {"type": 42},
+        {"type": 1.5},
+        {"type": True},
+    ],
+)
+async def test_scope_invalid_control_type_gets_error_without_unsupported_log(
+    message: dict[str, object], caplog: pytest.LogCaptureFixture
+) -> None:
+    ws = _scope_ws(json.dumps(message))
+    with caplog.at_level(logging.INFO, logger="rigplane.web.handlers.scope"):
+        await ScopeHandler(ws).run()  # type: ignore[arg-type]
+    assert _sent_json(ws.send_text) == [
+        {"type": "error", "message": "missing or invalid scope control type"}
+    ]
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == "rigplane.web.handlers.scope"
+        and "not supported" in record.getMessage()
+    ]
+
+
+async def test_scope_unknown_control_type_logged_once_per_connection(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.INFO, logger="rigplane.web.handlers.scope"):
+        for _ in range(2):
+            ws = _scope_ws(json.dumps({"type": "bogus"}))
+            ws.recv.side_effect = [
+                (WS_OP_TEXT, json.dumps({"type": kind}).encode("utf-8"))
+                for kind in ("bogus", "bogus", "future", "future")
+            ] + [EOFError()]
+            await ScopeHandler(ws).run()  # type: ignore[arg-type]
+            ws.send_text.assert_not_awaited()
+    assert [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == "rigplane.web.handlers.scope"
+    ] == [
+        (logging.INFO, f"scope control type {kind!r} not supported; ignoring")
+        for kind in ("bogus", "future")
+    ] * 2
 
 
 @pytest.mark.parametrize("text", ["not json", "[1]", '"x"'])

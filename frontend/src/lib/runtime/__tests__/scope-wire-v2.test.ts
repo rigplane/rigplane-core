@@ -1,19 +1,56 @@
-import { loadScopeControlGolden, loadScopeWireGolden, scopeWireGoldenNames as names } from './scope-wire-fixture';
+import { loadScopeControlGolden, loadScopeEnableGolden, loadScopeWireGolden, scopeWireGoldenNames as names } from './scope-wire-fixture';
 import { describe, expect, it } from 'vitest';
 import { ingressScopeFrame, parseCurrentScopeFrame, parseScopeGranted } from '../adapters/scope-adapter';
+import { encodeScopeEnable, encodeScopeEnableResult, parseScopeEnable, parseScopeEnableResult } from '../scope-view';
+
+describe('shared enable control documents (MOR-5640)', () => {
+  const golden = loadScopeEnableGolden();
+  it('pins the request serialization and ignores newer peer fields', () => {
+    const request = parseScopeEnable({ ...golden.request, future: 1 });
+    expect(request).toEqual(golden.request);
+    expect(JSON.stringify(encodeScopeEnable(request!))).toBe(JSON.stringify(golden.request));
+  });
+  it.each(['result', 'scope_off', 'output_off', 'already_on'])('pins %s serialization and ignores newer peer fields', name => {
+    const result = parseScopeEnableResult({ ...golden[name], future: 1 });
+    expect(result).toEqual(golden[name]);
+    expect(JSON.stringify(encodeScopeEnableResult(result!))).toBe(JSON.stringify(golden[name]));
+  });
+  it.each([null, [], 'enable', {}, { type: 'enable_result' }, { type: true }])('rejects malformed request %o', document => {
+    expect(parseScopeEnable(document)).toBeNull();
+  });
+  it.each(['type', 'scopeOn', 'outputOn', 'enabled'])('rejects a result missing %s', field => {
+    const document = { ...golden.result };
+    delete document[field];
+    expect(parseScopeEnableResult(document)).toBeNull();
+  });
+  it.each(['scopeOn', 'outputOn', 'enabled'])('rejects non-boolean %s', field => {
+    for (const value of [null, 0, 1, 'false', [], {}]) {
+      expect(parseScopeEnableResult({ ...golden.result, [field]: value })).toBeNull();
+    }
+  });
+});
 
 const load = (name: string) => loadScopeWireGolden(name).buffer;
 const context = { source: 'radio' as const, sourceId: 'ignored-control-hint', epoch: 900, mode: 3 };
+const legacyNames = names.filter(name => name !== 'iq_fft_levels.bin');
 
 describe('shared Python v2 scope wire fixtures', () => {
   it('exposes the wire decoders from the pure frame contract', async () => {
     expect(await import('../scope-frame')).toMatchObject({ parseCurrentScopeFrame, parseScopeGranted });
   });
   it('discovers every binary fixture with its sidecar', () => {
-    expect(names).toHaveLength(8);
+    expect(names).toHaveLength(9);
+    expect(names).toContain('iq_fft_levels.bin');
+    expect(legacyNames).toHaveLength(8);
     for (const name of names) expect(() => loadScopeWireGolden(name)).not.toThrow();
   });
-  it.each(names)('decodes %s with wire identity and zero pixel copies', name => {
+  it('rejects iq_fft_levels with an unknown flag until S1-front flips this to extension decoding', () => {
+    const buffer = load('iq_fft_levels.bin');
+    expect(new DataView(buffer).getUint8(2)).toBe(0x0a);
+    expect(parseCurrentScopeFrame(buffer, context)).toEqual({ ok: false, reason: 'flags' });
+    expect(ingressScopeFrame(buffer, context)).toEqual({ ok: false, reason: 'flags' });
+  });
+  it.each(legacyNames)('decodes %s with wire identity and zero pixel copies', name => {
     const expected = loadScopeWireGolden(name).expected;
     const buffer = load(name);
     const result = ingressScopeFrame(buffer, context);

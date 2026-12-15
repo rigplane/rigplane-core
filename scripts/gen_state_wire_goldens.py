@@ -4,7 +4,7 @@
 For every profile in ``rigs/*.toml``, a ``WebServer`` built with no radio and
 ``WebConfig(radio_model=<model>)`` produces:
 
-- ``capabilities``: the body ``WebServer._serve_capabilities`` writes;
+- ``capabilities``: the body of ``GET /api/v1/capabilities``;
 - ``allUnobserved``: ``WebServer.build_state_update_envelope(force_full=True)``
   over an empty StateStore;
 - ``allObserved``: the same call after every field path the profile's
@@ -184,19 +184,6 @@ _INT_BY_NAME = {"filter_width": 2400, "receiver": 0}
 _BOOL_BY_NAME = {"ptt": False, "filter_width_radio_default": False}
 
 
-class _CaptureWriter:
-    """The two ``StreamWriter`` methods ``_send_response`` calls."""
-
-    def __init__(self) -> None:
-        self.buffer = bytearray()
-
-    def write(self, data: bytes) -> None:
-        self.buffer.extend(data)
-
-    async def drain(self) -> None:
-        return None
-
-
 def _golden_value(path: FieldPath, value_type: str, profile: RadioProfile) -> object:
     """The observed value for one declared field path.
 
@@ -323,9 +310,24 @@ def _capabilities(server: WebServer) -> dict[str, Any]:
 
 
 async def _capture_capabilities(server: WebServer) -> dict[str, Any]:
-    writer = _CaptureWriter()
-    await server._serve_capabilities(cast("asyncio.StreamWriter", writer))
-    head, _, body = bytes(writer.buffer).partition(b"\r\n\r\n")
+    listener = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
+    try:
+        host, port = listener.sockets[0].getsockname()[:2]
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            writer.write(
+                b"GET /api/v1/capabilities HTTP/1.1\r\n"
+                b"Host: localhost\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), timeout=5.0)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        listener.close()
+        await listener.wait_closed()
+    head, _, body = response.partition(b"\r\n\r\n")
     status_line = head.split(b"\r\n", 1)[0]
     if status_line != b"HTTP/1.1 200 OK":
         raise RuntimeError(f"capabilities request failed: {status_line!r}")
@@ -496,7 +498,7 @@ def _build_slotted_ab_bands_goldens(model: str) -> dict[str, Any]:
 # boundary with the shared frame builders, and each frame lands through
 # the radio's real CI-V receive path (``_update_state_cache_from_frame``,
 # the same handler the polled-squelch cases use), so the store
-# observations, the capabilities body (``_serve_capabilities``) and the
+# observations, the capabilities body (``GET /api/v1/capabilities``) and the
 # full envelope (``build_state_update_envelope``) are the server's own.
 # After the MOR-5291 revert, the selected frequency and mode come from
 # 0x03 and 0x04. The fixture uses 1 825 000 Hz and USB FIL2; the
@@ -700,9 +702,23 @@ async def _build_mic_gain_goldens(config: WebConfig) -> dict[str, Any]:
 
 
 async def _capture_http_state_envelope(server: WebServer) -> dict[str, Any]:
-    writer = _CaptureWriter()
-    await server._serve_state(cast("asyncio.StreamWriter", writer))
-    head, _, body = bytes(writer.buffer).partition(b"\r\n\r\n")
+    listener = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
+    try:
+        host, port = listener.sockets[0].getsockname()[:2]
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            writer.write(
+                b"GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(), timeout=5.0)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        listener.close()
+        await listener.wait_closed()
+    head, _, body = raw.partition(b"\r\n\r\n")
     if head.split(b"\r\n", 1)[0] != b"HTTP/1.1 200 OK":
         raise RuntimeError(f"state request failed: {head!r}")
     response = json.loads(body)
