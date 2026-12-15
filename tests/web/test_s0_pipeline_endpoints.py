@@ -8,6 +8,7 @@ import json
 import queue
 import threading
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -189,8 +190,8 @@ async def test_http_ws_status_bounds_unactivated_start_loss_backoff_and_recovery
 async def test_scope_measurements_reach_state_runtime_and_downloaded_support_zip(
     virtual_clock, monkeypatch, tmp_path
 ):
-    virtual_clock.scope_to(monkeypatch, fake)
-    virtual_clock.scope_to(monkeypatch, iq_scope)
+    monkeypatch.setattr(fake, "time", SimpleNamespace(monotonic=virtual_clock))
+    monkeypatch.setattr(iq_scope, "time", SimpleNamespace(monotonic=virtual_clock))
     virtual_clock.scope_to(monkeypatch, scope_source)
     _stub_dirs(monkeypatch, tmp_path)
     provider = FakeIqSource(sample_rate_hz=48_000)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import aiohttp
 
@@ -51,8 +53,8 @@ def test_sequence_gaps_are_expected_and_uint32_wrap_is_forward() -> None:
 async def test_bench_consumes_real_runtime_document_with_producer_parser(
     older_server, virtual_clock, monkeypatch
 ):
-    virtual_clock.scope_to(monkeypatch, fake)
-    virtual_clock.scope_to(monkeypatch, iq_scope)
+    monkeypatch.setattr(fake, "time", SimpleNamespace(monotonic=virtual_clock))
+    monkeypatch.setattr(iq_scope, "time", SimpleNamespace(monotonic=virtual_clock))
     provider = FakeIqSource(center_freq_hz=14_100_000)
     source = IqFftSource(provider, start_worker=False)
     server = WebServer(None)

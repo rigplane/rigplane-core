@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -189,7 +190,7 @@ async def test_optional_instrumentation_reads_declared_provider_contract(
         stream_activated_at: float | None = None
         startup_high_water_s = 25.0
 
-    virtual_clock.scope_to(monkeypatch, fake)
+    monkeypatch.setattr(fake, "time", SimpleNamespace(monotonic=virtual_clock))
     provider = Instrumented(center_freq_hz=14_100_000)
     assert isinstance(provider, IqStartupTiming)
     assert isinstance(provider, IqSourceStats)
@@ -216,19 +217,30 @@ async def test_optional_instrumentation_reads_declared_provider_contract(
 async def test_stop_cleans_up_when_synchronous_revocation_raises(
     error, virtual_clock
 ) -> None:
+    failure = error() if error is asyncio.CancelledError else error("revocation failed")
+
     class FailingGuard(FakeIqSource):
         def set_start_allowed_until(self, deadline_s: float | None) -> None:
-            raise error("revocation failed")
+            raise failure
 
     provider = FailingGuard()
     source = IqFftSource(provider, start_worker=False)
     await source.start()
     producer = source.producer
-    with pytest.raises(error, match="revocation failed"):
+    provider.on_retune(lambda _event: None)
+    match = None if error is asyncio.CancelledError else "revocation failed"
+    with pytest.raises(error, match=match) as raised:
         await source.stop()
+    assert type(raised.value) is error
+    assert raised.value.args == failure.args
+    if error is RuntimeError:
+        assert raised.value is failure
     assert not provider.is_open
     assert provider._callback is None
+    assert provider._retune_callback is None
+    assert producer._callback is None
     assert producer._closed
+    assert not source._close_pending
     assert source._close_task is None
 
 
