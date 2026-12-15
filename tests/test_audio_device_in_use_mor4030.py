@@ -22,6 +22,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import threading
+from contextlib import nullcontext
 
 import pytest
 from test_audio_backend_capture_mode_mor4030 import (
@@ -43,6 +44,7 @@ from rigplane.audio.usb_driver import (
     UsbAudioDriver,
     audio_start_failure_reason,
 )
+from rigplane.profiles import get_radio_profile
 
 _BACKEND_LOGGER = "rigplane.audio.backend"
 
@@ -225,13 +227,67 @@ async def test_invalid_device_for_a_device_without_channels_stays_old():
     "capture_mode,device",
     [("shared", WASAPI_DEVICE), ("shared", MME_DEVICE), (EXCLUSIVE, MME_DEVICE)],
 )
-async def test_plain_open_failures_are_unchanged(capture_mode, device):
-    # The same real error on a plain open is not a holder: no exclusive open
-    # was refused first.
+async def test_plain_open_failures_are_unchanged(monkeypatch, capture_mode, device):
+    monkeypatch.setattr("rigplane.audio.backend.sys.platform", "darwin")
     sd = FakeSd(shared_error=_real_refusal(), refuse_shared=True)
     with pytest.raises(FakePortAudioError) as raised:
         await _start(_backend(sd, capture_mode), "rx", device)
     assert not isinstance(raised.value, AudioDeviceBusyError)
+
+
+@pytest.fixture
+def no_windows_com(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "rigplane.audio.backend._WindowsMtaLease.acquire", lambda _self: None
+    )
+    monkeypatch.setattr(
+        "rigplane.audio.backend._WindowsMtaLease.release", lambda _self: None
+    )
+    monkeypatch.setattr("rigplane.audio.usb_driver._portaudio_worker_com", nullcontext)
+
+
+@pytest.mark.parametrize("model", ["IC-7300", "IC-7610"])
+@pytest.mark.parametrize("holder", [r"C:\Apps\wsjtx.exe", None])
+@pytest.mark.parametrize("refuse_at", ["open", "start"])
+async def test_windows_shared_capture_busy_through_driver(
+    monkeypatch, no_windows_com, model, holder, refuse_at
+):
+    monkeypatch.setattr("rigplane.audio.backend.sys.platform", "win32")
+    sd = FakeSd(shared_error=_real_refusal(), refuse_shared=True, refuse_at=refuse_at)
+    portaudio = _backend(sd, "shared")
+    portaudio._capture_policy.holder_lookup = lambda _name: holder
+    backend = _backend_whose_rx_open_is_busy()
+    backend.block_rx_open = None
+    backend.open_rx = portaudio.open_rx  # type: ignore[method-assign,assignment]
+    driver = UsbAudioDriver(
+        backend=backend, usb_identity=get_radio_profile(model).usb_identity
+    )
+    with pytest.raises(AudioDeviceBusyError) as raised:
+        await driver.start_rx(lambda _frame: None)
+    assert audio_start_failure_reason(raised.value) == "device_in_use"
+    assert raised.value.holder == ("wsjtx.exe" if holder else None)
+    assert len(sd.opened) == 1
+
+
+@pytest.mark.parametrize("direction", ["rx", "tx"])
+@pytest.mark.parametrize("error", [ACCESS_DENIED, OSError("other failure")])
+async def test_windows_shared_other_errors_are_unchanged(
+    monkeypatch, no_windows_com, direction, error
+):
+    monkeypatch.setattr("rigplane.audio.backend.sys.platform", "win32")
+    sd = FakeSd(shared_error=error, refuse_shared=True)
+    with pytest.raises(type(error)) as raised:
+        await _start(_backend(sd, "shared"), direction)
+    assert raised.value is error
+
+
+async def test_windows_shared_tx_busy_is_unchanged(monkeypatch, no_windows_com):
+    monkeypatch.setattr("rigplane.audio.backend.sys.platform", "win32")
+    error = _real_refusal()
+    sd = FakeSd(shared_error=error, refuse_shared=True)
+    with pytest.raises(FakePortAudioError) as raised:
+        await _start(_backend(sd, "shared"), "tx")
+    assert raised.value is error
 
 
 async def test_the_in_use_refusal_logs_one_fallback_line_per_device(caplog):

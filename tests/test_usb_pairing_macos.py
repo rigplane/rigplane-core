@@ -662,10 +662,15 @@ def test_synthetic_refusals_keep_typed_candidates(shape, reason):
     result = pair(snapshot, MAC_PORT, None)
     assert isinstance(result, PairRefused)
     assert result.reason == reason
-    assert {(c.portaudio_index, c.direction) for c in result.candidates} == {
+    candidates = {(c.portaudio_index, c.direction) for c in result.candidates}
+    expected = {
         (2, "capture"),
         (1, "render"),
     }
+    if reason in {"no_codec", "containment_unproven"}:
+        assert expected < candidates
+    else:
+        assert candidates == expected
 
 
 @pytest.mark.parametrize("part", ["usb", "serial", "coreaudio", "coreaudio:42:uid"])

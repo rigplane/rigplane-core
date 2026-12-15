@@ -9,6 +9,8 @@ import struct
 from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
+from itertools import combinations, pairwise
+from statistics import median
 from typing import Callable
 
 from rigplane.core.transport import IcomTransport
@@ -354,6 +356,15 @@ _RX_CALM_WINDOW = 30.0
 _RX_DECAY_RATE = 0.020
 _RX_MAX_DATAGRAMS = 192
 _RX_MAX_PAYLOAD_BYTES = 256 * 1024
+# Track minima in 125 ms nominal media windows and retain up to 32.
+_RX_CADENCE_WINDOW = 0.125
+_RX_CADENCE_MAX_SAMPLES = 32
+# The legacy fast path requires three consecutive rises of at least 11 ms.
+_RX_CADENCE_SAMPLES = 4
+_RX_CADENCE_MIN_RISE = 0.011
+# The slow path requires both 4 ms/s of phase growth and 40 ms across the span.
+_RX_CADENCE_MIN_SLOPE = 0.004
+_RX_CADENCE_MIN_DRIFT = 0.040
 _CLOCK_EPSILON = 1e-7
 
 _PCM_FRAME_BYTES = {
@@ -364,6 +375,14 @@ _PCM_FRAME_BYTES = {
     AudioCodec.PCM_1CH_16BIT: 2,
     AudioCodec.PCM_2CH_16BIT: 4,
 }
+
+
+def _cadence_slope(samples: list[tuple[float, float]]) -> float:
+    """Estimate phase growth using the Theil–Sen slope of the window minima."""
+    return median(
+        (phase_j - phase_i) / (at_j - at_i)
+        for (at_i, phase_i), (at_j, phase_j) in combinations(samples, 2)
+    )
 
 
 def _opus_timing(data: bytes) -> tuple[float, bytes]:
@@ -391,11 +410,12 @@ def _opus_timing(data: bytes) -> tuple[float, bytes]:
 class _RxDatagram:
     packet: AudioPacket
     duration: float
-    opus_plc: bytes = b""
+    opus_plc: bytes
+    reordered: bool
 
 
 class _RxPlayoutBuffer:
-    """One sample-clock timeline with monotonic arrival and playout deadlines."""
+    """Pace RX media and estimate jitter from monotonic packet arrivals."""
 
     def __init__(
         self, codec: AudioCodec, sample_rate: int, clock: Callable[[], float]
@@ -426,8 +446,8 @@ class _RxPlayoutBuffer:
         self._missed: dict[int, float] = {}
         # The newest number the radio has sent (unwrapped like ``_next_seq``).
         self._newest: int | None = None
-        # Playout time inserted while waiting for numbers the radio had not
-        # sent yet (MOR-5193): the source is this far behind the timeline.
+        # Source timing added to nominal media time, including silence holds
+        # for numbers the radio has not sent yet (MOR-5193).
         self._lag = 0.0
         # ``(deadline, lag)`` when the wait for an unsent number began; stays
         # set while the stream is behind the playout clock, ``None`` once a
@@ -438,6 +458,14 @@ class _RxPlayoutBuffer:
         # then holds under silence until ingress reaches it.
         self._behind = False
         self._resuming = False
+        self._cadence_samples: deque[tuple[float, float]] = deque(
+            maxlen=_RX_CADENCE_MAX_SAMPLES
+        )
+        self._cadence_low: tuple[float, float] | None = None
+        self._cadence_until = 0.0
+        # Extra elapsed source time per second of nominal media.
+        self._source_rate_deficit = 0.0
+        self._paced_source = False
         # Descending maxima, quantized to milliseconds to bound metadata.
         self._peaks: deque[tuple[float, int]] = deque()
         self._last_excursion = float("-inf")
@@ -465,7 +493,17 @@ class _RxPlayoutBuffer:
             return None
         return self._media_at + self.delay
 
-    def _observe(self, now: float, excursion: float) -> None:
+    def _observe(
+        self, now: float, excursion: float, *, reordered_duration: float | None = None
+    ) -> None:
+        if (
+            self._paced_source
+            and reordered_duration is not None
+            and excursion <= _RX_MIN_DELAY
+        ):
+            # The floor covers this reorder. Allow one fragment for phase
+            # error in the paced source clock.
+            excursion -= max(0.0, _RX_HEADROOM - reordered_duration)
         ms = round(min(excursion, _RX_MAX_DELAY - _RX_HEADROOM) * 1000)
         if ms + round(_RX_HEADROOM * 1000) <= round(_RX_MIN_DELAY * 1000):
             return
@@ -485,6 +523,83 @@ class _RxPlayoutBuffer:
     def _decay_budget(self, now: float) -> float:
         calm_since = max(self._last_excursion + _RX_CALM_WINDOW, self._decay_at)
         return max(0.0, now - calm_since) * _RX_DECAY_RATE
+
+    def _source_time(self) -> float:
+        if not self._paced_source or len(self._cadence_samples) < _RX_CADENCE_SAMPLES:
+            return self._media_at
+        media_at = self._media_at - self._lag
+        anchor, phase = self._cadence_samples[-1]
+        # During a loss burst, stop extrapolating beyond the next window.
+        elapsed = min(media_at - anchor, 2 * _RX_CADENCE_WINDOW)
+        return media_at + phase + elapsed * self._source_rate_deficit
+
+    def _track_cadence(self, now: float, arrival: float) -> None:
+        media_at = self._media_at - self._lag
+        phase = arrival - media_at
+        low = self._cadence_low
+        if low is None:
+            self._cadence_low = (media_at, phase)
+            self._cadence_until = media_at + _RX_CADENCE_WINDOW
+            return
+        if media_at < self._cadence_until:
+            if phase < low[1]:
+                self._cadence_low = (media_at, phase)
+            return
+
+        self._cadence_low = (media_at, phase)
+        self._cadence_until = media_at + _RX_CADENCE_WINDOW
+        samples = self._cadence_samples
+        samples.append(low)
+        count = len(samples)
+        if count < _RX_CADENCE_SAMPLES:
+            return
+        fast_path = count < 2 * _RX_CADENCE_SAMPLES
+        minima = list(samples)
+        first_index = -_RX_CADENCE_SAMPLES if fast_path else 0
+        first_at, first_phase = minima[first_index]
+        last_at, last_phase = minima[-1]
+        span = last_at - first_at
+        slope = (
+            (last_phase - first_phase) / span if fast_path else _cadence_slope(minima)
+        )
+        self._source_rate_deficit = max(0.0, slope)
+        if self._paced_source:
+            return
+        if fast_path:
+            phases = [phase for _, phase in minima[-_RX_CADENCE_SAMPLES:]]
+            if any(
+                after - before < _RX_CADENCE_MIN_RISE
+                for before, after in zip(phases, phases[1:])
+            ):
+                return
+        else:
+            if slope < _RX_CADENCE_MIN_SLOPE or slope * span < _RX_CADENCE_MIN_DRIFT:
+                return
+            midpoint = count // 2
+            if (
+                _cadence_slope(minima[:midpoint]) < slope / 2
+                or _cadence_slope(minima[midpoint:]) < slope / 2
+            ):
+                return
+            # A ramp rises in most windows, while latency steps leave flat minima.
+            increments = (
+                after - before for (_, before), (_, after) in pairwise(minima)
+            )
+            if median(increments) < 0.5 * slope * _RX_CADENCE_WINDOW:
+                return
+        self._paced_source = True
+        # The peaks measured on the nominal clock included the drift. Move
+        # that part of the startup delay into the source offset, keeping the
+        # next playout deadline fixed.
+        reclassified = min(
+            self.delay - _RX_MIN_DELAY, max(0.0, self._source_time() - self._media_at)
+        )
+        self.delay -= reclassified
+        self._media_at += reclassified
+        self._lag += reclassified
+        self._peaks.clear()
+        self._last_excursion = float("-inf")
+        self._decay_at = now
 
     def _guess_duration(self, seq: int) -> float:
         if self._fragment_pattern:
@@ -514,15 +629,15 @@ class _RxPlayoutBuffer:
 
     def push(self, packet: AudioPacket, now: float) -> None:
         size = len(packet.data)
+        plc = b""
         if self._frame_bytes:
             if size % self._frame_bytes:
                 return
-            datagram = _RxDatagram(packet, size / self._bytes_per_second)
+            duration = size / self._bytes_per_second
         else:
             duration, plc = _opus_timing(packet.data)
             if not duration:
                 return
-            datagram = _RxDatagram(packet, duration, plc)
 
         if self._next_seq is None:
             self._next_seq = packet.send_seq
@@ -535,11 +650,13 @@ class _RxPlayoutBuffer:
             self._newest = seq
             if self.deadline is None:
                 self._resuming = True
+                self._cadence_samples.clear()
+                self._cadence_low = None
         # Allow the first block's fragments to reorder before we commit to
         # a starting sequence. After that the cursor never moves backward.
         rewind = 0.0
         if -_RX_MAX_DATAGRAMS <= delta < 0 and not self._committed:
-            rewind = datagram.duration + sum(
+            rewind = duration + sum(
                 self._guess_duration(missing)
                 for missing in range(seq + 1, self._next_seq)
             )
@@ -557,8 +674,16 @@ class _RxPlayoutBuffer:
                 # cursor (``pop``) until ingress reaches it.
                 self._behind = True
             missed_at = self._missed.pop(seq, None)
-            if missed_at is not None and now - missed_at <= 2 * _RX_MAX_DELAY:
-                self._observe(now, now - missed_at)
+            if (
+                missed_at is not None
+                and now - missed_at <= 2 * _RX_MAX_DELAY
+                and not (self._paced_source and self._resuming)
+            ):
+                self._observe(
+                    now,
+                    now - missed_at,
+                    reordered_duration=None if advanced else duration,
+                )
             return
         if delta >= _RX_MAX_DATAGRAMS and advanced and self.deadline is None:
             # MOR-5193: playout parked after a loss longer than the receive
@@ -573,6 +698,8 @@ class _RxPlayoutBuffer:
             self._media_at = now
             self._silence_elapsed = 0.0
             self._lag = 0.0
+            self._cadence_samples.clear()
+            self._cadence_low = None
             self._waiting = None
             self._behind = False
             self._missed.clear()
@@ -591,7 +718,7 @@ class _RxPlayoutBuffer:
             return
         if startup_rewind:
             self._next_seq = seq
-        self._buffer[seq] = datagram
+        self._buffer[seq] = _RxDatagram(packet, duration, plc, reordered=not advanced)
         self._payload_bytes += size
 
     def pop(self, now: float) -> AudioPacket | None:
@@ -606,10 +733,20 @@ class _RxPlayoutBuffer:
         )
         timely = False
         target = self.delay
+        source_at = self._source_time()
         if datagram is not None:
             arrival = datagram.packet.received_at
             assert arrival is not None
-            self._observe(now, arrival - self._media_at)
+            # A parked paced stream may drain a batch with one arrival time.
+            # Its old deadlines can expire media, but cannot measure cadence.
+            if not (self._paced_source and self._resuming):
+                self._track_cadence(now, arrival)
+                source_at = self._source_time()
+                self._observe(
+                    now,
+                    arrival - source_at,
+                    reordered_duration=duration if datagram.reordered else None,
+                )
             self._behind = False
             timely = arrival <= deadline + _CLOCK_EPSILON
             target = min(self.target(now), _RX_MAX_DELAY - _RX_DEADLINE_SLACK)
@@ -619,6 +756,9 @@ class _RxPlayoutBuffer:
                 self.delay = max(self.delay, target)
                 self._media_at = arrival - self.delay
                 self._lag = 0.0
+                self._cadence_samples.clear()
+                self._cadence_low = None
+                source_at = self._media_at
                 deadline = arrival
                 timely = True
         # A late event-loop wakeup cannot send a backlog past the hard cap.
@@ -626,11 +766,38 @@ class _RxPlayoutBuffer:
             now >= deadline + duration
             or now > self._media_at + _RX_MAX_DELAY + _CLOCK_EPSILON
         )
-        missed_at = deadline - self.delay
+        if datagram is not None and timely and not expired and target > self.delay:
+            self.delay = target
+            return None  # Re-prime before releasing any more media.
+
+        if (
+            self._paced_source
+            and self._waiting is None
+            and self._media_at + duration <= source_at + _CLOCK_EPSILON
+        ):
+            # Fill the source-clock deficit with a whole silence unit while
+            # holding the number, even if ingress has already buffered it.
+            self._media_at += duration
+            self._lag += duration
+            self._committed = True
+            budget = self._decay_budget(now)
+            if (
+                budget + _CLOCK_EPSILON >= duration
+                and self.delay - _RX_MIN_DELAY >= duration
+            ):
+                # Use this silence slot to shorten a grown jitter delay.
+                self.delay -= duration
+                self._decay_at = now - max(0.0, budget - duration) / _RX_DECAY_RATE
+                return None
+            if not self._buffer and self._silence_elapsed == 0:
+                self.underrun_count += 1
+            self._silence_elapsed += duration
+            if expired or self._silence_elapsed > _RX_MAX_DELAY + _CLOCK_EPSILON:
+                return None
+            return self._conceal(seq, duration)
+
+        missed_at = source_at
         if datagram is not None:
-            if timely and not expired and target > self.delay:
-                self.delay = target
-                return None  # Re-prime before releasing any more media.
             self._buffer.pop(seq)
             self._payload_bytes -= len(datagram.packet.data)
             self._waiting = None
@@ -666,7 +833,6 @@ class _RxPlayoutBuffer:
                     waiting = self._waiting = (waiting[0], self._lag)
                 if not self._buffer and self._silence_elapsed == 0:
                     self.underrun_count += 1
-                    self._observe(now, self.delay)
                 self._silence_elapsed += duration
                 if expired or self._silence_elapsed > _RX_MAX_DELAY + _CLOCK_EPSILON:
                     # A late wakeup skips the overdue units instead of
@@ -683,19 +849,22 @@ class _RxPlayoutBuffer:
                 self._media_at -= self._lag - waiting[1]
                 self._lag = waiting[1]
                 expired = True
-                missed_at = self._media_at
+                missed_at = self._source_time()
 
         self._next_seq = seq + 1
         self._media_at += duration
         self._committed = True
-        if timely and datagram is not None:
+        # Ingress can beat a late timer callback after the nominal deadline.
+        # If the slot is still playable, release the real audio in that slot.
+        if datagram is not None and (timely or not expired):
             self._last_duration = duration
             self._last_ident = datagram.packet.ident
             self._opus_plc = datagram.opus_plc
             if self._frame_bytes:
                 self._learn_fragments(seq, datagram.packet.ident, duration)
             self._silence_elapsed = 0.0
-            self._resuming = False
+            if not expired:
+                self._resuming = False
             if self._shrink(now, datagram, seq + 1) or expired:
                 return None
             return datagram.packet
@@ -709,7 +878,6 @@ class _RxPlayoutBuffer:
                 self._missed.pop(next(iter(self._missed)))
         if not self._buffer and self._silence_elapsed == 0:
             self.underrun_count += 1
-            self._observe(now, self.delay)
         self._silence_elapsed += duration
         if expired or self._silence_elapsed > _RX_MAX_DELAY + _CLOCK_EPSILON:
             return None
@@ -728,8 +896,13 @@ class _RxPlayoutBuffer:
 
     def _shrink(self, now: float, datagram: _RxDatagram, next_seq: int) -> bool:
         """Spend calm-time budget on whole media units while the successor is ready."""
+        if self._paced_source and self._source_rate_deficit > _CLOCK_EPSILON:
+            return False  # The source deficit provides silence slots for decay.
         duration = datagram.duration
-        reduction = self.delay - _RX_MIN_DELAY + self._lag
+        # Paced lag tracks the source clock. Only unpaced waits can be undone
+        # by consuming buffered media during calm playout.
+        repayable_lag = 0.0 if self._paced_source else self._lag
+        reduction = self.delay - _RX_MIN_DELAY + repayable_lag
         budget = self._decay_budget(now)
         successor = self._buffer.get(next_seq)
         if (
@@ -739,8 +912,8 @@ class _RxPlayoutBuffer:
         ):
             return False
         if reduction < duration:
-            self._media_at -= self._lag
-            self._lag = 0.0
+            self._media_at -= repayable_lag
+            self._lag -= repayable_lag
             self.delay = _RX_MIN_DELAY
             return False
         if self._frame_bytes:
@@ -750,16 +923,10 @@ class _RxPlayoutBuffer:
                 self._silence_byte
             ) != len(data):
                 return False
-        if self._lag > 0.0:
-            # Time inserted while waiting is given back before the delay
-            # (MOR-5193), so a stream that now keeps up sheds the latency
-            # the waits added.
-            repaid = min(duration, self._lag)
-            self._lag -= repaid
-            self._media_at -= repaid
-            self.delay -= duration - repaid
-        else:
-            self.delay -= duration
+        repaid = min(duration, repayable_lag)
+        self._media_at -= repaid
+        self._lag -= repaid
+        self.delay -= duration - repaid
         self._decay_at = now - max(0.0, budget - duration) / _RX_DECAY_RATE
         return True
 

@@ -14,6 +14,7 @@ audio device and no radio is touched.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 from test_icom7610_serial_radio import _FakeSerialCivLink
@@ -169,7 +170,8 @@ async def test_driver_late_windows_topology_lists_name_fallback(monkeypatch):
         for candidate in result.candidates
     } >= {(1, "capture"), (2, "capture"), (5, "render"), (6, "render")}
     assert all(
-        candidate.stable_id.startswith("MME|name:") and not candidate.near_radio
+        candidate.stable_id.startswith(candidate.hostapi + "|name:")
+        and not candidate.near_radio
         for candidate in result.candidates
     )
 
@@ -269,6 +271,39 @@ async def test_endpoint_serves_the_yaesu_driver(monkeypatch):
             for candidate in record["candidates"]
             if candidate["nearRadio"]
         } == {(3, "capture"), (3, "render")}
+    finally:
+        await server.stop()
+
+
+async def test_endpoint_lists_unmatched_linux_endpoints(tmp_path, monkeypatch):
+    backend, _, _, _ = _inject_linux(tmp_path, monkeypatch, profile="FTX-1")
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
+    original = usb_driver._snapshot_from_records
+    monkeypatch.setattr(
+        usb_driver,
+        "_snapshot_from_records",
+        lambda records, enumeration: replace(
+            original(records, enumeration), endpoints=()
+        ),
+    )
+    server = WebServer(
+        YaesuCatRadio(device=LINUX_PORT), WebConfig(host="127.0.0.1", port=0)
+    )
+    try:
+        status_line, record = await _get(server, "/api/v1/audio/candidates")
+        assert status_line.startswith(b"HTTP/1.1 200 ")
+        assert record["source"] == "usb_topology"
+        assert {
+            (c["displayName"], c["direction"], c["stableId"])
+            for c in record["candidates"]
+        } == {
+            (
+                "USB Audio CODEC: USB Audio (hw:2,0)",
+                flow,
+                "ALSA|name:USB Audio CODEC: USB Audio (hw:2,0)",
+            )
+            for flow in ("capture", "render")
+        }
     finally:
         await server.stop()
 

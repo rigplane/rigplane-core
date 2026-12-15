@@ -593,7 +593,8 @@ async def test_empty_windows_topology_candidates_roundtrip(monkeypatch):
         (6, "render"),
     }
     assert all(
-        c.stable_id.startswith("MME|name:") and not c.near_radio for c in choices
+        c.stable_id.startswith(c.hostapi + "|name:") and not c.near_radio
+        for c in choices
     )
     rx = next(c for c in choices if c.portaudio_index == 2 and c.direction == "capture")
     tx = next(c for c in choices if c.portaudio_index == 6 and c.direction == "render")
