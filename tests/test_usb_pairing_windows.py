@@ -711,14 +711,18 @@ async def test_tree_cache_is_scoped_to_driver_port_and_in_budget_reads(
         if change == "late_after_good"
         else ("pending" if change == "pending" else "timeout")
     )
-    with pytest.raises(usb_driver.AudioTopologyUnavailableError) as raised:
-        await driver._select_devices_bounded(direction="rx")
-    overrun = usb_driver.classify_audio_start_failure(raised.value).tree_overrun
-    assert overrun is not None
-    assert overrun.cause == "native_pending"
-    assert overrun.tree_source is None
-    assert driver.selected_rx_device is None
-    assert driver.selected_tx_device is None
+    if change in {"late_after_good", "pending"}:
+        selected = await driver._select_devices_bounded(direction="rx")
+        assert tuple(device.index for device in selected) == (1, 5)
+    else:
+        with pytest.raises(usb_driver.AudioTopologyUnavailableError) as raised:
+            await driver._select_devices_bounded(direction="rx")
+        overrun = usb_driver.classify_audio_start_failure(raised.value).tree_overrun
+        assert overrun is not None
+        assert overrun.cause == "native_pending"
+        assert overrun.tree_source is None
+        assert driver.selected_rx_device is None
+        assert driver.selected_tx_device is None
 
 
 async def test_saturated_pool_reports_overrun_when_pairing_cannot_run(
@@ -1110,3 +1114,30 @@ async def test_public_refusal_subclass_matches_wire_reason(
     )
     assert audio_start_failure_reason(error) == category
     assert not backend.rx_streams
+
+
+async def test_pending_tree_at_deadline_reuses_cache(monkeypatch, virtual_clock, caplog):
+    from rigplane.audio import usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    pending = False
+
+    async def bounded(fn, *, what, timeout, **_kwargs):
+        if what == "optional USB topology" and pending:
+            virtual_clock.advance(timeout)
+            raise usb_driver.AudioCaptureOpenTimeoutError("reader still pending")
+        return fn()
+
+    monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "run_bounded", bounded)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port="COM3", monotonic=virtual_clock
+    )
+    await driver.start_rx(lambda _frame: None)
+    await driver.stop_rx()
+    pending = True
+    await driver.start_rx(lambda _frame: None)
+    try:
+        assert driver.rx_running
+        assert "source=last_good" in caplog.text
+    finally:
+        await driver.stop_rx()

@@ -354,3 +354,24 @@ def test_shared_name_key_normalizes_alsa_without_discarding_card_identity(name):
     assert endpoint_name_key(name) == "USB Audio CODEC (hw:2,0)"
     assert endpoint_name_key(name) != endpoint_name_key("USB Audio CODEC (hw:3,0)")
     assert endpoint_name_key("Radio: Special Edition") == "Radio: Special Edition"
+
+
+async def test_real_linux_reader_reports_typed_timeout(tmp_path, monkeypatch):
+    from rigplane.audio import usb_driver
+    from rigplane.audio._usb_pairing import WindowsAudioTopologyError
+    from rigplane.audio._usb_reader_failure import reader_overrun
+
+    backend, _, identity, _ = _inject_linux(tmp_path, monkeypatch)
+
+    def timed_out():
+        raise TimeoutError("sysfs deadline")
+
+    monkeypatch.setattr(_usb_raw_linux, "_read_asound_cards", timed_out)
+    result = _usb_raw_linux.read_raw_linux(timeout_s=5)
+    assert reader_overrun(result.unavailable) == "timeout"
+    driver = usb_driver.UsbAudioDriver(backend=backend, serial_port=LINUX_PORT, usb_identity=identity)
+    with pytest.raises(WindowsAudioTopologyError) as raised:
+        await driver.start_rx(lambda _frame: None)
+    detail = usb_driver.classify_audio_start_failure(raised.value)
+    assert detail.pairing_check == "device_tree_read_budget_exceeded"
+    assert detail.tree_overrun.cause == "native_pending"

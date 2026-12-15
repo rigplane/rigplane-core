@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import count
-from threading import Event, Lock
+from threading import Lock
 from typing import Any, Callable, Coroutine, Iterator, Literal
 
 from rigplane.core.usb_identity import UsbAudioIdentity
@@ -39,6 +39,7 @@ from ._usb_pairing import (
 )
 from ._usb_raw_linux import RawLinux
 from ._usb_raw_macos import RawMacos
+from ._usb_reader_failure import reader_overrun
 from .loop_handoff import CoalescedLoopHandoff
 from ._usb_raw_windows import RawWindows
 from ._usb_snapshot import Flow, UsbSnapshot
@@ -605,7 +606,7 @@ class _BoundedPortAudioPool:
         counter_lock = self._inflight_lock
         with counter_lock:
             if self.inflight >= _CAPTURE_OPEN_MAX_WORKERS:
-                raise AudioCaptureOpenTimeoutError("PortAudio worker pool saturated.")
+                raise AudioWorkerPoolSaturatedError("PortAudio worker pool saturated.")
             self.inflight += 1
         try:
             future = self._executor.submit(fn)
@@ -1868,7 +1869,6 @@ class UsbAudioDriver:
             empty = RawWindows("cfgmgr32", ())
 
         fallback_started = [False]
-        query_finished = Event()
 
         def query() -> RawWindows | RawMacos | RawLinux:
             token = _fallback_started.set(lambda: fallback_started.__setitem__(0, True))
@@ -1889,7 +1889,6 @@ class UsbAudioDriver:
                 return empty
             finally:
                 _fallback_started.reset(token)
-                query_finished.set()
 
         records = empty
         read_check: PairingCheckFailure = "device_tree_read_skipped"
@@ -1908,10 +1907,12 @@ class UsbAudioDriver:
                 )
                 if self._monotonic() - started >= topology_timeout:
                     raise AudioCaptureOpenTimeoutError("USB topology reader timed out")
-                if isinstance(records, (RawLinux, RawMacos)) and any(
-                    item.get("reason") == "TimeoutError" for item in records.unavailable
-                ):
-                    raise AudioCaptureOpenTimeoutError("USB topology reader timed out")
+                if isinstance(records, (RawLinux, RawMacos)):
+                    failure = reader_overrun(records.unavailable)
+                    if failure == "pool_saturated":
+                        raise AudioWorkerPoolSaturatedError("USB topology pool saturated")
+                    if failure == "timeout":
+                        raise AudioCaptureOpenTimeoutError("USB topology reader timed out")
             except AudioCaptureOpenTimeoutError as exc:
                 read_check = "device_tree_read_budget_exceeded"
                 records = empty
@@ -1929,8 +1930,8 @@ class UsbAudioDriver:
                     and serial_port
                     and cached[:2] == (system, serial_port)
                     and generation == self._selection_generation
-                    and query_finished.is_set()
-                    and now - started < topology_timeout
+                    and serial_port == self._serial_port
+                    and config is self._config
                 ):
                     age = now - cached[2]
                     if 0 <= age <= _USB_TREE_MAX_AGE_S:
