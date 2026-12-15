@@ -635,13 +635,13 @@ class AcquisitionPolicy:
     #: Declared conditions, all of which must hold, for this field to exist
     #: on the radio in its current mode, band or state.
     available_when: tuple[AvailabilityClause, ...] = ()
+    #: Automatic reads for receive-side status can yield the link to TX.
+    rx_only: bool = False
     #: MOR-5710: the profile's own explanation for an ``available_when``
     #: gap, served on the field's status entry so a disabled control can say
     #: why (e.g. ATT above 60 MHz on the FTX-1). ``None`` keeps the legacy
     #: message-less ``unavailable`` entry.
     unavailable_reason: UnavailableReason | None = None
-    #: Automatic reads for receive-side status can yield the link to TX.
-    rx_only: bool = False
 
     def __post_init__(self) -> None:
         cadence = _optional_positive_float(

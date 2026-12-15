@@ -1,3 +1,8 @@
+// MOR-5710 producer replay:
+// tests/web/test_state_wire_goldens.py::test_ftx1_att_http_replay_publishes_reason_and_recovery
+// validates attAboveLimit/attRecovered against the real WebServer HTTP handler
+// with the shipped FTX-1 profile and fake CAT radio. The replies below pass
+// through the real ws-client, stores, adapter and rendered ATT instrument.
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
@@ -7,9 +12,13 @@ import type { Capabilities, VfoScheme } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
 import { getRfSqlControlFeedback } from '$lib/runtime/adapters/panel-adapters';
-import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
+import { getRadioState, resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
 import { clearCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
-import { t } from '$lib/i18n';
+import { getLocale, setLocale, t } from '$lib/i18n';
+import { fetchCapabilities } from '$lib/transport/http-client';
+import { connect, disconnect } from '$lib/transport/ws-client';
+import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
+import wireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 
 const activation = vi.hoisted(() => ({ selected: undefined as unknown }));
 const captures = vi.hoisted(() => ({
@@ -901,6 +910,55 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
     expect(note?.textContent).toBe('Not available above 60 MHz');
     // The same described-by channel a coded reason uses names the note.
     expect(r.el('attenuator')!.getAttribute('aria-describedby')).toContain(note!.id);
+  });
+
+  it('replays FTX-1 HTTP replies through the real client into the ATT explanation and recovery (MOR-5710)', async () => {
+    const { micGainCapabilities, attAboveLimit, attRecovered } = wireGoldens['FTX-1'];
+    const previousLocale = getLocale();
+    resetRadioState();
+    clearCapabilities();
+    instances.length = 0;
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(micGainCapabilities))));
+    try {
+      setLocale('en-US');
+      const caps = await fetchCapabilities();
+      expect(setCapabilities(caps)).toBe(true);
+      connect('ws://test/api/v1/ws');
+      const socket = instances[0];
+      socket.simulateOpen();
+      const replay = (data: unknown) => {
+        socket.simulateMessage(JSON.stringify({ type: 'state_update', data }));
+        flushSync();
+        const state = getRadioState();
+        expect(state?.active).toBe('MAIN');
+        return toRadioViewModel(state, caps)!;
+      };
+      const r = renderFinite(replay(attAboveLimit));
+      expect(getRadioState()?.main.freqHz).toBe(432_000_000);
+      const choices = () => r.el('attenuator')!.querySelectorAll<HTMLButtonElement>('button');
+      expect(choices().length).toBeGreaterThan(0);
+      expect([...choices()].every(button => button.disabled)).toBe(true);
+      const note = r.el('attenuator-mutex-reason');
+      expect(note?.textContent).toBe('Not available above 60 MHz');
+      expect(note?.classList.contains('rf-front-end-reason')).toBe(true);
+      expect(r.el('attenuator')!.getAttribute('aria-describedby')).toContain(note!.id);
+
+      r.props.view = replay(attRecovered);
+      flushSync();
+      expect(getRadioState()?.main.freqHz).toBe(14_074_000);
+      expect(choices().length).toBeGreaterThan(0);
+      expect([...choices()].every(button => !button.disabled)).toBe(true);
+      expect(r.el('attenuator-mutex-reason')).toBeNull();
+      expect(r.el('attenuator')!.hasAttribute('aria-describedby')).toBe(false);
+      expect(target.textContent).not.toContain('Not available above 60 MHz');
+    } finally {
+      disconnect();
+      resetRadioState();
+      clearCapabilities();
+      setLocale(previousLocale);
+      vi.unstubAllGlobals();
+    }
   });
 
   it.each(['preamp', 'attenuator'] as const)(

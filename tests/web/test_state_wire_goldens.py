@@ -144,6 +144,37 @@ def test_ftx1_mic_gain_replay_publishes_refusal_and_recovery() -> None:
     assert "message" not in after["fieldStatus"]["micGain"]
 
 
+def test_ftx1_att_http_replay_publishes_reason_and_recovery() -> None:
+    entry = _GOLDENS["FTX-1"]
+    # This runs the fake CAT radio and real WebServer._serve_state handler;
+    # neither expected status nor reason is supplied to the producer.
+    produced = _GENERATOR._build_goldens()["FTX-1"]
+    for case in ("attAboveLimit", "attRecovered"):
+        assert produced[case] == entry[case]
+        assert StateUpdateEnvelope.model_validate(entry[case]).type == "full"
+        assert entry[case]["providerGeneration"] == entry["micGainCapabilities"][
+            "providerGeneration"
+        ]
+        assert entry[case]["data"]["active"] == "MAIN"
+        assert entry[case]["data"]["connection"]["rigConnected"] is True
+
+    before, after = entry["attAboveLimit"]["data"], entry["attRecovered"]["data"]
+    assert before["main"]["freqHz"] == 432_000_000
+    assert before["main"]["att"] is None
+    assert before["fieldStatus"]["main.att"] == {
+        "availability": "unavailable",
+        "freshness": "unknown",
+        "observed": False,
+        "storePath": "receiver.main.operator_controls.att",
+        "unavailableReason": {"code": "aboveFrequency", "limitHz": 60_000_000},
+    }
+    assert after["stateRevision"] > before["stateRevision"]
+    assert after["main"]["freqHz"] == 14_074_000
+    assert after["main"]["att"] == 0
+    assert after["fieldStatus"]["main.att"]["availability"] == "available"
+    assert "unavailableReason" not in after["fieldStatus"]["main.att"]
+
+
 def test_generator_check_reports_no_drift() -> None:
     """``--check`` agrees the committed file is byte-for-byte canonical."""
     result = subprocess.run(

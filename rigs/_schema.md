@@ -258,7 +258,7 @@ under `core.disabledReason.*`, e.g. `aboveFrequency`) plus an optional
 server serves it on the field's status entry as
 `unavailableReason = { code, limitHz }` while the clauses read false
 (`rig_loader.py: _parse_unavailable_reason`,
-`web/runtime_helpers.py: unavailable_reason_map`).
+`web/runtime_helpers.py: build_public_state_payload_from_snapshot`).
 
 ```toml
 [state_acquisition.field_policies."receiver.main.operator_controls.att"]

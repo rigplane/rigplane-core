@@ -2213,6 +2213,16 @@ def test_unavailable_reason_round_trips_through_to_dict() -> None:
     assert AcquisitionPolicy(cadence_seconds=1.0).unavailable_reason is None
 
 
+def test_acquisition_policy_preserves_positional_rx_only_argument() -> None:
+    policy = AcquisitionPolicy(
+        5.0, 15.0, "poll", AdaptiveDecayPolicy(), "pause_polling", None, False, (), True
+    )
+
+    assert policy.rx_only is True
+    assert policy.unavailable_reason is None
+    assert AcquisitionPolicy.from_dict(policy.to_dict()) == policy
+
+
 def test_ftx1_att_declares_its_unavailable_reason() -> None:
     """MOR-5710: the FTX-1 profile's ATT policy carries the reason as DATA —
     no FTX-1 branch anywhere in the mechanism."""
