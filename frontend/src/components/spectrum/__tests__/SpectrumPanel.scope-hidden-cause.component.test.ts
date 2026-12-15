@@ -14,6 +14,9 @@ import { webglFixture } from '$lib/renderers/__tests__/webgl-fixture';
  * The documents ride the real ws-client, the real stores and the real
  * runtime facade into a MOUNTED SpectrumPanel; only the browser's
  * WebSocket and canvas are stand-ins.
+ * The real endpoint counterpart is tests/test_scope_hidden_states_mor5640.py::
+ * test_enable_over_real_scope_websocket_restores_panorama_frames; both tests
+ * read tests/fixtures/scope-wire/enable-control.json.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
@@ -24,6 +27,7 @@ import { validateCapabilities } from '$lib/types/capabilities';
 import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.svelte';
 import { radio } from '$lib/stores/radio.svelte';
 import { scopeController } from '$lib/runtime/scope-controller.svelte';
+import { loadScopeEnableGolden } from '$lib/runtime/__tests__/scope-wire-fixture';
 import * as wsClient from '$lib/transport/ws-client';
 import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 import SpectrumPanel from '../SpectrumPanel.svelte';
@@ -70,6 +74,7 @@ const GENERIC = 'The radio is not sending panorama data';
 const SCOPE_OFF = 'Scope is off on the radio';
 const OUTPUT_OFF = 'Waveform output is off on the radio';
 const TURN_ON = 'Turn panorama on';
+const enableGolden = loadScopeEnableGolden();
 
 /** The hidden wire document re-cast with another cause. */
 const hiddenDelta = (cause: string | null | undefined) => {
@@ -102,6 +107,7 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
   const button = () => target.querySelector('[data-testid="scope-turn-on"]');
 
   beforeEach(() => {
+    vi.useFakeTimers();
     originalWebSocket = globalThis.WebSocket;
     // @ts-expect-error the browser's WebSocket, replaced by the fake backend
     globalThis.WebSocket = MockWebSocket;
@@ -136,6 +142,7 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
     radio.current = null;
     clearCapabilities();
     globalThis.WebSocket = originalWebSocket;
+    vi.useRealTimers();
   });
 
   it('names the silent (menu) state when both settings read ON', () => {
@@ -167,7 +174,7 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
     expect(note()?.textContent).not.toContain(GENERIC);
   });
 
-  it('the button asks the server for the explicit enable over the scope channel', () => {
+  it('sends the shared enable request, consumes its reply and clears the recovered overlay', async () => {
     deliverHidden('scope_off');
     expect(button()).not.toBeNull();
     // The shared scope channel, as the app's demand opens it (the singleton
@@ -182,9 +189,35 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
       (button() as HTMLButtonElement).click();
       flushSync();
 
-      expect(scopeSocket.sent).toContain('{"type":"enable"}');
+      expect(scopeSocket.sent).toContain(JSON.stringify(enableGolden.request));
+      const notifications: unknown[] = [];
+      const stopNotifications = wsClient.onMessage(message => notifications.push(message));
+      try {
+        const malformed = { ...enableGolden.result };
+        delete malformed.enabled;
+        scopeSocket.simulateMessage(JSON.stringify(malformed));
+        flushSync();
+        expect(scopeController.panoramaEnableResult).toBeNull();
+        expect(notifications).toContainEqual(expect.objectContaining({
+          type: 'notification', level: 'error', message: 'Invalid scope enable result',
+        }));
+
+        scopeSocket.simulateMessage(JSON.stringify({ ...enableGolden.result, future: 1 }));
+        flushSync();
+        expect(scopeController.panoramaEnableResult).toEqual(enableGolden.result);
+        expect(scopeController.panoramaEnableResult?.enabled).toBe(true);
+        expect(scopeController.panoramaEnableResult?.scopeOn).toBe(false);
+        expect(scopeController.panoramaEnableResult?.outputOn).toBe(false);
+        expect(note()?.textContent).toContain(SCOPE_OFF);
+
+        deliver(scopeHiddenWire.recovered);
+        expect(note()).toBeNull();
+        expect(button()).toBeNull();
+      } finally {
+        stopNotifications();
+      }
     } finally {
-      void scopeController.hardwareScopeDriver.stop(handle);
+      await scopeController.hardwareScopeDriver.stop(handle);
     }
   });
 });

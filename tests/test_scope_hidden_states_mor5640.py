@@ -24,12 +24,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import runpy
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
-
+import aiohttp
 import pytest
 
+from _scope_session_fake import attach_scope_session
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.diagnostics import breadcrumbs
 from rigplane.runtime.scope_session import (
@@ -38,10 +41,27 @@ from rigplane.runtime.scope_session import (
     ScopeState,
 )
 from rigplane.scope import ScopeFrame
-from rigplane.scope.models import ScopeDemand
-from rigplane.testing.timing import VirtualClock
+from rigplane.scope.models import ScopeDemand, Subscription, View
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.scope import ScopeHandler
-from rigplane.web.server import WebServer
+from rigplane.web.protocol import (
+    ScopeEnableRequest,
+    ScopeEnableResult,
+    decode_scope_enable,
+    decode_scope_enable_result,
+    decode_scope_frame_v2,
+    decode_scope_granted,
+    encode_scope_enable,
+    encode_scope_enable_result,
+    encode_scope_subscription,
+)
+from rigplane.web.server import WebConfig, WebServer
+from test_scope_health_watchdog_mor3690 import (
+    _e2e_scope_radio,
+    _producer_live_frame,
+    _scope_frame_sink,
+)
+from test_web_server import _addr
 from test_web_server_coverage import (
     _elapse_scope_windows,
     _feed_scope_health,
@@ -53,6 +73,61 @@ from test_web_server_coverage import (
 )
 
 SCOPE_HIDDEN_CAUSE_PATH = FieldPath.parse("health.health.scope_hidden_cause")
+ENABLE_GOLDEN = Path(__file__).parent / "fixtures/scope-wire/enable-control.json"
+
+
+def test_enable_control_codecs_match_shared_golden() -> None:
+    documents = json.loads(ENABLE_GOLDEN.read_text())
+    request = ScopeEnableRequest()
+    assert encode_scope_enable(request) == json.dumps(
+        documents["request"], separators=(",", ":")
+    )
+    assert decode_scope_enable(encode_scope_enable(request)) == request
+    assert (
+        decode_scope_enable(json.dumps({**documents["request"], "future": 1}))
+        == request
+    )
+    for name, result in (
+        ("result", ScopeEnableResult(False, False, True)),
+        ("scope_off", ScopeEnableResult(False, True, True)),
+        ("output_off", ScopeEnableResult(True, False, True)),
+        ("already_on", ScopeEnableResult(True, True, False)),
+    ):
+        assert encode_scope_enable_result(result) == json.dumps(
+            documents[name], separators=(",", ":")
+        )
+        assert decode_scope_enable_result(encode_scope_enable_result(result)) == result
+        assert (
+            decode_scope_enable_result(json.dumps({**documents[name], "future": 1}))
+            == result
+        )
+    generator = runpy.run_path(str(ENABLE_GOLDEN.parent / "generate.py"))
+    assert generator["enable_documents"]() == documents
+
+
+@pytest.mark.parametrize(
+    "document", [None, [], "enable", {}, {"type": "enable_result"}, {"type": True}]
+)
+def test_enable_request_rejects_malformed_documents(document: object) -> None:
+    with pytest.raises(ValueError):
+        decode_scope_enable(json.dumps(document))
+
+
+@pytest.mark.parametrize("field", ["type", "scopeOn", "outputOn", "enabled"])
+def test_enable_result_requires_every_field(field: str) -> None:
+    document = json.loads(ENABLE_GOLDEN.read_text())["result"]
+    del document[field]
+    with pytest.raises(ValueError):
+        decode_scope_enable_result(json.dumps(document))
+
+
+@pytest.mark.parametrize("field", ["scopeOn", "outputOn", "enabled"])
+@pytest.mark.parametrize("value", [None, 0, 1, "false", [], {}])
+def test_enable_result_rejects_non_boolean_fields(field: str, value: object) -> None:
+    document = json.loads(ENABLE_GOLDEN.read_text())["result"]
+    document[field] = value
+    with pytest.raises(ValueError):
+        decode_scope_enable_result(json.dumps(document))
 
 
 def _scope_hidden_cause(srv: WebServer) -> object:
@@ -564,6 +639,109 @@ async def test_recovery_clears_the_published_cause(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.timeout(30)
+async def test_enable_over_real_scope_websocket_restores_panorama_frames(
+    virtual_clock: VirtualClock,
+) -> None:
+    documents = json.loads(ENABLE_GOLDEN.read_text())
+    radio = _e2e_scope_radio()
+    radio.get_scope_session_state.return_value = (True, True)
+    session = attach_scope_session(
+        radio,
+        initial=ScopeState(True, True),
+        clock=virtual_clock,
+        disable_grace_seconds=0,
+    )
+    server = WebServer(
+        radio,
+        WebConfig(host="127.0.0.1", port=0, keepalive_interval=9999.0),
+    )
+    try:
+        await server.start()
+        host, port = _addr(server)
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(f"http://{host}:{port}/api/v1/scope") as ws:
+
+                async def receive_scope() -> aiohttp.WSMessage:
+                    receiving = asyncio.create_task(ws.receive())
+                    try:
+                        await await_until(
+                            receiving.done,
+                            description="a message over the real scope WebSocket",
+                        )
+                        return await receiving
+                    finally:
+                        receiving.cancel()
+                        await asyncio.gather(receiving, return_exceptions=True)
+
+                await ws.send_str(
+                    encode_scope_subscription(
+                        Subscription("radio", 0, View(14_000_000, 14_350_000), 475, 30)
+                    )
+                )
+                grant = decode_scope_granted((await receive_scope()).data)
+                assert (grant.source_id, grant.receiver) == ("radio", 0)
+                radio.scope_writes.clear()
+                radio.enable_scope.reset_mock()
+
+                # The operator turns both registers off after subscribing.
+                radio.get_scope_session_state.return_value = (False, False)
+                await ws.send_str("{}")
+                error = json.loads((await receive_scope()).data)
+                assert error["type"] == "error"
+                assert error["message"]
+                assert radio.scope_writes == []
+                assert radio.enable_scope.await_count == 0
+
+                await ws.send_str(json.dumps(documents["request"]))
+                reply = await receive_scope()
+                assert reply.type is aiohttp.WSMsgType.TEXT
+                assert reply.data == json.dumps(
+                    documents["result"], separators=(",", ":")
+                )
+                result = decode_scope_enable_result(reply.data)
+                assert not result.scope_on and not result.output_on and result.enabled
+                assert radio.scope_writes == [
+                    ("scope_on", True, 0),
+                    ("output_on", True, 0),
+                ]
+                radio.enable_scope.assert_awaited_once_with(policy="fast")
+
+                # Hardware resumes its waveform after the two enable writes.
+                radio.get_scope_session_state.return_value = (True, True)
+                await ws.send_str(json.dumps({**documents["request"], "future": 1}))
+                assert (
+                    json.loads((await receive_scope()).data) == documents["already_on"]
+                )
+                assert radio.scope_writes == [
+                    ("scope_on", True, 0),
+                    ("output_on", True, 0),
+                ]
+                radio.enable_scope.assert_awaited_once_with(policy="fast")
+                live = _producer_live_frame()
+                session.on_frame(live)
+                _scope_frame_sink(radio)(live)
+                while True:
+                    message = await receive_scope()
+                    if message.type is aiohttp.WSMsgType.TEXT:
+                        decode_scope_granted(message.data)
+                        continue
+                    assert message.type is aiohttp.WSMsgType.BINARY
+                    frame = decode_scope_frame_v2(message.data)
+                    break
+                assert (frame.source, frame.source_id, frame.receiver) == (
+                    "radio",
+                    "radio",
+                    0,
+                )
+                assert frame.pixels is not None and any(frame.pixels)
+                assert frame.width == min(grant.width, len(live.pixels))
+                assert len(frame.pixels) == frame.width
+                assert not frame.out_of_range
+    finally:
+        await server.stop()
+
+
 class _FakeScopeSocket:
     """The Connection stand-in the ScopeHandler answers on."""
 
@@ -584,8 +762,9 @@ async def test_enable_message_writes_only_the_off_readbacks(
     radio.enable_scope.reset_mock()
     ws = _FakeScopeSocket()
     handler = ScopeHandler(ws, srv)  # type: ignore[arg-type]
+    documents = json.loads(ENABLE_GOLDEN.read_text())
 
-    await handler._handle_control('{"type": "enable"}')  # noqa: SLF001
+    await handler._handle_control(json.dumps(documents["request"]))  # noqa: SLF001
 
     writes = radio.scope_writes
     assert ("scope_on", True, 0) in writes
@@ -593,14 +772,7 @@ async def test_enable_message_writes_only_the_off_readbacks(
     # The output re-enable would ride the fake's radio.enable_scope; the
     # panel scope read ON, so no enable reaches the radio at all here.
     assert radio.enable_scope.await_count == 0
-    assert ws.sent == [
-        {
-            "type": "enable_result",
-            "scopeOn": False,
-            "outputOn": True,
-            "enabled": True,
-        }
-    ]
+    assert ws.sent == [documents["scope_off"]]
 
 
 async def test_enable_message_is_quiet_when_both_read_on(
@@ -613,19 +785,13 @@ async def test_enable_message_is_quiet_when_both_read_on(
     radio.enable_scope.reset_mock()
     ws = _FakeScopeSocket()
     handler = ScopeHandler(ws, srv)  # type: ignore[arg-type]
+    documents = json.loads(ENABLE_GOLDEN.read_text())
 
-    await handler._handle_control('{"type": "enable"}')  # noqa: SLF001
+    await handler._handle_control(json.dumps(documents["request"]))  # noqa: SLF001
 
     assert radio.scope_writes == []
     assert radio.enable_scope.await_count == 0
-    assert ws.sent == [
-        {
-            "type": "enable_result",
-            "scopeOn": True,
-            "outputOn": True,
-            "enabled": False,
-        }
-    ]
+    assert ws.sent == [documents["already_on"]]
 
 
 async def test_enable_message_enables_both_when_both_read_off(
@@ -640,17 +806,11 @@ async def test_enable_message_enables_both_when_both_read_off(
     radio.enable_scope.reset_mock()
     ws = _FakeScopeSocket()
     handler = ScopeHandler(ws, srv)  # type: ignore[arg-type]
+    documents = json.loads(ENABLE_GOLDEN.read_text())
 
-    await handler._handle_control('{"type": "enable"}')  # noqa: SLF001
+    await handler._handle_control(json.dumps(documents["request"]))  # noqa: SLF001
 
     assert ("scope_on", True, 0) in radio.scope_writes
     assert ("output_on", True, 0) in radio.scope_writes
     assert radio.enable_scope.await_count == 1
-    assert ws.sent == [
-        {
-            "type": "enable_result",
-            "scopeOn": False,
-            "outputOn": False,
-            "enabled": True,
-        }
-    ]
+    assert ws.sent == [documents["result"]]

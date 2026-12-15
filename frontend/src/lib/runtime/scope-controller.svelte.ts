@@ -23,7 +23,8 @@ import type {
   WsChannel,
 } from '$lib/transport/ws-client';
 import type { PresentationResourceDriver, PresentationResourceHost } from './resource-host';
-import type { ScopeSubscription } from './scope-view';
+import { encodeScopeEnable, parseScopeEnableResult } from './scope-view';
+import type { ScopeEnableResult, ScopeSubscription } from './scope-view';
 import type { TraceReceipt } from './scope-render-trace';
 
 export type ScopeSource = 'hardware' | 'audio_fft';
@@ -77,6 +78,7 @@ function freshConnection(subscription: ScopeSubscription): ScopeSubscription {
 
 export class ScopeController {
   spanControl = $state.raw<ScopeSpanControl | null>(null);
+  panoramaEnableResult = $state.raw<ScopeEnableResult | null>(null);
   /** MOR-4532: the scope socket's connection (0 while disconnected); requestSeq counts per connection. */
   connectionEpoch = $state(0);
   private _requestSeq = 0;
@@ -348,7 +350,8 @@ export class ScopeController {
    */
   requestPanoramaEnable(): boolean {
     if (this._channel?.state !== 'connected') return false;
-    return this._channel.sendRaw({ type: 'enable' });
+    this.panoramaEnableResult = null;
+    return this._channel.sendRaw(encodeScopeEnable({ type: 'enable' }));
   }
 
   private _installBinding(binding: ChannelBinding): void {
@@ -428,6 +431,11 @@ export class ScopeController {
       });
       unsubscribeMessage = channel.onMessage(message => {
         if (!current() || channel.state !== 'connected') return;
+        if (message.type === 'enable_result') {
+          this.panoramaEnableResult = parseScopeEnableResult(message);
+          if (this.panoramaEnableResult === null) this._notify?.('error', 'Invalid scope enable result');
+          return;
+        }
         for (const active of new Set(this._bindings.values())) {
           if (!active.active) continue;
           const selected = this.stream(active.source);

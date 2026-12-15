@@ -12,11 +12,14 @@ from rigplane.scope.models import GrantedSubscription, ScopeTarget
 from rigplane.ws import WS_OP_TEXT
 
 from ..protocol import (  # noqa: TID251
+    ScopeEnableResult,
     decode_json,
+    decode_scope_enable,
     decode_scope_subscription,
     decode_scope_target,
     decode_scope_unsubscribe,
     encode_json,
+    encode_scope_enable_result,
     encode_scope_granted,
 )
 from ..transport import Connection  # noqa: TID251
@@ -110,16 +113,12 @@ class ScopeHandler:
             raise ValueError("scope control is unavailable")
         state = await session.user_enable()
         await self._ws.send_text(
-            encode_json(
-                {
-                    "type": "enable_result",
-                    # The 0x27 0x10 / 0x27 0x11 readbacks the decision was
-                    # made from; ``enabled`` tells whether the OFF ones
-                    # were re-sent an enable.
-                    "scopeOn": state.scope_on,
-                    "outputOn": state.output_on,
-                    "enabled": not state.scope_on or not state.output_on,
-                }
+            encode_scope_enable_result(
+                ScopeEnableResult(
+                    scope_on=state.scope_on,
+                    output_on=state.output_on,
+                    enabled=not state.scope_on or not state.output_on,
+                )
             )
         )
 
@@ -138,6 +137,7 @@ class ScopeHandler:
                 target = decode_scope_unsubscribe(text)
                 await self._unsubscribe(target)
             elif kind == "enable":
+                decode_scope_enable(text)
                 await self._enable()
             elif kind == "subscribe":
                 try:
@@ -177,6 +177,8 @@ class ScopeHandler:
                     await self._unsubscribe(target)
                     raise
                 stream.sender = asyncio.create_task(self._sender(subscription, grant))
+            else:
+                raise ValueError("missing or unsupported scope control type")
         except Exception as exc:
             error: dict[str, object] = {"type": "error", "message": str(exc)}
             if target is not None:
