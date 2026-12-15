@@ -138,7 +138,13 @@ from ..scope.hub import ScopeHub
 from ..scope.models import ScopeTarget, SourceCapabilities, SourceKind
 from ..runtime.radio_scope_source import RadioScopeSource, radio_scope_capabilities
 from .scope_sources import WebScopePcmTap  # noqa: TID251
-from ..runtime.scope_session import ScopeSession, ScopeSessionProvider
+from ..runtime.scope_session import (
+    ScopeHiddenCause,
+    ScopeHiddenDiagnostics,
+    ScopeSession,
+    ScopeSessionProvider,
+)
+from ..diagnostics.breadcrumbs import add_breadcrumb
 from ..audio.scope_source import AudioFftSource
 from ..radio_state import RadioState
 from ..capabilities import CAP_AUDIO
@@ -1621,6 +1627,9 @@ class WebServer:
         # Unsubscribes the managed TX authority invalidation listener on stop.
         self._managed_tx_change_unsubscribe: Callable[[], None] | None = None
         self._scope_hidden_published: bool | None = None
+        # MOR-5640: the published cause behind the hidden verdict (None =
+        # never published or published-clear, both reading "no cause leaf").
+        self._scope_hidden_cause_published: str | None = None
         from .band_plan import DEFAULT_BAND_PLANS_DIR, BandPlanRegistry  # noqa: TID251
 
         self._band_plan = BandPlanRegistry(
@@ -3067,6 +3076,7 @@ class WebServer:
         # so the monitor's next verdict (even an unchanged one) republishes
         # instead of being deduplicated against a cleared store (MOR-4014).
         self._scope_hidden_published = None
+        self._scope_hidden_cause_published = None
 
     def _build_radio_health(self) -> dict[str, Any]:
         """Build radio health and advance the health revision on transitions."""
@@ -3651,6 +3661,7 @@ class WebServer:
             return False
 
     _SCOPE_HIDDEN_PATH = FieldPath.parse("health.health.scope_hidden")
+    _SCOPE_HIDDEN_CAUSE_PATH = FieldPath.parse("health.health.scope_hidden_cause")
 
     def _scope_health_source(self) -> SourceMetadata:
         """Source qualifier for the scope-health state facts (MOR-3690)."""
@@ -3680,32 +3691,102 @@ class WebServer:
         return now - float(last) <= self._scope_health_interval
 
     def _publish_scope_hidden(
-        self, hidden: bool, *, now: float, detail: str = ""
+        self,
+        hidden: bool,
+        *,
+        now: float,
+        cause: ScopeHiddenCause | None = None,
+        diagnostics: ScopeHiddenDiagnostics | None = None,
+        detail: str = "",
     ) -> None:
-        """Publish a change in the typed scope visibility facts."""
-        if self._scope_hidden_published is hidden:
-            return
-        self._scope_hidden_published = hidden
-        self.command_state_store.apply_current(
-            Observation(
-                path=self._SCOPE_HIDDEN_PATH,
-                value=hidden,
-                source=self._scope_health_source(),
-                timestamp_monotonic=now,
+        """Publish a change in the typed scope visibility facts.
+
+        MOR-5640: alongside the MOR-4014 bool the CAUSE is a fact of its
+        own (``radioHealth.scopeHiddenCause``): the panel scope reading
+        OFF, the waveform output reading OFF, or the radio silent with
+        both ON. A flip to hidden is logged at info and leaves a
+        breadcrumb carrying the last 0x27 0x10 / 0x27 0x11 readbacks, the
+        age of the newest frame and whether the newest pixel-bearing
+        frames were all-zero.
+        """
+        cause = cause if hidden else None
+        flipped_to_hidden = hidden and self._scope_hidden_published is not True
+        changed = False
+        if self._scope_hidden_published is not hidden:
+            self._scope_hidden_published = hidden
+            self.command_state_store.apply_current(
+                Observation(
+                    path=self._SCOPE_HIDDEN_PATH,
+                    value=hidden,
+                    source=self._scope_health_source(),
+                    timestamp_monotonic=now,
+                )
             )
-        )
+            changed = True
+        if cause != self._scope_hidden_cause_published:
+            self._scope_hidden_cause_published = cause
+            self.command_state_store.apply_current(
+                Observation(
+                    path=self._SCOPE_HIDDEN_CAUSE_PATH,
+                    value=cause,
+                    source=self._scope_health_source(),
+                    timestamp_monotonic=now,
+                )
+            )
+            changed = True
+        if not changed:
+            return
         # Announce the fact to connected clients now: nothing else would, on a
         # radio whose polled values are not changing (MOR-4014).
         self._broadcast_state_update()
+        if hidden and diagnostics is not None:
+            elapsed = diagnostics.seconds_since_frame
+            evidence = (
+                f"0x27 0x10={diagnostics.scope_on} "
+                f"0x27 0x11={diagnostics.output_on}"
+                f", last frame "
+                f"{'never seen' if elapsed is None else f'{elapsed:.1f}s ago'}"
+                f", all-zero={diagnostics.last_frames_all_zero}"
+            )
+            detail = f"{detail}, {evidence}" if detail else evidence
+        if not hidden:
+            message = "scope frames present"
+        elif cause == "scope_off":
+            message = "off on the radio (0x27 0x10 reads off)"
+        elif cause == "output_off":
+            message = "waveform output off on the radio (0x27 0x11 reads off)"
+        else:
+            message = "hidden on the radio (menu), not re-enabling"
         logger.info(
             "scope-health: scope %s%s",
-            (
-                "hidden on the radio (menu), not re-enabling"
-                if hidden
-                else "scope frames present"
-            ),
+            message,
             f" ({detail})" if detail else "",
         )
+        if flipped_to_hidden:
+            add_breadcrumb(
+                category="scope.health",
+                message=f"scope {message}",
+                level="info",
+                data={
+                    "cause": cause,
+                    "scope_on_readback": (
+                        diagnostics.scope_on if diagnostics is not None else None
+                    ),
+                    "output_on_readback": (
+                        diagnostics.output_on if diagnostics is not None else None
+                    ),
+                    "seconds_since_frame": (
+                        diagnostics.seconds_since_frame
+                        if diagnostics is not None
+                        else None
+                    ),
+                    "last_frames_all_zero": (
+                        diagnostics.last_frames_all_zero
+                        if diagnostics is not None
+                        else None
+                    ),
+                },
+            )
 
     async def _scope_health_monitor(self) -> None:
         """Publish typed session visibility facts."""
@@ -3728,7 +3809,12 @@ class WebServer:
                     link_ready=self._radio_ready(),
                 )
                 if fact.hidden is not None:
-                    self._publish_scope_hidden(fact.hidden, now=now)
+                    self._publish_scope_hidden(
+                        fact.hidden,
+                        now=now,
+                        cause=fact.cause,
+                        diagnostics=session.hidden_diagnostics(now=now),
+                    )
         except asyncio.CancelledError:
             pass
 
