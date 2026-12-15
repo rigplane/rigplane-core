@@ -318,6 +318,7 @@ async def test_listening_only_dsp_preserves_digital_clients_and_taps(
 ) -> None:
     import numpy as np
     import sys
+    from types import ModuleType
     from rigplane.audio._codecs import decode_ulaw_to_pcm16
     from rigplane.audio._transcoder import create_pcm_opus_transcoder
 
@@ -325,10 +326,28 @@ async def test_listening_only_dsp_preserves_digital_clients_and_taps(
     if numpy_only:
         monkeypatch.setitem(sys.modules, "scipy.signal", None)
     else:
-        from scipy.signal import resample_poly
+        try:
+            from scipy.signal import resample_poly
+        except ImportError:
+            def fallback_resample(samples: Any, up: int, down: int) -> Any:
+                size = len(samples) * up // down
+                return np.interp(
+                    np.linspace(0, len(samples) - 1, size),
+                    np.arange(len(samples)),
+                    samples,
+                )
+
+            resample_poly = fallback_resample
+            scipy = ModuleType("scipy")
+            signal = ModuleType("scipy.signal")
+            scipy.signal = signal  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, "scipy", scipy)
+            monkeypatch.setitem(sys.modules, "scipy.signal", signal)
+        else:
+            import scipy.signal as signal
 
         polyphase = MagicMock(wraps=resample_poly)
-        monkeypatch.setattr("scipy.signal.resample_poly", polyphase)
+        monkeypatch.setattr(signal, "resample_poly", polyphase, raising=False)
 
     codecs = {
         "pcm": (AudioCodec.PCM_1CH_16BIT, AudioCodec.PCM_2CH_16BIT),

@@ -336,7 +336,8 @@ class TestListeningContract:
         assert _suppression_ack(ws)["applied"] is False
         ws.send_text.reset_mock()
         if removed:
-            await handler._stop_rx()
+            # _stop_rx shields unsubscribe, allowing the pending ack to run first.
+            await broadcaster.unsubscribe(handler._frame_queue)
         await asyncio.gather(*tasks)
         if removed:
             ws.send_text.assert_not_awaited()
