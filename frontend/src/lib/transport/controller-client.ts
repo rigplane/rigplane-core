@@ -46,6 +46,7 @@ export class ControllerClient {
   private lastAck = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
   private losses = new Set<() => void>();
+  private reauths = new Set<() => void>();
   private changes = new Set<() => void>();
   private children = new Set<{ resolve: () => void; reject: (error: Error) => void }>();
 
@@ -90,6 +91,17 @@ export class ControllerClient {
 
   onLoss(callback: () => void): () => void {
     this.losses.add(callback); return () => { this.losses.delete(callback); };
+  }
+
+  /**
+   * MOR-5728: fired by {@link reacquire} — the same reconnect cascade
+   * {@link onLoss} runs, but without the loss toast: the session was not
+   * reported lost, it is being re-claimed because the station refused a
+   * keyed media channel (its 403 never reaches page script — a browser
+   * WebSocket reports only an anonymous 1006 close).
+   */
+  onReauth(callback: () => void): () => void {
+    this.reauths.add(callback); return () => { this.reauths.delete(callback); };
   }
 
   onChange(callback: () => void): () => void {
@@ -243,6 +255,34 @@ export class ControllerClient {
     this.reportedLoss = true;
     this.invalidate();
     for (const callback of [...this.losses]) { try { callback(); } catch { /* isolate subscribers */ } }
+  }
+
+  /**
+   * MOR-5728: re-claim the session after the station refused a keyed media
+   * channel. Drops the stale grant WITHOUT the loss cascade's toast, runs the
+   * SAME claim {@link prepare} runs (GET /api/v1/controller + POST — no
+   * parallel mechanism), and once the claim settles asks the channels
+   * ({@link onReauth}) to re-attach with the fresh key — the fresh session
+   * needs its primary control channel before an auxiliary (scope/audio)
+   * retry, so the cascade must wait for the claim (in remote mode a channel
+   * re-attaching before the grant exists would simply stay down). A claim
+   * already in flight (for example the control channel's own recovery) is
+   * joined, never duplicated: one refusal episode costs the station exactly
+   * one re-claim.
+   */
+  reacquire(signal?: AbortSignal): Promise<void> {
+    if (this.pending !== null) return this.pending;
+    if (this.#grant === null) return this.prepare(signal);
+    this.invalidate();
+    const claim = this.prepare(signal);
+    const reattach = () => {
+      for (const callback of [...this.reauths]) { try { callback(); } catch { /* isolate subscribers */ } }
+    };
+    // On a failed claim the reattach runs the channels' ordinary recovery
+    // (local: the session re-acquire backoff loop; remote: stay down — the
+    // initiating channel reports the refusal itself).
+    void claim.then(reattach, reattach);
+    return claim;
   }
 
   async release(): Promise<void> {

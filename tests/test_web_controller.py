@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import URLError
@@ -172,8 +173,58 @@ async def test_all_ws_channels_refuse_unclaimed_or_ambiguous_keys(station, path,
     assert server._controller.status()["state"] == "held"
 
 
-@pytest.mark.parametrize(
-    "path,name",
+@pytest.mark.parametrize("path", ["/api/v1/audio", "/api/v1/scope"])
+async def test_expired_session_media_upgrade_refusal_carries_code_and_is_logged(
+    station, path, caplog
+):
+    """MOR-5728: a media upgrade with a session key Core forgot (the 6 s
+    heartbeat TTL fired) is refused with the closed ``controller_invalid``
+    code — never the key — and logged once, so the station's support report
+    carries the refusal the page itself cannot see."""
+    server, _ = station
+    granted = await request(server, "POST", "/api/v1/controller", {"kind": "browser"})
+    assert granted.status == 201
+    key = granted.payload["controller_key"]
+    owner = server._controller.credential(key).tx_owner
+    assert owner is not None
+    server._controller._end_session(owner)  # the session TTL expiring
+    headers = {
+        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "sec-websocket-protocol": f"rigplane-controller-v1.{key}",
+    }
+    writer = Writer()
+    with caplog.at_level(logging.WARNING, logger="rigplane.web.server"):
+        await server._handle_websocket(asyncio.StreamReader(), writer, path, headers)
+    assert writer.status == 403
+    assert writer.payload == {"error": "controller_invalid"}
+    assert key not in writer.buffer.decode()
+    refusal = [
+        record for record in caplog.records
+        if "controller_invalid" in record.message and path in record.message
+    ]
+    assert len(refusal) == 1
+    assert key not in refusal[0].message
+
+
+@pytest.mark.parametrize("path", ["/api/v1/audio", "/api/v1/scope"])
+async def test_media_upgrade_refusals_are_throttled_in_the_log(station, path, caplog):
+    """MOR-5728: a client stuck re-opening a refused channel cannot flood the
+    log the support report bundles — refusals inside the window are counted,
+    matching the Host/Origin refusal throttle (MOR-2880)."""
+    server, _ = station
+    headers = {
+        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "sec-websocket-protocol": "rigplane-controller-v1." + "0" * 64,
+    }
+    with caplog.at_level(logging.WARNING, logger="rigplane.web.server"):
+        for _ in range(3):
+            writer = Writer()
+            await server._handle_websocket(asyncio.StreamReader(), writer, path, headers)
+            assert writer.status == 403
+    refusals = [r for r in caplog.records if "websocket upgrade" in r.message]
+    assert len(refusals) == 1
+
+
     [
         ("/api/v1/ws", "ControlHandler"),
         ("/api/v1/audio", "AudioHandler"),

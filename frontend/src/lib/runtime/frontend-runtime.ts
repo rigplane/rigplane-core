@@ -397,6 +397,10 @@ class FrontendRuntime {
       current: (epoch) => controllerClient.active && controllerClient.current(epoch),
       protocols: () => controllerClient.protocols(),
       role: () => controllerClient.role,
+      // MOR-5728: the keyed-refusal recovery re-claims through the one claim
+      // path and waits for the fresh session's primary before the retry.
+      reacquire: () => controllerClient.reacquire(),
+      waitForPrimary: () => controllerClient.waitForPrimary(),
     });
     const previous = this._bootstrapTeardown;
     if (previous) {
