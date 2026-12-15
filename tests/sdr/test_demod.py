@@ -13,7 +13,7 @@ from typing import Protocol
 import numpy as np
 import pytest
 
-from rigplane.sdr.demod import AUDIO_RATE, MODES, Demodulator
+from rigplane.sdr.demod import AUDIO_RATE, MODES, Demodulator, StageSeconds
 from rigplane.sdr.demod_core import DemodCore
 from rigplane.sdr.demod_tool import DemodMetrics, StageTiming
 from rigplane.sdr.iq_scope import _kaiser_lowpass
@@ -324,7 +324,11 @@ def test_cli_flush_preserves_final_cw_burst(tmp_path: Path) -> None:
 
 
 def test_metrics_json_round_trip() -> None:
-    metrics = DemodMetrics(2.0, StageTiming(0.2, 0.4), StageTiming(0.1, 0.2))
+    seconds: StageSeconds = {"core": 0.2, "modes": 0.4}
+    ratio: StageSeconds = {"core": 0.1, "modes": 0.2}
+    metrics = DemodMetrics(
+        2.0, StageTiming.from_stage_seconds(seconds), StageTiming.from_stage_seconds(ratio)
+    )
     assert DemodMetrics.from_json(metrics.to_json()) == metrics
 
 

@@ -13,7 +13,7 @@ from typing import cast
 
 import numpy as np
 
-from rigplane.sdr.demod import AUDIO_RATE, MODES, Demodulator
+from rigplane.sdr.demod import AUDIO_RATE, MODES, Demodulator, StageSeconds
 from rigplane.sdr.types import IqBlock
 
 
@@ -35,6 +35,10 @@ def _seconds(value: object) -> float:
 class StageTiming:
     core: float
     modes: float
+
+    @classmethod
+    def from_stage_seconds(cls, value: StageSeconds) -> StageTiming:
+        return cls(**value)
 
     @classmethod
     def from_dict(cls, value: object) -> StageTiming:
@@ -132,7 +136,7 @@ def main() -> None:
         for frame in demod.flush():
             output.writeframesraw((frame * 32767).astype("<i2").tobytes())
     seconds = demod.input_samples / args.sample_rate
-    timing = StageTiming(demod.cpu_seconds["core"], demod.cpu_seconds["modes"])
+    timing = StageTiming.from_stage_seconds(demod.cpu_seconds)
     print(
         DemodMetrics(
             seconds,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypedDict, cast
 
 import numpy as np
 
@@ -16,6 +16,11 @@ from rigplane.sdr.types import IqBlock
 Mode = Literal["USB", "LSB", "CW", "AM", "NFM", "WFM"]
 AUDIO_RATE = 48_000
 FRAME_SAMPLES = 960
+
+
+class StageSeconds(TypedDict):
+    core: float
+    modes: float
 
 
 @dataclass(frozen=True)
@@ -111,7 +116,7 @@ class Demodulator:
         self.bandwidth_hz = bandwidth_hz
         self.agc = agc
         self.cw_tone_hz = cw_tone_hz
-        self.cpu_seconds: dict[str, float] = {"core": 0.0, "modes": 0.0}
+        self.cpu_seconds: StageSeconds = {"core": 0.0, "modes": 0.0}
         self.input_samples = 0
         self._core = DemodCore(sample_rate_hz, offset_hz, width)
         self._rate = self._core.output_rate_hz
