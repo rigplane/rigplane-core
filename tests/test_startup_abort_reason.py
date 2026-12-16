@@ -15,6 +15,8 @@ drives the real gate choice that selects that code.
 from __future__ import annotations
 
 import errno
+import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -40,7 +42,7 @@ from rigplane.core.state_acquisition_policy import (
     FieldCapability,
     RadioAcquisitionProfile,
 )
-from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.state_pipeline_contracts import ChangeSet, FieldPath
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.runtime.startup_checks import (
     assert_radio_startup_ready,
@@ -62,6 +64,49 @@ MODE = FieldPath.active("main", "freq_mode", "mode")
 SPLIT = FieldPath.global_("tx_state", "split")
 
 _REFUSING = "Refusing to start a half-working server."
+
+
+def test_startup_exit_fields_round_trip_and_ignore_extensions() -> None:
+    from rigplane.startup_abort import StartupCriticalReadFailure, StartupExitEvent
+
+    failure = StartupCriticalReadFailure(
+        path=str(FREQ),
+        command="25 00",
+        outcome="unanswered",
+        attempts=5,
+        elapsed_seconds=16.25,
+    )
+    event = StartupExitEvent(critical_read=failure, message="Required read unanswered.")
+    payload = json.loads(event.to_json())
+    payload["future_field"] = {"ignored": True}
+    payload["critical_read"]["future_evidence"] = "ignored"
+    assert StartupExitEvent.from_json(json.dumps(payload)) == event
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("outcome", "busy"),
+        ("attempts", True),
+        ("attempts", 0),
+        ("elapsed_seconds", -1),
+        ("elapsed_seconds", float("nan")),
+        ("elapsed_seconds", float("inf")),
+        ("elapsed_seconds", "3"),
+        ("path", None),
+        ("command", []),
+    ],
+)
+def test_startup_exit_parser_rejects_invalid_known_fields(field, value) -> None:
+    from rigplane.startup_abort import StartupCriticalReadFailure, StartupExitEvent
+
+    event = StartupExitEvent(
+        critical_read=StartupCriticalReadFailure(str(FREQ), "25 00", "refused", 3, 1.0),
+        message="Required read refused.",
+    )
+    payload = json.loads(event.to_json())
+    payload["critical_read"][field] = value
+    assert StartupExitEvent.from_json(json.dumps(payload)) is None
 
 
 @pytest.mark.parametrize(
@@ -120,15 +165,29 @@ def test_gate_records_unanswered_code_and_abort_carries_token() -> None:
 
     scheduler = _scheduler()
     server = SimpleNamespace(_radio=SimpleNamespace(_profile=None))
-    _record_critical_startup_defect(server, scheduler, FREQ)
+    _record_critical_startup_defect(
+        server, scheduler, FREQ, attempts=5, elapsed_seconds=16.25
+    )
 
     defect = scheduler.startup_defect
     assert defect is not None
     assert defect.reason_code is StartupAbortReason.CRITICAL_PATH_UNANSWERED
+    assert defect.critical_read is not None
+    assert defect.critical_read.path == str(FREQ)
+    assert defect.critical_read.outcome == "unanswered"
+    assert defect.critical_read.attempts == 5
+    assert defect.critical_read.elapsed_seconds == 16.25
+
+    from rigplane.startup_abort import StartupAborted
+
+    with pytest.raises(StartupAborted) as caught:
+        _abort_on_startup_defect(scheduler)
+    assert caught.value.critical_read is defect.critical_read
 
     message = _abort_text(scheduler)
     assert message.startswith("web startup aborted: ")
-    assert "still unanswered after 3 failed reads of its request group" in message
+    assert "still unanswered after 5 read attempts" in message
+    assert f"the radio did not answer {FREQ}" in message
     assert "[reason=critical_path_unanswered]" in message
     assert message.index("[reason=") < message.index(_REFUSING)
     assert message.endswith(_REFUSING)
@@ -163,6 +222,189 @@ def test_gate_refused_critical_path_aborts_with_refused_code() -> None:
     assert parse_startup_abort_reason(message) is (
         StartupAbortReason.DECLARED_READ_REFUSED
     )
+
+
+@pytest.mark.parametrize("initial", [0, 1])
+def test_shared_startup_retry_stops_at_two_extra_attempts(initial: int) -> None:
+    scheduler = _scheduler()
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=initial)
+    assert not scheduler.startup_read_retry_exhausted(
+        FREQ, attempts=2, initial_budget=3, now=1.0
+    )
+    assert not scheduler.startup_read_retry_pending(FREQ)
+    for attempts in (3, 4):
+        assert not scheduler.startup_read_retry_exhausted(
+            FREQ, attempts=attempts, initial_budget=3, now=float(attempts)
+        )
+    assert scheduler.startup_read_retry_exhausted(
+        FREQ, attempts=5, initial_budget=3, now=5.0
+    )
+    scheduler.end_startup_read_retry()
+    assert not scheduler.startup_read_retry_pending(FREQ)
+
+
+def test_shared_startup_retry_time_cap_wins_and_counts_inflight_read() -> None:
+    scheduler = _scheduler()
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=1)
+    assert not scheduler.startup_read_retry_exhausted(
+        FREQ, attempts=3, initial_budget=3, now=20.0
+    )
+    assert not scheduler.startup_read_retry_exhausted(
+        FREQ, attempts=4, initial_budget=3, now=29.99
+    )
+    assert scheduler.startup_read_retry_wait(now=29.99, gap=0.05) == pytest.approx(0.01)
+    for read in range(4):
+        scheduler.record_dispatch(str(read), paths=(FREQ,), now=21.0 + read)
+    assert scheduler.declared_read_deferred((FREQ,), now=25.0)
+    assert scheduler.startup_read_retry_exhausted(
+        FREQ, attempts=4, initial_budget=3, now=30.0
+    )
+    assert scheduler.startup_read_retry_exhausted(
+        FREQ, attempts=0, initial_budget=3, now=30.0
+    )
+    assert scheduler.startup_read_total_attempts(FREQ, failed=4) == 5
+    assert scheduler.declared_read_deferred((FREQ,), now=30.0)
+    scheduler.end_startup_read_retry()
+    assert not scheduler.declared_read_deferred((FREQ,), now=30.0)
+
+
+def test_startup_retry_last_sent_read_keeps_its_answer_window() -> None:
+    scheduler = _scheduler()
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=1)
+    scheduler.startup_read_retry_exhausted(FREQ, attempts=3, initial_budget=3, now=0.0)
+    for read in range(4):
+        scheduler.ensure_fresh(
+            (FREQ,), max_age=1e-9, priority="background", reason="startup-gate"
+        )
+        (request,) = scheduler.pending_requests()
+        scheduler.record_dispatch(request.id, paths=(FREQ,), now=float(read))
+        # The gate clock is independent of the scheduler's real clock here.
+        assert scheduler.dispatchable_requests() == (request,)
+        scheduler.record_acquisition_failure(
+            request,
+            reason="acquisition_request_timeout",
+            failed_paths=(FREQ,),
+            now=float(read),
+            link_healthy=False,
+        )
+    assert scheduler.startup_read_failed_attempts(FREQ, initial=1) == 5
+    assert scheduler.declared_read_deferred((FREQ,), now=4.0)
+    scheduler.ensure_fresh(
+        (FREQ,), max_age=1e-9, priority="background", reason="startup-gate"
+    )
+    assert scheduler.pending_requests() == ()
+    scheduler.end_startup_read_retry()
+
+
+def test_startup_retry_counts_timeouts_even_when_a_sibling_answers() -> None:
+    scheduler = AcquisitionScheduler(
+        profile=replace(
+            _profile((FREQ, MODE)),
+            default_policy=AcquisitionPolicy(cadence_seconds=1.0),
+        )
+    )
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=1)
+    for read in range(4):
+        scheduler.ensure_fresh(
+            (FREQ, MODE), max_age=1e-9, priority="background", reason="startup-gate"
+        )
+        (request,) = scheduler.pending_requests()
+        scheduler.record_dispatch(request.id, paths=(FREQ, MODE), now=float(read))
+        scheduler.record_acquisition_result(
+            replace(request, paths=(MODE,)),
+            ChangeSet(
+                revision=read,
+                freshness_revision=read,
+                observation_seq=read,
+                changes=(),
+                timestamp_monotonic=float(read),
+                sources=(),
+            ),
+        )
+        scheduler.record_acquisition_failure(
+            request,
+            reason="acquisition_request_timeout",
+            failed_paths=(FREQ,),
+            now=float(read),
+            link_healthy=False,
+        )
+        assert scheduler.consecutive_request_timeouts(FREQ) == 1
+        attempts = read + 2  # initial fetch plus the real terminal timeouts
+        assert scheduler.startup_read_failed_attempts(FREQ, initial=1) == attempts
+        assert scheduler.startup_read_retry_exhausted(
+            FREQ, attempts=attempts, initial_budget=3, now=float(read)
+        ) is (attempts == 5)
+    scheduler.end_startup_read_retry()
+
+
+@pytest.mark.parametrize("failure", ["refused", "malformed"])
+def test_shared_startup_retry_defers_lane_timeout_defects_only(
+    failure: DeclaredReadFailure,
+) -> None:
+    scheduler = _scheduler()
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
+    for attempts in (3, 4, 5):
+        scheduler.record_declared_read_failure(
+            DeclaredCommandDefect(
+                label="frequency",
+                paths=(FREQ,),
+                command="FA;",
+                frame="",
+                detail="timeout",
+            ),
+            reason="timeout",
+            now=float(attempts),
+        )
+        assert scheduler.startup_defect is None
+        assert scheduler.startup_read_failed_attempts(FREQ, initial=0) == attempts
+        assert scheduler.startup_read_retry_exhausted(
+            FREQ, attempts=attempts, initial_budget=3, now=float(attempts)
+        ) is (attempts == 5)
+    scheduler.record_declared_read_failure(
+        DeclaredCommandDefect(
+            label="frequency",
+            paths=(FREQ,),
+            command="FA;",
+            frame="?;",
+            detail="refused",
+        ),
+        reason=failure,
+        now=6.0,
+    )
+    assert scheduler.startup_defect is not None
+    assert scheduler.startup_defect.reason_code is (
+        StartupAbortReason.DECLARED_READ_REFUSED
+        if failure == "refused"
+        else StartupAbortReason.DECLARED_READ_MALFORMED
+    )
+    scheduler.end_startup_read_retry()
+
+
+def test_answer_clears_shared_retry_deadline() -> None:
+    scheduler = _scheduler()
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
+    scheduler.startup_read_retry_exhausted(FREQ, attempts=3, initial_budget=3, now=0.0)
+    scheduler.end_refusals((FREQ,))
+    assert scheduler.startup_read_answered(FREQ, observed_at=1.0)
+    assert not scheduler.startup_read_retry_pending(FREQ)
+    assert scheduler.startup_read_retry_wait(now=20.0, gap=0.05) == 0.05
+    scheduler.end_startup_read_retry()
+
+
+def test_another_critical_path_does_not_restart_the_extra_time_cap() -> None:
+    scheduler = _scheduler()
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
+    assert not scheduler.startup_read_retry_exhausted(
+        FREQ, attempts=3, initial_budget=3, now=0.0
+    )
+    scheduler.end_refusals((FREQ,))
+    assert not scheduler.startup_read_retry_exhausted(
+        MODE, attempts=3, initial_budget=3, now=9.0
+    )
+    assert scheduler.startup_read_retry_exhausted(
+        MODE, attempts=3, initial_budget=3, now=10.0
+    )
+    scheduler.end_startup_read_retry()
 
 
 @pytest.mark.parametrize(

@@ -45,7 +45,12 @@ from ..runtime._state_queries import (
 )
 from ..runtime.selected_read_fallback import SelectedReadFallback, query_wire_text
 from ..runtime.startup_steps import startup_event_output, startup_step
-from ..startup_abort import StartupAbortReason, startup_abort_reason_token
+from ..startup_abort import (
+    StartupAborted,
+    StartupAbortReason,
+    StartupCriticalReadFailure,
+    startup_abort_reason_token,
+)
 from ..startup_checks import assert_radio_startup_ready
 from .discovery import DiscoveryResponder, RadioInfo  # noqa: TID251
 from .dx_cluster import DXClusterClient  # noqa: TID251
@@ -103,7 +108,8 @@ _STARTUP_GATE_REPRIME_SECONDS = 1.0
 #: not safety-critical stops blocking the gate this many seconds after the
 #: initial fetch; its control stays unread (dimmed) and polling continues.
 _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS = 10.0
-#: MOR-2749: a safety-critical path whose request group reaches this many
+#: MOR-2749 (initial budget): a safety-critical path whose request group
+#: reaches this many
 #: failed reads — the initial fetch plus consecutive answer-window timeouts
 #: recorded by the scheduler's consecutive-timeout accounting — fails
 #: startup through the scheduler's declared-command defect record. The
@@ -119,6 +125,8 @@ _STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS = 10.0
 #: (``_initial_main_freq_read_sent``); a fetch that withheld or failed to
 #: send that read, and a link with no fetch at all (USB serial), get the
 #: full budget as real sends.
+#: MOR-5748: unanswered critical reads get at most two more attempts / ten
+#: seconds; silent-link release and refused reads keep the initial budget.
 _STARTUP_GATE_CRITICAL_ATTEMPTS = 3
 
 
@@ -222,6 +230,10 @@ def _observed_paths(
     return tuple(
         _profile_path_for_observation(profile, field.path)
         for field in server.command_state_store.snapshot().fields
+        if scheduler.startup_read_answered(
+            _profile_path_for_observation(profile, field.path),
+            observed_at=field.last_observed_monotonic,
+        )
     )
 
 
@@ -269,7 +281,9 @@ def _startup_gap_seconds(radio: object) -> float:
     return _STARTUP_GATE_POLL_SECONDS
 
 
-def _abort_on_startup_defect(scheduler: AcquisitionScheduler) -> None:
+def _abort_on_startup_defect(
+    scheduler: AcquisitionScheduler, *, elapsed_seconds: float = 0.0
+) -> None:
     """Raise if a backend has recorded a declared-command defect.
 
     The backend records the defect on the scheduler without raising; that
@@ -281,10 +295,42 @@ def _abort_on_startup_defect(scheduler: AcquisitionScheduler) -> None:
     defect = scheduler.startup_defect
     if defect is None:
         return
-    raise RuntimeError(
+    critical = next(
+        (path for path in defect.paths if startup_critical_path(path)), None
+    )
+    if (
+        critical is not None
+        and defect.critical_read is None
+        and defect.reason_code
+        in (
+            StartupAbortReason.DECLARED_READ_REFUSED,
+            StartupAbortReason.DECLARED_READ_TIMEOUT,
+            StartupAbortReason.CRITICAL_PATH_UNANSWERED,
+        )
+    ):
+        defect.critical_read = StartupCriticalReadFailure(
+            path=str(critical),
+            command=defect.command,
+            outcome=(
+                "refused"
+                if defect.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+                else "unanswered"
+            ),
+            attempts=scheduler.startup_read_total_attempts(
+                critical,
+                failed=max(
+                    1,
+                    scheduler.consecutive_refusals(critical),
+                    scheduler.startup_read_failed_attempts(critical, initial=0),
+                ),
+            ),
+            elapsed_seconds=elapsed_seconds,
+        )
+    raise StartupAborted(
         f"web startup aborted: {defect}"
         f"{startup_abort_reason_token(defect.reason_code)}"
-        ". Refusing to start a half-working server."
+        ". Refusing to start a half-working server.",
+        critical_read=defect.critical_read,
     )
 
 
@@ -511,6 +557,8 @@ def _record_critical_startup_defect(
     path: FieldPath,
     *,
     reason_code: StartupAbortReason = StartupAbortReason.CRITICAL_PATH_UNANSWERED,
+    attempts: int = _STARTUP_GATE_CRITICAL_ATTEMPTS,
+    elapsed_seconds: float = 0.0,
 ) -> None:
     """Record the defect that ends startup for a failed critical path.
 
@@ -527,14 +575,13 @@ def _record_critical_startup_defect(
     if reason_code is StartupAbortReason.DECLARED_READ_REFUSED:
         detail = (
             f"safety-critical path read refused after "
-            f"{_STARTUP_GATE_CRITICAL_ATTEMPTS} failed reads of its "
+            f"{attempts} failed reads of its "
             f"request group"
         )
     else:
         detail = (
-            f"safety-critical path still unanswered after "
-            f"{_STARTUP_GATE_CRITICAL_ATTEMPTS} failed reads of its "
-            f"request group"
+            f"safety-critical path still unanswered after {attempts} read attempts; "
+            f"the radio did not answer {path}"
         )
     fallback_command = ""
     fallback = getattr(server._radio, "_selected_read_fallback", None)
@@ -547,14 +594,35 @@ def _record_critical_startup_defect(
         note = fallback.firmware_note(_startup_path_query(server, path))
         if note and reason_code is StartupAbortReason.CRITICAL_PATH_UNANSWERED:
             detail = f"{detail}; {note.rstrip('.')}"
+    original = scheduler.startup_read_failure(path)
+    command = (
+        original.command if original is not None else ""
+    ) or _startup_path_command(server, path)
+    if (
+        original is not None
+        and reason_code is StartupAbortReason.CRITICAL_PATH_UNANSWERED
+    ):
+        reason_code = original.reason_code or reason_code
+        detail = f"{detail}; {original.detail}"
     defect = DeclaredCommandDefect(
         label="startup gate",
         paths=(path,),
-        command=_startup_path_command(server, path),
-        frame="",
+        command=command,
+        frame=original.frame if original is not None else "",
         detail=detail,
         reason_code=reason_code,
         fallback_command=fallback_command,
+        critical_read=StartupCriticalReadFailure(
+            path=str(path),
+            command=command,
+            outcome=(
+                "refused"
+                if reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+                else "unanswered"
+            ),
+            attempts=attempts,
+            elapsed_seconds=elapsed_seconds,
+        ),
     )
     scheduler.record_startup_defect(defect)
 
@@ -575,10 +643,10 @@ async def _await_initial_state_acquisition(
       stops blocking :data:`_STARTUP_GATE_NON_CRITICAL_DEADLINE_SECONDS`
       after the initial fetch — one WARNING names the paths, their
       controls stay unread (dimmed), and polling continues; and
-    * a safety-critical path whose request group reaches
+    * originally (MOR-2749), a safety-critical path whose request group reached
       :data:`_STARTUP_GATE_CRITICAL_ATTEMPTS` failed reads (the initial
       fetch plus consecutive answer-window timeouts recorded by the
-      scheduler's consecutive-timeout accounting) fails startup with an
+      scheduler's consecutive-timeout accounting) failed startup with an
       error naming the field and the command, through the same
       :class:`DeclaredCommandDefect` record a backend leaves on the
       scheduler. The scheduler accounting is fed where the web poller
@@ -587,7 +655,9 @@ async def _await_initial_state_acquisition(
       count their own unanswered critical reads at their read sites and
       record the same defect there (MOR-2757); on the legacy
       ``StatePollable`` branch an unanswered critical path still waits —
-      that gap is MOR-2757; and
+      that gap is MOR-2757.
+      MOR-5748 extends only unanswered critical reads by up to two attempts
+      / ten seconds at existing cadence, after the MOR-2841 decision below; and
     * MOR-2841 (owner decision, 2026-09-28 09:00 EDT, option (a)): a link
       that answers NOTHING — zero fields observed and the backend's
       link-down detector fired (connection state ``RECONNECTING``, or its
@@ -645,7 +715,6 @@ async def _await_initial_state_acquisition(
     scheduler = _acquisition_scheduler(server)
     if scheduler is None:
         return
-    _abort_on_startup_defect(scheduler)
 
     def unobserved() -> tuple[FieldPath, ...]:
         snapshot = server.command_state_store.snapshot()
@@ -666,6 +735,7 @@ async def _await_initial_state_acquisition(
 
     outstanding = unobserved()
     if not outstanding:
+        _abort_on_startup_defect(scheduler)
         return
     # MOR-4995: gate reads get the wider answer window while we wait.
     # Direct typed calls: a renamed poller flag fails loudly here, not
@@ -677,6 +747,11 @@ async def _await_initial_state_acquisition(
         poller._startup_gate_open = True
     initial_main_freq_read_sent = _initial_main_freq_read_sent(server)
     try:
+        scheduler.begin_startup_read_retry(
+            initial_budget=_STARTUP_GATE_CRITICAL_ATTEMPTS,
+            initial=1 if initial_main_freq_read_sent else 0,
+        )
+        _abort_on_startup_defect(scheduler)
         logger.info(
             "waiting for initial state acquisition: %d fields outstanding",
             len(outstanding),
@@ -707,6 +782,17 @@ async def _await_initial_state_acquisition(
             blocking = tuple(path for path in outstanding if path not in expired)
             if not blocking:
                 break
+            # A refusal is an answer even when another critical path times out
+            # first in this pass. Inspect every blocker before MOR-2841 release.
+            critical_refusal = any(
+                scheduler.consecutive_refusals(path) > 0
+                or (
+                    (failure := scheduler.startup_read_failure(path)) is not None
+                    and failure.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+                )
+                for path in blocking
+                if startup_critical_path(path)
+            )
             for path in blocking:
                 # MOR-4058: a refused read is a failed read too; the refusals
                 # include the initial fetch's own read, the timeouts do not.
@@ -715,16 +801,28 @@ async def _await_initial_state_acquisition(
                 # because the radio is answering.
                 if not startup_critical_path(path):
                     continue
-                timeouts = scheduler.consecutive_request_timeouts(path)
+                attempts = scheduler.startup_read_failed_attempts(
+                    path, initial=1 if initial_main_freq_read_sent else 0
+                )
                 refusals = scheduler.consecutive_refusals(path)
+                failure = scheduler.startup_read_failure(path)
                 # MOR-4995: the +1 stands for the initial fetch only when
                 # that fetch actually sent the main-frequency read;
                 # otherwise only real sends count, so the full budget is
                 # real attempts.
                 unanswered = (
-                    1 if initial_main_freq_read_sent else 0
-                ) + timeouts >= _STARTUP_GATE_CRITICAL_ATTEMPTS
-                refused = refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS
+                    attempts >= _STARTUP_GATE_CRITICAL_ATTEMPTS
+                    or scheduler.startup_read_retry_pending(path)
+                )
+                refused = (
+                    refusals > 0
+                    and (refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS or unanswered)
+                    or (
+                        failure is not None
+                        and failure.reason_code
+                        is StartupAbortReason.DECLARED_READ_REFUSED
+                    )
+                )
                 if not (unanswered or refused):
                     continue
                 if refused:
@@ -735,16 +833,34 @@ async def _await_initial_state_acquisition(
                 # the only silent-port decision point — there is no
                 # earlier per-pass release, so nothing serves before the
                 # budget is spent. The failed gate reads that reached
-                # this budget are the evidence, so
-                # _link_answers_nothing alone decides. A radio that
+                # this budget are the evidence. Refusals on any blocking
+                # critical path break the silence too. A radio that
                 # answers anything has a radio observation, breaks the
                 # silence in _link_answers_nothing, and still fails
                 # through the MOR-2749 defect below.
-                if _link_answers_nothing(server):
+                if not critical_refusal and _link_answers_nothing(server):
                     _serve_with_silent_link(server)
                     return
+                if not refused and not scheduler.startup_read_retry_exhausted(
+                    path,
+                    attempts=attempts,
+                    initial_budget=_STARTUP_GATE_CRITICAL_ATTEMPTS,
+                    now=now,
+                ):
+                    continue
                 _record_critical_startup_defect(
-                    server, scheduler, path, reason_code=reason_code
+                    server,
+                    scheduler,
+                    path,
+                    reason_code=reason_code,
+                    attempts=(
+                        scheduler.startup_read_total_attempts(
+                            path, failed=attempts + int(refused)
+                        )
+                        if unanswered
+                        else refusals
+                    ),
+                    elapsed_seconds=now - gate_started,
                 )
                 _abort_on_startup_defect(scheduler)
             if sweep:
@@ -769,8 +885,14 @@ async def _await_initial_state_acquisition(
                 ):
                     for path in request.paths:
                         primed_at[path] = queued_at
-            await asyncio.sleep(gap)
-            _abort_on_startup_defect(scheduler)
+            await asyncio.sleep(
+                scheduler.startup_read_retry_wait(
+                    now=time.monotonic(), gap=gap, outstanding=outstanding
+                )
+            )
+            _abort_on_startup_defect(
+                scheduler, elapsed_seconds=time.monotonic() - gate_started
+            )
             outstanding = unobserved()
             now = time.monotonic()
             if len(outstanding) < fewest:
@@ -790,6 +912,7 @@ async def _await_initial_state_acquisition(
                     logger.info("initial state acquisition still waiting on %s", paths)
         logger.info("initial state acquisition complete")
     finally:
+        scheduler.end_startup_read_retry()
         if poller is not None:
             poller._startup_gate_open = False
 

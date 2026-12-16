@@ -609,6 +609,7 @@ class SdrStatusPublic(_Strict):
     txFrozen: bool
     overflowCount: int
     overflowPerMin: int
+    engineDegraded: Literal["cpu"] | None = None
     # Keep producer validation closed; json2ts receivers tolerate future codes.
     reasonCode: IqFailureReason | None = Field(
         default=None,

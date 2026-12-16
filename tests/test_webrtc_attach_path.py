@@ -151,6 +151,9 @@ async def _stand_up_stack(
         single_owner=True,
         stateful_ptt=True,
         ptt_on_session_loss="hold",
+        # MOR-5212: the fake's 0.5 s default hold lapsed during setup and ended
+        # the radio's audio stream; no test here is about losing the radio.
+        keepalive_hold_s=60.0,
         **sim_options,
     )
     await sim.start()
@@ -1053,7 +1056,23 @@ async def test_webrtc_ptt_three_second_hold_delivers_audio_and_link_loss_release
             f" drop_s={dropped_at - pressed_at:.3f} drop_rx_s={drop_rx_at - pressed_at:.3f}"
             f" drop_to_rx_s={drop_rx_at - dropped_at:.3f} budget_s={_SILENT_LOSS_BUDGET_S:.3f}"
         )
-        assert frame_count > 0
+        # MOR-5212: name why the simulator counted no keyed audio frame.
+        assert frame_count > 0, (
+            f"total={len(stack.sim.audio_tx_frames)} "
+            f"ptt_true={sum(1 for f in stack.sim.audio_tx_frames if f.ptt)} "
+            f"nonzero={sum(1 for f in stack.sim.audio_tx_frames if any(f.payload))} "
+            "first_at={} last_at={} ".format(
+                stack.sim.audio_tx_frames[0].received_at - keyed_at
+                if stack.sim.audio_tx_frames
+                else None,
+                stack.sim.audio_tx_frames[-1].received_at - keyed_at
+                if stack.sim.audio_tx_frames
+                else None,
+            )
+            + f"released_at={released_at - keyed_at} "
+            f"audio_open={stack.sim._audio_client is not None} "  # noqa: SLF001
+            f"retransmit_requests={stack.sim.audio_retransmit_requests_received}"
+        )
         assert 0 <= drop_rx_at - dropped_at <= _SILENT_LOSS_BUDGET_S
     finally:
         await peer.close()
@@ -2427,6 +2446,12 @@ async def test_rigctl_framing_closes_only_cat_and_releases_its_hold(
         await _channel_closed(cat.channel, timeout=3)
         await await_until(
             lambda: not stack.sim.ptt_on, timeout=3, description="CAT-loss RX"
+        )
+        # The channel can close before the server's session task releases its slot.
+        await await_until(
+            lambda: not stack.rigctld._channel_owners,  # noqa: SLF001
+            timeout=3,
+            description="server released the CAT slot",
         )
         await peer.heartbeat()
         replacement = _DcRigctlClient(peer)

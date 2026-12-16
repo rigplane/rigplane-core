@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import threading
 import time
@@ -10,8 +11,414 @@ import numpy as np
 import pytest
 
 from rigplane.scope import ScopeFrame
+from rigplane.scope.levels import AdaptiveLevelMapper
+from rigplane.scope.models import FollowView, RenderRequest, View
+from rigplane.sdr import iq_scope
 from rigplane.sdr import FakeIqSource, IqBlock, IqScopeSink
-from rigplane.sdr.iq_scope import IqFftScope, _DecimStage, _ZoomChain
+from rigplane.sdr.iq_scope import (
+    EngineLine,
+    IqFftScope,
+    RenderPlan,
+    _DecimStage,
+    _ZoomChain,
+)
+from rigplane.scope.stats import EnginePlan
+
+
+def _plan(center: float, span: float = 2000, width: int = 1000) -> RenderPlan:
+    return RenderPlan(
+        RenderRequest(FollowView("vfo", span), width),
+        View(center - span / 2, center + span / 2),
+        width,
+    )
+
+
+def test_render_zoom_resolves_20hz_and_keeps_its_band(
+    monkeypatch, virtual_clock
+) -> None:
+    # the engine reads only `time`; scope_to also patches an `asyncio` name
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
+    virtual_clock.scope_to(monkeypatch, iq_scope)
+    scope = _make_scope()
+    lines: list[EngineLine] = []
+    source = _make_source(
+        sample_rate_hz=2_000_000,
+        tones=[(10_000, -22), (10_020, -22)],
+        noise_floor_dbfs=-70,
+    )
+    builds = []
+
+    def make_chain(*args, **kwargs):
+        builds.append(args)
+        return _ZoomChain(*args, **kwargs)
+
+    monkeypatch.setattr(iq_scope, "_ZoomChain", make_chain)
+    scope.on_render(lambda _, line: lines.append(line))
+    plan = _plan(10_010_000)
+    scope.set_plans((plan,))
+    source.on_block(scope.feed)
+    source.open()
+    try:
+        for _ in range(20):
+            source.pump(20)
+            scope.process_pending()
+        line = lines[-1]
+        assert line.view == plan.view
+        assert line.levels is not None
+        pixels = line.levels.pixels
+        left_peak = max(pixels[497:504])
+        right_peak = max(pixels[507:514])
+        valley = min(pixels[504:507])
+        assert (min(left_peak, right_peak) - valley) * line.levels.db_per_pixel >= 10
+        assert scope.stats().active_plans == (EnginePlan("zoom", 1024),)
+
+        scope.set_plans((_plan(10_010_001),))
+        source.pump(20)
+        scope.process_pending()
+        assert len(builds) == 1
+        assert lines[-1].view.start_hz == 10_009_001
+
+        scope.set_plans((_plan(10_012_000),))
+        for _ in range(2):
+            source.pump(20)
+            scope.process_pending()
+        assert len(builds) == 2
+    finally:
+        source.close()
+
+
+def test_canonical_native_width_and_direct_plans_share_fft(monkeypatch) -> None:
+    scope = _make_scope()
+    source = _make_source(sample_rate_hz=2_000_000)
+    canonical: list[EngineLine] = []
+    legacy: list[ScopeFrame] = []
+    lines: list[EngineLine] = []
+    scope.on_frame(legacy.append)
+    scope.on_canonical(canonical.append)
+    scope.on_render(lambda _, line: lines.append(line))
+    scope.set_plans((_plan(9_750_000, 125_000, 1000), _plan(10_250_000, 125_000, 1024)))
+    fft = np.fft.fft
+    sizes = []
+
+    def count_fft(samples, n=None):
+        sizes.append(samples.size if n is None else n)
+        return fft(samples, n=n)
+
+    monkeypatch.setattr(np.fft, "fft", count_fft)
+    _drive(scope, source, legacy, 4)
+    assert sizes.count(16_384) == 4  # three partial lines, then one FFT shared by all
+    assert sizes.count(4096) == 4
+    assert len(legacy[-1].pixels) == 689
+    assert len(lines) == 2 and all(line.levels is not None for line in lines)
+    assert canonical[-1].native_width == 16_384
+    assert canonical[-1].levels is not None
+    assert len(canonical[-1].levels.pixels) == 16_384
+    assert scope.stats().active_plans == (
+        EnginePlan("direct", 4096),
+        EnginePlan("canonical", 16_384),
+        EnginePlan("direct", 16_384),
+        EnginePlan("direct", 16_384),
+    )
+
+
+def test_canonical_first_tick_with_40_ms_iq_blocks(monkeypatch, virtual_clock) -> None:
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
+    virtual_clock.scope_to(monkeypatch, iq_scope)
+    scope = _make_scope()
+    reference = _make_scope()
+    rate, block_size, fft_size = 48_000, 1920, 4096
+    tone_bin = 256
+    source = _make_source(
+        sample_rate_hz=rate,
+        block_size=block_size,
+        tones=[(tone_bin * rate / fft_size, -6)],
+    )
+    canonical: list[EngineLine] = []
+    full_window: list[EngineLine] = []
+    rendered: list[tuple[RenderPlan, EngineLine]] = []
+    reference_rendered: list[tuple[RenderPlan, EngineLine]] = []
+    wide = _plan(source.center_freq_hz, rate, fft_size)
+    # Both narrow plans would have used the legacy zoom path. The first is
+    # direct in the typed engine, and the second uses its decimator.
+    narrow = _plan(source.center_freq_hz, 4000, 200)
+    zoom = _plan(source.center_freq_hz, 4000, 4000)
+    scope.on_canonical(canonical.append)
+    reference.on_canonical(full_window.append)
+    scope.on_render(lambda plan, line: rendered.append((plan, line)))
+    reference.on_render(lambda plan, line: reference_rendered.append((plan, line)))
+    scope.set_plans((wide, narrow, zoom))
+    reference.set_plans((wide,))
+
+    spectra = []
+    map_with_scale = AdaptiveLevelMapper.map_with_scale
+
+    def record_spectrum(mapper, db):
+        # Display pixels can clip a strong tone. Check calibration in dB.
+        spectra.append(db.copy())
+        return map_with_scale(mapper, db)
+
+    monkeypatch.setattr(AdaptiveLevelMapper, "map_with_scale", record_spectrum)
+
+    def feed(block):
+        scope.feed(block)
+        reference.feed(block)
+
+    source.on_block(feed)
+    source.open()
+    try:
+        # Normal typed tick cadence (30 Hz), with the first IQ block at 40 ms.
+        batches = 0
+        for tick in range(1, 7):
+            virtual_clock.advance(1 / 30)
+            while (batches + 1) * block_size * 30 <= tick * rate:
+                source.pump(1)
+                batches += 1
+            spectra.clear()
+            scope.process_pending()
+            if tick == 1:
+                assert canonical == rendered == []
+            if tick == 2:
+                assert len(canonical) == 1
+                assert [plan for plan, _ in rendered] == [wide]
+                first = canonical[0]
+                assert first.levels is not None
+                assert first.native_width == len(first.levels.pixels) == fft_size
+                first_db = spectra[0]
+            if tick >= 4:
+                if tick == 4:
+                    full_db = spectra[0]
+                # First step this reference engine only when it has a full
+                # FFT, reproducing the previous mapper history.
+                reference.process_pending()
+                assert canonical[-1] == full_window[-1]
+                assert [entry for entry in rendered if entry[0] == wide][-1] == (
+                    reference_rendered[-1]
+                )
+    finally:
+        source.close()
+
+    peak = fft_size // 2 + tone_bin
+    assert np.argmax(first_db) == np.argmax(full_db) == peak
+    assert first_db[peak] == pytest.approx(full_db[peak], abs=0.05)
+    # The full-window FFT divides by size and includes Blackman-Harris gain.
+    assert full_db[peak] == pytest.approx(-6 + 20 * np.log10(0.35875), abs=0.05)
+
+
+def test_canonical_counts_only_bins_inside_supplied_coverage() -> None:
+    scope = _make_scope()
+    source = _make_source(sample_rate_hz=48_000)
+    lines: list[EngineLine] = []
+    coverage = View(9_980_000, 10_020_000)
+    scope.on_canonical(lines.append, coverage_for=lambda _center, _rate: coverage)
+    _drive(scope, source, [], 1)
+    line = lines[-1]
+    assert line.view == coverage and line.levels is not None
+    assert len(line.levels.pixels) == line.native_width == 3413
+
+
+def test_canonical_history_does_not_cross_overflow_or_retune() -> None:
+    scope = _make_scope()
+    source = _make_source(sample_rate_hz=2_000_000)
+    lines: list[EngineLine] = []
+    scope.on_canonical(lines.append)
+    _drive(scope, source, [], 4)
+    assert len(lines) == 4
+
+    source.set_overflow(True)
+    _drive(scope, source, [], 1)
+    source.set_overflow(False)
+    assert scope._raw_samples == 4096
+    assert len(lines) == 5
+    _drive(scope, source, [], 3)
+    assert len(lines) == 8
+
+    source.set_center_freq(11_000_000)
+    _drive(scope, source, [], 1)
+    assert scope._raw_samples == 4096
+    assert len(lines) == 9
+    assert lines[-1].view == View(10_000_000, 12_000_000)
+
+
+def test_render_resolution_floor_and_inverted_zoom(monkeypatch, virtual_clock) -> None:
+    # the engine reads only `time`; scope_to also patches an `asyncio` name
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
+    virtual_clock.scope_to(monkeypatch, iq_scope)
+    scope = _make_scope(invert_spectrum=True)
+    source = _make_source(sample_rate_hz=2_000_000, tones=[(10_200, -20)])
+    lines: list[EngineLine] = []
+    scope.on_render(lambda _, line: lines.append(line))
+    plan = _plan(9_990_000, 2000, 4096)
+    scope.set_plans((plan,))
+    _drive(scope, source, [], 320)
+    line = lines[-1]
+    # D=500 gives 4000 samples/s, so 2048 would exceed the 0.5 s window.
+    assert scope.stats().active_plans == (EnginePlan("zoom", 1024),)
+    assert line.levels is not None and len(line.levels.pixels) == plan.width
+    pixels = np.frombuffer(line.levels.pixels, dtype=np.uint8)
+    assert np.median(np.flatnonzero(pixels == pixels.max())) == pytest.approx(
+        1638, abs=10
+    )
+
+
+def test_wide_plan_without_safe_decimator_reports_cpu_limit() -> None:
+    scope = _make_scope()
+    lines: list[EngineLine] = []
+    scope.on_render(lambda _, line: lines.append(line))
+    scope.set_plans((_plan(10_000_000, 750_000, 16_384),))
+    _drive(scope, _make_source(sample_rate_hz=2_000_000), [], 8)
+    assert scope.stats().active_plans == (EnginePlan("direct", 32_768),)
+    assert scope.stats().degraded == lines[-1].degraded == "cpu"
+
+
+def test_render_tx_ticks_report_frozen_and_do_no_fft(monkeypatch) -> None:
+    scope = _make_scope()
+    lines: list[EngineLine] = []
+    source = _make_source(sample_rate_hz=48_000)
+    scope.on_canonical(lines.append)
+    scope.on_render(lambda _, line: lines.append(line))
+    scope.set_plans((_plan(10_000_000, 24_000, 128),))
+    _drive(scope, source, [], 1)
+    lines.clear()
+    scope.set_tx_active(True)
+
+    def unexpected_fft(*_args):
+        pytest.fail("FFT ran with TX frozen")
+
+    monkeypatch.setattr(np.fft, "fft", unexpected_fft)
+    _drive(scope, source, [], 1)
+    assert len(lines) == 2
+    assert all(line.out_of_range and line.levels is None for line in lines)
+    assert scope.stats().active_plans == ()
+
+
+def test_render_cpu_backpressure_and_recovery(monkeypatch, virtual_clock) -> None:
+    scope = _make_scope()
+    # the engine reads only `time`; scope_to also patches an `asyncio` name
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
+    virtual_clock.scope_to(monkeypatch, iq_scope)
+    source = _make_source(sample_rate_hz=48_000)
+    lines: list[EngineLine] = []
+    cost_s = 0.1
+
+    def on_render(_plan, line):
+        lines.append(line)
+        virtual_clock.advance(cost_s)
+
+    scope.on_render(on_render)
+    scope.set_plans((_plan(10_001_000, 20_000, 1000),))
+    _drive(scope, source, [], 12)
+    assert scope.stats().degraded == lines[-1].degraded == "cpu"
+    assert scope.stats().active_plans == (EnginePlan("direct", 2048),)
+    assert scope.stats().late_ticks == 12
+    assert scope.stats().tick_p95_s == pytest.approx(0.1)
+    _drive(scope, source, [], 12)
+    assert scope._tick_interval == pytest.approx(1 / 15)
+    cost_s = 0.005
+    for _ in range(150):
+        virtual_clock.advance(1 / 15)
+        _drive(scope, source, [], 1)
+    _drive(scope, source, [], 1)
+    assert scope._tick_interval == pytest.approx(1 / 30)
+    assert scope.stats().degraded is None and lines[-1].degraded is None
+    assert scope.stats().active_plans == (EnginePlan("direct", 4096),)
+
+
+@pytest.mark.parametrize("typed_output", ["canonical", "render"])
+def test_worker_preserves_legacy_cadence_during_typed_throttling(
+    monkeypatch, virtual_clock, typed_output
+) -> None:
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
+    virtual_clock.scope_to(monkeypatch, iq_scope)
+    scope = _make_scope(fps=20)
+    source = _make_source(sample_rate_hz=48_000)
+    origin = virtual_clock.now
+    legacy = []
+    typed = []
+
+    def record_typed(_line):
+        at = virtual_clock.now - origin
+        typed.append(at)
+        if 1 <= at < 3.5:
+            virtual_clock.advance(0.1)
+
+    scope.on_frame(lambda frame: legacy.append((virtual_clock.now - origin, frame)))
+    if typed_output == "canonical":
+        scope.on_canonical(record_typed)
+    else:
+        scope.on_render(lambda _, line: record_typed(line))
+        scope.set_plans((_plan(10_000_000, 20_000),))
+
+    def wait(delay):
+        virtual_clock.advance(delay)
+        at = virtual_clock.now - origin
+        scope.set_tx_active(at >= 5)
+        source.pump(1)
+        return at >= 6
+
+    monkeypatch.setattr(scope._stop_event, "wait", wait)
+    source.on_block(scope.feed)
+    source.open()
+    try:
+        scope._worker_loop()
+    finally:
+        source.close()
+
+    def gaps(times, start, stop):
+        window = [at for at in times if start < at < stop]
+        assert len(window) >= 10
+        return np.diff(window)
+
+    legacy_times = [at for at, _ in legacy]
+    assert gaps(legacy_times, 0.1, 0.9) == pytest.approx(1 / 20)
+    assert gaps(typed, 0.1, 0.9) == pytest.approx(1 / 30)
+    assert scope.degraded == "cpu"
+    assert gaps(legacy_times, 3.7, 4.9) == pytest.approx(1 / 20)
+    assert gaps(typed, 3.7, 4.9) == pytest.approx(1 / 15)
+    assert gaps(legacy_times, 5.1, 5.9) == pytest.approx(1 / 20)
+    assert all(frame.out_of_range for at, frame in legacy if at >= 5.1)
+
+
+def test_render_cpu_recovers_with_40_ms_iq_batches(monkeypatch, virtual_clock) -> None:
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
+    virtual_clock.scope_to(monkeypatch, iq_scope)
+    scope = _make_scope()
+    source = _make_source(sample_rate_hz=48_000, block_size=1920)
+    lines = []
+    cost_s = 0.1
+
+    def on_render(_plan, line):
+        lines.append(line)
+        virtual_clock.advance(cost_s)
+
+    scope.on_render(on_render)
+    scope.set_plans((_plan(10_000_000, 20_000),))
+    _drive(scope, source, [], 14)
+    assert scope.stats().active_plans == (EnginePlan("direct", 2048),)
+    assert scope.degraded == "cpu"
+    assert scope._tick_interval == pytest.approx(1 / 30)
+
+    cost_s = 0.005
+    origin = virtual_clock.now
+    tick_hz = 30
+    batch_ms = 40
+    batches = 0
+    source.open()
+    try:
+        for tick in range(1, 316):
+            virtual_clock.advance(origin + tick / tick_hz - virtual_clock.now)
+            if tick * 1000 >= (batches + 1) * batch_ms * tick_hz:
+                source.pump(1)
+                batches += 1
+            scope.process_pending()
+            if tick == 300:
+                assert scope.degraded == "cpu"
+    finally:
+        source.close()
+
+    assert batches == 262  # 53 of the 315 render ticks had no input.
+    assert scope.degraded is None and lines[-1].degraded is None
+    assert scope.stats().active_plans == (EnginePlan("direct", 4096),)
+
 
 _WORKER_NAME = "IqFftScope-worker"
 

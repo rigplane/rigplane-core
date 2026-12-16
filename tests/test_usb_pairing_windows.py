@@ -602,6 +602,7 @@ async def test_tree_overrun_reuses_only_recent_good_tree(
     driver = usb_driver.UsbAudioDriver(
         backend=backend, serial_port="COM3", monotonic=virtual_clock
     )
+    cached_at = virtual_clock()
     first = await driver._select_devices_bounded(direction="rx")
     assert tuple(device.index for device in first) == (1, 5)
     virtual_clock.advance(age)
@@ -612,7 +613,11 @@ async def test_tree_overrun_reuses_only_recent_good_tree(
             device.index for device in first
         )
         assert "source=last_good" in caplog.text
-        assert f"age_ms={age * 1000 + 125}" in caplog.text
+        # Same float arithmetic as the driver: int() truncates, so a literal
+        # age * 1000 + 125 is off by one for some clock start values.
+        age_ms = int((virtual_clock() - cached_at) * 1000)
+        assert abs(age_ms - (age * 1000 + 125)) <= 1
+        assert f"age_ms={age_ms}" in caplog.text
     else:
         with pytest.raises(usb_driver.AudioTopologyUnavailableError) as raised:
             await driver._select_devices_bounded(direction="rx")

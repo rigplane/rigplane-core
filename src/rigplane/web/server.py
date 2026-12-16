@@ -2162,6 +2162,9 @@ class WebServer:
             else False,
             "overflowCount": source.overflow_count if source is not None else 0,
             "overflowPerMin": source.overflow_per_min if source is not None else 0,
+            "engineDegraded": source.producer.degraded
+            if source is not None and source.active
+            else None,
             "reasonCode": reason,
             "lastError": last_error,
         }

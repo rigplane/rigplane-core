@@ -225,18 +225,31 @@ def _repair_safe_audio_port(
         holder.close()
 
 
+async def _await_rx_playout_drained(radio: Any) -> None:
+    # MOR-5212: Retire pre-death packets before driving the silence decision.
+    def drained() -> bool:
+        stream = radio._audio_stream
+        jitter_buffer = stream._jitter_buffer if stream is not None else None
+        return jitter_buffer is None or not jitter_buffer._buffer
+
+    await await_until(drained, description="held RX packets to play out")
+
+
 async def _drive_rx_silent(radio: Any, heartbeat: float | None = None) -> float:
     """Drive one ``rx_silent`` DECISION from an established heartbeat.
 
     The heartbeat must come from healthy RX — established BEFORE killing
     UDP, stopping RX, or suppressing frames, and passed in here. After that
-    point no real frame can stamp a fresh one, so waiting here would time
-    out although production behaviour is correct (MOR-5258). When omitted
-    the current bus value is used as-is, never waited on.
+    point only buffered frames can stamp a newer one. When omitted the
+    current bus value is used.
     """
     session = radio.audio_session
+    await _await_rx_playout_drained(radio)
+    current_heartbeat = radio.audio_bus.last_rx_frame_monotonic
     if heartbeat is None:
-        heartbeat = radio.audio_bus.last_rx_frame_monotonic
+        heartbeat = current_heartbeat
+    elif current_heartbeat is not None:
+        heartbeat = max(heartbeat, current_heartbeat)
     assert heartbeat is not None, "no RX heartbeat to drive silence from"
     started = max(heartbeat, session._rx_armed_at)
     decision = ManualClock(start=started)
@@ -1280,6 +1293,7 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
 
             async def die_and_repair() -> None:
                 _kill_client_audio_only(radio)
+                await _await_rx_playout_drained(radio)
                 _drain(sub)
                 # Drive the 3 s silence DECISION deterministically (MOR-4214):
                 # the same ManualClock advance the two_rx_silent test uses for
@@ -1289,7 +1303,13 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
                 # later sees RECOVERING with a stale heartbeat and schedules
                 # nothing new. The decision reuses the live-established
                 # stamp above without waiting on future ingress.
-                decision = ManualClock(start=max(fresh_heartbeat, session._rx_armed_at))
+                decision = ManualClock(
+                    start=max(
+                        radio.audio_bus.last_rx_frame_monotonic or fresh_heartbeat,
+                        fresh_heartbeat,
+                        session._rx_armed_at,
+                    )
+                )
                 advance_rx_silence(decision)
                 with monkeypatch.context() as patch:
                     patch.setattr(session, "_monotonic", decision)

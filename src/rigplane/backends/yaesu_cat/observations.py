@@ -584,7 +584,21 @@ class YaesuObservationAdapter:
                 narrow=_MAIN_NARROW,
                 width=_MAIN_FILTER_WIDTH,
             )
-            if self._available(_MAIN_FILTER_WIDTH):
+            # A table-index width read passed no fresh mode resolves the
+            # mode with its own nested CAT mode query
+            # (``radio.read_filter_width_reading``), bypassing the declared
+            # read accounting. The only place that accounting is a hard
+            # budget is startup: while the shared gate defers the mode
+            # read (budget exhausted), the width must not slip an extra
+            # uncounted critical mode read past it, so it waits for the
+            # cycle that gets the mode through ``_safe_read``. With no
+            # deferral active the nested read is ungated — the pre-change
+            # behavior — so the width proceeds as before.
+            if self._available(_MAIN_FILTER_WIDTH) and (
+                main_mode is not None
+                or self.radio.profile.filter_width_encoding != "table_index"
+                or not self._declared_read_deferred((_MAIN_MODE,))
+            ):
                 # MOR-3677: profiles declaring the flag (FTX-1 only) take
                 # the twin-leaf read; every other profile keeps the legacy
                 # single-value read. Both leaves share the width's narrow
@@ -654,7 +668,11 @@ class YaesuObservationAdapter:
                 narrow=_SUB_NARROW,
                 width=_SUB_FILTER_WIDTH,
             )
-            if self._available(_SUB_FILTER_WIDTH):
+            if self._available(_SUB_FILTER_WIDTH) and (
+                sub_mode is not None
+                or self.radio.profile.filter_width_encoding != "table_index"
+                or not self._declared_read_deferred((_SUB_MODE,))
+            ):
                 # MOR-3677: the SUB twin of the MAIN branch above — the
                 # twin-leaf read when the profile declares the flag, the
                 # legacy single-value read otherwise.
@@ -2010,6 +2028,8 @@ class YaesuObservationAdapter:
             scheduler, AcquisitionScheduler
         ) and scheduler.declared_read_deferred(paths, now=self.clock()):
             return False, None
+        if isinstance(scheduler, AcquisitionScheduler):
+            scheduler.record_declared_read_dispatch(paths)
         try:
             with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
                 value = await read()
@@ -2038,7 +2058,12 @@ class YaesuObservationAdapter:
                     label, "Skipping field %s — malformed CAT response: %s", exc
                 )
             return False, None
-        except CatCommandRejected:
+        except CatCommandRejected as exc:
+            if isinstance(scheduler, AcquisitionScheduler):
+                if scheduler.declared_read_deferred(paths, now=self.clock()):
+                    self._record_declared_failure(label, exc, paths)
+                    return False, None
+                scheduler.record_declared_read_dispatch(paths)
             try:
                 with serial_poll_timeout_evidence(counts_for_link=not contain_timeout):
                     value = await read()
@@ -2233,6 +2258,19 @@ class YaesuObservationAdapter:
     def _can_poll(self, path: FieldPath) -> bool:
         capability = self.profile.capability_for(path)
         return bool(capability.can_poll)
+
+    def _declared_read_deferred(self, paths: tuple[FieldPath, ...]) -> bool:
+        """True while the startup read budget defers these declared paths.
+
+        The same query ``_safe_read`` applies before dispatching a declared
+        read; with no acquisition scheduler attached (tests, non-web
+        embeds) nothing is ever deferred.
+        """
+
+        scheduler = getattr(self.radio, "_acquisition_scheduler", None)
+        return isinstance(
+            scheduler, AcquisitionScheduler
+        ) and scheduler.declared_read_deferred(paths, now=self.clock())
 
     def _available(self, path: FieldPath) -> bool:
         """Return False while a declared clause is contradicted or unobserved.

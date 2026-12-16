@@ -1037,15 +1037,17 @@ async def test_previous_session_health_cannot_override_new_session_grace(
     server, _, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
     _feed_scope_health(server, _live_scope_frame())
     await virtual_clock.elapse(100)
-    await server._radio_scope_session.set_output(False)
-    await server._radio_scope_session.set_output(True)
     monkeypatch.setattr(server, "_civ_link_flowing", lambda now: True)
     import rigplane.web.server as server_module
 
     monkeypatch.setattr(server_module, "asyncio", asyncio)
     monitor = asyncio.create_task(server._scope_health_monitor())
     try:
-        await virtual_clock.elapse(server._scope_health_interval)
+        await virtual_clock.elapse(1.0)
+        await server._radio_scope_session.set_output(False)
+        await server._radio_scope_session.set_output(True)
+        # Place the tick inside the grace, avoiding floating-point boundary errors.
+        await virtual_clock.elapse(server._scope_health_interval - 1.0)
         assert server._scope_hidden_published is not True
     finally:
         monitor.cancel()

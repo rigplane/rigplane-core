@@ -3397,6 +3397,33 @@ _DEFECT_ROWS: tuple[tuple[str, str, int | None, str, tuple[str, ...]], ...] = (
 )
 
 
+@pytest.mark.asyncio
+async def test_critical_refusal_retains_cat_evidence_in_startup_exit() -> None:
+    from rigplane.startup_abort import StartupAborted, StartupExitEvent
+    from rigplane.web.web_startup import _abort_on_startup_defect
+
+    profile = _profile_state_acquisition()
+    scheduler = AcquisitionScheduler(profile=profile)
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
+    radio = _gate_radio()
+    radio._acquisition_scheduler = scheduler
+    _break_read(radio, "read_freq", 0, failure="reject")
+    adapter = YaesuObservationAdapter(radio, profile=profile, clock=_clock)
+    await adapter.poll_medium()
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.command == "XX;"
+    assert defect.frame == "?;"
+    with pytest.raises(StartupAborted) as caught:
+        _abort_on_startup_defect(scheduler, elapsed_seconds=0.5)
+    failure = caught.value.critical_read
+    assert failure is not None
+    assert failure.command == "XX;"
+    assert failure.outcome == "refused"
+    event = StartupExitEvent(critical_read=failure, message=str(caught.value))
+    assert StartupExitEvent.from_json(event.to_json()) == event
+
+
 @pytest.mark.parametrize("failure", ["parse", "reject"])
 @pytest.mark.parametrize(
     ("method", "receiver", "poll", "expected"),
@@ -4919,6 +4946,117 @@ def _mor4828_scheduler(radio: YaesuCatRadio) -> AcquisitionScheduler:
     scheduler = AcquisitionScheduler(profile=_profile_state_acquisition())
     radio._acquisition_scheduler = scheduler
     return scheduler
+
+
+@pytest.mark.asyncio
+async def test_final_startup_send_retains_cat_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rigplane.startup_abort import StartupAbortReason
+
+    freq = FieldPath.active("main", "freq_mode", "freq_hz")
+    overrides: dict[str, tuple[str | None, Any]] = {"FA;": (None, Ok())}
+    radio, _fake, wire = _mor4828_bad_wire(monkeypatch, overrides)
+    scheduler = _mor4828_scheduler(radio)
+    radio._critical_read_timeouts = {}
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
+    adapter = YaesuObservationAdapter.from_radio(radio, clock=lambda: 0.0)
+    query = radio._transport.query
+
+    async def short_silent_query(command: str, **kwargs: Any) -> str:
+        if command == "FA;" and overrides[command][0] is None:
+            kwargs["timeout"] = 0.05
+        return await query(command, **kwargs)
+
+    monkeypatch.setattr(radio._transport, "query", short_silent_query)
+    await radio._transport.connect()
+    try:
+        for attempt in range(4):
+            assert await adapter._safe_read(
+                "main.freq",
+                lambda: radio.read_freq(0),
+                paths=(freq,),
+                contain_timeout=True,
+            ) == (False, None)
+            if attempt == 2:
+                assert not scheduler.startup_read_retry_exhausted(
+                    freq, attempts=3, initial_budget=3, now=0.0
+                )
+        overrides["FA;"] = ("?;", Refused("startup frequency read"))
+        assert await adapter._safe_read(
+            "main.freq", lambda: radio.read_freq(0), paths=(freq,), contain_timeout=True
+        ) == (False, None)
+    finally:
+        await radio._transport.close()
+    assert wire.count("FA;") == 5
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+    assert defect.paths == (freq,)
+    assert defect.command == "FA;"
+    assert defect.frame == "?;"
+
+
+@pytest.mark.asyncio
+async def test_filter_width_cannot_bypass_exhausted_mode_read_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded = load_rig(FT991A_RIG)
+    assert loaded.state_acquisition is not None
+    scheduler = AcquisitionScheduler(profile=loaded.state_acquisition)
+    radio = YaesuCatRadio("/dev/fixture", profile=loaded)
+    radio._acquisition_scheduler = scheduler
+    radio._critical_read_timeouts = {}
+    fake = YaesuCatSerialFake.from_profile(_ROOT, FT991A_SIM, rig_path=FT991A_RIG)
+    wire: list[str] = []
+    handle = fake.model.handle_with_outcome
+
+    def logged(line: str) -> Any:
+        wire.append(line)
+        return (None, Ok()) if line == "MD0;" else handle(line)
+
+    async def open_port(*args: Any, **kwargs: Any) -> Any:
+        return await fake.open_serial_connection()
+
+    monkeypatch.setattr(fake.model, "handle_with_outcome", logged)
+    monkeypatch.setattr(
+        "rigplane.backends.yaesu_cat.transport.open_serial_port", open_port
+    )
+    query = radio._transport.query
+
+    async def short_silent_query(command: str, **kwargs: Any) -> str:
+        if command == "MD0;":
+            kwargs["timeout"] = 0.05
+        return await query(command, **kwargs)
+
+    monkeypatch.setattr(radio._transport, "query", short_silent_query)
+    mode = FieldPath.active("main", "freq_mode", "mode")
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
+    adapter = YaesuObservationAdapter.from_radio(radio, clock=lambda: 0.0)
+    await radio._transport.connect()
+    try:
+        for attempt in range(5):
+            assert await adapter._safe_read(
+                "main.mode",
+                lambda: radio.read_mode(0),
+                paths=(mode,),
+                contain_timeout=True,
+            ) == (False, None)
+            if attempt == 2:
+                assert not scheduler.startup_read_retry_exhausted(
+                    mode, attempts=3, initial_budget=3, now=0.0
+                )
+        assert scheduler.declared_read_deferred((mode,), now=0.0)
+        observations = await adapter.poll_medium()
+    finally:
+        await radio._transport.close()
+    assert wire.count("MD0;") == 5
+    assert "SH0;" not in wire
+    assert any(
+        item.path == FieldPath.active("main", "freq_mode", "freq_hz")
+        for item in observations
+    )
+    assert not any(item.path == mode for item in observations)
 
 
 @pytest.mark.asyncio

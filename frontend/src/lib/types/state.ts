@@ -403,6 +403,7 @@ export interface SdrStatusPublic {
   txFrozen: boolean;
   overflowCount: number;
   overflowPerMin?: number;
+  engineDegraded?: "cpu" | null;
   reasonCode?:
     | "binding_missing"
     | "native_loader_failed"
