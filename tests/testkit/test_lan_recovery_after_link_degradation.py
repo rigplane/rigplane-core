@@ -456,7 +456,9 @@ async def test_lan_token_hold_expires_after_43_minutes_and_control_recovers(
     assert all(row[1:3] == ("connected", "ready") for row in healthy), run.diagnostic()
     assert replies.accepted >= 40, run.diagnostic()
     assert run.sim.login_count == logins and run.sim.token == initial_token
-    assert run.sim._civ_seq < initial_sim_civ_seq, "simulator CI-V sequence did not wrap"
+    assert run.sim._civ_seq < initial_sim_civ_seq, (
+        "simulator CI-V sequence did not wrap"
+    )
 
     # Lose only the old control socket's lease refreshes. Let the existing
     # radio timer expire the session at ~43 minutes while CI-V still answers.
