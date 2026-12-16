@@ -128,7 +128,7 @@
   "core.overlay.sdrUnavailable": "SDR недоступен — проверьте устройство и провайдер.",
   "core.overlay.sdrFrequencyOutOfRange": "SDR не может показать эту частоту.",
   "core.overlay.sdrRetuning": "SDR перестраивается на новую частоту.",
-  "core.overlay.sdrRetuneTimeout": "SDR не успел показать новую частоту вовремя.",
+  "core.overlay.sdrRetuneTimeout": "SDR не успел показать новую частоту.",
   "core.overlay.sdrReason.binding_missing": "Установите NumPy и системные Python-привязки IQ-провайдера для этой версии Python.",
   "core.overlay.sdrReason.native_loader_failed": "Проверьте совместимость IQ-провайдера и его нативных библиотек с этой установкой.",
   "core.overlay.sdrReason.module_missing": "Установите нужный модуль IQ-провайдера и проверьте путь его поиска.",
