@@ -164,6 +164,13 @@
   let stackedTraceUnavailable = $derived(isStackedTraceUnavailable());
   let stackedTraceTitle = $derived(t(stackedTraceUnavailable
     ? 'core.scope.stackedTrace.unavailable' : 'core.scope.stackedTrace.title'));
+  /* MOR-5789: the corner key never calls the browser Fullscreen API — it
+   * only toggles SpectrumPanel's `.fullscreen` class, which grows this one
+   * panel to cover the app view inside the window. The name says what THIS
+   * click does, so it cannot be mistaken for the desktop window's own
+   * "Toggle Full Screen". */
+  let fullscreenTitle = $derived(t(fullscreen
+    ? 'core.spectrum.restoreTitle' : 'core.spectrum.expandTitle'));
   let layerToggleBtn = $state<HTMLElement | null>(null);
   let dropdownStyle = $derived.by(() => {
     if (!layerDropdownOpen || !layerToggleBtn) return '';
@@ -753,7 +760,8 @@
     <span class="scope-status-host" data-testid="toolbar-scope-status">{@render scopeStatusIndicator()}</span>
   {/if}
   <!-- Group F: Actions (no wash) -->
-  <button class="toolbar-btn icon-btn" onclick={() => (fullscreen = !fullscreen)} title="Toggle fullscreen">
+  <button class="toolbar-btn icon-btn" onclick={() => (fullscreen = !fullscreen)}
+    title={fullscreenTitle} aria-label={fullscreenTitle}>
     {fullscreen ? '✕' : '⛶'}
   </button>
 </div>

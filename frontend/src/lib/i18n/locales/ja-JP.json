@@ -466,5 +466,7 @@
   "core.rxTx.blocked.rfStateUnknown": "無線機の RF 状態はまだ確認されていません",
   "core.spectrum.more": "その他",
   "core.spectrum.toggleOff": "切",
-  "core.spectrum.toggleOn": "入"
+  "core.spectrum.toggleOn": "入",
+  "core.spectrum.expandTitle": "パノラマ表示を広げる",
+  "core.spectrum.restoreTitle": "パノラマ表示のサイズを戻す"
 }

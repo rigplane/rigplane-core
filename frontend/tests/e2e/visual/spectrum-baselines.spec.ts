@@ -173,7 +173,7 @@ test('spectrum separator preserves geometry, ratio, canvas state, and command is
   const grown = await geometry();
   expect(grown.ariaRatio).toBeCloseTo(persistedRatio, 2);
   expect(grown.ratio).toBeCloseTo(persistedRatio, 2);
-  await panel.locator('[title="Toggle fullscreen"]').click();
+  await panel.locator('[title="Expand spectrum"]').click();
   await expect(panel).toHaveClass(/fullscreen/);
   const fullscreen = await geometry();
   expect(fullscreen.ariaRatio).toBeCloseTo(persistedRatio, 2);

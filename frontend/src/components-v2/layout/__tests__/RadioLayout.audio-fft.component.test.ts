@@ -491,7 +491,7 @@ describe('MOR-2355 central default scope source', { timeout: LAYOUT_MOUNT_TIMEOU
     // frame identity (scopeWire defaults seq 0, epoch 1).
     expect(push).toHaveBeenCalledWith(input.pixels, { slot: 'radio:0', seq: 0, epoch: 1 });
     expect(target.querySelector('.spectrum-toolbar')).not.toBeNull();
-    target.querySelector<HTMLButtonElement>('[title="Toggle fullscreen"]')!.click(); flushSync();
+    target.querySelector<HTMLButtonElement>('[title="Expand spectrum"]')!.click(); flushSync();
     expect(target.querySelector('.spectrum-panel.fullscreen')).not.toBeNull();
     const original = target.querySelector('canvas');
     select(true, 2);
