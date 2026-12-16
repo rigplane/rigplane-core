@@ -5039,7 +5039,9 @@ async def test_setpower_icom_poller_rejects_watts_unit() -> None:
 
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
-async def test_fetch_scope_controls_bounds_latency_on_dropped_response() -> None:
+async def test_fetch_scope_controls_bounds_latency_on_dropped_response(
+    virtual_clock: VirtualClock,
+) -> None:
     """A getter that never resolves must not stall _fetch_scope_controls.
 
     Regression test for #1181: PR #1178 replaced fire-and-forget 0x27 sends
@@ -5078,15 +5080,14 @@ async def test_fetch_scope_controls_bounds_latency_on_dropped_response() -> None
     # Tighten the timeout for the test so we don't wait 13 * 0.2 s = 2.6 s.
     poller._SCOPE_GETTER_TIMEOUT = 0.02  # noqa: SLF001
 
-    start = asyncio.get_event_loop().time()
-    await poller._fetch_scope_controls()  # noqa: SLF001
-    elapsed = asyncio.get_event_loop().time() - start
-
-    # 14 attempts (12 single-shot getters + rbw's 2, MOR-1524) * (0.02 s
-    # timeout + ~0 s gap) ≈ 0.28 s.  Allow generous slack so the test is not
-    # flaky on slow CI; the important property is that we are NOT blocked
-    # for 13 * 2.0 s = 26 s.
-    assert elapsed < 2.0, f"poller stalled for {elapsed:.2f}s on dropped responses"
+    # 14 attempts (12 single-shot getters + rbw's 2, MOR-1524) * 0.02 s plus
+    # 13 gaps of 12 ms = 0.436 s of the poller's own waiting. On the virtual
+    # clock a loaded host cannot stretch it; a getter that waited for the
+    # full 2 s CI-V timeout would leave the fetch unfinished.
+    fetch = asyncio.create_task(poller._fetch_scope_controls())  # noqa: SLF001
+    await virtual_clock.elapse(0.5)
+    assert fetch.done(), "poller stalled on dropped responses"
+    await fetch
 
     # Every getter was attempted exactly once even though they all hung,
     # except rbw which gets one bounded retry on a dropped response
