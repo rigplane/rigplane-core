@@ -29,14 +29,23 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
         const watch = watchPanoramaErrors(page);
         const errors = watch.pageErrors;
         const commands: WsCommand[] = [];
+        const replies: Array<{ type: string; id: string }> = [];
         page.on('response', response => { if (response.status() >= 400) console.log('HTTP', response.status(), response.url()); });
         page.on('websocket', socket => {
-          if (new URL(socket.url()).pathname === '/api/v1/ws') socket.on('framesent', ({ payload }) => {
-            if (typeof payload === 'string') {
-              const command = JSON.parse(payload) as WsCommand;
-              if (command.type === 'cmd') commands.push(command);
-            }
-          });
+          if (new URL(socket.url()).pathname === '/api/v1/ws') {
+            socket.on('framesent', ({ payload }) => {
+              if (typeof payload === 'string') {
+                const command = JSON.parse(payload) as WsCommand;
+                if (command.type === 'cmd') commands.push(command);
+              }
+            });
+            socket.on('framereceived', ({ payload }) => {
+              if (typeof payload === 'string') {
+                const reply = JSON.parse(payload) as { type: string; id: string };
+                if (reply.type === 'response') replies.push(reply);
+              }
+            });
+          }
           if (!socket.url().endsWith('/api/v1/scope')) return;
           socket.on('framesent', ({ payload }) => {
             if (typeof payload === 'string') {
@@ -92,6 +101,7 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
         await awaitRenderPipeline(page);
         const box = await area.boundingBox(); expect(box).not.toBeNull();
         const before = { subscriptions: sent.length, writes: (await writes()).length, work: await work() };
+        const commandsBeforeGesture = commands.length;
         if (zoom === 'span') {
           if (zoomMode === 1) {
             // MOR-4392 round 2 (coordinator ruling 2026-11-10): in FIX the
@@ -144,8 +154,19 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
         await page.mouse.up();
         }
         const finalHz = zoom === 'span' ? 14_250_000 : zoom ? 14_290_000 : 14_265_000;
-        await expect.poll(async () => (await page.request.get(`http://127.0.0.1:${port}/api/v1/state`)).json())
-          .toMatchObject({ main: { freqHz: finalHz } });
+        try {
+          await expect.poll(async () => (await page.request.get(`http://127.0.0.1:${port}/api/v1/state`)).json())
+            .toMatchObject({ main: { freqHz: finalHz } });
+        } catch (error) {
+          const gestureCommands = commands.slice(commandsBeforeGesture);
+          const ids = new Set(gestureCommands.map(command => command.id));
+          const diagnostic = `\nControl commands: ${JSON.stringify(gestureCommands)}\nControl replies: ${JSON.stringify(replies.filter(reply => ids.has(reply.id)))}`;
+          if (error instanceof Error) {
+            error.message += diagnostic;
+            if (error.stack) error.stack += diagnostic;
+          }
+          throw error;
+        }
         await expectPanoramaFrequency(page, finalHz);
         await expect(page.locator('.spectrum-panel').first())
           .toHaveAttribute('data-passband-state', 'current', { timeout: 15_000 });
@@ -173,7 +194,16 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
         expect.soft(live.length).toBeGreaterThan(10);
         expect.soft((live[0]?.receivedAt ?? Infinity) - quietStart.atMs).toBeLessThan(1000);
         expect.soft(quietEnd.lastFrameAgeMs).toBeLessThan(1000);
-        expect.soft(live.every((frame, i) => i === 0 || frame.receivedAt - live[i - 1].receivedAt < 1000)).toBe(true);
+        let largestGap = -Infinity;
+        let gapFrames: typeof live = [];
+        for (let i = 1; i < live.length; i++) {
+          const gap = live[i].receivedAt - live[i - 1].receivedAt;
+          if (!Number.isNaN(largestGap) && (Number.isNaN(gap) || gap > largestGap)) {
+            largestGap = gap;
+            gapFrames = [live[i - 1], live[i]];
+          }
+        }
+        expect.soft(largestGap, `Largest frame gap: ${largestGap} ms; frames: ${JSON.stringify(gapFrames.map(({ seq, receivedAt }) => ({ seq, receivedAt })))}`).toBeLessThan(1000);
         expect.soft(live.at(-1)?.seq ?? 0).toBeGreaterThan(live[0]?.seq ?? 0);
         expect.soft(live.every(frame => frame.pixels && frame.view.every((hz, i) => hz === view[i])
           && frame.coverage.every((hz, i) => hz === view[i]))).toBe(true);
