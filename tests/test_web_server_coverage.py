@@ -139,6 +139,11 @@ class _GenerationAdvanceEveryApplyStore(StateStore):
         return super().apply(observation)
 
 
+def _frame_age_ms(stamp: float, age: float) -> int:
+    # Adding and subtracting the stamp can round the elapsed time down.
+    return int(max(0.0, stamp + age - stamp) * 1000)
+
+
 def _reader_with(data: bytes) -> asyncio.StreamReader:
     reader = asyncio.StreamReader()
     reader.feed_data(data)
@@ -766,7 +771,9 @@ async def test_control_delivers_simulator_liveness_on_cached_state(
             envelope = update["data"]
             second = envelope.get("changed", envelope.get("data"))
             assert first["connection"]["liveness"]["lastFrameAgeMs"] == 0
-            assert second["connection"]["liveness"]["lastFrameAgeMs"] == 500
+            assert second["connection"]["liveness"]["lastFrameAgeMs"] == _frame_age_ms(
+                radio.last_valid_frame_monotonic, age
+            )
             assert first["connection"]["liveness"]["source"] == "radio"
             store_after = srv.command_state_store.snapshot()
             assert store_after.state_revision == store_before.state_revision
@@ -5378,7 +5385,9 @@ class TestStateEtag:
         await srv._handle_http(writer2, "GET", "/api/v1/state", {"if-none-match": etag})
         status, second = _response_json(writer2)
         assert status == 200
-        assert second["connection"]["liveness"]["lastFrameAgeMs"] == 500
+        assert second["connection"]["liveness"]["lastFrameAgeMs"] == _frame_age_ms(
+            radio.last_valid_frame_monotonic, age
+        )
         assert srv._cached_public_state_payload is cached_payload
         store_after = srv.command_state_store.snapshot()
         assert store_after.state_revision == store_before.state_revision
