@@ -832,9 +832,18 @@ class RigctldServer:
             if self._allow_not_ready:
                 assert_radio_startup_ready(self._radio, component="rigctld startup")
             else:
-                await wait_for_radio_startup_ready(
-                    self._radio, component="rigctld startup"
-                )
+                # stop() clears this flag even before a listener exists.
+                self._server_was_running = True
+                try:
+                    await wait_for_radio_startup_ready(
+                        self._radio, component="rigctld startup"
+                    )
+                except BaseException:
+                    self._server_was_running = False
+                    raise
+                if not self._server_was_running:
+                    return
+                self._server_was_running = False
         except RuntimeError as exc:
             if not self._allow_not_ready:
                 logger.error("%s", exc)
@@ -996,6 +1005,8 @@ class RigctldServer:
         """Start the server and block until cancelled or stop() is called."""
         await self.start()
         listener = self._server or self._ts2000_server
+        if listener is None and not self._server_was_running:
+            return
         assert listener is not None
         try:
             await listener.serve_forever()

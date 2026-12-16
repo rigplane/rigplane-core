@@ -5,17 +5,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
+from rigplane.audio.session import AudioSession
 from rigplane.radio_state import RadioState
 from rigplane.rigctld import server as rigctld_module
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.runtime import radio as radio_module
 from rigplane.runtime import startup_checks
 from rigplane.startup_abort import StartupAbortReason, parse_startup_abort_reason
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web import server as web_module
 from rigplane.web import web_startup
 
@@ -82,6 +83,183 @@ def startup_case(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
     )
 
 
+@pytest.fixture
+def paused_startup(startup_case, monkeypatch: pytest.MonkeyPatch):
+    case = startup_case
+    waiting = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def sleep(delay: float) -> None:
+        waiting.set()
+        await resume.wait()
+        await case.clock.sleep(delay)
+
+    monkeypatch.setattr(
+        startup_checks,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "sleep": sleep}),
+    )
+    case.radio.audio_session = AudioSession(case.radio)
+    case.radio.set_reconnect_status_callback = MagicMock()
+    return waiting, resume
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup_case", ["web", "rigctld"], indirect=True)
+async def test_stop_during_readiness_wait_prevents_bind(
+    startup_case, paused_startup
+) -> None:
+    case = startup_case
+    waiting, resume = paused_startup
+    if isinstance(case.server, rigctld_module.RigctldServer):
+        case.server._config.ts2000 = True
+    task = asyncio.create_task(case.server.start())
+    try:
+        await waiting.wait()
+        assert not case.radio.radio_ready
+        assert not task.done()
+        case.bind.assert_not_awaited()
+        await case.server.stop()
+        assert not task.done()
+        case.radio.receive_at = case.clock()
+        resume.set()
+        await await_until(task.done, description="start task to finish")
+        await task
+        assert case.radio.radio_ready
+        assert case.clock() == pytest.approx(100.1)
+        case.bind.assert_not_awaited()
+        assert case.server._server is None
+        if isinstance(case.server, web_module.WebServer):
+            assert case.server._watched_audio_session is None
+            assert case.server._on_audio_session_event not in (
+                case.radio.audio_session._listeners
+            )
+            case.radio.set_reconnect_status_callback.assert_called_with(None)
+        else:
+            assert case.server._ts2000_server is None
+            assert not case.server._server_was_running
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await case.server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup_case", ["web"], indirect=True)
+async def test_web_serve_forever_returns_when_stopped_during_readiness(
+    startup_case, paused_startup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = startup_case
+    waiting, resume = paused_startup
+    on_started = MagicMock()
+    emit_startup = MagicMock()
+    install_handlers = MagicMock()
+    case.server._config.emit_startup_event = True
+    monkeypatch.setattr(case.server, "emit_startup_event", emit_startup)
+    monkeypatch.setattr(
+        web_module, "_install_shutdown_signal_handlers", install_handlers
+    )
+    task = asyncio.create_task(case.server.serve_forever(on_started=on_started))
+    try:
+        await waiting.wait()
+        assert not case.radio.radio_ready
+        assert not task.done()
+        await case.server.stop()
+        assert not task.done()
+        case.radio.receive_at = case.clock()
+        resume.set()
+        await await_until(task.done, description="web serve_forever task to finish")
+        await task
+        assert case.radio.radio_ready
+        assert case.clock() == pytest.approx(100.1)
+        case.bind.assert_not_awaited()
+        assert case.server._server is None
+        on_started.assert_not_called()
+        emit_startup.assert_not_called()
+        install_handlers.assert_not_called()
+    finally:
+        stop = case.server.stop
+        if not task.done():
+            monkeypatch.setattr(case.server, "stop", AsyncMock())
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup_case", ["rigctld"], indirect=True)
+async def test_rigctld_serve_forever_returns_when_stopped_during_readiness(
+    startup_case, paused_startup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = startup_case
+    waiting, resume = paused_startup
+    case.server._config.ts2000 = True
+    task = asyncio.create_task(case.server.serve_forever())
+    try:
+        await waiting.wait()
+        assert not case.radio.radio_ready
+        assert not task.done()
+        await case.server.stop()
+        assert not task.done()
+        case.radio.receive_at = case.clock()
+        resume.set()
+        await await_until(task.done, description="rigctld serve_forever task to finish")
+        await task
+        assert case.radio.radio_ready
+        assert case.clock() == pytest.approx(100.1)
+        case.bind.assert_not_awaited()
+        assert case.server._server is None
+        assert case.server._ts2000_server is None
+        assert not case.server._server_was_running
+    finally:
+        stop = case.server.stop
+        if not task.done():
+            monkeypatch.setattr(case.server, "stop", AsyncMock())
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup_case", ["web"], indirect=True)
+async def test_cancel_during_readiness_wait_detaches_web_listeners(
+    startup_case, paused_startup
+) -> None:
+    case = startup_case
+    waiting, _resume = paused_startup
+    other_listener = MagicMock()
+    case.radio.audio_session.add_listener(other_listener)
+    task = asyncio.create_task(case.server.start())
+    try:
+        await waiting.wait()
+        assert not case.radio.radio_ready
+        assert case.server._watched_audio_session is case.radio.audio_session
+        assert case.radio.audio_session._listeners == [
+            other_listener,
+            case.server._on_audio_session_event,
+        ]
+        case.radio.set_reconnect_status_callback.assert_called_once_with(
+            case.server._on_reconnect_status
+        )
+        task.cancel()
+        await await_until(task.done, description="cancelled start task to finish")
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert case.clock() == 100.0
+        case.bind.assert_not_awaited()
+        assert case.server._server is None
+        assert case.server._watched_audio_session is None
+        assert case.radio.audio_session._listeners == [other_listener]
+        assert case.radio.set_reconnect_status_callback.call_args_list == [
+            call(case.server._on_reconnect_status),
+            call(None),
+        ]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await case.server.stop()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("startup_case", ["web", "rigctld"], indirect=True)
 async def test_ready_after_instant_check_starts(startup_case) -> None:
@@ -115,6 +293,8 @@ async def test_never_ready_waits_then_logs_deciding_state(
     assert 5.0 <= elapsed <= 5.1 + 1e-9
     case.bind.assert_not_awaited()
     assert case.server._server is None
+    if isinstance(case.server, rigctld_module.RigctldServer):
+        assert not case.server._server_was_running
     message = str(caught.value)
     assert "not fully ready after 5.0s" in message
     assert (

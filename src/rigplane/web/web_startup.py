@@ -983,6 +983,9 @@ async def _start_web_server(
             logger.error("%s", exc)
             raise
 
+    if server._stopping:
+        return
+
     managed_tx_authority = None if managed_tx is None else managed_tx.authority
     if managed_tx_authority is not None:
         server._bind_managed_tx_hint(managed_tx_authority)
