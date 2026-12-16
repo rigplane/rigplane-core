@@ -60,6 +60,9 @@ export interface ServerStatePublic {
   driveGain?: number | null;
   monitorGain?: number | null;
   vfoSelect?: number | null;
+  tuningSource?: string | null;
+  memoryChannel?: number | null;
+  memoryChannelName?: string | null;
   yaesu?: {
     [k: string]: number | null;
   } | null;
