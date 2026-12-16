@@ -11,6 +11,7 @@ operation writes no contents and sends no transmit-start command.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -33,6 +34,10 @@ from rigplane.profiles import get_radio_profile
 from rigplane.radio import IcomRadio
 from rigplane.rig_loader import load_rig
 from rigplane.runtime import radio as radio_module
+from rigplane.runtime._poller_types import (
+    CommandQueueEntry,
+    execute_command_queue_entry,
+)
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import CivFrame
 from rigplane.web.radio_poller import RadioPoller, SetMemoryMode
@@ -120,34 +125,6 @@ async def test_icom_switch_uses_bare_selects(model: str, addr: int) -> None:
     ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("source", "reply", "frames"),
-    [
-        # VFO: VM000; then the VM0; readback confirms VM000;.
-        (TuningSource.VFO, b"VM000;", [b"VM000;", b"VM0;"]),
-        # Memory (MOR-5759, real FTX-1 2026-12-15): VM011; is rejected by
-        # the radio, so memory mode is entered by re-selecting the radio's
-        # current memory channel — MC0; read, MC write, VM0; confirm.
-        (
-            TuningSource.MEMORY,
-            b"VM011;",
-            [b"MC0;", b"MC000025;", b"VM0;"],
-        ),
-    ],
-)
-async def test_ftx1_switch_confirms_source(
-    source: TuningSource,
-    reply: bytes,
-    frames: list[bytes],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    radio, wire = _ftx1_mode_readback(reply, monkeypatch)
-    await YaesuCatPoller(radio)._execute_command(SetMemoryMode(source))
-    assert wire.written == frames
-    assert b"VM011;" not in wire.written  # the real radio rejects VM011;
-
-
 def _ftx1_mode_readback(
     reply: bytes, monkeypatch: pytest.MonkeyPatch, channel: bytes = b"MC000025;"
 ) -> tuple[YaesuCatRadio, FakeStreamWriter]:
@@ -165,6 +142,147 @@ def _ftx1_mode_readback(
 
     monkeypatch.setattr(wire, "write", write_with_reply)
     return radio, wire
+
+
+@asynccontextmanager
+async def _ftx1_web_peer(radio: YaesuCatRadio):
+    """A real WebServer over the radio's fake CAT wire, mirroring ``recall_web``.
+
+    The queued command runs through the production queue consumer path —
+    ``execute_command_queue_entry`` around the real Yaesu dispatcher — so an
+    HTTP/WS ``set_memory_mode`` is exercised end to end down to the wire.
+    """
+    web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    poller = YaesuCatPoller(radio, command_queue=web.command_queue)
+
+    async def execute(entry: CommandQueueEntry) -> None:
+        await execute_command_queue_entry(
+            entry, lambda claimed: poller._execute_command(claimed.command)
+        )
+
+    web._server = await asyncio.start_server(web._accept_client, "127.0.0.1", 0)
+    entries = []
+    consumer = asyncio.create_task(
+        run_command_consumer(web.command_queue, execute, entries=entries, count=1)
+    )
+    try:
+        yield web, entries, consumer
+    finally:
+        web._server.close()
+        await web._server.wait_closed()
+        web._server = None
+        tasks = (consumer, *tuple(web._client_tasks))
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        radio._transport._connected = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+@pytest.mark.parametrize(
+    ("source", "reply", "target", "written"),
+    [
+        # VFO: VM000; then the VM0; readback confirms VM000;.
+        ("vfo", b"VM000;", TuningSource.VFO, [b"VM000;", b"VM0;"]),
+        # Memory (MOR-5759, real FTX-1 2026-12-15): VM011; is rejected by
+        # the radio, so memory mode is entered by re-selecting the radio's
+        # current memory channel — MC0; read, MC write, VM0; confirm.
+        (
+            "memory",
+            b"VM011;",
+            TuningSource.MEMORY,
+            [b"MC0;", b"MC000025;", b"VM0;"],
+        ),
+    ],
+)
+async def test_ftx1_web_source_switch_reaches_the_cat_wire(
+    source: str,
+    reply: bytes,
+    target: TuningSource,
+    written: list[bytes],
+    protocol: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radio, wire = _ftx1_mode_readback(reply, monkeypatch)
+    async with _ftx1_web_peer(radio) as (web, entries, consumer):
+        request_task = asyncio.create_task(
+            _request(web, protocol, "set_memory_mode", {"source": source})
+        )
+        status, result = await _await_request(
+            request_task, "the tuning source switch to complete"
+        )
+        await await_until(
+            lambda: consumer.done(), description="the switch consumer to finish"
+        )
+        await consumer
+
+    assert status == (200 if protocol == "http" else None)
+    assert result["ok"] is True
+    assert result["result"] == {"source": source}
+    assert [entry.command for entry in entries] == [SetMemoryMode(target)]
+    assert wire.written == written
+    assert b"VM011;" not in wire.written  # the real radio rejects VM011;
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+async def test_ftx1_web_recall_selects_channel_then_switches_to_memory(
+    protocol: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-5759: MC alone recalls the channel and enters memory mode."""
+    radio, wire = _ftx1_mode_readback(b"VM011;", monkeypatch)
+    async with _ftx1_web_peer(radio) as (web, entries, consumer):
+        request_task = asyncio.create_task(
+            _request(web, protocol, "set_memory_mode", {"channel": 25, "recall": True})
+        )
+        status, result = await _await_request(request_task, "the recall to complete")
+        await await_until(
+            lambda: consumer.done(), description="the recall consumer to finish"
+        )
+        await consumer
+
+    assert status == (200 if protocol == "http" else None)
+    assert result["ok"] is True
+    assert result["result"] == {"group": 0, "channel": 25}
+    assert [entry.command for entry in entries] == [SetMemoryMode(25, 0)]
+    assert wire.written == [b"MC000025;", b"VM0;"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+@pytest.mark.parametrize(
+    ("params", "written"),
+    [
+        # The channel write is refused: the mode switch never runs.
+        ({"channel": 25, "recall": True}, [b"MC000025;"]),
+        # The VFO write itself is refused.
+        ({"source": "vfo"}, [b"VM000;"]),
+        # The current-channel read is refused: no MC write follows.
+        ({"source": "memory"}, [b"MC0;"]),
+    ],
+)
+async def test_ftx1_web_rejected_switch_reports_radio_nak(
+    params: dict[str, object], written: list[bytes], protocol: str
+) -> None:
+    radio, wire = _serial_radio([b"?;"])
+    async with _ftx1_web_peer(radio) as (web, entries, consumer):
+        request_task = asyncio.create_task(
+            _request(web, protocol, "set_memory_mode", params)
+        )
+        status, result = await _await_request(request_task, "the refusal to arrive")
+        with pytest.raises(CommandRejectedError):
+            await consumer
+
+    assert status == (409 if protocol == "http" else None)
+    assert result["ok"] is False
+    assert result["error"] == "radio_nak"
+    assert len(entries) == 1
+    assert wire.written == written
 
 
 @pytest.mark.asyncio
@@ -192,24 +310,6 @@ async def test_ftx1_switch_refuses_a_different_readback(
     with pytest.raises(CommandError, match="did not confirm"):
         await radio.select_tuning_source(TuningSource.MEMORY)
     assert wire.written == [b"MC0;", b"MC000025;", b"VM0;"]
-
-
-@pytest.mark.asyncio
-async def test_ftx1_recall_selects_channel_then_switches_to_memory(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MOR-5759: MC alone recalls the channel and enters memory mode."""
-    radio, wire = _ftx1_mode_readback(b"VM011;", monkeypatch)
-    await YaesuCatPoller(radio)._execute_command(SetMemoryMode(25, 0))
-    assert wire.written == [b"MC000025;", b"VM0;"]
-
-
-@pytest.mark.asyncio
-async def test_ftx1_recall_stops_after_channel_nak() -> None:
-    radio, wire = _serial_radio([b"?;"])
-    with pytest.raises(CommandRejectedError):
-        await YaesuCatPoller(radio)._execute_command(SetMemoryMode(25, 0))
-    assert wire.written == [b"MC000025;"]
 
 
 @pytest.mark.asyncio
@@ -549,14 +649,27 @@ async def test_explicit_web_recall_surfaces_memory_mode_nak(
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize("reply", [_CMD_ACK, _NAK])
-@pytest.mark.parametrize("recall_model", ["IC-7300"])
+@pytest.mark.parametrize(
+    ("source", "target", "command_byte"),
+    [("vfo", TuningSource.VFO, "07"), ("memory", TuningSource.MEMORY, "08")],
+)
+@pytest.mark.parametrize(
+    ("recall_model", "addr"), [("IC-7300", 0x94), ("IC-705", 0xA4)]
+)
 async def test_web_tuning_source_switch_reports_radio_outcome(
-    recall_web, protocol: str, reply: int
+    recall_web,
+    protocol: str,
+    reply: int,
+    source: str,
+    target: TuningSource,
+    command_byte: str,
+    addr: int,
 ) -> None:
-    web, transport, _entries, consumer = recall_web
-    transport.queue_response_on_send(1, _answer(reply, 0x94))
+    """{"source": "vfo"/"memory"} sends the bare CI-V 07/08 select (MOR-5759)."""
+    web, transport, entries, consumer = recall_web
+    transport.queue_response_on_send(1, _answer(reply, addr))
     request = asyncio.create_task(
-        _request(web, protocol, "set_memory_mode", {"source": "vfo"})
+        _request(web, protocol, "set_memory_mode", {"source": source})
     )
     status, result = await _await_request(request, "the tuning source response")
     if reply == _NAK:
@@ -569,9 +682,10 @@ async def test_web_tuning_source_switch_reports_radio_outcome(
         await consumer
         assert status == (200 if protocol == "http" else None)
         assert result["ok"] is True
-        assert result["result"] == {"source": "vfo"}
+        assert result["result"] == {"source": source}
+    assert [entry.command for entry in entries] == [SetMemoryMode(target)]
     assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets] == [
-        bytes.fromhex("fefe94e007fd")
+        bytes.fromhex(f"fefe{addr:02x}e0{command_byte}fd")
     ]
 
 
