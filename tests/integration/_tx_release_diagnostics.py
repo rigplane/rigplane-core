@@ -25,8 +25,12 @@ class TxReleaseDiagnostics:
             if frame is not None and frame[4:6] == b"\x1c\x00":
                 gap = sim._civ_gap.get((addr, sender_id))
                 self._note(
-                    "sim-ingress", frame=frame.hex(), source=addr, sender=sender_id,
-                    seq=seq, fenced=sim._civ_fenced(addr, sender_id),
+                    "sim-ingress",
+                    frame=frame.hex(),
+                    source=addr,
+                    sender=sender_id,
+                    seq=seq,
+                    fenced=sim._civ_fenced(addr, sender_id),
                     stream_owner=[sim._civ_owner_addr, sim._civ_owner_id],
                     allowed_open=[sim._fence_login_ip, sim._fence_login_civ_port],
                     next_expected=None if gap is None else gap.next_expected,
@@ -37,8 +41,12 @@ class TxReleaseDiagnostics:
                 )
             elif len(data) == 0x16:
                 self._note(
-                    "sim-openclose", source=addr, sender=sender_id, seq=seq,
-                    action=data[0x15], allowed=sim._fence_open_allowed_for(addr),
+                    "sim-openclose",
+                    source=addr,
+                    sender=sender_id,
+                    seq=seq,
+                    action=data[0x15],
+                    allowed=sim._fence_open_allowed_for(addr),
                 )
             return handle(data, addr, ptype, sender_id, seq, proto)
 
@@ -52,7 +60,8 @@ class TxReleaseDiagnostics:
             response = dispatch(cmd, payload, sender)
             if cmd == 0x1C and payload[:1] == b"\x00":
                 self._note(
-                    "sim-processed", payload=payload.hex(),
+                    "sim-processed",
+                    payload=payload.hex(),
                     response=None if response is None else response.hex(),
                 )
             return response
@@ -65,8 +74,11 @@ class TxReleaseDiagnostics:
                 self._note("client-read-error", error=type(exc).__name__)
                 raise
             self._note(
-                "client-read-result", value=result.value, failure=result.failure,
-                verified=result.verified_readback, state=self._state(),
+                "client-read-result",
+                value=result.value,
+                failure=result.failure,
+                verified=result.verified_readback,
+                state=self._state(),
             )
             return result
 
@@ -80,7 +92,8 @@ class TxReleaseDiagnostics:
                 self._note("client-off-error", error=type(exc).__name__)
                 raise
             self._note(
-                "client-off-result", command=None if reply is None else reply.command,
+                "client-off-result",
+                command=None if reply is None else reply.command,
                 state=self._state(),
             )
             return reply
@@ -98,7 +111,9 @@ class TxReleaseDiagnostics:
 
     def _note(self, event: str, **fields: Any) -> None:
         self.counts[event] += 1
-        self.events.append(dict(t=time.monotonic() - self.started, event=event, **fields))
+        self.events.append(
+            dict(t=time.monotonic() - self.started, event=event, **fields)
+        )
 
     def _state(self) -> dict[str, Any]:
         radio = self.radio
@@ -106,8 +121,10 @@ class TxReleaseDiagnostics:
         udp = None if transport is None else transport._udp_transport
         ledger = radio._civ_runtime._ptt_ledger
         return dict(
-            epoch=radio._civ_epoch, connected=radio.connected,
-            ready=radio.radio_ready, recovering=radio._civ_recovering,
+            epoch=radio._civ_epoch,
+            connected=radio.connected,
+            ready=radio.radio_ready,
+            recovering=radio._civ_recovering,
             local=None if udp is None else udp.get_extra_info("sockname"),
             peer=None if udp is None else udp.get_extra_info("peername"),
             client_ports=[radio._civ_port, radio._audio_port],
@@ -120,7 +137,12 @@ class TxReleaseDiagnostics:
         )
 
     def dump(self) -> str:
-        return json.dumps(dict(
-            state=self._state(), counts=dict(self.counts), events=list(self.events),
-            ptt_writes=self.sim.ptt_set_writes,
-        ), sort_keys=True)
+        return json.dumps(
+            dict(
+                state=self._state(),
+                counts=dict(self.counts),
+                events=list(self.events),
+                ptt_writes=self.sim.ptt_set_writes,
+            ),
+            sort_keys=True,
+        )
