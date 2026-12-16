@@ -1594,8 +1594,7 @@ async def _state_client(web: WebServer):
 
     It connects the way the browser does (``state_delta=2``: leaf deltas) and
     every envelope is validated as ``StateUpdateEnvelope``; one that is not
-    the contract ends the collector, and that failure is re-raised on exit.
-    """
+    the contract ends the collector, and that failure is re-raised on exit."""
     reader, writer, _ = await _ws_connect(
         "127.0.0.1", web.port, "/api/v1/ws?state_delta=2"
     )
@@ -1621,8 +1620,10 @@ async def _state_client(web: WebServer):
             collector.cancel()
             await asyncio.gather(collector, return_exceptions=True)
             await writer.wait_closed()
+        # The EOF above ends the collector with a read error: that is the
+        # normal exit. An envelope outside the contract is not.
         failure = None if collector.cancelled() else collector.exception()
-        if failure is not None:
+        if isinstance(failure, ValidationError):
             raise failure
 
 
