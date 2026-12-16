@@ -1722,8 +1722,11 @@ async def test_stability_post_probe_still_fails_a_persistent_fd_surplus(
     assert entry["fdsPost"] == 55
     assert _stability_status(entry, "fds")["status"] == "FAIL"
     # The flat surplus never clears: the settle runs its full resample
-    # budget (window/step = 20) before the re-probe still fails.
-    assert sleeps == [3.0] + [soak_driver._STABILITY_SETTLE_STEP_S] * 20
+    # budget (window / step) before the re-probe still fails.
+    budget = int(
+        soak_driver._STABILITY_SETTLE_WINDOW_S // soak_driver._STABILITY_SETTLE_STEP_S
+    )
+    assert sleeps == [3.0] + [soak_driver._STABILITY_SETTLE_STEP_S] * budget
 
 
 async def test_stability_settle_waits_out_a_plateau_before_further_decay(
@@ -2067,7 +2070,10 @@ async def test_stability_post_probe_still_fails_a_persistent_tasks_surplus(
     assert entry["tasksPost"] == 37
     assert _stability_status(entry, "fds")["status"] == "PASS"
     assert _stability_status(entry, "tasks")["status"] == "FAIL"
-    assert sleeps == [3.0] + [soak_driver._STABILITY_SETTLE_STEP_S] * 20
+    budget = int(
+        soak_driver._STABILITY_SETTLE_WINDOW_S // soak_driver._STABILITY_SETTLE_STEP_S
+    )
+    assert sleeps == [3.0] + [soak_driver._STABILITY_SETTLE_STEP_S] * budget
 
 
 # ---------------------------------------------------------------------------
@@ -2183,6 +2189,48 @@ async def test_stability_post_probe_is_not_lifted_by_the_stacks_own_poll_work(
     assert _stability_status(entry, "tasks")["status"] == "PASS"
     diagnostic = driver._build_report()["probeDiagnostics"]
     assert diagnostic["phases"]["post"]["median"]["asyncioTasks"] == 38
+
+
+async def test_stability_post_settle_outlasts_a_poll_command_that_stays_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pre: four settle samples and a trio; post: an initial trio, 30 lifted
+    # settle samples, then four clean settle samples and a validating trio.
+    tasks_values = [32] * 7 + [35, 38, 35] + [38, 35] * 15 + [32] * 7
+    script = _process_script([48] * len(tasks_values), tasks_values=tasks_values)
+    # The old 5 s window exhausts its 20 steps while the poll is in flight:
+    # its final trio has a lifted median of 35, so tasksStability FAILs.
+    driver, _sleeps = await _run_cycle_with_process_script(
+        monkeypatch, script, baseline_settle=True, owned_counts=True
+    )
+    (entry,) = driver._reconnects
+    assert entry["tasksPre"] == 32
+    assert entry["tasksPost"] == 32
+    assert _stability_status(entry, "tasks")["status"] == "PASS"
+
+
+async def test_stability_post_settle_still_fails_a_poll_surplus_that_never_clears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    budget = int(
+        soak_driver._STABILITY_SETTLE_WINDOW_S // soak_driver._STABILITY_SETTLE_STEP_S
+    )
+    # Seven pre samples; post: initial trio, budget + 1 settle samples,
+    # then the final trio. The feed holds at 38 after its last sample.
+    tasks_values = [32] * 7 + [38] * (3 + budget + 1 + 3)
+    script = _process_script([48] * len(tasks_values), tasks_values=tasks_values)
+    driver, sleeps = await _run_cycle_with_process_script(
+        monkeypatch, script, baseline_settle=True, owned_counts=True
+    )
+    (entry,) = driver._reconnects
+    assert entry["tasksPre"] == 32
+    assert entry["tasksPost"] == 38
+    assert _stability_status(entry, "tasks")["status"] == "FAIL"
+    assert sleeps == (
+        [soak_driver._STABILITY_SETTLE_STEP_S] * 3
+        + [3.0]
+        + [soak_driver._STABILITY_SETTLE_STEP_S] * budget
+    )
 
 
 async def test_stability_baseline_settle_is_bounded_by_its_budget(
@@ -2330,7 +2378,8 @@ async def test_stability_probe_drains_session_work_and_counts_late_leaks(
         # at 0.75 s while the channel's three tasks are still pending.
         await virtual_clock.elapse(1.0)
         release_channel.set()
-        await virtual_clock.elapse(10.0)
+        # The late leak never clears, so the post settle runs its whole window.
+        await virtual_clock.elapse(soak_driver._STABILITY_SETTLE_WINDOW_S + 5.0)
         assert cycle.done()
         await cycle
         (entry,) = driver._reconnects
