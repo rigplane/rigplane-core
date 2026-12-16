@@ -54,6 +54,7 @@ __all__ = [
     "ConnectionSessionPublic",
     "ConnectionPublic",
     "RadioHealthPublic",
+    "ReconnectAttemptPublic",
     "RadioDetailPublic",
     "MonitorMuteSavedAfPublic",
     "MonitorMutePublic",
@@ -378,6 +379,22 @@ class ConnectionPublic(_Strict):
     session: ConnectionSessionPublic | None = None
 
 
+class ReconnectAttemptPublic(_Strict):
+    """One recorded serial reconnect attempt (MOR-5664).
+
+    ``open`` is ``"opened"`` or the closed class token of a failed open
+    (``serial_not_found`` and siblings from ``core.serial_open``); it stays
+    a plain string so receivers tolerate classes a newer Core adds.
+    """
+
+    attempt: int
+    atMs: int
+    device: str | None = None
+    open: str
+    probe: Literal["answered", "silent", "refused"] | None = None
+    osError: SerialOpenOsError | None = None
+
+
 class RadioHealthPublic(_Strict):
     """Classified server/radio health (``classify_radio_health``)."""
 
@@ -407,6 +424,9 @@ class RadioHealthPublic(_Strict):
     # 0x11), or both read ON while frames stop (``silent``, the MOR-3690
     # menu case). Absent until a hidden verdict carries one.
     scopeHiddenCause: Literal["scope_off", "output_off", "silent"] | None = None
+    # MOR-5664: bounded per-attempt serial reconnect bookkeeping. Absent on
+    # radios without a reconnect log (LAN, no poller yet).
+    reconnectAttempts: list[ReconnectAttemptPublic] | None = None
 
 
 class RadioDetailPublic(_Strict):

@@ -899,6 +899,24 @@ def _serial_link_episodes(radio: Any) -> int | None:
     return episodes if type(episodes) is int else None
 
 
+def _serial_reconnect_attempts(radio: Any) -> list[dict[str, Any]]:
+    """Retained reconnect-attempt records for a serial-family radio (MOR-5664).
+
+    The Yaesu CAT poller owns the bounded log (``reconnect_attempt_log`` on
+    the radio); radios without one (LAN, no poller yet) expose nothing and
+    the health payload omits the key. The log's own snapshot is the wire
+    shape, so a malformed log simply yields no entries.
+    """
+    snapshot = getattr(getattr(radio, "reconnect_attempt_log", None), "snapshot", None)
+    if not callable(snapshot):
+        return []
+    try:
+        attempts = snapshot()
+    except Exception:
+        return []
+    return attempts if isinstance(attempts, list) else []
+
+
 def _serial_link_loss_evidence(radio: Any) -> bool:
     """Whether a down serial link went quiet after a real session (MOR-4654).
 

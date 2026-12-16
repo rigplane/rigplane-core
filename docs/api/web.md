@@ -1564,6 +1564,17 @@ whether the panorama is hidden. When present, `radioHealth.scopeHiddenCause`
 is `scope_off`, `output_off`, `silent`, or `null` when there is no cause.
 These additive fields may be absent from state payloads.
 
+`radioHealth.reconnectAttempts` (MOR-5664) is the bounded per-attempt serial
+reconnect bookkeeping, oldest first, absent on radios without a reconnect
+log. Each entry carries `attempt` (1-based over the log's lifetime), `atMs`
+(epoch milliseconds), `device` (the device path tried, or `null`), `open`
+(`opened` or the closed class token of a failed open: `serial_not_found`,
+`serial_permission_denied`, `serial_busy`, `serial_timeout`,
+`serial_unknown`; receivers tolerate values a newer Core adds), `probe`
+(`answered` / `silent` / `refused`, `null` when the open failed or nothing
+was probed) and an optional `osError` (`kind`, `code`, `name`) with the OS
+error class of a failed open.
+
 `radioHealth.likelyCause` distinguishes these public states:
 
 | Value | Meaning |

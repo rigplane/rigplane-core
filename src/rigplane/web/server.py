@@ -247,6 +247,7 @@ from .runtime_helpers import (  # noqa: TID251
     runtime_capabilities,
     snapshot_field_status_inputs,
     store_has_radio_observation,
+    _serial_reconnect_attempts,
 )
 from .tx_safety_view import build_tx_safety_payload  # noqa: TID251
 from .protocol import ScopeSourceCapabilities, encode_scope_frame_v2  # noqa: TID251
@@ -3212,6 +3213,12 @@ class WebServer:
             # ``recovering`` readiness literal, never ``stalled``.
             health["likelyCause"] = "radio_session_busy"
             health["readiness"] = "recovering"
+        # MOR-5664: the retained reconnect-attempt records ride the health
+        # facts; the newest attempt number joins the signature so a new
+        # attempt bumps the revision and reaches stream consumers.
+        attempts = _serial_reconnect_attempts(self._radio)
+        if attempts:
+            health["reconnectAttempts"] = attempts
         signature = (
             health.get("serverReachable"),
             health.get("radioLink"),
@@ -3219,6 +3226,7 @@ class WebServer:
             health.get("likelyCause"),
             health.get("lastError"),
             health.get("osError"),
+            attempts[-1].get("attempt") if attempts else 0,
         )
         if self._health_signature != signature:
             self._health_signature = signature
