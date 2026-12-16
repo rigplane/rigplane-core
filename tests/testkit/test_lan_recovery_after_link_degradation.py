@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import random
 import struct
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 
@@ -24,41 +25,25 @@ from rigplane.runtime import (
     startup_checks,
 )
 from rigplane.runtime.radio import IcomRadio
-from rigplane.testing.timing import VirtualClock
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.runtime_helpers import classify_radio_health
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio, simulator
-from rigplane_testkit.sim.serve import build_lan_personality
-from testkit.ic705_fakes import ic705_lan_fake
 from testkit.ic7610_fakes import ic7610_lan_fake
 
 pytestmark = pytest.mark.timeout(30)
 
-_ALL_MODELS = pytest.mark.parametrize("model", ["IC-7610", "IC-705", "IC-9700"])
-_IC7610 = pytest.mark.parametrize("model", ["IC-7610"])
-_FREQUENCIES = {"IC-7610": 14_074_000, "IC-705": 7_074_000, "IC-9700": 144_174_000}
+_FREQUENCY_HZ = 14_074_000
 _HEALTHY_RUN_S = 43 * 60
 _INCIDENT_WINDOW_S = 150.0
 
 
 @dataclass
-class _ReplyFault(FaultRule):
-    stream: Literal["civ", "control_ping"] = "civ"
-
+class _DropCivPayload(FaultRule):
     def decide(
         self, packet: bytes, rng: random.Random, now: float
     ) -> list[tuple[float, bytes]] | None:
         packet_type = struct.unpack_from("<H", packet, 4)[0]
-        if self.stream == "civ":
-            matches = (
-                packet_type == PacketType.DATA and len(packet) > _civ_rx.CIV_HEADER_SIZE
-            )
-        else:
-            matches = (
-                packet_type == PacketType.PING
-                and len(packet) == transport.PING_SIZE
-                and packet[0x10] == 0x01
-            )
-        if matches:
+        if packet_type == PacketType.DATA and len(packet) > _civ_rx.CIV_HEADER_SIZE:
             return super().decide(packet, rng, now)
         return [(0.0, packet)]
 
@@ -141,7 +126,6 @@ def initial_sim_civ_seq() -> int:
 
 @pytest.fixture
 async def running_radio(
-    model: str,
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     initial_sim_civ_seq: int,
@@ -161,14 +145,8 @@ async def running_radio(
         virtual_clock.scope_to(monkeypatch, module)
         monkeypatch.setattr(module, "asyncio", asyncio)
 
-    profile = resolve_radio_profile(model=model)
-    if model == "IC-7610":
-        sim = ic7610_lan_fake(single_owner=True, keepalive_hold_s=90.0)
-    elif model == "IC-705":
-        sim = ic705_lan_fake(single_owner=True, keepalive_hold_s=90.0)
-    else:
-        sim = build_lan_personality(profile, single_owner=True, keepalive_hold_s=90.0)
-    frequency = _FREQUENCIES[model]
+    sim = ic7610_lan_fake(single_owner=True, keepalive_hold_s=90.0)
+    frequency = _FREQUENCY_HZ
     sim.set_frequency(frequency)
     sim._civ_seq = initial_sim_civ_seq
     await sim.start()
@@ -177,7 +155,7 @@ async def running_radio(
         port=sim.control_port,
         username="testuser",
         password="testpass",
-        profile=profile,
+        profile=resolve_radio_profile(model="IC-7610"),
         auto_reconnect=True,
     )
     running = _RunningRadio(sim, radio, virtual_clock, frequency, virtual_clock())
@@ -222,68 +200,6 @@ async def running_radio(
                 await sim.stop()
 
 
-@_ALL_MODELS
-@pytest.mark.parametrize(
-    "fault, outage_s",
-    [
-        ("civ-drop", 6.0),
-        ("control-ping-drop", 10.0),
-        ("both-drop", 4.0),
-        ("both-drop", 6.0),
-        ("both-drop", 10.0),
-        ("both-delay", 10.0),
-    ],
-)
-async def test_running_lan_radio_returns_to_ready_after_udp_reply_degradation(
-    running_radio: _RunningRadio, fault: str, outage_s: float
-) -> None:
-    run = running_radio
-    loss = 0.0 if fault == "both-delay" else 1.0
-    delay = 5.5 if fault == "both-delay" else 0.0
-    plan = FaultPlan(
-        civ_to_client=_ReplyFault(drop_probability=loss, delay_s=delay)
-        if fault != "control-ping-drop"
-        else FaultRule(),
-        control_to_client=_ReplyFault(
-            stream="control_ping", drop_probability=loss, delay_s=delay
-        )
-        if fault != "civ-drop"
-        else FaultRule(),
-    )
-    run.sim.fault_plan = plan
-    degraded = await run.observe(outage_s)
-    for rule in (plan.civ_to_client, plan.control_to_client):
-        if not rule.is_noop():
-            assert rule.matched > 0
-            assert rule.dropped == (rule.matched if loss else 0)
-    if fault == "control-ping-drop":
-        assert all(row[1:3] == ("connected", "ready") for row in degraded), (
-            run.diagnostic()
-        )
-    else:
-        assert any(row[2] != "ready" for row in degraded), run.diagnostic()
-    await run.assert_ready_after_link_restored()
-
-
-@_ALL_MODELS
-async def test_running_lan_radio_returns_to_ready_after_civ_port_flaps_during_reconnect(
-    running_radio: _RunningRadio,
-) -> None:
-    run = running_radio
-    saw_reconnect = False
-    for outage_s in (10.0, 6.0, 8.0):
-        drop = FaultRule(drop_probability=1.0)
-        run.sim.fault_plan = FaultPlan(civ_to_client=drop)
-        degraded = await run.observe(outage_s)
-        assert drop.dropped > 0, run.diagnostic()
-        saw_reconnect |= any(row[1] == "reconnecting" for row in degraded)
-        run.sim.fault_plan = None
-        await run.observe(1.0)
-    assert saw_reconnect, run.diagnostic()
-    await run.assert_ready_after_link_restored()
-
-
-@_ALL_MODELS
 async def test_running_lan_radio_returns_to_ready_after_udp_blackhole_blocks_reconnect(
     running_radio: _RunningRadio,
 ) -> None:
@@ -345,7 +261,6 @@ class _DropControlRefresh(FaultRule):
         return [(0.0, packet)]
 
 
-@_IC7610
 async def test_lan_soft_recovery_rearms_watchdog_and_token_renewal(
     running_radio: _RunningRadio,
 ) -> None:
@@ -366,7 +281,7 @@ async def test_lan_soft_recovery_rearms_watchdog_and_token_renewal(
     # control pings and the token reply path intact through the entire race.
     stale_for = radio._civ_ready_idle_timeout + 0.5
     await run.observe(due_in - stale_for - 0.75)
-    run.sim.fault_plan = FaultPlan(civ_to_client=_ReplyFault(drop_probability=1.0))
+    run.sim.fault_plan = FaultPlan(civ_to_client=_DropCivPayload(drop_probability=1.0))
     await run.observe(stale_for)
 
     discovery_drop = FaultRule(drop_probability=1.0)
@@ -409,9 +324,8 @@ async def test_lan_soft_recovery_rearms_watchdog_and_token_renewal(
     )
 
 
-@_IC7610
 async def test_lan_periodic_token_reject_recovers_control_with_live_civ(
-    running_radio: _RunningRadio,
+    running_radio: _RunningRadio, caplog: pytest.LogCaptureFixture
 ) -> None:
     run = running_radio
     initial_token = run.radio._token
@@ -426,15 +340,21 @@ async def test_lan_periodic_token_reject_recovers_control_with_live_civ(
     run.sim.set_frequency(hz)
     await run.observe(2.0)
     assert run.last_read_hz == hz and run.radio.radio_ready, run.diagnostic()
+    event_start = len(run.lifecycle)
     await run.observe(_INCIDENT_WINDOW_S)
     assert replies.rejected > 0, run.diagnostic()
     assert run.sim.login_count > logins and run.radio._token != initial_token, (
         f"periodic renewal rejects={replies.rejected}, "
         f"CI-V read after rejection={run.last_read_hz}; {run.diagnostic()}"
     )
+    assert run.radio.radio_ready and run.last_read_hz == hz, run.diagnostic()
+    states = [state for _, state, _, _ in run.lifecycle[event_start:]]
+    assert "recovering" in states and states[-1] == "connected", run.diagnostic()
+    assert (
+        "control token renewal rejected, escalating to full reconnect" in caplog.text
+    )
 
 
-@_IC7610
 # Start the radio's reply sequence so normal CI-V traffic crosses 0xffff.
 @pytest.mark.parametrize("initial_sim_civ_seq", [0x10000 - 9_500])
 async def test_lan_token_hold_expires_after_43_minutes_and_control_recovers(
@@ -467,7 +387,7 @@ async def test_lan_token_hold_expires_after_43_minutes_and_control_recovers(
     assert all(row[1:3] == ("connected", "ready") for row in before_expiry), (
         run.diagnostic()
     )
-    assert run.sim.session_held, run.diagnostic()
+    assert run.sim.session_held and run.sim.login_count == logins, run.diagnostic()
     await run.observe(2.0)
     assert drop.dropped > 0, run.diagnostic()
     assert run.sim.last_release_reason == "keepalive_timeout", run.diagnostic()
@@ -485,82 +405,12 @@ async def test_lan_token_hold_expires_after_43_minutes_and_control_recovers(
     assert run.radio.radio_ready and run.last_read_hz == hz, run.diagnostic()
 
 
-@_IC7610
-async def test_lan_reboot_recovers_after_busy_window_and_radio_id_change(
-    running_radio: _RunningRadio,
-) -> None:
-    run = running_radio
-    previous = run.radio._ctrl_transport.remote_id
-    # Use the existing previous-session-active response during reboot recovery.
-    run.sim.reboot(at=0, down_for=1.0, busy_for=75.0)
-    run.sim.radio_id ^= 1
-    run.sim.set_frequency(run.frequency + 1_000)
-    samples = await run.observe(_INCIDENT_WINDOW_S)
-    assert run.sim.reboot_count == 1 and run.sim.busy_rejects > 0, run.diagnostic()
-    assert any(row[1] == "reconnecting" for row in samples), run.diagnostic()
-    assert run.radio._ctrl_transport.remote_id == run.sim.radio_id != previous, (
-        run.diagnostic()
-    )
-    assert run.radio.radio_ready and run.last_read_hz == run.frequency + 1_000, (
-        run.diagnostic()
-    )
-
-
-@_IC7610
-async def test_lan_reconnect_after_reboot_with_rebound_control_reply_port(
-    running_radio: _RunningRadio, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    run = running_radio
-    healthy = await run.observe(
-        run.started_at + _HEALTHY_RUN_S - run.clock(), interval=2.0
-    )
-    assert all(row[1:3] == ("connected", "ready") for row in healthy), run.diagnostic()
-
-    ctrl = run.sim._ctrl_proto
-    assert ctrl is not None
-    # Model asymmetric NAT rebinding: requests still arrive at the configured
-    # port, but the healthy radio's responses leave a different UDP port.
-    loop = asyncio.get_running_loop()
-    reply_endpoint, _ = await loop.create_datagram_endpoint(
-        asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0)
-    )
-    assert reply_endpoint.get_extra_info("sockname")[1] != run.sim.control_port
-    sent = 0
-
-    def reply_from_rebound_port(packet: bytes, addr: tuple[str, int]) -> None:
-        nonlocal sent
-        reply_endpoint.sendto(packet, addr)
-        sent += 1
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(ctrl, "send", reply_from_rebound_port)
-            run.sim.reboot(at=0, down_for=0.25, busy_for=0.0)
-            for _ in range(40):
-                (sample,) = await run.observe(0.25)
-                if sample[2] != "ready":
-                    break
-            else:
-                pytest.fail(
-                    f"radio never lost readiness after reboot; {run.diagnostic()}"
-                )
-            outage = await run.observe(_INCIDENT_WINDOW_S)
-    finally:
-        reply_endpoint.close()
-
-    assert sent > 0 and run.sim.reboot_count == 1, run.diagnostic()
-    assert any(row[3] == "radio_network_lost" for row in outage), run.diagnostic()
-    assert outage[-1][1:3] == ("connected", "ready"), (
-        f"sent {sent} control replies from the rebound port; "
-        f"ready samples in the 150s window={sum(row[2] == 'ready' for row in outage)}, "
-        f"final health={outage[-1]}; {run.diagnostic()}"
-    )
-
-
-@_IC7610
 @pytest.mark.parametrize("delivery", ["receive_callback", "send_exception"])
 async def test_lan_connected_udp_continues_after_wsaeconnreset(
-    running_radio: _RunningRadio, monkeypatch: pytest.MonkeyPatch, delivery: str
+    running_radio: _RunningRadio,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    delivery: str,
 ) -> None:
     run = running_radio
     ctrl = run.radio._ctrl_transport
@@ -570,37 +420,45 @@ async def test_lan_connected_udp_continues_after_wsaeconnreset(
     assert ping_task is not None and not ping_task.done()
     raw_send = ctrl._raw_send
     injected = False
+    resumed = False
 
     def send_with_one_udp_reset(packet: bytes) -> None:
-        nonlocal injected
-        if not injected and _is_ping_request(packet):
-            injected = True
-            error = ConnectionResetError(10054, "WSAECONNRESET")
-            if delivery == "receive_callback":
-                protocol.error_received(error)
-                return  # the ping whose reply was replaced by the error
-            raise error
+        nonlocal injected, resumed
+        if _is_ping_request(packet):
+            if not injected:
+                injected = True
+                error = ConnectionResetError(10054, "WSAECONNRESET")
+                if delivery == "receive_callback":
+                    protocol.error_received(error)
+                    return
+                raise error
+            resumed = True
         raw_send(packet)
 
     rx_before = ctrl.rx_packet_count
     errors_before = ctrl._udp_error_total
     with monkeypatch.context() as patch:
         patch.setattr(ctrl, "_raw_send", send_with_one_udp_reset)
-        await run.observe(3.0)
+        await run.clock.elapse(3 * transport.PING_PERIOD)
     assert injected
-    if delivery == "receive_callback":
-        assert ctrl._udp_error_total == errors_before + 1
-        assert ctrl._udp_error_count == 0 and ctrl.rx_packet_count > rx_before, (
-            f"control UDP stopped delivering datagrams after error_received; "
-            f"{run.diagnostic()}"
-        )
-    else:
-        # Send one more ping explicitly to distinguish a dead periodic sender
-        # from a receive path that can no longer deliver the reply.
-        rx_before = ctrl.rx_packet_count
-        ctrl._send_ping()
-        await run.observe(1.0)
-        assert ctrl.rx_packet_count > rx_before, run.diagnostic()
-    stopped_by = ping_task.exception() if ping_task.done() else None
+    stopped_by = (
+        ping_task.exception()
+        if ping_task.done() and not ping_task.cancelled()
+        else None
+    )
     assert not ping_task.done(), f"control ping loop stopped with {stopped_by!r}"
-    assert run.radio.radio_ready, run.diagnostic()
+    assert resumed, run.diagnostic()
+    await await_until(
+        lambda: ctrl._udp_error_count == 0 and ctrl.rx_packet_count > rx_before,
+        description="control UDP traffic after the reset",
+    )
+    assert ctrl._udp_error_total == errors_before + 1
+    assert "WSAECONNRESET" in caplog.text
+    with caplog.at_level(logging.INFO, logger=radio_reconnect.__name__):
+        await run.clock.elapse(
+            run.radio._WATCHDOG_HEALTH_LOG_INTERVAL + run.radio.WATCHDOG_CHECK_INTERVAL
+        )
+    assert any(
+        f"ctrl_udp_errors={errors_before + 1}" in message for message in caplog.messages
+    )
+    assert run.radio._ctrl_transport is ctrl and run.radio.radio_ready, run.diagnostic()

@@ -112,7 +112,8 @@ async def watchdog_loop(radio: IcomRadio) -> None:
                 logger.info(
                     "Transport health: ctrl_rx=%d civ_rx=%d audio_rx=%d audio_errors=%d "
                     "civ_reordered=%d civ_duplicate=%d civ_lost=%d civ_late=%d "
-                    "civ_reanchored=%d idle=%.1fs",
+                    "civ_reanchored=%d idle=%.1fs "
+                    "ctrl_udp_errors=%d civ_udp_errors=%d audio_udp_errors=%d",
                     ctrl_count,
                     civ_count,
                     audio_rx,
@@ -123,6 +124,9 @@ async def watchdog_loop(radio: IcomRadio) -> None:
                     order.late,
                     order.reanchored,
                     idle,
+                    getattr(radio._ctrl_transport, "_udp_error_total", 0),
+                    getattr(civ_t, "_udp_error_total", 0),
+                    getattr(audio_t, "_udp_error_total", 0),
                 )
                 last_health_log = now
 

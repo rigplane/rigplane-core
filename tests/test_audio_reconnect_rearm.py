@@ -327,6 +327,7 @@ class _SoftReconnectHost:
         self._civ_last_waiter_gc_monotonic = 0.0
         self._civ_runtime = None
         self._on_reconnect = None
+        self._auto_reconnect = False
         self._auto_recover_audio = True
 
         # CI-V starts gone so soft_reconnect takes the rebuild path.
@@ -406,6 +407,9 @@ class _TestControlPhaseRuntime(ControlPhaseRuntime):
 
     async def _send_open_close(self, *, open_stream: bool) -> None:
         return None
+
+    def _start_token_renewal(self) -> None:
+        pass
 
 
 @pytest.mark.asyncio
