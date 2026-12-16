@@ -478,6 +478,9 @@ async def test_lan_periodic_token_reject_recovers_control_with_live_civ(
 
 # Start the radio's reply sequence so normal CI-V traffic crosses 0xffff.
 @pytest.mark.parametrize("initial_sim_civ_seq", [0x10000 - 9_500])
+# 43 virtual minutes of real socket round trips: 11 s on a host under load 5-21,
+# over the module's 30 s under load 27.
+@pytest.mark.timeout(120)
 async def test_lan_token_hold_expires_after_43_minutes_and_control_recovers(
     running_radio: _RunningRadio,
     initial_sim_civ_seq: int,
