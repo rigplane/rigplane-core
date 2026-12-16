@@ -7,6 +7,7 @@ import random
 import struct
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 
@@ -180,9 +181,65 @@ def radio_model() -> str:
 
 
 @pytest.fixture
+async def loopback_delivery(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+    assert loop.time is virtual_clock
+    create_endpoint = loop.create_datagram_endpoint
+    selector = loop._selector
+    real_select = selector.select
+    in_flight: dict[int, int] = {}
+
+    # Let kernel loopback delivery catch up before virtual time advances (MOR-5785).
+    def select(timeout: float | None = None) -> Any:
+        events = real_select(timeout)
+        if not events and timeout == 0 and any(in_flight.values()):
+            events = real_select(0.5)
+            if not events:
+                for port in in_flight:
+                    in_flight[port] = 0
+        return events
+
+    async def create_datagram_endpoint(*args: Any, **kwargs: Any) -> Any:
+        transport, protocol = await create_endpoint(*args, **kwargs)
+        port = transport.get_extra_info("sockname")[1]
+        in_flight[port] = 0
+        sendto = transport.sendto
+        close = transport.close
+        datagram_received = protocol.datagram_received
+
+        def tracked_sendto(data: bytes, addr: Any = None) -> None:
+            destination = (
+                addr if addr is not None else transport.get_extra_info("peername")
+            )
+            sendto(data, addr)
+            if destination is not None and destination[1] in in_flight:
+                in_flight[destination[1]] += 1
+
+        def tracked_received(data: bytes, addr: Any) -> None:
+            if port in in_flight and in_flight[port]:
+                in_flight[port] -= 1
+            datagram_received(data, addr)
+
+        def tracked_close() -> None:
+            in_flight.pop(port, None)
+            close()
+
+        monkeypatch.setattr(transport, "sendto", tracked_sendto)
+        monkeypatch.setattr(transport, "close", tracked_close)
+        monkeypatch.setattr(protocol, "datagram_received", tracked_received)
+        return transport, protocol
+
+    monkeypatch.setattr(selector, "select", select)
+    monkeypatch.setattr(loop, "create_datagram_endpoint", create_datagram_endpoint)
+
+
+@pytest.fixture
 async def running_radio(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
+    loopback_delivery: None,
     initial_sim_civ_seq: int,
     radio_model: str,
 ) -> AsyncIterator[_RunningRadio]:
@@ -421,6 +478,9 @@ async def test_lan_periodic_token_reject_recovers_control_with_live_civ(
 
 # Start the radio's reply sequence so normal CI-V traffic crosses 0xffff.
 @pytest.mark.parametrize("initial_sim_civ_seq", [0x10000 - 9_500])
+# 43 virtual minutes of real socket round trips: 11 s on a host under load 5-21,
+# over the module's 30 s under load 27.
+@pytest.mark.timeout(120)
 async def test_lan_token_hold_expires_after_43_minutes_and_control_recovers(
     running_radio: _RunningRadio,
     initial_sim_civ_seq: int,
