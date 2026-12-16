@@ -61,11 +61,9 @@ async def test_two_leases_share_read_only_blocks_and_fence_closed_generation():
     provider.callbacks[0](block)
     assert len(first) == 1 and len(second) == 2
 
-    replacement = Provider()
-    hub.replace_provider(replacement)
     c = await hub.acquire(first.append)
     provider.callbacks[0](block)
-    replacement.pump(1)
+    provider.pump(1)
     assert len(first) == 2 and len(second) == 2
     await c.aclose()
 
@@ -124,14 +122,13 @@ async def test_failed_close_retains_ownership_until_retry():
     provider.fail_close = True
     with pytest.raises(RuntimeError, match="device still closing"):
         await lease.aclose()
-    with pytest.raises(RuntimeError):
-        hub.replace_provider(Provider())
+    assert hub.owns_provider
     with pytest.raises(RuntimeError, match="device still closing"):
         await hub.acquire(lambda block: None)
     assert provider.is_open and provider.opens == 1
     provider.fail_close = False
     await lease.aclose()
-    hub.replace_provider(Provider())
+    assert not hub.owns_provider and provider.closes == 3
 
 
 async def test_consumer_failure_leaves_peer_streaming():

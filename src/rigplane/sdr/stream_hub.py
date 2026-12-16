@@ -116,11 +116,6 @@ class IqStreamHub:
     def owns_provider(self) -> bool:
         return self._owned or self._lock.locked()
 
-    def replace_provider(self, provider: IqSource | None) -> None:
-        if self.owns_provider:
-            raise RuntimeError("stop IQ acquisition before replacing its provider")
-        self._provider = provider
-
     async def acquire(
         self,
         on_block: Callable[[IqBlock], None],
