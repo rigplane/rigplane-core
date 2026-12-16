@@ -942,6 +942,7 @@ async def test_delayed_tuning_burst_completes_through_the_local_api(
                 VirtualClock.on_running_loop() as clock,
                 asyncio.TaskGroup() as tasks,
             ):
+
                 def tune(hz: int) -> asyncio.Task:
                     return tasks.create_task(
                         _request(web, "http", "set_freq", {"freq": hz, "receiver": 0})
