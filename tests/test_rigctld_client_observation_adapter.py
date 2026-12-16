@@ -30,6 +30,9 @@ from rigplane.backends.rigctld_client.observations import (
     build_external_rigctld_acquisition_profile,
     resolve_external_rigctld_poll_intervals,
 )
+from rigplane.backends.rigctld_client.transport import RigctldCommandError
+from rigplane.core.exceptions import TimeoutError as RadioTimeoutError
+from rigplane.startup_abort import StartupAbortReason, StartupAborted
 from rigplane.core.acquisition_scheduler import AcquisitionScheduler, AcquisitionStatus
 from rigplane.core.capabilities import CAP_POWER_CONTROL, CAP_TX
 from rigplane.core.radio_protocol import (
@@ -405,6 +408,42 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
             assert all(item.source.source == "hamlib_response" for item in observations)
         finally:
             await radio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_critical_refusal_after_timeouts_is_terminal_with_wire_evidence() -> None:
+    from rigplane.web.web_startup import _abort_on_startup_defect
+
+    radio = RigctldClientRadio(host="127.0.0.1", port=4532)
+    adapter = RigctldClientObservationAdapter(radio, clock=lambda: 20.0)
+    scheduler = AcquisitionScheduler(profile=adapter.profile)
+    radio._acquisition_scheduler = scheduler
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
+    path = FieldPath.active("main", "freq_mode", "freq_hz")
+    read = AsyncMock(side_effect=RadioTimeoutError("no answer"))
+    for _ in range(3):
+        with pytest.raises(RadioTimeoutError):
+            await adapter._read_critical("freq", read, path, command="f")
+    assert scheduler.startup_defect is None
+    assert not scheduler.startup_read_retry_exhausted(
+        path, attempts=3, initial_budget=3, now=20.0
+    )
+    read.side_effect = RigctldCommandError("f", -9)
+    with pytest.raises(RigctldCommandError):
+        await adapter._read_critical("freq", read, path, command="f")
+    defect = scheduler.startup_defect
+    assert defect is not None
+    assert defect.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+    assert defect.command == "f"
+    assert defect.frame == "RPRT -9"
+    read.side_effect = None
+    read.return_value = 14_074_000
+    await adapter._read_critical("freq", read, path, command="f")
+    with pytest.raises(StartupAborted) as caught:
+        _abort_on_startup_defect(scheduler, elapsed_seconds=1.0)
+    assert scheduler.startup_defect is defect
+    assert caught.value.critical_read.command == "f"
+    assert caught.value.critical_read.outcome == "refused"
 
 
 @pytest.mark.asyncio

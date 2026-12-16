@@ -52,7 +52,7 @@ from rigplane.core.state_store import (
     StateSnapshot,
     StateStore,
 )
-from rigplane.startup_abort import StartupAbortReason
+from rigplane.startup_abort import StartupAbortReason, StartupCriticalReadFailure
 
 __all__ = [
     "AcquisitionMethod",
@@ -113,6 +113,7 @@ class DeclaredCommandDefect(RuntimeError):
         detail: str,
         reason_code: StartupAbortReason | None = None,
         fallback_command: str = "",
+        critical_read: StartupCriticalReadFailure | None = None,
     ) -> None:
         self.label = label
         self.paths = paths
@@ -125,6 +126,7 @@ class DeclaredCommandDefect(RuntimeError):
         #: Typed start-up abort cause (MOR-4972), set by the producer
         #: that builds the defect — never sniffed out of the text.
         self.reason_code = reason_code
+        self.critical_read = critical_read
         parts = [f"declared read {label!r} ({', '.join(str(p) for p in paths)})"]
         if command:
             fallback = f" (fallback {fallback_command!r})" if fallback_command else ""
@@ -502,6 +504,8 @@ _REFUSED: Final[str] = "acquisition_request_refused"
 #: terminal timeout is counted under ``acquisition_request_timeout``
 #: before the marking runs and finds the request already dropped).
 _UNANSWERED: Final[str] = "acquisition_request_unanswered"
+STARTUP_CRITICAL_READ_EXTRA_ATTEMPTS: Final[int] = 2
+STARTUP_CRITICAL_READ_EXTRA_SECONDS: Final[float] = 10.0
 #: MOR-1898: liveness budget for a request whose ``max_age`` is the
 #: freshness epsilon (``_MIN_RECONCILIATION_MAX_AGE`` or below) and that
 #: carries no explicit ``timeout``. Such a
@@ -655,6 +659,12 @@ class AcquisitionScheduler:
         "_unanswered_paths",
         "_requests_by_key",
         "_startup_defect",
+        "_startup_read_retry",
+        "_startup_read_retry_deadline",
+        "_startup_read_budget",
+        "_startup_read_sends",
+        "_startup_read_timeouts",
+        "_startup_read_failures",
         "_tx_active",
     )
 
@@ -677,6 +687,12 @@ class AcquisitionScheduler:
         # timeout re-arm ``next_due`` one cadence out, so a deterministically
         # failing query can never be re-dispatched on every drain pass.
         self._consecutive_timeout_by_key: dict[_AcquisitionRequestKey, int] = {}
+        self._startup_read_retry: dict[FieldPath, float] | None = None
+        self._startup_read_retry_deadline: float | None = None
+        self._startup_read_budget = (3, 0)
+        self._startup_read_sends: dict[FieldPath, int] = {}
+        self._startup_read_timeouts: dict[FieldPath, int] = {}
+        self._startup_read_failures: dict[FieldPath, DeclaredCommandDefect] = {}
         # MOR-4058: paths whose read the radio refused (NAK); any answer for
         # the path drops it.
         self._refused_paths: dict[FieldPath, _ReadRefusal] = {}
@@ -954,6 +970,10 @@ class AcquisitionScheduler:
 
         dispatched = self._dispatch_by_request_id.setdefault(request_id, {})
         for path in paths:
+            if self._startup_read_retry is not None and path not in dispatched:
+                self._startup_read_sends[path] = (
+                    self._startup_read_sends.get(path, 0) + 1
+                )
             dispatched[path] = now
 
     def may_credit(
@@ -1338,7 +1358,7 @@ class AcquisitionScheduler:
         now = self._clock.now()
         return request.priority in _AUTOMATIC_PRIORITIES and all(
             self._availability.get(path, True) is False
-            or self._unavailable_withheld(path, now)
+            or self._unavailable_withheld(path, now, request_id=request.id)
             for path in request.paths
         )
 
@@ -1361,7 +1381,7 @@ class AcquisitionScheduler:
             path
             for path in request.paths
             if self._availability.get(path, True) is not False
-            and not self._unavailable_withheld(path, now)
+            and not self._unavailable_withheld(path, now, request_id=request.id)
         )
         if not askable or askable == request.paths:
             return request
@@ -1730,6 +1750,7 @@ class AcquisitionScheduler:
                         frame=defect.frame,
                         detail=defect.detail,
                         reason_code=defect.reason_code,
+                        critical_read=defect.critical_read,
                     )
                 )
             else:
@@ -1750,10 +1771,155 @@ class AcquisitionScheduler:
         test_record_startup_defect_keeps_and_logs_the_first_only``.
         """
 
+        if (
+            self._startup_read_retry is not None
+            and defect.reason_code is StartupAbortReason.DECLARED_READ_TIMEOUT
+            and defect.critical_read is None
+            and bool(defect.paths)
+            and all(startup_critical_path(path) for path in defect.paths)
+        ):
+            # Lane adapters report the third timeout and every timeout after it.
+            # The shared readiness gate owns the extra budget, including its cap.
+            for path in defect.paths:
+                self._startup_read_failures[path] = defect
+                self._startup_read_timeouts[path] = (
+                    self._startup_read_timeouts.get(
+                        path, self._startup_read_budget[0] - 1
+                    )
+                    + 1
+                )
+                self._startup_read_sends[path] = max(
+                    self._startup_read_sends.get(path, 0),
+                    self._startup_read_timeouts[path] - self._startup_read_budget[1],
+                )
+            return
         if self._startup_defect is not None:
             return
         self._startup_defect = defect
         logger.error("acquisition: declared read defect — %s", defect)
+
+    def begin_startup_read_retry(self, *, initial_budget: int, initial: int) -> None:
+        """Let the readiness gate extend unanswered reads at existing cadence."""
+        self._startup_read_retry = {}
+        self._startup_read_retry_deadline = None
+        self._startup_read_budget = (initial_budget, initial)
+        self._startup_read_sends.clear()
+        self._startup_read_timeouts.clear()
+        self._startup_read_failures.clear()
+        defect = self._startup_defect
+        if (
+            defect is not None
+            and defect.reason_code is StartupAbortReason.DECLARED_READ_TIMEOUT
+        ):
+            self._startup_defect = None
+            self.record_startup_defect(defect)
+
+    def end_startup_read_retry(self) -> None:
+        self._startup_read_retry = None
+        self._startup_read_retry_deadline = None
+        self._startup_read_sends.clear()
+        self._startup_read_timeouts.clear()
+        self._startup_read_failures.clear()
+
+    def startup_read_failure(self, path: FieldPath) -> DeclaredCommandDefect | None:
+        return self._startup_read_failures.get(path)
+
+    def record_declared_read_dispatch(self, paths: Iterable[FieldPath]) -> None:
+        if self._startup_read_retry is not None:
+            for path in paths:
+                if startup_critical_path(path):
+                    self._startup_read_sends[path] = (
+                        self._startup_read_sends.get(path, 0) + 1
+                    )
+
+    def startup_read_total_attempts(self, path: FieldPath, *, failed: int) -> int:
+        """Include a dispatched read still in flight when the time cap wins."""
+        return max(
+            failed, self._startup_read_sends.get(path, 0) + self._startup_read_budget[1]
+        )
+
+    def startup_read_failed_attempts(self, path: FieldPath, *, initial: int) -> int:
+        return max(
+            initial + self.consecutive_request_timeouts(path),
+            self._startup_read_timeouts.get(path, 0),
+        )
+
+    def startup_read_retry_exhausted(
+        self, path: FieldPath, *, attempts: int, initial_budget: int, now: float
+    ) -> bool:
+        """Bound existing re-primes by two extra reads and ten extra seconds."""
+        retries = self._startup_read_retry
+        assert retries is not None
+        if path in retries and now >= retries[path]:
+            return True
+        if attempts < initial_budget:
+            return False
+        if self._startup_read_retry_deadline is None:
+            self._startup_read_retry_deadline = (
+                now + STARTUP_CRITICAL_READ_EXTRA_SECONDS
+            )
+        deadline = retries.setdefault(path, self._startup_read_retry_deadline)
+        return (
+            attempts >= initial_budget + STARTUP_CRITICAL_READ_EXTRA_ATTEMPTS
+            or now >= deadline
+        )
+
+    def startup_read_retry_pending(self, path: FieldPath) -> bool:
+        return self._startup_read_retry is not None and path in self._startup_read_retry
+
+    def startup_read_answered(self, path: FieldPath, *, observed_at: float) -> bool:
+        failure = self.startup_read_failure(path)
+        if (
+            failure is not None
+            and failure.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+        ):
+            return False
+        retries = self._startup_read_retry
+        if retries is None or path not in retries:
+            self._startup_read_timeouts.pop(path, None)
+            return True
+        # Use reception time, not the gate's wake time: a timely answer counts
+        # even if the gate wakes late; an answer at/after the dispatch cutoff
+        # remains observed state but cannot satisfy startup (boundary tests).
+        if observed_at >= retries[path]:
+            return False
+        del retries[path]
+        self._startup_read_timeouts.pop(path, None)
+        self._startup_read_failures.pop(path, None)
+        return True
+
+    def startup_read_retry_wait(
+        self,
+        *,
+        now: float,
+        gap: float,
+        outstanding: Iterable[FieldPath] | None = None,
+    ) -> float:
+        deadlines = self._startup_read_retry
+        if deadlines and outstanding is not None:
+            blocking = frozenset(outstanding)
+            for path in tuple(deadlines):
+                if path not in blocking:
+                    del deadlines[path]
+        return min(gap, max(0.0, min(deadlines.values()) - now)) if deadlines else gap
+
+    def _startup_read_withheld(
+        self, path: FieldPath, *, now: float | None, request_id: str | None = None
+    ) -> bool:
+        retries = self._startup_read_retry
+        if retries is None or path not in retries:
+            return False
+        # Keep a sent request visible to the drain until its answer window
+        # closes. Hiding it here would discard its ledger instead of expiring it.
+        if request_id is not None and path in self._dispatch_by_request_id.get(
+            request_id, {}
+        ):
+            return False
+        budget, initial = self._startup_read_budget
+        return (now is not None and now >= retries[path]) or max(
+            self._startup_read_sends.get(path, 0) + initial,
+            self._startup_read_timeouts.get(path, 0),
+        ) >= budget + STARTUP_CRITICAL_READ_EXTRA_ATTEMPTS
 
     @property
     def startup_defect(self) -> DeclaredCommandDefect | None:
@@ -1985,6 +2151,17 @@ class AcquisitionScheduler:
         (MOR-3856).
         """
 
+        paths = tuple(paths)
+        # The gate credits retry answers by their observation timestamp;
+        # a terminal startup refusal stays latched until the gate closes.
+        paths = tuple(
+            path
+            for path in paths
+            if not (
+                (failure := self.startup_read_failure(path)) is not None
+                and failure.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+            )
+        )
         marked = sorted(
             (
                 path
@@ -2051,6 +2228,26 @@ class AcquisitionScheduler:
                     path,
                     failure.command,
                     failure.frame,
+                )
+            if (
+                self._startup_read_retry is not None
+                and startup_critical_path(path)
+                and (
+                    self.startup_read_retry_pending(path)
+                    or self.consecutive_refusals(path) >= self._startup_read_budget[0]
+                    or self.startup_read_failed_attempts(
+                        path, initial=self._startup_read_budget[1]
+                    )
+                    >= self._startup_read_budget[0]
+                )
+            ):
+                self._startup_read_failures[path] = failure or DeclaredCommandDefect(
+                    label="startup gate",
+                    paths=(path,),
+                    command="",
+                    frame="",
+                    detail="safety-critical read refused after unanswered reads",
+                    reason_code=StartupAbortReason.DECLARED_READ_REFUSED,
                 )
         if newly and failure is None:
             logger.info(
@@ -2158,9 +2355,15 @@ class AcquisitionScheduler:
     ) -> bool:
         """Defer a lane read if all its outputs are inside their retry window."""
 
-        return bool(paths) and all(self._refusal_withheld(path, now) for path in paths)
+        return bool(paths) and all(
+            self._refusal_withheld(path, now)
+            or self._startup_read_withheld(path, now=now)
+            for path in paths
+        )
 
-    def _unavailable_withheld(self, path: FieldPath, now: float) -> bool:
+    def _unavailable_withheld(
+        self, path: FieldPath, now: float, *, request_id: str | None = None
+    ) -> bool:
         """Whether an automatic ask of *path* waits (MOR-4058/MOR-3856).
 
         True while either unavailability mark — a refusal (NAK) or a read
@@ -2169,7 +2372,15 @@ class AcquisitionScheduler:
         terminal timeout keeps its MOR-2614 cadence retry.
         """
 
-        return self._refusal_withheld(path, now) or self._unanswered_withheld(path, now)
+        return (
+            self._refusal_withheld(path, now)
+            or self._unanswered_withheld(path, now)
+            or self._startup_read_withheld(
+                path,
+                now=now if request_id is not None else None,
+                request_id=request_id,
+            )
+        )
 
     def _unanswered_withheld(self, path: FieldPath, now: float) -> bool:
         unanswered = self._unanswered_paths.get(path)
@@ -2215,6 +2426,21 @@ class AcquisitionScheduler:
         failed = failed.intersection(requested_paths)
         if not failed:
             return
+
+        if (
+            self._startup_read_retry is not None
+            and failure_reason == "acquisition_request_timeout"
+        ):
+            # A sibling's answer resets the request-group counter. Startup
+            # retries must still count this path's real, terminal timeouts.
+            for path in failed:
+                if startup_critical_path(path):
+                    self._startup_read_timeouts[path] = (
+                        self._startup_read_timeouts.get(
+                            path, self._startup_read_budget[1]
+                        )
+                        + 1
+                    )
 
         self._failed_request_count += 1
         self._failure_count_by_reason[failure_reason] = (
