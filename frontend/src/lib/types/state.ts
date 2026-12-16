@@ -63,6 +63,8 @@ export interface ServerStatePublic {
   tuningSource?: string | null;
   memoryChannel?: number | null;
   memoryChannelName?: string | null;
+  lastCommandedSource?: string | null;
+  lastRecalledChannel?: number | null;
   yaesu?: {
     [k: string]: number | null;
   } | null;
