@@ -29,6 +29,7 @@ from rigplane.core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from rigplane.core.state_store import StateStore
+from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.scope import ScopeFrame
@@ -2362,13 +2363,23 @@ async def test_handle_command_response_paths() -> None:
     assert msg["ok"] is False and msg["error"] == "command_failed"
 
 
-async def test_websocket_tuning_burst_settles_each_response() -> None:
+@virtual_clock
+async def test_websocket_tuning_burst_settles_each_response(
+    clock: VirtualClock,
+) -> None:
     ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
     queue = CommandQueue()
-    handler = _control_handler(
-        ws=ws,
-        radio=SimpleNamespace(connected=True),
+    # Built directly (not via _control_handler) so the session id and the
+    # pacing/settle clock are the virtual one: nothing here reads the real
+    # clock or sleeps for real.
+    handler = ControlHandler(
+        ws,
+        SimpleNamespace(connected=True),
+        "9.9.9",
+        "IC-7610",
         server=SimpleNamespace(command_queue=queue),
+        session_id="tuning-burst",
+        clock=clock,
     )
 
     for cmd_id, freq in (("first", 14_074_000), ("latest", 14_075_000)):
