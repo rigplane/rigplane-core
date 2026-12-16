@@ -207,6 +207,7 @@ pre_push_on_host() {
         run_step "Ruff check"               uv run ruff check src/ tests/
         run_step "Ruff format --check"      uv run ruff format --check src/ tests/
         run_step "Import boundaries"        uv run lint-imports
+        run_step "Mypy --strict (sdr)"      uv run mypy --strict --follow-imports=silent src/rigplane/sdr
         run_step "Validation dry-run goldens" pre_push_goldens
         run_step "Assertion-free ledger fresh" pre_push_ledger_fresh
     fi
