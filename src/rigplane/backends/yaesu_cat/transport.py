@@ -42,6 +42,7 @@ from typing import Any
 
 from ...core._optional_deps import _require_pyserial_asyncio
 from ...core.priority_exchange import ExchangeTier, PriorityExchangeGate
+from ...core.reconnect_attempts import ReconnectAttempt, ReconnectAttemptLog
 from ...core.serial_health import SerialLinkHealth, serial_poll_timeouts_count
 from ...core.serial_open import (
     SerialOpenOsError,

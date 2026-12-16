@@ -15,11 +15,11 @@ from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.yaesu_cat import transport as cat_transport
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
-from rigplane.core.radio_protocol import ReconnectAttemptsCapable
 from rigplane.core.reconnect_attempts import (
     MAX_RECONNECT_ATTEMPTS,
     ReconnectAttempt,
     ReconnectAttemptLog,
+    ReconnectAttemptsCapable,
 )
 from rigplane.core.serial_open import SerialOpenOsError
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
@@ -153,7 +153,9 @@ async def test_link_records_only_the_opens_after_its_first_success(
 ) -> None:
     _patch_serial_monotonic(clock, monkeypatch)
     cable = _NotFoundCable("yaesu" if kind == "cat" else "icom")
-    failed_open = cat_transport.CatTransportError if kind == "cat" else FileNotFoundError
+    failed_open = (
+        cat_transport.CatTransportError if kind == "cat" else FileNotFoundError
+    )
     link = _cat_link(cable, monkeypatch) if kind == "cat" else _civ_link(cable)
     try:
         # The first connect fails: the port was never open, so nothing is kept.
@@ -254,7 +256,7 @@ async def _api_state(server: WebServer) -> dict[str, Any]:
         reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
         try:
             writer.write(
-                f"GET /api/v1/state HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "GET /api/v1/state HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                 "Content-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii")
             )
             await writer.drain()
@@ -329,7 +331,9 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         await _finish(clock, radio.connect())
         assert radio.reconnect_attempts() == ()
         await _finish(clock, server.start())
-        connect = asyncio.create_task(_ws_connect("127.0.0.1", server.port, "/api/v1/ws"))
+        connect = asyncio.create_task(
+            _ws_connect("127.0.0.1", server.port, "/api/v1/ws")
+        )
         await await_until(connect.done, interval=0.001, description="ws upgrade")
         socket_reader, socket_writer, _ = connect.result()
         collector = asyncio.create_task(_collect_state_updates(socket_reader, sink))

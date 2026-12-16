@@ -18,11 +18,16 @@ import time
 from collections import deque
 from collections.abc import Awaitable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from .serial_open import SerialOpenOsError, serial_open_details
 
-__all__ = ["MAX_RECONNECT_ATTEMPTS", "ReconnectAttempt", "ReconnectAttemptLog"]
+__all__ = [
+    "MAX_RECONNECT_ATTEMPTS",
+    "ReconnectAttempt",
+    "ReconnectAttemptLog",
+    "ReconnectAttemptsCapable",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -109,3 +114,19 @@ class ReconnectAttemptLog:
                 else ""
             ),
         )
+
+
+@runtime_checkable
+class ReconnectAttemptsCapable(Protocol):
+    """Radio reports what each reopen of its serial link observed.
+
+    A capability protocol like those in :mod:`rigplane.core.radio_protocol`,
+    declared beside the record it returns. Both production serial links
+    (Yaesu CAT and Icom CI-V) carry it; a radio without a serial link (LAN,
+    rigctld) does not (MOR-5664).
+    """
+
+    def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
+        """The retained reopen records, oldest first; empty before the
+        link's first reopen."""
+        ...

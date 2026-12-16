@@ -252,10 +252,12 @@ from .state_schema import ReconnectAttemptPublic  # noqa: TID251
 from .tx_safety_view import build_tx_safety_payload  # noqa: TID251
 from .protocol import ScopeSourceCapabilities, encode_scope_frame_v2  # noqa: TID251
 from ..ws import WS_KEEPALIVE_INTERVAL, WebSocketConnection  # noqa: TID251
+from ..core.reconnect_attempts import (  # noqa: TID251
+    ReconnectAttemptsCapable,
+)
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
-    ReconnectAttemptsCapable,
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
     StateStoreCapable,

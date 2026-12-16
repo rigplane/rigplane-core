@@ -21,12 +21,11 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol
 from .._connection_state import RadioConnectionState
 from ..audio import AudioPacket
 from ..audio.lan_stream import SYNTHETIC_RX_IDENT
-from ..core.radio_protocol import (
+from ..core.radio_protocol import RadioIdentity, RadioIdentityStatus
+from ..core.reconnect_attempts import (
+    ReconnectAttempt,
     ReconnectAttemptsCapable,
-    RadioIdentity,
-    RadioIdentityStatus,
 )
-from ..core.reconnect_attempts import ReconnectAttempt
 from ..core.serial_health import SerialLinkHealth
 from ..core.serial_open import SerialOpenOsError, serial_open_details
 from ..exceptions import (
