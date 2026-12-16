@@ -1093,6 +1093,9 @@ class ControlPhaseRuntime:
         h._conn_state = RadioConnectionState.CONNECTED
         setattr(h._civ_transport, "_udp_error_count", 0)
         h._last_civ_data_received = time.monotonic()
+        self._start_token_renewal()
+        if h._auto_reconnect:
+            self._start_watchdog()
         if civ_rt is not None:
             civ_rt.start_worker()
             civ_rt.start_data_watchdog()
@@ -1283,11 +1286,6 @@ class ControlPhaseRuntime:
         )
 
     def _on_token_reply(self, data: bytes) -> None:
-        """A 0x40 packet on the control port; settles a pending renewal probe.
-
-        Runs inside the datagram callback. Only a reply to a renewal carrying
-        our token counts; OK also stamps ``_renewal_answered_at``.
-        """
         token = struct.unpack_from("<I", data, 0x1C)[0]
         if data[0x14] != 0x02 or data[0x15] != 0x05 or token != self._host._token:
             return
@@ -1300,8 +1298,13 @@ class ControlPhaseRuntime:
         else:
             return
         waiter = self._renewal_waiter
-        if waiter is not None and not waiter.done():
-            waiter.set_result(holds)
+        if waiter is not None:
+            if not waiter.done():
+                waiter.set_result(holds)
+        elif not holds:
+            self._host._civ_runtime.request_recovery_now(
+                "control token renewal rejected"
+            )
 
     async def probe_control_session(self) -> str | None:
         """Ask the radio, by token renewal, whether it still holds our session.

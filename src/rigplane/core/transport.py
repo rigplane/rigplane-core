@@ -133,24 +133,7 @@ class _UdpProtocol(asyncio.DatagramProtocol):
         self._owner._handle_packet(data)
 
     def error_received(self, exc: Exception) -> None:
-        owner = self._owner
-        owner._udp_error_count += 1
-        owner._udp_error_total += 1
-        n = owner._udp_error_total
-        if n <= 3:
-            logger.warning("UDP error [peer=%s] (#%d): %s", self._peer, n, exc)
-        elif n % 100 == 0:
-            # MOR-1789: exact count of occurrences not logged since the
-            # previous emitted line (last full line #3, or the previous
-            # hundredth) — 96 at n=100, 99 at every later hundredth.
-            prev_logged = 3 if n == 100 else n - 100
-            logger.warning(
-                "UDP error [peer=%s] (#%d, suppressed %d): %s",
-                self._peer,
-                n,
-                n - prev_logged - 1,
-                exc,
-            )
+        self._owner._record_udp_error(exc)
 
     def connection_lost(self, exc: Exception | None) -> None:
         logger.info("UDP connection lost [peer=%s]: %s", self._peer, exc)
@@ -248,7 +231,6 @@ class IcomTransport:
         # Consecutive UDP errors (Broken pipe etc.); reset to 0 on any
         # inbound datagram by _handle_packet.
         self._udp_error_count: int = 0
-        # Lifetime UDP error count, used only to throttle the warning log.
         self._udp_error_total: int = 0
         self._scope_dropped: int = 0  # scope packets dropped under queue pressure
         # Non-scope evictions since the last overflow warning, and when that
@@ -334,6 +316,24 @@ class IcomTransport:
                 self._udp_transport.sendto(data, self._udp_peer_addr)
                 return
             self._udp_transport.sendto(data)
+
+    def _record_udp_error(self, exc: Exception) -> None:
+        self._udp_error_count += 1
+        self._udp_error_total += 1
+        n = self._udp_error_total
+        peer = self._udp_peer_addr
+        peer_label = f"{peer[0]}:{peer[1]}" if peer is not None else "?"
+        if n <= 3:
+            logger.warning("UDP error [peer=%s] (#%d): %s", peer_label, n, exc)
+        elif n % 100 == 0:
+            prev_logged = 3 if n == 100 else n - 100
+            logger.warning(
+                "UDP error [peer=%s] (#%d, suppressed %d): %s",
+                peer_label,
+                n,
+                n - prev_logged - 1,
+                exc,
+            )
 
     async def connect(
         self,
@@ -1367,7 +1367,10 @@ class IcomTransport:
         """Background task: send pings every PING_PERIOD."""
         try:
             while self.state != ConnectionState.DISCONNECTED:
-                self._send_ping()
+                try:
+                    self._send_ping()
+                except ConnectionResetError as exc:
+                    self._record_udp_error(exc)
                 await asyncio.sleep(PING_PERIOD)
         except asyncio.CancelledError:
             pass
@@ -1387,7 +1390,11 @@ class IcomTransport:
                 if elapsed >= IDLE_PERIOD:
                     # Send tracked idle control packet (type=0x00)
                     pkt = self._build_control(ptype=0x00, seq=0)
-                    await self.send_tracked(pkt)
+                    try:
+                        await self.send_tracked(pkt)
+                    except ConnectionResetError as exc:
+                        self._record_udp_error(exc)
+                        continue
                     idle_count += 1
                     if idle_count % 100 == 1:
                         logger.debug(
@@ -1406,7 +1413,10 @@ class IcomTransport:
                 await asyncio.sleep(RETRANSMIT_PERIOD)
                 pkts = self._build_retransmit_requests()
                 for pkt in pkts:
-                    self._raw_send(pkt)
+                    try:
+                        self._raw_send(pkt)
+                    except ConnectionResetError as exc:
+                        self._record_udp_error(exc)
                 # Increment retry counters, drop after 4 tries
                 to_delete = []
                 for s, count in self.rx_missing.items():
