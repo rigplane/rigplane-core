@@ -157,7 +157,7 @@ class IqFftSource:
             pixel_width=self._width,
             start_worker=self._start_worker,
             invert_spectrum=self._invert_spectrum,
-            dc_blank_hz=(
+            dc_blank_hz=lambda: (
                 effective_dc_blank_hz(provider.facts)
                 if provider is not None
                 else DEFAULT_DC_BLANK_HZ

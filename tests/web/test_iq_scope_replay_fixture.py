@@ -204,9 +204,7 @@ PLACEMENT = FIXTURES / "placement-status.json"
 
 
 @pytest.mark.timeout(20)
-async def test_iq_placement_status_documents_are_what_the_real_server_sends() -> (
-    None
-):
+async def test_iq_placement_status_documents_are_what_the_real_server_sends() -> None:
     """MOR-5509: placement statuses through the real control channel.
 
     One real journey — real WebServer, real /api/v1/ws control channel
@@ -298,8 +296,10 @@ async def test_iq_placement_status_documents_are_what_the_real_server_sends() ->
                     source.producer.process_pending()
                     documents["recovery"] = await next_status(
                         control,
-                        lambda sdr: sdr["retuneStatus"] is None
-                        and sdr["frequencyInRange"] is True,
+                        lambda sdr: (
+                            sdr["retuneStatus"] is None
+                            and sdr["frequencyInRange"] is True
+                        ),
                     )
     finally:
         await server.stop()
@@ -310,13 +310,25 @@ async def test_iq_placement_status_documents_are_what_the_real_server_sends() ->
     assert documents == json.loads(PLACEMENT.read_text())
 
 
+class _FactsAtOpenSource(FakeIqSource):
+    """Publishes its measured facts only once opened, as Soapy does."""
+
+    @property
+    def facts(self) -> IqSourceFacts:
+        return super().facts if self.is_open else IqSourceFacts()
+
+
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    ("dc_blank_hz", "tone_offset_hz"),
-    [(500, 1_001), (None, 1_701)],
+    ("dc_blank_hz", "tone_offset_hz", "source_type"),
+    [
+        (500, 1_001, FakeIqSource),
+        (500, 1_001, _FactsAtOpenSource),
+        (None, 1_701, FakeIqSource),
+    ],
 )
 async def test_iq_narrow_follow_tone_survives_the_effective_dc_blank(
-    dc_blank_hz: int | None, tone_offset_hz: int
+    dc_blank_hz: int | None, tone_offset_hz: int, source_type: type[FakeIqSource]
 ) -> None:
     """Placement and FFT blanking consume the same effective DC blank.
 
@@ -328,7 +340,7 @@ async def test_iq_narrow_follow_tone_survives_the_effective_dc_blank(
     either way. The tone sits at the follow target (the VFO plus the 1
     kHz configured offset), at the centre of the narrow follow view.
     """
-    provider = FakeIqSource(
+    provider = source_type(
         sample_rate_hz=48_000,
         tones=((tone_offset_hz, -6),),
         noise_floor_dbfs=-100,
@@ -381,10 +393,15 @@ async def test_iq_narrow_follow_tone_survives_the_effective_dc_blank(
                     if message.type == aiohttp.WSMsgType.BINARY:
                         decoded = decode_scope_frame_v2(bytes(message.data))
                         # The first sequence belongs to the canonical fallback.
-                        if decoded.seq > 1 and decoded.levels is not None and (
-                            decoded.view_start_hz,
-                            decoded.view_end_hz,
-                        ) == (view["startHz"], view["endHz"]):
+                        if (
+                            decoded.seq > 1
+                            and decoded.levels is not None
+                            and (
+                                decoded.view_start_hz,
+                                decoded.view_end_hz,
+                            )
+                            == (view["startHz"], view["endHz"])
+                        ):
                             break
                         continue
                     assert message.type == aiohttp.WSMsgType.TEXT, message

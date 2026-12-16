@@ -82,6 +82,7 @@ def effective_dc_blank_hz(facts: IqSourceFacts) -> int:
     blank = facts.dc_blank_hz
     return DEFAULT_DC_BLANK_HZ if blank is None else blank
 
+
 # FFT bins blanked around DC (±2) to hide the RTL-SDR LO spike before
 # the max-hold resample can spread it into neighbouring pixels.
 _DC_EXCLUDE_BINS = 2
@@ -477,10 +478,12 @@ class IqFftScope:
             use. ``False`` keeps the sink fully synchronous — ``feed``
             enqueues and :meth:`process_pending` steps — for
             deterministic tests.
-        dc_blank_hz: Half-width of the DC region replaced by the median
-            before resampling. The wiring passes the provider's effective
-            blank (:func:`effective_dc_blank_hz`) so the render matches
-            the placement's DC clearance.
+        dc_blank_hz: Returns the half-width of the DC region replaced by
+            the median before resampling, read at each transform: a
+            provider publishes its measured blank only after it is opened.
+            The wiring returns the provider's effective blank
+            (:func:`effective_dc_blank_hz`) so the render matches the
+            placement's DC clearance.
     """
 
     def __init__(
@@ -492,7 +495,7 @@ class IqFftScope:
         *,
         invert_spectrum: bool = False,
         start_worker: bool = True,
-        dc_blank_hz: int = DEFAULT_DC_BLANK_HZ,
+        dc_blank_hz: Callable[[], int] = lambda: DEFAULT_DC_BLANK_HZ,
     ) -> None:
         self._np = _import_numpy()
 
@@ -502,7 +505,7 @@ class IqFftScope:
         self._pixel_width = int(pixel_width)
         self._invert_spectrum = bool(invert_spectrum)
         self._start_worker = bool(start_worker)
-        self._dc_blank_hz = int(dc_blank_hz)
+        self._dc_blank_hz = dc_blank_hz
 
         self._window = _blackman_harris(self._fft_size)
 
@@ -1062,7 +1065,7 @@ class IqFftScope:
         else:
             db = self._fft_db(samples, window)
         bin_hz = rate / size
-        blank = self._dc_blank_hz
+        blank = self._dc_blank_hz()
         lo = max(0, math.ceil(size / 2 + (dc_offset - blank) / bin_hz))
         hi = min(size, math.floor(size / 2 + (dc_offset + blank) / bin_hz) + 1)
         if hi > lo:
