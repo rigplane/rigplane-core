@@ -1202,13 +1202,15 @@ def _select_tuning_source_models() -> list[str]:
     """Every rig-file profile whose radio reports
     ``supports_command("select_tuning_source")`` — discovered from the rig
     files, never a hand-written list (MOR-5759 A2)."""
+    from rigplane.rig_loader import discover_rigs
+
     rigs_dir = Path(__file__).resolve().parents[1] / "rigs"
     models: list[str] = []
-    for path in sorted(rigs_dir.glob("*.toml")):
-        radio = IcomRadio("192.168.1.100", profile=load_rig(path).to_profile())
+    for rig in discover_rigs(rigs_dir).values():
+        radio = IcomRadio("192.168.1.100", profile=rig.to_profile())
         if radio.supports_command("select_tuning_source"):
             models.append(radio.model)
-    return models
+    return sorted(models)
 
 
 _SELECT_TUNING_SOURCE_MODELS = _select_tuning_source_models()
@@ -1265,9 +1267,7 @@ async def test_commanded_tuning_state_behaves_the_same_on_every_profile(
     assert snapshot.field(_MEMORY_CHANNEL_PATH).value is None
     assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value is None
 
-    payload = _tuning_public_state(
-        radio, radio._state_store, receiver_count=receivers
-    )
+    payload = _tuning_public_state(radio, radio._state_store, receiver_count=receivers)
     assert payload["lastCommandedSource"] == "memory"
     assert payload["lastRecalledChannel"] is None
     assert payload["tuningSource"] is None
@@ -1298,9 +1298,7 @@ async def test_commanded_tuning_state_behaves_the_same_on_every_profile(
     assert snapshot.field(_MEMORY_CHANNEL_PATH).value is None
     assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value is None
 
-    payload = _tuning_public_state(
-        radio, radio._state_store, receiver_count=receivers
-    )
+    payload = _tuning_public_state(radio, radio._state_store, receiver_count=receivers)
     assert payload["lastCommandedSource"] == "memory"
     assert payload["lastRecalledChannel"] == 4
     assert payload["tuningSource"] is None
