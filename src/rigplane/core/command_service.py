@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from rigplane.core.acquisition_scheduler import AcquisitionPriority, AcquisitionStatus
 from rigplane.core.command_dispatch import (
@@ -107,7 +107,6 @@ class CommandExecutionResult:
 
     observations: tuple[Observation, ...] = ()
     details: Mapping[str, Any] | None = None
-    superseded: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "observations", tuple(self.observations))
@@ -265,24 +264,19 @@ class CommandService:
             )
             raise CommandExecutionInvalidatedError(message)
 
+        self.emit_lifecycle(intent, "acknowledged", details=executor_result.details)
         changes: list[ChangeSet] = []
-        if executor_result.superseded:
-            self.expire_command(
-                intent.id, source=intent.source, session_id=_session_id(intent)
-            )
-            self.emit_lifecycle(intent, "superseded", details=executor_result.details)
-        else:
-            self.emit_lifecycle(intent, "acknowledged", details=executor_result.details)
-            for observation in executor_result.observations:
-                changes.append(
-                    self.apply_observation(
-                        replace(
-                            observation,
-                            provider_generation=provider_generation,
-                        )
+        for observation in executor_result.observations:
+            changes.append(
+                self.apply_observation(
+                    replace(
+                        observation,
+                        provider_generation=provider_generation,
                     )
                 )
-            self._request_write_confirmation(intent, executor_result)
+            )
+
+        self._request_write_confirmation(intent, executor_result)
 
         return CommandServiceResult(
             lifecycle_events=tuple(self._events[start:]),
@@ -417,6 +411,49 @@ class CommandService:
     ) -> bool:
         """Mark a previously acknowledged command as failed and expire overlays."""
 
+        return self._end_command(
+            command_id,
+            "timed_out" if timed_out else "failed",
+            message=message,
+            source=source,
+            session_id=session_id,
+            details=details,
+        )
+
+    def supersede_command(
+        self,
+        command_id: str,
+        *,
+        source: CommandSource | None = None,
+        session_id: str | None | object = _UNSET,
+        details: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """End a queued command a newer write replaced before dispatch.
+
+        The command was acknowledged at enqueue time, so the replacement is
+        reported the same way a post-ack failure is: a terminal ``superseded``
+        lifecycle event in the command's own source/session scope, never a
+        second response frame.
+        """
+
+        return self._end_command(
+            command_id,
+            "superseded",
+            source=source,
+            session_id=session_id,
+            details=details,
+        )
+
+    def _end_command(
+        self,
+        command_id: str,
+        state: Literal["failed", "timed_out", "superseded"],
+        *,
+        message: str | None = None,
+        source: CommandSource | None = None,
+        session_id: str | None | object = _UNSET,
+        details: Mapping[str, Any] | None = None,
+    ) -> bool:
         template = self._last_event(
             command_id,
             source=source,
@@ -454,7 +491,7 @@ class CommandService:
                 pending_policy="none",
                 expected_observations=(),
             ),
-            "timed_out" if timed_out else "failed",
+            state,
             message=message,
             details=details,
         )

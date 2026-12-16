@@ -20,7 +20,6 @@ from rigplane.runtime._poller_types import (
     PttOff,
     SelectVfo,
     SetFreq,
-    TuningWriteOutcome,
 )
 from rigplane.runtime.radio import CoreRadio
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
@@ -371,6 +370,17 @@ async def test_selected_unselected_tuning_keeps_plain_ack_path(
     assert await radio.get_freq(bypass_cache=True) == _TARGETS[2]
 
 
+class _SupersedeRecorder:
+    """Stand-in command service: records the commands ended as superseded."""
+
+    def __init__(self) -> None:
+        self.superseded: list[str] = []
+
+    def supersede_command(self, command_id: str, **kwargs: object) -> bool:
+        self.superseded.append(command_id)
+        return True
+
+
 @pytest.mark.parametrize("model", ["ic7300", "ft991a"])
 @virtual_clock
 async def test_queued_tuning_writes_only_latest_to_native_transport(
@@ -378,11 +388,15 @@ async def test_queued_tuning_writes_only_latest_to_native_transport(
 ) -> None:
     fake = LaggingFrequency(clock)
     queue = CommandQueue()
-    replies = []
-    for hz in _TARGETS:
-        reply = asyncio.get_running_loop().create_future()
-        queue.put(SetFreq(hz), future=reply)
-        replies.append(reply)
+    service = _SupersedeRecorder()
+    for index, hz in enumerate(_TARGETS):
+        queue.put(
+            SetFreq(hz),
+            command_id=f"tune-{index}",
+            source="websocket",
+            session_id="tuning",
+            command_service=service,
+        )
 
     if model == "ft991a":
         cat = _cat_radio(fake, monkeypatch)
@@ -393,11 +407,7 @@ async def test_queued_tuning_writes_only_latest_to_native_transport(
         while (entry := queue.take_entry()) is not None:
             await poller._execute_queued_entry(entry)
 
-    assert [reply.result() for reply in replies] == [
-        TuningWriteOutcome.SUPERSEDED,
-        TuningWriteOutcome.SUPERSEDED,
-        None,
-    ]
+    assert service.superseded == ["tune-0", "tune-1"]
     assert fake.writes == [(0, _TARGETS[-1])]
     assert fake.reads == []
     await clock.elapse(_RADIO_LAG_S)
@@ -407,18 +417,18 @@ async def test_queued_tuning_writes_only_latest_to_native_transport(
 @pytest.mark.asyncio
 async def test_tuning_queue_preserves_distinct_receivers_and_selection_order() -> None:
     queue = CommandQueue()
-    older = asyncio.get_running_loop().create_future()
-    before_select = asyncio.get_running_loop().create_future()
+    service = _SupersedeRecorder()
     sub = SetFreq(_TARGETS[0], receiver=1)
-    queue.put(SetFreq(_TARGETS[0]), future=older)
+    queue.put(SetFreq(_TARGETS[0]), command_id="older", command_service=service)
     queue.put(sub)
-    queue.put(SetFreq(_TARGETS[1]), future=before_select)
+    queue.put(SetFreq(_TARGETS[1]), command_id="before-select", command_service=service)
     queue.put(SelectVfo("B"))
     queue.put(PttOff())
     queue.put(SetFreq(_TARGETS[2]))
 
-    assert older.result() is TuningWriteOutcome.SUPERSEDED
-    assert not before_select.done()
+    # Only the still-queued receiver-0 write was replaced; the one the
+    # selection change separated from its successor survives.
+    assert service.superseded == ["older"]
     assert queue.drain() == [
         PttOff(),
         sub,

@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Any, Literal, TypeAlias
 
 from rigplane.core.command_dispatch import DispatchRadio, prepare_command_intent
@@ -172,10 +171,6 @@ __all__ = [
 class SetFreq:
     freq: int
     receiver: int = 0
-
-
-class TuningWriteOutcome(Enum):
-    SUPERSEDED = "superseded"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1420,7 +1415,6 @@ class CommandQueue:
         self,
         cmd: Command | None,
         *,
-        future: asyncio.Future[TuningWriteOutcome | None] | None = None,
         command_id: str | None = None,
         source: CommandSource | None = None,
         session_id: str | None = None,
@@ -1432,7 +1426,6 @@ class CommandQueue:
         controller_ticket = self._controller_ticket(cmd)
         entry = CommandQueueEntry(
             cmd,
-            future=future,
             command_id=command_id,
             source=source,
             session_id=session_id,
@@ -1449,9 +1442,8 @@ class CommandQueue:
             segment = self._segments[-1]
             previous = segment.dedup.pop(cmd.receiver, None)
             segment.dedup[cmd.receiver] = entry
-            if previous is not None and (reply := previous.future) is not None:
-                if not reply.done():
-                    reply.set_result(TuningWriteOutcome.SUPERSEDED)
+            if previous is not None:
+                self._supersede_replaced_entry(previous)
         elif isinstance(cmd, (PttOn, PttOff)):
             ptt_segment: _CommandQueueSegment | None = None
             for pending in reversed(self._segments):
@@ -1465,7 +1457,25 @@ class CommandQueue:
             )
             self._coalesced_tail().dedup[key] = entry
         self._notify.set()
-        self._watch_pending_reply(entry)
+
+    @staticmethod
+    def _supersede_replaced_entry(entry: CommandQueueEntry) -> None:
+        """End a still-queued write a newer tuning request just replaced.
+
+        The replaced command was already acknowledged at enqueue time, so the
+        replacement is reported through the command lifecycle (state
+        ``superseded``) exactly the way a post-ack failure is — never as a
+        second response frame. An entry without command metadata (an internal
+        enqueue nobody is waiting on) keeps the legacy silent drop.
+        """
+        service = entry.command_service
+        if service is None or entry.command_id is None:
+            return
+        service.supersede_command(
+            entry.command_id,
+            source=entry.source,
+            session_id=entry.session_id,
+        )
 
     def put_ordered(
         self,

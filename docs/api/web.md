@@ -1786,6 +1786,9 @@ radio NAKs the write — delivered to clients subscribed to the `events` (or
 {"type":"command_lifecycle","commandId":"42","state":"failed","message":"..."}
 ```
 
+A queued write a newer queued write for the same receiver replaces before it
+reaches the radio ends the same way, with state `superseded`.
+
 ### State update stream (`/api/v1/ws`)
 
 Server publishes `state_update` messages in two shapes:

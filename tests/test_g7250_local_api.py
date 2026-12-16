@@ -921,14 +921,16 @@ async def test_delayed_tuning_burst_completes_through_the_local_api(
         host, port = _addr(web)
         fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
         fake.frequency_hz = _SLOT_A_HZ
-        targets = tuple(7_120_000 + 100 * index for index in range(30))
+        targets = (7_120_000, 7_121_000, 7_122_000)
+        ignored = 7_123_000
         applications: list[asyncio.TimerHandle] = []
         first_readback: int | None = None
         apply = fake._apply_slot_write
         loop = asyncio.get_running_loop()
 
         def delay_slot_write(slot: int, hz: int) -> None:
-            applications.append(loop.call_later(0.125, apply, slot, hz))
+            if hz != ignored:
+                applications.append(loop.call_later(0.125, apply, slot, hz))
 
         def record_post_write_readback() -> None:
             nonlocal first_readback
@@ -942,56 +944,43 @@ async def test_delayed_tuning_burst_completes_through_the_local_api(
                 VirtualClock.on_running_loop() as clock,
                 asyncio.TaskGroup() as tasks,
             ):
-
-                def tune(hz: int) -> asyncio.Task:
-                    return tasks.create_task(
-                        _request(web, "http", "set_freq", {"freq": hz, "receiver": 0})
+                commands = []
+                for count, hz in enumerate((*targets, ignored), start=1):
+                    commands.append(
+                        tasks.create_task(
+                            _request(
+                                web, "http", "set_freq", {"freq": hz, "receiver": 0}
+                            )
+                        )
                     )
-
-                first = tune(targets[0])
-                await await_until(
-                    lambda: web.command_queue.has_commands,
-                    description="first tuning command queued",
-                )
-                poller.start()
-                await await_until(
-                    lambda: first_readback is not None,
-                    description="in-flight tuning verification",
-                )
-                queued = tune(targets[1])
-                await await_until(
-                    lambda: web.command_queue.has_commands,
-                    description="second tuning command queued",
-                )
-                dropped = []
-                for hz in targets[2:]:
-                    dropped.append(queued)
-                    queued = tune(hz)
                     await await_until(
-                        dropped[-1].done, description="superseded tuning response"
+                        lambda count=count: web.command_queue.pending_count == count,
+                        description=f"tuning command {count} queued",
                     )
-                assert not first.done() and not queued.done()
-                assert len(_frequency_writes(fake)) == 1
+
+                poller.start()
                 await clock.elapse(2)
                 await await_until(
-                    lambda: first.done() and queued.done(),
-                    description="in-flight and newest tuning responses",
+                    lambda: all(command.done() for command in commands),
+                    description="all tuning responses",
                 )
         finally:
             for application in applications:
                 application.cancel()
 
         assert first_readback == _SLOT_A_HZ
-        for command in dropped:
+        for command in commands[:-1]:
             status, result = command.result()
             assert status == 200 and result["ok"] is True, result
-            assert result["result"] == {"superseded": True}
-        for command, hz in ((first, targets[0]), (queued, targets[-1])):
-            status, result = command.result()
-            assert status == 200 and result["ok"] is True, result
-            assert result["result"] == {"freq": hz, "receiver": 0}
+        status, result = commands[-1].result()
+        assert status == 500 and result["ok"] is False, result
+        assert result["error"] == "command_failed"
+        assert result["message"] == (
+            f"VFO A took {ignored} Hz but the selected VFO reads {targets[-1]} Hz: "
+            "the VFO selection changed on the radio"
+        )
         assert _frequency_writes(fake) == [
-            b"\x00" + bcd_encode(hz) for hz in (targets[0], targets[-1])
+            b"\x00" + bcd_encode(hz) for hz in (*targets, ignored)
         ]
         assert fake._slot_hz == (targets[-1], _SLOT_B_HZ)
         state = await _http_state(host, port)
