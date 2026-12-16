@@ -5,13 +5,16 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 import numpy as np
 
 from rigplane.sdr.decimator import DecimStage, kaiser_lowpass, translate_taps
 from rigplane.sdr.demod_core import DemodCore
 from rigplane.sdr.types import IqBlock
+
+if TYPE_CHECKING:
+    from rigplane.sdr.decimator import Taps
 
 Mode = Literal["USB", "LSB", "CW", "AM", "NFM", "WFM"]
 AUDIO_RATE = 48_000
@@ -124,6 +127,7 @@ class Demodulator:
         self._resample_pos = 0.0
         self._resample_count = 0
         self._last: complex | None = None
+        taps: Taps
         if spec.sideband:
             low = 0.0 if spec.detector == "cw" else min(200.0, bandwidth_hz / 4)
             mid = (bandwidth_hz + low) / 2
@@ -261,7 +265,7 @@ class Demodulator:
         """Mono extraction; extension point for later WFM pilot/stereo decoding."""
         assert self._audio_filter is not None
         audio, _ = self._audio_filter.process(multiplex)
-        mono: np.ndarray[Any, np.dtype[np.float64]] = audio.real
+        mono: np.ndarray[Any, np.dtype[np.floating[Any]]] = audio.real
         return mono
 
     def _frames(self, *, partial: bool = False) -> list[np.ndarray]:

@@ -27,19 +27,27 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 
 if TYPE_CHECKING:
     # NumPy is imported for types only; callers pass the module as ``np``.
+    # Every array at this interface is one-dimensional, hence ``tuple[int]``.
     import numpy
-    import numpy.typing as npt
 
-    #: One-dimensional IQ block at the shared interface.
-    IqSamples: TypeAlias = npt.NDArray[numpy.complex64]
-    #: One-dimensional real block (the demodulator's FM multiplex).
-    RealSamples: TypeAlias = npt.NDArray[numpy.float32] | npt.NDArray[numpy.float64]
-    #: One-dimensional stage output; complex128 only for float64 input.
-    ComplexSamples: TypeAlias = (
-        npt.NDArray[numpy.complex64] | npt.NDArray[numpy.complex128]
+    #: IQ block.
+    IqSamples: TypeAlias = numpy.ndarray[tuple[int], numpy.dtype[numpy.complex64]]
+    #: Real block (the demodulator's FM multiplex).
+    RealSamples: TypeAlias = (
+        numpy.ndarray[tuple[int], numpy.dtype[numpy.float32]]
+        | numpy.ndarray[tuple[int], numpy.dtype[numpy.float64]]
     )
-    #: One-dimensional FIR coefficients: designed (real) or translated.
-    Taps: TypeAlias = npt.NDArray[numpy.float64] | npt.NDArray[numpy.complex64]
+    #: Stage output; complex128 only for float64 input.
+    ComplexSamples: TypeAlias = (
+        numpy.ndarray[tuple[int], numpy.dtype[numpy.complex64]]
+        | numpy.ndarray[tuple[int], numpy.dtype[numpy.complex128]]
+    )
+    #: Designed (real) FIR coefficients.
+    RealTaps: TypeAlias = numpy.ndarray[tuple[int], numpy.dtype[numpy.float64]]
+    #: FIR coefficients with the NCO translation folded in.
+    ComplexTaps: TypeAlias = numpy.ndarray[tuple[int], numpy.dtype[numpy.complex64]]
+    #: Coefficients a stage accepts.
+    Taps: TypeAlias = RealTaps | ComplexTaps
 
 __all__ = [
     "DecimStage",
@@ -67,26 +75,22 @@ def kaiser_tap_count(fs: float, fp: float, sb: float) -> int:
     return max(n, _MIN_TAPS)
 
 
-def kaiser_lowpass(
-    np: Any, fs: float, fp: float, sb: float
-) -> npt.NDArray[numpy.float64]:
+def kaiser_lowpass(np: Any, fs: float, fp: float, sb: float) -> RealTaps:
     """Windowed-sinc low-pass (Kaiser window), odd length, unity DC gain."""
     n = kaiser_tap_count(fs, fp, sb)
     k = np.arange(n) - (n - 1) / 2.0
     fc = 0.5 * (fp + sb) / fs
     taps = (2.0 * fc) * np.sinc(2.0 * fc * k) * np.kaiser(n, _KAISER_BETA)
-    normalized: npt.NDArray[numpy.float64] = taps / taps.sum()
+    normalized: RealTaps = taps / taps.sum()
     return normalized
 
 
-def translate_taps(
-    np: Any, taps: npt.NDArray[numpy.float64], rad_per_tap: float
-) -> IqSamples:
+def translate_taps(np: Any, taps: RealTaps, rad_per_tap: float) -> ComplexTaps:
     """Multiply ``taps`` by the NCO phasor e^{+j*rad_per_tap*k} at tap k."""
     if rad_per_tap == 0.0:
         return taps.astype(np.complex64)
     phasor = np.exp(1j * rad_per_tap * np.arange(taps.size))
-    translated: IqSamples = (taps * phasor).astype(np.complex64)
+    translated: ComplexTaps = (taps * phasor).astype(np.complex64)
     return translated
 
 

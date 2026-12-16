@@ -23,7 +23,7 @@ from rigplane.sdr.decimator import (
 def test_kaiser_lowpass_is_odd_length_with_unity_dc_gain() -> None:
     for fs, fp, sb in [(48_000, 1_000, 2_000), (2_400_000, 24_000, 240_000)]:
         taps = kaiser_lowpass(np, fs, fp, sb)
-        assert taps.dtype == np.float64
+        assert taps.dtype == np.float64 and taps.ndim == 1
         assert taps.size % 2 == 1
         assert taps.size == kaiser_tap_count(fs, fp, sb) >= 7
         assert float(taps.sum()) == pytest.approx(1.0, abs=1e-12)
@@ -37,7 +37,7 @@ def test_translate_taps_zero_keeps_values_and_nonzero_rotates() -> None:
 
     rad_per_tap = 0.125
     moved = translate_taps(np, taps, rad_per_tap)
-    assert moved.dtype == np.complex64
+    assert moved.dtype == np.complex64 and moved.ndim == plain.ndim == 1
     np.testing.assert_allclose(np.abs(moved), np.abs(taps), rtol=1e-6, atol=1e-15)
     unit = translate_taps(np, np.ones(5), 0.25)
     np.testing.assert_allclose(
@@ -89,7 +89,7 @@ def test_decim_stage_skip_restarts_values_and_advances_indices() -> None:
 
 def test_decim_stage_reset_restarts_the_epoch() -> None:
     rng = np.random.default_rng(31)
-    taps = rng.standard_normal(7) + 1j * rng.standard_normal(7)
+    taps = (rng.standard_normal(7) + 1j * rng.standard_normal(7)).astype(np.complex64)
     x = (rng.standard_normal(64) + 1j * rng.standard_normal(64)).astype(np.complex64)
 
     stage = DecimStage(np, taps, 3)
