@@ -226,7 +226,13 @@ async def server(mock_radio: MagicMock, cfg: RigctldConfig) -> RigctldServer:  #
 
 
 @pytest.mark.asyncio
-async def test_start_aborts_before_listening_when_radio_not_ready() -> None:
+async def test_start_aborts_before_listening_when_radio_not_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rigplane.runtime import startup_checks
+
+    clock = VirtualClock()
+    clock.scope_to(monkeypatch, startup_checks)
     radio = MagicMock(name="radio")
     radio.connected = False
     radio.radio_ready = False
@@ -240,6 +246,7 @@ async def test_start_aborts_before_listening_when_radio_not_ready() -> None:
         with pytest.raises(RuntimeError, match="startup aborted"):
             await srv.start()
     start_server.assert_not_awaited()
+    assert 5.0 <= clock() <= 5.1 + 1e-9
 
 
 # ---------------------------------------------------------------------------

@@ -64,7 +64,11 @@ from ..runtime.managed_tx_submission import (
     ManagedPttTracker,
     release_managed_session_tx,
 )
-from ..startup_checks import _radio_details, assert_radio_startup_ready
+from ..startup_checks import (
+    _radio_details,
+    assert_radio_startup_ready,
+    wait_for_radio_startup_ready,
+)
 from . import audit as _audit  # noqa: TID251
 from .circuit_breaker import CircuitBreaker, CircuitState  # noqa: TID251
 from .contract import ClientSession, HamlibError, RigctldConfig  # noqa: TID251
@@ -825,9 +829,15 @@ class RigctldServer:
         the listener binds while the radio is not ready.
         """
         try:
-            assert_radio_startup_ready(self._radio, component="rigctld startup")
-        except RuntimeError:
+            if self._allow_not_ready:
+                assert_radio_startup_ready(self._radio, component="rigctld startup")
+            else:
+                await wait_for_radio_startup_ready(
+                    self._radio, component="rigctld startup"
+                )
+        except RuntimeError as exc:
             if not self._allow_not_ready:
+                logger.error("%s", exc)
                 raise
             connected, ready, control_connected = _radio_details(self._radio)
             logger.warning(
