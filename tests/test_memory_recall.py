@@ -122,26 +122,45 @@ async def test_icom_switch_uses_bare_selects(model: str, addr: int) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("source", "token"),
-    [(TuningSource.VFO, b"VM000;"), (TuningSource.MEMORY, b"VM011;")],
+    ("source", "reply", "frames"),
+    [
+        # VFO: VM000; then the VM0; readback confirms VM000;.
+        (TuningSource.VFO, b"VM000;", [b"VM000;", b"VM0;"]),
+        # Memory (MOR-5759, real FTX-1 2026-12-15): VM011; is rejected by
+        # the radio, so memory mode is entered by re-selecting the radio's
+        # current memory channel — MC0; read, MC write, VM0; confirm.
+        (
+            TuningSource.MEMORY,
+            b"VM011;",
+            [b"MC0;", b"MC000025;", b"VM0;"],
+        ),
+    ],
 )
 async def test_ftx1_switch_confirms_source(
-    source: TuningSource, token: bytes, monkeypatch: pytest.MonkeyPatch
+    source: TuningSource,
+    reply: bytes,
+    frames: list[bytes],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    radio, wire = _ftx1_mode_readback(token, monkeypatch)
+    radio, wire = _ftx1_mode_readback(reply, monkeypatch)
     await YaesuCatPoller(radio)._execute_command(SetMemoryMode(source))
-    assert wire.written == [token, b"VM0;"]
+    assert wire.written == frames
+    assert b"VM011;" not in wire.written  # the real radio rejects VM011;
 
 
 def _ftx1_mode_readback(
-    reply: bytes, monkeypatch: pytest.MonkeyPatch
+    reply: bytes, monkeypatch: pytest.MonkeyPatch, channel: bytes = b"MC000025;"
 ) -> tuple[YaesuCatRadio, FakeStreamWriter]:
     radio, wire = _serial_radio([])
     write = wire.write
 
     def write_with_reply(data: bytes) -> None:
         write(data)
-        if data == b"VM0;":
+        if data == b"MC0;":
+            monkeypatch.setattr(
+                radio._transport, "_reader", FakeStreamReader([channel])
+            )
+        elif data == b"VM0;":
             monkeypatch.setattr(radio._transport, "_reader", FakeStreamReader([reply]))
 
     monkeypatch.setattr(wire, "write", write_with_reply)
@@ -157,22 +176,32 @@ async def test_ftx1_switch_reports_a_nak() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ftx1_memory_switch_reports_a_rejected_channel_read() -> None:
+    """A ``?;`` to the MC0; read is a refusal, not a silent success."""
+    radio, wire = _serial_radio([b"?;"])
+    with pytest.raises(CommandRejectedError):
+        await radio.select_tuning_source(TuningSource.MEMORY)
+    assert wire.written == [b"MC0;"]
+
+
+@pytest.mark.asyncio
 async def test_ftx1_switch_refuses_a_different_readback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     radio, wire = _ftx1_mode_readback(b"VM010;", monkeypatch)
     with pytest.raises(CommandError, match="did not confirm"):
         await radio.select_tuning_source(TuningSource.MEMORY)
-    assert wire.written == [b"VM011;", b"VM0;"]
+    assert wire.written == [b"MC0;", b"MC000025;", b"VM0;"]
 
 
 @pytest.mark.asyncio
 async def test_ftx1_recall_selects_channel_then_switches_to_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """MOR-5759: MC alone recalls the channel and enters memory mode."""
     radio, wire = _ftx1_mode_readback(b"VM011;", monkeypatch)
     await YaesuCatPoller(radio)._execute_command(SetMemoryMode(25, 0))
-    assert wire.written == [b"MC000025;", b"VM011;", b"VM0;"]
+    assert wire.written == [b"MC000025;", b"VM0;"]
 
 
 @pytest.mark.asyncio

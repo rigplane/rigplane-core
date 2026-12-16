@@ -4872,13 +4872,31 @@ class YaesuCatRadio:
         async with memory_slot_operation(self):
             await self._select_tuning_source(source)
 
-    async def _select_tuning_source(self, source: TuningSource) -> None:
+    async def _select_tuning_source(
+        self, source: TuningSource, *, chan: str | None = None
+    ) -> None:
         command = (
             "select_tuning_source_vfo"
             if source is TuningSource.VFO
             else "select_tuning_source_memory"
         )
-        await self._write(command)
+        params: dict[str, Any] = {}
+        spec = self._get_spec(command)
+        if "{chan" in (spec.write or ""):
+            # The profile enters memory mode by selecting a memory channel
+            # (the FTX-1's MC; it rejects the manual's VM011). With no
+            # channel given, re-select the radio's current one (MOR-5759).
+            if chan is None:
+                try:
+                    chan = str((await self._query("select_memory_channel"))["chan"])
+                except CatCommandRejected as exc:
+                    raise CommandRejectedError(str(exc)) from exc
+                except CatReadParseError as exc:
+                    raise CommandError(
+                        "Radio did not report its memory channel"
+                    ) from exc
+            params["chan"] = chan
+        await self._write(command, **params)
         try:
             await self._query(command)
         except CatCommandRejected as exc:
@@ -4909,8 +4927,14 @@ class YaesuCatRadio:
         if not memory.first_channel <= channel <= memory.last_channel:
             raise ValueError(f"memory channel out of range: {channel}")
         async with memory_slot_operation(self):
-            await self._write("select_memory_channel", chan=channel)
-            await self._select_tuning_source(TuningSource.MEMORY)
+            memory_write = self._get_spec("select_tuning_source_memory").write or ""
+            if "{chan" not in memory_write:
+                # The memory-mode switch is a bare command on this profile,
+                # so the channel is selected first…
+                await self._write("select_memory_channel", chan=f"{channel:05d}")
+            # …otherwise the switch itself carries the channel (FTX-1: MC
+            # selects the channel AND enters memory mode; MOR-5759).
+            await self._select_tuning_source(TuningSource.MEMORY, chan=f"{channel:05d}")
 
     async def memory_write(self) -> None:
         raise NotImplementedError("Memory write not supported on this radio")
