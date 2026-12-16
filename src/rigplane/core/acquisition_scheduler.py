@@ -1904,7 +1904,7 @@ class AcquisitionScheduler:
         return min(gap, max(0.0, min(deadlines.values()) - now)) if deadlines else gap
 
     def _startup_read_withheld(
-        self, path: FieldPath, *, now: float, request_id: str | None = None
+        self, path: FieldPath, *, now: float | None, request_id: str | None = None
     ) -> bool:
         retries = self._startup_read_retry
         if retries is None or path not in retries:
@@ -1916,14 +1916,10 @@ class AcquisitionScheduler:
         ):
             return False
         budget, initial = self._startup_read_budget
-        return (
-            now >= retries[path]
-            or max(
-                self._startup_read_sends.get(path, 0) + initial,
-                self._startup_read_timeouts.get(path, 0),
-            )
-            >= budget + STARTUP_CRITICAL_READ_EXTRA_ATTEMPTS
-        )
+        return (now is not None and now >= retries[path]) or max(
+            self._startup_read_sends.get(path, 0) + initial,
+            self._startup_read_timeouts.get(path, 0),
+        ) >= budget + STARTUP_CRITICAL_READ_EXTRA_ATTEMPTS
 
     @property
     def startup_defect(self) -> DeclaredCommandDefect | None:
@@ -2379,7 +2375,11 @@ class AcquisitionScheduler:
         return (
             self._refusal_withheld(path, now)
             or self._unanswered_withheld(path, now)
-            or self._startup_read_withheld(path, now=now, request_id=request_id)
+            or self._startup_read_withheld(
+                path,
+                now=now if request_id is not None else None,
+                request_id=request_id,
+            )
         )
 
     def _unanswered_withheld(self, path: FieldPath, now: float) -> bool:

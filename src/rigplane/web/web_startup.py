@@ -804,8 +804,8 @@ async def _await_initial_state_acquisition(
                     or scheduler.startup_read_retry_pending(path)
                 )
                 refused = (
-                    refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS
-                    or (refusals > 0 and unanswered)
+                    refusals > 0
+                    and (refusals >= _STARTUP_GATE_CRITICAL_ATTEMPTS or unanswered)
                     or (
                         failure is not None
                         and failure.reason_code

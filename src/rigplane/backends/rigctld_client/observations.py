@@ -532,7 +532,9 @@ class RigctldClientObservationAdapter:
             value = await read()
         except RigctldCommandError as exc:
             self._note_critical_read_answers(path)
-            if isinstance(scheduler, AcquisitionScheduler):
+            if isinstance(scheduler, AcquisitionScheduler) and startup_critical_path(
+                path
+            ):
                 scheduler.record_declared_read_failure(
                     DeclaredCommandDefect(
                         label=label,
