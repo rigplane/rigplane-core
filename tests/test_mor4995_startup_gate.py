@@ -198,6 +198,59 @@ def _real_poller(server: WebServer) -> RadioPoller:
     return poller
 
 
+@pytest.mark.asyncio
+async def test_mode_naks_prevent_silent_release_after_frequency_timeouts() -> None:
+    """A real CI-V refusal producer must beat the earlier frequency blocker."""
+    from rigplane.core.civ import CivEvent, CivEventType, CivFrame
+    from rigplane.runtime._state_queries import read_identity_for_query
+    from rigplane.runtime.radio import IcomRadio
+
+    radio = IcomRadio("192.168.1.100", model="IC-7300")
+    server = WebServer(radio, WebConfig(await_initial_state=True))
+    scheduler = AcquisitionScheduler(
+        profile=RadioAcquisitionProfile(
+            provider="icom_civ",
+            capabilities=tuple(
+                FieldCapability(path=p, polling=True) for p in (FREQ, MODE)
+            ),
+            field_policies={
+                p: AcquisitionPolicy(cadence_seconds=1.0) for p in (FREQ, MODE)
+            },
+        )
+    )
+    radio._acquisition_scheduler = scheduler
+    radio._civ_link_down_ever_declared = True
+    radio._initial_main_freq_read_sent = False
+    resolve = acquisition_query_resolver_for_profile(radio._profile)
+    query = resolve(MODE)
+    assert query is not None
+    key = read_identity_for_query(query, 0, radio._profile.supports_cmd29)
+    assert key is not None
+    tracker = radio._civ_request_tracker
+
+    def tick(now: float) -> None:
+        _record_timeout(scheduler, now)
+        token = tracker.register_ack(wait=False, response_key=key, refused_read=key)
+        tracker.mark_sent(now, token=token)
+        assert tracker.resolve(
+            CivEvent(
+                type=CivEventType.NAK,
+                frame=CivFrame(to_addr=0xE0, from_addr=0x94, command=0xFA),
+            )
+        )
+        radio._civ_runtime._record_refused_reads()
+
+    clock = _GateClock(stop_at=30.0)
+    clock.on_tick = tick
+    with _fake_gate_clock(clock), pytest.raises(RuntimeError) as caught:
+        await _await_initial_state_acquisition(server, sweep=False)
+    assert scheduler.consecutive_request_timeouts(FREQ) == 3
+    assert scheduler.consecutive_refusals(MODE) == 3
+    assert caught.value.critical_read.path == str(MODE)
+    assert caught.value.critical_read.outcome == "refused"
+    assert not server._served_with_silent_link
+
+
 # ---------------------------------------------------------------------------
 # Gate attempts: only real sends count unless the fetch sent the freq read
 # ---------------------------------------------------------------------------

@@ -5648,6 +5648,8 @@ async def test_present_but_silent_port_still_serves_not_answering(
 
     # Exhaust both budgets on the first pass: this row pins the MOR-2841
     # silent-link decision before a read lands, rather than retry timing.
+    # MOR-4995: the former threshold of one relied on a phantom initial-fetch
+    # attempt. Without a real initial frequency read, only actual sends count.
     with (
         patch.object(web_startup, "_STARTUP_GATE_CRITICAL_ATTEMPTS", 0),
         patch(

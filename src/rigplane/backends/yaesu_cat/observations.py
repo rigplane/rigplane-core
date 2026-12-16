@@ -584,7 +584,13 @@ class YaesuObservationAdapter:
                 narrow=_MAIN_NARROW,
                 width=_MAIN_FILTER_WIDTH,
             )
-            if self._available(_MAIN_FILTER_WIDTH):
+            # A table-index width needs the mode read above to succeed through
+            # _safe_read's shared budget gate. Passing None would let the width
+            # lookup issue an uncounted nested critical read.
+            if self._available(_MAIN_FILTER_WIDTH) and (
+                main_mode is not None
+                or self.radio.profile.filter_width_encoding != "table_index"
+            ):
                 # MOR-3677: profiles declaring the flag (FTX-1 only) take
                 # the twin-leaf read; every other profile keeps the legacy
                 # single-value read. Both leaves share the width's narrow
@@ -654,7 +660,10 @@ class YaesuObservationAdapter:
                 narrow=_SUB_NARROW,
                 width=_SUB_FILTER_WIDTH,
             )
-            if self._available(_SUB_FILTER_WIDTH):
+            if self._available(_SUB_FILTER_WIDTH) and (
+                sub_mode is not None
+                or self.radio.profile.filter_width_encoding != "table_index"
+            ):
                 # MOR-3677: the SUB twin of the MAIN branch above — the
                 # twin-leaf read when the profile declares the flag, the
                 # legacy single-value read otherwise.
@@ -2040,9 +2049,10 @@ class YaesuObservationAdapter:
                     label, "Skipping field %s — malformed CAT response: %s", exc
                 )
             return False, None
-        except CatCommandRejected:
+        except CatCommandRejected as exc:
             if isinstance(scheduler, AcquisitionScheduler):
                 if scheduler.declared_read_deferred(paths, now=self.clock()):
+                    self._record_declared_failure(label, exc, paths)
                     return False, None
                 scheduler.record_declared_read_dispatch(paths)
             try:

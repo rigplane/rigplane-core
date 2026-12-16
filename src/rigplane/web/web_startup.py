@@ -782,6 +782,17 @@ async def _await_initial_state_acquisition(
             blocking = tuple(path for path in outstanding if path not in expired)
             if not blocking:
                 break
+            # A refusal is an answer even when another critical path times out
+            # first in this pass. Inspect every blocker before MOR-2841 release.
+            critical_refusal = any(
+                scheduler.consecutive_refusals(path) > 0
+                or (
+                    (failure := scheduler.startup_read_failure(path)) is not None
+                    and failure.reason_code is StartupAbortReason.DECLARED_READ_REFUSED
+                )
+                for path in blocking
+                if startup_critical_path(path)
+            )
             for path in blocking:
                 # MOR-4058: a refused read is a failed read too; the refusals
                 # include the initial fetch's own read, the timeouts do not.
@@ -822,12 +833,12 @@ async def _await_initial_state_acquisition(
                 # the only silent-port decision point — there is no
                 # earlier per-pass release, so nothing serves before the
                 # budget is spent. The failed gate reads that reached
-                # this budget are the evidence, so
-                # _link_answers_nothing alone decides. A radio that
+                # this budget are the evidence. Refusals on any blocking
+                # critical path break the silence too. A radio that
                 # answers anything has a radio observation, breaks the
                 # silence in _link_answers_nothing, and still fails
                 # through the MOR-2749 defect below.
-                if not refused and _link_answers_nothing(server):
+                if not critical_refusal and _link_answers_nothing(server):
                     _serve_with_silent_link(server)
                     return
                 if not refused and not scheduler.startup_read_retry_exhausted(
