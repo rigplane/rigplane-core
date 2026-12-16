@@ -5,7 +5,8 @@ import contextlib
 import logging
 import random
 import struct
-from collections.abc import AsyncIterator
+import traceback
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -61,6 +62,7 @@ class _RunningRadio:
     health: list[tuple[float, str, str, str]] = field(default_factory=list)
     control: list[tuple[float, str, bool]] = field(default_factory=list)
     lifecycle: list[tuple[float, str, str, int | None]] = field(default_factory=list)
+    openclose_close_sends: list[str] = field(default_factory=list)
     last_read_hz: int | None = None
 
     def record_lifecycle(self, event: session_lifecycle.LifecycleEvent) -> None:
@@ -155,8 +157,19 @@ class _RunningRadio:
         return (
             f"health={self.health}, control={self.control}, "
             f"lifecycle={self.lifecycle}, logins={self.sim.login_count}, "
-            f"busy_rejects={self.sim.busy_rejects}, last_read_hz={self.last_read_hz}"
+            f"busy_rejects={self.sim.busy_rejects}, last_read_hz={self.last_read_hz}\n"
+            f"civ_openclose_history={list(self.sim.civ_openclose_history)!r}\n"
+            "OpenClose(close) UDP sends:\n"
+            + ("\n".join(self.openclose_close_sends) or "(none)")
         )
+
+    @contextlib.contextmanager
+    def failure_diagnostics(self) -> Iterator[None]:
+        try:
+            yield
+        except BaseException:
+            print(self.diagnostic())
+            raise
 
     async def assert_ready_after_link_restored(self) -> None:
         self.sim.fault_plan = None
@@ -183,13 +196,14 @@ def radio_model() -> str:
 @pytest.fixture
 async def loopback_delivery(
     virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
-) -> None:
+) -> list[str]:
     loop = asyncio.get_running_loop()
     assert loop.time is virtual_clock
     create_endpoint = loop.create_datagram_endpoint
     selector = loop._selector
     real_select = selector.select
     in_flight: dict[int, int] = {}
+    openclose_close_sends: list[str] = []
 
     # Let kernel loopback delivery catch up before virtual time advances (MOR-5785).
     def select(timeout: float | None = None) -> Any:
@@ -214,6 +228,23 @@ async def loopback_delivery(
                 addr if addr is not None else transport.get_extra_info("peername")
             )
             sendto(data, addr)
+            # Capture at the UDP boundary, including tx_buffer replays that
+            # bypass the OpenClose builder. Keep all endpoints, labelled by
+            # protocol and socket, so a sender is not filtered out in advance.
+            if (
+                len(data) == _control_phase.OPENCLOSE_SIZE
+                and data[0x10:0x12] == b"\xc0\x01"
+                and data[0x15] == 0
+            ):
+                openclose_close_sends.append(
+                    f"time={virtual_clock():.6f} "
+                    f"protocol={type(protocol).__qualname__} "
+                    f"source={transport.get_extra_info('sockname')!r} "
+                    f"destination={destination!r} "
+                    f"seq={struct.unpack_from('<H', data, 6)[0]} "
+                    f"sender_id={struct.unpack_from('<I', data, 8)[0]:#x} "
+                    f"packet={data.hex()}\n" + "".join(traceback.format_stack())
+                )
             if destination is not None and destination[1] in in_flight:
                 in_flight[destination[1]] += 1
 
@@ -233,13 +264,14 @@ async def loopback_delivery(
 
     monkeypatch.setattr(selector, "select", select)
     monkeypatch.setattr(loop, "create_datagram_endpoint", create_datagram_endpoint)
+    return openclose_close_sends
 
 
 @pytest.fixture
 async def running_radio(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
-    loopback_delivery: None,
+    loopback_delivery: list[str],
     initial_sim_civ_seq: int,
     radio_model: str,
 ) -> AsyncIterator[_RunningRadio]:
@@ -272,6 +304,7 @@ async def running_radio(
         auto_reconnect=True,
     )
     running = _RunningRadio(sim, radio, virtual_clock, frequency, virtual_clock())
+    running.openclose_close_sends = loopback_delivery
     radio._session_lifecycle.add_event_listener(running.record_lifecycle)
     connect = asyncio.create_task(radio.connect())
     poll = None
@@ -476,6 +509,37 @@ async def test_lan_periodic_token_reject_recovers_control_with_live_civ(
     assert "control token renewal rejected, escalating to full reconnect" in caplog.text
 
 
+async def test_lan_close_diagnostics_include_tracked_retransmission(
+    running_radio: _RunningRadio, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = running_radio
+    civ = run.radio._civ_transport
+    first_send = len(run.openclose_close_sends)
+    await run.radio._send_open_close(open_stream=False)
+    seq = (civ.send_seq - 1) & 0xFFFF
+    civ._retransmit(seq)
+    await await_until(
+        lambda: any(
+            event["decision"] == "accepted_close"
+            for event in run.sim.civ_openclose_history
+        ),
+        description="injected stream-owner close received by simulator",
+    )
+    sends = run.openclose_close_sends[first_send:]
+    assert len(sends) == 2
+    assert "in _send_open_close_on_transport\n" in sends[0]
+    assert "in _retransmit\n" in sends[1]
+    assert all(f"seq={seq} " in send for send in sends)
+    with (
+        pytest.raises(AssertionError, match="injected close"),
+        run.failure_diagnostics(),
+    ):
+        assert run.sim.session_held, "injected close released the session"
+    output = capsys.readouterr().out
+    assert "civ_openclose_history=" in output and "accepted_close" in output
+    assert all(send in output for send in sends)
+
+
 # Start the radio's reply sequence so normal CI-V traffic crosses 0xffff.
 @pytest.mark.parametrize("initial_sim_civ_seq", [0x10000 - 9_500])
 # 43 virtual minutes of real socket round trips: 11 s on a host under load 5-21,
@@ -486,51 +550,54 @@ async def test_lan_token_hold_expires_after_43_minutes_and_control_recovers(
     initial_sim_civ_seq: int,
 ) -> None:
     run = running_radio
-    initial_token = run.radio._token
-    ctrl = run.radio._ctrl_transport
-    logins = run.sim.login_count
-    replies = _TokenReplies()
-    drop = _DropControlRefresh(drop_probability=1.0, sender_id=ctrl.my_id)
-    plan = FaultPlan(control_to_client=replies)
-    run.sim.fault_plan = plan
-    expiry = run.started_at + _HEALTHY_RUN_S
-    healthy = await run.observe(
-        expiry - run.sim.keepalive_hold_s - run.clock(),
-        interval=2.0,
-        civ_flow=True,
-    )
-    assert all(row[1:3] == ("connected", "ready") for row in healthy), run.diagnostic()
-    assert replies.accepted >= 40, run.diagnostic()
-    assert run.sim.login_count == logins and run.sim.token == initial_token
-    assert run.sim._civ_seq < initial_sim_civ_seq, (
-        "simulator CI-V sequence did not wrap"
-    )
+    with run.failure_diagnostics():
+        initial_token = run.radio._token
+        ctrl = run.radio._ctrl_transport
+        logins = run.sim.login_count
+        replies = _TokenReplies()
+        drop = _DropControlRefresh(drop_probability=1.0, sender_id=ctrl.my_id)
+        plan = FaultPlan(control_to_client=replies)
+        run.sim.fault_plan = plan
+        expiry = run.started_at + _HEALTHY_RUN_S
+        healthy = await run.observe(
+            expiry - run.sim.keepalive_hold_s - run.clock(),
+            interval=2.0,
+            civ_flow=True,
+        )
+        assert all(row[1:3] == ("connected", "ready") for row in healthy), (
+            run.diagnostic()
+        )
+        assert replies.accepted >= 40, run.diagnostic()
+        assert run.sim.login_count == logins and run.sim.token == initial_token
+        assert run.sim._civ_seq < initial_sim_civ_seq, (
+            "simulator CI-V sequence did not wrap"
+        )
 
-    # Lose only the old control socket's lease refreshes. Let the existing
-    # radio timer expire the session at ~43 minutes while CI-V still answers.
-    plan.control_from_client = drop
-    before_expiry = await run.observe(
-        expiry - 1.0 - run.clock(), interval=0.5, civ_flow=True
-    )
-    assert all(row[1:3] == ("connected", "ready") for row in before_expiry), (
-        run.diagnostic()
-    )
-    assert run.sim.session_held and run.sim.login_count == logins, run.diagnostic()
-    await run.observe(2.0)
-    assert drop.dropped > 0, run.diagnostic()
-    assert run.sim.last_release_reason == "keepalive_timeout", run.diagnostic()
-    assert run.sim.token != initial_token, run.diagnostic()
-    plan.control_from_client = FaultRule()
-    hz = run.frequency + 2_000
-    run.sim.set_frequency(hz)
-    await run.observe(_INCIDENT_WINDOW_S)
-    assert replies.rejected > 0, run.diagnostic()
-    assert run.sim.login_count > logins and run.radio._token == run.sim.token, (
-        f"hold expired at ~43 min, accepted renewals={replies.accepted}, "
-        f"rejected renewals={replies.rejected}, "
-        f"CI-V read after expiry={run.last_read_hz}; {run.diagnostic()}"
-    )
-    assert run.radio.radio_ready and run.last_read_hz == hz, run.diagnostic()
+        # Lose only the old control socket's lease refreshes. Let the existing
+        # radio timer expire the session at ~43 minutes while CI-V still answers.
+        plan.control_from_client = drop
+        before_expiry = await run.observe(
+            expiry - 1.0 - run.clock(), interval=0.5, civ_flow=True
+        )
+        assert all(row[1:3] == ("connected", "ready") for row in before_expiry), (
+            run.diagnostic()
+        )
+        assert run.sim.session_held and run.sim.login_count == logins, run.diagnostic()
+        await run.observe(2.0)
+        assert drop.dropped > 0, run.diagnostic()
+        assert run.sim.last_release_reason == "keepalive_timeout", run.diagnostic()
+        assert run.sim.token != initial_token, run.diagnostic()
+        plan.control_from_client = FaultRule()
+        hz = run.frequency + 2_000
+        run.sim.set_frequency(hz)
+        await run.observe(_INCIDENT_WINDOW_S)
+        assert replies.rejected > 0, run.diagnostic()
+        assert run.sim.login_count > logins and run.radio._token == run.sim.token, (
+            f"hold expired at ~43 min, accepted renewals={replies.accepted}, "
+            f"rejected renewals={replies.rejected}, "
+            f"CI-V read after expiry={run.last_read_hz}; {run.diagnostic()}"
+        )
+        assert run.radio.radio_ready and run.last_read_hz == hz, run.diagnostic()
 
 
 @pytest.mark.parametrize(
