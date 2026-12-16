@@ -1774,7 +1774,8 @@ class ControlHandler:
                     and (exc := response.exception()) is not None
                 ):
                     logger.debug(
-                        "control: failed to send memory selection response", exc_info=exc
+                        "control: failed to send memory selection response",
+                        exc_info=exc,
                     )
 
             task.add_done_callback(finish)
@@ -3714,10 +3715,9 @@ class ControlHandler:
                             target = TuningSource.MEMORY
                         case _:
                             raise ValueError("source must be 'vfo' or 'memory'")
-                    if (
-                        not isinstance(radio, MemoryCapable)
-                        or not radio.supports_command("select_tuning_source")
-                    ):
+                    if not isinstance(
+                        radio, MemoryCapable
+                    ) or not radio.supports_command("select_tuning_source"):
                         raise CommandUnsupportedError(
                             "this radio does not support VFO/Memory selection"
                         )

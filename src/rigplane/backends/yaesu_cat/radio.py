@@ -4898,7 +4898,9 @@ class YaesuCatRadio:
             or not self._has_write_command("select_memory_channel")
             or not self.supports_command("select_tuning_source")
         ):
-            raise CommandUnsupportedError("this radio does not support memory selection")
+            raise CommandUnsupportedError(
+                "this radio does not support memory selection"
+            )
         if not memory.first_group <= group <= memory.last_group:
             raise ValueError(f"memory group out of range: {group}")
         if not memory.first_channel <= channel <= memory.last_channel:

@@ -6436,7 +6436,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     self._radio_addr, CONTROLLER_ADDR, command, sub=sub, data=prefix
                 )
             else:
-                frame = self._commands.build_memory_mode_select(to_addr=self._radio_addr)
+                frame = self._commands.build_memory_mode_select(
+                    to_addr=self._radio_addr
+                )
             await self._expect_memory_ack(frame, f"{source.name} mode selection")
 
     async def _expect_memory_ack(self, frame: bytes, operation: str) -> None:
