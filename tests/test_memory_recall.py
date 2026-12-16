@@ -1834,6 +1834,11 @@ async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
 
 
 _SIMULATED_FTX1 = _REPO / "rigplane_testkit" / "sim" / "profiles" / "ftx1.toml"
+# Where a selection sits in an ``IF;`` answer (the simulator's own format):
+# ``IF``, a 5-digit channel, a 9-digit frequency, a sign, a 4-digit offset,
+# two status digits, the mode code, then the memory flag.
+_IF_CHANNEL = slice(2, 7)
+_IF_MEMORY_FLAG = 24
 
 
 class _Ftx1OnTheWire:
@@ -1871,14 +1876,19 @@ class _Ftx1OnTheWire:
         self._enter(memory=False)
 
     def _if_reply(self, memory: bool) -> str:
-        """An ``IF;`` answer for the selected channel, as the simulator formats it.
+        """The simulator's own ``IF;`` answer with the selection substituted.
 
-        Everything but the channel and the memory flag is what the simulator
-        already holds, so seeding the reply changes only the selection.
+        Seeding that reply back moves only what a selection governs, the
+        channel number and the memory flag; frequency, mode, offset, tone
+        and tail are whatever the simulator already answers.
         """
-        frequency = self._model.handle("FA;")[2:-1]
-        mode = self._model.handle("MD0;")[2:-1]
-        return f"IF{self.channel}{frequency}+000000{mode}{'1' if memory else '0'}2003;"
+        answer = self._model.handle("IF;")
+        assert answer is not None
+        return (
+            f"{answer[: _IF_CHANNEL.start]}{self.channel}"
+            f"{answer[_IF_CHANNEL.stop : _IF_MEMORY_FLAG]}{int(memory)}"
+            f"{answer[_IF_MEMORY_FLAG + 1 :]}"
+        )
 
     def _enter(self, *, memory: bool, channel: str | None = None) -> None:
         self.memory = memory
