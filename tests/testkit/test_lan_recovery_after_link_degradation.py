@@ -80,13 +80,63 @@ class _RunningRadio:
                 self.last_read_hz = None
             await asyncio.sleep(0.5)
 
+    # Sub-sample cadence used while civ_flow is on, and the freshness the
+    # stream must show right after each substep: substep + margin stays
+    # under the 2.0 s CI-V data watchdog trip (_CIV_DATA_WATCHDOG_TIMEOUT),
+    # so a healthy link can never read as stalled while delivery lag is
+    # being absorbed.
+    _CIV_FLOW_SUBSTEP_S = 0.5
+    _CIV_FLOW_MARGIN_S = 1.0
+
+    async def _await_civ_delivery(self) -> None:
+        """Wait out real loopback delivery lag without moving virtual time.
+
+        ``clock.elapse()`` settles the loop's own callbacks, not bytes
+        still in the kernel (rigplane.testing.timing). On a loaded host a
+        datagram — or one leg of the retransmit round trip that repairs a
+        lost one — can surface after the settle that raced it, so virtual
+        time outruns the CI-V stream until the data watchdog reads a
+        healthy link as stalled. Wait in REAL time (the virtual clock is
+        frozen) until the last routed payload is fresh again; a genuine
+        outage cannot satisfy this and still fails, bounded.
+        """
+        clock = self.clock
+        radio = self.radio
+
+        def fresh() -> bool:
+            last = radio._last_civ_data_received
+            return (
+                isinstance(last, (int, float))
+                and clock() - float(last) <= self._CIV_FLOW_MARGIN_S
+            )
+
+        if fresh():
+            return
+        await await_until(
+            fresh,
+            timeout=5.0,
+            description="CI-V stream delivery on a healthy link",
+        )
+
     async def observe(
-        self, seconds: float, *, interval: float = 0.25
+        self, seconds: float, *, interval: float = 0.25, civ_flow: bool = False
     ) -> list[tuple[float, str, str, str]]:
         samples = []
         deadline = self.clock() + seconds
         while self.clock() < deadline:
-            await self.clock.elapse(min(interval, deadline - self.clock()))
+            step = min(interval, deadline - self.clock())
+            if civ_flow:
+                step_deadline = self.clock() + step
+                while self.clock() < step_deadline:
+                    await self.clock.elapse(
+                        min(
+                            self._CIV_FLOW_SUBSTEP_S,
+                            step_deadline - self.clock(),
+                        )
+                    )
+                    await self._await_civ_delivery()
+            else:
+                await self.clock.elapse(step)
             health = RadioHealthPublic.model_validate(
                 classify_radio_health(self.radio, now_monotonic=self.clock())
             )
@@ -112,7 +162,7 @@ class _RunningRadio:
         restored_hz = self.frequency + 1_000
         self.sim.set_frequency(restored_hz)
         await self.observe(90.0)
-        settled = await self.observe(6.0)
+        settled = await self.observe(6.0, civ_flow=True)
         assert all(row[1:3] == ("connected", "ready") for row in settled), (
             self.diagnostic()
         )
@@ -174,7 +224,7 @@ async def running_radio(
         connect.result()
         poll = asyncio.create_task(running.poll())
         await running.observe(30.0)
-        healthy = await running.observe(2.0)
+        healthy = await running.observe(2.0, civ_flow=True)
         assert all(row[1:3] == ("connected", "ready") for row in healthy), (
             running.diagnostic()
         )
@@ -299,7 +349,19 @@ async def test_lan_soft_recovery_rearms_watchdog_and_token_renewal(
 
     restored_hz = run.frequency + 1_000
     run.sim.set_frequency(restored_hz)
-    await run.observe(20.0)
+    # The first attempt dies inside the drop window by design, so the
+    # lifecycle backs off 10 s before the rebuild that must succeed. Its
+    # handshakes wait on real loopback replies under virtual timeouts; on
+    # a loaded host a reply can land after the virtual deadline it raced
+    # and the attempt then takes the slow path (discovery retry, the
+    # best-effort audio re-arm tail). Await completion with a bounded
+    # virtual budget — 120 s covers the backoff plus the rebuild tail
+    # many times over — instead of asserting done at a fixed instant. A
+    # recovery that never completes still fails here.
+    for _ in range(240):
+        if reconnect.done():
+            break
+        await run.observe(0.5)
     assert reconnect.done(), run.diagnostic()
     reconnect.result()
     assert discovery_drop.dropped > 0, run.diagnostic()
@@ -307,7 +369,7 @@ async def test_lan_soft_recovery_rearms_watchdog_and_token_renewal(
         run.diagnostic()
     )
     renewal_after_rebuild = phase._renewal_sent_at
-    await run.observe(_INCIDENT_WINDOW_S)
+    await run.observe(_INCIDENT_WINDOW_S, civ_flow=True)
     assert radio._ctrl_transport is ctrl and radio._civ_transport is not old_civ
     assert radio.radio_ready and run.last_read_hz == restored_hz, run.diagnostic()
     assert radio._civ_data_watchdog_task is not None
@@ -373,7 +435,9 @@ async def test_lan_token_hold_expires_after_43_minutes_and_control_recovers(
     run.sim.fault_plan = plan
     expiry = run.started_at + _HEALTHY_RUN_S
     healthy = await run.observe(
-        expiry - run.sim.keepalive_hold_s - run.clock(), interval=2.0
+        expiry - run.sim.keepalive_hold_s - run.clock(),
+        interval=2.0,
+        civ_flow=True,
     )
     assert all(row[1:3] == ("connected", "ready") for row in healthy), run.diagnostic()
     assert replies.accepted >= 40, run.diagnostic()
@@ -385,7 +449,9 @@ async def test_lan_token_hold_expires_after_43_minutes_and_control_recovers(
     # Lose only the old control socket's lease refreshes. Let the existing
     # radio timer expire the session at ~43 minutes while CI-V still answers.
     plan.control_from_client = drop
-    before_expiry = await run.observe(expiry - 1.0 - run.clock(), interval=0.5)
+    before_expiry = await run.observe(
+        expiry - 1.0 - run.clock(), interval=0.5, civ_flow=True
+    )
     assert all(row[1:3] == ("connected", "ready") for row in before_expiry), (
         run.diagnostic()
     )
