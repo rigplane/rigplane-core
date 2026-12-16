@@ -350,9 +350,7 @@ async def test_lan_periodic_token_reject_recovers_control_with_live_civ(
     assert run.radio.radio_ready and run.last_read_hz == hz, run.diagnostic()
     states = [state for _, state, _, _ in run.lifecycle[event_start:]]
     assert "recovering" in states and states[-1] == "connected", run.diagnostic()
-    assert (
-        "control token renewal rejected, escalating to full reconnect" in caplog.text
-    )
+    assert "control token renewal rejected, escalating to full reconnect" in caplog.text
 
 
 # Start the radio's reply sequence so normal CI-V traffic crosses 0xffff.
