@@ -514,7 +514,10 @@ async def test_real_server_two_clients_share_native_frames_and_last_viewer_outpu
     from rigplane.scope.resample import max_hold
     from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_frame_v2
     from rigplane.web.server import WebConfig
-    from rigplane_testkit.icom.scope_control import ScopeControlSimulator
+    from rigplane_testkit.icom.scope_control import (
+        ScopeControlSimulator,
+        capture_scope_naks,
+    )
     from test_web_server import _addr
 
     sim = ScopeControlSimulator(scope_stream=True)
@@ -532,6 +535,7 @@ async def test_real_server_two_clients_share_native_frames_and_last_viewer_outpu
         password="testpass",
         model="IC-7610",
     )
+    capture_scope_naks(radio, sim, monkeypatch)
     server = None
     try:
         await radio.connect()

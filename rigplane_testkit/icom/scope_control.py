@@ -7,11 +7,42 @@ from rigplane.commands import (
     parse_scope_edge_response,
     parse_scope_fixed_edge_response,
 )
+from rigplane.core.exceptions import CommandRejectedError
 from rigplane.core.types import bcd_encode
 from rigplane.core.types import ScopeFixedEdge
 from rigplane.profiles import resolve_radio_profile
 from rigplane_testkit.icom import MockIcomRadio
 from typing import Any
+
+
+def capture_scope_naks(radio: Any, sim: MockIcomRadio, monkeypatch: Any) -> None:
+    sim.capture_civ_frames = True
+    send = radio._send_civ_raw
+
+    def dump(frame):
+        print(
+            f"scope NAK: request={frame.hex(' ')} "
+            f"initial_state_fetched={radio._initial_state_fetched} "
+            f"stream_open={sim._scope_owner_open} "
+            f"owner={sim._civ_owner_addr}/{sim._civ_owner_id:#x} "
+            f"client_id={radio._civ_transport.my_id:#x} "
+            f"refusal_hook={sim.refused_civ_commands} "
+            f"scope_state={(sim._scope_10, sim._scope_11, sim._scope_12, sim._scope_13)} "
+            f"civ_openclose_history={sim.civ_openclose_history!r} "
+            f"last_civ_frames={[raw.hex(' ') for raw in sim.civ_frames_received[-20:]]}"
+        )
+
+    async def send_with_diagnostics(civ_frame, **kwargs):
+        try:
+            response = await send(civ_frame, **kwargs)
+        except CommandRejectedError:
+            dump(civ_frame)
+            raise
+        if response is not None and response.command == 0xFA:
+            dump(civ_frame)
+        return response
+
+    monkeypatch.setattr(radio, "_send_civ_raw", send_with_diagnostics)
 
 
 class ScopeControlSimulator(MockIcomRadio):
