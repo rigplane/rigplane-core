@@ -355,7 +355,9 @@ async def test_selection_uses_shared_controller_hub_and_status(
         assert provider._is_open
         assert source._controller is not None
         source.on_radio_state(14_074_000, False)
-        assert provider.center_freq_hz == 14_074_000 - provider.sample_rate_hz // 4
+        # 2.4 MS/s / 4 gives a 600 kHz fit span. Place the LO one
+        # half-span plus the 1,200 Hz DC blank and a 1 Hz margin below VFO.
+        assert provider.center_freq_hz == 14_074_000 - (300_000 + 1_200 + 1)
         # At 2.4 MS/s the canonical FFT needs four 4096-sample blocks.
         for _ in range(4):
             provider.pump(1)

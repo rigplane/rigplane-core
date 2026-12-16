@@ -17,6 +17,11 @@ import { RecordedPath, recordCanvasLayers } from '$lib/renderers/__tests__/canva
  * MOR-5509: IQ capabilities, zoom requests, grants and levels frame share
  * tests/fixtures/scope-iq-replay/zoom-levels.{json,bin}, replayed by
  * tests/web/test_iq_scope_replay_fixture.py::test_iq_zoom_levels_fixture_is_what_the_real_server_sends.
+ * MOR-5509: the SDR placement statuses (out of range, retuning, timeout,
+ * provider failure over the stuck timeout, fresh-frame recovery) replay
+ * tests/fixtures/scope-iq-replay/placement-status.json,
+ * recorded through the real WebServer and /api/v1/ws control channel by
+ * tests/web/test_iq_scope_replay_fixture.py::test_iq_placement_status_documents_are_what_the_real_server_sends.
  * Malformed grants are parser-rejection cases in scope-wire-v2.test.ts.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
@@ -34,6 +39,7 @@ import { ScopeController, type ScopeSpanControl } from '$lib/runtime/scope-contr
 import type { ScopeStream } from '$lib/runtime/scope-stream';
 import { validateCapabilities } from '$lib/types/capabilities';
 import spanCapabilities from '../../../../../tests/fixtures/scope-span-capabilities.json';
+import sdrPlacementDocuments from '../../../../../tests/fixtures/scope-iq-replay/placement-status.json';
 import { WsChannel } from '$lib/transport/ws-client';
 import { controllerClient } from '$lib/transport/controller-client';
 import PanadapterDisplay from '../../../skins/segmentline/PanadapterDisplay.svelte';
@@ -3749,6 +3755,49 @@ describe('SDR scope source routing (MOR-3158)', () => {
       selectSdrSource(sdrLeaf({ state: 'streaming', reasonCode: null }));
       const target = mountPanel();
       expect(target.textContent).not.toContain(enUS['core.overlay.scopeDisconnected']);
+    });
+
+    // Replay of the recorded placement statuses (see the file header): the
+    // Python journey produced these `sdr` documents through the real control
+    // channel; the panel renders the same overlays from them.
+    it.each([
+      ['out_of_range', 'core.overlay.sdrFrequencyOutOfRange'],
+      ['retuning', 'core.overlay.sdrRetuning'],
+      ['timeout', 'core.overlay.sdrRetuneTimeout'],
+    ] as const)('renders the placement overlay for the recorded %s document', (name, key) => {
+      selectSdrSource(structuredClone(sdrPlacementDocuments[name]));
+      const target = mountPanel();
+      expect(target.querySelector('.spectrum-area .scope-disconnected-overlay[role="status"]')?.textContent)
+        .toBe(enUS[key]);
+    });
+
+    // Replay of the recorded provider-failure transition (see the file
+    // header): the Python journey drove a failing IQ provider through the
+    // real control channel while the retune was still stuck, so the reason
+    // arrives on top of the recorded timeout and the recorded recovery
+    // clears both.
+    it('shows the provider failure over a stuck retune timeout and recovers', () => {
+      selectSdrSource(structuredClone(sdrPlacementDocuments.timeout));
+      const target = mountPanel();
+      expect(target.querySelector('.spectrum-area .scope-disconnected-overlay[role="status"]')?.textContent)
+        .toBe(enUS['core.overlay.sdrRetuneTimeout']);
+      replaceSdrLeaf(structuredClone(sdrPlacementDocuments.provider_failure));
+      flushSync();
+      expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')?.textContent)
+        .toBe(enUS['core.overlay.sdrReason.remote_connection_refused']);
+      expect(target.textContent).not.toContain(enUS['core.overlay.sdrRetuneTimeout']);
+      replaceSdrLeaf(structuredClone(sdrPlacementDocuments.recovery));
+      flushSync();
+      expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')).toBeNull();
+      expect(target.querySelector('.spectrum-area .scope-disconnected-overlay')).toBeNull();
+    });
+
+    it('shows no placement overlay for the recorded recovery document', () => {
+      selectSdrSource(structuredClone(sdrPlacementDocuments.recovery));
+      const target = mountPanel();
+      const keys = ['core.overlay.sdrFrequencyOutOfRange', 'core.overlay.sdrRetuning',
+        'core.overlay.sdrRetuneTimeout'] as const;
+      for (const key of keys) expect(target.textContent).not.toContain(enUS[key]);
     });
 
     it.each(['starting', 'reconnecting'])('prioritizes transport loss over an SDR reason and %s', (state) => {

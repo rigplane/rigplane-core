@@ -401,6 +401,8 @@ export interface SdrStatusPublic {
   sampleRateHz: number;
   spanHz: number;
   txFrozen: boolean;
+  frequencyInRange?: boolean;
+  retuneStatus?: ("retuning" | "timeout") | null;
   overflowCount: number;
   overflowPerMin?: number;
   engineDegraded?: "cpu" | null;

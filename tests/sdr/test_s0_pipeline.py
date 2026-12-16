@@ -11,6 +11,7 @@ from rigplane.sdr.fake import FakeIqSource, PacedFakeIqSource
 from rigplane.sdr.iq_scope import IqFftScope
 from rigplane.sdr.protocol import IqSource, IqSourceStats, IqStartupTiming
 from rigplane.sdr.scope_source import IqFftSource
+from rigplane.sdr.types import IqSourceFacts
 from rigplane.testing.timing import VirtualClock, await_until, wait_until
 
 
@@ -193,6 +194,9 @@ async def test_optional_instrumentation_preserves_uninstrumented_provider(
     virtual_clock,
 ) -> None:
     provider = Mock(spec_set=IqSource, wraps=FakeIqSource())
+    # wraps delegates calls, not attribute reads; give the mock the real
+    # facts property value the wrapped provider reports.
+    provider.facts = IqSourceFacts()
     assert isinstance(provider, IqSource)
     assert not isinstance(provider, IqStartupTiming)
     assert not isinstance(provider, IqSourceStats)
