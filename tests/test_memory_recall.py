@@ -1743,8 +1743,9 @@ async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
         "lastCommandedSource": "memory",
         "lastRecalledChannel": 7,
     }
-    for leaf in _REPORTED_LEAVES:
-        assert final["fieldStatus"][leaf]["observed"] is False
+    # A leaf CI-V never reports is null with no status row (the goldens'
+    # ``allUnobserved`` shape); each commanded leaf has an observed row.
+    assert not set(_REPORTED_LEAVES) & set(final["fieldStatus"])
     for leaf in ("lastCommandedSource", "lastRecalledChannel"):
         assert final["fieldStatus"][leaf]["observed"] is True
         assert final["fieldStatus"][leaf]["source"]["source"] == "command_response"
@@ -1982,4 +1983,7 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
     assert (
         final["fieldStatus"]["tuningSource"]["source"]["source"]
         == "yaesu_poll_response"
+    )
+    assert not {"lastCommandedSource", "lastRecalledChannel"} & set(
+        final["fieldStatus"]
     )
