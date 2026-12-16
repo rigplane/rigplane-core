@@ -427,8 +427,9 @@ class YaesuCatTransport:
         device is re-resolved through the USB identity captured at the
         last successful open (``serial_reresolve``, shared with every
         serial backend) and the matching node is opened instead. A node
-        whose identity does not match is never opened; an ambiguous
-        match keeps the old path.
+        whose identity does not match is never opened; neither is the
+        other interface of a dual-port adapter while the current node is
+        still enumerated — an ambiguous match keeps the old path.
         """
         now = time.monotonic()
         if self._reconnect_on_cooldown(now):
@@ -467,8 +468,11 @@ class YaesuCatTransport:
         Refreshed after every successful open — the node just opened may
         itself be a re-resolved one. Resets to ``None`` when enumeration
         fails or the node is not listed (synthetic test paths), rather
-        than keeping a stale fingerprint to match against.
+        than keeping a stale fingerprint to match against. A node known
+        to be another adapter's (it took the old node's name) does not
+        replace the radio's own identity (``serial_reresolve``).
         """
+        previous = self._serial_port_identity
         self._serial_port_identity = None
         try:
             candidates = self._enumerate_serial_ports_fn()
@@ -476,7 +480,7 @@ class YaesuCatTransport:
             logger.debug("CAT: serial identity capture failed", exc_info=True)
             return
         self._serial_port_identity = _serial_reresolve.capture_serial_port_identity(
-            self._device, candidates
+            self._device, candidates, previous=previous
         )
 
     def _reresolve_serial_device(self) -> bool:

@@ -34,6 +34,7 @@ from ..exceptions import (
 from ..radio import CoreRadio
 from ..runtime.startup_steps import startup_step
 from ..types import AudioCodec, ScopeCompletionPolicy, get_audio_capabilities
+from . import serial_reresolve as _serial_reresolve
 
 if TYPE_CHECKING:
     from ..audio.backend import CaptureMode
@@ -270,10 +271,12 @@ class _IcomSerialRadioBase(CoreRadio):
         self._serial_hw_identity: tuple[str | None, int | None, int | None] | None = (
             None
         )
-        # MOR-5664: the pyserial ``location`` captured beside the tuple
-        # above — the interface discriminator of a dual-port adapter,
-        # consumed by the shared resolver's narrowing step.
-        self._serial_hw_location: str | None = None
+        # MOR-5664: the same identity as the shared resolver's contract
+        # (serial number, vid/pid, the pyserial ``location`` whose
+        # interface suffix tells a dual-port adapter's nodes apart, and
+        # whether the sibling could be told apart at capture time) —
+        # what the resolver below matches against.
+        self._serial_port_identity: _serial_reresolve.SerialPortIdentity | None = None
         if ptt_mode != "civ":
             raise ValueError(
                 "Unsupported serial PTT mode. Only 'civ' is currently supported."
@@ -1657,8 +1660,9 @@ class _IcomSerialRadioBase(CoreRadio):
         when enumeration fails or the path isn't found (synthetic paths
         in tests), rather than keeping a stale value.
         """
+        previous = self._serial_port_identity
         self._serial_hw_identity = None
-        self._serial_hw_location = None
+        self._serial_port_identity = None
         try:
             enumerated = self._enumerate_serial_ports_fn()
         except Exception:
@@ -1671,8 +1675,13 @@ class _IcomSerialRadioBase(CoreRadio):
                     candidate.vid,
                     candidate.pid,
                 )
-                self._serial_hw_location = getattr(candidate, "location", None)
-                return
+                break
+        # MOR-5664: the resolver's contract, captured by the shared rule
+        # (a node known to be another adapter's does not replace the
+        # radio's own identity).
+        self._serial_port_identity = _serial_reresolve.capture_serial_port_identity(
+            self._serial_device, enumerated, previous=previous
+        )
 
     async def _maybe_rediscover_serial_device(self) -> None:
         """Rediscover a renumbered device node before retrying connect.
@@ -1699,11 +1708,12 @@ class _IcomSerialRadioBase(CoreRadio):
           A candidate is also rejected when its enumerated vid/pid is
           *known* to differ from ours, closing coincidental cross-vendor
           serial-string collisions. MOR-5664: the matching itself is the
-          shared ``backends/serial_reresolve`` resolver, which additionally
-          narrows several serial-number matches by the captured pyserial
-          ``location`` (a dual-port adapter's interface) and refuses an
-          ambiguous match outright -- the old path is kept and reported
-          instead of adopting a node that may be another radio's.
+          shared ``backends/serial_reresolve`` resolver: the serial
+          number alone never adopts a node — a dual-port adapter's other
+          interface carries the same serial number and is never
+          adopted; an ambiguous match refuses outright, and the old
+          path is kept and reported instead of adopting a node that
+          may be another radio's.
         - FALLBACK (adapter exposed no usable serial_number): the CI-V
           probe, but skip -- never open -- a candidate whose vid/pid is
           *known* to differ from ours. When our own identity is entirely
@@ -1748,19 +1758,12 @@ class _IcomSerialRadioBase(CoreRadio):
             # MOR-5664: the shared identity resolver
             # (``backends/serial_reresolve.py``, also used by the Yaesu
             # CAT transport) owns the match rules — serial_number
-            # equality with vid/pid known-difference rejection, the
-            # ``location`` narrowing that keeps a dual-port adapter's
-            # other interface from being adopted, and the ambiguity rule
+            # equality with vid/pid known-difference rejection, the USB
+            # interface rule that keeps a dual-port adapter's other
+            # interface from being adopted, and the ambiguity rule
             # (matches that cannot be told apart keep the old path).
-            from . import serial_reresolve as _serial_reresolve
-
             adopted = _serial_reresolve.resolve_serial_port_by_identity(
-                _serial_reresolve.SerialPortIdentity(
-                    serial_number=target_serial,
-                    vid=target_vid,
-                    pid=target_pid,
-                    location=self._serial_hw_location,
-                ),
+                self._serial_port_identity,
                 self._serial_device,
                 candidates,
             )
