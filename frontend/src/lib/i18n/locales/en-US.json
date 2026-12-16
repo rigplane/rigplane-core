@@ -335,6 +335,8 @@
   "core.spectrum.more": "More",
   "core.spectrum.toggleOff": "Off",
   "core.spectrum.toggleOn": "On",
+  "core.spectrum.expandTitle": "Expand spectrum",
+  "core.spectrum.restoreTitle": "Restore spectrum size",
   "core.modePanel.modInputLabel": "MOD IN",
   "core.modePanel.modInputAria": "Modulation input source",
   "core.modePanel.pendingAnnouncement": "Pending, not yet confirmed",

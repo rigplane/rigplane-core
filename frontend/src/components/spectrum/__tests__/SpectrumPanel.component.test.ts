@@ -2858,7 +2858,7 @@ describe('SpectrumPanel spectrum/waterfall separator (MOR-2461)', () => {
     expect(separator.getAttribute('aria-valuenow')).toBe('62');
     expect(region.style.gridTemplateRows).toContain('0.62fr');
     window.dispatchEvent(new Event('resize'));
-    target.querySelector<HTMLButtonElement>('[title="Toggle fullscreen"]')!.click();
+    target.querySelector<HTMLButtonElement>('[title="Expand spectrum"]')!.click();
     flushSync();
 
     expect(target.querySelector('.spectrum-panel')?.classList.contains('fullscreen')).toBe(true);

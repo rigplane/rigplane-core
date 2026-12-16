@@ -135,6 +135,8 @@ const fetchMock = vi.mocked(globalThis.fetch);
 import SpectrumToolbar from '../SpectrumToolbar.svelte';
 import HostedToolbarWithScopeSurface from './support/HostedToolbarWithScopeSurface.svelte';
 import { topologyFixtures, withScopeControls } from '../../../semantic/fixtures/topologies';
+import { getLocale, setLocale } from '$lib/i18n';
+import ruRU from '$lib/i18n/locales/ru-RU.json' with { type: 'json' };
 
 // ── Fact and mount helpers ─────────────────────────────────────────────────
 
@@ -1466,13 +1468,83 @@ describe('hosted one row + More screen group (MOR-2545 PR2)', () => {
     expect(seat.querySelector('[data-testid="status-probe"]')).not.toBeNull();
     expect(seat.closest('.spectrum-toolbar')).not.toBeNull();
     const fullscreenBtn = target.querySelector<HTMLButtonElement>('.icon-btn')!;
-    expect(fullscreenBtn.title).toBe('Toggle fullscreen');
+    expect(fullscreenBtn.title).toBe('Expand spectrum');
     expect(fullscreenBtn.compareDocumentPosition(seat) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
   });
 
   it('renders no scope status seat when no snippet is provided', () => {
     const target = mountToolbar({ hideScopeControls: true, scopeControls: payloadProbe });
     expect(target.querySelector('[data-testid="toolbar-scope-status"]')).toBeNull();
+  });
+});
+
+// ── MOR-5789: the corner key says what it does ─────────────────────────────
+//
+// The ⛶ / ✕ key never calls the browser Fullscreen API. It only flips the
+// `fullscreen` flag, which SpectrumPanel turns into its `.fullscreen` class:
+// that one panel grows to cover the app view inside the window, and the key
+// itself stays in place to shrink it back. A tester read the old hardcoded
+// "Toggle fullscreen" tooltip as the desktop shell's own "Toggle Full Screen"
+// command, so the tooltip and the accessible name now follow the state and
+// name the panel. Every expectation here mounts the key; the old markup with
+// `title="Toggle fullscreen"` and no accessible name fails all of them.
+describe('corner key name follows the panel state (MOR-5789)', () => {
+  const expand = 'Expand spectrum';
+  const restore = 'Restore spectrum size';
+
+  function cornerKey(root: HTMLElement) {
+    return root.querySelector<HTMLButtonElement>('.icon-btn')!;
+  }
+
+  /** Tooltip and accessible name, read the way a pointer and a screen reader do. */
+  function names(key: HTMLButtonElement) {
+    return { title: key.title, label: key.getAttribute('aria-label') };
+  }
+
+  it('is named for what the click does, and flips with the panel state', () => {
+    const target = mountToolbar({ fullscreen: false });
+    const key = cornerKey(target);
+    // Docked panel: the glyph-only key carries a readable name.
+    expect(names(key)).toEqual({ title: expand, label: expand });
+    expect(key.textContent?.trim()).toBe('⛶');
+
+    key.click();
+    flushSync();
+    expect(names(key)).toEqual({ title: restore, label: restore });
+    expect(key.textContent?.trim()).toBe('✕');
+
+    key.click();
+    flushSync();
+    expect(names(key)).toEqual({ title: expand, label: expand });
+    expect(key.textContent?.trim()).toBe('⛶');
+  });
+
+  it('mounts an already expanded panel with the restore name', () => {
+    const key = cornerKey(mountToolbar({ fullscreen: true }));
+    expect(names(key)).toEqual({ title: restore, label: restore });
+    expect(key.textContent?.trim()).toBe('✕');
+  });
+
+  it('reads both names from the catalog of the active locale', () => {
+    const previous = getLocale();
+    setLocale('ru-RU');
+    try {
+      const key = cornerKey(mountToolbar({ fullscreen: false }));
+      expect(names(key)).toEqual({
+        title: ruRU['core.spectrum.expandTitle'],
+        label: ruRU['core.spectrum.expandTitle'],
+      });
+      expect(key.title).not.toBe(expand);
+      key.click();
+      flushSync();
+      expect(names(key)).toEqual({
+        title: ruRU['core.spectrum.restoreTitle'],
+        label: ruRU['core.spectrum.restoreTitle'],
+      });
+      expect(key.title).not.toBe(restore);
+    } finally {
+      setLocale(previous);
+    }
   });
 });
 
