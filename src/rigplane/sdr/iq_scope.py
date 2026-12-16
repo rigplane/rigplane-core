@@ -1009,16 +1009,39 @@ class IqFftScope:
                 break
         return chunks[0] if len(chunks) == 1 else self._np.concatenate(chunks[::-1])
 
-    def _fft_db(self, samples: Any, window: Any) -> Any:
+    def _fft_db(self, samples: Any, window: Any, *, fft_size: int | None = None) -> Any:
         np = self._np
-        spectrum = np.fft.fftshift(np.fft.fft(samples * window))
-        return 20.0 * np.log10(np.maximum(np.abs(spectrum), 1e-10) / len(samples))
+        windowed = samples * window
+        if fft_size is None:
+            fft_size = len(samples)
+            spectrum = np.fft.fft(windowed)
+        else:
+            spectrum = np.fft.fft(windowed, n=fft_size)
+        return 20.0 * np.log10(
+            np.maximum(np.abs(np.fft.fftshift(spectrum)), 1e-10) / fft_size
+        )
 
-    def _render_db(self, samples: Any, rate: float, dc_offset: float) -> Any:
-        size = len(samples)
+    def _render_db(
+        self,
+        samples: Any,
+        rate: float,
+        dc_offset: float,
+        *,
+        fft_size: int | None = None,
+    ) -> Any:
+        size = len(samples) if fft_size is None else fft_size
         if size not in self._windows:
             self._windows[size] = _blackman_harris(size)
-        db = self._fft_db(samples, self._windows[size])
+        window = self._windows[size]
+        if len(samples) < size:
+            partial = (
+                _blackman_harris(len(samples)) if len(samples) > 1 else self._np.ones(1)
+            )
+            # Match the full-window coherent gain before zero-padding the FFT.
+            partial *= window.sum() / partial.sum()
+            db = self._fft_db(samples, partial, fft_size=size)
+        else:
+            db = self._fft_db(samples, window)
         bin_hz = rate / size
         lo = max(0, math.ceil(size / 2 + (dc_offset - _DC_BLANK_HZ) / bin_hz))
         hi = min(size, math.floor(size / 2 + (dc_offset + _DC_BLANK_HZ) / bin_hz) + 1)
@@ -1053,10 +1076,15 @@ class IqFftScope:
         tiers = []
         direct: dict[int, Any] = {}
 
-        def direct_db(size: int) -> Any:
-            if size not in direct and self._raw_samples >= size:
-                direct[size] = self._render_db(self._recent_raw(size), rate, 0)
-            return direct.get(size)
+        def direct_db(size: int, *, allow_partial: bool) -> Any:
+            available = min(size, self._raw_samples)
+            if not available or (available < size and not allow_partial):
+                return None
+            if size not in direct:
+                direct[size] = self._render_db(
+                    self._recent_raw(available), rate, 0, fft_size=size
+                )
+            return direct[size]
 
         canonical_callback = self._canonical_callback
         if canonical_callback is not None:
@@ -1077,14 +1105,20 @@ class IqFftScope:
                         self._canonical_mapper.reset()
                         self._canonical_fft_size = size
                     tiers.append(EnginePlan("canonical", size))
-                    db = direct_db(size)
+                    db = direct_db(size, allow_partial=True)
                     if db is not None:
                         view = View(low, high)
                         crop = self._crop(db, center, rate, view)
                         if crop.size:
+                            # Seed the live mapper only from full windows, as before.
+                            mapper = (
+                                AdaptiveLevelMapper()
+                                if self._raw_samples < size
+                                else self._canonical_mapper
+                            )
                             line = EngineLine(
                                 view,
-                                self._canonical_mapper.map_with_scale(crop),
+                                mapper.map_with_scale(crop),
                                 crop.size,
                                 degraded=self._line_degradation(size, wanted),
                             )
@@ -1135,10 +1169,14 @@ class IqFftScope:
             if state.fft_size != size:
                 state.mapper.reset()
                 state.fft_size = size
+            mapper = state.mapper
             if decimation == 1:
                 state.chain = state.tail = None
                 band_center = float(center)
-                db = direct_db(size)
+                # Legacy crop views emit on short blocks. Legacy zoom views wait.
+                db = direct_db(size, allow_partial=span >= rate * _ZOOM_GATE_FRAC)
+                if db is not None and self._raw_samples < size:
+                    mapper = AdaptiveLevelMapper()
             else:
                 if zoom_input is None:
                     zoom_input = self._np.concatenate(
@@ -1156,7 +1194,7 @@ class IqFftScope:
                     )
                     nearest = min(size - 1, max(0, nearest))
                     crop = db[nearest : nearest + 1]
-                levels = state.mapper.map_with_scale(self._max_hold(crop, plan.width))
+                levels = mapper.map_with_scale(self._max_hold(crop, plan.width))
                 self._emit(
                     callback,
                     plan,

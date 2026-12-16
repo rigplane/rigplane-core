@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from rigplane.scope import ScopeFrame
+from rigplane.scope.levels import AdaptiveLevelMapper
 from rigplane.scope.models import FollowView, RenderRequest, View
 from rigplane.sdr import iq_scope
 from rigplane.sdr import FakeIqSource, IqBlock, IqScopeSink
@@ -99,13 +100,13 @@ def test_canonical_native_width_and_direct_plans_share_fft(monkeypatch) -> None:
     fft = np.fft.fft
     sizes = []
 
-    def count_fft(samples):
-        sizes.append(samples.size)
-        return fft(samples)
+    def count_fft(samples, n=None):
+        sizes.append(samples.size if n is None else n)
+        return fft(samples, n=n)
 
     monkeypatch.setattr(np.fft, "fft", count_fft)
     _drive(scope, source, legacy, 4)
-    assert sizes.count(16_384) == 1
+    assert sizes.count(16_384) == 4  # three partial lines, then one FFT shared by all
     assert sizes.count(4096) == 4
     assert len(legacy[-1].pixels) == 689
     assert len(lines) == 2 and all(line.levels is not None for line in lines)
@@ -118,6 +119,89 @@ def test_canonical_native_width_and_direct_plans_share_fft(monkeypatch) -> None:
         EnginePlan("direct", 16_384),
         EnginePlan("direct", 16_384),
     )
+
+
+def test_canonical_first_tick_with_40_ms_iq_blocks(monkeypatch, virtual_clock) -> None:
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
+    virtual_clock.scope_to(monkeypatch, iq_scope)
+    scope = _make_scope()
+    reference = _make_scope()
+    rate, block_size, fft_size = 48_000, 1920, 4096
+    tone_bin = 256
+    source = _make_source(
+        sample_rate_hz=rate,
+        block_size=block_size,
+        tones=[(tone_bin * rate / fft_size, -6)],
+    )
+    canonical: list[EngineLine] = []
+    full_window: list[EngineLine] = []
+    rendered: list[tuple[RenderPlan, EngineLine]] = []
+    reference_rendered: list[tuple[RenderPlan, EngineLine]] = []
+    wide = _plan(source.center_freq_hz, rate, fft_size)
+    # Both narrow plans would have used the legacy zoom path. The first is
+    # direct in the typed engine, and the second uses its decimator.
+    narrow = _plan(source.center_freq_hz, 4000, 200)
+    zoom = _plan(source.center_freq_hz, 4000, 4000)
+    scope.on_canonical(canonical.append)
+    reference.on_canonical(full_window.append)
+    scope.on_render(lambda plan, line: rendered.append((plan, line)))
+    reference.on_render(lambda plan, line: reference_rendered.append((plan, line)))
+    scope.set_plans((wide, narrow, zoom))
+    reference.set_plans((wide,))
+
+    spectra = []
+    map_with_scale = AdaptiveLevelMapper.map_with_scale
+
+    def record_spectrum(mapper, db):
+        # Display pixels can clip a strong tone. Check calibration in dB.
+        spectra.append(db.copy())
+        return map_with_scale(mapper, db)
+
+    monkeypatch.setattr(AdaptiveLevelMapper, "map_with_scale", record_spectrum)
+
+    def feed(block):
+        scope.feed(block)
+        reference.feed(block)
+
+    source.on_block(feed)
+    source.open()
+    try:
+        # Normal typed tick cadence (30 Hz), with the first IQ block at 40 ms.
+        batches = 0
+        for tick in range(1, 7):
+            virtual_clock.advance(1 / 30)
+            while (batches + 1) * block_size * 30 <= tick * rate:
+                source.pump(1)
+                batches += 1
+            spectra.clear()
+            scope.process_pending()
+            if tick == 1:
+                assert canonical == rendered == []
+            if tick == 2:
+                assert len(canonical) == 1
+                assert [plan for plan, _ in rendered] == [wide]
+                first = canonical[0]
+                assert first.levels is not None
+                assert first.native_width == len(first.levels.pixels) == fft_size
+                first_db = spectra[0]
+            if tick >= 4:
+                if tick == 4:
+                    full_db = spectra[0]
+                # First step this reference engine only when it has a full
+                # FFT, reproducing the previous mapper history.
+                reference.process_pending()
+                assert canonical[-1] == full_window[-1]
+                assert [entry for entry in rendered if entry[0] == wide][-1] == (
+                    reference_rendered[-1]
+                )
+    finally:
+        source.close()
+
+    peak = fft_size // 2 + tone_bin
+    assert np.argmax(first_db) == np.argmax(full_db) == peak
+    assert first_db[peak] == pytest.approx(full_db[peak], abs=0.05)
+    # The full-window FFT divides by size and includes Blackman-Harris gain.
+    assert full_db[peak] == pytest.approx(-6 + 20 * np.log10(0.35875), abs=0.05)
 
 
 def test_canonical_counts_only_bins_inside_supplied_coverage() -> None:
@@ -138,19 +222,20 @@ def test_canonical_history_does_not_cross_overflow_or_retune() -> None:
     lines: list[EngineLine] = []
     scope.on_canonical(lines.append)
     _drive(scope, source, [], 4)
-    assert len(lines) == 1
+    assert len(lines) == 4
 
     source.set_overflow(True)
     _drive(scope, source, [], 1)
     source.set_overflow(False)
-    assert len(lines) == 1
+    assert scope._raw_samples == 4096
+    assert len(lines) == 5
     _drive(scope, source, [], 3)
-    assert len(lines) == 2
+    assert len(lines) == 8
 
     source.set_center_freq(11_000_000)
-    _drive(scope, source, [], 3)
-    assert len(lines) == 2
     _drive(scope, source, [], 1)
+    assert scope._raw_samples == 4096
+    assert len(lines) == 9
     assert lines[-1].view == View(10_000_000, 12_000_000)
 
 
