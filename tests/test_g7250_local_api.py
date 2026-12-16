@@ -86,6 +86,7 @@ from rigplane.core.state_pipeline_contracts import (
     Observation,
     SourceMetadata,
 )
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.radio_poller import RadioPoller
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.serial import CivSerialFake
@@ -162,6 +163,15 @@ class _G7250OperatorFake(CivSerialFake):
         self._after_select: Any = None
         self._after_frequency_read: Any = None
 
+    def _apply_slot_write(self, slot: int, hz: int) -> None:
+        assert self._slot_hz is not None
+        slots = list(self._slot_hz)
+        slots[slot] = hz
+        self._slot_hz = (slots[0], slots[1])
+        self.frequency_hz = slots[self._selected]
+        if self._after_slot_write is not None:
+            self._after_slot_write()
+
     def _answer(self, parsed: Any, connection: Any, frame: bytes) -> bytes | None:
         if parsed.receiver is None:
             if (
@@ -189,12 +199,7 @@ class _G7250OperatorFake(CivSerialFake):
                 and parsed.data[0] in (0, 1)
                 and self._slot_hz is not None
             ):
-                slots = list(self._slot_hz)
-                slots[parsed.data[0]] = bcd_decode(parsed.data[1:])
-                self._slot_hz = (slots[0], slots[1])
-                self.frequency_hz = slots[self._selected]
-                if self._after_slot_write is not None:
-                    self._after_slot_write()
+                self._apply_slot_write(parsed.data[0], bcd_decode(parsed.data[1:]))
                 return self._ack()
             if parsed.command == 0x11:
                 if parsed.data:
@@ -277,6 +282,7 @@ async def _station(
     monkeypatch: pytest.MonkeyPatch,
     *,
     lan: bool = False,
+    manual_consumer: bool = True,
 ) -> AsyncIterator[
     tuple[WebServer, Any, _G7250OperatorFake, list[Any], asyncio.Event, RadioPoller]
 ]:
@@ -334,17 +340,23 @@ async def _station(
             await poller._execute_queued_entry(entry)
             executed.set()
 
-    consumer = asyncio.create_task(consume())
+    consumer = asyncio.create_task(consume()) if manual_consumer else None
     try:
         yield web, radio, fake, entries, executed, poller
     finally:
         web._server.close()
         await web._server.wait_closed()
         web._server = None
-        tasks = (consumer, *tuple(web._client_tasks))
+        poller_task = poller._task
+        poller.stop()
+        tasks = tuple(
+            task for task in (consumer, *web._client_tasks) if task is not None
+        )
         for task in tasks:
             if not task.done():
                 task.cancel()
+        if poller_task is not None:
+            tasks += (poller_task,)
         await asyncio.gather(*tasks, return_exceptions=True)
         await radio.disconnect()
 
@@ -891,6 +903,88 @@ def _frequency_writes(fake: CivSerialFake) -> list[bytes]:
         for frame in fake.commands
         if frame.command == 0x25 and len(frame.data) == 6
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_delayed_tuning_burst_completes_through_the_local_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _station(monkeypatch, lan=True, manual_consumer=False) as (
+        web,
+        _radio,
+        fake,
+        _entries,
+        _executed,
+        poller,
+    ):
+        host, port = _addr(web)
+        fake._slot_hz = (_SLOT_A_HZ, _SLOT_B_HZ)
+        fake.frequency_hz = _SLOT_A_HZ
+        targets = (7_120_000, 7_121_000, 7_122_000)
+        ignored = 7_123_000
+        applications: list[asyncio.TimerHandle] = []
+        first_readback: int | None = None
+        apply = fake._apply_slot_write
+        loop = asyncio.get_running_loop()
+
+        def delay_slot_write(slot: int, hz: int) -> None:
+            if hz != ignored:
+                applications.append(loop.call_later(0.125, apply, slot, hz))
+
+        def record_post_write_readback() -> None:
+            nonlocal first_readback
+            if applications and first_readback is None:
+                first_readback = fake.frequency_hz
+
+        monkeypatch.setattr(fake, "_apply_slot_write", delay_slot_write)
+        fake._after_frequency_read = record_post_write_readback
+        try:
+            async with (
+                VirtualClock.on_running_loop() as clock,
+                asyncio.TaskGroup() as tasks,
+            ):
+                commands = []
+                for count, hz in enumerate((*targets, ignored), start=1):
+                    commands.append(
+                        tasks.create_task(
+                            _request(
+                                web, "http", "set_freq", {"freq": hz, "receiver": 0}
+                            )
+                        )
+                    )
+                    await await_until(
+                        lambda count=count: web.command_queue.pending_count == count,
+                        description=f"tuning command {count} queued",
+                    )
+
+                poller.start()
+                await clock.elapse(2)
+                await await_until(
+                    lambda: all(command.done() for command in commands),
+                    description="all tuning responses",
+                )
+        finally:
+            for application in applications:
+                application.cancel()
+
+        assert first_readback == _SLOT_A_HZ
+        for command in commands[:-1]:
+            status, result = command.result()
+            assert status == 200 and result["ok"] is True, result
+        status, result = commands[-1].result()
+        assert status == 500 and result["ok"] is False, result
+        assert result["error"] == "command_failed"
+        assert result["message"] == (
+            f"VFO A took {ignored} Hz but the selected VFO reads {targets[-1]} Hz: "
+            "the VFO selection changed on the radio"
+        )
+        assert _frequency_writes(fake) == [
+            b"\x00" + bcd_encode(hz) for hz in (*targets, ignored)
+        ]
+        assert fake._slot_hz == (targets[-1], _SLOT_B_HZ)
+        state = await _http_state(host, port)
+        assert state["main"]["freqHz"] == targets[-1]
 
 
 @pytest.mark.asyncio

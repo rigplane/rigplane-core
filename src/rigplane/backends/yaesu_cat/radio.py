@@ -45,6 +45,7 @@ from ...radio_state import RadioState
 from ...core.radio_owned_modes import ModeWriteEvidence
 from ...runtime.callable_support import supports_callable
 from ...runtime._connection_state import RadioConnectionState
+from ...runtime.frequency_readback import FrequencyReadback
 from ...runtime.local_tx_work import LocalTxWorkRunner
 from ...runtime.memory_slot_lock import memory_slot_operation
 from ...runtime.managed_tx_fence import TxAbortFence
@@ -2067,18 +2068,20 @@ class YaesuCatRadio:
                 raise
             if after_ack is not None:
                 after_ack()
-            for attempt in range(5):
-                observed = await self._relative_readback(
+            observed = await FrequencyReadback.settle(
+                freq_hz,
+                lambda: self._relative_readback(
                     "frequency", lambda: self.read_freq(receiver)
+                ),
+            )
+            if observed != freq_hz:
+                raise CommandError(
+                    "relative frequency readback did not match the request"
                 )
-                if observed == freq_hz:
-                    await self._require_main_relative_role()
-                    if after_readback is not None:
-                        after_readback()
-                    return observed
-                if attempt < 4:
-                    await asyncio.sleep(0.05)
-            raise CommandError("relative frequency readback did not match the request")
+            await self._require_main_relative_role()
+            if after_readback is not None:
+                after_readback()
+            return freq_hz
 
     # -- Data mode ---------------------------------------------------------
 
