@@ -1910,6 +1910,12 @@ async def test_set_mod_input_failure_does_not_publish_command_overlay() -> None:
 
 @pytest.mark.asyncio
 async def test_websocket_reused_command_ids_are_scoped_per_connection() -> None:
+    # MOR-5757: the newest queued write per receiver wins across clients, so
+    # ws-b's set_freq supersedes ws-a's still-queued write for receiver 0.
+    # The supersede must stay inside ws-a's session scope even though both
+    # connections reused the command id "ws-shared": only ws-a's command ends
+    # ``superseded`` and only ws-a's overlay is expired; ws-b's command stays
+    # pending with its own value.
     radio = SimpleNamespace(connected=True, capabilities=set())
     srv = WebServer(radio, WebConfig())
     handler_a = ControlHandler(
@@ -1953,16 +1959,92 @@ async def test_websocket_reused_command_ids_are_scoped_per_connection() -> None:
         command_id="ws-shared",
     )
 
-    assert len(overlays_a) == 1
-    assert overlays_a[0].value == 14_074_000
+    assert overlays_a == ()
     assert len(overlays_b) == 1
     assert overlays_b[0].value == 14_075_000
+    shared_events = [
+        event
+        for event in srv.command_service.lifecycle_events()
+        if event.command_id == "ws-shared"
+    ]
+    accepted = [event for event in shared_events if event.state == "accepted"]
+    assert [event.details["session_id"] for event in accepted] == ["ws-a", "ws-b"]
+    superseded = [event for event in shared_events if event.state == "superseded"]
+    assert len(superseded) == 1
+    assert superseded[0].source == "websocket"
+    assert superseded[0].details["session_id"] == "ws-a"
+    last_state_by_session = {
+        event.details["session_id"]: event.state
+        for event in shared_events
+        if "session_id" in event.details
+    }
+    assert last_state_by_session == {"ws-a": "superseded", "ws-b": "acknowledged"}
+
+
+@pytest.mark.asyncio
+async def test_websocket_reused_command_ids_stay_pending_across_receivers() -> None:
+    # MOR-5757 companion: per-receiver coalescing never crosses receivers, so
+    # the same reused command id on two sessions writing DIFFERENT receivers
+    # leaves both overlays pending at once.
+    radio = SimpleNamespace(connected=True, capabilities={"dual_rx"})
+    srv = WebServer(radio, WebConfig())
+    handler_a = ControlHandler(
+        SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=AsyncMock()),
+        radio,
+        "9.9.9",
+        "IC-7610",
+        server=srv,
+        session_id="ws-a",
+    )
+    handler_b = ControlHandler(
+        SimpleNamespace(outbound_progress=0, send_text=AsyncMock(), recv=AsyncMock()),
+        radio,
+        "9.9.9",
+        "IC-7610",
+        server=srv,
+        session_id="ws-b",
+    )
+
+    await handler_a._enqueue_command(  # noqa: SLF001
+        "set_freq",
+        {"freq": 14_074_000, "receiver": 0},
+        command_id="ws-shared",
+        source="websocket",
+    )
+    await handler_b._enqueue_command(  # noqa: SLF001
+        "set_freq",
+        {"freq": 7_075_000, "receiver": 1},
+        command_id="ws-shared",
+        source="websocket",
+    )
+
+    overlays_a = srv.command_service.pending_overlays(
+        source="websocket",
+        session_id="ws-a",
+        command_id="ws-shared",
+    )
+    overlays_b = srv.command_service.pending_overlays(
+        source="websocket",
+        session_id="ws-b",
+        command_id="ws-shared",
+    )
+
+    assert len(overlays_a) == 1
+    assert overlays_a[0].value == 14_074_000
+    assert str(overlays_a[0].path) == "receiver.0.freq_mode.freq_hz"
+    assert len(overlays_b) == 1
+    assert overlays_b[0].value == 7_075_000
+    assert str(overlays_b[0].path) == "receiver.1.freq_mode.freq_hz"
     accepted = [
         event
         for event in srv.command_service.lifecycle_events()
         if event.command_id == "ws-shared" and event.state == "accepted"
     ]
     assert [event.details["session_id"] for event in accepted] == ["ws-a", "ws-b"]
+    assert not any(
+        event.command_id == "ws-shared" and event.state == "superseded"
+        for event in srv.command_service.lifecycle_events()
+    )
 
 
 @pytest.mark.asyncio
