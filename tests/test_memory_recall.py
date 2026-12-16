@@ -1597,10 +1597,20 @@ async def _state_client(web: WebServer):
         )
         yield envelopes
     finally:
-        collector.cancel()
-        await asyncio.gather(collector, return_exceptions=True)
+        # Close the socket first: the EOF ends the collector's read wherever
+        # that read is. A bare cancel() parks it forever on Python 3.11 when
+        # the request lands while the collector is between two ``wait_for``
+        # reads (the request is recorded, never thrown in), so ``gather``
+        # never returns (MOR-5759). The cancel stays as the backstop.
         writer.close()
-        await writer.wait_closed()
+        try:
+            await await_until(
+                lambda: collector.done(), description="the collector to finish"
+            )
+        finally:
+            collector.cancel()
+            await asyncio.gather(collector, return_exceptions=True)
+            await writer.wait_closed()
 
 
 async def _delivered(
