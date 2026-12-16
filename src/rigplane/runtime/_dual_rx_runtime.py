@@ -544,45 +544,32 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         radio acknowledged; otherwise the radio is asked: the selected
         frequency (``get_freq``) names the slot holding it, and when both slots
         hold it, writing A and reading the selected frequency back tells (A is
-        restored if it was not the selected one). Frequency writes run one at
-        a time. A newer request for the same selection supersedes verification
-        of an older write, while the latest write must read back as selected.
+        restored if it was not the selected one).
         """
         civ_epoch = self._civ_epoch
         epoch = self._vfo_selection_epoch
-        with self._absolute_frequency_readback.request((civ_epoch, epoch)) as (
-            pending,
-            superseded,
-        ):
-            async with self._absolute_frequency_lock:
-                try:
-                    written = await self._route_and_write_absolute_slot(
-                        freq_hz,
-                        civ_epoch=civ_epoch,
-                        selection_epoch=epoch,
-                        resolved_slot=pending.resolved_slot,
-                        superseded=superseded,
-                    )
-                except BaseException:
-                    pending.resolved_slot = None
-                    self._remember_absolute_slot(
-                        None, civ_epoch=civ_epoch, selection_epoch=epoch
-                    )
-                    raise
-                if written is None:
-                    return
-                slot, verified_ack = written
-                if verified_ack is None:
-                    pending.resolved_slot = slot
-                    return
-                pending.resolved_slot = None
-                self._remember_absolute_slot(
-                    slot,
+        async with self._absolute_frequency_lock:
+            try:
+                written = await self._route_and_write_absolute_slot(
+                    freq_hz,
                     civ_epoch=civ_epoch,
                     selection_epoch=epoch,
-                    frame=verified_ack,
-                    written_hz=None if superseded() else freq_hz,
                 )
+            except BaseException:
+                self._remember_absolute_slot(
+                    None, civ_epoch=civ_epoch, selection_epoch=epoch
+                )
+                raise
+            if written is None:
+                return
+            slot, verified_ack = written
+            self._remember_absolute_slot(
+                slot,
+                civ_epoch=civ_epoch,
+                selection_epoch=epoch,
+                frame=verified_ack,
+                written_hz=freq_hz,
+            )
 
     async def _route_and_write_absolute_slot(
         self,
@@ -590,9 +577,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
         *,
         civ_epoch: int,
         selection_epoch: int,
-        resolved_slot: str | None,
-        superseded: Callable[[], bool],
-    ) -> tuple[str, CivFrame | None] | None:
+    ) -> tuple[str, CivFrame] | None:
         def selection_current() -> bool:
             return self._civ_epoch == civ_epoch and not self._vfo_selection_epoch_moved(
                 selection_epoch
@@ -604,7 +589,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                     "the VFO selection changed during the frequency write"
                 )
 
-        slot = self._absolute_vfo_slot if resolved_slot is None else resolved_slot
+        slot = self._absolute_vfo_slot
         if slot is None:
             selected = await self._read_selected_frequency()
             slot_a = await self._read_absolute_slot_frequency("A")
@@ -655,13 +640,7 @@ class DualRxRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 raise mismatch(observed)
             return observed
 
-        observed = await FrequencyReadback.settle(
-            freq_hz,
-            read_selected,
-            superseded=lambda: selection_current() and superseded(),
-        )
-        if observed is None:
-            return slot, None
+        observed = await FrequencyReadback.settle(freq_hz, read_selected)
         if observed != freq_hz:
             raise mismatch(observed)
         return slot, ack
