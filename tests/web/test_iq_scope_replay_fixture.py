@@ -200,6 +200,116 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
     assert wire == FRAME.read_bytes()
 
 
+PLACEMENT = FIXTURES / "placement-status.json"
+
+
+@pytest.mark.timeout(20)
+async def test_iq_placement_status_documents_are_what_the_real_server_sends() -> (
+    None
+):
+    """MOR-5509: placement statuses through the real control channel.
+
+    One real journey — real WebServer, real /api/v1/ws control channel
+    delivering the state, only the IQ hardware faked — covering an
+    out-of-range frequency, a retune, the frame timeout and the recovery
+    on a fresh frame. The recorded ``sdr`` status documents are the
+    shared replay for SpectrumPanel.component.test.ts (regenerate with
+    RIGPLANE_UPDATE_IQ_SCOPE_REPLAY=1).
+    """
+    provider = FakeIqSource(
+        sample_rate_hz=48_000,
+        block_size=8192,
+        frequency_range=(1_000_000, 60_000_000),
+    )
+    server = make_server(provider, port=0)
+    server.scope_hub
+    source = server._iq_scope_source
+    assert source is not None
+    source._start_worker = False
+    await server.start()
+    documents = {}
+    try:
+        port = server._server.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        async with aiohttp.ClientSession() as client:
+
+            async def next_status(control, predicate, timeout=6.0):
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout
+                while True:
+                    message = await control.receive(
+                        timeout=max(0.1, deadline - loop.time())
+                    )
+                    assert message.type == aiohttp.WSMsgType.TEXT, message
+                    document = json.loads(message.data)
+                    if document.get("type") != "state_update":
+                        continue
+                    envelope = document["data"]
+                    sdr = None
+                    full = envelope.get("data")
+                    if isinstance(full, dict) and full.get("sdr") is not None:
+                        sdr = full["sdr"]
+                    changed = envelope.get("changed")
+                    if isinstance(changed, dict) and changed.get("sdr") is not None:
+                        sdr = changed["sdr"]
+                    for operation in envelope.get("set") or []:
+                        if operation[0] == ["sdr"]:
+                            sdr = operation[1]
+                    if sdr is not None and predicate(sdr):
+                        return sdr
+
+            async with client.ws_connect(f"{url}/api/v1/ws") as control:
+                async with client.ws_connect(f"{url}/api/v1/scope") as scope:
+                    await scope.send_json(_subscribe(12_000))
+                    reply = await scope.receive(timeout=5)
+                    assert reply.type == aiohttp.WSMsgType.TEXT, reply
+                    assert json.loads(reply.data)["type"] == "granted"
+                    # The initial placement parks the LO half the 12 kHz
+                    # span plus the DC clearance below the follow target
+                    # (the VFO plus the 1 kHz configured offset).
+                    assert provider.center_freq_hz == 14_093_799
+
+                    # The VFO leaves the provider's tunable range.
+                    _seed_audio_facts(server, frequency=500_000)
+                    server._update_iq_radio_state()
+                    documents["out_of_range"] = await next_status(
+                        control, lambda sdr: sdr["frequencyInRange"] is False
+                    )
+                    assert documents["out_of_range"]["retuneStatus"] is None
+
+                    # Back in range, far enough that the capture must
+                    # retune: the LO moves behind the new follow target
+                    # and the placement waits for a frame at that centre.
+                    _seed_audio_facts(server, frequency=14_113_000)
+                    server._update_iq_radio_state()
+                    documents["retuning"] = await next_status(
+                        control, lambda sdr: sdr["retuneStatus"] == "retuning"
+                    )
+                    assert provider.center_freq_hz == 14_106_799
+
+                    # No fresh frame at the requested centre: the waiting
+                    # frame turns into the timeout.
+                    documents["timeout"] = await next_status(
+                        control, lambda sdr: sdr["retuneStatus"] == "timeout"
+                    )
+
+                    # A fresh frame at the requested centre recovers.
+                    provider.pump(1)
+                    source.producer.process_pending()
+                    documents["recovery"] = await next_status(
+                        control,
+                        lambda sdr: sdr["retuneStatus"] is None
+                        and sdr["frequencyInRange"] is True,
+                    )
+    finally:
+        await server.stop()
+    assert not provider.is_open and not source.active
+    if os.environ.get("RIGPLANE_UPDATE_IQ_SCOPE_REPLAY") == "1":
+        PLACEMENT.write_text(json.dumps(documents, indent=2, allow_nan=False) + "\n")
+        return
+    assert documents == json.loads(PLACEMENT.read_text())
+
+
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     ("dc_blank_hz", "tone_offset_hz"),

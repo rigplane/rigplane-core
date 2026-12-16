@@ -17,6 +17,10 @@ import { RecordedPath, recordCanvasLayers } from '$lib/renderers/__tests__/canva
  * MOR-5509: IQ capabilities, zoom requests, grants and levels frame share
  * tests/fixtures/scope-iq-replay/zoom-levels.{json,bin}, replayed by
  * tests/web/test_iq_scope_replay_fixture.py::test_iq_zoom_levels_fixture_is_what_the_real_server_sends.
+ * MOR-5509: the SDR placement statuses (out of range, retuning, timeout,
+ * fresh-frame recovery) replay tests/fixtures/scope-iq-replay/placement-status.json,
+ * recorded through the real WebServer and /api/v1/ws control channel by
+ * tests/web/test_iq_scope_replay_fixture.py::test_iq_placement_status_documents_are_what_the_real_server_sends.
  * Malformed grants are parser-rejection cases in scope-wire-v2.test.ts.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
@@ -34,6 +38,7 @@ import { ScopeController, type ScopeSpanControl } from '$lib/runtime/scope-contr
 import type { ScopeStream } from '$lib/runtime/scope-stream';
 import { validateCapabilities } from '$lib/types/capabilities';
 import spanCapabilities from '../../../../../tests/fixtures/scope-span-capabilities.json';
+import sdrPlacementDocuments from '../../../../../tests/fixtures/scope-iq-replay/placement-status.json';
 import { WsChannel } from '$lib/transport/ws-client';
 import { controllerClient } from '$lib/transport/controller-client';
 import PanadapterDisplay from '../../../skins/segmentline/PanadapterDisplay.svelte';
@@ -3751,12 +3756,15 @@ describe('SDR scope source routing (MOR-3158)', () => {
       expect(target.textContent).not.toContain(enUS['core.overlay.scopeDisconnected']);
     });
 
+    // Replay of the recorded placement statuses (see the file header): the
+    // Python journey produced these `sdr` documents through the real control
+    // channel; the panel renders the same overlays from them.
     it.each([
-      [{ frequencyInRange: false, retuneStatus: null }, 'core.overlay.sdrFrequencyOutOfRange'],
-      [{ retuneStatus: 'retuning' }, 'core.overlay.sdrRetuning'],
-      [{ retuneStatus: 'timeout' }, 'core.overlay.sdrRetuneTimeout'],
-    ] as const)('renders the placement overlay for %j', (overrides, key) => {
-      selectSdrSource(sdrLeaf(overrides));
+      ['out_of_range', 'core.overlay.sdrFrequencyOutOfRange'],
+      ['retuning', 'core.overlay.sdrRetuning'],
+      ['timeout', 'core.overlay.sdrRetuneTimeout'],
+    ] as const)('renders the placement overlay for the recorded %s document', (name, key) => {
+      selectSdrSource(structuredClone(sdrPlacementDocuments[name]));
       const target = mountPanel();
       expect(target.querySelector('.spectrum-area .scope-disconnected-overlay[role="status"]')?.textContent)
         .toBe(enUS[key]);
@@ -3778,8 +3786,8 @@ describe('SDR scope source routing (MOR-3158)', () => {
       expect(target.querySelector('.spectrum-area .scope-disconnected-overlay')).toBeNull();
     });
 
-    it('shows no placement overlay for an ordinary streaming state', () => {
-      selectSdrSource(sdrLeaf({ frequencyInRange: true, retuneStatus: null }));
+    it('shows no placement overlay for the recorded recovery document', () => {
+      selectSdrSource(structuredClone(sdrPlacementDocuments.recovery));
       const target = mountPanel();
       const keys = ['core.overlay.sdrFrequencyOutOfRange', 'core.overlay.sdrRetuning',
         'core.overlay.sdrRetuneTimeout'] as const;

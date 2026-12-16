@@ -1,0 +1,58 @@
+{
+  "out_of_range": {
+    "state": "starting",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "frequencyInRange": false,
+    "retuneStatus": null,
+    "engineDegraded": null,
+    "reasonCode": null,
+    "lastError": null
+  },
+  "retuning": {
+    "state": "starting",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "frequencyInRange": true,
+    "retuneStatus": "retuning",
+    "engineDegraded": null,
+    "reasonCode": null,
+    "lastError": null
+  },
+  "timeout": {
+    "state": "starting",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "frequencyInRange": true,
+    "retuneStatus": "timeout",
+    "engineDegraded": null,
+    "reasonCode": null,
+    "lastError": null
+  },
+  "recovery": {
+    "state": "streaming",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "frequencyInRange": true,
+    "retuneStatus": null,
+    "engineDegraded": null,
+    "reasonCode": null,
+    "lastError": null
+  }
+}
