@@ -1698,7 +1698,12 @@ class _IcomSerialRadioBase(CoreRadio):
           FALLBACK instead of matching any other empty-serial candidate.
           A candidate is also rejected when its enumerated vid/pid is
           *known* to differ from ours, closing coincidental cross-vendor
-          serial-string collisions.
+          serial-string collisions. MOR-5664: the matching itself is the
+          shared ``backends/serial_reresolve`` resolver, which additionally
+          narrows several serial-number matches by the captured pyserial
+          ``location`` (a dual-port adapter's interface) and refuses an
+          ambiguous match outright -- the old path is kept and reported
+          instead of adopting a node that may be another radio's.
         - FALLBACK (adapter exposed no usable serial_number): the CI-V
           probe, but skip -- never open -- a candidate whose vid/pid is
           *known* to differ from ours. When our own identity is entirely
