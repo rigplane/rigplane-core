@@ -400,7 +400,55 @@ describe('receiver indicators are structural-receiver addressed (MOR-2299 slice 
   });
 
   it.each([
-    ['1/single', ['MAIN']],
+    ['en-US', 'Not available above 60 MHz'],
+    ['ru-RU', 'Недоступно выше 60 MHz'],
+    ['ja-JP', '60 MHzを超えると使用できません'],
+  ] as const)('carries the profile-declared frequency reason for MAIN ATT in %s (MOR-5710)', (locale, message) => {
+    // FTX-1 at 432 MHz FM: `rigs/ftx1.toml`'s ATT policy declares
+    // `available_when` freq <= 60 MHz with `unavailable_reason` data, served
+    // as `unavailableReason` on the field status. The reason text comes from
+    // DATA through the existing field message path — no coded reason.
+    const previousLocale = getLocale();
+    try {
+      setLocale(locale);
+      const state = indicatorState();
+      const status: FieldStatus = {
+        ...fresh, observed: false, availability: 'unavailable', freshness: 'unknown',
+        unavailableReason: { code: 'aboveFrequency', limitHz: 60_000_000 },
+      };
+      const view = model(indicatorState({
+        fieldStatus: { ...state.fieldStatus, 'main.att': status },
+      }), INDICATOR_CAPS);
+      expect(view.rfFrontEnd?.attenuator).toEqual({
+        availability: { structural: true, operational: false, message },
+        reading: { status: 'unknown' },
+      });
+      // The frequency gap is explained by profile data, never by a coded
+      // reason — and SUB's `receiver-lacks-control` mechanism stays
+      // untouched (pinned by the MOR-2588 tests below).
+      expect(view.disabledReasons.some((r) => r.field === 'rfFrontEnd.attenuator')).toBe(false);
+    } finally {
+      setLocale(previousLocale);
+    }
+  });
+
+  it('keeps the plain message channel when an unavailableReason code is malformed or unknown (MOR-5710)', () => {
+    const state = indicatorState();
+    const status = (unavailableReason: unknown): FieldStatus => ({
+      ...fresh, observed: false, availability: 'unavailable', freshness: 'unknown',
+      message: 'Nearest refusal', unavailableReason: unavailableReason as FieldStatus['unavailableReason'],
+    });
+    const malformed = model(indicatorState({
+      fieldStatus: { ...state.fieldStatus, 'main.att': status('no catalog key') },
+    }), INDICATOR_CAPS);
+    expect(malformed.rfFrontEnd?.attenuator.availability.message).toBe('Nearest refusal');
+    const unknown = model(indicatorState({
+      fieldStatus: { ...state.fieldStatus, 'main.att': status({ code: 'noSuchReason', limitHz: null }) },
+    }), INDICATOR_CAPS);
+    expect(unknown.rfFrontEnd?.attenuator.availability.message).toBe('Nearest refusal');
+  });
+
+  it.each([
     ['1/ab', ['MAIN']],
     ['2/ab_shared', ['MAIN', 'SUB']],
     ['2/main_sub', ['MAIN', 'SUB']],

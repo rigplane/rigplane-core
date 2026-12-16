@@ -27,6 +27,21 @@ RefusalReason = Literal[
     "endpoint_names",
 ]
 
+_ALL_HOSTAPI_REFUSAL_REASONS: frozenset[RefusalReason] = frozenset(
+    {
+        "no_codec",
+        "unavailable",
+        "serial_not_found",
+        "topology_incomplete",
+        "containment_unproven",
+    }
+)
+
+
+def _list_all_hostapis(snapshot: UsbSnapshot, reason: RefusalReason) -> bool:
+    return snapshot.os != "windows" and reason in _ALL_HOSTAPI_REFUSAL_REASONS
+
+
 # Safe to publish alongside RefusalReason. The private evidence can include
 # device instance IDs and raw reader errors.
 PairingCheckFailure = Literal[
@@ -263,8 +278,10 @@ def _candidates(
     nodes: dict[str, UsbNode],
     prefer: str | None = None,
     include_unmatched: bool = False,
+    all_hostapis: bool = False,
 ) -> tuple[AudioCandidate, ...]:
     fallback: tuple[AudioCandidate, ...] = ()
+    all_candidates: list[AudioCandidate] = []
     for api in _hostapis(snapshot, prefer):
         candidates = []
         matched = False
@@ -296,6 +313,9 @@ def _candidates(
                     )
                 )
         if candidates:
+            if all_hostapis:
+                all_candidates.extend(candidates)
+                continue
             result = tuple(
                 sorted(
                     candidates,
@@ -306,6 +326,8 @@ def _candidates(
                 return result
             if not fallback:
                 fallback = result
+    if all_hostapis:
+        return tuple(sorted(all_candidates, key=lambda item: not item.near_radio))
     return fallback
 
 
@@ -320,7 +342,11 @@ def _parent_hub(nodes: dict[str, UsbNode], serial: UsbNode) -> UsbNode | None:
 
 
 def candidates_for_serial_port(
-    snapshot: UsbSnapshot, serial_port: str, *, prefer_hostapi: str | None = None
+    snapshot: UsbSnapshot,
+    serial_port: str,
+    *,
+    prefer_hostapi: str | None = None,
+    identity: UsbAudioIdentity | None = None,
 ) -> tuple[AudioCandidate, ...]:
     """On-demand candidate devices for the radio on *serial_port* (MOR-3883).
 
@@ -340,6 +366,9 @@ def candidates_for_serial_port(
         serial = nodes.get(ports[0].node.casefold())
         if serial is not None:
             hub = _parent_hub(nodes, serial)
+    result = pair(snapshot, serial_port, identity, prefer_hostapi=prefer_hostapi)
+    if isinstance(result, PairRefused) and _list_all_hostapis(snapshot, result.reason):
+        return result.candidates
     return _candidates(
         snapshot,
         hub,
@@ -386,6 +415,7 @@ def pair(
     nodes = {node.id.casefold(): node for node in snapshot.usb}
     hub: UsbNode | None = None
     evidence: list[str] = []
+    serial_refusal: PairRefused | None = None
 
     def refuse(
         reason: RefusalReason, check: PairingCheckFailure | None = None
@@ -397,6 +427,7 @@ def pair(
             wire = "usb_topology_names"
         else:
             wire = "usb_topology_unavailable"
+        all_endpoints = _list_all_hostapis(snapshot, reason)
         return PairRefused(
             reason,
             wire,
@@ -405,7 +436,8 @@ def pair(
                 hub,
                 nodes,
                 prefer_hostapi,
-                include_unmatched=snapshot.os == "windows",
+                include_unmatched=all_endpoints or snapshot.os == "windows",
+                all_hostapis=all_endpoints,
             ),
             (*evidence, "refused:" + reason),
             check,
@@ -471,24 +503,28 @@ def pair(
     }
     if serial_devices != {serial.id.casefold()}:  # rule: S3
         if not identity or not identity.serial_functions:
-            return refuse("serial_ambiguous")
-        declared_counts = Counter(
-            (function.vid, function.pid) for function in identity.serial_functions
-        )
-        observed_counts: Counter[tuple[str, str]] = Counter()
-        for device_id in serial_devices:
-            device = devices.get(device_id)
-            if (
-                device is None
-                or device.parent is None
-                or device.parent.casefold() != hub.id.casefold()
-                or (
-                    observed_counts[(device.vid, device.pid)]
-                    >= declared_counts[(device.vid, device.pid)]
-                )
-            ):
+            if identity and identity.audio_codec:
                 return refuse("serial_ambiguous")
-            observed_counts[(device.vid, device.pid)] += 1
+            # MOR-5708: defer this refusal while testing the audio pair.
+            serial_refusal = refuse("serial_ambiguous")
+        else:
+            declared_counts = Counter(
+                (function.vid, function.pid) for function in identity.serial_functions
+            )
+            observed_counts: Counter[tuple[str, str]] = Counter()
+            for device_id in serial_devices:
+                device = devices.get(device_id)
+                if (
+                    device is None
+                    or device.parent is None
+                    or device.parent.casefold() != hub.id.casefold()
+                    or (
+                        observed_counts[(device.vid, device.pid)]
+                        >= declared_counts[(device.vid, device.pid)]
+                    )
+                ):
+                    return refuse("serial_ambiguous")
+                observed_counts[(device.vid, device.pid)] += 1
     codecs = [
         node
         for key, node in devices.items()
@@ -500,9 +536,11 @@ def pair(
         == {"capture", "render"}
     ]
     if not codecs:
-        return refuse("no_codec", "no_usb_owner_for_both_flows_in_hub")
+        return serial_refusal or refuse(
+            "no_codec", "no_usb_owner_for_both_flows_in_hub"
+        )
     if len(codecs) != 1:
-        return refuse("codec_ambiguous")
+        return serial_refusal or refuse("codec_ambiguous")
     codec = codecs[0]
     evidence.append("codec:" + codec.id)
     if (
@@ -570,5 +608,7 @@ def pair(
                 (*evidence, "hostapi:" + api.name),
             )
     if contested:
-        return refuse("contested", "portaudio_record_has_multiple_owners")
-    return refuse("endpoint_names", "no_unique_same_host_api_pair")
+        return serial_refusal or refuse(
+            "contested", "portaudio_record_has_multiple_owners"
+        )
+    return serial_refusal or refuse("endpoint_names", "no_unique_same_host_api_pair")

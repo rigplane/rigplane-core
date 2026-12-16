@@ -208,6 +208,9 @@ async def test_generated_picker_candidates_reach_audio_start_api(monkeypatch, re
             if refusal == "timeout"
             else "no_unique_same_host_api_pair"
         )
+        if refusal == "timeout":
+            assert failure["detail"]["treeReadCause"] == "native_pending"
+            assert failure["detail"]["treeReadDurationMs"] >= 0
         candidates = failure["candidates"]
         expected = {(1, "capture"), (2, "capture"), (5, "render"), (6, "render")}
         assert {(c["portAudioIndex"], c["direction"]) for c in candidates} == expected
@@ -1166,3 +1169,99 @@ async def test_unknown_device_override_names_itself_and_lists_what_is_left(
     }
     published = json.dumps(failure["detail"])
     assert "USB Audio CODEC" not in published
+
+
+@pytest.mark.parametrize("missing_endpoint", [False, True])
+async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint):
+    from threading import Event
+
+    from rigplane.audio import _usb_raw_windows
+    from rigplane.testing.timing import await_until
+
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
+    read = _usb_raw_windows.read_raw_windows
+    entered = Event()
+    release = Event()
+    pending = False
+
+    def reader(timeout):
+        if pending:
+            entered.set()
+            release.wait(10)
+        return read(timeout)
+
+    monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", reader)
+    radio = Ic7300SerialRadio(
+        device="COM3",
+        profile=get_radio_profile("IC-7300"),
+        audio_codec=AudioCodec.PCM_1CH_16BIT,
+        civ_link=_FakeSerialCivLink(model_id=0x94),
+        _enumerate_serial_ports_fn=lambda: [],
+    )
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writer = None
+    start = {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
+    try:
+        await radio.connect()
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader_ws, writer, _ = await _ws_connect(
+            "127.0.0.1", server.port, "/api/v1/audio"
+        )
+        await _ws_send_text(writer, json.dumps(start))
+        async with asyncio.timeout(5):
+            while True:
+                opcode, payload = await _ws_recv_frame(reader_ws)
+                assert opcode == WS_OP_TEXT
+                message = json.loads(payload)
+                assert message["type"] != "error"
+                if message["type"] == "audio_format":
+                    break
+        driver = radio._serial_audio_driver
+        driver._capture_open_timeout = 0.8
+        await _ws_send_text(
+            writer, json.dumps({"type": "audio_stop", "direction": "rx"})
+        )
+        await await_until(
+            lambda: radio.audio_session.rx_demand == 0 and not driver.rx_running
+        )
+        if missing_endpoint:
+            backend._devices = [d for d in backend._devices if int(d.id) != 1]
+        pending = True
+        await _ws_send_text(writer, json.dumps(start))
+        await await_until(entered.is_set)
+        async with asyncio.timeout(5):
+            while True:
+                opcode, payload = await _ws_recv_frame(reader_ws)
+                assert opcode == WS_OP_TEXT
+                message = json.loads(payload)
+                if message["type"] in {"error", "audio_format"}:
+                    break
+        if missing_endpoint:
+            assert message["type"] == "error"
+            status, _, body = await _http_get("127.0.0.1", server.port, "/api/v1/info")
+            assert status == 200
+            detail = json.loads(body)["audioReceive"]["failure"]["detail"]
+            assert detail["treeSource"] == "last_good"
+            assert detail["treeReadCause"] == "native_pending"
+        else:
+            assert message["type"] == "audio_format"
+            assert not release.is_set()
+            pcm = b"\x01\x00" * 960
+            backend.rx_streams[-1].inject_frame(pcm)
+            opcode, frame = await _ws_recv_frame(reader_ws, timeout=5)
+            assert opcode == WS_OP_BINARY
+            assert frame[:2] == bytes([MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16])
+            assert frame[AUDIO_HEADER_SIZE:] == pcm
+    finally:
+        release.set()
+        try:
+            if writer is not None:
+                await _close_ws(writer)
+        finally:
+            try:
+                await server.stop()
+            finally:
+                await radio.disconnect()

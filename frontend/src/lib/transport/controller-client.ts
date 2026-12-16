@@ -1,5 +1,7 @@
-import { apiFetch } from '../api/api-fetch';
+import { apiFetch, rawApiFetch } from '../api/api-fetch';
+import { getAuthHeaders } from '../auth';
 import { CONTROLLER_TOAST_CODES } from '../controller-toast-codes';
+import { decodeControllerStatus } from '../types/protocol';
 
 export { CONTROLLER_TOAST_CODES };
 
@@ -26,7 +28,20 @@ type Code = keyof typeof messages;
 
 export class ControllerClientError extends Error {
   constructor(readonly code: Code) { super(messages[code]); }
+
+  static async fromResponse(response: Response): Promise<ControllerClientError | null> {
+    if (response.status !== 403) return null;
+    const value: unknown = await response.clone().json().catch(() => null);
+    return record(value) && typeof value.error === 'string' && Object.hasOwn(messages, value.error)
+      ? new ControllerClientError(value.error as Code) : null;
+  }
 }
+
+type RefusalReporter = (error: ControllerClientError | null) => void;
+type Recovery = {
+  phase: 'pending' | 'retry' | 'reported'; report: RefusalReporter;
+  pending: Promise<boolean>; failure?: ControllerClientError | null;
+};
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -46,8 +61,12 @@ export class ControllerClient {
   private lastAck = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
   private losses = new Set<() => void>();
+  private reauths = new Set<() => void>();
   private changes = new Set<() => void>();
   private children = new Set<{ resolve: () => void; reject: (error: Error) => void }>();
+  private recoveries = new Map<object, Recovery>();
+  private recoveryClaim: { epoch: number; promise: Promise<void> } | null = null;
+  private refusals = new Set<RefusalReporter>();
 
   constructor(private readonly clock = () => performance.now()) {}
 
@@ -92,8 +111,125 @@ export class ControllerClient {
     this.losses.add(callback); return () => { this.losses.delete(callback); };
   }
 
+  /** Reattach channels after a claim, without the loss notification. */
+  onReauth(callback: () => void): () => void {
+    this.reauths.add(callback); return () => { this.reauths.delete(callback); };
+  }
+
   onChange(callback: () => void): () => void {
     this.changes.add(callback); return () => { this.changes.delete(callback); };
+  }
+
+  onRefusal(callback: RefusalReporter): () => void {
+    this.refusals.add(callback);
+    return () => { this.refusals.delete(callback); };
+  }
+
+  attached(owner: object): void { this.recoveries.delete(owner); }
+
+  /** The owner survives media-resource retirement; only attachment or an operator reset ends it. */
+  recover(owner: object, epoch: number, report: RefusalReporter,
+    invalid = false, signal?: AbortSignal, waitForPrimary = true): Promise<boolean> {
+    const previous = this.recoveries.get(owner);
+    if (previous) {
+      if (previous.phase === 'pending') return previous.pending;
+      if (previous.phase === 'retry') {
+        previous.phase = 'reported';
+        try { previous.report(null); } catch { /* isolate subscribers */ }
+        if (!waitForPrimary) {
+          for (const child of this.children) child.reject(new ControllerClientError('controller_invalid'));
+          this.children.clear();
+        }
+      }
+      return Promise.resolve(false);
+    }
+    if (!this.session && !this.recoveryClaim) return Promise.resolve(false);
+    const recovery: Recovery = { phase: 'pending', report, pending: Promise.resolve(false) };
+    this.recoveries.set(owner, recovery);
+    const current = () => this.recoveries.get(owner) === recovery;
+    recovery.pending = (async () => {
+      try {
+        if (!invalid && epoch === this.epoch) {
+          // A browser hides the upgrade response. A read-only HTTP gate distinguishes
+          // an expired session from a transient media failure without dropping its grant.
+          const probe = await rawApiFetch(this.remote ? '/api/v1/controller' : '/api/v1/managed-transmit', {
+            headers: { ...getAuthHeaders(), ...this.headers() }, signal, redirect: 'error',
+          }).catch(() => null);
+          const error = probe === null ? null : await ControllerClientError.fromResponse(probe);
+          const status = this.remote && probe?.ok
+            ? decodeControllerStatus(await probe.clone().json().catch(() => null)) : null;
+          const unknownSession = this.remote && (status === null || status.mode !== 'remote'
+            || status.state !== 'held' || status.generation !== this.#grant?.generation);
+          if (error?.code !== 'controller_invalid' && !unknownSession
+            && epoch === this.epoch && this.recoveryClaim?.epoch !== epoch) {
+            if (current()) this.recoveries.delete(owner);
+            return true;
+          }
+        }
+        if (!current() || signal?.aborted) return false;
+        if (this.recoveryClaim?.epoch === epoch) await this.recoveryClaim.promise;
+        else if (epoch === this.epoch) {
+          const promise = this.reacquire(signal);
+          this.recoveryClaim = { epoch, promise };
+          await promise;
+        }
+        if (!current() || signal?.aborted) return false;
+        if (waitForPrimary) await this.waitForPrimary();
+        recovery.phase = 'retry';
+        return current() && !signal?.aborted;
+      } catch (error) {
+        if (current() && !signal?.aborted && recovery.phase !== 'reported') {
+          recovery.phase = 'reported';
+          recovery.failure = error instanceof ControllerClientError ? error : null;
+          try { recovery.report(recovery.failure); } catch { /* isolate subscribers */ }
+          for (const child of this.children) child.reject(recovery.failure ?? new ControllerClientError('controller_invalid'));
+          this.children.clear();
+        }
+        return false;
+      }
+    })();
+    return recovery.pending;
+  }
+
+  async request(path: string, init?: RequestInit): Promise<Response> {
+    if (!this.session) return rawApiFetch(path, init);
+    const epoch = this.epoch;
+    const send = () => {
+      const headers: Record<string, string> = {};
+      new Headers(init?.headers).forEach((value, name) => { headers[name] = value; });
+      if (this.session) {
+        delete headers['x-rigplane-controller'];
+      }
+      return rawApiFetch(path, { ...init, headers: { ...headers, ...this.headers() } });
+    };
+    const response = await send();
+    const error = await ControllerClientError.fromResponse(response);
+    if (error?.code !== 'controller_invalid') return response;
+    if ((init?.method ?? 'GET').toUpperCase() !== 'GET') throw error;
+    if (init?.signal?.aborted) return response;
+    const owner = {};
+    const report: RefusalReporter = (failure) => {
+      for (const callback of [...this.refusals]) { try { callback(failure); } catch { /* isolate subscribers */ } }
+    };
+    try {
+      if (!await this.recover(owner, epoch, report, true, init?.signal ?? undefined)) {
+        init?.signal?.throwIfAborted();
+        throw this.recoveries.get(owner)?.failure ?? new ControllerClientError('controller_invalid');
+      }
+      let retry: Response;
+      try { retry = await send(); } catch (error) {
+        if (!init?.signal?.aborted) report(null);
+        throw error;
+      }
+      const final = await ControllerClientError.fromResponse(retry);
+      if (!retry.ok) {
+        report(final);
+        throw final ?? new ControllerClientError('controller_not_ready');
+      }
+      return retry;
+    } finally {
+      this.attached(owner);
+    }
   }
 
   private changed(): void {
@@ -152,6 +288,11 @@ export class ControllerClient {
       }
       if (granted !== null && granted.status === 201 && this.adopt(granted.value)) {
         this._localSessions = true;
+      } else if (this._localSessions) {
+        const value = granted?.value;
+        const code = record(value) && typeof value.error === 'string' && Object.hasOwn(messages, value.error)
+          ? value.error as Code : 'controller_not_ready';
+        throw new ControllerClientError(code);
       }
       this.prepared = true;
       this.changed();
@@ -225,7 +366,7 @@ export class ControllerClient {
     return true;
   }
 
-  private invalidate(): void {
+  private invalidate(preserveWaiters = false): void {
     this._epoch += 1;
     this.#grant = null;
     this.prepared = false;
@@ -233,8 +374,10 @@ export class ControllerClient {
     this.sender = null;
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
-    for (const child of this.children) child.reject(new ControllerClientError('controller_lost'));
-    this.children.clear();
+    if (!preserveWaiters) {
+      for (const child of this.children) child.reject(new ControllerClientError('controller_lost'));
+      this.children.clear();
+    }
     this.changed();
   }
 
@@ -245,7 +388,23 @@ export class ControllerClient {
     for (const callback of [...this.losses]) { try { callback(); } catch { /* isolate subscribers */ } }
   }
 
+  /** Claim through prepare(), then retire the old channels and reattach. */
+  reacquire(signal?: AbortSignal): Promise<void> {
+    if (this.pending !== null) return this.pending;
+    if (this.#grant === null) return this.prepare(signal);
+    this.invalidate(true);
+    const claim = this.prepare(signal);
+    const reattach = () => {
+      for (const callback of [...this.reauths]) { try { callback(); } catch { /* isolate subscribers */ } }
+    };
+    // A failed claim also retires the old channels; no new grant means no reattach.
+    void claim.then(reattach, reattach);
+    return claim;
+  }
+
   async release(): Promise<void> {
+    this.recoveries.clear();
+    this.recoveryClaim = null;
     const grant = this.#grant;
     this.reportedLoss = true;
     this.invalidate();

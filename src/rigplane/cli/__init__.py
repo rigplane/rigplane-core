@@ -4745,7 +4745,15 @@ def _print_startup_banner(
     host = getattr(radio, "_host", None) or getattr(radio, "host", None)
     if not host:
         transport = getattr(radio, "_transport", None)
-        host = getattr(transport, "_device", None) or "?"
+        from rigplane.backends.rigctld_client.transport import RigctldTransport
+
+        if isinstance(transport, RigctldTransport):
+            address = transport.host
+            if ":" in address and not address.startswith("["):
+                address = f"[{address}]"
+            host = f"{address}:{transport.port}"
+        else:
+            host = getattr(transport, "_device", None) or "?"
 
     lines = [
         f"--- rigplane v{__version__} ---",

@@ -349,18 +349,44 @@ export class ScopeController {
       const generation = ++this._channelGeneration;
       const current = () => this._channelGeneration === generation && this._detachChannel !== null;
       let attachFailureNotified = false;
-      let unsubscribeState = () => {}, unsubscribeSession = () => {}, unsubscribeBinary = () => {}, unsubscribeMessage = () => {};
+      let unsubscribeState = () => {}, unsubscribeSession = () => {}, unsubscribeBinary = () => {}, unsubscribeMessage = () => {}, unsubscribeRefusal = () => {};
       this._detachChannel = () => {
+        try { unsubscribeRefusal(); } finally {
         try { unsubscribeState(); } finally {
           try { unsubscribeSession(); } finally { try { unsubscribeBinary(); } finally { unsubscribeMessage(); } }
         }
+        }
       };
       try {
+      unsubscribeRefusal = typeof channel.onKeyedRefusal === 'function'
+        ? channel.onKeyedRefusal((reason) => {
+          // MOR-5728: the channel's re-auth policy reports the FINAL refusal
+          // once per episode — after the one re-claim and the one retry both
+          // failed. `reason` is the station's closed refusal code when the
+          // re-claim carried one.
+          this._notify?.(
+            'error',
+            reason === null
+              ? 'Spectrum was refused by the station: no reason given. Reconnect.'
+              : `Spectrum was refused by the station: ${reason}. Reconnect.`,
+            reason === null ? 'scopeRefusedNoReason' : 'scopeRefusedByStation',
+            ...(reason === null ? [] : [{ reason }]),
+          );
+        })
+        : () => {};
       unsubscribeState = channel.onStateChange((state, outcome) => {
         if (!current()) return;
         if (state === 'connected') {
           attachFailureNotified = false;
-        } else if (outcome === 'pre-open-close' && !attachFailureNotified) {
+        } else if (outcome === 'pre-open-close' && !attachFailureNotified
+          && !channel.keyedRefusalOwned && channel.everOpened) {
+          // MOR-5728: a keyed refusal is owned by the channel's re-auth
+          // policy (re-claim once, retry once, then ONE message below via
+          // onKeyedRefusal) — never the generic notice on the first 403.
+          // A keyless failure before the channel ever connected is page-load
+          // legion (the spectrum opens before the key exists) and stays
+          // quiet too; the control channel's state drives the global
+          // reconnecting UI meanwhile.
           attachFailureNotified = true;
           this._notify?.(
             'error',
@@ -547,5 +573,5 @@ export class ScopeController {
 export const scopeController = new ScopeController(
   undefined,
   undefined,
-  (level, message, code) => emitLocalNotification(level, message, code),
+  (level, message, code, params) => emitLocalNotification(level, message, code, params),
 );

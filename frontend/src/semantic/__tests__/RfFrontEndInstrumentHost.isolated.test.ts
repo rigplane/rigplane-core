@@ -1,3 +1,8 @@
+// MOR-5710 producer replay:
+// tests/web/test_state_wire_goldens.py::test_ftx1_att_http_replay_publishes_reason_and_recovery
+// validates attAboveLimit/attRecovered against the real WebServer HTTP handler
+// with the shipped FTX-1 profile and fake CAT radio. The replies below pass
+// through the real ws-client, stores, adapter and rendered ATT instrument.
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
@@ -7,9 +12,13 @@ import type { Capabilities, VfoScheme } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
 import { getRfSqlControlFeedback } from '$lib/runtime/adapters/panel-adapters';
-import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
+import { getRadioState, resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
 import { clearCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
-import { t } from '$lib/i18n';
+import { getLocale, setLocale, t } from '$lib/i18n';
+import { fetchCapabilities } from '$lib/transport/http-client';
+import { connect, disconnect } from '$lib/transport/ws-client';
+import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
+import wireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 
 const activation = vi.hoisted(() => ({ selected: undefined as unknown }));
 const captures = vi.hoisted(() => ({
@@ -847,6 +856,109 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
     expect(rule, 'the rule block exists').not.toBe('');
     expect(rule).toMatch(/display:\s*inline-block/);
     expect(rule).toMatch(/min-width:\s*4ch/);
+  });
+
+  /**
+   * MOR-5710: the disabled-reason note must read as one clear line. On
+   * origin/main the `<p>` auto-placed into `.rf-front-end-row`'s 34px label
+   * column and wrapped one syllable per line ("Not / avail / able / …").
+   * jsdom cannot lay out, so this pins the STRUCTURAL contract that puts the
+   * note on its own full-width row: it is a DIRECT child of the panel-wide
+   * `.rf-front-end-row` grid — not nested inside the 34px label column, the
+   * choices column or the ATT control fieldset — and it carries the class
+   * the spanning CSS rule hooks onto. A column box claiming the note, or
+   * the class going missing, makes this red.
+   */
+  it('renders the reason note as a direct child of the full panel row (MOR-5710)', () => {
+    const view: RadioViewModel = {
+      ...finiteBase(),
+      disabledReasons: [
+        { field: 'rfFrontEnd.attenuator', code: 'receiver-lacks-control' },
+      ] as DisabledReason[],
+    };
+    const r = renderFinite(view);
+    const note = r.el('attenuator-mutex-reason');
+    expect(note).not.toBeNull();
+    expect(note!.tagName).toBe('P');
+    // The spanning rule's hook — on origin/main the note carried no class.
+    expect(note!.classList.contains('rf-front-end-reason')).toBe(true);
+    expect(note!.textContent).toBe('Not available on this receiver');
+    // Its row is the panel-wide grid: the note hangs directly off the row,
+    // after the label and the choices column, so no column's box owns it.
+    const row = note!.closest('.rf-front-end-row')!;
+    expect(row).not.toBeNull();
+    expect(note!.parentElement).toBe(row);
+    expect(note!.closest('.rf-front-end-row-label')).toBeNull();
+    expect(note!.closest('.rf-front-end-choices')).toBeNull();
+    expect(note!.closest('.rf-front-end-att-control')).toBeNull();
+    expect(row.querySelectorAll('.rf-front-end-reason')).toHaveLength(1);
+    expect(row.lastElementChild).toBe(note);
+  });
+
+  /**
+   * MOR-5710 (reasons): a field greyed by an `available_when` PROFILE
+   * condition (FTX-1 ATT above 60 MHz) shows the profile-supplied message
+   * in the same visible note a coded reason uses — no coded
+   * `DisabledReason` involved.
+   */
+  it('shows the profile-supplied availability message under a greyed control (MOR-5710)', () => {
+    const view = rfAvailability(finiteBase(), 'attenuator', {
+      structural: true, operational: false, message: 'Not available above 60 MHz',
+    });
+    const r = renderFinite(view);
+    const note = r.el('attenuator-mutex-reason');
+    expect(note?.textContent).toBe('Not available above 60 MHz');
+    // The same described-by channel a coded reason uses names the note.
+    expect(r.el('attenuator')!.getAttribute('aria-describedby')).toContain(note!.id);
+  });
+
+  it('replays FTX-1 HTTP replies through the real client into the ATT explanation and recovery (MOR-5710)', async () => {
+    const { micGainCapabilities, attAboveLimit, attRecovered } = wireGoldens['FTX-1'];
+    const previousLocale = getLocale();
+    resetRadioState();
+    clearCapabilities();
+    instances.length = 0;
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(micGainCapabilities))));
+    try {
+      setLocale('en-US');
+      const caps = await fetchCapabilities();
+      expect(setCapabilities(caps)).toBe(true);
+      connect('ws://test/api/v1/ws');
+      const socket = instances[0];
+      socket.simulateOpen();
+      const replay = (data: unknown) => {
+        socket.simulateMessage(JSON.stringify({ type: 'state_update', data }));
+        flushSync();
+        const state = getRadioState();
+        expect(state?.active).toBe('MAIN');
+        return toRadioViewModel(state, caps)!;
+      };
+      const r = renderFinite(replay(attAboveLimit));
+      expect(getRadioState()?.main.freqHz).toBe(432_000_000);
+      const choices = () => r.el('attenuator')!.querySelectorAll<HTMLButtonElement>('button');
+      expect(choices().length).toBeGreaterThan(0);
+      expect([...choices()].every(button => button.disabled)).toBe(true);
+      const note = r.el('attenuator-mutex-reason');
+      expect(note?.textContent).toBe('Not available above 60 MHz');
+      expect(note?.classList.contains('rf-front-end-reason')).toBe(true);
+      expect(r.el('attenuator')!.getAttribute('aria-describedby')).toContain(note!.id);
+
+      r.props.view = replay(attRecovered);
+      flushSync();
+      expect(getRadioState()?.main.freqHz).toBe(14_074_000);
+      expect(choices().length).toBeGreaterThan(0);
+      expect([...choices()].every(button => !button.disabled)).toBe(true);
+      expect(r.el('attenuator-mutex-reason')).toBeNull();
+      expect(r.el('attenuator')!.hasAttribute('aria-describedby')).toBe(false);
+      expect(target.textContent).not.toContain('Not available above 60 MHz');
+    } finally {
+      disconnect();
+      resetRadioState();
+      clearCapabilities();
+      setLocale(previousLocale);
+      vi.unstubAllGlobals();
+    }
   });
 
   it.each(['preamp', 'attenuator'] as const)(

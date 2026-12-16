@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 import logging
 import platform
 import subprocess
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from rigplane.audio._windows_devnode import DevNodeRecord, present_devnode_records
 
 logger = logging.getLogger(__name__)
+_fallback_started: ContextVar[Callable[[], None] | None] = ContextVar(
+    "usb_windows_fallback_started", default=None
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +63,10 @@ def read_raw_windows(timeout_s: float) -> RawWindows:
         logger.warning(
             "usb-capture: cfgmgr32 failed; falling back to PowerShell: %s", exc
         )
+
+    notify = _fallback_started.get()
+    if notify is not None:
+        notify()
 
     script = (
         "$ErrorActionPreference = 'Stop'; "

@@ -87,6 +87,32 @@ describe('field-status parent/child resolution', () => {
     expect(isFieldAvailable(state, 'scopeControls.span')).toBe(true);
   });
 
+  // MOR-5710: a profile-declared `unavailableReason` renders through the
+  // SAME message channel, localized, with its Hz parameter in the operator's
+  // unit; a malformed code never tunnels raw text into the UI.
+  it.each([
+    [{ code: 'aboveFrequency', limitHz: 60_000_000 }, 'Not available above 60 MHz'],
+    [{ code: 'aboveFrequency', limitHz: 7_300_000 }, 'Not available above 7.3 MHz'],
+    [{ code: 'aboveFrequency', limitHz: 600 }, 'Not available above 600 Hz'],
+    [{ code: 'aboveFrequency', limitHz: null }, 'Not available above '],
+  ] as const)('renders the profile-declared reason %o as "%s"', (unavailableReason, message) => {
+    const state = stateWith({
+      'main.att': { availability: 'unavailable', freshness: 'unknown', observed: false, unavailableReason },
+    });
+    expect(getFieldAvailabilityMessage(state, 'main.att')).toBe(message);
+  });
+
+  it('falls back to the plain message for a malformed reason code', () => {
+    const state = stateWith({
+      'main.att': {
+        availability: 'unavailable', freshness: 'unknown', observed: false,
+        message: 'Nearest refusal',
+        unavailableReason: { code: 'no catalog key', limitHz: null },
+      },
+    });
+    expect(getFieldAvailabilityMessage(state, 'main.att')).toBe('Nearest refusal');
+  });
+
   // MOR-2425/T201: the backend now distinguishes `unavailable` (declared,
   // absent in this state) and `undeclared` (not declared for this radio)
   // from `missing`. Neither is a reading, so neither may pass as available.

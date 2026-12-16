@@ -91,6 +91,7 @@ from ..core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from ..core.radio_transport import control_transport_of
+from ..core.state_acquisition_policy import UnavailableReason
 from ..diagnostics.redaction import redact_credentials, redact_tokens
 from ..core.state_store import StateSnapshot, StateStore
 from ..core.transport import IcomTransport
@@ -238,6 +239,7 @@ from ..ws import WS_KEEPALIVE_INTERVAL, WebSocketConnection  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    ProviderAcquisitionProfileCapable,
     RadioIdentity,
     StateStoreCapable,
     radio_audio_ready,
@@ -294,6 +296,7 @@ class _PublicStatePayloadFromSnapshotFn(Protocol):
         declared: Collection[FieldPath] | None = None,
         read_refusals: Mapping[FieldPath, str] | None = None,
         mode_blocked_fields: Mapping[FieldPath, str | None] | None = None,
+        unavailable_reasons: Mapping[FieldPath, UnavailableReason] | None = None,
         updated_at: str | None = None,
         scope_clients: int = 0,
         control_clients: int = 0,
@@ -1772,17 +1775,22 @@ class WebServer:
         radio = self._radio
         if radio is None:
             return
-        try:
-            profile = self._get_profile()
-        except Exception:
-            logger.debug("state acquisition: failed to resolve profile", exc_info=True)
-            return
-        # MOR-5463: the declaration for this connection's transport.
-        acquisition_profile = (
-            acquisition_profile_for_transport(profile, control_transport_of(radio))
-            if isinstance(profile, RadioProfile)
-            else getattr(profile, "state_acquisition", None)
-        )
+        if isinstance(radio, ProviderAcquisitionProfileCapable):
+            acquisition_profile = radio.provider_acquisition_profile()
+        else:
+            try:
+                profile = self._get_profile()
+            except Exception:
+                logger.debug(
+                    "state acquisition: failed to resolve profile", exc_info=True
+                )
+                return
+            # MOR-5463: the declaration for this connection's transport.
+            acquisition_profile = (
+                acquisition_profile_for_transport(profile, control_transport_of(radio))
+                if isinstance(profile, RadioProfile)
+                else getattr(profile, "state_acquisition", None)
+            )
         if acquisition_profile is None:
             return
         scheduler = AcquisitionScheduler(
@@ -2687,9 +2695,13 @@ class WebServer:
         availability: Mapping[FieldPath, bool | None] | None = None
         declared: Collection[FieldPath] | None = None
         mode_blocked_fields: dict[FieldPath, str | None] = {}
+        unavailable_reasons: dict[FieldPath, UnavailableReason] = {}
         if acquisition is not None:
             availability, declared = snapshot_field_status_inputs(
-                acquisition, snapshot, mode_blocked_fields=mode_blocked_fields
+                acquisition,
+                snapshot,
+                mode_blocked_fields=mode_blocked_fields,
+                unavailable_reasons=unavailable_reasons,
             )
         payload = _build_public_state_payload_from_snapshot_impl(
             snapshot,
@@ -2699,6 +2711,7 @@ class WebServer:
             declared=declared,
             read_refusals=self._declared_read_refusals(),
             mode_blocked_fields=mode_blocked_fields,
+            unavailable_reasons=unavailable_reasons,
             updated_at=updated_at,
             scope_clients=len(self._scope_handlers),
             control_clients=len(self._control_event_queues),
@@ -8678,6 +8691,11 @@ class WebServer:
             params = ClientChannelParams.from_ws(query, protocols, path)
             ticket = self._resolve_client_ticket(params, kind)
         except ControllerError as exc:
+            # MOR-5728: a refused upgrade is invisible to the page script (a
+            # browser WebSocket reports only an anonymous 1006 close), so the
+            # station log — which the support report bundles — is the one
+            # place the refusal and its closed code survive.
+            self._log_refused_request(f"websocket upgrade ({exc.code})", path, headers)
             await self._send_json(writer, exc.status, "Forbidden", {"error": exc.code})
             return
         selected_protocol = protocols[0] if protocols else ""

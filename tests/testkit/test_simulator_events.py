@@ -31,6 +31,8 @@ from rigplane_testkit.icom import simulator
 from _perf_helpers import fast_connect
 
 _WATCHDOG_TIMEOUT_S = 1.5
+# Keep the final disconnect phase clear of the simulator's hold timeout.
+_FINAL_PHASE_HOLD_S = 3600.0
 
 
 @pytest.fixture
@@ -488,6 +490,11 @@ async def test_failed_attempt_inside_loop_connect_keeps_the_loop(
                     assert radio.connected
                     assert server.session_held is True
                     assert radio._token == server.token
+                # From here only the client may end this session. The 2.0 s hold exists for
+                # the take-over above; leaving it armed lets a slow runner end the session
+                # as a hold expiry before disconnect()'s token-remove arrives.
+                server.keepalive_hold_s = _FINAL_PHASE_HOLD_S
+                server._arm_keepalive()
                 await radio.disconnect()
                 # The token-remove is a datagram: wait for the simulator to
                 # handle it rather than assuming next-iteration delivery.

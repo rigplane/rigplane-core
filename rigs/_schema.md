@@ -101,8 +101,9 @@ additional serial device under a nested hub still refuses with
 
 An omitted `[usb]` gives `usb_identity = None`. Omitted or empty lists default
 to empty (an empty set for `audio_codec`, an empty tuple for `serial_functions`):
-no codec filter for `audio_codec`, and the strict single-serial
-rule for `serial_functions`. Either list may be supplied alone.
+no codec filter for `audio_codec`. When both lists are empty, multiple serial
+owners can pair only if the shared rule finds a unique codec pair; otherwise it
+retains the serial ambiguity refusal (MOR-5708). Either list may be supplied alone.
 `RigConfig.to_profile` copies the identity to `RadioProfile`.
 See `docs/internals/usb-audio-pairing.md` for the complete rule.
 
@@ -208,8 +209,9 @@ Optional per-field policy overrides. Supported keys are `cadence_seconds`,
 `freshness_ttl_seconds`, `reconciliation_priority`, `external_cat_pause`,
 `adaptive_decay`, `adaptive_decay_idle_multiplier`,
 `adaptive_decay_max_cadence_seconds`, `meter_coalescing_window_seconds`,
-`tx_only`, `available_when`, and `reason` (the set the loader accepts is
-`_ACQUISITION_POLICY_KEYS` in `rig_loader.py`; anything else is rejected).
+`tx_only`, `available_when`, `unavailable_reason`, and `reason` (the set the
+loader accepts is `_ACQUISITION_POLICY_KEYS` in `rig_loader.py`; anything
+else is rejected).
 Field-specific `meter_coalescing_window_seconds` is valid only for meter paths.
 
 `reason` is a string that says why the entry exists. The loader rejects a
@@ -246,6 +248,25 @@ error naming the policy path and the clause
 available_when = [
     { field = "receiver.main.active.freq_mode.mode", not_in = ["FM", "FM-N", "DATA-FM", "DATA-FM-N"] },
 ]
+```
+
+`unavailable_reason` is an optional table that says WHY the field is gone
+when its `available_when` clauses read false — the text a disabled control
+shows instead of staying silent. It is valid only together with a non-empty
+`available_when` and carries a `code` (a catalog token the frontend resolves
+under `core.disabledReason.*`, e.g. `aboveFrequency`) plus an optional
+`limit_hz` integer parameter the catalog entry renders (e.g. "60 MHz"). The
+server serves it on the field's status entry as
+`unavailableReason = { code, limitHz }` while the clauses read false
+(`rig_loader.py: _parse_unavailable_reason`,
+`web/runtime_helpers.py: build_public_state_payload_from_snapshot`).
+
+```toml
+[state_acquisition.field_policies."receiver.main.operator_controls.att"]
+available_when = [
+    { field = "receiver.main.active.freq_mode.freq_hz", max = 60000000 },
+]
+unavailable_reason = { code = "aboveFrequency", limit_hz = 60000000 }
 ```
 
 An omitted key inherits the profile-level default rather than clearing it, so

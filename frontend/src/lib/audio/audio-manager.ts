@@ -13,6 +13,7 @@ import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec }
 import { SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
 import { setAudioConnected } from '../stores/connection.svelte';
 import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
+import { ControllerClientError } from '../transport/controller-client';
 import { authenticatedWsUrl } from '../transport/ws-url';
 import type { ControllerRole } from '../transport/message-transport';
 import type { MessageTransport } from '../transport/message-transport';
@@ -127,6 +128,7 @@ const SUPPORT_REPORT: RxFailureAdvice = {
   text: 'Radio audio could not start. If it repeats, send a support report from the station.',
   code: 'rxAudioStartFailedOther',
 };
+
 // The server names the holding program by its executable FILE name only. Show
 // it only when it still looks like one (no path, no control characters, short).
 const HOLDER_PROGRAM_NAME = /^[^\\/\u0000-\u001f\u007f]{1,64}$/;
@@ -170,6 +172,8 @@ export interface AudioControllerBinding {
   /** The controller session's role — the attach's `role` (an auxiliary
    *  client attaches as auxiliary; an attach without one is refused). */
   role(): ControllerRole;
+  recover?(owner: object, epoch: number, report: (error: ControllerClientError | null) => void): Promise<boolean>;
+  attached?(owner: object): void;
 }
 
 /** Stable per-page-context token so the server can coalesce this audio
@@ -272,6 +276,8 @@ class AudioManager {
   private _lastStatsScheduledFrames: number | null = null;
   private _rxSilentWhileFed = false;
   private _attachFailureNotified = false;
+  /** True once any socket of this manager reached 'open' — page-load failures stay quiet. */
+  private _everOpened = false;
   private controller: AudioControllerBinding | null = null;
   private txControllerEpoch = 0;
   // MOR-4591: true from a PTT press until stopTx (or a failed start).
@@ -401,6 +407,7 @@ class AudioManager {
     // cleanup passes { automatic: true } and preserves the latch; it never
     // sets one.
     if (!options?.automatic) {
+      this.controller?.attached?.(this);
       setRxError(false);
       this.rxStartGeneration += 1;
     }
@@ -589,7 +596,10 @@ class AudioManager {
     // cleanup (ManagedTxController forceOff after _failTxAudio) passes
     // { automatic: true } so the latch survives the de-key instead of the UI
     // falsely returning to neutral/green.
-    if (!options?.automatic) setTxError(false);
+    if (!options?.automatic) {
+      this.controller?.attached?.(this);
+      setTxError(false);
+    }
     const admission = this.txAdmission;
     this.txAdmission = null;
     admission?.resolve('TX MIC: capture start cancelled');
@@ -648,13 +658,44 @@ class AudioManager {
 
   // ── WS lifecycle ──
 
+  private async _reauthAndRetry(epoch: number): Promise<void> {
+    await this.controller?.recover?.(this, epoch, (error) => {
+      this._notifyKeyedRefusal(error instanceof ControllerClientError ? error.code : null);
+    });
+    if ((!this._rxEnabled && !this._txEnabled) || this.ws !== null || this.reconnectTimer !== null) return;
+    const delay = this.backoff;
+    this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+
+  /** MOR-5728: the one-shot final refusal message, once per episode. */
+  private _notifyKeyedRefusal(reason: string | null): void {
+    console.warn(`[audio-ws] station refused the audio channel: ${reason ?? 'no reason given'}`);
+    if (reason !== null) {
+      this._operatorNotifier?.(
+        'error',
+        `Audio was refused by the station: ${reason}. Reconnect.`,
+        'audioRefusedByStation',
+        { reason },
+      );
+    } else {
+      this._operatorNotifier?.(
+        'error',
+        'Audio was refused by the station: no reason given. Reconnect.',
+        'audioRefusedNoReason',
+      );
+    }
+  }
+
   private connect(): void {
     if (this.controller?.remote() && !this.controller.ready()) return;
     if (this.controller && !this.controller.remote() && !this.controller.ready()) {
       // MOR-3535: a local session is being re-acquired — defer the socket
       // while the re-acquire is in flight so it never races the fresh key
-      // sessionless; if the re-acquire itself fails, the client falls back
-      // to sessionless like an old Core.
+      // sessionless.
       if (canReconnectChannel() && this.reconnectTimer === null) {
         const delay = this.backoff;
         this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
@@ -687,6 +728,10 @@ class AudioManager {
         && (this.ws !== ws || this.controller?.current(epoch) !== true || ws.attachedProtocol !== protocols[0])) { ws.close(); return; }
       opened = true;
       this._attachFailureNotified = false;
+      // MOR-5728: a genuine open ends the keyed-refusal episode (and arms the
+      // page-load-quiet gate for the generic attach-failure notice).
+      this._everOpened = true;
+      this.controller?.attached?.(this);
       this.backoff = BACKOFF_MIN;
       setAudioConnected(true);
       // The link is back under live demand: a fault latched while it was
@@ -749,7 +794,21 @@ class AudioManager {
       this._clearStatsTimer();
       this.ws = null;
       setAudioConnected(false);
-      if (!opened && !this._attachFailureNotified && (this._rxEnabled || this._txEnabled)
+      // MOR-5728: a keyed attach refused before open (the station's HTTP 403
+      // reaches page script only as an anonymous 1006) re-claims the session
+      // ONCE through the control channel's own claim path and retries ONCE
+      // with the fresh key. The first refusal stays silent; only the failed
+      // retry (or a failed re-claim) reports, once per episode. Keyless
+      // failures — the page opens audio before the key exists — keep the
+      // generic notice, and only once the channel has ever connected.
+      let reauthOwnsReconnect = false;
+      const keyedRefusal = !opened && protocols.length > 0 && this.controller !== null
+        && this.controller.current(epoch) === true && canReconnectChannel();
+      if (keyedRefusal && (this._rxEnabled || this._txEnabled)) {
+        reauthOwnsReconnect = true;
+        void this._reauthAndRetry(epoch);
+      } else if (!opened && !this._attachFailureNotified && (this._rxEnabled || this._txEnabled)
+        && this._everOpened
         && (protocols.length === 0 || this.controller?.current(epoch) === true)) {
         this._attachFailureNotified = true;
         this._operatorNotifier?.(
@@ -774,6 +833,7 @@ class AudioManager {
       // TX start (MOR-1791).
       this._setTxCodecFallback(false);
       this.notify();
+      if (reauthOwnsReconnect) return;  // the re-auth retry owns the reconnect
       if ((!this._rxEnabled && !this._txEnabled) || !canReconnectChannel()) return;
       // Reconnect with backoff
       const delay = this.backoff;
