@@ -1081,7 +1081,7 @@ def _mt_query_count(radio: YaesuCatRadio) -> int:
 @pytest.mark.asyncio
 async def test_ftx1_memory_mode_reads_source_channel_and_tag() -> None:
     radio = _ftx1_answers_radio(
-        {"IF;": _IF_MEMORY, "MC0;": "MC00025", "MT00025;": _MT_25}
+        {"IF;": _IF_MEMORY, "MC0;": "MC000025", "MT00025;": _MT_25}
     )
 
     reading = await radio.read_tuning_state()
@@ -1120,7 +1120,7 @@ async def test_ftx1_unknown_if_p7_is_unknown_not_guessed() -> None:
 @pytest.mark.asyncio
 async def test_ftx1_rejected_tag_keeps_the_number_only() -> None:
     # No MT00025; answer: the radio rejects the tag read with ``?;``.
-    radio = _ftx1_answers_radio({"IF;": _IF_MEMORY, "MC0;": "MC00025"})
+    radio = _ftx1_answers_radio({"IF;": _IF_MEMORY, "MC0;": "MC000025"})
 
     reading = await radio.read_tuning_state()
 
@@ -1138,7 +1138,7 @@ async def test_ftx1_tag_is_re_read_only_when_the_channel_changes() -> None:
     # dict update here.
     answers = {
         "IF;": _IF_MEMORY,
-        "MC0;": "MC00025",
+        "MC0;": "MC000025",
         "MT00025;": _MT_25,
         "MT00007;": "MT00007CLUB       ",
     }
@@ -1164,7 +1164,7 @@ async def test_ftx1_tuning_state_poll_reaches_the_public_state() -> None:
     cycle, with the channel facts cleared — the state never keeps a stale
     memory claim the radio no longer holds.
     """
-    answers = {"IF;": _IF_MEMORY, "MC0;": "MC00025", "MT00025;": _MT_25}
+    answers = {"IF;": _IF_MEMORY, "MC0;": "MC000025", "MT00025;": _MT_25}
     radio = _ftx1_answers_radio(answers)
     adapter = YaesuObservationAdapter.from_radio(radio, clock=lambda: 123.456)
     store = StateStore()
