@@ -63,6 +63,9 @@ async def test_bench_consumes_real_runtime_document_with_producer_parser(
     try:
         provider.set_overflow(True)
         provider.pump(1)
+        provider.set_overflow(False)
+        # At 2.4 MS/s the canonical FFT needs four 4096-sample blocks.
+        provider.pump(3)
         source.producer.process_pending()
         writer = _Writer()
         await server._handle_http(writer, "GET", "/api/v1/runtime", headers={})
