@@ -6467,18 +6467,29 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         they are dropped on every provider-generation advance (reconnect,
         watchdog recovery, power cycle) and aged stale by the freshness
         service after the profile's TTL.
+
+        Both leaves enter the store as one batch with one timestamp and one
+        provider generation, and one notification follows, so a synchronous
+        listener never sees the new source next to the old channel
+        (``tests/test_memory_recall.py::test_commanded_tuning_state_reaches_listeners_as_one_change``).
         """
-        claims = (
-            (FieldPath.global_("vfo", "last_commanded_source"), source),
-            (FieldPath.global_("vfo", "last_recalled_channel"), channel),
+        generation = self._state_store.provider_generation
+        source_observation = self._civ_runtime._observation(
+            FieldPath.global_("vfo", "last_commanded_source"), source, frame=frame
         )
-        for path, value in claims:
-            observation = _replace_dataclass(
-                self._civ_runtime._observation(path, value, frame=frame),
-                provider_generation=self._state_store.provider_generation,
+        channel_observation = self._civ_runtime._observation(
+            FieldPath.global_("vfo", "last_recalled_channel"), channel, frame=frame
+        )
+        observations = tuple(
+            _replace_dataclass(
+                observation,
+                provider_generation=generation,
+                timestamp_monotonic=source_observation.timestamp_monotonic,
             )
-            changeset = self._state_store.apply(observation)
-            self._civ_runtime._notify_state_store_changed(changeset)
+            for observation in (source_observation, channel_observation)
+        )
+        changeset = self._state_store.apply_batch(observations)
+        self._civ_runtime._notify_state_store_changed(changeset)
 
     async def _expect_memory_ack(self, frame: bytes, operation: str) -> CivFrame:
         resp = await self._send_civ_expect(frame, label=operation)

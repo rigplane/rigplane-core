@@ -1373,3 +1373,83 @@ async def test_icom_vfo_select_clears_the_memory_claim() -> None:
     assert payload["tuningSource"] is None
     assert payload["memoryChannel"] is None
     assert payload["memoryChannelName"] is None
+
+
+_COMMAND_TUNING_PATHS = frozenset(
+    str(path) for path in (_LAST_COMMANDED_SOURCE_PATH, _LAST_RECALLED_CHANNEL_PATH)
+)
+
+
+def _commanded_tuning_pair(radio: IcomRadio) -> tuple[object, object]:
+    """The two commanded leaves as the store holds them right now."""
+    snapshot = radio._state_store.snapshot()
+    return (
+        _field_value(snapshot, _LAST_COMMANDED_SOURCE_PATH),
+        _field_value(snapshot, _LAST_RECALLED_CHANNEL_PATH),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "addr"), [("IC-7300", 0x94), ("IC-705", 0xA4)])
+async def test_commanded_tuning_state_reaches_listeners_as_one_change(
+    model: str, addr: int
+) -> None:
+    """A listener never sees the new source next to the old channel.
+
+    ``_publish_commanded_tuning_state`` writes two leaves of one fact. The
+    store is read on every ``state_store_changed`` notification during a
+    recall, a bare memory select and a VFO select: each reading is the whole
+    pair as it was before the command or the whole pair as it is after it,
+    and exactly one notification, naming both paths, follows each command.
+    """
+    transport = MockTransport()
+    _ack_each(transport, 5, addr)
+    radio = _radio(model, transport)
+    memory = radio.profile.memory
+    assert memory is not None and memory.recall
+    seen: list[tuple[object, object]] = []
+    tuning_notifications: list[list[str]] = []
+
+    def on_state_change(event: str, data: dict[str, object]) -> None:
+        if event != "state_store_changed":
+            return
+        seen.append(_commanded_tuning_pair(radio))
+        paths = [str(path) for path in data.get("paths", ())]
+        if _COMMAND_TUNING_PATHS.intersection(paths):
+            tuning_notifications.append(paths)
+
+    radio.set_state_change_callback(on_state_change)
+    steps = (
+        (
+            "a recall",
+            ("memory", 4),
+            lambda: radio.set_memory_mode(4, group=memory.first_group),
+        ),
+        (
+            "a bare memory select",
+            ("memory", None),
+            lambda: radio.select_tuning_source(TuningSource.MEMORY),
+        ),
+        (
+            "a VFO select",
+            ("vfo", None),
+            lambda: radio.select_tuning_source(TuningSource.VFO),
+        ),
+    )
+    try:
+        for command, after, run in steps:
+            before = _commanded_tuning_pair(radio)
+            seen.clear()
+            tuning_notifications.clear()
+            await run()
+            assert seen and set(seen) <= {before, after}, (command, seen)
+            assert seen[-1] == after, command
+            assert tuning_notifications == [sorted(_COMMAND_TUNING_PATHS)], command
+            # One timestamp and one provider generation for both leaves.
+            snapshot = radio._state_store.snapshot()
+            source = snapshot.field(_LAST_COMMANDED_SOURCE_PATH)
+            recalled = snapshot.field(_LAST_RECALLED_CHANNEL_PATH)
+            assert source.last_observed_monotonic == recalled.last_observed_monotonic
+            assert source.provider_generation == recalled.provider_generation
+    finally:
+        radio._connected = False
