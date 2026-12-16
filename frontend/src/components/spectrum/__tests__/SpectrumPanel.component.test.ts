@@ -3751,6 +3751,25 @@ describe('SDR scope source routing (MOR-3158)', () => {
       expect(target.textContent).not.toContain(enUS['core.overlay.scopeDisconnected']);
     });
 
+    it.each([
+      [{ frequencyInRange: false, retuneStatus: null }, 'core.overlay.sdrFrequencyOutOfRange'],
+      [{ retuneStatus: 'retuning' }, 'core.overlay.sdrRetuning'],
+      [{ retuneStatus: 'timeout' }, 'core.overlay.sdrRetuneTimeout'],
+    ] as const)('renders the placement overlay for %j', (overrides, key) => {
+      selectSdrSource(sdrLeaf(overrides));
+      const target = mountPanel();
+      expect(target.querySelector('.spectrum-area .scope-disconnected-overlay[role="status"]')?.textContent)
+        .toBe(enUS[key]);
+    });
+
+    it('shows no placement overlay for an ordinary streaming state', () => {
+      selectSdrSource(sdrLeaf({ frequencyInRange: true, retuneStatus: null }));
+      const target = mountPanel();
+      const keys = ['core.overlay.sdrFrequencyOutOfRange', 'core.overlay.sdrRetuning',
+        'core.overlay.sdrRetuneTimeout'] as const;
+      for (const key of keys) expect(target.textContent).not.toContain(enUS[key]);
+    });
+
     it.each(['starting', 'reconnecting'])('prioritizes transport loss over an SDR reason and %s', (state) => {
       selectSdrSource(sdrLeaf({ state, reasonCode: 'no_device' }));
       runtimeHarness.state.mockScopeConnected = false;
