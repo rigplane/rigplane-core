@@ -34,6 +34,7 @@ from rigplane.web.protocol import (
     encode_scope_subscription,
 )
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.state_schema import SdrStatusPublic
 from rigplane_testkit.scope_golden import scope_golden_document
 from test_audio_scope_dispatch import _seed_audio_facts
 
@@ -208,7 +209,10 @@ async def test_iq_placement_status_documents_are_what_the_real_server_sends() ->
     """MOR-5509: placement statuses through the real control channel.
 
     One real journey — real WebServer, real /api/v1/ws control channel
-    delivering the state, only the IQ hardware faked — covering an
+    negotiated with the browser's ``?state_delta=2`` and decoded through
+    the producer's own :func:`apply_delta` parser, the ``sdr`` leaf
+    validated against :class:`SdrStatusPublic`, only the IQ hardware
+    faked — covering an
     out-of-range frequency, a retune, the frame timeout and the recovery
     on a fresh frame. The recorded ``sdr`` status documents are the
     shared replay for SpectrumPanel.component.test.ts (regenerate with
@@ -230,8 +234,12 @@ async def test_iq_placement_status_documents_are_what_the_real_server_sends() ->
         port = server._server.sockets[0].getsockname()[1]
         url = f"http://127.0.0.1:{port}"
         async with aiohttp.ClientSession() as client:
+            # The received state snapshot, maintained through the producer's
+            # own delta parser — never rebuilt from wire keys by hand.
+            snapshot: dict = {}
 
             async def next_status(control, predicate, timeout=6.0):
+                nonlocal snapshot
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + timeout
                 while True:
@@ -242,21 +250,14 @@ async def test_iq_placement_status_documents_are_what_the_real_server_sends() ->
                     document = json.loads(message.data)
                     if document.get("type") != "state_update":
                         continue
-                    envelope = document["data"]
-                    sdr = None
-                    full = envelope.get("data")
-                    if isinstance(full, dict) and full.get("sdr") is not None:
-                        sdr = full["sdr"]
-                    changed = envelope.get("changed")
-                    if isinstance(changed, dict) and changed.get("sdr") is not None:
-                        sdr = changed["sdr"]
-                    for operation in envelope.get("set") or []:
-                        if operation[0] == ["sdr"]:
-                            sdr = operation[1]
+                    snapshot = apply_delta(snapshot, document["data"])
+                    sdr = snapshot.get("sdr")
                     if sdr is not None and predicate(sdr):
-                        return sdr
+                        # The replayed leaf is the producer's contract, not
+                        # whatever happened to arrive on the wire.
+                        return SdrStatusPublic.model_validate(sdr).model_dump()
 
-            async with client.ws_connect(f"{url}/api/v1/ws") as control:
+            async with client.ws_connect(f"{url}/api/v1/ws?state_delta=2") as control:
                 async with client.ws_connect(f"{url}/api/v1/scope") as scope:
                     await scope.send_json(_subscribe(12_000))
                     reply = await scope.receive(timeout=5)
