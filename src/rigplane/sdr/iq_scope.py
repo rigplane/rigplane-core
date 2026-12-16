@@ -67,7 +67,7 @@ _MAX_WINDOW_S = 0.5
 _CANONICAL_BIN_HZ = 125
 _RENDER_FPS = 30
 _ZOOM_ALIAS_FREE = 0.8
-_DC_BLANK_HZ = 1200
+DEFAULT_DC_BLANK_HZ = 1200
 _OVERLOAD_S = 1.0
 _RECOVERY_S = 10.0
 
@@ -125,6 +125,8 @@ class EngineLine:
     out_of_range: bool = False
     degraded: Literal["cpu"] | None = None
     level_max: int = DEFAULT_PIXEL_MAX
+    capture_center_hz: int = 0
+    captured_at_s: float = 0.0
 
 
 def _next_pow2(value: float) -> int:
@@ -1043,8 +1045,10 @@ class IqFftScope:
         else:
             db = self._fft_db(samples, window)
         bin_hz = rate / size
-        lo = max(0, math.ceil(size / 2 + (dc_offset - _DC_BLANK_HZ) / bin_hz))
-        hi = min(size, math.floor(size / 2 + (dc_offset + _DC_BLANK_HZ) / bin_hz) + 1)
+        lo = max(0, math.ceil(size / 2 + (dc_offset - DEFAULT_DC_BLANK_HZ) / bin_hz))
+        hi = min(
+            size, math.floor(size / 2 + (dc_offset + DEFAULT_DC_BLANK_HZ) / bin_hz) + 1
+        )
         if hi > lo:
             db[lo:hi] = self._np.median(db)
         if self._invert_spectrum:
@@ -1121,6 +1125,8 @@ class IqFftScope:
                                 mapper.map_with_scale(crop),
                                 crop.size,
                                 degraded=self._line_degradation(size, wanted),
+                                capture_center_hz=center,
+                                captured_at_s=newest.timestamp_s,
                             )
                             self._last_canonical = line
                             self._emit(canonical_callback, line)
@@ -1203,6 +1209,8 @@ class IqFftScope:
                         levels,
                         plan.width,
                         degraded=self._line_degradation(size, wanted),
+                        capture_center_hz=center,
+                        captured_at_s=newest.timestamp_s,
                     ),
                 )
         if plans is self._plans and callback is self._render_callback:

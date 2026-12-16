@@ -607,6 +607,8 @@ class SdrStatusPublic(_Strict):
     sampleRateHz: int
     spanHz: int
     txFrozen: bool
+    frequencyInRange: bool = True
+    retuneStatus: Literal["retuning", "timeout"] | None = None
     overflowCount: int
     overflowPerMin: int
     engineDegraded: Literal["cpu"] | None = None

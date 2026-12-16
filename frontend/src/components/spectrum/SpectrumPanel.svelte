@@ -185,6 +185,11 @@
         return 'core.overlay.sdrUnavailable';
     }
   }
+  const sdrPlacementMessages = {
+    frequencyOutOfRange: 'The SDR cannot show this frequency.',
+    retuning: 'The SDR view is moving to the new frequency.',
+    timeout: 'The SDR did not show the new frequency in time.',
+  };
   let sdrTxFrozen = $derived(sdrState?.txFrozen === true);
   // Every source the info payload advertises next to the selected SDR
   // source; the selector renders itself only when more than one exists.
@@ -263,6 +268,8 @@
   );
   let scopeStatusOverlay = $derived.by(() => {
     if (!scopeDemandOn) return 'off';
+    if (scopeAttached && sdrState?.frequencyInRange === false) return 'sdr-frequency-unavailable';
+    if (scopeAttached && sdrState?.retuneStatus != null) return 'sdr-retune-status';
     if (sdrSource && !scopeConnected) {
       if (!scopeAttached) return 'disconnected';
       if (sdrState?.reasonCode != null) return 'sdr-reason';
@@ -2074,6 +2081,10 @@
         <div class="scope-disconnected-overlay" data-testid="scope-no-source-overlay">{t('core.overlay.scopeNoSource')}</div>
       {:else if scopeStatusOverlay === 'disconnected'}
         <div class="scope-disconnected-overlay">{t('core.overlay.scopeDisconnected')}</div>
+      {:else if scopeStatusOverlay === 'sdr-frequency-unavailable'}
+        <div class="scope-disconnected-overlay" role="status">{sdrPlacementMessages.frequencyOutOfRange}</div>
+      {:else if scopeStatusOverlay === 'sdr-retune-status'}
+        <div class="scope-disconnected-overlay" role="status">{sdrPlacementMessages[sdrState?.retuneStatus ?? 'retuning']}</div>
       {:else if scopeStatusOverlay === 'sdr-reason'}
         <div class="scope-disconnected-overlay" data-testid="scope-sdr-reason-overlay">{t(sdrReasonKey(sdrState?.reasonCode))}</div>
       {:else if scopeStatusOverlay === 'sdr-reconnecting'}

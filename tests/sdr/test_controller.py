@@ -27,7 +27,7 @@ from rigplane.sdr.controller import (
 )
 
 SAMPLE_RATE_HZ = 2_400_000
-QUARTER_SR_HZ = SAMPLE_RATE_HZ // 4
+DEFAULT_OFFSET_HZ = 301_201  # 300 kHz half-span, 1200 Hz DC blank, 1 Hz clearance
 
 
 class FakeClock:
@@ -366,11 +366,11 @@ def test_configured_span_is_used_without_follow_demand() -> None:
     ("target_hz", "expect_retune"),
     [
         (14_026_000, False),
-        (13_974_000, False),
-        (14_060_000, False),
-        (14_061_000, True),
-        (12_740_000, False),
-        (12_600_000, True),
+        (14_001_000, False),
+        (14_358_799, False),
+        (14_358_800, True),
+        (13_999_999, True),  # The lower view edge touches the DC blank.
+        (13_200_000, True),  # The jump crosses the LO into the other lobe.
         (21_000_000, True),
     ],
 )
@@ -378,53 +378,119 @@ def test_vfo_move_view_shift_vs_retune(target_hz: int, expect_retune: bool) -> N
     controller, source, sink, clock = make_controller()
     controller.on_radio_state(14_000_000, False)
 
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
     clock.advance(1.0)
     controller.on_radio_state(target_hz, False)
 
-    assert (source.center_freq_hz != 13_400_000) is expect_retune
+    assert (source.center_freq_hz != 13_698_799) is expect_retune
     if expect_retune:
-        assert source.retune_calls == [13_400_000, target_hz - QUARTER_SR_HZ]
+        assert source.retune_calls == [
+            13_698_799,
+            target_hz
+            + (-DEFAULT_OFFSET_HZ if target_hz > 14_000_000 else DEFAULT_OFFSET_HZ),
+        ]
     assert controller.target_frequency_hz == target_hz
     assert controller.retune_pending is False
 
 
-def test_quarter_rate_fit_span_preserves_guard_placement_and_debounce() -> None:
+def test_guard_boundary_and_debounce() -> None:
     controller, source, _, clock = make_controller()
     controller.set_fit_span(600_000)
     controller.on_radio_state(14_000_000, False)
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
 
     clock.advance(0.05)
-    controller.on_radio_state(14_060_000, False)
+    controller.on_radio_state(14_358_799, False)
     assert not controller.retune_pending
-    controller.on_radio_state(14_060_001, False)
+    controller.on_radio_state(14_358_800, False)
     assert controller.retune_pending
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
 
     clock.advance(0.099)
     controller.tick()
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
     clock.advance(0.001)
     controller.tick()
-    assert source.retune_calls == [13_400_000, 13_460_001]
+    assert source.retune_calls == [13_698_799, 14_057_599]
 
 
-def test_wider_fit_span_uses_existing_retune_rule_and_usable_cap() -> None:
+def test_measured_headroom_and_lo_side_after_each_500khz_move() -> None:
     controller, source, _, clock = make_controller(
-        facts=IqSourceFacts(usable_bandwidth_hz=1_800_000)
+        sample_rate_hz=2_000_000,
+        facts=IqSourceFacts(
+            usable_bandwidth_hz=1_536_000, dc_correction=True, dc_blank_hz=500
+        ),
     )
+    controller.set_fit_span(150_000)
+
+    for vfo, direction in [
+        (14_000_000, 1),
+        (14_500_000, 1),
+        (14_000_000, -1),
+        (14_500_000, 1),
+    ]:
+        clock.advance(RETUNE_DEBOUNCE_S + 0.001)
+        controller.on_radio_state(vfo, False)
+        center = source.retune_calls[-1]
+        assert (vfo - center) * direction == 75_501
+        assert 768_000 - abs(vfo - center) == 692_499
+        assert 768_000 - abs(vfo - center) - 75_000 == 617_499
+        assert abs(vfo - center) - 75_000 > 500
+
+    assert len(source.retune_calls) == 4
+
+
+@pytest.mark.parametrize("wider_span", [160_000, 2_000_000])
+def test_zoom_retunes_once_when_wider_window_reaches_dc(wider_span: int) -> None:
+    controller, source, _, clock = make_controller(
+        sample_rate_hz=2_000_000,
+        facts=IqSourceFacts(
+            usable_bandwidth_hz=1_536_000, dc_correction=True, dc_blank_hz=500
+        ),
+    )
+    controller.set_fit_span(150_000)
+    controller.on_radio_state(14_000_000, False)
+    controller.set_fit_span(50_000)
+    controller.set_fit_span(150_000)
+    assert source.retune_calls == [13_924_499]
+
+    controller.set_fit_span(wider_span)
+    assert controller.retune_pending
+    clock.advance(RETUNE_DEBOUNCE_S + 0.001)
+    controller.tick()
+    assert len(source.retune_calls) == 2
+    assert controller.span_hz == min(wider_span, 767_498)
+    assert 500 < 14_000_000 - source.center_freq_hz - controller.span_hz / 2
+    assert 14_000_000 - source.center_freq_hz + controller.span_hz / 2 <= 768_000
+    controller.on_radio_state(14_000_000, False)
+    assert len(source.retune_calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("correction", "blank", "offset"), [(False, 2_500, 52_501), (None, None, 51_201)]
+)
+def test_dc_clearance_uses_fact_or_engine_default(correction, blank, offset) -> None:
+    controller, source, _, _ = make_controller(
+        facts=IqSourceFacts(dc_correction=correction, dc_blank_hz=blank)
+    )
+    controller.set_fit_span(100_000)
+    controller.on_radio_state(14_000_000, False)
+    assert source.retune_calls == [14_000_000 - offset]
+
+
+def test_zoom_out_ignores_guard_until_window_leaves_actual_coverage() -> None:
+    controller, source, _, clock = make_controller(
+        sample_rate_hz=2_000_000,
+        facts=IqSourceFacts(usable_bandwidth_hz=1_536_000, dc_blank_hz=500),
+    )
+    controller.set_fit_span(100_000)
     controller.on_radio_state(14_000_000, False)
     clock.advance(1)
-    controller.on_radio_state(14_020_000, False)
-    assert source.retune_calls == [13_400_000]
-
-    controller.set_fit_span(2_000_000)
-    assert controller.span_hz == 900_000
-    assert source.retune_calls == [13_400_000, 13_420_000]
-
-    controller.set_fit_span(None)
-    assert controller.span_hz == 600_000
+    controller.on_radio_state(14_510_000, False)
+    controller.set_fit_span(150_000)
+    assert source.retune_calls == [13_949_499]
+    controller.set_fit_span(450_000)
+    assert source.retune_calls == [13_949_499, 14_284_499]
 
 
 def test_fit_span_cap_tracks_facts_published_after_construction() -> None:
@@ -457,15 +523,27 @@ def test_fit_span_cap_tracks_facts_published_after_construction() -> None:
         source.close()
 
 
-def test_band_change_retunes_with_quarter_placement() -> None:
+def test_zoom_in_cancels_debounced_zoom_out() -> None:
+    controller, source, _, clock = make_controller()
+    controller.set_fit_span(100_000)
+    controller.on_radio_state(14_000_000, False)
+    controller.set_fit_span(200_000)
+    assert controller.retune_pending
+    controller.set_fit_span(50_000)
+    clock.advance(1)
+    controller.tick()
+    assert source.retune_calls == [13_948_799]
+
+
+def test_band_change_retunes_with_lo_behind_travel() -> None:
     controller, source, sink, clock = make_controller()
     controller.on_radio_state(14_074_000, False)
 
     clock.advance(1.0)
     controller.on_radio_state(21_225_000, False)
 
-    assert source.retune_calls == [13_474_000, 20_625_000]
-    assert source.center_freq_hz == 20_625_000
+    assert source.retune_calls == [13_772_799, 20_923_799]
+    assert source.center_freq_hz == 20_923_799
 
 
 def test_rapid_dial_spin_debounces_to_one_retune() -> None:
@@ -480,16 +558,16 @@ def test_rapid_dial_spin_debounces_to_one_retune() -> None:
         clock.advance(delay)
         controller.on_radio_state(spin_hz, False)
 
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
     assert controller.retune_pending is True
 
     clock.advance(RETUNE_DEBOUNCE_S - 0.030 - 0.001)
     controller.tick()
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
 
     clock.advance(0.002)
     controller.tick()
-    assert source.retune_calls == [13_400_000, 14_700_000]
+    assert source.retune_calls == [13_698_799, 14_998_799]
     assert controller.retune_pending is False
 
 
@@ -504,11 +582,11 @@ def test_pending_retune_superseded_by_view_shift() -> None:
     clock.advance(0.020)
     controller.on_radio_state(14_030_000, False)
     assert controller.retune_pending is False
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
 
     clock.advance(1.0)
     controller.tick()
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
 
 
 def test_debounced_retune_applies_on_next_radio_state() -> None:
@@ -517,12 +595,12 @@ def test_debounced_retune_applies_on_next_radio_state() -> None:
 
     clock.advance(0.020)
     controller.on_radio_state(14_500_000, False)
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
 
     clock.advance(RETUNE_DEBOUNCE_S)
     controller.on_radio_state(14_500_000, False)
 
-    assert source.retune_calls == [13_400_000, 13_900_000]
+    assert source.retune_calls == [13_698_799, 14_198_799]
 
 
 @pytest.mark.parametrize("out_of_range_hz", [31_000_000, 50_000])
@@ -539,13 +617,13 @@ def test_out_of_range_frequency_never_retunes_or_moves_view(
     clock.advance(1.0)
     controller.on_radio_state(out_of_range_hz, False)
     assert controller.frequency_in_range is False
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
     assert sink.calls == []
 
     clock.advance(1.0)
     controller.tick()
     assert controller.frequency_in_range is False
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
     assert sink.calls == []
 
 
@@ -560,17 +638,33 @@ def test_frequency_back_in_range_recovers() -> None:
     controller.on_radio_state(14_500_000, False)
 
     assert controller.frequency_in_range is True
-    assert source.retune_calls == [13_900_000]
+    assert source.retune_calls == [14_801_201]
 
 
 def test_band_edge_retune_clamps_center_to_source_range() -> None:
     controller, source, sink, _clock = make_controller(
-        frequency_range=(20_000_000, 30_000_000)
+        frequency_range=(20_000_000, 20_200_000)
     )
     controller.on_radio_state(20_100_000, False)
 
     assert source.retune_calls == [20_000_000]
     assert source.center_freq_hz == 20_000_000
+    assert controller.frequency_in_range
+
+
+@pytest.mark.parametrize("edge_hz", [20_000_000, 30_000_000])
+def test_tuner_edge_can_use_the_other_side_of_dc(edge_hz: int) -> None:
+    controller, source, _, clock = make_controller(
+        frequency_range=(20_000_000, 30_000_000),
+    )
+    if edge_hz > 20_000_000:
+        controller.on_radio_state(30_500_000, False)
+        clock.advance(1)
+    controller.on_radio_state(edge_hz, False)
+    center = source.center_freq_hz
+    assert 20_000_000 <= center <= 30_000_000
+    assert abs(center - edge_hz) == DEFAULT_OFFSET_HZ
+    assert controller.frequency_in_range
 
 
 def test_tx_rising_edge_freezes_immediately() -> None:
@@ -654,7 +748,7 @@ def test_none_frequency_leaves_tuning_untouched() -> None:
     controller.tick()
 
     assert sink.calls == []
-    assert source.retune_calls == [13_400_000]
+    assert source.retune_calls == [13_698_799]
     assert controller.frequency_in_range is True
 
     controller.on_radio_state(None, True)
@@ -664,9 +758,9 @@ def test_none_frequency_leaves_tuning_untouched() -> None:
 @pytest.mark.parametrize(
     ("offset_hz", "radio_hz", "expected_center_hz", "expected_view_hz"),
     [
-        (9_000_000, 14_074_000, 22_474_000, 23_074_000),
-        (-8_215_000, 14_074_000, 5_259_000, 5_859_000),
-        (0, 14_074_000, 13_474_000, 14_074_000),
+        (9_000_000, 14_074_000, 22_772_799, 23_074_000),
+        (-8_215_000, 14_074_000, 5_557_799, 5_859_000),
+        (0, 14_074_000, 13_772_799, 14_074_000),
     ],
 )
 def test_if_tap_offset_shifts_sdr_rf_space(
@@ -706,7 +800,7 @@ def test_pending_action_delay_and_rf_target_use_controller_clock() -> None:
     assert controller.next_action_delay == pytest.approx(RETUNE_DEBOUNCE_S)
     clock.advance(RETUNE_DEBOUNCE_S)
     controller.tick()
-    assert source.center_freq_hz == 38_000_000 - QUARTER_SR_HZ
+    assert source.center_freq_hz == 38_000_000 - DEFAULT_OFFSET_HZ
     assert controller.next_action_delay == pytest.approx(TX_HOLD_S - RETUNE_DEBOUNCE_S)
     clock.advance(TX_HOLD_S - RETUNE_DEBOUNCE_S)
     controller.tick()
