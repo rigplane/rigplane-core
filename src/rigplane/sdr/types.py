@@ -163,6 +163,7 @@ class IqBlock:
         timestamp_s: ``time.monotonic()`` capture time of the first
             sample; ordering/latency only, never wall-clock.
         overflow: Samples were dropped by the source before this block.
+        source_epoch: Stream activation identifier within this source.
     """
 
     samples: np.ndarray
@@ -170,6 +171,7 @@ class IqBlock:
     sample_rate_hz: int
     timestamp_s: float
     overflow: bool = False
+    source_epoch: int = 0
 
 
 class IqLevelMeter:
