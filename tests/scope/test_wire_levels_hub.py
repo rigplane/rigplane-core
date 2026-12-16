@@ -96,14 +96,17 @@ async def test_scope_websocket_negotiates_levels_per_client(virtual_clock):
                     assert message.type is aiohttp.WSMsgType.TEXT, message
                     assert message.json()["type"] == "granted", message.data
 
-                # The 1024-bin render fills on the first block. The 4096-bin
-                # canonical FFT fills on the second and takes sequence 2.
-                for tick, seq in enumerate((1, 3), start=1):
+                # On tick 1, the zero-padded 4096-bin canonical frame takes
+                # sequence 1 as an unread fallback before the 1024-bin render
+                # (sequence 2) replaces it in the delivery slot. On tick 2,
+                # canonical takes sequence 3 (skipped once rendered) and the
+                # render takes sequence 4.
+                for tick, seq in enumerate((2, 4), start=1):
                     await virtual_clock.elapse(0.1)
                     provider.pump(1)
                     source.producer.process_pending()
                     assert len(rendered) == tick
-                    assert len(native) == tick - 1
+                    assert len(native) == tick
                     old_message = await receive(legacy)
                     new_message = await receive(extended)
                     assert old_message.type is aiohttp.WSMsgType.BINARY, old_message

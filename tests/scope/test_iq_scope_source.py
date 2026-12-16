@@ -693,21 +693,28 @@ async def test_source_renders_requested_width_and_rate_selects_canonical_width(
         await source.stop()
 
 
-async def test_render_can_mark_capture_live_before_canonical_fft_fills():
+async def test_render_marks_capture_live_on_first_partial_block():
     provider = FakeIqSource(
         center_freq_hz=10_000_000, sample_rate_hz=48_000, block_size=960
     )
     source = IqFftSource(provider, start_worker=False)
     canonical = []
     rendered = []
-    source.on_frame(canonical.append)
+
+    def record_canonical(frame: NativeFrame) -> None:
+        canonical.append(frame)
+        # Canonical now emits on the first partial block too; clear its mark
+        # so the assertion below proves emit_render also marks capture live.
+        source.last_live_frame_at = None
+
+    source.on_frame(record_canonical)
     source.on_render(rendered.append)
     await source.start()
     try:
         source.set_renders((RenderRequest(FollowView("vfo", 12_000), 64),))
         provider.pump(1)
         source.producer.process_pending()
-        assert not canonical
+        assert len(canonical) == 1
         assert len(rendered[-1].frame.pixels) == 64
         assert source.last_live_frame_at is not None
     finally:
