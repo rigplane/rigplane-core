@@ -151,10 +151,6 @@ _REQUIRED_BY_MODEL: dict[str, set[str]] = {
     # omitted on a single-receiver radio. The key is absent, not null, so
     # neither property is required.
     "MonitorMuteSavedAfPublic": set(),
-    # MOR-5664: a reconnect attempt carries ``osError`` only when its open
-    # failed with an OS error class; an attempt whose port opened omits the
-    # key. The rest is always present in each record.
-    "ReconnectAttemptPublic": {"attempt", "atMs", "device", "open", "probe"},
 }
 
 

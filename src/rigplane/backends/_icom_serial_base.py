@@ -21,7 +21,12 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol
 from .._connection_state import RadioConnectionState
 from ..audio import AudioPacket
 from ..audio.lan_stream import SYNTHETIC_RX_IDENT
-from ..core.radio_protocol import RadioIdentity, RadioIdentityStatus
+from ..core.radio_protocol import (
+    ReconnectAttemptsCapable,
+    RadioIdentity,
+    RadioIdentityStatus,
+)
+from ..core.reconnect_attempts import ReconnectAttempt
 from ..core.serial_health import SerialLinkHealth
 from ..core.serial_open import SerialOpenOsError, serial_open_details
 from ..exceptions import (
@@ -293,6 +298,11 @@ class _IcomSerialRadioBase(CoreRadio):
         # gap itself until the IC-7300 is measured.
         self._civ_rtt_estimate = self._civ_min_interval
         serial_link = civ_link or SerialCivLink(device=device, baudrate=baudrate)
+        # MOR-5664: the link's reopen record; a test double without one
+        # reports no attempts.
+        self._serial_reopen_log: ReconnectAttemptsCapable | None = (
+            serial_link if isinstance(serial_link, ReconnectAttemptsCapable) else None
+        )
         self._serial_link_health: SerialLinkHealth = getattr(
             serial_link, "_link_health", SerialLinkHealth()
         )
@@ -510,6 +520,11 @@ class _IcomSerialRadioBase(CoreRadio):
     def serial_reconnects_total(self) -> int:
         """Link-loss episodes since this radio was created."""
         return self._serial_reconnects_total
+
+    def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
+        """What each reopen of the serial CI-V port observed (MOR-5664)."""
+        log = self._serial_reopen_log
+        return log.reconnect_attempts() if log is not None else ()
 
     def _count_serial_link_episode(self) -> None:
         """Count one link-loss episode (a CONNECTED -> RECONNECTING edge).

@@ -59,6 +59,7 @@ from typing import (
 )
 
 from .radio_state import RadioState, VfoSlotState
+from .reconnect_attempts import ReconnectAttempt
 from .tx_safety import TxOwner, TxReleaseReason, TxTransition
 from .types import AudioCodec, BreakInMode, Mode, RepeaterShiftDirection
 
@@ -133,6 +134,7 @@ __all__ = [
     "UsbAudioCapable",
     "ProviderOwnedStateCapable",
     "ProviderAcquisitionProfileCapable",
+    "ReconnectAttemptsCapable",
     "MemoryCapable",
     "MemoryReadCapable",
     "RadioIdentity",
@@ -1404,6 +1406,21 @@ class ProviderAcquisitionProfileCapable(Protocol):
 
     def provider_acquisition_profile(self) -> RadioAcquisitionProfile:
         """Return the acquisition contract implemented by this provider."""
+        ...
+
+
+@runtime_checkable
+class ReconnectAttemptsCapable(Protocol):
+    """Radio reports what each reopen of its serial link observed.
+
+    Both production serial links (Yaesu CAT and Icom CI-V) write the record
+    where they open the port (``core.reconnect_attempts``); a radio without
+    a serial link (LAN, rigctld) does not carry the capability (MOR-5664).
+    """
+
+    def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
+        """The retained reopen records, oldest first; empty before the
+        link's first reopen."""
         ...
 
 

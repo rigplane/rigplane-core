@@ -31,11 +31,6 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 from rigplane.core.command_service import _is_yaesu_cat_readback, _yaesu_receiver_alias
 from rigplane.core.command_dispatch import ManagedWriteAdmission, execute_command_intent
 from rigplane.core.observation_adapter import ProviderObservationAdapter
-from rigplane.core.reconnect_attempts import (
-    ReconnectAttempt,
-    ReconnectAttemptLog,
-    ReconnectProbe,
-)
 from rigplane.core.state_acquisition_policy import RadioAcquisitionProfile
 from rigplane.core.state_pipeline_contracts import CommandIntent, FieldPath
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH
@@ -57,7 +52,6 @@ from rigplane.runtime.tx_interlock import (
 )
 
 from ...core.exceptions import TimeoutError as RigplaneTimeoutError
-from ...core.serial_open import serial_open_details
 from ...exceptions import CommandError
 from ...exceptions import ConnectionError as RadioConnectionError
 from ...radio_state import YaesuStateExtension
@@ -138,14 +132,6 @@ class YaesuCatPoller:
         self._paused: asyncio.Event = asyncio.Event()
         self._paused.set()
         self._reconnecting = False
-        # MOR-5664: per-attempt reconnect bookkeeping. The log lives on the
-        # radio so it survives a poller recreation and the health facts can
-        # read it (``runtime_helpers._serial_reconnect_attempts``).
-        existing_log = getattr(radio, "reconnect_attempt_log", None)
-        if not isinstance(existing_log, ReconnectAttemptLog):
-            existing_log = ReconnectAttemptLog()
-            radio.reconnect_attempt_log = existing_log  # type: ignore[attr-defined]
-        self._reconnect_attempt_log = existing_log
         self._reopened_provider: tuple[YaesuCatTransport, object, int | None] | None = (
             None
         )
@@ -690,17 +676,8 @@ class YaesuCatPoller:
                 # This is the first successful open. Run the radio's normal
                 # identity gate and state seed before handing it to the poller.
                 await self._radio.connect()
-                gated = True
             else:
-                # The transport counts an attempt only past its cooldown. A
-                # call it skipped closed and opened nothing, so there is no
-                # attempt to record (MOR-5664).
-                reconnects = self._reconnect_count(transport)
                 await transport.reconnect()
-                if reconnects == self._reconnect_count(transport):
-                    return
-                gated = False
-            self._record_reconnect_attempt(opened=True, error=None, gated=gated)
             composition = getattr(self._radio, "_managed_tx_composition", None)
             writer = getattr(transport, "_writer", None)
             if (
@@ -714,19 +691,13 @@ class YaesuCatPoller:
                 await self._restore_reopened_provider()
             if getattr(transport, "connected", False) is True:
                 logger.info("YaesuCatPoller: reconnected successfully")
-        except RadioConnectionError as exc:
-            self._record_reconnect_attempt(
-                opened=False, error=exc, gated=waiting_for_port
-            )
+        except RadioConnectionError:
             if (
                 not waiting_for_port
                 or getattr(self._radio, "serial_open_error", None) is None
             ):
                 logger.error("YaesuCatPoller: reconnect failed", exc_info=True)
-        except Exception as exc:
-            self._record_reconnect_attempt(
-                opened=False, error=exc, gated=waiting_for_port
-            )
+        except Exception:
             logger.error("YaesuCatPoller: reconnect failed", exc_info=True)
         finally:
             generation = self._current_tx_target_generation()
@@ -735,92 +706,6 @@ class YaesuCatPoller:
                 self._tx_target_invalidation = None
             self._tx_target_generation = generation
             self._reconnecting = False
-
-    @staticmethod
-    def _reconnect_count(transport: object) -> object:
-        """The transport's count of the reconnects it ran, or ``None``.
-
-        The transport raises it before every close/open it performs and
-        leaves it alone when its cooldown skips the call; it is the same
-        token the transport's own response-currency check reads.
-        """
-        stats = getattr(transport, "stats", None)
-        return getattr(stats, "reconnects", None)
-
-    def _reconnect_probe_result(self, *, gated: bool) -> ReconnectProbe | None:
-        """What the attempt observed after its open (MOR-5664).
-
-        ``gated``: the radio's connect ran its identity gate on the port
-        this attempt opened, and the gate's verdict is the evidence: a wrong
-        radio is ``refused``, silence is ``silent`` and an answered ID is
-        ``answered``.
-
-        A bare transport reopen probes nothing, and this record is written
-        before any read can run on the new port. The connect-time identity
-        predates that port and says nothing about it, so it is no evidence
-        here (``verified`` from the last connect must not read as
-        ``answered``): the link's silence (the reason the reconnect runs) is
-        ``silent``, and a link with no verdict yet reports ``None``.
-        """
-        transport = getattr(self._radio, "_transport", None)
-        if not gated:
-            if getattr(transport, "no_reply", None) is True:
-                return "silent"
-            return None
-        identity = getattr(self._radio, "connection_identity", None)
-        status = getattr(identity, "status", None)
-        value = getattr(status, "value", status)
-        if value == "identity_mismatch":
-            return "refused"
-        if value in ("no_response", "checking"):
-            return "silent"
-        if getattr(transport, "no_reply", None) is True:
-            return "silent"
-        if value in ("verified", "unverified"):
-            return "answered"
-        return None
-
-    def _record_reconnect_attempt(
-        self, *, opened: bool, error: BaseException | None, gated: bool
-    ) -> None:
-        """Bookkeep one attempt locally and on the shared log (MOR-5664).
-
-        One line per attempt (the steady-state retry is ~10 s apart). An
-        error that carries no OS error and no serial-open class is a failed
-        open when a bare transport reopen raised it: nothing after its open
-        can raise. From a gated connect it happened after the open (the
-        identity read, a dropped link) and records as an opened port with
-        the probe verdict.
-        """
-        transport = getattr(self._radio, "_transport", None)
-        device = getattr(transport, "_device", None)
-        if not isinstance(device, str):
-            device = getattr(self._radio, "_device", None)
-        if not isinstance(device, str):
-            device = None
-        log = self._reconnect_attempt_log
-        probe = self._reconnect_probe_result(gated=gated)
-        attempt: ReconnectAttempt
-        if opened or error is None:
-            attempt = log.record_opened(device=device, probe=probe)
-        else:
-            diagnostic, os_error = serial_open_details(error)
-            if (
-                not gated
-                or os_error is not None
-                or not diagnostic.startswith("serial_unknown")
-            ):
-                attempt = log.record_open_failure(device=device, error=error)
-            else:
-                attempt = log.record_opened(device=device, probe=probe)
-        logger.info(
-            "YaesuCatPoller: reconnect attempt %d on %s: open=%s probe=%s%s",
-            attempt.attempt,
-            attempt.device,
-            attempt.open_result,
-            attempt.probe,
-            f" os_error={attempt.os_error}" if attempt.os_error is not None else "",
-        )
 
     async def _restore_reopened_provider(self) -> None:
         pending = self._reopened_provider

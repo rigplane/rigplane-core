@@ -37,6 +37,7 @@ from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from rigplane.core.reconnect_attempts import ReconnectAttempt
 from rigplane.core.serial_open import SerialOpenOsError
 from rigplane.sdr.types import IqFailureReason
 
@@ -380,19 +381,30 @@ class ConnectionPublic(_Strict):
 
 
 class ReconnectAttemptPublic(_Strict):
-    """One recorded serial reconnect attempt (MOR-5664).
+    """One recorded reopen of a serial link (MOR-5664).
 
     ``open`` is ``"opened"`` or the closed class token of a failed open
     (``serial_not_found`` and siblings from ``core.serial_open``); it stays
     a plain string so receivers tolerate classes a newer Core adds.
+    ``osError`` is present only on a failed open that raised an OS error.
     """
 
     attempt: int
     atMs: int
-    device: str | None = None
+    device: str | None
     open: str
-    probe: Literal["answered", "silent", "refused"] | None = None
     osError: SerialOpenOsError | None = None
+
+    @classmethod
+    def from_record(cls, record: ReconnectAttempt) -> ReconnectAttemptPublic:
+        """Serialize one typed backend record for the wire."""
+        return cls(
+            attempt=record.attempt,
+            atMs=record.at_epoch_ms,
+            device=record.device,
+            open=record.open_result,
+            **({"osError": record.os_error} if record.os_error is not None else {}),
+        )
 
 
 class RadioHealthPublic(_Strict):
