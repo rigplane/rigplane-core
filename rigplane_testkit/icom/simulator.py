@@ -37,7 +37,7 @@ from rigplane.commands import parse_civ_frame
 from rigplane.scope import ScopeAssembler
 from rigplane_testkit.icom.faults import Direction, FaultPlan, Port
 from rigplane_testkit.icom.fixtures import scope_wave_templates
-from rigplane_testkit.icom.replay import RecordedAnswerTable
+from rigplane_testkit.icom.replay import RecordedAnswerTable, extract_civ_frame
 from rigplane_testkit.icom.rx_source import RxSource
 from rigplane_testkit.icom.simulator_audio import (
     AudioPortMixin,
@@ -46,6 +46,22 @@ from rigplane_testkit.icom.simulator_audio import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _log_packet_diagnostic(direction: str, label: str, packet: bytes) -> None:
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+    if label == "civ":
+        frame = extract_civ_frame(packet)
+        if frame is not None:
+            logger.debug("sim packet %s civ frame=%s", direction, frame.hex())
+    elif label == "ctrl" and direction == "out" and len(packet) == 0x50:
+        logger.debug(
+            "sim packet out status civ_port=%d error=0x%08X",
+            struct.unpack_from(">H", packet, 0x42)[0],
+            struct.unpack_from("<I", packet, 0x30)[0],
+        )
+
 
 # Error codes carried in the status / login response at offset 0x30 (little-endian).
 _ERR_OK = 0x00000000
@@ -1750,6 +1766,7 @@ class MockIcomRadio(AudioPortMixin):
         (port, ``to_client``) decides drop/delay/duplicate/corrupt/truncate/
         reorder per packet; delayed emissions are scheduled on the loop.
         """
+        _log_packet_diagnostic("out", label, pkt)
         if time.monotonic() < self._down_until:
             return  # reboot window: the radio is "powered off"
         plan = self.fault_plan
@@ -1852,6 +1869,7 @@ class MockIcomRadio(AudioPortMixin):
         before the simulator parses it. With no plan (or a no-op rule) the
         packet goes straight to ``_receive`` — the pre-plan behaviour.
         """
+        _log_packet_diagnostic("in", label, data)
         if time.monotonic() < self._down_until:
             return  # reboot window: the radio is "powered off"
         if (

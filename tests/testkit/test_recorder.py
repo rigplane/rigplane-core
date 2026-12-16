@@ -397,7 +397,8 @@ class TestRecordSession:
         token_rows = [r for r in rows if "token" in r.get("redacted", [])]
         assert len(token_rows) >= 3
 
-    async def test_unsolicited_frames_on_timeline(self, tmp_path) -> None:
+    async def test_unsolicited_frames_on_timeline(self, tmp_path, caplog) -> None:
+        caplog.set_level(logging.DEBUG, logger="rigplane_testkit.icom.simulator")
         _mock, rows = await _record_session(tmp_path, unsolicited=True)
         timeline = _unsolicited_timeline(rows)
         # The mock emits one cmd-0x00 frame on open plus periodic freq reports.
