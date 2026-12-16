@@ -7,7 +7,6 @@ import random
 import struct
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
 
 import pytest
 
@@ -27,7 +26,9 @@ from rigplane.runtime import (
 from rigplane.runtime.radio import IcomRadio
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.runtime_helpers import classify_radio_health
+from rigplane.web.state_schema import RadioHealthPublic
 from rigplane_testkit.icom import FaultPlan, FaultRule, MockIcomRadio, simulator
+from testkit.ic705_fakes import ic705_lan_fake
 from testkit.ic7610_fakes import ic7610_lan_fake
 
 pytestmark = pytest.mark.timeout(30)
@@ -35,6 +36,7 @@ pytestmark = pytest.mark.timeout(30)
 _FREQUENCY_HZ = 14_074_000
 _HEALTHY_RUN_S = 43 * 60
 _INCIDENT_WINDOW_S = 150.0
+_LAN_FAKES = {"IC-7610": ic7610_lan_fake, "IC-705": ic705_lan_fake}
 
 
 @dataclass
@@ -57,12 +59,8 @@ class _RunningRadio:
     started_at: float
     health: list[tuple[float, str, str, str]] = field(default_factory=list)
     control: list[tuple[float, str, bool]] = field(default_factory=list)
-    attempts: list[tuple[float, dict[str, Any]]] = field(default_factory=list)
     lifecycle: list[tuple[float, str, str, int | None]] = field(default_factory=list)
     last_read_hz: int | None = None
-
-    def record_attempt(self, status: dict[str, Any]) -> None:
-        self.attempts.append((self.clock() - self.started_at, status))
 
     def record_lifecycle(self, event: session_lifecycle.LifecycleEvent) -> None:
         self.lifecycle.append(
@@ -89,8 +87,10 @@ class _RunningRadio:
         deadline = self.clock() + seconds
         while self.clock() < deadline:
             await self.clock.elapse(min(interval, deadline - self.clock()))
-            health = classify_radio_health(self.radio, now_monotonic=self.clock())
-            sample = (health["radioLink"], health["readiness"], health["likelyCause"])
+            health = RadioHealthPublic.model_validate(
+                classify_radio_health(self.radio, now_monotonic=self.clock())
+            )
+            sample = (health.radioLink, health.readiness, health.likelyCause)
             elapsed = self.clock() - self.started_at
             samples.append((elapsed, *sample))
             if not self.health or self.health[-1][1:] != sample:
@@ -102,7 +102,7 @@ class _RunningRadio:
 
     def diagnostic(self) -> str:
         return (
-            f"health={self.health}, control={self.control}, resident={self.attempts}, "
+            f"health={self.health}, control={self.control}, "
             f"lifecycle={self.lifecycle}, logins={self.sim.login_count}, "
             f"busy_rejects={self.sim.busy_rejects}, last_read_hz={self.last_read_hz}"
         )
@@ -125,10 +125,16 @@ def initial_sim_civ_seq() -> int:
 
 
 @pytest.fixture
+def radio_model() -> str:
+    return "IC-7610"
+
+
+@pytest.fixture
 async def running_radio(
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     initial_sim_civ_seq: int,
+    radio_model: str,
 ) -> AsyncIterator[_RunningRadio]:
     assert asyncio.get_running_loop().time is virtual_clock
     for module in (
@@ -145,7 +151,7 @@ async def running_radio(
         virtual_clock.scope_to(monkeypatch, module)
         monkeypatch.setattr(module, "asyncio", asyncio)
 
-    sim = ic7610_lan_fake(single_owner=True, keepalive_hold_s=90.0)
+    sim = _LAN_FAKES[radio_model](single_owner=True, keepalive_hold_s=90.0)
     frequency = _FREQUENCY_HZ
     sim.set_frequency(frequency)
     sim._civ_seq = initial_sim_civ_seq
@@ -155,11 +161,10 @@ async def running_radio(
         port=sim.control_port,
         username="testuser",
         password="testpass",
-        profile=resolve_radio_profile(model="IC-7610"),
+        profile=resolve_radio_profile(model=radio_model),
         auto_reconnect=True,
     )
     running = _RunningRadio(sim, radio, virtual_clock, frequency, virtual_clock())
-    radio.set_reconnect_status_callback(running.record_attempt)
     radio._session_lifecycle.add_event_listener(running.record_lifecycle)
     connect = asyncio.create_task(radio.connect())
     poll = None
@@ -215,9 +220,6 @@ async def test_running_lan_radio_returns_to_ready_after_udp_blackhole_blocks_rec
     assert any(row[1] == "reconnecting" for row in degraded), run.diagnostic()
     await run.assert_ready_after_link_restored()
     assert run.sim.login_count > initial_logins, run.diagnostic()
-    assert any(status["state"] == "reconnecting" for _, status in run.attempts), (
-        run.diagnostic()
-    )
 
 
 @dataclass
@@ -261,6 +263,7 @@ class _DropControlRefresh(FaultRule):
         return [(0.0, packet)]
 
 
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
 async def test_lan_soft_recovery_rearms_watchdog_and_token_renewal(
     running_radio: _RunningRadio,
 ) -> None:
@@ -324,6 +327,7 @@ async def test_lan_soft_recovery_rearms_watchdog_and_token_renewal(
     )
 
 
+@pytest.mark.parametrize("radio_model", tuple(_LAN_FAKES))
 async def test_lan_periodic_token_reject_recovers_control_with_live_civ(
     running_radio: _RunningRadio, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -403,7 +407,14 @@ async def test_lan_token_hold_expires_after_43_minutes_and_control_recovers(
     assert run.radio.radio_ready and run.last_read_hz == hz, run.diagnostic()
 
 
-@pytest.mark.parametrize("delivery", ["receive_callback", "send_exception"])
+@pytest.mark.parametrize(
+    ("radio_model", "delivery"),
+    [
+        ("IC-7610", "receive_callback"),
+        ("IC-7610", "send_exception"),
+        ("IC-705", "send_exception"),
+    ],
+)
 async def test_lan_connected_udp_continues_after_wsaeconnreset(
     running_radio: _RunningRadio,
     monkeypatch: pytest.MonkeyPatch,

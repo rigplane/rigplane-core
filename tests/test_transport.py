@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from rigplane.core import transport as transport_module
 from rigplane.transport import (
     CONTROL_SIZE,
     PING_SIZE,
@@ -1274,6 +1275,56 @@ class TestRetransmitLoop:
             pass
         # seq 10 should have been removed after 4 retries
         assert 10 not in transport.rx_missing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("maintenance", ["idle", "retransmit"])
+async def test_maintenance_loop_resumes_after_udp_send_reset(
+    transport: IcomTransport,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    maintenance: str,
+) -> None:
+    virtual_clock.scope_to(monkeypatch, transport_module)
+    monkeypatch.setattr(transport_module, "asyncio", asyncio)
+    sent: list[bytes] = []
+    injected = False
+
+    def send_with_one_udp_reset(packet: bytes) -> None:
+        nonlocal injected
+        if not injected:
+            injected = True
+            raise ConnectionResetError(10054, "WSAECONNRESET")
+        sent.append(packet)
+
+    transport._raw_send = send_with_one_udp_reset
+    transport.state = ConnectionState.CONNECTED
+    if maintenance == "idle":
+        transport.start_idle_loop()
+        task = transport._idle_task
+        period = transport_module.IDLE_PERIOD
+        packet_type = PacketType.DATA
+    else:
+        transport.rx_missing[10] = 0
+        transport.start_retransmit_loop()
+        task = transport._retransmit_task
+        period = transport_module.RETRANSMIT_PERIOD
+        packet_type = PacketType.CONTROL
+
+    assert task is not None
+    try:
+        await virtual_clock.elapse(6 * period)
+        assert not task.done()
+        assert transport._udp_error_total == 1
+        assert sent
+        assert all(
+            struct.unpack_from("<IH", packet) == (CONTROL_SIZE, packet_type)
+            for packet in sent
+        )
+        assert not transport.rx_missing
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------

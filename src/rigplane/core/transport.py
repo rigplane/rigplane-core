@@ -1390,7 +1390,11 @@ class IcomTransport:
                 if elapsed >= IDLE_PERIOD:
                     # Send tracked idle control packet (type=0x00)
                     pkt = self._build_control(ptype=0x00, seq=0)
-                    await self.send_tracked(pkt)
+                    try:
+                        await self.send_tracked(pkt)
+                    except ConnectionResetError as exc:
+                        self._record_udp_error(exc)
+                        continue
                     idle_count += 1
                     if idle_count % 100 == 1:
                         logger.debug(
@@ -1409,7 +1413,10 @@ class IcomTransport:
                 await asyncio.sleep(RETRANSMIT_PERIOD)
                 pkts = self._build_retransmit_requests()
                 for pkt in pkts:
-                    self._raw_send(pkt)
+                    try:
+                        self._raw_send(pkt)
+                    except ConnectionResetError as exc:
+                        self._record_udp_error(exc)
                 # Increment retry counters, drop after 4 tries
                 to_delete = []
                 for s, count in self.rx_missing.items():
