@@ -4908,6 +4908,10 @@ class TestFtx1ManualOnlyCommands:
     MOR-3678 added ``write_keyer_memory`` (KM; — KEYING MEMORY, printed
     p.17), which send_cw_text writes before KY plays the channel.
     MOR-4795 added ``get_dcd`` (RI0; — RADIO INFORMATION) for its SQL bit.
+    MOR-5759 added three names: ``select_memory_channel`` (MC0 — MEMORY
+    CHANNEL select, whose write also enters memory mode on this radio) and
+    the ``select_tuning_source_vfo``/``select_tuning_source_memory`` pair
+    (VM000;/MC0{chan}; writes, both confirmed by the shared VM0; mode read).
     """
 
     _REMOVED_NAMES = frozenset(
@@ -4935,8 +4939,8 @@ class TestFtx1ManualOnlyCommands:
     def test_exact_retained_membership(self):
         _assert_manual_only_membership(
             "ftx1.toml",
-            132,
-            "bcb7e4d2665ae6dbbc9fb3679ab14e039011490f10ca8c49a79f57cbb4999589",
+            135,
+            "2d5473c531ca9f72c16e624b99de711bea801c29f377f02f0812966e5bd77a6f",
             self._REMOVED_NAMES,
         )
 

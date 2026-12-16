@@ -45,7 +45,12 @@ def _asked(config: RigConfig, include_private: bool = False) -> list[ReadRequest
 def test_yaesu_list_is_every_profile_read_expanded() -> None:
     config = _load("ftx1")
     bodies = [item.body for item in _asked(config)]
-    assert len(bodies) == len(set(bodies))
+    # MOR-5759: select_tuning_source_vfo and select_tuning_source_memory
+    # share the VM0; mode-confirmation read (the FTX-1 answers VM000; in
+    # VFO mode and VM011; in memory mode to the same request), so VM0; is
+    # the one body the plan asks twice; every other body stays unique.
+    assert len(bodies) == len(set(bodies)) + 1
+    assert bodies.count(b"VM0;") == 2
     assert b"ID;" in bodies
     assert b"FA;" in bodies
     assert b"MD0;" in bodies

@@ -54,7 +54,7 @@ first_group = 0
 last_group = 0
 first_channel = 1
 last_channel = 99
-recall = false
+recall = true
 
 [capabilities]
 # NOTE: ``notch`` KEEPS the capability tag but intentionally declares NO
@@ -1642,6 +1642,15 @@ get_if_status  = { cat = { read = "IF;", parse = "IF{chan}{freq:09d}{sign}{offse
 # answers ``?;`` to both. MR carries no tone frequency, DCS code or offset.
 get_memory_channel = { cat = { read = "MR{chan};", parse = "MR{chan}{freq:09d}{sign}{offset:04d}{rx}{tx}{mode}{vfo}{tone}00{shift};" } }
 get_memory_tag = { cat = { read = "MT{chan};", parse = "MT{chan}{tag};" } }
+# MC reads/writes the selected memory channel; writing it is also how the
+# radio ENTERS memory mode. Real FTX-1 (bench, RX only, 2026-12-15): VM011;
+# is answered ``?;`` from both VFO and memory mode, while MC000025; alone
+# selects the channel and switches to memory (IF; then reports P7=1 and
+# VM0; answers VM011;). So select_tuning_source_memory's write is MC, not
+# the manual's VM011; — the VM0; read remains the mode confirmation.
+select_memory_channel = { cat = { write = "MC0{chan};", read = "MC0;", parse = "MC0{chan};" } }
+select_tuning_source_vfo = { cat = { write = "VM000;", read = "VM0;", parse = "VM000;" } }
+select_tuning_source_memory = { cat = { write = "MC0{chan};", read = "VM0;", parse = "VM011;" } }
 
 # ── System ──
 get_powerstat  = { cat = { read = "PS;", parse = "PS{state};" } }
