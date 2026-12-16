@@ -49,7 +49,7 @@ def test_decim_stage_matches_reference_across_chunk_boundaries() -> None:
     """The polyphase stage equals direct decimated convolution, chunked."""
     rng = np.random.default_rng(11)
     taps = rng.standard_normal(9) + 1j * rng.standard_normal(9)
-    x = rng.standard_normal(37) + 1j * rng.standard_normal(37)
+    x = (rng.standard_normal(37) + 1j * rng.standard_normal(37)).astype(np.complex64)
     factor = 4
 
     stage = DecimStage(np, taps.astype(np.complex64), factor)
@@ -69,7 +69,7 @@ def test_decim_stage_skip_restarts_values_and_advances_indices() -> None:
     """skip() gives fresh-stage outputs but elapsed-time indices."""
     rng = np.random.default_rng(23)
     taps = rng.standard_normal(7) + 1j * rng.standard_normal(7)
-    x = rng.standard_normal(64) + 1j * rng.standard_normal(64)
+    x = (rng.standard_normal(64) + 1j * rng.standard_normal(64)).astype(np.complex64)
     factor = 4
 
     skipped = DecimStage(np, taps.astype(np.complex64), factor)
@@ -90,7 +90,7 @@ def test_decim_stage_skip_restarts_values_and_advances_indices() -> None:
 def test_decim_stage_reset_restarts_the_epoch() -> None:
     rng = np.random.default_rng(31)
     taps = rng.standard_normal(7) + 1j * rng.standard_normal(7)
-    x = rng.standard_normal(64) + 1j * rng.standard_normal(64)
+    x = (rng.standard_normal(64) + 1j * rng.standard_normal(64)).astype(np.complex64)
 
     stage = DecimStage(np, taps, 3)
     stage.process(x[:20])
@@ -258,7 +258,7 @@ def test_shared_interface_output_dtypes() -> None:
     taps = kaiser_lowpass(np, 48_000, 1_000.0, 4_000.0)
     real = np.ones(64, dtype=np.float64)
     filtered, _ = DecimStage(np, taps, 1).process(real)
-    assert np.iscomplexobj(filtered) and filtered.size == real.size
+    assert filtered.dtype == np.complex128 and filtered.shape == real.shape
 
 
 def test_executor_empty_block_emits_nothing() -> None:

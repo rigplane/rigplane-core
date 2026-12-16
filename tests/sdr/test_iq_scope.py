@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import sys
 import threading
 import time
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -912,6 +914,65 @@ def test_processing_performance_budget() -> None:
 
 
 # -- zoom FFT (MOR-3200) ------------------------------------------------------
+
+
+def _zoom_gap_fixture() -> tuple[int, Callable[[], _ZoomChain], np.ndarray]:
+    """A two-stage, off-centre zoom chain and IQ for gap parity (MOR-5787)."""
+    rate = 2_400_000
+    center = 10_000_000
+    view = center + 100_000
+
+    def make() -> _ZoomChain:
+        return _ZoomChain(np, center, rate, 20_000, view, decimation=80)
+
+    rng = np.random.default_rng(71)
+    n = 200_000
+    tone = 0.5 * np.exp(2j * np.pi * 103_000 * np.arange(n) / rate)
+    noise = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * 0.01
+    return 80, make, (tone + noise).astype(np.complex64)
+
+
+def _in_irregular_chunks(chain: _ZoomChain, samples: np.ndarray) -> np.ndarray:
+    outputs = []
+    start = 0
+    sizes = (700, 13, 4096, 1, 999)
+    index = 0
+    while start < samples.size:
+        stop = start + sizes[index % len(sizes)]
+        outputs.append(chain.process(samples[start:stop]))
+        start, index = stop, index + 1
+    return np.concatenate(outputs)
+
+
+def test_zoom_chain_skip_keeps_decimation_and_nco_phase() -> None:
+    decimation, make, samples = _zoom_gap_fixture()
+    whole = _in_irregular_chunks(make(), samples)
+
+    gap_start = 40_037  # off the output grid
+    gap_end = gap_start + decimation * 1000
+    chain = make()
+    _in_irregular_chunks(chain, samples[:gap_start])
+    chain.skip(gap_end - gap_start)
+    tail = _in_irregular_chunks(chain, samples[gap_end:])
+
+    first = math.ceil(gap_end / decimation)
+    assert tail.size == whole.size - first
+    # Past the filters' startup transient the complex values match the
+    # uninterrupted chain, de-rotation phase included.
+    np.testing.assert_allclose(tail[40:], whole[first + 40 :], rtol=0, atol=1e-6)
+
+
+def test_zoom_chain_reset_matches_a_fresh_chain_from_the_first_output() -> None:
+    _, make, samples = _zoom_gap_fixture()
+    chain = make()
+    _in_irregular_chunks(chain, samples[:40_037])
+    chain.reset()
+    np.testing.assert_allclose(
+        _in_irregular_chunks(chain, samples[:60_000]),
+        _in_irregular_chunks(make(), samples[:60_000]),
+        rtol=0,
+        atol=1e-6,
+    )
 
 
 def test_zoom_chain_places_tone_at_view_offset() -> None:

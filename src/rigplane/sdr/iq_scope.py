@@ -36,7 +36,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, ParamSpec
+from typing import TYPE_CHECKING, Any, Callable, Literal, ParamSpec
 
 from rigplane.scope import ScopeFrame
 from rigplane.scope.levels import (
@@ -56,6 +56,9 @@ from .decimator import (
     translate_taps,
 )
 from .types import IqBlock, IqSourceFacts
+
+if TYPE_CHECKING:
+    from .decimator import IqSamples
 
 __all__ = ["EngineLine", "IqFftScope", "RenderPlan", "effective_dc_blank_hz"]
 
@@ -305,7 +308,7 @@ class _ZoomChain:
             ),
         )
 
-    def process(self, samples: Any) -> Any:
+    def process(self, samples: IqSamples) -> IqSamples:
         """Decimate one contiguous block; return de-rotated outputs."""
         return self._decimator.process(samples)
 
