@@ -157,17 +157,6 @@ class IqScopeSink(Protocol):
         """Accept one IQ block from the source's reader thread."""
         ...
 
-    def set_view_center(self, hz: int) -> None:
-        """Move the display center inside the current IQ window.
-
-        Display-only: no hardware retune happens.
-        """
-        ...
-
-    def set_span(self, hz: int | None) -> None:
-        """Set the displayed span; ``None`` = full sample rate."""
-        ...
-
     def set_tx_active(self, active: bool) -> None:
         """Flag transmit state; frames produced while active are
         marked/frozen."""

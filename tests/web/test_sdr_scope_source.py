@@ -254,7 +254,7 @@ async def test_sdr_wire_frame_remains_compatible_with_existing_v2_decoder():
         Subscription("iq_fft", None, View(_VFO1 - 50_000, _VFO1 + 50_000), 689, 20)
     )
     try:
-        provider.pump(1)
+        provider.pump(8)
         source.producer.process_pending()
         wire = await asyncio.wait_for(sub.receive(), timeout=2)
         assert native and native[-1].device_id == "sdr-test"
