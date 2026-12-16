@@ -574,10 +574,14 @@ async def test_icom_ambiguous_match_keeps_the_old_path(
 
 
 def _icom_radio(
-    tmp_path: Any, old_path: Any, topology: dict[str, list[SerialPortCandidate]]
+    tmp_path: Any,
+    old_path: Any,
+    topology: dict[str, list[SerialPortCandidate]],
+    *,
+    link: _FakeSerialCivLink | None = None,
 ) -> tuple[Icom7610SerialRadio, _FakeSerialCivLink]:
     """A CI-V radio on *old_path* over the fake port listing."""
-    link = _FakeSerialCivLink()
+    link = link or _FakeSerialCivLink()
     radio = Icom7610SerialRadio(
         device=str(old_path),
         civ_link=link,
@@ -603,8 +607,8 @@ async def test_icom_dual_port_reenumeration_waits_for_our_interface(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Both old nodes are gone (Linux re-enumeration). While only the
-    sibling interface has come back the old path is kept; once our
-    interface is back, the link is rebound to it."""
+    sibling interface has come back the old path is kept (and cannot be
+    opened); once our interface is back, the link is rebound to it."""
     _spy_shared_resolver(monkeypatch)
     old_path = tmp_path / "cu.usbserial-1420"
     twin_path = tmp_path / "cu.usbserial-1421"
@@ -616,7 +620,11 @@ async def test_icom_dual_port_reenumeration_waits_for_our_interface(
             _candidate(str(twin_path), location=_IFACE_1),
         ]
     }
-    radio, link = _icom_radio(tmp_path, old_path, topology)
+    # The vanished path cannot be opened: the first reconnect (the
+    # link's second connect) fails like a real one would.
+    radio, link = _icom_radio(
+        tmp_path, old_path, topology, link=_FakeSerialCivLink(fail_connect_calls={2})
+    )
     await radio.connect()
     await radio._stop_civ_data_watchdog()  # noqa: SLF001  deterministic
     try:
@@ -626,7 +634,8 @@ async def test_icom_dual_port_reenumeration_waits_for_our_interface(
         new_sibling.write_text("")
         topology["candidates"] = [_candidate(str(new_sibling), location=_IFACE_1)]
 
-        await _icom_soft_reconnect(radio, link)
+        with pytest.raises(ConnectionError, match="Failed to reconnect"):
+            await _icom_soft_reconnect(radio, link)
 
         assert radio._serial_device == str(old_path)  # noqa: SLF001
         assert link.device_history == []
@@ -661,14 +670,17 @@ async def test_icom_dual_port_macos_never_switches_to_the_sibling(
             _candidate(str(twin_path), location=None),
         ]
     }
-    radio, link = _icom_radio(tmp_path, old_path, topology)
+    radio, link = _icom_radio(
+        tmp_path, old_path, topology, link=_FakeSerialCivLink(fail_connect_calls={2})
+    )
     await radio.connect()
     await radio._stop_civ_data_watchdog()  # noqa: SLF001  deterministic
     try:
         old_path.unlink()
         topology["candidates"] = [_candidate(str(twin_path), location=None)]
 
-        await _icom_soft_reconnect(radio, link)
+        with pytest.raises(ConnectionError, match="Failed to reconnect"):
+            await _icom_soft_reconnect(radio, link)
 
         assert radio._serial_device == str(old_path)  # noqa: SLF001
         assert link.device_history == []
