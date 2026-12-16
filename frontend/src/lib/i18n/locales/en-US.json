@@ -134,6 +134,7 @@
   "core.overlay.sdrReason.remote_connection_refused": "Check the SoapyRemote server address and that it is running; it refused the connection.",
   "core.overlay.sdrReason.no_device": "Connect the IQ device and check that the provider can discover it.",
   "core.overlay.sdrReason.device_busy": "Close the other application using the IQ device or free its receive port.",
+  "core.overlay.sdrReason.invalid_setting": "The IQ device does not have that antenna or setting; pick a valid one from the device's list.",
   "core.overlay.sdrReason.stream_stalled": "Check the IQ device and its connection; waiting for IQ samples.",
   "core.overlay.sdrReason.unknown": "Check the device and provider service; the IQ provider did not identify the cause.",
   "core.overlay.scopeHiddenOnRadio": "The radio is not sending panorama data",

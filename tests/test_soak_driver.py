@@ -471,7 +471,20 @@ async def test_soak_smoke_report_shape_and_incomplete_verdict() -> None:
 
     # 20 s cannot fit the RSS slope (below), so the other three criteria
     # pass and the run still does not certify.
-    assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE
+    # MOR-5212: one FAIL in a loaded full run named no criterion; print them so the next
+    # one is diagnosable.
+    assert report["verdict"] == soak_driver.VERDICT_INCOMPLETE, json.dumps(
+        {
+            "error": report["error"],
+            "criteria": {
+                name: {
+                    key: value for key, value in criterion.items() if key != "samples"
+                }
+                for name, criterion in report["criteria"].items()
+            },
+        },
+        default=str,
+    )
     assert report["error"] is None
     assert report["criteria"]["recovery"]["status"] == "PASS"
     # The verdict follows from the report's own criteria and error.
@@ -1709,8 +1722,11 @@ async def test_stability_post_probe_still_fails_a_persistent_fd_surplus(
     assert entry["fdsPost"] == 55
     assert _stability_status(entry, "fds")["status"] == "FAIL"
     # The flat surplus never clears: the settle runs its full resample
-    # budget (window/step = 20) before the re-probe still fails.
-    assert sleeps == [3.0] + [soak_driver._STABILITY_SETTLE_STEP_S] * 20
+    # budget (window / step) before the re-probe still fails.
+    budget = int(
+        soak_driver._STABILITY_SETTLE_WINDOW_S // soak_driver._STABILITY_SETTLE_STEP_S
+    )
+    assert sleeps == [3.0] + [soak_driver._STABILITY_SETTLE_STEP_S] * budget
 
 
 async def test_stability_settle_waits_out_a_plateau_before_further_decay(
@@ -2054,7 +2070,10 @@ async def test_stability_post_probe_still_fails_a_persistent_tasks_surplus(
     assert entry["tasksPost"] == 37
     assert _stability_status(entry, "fds")["status"] == "PASS"
     assert _stability_status(entry, "tasks")["status"] == "FAIL"
-    assert sleeps == [3.0] + [soak_driver._STABILITY_SETTLE_STEP_S] * 20
+    budget = int(
+        soak_driver._STABILITY_SETTLE_WINDOW_S // soak_driver._STABILITY_SETTLE_STEP_S
+    )
+    assert sleeps == [3.0] + [soak_driver._STABILITY_SETTLE_STEP_S] * budget
 
 
 # ---------------------------------------------------------------------------
@@ -2170,6 +2189,48 @@ async def test_stability_post_probe_is_not_lifted_by_the_stacks_own_poll_work(
     assert _stability_status(entry, "tasks")["status"] == "PASS"
     diagnostic = driver._build_report()["probeDiagnostics"]
     assert diagnostic["phases"]["post"]["median"]["asyncioTasks"] == 38
+
+
+async def test_stability_post_settle_outlasts_a_poll_command_that_stays_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pre: four settle samples and a trio; post: an initial trio, 30 lifted
+    # settle samples, then four clean settle samples and a validating trio.
+    tasks_values = [32] * 7 + [35, 38, 35] + [38, 35] * 15 + [32] * 7
+    script = _process_script([48] * len(tasks_values), tasks_values=tasks_values)
+    # The old 5 s window exhausts its 20 steps while the poll is in flight:
+    # its final trio has a lifted median of 35, so tasksStability FAILs.
+    driver, _sleeps = await _run_cycle_with_process_script(
+        monkeypatch, script, baseline_settle=True, owned_counts=True
+    )
+    (entry,) = driver._reconnects
+    assert entry["tasksPre"] == 32
+    assert entry["tasksPost"] == 32
+    assert _stability_status(entry, "tasks")["status"] == "PASS"
+
+
+async def test_stability_post_settle_still_fails_a_poll_surplus_that_never_clears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    budget = int(
+        soak_driver._STABILITY_SETTLE_WINDOW_S // soak_driver._STABILITY_SETTLE_STEP_S
+    )
+    # Seven pre samples; post: initial trio, budget + 1 settle samples,
+    # then the final trio. The feed holds at 38 after its last sample.
+    tasks_values = [32] * 7 + [38] * (3 + budget + 1 + 3)
+    script = _process_script([48] * len(tasks_values), tasks_values=tasks_values)
+    driver, sleeps = await _run_cycle_with_process_script(
+        monkeypatch, script, baseline_settle=True, owned_counts=True
+    )
+    (entry,) = driver._reconnects
+    assert entry["tasksPre"] == 32
+    assert entry["tasksPost"] == 38
+    assert _stability_status(entry, "tasks")["status"] == "FAIL"
+    assert sleeps == (
+        [soak_driver._STABILITY_SETTLE_STEP_S] * 3
+        + [3.0]
+        + [soak_driver._STABILITY_SETTLE_STEP_S] * budget
+    )
 
 
 async def test_stability_baseline_settle_is_bounded_by_its_budget(
@@ -2317,7 +2378,8 @@ async def test_stability_probe_drains_session_work_and_counts_late_leaks(
         # at 0.75 s while the channel's three tasks are still pending.
         await virtual_clock.elapse(1.0)
         release_channel.set()
-        await virtual_clock.elapse(10.0)
+        # The late leak never clears, so the post settle runs its whole window.
+        await virtual_clock.elapse(soak_driver._STABILITY_SETTLE_WINDOW_S + 5.0)
         assert cycle.done()
         await cycle
         (entry,) = driver._reconnects
@@ -2863,6 +2925,124 @@ async def test_runtime_outage_keeps_one_owned_population_and_verdict() -> None:
     assert "_runtime_process_payload" not in vars(live.web)
 
 
+@pytest.mark.parametrize("leaked_fds", [0, 1])
+async def test_replay_joins_its_server_retirement_before_the_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    leaked_fds: int,
+) -> None:
+    driver = soak_driver.SoakDriver(
+        _smoke_config(duration_s=3600), "", "127.0.0.1:7002", SimpleNamespace()
+    )
+    clock = VirtualClock()
+    clock.scope_to(monkeypatch, soak_driver)
+    monkeypatch.setattr(soak_driver.asyncio, "sleep", asyncio.sleep)
+    driver._t0 = clock()
+    driver._connection_state = "connected"
+    client_closed = asyncio.Event()
+    retirement_started = asyncio.Event()
+    release_server = asyncio.Event()
+    release_unrelated = asyncio.Event()
+    socket_open = True
+    leaked = 0
+    readings: list[int] = []
+
+    def writer_for(local: int, peer: int) -> Mock:
+        writer = Mock(spec=asyncio.StreamWriter)
+        writer.get_extra_info.side_effect = lambda name: {
+            "sockname": ("127.0.0.1", local),
+            "peername": ("127.0.0.1", peer),
+        }.get(name)
+        return writer
+
+    client = writer_for(7001, 7002)
+    client.close.side_effect = client_closed.set
+
+    async def client_wait_closed() -> None:
+        assert client_closed.is_set()
+
+    client.wait_closed.side_effect = client_wait_closed
+
+    async def retire(writer: Any, unrelated: bool = False) -> None:
+        nonlocal socket_open
+        if unrelated:
+            await release_unrelated.wait()
+        else:
+            await client_closed.wait()
+            retirement_started.set()
+            await release_server.wait()
+            socket_open = False
+
+    server = asyncio.create_task(retire(writer_for(7002, 7001)))
+    unrelated = asyncio.create_task(retire(writer_for(7002, 7003), True))
+    adapter = soak_driver._RuntimeTaskAdapter(
+        SimpleNamespace(rigctld=SimpleNamespace(_client_tasks={server, unrelated})),
+        None,
+    )
+    driver._runtime_task_adapter = adapter
+
+    async def open_connection(*args: Any) -> tuple[None, Mock]:
+        return None, client
+
+    async def command(
+        writer: Any, reader: Any, cmd: str, extra_lines: int = 0
+    ) -> list[str]:
+        return {"f": ["14074000"], "m": ["USB", "0"], "t": ["0"]}.get(cmd, ["RPRT 0"])
+
+    async def sample(elapsed: float) -> soak_driver.ProcessSample:
+        fds = 20 + int(socket_open) + leaked
+        readings.append(fds)
+        return soak_driver.ProcessSample(elapsed, 1024, fds, 35, "connected")
+
+    monkeypatch.setattr(soak_driver.asyncio, "open_connection", open_connection)
+    monkeypatch.setattr(driver, "_rigctld_cmd", command)
+
+    # This fixture has no web stack; the real adapter still selects the
+    # replay's server task by the writer's endpoint pair.
+    async def no_web_work() -> None:
+        pass
+
+    monkeypatch.setattr(adapter, "wait_for_transient_work", no_web_work)
+    driver._sampler = SimpleNamespace(sample=sample)
+    replay = asyncio.create_task(
+        driver._run_periodic("rigctld", 3600, driver._rigctld_replay_once)
+    )
+    probe = None
+    try:
+        await await_until(
+            retirement_started.is_set, description="the server holding its socket open"
+        )
+        probe = asyncio.create_task(driver._stability_probe())
+        await await_until(
+            lambda: probe.done() or driver._transient_paused,
+            description="the probe pausing admission or finishing",
+        )
+        assert not readings, f"sampled before server retirement: {readings}"
+        assert driver._transient_paused
+        assert not probe.done()
+        release_server.set()
+        async with asyncio.timeout(5.0):
+            pre = await probe
+        assert pre.fds == 20
+        assert server.done()
+        assert not unrelated.done()
+        leaked = leaked_fds
+        post = await driver._stability_probe("post")
+        criterion = _stability_criteria_for(
+            pre.fds, post.fds, pre.asyncio_tasks, post.asyncio_tasks
+        )["fdsStability"]
+        details = f"pre.fds={pre.fds}, post.fds={post.fds}, criterion={criterion}"
+        assert criterion["status"] == ("FAIL" if leaked_fds else "PASS"), details
+        assert criterion["checks"][0]["delta"] == leaked_fds, details
+    finally:
+        release_server.set()
+        release_unrelated.set()
+        tasks = [replay, server, unrelated, *([probe] if probe else [])]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        adapter.close()
+
+
 @pytest.mark.parametrize("leaked_fds", [0, 2])
 async def test_stability_probe_drains_replay_without_hiding_socket_leaks(
     monkeypatch: pytest.MonkeyPatch, leaked_fds: int
@@ -2956,8 +3136,9 @@ async def test_stability_probe_drains_replay_without_hiding_socket_leaks(
             criterion = _stability_criteria_for(
                 pre.fds, post.fds, pre.asyncio_tasks, post.asyncio_tasks
             )["fdsStability"]
-            assert criterion["status"] == ("FAIL" if leaked_fds else "PASS")
-            assert criterion["checks"][0]["delta"] == leaked_fds
+            details = f"pre.fds={pre.fds}, post.fds={post.fds}, criterion={criterion}"
+            assert criterion["status"] == ("FAIL" if leaked_fds else "PASS"), details
+            assert criterion["checks"][0]["delta"] == leaked_fds, details
     finally:
         release.set()
         for task in tasks:

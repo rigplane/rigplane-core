@@ -2428,6 +2428,12 @@ async def test_rigctl_framing_closes_only_cat_and_releases_its_hold(
         await await_until(
             lambda: not stack.sim.ptt_on, timeout=3, description="CAT-loss RX"
         )
+        # The channel can close before the server's session task releases its slot.
+        await await_until(
+            lambda: not stack.rigctld._channel_owners,  # noqa: SLF001
+            timeout=3,
+            description="server released the CAT slot",
+        )
         await peer.heartbeat()
         replacement = _DcRigctlClient(peer)
         assert await replacement.attach(key) == ChannelAttachedAck("rigctl")

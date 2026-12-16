@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { FieldStatus, ServerState } from '$lib/types/state';
 import { deriveIfShift, pbtRangeFromCaps } from '$lib/radio/filter-controls';
-import { getPassbandEdgesHz } from '../../../../components/spectrum/passband-geometry';
+import { getPassbandEdgesHz, getPassbandGeometry } from '../../../../components/spectrum/passband-geometry';
+import goldenFile from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import { ingressScopeFrame, toSpectrumAuthority } from '../scope-adapter';
 import { toRadioViewModel } from '../radio-view-model-adapter';
 import { IC7300_CAPABILITIES } from './fixtures/ic7300-profile';
@@ -73,7 +74,7 @@ function receipt(input: ScopePassbandDisplayInput, sequence = 1, overrides: Reco
   const ingress = ingressScopeFrame(buffer, { source: 'radio', sourceId: 'scope', epoch: 1,
     mode: typeof overrides.mode === 'number' ? overrides.mode : 0 });
   if (!ingress.ok) throw new Error(`invalid fixture: ${ingress.reason}`);
-  input.frame = Object.freeze({ source: 'hardware', receiver, providerGeneration: generation,
+  input.frame = Object.freeze({ source: 'radio', receiver, providerGeneration: generation,
     transportEpoch: 1, demanded: true, transport: 'connected', geometry: ingress.geometry, lastFrameHasPixels: ingress.geometry.hasPixels, receipt: sequence });
 
 }
@@ -659,8 +660,8 @@ describe('coherent RF passband display', () => {
   // MOR-5172: the width leg moved to the loader-derived READBACK tag (the
   // write-side `filter_width` is irrelevant to the overlay), and a radio
   // with neither `if_shift` nor `pbt` has a KNOWN-zero shift — only the
-  // scope, width-observability and "shift mechanism exists but unknown"
-  // legs keep `unsupported`.
+  // width-observability and "shift mechanism exists but unknown" legs keep
+  // `unsupported`.
   it('reports absent filter_width_readback as unsupported', () => {
     const input = fixture(); const current = project(input);
     editCapabilities(input, (c) => { c.capabilities = c.capabilities.filter((value) => value !== 'filter_width_readback'); });
@@ -678,14 +679,15 @@ describe('coherent RF passband display', () => {
     expect(tuple(current).shiftHz).toBe(0);
     expect(current.geometryPaths).toEqual(['main.filterWidth']);
   });
-  it('X6200 shape (readback width but no hardware scope): stays unsupported by the scope leg', () => {
+  it('reports a missing window even when a radio without native scope reads its width', () => {
     const input = fixture();
     editCapabilities(input, (c) => {
       c.capabilities = c.capabilities.filter((value) => value !== 'filter_width' && value !== 'if_shift' && value !== 'scope');
       delete c.controls;
     });
     edit(input, (s) => { s.main!.ifShift = null; s.main!.pbtInner = null; s.main!.pbtOuter = null; });
-    expect(project(input).display.state).toBe('unsupported');
+    input.frame = null;
+    expect(project(input).display).toEqual({ state: 'unknown', reason: 'frame-unavailable' });
   });
   // MOR-2497 step 2: the shift is read off the MEASURED lattice, not off the
   // profile's declared +/-1200 Hz span. The expected values are written out as
@@ -1348,5 +1350,111 @@ describe('MOR-5172 read-only width passband overlay', () => {
     expect(tuple(current).widthHz).toBe(1700);
     expect(tuple(current).shiftHz).toBe(0);
     expect(current.geometryPaths).toEqual(['main.filterWidth']);
+  });
+});
+
+describe.each([
+  { model: 'G7250', caps: goldenFile.G7250.connectedLanCapabilities as unknown as Capabilities, slot: 'single' },
+  { model: 'IC-7300', caps: IC7300_CAPABILITIES, slot: 'A' },
+  { model: 'IC-705', caps: goldenFile['IC-705'].slottedAbBandsCapabilities as unknown as Capabilities, slot: 'A' },
+] as const)('MOR-5750 $model passband projection', ({ caps, slot }) => {
+  const frequencyHz = 14_074_000;
+  const spans = [50_000, 100_000];
+
+  function inputFor(mode = 'USB', widthHz: number | null = 2400): ScopePassbandDisplayInput {
+    const input = fixture();
+    // Supply fresh dial/filter observations over the profile's real topology.
+    // The older IC-7300 capture predates its current PBT lattice metadata.
+    const filterConfig = structuredClone(caps.filterConfig);
+    if (caps === IC7300_CAPABILITIES && filterConfig) {
+      for (const mode of ['USB', 'LSB', 'CW', 'AM']) filterConfig[mode].pbtStepHz = mode === 'AM' ? 200 : 50;
+    }
+    input.caps = { ...caps, providerGeneration: 1, filterConfig };
+    input.selection = { receiver: 'MAIN', slot };
+    edit(input, (s) => {
+      s.main!.mode = s.main!.vfoA!.mode = mode;
+      s.main!.filterWidth = widthHz;
+      if (slot === 'single') {
+        for (const path of Object.keys(s.fieldStatus!)) {
+          if (path === 'main.activeSlot' || path.startsWith('main.vfo')) delete s.fieldStatus![path];
+        }
+      }
+    });
+    return input;
+  }
+
+  function iqFrame(input: ScopePassbandDisplayInput, spanHz: number, sequence = 1, offsetHz = 0): void {
+    const source = 'iq_fft';
+    const startHz = frequencyHz - spanHz * 0.4 + offsetHz;
+    const buffer = scopeWire({ source, sourceId: source, receiver: null,
+      viewStartHz: startHz, viewEndHz: startHz + spanHz, pixels: new Uint8Array(500) });
+    const ingress = ingressScopeFrame(buffer, { source, sourceId: source, epoch: 1 });
+    if (!ingress.ok) throw new Error(`invalid fixture: ${ingress.reason}`);
+    input.frame = { ...input.frame!, source, geometry: ingress.geometry, receipt: sequence };
+  }
+
+  it('keeps the fixed radio-window tuple and edges', () => {
+    const input = inputFor();
+    receipt(input, 1, { mode: 1, startFreq: 14_050_000, endFreq: 14_110_000 });
+    const result = project(input);
+    expect(result.display).toEqual({ state: 'current', tuple: {
+      frequencyHz, mode: 'USB', widthHz: 2400, shiftHz: 0, frameMode: 1, startHz: 14_050_000, endHz: 14_110_000,
+    } });
+    const passband = tuple(result);
+    expect(getPassbandGeometry(passband.mode, passband.widthHz, passband.shiftHz, 60_000, 500, 200))
+      .toEqual({ leftPx: 200, rightPx: 220, widthPx: 20 });
+  });
+
+  it.each([
+    ['USB', 2400, 0, 2400], ['LSB', 2400, -2400, 0],
+    ['CW', 500, -250, 250], ['AM', 6000, -3000, 3000],
+  ] as const)('projects %s onto two receiver-independent windows', (mode, widthHz, leftHz, rightHz) => {
+    const input = inputFor(mode, widthHz);
+    editCapabilities(input, (c) => { c.scope = false; c.capabilities = c.capabilities.filter((tag) => tag !== 'scope'); });
+    let result = EMPTY_SCOPE_PASSBAND_DISPLAY;
+    for (const [index, spanHz] of spans.entries()) {
+      iqFrame(input, spanHz, index + 1);
+      result = project(input, result);
+      expect(result.display.state).toBe('current');
+      const passband = tuple(result);
+      const geometry = input.frame!.geometry!;
+      expect(passband).toMatchObject({ frequencyHz, mode, widthHz, shiftHz: 0,
+        startHz: geometry.view.startHz, endHz: geometry.view.endHz });
+      const binsPerHz = geometry.width / (passband.endHz - passband.startHz);
+      const anchor = (passband.frequencyHz - passband.startHz) * binsPerHz;
+      const edges = getPassbandGeometry(passband.mode, passband.widthHz, passband.shiftHz, spanHz, geometry.width, anchor);
+      expect(edges?.leftPx).toBeCloseTo(200 + leftHz * 500 / spanHz);
+      expect(edges?.rightPx).toBeCloseTo(200 + rightHz * 500 / spanHz);
+    }
+  });
+
+  it('refuses unknown filter width on a valid window', () => {
+    const input = inputFor('USB', null);
+    iqFrame(input, spans[0]);
+    expect(project(input).display).toEqual({ state: 'unknown', reason: 'invalid-observation' });
+  });
+
+  it('keeps the observed passband current when only the frame window pans', () => {
+    const input = inputFor();
+    iqFrame(input, 50_000);
+    const initial = project(input);
+    iqFrame(input, 50_000, 2, 1000);
+    expect(project(input, initial).display).toEqual({ state: 'current', tuple: {
+      ...tuple(initial), startHz: frequencyHz - 19_000, endHz: frequencyHz + 31_000,
+    } });
+  });
+
+  it('refuses a known width before the first frame', () => {
+    const input = inputFor();
+    input.frame = null;
+    expect(project(input).display).toEqual({ state: 'unknown', reason: 'frame-unavailable' });
+  });
+
+  it('refuses a window with no sample width', () => {
+    const input = inputFor();
+    iqFrame(input, spans[0]);
+    const frame = input.frame!;
+    input.frame = { ...frame, geometry: { ...frame.geometry!, width: 0 } };
+    expect(project(input).display).toEqual({ state: 'unknown', reason: 'frame-unavailable' });
   });
 });

@@ -73,6 +73,7 @@ from rigplane.runtime._civ_rx import (
 from rigplane.runtime._dual_rx_runtime import DualRxRuntimeMixin
 from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
 from rigplane.runtime.callable_support import supports_callable
+from rigplane.runtime.frequency_readback import FrequencyReadback
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
@@ -601,6 +602,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # generation selected and the radio acknowledged (None: unknown).
         self._absolute_vfo_slot: str | None = None
         self._absolute_frequency_lock = asyncio.Lock()
+        self._absolute_frequency_readback = FrequencyReadback()
         # MOR-5004: the plain 03/04 read when 25 00/26 00 stay silent.
         self._selected_read_fallback = SelectedReadFallback(self)
         self._token_task: asyncio.Task[None] | None = None

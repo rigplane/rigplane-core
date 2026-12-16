@@ -41,6 +41,10 @@ from urllib.parse import urlsplit
 from rigplane.core.env_config import get_sdr_env_overrides
 
 from .descriptors import (
+    SOAPY_AGC,
+    SOAPY_AGC_SETPOINT,
+    SOAPY_ANTENNA,
+    SOAPY_GAIN,
     IqDevicePath,
     IqDiscoveryResult,
     IqKnownPath,
@@ -461,7 +465,10 @@ register_source_kind(
             IqParameter(
                 "sample_rate_hz", "integer", default=SdrConfig.sample_rate_hz, minimum=1
             ),
-            IqParameter("gain_db", "number", nullable=True),
+            SOAPY_GAIN,
+            SOAPY_AGC,
+            SOAPY_AGC_SETPOINT,
+            SOAPY_ANTENNA,
             IqParameter("ppm", "number", default=SdrConfig.ppm),
             IqParameter("freq_offset_hz", "integer", default=SdrConfig.freq_offset_hz),
             IqParameter(

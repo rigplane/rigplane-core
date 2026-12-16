@@ -1711,6 +1711,7 @@
    },
    "sdr": {
     "device": "",
+    "engineDegraded": null,
     "lastError": null,
     "overflowCount": 0,
     "overflowPerMin": 0,

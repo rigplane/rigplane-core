@@ -110,6 +110,9 @@ plus `device`, `sampleRateHz`, `spanHz`, `txFrozen`, `overflowCount` and
 `scope_source.py: IqFftSource.overflow_per_min`). The server always sends
 `overflowPerMin`; frontend receivers treat it as optional for older servers
 (`gen_state_types.py: _REQUIRED_BY_MODEL`).
+`engineDegraded` is `"cpu"` when the engine limits FFT resolution or cadence
+for CPU, and null otherwise. Support reports carry the engine's plan sizes, tick
+timings and degradation state in `scope_pipeline/stats.json`.
 `reasonCode` is an `IqFailureReason` value or null (`types.py: IqFailureReason`,
 `server.py: WebServer._sdr_status_payload`); `lastError` retains the diagnostic
 text for support reports. The banner maps known codes to localized messages

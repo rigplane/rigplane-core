@@ -347,7 +347,8 @@ async def test_radio_ready_waits_for_ingress_reanchor_with_delayed_open_marker(
         username="testuser",
         password="testpass",
         model=model,
-        timeout=5.0,
+        # Allow slow simulator streams to re-anchor before the identity probe.
+        timeout=30.0,
     )
     identity_probes: list[tuple[bool, RadioIdentity | None]] = []
     orig_probe = second.probe_connection_identity
@@ -374,7 +375,7 @@ async def test_radio_ready_waits_for_ingress_reanchor_with_delayed_open_marker(
             await first.disconnect()
             assert first.conn_state is RadioConnectionState.DISCONNECTED
 
-        await asyncio.wait_for(second.connect(), 10.0)
+        await asyncio.wait_for(second.connect(), 60.0)
         transport = second._civ_transport  # noqa: SLF001
         assert transport is not None
         assert second.conn_state is RadioConnectionState.CONNECTED

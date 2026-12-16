@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ class EngineStats:
     late_ticks: int = 0
     frames_rendered: int = 0
     active_plans: tuple[EnginePlan, ...] = ()
+    degraded: Literal["cpu"] | None = None
 
 
 @dataclass(frozen=True)

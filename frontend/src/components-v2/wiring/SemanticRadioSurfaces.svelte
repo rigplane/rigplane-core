@@ -1473,7 +1473,7 @@
     const authority = scopeAuthority;
     const facts = stream && authority && managedScope && scopeDemanded
       ? {
-        source: scopeFrameSource === 'audio-fft' ? 'audio_fft' as const : 'hardware' as const,
+        source: stream.kind,
         receiver: authority.receiver === 'SUB' ? 1 : 0,
         providerGeneration: authority.providerGeneration,
         transportEpoch: stream.sessionEpoch,

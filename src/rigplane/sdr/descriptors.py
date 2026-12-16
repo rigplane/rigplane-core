@@ -34,7 +34,9 @@ class IqParameter:
     minimum: int | None = None
     maximum: int | None = None
 
-    def validate(self, value: object) -> None:
+    def validate(
+        self, value: object, *, choices: tuple[str, ...] | None = None
+    ) -> None:
         if value is None and self.nullable:
             return
         match self.value_type:
@@ -60,6 +62,8 @@ class IqParameter:
                 )
         if not valid:
             raise ValueError(f"{self.name}: expected {self.value_type}")
+        if choices is not None and value not in choices:
+            raise ValueError(f"{self.name}: expected one of {choices!r}")
         if isinstance(value, (int, float)):
             if self.minimum is not None and value < self.minimum:
                 raise ValueError(f"{self.name}: minimum is {self.minimum}")
@@ -131,6 +135,39 @@ SOAPY_DISCOVERY_RULES = (
         "mode",
         {"ST": 2},
         required=("serial", "remote"),
+    ),
+)
+
+
+SOAPY_ANTENNA = IqParameter("antenna", "string", nullable=True)
+SOAPY_AGC = IqParameter("agc", "boolean", nullable=True)
+SOAPY_GAIN = IqParameter("gain_db", "number", nullable=True)
+SOAPY_AGC_SETPOINT = IqParameter("agc_setpoint_dbfs", "number", nullable=True)
+
+
+@dataclass(frozen=True, slots=True)
+class SoapyDeviceRule:
+    matches: tuple[Mapping[str, str], ...]
+    dc_correction: bool
+    dc_blank_hz_by_rate: Mapping[int, int]
+    agc_setpoint: IqParameter | None = None
+    # Minimum sample rate for each tighter lower bound on the setpoint.
+    agc_min_by_rate: tuple[tuple[int, int], ...] = ()
+
+
+SOAPY_DEVICE_RULES = (
+    SoapyDeviceRule(
+        matches=(
+            {"driver": "sdrplay"},
+            {"driver": "remote", "remote:driver": "sdrplay"},
+        ),
+        dc_correction=True,
+        # RSPdx, SoapySDRPlay3 0.5.2 over SoapyRemote, 2026-12-15.
+        # Other rates were not measured and use the engine default.
+        dc_blank_hz_by_rate={2_000_000: 500, 6_000_000: 2000},
+        # SoapySDRPlay3 writes an integer; SDRplay API v3.07 §2.5.3.
+        agc_setpoint=IqParameter("agc_setpoint", "integer", minimum=-72, maximum=-20),
+        agc_min_by_rate=((8_064_000, -60), (9_216_001, -48)),
     ),
 )
 

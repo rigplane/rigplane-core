@@ -591,6 +591,12 @@ class ManagedTransmitDocumentPublic(_Strict):
     txObservation: TxObservationPublic
 
 
+class SdrLevelsPublic(_Strict):
+    gains: dict[str, float]
+    clipPct: float = Field(ge=0.0, le=100.0)
+    rmsDbfs: float = Field(allow_inf_nan=False)
+
+
 class SdrStatusPublic(_Strict):
     """Live SDR panadapter status (MOR-3201), injected by the web server
     into every public state payload; absent on server-less payloads, so
@@ -603,6 +609,7 @@ class SdrStatusPublic(_Strict):
     txFrozen: bool
     overflowCount: int
     overflowPerMin: int
+    engineDegraded: Literal["cpu"] | None = None
     # Keep producer validation closed; json2ts receivers tolerate future codes.
     reasonCode: IqFailureReason | None = Field(
         default=None,
@@ -614,6 +621,12 @@ class SdrStatusPublic(_Strict):
         },
     )
     lastError: str | None = None
+    usableBandwidthHz: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
+    levels: SdrLevelsPublic | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class WsClientsPublic(_Strict):

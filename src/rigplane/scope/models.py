@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import ClassVar, Literal, Protocol, TypeAlias
+from typing import ClassVar, Literal, Protocol, TypeAlias, runtime_checkable
 
 SourceKind: TypeAlias = Literal["radio", "audio_fft", "iq_fft"]
+Resolution: TypeAlias = Literal["fixed", "view"]
 ViewMode: TypeAlias = Literal["center", "fixed", "free"]
 NativeViewMode: TypeAlias = ViewMode | Literal["scroll-c", "scroll-f"]
 RequestState: TypeAlias = Literal["pending", "settled"]
@@ -73,6 +74,14 @@ class Coverage(View):
     pass
 
 
+def intersect_coverage(view: View, coverage: Coverage | None) -> Coverage | None:
+    if coverage is None:
+        return None
+    start = max(view.start_hz, coverage.start_hz)
+    end = min(view.end_hz, coverage.end_hz)
+    return Coverage(start, end) if start < end else None
+
+
 @dataclass(frozen=True)
 class FollowView:
     follow: Literal["vfo"]
@@ -87,6 +96,17 @@ class FollowView:
 
 
 ViewRequest: TypeAlias = View | FollowView
+
+
+@dataclass(frozen=True)
+class RenderRequest:
+    view: ViewRequest
+    width: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.view, (View, FollowView)):
+            raise ValueError("view must be View or FollowView")
+        _integer(self.width, "width", 65535, 1)
 
 
 @dataclass(frozen=True)
@@ -110,11 +130,27 @@ class SourceCapabilities:
     max_fps: float
     coverage_rule: str
     receiver_native_widths: tuple[tuple[int | None, int], ...] = ()
+    resolution: Resolution = "fixed"
+    min_span_hz: float | None = None
+    max_span_hz: float | None = None
 
     def native_width_for(self, receiver: int | None) -> int | None:
         return dict(self.receiver_native_widths).get(receiver, self.native_width)
 
     def __post_init__(self) -> None:
+        if self.resolution not in ("fixed", "view"):
+            raise ValueError("invalid resolution")
+        for span in (self.min_span_hz, self.max_span_hz):
+            if span is not None:
+                _number(span, "span")
+                if span == 0:
+                    raise ValueError("span must be positive")
+        if (
+            self.min_span_hz is not None
+            and self.max_span_hz is not None
+            and self.min_span_hz > self.max_span_hz
+        ):
+            raise ValueError("min_span_hz must not exceed max_span_hz")
         if not isinstance(self.receivers, tuple) or not self.receivers:
             raise ValueError("receivers must be a nonempty tuple")
         for receiver in self.receivers:
@@ -188,6 +224,49 @@ class NativeFrame:
             if self.db_per_pixel == 0:
                 raise ValueError("db_per_pixel must be positive")
         _number(self.db_floor, "db_floor", -math.inf)
+
+
+@dataclass(frozen=True)
+class RenderedFrame:
+    """A view render. A pixel-free frame may carry the native capture bounds."""
+
+    request: RenderRequest
+    view: View
+    frame: NativeFrame
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.request, RenderRequest)
+            or not isinstance(self.view, View)
+            or not isinstance(self.frame, NativeFrame)
+        ):
+            raise ValueError("rendered frame needs a typed request, view and frame")
+        if self.frame.pixels is None:
+            return
+        if not (
+            self.view.start_hz
+            <= self.frame.coverage.start_hz
+            < self.frame.coverage.end_hz
+            <= self.view.end_hz
+        ):
+            raise ValueError("rendered coverage must be inside view")
+        if len(self.frame.pixels) != self.request.width:
+            raise ValueError("rendered pixels must match requested width")
+
+    @property
+    def coverage(self) -> Coverage | None:
+        """The covered part of the view, or None when the capture misses it."""
+        if self.frame.pixels is not None:
+            return self.frame.coverage
+        return intersect_coverage(self.view, self.frame.coverage)
+
+
+@runtime_checkable
+class ViewRenderingSource(Protocol):
+    """Optional plugin interface for rendering each demanded view."""
+
+    def set_renders(self, requests: tuple[RenderRequest, ...]) -> None: ...
+    def on_render(self, cb: Callable[[RenderedFrame], None]) -> Callable[[], None]: ...
 
 
 @dataclass(frozen=True)

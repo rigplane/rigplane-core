@@ -177,6 +177,7 @@
       case 'remote_connection_refused':
       case 'no_device':
       case 'device_busy':
+      case 'invalid_setting':
       case 'stream_stalled':
       case 'unknown':
         return `core.overlay.sdrReason.${reason}`;
@@ -630,7 +631,9 @@
   // MOR-2464: in CENTER the anchor stays at 50%, the panorama glides under it.
   let explicitView = $state<View | null>(null);
   let requestedView = $state.raw<View | null>(null);
-  let proportionalIndicator = $derived(isRadioOwnedWindow || requestedView !== null);
+  let useProducerView = $derived(managed && !audioFft && displayGeometry?.receiver === null
+    && displayGeometry.source !== 'radio');
+  let proportionalIndicator = $derived(isRadioOwnedWindow || requestedView !== null || useProducerView);
   let displayFrequencyHz = $derived(managed ? displayTuple?.frequencyHz : spectrumAuthority?.frequencyHz);
   // MOR-4256/MOR-4270: the preview survives only while the captured gesture
   // context still matches — a receiver/provider switch, a retune from
@@ -788,7 +791,7 @@
   let panoramaKeyApplied = $state<string | null>(null);
   let panoramaTargetApplied: number | null = null;
 
-  let panoramaActive = $derived(!audioFft && !isRadioOwnedWindow && spanHz > 0);
+  let panoramaActive = $derived(!audioFft && !isRadioOwnedWindow && !useProducerView && spanHz > 0);
   // MOR-2464 follow-up: the panorama target takes the freshest display-only
   // leg available. (1) The local tuning burst — the accumulator's per-gesture
   // target, paced-unsent steps included — shields the glide from the
@@ -900,11 +903,12 @@
     const center = scopeControlsMode !== null ? !isRadioOwnedWindowScopeFn(scopeControlsMode) : null;
     const sessionEpoch = runtime.controlSession.epoch;
     const fixed = isRadioOwnedWindow;
+    const producerView = useProducerView;
     const changingMode = authority !== null && hasPendingScopeModeChange(authority.providerGeneration, sessionEpoch);
     const follow = followSpanHz;
     const settled = followSettled;
     const requested = requestedView;
-    const fixedCrop = fixed && requested !== null && (explicitView === null
+    const fixedCrop = fixed && !producerView && requested !== null && (explicitView === null
       || requested.startHz !== explicitView.startHz || requested.endHz !== explicitView.endHz);
     const active = (panoramaActive && requested === null) || fixedCrop;
     const burst = active && authority !== null ? getTuningBurstFrequencyHz(authority.receiver) : null;
@@ -953,7 +957,7 @@
           // requested crop inside it) — a leftover CENTER follow width must
           // never replace it, or marker/passband/click math runs against a
           // window that is not the one drawn.
-          const crop = fixedCrop && confirmedHz !== null && confirmedHz !== undefined
+          const crop = producerView ? null : fixedCrop && confirmedHz !== null && confirmedHz !== undefined
             ? panView(requested!, confirmedHz - viewCenterHz(requested!), geometry.view) : requestedView;
           // MOR-4451: the follow view's confirmed leg centres on the
           // radio's CONFIRMED frequency (the spectrum authority), not the
@@ -962,13 +966,15 @@
           // so centring on it retargets the glide backwards every time the
           // pending leg clears. Marker/overlay keep using the tuple.
           scopeView.set('confirmed', confirmedFollowLegView({
-            fixed, authorityFrequencyHz: authority?.frequencyHz, displayFrequencyHz: frequency,
+            fixed: fixed || producerView,
+            authorityFrequencyHz: authority?.frequencyHz, displayFrequencyHz: frequency,
             spanHz: span, geometryView: geometry.view, crop,
           }));
         }
         const confirmed = scopeView.confirmed;
         const panFrom = (hz: number | null) => hz === null || confirmed.endHz <= confirmed.startHz
           ? null : panView(confirmed, hz - viewCenterHz(confirmed), fixedCrop ? geometry?.view : undefined);
+        if (producerView) scopeView.set('gesture', null);
         scopeView.set('tuningBurst', panFrom(burst));
         scopeView.set('pending', panFrom(pending));
       } finally {
@@ -1714,7 +1720,7 @@
     const changed = dragCandidate !== null || gestureCandidateHz !== null;
     gestureCandidateHz = dragCandidate;
     if (changed && candidate !== null) vfoHandlers.onFreqChange(candidate, capture.authority.receiver, 'drag');
-    if (panoramaActive || (isRadioOwnedWindow && requestedView !== null)) {
+    if (!useProducerView && (panoramaActive || (isRadioOwnedWindow && requestedView !== null))) {
       const base = capture.view ?? untrack(() => scopeView.confirmed);
       scopeView.set('gesture', dragCandidate !== null && base.endHz > base.startHz
         ? panView(base, dragCandidate - (isRadioOwnedWindow ? viewCenterHz(base) : capture.authority.frequencyHz!),

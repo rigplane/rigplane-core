@@ -134,6 +134,7 @@
   "core.overlay.sdrReason.remote_connection_refused": "Проверьте адрес и работу сервера SoapyRemote: он отклонил соединение.",
   "core.overlay.sdrReason.no_device": "Подключите IQ-устройство и проверьте, что провайдер его обнаруживает.",
   "core.overlay.sdrReason.device_busy": "Закройте другое приложение, использующее IQ-устройство, или освободите его приёмный порт.",
+  "core.overlay.sdrReason.invalid_setting": "У IQ-устройства нет такой антенны или настройки; выберите допустимую из списка устройства.",
   "core.overlay.sdrReason.stream_stalled": "Проверьте IQ-устройство и его подключение; ожидаются IQ-сэмплы.",
   "core.overlay.sdrReason.unknown": "Проверьте устройство и службу провайдера: IQ-провайдер не определил причину.",
   "core.overlay.scopeHiddenOnRadio": "Радио не передаёт данные панорамы",

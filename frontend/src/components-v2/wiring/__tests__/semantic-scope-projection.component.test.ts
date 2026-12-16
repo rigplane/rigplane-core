@@ -1,8 +1,8 @@
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
-import { scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
-/** MOR-4241 wire documents are replayed by Python's
- * test_scope_health_watchdog_mor3690.py::test_scope_ctr_control_and_scope_wire_replay
- * through the real control and scope WebSocket handlers (only hardware faked).
+import { loadIqPassbandReplay, scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
+/** SDR passband documents: tests/web/test_iq_scope_replay_fixture.py::
+ * test_g7250_passband_fixture_is_what_the_real_iq_handlers_send captures
+ * capabilities, observed radio state, the IQ grant and binary frame.
  * SDR status documents: tests/web/test_s0_pipeline_endpoints.py::
  * test_sdr_status_fixture_is_what_the_real_handlers_send compares the real
  * control WebSocket and /api/v1/state handlers with sdr-status-documents.json.
@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import scopeOutOfRangeFixture from '../../../../../tests/fixtures/ic705/scope_out_of_range.json';
 import sdrStatusDocuments from '../../../../../tests/fixtures/sdr-status-documents.json';
 import { createRawSnippet, flushSync, mount, unmount, type Snippet } from 'svelte';
+import { get } from 'svelte/store';
 import * as svelteClient from 'svelte/internal/client';
 import { SvelteMap } from 'svelte/reactivity';
 import { createClassComponent } from 'svelte/legacy';
@@ -33,6 +34,9 @@ import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter
 import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
 import { setRadioReady, setRadioHealth } from '$lib/stores/connection.svelte';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
+import { getPendingFrequencyHz, getTuningBurstFrequencyHz } from '$lib/runtime/adapters/panel-adapters';
+import { makeVfoHandlers } from '$lib/runtime/commands/panel-commands';
+import { resetSharedTuningAccumulatorForTests } from '$lib/runtime/commands/tuning-accumulator';
 import type { WsCommand, WsIncoming } from '$lib/types/protocol';
 import { IC7300_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
 
@@ -108,7 +112,9 @@ function publishAuthority(): void {
   });
 }
 
-function channel() {
+function channel(
+  onMessage: (handler: (message: WsIncoming) => void) => () => void = () => () => {},
+) {
   const binary = new Set<(buffer: ArrayBuffer) => void>(), states = new Set<(state: string) => void>();
   const sessions = new Set<(next: { state: string; epoch: number }) => void>();
   let state = 'disconnected', epoch = 0;
@@ -119,7 +125,7 @@ function channel() {
   }
   return { get state() { return state; }, get sessionEpoch() { return epoch; },
     connect: vi.fn(() => transition('connecting')), disconnect: vi.fn(() => transition('disconnected')),
-    sendRaw: vi.fn(() => true), onMessage: () => () => {},
+    sendRaw: vi.fn(() => true), onMessage,
     onBinary: (fn: (buffer: ArrayBuffer) => void) => { binary.add(fn); return () => binary.delete(fn); },
     onStateChange: (fn: (value: string) => void) => { states.add(fn); return () => states.delete(fn); },
     onSessionTransition: (fn: (next: { state: string; epoch: number }) => void) => { sessions.add(fn); return () => sessions.delete(fn); },
@@ -268,9 +274,12 @@ beforeEach(() => {
   fixture(); region = undefined; component = null; legacyComponent = null;
 });
 afterEach(async () => {
-  if (component) await unmount(component); legacyComponent?.$destroy(); flushSync(); await h.resources.teardown();
-  expect(h.listeners.size).toBe(0); expect(h.authoritySubscribers.size).toBe(0); expect(tx.trace()).toEqual([]);
-  document.body.innerHTML = ''; resetRadioState(); clearCapabilities(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers();
+  try {
+    if (component) await unmount(component); legacyComponent?.$destroy(); flushSync(); await h.resources.teardown();
+    expect(h.listeners.size).toBe(0); expect(h.authoritySubscribers.size).toBe(0); expect(tx.trace()).toEqual([]);
+  } finally {
+    document.body.innerHTML = ''; resetRadioState(); clearCapabilities(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers();
+  }
 });
 
 describe('one managed scope owner through the real region and panel', () => {
@@ -843,7 +852,7 @@ describe('MOR-3094 declared no-readback raw hardware scope', () => {
 /**
  * MOR-5172 review round 2 (P1) — the production scope-passband selection
  * mapping (`SemanticRadioSurfaces.refreshScopePassband`) is covered end
- * to end instead of bypassed. Both G7250 documents below are the shared
+ * to end instead of bypassed. The hardware-scope G7250 documents below are the shared
  * producer documents (`connectedLan` / `connectedLanCapabilities` in
  * `$lib/transport/__tests__/fixtures/state-wire-goldens.json`, written by
  * `scripts/gen_state_wire_goldens.py`): a real `IcomRadio` backed the web
@@ -1097,6 +1106,111 @@ describe('G7250 passband overlay from the connected producer documents (MOR-5172
       expect(overlay()).toBeNull();
     } finally {
       disconnectTransport();
+    }
+  });
+});
+
+describe('MOR-5750 SDR passband replay', () => {
+  it('draws the G7250 passband on the producer IQ window and keeps that window fixed while tuning', async () => {
+    const { replay, buffer } = loadIqPassbandReplay();
+    const caps = validateCapabilities(replay.capabilities);
+    const scopeMessages = new Set<(message: WsIncoming) => void>();
+    wire = channel(handler => {
+      scopeMessages.add(handler);
+      return () => { scopeMessages.delete(handler); };
+    });
+    vi.stubGlobal('matchMedia', (media: string) => ({
+      media,
+      matches: media === '(prefers-reduced-motion: reduce)',
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+
+    clearCapabilities();
+    resetRadioState();
+    expect(setCapabilities(caps)).toBe(true);
+    // Apply discovery to the harness controller as FrontendRuntime does.
+    h.scope.configureSources(caps.scopeSources ?? [], caps.scopeDefaultSourceId);
+    instances.length = 0;
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    h.frequency.mockImplementation(makeVfoHandlers().onFreqChange);
+    try {
+      setRadioReady(true); setRadioHealth(null);
+      controlTransport.connect('ws://station.test/api/v1/ws');
+      const control = instances[0];
+      control.simulateOpen();
+      const feedState = (message: typeof replay.connected) => {
+        control.simulateMessage(JSON.stringify(message));
+        // The CI-V observations are replayed without a live radio transport.
+        setRadioReady(true); setRadioHealth(null);
+        flushSync(); publishAuthority();
+      };
+      feedState(replay.connected);
+      await mountHost();
+      wire.connected();
+      for (const message of replay.messages) {
+        for (const handler of scopeMessages) handler(message);
+        flushSync();
+      }
+      expect(overlay()).toBeNull();
+      expect(get(h.scope.stream('hardware').granted)).toEqual(replay.messages.at(-1));
+      wire.frame(0, [], buffer);
+      draw();
+
+      const gates = () => JSON.parse(target.querySelector('[data-passband-gates]')!.getAttribute('data-passband-gates')!);
+      const expectFixedView = () => expect(gates()).toMatchObject({ viewStartHz: 1_775_000, viewEndHz: 1_900_000 });
+      const expectPassband = (left: number) => {
+        expect(overlay()).not.toBeNull();
+        expect(parseFloat(overlay()!.style.left)).toBeCloseTo(left);
+        expect(parseFloat(overlay()!.style.width)).toBeCloseTo(1.92);
+      };
+      expectFixedView();
+      expectPassband(40);
+      expect(gates()).toMatchObject({ overlay: true, tupleState: 'current', tupleReason: null });
+
+      const surface = target.querySelector<HTMLElement>('.spectrum-area')!;
+      surface.getBoundingClientRect = () => ({ left: 0, width: 250 } as DOMRect);
+      const pointer = (type: string, clientX: number) => {
+        surface.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, button: 0, clientX }));
+        draw();
+      };
+      const frequencies = () => control.sent.map(raw => JSON.parse(raw) as WsCommand)
+        .filter(message => message.type === 'cmd' && message.name === 'set_freq');
+
+      pointer('pointerdown', 102);
+      pointer('pointerup', 102);
+      expect(frequencies()).toEqual([expect.objectContaining({ params: { freq: 1_826_000, receiver: 0 } })]);
+      expect(getTuningBurstFrequencyHz(0)).toBe(1_826_000);
+      expectFixedView();
+      control.simulateMessage(JSON.stringify({ type: 'ack', id: frequencies()[0].id }));
+      vi.advanceTimersByTime(201);
+      draw();
+      expect(getTuningBurstFrequencyHz(0)).toBeNull();
+      expect(getPendingFrequencyHz(0)).toBe(1_826_000);
+      expectFixedView();
+
+      feedState(replay.confirmation);
+      draw();
+      expect(radio.current?.main.freqHz).toBe(1_826_000);
+      expect(getPendingFrequencyHz(0)).toBeNull();
+      expectFixedView();
+      expectPassband(40.8);
+
+      pointer('pointerdown', 100);
+      pointer('pointermove', 110);
+      expectFixedView();
+      expectPassband(36.8);
+      pointer('pointermove', 120);
+      expectFixedView();
+      expectPassband(32.8);
+      pointer('pointerup', 120);
+      expect(frequencies().at(-1)?.params).toEqual({ freq: 1_816_000, receiver: 0 });
+      expectFixedView();
+    } finally {
+      resetSharedTuningAccumulatorForTests();
+      h.frequency.mockReset();
+      controlTransport.disconnect(); resetCommandLifecycle();
+      setRadioReady(false); setRadioHealth(null);
     }
   });
 });

@@ -135,7 +135,12 @@ from ..sdr import (
 )
 from ..sdr.runtime import build_source
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource, iq_scope_capabilities
-from ..sdr.types import IqDisplayConfig, IqFailureReason, IqSourceError
+from ..sdr.types import (
+    IqDisplayConfig,
+    IqFailureReason,
+    IqSourceError,
+    IqSourceStatsSnapshot,
+)
 from ..scope.hub import ScopeHub
 from ..scope.models import ScopeTarget, SourceCapabilities, SourceKind
 from ..runtime.radio_scope_source import RadioScopeSource, radio_scope_capabilities
@@ -1513,6 +1518,9 @@ class WebServer:
                 tap, tap.facts, fft_size=4096, sample_rate=pcm_tap_source.sample_rate
             )
         self._iq_scope_source: IqFftSource | None = None
+        self._sdr_measurements: (
+            tuple[IqFftSource, float | None, IqSourceStatsSnapshot] | None
+        ) = None
         self._iq_scope_construction_error: str | None = None
         self._iq_scope_construction_reason: IqFailureReason | None = None
         self._has_audio = (
@@ -2096,8 +2104,22 @@ class WebServer:
             if source is not None
             else self._iq_scope_construction_error
         )
-        state = "error" if last_error is not None else "disabled"
-        if source is not None and source.active and source.started_at is not None:
+        reason = (
+            source.failure_reason
+            if source is not None
+            else self._iq_scope_construction_reason
+        )
+        state = (
+            "error"
+            if last_error is not None or reason == "invalid_setting"
+            else "disabled"
+        )
+        if (
+            reason != "invalid_setting"
+            and source is not None
+            and source.active
+            and source.started_at is not None
+        ):
             activated_at = source.stream_activated_at
             last_frame = source.last_live_frame_at
             current_frame = (
@@ -2122,7 +2144,7 @@ class WebServer:
                 state = "reconnecting"
             else:
                 state = "streaming" if current_frame else "starting"
-        return {
+        status: dict[str, Any] = {
             "state": state,
             "device": config.device_args
             if config is not None
@@ -2140,19 +2162,49 @@ class WebServer:
             else False,
             "overflowCount": source.overflow_count if source is not None else 0,
             "overflowPerMin": source.overflow_per_min if source is not None else 0,
-            "reasonCode": source.failure_reason
-            if source is not None
-            else self._iq_scope_construction_reason,
+            "engineDegraded": source.producer.degraded
+            if source is not None and source.active
+            else None,
+            "reasonCode": reason,
             "lastError": last_error,
         }
+        measurements = self._sdr_measurements
+        if source is not None and source.active and measurements is not None:
+            measured_source, activated_at, stats = measurements
+            if measured_source is source and activated_at == source.stream_activated_at:
+                if stats.usable_bandwidth_hz is not None:
+                    status["usableBandwidthHz"] = stats.usable_bandwidth_hz
+                if stats.levels is not None:
+                    status["levels"] = {
+                        "gains": stats.levels.gains,
+                        "clipPct": stats.levels.clip_pct,
+                        "rmsDbfs": stats.levels.rms_dbfs,
+                    }
+        return status
 
     def _sdr_status_key(self) -> tuple[object, ...]:
         return tuple(self._sdr_status_payload().values())
+
+    async def _refresh_sdr_measurements(self) -> None:
+        source = self._iq_scope_source
+        if source is None or not source.active:
+            self._sdr_measurements = None
+            return
+        activated_at = source.stream_activated_at
+        # The pipeline snapshot also takes the spectrum worker's lock.
+        pipeline = await asyncio.to_thread(source.pipeline_stats)
+        stats = pipeline.source
+        self._sdr_measurements = (
+            (source, activated_at, stats)
+            if isinstance(stats, IqSourceStatsSnapshot)
+            else None
+        )
 
     async def _sdr_status_monitor(self) -> None:
         last_key: tuple[object, ...] | None = None
         while True:
             await asyncio.sleep(1.0)
+            await self._refresh_sdr_measurements()
             key = self._sdr_status_key()
             if key != last_key:
                 self._broadcast_state_update()

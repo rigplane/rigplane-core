@@ -6,12 +6,13 @@ import json
 import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, TypedDict
+from typing import Any, TypedDict
 
 from rigplane.scope.models import (
     Coverage,
     FollowView,
     GrantedSubscription,
+    Resolution,
     ScopeLevels,
     ScopeTarget,
     ScopeWireFrame,
@@ -51,7 +52,7 @@ __all__ = [
 
 
 class ScopeSourceCaps(TypedDict):
-    resolution: Literal["fixed", "view"]
+    resolution: Resolution
     spanChoicesHz: list[float]
     minSpanHz: float | None
     maxSpanHz: float | None

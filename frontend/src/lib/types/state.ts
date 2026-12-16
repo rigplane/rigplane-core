@@ -403,6 +403,7 @@ export interface SdrStatusPublic {
   txFrozen: boolean;
   overflowCount: number;
   overflowPerMin?: number;
+  engineDegraded?: "cpu" | null;
   reasonCode?:
     | "binding_missing"
     | "native_loader_failed"
@@ -412,11 +413,21 @@ export interface SdrStatusPublic {
     | "remote_connection_refused"
     | "no_device"
     | "device_busy"
+    | "invalid_setting"
     | "stream_stalled"
     | "unknown"
     | string
     | null;
   lastError: string | null;
+  usableBandwidthHz?: number | null;
+  levels?: SdrLevelsPublic | null;
+}
+export interface SdrLevelsPublic {
+  gains: {
+    [k: string]: number;
+  };
+  clipPct: number;
+  rmsDbfs: number;
 }
 /**
  * Structured RX-audio failure facts, served by ``GET
