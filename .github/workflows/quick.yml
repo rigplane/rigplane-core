@@ -308,7 +308,7 @@ jobs:
       - name: Install Playwright Chromium system dependencies
         if: needs.classify.outputs.frontend == 'true'
         working-directory: frontend
-        run: sudo -E env "PATH=$PATH" npx playwright install-deps chromium
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-playwright-deps.sh"
 
       - name: Verify portable component-kit package
         if: needs.classify.outputs.frontend == 'true'
@@ -429,7 +429,9 @@ jobs:
 
       - name: Install Playwright Chromium system dependencies
         working-directory: frontend
-        run: sudo -E env "PATH=$PATH" npx playwright install-deps chromium
+        env:
+          PLAYWRIGHT_DEPS_REQUIRED: ${{ matrix.group == 'visual' && '1' || '0' }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-playwright-deps.sh"
 
       - name: Frontend i18n visual smoke (RP-ML-006)
         id: i18n-visual
@@ -656,6 +658,10 @@ jobs:
       - name: Playwright browser environment contract test
         if: needs.classify.outputs.ci == 'true'
         run: python3 .github/scripts/playwright-browser-env.test.py
+
+      - name: Playwright system-dependency install contract
+        if: needs.classify.outputs.ci == 'true'
+        run: python3 .github/scripts/install-playwright-deps.test.py
 
       - name: Workflow artifact hidden-files contract tests
         if: needs.classify.outputs.ci == 'true'

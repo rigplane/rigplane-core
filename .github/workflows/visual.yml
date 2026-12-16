@@ -144,7 +144,9 @@ jobs:
 
       - name: Install Playwright Chromium system dependencies
         working-directory: frontend
-        run: sudo -E env "PATH=$PATH" npx playwright install-deps chromium
+        env:
+          PLAYWRIGHT_DEPS_REQUIRED: "1"
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-playwright-deps.sh"
 
       - name: Pixel-diff vs approved baselines
         id: visual
