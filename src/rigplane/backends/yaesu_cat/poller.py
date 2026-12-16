@@ -489,6 +489,9 @@ class YaesuCatPoller:
         observations = (
             await adapter.poll_slow_controls() + await adapter.poll_tx_controls()
         )
+        observations = tuple(
+            item for item in observations if item.path.family.value != "vfo"
+        )
         if not self._provider_generation_is_current(provider_generation):
             return True
         self._observation_callback(
