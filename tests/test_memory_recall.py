@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from _helpers import CIV_HEADER_SIZE, wrap_civ_in_udp
+from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.commands import CONTROLLER_ADDR, _CMD_ACK
@@ -25,6 +26,7 @@ from rigplane.commands._frame import build_civ_frame
 from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandError, CommandRejectedError
 from rigplane.core.radio_protocol import TuningSource
+from rigplane.core.state_store import StateStore
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -41,8 +43,14 @@ from rigplane.runtime._poller_types import (
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import CivFrame
 from rigplane.web.radio_poller import RadioPoller, SetMemoryMode
+from rigplane.web.runtime_helpers import (
+    build_public_state_payload_from_snapshot,
+    snapshot_field_status_inputs,
+)
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.state_schema import ServerStatePublic
 from support.command_consumer import run_command_consumer
+from test_ftx1_memory_read import _radio as _ftx1_answers_radio
 from test_ftx1_memory_read import _serial_radio
 from test_memory_commands import TestHandlerMemoryDispatch
 from test_radio import MockTransport
@@ -1013,3 +1021,258 @@ class TestRecallThroughTheControlHandler:
             await handler._enqueue_command(
                 "set_memory_mode", {"group": 1, "channel": 5}
             )
+
+
+# ---------------------------------------------------------------------------
+# MOR-5759 A2: the VFO/memory tuning state (source, channel, channel name).
+#
+# The reply shapes are the real radios': the FTX-1 answers per the profile's
+# get_if_status / select_memory_channel / get_memory_tag templates (bench
+# 2026-12-15: P7=1 in memory mode, VM0; then answers VM011;), the Icom
+# fakes answer the CI-V ACK the real radio sends. All payloads are built
+# through the real public-state serialization and schema-validated.
+# ---------------------------------------------------------------------------
+
+# IF; answer layout (profile get_if_status): chan(5) freq(9) sign offset(4)
+# rx tx mode P7 tone "00" shift. P7=1 memory, P7=0 VFO, P7=2 unknown here.
+_IF_MEMORY = "IF00025146940000+000000412000"
+_IF_VFO = "IF00025146940000+000000402000"
+_IF_UNKNOWN_P7 = "IF00025146940000+000000422000"
+_MT_25 = "MT00025TEST RPT    "
+
+_TUNING_SOURCE_PATH = FieldPath.global_("vfo", "tuning_source")
+_MEMORY_CHANNEL_PATH = FieldPath.global_("vfo", "memory_channel")
+_MEMORY_CHANNEL_NAME_PATH = FieldPath.global_("vfo", "memory_channel_name")
+
+
+def _tuning_public_state(
+    radio: IcomRadio | YaesuCatRadio,
+    store: StateStore,
+    *,
+    receiver_count: int,
+) -> dict[str, object]:
+    """The real public-state serialization of one store for one radio."""
+    acquisition = radio.profile.state_acquisition
+    assert acquisition is not None
+    blocked: dict[FieldPath, str | None] = {}
+    availability, declared = snapshot_field_status_inputs(
+        acquisition, store.snapshot(), mode_blocked_fields=blocked
+    )
+    payload = build_public_state_payload_from_snapshot(
+        store.snapshot(),
+        radio=radio,
+        receiver_count=receiver_count,
+        availability=availability,
+        declared=declared,
+        mode_blocked_fields=blocked,
+    )
+    ServerStatePublic.model_validate(payload)
+    return payload
+
+
+def _mt_query_count(radio: YaesuCatRadio) -> int:
+    return sum(
+        1
+        for call in radio._transport.query.await_args_list
+        if str(call.args[0]).startswith("MT")
+    )
+
+
+@pytest.mark.asyncio
+async def test_ftx1_memory_mode_reads_source_channel_and_tag() -> None:
+    radio = _ftx1_answers_radio(
+        {"IF;": _IF_MEMORY, "MC0;": "MC00025", "MT00025;": _MT_25}
+    )
+
+    reading = await radio.read_tuning_state()
+
+    assert reading.tuning_source == "memory"
+    assert reading.memory_channel == 25
+    assert reading.memory_channel_name == "TEST RPT"
+
+
+@pytest.mark.asyncio
+async def test_ftx1_vfo_mode_reports_no_channel_and_never_asks_mc() -> None:
+    radio = _ftx1_answers_radio({"IF;": _IF_VFO})
+
+    reading = await radio.read_tuning_state()
+
+    assert reading.tuning_source == "vfo"
+    assert reading.memory_channel is None
+    assert reading.memory_channel_name is None
+    queried = [str(call.args[0]) for call in radio._transport.query.await_args_list]
+    assert queried == ["IF;"]
+
+
+@pytest.mark.asyncio
+async def test_ftx1_unknown_if_p7_is_unknown_not_guessed() -> None:
+    radio = _ftx1_answers_radio({"IF;": _IF_UNKNOWN_P7})
+
+    reading = await radio.read_tuning_state()
+
+    assert reading.tuning_source is None
+    assert reading.memory_channel is None
+    assert reading.memory_channel_name is None
+    queried = [str(call.args[0]) for call in radio._transport.query.await_args_list]
+    assert queried == ["IF;"]
+
+
+@pytest.mark.asyncio
+async def test_ftx1_rejected_tag_keeps_the_number_only() -> None:
+    # No MT00025; answer: the radio rejects the tag read with ``?;``.
+    radio = _ftx1_answers_radio({"IF;": _IF_MEMORY, "MC0;": "MC00025"})
+
+    reading = await radio.read_tuning_state()
+
+    assert reading.tuning_source == "memory"
+    assert reading.memory_channel == 25
+    assert reading.memory_channel_name is None
+    # The rejection is cached: the same channel is not re-asked every poll.
+    await radio.read_tuning_state()
+    assert _mt_query_count(radio) == 1
+
+
+@pytest.mark.asyncio
+async def test_ftx1_tag_is_re_read_only_when_the_channel_changes() -> None:
+    # The fake answers from this dict, so a front-panel channel change is a
+    # dict update here.
+    answers = {
+        "IF;": _IF_MEMORY,
+        "MC0;": "MC00025",
+        "MT00025;": _MT_25,
+        "MT00007;": "MT00007CLUB       ",
+    }
+    radio = _ftx1_answers_radio(answers)
+
+    await radio.read_tuning_state()
+    await radio.read_tuning_state()
+    assert _mt_query_count(radio) == 1
+
+    answers["MC0;"] = "MC00007"
+    reading = await radio.read_tuning_state()
+
+    assert reading.memory_channel == 7
+    assert reading.memory_channel_name == "CLUB"
+    assert _mt_query_count(radio) == 2
+
+
+@pytest.mark.asyncio
+async def test_ftx1_tuning_state_poll_reaches_the_public_state() -> None:
+    """The slow-lane poll feeds the store; the payload carries all three facts.
+
+    A front-panel switch to VFO between polls shows up in the very next
+    cycle, with the channel facts cleared — the state never keeps a stale
+    memory claim the radio no longer holds.
+    """
+    answers = {"IF;": _IF_MEMORY, "MC0;": "MC00025", "MT00025;": _MT_25}
+    radio = _ftx1_answers_radio(answers)
+    adapter = YaesuObservationAdapter.from_radio(radio, clock=lambda: 123.456)
+    store = StateStore()
+
+    for observation in await adapter.poll_slow_controls():
+        store.apply(observation)
+
+    snapshot = store.snapshot()
+    assert snapshot.field(_TUNING_SOURCE_PATH).value == "memory"
+    assert snapshot.field(_MEMORY_CHANNEL_PATH).value == 25
+    assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value == "TEST RPT"
+
+    payload = _tuning_public_state(radio, store, receiver_count=2)
+    assert payload["tuningSource"] == "memory"
+    assert payload["memoryChannel"] == 25
+    assert payload["memoryChannelName"] == "TEST RPT"
+    assert payload["fieldStatus"]["tuningSource"]["observed"] is True
+    assert (
+        payload["fieldStatus"]["tuningSource"]["source"]["source"]
+        == "yaesu_poll_response"
+    )
+
+    # Front-panel change to VFO: the next poll reports it, channel cleared.
+    answers["IF;"] = _IF_VFO
+    for observation in await adapter.poll_slow_controls():
+        store.apply(observation)
+
+    payload = _tuning_public_state(radio, store, receiver_count=2)
+    assert payload["tuningSource"] == "vfo"
+    assert payload["memoryChannel"] is None
+    assert payload["memoryChannelName"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "addr"), [("IC-7300", 0x94), ("IC-705", 0xA4)])
+async def test_icom_commanded_tuning_source_reaches_the_public_state(
+    model: str, addr: int
+) -> None:
+    """CI-V 07/08 are select-only: the state retains the ACKed command.
+
+    The claim is distinguishable from a polled read by its
+    ``command_response`` source; nothing is guessed before the first
+    command (the leaves publish ``None``).
+    """
+    transport = MockTransport()
+    radio = _radio(model, transport)
+    try:
+        before = _tuning_public_state(radio, radio._state_store, receiver_count=1)
+        assert before["tuningSource"] is None
+        assert before["memoryChannel"] is None
+
+        _ack_each(transport, 2, addr)
+        await radio.select_tuning_source(TuningSource.MEMORY)
+    finally:
+        radio._connected = False
+
+    snapshot = radio._state_store.snapshot()
+    source = snapshot.field(_TUNING_SOURCE_PATH)
+    assert source.value == "memory"
+    assert source.source.source == "command_response"
+    # A bare switch carries no channel: unknown, never the last recall's.
+    assert snapshot.field(_MEMORY_CHANNEL_PATH).value is None
+    assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value is None
+
+    payload = _tuning_public_state(radio, radio._state_store, receiver_count=1)
+    assert payload["tuningSource"] == "memory"
+    assert payload["memoryChannel"] is None
+    assert payload["memoryChannelName"] is None
+    assert payload["fieldStatus"]["tuningSource"]["observed"] is True
+    assert (
+        payload["fieldStatus"]["tuningSource"]["source"]["source"] == "command_response"
+    )
+
+
+@pytest.mark.asyncio
+async def test_ic705_recall_remembers_the_commanded_channel() -> None:
+    transport = MockTransport()
+    _ack_each(transport, 3)
+    radio = _radio("IC-705", transport)
+    try:
+        await radio.set_memory_mode(4, group=12)
+    finally:
+        radio._connected = False
+
+    snapshot = radio._state_store.snapshot()
+    assert snapshot.field(_TUNING_SOURCE_PATH).value == "memory"
+    assert snapshot.field(_MEMORY_CHANNEL_PATH).value == 4
+    # Icom has no documented name read: unknown, never fabricated.
+    assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value is None
+
+    payload = _tuning_public_state(radio, radio._state_store, receiver_count=1)
+    assert payload["tuningSource"] == "memory"
+    assert payload["memoryChannel"] == 4
+    assert payload["memoryChannelName"] is None
+
+
+@pytest.mark.asyncio
+async def test_icom_vfo_select_clears_the_memory_claim() -> None:
+    transport = MockTransport()
+    _ack_each(transport, 4)
+    radio = _radio("IC-7300", transport)
+    try:
+        await radio.set_memory_mode(5, group=0)
+        await radio.select_tuning_source(TuningSource.VFO)
+    finally:
+        radio._connected = False
+
+    payload = _tuning_public_state(radio, radio._state_store, receiver_count=1)
+    assert payload["tuningSource"] == "vfo"
+    assert payload["memoryChannel"] is None
+    assert payload["memoryChannelName"] is None

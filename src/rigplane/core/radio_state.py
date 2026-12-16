@@ -12,6 +12,7 @@ This is intentionally additive: it runs *alongside* the existing
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
+from enum import StrEnum
 from typing import Any
 
 from .state_diagnostics import StateDiagnosticsRecorder
@@ -21,11 +22,26 @@ from .types import ScopeFixedEdge
 __all__ = [
     "ReceiverState",
     "ScopeControlsState",
+    "TuningSourceState",
     "TxBandEdge",
     "RadioState",
     "VfoSlotState",
     "YaesuStateExtension",
 ]
+
+
+class TuningSourceState(StrEnum):
+    """The radio's tuning source as a state value (MOR-5759 A2).
+
+    Distinct from :class:`rigplane.core.radio_protocol.TuningSource`, the
+    command-side selector: this is the observed/retained fact. It serializes
+    as its plain ``str`` value; absent from the enum on the wire is ``None``
+    (unknown — never guessed), and receivers must tolerate string values
+    outside this set so a newer server never breaks an older client.
+    """
+
+    VFO = "vfo"
+    MEMORY = "memory"
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +340,16 @@ class RadioState:
     data2_mod_input: int | None = None
     data3_mod_input: int | None = None
     tx_band_edges: list[TxBandEdge] = field(default_factory=list)
+    # Tuning source + selected memory channel (MOR-5759 A2). ``tuning_source``
+    # carries a TuningSourceState value ("vfo" / "memory") or None when the
+    # source is unknown (never guessed). ``memory_channel`` /
+    # ``memory_channel_name`` are meaningful in memory mode only; None means
+    # unknown or not applicable. Producers: the Yaesu CAT poller (IF; P7 +
+    # MC0; + MT reads) and the Icom command path (the radio's own ACK of a
+    # commanded select/recall — CI-V 07/08 have no documented read).
+    tuning_source: str | None = None
+    memory_channel: int | None = None
+    memory_channel_name: str | None = None
     scope_controls: ScopeControlsState = field(default_factory=ScopeControlsState)
     radio_owned_modes: tuple[RadioOwnedModeState, ...] = field(default=(), kw_only=True)
 
@@ -398,6 +424,9 @@ class RadioState:
             "tx_band_edges": [
                 {"start_hz": e.start_hz, "end_hz": e.end_hz} for e in self.tx_band_edges
             ],
+            "tuning_source": self.tuning_source,
+            "memory_channel": self.memory_channel,
+            "memory_channel_name": self.memory_channel_name,
             "scope_controls": asdict(self.scope_controls),
             "main": _receiver_to_dict(self.main),
             "sub": _receiver_to_dict(self.sub),

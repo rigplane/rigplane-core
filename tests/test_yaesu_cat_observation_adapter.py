@@ -44,6 +44,7 @@ from rigplane.backends.yaesu_cat.parser import CatParseError
 from rigplane.backends.yaesu_cat.radio import (
     FilterWidthReading,
     RadioConnectionError,
+    TuningStateReading,
     YaesuCatRadio,
 )
 from rigplane.backends.yaesu_cat.transport import (
@@ -252,6 +253,11 @@ def _make_radio() -> MagicMock:
     # returns the CAT ``CN`` P3 tone-chart index (0-49); the default index 8 maps
     # to 88.5 Hz -> 8850 centiHz, emitted to BOTH tone_freq and tsql_freq.
     radio.read_ctcss_tone_index = AsyncMock(return_value=8)
+    # VFO/memory tuning-state read (MOR-5759 A2): one slow-lane triple; the
+    # default is VFO mode with no channel facts.
+    radio.read_tuning_state = AsyncMock(
+        return_value=TuningStateReading("vfo", None, None)
+    )
     return radio
 
 
@@ -1072,9 +1078,15 @@ async def test_slow_poll_emits_declared_control_observations_only() -> None:
         # ``test_slow_poll_clamps_the_receive_drain_voltage_to_the_last_point``.
         ("global.meters.vd", 13.8),
         ("global.meters.id", 0.0),
+        # Tuning source + memory channel (MOR-5759 A2): one ``read_tuning_state``
+        # triple (IF; P7 / MC0; / MT) per cycle; VFO mode carries no channel.
+        ("global.vfo.tuning_source", "vfo"),
+        ("global.vfo.memory_channel", None),
+        ("global.vfo.memory_channel_name", None),
     ]
     assert all(item.source.source == "yaesu_poll_response" for item in observations)
     assert all(item.max_age == 2.0 for item in observations)
+    assert radio.read_tuning_state.await_count == 1
     assert radio.read_vfo_select.await_count == 1
     radio.get_vfo_select.assert_not_awaited()
     assert radio.read_cw_spot.await_count == 1
@@ -1146,6 +1158,11 @@ async def test_slow_poll_skips_sub_controls_without_matching_runtime_capability(
         # active-slot is unconditional (like AGC/narrow), so it still emits when
         # policy is pollable even though no FTX-1 capability tag gates it.
         ("global.slow_state.active", "SUB"),
+        # Tuning state (MOR-5759 A2) is likewise unconditional: the profile
+        # declares the read, no runtime capability tag gates it.
+        ("global.vfo.tuning_source", "vfo"),
+        ("global.vfo.memory_channel", None),
+        ("global.vfo.memory_channel_name", None),
     ]
     assert radio.read_af_level.await_count == 2
     radio.read_rf_gain.assert_not_awaited()

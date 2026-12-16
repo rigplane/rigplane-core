@@ -243,7 +243,7 @@ from rigplane.profiles import (
 )
 from rigplane.profiles.control_domain import decode_legacy_control
 from rigplane.profiles.control_domain import encode_legacy_control
-from rigplane.core.radio_state import RadioState
+from rigplane.core.radio_state import RadioState, TuningSourceState
 from rigplane.core.state_diagnostics import StateDiagnosticsRecorder
 from rigplane.core._state_cache import StateCache
 from rigplane.scope import ScopeAssembler, ScopeFrame
@@ -6441,14 +6441,51 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 frame = self._commands.build_memory_mode_select(
                     to_addr=self._radio_addr
                 )
-            await self._expect_memory_ack(frame, f"{source.name} mode selection")
+            ack = await self._expect_memory_ack(frame, f"{source.name} mode selection")
+            self._publish_commanded_tuning_state(
+                TuningSourceState.VFO.value
+                if source is TuningSource.VFO
+                else TuningSourceState.MEMORY.value,
+                None,
+                ack,
+            )
 
-    async def _expect_memory_ack(self, frame: bytes, operation: str) -> None:
-        answer = parse_ack_nak(await self._send_civ_expect(frame, label=operation))
+    def _publish_commanded_tuning_state(
+        self, source: str, channel: int | None, frame: CivFrame
+    ) -> None:
+        """Retain the last commanded VFO/memory state (MOR-5759 A2).
+
+        Icom CI-V 07/08 are select-only — no documented read exists
+        (IC-7300 Advanced Manual 11a §19 command table; IC-705 and IC-7610
+        CI-V Reference Guides) — so the state is the radio's own ACK of our
+        command, published as ``command_response`` observations; the source
+        metadata keeps that distinguishable from a polled read. A front-panel
+        V/M change we cannot see never overwrites the claim with a guess:
+        the freshness service marks it stale after the profile's TTL, and
+        the next provider-generation advance (reconnect, watchdog, power
+        cycle) clears it from the store entirely.
+        """
+        claims = (
+            (FieldPath.global_("vfo", "tuning_source"), source),
+            (FieldPath.global_("vfo", "memory_channel"), channel),
+            (FieldPath.global_("vfo", "memory_channel_name"), None),
+        )
+        for path, value in claims:
+            observation = _replace_dataclass(
+                self._civ_runtime._observation(path, value, frame=frame),
+                provider_generation=self._state_store.provider_generation,
+            )
+            changeset = self._state_store.apply(observation)
+            self._civ_runtime._notify_state_store_changed(changeset)
+
+    async def _expect_memory_ack(self, frame: bytes, operation: str) -> CivFrame:
+        resp = await self._send_civ_expect(frame, label=operation)
+        answer = parse_ack_nak(resp)
         if answer is False:
             raise CommandRejectedError(f"Radio rejected {operation}")
         if answer is not True:
             raise CommandError(f"Expected ACK for {operation}")
+        return resp
 
     async def get_memory_mode(self) -> int:
         """Get currently selected memory channel (1-101).
@@ -6515,8 +6552,17 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         )
         frames.append(self._commands.build_memory_mode_select(to_addr=self._radio_addr))
         async with memory_slot_operation(self):
+            ack: CivFrame | None = None
             for civ in frames:
-                await self._expect_memory_ack(civ, f"memory recall {group}/{channel}")
+                ack = await self._expect_memory_ack(
+                    civ, f"memory recall {group}/{channel}"
+                )
+            if ack is not None:
+                # The bare 08 came last and put the radio on the channel, so
+                # the ACKed recall is evidence for source=memory + channel.
+                self._publish_commanded_tuning_state(
+                    TuningSourceState.MEMORY.value, channel, ack
+                )
 
     async def memory_write(self) -> None:
         """Write current VFO state to selected memory channel."""

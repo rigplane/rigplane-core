@@ -233,6 +233,12 @@ polling_only = [
     # and these two ride the 1.0s slow-control group below instead.
     "global.meters.vd",
     "global.meters.id",
+    # MOR-5759 A2: VFO/memory tuning state, one slow-lane read — IF; P7 for
+    # the source, MC0; for the channel (memory mode only), MT for the tag,
+    # the tag re-read only when the channel changes.
+    "global.vfo.tuning_source",
+    "global.vfo.memory_channel",
+    "global.vfo.memory_channel_name",
 ]
 stream_like_meters = [
     "receiver.main.meters.s_meter",

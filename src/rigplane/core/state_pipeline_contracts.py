@@ -1605,6 +1605,13 @@ def _global_specs() -> tuple[FieldSpec, ...]:
         ),
         spec(FieldPath.global_("slow_state", "active"), "str"),
         spec(FieldPath.global_("slow_state", "cw_spot"), "bool"),
+        # Tuning source + selected memory channel (MOR-5759 A2). Polled on
+        # profiles with a documented read (FTX-1: IF; P7, MC0;, MT); claimed
+        # command-response on radios whose protocol selects but never reads
+        # the state back (Icom CI-V 07/08 are select-only).
+        spec(FieldPath.global_("vfo", "tuning_source"), "str", writable=True),
+        spec(FieldPath.global_("vfo", "memory_channel"), "int", writable=True),
+        spec(FieldPath.global_("vfo", "memory_channel_name"), "str"),
         *(
             spec(FieldPath.global_("slow_state", name), value_type, writable=True)
             for name, value_type in (

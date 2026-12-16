@@ -752,6 +752,15 @@ class ServerStatePublic(_Strict):
     monitorGain: int | None = None
     # Compatibility alias derived from canonical ``active``; never Store truth.
     vfoSelect: int | None = None
+    # VFO/memory tuning state (MOR-5759 A2). ``tuningSource`` is deliberately
+    # a plain ``str`` (not a Literal): receivers must tolerate source values
+    # a newer server may add; ``None`` (also the unobserved projection) is
+    # "unknown", never guessed. ``memoryChannel`` / ``memoryChannelName``
+    # are meaningful only when ``tuningSource == "memory"``; ``None`` means
+    # unknown or not applicable.
+    tuningSource: str | None = None
+    memoryChannel: int | None = None
+    memoryChannelName: str | None = None
     # Opaque compatibility only; generic controls must not treat it as truth.
     yaesu: dict[str, int | None] | None = None
     voxOn: bool | None = None

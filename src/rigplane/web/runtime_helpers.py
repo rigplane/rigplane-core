@@ -213,6 +213,13 @@ _GLOBAL_SLOW_STATE_FIELDS = {
     "data2_mod_input",
     "data3_mod_input",
 }
+# VFO/memory tuning source + selected memory channel (MOR-5759 A2): the
+# ``global.vfo.*`` store paths projected to the top-level camelCase leaves.
+_GLOBAL_VFO_FIELDS = {
+    "tuning_source",
+    "memory_channel",
+    "memory_channel_name",
+}
 _CONNECTION_PUBLIC_PATHS = {
     "connected": "connection.rigConnected",
     "radio_ready": "connection.radioReady",
@@ -353,6 +360,8 @@ def _snapshot_field_public_paths(path: FieldPath) -> tuple[str, ...]:
         ):
             if path.name == "active":
                 return ("active", "vfoSelect")
+            return (_to_camel(path.name),)
+        if path.family is FieldFamily.VFO and path.name in _GLOBAL_VFO_FIELDS:
             return (_to_camel(path.name),)
         return ()
 
@@ -1602,6 +1611,9 @@ def _apply_snapshot_field(
             state[path.name] = value
             if path.name == "active" and value in {"MAIN", "SUB"}:
                 state["vfo_select"] = 0 if value == "MAIN" else 1
+            return
+        if path.family is FieldFamily.VFO and path.name in _GLOBAL_VFO_FIELDS:
+            state[path.name] = value
             return
 
     if path.scope is FieldScope.CONNECTION and path.family is FieldFamily.CONNECTION:
