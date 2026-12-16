@@ -537,7 +537,8 @@ async def test_cli_web_bridge_startup_emits_audio_bridge(
 
         def _bridge_reported() -> bool:
             _accumulate(lines, capsys)
-            return any(
+            # MOR-5212: cancel only once serving; earlier the cancel escapes startup.
+            return "rigplane.runtime.started" in "\n".join(lines) and any(
                 e.step == "audio-bridge" and e.phase == "end" and e.outcome == "ok"
                 for e in _steps_in("\n".join(lines))
             )
@@ -546,7 +547,7 @@ async def test_cli_web_bridge_startup_emits_audio_bridge(
             assert await await_until(
                 _bridge_reported,
                 timeout=30.0,
-                description="audio bridge to report its end record",
+                description="audio bridge end record and runtime started",
             )
         finally:
             task.cancel()
