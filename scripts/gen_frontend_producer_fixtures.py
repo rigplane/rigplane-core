@@ -74,9 +74,18 @@ def _eibi_station(khz: float, name: str) -> dict:
     from rigplane.web.eibi import EiBiStation
 
     return EiBiStation(
-        freq_khz=khz, time_start=0, time_end=2400, days="", country="USA",
-        station=name, language="E", target="NAm", remarks="", persistence=1,
-        start_date="", end_date="",
+        freq_khz=khz,
+        time_start=0,
+        time_end=2400,
+        days="",
+        country="USA",
+        station=name,
+        language="E",
+        target="NAm",
+        remarks="",
+        persistence=1,
+        start_date="",
+        end_date="",
     ).to_dict()
 
 
