@@ -18,6 +18,7 @@ variable ``UPDATE_BAND_PLAN_GOLDENS=1``).
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
@@ -29,6 +30,7 @@ import pytest
 from test_band_plan_vhf import _http_post_json
 from test_web_server import _addr, _http_get
 
+from rigplane.web import eibi
 from rigplane.web.server import WebConfig, WebServer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -121,7 +123,15 @@ async def build_goldens(plans_dir: Path, empty_dir: Path) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_committed_goldens_match_the_real_handlers(tmp_path: Path) -> None:
+async def test_committed_goldens_match_the_real_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # MOR-5779: Isolate the schedule cache from the host.
+    cache = tmp_path / "eibi-cache"
+    cache.mkdir()
+    monkeypatch.setattr(
+        eibi, "EiBiProvider", functools.partial(eibi.EiBiProvider, cache_dir=cache)
+    )
     plans = tmp_path / "band-plans"
     plans.mkdir()
     for src in (REPO_ROOT / "band-plans").glob("*.toml"):
