@@ -385,6 +385,7 @@ def test_answer_clears_shared_retry_deadline() -> None:
     scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
     scheduler.startup_read_retry_exhausted(FREQ, attempts=3, initial_budget=3, now=0.0)
     scheduler.end_refusals((FREQ,))
+    assert scheduler.startup_read_answered(FREQ, observed_at=1.0)
     assert not scheduler.startup_read_retry_pending(FREQ)
     assert scheduler.startup_read_retry_wait(now=20.0, gap=0.05) == 0.05
     scheduler.end_startup_read_retry()
