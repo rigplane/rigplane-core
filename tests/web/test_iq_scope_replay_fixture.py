@@ -170,9 +170,7 @@ async def test_iq_partial_pinned_view_render_spans_full_view() -> None:
     try:
         port = server._server.sockets[0].getsockname()[1]
         async with aiohttp.ClientSession() as client:
-            async with client.ws_connect(
-                f"http://127.0.0.1:{port}/api/v1/scope"
-            ) as ws:
+            async with client.ws_connect(f"http://127.0.0.1:{port}/api/v1/scope") as ws:
                 await ws.send_json(subscribe)
                 reply = await ws.receive(timeout=5)
                 assert reply.type == aiohttp.WSMsgType.TEXT, reply
@@ -212,9 +210,7 @@ async def test_iq_partial_pinned_view_render_spans_full_view() -> None:
                 # The tone at 14_107_000 Hz belongs near pixel 60 of the
                 # requested 20 kHz view (100 Hz per column), not near pixel
                 # 100 of the covered 12 kHz interval.
-                peak = max(
-                    range(len(decoded.pixels)), key=decoded.pixels.__getitem__
-                )
+                peak = max(range(len(decoded.pixels)), key=decoded.pixels.__getitem__)
                 assert abs(peak - 60) <= 2
                 assert not any(decoded.pixels[120:])
     finally:
