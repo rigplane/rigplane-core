@@ -184,11 +184,12 @@ class Demodulator:
         index = np.floor(pos).astype(np.int64)
         fraction = pos - index
         local = index - start + 1
-        return np.asarray(
+        resampled: np.ndarray = np.asarray(
             data[local] * (1 - fraction)
             + data[np.minimum(local + 1, len(data) - 1)] * fraction,
             dtype=np.complex64,
         )
+        return resampled
 
     def process(self, block: IqBlock) -> list[np.ndarray]:
         if (
