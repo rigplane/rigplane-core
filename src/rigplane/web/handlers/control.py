@@ -332,10 +332,13 @@ def _queue_refused_for_ptt_holder(
 class _ControlCommandExecutor:
     handler: "ControlHandler"
     wait_for_completion: bool = True
+    recall_queued: asyncio.Event | None = None
 
     async def execute(self, intent: CommandIntent) -> CommandExecutionResult:
         return await self.handler._execute_intent(  # noqa: SLF001
-            intent, wait_for_completion=self.wait_for_completion
+            intent,
+            wait_for_completion=self.wait_for_completion,
+            recall_queued=self.recall_queued,
         )
 
 
@@ -346,6 +349,7 @@ class _CommandMetadataQueue:
     source: CommandSource
     session_id: str | None
     command_service: CommandService
+    recall_queued: asyncio.Event | None = None
 
     def put(self, command: Any) -> None:
         try:
@@ -1091,6 +1095,7 @@ class ControlHandler:
         # coalesce_key -> the single deferred-flush task scheduled for it
         # (one handle per (session, key) — this session owns them all).
         self._cmd_flush_tasks: dict[str, asyncio.Task[None]] = {}
+        self._recall_response_tasks: set[asyncio.Task[None]] = set()
         # coalesce_key -> count of frames coalesced (superseded before they
         # could flush) in the current burst — reset once that burst flushes.
         self._cmd_coalesced: dict[str, int] = {}
@@ -1194,6 +1199,9 @@ class ControlHandler:
                     )
             self._publish_session_liveness(live=False)
             self._cancel_pending_command_flushes()
+            recall_responses = tuple(self._recall_response_tasks)
+            for task in recall_responses:
+                task.cancel()
             event_task.cancel()
             teardown_error: Exception | None = None
             if self._server is not None:
@@ -1210,6 +1218,8 @@ class ControlHandler:
             except Exception as exc:
                 if teardown_error is None:
                     teardown_error = exc
+            if recall_responses:
+                await asyncio.gather(*recall_responses, return_exceptions=True)
             if deferred_cancel is not None:
                 raise deferred_cancel
             if teardown_error is not None:
@@ -1533,6 +1543,8 @@ class ControlHandler:
         if name.startswith("set_") and name != "set_vfo_freq":
             now = self._clock()
             key = self._coalesce_key(name, params)
+            if name == "set_memory_mode" and params.get("recall") is True:
+                key = "set_memory_mode:recall"
             last = self._cmd_last.get(key, 0.0)
             # MOR-1427 review B1: a pending frame for this key must always
             # win the race, even if the deferred flush task is running late
@@ -1740,12 +1752,44 @@ class ControlHandler:
             )
             return
 
+        if name == "set_memory_mode" and params.get("recall") is True:
+            queued = asyncio.Event()
+            task = asyncio.create_task(
+                self._respond_to_command(cmd_id, name, params, recall_queued=queued)
+            )
+            self._recall_response_tasks.add(task)
+
+            def finish(response: asyncio.Task[None]) -> None:
+                self._recall_response_tasks.discard(response)
+                queued.set()
+                if (
+                    not response.cancelled()
+                    and (exc := response.exception()) is not None
+                ):
+                    logger.debug(
+                        "control: failed to send recall response", exc_info=exc
+                    )
+
+            task.add_done_callback(finish)
+            await queued.wait()
+            return
+        await self._respond_to_command(cmd_id, name, params)
+
+    async def _respond_to_command(
+        self,
+        cmd_id: Any,
+        name: str,
+        params: dict[str, Any],
+        *,
+        recall_queued: asyncio.Event | None = None,
+    ) -> None:
         try:
             result = await self._enqueue_command(
                 name,
                 params,
                 command_id=str(cmd_id),
                 source="websocket",
+                recall_queued=recall_queued,
             )
         except Exception as exc:
             await self._send_command_failure(cmd_id, name, exc)
@@ -1937,6 +1981,7 @@ class ControlHandler:
         *,
         command_id: str | None = None,
         source: CommandSource = "websocket",
+        recall_queued: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         tx_owner = self._validate_controller_command(name, params)
         if name in self._MANAGED_PTT_COMMANDS:
@@ -1999,11 +2044,11 @@ class ControlHandler:
                 power_min_watts=power_min_watts,
                 power_write_quantum=power_write_quantum,
             )
-        executor = (
-            _ControlCommandExecutor(self, wait_for_completion=False)
-            if descriptor is not None and descriptor.queue_policy == "coalesced"
-            else None
-        )
+        executor = None
+        if descriptor is not None and descriptor.queue_policy == "coalesced":
+            executor = _ControlCommandExecutor(self, wait_for_completion=False)
+        elif recall_queued is not None:
+            executor = _ControlCommandExecutor(self, recall_queued=recall_queued)
         result = await self._command_service.execute(intent, executor=executor)
         return dict(result.executor_result.details or {})
 
@@ -2116,7 +2161,11 @@ class ControlHandler:
         return {"state": on} if name == "ptt" else {}
 
     async def _execute_intent(
-        self, intent: CommandIntent, *, wait_for_completion: bool = True
+        self,
+        intent: CommandIntent,
+        *,
+        wait_for_completion: bool = True,
+        recall_queued: asyncio.Event | None = None,
     ) -> CommandExecutionResult:
         # A websocket intent is built only by ``_enqueue_command``, which ran
         # the owner check as the issuing socket; this executor may be a fresh
@@ -2255,6 +2304,7 @@ class ControlHandler:
             command_id=intent.id,
             source=intent.source,
             command_service=self._command_service,
+            recall_queued=recall_queued,
         )
         details = _with_admitted_level(intent, result)
         if intent.name == "set_filter_width":
@@ -2276,6 +2326,7 @@ class ControlHandler:
         command_id: str,
         source: CommandSource,
         command_service: CommandService,
+        recall_queued: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         """Build a Command dataclass, enqueue it, and return the ack result.
 
@@ -2306,6 +2357,7 @@ class ControlHandler:
             if params.get("session_id") is None
             else str(params["session_id"]),
             command_service=command_service,
+            recall_queued=recall_queued,
         )
 
         # Dispatch to group handlers
@@ -2317,12 +2369,16 @@ class ControlHandler:
             self._enqueue_rc_scope,
             self._enqueue_rc_antenna,
             self._enqueue_rc_system,
-            self._enqueue_rc_memory,
-            self._enqueue_rc_misc,
         ):
             result = handler(name, params, q, radio)
             if result is not None:
                 return result
+
+        result = await self._enqueue_rc_memory(name, params, q, radio)
+        if result is None:
+            result = self._enqueue_rc_misc(name, params, q, radio)
+        if result is not None:
+            return result
 
         raise ValueError(f"unhandled command: {name!r}")
 
@@ -3615,22 +3671,30 @@ class ControlHandler:
     # Memory channels / BSR
     # ------------------------------------------------------------------
 
-    def _enqueue_rc_memory(
+    async def _enqueue_rc_memory(
         self,
         name: str,
         params: dict[str, Any],
-        q: Any,
+        q: _CommandMetadataQueue,
         radio: "Radio | None",
     ) -> dict[str, Any] | None:
         match name:
             case "set_memory_mode":
+                recall = params.get("recall", False)
+                if not isinstance(recall, bool):
+                    raise ValueError("recall must be a boolean")
                 if not isinstance(radio, MemoryCapable):
+                    if recall:
+                        raise CommandUnsupportedError(
+                            "this radio does not support recall"
+                        )
                     raise ValueError(
                         "command set_memory_mode is not supported by this radio "
                         "(missing MemoryCapable)"
                     )
-                if "group" in params:
-                    for field in ("group", "channel"):
+                has_group = "group" in params
+                if has_group or recall:
+                    for field in ("group", "channel") if has_group else ("channel",):
                         value = params[field]
                         if isinstance(value, bool) or (
                             isinstance(value, float) and not value.is_integer()
@@ -3639,19 +3703,27 @@ class ControlHandler:
                                 f"{field} must be an integer, got {value!r}"
                             )
                 channel = _int_param(params["channel"], "channel")
-                if "group" not in params:
-                    # The channel-only form every radio has always taken.
+                if not has_group and not recall:
                     if not 1 <= channel <= 101:
                         raise ValueError(f"channel must be 1-101, got {channel}")
                     q.put(SetMemoryMode(channel))
                     return {"channel": channel}
-                # Recall of a listed channel (MOR-3627): profile-declared bounds.
                 memory = getattr(getattr(radio, "profile", None), "memory", None)
+                if recall and (
+                    not isinstance(memory, MemoryProfile) or not memory.recall
+                ):
+                    raise CommandUnsupportedError(
+                        "this radio's profile does not support recall"
+                    )
                 if not isinstance(memory, MemoryProfile):
                     raise ValueError("this radio's memory has no groups")
                 if not memory.recall:
                     raise ValueError("this radio's profile does not support recall")
-                group = _int_param(params["group"], "group")
+                group = (
+                    _int_param(params["group"], "group")
+                    if has_group
+                    else memory.first_group
+                )
                 if not memory.first_group <= group <= memory.last_group:
                     raise ValueError(
                         f"group must be {memory.first_group}-{memory.last_group}, "
@@ -3662,7 +3734,21 @@ class ControlHandler:
                         f"channel must be {memory.first_channel}-"
                         f"{memory.last_channel}, got {channel}"
                     )
-                q.put(SetMemoryMode(channel, group))
+                command = SetMemoryMode(channel, group)
+                if recall and q.source == "websocket":
+                    from ..server import _COMMAND_BATCH_STEP_TIMEOUT  # noqa: TID251
+
+                    completion: asyncio.Future[None] = (
+                        asyncio.get_running_loop().create_future()
+                    )
+                    q.put_ordered(command, future=completion)
+                    if q.recall_queued is not None:
+                        q.recall_queued.set()
+                    await asyncio.wait_for(
+                        completion, timeout=_COMMAND_BATCH_STEP_TIMEOUT
+                    )
+                else:
+                    q.put(command)
                 return {"group": group, "channel": channel}
             case "memory_write":
                 if not isinstance(radio, MemoryCapable):

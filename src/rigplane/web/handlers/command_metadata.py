@@ -441,7 +441,10 @@ _TABLE: dict[str, CommandMetadata] = {
     ),
     # Memory.
     "set_memory_mode": _cmd(
-        _SWITCH, _p("channel", "integer"), _p("group", "integer", required=False)
+        _SWITCH,
+        _p("channel", "integer"),
+        _p("group", "integer", required=False),
+        _p("recall", "boolean", required=False),
     ),
     "memory_write": _cmd(_WRITE),
     "memory_to_vfo": _int("channel"),

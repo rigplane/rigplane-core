@@ -1318,6 +1318,11 @@
           "kind": "integer",
           "name": "group",
           "required": false
+        },
+        {
+          "kind": "boolean",
+          "name": "recall",
+          "required": false
         }
       ],
       "state_field": null
