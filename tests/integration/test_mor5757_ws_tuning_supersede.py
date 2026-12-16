@@ -148,6 +148,8 @@ async def test_ws_tuning_burst_supersede_notifies_issuer_and_writes_latest(
     stack: _Stack,  # noqa: F811  (reuses the imported harness fixture)
 ) -> None:
     sim = stack.sim
+    # Record inbound CI-V frames: the wire truth the assertions below read.
+    sim.capture_civ_frames = True
     # Hold the first write in flight: every simulator dispatch (including
     # the ACK the poller's set-frequency write waits for) is delayed.
     sim.response_delay = _WIRE_HOLD_S
