@@ -504,22 +504,27 @@ def test_fit_span_cap_tracks_facts_published_after_construction() -> None:
         source, RecordingSink(), SdrConfig(device_args="driver=rtlsdr"), clock
     )
     controller.set_fit_span(1_200_000)
-    # Before startup there is no measured bandwidth: sample-rate fallback.
-    assert controller.span_hz == 1_200_000
+    # Before startup there is no measured bandwidth: the sample-rate
+    # fallback, minus the 1201 Hz DC clearance placement reserves.
+    assert controller.span_hz == 1_198_798
 
     source.open()
     try:
         source.publish_facts(IqSourceFacts(usable_bandwidth_hz=1_800_000))
-        assert controller.span_hz == 900_000
+        # Half the measured 1.8 MHz band, minus the DC clearance.
+        assert controller.span_hz == 898_798
 
         controller.on_radio_state(14_000_000, False)
-        assert source.retune_calls == [13_400_000]
+        # The LO sits half the capped span plus the DC clearance behind the
+        # VFO; the stale 1_198_798 Hz cap would place it at 13_399_400.
+        assert source.retune_calls == [13_549_400]
 
         clock.advance(1.0)
-        # The capped 900 kHz span fits the guarded window around 13.4 MHz;
-        # the stale 1.2 MHz cap would retune the capture to 13.2 MHz here.
+        # Moving toward the LO breaks the DC clearance at this span, so the
+        # LO flips behind the travel direction — still at the live-facts
+        # offset (the stale cap would target 14_400_600).
         controller.on_radio_state(13_800_000, False)
-        assert source.retune_calls == [13_400_000]
+        assert source.retune_calls == [13_549_400, 14_250_600]
     finally:
         source.close()
 

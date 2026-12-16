@@ -65,7 +65,7 @@ def _subscribe(span_hz: int) -> dict:
 @pytest.mark.timeout(10)
 async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
     provider = FakeIqSource(
-        sample_rate_hz=48_000,
+        sample_rate_hz=50_402,
         tones=((15_000, -6),),
         noise_floor_dbfs=-100,
         block_size=8192,
@@ -75,7 +75,7 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
     assert config is not None
     server._config = replace(
         server._config,
-        sdr_config=replace(config, freq_offset_hz=0),
+        sdr_config=replace(config, sample_rate_hz=50_402, freq_offset_hz=0),
         iq_source=None,
     )
     server.scope_hub
@@ -112,6 +112,10 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
                 "resolution": "view",
                 "spanChoicesHz": [],
                 "minSpanHz": 1_000,
+                # 50_402 / 2 - 1201: half the capture, minus DC clearance.
+                # The odd rate keeps the advertised maximum at exactly
+                # 24_000 Hz, so one frontend zoom-in step halves it to the
+                # recorded 12 kHz subscribe below.
                 "maxSpanHz": 24_000,
                 "maxFps": 30,
             }
@@ -121,14 +125,25 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
                 assert first.type == aiohttp.WSMsgType.TEXT, first
                 initial_grant = json.loads(first.data)
                 assert initial_grant["type"] == "granted"
+                # The 100 kHz follow demand clamps to the 24_000 Hz maximum
+                # follow span around the 14_100_000 Hz VFO.
                 assert initial_grant["view"] == {
                     "startHz": 14_088_000,
                     "endHz": 14_112_000,
                 }
+                # The capture still sits at the initial placement: the LO
+                # half the 12 kHz default span plus the DC clearance below
+                # the VFO (14_092_799), ± half the 50_402 Hz sample rate.
                 assert initial_grant["coverage"] == {
-                    "startHz": 14_064_000,
-                    "endHz": 14_112_000,
+                    "startHz": 14_067_598,
+                    "endHz": 14_118_000,
                 }
+                # The widened demand retunes the capture: the LO moves to
+                # half the maximum follow span plus the DC clearance behind
+                # the VFO (14_100_000 - 12_000 - 1201). Wait for it so the
+                # recorded frame is deterministic (a still-debounced retune
+                # would be cancelled again by the narrowing subscribe below).
+                await await_until(lambda: provider.center_freq_hz == 14_086_799)
                 await ws.send_json(subscribe)
                 reply = await ws.receive(timeout=5)
                 assert reply.type == aiohttp.WSMsgType.TEXT, reply
@@ -335,31 +350,37 @@ async def test_iq_follow_demand_widening_retunes_the_provider() -> None:
                     "startHz": 14_095_000,
                     "endHz": 14_107_000,
                 }
-                # Placed with the follow target at +1/4 of the capture.
-                assert provider.center_freq_hz == 14_089_000
+                # Placement parks the LO half the 12 kHz span plus the
+                # 1201 Hz DC clearance behind the follow target.
+                assert provider.center_freq_hz == 14_093_799
                 # A 1 kHz VFO move still fits the narrow demand inside the
                 # capture window: a view shift, no retune.
                 _seed_audio_facts(server, frequency=14_101_000)
                 server._update_iq_radio_state()
-                assert provider.center_freq_hz == 14_089_000
+                assert provider.center_freq_hz == 14_093_799
                 # Widening the follow demand past the fit boundary retunes.
-                # The widest follow span clamps symmetrically to what the
-                # capture covers around the follow target...
+                # The widest follow span clamps to the maximum follow span:
+                # half the 48 kHz capture minus the DC clearance, 22_798 Hz
+                # around the 14_102_000 Hz follow target...
                 await ws.send_json(_subscribe(24_000))
                 reply = await ws.receive(timeout=5)
                 assert reply.type == aiohttp.WSMsgType.TEXT, reply
                 grant = json.loads(reply.data)
                 assert grant["type"] == "granted"
                 assert grant["view"] == {
-                    "startHz": 14_091_000,
-                    "endHz": 14_113_000,
+                    "startHz": 14_090_601,
+                    "endHz": 14_113_399,
                 }
+                # ...while the grant still reports the capture placed for
+                # the narrow demand (LO 14_093_799 ± half the sample rate).
                 assert grant["coverage"] == {
-                    "startHz": 14_065_000,
-                    "endHz": 14_113_000,
+                    "startHz": 14_069_799,
+                    "endHz": 14_117_799,
                 }
+                # The retune moves the LO to half the widened span plus the
+                # DC clearance behind the follow target.
                 await await_until(
-                    lambda: provider.center_freq_hz == 14_090_000, timeout=2
+                    lambda: provider.center_freq_hz == 14_089_400, timeout=2
                 )
                 provider.pump(1)
                 source.producer.process_pending()
@@ -374,15 +395,15 @@ async def test_iq_follow_demand_widening_retunes_the_provider() -> None:
                     assert message.type == aiohttp.WSMsgType.TEXT, message
                 assert decoded.source_id == "iq_fft"
                 assert decoded.width == len(decoded.pixels) == 200
-                # ...so the retuned capture now covers the whole 24 kHz span:
-                # the rendered view itself widened by the retune.
+                # ...so the retuned capture now covers the whole widened
+                # span: the rendered view itself widened by the retune.
                 assert (decoded.view_start_hz, decoded.view_end_hz) == (
-                    14_090_000,
-                    14_114_000,
+                    14_090_601,
+                    14_113_399,
                 )
                 assert (decoded.coverage_start_hz, decoded.coverage_end_hz) == (
-                    14_090_000,
-                    14_114_000,
+                    14_090_601,
+                    14_113_399,
                 )
     finally:
         await server.stop()
@@ -431,9 +452,13 @@ async def test_iq_partial_pinned_view_render_spans_full_view() -> None:
                     "startHz": 14_101_000,
                     "endHz": 14_121_000,
                 }
+                # The capture sits at the default placement: the LO half
+                # the 12 kHz span plus the DC clearance below the VFO
+                # (14_093_799), so it reaches 14_117_799 — still short of
+                # the pinned view end.
                 assert grant["coverage"] == {
                     "startHz": 14_101_000,
-                    "endHz": 14_113_000,
+                    "endHz": 14_117_799,
                 }
                 provider.pump(1)
                 source.producer.process_pending()
@@ -453,17 +478,20 @@ async def test_iq_partial_pinned_view_render_spans_full_view() -> None:
                     14_101_000,
                     14_121_000,
                 )
-                # Only [14_101_000, 14_113_000] is inside the capture.
+                # Only [14_101_000, 14_117_799] is inside the capture.
                 assert (decoded.coverage_start_hz, decoded.coverage_end_hz) == (
                     14_101_000,
-                    14_113_000,
+                    14_117_799,
                 )
-                # The tone at 14_107_000 Hz belongs near pixel 60 of the
-                # requested 20 kHz view (100 Hz per column), not near pixel
-                # 100 of the covered 12 kHz interval.
+                # The tone at 14_111_799 Hz (the placed LO 14_093_799 plus
+                # the 18 kHz offset) belongs near pixel 108 of the requested
+                # 20 kHz view (100 Hz per column), not near pixel 129 of the
+                # covered 16_799 Hz interval.
                 peak = max(range(len(decoded.pixels)), key=decoded.pixels.__getitem__)
-                assert abs(peak - 60) <= 2
-                assert not any(decoded.pixels[120:])
+                assert abs(peak - 108) <= 2
+                # Coverage ends 1 Hz into column 167: column 168 onward is
+                # outside the capture and stays zero.
+                assert not any(decoded.pixels[168:])
     finally:
         await server.stop()
     assert not provider.is_open and not source.active
