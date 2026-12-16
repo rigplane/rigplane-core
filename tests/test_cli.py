@@ -3153,6 +3153,31 @@ def _busy_hold_composition() -> Any:
 class TestStartupBusyHoldOrdering:
     """MOR-3391 part 2: web/station serves not-ready during a busy hold."""
 
+    # MOR-5599: hang guard for startup work, not a speed assertion.
+    STARTUP_TIMEOUT = 10.0
+
+    async def _await_startup(
+        self, condition: Any, awaited: str, radio: _BusyHoldRadio | None = None
+    ) -> None:
+        import time
+
+        started = time.monotonic()  # real-time: measure startup wait duration
+        try:
+            await await_until(condition, timeout=self.STARTUP_TIMEOUT)
+        except AssertionError as exc:
+            now = time.monotonic()  # real-time: measure startup wait duration
+            elapsed = now - started
+            instances = _BusyHoldWebServer.instances
+            events = repr(instances[-1].events) if instances else "no server created"
+            radio_state = (
+                f", radio.enter_calls={radio.enter_calls}" if radio is not None else ""
+            )
+            raise AssertionError(
+                f"waiting for {awaited} took {elapsed:.2f}s "
+                f"(bound {self.STARTUP_TIMEOUT}s); server events: {events}"
+                f"{radio_state}"
+            ) from exc
+
     @staticmethod
     def _args(*extra: str) -> Any:
         return _build_parser().parse_args(
@@ -3190,7 +3215,9 @@ class TestStartupBusyHoldOrdering:
         p1, p2, p3, p4 = self._patches(radio, composition)
         with p1, p2, p3, p4:
             run_task = asyncio.ensure_future(_run(args))
-            await await_until(lambda: radio.enter_calls == 1, timeout=2.0)
+            await self._await_startup(
+                lambda: radio.enter_calls == 1, "radio enter", radio
+            )
             await virtual_clock.elapse(0.2)
             assert _BusyHoldWebServer.instances == []
             radio._grant.set()
@@ -3284,19 +3311,20 @@ class TestStartupBusyHoldOrdering:
             radio.startup_busy_hold_event.set()
             run_task = asyncio.ensure_future(_run(args))
             try:
-                await await_until(
+                await self._await_startup(
                     lambda: (
                         bool(_BusyHoldWebServer.instances)
                         and "serve-start" in _BusyHoldWebServer.instances[-1].events
                     ),
-                    timeout=2.0,
+                    "serve start",
+                    radio,
                 )
-            except (asyncio.TimeoutError, TimeoutError, AssertionError):
+            except (asyncio.TimeoutError, TimeoutError, AssertionError) as exc:
                 # MOR-3938: await_until names its expiry with an
                 # AssertionError; a stalled startup must still cancel the
                 # run task instead of leaking it.
                 run_task.cancel()
-                pytest.fail("serve did not start while the connect held busy")
+                pytest.fail(f"serve did not start while the connect held busy: {exc}")
             server = _BusyHoldWebServer.instances[-1]
             assert not radio._grant.is_set()
             assert radio.connected is False
@@ -3366,19 +3394,20 @@ class TestStartupBusyHoldOrdering:
             )
             run_task = asyncio.ensure_future(_run(args))
             try:
-                await await_until(
+                await self._await_startup(
                     lambda: (
                         bool(_BusyHoldWebServer.instances)
                         and "serve-start" in _BusyHoldWebServer.instances[-1].events
                     ),
-                    timeout=2.0,
+                    "serve start",
+                    radio,
                 )
-            except (asyncio.TimeoutError, TimeoutError, AssertionError):
+            except (asyncio.TimeoutError, TimeoutError, AssertionError) as exc:
                 # MOR-3938: await_until names its expiry with an
                 # AssertionError; a stalled startup must still cancel the
                 # run task instead of leaking it.
                 run_task.cancel()
-                pytest.fail("serve did not start while the connect held busy")
+                pytest.fail(f"serve did not start while the connect held busy: {exc}")
             server = _BusyHoldWebServer.instances[-1]
             rigctld_addr = server._runtime_rigctld_addr
             assert rigctld_addr is not None and rigctld_addr.startswith("127.0.0.1:")
@@ -3421,19 +3450,20 @@ class TestStartupBusyHoldOrdering:
             radio.startup_busy_hold_event.set()
             run_task = asyncio.ensure_future(_run(args))
             try:
-                await await_until(
+                await self._await_startup(
                     lambda: (
                         bool(_BusyHoldWebServer.instances)
                         and "serve-start" in _BusyHoldWebServer.instances[-1].events
                     ),
-                    timeout=2.0,
+                    "serve start",
+                    radio,
                 )
-            except (asyncio.TimeoutError, TimeoutError, AssertionError):
+            except (asyncio.TimeoutError, TimeoutError, AssertionError) as exc:
                 # MOR-3938: await_until names its expiry with an
                 # AssertionError; a stalled startup must still cancel the
                 # run task instead of leaking it.
                 run_task.cancel()
-                pytest.fail("serve did not start while the connect held busy")
+                pytest.fail(f"serve did not start while the connect held busy: {exc}")
             run_task.cancel()
             result = await asyncio.wait_for(run_task, timeout=10.0)
 
