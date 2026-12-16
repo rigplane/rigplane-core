@@ -407,11 +407,11 @@ class IqFftSource:
             controller = self._controller
             loop = self._loop
             if controller is not None and isinstance(provider, IqRetuneSource):
-                provider.on_retune(
-                    lambda event: loop.call_soon_threadsafe(
-                        self._external_retuned, controller, event
-                    )
-                )
+
+                def retuned(event: IqRetune) -> None:
+                    loop.call_soon_threadsafe(self._external_retuned, controller, event)
+
+                provider.on_retune(retuned)
             provider.open()
             self._event_loop_lag_max_s = 0.0
             self._schedule_lag_probe()

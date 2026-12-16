@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import numpy as np
 
@@ -184,13 +184,10 @@ class Demodulator:
         index = np.floor(pos).astype(np.int64)
         fraction = pos - index
         local = index - start + 1
-        return cast(
-            np.ndarray,
-            np.asarray(
-                data[local] * (1 - fraction)
-                + data[np.minimum(local + 1, len(data) - 1)] * fraction,
-                dtype=np.complex64,
-            ),
+        return np.asarray(
+            data[local] * (1 - fraction)
+            + data[np.minimum(local + 1, len(data) - 1)] * fraction,
+            dtype=np.complex64,
         )
 
     def process(self, block: IqBlock) -> list[np.ndarray]:
