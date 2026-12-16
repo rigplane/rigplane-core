@@ -28,7 +28,6 @@ from rigplane.sdr.controller import (
 
 SAMPLE_RATE_HZ = 2_400_000
 QUARTER_SR_HZ = SAMPLE_RATE_HZ // 4
-SPAN_HZ = SAMPLE_RATE_HZ // DEFAULT_SPAN_DIVISOR
 
 
 class FakeClock:
@@ -56,6 +55,13 @@ class CountingSource(FakeIqSource):
         super().set_center_freq(hz)
 
 
+class LateFactsSource(CountingSource):
+    """Publishes measured facts after construction, like the Soapy reader."""
+
+    def publish_facts(self, facts: IqSourceFacts) -> None:
+        self._facts = facts
+
+
 class RecordingSink:
     """IqScopeSink double that records every call in order."""
 
@@ -65,12 +71,6 @@ class RecordingSink:
 
     def feed(self, block: IqBlock) -> None:
         self.calls.append(("feed", len(block.samples)))
-
-    def set_view_center(self, hz: int) -> None:
-        self.calls.append(("view", hz))
-
-    def set_span(self, hz: int | None) -> None:
-        self.calls.append(("span", hz))
 
     def set_tx_active(self, active: bool) -> None:
         self.calls.append(("tx", active))
@@ -144,7 +144,6 @@ def test_real_udp_source_records_controller_computed_centre() -> None:
 
     assert source.is_open is False
     assert source.center_freq_hz == 7_183_000
-    assert sink.of("view") == [7_175_000]
 
 
 @pytest.mark.parametrize("center_offset_hz", [8000, -8000])
@@ -160,7 +159,6 @@ def test_slaved_default_span_fits_symmetric_view_inside_capture(
     )
 
     assert controller.span_hz == 24_000
-    assert sink.calls == [("span", 24_000)]
 
 
 def test_slaved_default_span_uses_sample_rate_without_usable_bandwidth() -> None:
@@ -169,7 +167,6 @@ def test_slaved_default_span_uses_sample_rate_without_usable_bandwidth() -> None
     )
 
     assert controller.span_hz == 32_000
-    assert sink.calls == [("span", 32_000)]
 
 
 def test_slaved_default_span_clamps_usable_bandwidth_to_sample_rate() -> None:
@@ -178,7 +175,6 @@ def test_slaved_default_span_clamps_usable_bandwidth_to_sample_rate() -> None:
     )
 
     assert controller.span_hz == 32_000
-    assert sink.calls == [("span", 32_000)]
 
 
 def test_slaved_explicit_span_uses_sample_rate_as_capture_limit() -> None:
@@ -213,7 +209,6 @@ def test_slaved_accepts_explicit_span_inside_symmetric_capture() -> None:
     )
 
     assert controller.span_hz == 20_000
-    assert sink.calls == [("span", 20_000)]
 
 
 @pytest.mark.parametrize(
@@ -262,7 +257,6 @@ def test_slaved_follows_vfo_immediately_without_debounce_or_duplicate_retune() -
 
     assert source.center_freq_hz == 7_183_000
     assert source.retune_calls == [7_183_000]
-    assert sink.of("view") == [7_175_000]
 
     clock.advance(0.010)
     controller.on_radio_state(7_176_000, False)
@@ -270,7 +264,6 @@ def test_slaved_follows_vfo_immediately_without_debounce_or_duplicate_retune() -
     assert source.center_freq_hz == 7_184_000
     assert source.retune_calls == [7_183_000, 7_184_000]
     assert controller.retune_pending is False
-    assert sink.of("view") == [7_175_000, 7_176_000]
 
     controller.on_radio_state(7_176_000, False)
 
@@ -285,7 +278,6 @@ def test_slaved_display_offset_only_changes_view_geometry() -> None:
 
     assert source.center_freq_hz == 7_108_000
     assert controller.target_frequency_hz == 7_101_000
-    assert sink.of("view") == [7_101_000]
     assert controller.span_hz == 26_000
 
 
@@ -353,21 +345,21 @@ def test_slaved_tx_freeze_uses_same_hold_policy() -> None:
     assert sink.calls == [("tx", False)]
 
 
-def test_construction_sends_default_span_to_sink() -> None:
+def test_default_fit_span_and_sink_contract() -> None:
     controller, source, sink, _clock = make_controller()
 
     assert isinstance(source, IqSource)
     assert isinstance(sink, IqScopeSink)
+    assert not hasattr(IqScopeSink, "set_span")
+    assert not hasattr(IqScopeSink, "set_view_center")
     assert controller.span_hz == SAMPLE_RATE_HZ // DEFAULT_SPAN_DIVISOR
-    assert sink.calls == [("span", controller.span_hz)]
 
 
-def test_construction_sends_configured_span_to_sink() -> None:
+def test_configured_span_is_used_without_follow_demand() -> None:
     config = SdrConfig(device_args="driver=rtlsdr", span_hz=300_000)
     controller, _source, sink, _clock = make_controller(config=config)
 
     assert controller.span_hz == 300_000
-    assert sink.calls == [("span", 300_000)]
 
 
 @pytest.mark.parametrize(
@@ -387,15 +379,82 @@ def test_vfo_move_view_shift_vs_retune(target_hz: int, expect_retune: bool) -> N
     controller.on_radio_state(14_000_000, False)
 
     assert source.retune_calls == [13_400_000]
-    sink.calls.clear()
     clock.advance(1.0)
     controller.on_radio_state(target_hz, False)
 
     assert (source.center_freq_hz != 13_400_000) is expect_retune
     if expect_retune:
         assert source.retune_calls == [13_400_000, target_hz - QUARTER_SR_HZ]
-    assert sink.calls == [("view", target_hz)]
+    assert controller.target_frequency_hz == target_hz
     assert controller.retune_pending is False
+
+
+def test_quarter_rate_fit_span_preserves_guard_placement_and_debounce() -> None:
+    controller, source, _, clock = make_controller()
+    controller.set_fit_span(600_000)
+    controller.on_radio_state(14_000_000, False)
+    assert source.retune_calls == [13_400_000]
+
+    clock.advance(0.05)
+    controller.on_radio_state(14_060_000, False)
+    assert not controller.retune_pending
+    controller.on_radio_state(14_060_001, False)
+    assert controller.retune_pending
+    assert source.retune_calls == [13_400_000]
+
+    clock.advance(0.099)
+    controller.tick()
+    assert source.retune_calls == [13_400_000]
+    clock.advance(0.001)
+    controller.tick()
+    assert source.retune_calls == [13_400_000, 13_460_001]
+
+
+def test_wider_fit_span_uses_existing_retune_rule_and_usable_cap() -> None:
+    controller, source, _, clock = make_controller(
+        facts=IqSourceFacts(usable_bandwidth_hz=1_800_000)
+    )
+    controller.on_radio_state(14_000_000, False)
+    clock.advance(1)
+    controller.on_radio_state(14_020_000, False)
+    assert source.retune_calls == [13_400_000]
+
+    controller.set_fit_span(2_000_000)
+    assert controller.span_hz == 900_000
+    assert source.retune_calls == [13_400_000, 13_420_000]
+
+    controller.set_fit_span(None)
+    assert controller.span_hz == 600_000
+
+
+def test_fit_span_cap_tracks_facts_published_after_construction() -> None:
+    """The provider publishes measured bandwidth after the controller is
+    constructed (Soapy measures it while opening the stream); the fit-span
+    cap must follow those live facts instead of the construction snapshot."""
+    clock = FakeClock()
+    source = LateFactsSource(sample_rate_hz=SAMPLE_RATE_HZ)
+    controller = SdrScopeController(
+        source, RecordingSink(), SdrConfig(device_args="driver=rtlsdr"), clock
+    )
+    controller.set_fit_span(1_200_000)
+    # Before startup there is no measured bandwidth: sample-rate fallback.
+    assert controller.span_hz == 1_200_000
+
+    source.open()
+    try:
+        source.publish_facts(IqSourceFacts(usable_bandwidth_hz=1_800_000))
+        assert controller.span_hz == 900_000
+
+        controller.on_radio_state(14_000_000, False)
+        assert source.retune_calls == [13_400_000]
+
+        clock.advance(1.0)
+        # The capped 900 kHz span fits the guarded window around 13.4 MHz;
+        # the stale 1.2 MHz cap would retune the capture to 13.2 MHz here.
+        controller.on_radio_state(13_800_000, False)
+        assert source.retune_calls == [13_400_000]
+    finally:
+        source.close()
 
 
 def test_band_change_retunes_with_quarter_placement() -> None:
@@ -407,7 +466,6 @@ def test_band_change_retunes_with_quarter_placement() -> None:
 
     assert source.retune_calls == [13_474_000, 20_625_000]
     assert source.center_freq_hz == 20_625_000
-    assert sink.of("view") == [14_074_000, 21_225_000]
 
 
 def test_rapid_dial_spin_debounces_to_one_retune() -> None:
@@ -424,7 +482,6 @@ def test_rapid_dial_spin_debounces_to_one_retune() -> None:
 
     assert source.retune_calls == [13_400_000]
     assert controller.retune_pending is True
-    assert sink.of("view") == [14_000_000]
 
     clock.advance(RETUNE_DEBOUNCE_S - 0.030 - 0.001)
     controller.tick()
@@ -433,7 +490,6 @@ def test_rapid_dial_spin_debounces_to_one_retune() -> None:
     clock.advance(0.002)
     controller.tick()
     assert source.retune_calls == [13_400_000, 14_700_000]
-    assert sink.of("view") == [14_000_000, 15_300_000]
     assert controller.retune_pending is False
 
 
@@ -449,12 +505,10 @@ def test_pending_retune_superseded_by_view_shift() -> None:
     controller.on_radio_state(14_030_000, False)
     assert controller.retune_pending is False
     assert source.retune_calls == [13_400_000]
-    assert sink.of("view") == [14_000_000, 14_030_000]
 
     clock.advance(1.0)
     controller.tick()
     assert source.retune_calls == [13_400_000]
-    assert sink.of("view") == [14_000_000, 14_030_000]
 
 
 def test_debounced_retune_applies_on_next_radio_state() -> None:
@@ -469,7 +523,6 @@ def test_debounced_retune_applies_on_next_radio_state() -> None:
     controller.on_radio_state(14_500_000, False)
 
     assert source.retune_calls == [13_400_000, 13_900_000]
-    assert sink.of("view") == [14_000_000, 14_500_000]
 
 
 @pytest.mark.parametrize("out_of_range_hz", [31_000_000, 50_000])
@@ -508,7 +561,6 @@ def test_frequency_back_in_range_recovers() -> None:
 
     assert controller.frequency_in_range is True
     assert source.retune_calls == [13_900_000]
-    assert sink.of("view") == [14_500_000]
 
 
 def test_band_edge_retune_clamps_center_to_source_range() -> None:
@@ -519,14 +571,13 @@ def test_band_edge_retune_clamps_center_to_source_range() -> None:
 
     assert source.retune_calls == [20_000_000]
     assert source.center_freq_hz == 20_000_000
-    assert sink.of("view") == [20_100_000]
 
 
 def test_tx_rising_edge_freezes_immediately() -> None:
     controller, _source, sink, _clock = make_controller()
     controller.on_radio_state(14_000_000, True)
 
-    assert sink.calls == [("span", SPAN_HZ), ("tx", True), ("view", 14_000_000)]
+    assert sink.calls == [("tx", True)]
 
 
 def test_tx_release_holds_then_applies_on_tick() -> None:
@@ -594,7 +645,6 @@ def test_tx_hold_is_configurable() -> None:
 def test_none_frequency_leaves_tuning_untouched() -> None:
     controller, source, sink, clock = make_controller()
     controller.tick()
-    assert sink.calls == [("span", SPAN_HZ)]
 
     controller.on_radio_state(14_000_000, False)
     sink.calls.clear()
@@ -628,7 +678,7 @@ def test_if_tap_offset_shifts_sdr_rf_space(
     controller.on_radio_state(radio_hz, False)
 
     assert source.retune_calls == [expected_center_hz]
-    assert sink.of("view") == [expected_view_hz]
+    assert controller.target_frequency_hz == expected_view_hz
 
 
 def test_controller_source_has_no_threads_or_io() -> None:

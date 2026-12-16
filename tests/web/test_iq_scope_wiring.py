@@ -273,21 +273,22 @@ async def test_iq_full_capture_follow_rf_and_configured_inversion(invert):
 
 
 async def test_iq_status_tracks_current_session_frames_and_staleness(virtual_clock):
-    from rigplane.scope import ScopeFrame
-
     provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48_000)
     server = make_server(provider)
     request = Subscription("iq_fft", None, View(14_090_000, 14_110_000), 1024, 20)
-    subscription = await server.scope_hub.subscribe(request)
+    server.scope_hub
     source = server._iq_scope_source
+    source._start_worker = False
+    subscription = await server.scope_hub.subscribe(request)
     try:
         assert server._sdr_status_payload()["state"] == "starting"
-        frame = ScopeFrame(0, 0, 14_080_000, 14_128_000, bytes(689), False)
-        source._emit(frame)
+        provider.pump(1)
+        source.producer.process_pending()
         assert server._sdr_status_payload()["state"] == "streaming"
         await virtual_clock.elapse(2.01)
         assert server._sdr_status_payload()["state"] == "reconnecting"
-        source._emit(frame)
+        provider.pump(1)
+        source.producer.process_pending()
         assert server._sdr_status_payload()["state"] == "streaming"
     finally:
         await subscription.close()

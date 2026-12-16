@@ -41,19 +41,19 @@ composes acquisition and TX policy for the shared scope hub;
   `on_block` (callback runs on the reader thread). A slaved source records
   the controller-computed physical centre; centre `0` means unknown, so it
   drops samples and sends no radio tune command until a real centre arrives.
-- `IqScopeSink` — runtime_checkable Protocol: enqueue-only `feed`,
-  display-only `set_view_center`, `set_span`, `set_tx_active`,
-  single-slot `on_frame` emitting `scope.ScopeFrame`.
+- `IqScopeSink` — runtime_checkable Protocol for enqueue-only `feed`,
+  TX freeze through `set_tx_active`, and the legacy `on_frame` callback.
 - `FakeIqSource` — seeded, phase-continuous generator; tones
   `[(offset_hz, dbfs)]`, noise floor, block size; `pump(n_blocks)` or
   background reader thread.
-- `IqFftScope` — IQ blocks → `ScopeFrame` at `fps` (MOR-3154).
-- `SdrScopeController` — source-facts-driven VFO tracking + TX freeze:
-  independent sources keep debounced view-shift/retune decisions, while
-  slaved sources immediately follow `radio RF + center_offset_hz`.
-- `IqFftSource` — demand-owned provider/controller/FFT composition. The
-  controller's acquisition and TX decisions are retained, while each hub
-  subscription projects its own view from the full native capture.
+- `IqFftScope` — IQ blocks to a canonical line and per-view FFT lines through
+  `on_canonical` and `on_render`.
+- `SdrScopeController` — VFO tracking and TX freeze. Independent sources use
+  the active fit span in the debounced retune rule. Slaved sources immediately
+  follow `radio RF + center_offset_hz`.
+- `IqFftSource` — resolves hub demand against each capture to build render
+  plans. It publishes canonical `NativeFrame` and per-view `RenderedFrame`
+  output.
 - `sdr.runtime` — `list_iq_source_descriptors(profile_protocol)` returns
   eligible schemas. `discover_iq_sources()` returns provider results and
   ranked device choices validated through each provider's parser. Soapy accepts

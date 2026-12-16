@@ -42,7 +42,7 @@ Standard capability tags:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, IntEnum
 from inspect import getattr_static
 from typing import (
     TYPE_CHECKING,
@@ -2283,6 +2283,11 @@ class MemoryReadCapable(Protocol):
     ) -> list[MemoryEntry]:
         """Read the given channels of one group, in order."""
         ...
+
+
+class TuningSource(IntEnum):
+    VFO = -1
+    MEMORY = -2
 
 
 @runtime_checkable

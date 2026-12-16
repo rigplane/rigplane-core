@@ -573,11 +573,16 @@ class ScopeHub:
             client.granted = replace(
                 grant, view=view, coverage=coverage, request_state=state
             )
+            delivery = (client.granted, encoded[has_levels])
             if not client._has_rendered:
-                # A queued canonical line belongs to the fallback period.
-                client._clear_render_frames()
                 client._has_rendered = True
-            client._offer((client.granted, encoded[has_levels]))
+                if client._latest is not None:
+                    # Reuse the delivery slot for an unread fallback. If the
+                    # client already read it, the render goes through the pacer.
+                    client._pending = None
+                    client._latest = delivery
+                    continue
+            client._offer(delivery)
 
     def _receive_frame(
         self, source_id: str, source: _Source, generation: int, frame: NativeFrame

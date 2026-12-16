@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -559,19 +560,39 @@ class _DcAvPeer:
         )
 
     async def _until(
-        self, messages: list[Any], matches: Any, timeout: float = 10.0
+        self,
+        messages: list[Any],
+        matches: Any,
+        timeout: float = 10.0,
+        *,
+        description: str = "frame",
     ) -> dict[str, Any]:
+        consumed: list[dict[str, Any]] = []
+
         def _next() -> dict[str, Any] | None:
             while messages:
                 message = messages.pop(0)
                 if not isinstance(message, str):
                     continue  # binary RX audio on the audio channel
                 parsed = json.loads(message)
+                consumed.append(
+                    {
+                        k: parsed[k]
+                        for k in ("type", "id", "name", "ok", "error")
+                        if k in parsed
+                    }
+                )
+                del consumed[:-20]
                 if matches(parsed):
                     return parsed
             return None
 
-        return await await_until(_next, timeout=timeout, description="frame")
+        try:
+            return await await_until(_next, timeout=timeout, description=description)
+        except AssertionError as exc:
+            if str(exc) != f"timed out after {timeout}s waiting for {description}":
+                raise
+            raise AssertionError(f"{exc}; consumed text messages: {consumed}") from exc
 
     async def attach_control(self, key: str) -> dict[str, Any]:
         """Attach the control channel as the session primary; return hello."""
@@ -587,7 +608,10 @@ class _DcAvPeer:
             )
         )
         return await self._until(
-            self._received, lambda m: m.get("type") == "hello", timeout=10.0
+            self._received,
+            lambda m: m.get("type") == "hello",
+            timeout=10.0,
+            description="hello",
         )
 
     async def attach_audio(self, key: str) -> dict[str, Any]:
@@ -608,6 +632,7 @@ class _DcAvPeer:
             self._audio_received,
             lambda m: m.get("type") == "audio_tx_format",
             timeout=10.0,
+            description="audio_tx_format",
         )
 
     async def command(
@@ -623,6 +648,7 @@ class _DcAvPeer:
             self._received,
             lambda m: m.get("type") == "response" and m.get("id") == command_id,
             timeout=10.0,
+            description=f"command id={command_id!r} name={name!r}",
         )
 
     async def heartbeat(self) -> None:
@@ -633,6 +659,7 @@ class _DcAvPeer:
             self._received,
             lambda m: m.get("type") == "controller_heartbeat",
             timeout=10.0,
+            description="controller_heartbeat",
         )
 
     def send_audio(self, frame: bytes) -> None:
@@ -997,7 +1024,9 @@ async def test_silent_loss_releases_ptt_within_session_ttl(
 )
 async def test_webrtc_ptt_three_second_hold_delivers_audio_and_link_loss_releases(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="rigplane")
     stack = await _stand_up_stack(tmp_path, audio=True)
     peer = _DcAvPeer()
     clock = asyncio.get_running_loop().time
@@ -1021,7 +1050,18 @@ async def test_webrtc_ptt_three_second_hold_delivers_audio_and_link_loss_release
             await asyncio.sleep(0.020)
         assert stack.sim.ptt_on is True
         released_at = clock()
-        assert (await peer.command("release-1", "ptt_off"))["ok"] is True
+        # MOR-5602: retain radio state when the release response times out.
+        try:
+            assert (await peer.command("release-1", "ptt_off"))["ok"] is True
+        except AssertionError as exc:
+            if not str(exc).startswith("timed out after 10.0s waiting for command"):
+                raise
+            raise AssertionError(
+                f"{exc}; ptt_on={stack.sim.ptt_on}, "
+                f"ptt_set_writes={stack.sim.ptt_set_writes}, "
+                f"released_count={stack.sim.released_count}, "
+                f"last_release_reason={stack.sim.last_release_reason!r}"
+            ) from exc
         await await_until(lambda: not stack.sim.ptt_on, timeout=5, description="RX")
         state = (await stack.composition.authority.snapshot()).state
         assert state.intent.kind is ManagedTxIntentKind.RX

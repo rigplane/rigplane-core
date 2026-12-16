@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -7,17 +8,26 @@ import numpy as np
 import pytest
 
 from rigplane.sdr import FakeIqSource, scope_source
-from rigplane.sdr.controller import SdrScopeController, TX_HOLD_S
+from rigplane.sdr.controller import RETUNE_DEBOUNCE_S, SdrScopeController, TX_HOLD_S
+from rigplane.sdr.iq_scope import EngineLine
 from rigplane.sdr.scope_source import IqFftSource
 from rigplane.sdr.protocol import IqFailureSource
 from rigplane.sdr.types import (
     IqFailureReason,
     IqRetune,
     IqSourceError,
+    IqSourceFacts,
     SdrConfig,
     SoapySourceSpec,
 )
-from rigplane.scope.models import Coverage, FollowView, View
+from rigplane.scope.models import (
+    Coverage,
+    FollowView,
+    NativeFrame,
+    RenderRequest,
+    RenderedFrame,
+    View,
+)
 from rigplane.testing.timing import VirtualClock
 
 
@@ -222,7 +232,7 @@ def controlled_source(
     )
 
 
-@pytest.mark.parametrize("invert,peak", [(False, 40), (True, 23)])
+@pytest.mark.parametrize("invert,peak", [(False, 2560), (True, 1536)])
 async def test_controller_seeds_rf_before_open_without_cropping_capture(
     virtual_clock, invert, peak
 ):
@@ -232,7 +242,7 @@ async def test_controller_seeds_rf_before_open_without_cropping_capture(
             super().open()
 
     provider = Provider(
-        center_freq_hz=0, sample_rate_hz=48000, block_size=4096, tones=[(6000, -6)]
+        center_freq_hz=0, sample_rate_hz=48000, block_size=4096, tones=[(6000, -93)]
     )
     source = controlled_source(provider, virtual_clock, invert=invert)
     frames = []
@@ -247,6 +257,7 @@ async def test_controller_seeds_rf_before_open_without_cropping_capture(
         provider.pump(1)
         source.producer.process_pending()
         assert frames[-1].coverage == Coverage(22_064_000, 22_112_000)
+        assert frames[-1].native_width == len(frames[-1].pixels) == 4096
         assert frames[-1].db_floor < 0
         assert frames[-1].db_per_pixel is not None and frames[-1].db_per_pixel > 0
         assert (
@@ -413,11 +424,12 @@ async def test_composition_start_failure_closes_owned_worker(failure):
 
 
 async def test_real_iq_provider_full_coverage_peak_and_restart():
+    # Keep the aligned tone below the mapper ceiling for an unambiguous peak.
     provider = FakeIqSource(
         center_freq_hz=10_000_000,
         sample_rate_hz=48000,
         block_size=4096,
-        tones=[(6000, -6)],
+        tones=[(6000, -93)],
         seed=21,
     )
     source = IqFftSource(provider, fft_size=4096, native_width=512, start_worker=False)
@@ -434,7 +446,8 @@ async def test_real_iq_provider_full_coverage_peak_and_restart():
         frame = frames[-1]
         assert frame.receiver is None
         assert frame.coverage == Coverage(9_976_000, 10_024_000)
-        assert abs(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)) - 320) < 5
+        assert frame.native_width == len(frame.pixels) == 4096
+        assert abs(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)) - 2560) <= 1
         await source.stop()
         assert not provider.is_open
 
@@ -443,7 +456,7 @@ async def test_partial_iq_view_zoom_never_retunes_provider():
     provider = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
     source = IqFftSource(provider, start_worker=False)
     view = View(10_012_000, 10_032_000)
-    assert (await source.set_view(view)).coverage == Coverage(10_012_000, 10_024_000)
+    assert (await source.set_view(view)).coverage == Coverage(9_976_000, 10_024_000)
     assert provider.center_freq_hz == 10_000_000
 
 
@@ -529,14 +542,12 @@ async def test_new_iq_geometry_discards_old_fft_average(center, rate):
 
 
 async def test_replaced_producer_cannot_relabel_its_delayed_frame():
-    from rigplane.scope import ScopeFrame
-
     first = FakeIqSource(center_freq_hz=10_000_000, sample_rate_hz=48000)
     source = IqFftSource(first, start_worker=False, device_id="device-a")
     frames = []
     source.on_frame(frames.append)
     await source.start()
-    delayed = source.producer._callback
+    delayed = source.producer._canonical_callback
     first.pump(1)
     source.producer.process_pending()
     assert frames[-1].device_id == "device-a"
@@ -548,7 +559,7 @@ async def test_replaced_producer_cannot_relabel_its_delayed_frame():
     await source.start()
     try:
         frames.clear()
-        delayed(ScopeFrame(0, 0, 9_976_000, 10_024_000, bytes(689), False))
+        delayed(EngineLine(View(9_976_000, 10_024_000), None, 4096, True))
         assert frames == []
         second.pump(1)
         source.producer.process_pending()
@@ -559,6 +570,7 @@ async def test_replaced_producer_cannot_relabel_its_delayed_frame():
 
 @pytest.mark.parametrize("narrow_first", [False, True])
 @pytest.mark.parametrize("close_narrow", [False, True])
+@pytest.mark.timeout(10)
 async def test_shared_iq_keeps_full_capture_for_both_views(
     narrow_first, close_narrow, virtual_clock
 ):
@@ -592,9 +604,15 @@ async def test_shared_iq_keeps_full_capture_for_both_views(
             encoded.clear()
             provider.pump(1)
             source.producer.process_pending()
+            await virtual_clock.elapse(0)
+            delivered = {}
             for i, handle in handles.items():
                 assert await handle.receive() == b"frame"
-                frame = next(f for f in encoded if f.view_start_hz == views[i].start_hz)
+                assert handle._has_rendered
+                frame = next(
+                    f for f in reversed(encoded) if f.view_start_hz == views[i].start_hz
+                )
+                delivered[i] = frame.pixels
                 assert frame.coverage_start_hz == views[i].start_hz
                 assert frame.coverage_end_hz == views[i].end_hz
                 pixels = np.frombuffer(frame.pixels, dtype=np.uint8)
@@ -607,6 +625,7 @@ async def test_shared_iq_keeps_full_capture_for_both_views(
                     )
                     assert pixels[max(0, index - 2) : index + 3].max() > 100
             if step == 0:
+                assert delivered[0] != delivered[1]
                 await handles.pop(1 if close_narrow else 0).close()
     finally:
         for handle in handles.values():
@@ -637,4 +656,184 @@ async def test_geometry_change_enqueues_on_existing_worker(monkeypatch):
         await source.stop()
         old_producer.close()
     assert not old_worker.is_alive()
+    assert not provider.is_open
+
+
+@pytest.mark.parametrize(
+    ("rate", "native_width"), [(48_000, 4096), (2_000_000, 16_384)]
+)
+async def test_source_renders_requested_width_and_rate_selects_canonical_width(
+    rate, native_width
+):
+    provider = FakeIqSource(
+        center_freq_hz=10_000_000, sample_rate_hz=rate, block_size=16_384
+    )
+    source = IqFftSource(provider, start_worker=False)
+    native: list[NativeFrame] = []
+    rendered: list[RenderedFrame] = []
+    source.on_frame(native.append)
+    source.on_render(rendered.append)
+    request = RenderRequest(FollowView("vfo", rate / 4), 1001)
+    await source.start()
+    try:
+        source.set_renders((request,))
+        grant = await source.set_view(request.view)
+        provider.pump(1)
+        source.producer.process_pending()
+
+        assert len(native) == len(rendered) == 1
+        assert isinstance(native[0], NativeFrame)
+        assert native[0].native_width == len(native[0].pixels) == native_width
+        assert native[0].coverage == grant.coverage == source.coverage_for(request.view)
+        assert rendered[0].request == request
+        assert rendered[0].view == grant.view
+        assert rendered[0].coverage == Coverage(grant.view.start_hz, grant.view.end_hz)
+        assert len(rendered[0].frame.pixels) == request.width
+    finally:
+        await source.stop()
+
+
+async def test_render_marks_capture_live_on_first_partial_block():
+    provider = FakeIqSource(
+        center_freq_hz=10_000_000, sample_rate_hz=48_000, block_size=960
+    )
+    source = IqFftSource(provider, start_worker=False)
+    canonical = []
+    rendered = []
+
+    def record_canonical(frame: NativeFrame) -> None:
+        canonical.append(frame)
+        # Canonical now emits on the first partial block too; clear its mark
+        # so the assertion below proves emit_render also marks capture live.
+        source.last_live_frame_at = None
+
+    source.on_frame(record_canonical)
+    source.on_render(rendered.append)
+    await source.start()
+    try:
+        source.set_renders((RenderRequest(FollowView("vfo", 12_000), 64),))
+        provider.pump(1)
+        source.producer.process_pending()
+        assert len(canonical) == 1
+        assert len(rendered[-1].frame.pixels) == 64
+        assert source.last_live_frame_at is not None
+    finally:
+        await source.stop()
+
+
+async def test_slaved_40khz_capture_clamps_follow_to_centered_view(virtual_clock):
+    provider = FakeIqSource(
+        center_freq_hz=0,
+        sample_rate_hz=48_000,
+        facts=IqSourceFacts(
+            "slaved", center_offset_hz=8_000, usable_bandwidth_hz=40_000
+        ),
+        block_size=4096,
+    )
+
+    def controller_factory(sink):
+        controller = SdrScopeController(
+            provider, sink, SdrConfig("fake"), virtual_clock
+        )
+        controller.on_radio_state(7_175_000, False)
+        return controller
+
+    source = IqFftSource(
+        provider, start_worker=False, controller_factory=controller_factory
+    )
+    request = RenderRequest(FollowView("vfo", 48_000), 320)
+    native = []
+    rendered = []
+    source.on_frame(native.append)
+    source.on_render(rendered.append)
+    await source.start()
+    try:
+        source.set_renders((request,))
+        grant = await source.set_view(request.view)
+        provider.pump(1)
+        source.producer.process_pending()
+
+        assert grant.view == View(7_165_000, 7_185_000)
+        assert (
+            grant.coverage == source.coverage_for(request.view) == native[-1].coverage
+        )
+        assert grant.coverage == Coverage(7_163_000, 7_203_000)
+        assert native[-1].native_width == 3413
+        assert rendered[-1].view == grant.view
+        assert rendered[-1].coverage == Coverage(7_165_000, 7_185_000)
+        assert len(rendered[-1].frame.pixels) == request.width
+    finally:
+        await source.stop()
+
+
+async def test_source_widest_follow_demand_and_debounced_retune_update_plans(
+    virtual_clock,
+):
+    provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48_000, block_size=4096)
+    source = controlled_source(provider, virtual_clock)
+    wide = RenderRequest(FollowView("vfo", 20_000), 320)
+    narrow = RenderRequest(FollowView("vfo", 2_000), 64)
+    absolute = RenderRequest(View(22_080_000, 22_112_000), 320)
+    rendered = []
+    source.on_render(rendered.append)
+    await source.start()
+    try:
+        source.set_renders((narrow, wide, absolute))
+        assert source._controller.span_hz == 20_000
+        source.set_renders((narrow, absolute))
+        assert source._controller.span_hz == 2_000
+        source.on_radio_state(14_200_000, False)
+        provider.pump(1)
+        source.producer.process_pending()
+        assert rendered[-2].view == View(22_199_000, 22_201_000)
+        assert rendered[-2].frame.out_of_range and rendered[-2].coverage is None
+
+        await virtual_clock.elapse(RETUNE_DEBOUNCE_S + 0.001)
+        provider.pump(1)
+        source.producer.process_pending()
+        assert rendered[-2].view == View(22_199_000, 22_201_000)
+        assert len(rendered[-2].frame.pixels) == narrow.width
+        assert rendered[-1].view == absolute.view
+        assert rendered[-1].frame.out_of_range
+
+        source.set_renders(())
+        assert source._controller.span_hz == 6_000
+    finally:
+        await source.stop()
+
+
+async def test_stop_keeps_event_loop_live_during_provider_and_engine_close(monkeypatch):
+    loop = asyncio.get_running_loop()
+    provider = FakeIqSource()
+    source = IqFftSource(provider, start_worker=False)
+    await source.start()
+
+    def track_close(close):
+        entered = asyncio.Event()
+        release = threading.Event()
+
+        def blocking_close():
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                assert release.wait(timeout=5)
+            finally:
+                close()
+
+        return blocking_close, entered, release
+
+    close_provider, provider_entered, release_provider = track_close(provider.close)
+    close_engine, engine_entered, release_engine = track_close(source.producer.close)
+    monkeypatch.setattr(provider, "close", close_provider)
+    monkeypatch.setattr(source.producer, "close", close_engine)
+    stop = asyncio.create_task(source.stop())
+    try:
+        await asyncio.wait_for(provider_entered.wait(), timeout=2)
+        assert not stop.done()
+        release_provider.set()
+        await asyncio.wait_for(engine_entered.wait(), timeout=2)
+        assert not stop.done()
+    finally:
+        release_provider.set()
+        release_engine.set()
+        await stop
     assert not provider.is_open

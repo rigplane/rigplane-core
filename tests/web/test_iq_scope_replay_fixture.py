@@ -1,6 +1,9 @@
-"""IQ zoom and managed passband replays recorded through HTTP and WS handlers.
+"""IQ zoom and managed passband exercised through HTTP and WS handlers.
 
-Regenerate with RIGPLANE_UPDATE_IQ_SCOPE_REPLAY=1.
+tests/fixtures/scope-iq-replay/zoom-levels.{json,bin} are the shared
+frontend/backend golden: the real server records them here (regenerate with
+RIGPLANE_UPDATE_IQ_SCOPE_REPLAY=1) and SpectrumPanel.component.test.ts
+replays the same documents through its mocked channel.
 """
 
 from __future__ import annotations
@@ -32,14 +35,15 @@ from rigplane.web.protocol import (
 )
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.scope_golden import scope_golden_document
+from test_audio_scope_dispatch import _seed_audio_facts
 
 from .test_iq_scope_wiring import make_server
 from .test_s0_pipeline_endpoints import Channel, http
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "scope-iq-replay"
+PASSBAND = FIXTURES / "g7250-passband.json"
 DOCUMENT = FIXTURES / "zoom-levels.json"
 FRAME = FIXTURES / "zoom-levels.bin"
-PASSBAND = FIXTURES / "g7250-passband.json"
 TUNED_HZ = 14_100_000
 
 
@@ -62,7 +66,7 @@ def _subscribe(span_hz: int) -> dict:
 async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
     provider = FakeIqSource(
         sample_rate_hz=48_000,
-        tones=((6000, -6),),
+        tones=((15_000, -6),),
         noise_floor_dbfs=-100,
         block_size=8192,
     )
@@ -79,7 +83,7 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
     assert source is not None
     source._start_worker = False
     initial_subscribe = _subscribe(100_000)
-    subscribe = _subscribe(50_000)
+    subscribe = _subscribe(12_000)
     await server.start()
     try:
         port = server._server.sockets[0].getsockname()[1]
@@ -104,30 +108,56 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
             }
             assert scope_capabilities["scopeDefaultSourceId"] == "iq_fft"
             assert "ext" in scope_capabilities["scopeFeatures"]
+            assert scope_capabilities["scopeSourceCaps"]["iq_fft"] == {
+                "resolution": "view",
+                "spanChoicesHz": [],
+                "minSpanHz": 1_000,
+                "maxSpanHz": 24_000,
+                "maxFps": 30,
+            }
             async with client.ws_connect(f"{url}/api/v1/scope") as ws:
                 await ws.send_json(initial_subscribe)
                 first = await ws.receive(timeout=5)
                 assert first.type == aiohttp.WSMsgType.TEXT, first
                 initial_grant = json.loads(first.data)
                 assert initial_grant["type"] == "granted"
+                assert initial_grant["view"] == {
+                    "startHz": 14_088_000,
+                    "endHz": 14_112_000,
+                }
+                assert initial_grant["coverage"] == {
+                    "startHz": 14_064_000,
+                    "endHz": 14_112_000,
+                }
                 await ws.send_json(subscribe)
                 reply = await ws.receive(timeout=5)
                 assert reply.type == aiohttp.WSMsgType.TEXT, reply
                 messages = [json.loads(reply.data)]
                 assert messages[0]["type"] == "granted"
+                assert messages[0]["view"] == {
+                    "startHz": 14_094_000,
+                    "endHz": 14_106_000,
+                }
+                assert messages[0]["width"] == 200
                 provider.pump(1)
                 source.producer.process_pending()
                 while True:
                     message = await ws.receive(timeout=5)
                     if message.type == aiohttp.WSMsgType.BINARY:
                         wire = bytes(message.data)
-                        break
+                        decoded = decode_scope_frame_v2(wire)
+                        # The first sequence belongs to the canonical fallback.
+                        if decoded.seq > 1:
+                            break
+                        continue
                     assert message.type == aiohttp.WSMsgType.TEXT, message
                     messages.append(json.loads(message.data))
-                decoded = decode_scope_frame_v2(wire)
                 assert decoded.source_id == "iq_fft"
-                assert decoded.levels is not None and decoded.pixels
+                assert decoded.width == len(decoded.pixels) == 200
+                assert decoded.levels is not None
                 assert wire[2] & 0x08
+                assert decoded.view_start_hz == decoded.coverage_start_hz == 14_094_000
+                assert decoded.view_end_hz == decoded.coverage_end_hz == 14_106_000
                 grant = messages[-1]
                 assert grant["type"] == "granted"
                 assert grant["view"] == {
@@ -153,6 +183,175 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
         return
     assert document == json.loads(DOCUMENT.read_text())
     assert wire == FRAME.read_bytes()
+
+
+@pytest.mark.timeout(10)
+async def test_iq_follow_demand_widening_retunes_the_provider() -> None:
+    """MOR-5509 S2b: a follow-demand change re-evaluates the capture fit and
+    retunes the provider, through the real /api/v1/scope WebSocket. The 1 kHz
+    VFO move alone keeps the narrow demand inside the guard-banded capture
+    window (a view shift, no retune); widening the follow demand past that
+    boundary makes the same capture stop fitting, so the controller retunes
+    the SDR and the streamed frames' coverage moves with it."""
+    provider = FakeIqSource(
+        sample_rate_hz=48_000,
+        tones=((15_000, -6),),
+        noise_floor_dbfs=-100,
+        block_size=8192,
+    )
+    server = make_server(provider, port=0)
+    server.scope_hub
+    source = server._iq_scope_source
+    assert source is not None
+    source._start_worker = False
+    await server.start()
+    try:
+        port = server._server.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(f"{url}/api/v1/scope") as ws:
+                await ws.send_json(_subscribe(12_000))
+                reply = await ws.receive(timeout=5)
+                assert reply.type == aiohttp.WSMsgType.TEXT, reply
+                grant = json.loads(reply.data)
+                assert grant["type"] == "granted"
+                # Follow target: VFO 14_100_000 + the 1 kHz offset.
+                assert grant["view"] == {
+                    "startHz": 14_095_000,
+                    "endHz": 14_107_000,
+                }
+                # Placed with the follow target at +1/4 of the capture.
+                assert provider.center_freq_hz == 14_089_000
+                # A 1 kHz VFO move still fits the narrow demand inside the
+                # capture window: a view shift, no retune.
+                _seed_audio_facts(server, frequency=14_101_000)
+                server._update_iq_radio_state()
+                assert provider.center_freq_hz == 14_089_000
+                # Widening the follow demand past the fit boundary retunes.
+                # The widest follow span clamps symmetrically to what the
+                # capture covers around the follow target...
+                await ws.send_json(_subscribe(24_000))
+                reply = await ws.receive(timeout=5)
+                assert reply.type == aiohttp.WSMsgType.TEXT, reply
+                grant = json.loads(reply.data)
+                assert grant["type"] == "granted"
+                assert grant["view"] == {
+                    "startHz": 14_091_000,
+                    "endHz": 14_113_000,
+                }
+                assert grant["coverage"] == {
+                    "startHz": 14_065_000,
+                    "endHz": 14_113_000,
+                }
+                await await_until(
+                    lambda: provider.center_freq_hz == 14_090_000, timeout=2
+                )
+                provider.pump(1)
+                source.producer.process_pending()
+                while True:
+                    message = await ws.receive(timeout=5)
+                    if message.type == aiohttp.WSMsgType.BINARY:
+                        decoded = decode_scope_frame_v2(bytes(message.data))
+                        # The first sequence belongs to the canonical fallback.
+                        if decoded.seq > 1:
+                            break
+                        continue
+                    assert message.type == aiohttp.WSMsgType.TEXT, message
+                assert decoded.source_id == "iq_fft"
+                assert decoded.width == len(decoded.pixels) == 200
+                # ...so the retuned capture now covers the whole 24 kHz span:
+                # the rendered view itself widened by the retune.
+                assert (decoded.view_start_hz, decoded.view_end_hz) == (
+                    14_090_000,
+                    14_114_000,
+                )
+                assert (decoded.coverage_start_hz, decoded.coverage_end_hz) == (
+                    14_090_000,
+                    14_114_000,
+                )
+    finally:
+        await server.stop()
+    assert not provider.is_open and not source.active
+
+
+@pytest.mark.timeout(10)
+async def test_iq_partial_pinned_view_render_spans_full_view() -> None:
+    """A render covering only part of the pinned view is reprojected onto
+    the complete requested view before publishing: pixels span the view,
+    the intersection stays as coverage, uncovered columns stay zero."""
+    provider = FakeIqSource(
+        sample_rate_hz=48_000,
+        tones=((18_000, -6),),
+        noise_floor_dbfs=-100,
+        block_size=8192,
+    )
+    server = make_server(provider, port=0)
+    server.scope_hub
+    source = server._iq_scope_source
+    assert source is not None
+    source._start_worker = False
+    subscribe = json.loads(
+        encode_scope_subscription(
+            Subscription(
+                "iq_fft",
+                None,
+                View(14_101_000, 14_121_000),
+                200,
+                20,
+                features=("ext",),
+            )
+        )
+    )
+    await server.start()
+    try:
+        port = server._server.sockets[0].getsockname()[1]
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(f"http://127.0.0.1:{port}/api/v1/scope") as ws:
+                await ws.send_json(subscribe)
+                reply = await ws.receive(timeout=5)
+                assert reply.type == aiohttp.WSMsgType.TEXT, reply
+                grant = json.loads(reply.data)
+                assert grant["type"] == "granted"
+                assert grant["view"] == {
+                    "startHz": 14_101_000,
+                    "endHz": 14_121_000,
+                }
+                assert grant["coverage"] == {
+                    "startHz": 14_101_000,
+                    "endHz": 14_113_000,
+                }
+                provider.pump(1)
+                source.producer.process_pending()
+                while True:
+                    message = await ws.receive(timeout=5)
+                    if message.type == aiohttp.WSMsgType.BINARY:
+                        decoded = decode_scope_frame_v2(bytes(message.data))
+                        # The first sequence belongs to the canonical fallback.
+                        if decoded.seq > 1:
+                            break
+                        continue
+                    assert message.type == aiohttp.WSMsgType.TEXT, message
+                assert decoded.source_id == "iq_fft"
+                assert decoded.width == len(decoded.pixels) == 200
+                assert decoded.levels is not None
+                assert (decoded.view_start_hz, decoded.view_end_hz) == (
+                    14_101_000,
+                    14_121_000,
+                )
+                # Only [14_101_000, 14_113_000] is inside the capture.
+                assert (decoded.coverage_start_hz, decoded.coverage_end_hz) == (
+                    14_101_000,
+                    14_113_000,
+                )
+                # The tone at 14_107_000 Hz belongs near pixel 60 of the
+                # requested 20 kHz view (100 Hz per column), not near pixel
+                # 100 of the covered 12 kHz interval.
+                peak = max(range(len(decoded.pixels)), key=decoded.pixels.__getitem__)
+                assert abs(peak - 60) <= 2
+                assert not any(decoded.pixels[120:])
+    finally:
+        await server.stop()
+    assert not provider.is_open and not source.active
 
 
 async def _capture_g7250_passband() -> dict:

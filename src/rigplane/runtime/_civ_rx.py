@@ -5033,8 +5033,13 @@ class CivRuntime:
             # A GET carries only the selected/unselected selector. Adding
             # frequency or mode data is a SET whose completion is ACK/NAK.
             return len(frame.data) <= 1
-        if frame.command == 0x07 and frame.data in (b"\xc2", b"\xd2"):
-            return True
+        if frame.command == 0x07:
+            # Only the dual-watch (0xC2) and main/sub-band (0xD2) queries read
+            # data back; every other 0x07 form selects (the bare 07 is "Select
+            # the VFO mode") and is answered with an ACK/NAK, like 0x08 below
+            # (MOR-5759: a bare 07 misclassified as a read never settles on
+            # the radio's ACK and the caller waits out the whole window).
+            return frame.data in (b"\xc2", b"\xd2")
         if frame.command == 0x1A and frame.sub == 0x05 and len(frame.data) == 2:
             return True
         if frame.command == 0x1A and frame.sub == 0x01 and len(frame.data) == 2:

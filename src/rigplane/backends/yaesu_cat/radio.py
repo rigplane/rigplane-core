@@ -19,8 +19,14 @@ from ...audio import AudioPacket
 from ...audio.lan_stream import SYNTHETIC_RX_IDENT
 from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
+from ...core.command_dispatch import CommandUnsupportedError
 from ...core.priority_exchange import ExchangeTier
-from ...core.radio_protocol import RadioIdentity, RadioIdentityStatus, RelativeVfoState
+from ...core.radio_protocol import (
+    RadioIdentity,
+    RadioIdentityStatus,
+    RelativeVfoState,
+    TuningSource,
+)
 from ...core.serial_open import SerialOpenOsError, serial_open_details
 from ...core.state_diagnostics import UNKNOWN_STATUS
 from ...core.tx_observation import TxStateReading
@@ -1424,6 +1430,17 @@ class YaesuCatRadio:
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
         """Return profile-derived support only for an executable operation."""
+        if command == "select_tuning_source":
+            return receiver is None and all(
+                isinstance(
+                    spec := self._config.commands.get(key),
+                    CatCommandSpec,
+                )
+                and spec.write is not None
+                and spec.read is not None
+                and key in self._parsers
+                for key in ("select_tuning_source_vfo", "select_tuning_source_memory")
+            )
         dependencies = {
             "get_vfo_slot": ("get_vfo_select",),
             "set_vfo_slot": ("set_vfo_select",),
@@ -4846,8 +4863,78 @@ class YaesuCatRadio:
                     ) from exc
         return entries
 
+    async def select_tuning_source(self, source: TuningSource) -> None:
+        source = TuningSource(source)
+        if not self.supports_command("select_tuning_source"):
+            raise CommandUnsupportedError(
+                "this profile does not support VFO/Memory selection"
+            )
+        async with memory_slot_operation(self):
+            await self._select_tuning_source(source)
+
+    async def _select_tuning_source(
+        self, source: TuningSource, *, chan: str | None = None
+    ) -> None:
+        command = (
+            "select_tuning_source_vfo"
+            if source is TuningSource.VFO
+            else "select_tuning_source_memory"
+        )
+        params: dict[str, Any] = {}
+        spec = self._get_spec(command)
+        if "{chan" in (spec.write or ""):
+            # The profile enters memory mode by selecting a memory channel
+            # (the FTX-1's MC; it rejects the manual's VM011). With no
+            # channel given, re-select the radio's current one (MOR-5759).
+            if chan is None:
+                try:
+                    chan = str((await self._query("select_memory_channel"))["chan"])
+                except CatCommandRejected as exc:
+                    raise CommandRejectedError(str(exc)) from exc
+                except CatReadParseError as exc:
+                    raise CommandError(
+                        "Radio did not report its memory channel"
+                    ) from exc
+            params["chan"] = chan
+        await self._write(command, **params)
+        try:
+            await self._query(command)
+        except CatCommandRejected as exc:
+            raise CommandRejectedError(str(exc)) from exc
+        except CatReadParseError as exc:
+            raise CommandError(f"Radio did not confirm {source.name} mode") from exc
+
     async def set_memory_mode(self, channel: int, group: int | None = None) -> None:
-        raise NotImplementedError("Memory mode not supported on this radio")
+        if isinstance(channel, TuningSource):
+            if group is not None:
+                raise ValueError("group is only valid with a memory channel")
+            await self.select_tuning_source(channel)
+            return
+        memory = self.profile.memory
+        if (
+            group is None
+            or memory is None
+            or not memory.recall
+            or memory.addressing != "channel"
+            or not self._has_write_command("select_memory_channel")
+            or not self.supports_command("select_tuning_source")
+        ):
+            raise CommandUnsupportedError(
+                "this radio does not support memory selection"
+            )
+        if not memory.first_group <= group <= memory.last_group:
+            raise ValueError(f"memory group out of range: {group}")
+        if not memory.first_channel <= channel <= memory.last_channel:
+            raise ValueError(f"memory channel out of range: {channel}")
+        async with memory_slot_operation(self):
+            memory_write = self._get_spec("select_tuning_source_memory").write or ""
+            if "{chan" not in memory_write:
+                # The memory-mode switch is a bare command on this profile,
+                # so the channel is selected first…
+                await self._write("select_memory_channel", chan=f"{channel:05d}")
+            # …otherwise the switch itself carries the channel (FTX-1: MC
+            # selects the channel AND enters memory mode; MOR-5759).
+            await self._select_tuning_source(TuningSource.MEMORY, chan=f"{channel:05d}")
 
     async def memory_write(self) -> None:
         raise NotImplementedError("Memory write not supported on this radio")

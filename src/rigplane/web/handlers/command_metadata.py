@@ -445,6 +445,7 @@ _TABLE: dict[str, CommandMetadata] = {
         _p("channel", "integer"),
         _p("group", "integer", required=False),
         _p("recall", "boolean", required=False),
+        _p("source", "string", required=False),
     ),
     "memory_write": _cmd(_WRITE),
     "memory_to_vfo": _int("channel"),
