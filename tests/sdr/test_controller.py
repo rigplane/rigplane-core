@@ -55,6 +55,13 @@ class CountingSource(FakeIqSource):
         super().set_center_freq(hz)
 
 
+class LateFactsSource(CountingSource):
+    """Publishes measured facts after construction, like the Soapy reader."""
+
+    def publish_facts(self, facts: IqSourceFacts) -> None:
+        self._facts = facts
+
+
 class RecordingSink:
     """IqScopeSink double that records every call in order."""
 
@@ -418,6 +425,36 @@ def test_wider_fit_span_uses_existing_retune_rule_and_usable_cap() -> None:
 
     controller.set_fit_span(None)
     assert controller.span_hz == 600_000
+
+
+def test_fit_span_cap_tracks_facts_published_after_construction() -> None:
+    """The provider publishes measured bandwidth after the controller is
+    constructed (Soapy measures it while opening the stream); the fit-span
+    cap must follow those live facts instead of the construction snapshot."""
+    clock = FakeClock()
+    source = LateFactsSource(sample_rate_hz=SAMPLE_RATE_HZ)
+    controller = SdrScopeController(
+        source, RecordingSink(), SdrConfig(device_args="driver=rtlsdr"), clock
+    )
+    controller.set_fit_span(1_200_000)
+    # Before startup there is no measured bandwidth: sample-rate fallback.
+    assert controller.span_hz == 1_200_000
+
+    source.open()
+    try:
+        source.publish_facts(IqSourceFacts(usable_bandwidth_hz=1_800_000))
+        assert controller.span_hz == 900_000
+
+        controller.on_radio_state(14_000_000, False)
+        assert source.retune_calls == [13_400_000]
+
+        clock.advance(1.0)
+        # The capped 900 kHz span fits the guarded window around 13.4 MHz;
+        # the stale 1.2 MHz cap would retune the capture to 13.2 MHz here.
+        controller.on_radio_state(13_800_000, False)
+        assert source.retune_calls == [13_400_000]
+    finally:
+        source.close()
 
 
 def test_band_change_retunes_with_quarter_placement() -> None:

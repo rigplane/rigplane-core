@@ -157,7 +157,10 @@ class SdrScopeController:
         if self._fit_span_hz is None:
             return self._span_hz
         rate = self._source.sample_rate_hz
-        usable = min(self._facts.usable_bandwidth_hz or rate, rate)
+        # Read the provider's current facts: measured usable bandwidth is
+        # published after this controller is constructed (the reader
+        # measures it while opening the stream).
+        usable = min(self._source.facts.usable_bandwidth_hz or rate, rate)
         return min(self._fit_span_hz, usable / 2)
 
     def set_fit_span(self, hz: float | None) -> None:
