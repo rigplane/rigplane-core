@@ -36,7 +36,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, ParamSpec
+from typing import TYPE_CHECKING, Any, Callable, Literal, ParamSpec
 
 from rigplane.scope import ScopeFrame
 from rigplane.scope.levels import (
@@ -47,7 +47,18 @@ from rigplane.scope.levels import (
 from rigplane.scope.models import RenderRequest, View
 from rigplane.scope.stats import EnginePlan, EngineStats
 
+from .decimator import (
+    DecimatorPlan,
+    DecimatorStagePlan,
+    TranslatingDecimator,
+    kaiser_lowpass,
+    kaiser_tap_count,
+    translate_taps,
+)
 from .types import IqBlock, IqSourceFacts
+
+if TYPE_CHECKING:
+    from .decimator import IqSamples
 
 __all__ = ["EngineLine", "IqFftScope", "RenderPlan", "effective_dc_blank_hz"]
 
@@ -183,38 +194,6 @@ _ZOOM_DECIMATIONS = tuple(
     + [d for d in range(4, _ZOOM_MAX_DECIMATION + 1) if d != 5 and _is_five_smooth(d)]
 )
 
-# Kaiser design: stopband A = beta / 0.1102 + 8.7 dB, tap estimate
-# N ≈ (A - 7.95) / (2.285 * transition_rad); combined into one constant.
-_KAISER_BETA = 5.0
-_KAISER_TAPS_PER_RAD = 20.2
-_MIN_TAPS = 7
-
-
-def _kaiser_tap_count(fs: float, fp: float, sb: float) -> int:
-    """Kaiser tap estimate for a low-pass with passband ``fp``, stopband ``sb``."""
-    delta_omega = 2.0 * math.pi * (sb - fp) / fs
-    n = int(math.ceil(_KAISER_TAPS_PER_RAD / delta_omega)) + 1
-    if n % 2 == 0:
-        n += 1
-    return max(n, _MIN_TAPS)
-
-
-def _kaiser_lowpass(np: Any, fs: float, fp: float, sb: float) -> Any:
-    """Windowed-sinc low-pass (Kaiser window), odd length, unity DC gain."""
-    n = _kaiser_tap_count(fs, fp, sb)
-    k = np.arange(n) - (n - 1) / 2.0
-    fc = 0.5 * (fp + sb) / fs
-    taps = (2.0 * fc) * np.sinc(2.0 * fc * k) * np.kaiser(n, _KAISER_BETA)
-    return taps / taps.sum()
-
-
-def _translate(np: Any, taps: Any, rad_per_tap: float) -> Any:
-    """Multiply ``taps`` by the NCO phasor e^{+j*rad_per_tap*k} at tap k."""
-    if rad_per_tap == 0.0:
-        return taps.astype(np.complex64)
-    phasor = np.exp(1j * rad_per_tap * np.arange(taps.size))
-    return (taps * phasor).astype(np.complex64)
-
 
 def _zoom_decimation(rate_hz: int, span_hz: float) -> int:
     """Largest tabulated decimation keeping the rate >= span * oversample."""
@@ -240,89 +219,18 @@ def _split_stages(decimation: int, rate_hz: int, pass_hz: float) -> tuple[int, i
     if decimation == 2:
         return 1, 2
     rate_d = rate_hz / decimation
-    n_single = _kaiser_tap_count(rate_hz, pass_hz, 0.49 * rate_d)
+    n_single = kaiser_tap_count(rate_hz, pass_hz, 0.49 * rate_d)
     best = (1, decimation)
     best_cost = n_single / decimation
     for d1 in range(2, decimation // 2 + 1):
         if decimation % d1:
             continue
-        n1 = _kaiser_tap_count(rate_hz, pass_hz, 0.49 * rate_hz / d1)
-        n2 = _kaiser_tap_count(rate_hz / d1, pass_hz, 0.49 * rate_d)
+        n1 = kaiser_tap_count(rate_hz, pass_hz, 0.49 * rate_hz / d1)
+        n2 = kaiser_tap_count(rate_hz / d1, pass_hz, 0.49 * rate_d)
         cost = n1 / d1 + n2 / decimation
         if cost < best_cost:
             best, best_cost = (d1, decimation // d1), cost
     return best
-
-
-class _DecimStage:
-    """One polyphase FIR decimation stage with carried filter state.
-
-    Computes ``y[m] = sum_k taps[k] * x[m * factor - k]`` (with ``x[j] = 0``
-    for ``j < 0`` at stream start) for every output index whose window
-    ends inside the samples seen so far. Only the kept outputs are
-    evaluated: one row-dot per output against a sliding-window view, so
-    the cost is ``outputs * taps`` rather than ``inputs * taps``.
-    """
-
-    def __init__(self, np: Any, taps: Any, factor: int) -> None:
-        self._np = np
-        self._rev = np.ascontiguousarray(taps[::-1]).astype(np.complex64)
-        self._factor = factor
-        self._tail = np.zeros(max(self._rev.size - 1, 0), dtype=np.complex64)
-        self._in_count = 0
-        self._next_out = 0
-
-    def reset(self) -> None:
-        """Restart the stream epoch: zero history, output index 0."""
-        self._tail = self._np.zeros(
-            max(self._rev.size - 1, 0), dtype=self._np.complex64
-        )
-        self._in_count = 0
-        self._next_out = 0
-
-    def skip(self, count: int) -> None:
-        """Advance the epoch past ``count`` samples without filtering them.
-
-        Filter history is dropped (the next outputs carry a startup
-        transient), but sample and output indices stay true to elapsed
-        time, so the decimation phase and the caller's per-output NCO
-        rotation stay continuous.
-        """
-        if count <= 0:
-            return
-        self._in_count += count
-        self._next_out = (self._in_count + self._factor - 1) // self._factor
-        self._tail = self._np.zeros(
-            max(self._rev.size - 1, 0), dtype=self._np.complex64
-        )
-
-    def process(self, samples: Any) -> tuple[Any, int]:
-        """Filter and decimate one contiguous block.
-
-        Returns ``(outputs, first_output_index)`` where ``first_output_index``
-        is the absolute (per-epoch) index of ``outputs[0]``.
-        """
-        np = self._np
-        length = self._rev.size
-        factor = self._factor
-        start_in = self._in_count
-        count = samples.size
-        ext = np.concatenate((self._tail, samples))
-        if length > 1:
-            self._tail = ext[-(length - 1) :]
-        self._in_count = start_in + count
-
-        first = self._next_out
-        last = (start_in + count - 1) // factor
-        if last < first:
-            return np.empty(0, dtype=np.complex64), first
-        windows = np.lib.stride_tricks.sliding_window_view(ext, length)
-        outs = (
-            windows[first * factor - start_in : last * factor - start_in + 1 : factor]
-            @ self._rev
-        )
-        self._next_out = last + 1
-        return outs, first
 
 
 class _ZoomChain:
@@ -331,14 +239,11 @@ class _ZoomChain:
     Mathematically equivalent to mixing the block stream down by
     ``view_hz - center_hz`` with a phase-continuous complex NCO and then
     low-pass filtering + decimating by an integer ``D`` (one or two
-    stages, whichever the modelled cost picks). The mix is folded into
-    the FIR taps — each stage's taps are
-    pre-multiplied by the NCO phasor at the tap's sample offset — and the
-    inverse phasor is applied at the decimated output rate, so no
-    full-rate NCO multiplication is ever needed. Absolute (per-epoch)
-    sample indices make the NCO phase continuous across blocks by
-    construction; any residual phase offset is a constant rotation that
-    leaves FFT bin magnitudes unchanged.
+    stages, whichever the modelled cost picks). Execution — the
+    tap-folded mix, the polyphase stages and the per-output de-rotation —
+    is the shared :class:`~rigplane.sdr.decimator.TranslatingDecimator`;
+    this class owns the zoom plan (decimation, stage split, pass/stop
+    bands).
     """
 
     def __init__(
@@ -351,7 +256,6 @@ class _ZoomChain:
         *,
         decimation: int | None = None,
     ) -> None:
-        self._np = np
         self.center_hz = center_hz
         self.rate_hz = rate_hz
         self.span_hz = span_hz
@@ -368,40 +272,45 @@ class _ZoomChain:
 
         # Stage 1 (skipped for D == 2): passband = the view span (all
         # stage 2 keeps), stopband = this stage's own output Nyquist.
+        stages = []
         if d1 > 1:
-            taps = _kaiser_lowpass(np, rate_hz, pass_hz, 0.49 * rate_hz / d1)
-            self._stage1: _DecimStage | None = _DecimStage(
-                np, _translate(np, taps, 2.0 * math.pi * offset_hz / rate_hz), d1
+            taps = kaiser_lowpass(np, rate_hz, pass_hz, 0.49 * rate_hz / d1)
+            stages.append(
+                DecimatorStagePlan(
+                    translate_taps(np, taps, 2.0 * math.pi * offset_hz / rate_hz), d1
+                )
             )
-        else:
-            self._stage1 = None
 
         # Final stage: passband covers the view span, stopband at the
         # decimated Nyquist.
-        taps2 = _kaiser_lowpass(
+        taps2 = kaiser_lowpass(
             np,
             rate_hz / d1,
             pass_hz,
             0.49 * self.decimated_rate_hz,
         )
-        self._stage2 = _DecimStage(
-            np, _translate(np, taps2, 2.0 * math.pi * offset_hz * d1 / rate_hz), d2
+        stages.append(
+            DecimatorStagePlan(
+                translate_taps(np, taps2, 2.0 * math.pi * offset_hz * d1 / rate_hz),
+                d2,
+            )
         )
-        self._d1 = d1
-        self._rot_step = -2.0 * math.pi * offset_hz * self.decimation / rate_hz
+        self._decimator = TranslatingDecimator(
+            np,
+            DecimatorPlan(
+                tuple(stages),
+                rotate_after=len(stages) - 1,
+                rotation_step_rad=-2.0
+                * math.pi
+                * offset_hz
+                * self.decimation
+                / rate_hz,
+            ),
+        )
 
-    def process(self, samples: Any) -> Any:
+    def process(self, samples: IqSamples) -> IqSamples:
         """Decimate one contiguous block; return de-rotated outputs."""
-        np = self._np
-        if self._stage1 is not None:
-            samples, _ = self._stage1.process(samples)
-            if samples.size == 0:
-                return samples
-        outs, first = self._stage2.process(samples)
-        if outs.size == 0:
-            return outs
-        rot = np.exp(1j * (self._rot_step * np.arange(first, first + outs.size)))
-        return (outs * rot).astype(np.complex64)
+        return self._decimator.process(samples)
 
     def skip(self, count: int) -> None:
         """Advance past ``count`` input samples without filtering them.
@@ -413,19 +322,11 @@ class _ZoomChain:
         carry the filters' startup transient, which the caller's
         processing margin must absorb.
         """
-        if count <= 0:
-            return
-        if self._stage1 is not None:
-            self._stage1.skip(count)
-            self._stage2.skip(count // self._d1)
-        else:
-            self._stage2.skip(count)
+        self._decimator.skip(count)
 
     def reset(self) -> None:
         """Restart both stages' stream epochs (NCO phase, filter state)."""
-        if self._stage1 is not None:
-            self._stage1.reset()
-        self._stage2.reset()
+        self._decimator.reset()
 
 
 @dataclass
