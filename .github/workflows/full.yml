@@ -379,7 +379,7 @@ jobs:
 
       - name: Install Playwright Chromium system dependencies
         working-directory: frontend
-        run: sudo -E env "PATH=$PATH" npx playwright install-deps chromium
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-playwright-deps.sh"
 
       # Blocking since MOR-1386 gate promotion — see the job header comment.
       # The browser and system-dependency steps above fail loud on their own,
