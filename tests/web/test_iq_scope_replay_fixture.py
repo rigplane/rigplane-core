@@ -13,6 +13,7 @@ import json
 import os
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 import pytest
@@ -23,7 +24,7 @@ from rigplane.runtime import _civ_rx
 from rigplane.runtime.radio import IcomRadio
 from rigplane.scope.models import FollowView, Subscription, View
 from rigplane.sdr.fake import FakeIqSource
-from rigplane.sdr.types import IqSourceFacts, SdrConfig
+from rigplane.sdr.types import IqFailureReason, IqSourceFacts, SdrConfig
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web import server as server_module
 from rigplane.web._delta_encoder import apply_delta
@@ -204,6 +205,29 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
 PLACEMENT = FIXTURES / "placement-status.json"
 
 
+class _FailableIqSource(FakeIqSource):
+    """Fake provider that reports an asynchronous link failure, as a
+    dropped SoapyRemote connection does through ``IqFailureSource``."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._failure: tuple[IqFailureReason, str] | None = None
+
+    def fail(self, reason: IqFailureReason, detail: str) -> None:
+        self._failure = (reason, detail)
+
+    def recover(self) -> None:
+        self._failure = None
+
+    @property
+    def failure_reason(self) -> IqFailureReason | None:
+        return self._failure[0] if self._failure is not None else None
+
+    @property
+    def failure_detail(self) -> str | None:
+        return self._failure[1] if self._failure is not None else None
+
+
 @pytest.mark.timeout(20)
 async def test_iq_placement_status_documents_are_what_the_real_server_sends() -> None:
     """MOR-5509: placement statuses through the real control channel.
@@ -213,12 +237,13 @@ async def test_iq_placement_status_documents_are_what_the_real_server_sends() ->
     the producer's own :func:`apply_delta` parser, the ``sdr`` leaf
     validated against :class:`SdrStatusPublic`, only the IQ hardware
     faked — covering an
-    out-of-range frequency, a retune, the frame timeout and the recovery
+    out-of-range frequency, a retune, the frame timeout, a provider
+    failure reported on top of the still-stuck timeout, and the recovery
     on a fresh frame. The recorded ``sdr`` status documents are the
     shared replay for SpectrumPanel.component.test.ts (regenerate with
     RIGPLANE_UPDATE_IQ_SCOPE_REPLAY=1).
     """
-    provider = FakeIqSource(
+    provider = _FailableIqSource(
         sample_rate_hz=48_000,
         block_size=8192,
         frequency_range=(1_000_000, 60_000_000),
@@ -292,13 +317,30 @@ async def test_iq_placement_status_documents_are_what_the_real_server_sends() ->
                         control, lambda sdr: sdr["retuneStatus"] == "timeout"
                     )
 
-                    # A fresh frame at the requested centre recovers.
+                    # The provider's link drops while the retune is still
+                    # stuck: the failure reason rides the same sdr leaf
+                    # next to the timeout, and the panel gives it
+                    # precedence (MOR-5509).
+                    provider.fail(
+                        "remote_connection_refused",
+                        "the SoapyRemote server refused the connection",
+                    )
+                    documents["provider_failure"] = await next_status(
+                        control,
+                        lambda sdr: sdr["reasonCode"] == "remote_connection_refused",
+                    )
+                    assert documents["provider_failure"]["retuneStatus"] == "timeout"
+
+                    # The link recovers; a fresh frame at the requested
+                    # centre clears both the reason and the retune wait.
+                    provider.recover()
                     provider.pump(1)
                     source.producer.process_pending()
                     documents["recovery"] = await next_status(
                         control,
                         lambda sdr: (
                             sdr["retuneStatus"] is None
+                            and sdr["reasonCode"] is None
                             and sdr["frequencyInRange"] is True
                         ),
                     )

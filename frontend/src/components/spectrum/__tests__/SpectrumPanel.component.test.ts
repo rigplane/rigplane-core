@@ -18,7 +18,8 @@ import { RecordedPath, recordCanvasLayers } from '$lib/renderers/__tests__/canva
  * tests/fixtures/scope-iq-replay/zoom-levels.{json,bin}, replayed by
  * tests/web/test_iq_scope_replay_fixture.py::test_iq_zoom_levels_fixture_is_what_the_real_server_sends.
  * MOR-5509: the SDR placement statuses (out of range, retuning, timeout,
- * fresh-frame recovery) replay tests/fixtures/scope-iq-replay/placement-status.json,
+ * provider failure over the stuck timeout, fresh-frame recovery) replay
+ * tests/fixtures/scope-iq-replay/placement-status.json,
  * recorded through the real WebServer and /api/v1/ws control channel by
  * tests/web/test_iq_scope_replay_fixture.py::test_iq_placement_status_documents_are_what_the_real_server_sends.
  * Malformed grants are parser-rejection cases in scope-wire-v2.test.ts.
@@ -3770,17 +3771,22 @@ describe('SDR scope source routing (MOR-3158)', () => {
         .toBe(enUS[key]);
     });
 
+    // Replay of the recorded provider-failure transition (see the file
+    // header): the Python journey drove a failing IQ provider through the
+    // real control channel while the retune was still stuck, so the reason
+    // arrives on top of the recorded timeout and the recorded recovery
+    // clears both.
     it('shows the provider failure over a stuck retune timeout and recovers', () => {
-      selectSdrSource(sdrLeaf({ retuneStatus: 'timeout' }));
+      selectSdrSource(structuredClone(sdrPlacementDocuments.timeout));
       const target = mountPanel();
       expect(target.querySelector('.spectrum-area .scope-disconnected-overlay[role="status"]')?.textContent)
         .toBe(enUS['core.overlay.sdrRetuneTimeout']);
-      replaceSdrLeaf(sdrLeaf({ retuneStatus: 'timeout', reasonCode: 'remote_connection_refused' }));
+      replaceSdrLeaf(structuredClone(sdrPlacementDocuments.provider_failure));
       flushSync();
       expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')?.textContent)
         .toBe(enUS['core.overlay.sdrReason.remote_connection_refused']);
       expect(target.textContent).not.toContain(enUS['core.overlay.sdrRetuneTimeout']);
-      replaceSdrLeaf(sdrLeaf({ retuneStatus: null, reasonCode: null }));
+      replaceSdrLeaf(structuredClone(sdrPlacementDocuments.recovery));
       flushSync();
       expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')).toBeNull();
       expect(target.querySelector('.spectrum-area .scope-disconnected-overlay')).toBeNull();
