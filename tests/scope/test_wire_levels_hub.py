@@ -96,52 +96,59 @@ async def test_scope_websocket_negotiates_levels_per_client(virtual_clock):
                     assert message.type is aiohttp.WSMsgType.TEXT, message
                     assert message.json()["type"] == "granted", message.data
 
-                # On tick 1, the zero-padded 4096-bin canonical frame takes
-                # sequence 1 as an unread fallback before the 1024-bin render
-                # (sequence 2) replaces it in the delivery slot. On tick 2,
-                # canonical takes sequence 3 (skipped once rendered) and the
-                # render takes sequence 4.
-                for tick, seq in enumerate((2, 4), start=1):
+                # Tick 1 delivers twice: a waiting client reads the canonical
+                # line (seq 1) before the loop runs the render (seq 2), which
+                # then takes the next pacer slot. On tick 2 the canonical line
+                # (seq 3) is not delivered and the render takes seq 4.
+                for tick in (1, 2):
                     await virtual_clock.elapse(0.1)
                     provider.pump(1)
                     source.producer.process_pending()
                     assert len(rendered) == tick
                     assert len(native) == tick
-                    old_message = await receive(legacy)
-                    new_message = await receive(extended)
-                    assert old_message.type is aiohttp.WSMsgType.BINARY, old_message
-                    assert new_message.type is aiohttp.WSMsgType.BINARY, new_message
-                    old_wire = old_message.data
-                    new_wire = new_message.data
-                    old_frame = REFERENCE_DECODE(old_wire)
-                    new_frame = REFERENCE_DECODE(new_wire)
-                    assert old_wire[2] == 0x02
-                    assert new_wire[2] == 0x0A
-                    assert "levels" not in old_frame
-                    line = rendered[-1].frame
-                    assert line.level_max == 160
-                    assert new_frame["levels"] == {
-                        "level_max": 160,
-                        "db_floor": pytest.approx(line.db_floor),
-                        "db_per_step": pytest.approx(line.db_per_pixel),
-                    }
-                    assert new_frame["seq"] == seq
-                    assert new_frame["source"] == new_frame["source_id"] == "iq_fft"
-                    assert new_frame["width"] == 64
-                    assert new_frame["pixels"] is not None
-                    assert len(new_frame["pixels"]) == 64
-                    assert line.pixels is not None
-                    assert new_frame["pixels"] == list(line.pixels)
-                    assert any(new_frame["pixels"])
-                    assert old_frame == {
-                        key: value
-                        for key, value in new_frame.items()
-                        if key != "levels"
-                    }
-                    assert len(old_wire) == 56 + len("iq_fft") + 64
-                    assert old_wire == encode_scope_frame_v2(
-                        replace(decode_scope_frame_v2(new_wire), levels=None)
+                    deliveries = (
+                        ((1, native[0], False), (2, rendered[0].frame, True))
+                        if tick == 1
+                        else ((4, rendered[1].frame, True),)
                     )
+                    for seq, line, is_render in deliveries:
+                        if seq == 2:
+                            await virtual_clock.elapse(0.05)
+                        old_message = await receive(legacy)
+                        new_message = await receive(extended)
+                        assert old_message.type is aiohttp.WSMsgType.BINARY, old_message
+                        assert new_message.type is aiohttp.WSMsgType.BINARY, new_message
+                        old_wire = old_message.data
+                        new_wire = new_message.data
+                        old_frame = REFERENCE_DECODE(old_wire)
+                        new_frame = REFERENCE_DECODE(new_wire)
+                        assert old_wire[2] == 0x02
+                        assert new_wire[2] == 0x0A
+                        assert "levels" not in old_frame
+                        assert line.level_max == 160
+                        assert new_frame["levels"] == {
+                            "level_max": 160,
+                            "db_floor": pytest.approx(line.db_floor),
+                            "db_per_step": pytest.approx(line.db_per_pixel),
+                        }
+                        assert new_frame["seq"] == seq
+                        assert new_frame["source"] == new_frame["source_id"] == "iq_fft"
+                        assert new_frame["width"] == 64
+                        assert new_frame["pixels"] is not None
+                        assert len(new_frame["pixels"]) == 64
+                        if is_render:
+                            assert line.pixels is not None
+                            assert new_frame["pixels"] == list(line.pixels)
+                        assert any(new_frame["pixels"])
+                        assert old_frame == {
+                            key: value
+                            for key, value in new_frame.items()
+                            if key != "levels"
+                        }
+                        assert len(old_wire) == 56 + len("iq_fft") + 64
+                        assert old_wire == encode_scope_frame_v2(
+                            replace(decode_scope_frame_v2(new_wire), levels=None)
+                        )
     finally:
         await server.stop()
     assert not provider.is_open
