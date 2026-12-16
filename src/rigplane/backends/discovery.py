@@ -133,6 +133,9 @@ class SerialPortCandidate:
         device: OS device path, e.g. ``/dev/ttyUSB0``.
         description: Human-readable description from the OS.
         hwid: Hardware ID string (USB VID:PID), or ``None`` if unavailable.
+        location: pyserial's USB location (``bus-port[:interface]``,
+            e.g. ``1-2:1.0``), if available. The interface suffix tells
+            the nodes of a dual-port adapter apart (MOR-5664).
     """
 
     device: str
@@ -143,6 +146,7 @@ class SerialPortCandidate:
     manufacturer: str | None = None
     product: str | None = None
     serial_number: str | None = None
+    location: str | None = None
 
 
 @dataclass
@@ -950,6 +954,7 @@ def enumerate_serial_ports() -> list[SerialPortCandidate]:
                     manufacturer=getattr(port, "manufacturer", None),
                     product=getattr(port, "product", None),
                     serial_number=getattr(port, "serial_number", None),
+                    location=getattr(port, "location", None),
                 )
             )
             logger.debug("Serial candidate: %s (%s)", port.device, port.description)

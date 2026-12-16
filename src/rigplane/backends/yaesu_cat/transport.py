@@ -48,6 +48,7 @@ from ...core.serial_open import (
     open_serial_port,
     serial_open_os_error,
 )
+from .. import serial_reresolve as _serial_reresolve
 
 __all__ = [
     "YaesuCatTransport",
@@ -71,6 +72,17 @@ _DRAIN_MAX_LINES = 4  # Max lines to drain after a write
 _QUERY_MAX_ATTEMPTS = 6  # Max readline attempts per query
 _RECONNECT_AFTER_ERRORS = 5  # Consecutive errors before auto-reconnect
 _RECONNECT_COOLDOWN = 2.0  # Min seconds between reconnect attempts
+# MOR-5664: a port that still opens but never answers is re-resolved by
+# USB identity after this many consecutive silent reopens (the adapter
+# may have re-enumerated onto another node).
+_RERESOLVE_AFTER_SILENT_REOPENS = 3
+
+
+def _default_enumerate_serial_ports() -> list[Any]:
+    """Real OS port enumeration — read-only, never opens a device."""
+    from ..discovery import enumerate_serial_ports
+
+    return enumerate_serial_ports()
 
 
 # ── Exceptions ────────────────────────────────────────────────────────
@@ -209,6 +221,7 @@ class YaesuCatTransport:
         echo_suppression: bool = True,
         debug_logging: bool = False,
         reply_heads: Collection[str] | None = None,
+        _enumerate_serial_ports_fn: Callable[[], list[Any]] | None = None,
     ) -> None:
         self._device = device
         self._baudrate = baudrate
@@ -233,6 +246,14 @@ class YaesuCatTransport:
         self._stats = TransportStats()
         self._last_reconnect: float = 0.0
         self._silent_reopen_generation: int | None = None
+        # MOR-5664: re-resolution state — the adapter's USB identity
+        # captured at every successful open, and the count of consecutive
+        # reopens that came up silent (a present-but-dead node).
+        self._enumerate_serial_ports_fn = (
+            _enumerate_serial_ports_fn or _default_enumerate_serial_ports
+        )
+        self._serial_port_identity: _serial_reresolve.SerialPortIdentity | None = None
+        self._silent_reopen_streak = 0
         self._capture_provider_generation: Callable[[], int] | None = None
         self._last_valid_frame_monotonic: float | None = None
 
@@ -258,6 +279,16 @@ class YaesuCatTransport:
     def baudrate(self) -> int:
         """The baud the port runs at (or opens at next, while closed)."""
         return self._baudrate
+
+    @property
+    def device(self) -> str:
+        """The serial node this transport opens.
+
+        MOR-5664: a reconnect can re-resolve a re-enumerated adapter onto
+        another node, so this is the device actually in use — readers that
+        record the path must take it from here, not from a stale copy.
+        """
+        return self._device
 
     @property
     def last_valid_frame_monotonic(self) -> float | None:
@@ -315,6 +346,7 @@ class YaesuCatTransport:
             self._connected = True
             self._link_health.record_open()
             self._stats.record_port_open()
+            self._capture_serial_port_identity()
             logger.info("CAT serial port opened: %s", self._device)
         except Exception as exc:
             failure = CatTransportError(
@@ -385,7 +417,19 @@ class YaesuCatTransport:
         logger.info("CAT serial port closed: %s", self._device)
 
     async def reconnect(self) -> None:
-        """Close and re-open the serial port (with cooldown)."""
+        """Close and re-open the serial port (with cooldown).
+
+        MOR-5664: a mid-session USB drop can leave the adapter
+        re-enumerated onto another node (Linux hands it the next free
+        ``/dev/ttyUSB*``), and reopening the stored node then never
+        recovers. When the stored node cannot be opened — or has stayed
+        silent across ``_RERESOLVE_AFTER_SILENT_REOPENS`` reopens — the
+        device is re-resolved through the USB identity captured at the
+        last successful open (``serial_reresolve``, shared with every
+        serial backend) and the matching node is opened instead. A node
+        whose identity does not match is never opened; an ambiguous
+        match keeps the old path.
+        """
         now = time.monotonic()
         if self._reconnect_on_cooldown(now):
             logger.debug("CAT: reconnect cooldown, skipping")
@@ -400,10 +444,64 @@ class YaesuCatTransport:
 
         await self.close()
         await asyncio.sleep(0.5)  # Let OS release the port
-        await self.connect()
+        if self._silent_reopen_streak >= _RERESOLVE_AFTER_SILENT_REOPENS:
+            self._reresolve_serial_device()
+        try:
+            await self.connect()
+        except CatTransportError:
+            if not self._reresolve_serial_device():
+                raise
+            # The stored node failed and the same USB identity was found
+            # on another node — open that one, once, inside this episode.
+            await self.connect()
         if self._link_health.no_reply:
             # Keep polling this open stream until a reply or a new I/O fault.
             self._silent_reopen_generation = self._link_health.generation
+            self._silent_reopen_streak += 1
+        else:
+            self._silent_reopen_streak = 0
+
+    def _capture_serial_port_identity(self) -> None:
+        """Snapshot the connected adapter's USB identity for re-resolution.
+
+        Refreshed after every successful open — the node just opened may
+        itself be a re-resolved one. Resets to ``None`` when enumeration
+        fails or the node is not listed (synthetic test paths), rather
+        than keeping a stale fingerprint to match against.
+        """
+        self._serial_port_identity = None
+        try:
+            candidates = self._enumerate_serial_ports_fn()
+        except Exception:
+            logger.debug("CAT: serial identity capture failed", exc_info=True)
+            return
+        self._serial_port_identity = _serial_reresolve.capture_serial_port_identity(
+            self._device, candidates
+        )
+
+    def _reresolve_serial_device(self) -> bool:
+        """Re-resolve a re-enumerated node by USB identity; True on a switch."""
+        identity = self._serial_port_identity
+        if identity is None:
+            return False
+        try:
+            candidates = self._enumerate_serial_ports_fn()
+        except Exception:
+            logger.debug("CAT: serial re-resolve enumeration failed", exc_info=True)
+            return False
+        resolved = _serial_reresolve.resolve_serial_port_by_identity(
+            identity, self._device, candidates
+        )
+        if resolved is None:
+            return False
+        logger.warning(
+            "CAT: serial node %s did not recover; re-resolved the radio at %s",
+            self._device,
+            resolved,
+        )
+        self._device = resolved
+        self._silent_reopen_streak = 0
+        return True
 
     def _reconnect_on_cooldown(self, now: float) -> bool:
         return now - self._last_reconnect < _RECONNECT_COOLDOWN

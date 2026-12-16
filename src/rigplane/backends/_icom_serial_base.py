@@ -270,6 +270,10 @@ class _IcomSerialRadioBase(CoreRadio):
         self._serial_hw_identity: tuple[str | None, int | None, int | None] | None = (
             None
         )
+        # MOR-5664: the pyserial ``location`` captured beside the tuple
+        # above — the interface discriminator of a dual-port adapter,
+        # consumed by the shared resolver's narrowing step.
+        self._serial_hw_location: str | None = None
         if ptt_mode != "civ":
             raise ValueError(
                 "Unsupported serial PTT mode. Only 'civ' is currently supported."
@@ -1654,6 +1658,7 @@ class _IcomSerialRadioBase(CoreRadio):
         in tests), rather than keeping a stale value.
         """
         self._serial_hw_identity = None
+        self._serial_hw_location = None
         try:
             enumerated = self._enumerate_serial_ports_fn()
         except Exception:
@@ -1666,6 +1671,7 @@ class _IcomSerialRadioBase(CoreRadio):
                     candidate.vid,
                     candidate.pid,
                 )
+                self._serial_hw_location = getattr(candidate, "location", None)
                 return
 
     async def _maybe_rediscover_serial_device(self) -> None:
@@ -1734,15 +1740,25 @@ class _IcomSerialRadioBase(CoreRadio):
         )
         adopted: str | None = None
         if target_serial:
-            for candidate in candidates:
-                if candidate.serial_number != target_serial:
-                    continue
-                if target_vid is not None and candidate.vid not in (None, target_vid):
-                    continue
-                if target_pid is not None and candidate.pid not in (None, target_pid):
-                    continue
-                adopted = candidate.device
-                break
+            # MOR-5664: the shared identity resolver
+            # (``backends/serial_reresolve.py``, also used by the Yaesu
+            # CAT transport) owns the match rules — serial_number
+            # equality with vid/pid known-difference rejection, the
+            # ``location`` narrowing that keeps a dual-port adapter's
+            # other interface from being adopted, and the ambiguity rule
+            # (matches that cannot be told apart keep the old path).
+            from . import serial_reresolve as _serial_reresolve
+
+            adopted = _serial_reresolve.resolve_serial_port_by_identity(
+                _serial_reresolve.SerialPortIdentity(
+                    serial_number=target_serial,
+                    vid=target_vid,
+                    pid=target_pid,
+                    location=self._serial_hw_location,
+                ),
+                self._serial_device,
+                candidates,
+            )
         else:
             for candidate in candidates:
                 if target_vid is not None and candidate.vid not in (None, target_vid):
