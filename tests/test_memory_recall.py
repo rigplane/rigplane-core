@@ -11,9 +11,12 @@ operation writes no contents and sends no transmit-start command.
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -40,8 +43,10 @@ from rigplane.runtime._poller_types import (
     CommandQueueEntry,
     execute_command_queue_entry,
 )
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import ManualClock, VirtualClock, await_until
 from rigplane.types import CivFrame
+from rigplane.web import server as server_module
+from rigplane.web._delta_encoder import apply_delta
 from rigplane.web.radio_poller import RadioPoller, SetMemoryMode
 from rigplane.web.runtime_helpers import (
     build_public_state_payload_from_snapshot,
@@ -49,15 +54,19 @@ from rigplane.web.runtime_helpers import (
 )
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import ServerStatePublic
+from rigplane_testkit.sim.model.yaesu_cat import YaesuCatModel, build_ftx1_engine
+from rigplane_testkit.sim.profiles import load_sim_profile
 from support.command_consumer import run_command_consumer
 from test_ftx1_memory_read import _radio as _ftx1_answers_radio
 from test_ftx1_memory_read import _serial_radio
 from test_memory_commands import TestHandlerMemoryDispatch
 from test_radio import MockTransport
+from test_web_server import _ws_connect, _ws_recv_frame
 from test_web_split_writes import _request
 from test_yaesu_cat_transport import FakeStreamReader, FakeStreamWriter
 
 _NAK = 0xFA
+_REPO = Path(__file__).parents[1]
 
 
 def _answer(command: int, addr: int = 0xA4) -> bytes:
@@ -153,15 +162,29 @@ def _ftx1_mode_readback(
 
 
 @asynccontextmanager
-async def _ftx1_web_peer(radio: YaesuCatRadio):
-    """A real WebServer over the radio's fake CAT wire, mirroring ``recall_web``.
+async def _ftx1_web_stack(
+    radio: YaesuCatRadio,
+    *,
+    observation_callback: Callable[[Sequence[Observation]], None] | None = None,
+    count: int | None = 1,
+    suppress: tuple[type[BaseException], ...] = (),
+    executed: asyncio.Event | None = None,
+):
+    """A real WebServer over the radio's CAT wire, mirroring ``recall_web``.
 
     The queued command runs through the production queue consumer path —
     ``execute_command_queue_entry`` around the real Yaesu dispatcher — so an
     HTTP/WS ``set_memory_mode`` is exercised end to end down to the wire.
+    With ``observation_callback`` the poller is the one the radio builds for
+    that callback, as ``web_startup`` builds it.
     """
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
-    poller = YaesuCatPoller(radio, command_queue=web.command_queue)
+    if observation_callback is None:
+        poller = YaesuCatPoller(radio, command_queue=web.command_queue)
+    else:
+        poller = radio.create_observation_poller(
+            callback=observation_callback, command_queue=web.command_queue
+        )
 
     async def execute(entry: CommandQueueEntry) -> None:
         await execute_command_queue_entry(
@@ -171,10 +194,17 @@ async def _ftx1_web_peer(radio: YaesuCatRadio):
     web._server = await asyncio.start_server(web._accept_client, "127.0.0.1", 0)
     entries = []
     consumer = asyncio.create_task(
-        run_command_consumer(web.command_queue, execute, entries=entries, count=1)
+        run_command_consumer(
+            web.command_queue,
+            execute,
+            entries=entries,
+            count=count,
+            suppress=suppress,
+            executed=executed,
+        )
     )
     try:
-        yield web, entries, consumer
+        yield web, entries, consumer, poller
     finally:
         web._server.close()
         await web._server.wait_closed()
@@ -185,6 +215,12 @@ async def _ftx1_web_peer(radio: YaesuCatRadio):
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         radio._transport._connected = False
+
+
+@asynccontextmanager
+async def _ftx1_web_peer(radio: YaesuCatRadio):
+    async with _ftx1_web_stack(radio) as (web, entries, consumer, _poller):
+        yield web, entries, consumer
 
 
 @pytest.mark.asyncio
@@ -470,9 +506,15 @@ def recall_model() -> str:
     return "IC-705"
 
 
-@pytest.fixture
-async def recall_web(
-    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, recall_model: str
+@asynccontextmanager
+async def _recall_web_stack(
+    model: str,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    count: int | None,
+    suppress: tuple[type[BaseException], ...] = (),
+    executed: asyncio.Event | None = None,
 ):
     # ``IcomRadio.radio_ready`` subtracts ``_last_civ_data_received`` from the
     # radio module's own ``time.monotonic``: scope that module to the shared
@@ -482,7 +524,7 @@ async def recall_web(
     # control handler's 0.1 s readiness polls could never elapse).
     virtual_clock.scope_to(monkeypatch, radio_module)
     transport = MockTransport()
-    radio = _radio(recall_model, transport)
+    radio = _radio(model, transport)
     radio._civ_stream_ready = True
     radio._last_civ_data_received = virtual_clock()
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
@@ -502,7 +544,12 @@ async def recall_web(
 
     consumer = asyncio.create_task(
         run_command_consumer(
-            web.command_queue, poller._execute_queued_entry, entries=entries, count=1
+            web.command_queue,
+            poller._execute_queued_entry,
+            entries=entries,
+            count=count,
+            suppress=suppress,
+            executed=executed,
         )
     )
     try:
@@ -518,6 +565,50 @@ async def recall_web(
         await asyncio.gather(*tasks, return_exceptions=True)
         radio._connected = False
         await radio._force_cleanup_civ()
+
+
+@pytest.fixture
+async def recall_web(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, recall_model: str
+):
+    async with _recall_web_stack(recall_model, virtual_clock, monkeypatch, count=1) as (
+        web,
+        transport,
+        entries,
+        consumer,
+    ):
+        yield web, transport, entries, consumer
+
+
+@pytest.fixture
+async def recall_web_live(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, recall_model: str
+):
+    """``recall_web`` wired the way ``web_startup`` wires a CI-V radio.
+
+    The startup registers ``server._on_radio_state_change`` as the radio's
+    state-change callback: that is what carries a store change the radio
+    publishes to the control WebSocket clients. The consumer keeps taking
+    commands and survives a rejected one, so one client session can recall,
+    select and be refused in turn. The server module reads the virtual clock
+    (``asyncio`` stays real, as in
+    ``test_scope_hidden_states_mor5640``), so a broadcast that the 50 ms
+    throttle delays is released by ``virtual_clock.elapse`` and not by a
+    sleep.
+    """
+    executed = asyncio.Event()
+    async with _recall_web_stack(
+        recall_model,
+        virtual_clock,
+        monkeypatch,
+        count=None,
+        suppress=(CommandRejectedError,),
+        executed=executed,
+    ) as (web, transport, entries, consumer):
+        web._radio.set_state_change_callback(web._on_radio_state_change)
+        virtual_clock.scope_to(monkeypatch, server_module)
+        monkeypatch.setattr(server_module, "asyncio", asyncio)
+        yield web, transport, entries, executed
 
 
 @pytest.mark.asyncio
@@ -1453,3 +1544,442 @@ async def test_commanded_tuning_state_reaches_listeners_as_one_change(
             assert source.provider_generation == recalled.provider_generation
     finally:
         radio._connected = False
+
+
+# ---------------------------------------------------------------------------
+# MOR-5759 A2 over the real local API. The two fixture families above get the
+# wire the production startup adds (``web/web_startup.py``) and a WebSocket
+# client watches what is delivered. Only the deltas count: a full state
+# reaches a late client whatever the live delivery does.
+# ---------------------------------------------------------------------------
+
+_TUNING_LEAVES = (
+    "tuningSource",
+    "memoryChannel",
+    "memoryChannelName",
+    "lastCommandedSource",
+    "lastRecalledChannel",
+)
+_REPORTED_LEAVES = _TUNING_LEAVES[:3]
+# Well past the server's 50 ms broadcast throttle window.
+_BROADCAST_RELEASE_S = 0.2
+
+
+def _client_view(
+    envelopes: Iterable[dict[str, object]], start: dict[str, object] | None = None
+) -> dict[str, object]:
+    """What a client holds after applying the delivered envelopes in order."""
+    view: dict[str, object] = {} if start is None else dict(start)
+    for envelope in envelopes:
+        view = apply_delta(view, envelope)
+    return view
+
+
+async def _collect_state_updates(
+    reader: asyncio.StreamReader, envelopes: list[dict[str, object]]
+) -> None:
+    while True:
+        _opcode, payload = await _ws_recv_frame(reader)
+        message = json.loads(payload)
+        if message.get("type") == "state_update":
+            envelopes.append(message["data"])
+
+
+@asynccontextmanager
+async def _state_client(web: WebServer):
+    """A control WebSocket client collecting every ``state_update`` it is served."""
+    reader, writer, _ = await _ws_connect("127.0.0.1", web.port, "/api/v1/ws")
+    envelopes: list[dict[str, object]] = []
+    collector = asyncio.create_task(_collect_state_updates(reader, envelopes))
+    try:
+        await await_until(
+            lambda: envelopes, description="the client's initial state to arrive"
+        )
+        yield envelopes
+    finally:
+        collector.cancel()
+        await asyncio.gather(collector, return_exceptions=True)
+        writer.close()
+        await writer.wait_closed()
+
+
+async def _delivered(
+    envelopes: list[dict[str, object]],
+    expected: dict[str, object],
+    description: str,
+) -> dict[str, object]:
+    """Wait until the deltas delivered to the client show ``expected``.
+
+    The deltas are applied on top of the client's initial full state, so a
+    leaf that only ever came in a full state never satisfies ``expected``.
+    """
+    initial = envelopes[0]
+    assert initial["type"] == "full"
+
+    def shown() -> dict[str, object] | None:
+        view = _client_view(
+            (envelope for envelope in envelopes if envelope["type"] == "delta"),
+            start=cast(dict[str, object], initial["data"]),
+        )
+        if all(view.get(leaf) == value for leaf, value in expected.items()):
+            return view
+        return None
+
+    return await await_until(shown, description=description)
+
+
+def _leaves(view: dict[str, object], leaves: Sequence[str]) -> dict[str, object]:
+    return {leaf: view.get(leaf) for leaf in leaves}
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("recall_model", ["IC-7300"])
+async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
+    recall_web_live, virtual_clock: VirtualClock
+) -> None:
+    """The commanded leaves follow the acknowledged commands to a WS client.
+
+    Only the CI-V transport is faked. Commands go in through the real HTTP
+    and WebSocket command paths. CI-V 07/08 are select-only, so the
+    radio-reported leaves stay unknown while the commanded leaves move. A
+    refused select publishes nothing: no observation reaches the store and
+    no delta writes a commanded leaf before the next acknowledged recall.
+    """
+    web, transport, _entries, executed = recall_web_live
+    # The radio ACKs the first three frames (the recall of 4 and the VFO
+    # select), refuses the fourth (the memory select) and ACKs the rest.
+    _ack_each(transport, 3, 0x94)
+    transport.queue_response_on_send(4, _answer(_NAK, 0x94))
+    for send in (5, 6):
+        transport.queue_response_on_send(send, _answer(_CMD_ACK, 0x94))
+
+    async def command(
+        protocol: str, params: dict[str, object]
+    ) -> tuple[int | None, dict[str, object]]:
+        executed.clear()
+        status, result = await _await_request(
+            asyncio.create_task(_request(web, protocol, "set_memory_mode", params)),
+            f"the {params} request to complete",
+        )
+        await await_until(executed.is_set, description="the command consumer to finish")
+        await virtual_clock.elapse(_BROADCAST_RELEASE_S)
+        return status, result
+
+    async with _state_client(web) as envelopes:
+        view = _client_view(envelopes)
+        assert _leaves(view, _TUNING_LEAVES) == dict.fromkeys(_TUNING_LEAVES)
+
+        status, result = await command("http", {"channel": 4, "recall": True})
+        assert (status, result["ok"]) == (200, True)
+        view = await _delivered(
+            envelopes,
+            {"lastCommandedSource": "memory", "lastRecalledChannel": 4},
+            "the acknowledged recall to reach the client",
+        )
+        # The radio never reported its own mode: only what we commanded moved.
+        assert _leaves(view, _REPORTED_LEAVES) == dict.fromkeys(_REPORTED_LEAVES)
+
+        status, result = await command("ws", {"source": "vfo"})
+        assert (status, result["ok"]) == (None, True)
+        # The VFO select clears the recalled channel.
+        view = await _delivered(
+            envelopes,
+            {"lastCommandedSource": "vfo", "lastRecalledChannel": None},
+            "the acknowledged VFO select to reach the client",
+        )
+        assert _leaves(view, _REPORTED_LEAVES) == dict.fromkeys(_REPORTED_LEAVES)
+
+        store = web.command_state_store
+        before = store.snapshot()
+        commanded_before = (
+            before.field(_LAST_COMMANDED_SOURCE_PATH),
+            before.field(_LAST_RECALLED_CHANNEL_PATH),
+        )
+        refused_at = len(envelopes)
+        status, result = await command("http", {"source": "memory"})
+        assert (status, result["ok"], result["error"]) == (409, False, "radio_nak")
+        # No observation was applied: the same two entries, timestamps included.
+        after = store.snapshot()
+        assert (
+            after.field(_LAST_COMMANDED_SOURCE_PATH),
+            after.field(_LAST_RECALLED_CHANNEL_PATH),
+        ) == commanded_before
+
+        # The next acknowledged recall closes the window the refusal opened.
+        status, result = await command("ws", {"channel": 7, "recall": True})
+        assert (status, result["ok"]) == (None, True)
+
+        def next_claim() -> int | None:
+            for index in range(refused_at, len(envelopes)):
+                envelope = envelopes[index]
+                if envelope["type"] != "delta":
+                    continue
+                if _client_view([envelope]).get("lastRecalledChannel") == 7:
+                    return index
+            return None
+
+        closed_at = await await_until(
+            next_claim, description="the acknowledged recall of 7 to reach the client"
+        )
+        assert not any(
+            leaf in _client_view([envelope])
+            for envelope in envelopes[refused_at:closed_at]
+            if envelope["type"] == "delta"
+            for leaf in ("lastCommandedSource", "lastRecalledChannel")
+        )
+        view = _client_view(envelopes[:closed_at])
+        assert _leaves(view, ("lastCommandedSource", "lastRecalledChannel")) == {
+            "lastCommandedSource": "vfo",
+            "lastRecalledChannel": None,
+        }
+
+    async with _state_client(web) as late:
+        final = _client_view(late)
+    assert _leaves(final, _TUNING_LEAVES) == {
+        "tuningSource": None,
+        "memoryChannel": None,
+        "memoryChannelName": None,
+        "lastCommandedSource": "memory",
+        "lastRecalledChannel": 7,
+    }
+    for leaf in _REPORTED_LEAVES:
+        assert final["fieldStatus"][leaf]["observed"] is False
+    for leaf in ("lastCommandedSource", "lastRecalledChannel"):
+        assert final["fieldStatus"][leaf]["observed"] is True
+        assert final["fieldStatus"][leaf]["source"]["source"] == "command_response"
+
+    assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets] == [
+        bytes.fromhex(frame)
+        for frame in (
+            "fefe94e0080004fd",
+            "fefe94e008fd",
+            "fefe94e007fd",
+            "fefe94e008fd",
+            "fefe94e0080007fd",
+            "fefe94e008fd",
+        )
+    ]
+
+
+_SIMULATED_FTX1 = _REPO / "rigplane_testkit" / "sim" / "profiles" / "ftx1.toml"
+
+
+class _Ftx1OnTheWire:
+    """The FTX-1 at the far end of the fake serial wire.
+
+    Every line the testkit simulator models is answered by its FTX-1 model.
+    The memory-channel lines that model lacks are answered here from the
+    radio's own VFO/memory state: an ``MC`` channel select or the ``VM`` VFO
+    select changes it, ``MC0;`` / ``MT…;`` / ``VM0;`` read it, and the ``IF;``
+    memory flag and channel number are the model's ``main_memory_mode`` and
+    ``memory_channel`` extras, kept equal to that state. With
+    ``refuse_channel_read`` the ``MC0;`` read is answered ``?;``.
+    """
+
+    def __init__(self, radio: YaesuCatRadio) -> None:
+        self._transport = radio._transport
+        self._write = self._transport._writer.write
+        rig = load_rig(_REPO / "rigs" / "ftx1.toml")
+        self._model = YaesuCatModel(
+            build_ftx1_engine(
+                load_sim_profile(_SIMULATED_FTX1, root=_REPO),
+                rig,
+                clock=ManualClock(),
+                seed=7,
+            ),
+            identity=rig.expected_identity_ids[0],
+        )
+        self.memory = False
+        self.channel = "00025"
+        self.tags = {"00025": "TEST RPT    "}
+        self.selects: list[str] = []
+        self.refuse_channel_read = False
+        self._enter(memory=False)
+
+    def _enter(self, *, memory: bool, channel: str | None = None) -> None:
+        self.memory = memory
+        if channel is not None:
+            self.channel = channel
+            self.selects.append(channel)
+        extra = self._model.engine.state.extra
+        extra["main_memory_mode"] = memory
+        extra["memory_channel"] = int(self.channel)
+
+    def answer(self, data: bytes) -> None:
+        self._write(data)
+        line = data.decode("ascii")
+        handled, reply = self._tuning_reply(line.rstrip(";"))
+        if not handled:
+            reply = self._model.handle(line)
+        if reply is not None:
+            self._transport._reader = FakeStreamReader([reply.encode("ascii")])
+
+    def _tuning_reply(self, body: str) -> tuple[bool, str | None]:
+        """Answer a memory-channel line as ``(handled, reply)``.
+
+        ``None`` replies to a handled line are a SET the radio answers with
+        silence; the simulator answers everything else.
+        """
+        if body.startswith("MT"):
+            tag = self.tags.get(body[2:])
+            return True, "?;" if tag is None else f"{body}{tag};"
+        if body == "MC0":
+            return True, "?;" if self.refuse_channel_read else f"MC0{self.channel};"
+        if body == "VM0":
+            return True, "VM011;" if self.memory else "VM000;"
+        if body.startswith("MC0"):
+            self._enter(memory=True, channel=body[3:])
+        elif body == "VM000":
+            self._enter(memory=False)
+        else:
+            return False, None
+        return True, None
+
+
+@pytest.fixture
+async def ftx1_web_live(monkeypatch: pytest.MonkeyPatch):
+    """A real WebServer over the FTX-1's fake serial wire, wired like ``web_startup``.
+
+    The poller is the one the radio builds for the observation path, bound to
+    the server's store generation as the startup binds it. Its observations
+    reach the store and the WebSocket clients through the two calls the
+    startup's poller callback makes per cycle (``command_service.apply_observation``,
+    then ``_broadcast_state_update``); that callback is a closure inside
+    ``_start_web_server``, so its body is restated here.
+    """
+    radio, wire = _serial_radio([])
+    cat = _Ftx1OnTheWire(radio)
+    monkeypatch.setattr(wire, "write", cat.answer)
+
+    def deliver(observations: Sequence[Observation]) -> None:
+        accepted = False
+        for observation in observations:
+            changeset = web.command_service.apply_observation(observation)
+            accepted = accepted or bool(changeset.observed_paths)
+        if accepted:
+            web._broadcast_state_update()
+
+    executed = asyncio.Event()
+    async with _ftx1_web_stack(
+        radio,
+        observation_callback=deliver,
+        count=None,
+        suppress=(CommandRejectedError,),
+        executed=executed,
+    ) as (web, _entries, _consumer, poller):
+        poller.bind_provider_generation(
+            capture=lambda: web.command_state_store.provider_generation
+        )
+        yield web, cat, poller, executed
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
+    ftx1_web_live,
+) -> None:
+    """The radio-reported leaves follow the CAT wire to a WS client.
+
+    Only the serial wire is faked; the simulator's FTX-1 model answers the
+    slow lane. A recall goes in over HTTP and a VFO select over the
+    WebSocket command path, and the slow lane then reports what the radio
+    holds. The CAT path claims nothing for a command, acknowledged or
+    refused: neither commanded leaf is ever observed.
+    """
+    web, cat, poller, executed = ftx1_web_live
+
+    async def command(
+        protocol: str, params: dict[str, object]
+    ) -> tuple[int | None, dict[str, object]]:
+        executed.clear()
+        status, result = await _await_request(
+            asyncio.create_task(_request(web, protocol, "set_memory_mode", params)),
+            f"the {params} request to complete",
+        )
+        await await_until(executed.is_set, description="the command consumer to finish")
+        return status, result
+
+    memory = {
+        "tuningSource": "memory",
+        "memoryChannel": 25,
+        "memoryChannelName": "TEST RPT",
+    }
+    vfo = {"tuningSource": "vfo", "memoryChannel": None, "memoryChannelName": None}
+    no_claim = {"lastCommandedSource": None, "lastRecalledChannel": None}
+
+    async with _state_client(web) as envelopes:
+        view = _client_view(envelopes)
+        assert _leaves(view, _TUNING_LEAVES) == dict.fromkeys(_TUNING_LEAVES)
+
+        await poller._poll_slow()
+        view = await _delivered(
+            envelopes, vfo, "the polled VFO mode to reach the client"
+        )
+        assert _leaves(view, _TUNING_LEAVES[3:]) == no_claim
+
+        status, result = await command("http", {"channel": 25, "recall": True})
+        assert (status, result["ok"]) == (200, True)
+        await poller._poll_slow()
+        view = await _delivered(
+            envelopes, memory, "the polled memory mode to reach the client"
+        )
+        assert _leaves(view, _TUNING_LEAVES[3:]) == no_claim
+
+        status, result = await command("ws", {"source": "vfo"})
+        assert (status, result["ok"]) == (None, True)
+        await poller._poll_slow()
+        # The VFO select clears the channel: the radio reports VFO, no channel.
+        view = await _delivered(
+            envelopes, vfo, "the polled VFO mode after the select to reach the client"
+        )
+        assert _leaves(view, _TUNING_LEAVES[3:]) == no_claim
+
+        # The radio refuses its channel read, so the memory select is refused.
+        cat.refuse_channel_read = True
+        refused_at = len(envelopes)
+        status, result = await command("http", {"source": "memory"})
+        assert (status, result["ok"], result["error"]) == (409, False, "radio_nak")
+        assert cat.memory is False
+
+        # The next acknowledged select closes the window the refusal opened.
+        cat.refuse_channel_read = False
+        status, result = await command("ws", {"source": "memory"})
+        assert (status, result["ok"]) == (None, True)
+        await poller._poll_slow()
+
+        def next_report() -> int | None:
+            for index in range(refused_at, len(envelopes)):
+                envelope = envelopes[index]
+                if envelope["type"] != "delta":
+                    continue
+                if _client_view([envelope]).get("tuningSource") == "memory":
+                    return index
+            return None
+
+        closed_at = await await_until(
+            next_report,
+            description="the polled memory mode after the refused select to arrive",
+        )
+        assert not any(
+            leaf in _client_view([envelope])
+            for envelope in envelopes[refused_at:closed_at]
+            if envelope["type"] == "delta"
+            for leaf in ("lastCommandedSource", "lastRecalledChannel")
+        )
+
+    assert cat.selects == ["00025", "00025"]  # the recall, then the memory select
+    observed = {field.path for field in web.command_state_store.snapshot().fields}
+    assert not observed & {
+        _LAST_COMMANDED_SOURCE_PATH,
+        _LAST_RECALLED_CHANNEL_PATH,
+    }
+    async with _state_client(web) as late:
+        final = _client_view(late)
+    assert _leaves(final, _TUNING_LEAVES) == {**memory, **no_claim}
+    for leaf in _REPORTED_LEAVES:
+        assert final["fieldStatus"][leaf]["observed"] is True
+    assert (
+        final["fieldStatus"]["tuningSource"]["source"]["source"]
+        == "yaesu_poll_response"
+    )
