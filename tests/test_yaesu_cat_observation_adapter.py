@@ -1731,6 +1731,12 @@ async def test_adapter_uses_read_only_yaesu_paths_when_getters_mutate_state() ->
         # ``meter_calibrations`` dict.
         ("global.meters.vd", 212),
         ("global.meters.id", 0),
+        # Tuning source + memory channel (MOR-5759 A2): the read-only
+        # ``read_tuning_state`` triple closes the slow-control lane; VFO
+        # mode carries no channel facts.
+        ("global.vfo.tuning_source", "vfo"),
+        ("global.vfo.memory_channel", None),
+        ("global.vfo.memory_channel_name", None),
         (
             "global.operator_controls.power_level",
             pytest.approx(_normalized_power(55)),
