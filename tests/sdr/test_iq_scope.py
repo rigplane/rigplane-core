@@ -19,7 +19,6 @@ from rigplane.sdr.iq_scope import (
     EngineLine,
     IqFftScope,
     RenderPlan,
-    _DecimStage,
     _ZoomChain,
 )
 from rigplane.scope.stats import EnginePlan
@@ -913,48 +912,6 @@ def test_processing_performance_budget() -> None:
 
 
 # -- zoom FFT (MOR-3200) ------------------------------------------------------
-
-
-def test_decim_stage_matches_reference_across_chunk_boundaries() -> None:
-    """The polyphase stage equals direct decimated convolution, chunked."""
-    rng = np.random.default_rng(11)
-    taps = rng.standard_normal(9) + 1j * rng.standard_normal(9)
-    x = rng.standard_normal(37) + 1j * rng.standard_normal(37)
-    factor = 4
-
-    stage = _DecimStage(np, taps.astype(np.complex64), factor)
-    outs = np.concatenate(
-        [stage.process(x[:10])[0], stage.process(x[10:20])[0], stage.process(x[20:])[0]]
-    )
-
-    xpad = np.concatenate((np.zeros(8, dtype=x.dtype), x))
-    windows = np.lib.stride_tricks.sliding_window_view(xpad, len(taps))
-    expected = windows[::factor] @ taps[::-1]
-
-    assert outs.size == expected.size
-    np.testing.assert_allclose(outs, expected, rtol=1e-5, atol=1e-5)
-
-
-def test_decim_stage_skip_restarts_values_and_advances_indices() -> None:
-    """skip() gives fresh-stage outputs but elapsed-time indices."""
-    rng = np.random.default_rng(23)
-    taps = rng.standard_normal(7) + 1j * rng.standard_normal(7)
-    x = rng.standard_normal(64) + 1j * rng.standard_normal(64)
-    factor = 4
-
-    skipped = _DecimStage(np, taps.astype(np.complex64), factor)
-    skipped.process(x[:16])
-    skipped.skip(20)  # multiple of factor
-    tail, first_index = skipped.process(x[36:])
-
-    fresh = _DecimStage(np, taps.astype(np.complex64), factor)
-    fresh_tail, fresh_first = fresh.process(x[36:])
-
-    np.testing.assert_allclose(tail, fresh_tail, rtol=1e-5, atol=1e-5)
-    assert fresh_first == 0
-    # 16 processed + 20 skipped samples = 36 elapsed; the next output
-    # window ends at index ceil(36 / 4) = 9.
-    assert first_index == 9
 
 
 def test_zoom_chain_places_tone_at_view_offset() -> None:

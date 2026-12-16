@@ -13,10 +13,10 @@ from typing import Protocol
 import numpy as np
 import pytest
 
+from rigplane.sdr.decimator import kaiser_lowpass
 from rigplane.sdr.demod import AUDIO_RATE, MODES, Demodulator, StageSeconds
 from rigplane.sdr.demod_core import DemodCore
 from rigplane.sdr.demod_tool import DemodMetrics, StageTiming
-from rigplane.sdr.iq_scope import _kaiser_lowpass
 from rigplane.sdr.types import IqBlock
 from rigplane.testing.timing import VirtualClock
 
@@ -387,7 +387,7 @@ def test_core_blocks_match_full_rate_mix_and_fir(rate: int) -> None:
     np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=0)
 
     stop = min(whole.output_rate_hz / 2 * 0.98, AUDIO_RATE / 2 * 0.98)
-    taps = _kaiser_lowpass(np, rate, min(width * 1.05, stop * 0.8), stop)
+    taps = kaiser_lowpass(np, rate, min(width * 1.05, stop * 0.8), stop)
     mixed = signal * np.exp(-2j * np.pi * offset * np.arange(len(signal)) / rate)
     reference = np.convolve(mixed, taps, mode="full")[: len(signal) : whole.factor]
     np.testing.assert_allclose(expected, reference, atol=1e-6, rtol=0)
