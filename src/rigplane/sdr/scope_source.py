@@ -27,8 +27,18 @@ from rigplane.scope.models import (
     intersect_coverage,
 )
 from rigplane.scope.resample import max_hold
-from rigplane.sdr.controller import SdrScopeController
-from rigplane.sdr.iq_scope import EngineLine, IqFftScope, RenderPlan
+from rigplane.sdr.controller import (
+    RetuneStatus,
+    SdrScopeController,
+    max_follow_span_hz,
+)
+from rigplane.sdr.iq_scope import (
+    DEFAULT_DC_BLANK_HZ,
+    EngineLine,
+    IqFftScope,
+    RenderPlan,
+    effective_dc_blank_hz,
+)
 from rigplane.sdr.protocol import (
     IqFailureSource,
     IqResolvedSource,
@@ -86,6 +96,7 @@ class IqFftSource:
         invert_spectrum: bool = False,
         provider_factory: Callable[[], IqSource] | None = None,
         controller_factory: Callable[[IqScopeSink], SdrScopeController] | None = None,
+        on_placement_status_change: Callable[[], None] | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
         device_id: str | None = None,
     ) -> None:
@@ -98,6 +109,8 @@ class IqFftSource:
         self._start_worker = start_worker
         self._invert_spectrum = invert_spectrum
         self._controller_factory = controller_factory
+        self._on_placement_status_change = on_placement_status_change
+        self._placement_status: tuple[bool, RetuneStatus | None] = (True, None)
         self._controller: SdrScopeController | None = None
         self._loop = loop
         self._timer: asyncio.TimerHandle | None = None
@@ -137,12 +150,18 @@ class IqFftSource:
         return self._producer
 
     def _make_producer(self) -> IqFftScope:
+        provider = self._provider
         return IqFftScope(
             fft_size=self._fft_size,
             fps=self._fps,
             pixel_width=self._width,
             start_worker=self._start_worker,
             invert_spectrum=self._invert_spectrum,
+            dc_blank_hz=lambda: (
+                effective_dc_blank_hz(provider.facts)
+                if provider is not None
+                else DEFAULT_DC_BLANK_HZ
+            ),
         )
 
     @property
@@ -233,9 +252,20 @@ class IqFftSource:
     def frequency_in_range(self) -> bool:
         return self._controller is None or self._controller.frequency_in_range
 
+    @property
+    def retune_status(self) -> RetuneStatus | None:
+        return self._controller.retune_status if self._controller is not None else None
+
     def capabilities(self) -> SourceCapabilities:
-        usable = self._usable_bandwidth(self.sample_rate_hz)
-        return iq_scope_capabilities(fps=self._fps, max_span_hz=usable / 2 or None)
+        limit = self._max_follow_span(self.sample_rate_hz)
+        return iq_scope_capabilities(fps=self._fps, max_span_hz=limit or None)
+
+    def _max_follow_span(self, rate: int) -> float:
+        if self._controller is not None:
+            return self._controller.max_follow_span(rate)
+        if self._controller_factory is not None and self._provider is not None:
+            return max_follow_span_hz(rate, self._provider.facts)
+        return self._usable_bandwidth(rate) / 2
 
     def _usable_bandwidth(self, rate: int) -> int:
         provider = self._provider
@@ -259,12 +289,12 @@ class IqFftSource:
 
     @staticmethod
     def _resolve(
-        view: ViewRequest, target: int, usable: float, capture: Coverage | None
+        view: ViewRequest, target: int, limit: float, capture: Coverage | None
     ) -> View:
         if isinstance(view, View):
             return view
 
-        span = min(view.span_hz, usable / 2) if usable else view.span_hz
+        span = min(view.span_hz, limit) if limit else view.span_hz
         if not target:
             return View(0, span)
         half = span / 2
@@ -288,7 +318,7 @@ class IqFftSource:
         return self._resolve(
             view,
             self._follow_target(center),
-            self._usable_bandwidth(self.sample_rate_hz),
+            self._max_follow_span(self.sample_rate_hz),
             native,
         )
 
@@ -316,7 +346,12 @@ class IqFftSource:
         center = self._capture_center()
         usable = self._usable_bandwidth(self.sample_rate_hz)
         capture = self._capture_coverage(center, usable)
-        resolved = self._resolve(view, self._follow_target(center), usable, capture)
+        resolved = self._resolve(
+            view,
+            self._follow_target(center),
+            self._max_follow_span(self.sample_rate_hz),
+            capture,
+        )
         return GrantedView(resolved, capture)
 
     def set_renders(self, requests: tuple[RenderRequest, ...]) -> None:
@@ -420,6 +455,7 @@ class IqFftSource:
             self._lag_timer.cancel()
             self._lag_timer = None
         self._controller = None
+        self._placement_status = (True, None)
         provider = self._provider
         producer = self._producer
         revocation_error: BaseException | None = None
@@ -512,6 +548,11 @@ class IqFftSource:
             self._timer.cancel()
             self._timer = None
         if self._active and self._controller is not None and self._loop is not None:
+            status = (self.frequency_in_range, self.retune_status)
+            if status != self._placement_status:
+                self._placement_status = status
+                if self._on_placement_status_change is not None:
+                    self._loop.call_soon(self._on_placement_status_change)
             delay = self._controller.next_action_delay
             if delay is not None:
                 # asyncio may fire one clock resolution early. A pending
@@ -567,12 +608,13 @@ class IqFftSource:
             capture = self._capture_coverage(center, usable)
             target = self._follow_target(center)
             requests = self._requests
-            geometry = (requests, target, usable, capture)
+            limit = self._max_follow_span(rate)
+            geometry = (requests, target, limit, capture)
             if geometry != last_geometry:
                 # Resolve against the same block as the FFT, even when a
                 # retune is still being applied by the reader.
                 views = {
-                    r: self._resolve(r.view, target, usable, capture) for r in requests
+                    r: self._resolve(r.view, target, limit, capture) for r in requests
                 }
                 producer.set_plans(
                     tuple(
@@ -612,6 +654,7 @@ class IqFftSource:
             view = views[plan.key]
             coverage = intersect_coverage(view, capture)
             follow = isinstance(plan.key.view, FollowView)
+            controller = self._controller
             out_of_range = (
                 line.out_of_range
                 or not self.frequency_in_range
@@ -619,7 +662,13 @@ class IqFftSource:
                 or (
                     follow
                     and (
-                        coverage.start_hz != view.start_hz
+                        (
+                            controller is not None
+                            and not controller.follow_window_clear(
+                                line.capture_center_hz, view.start_hz, view.end_hz
+                            )
+                        )
+                        or coverage.start_hz != view.start_hz
                         or coverage.end_hz != view.end_hz
                     )
                 )
@@ -667,6 +716,20 @@ class IqFftSource:
             self.last_live_frame_at = self._loop.time()
             self._failure_reason = None
             self._failure_detail = None
+            controller = self._controller
+            if controller is not None and controller.needs_frame(
+                line.capture_center_hz
+            ):
+                self._loop.call_soon_threadsafe(
+                    self._acknowledge_frame, controller, line
+                )
+
+    def _acknowledge_frame(
+        self, controller: SdrScopeController, line: EngineLine
+    ) -> None:
+        if self._active and self._controller is controller:
+            controller.on_frame(line.capture_center_hz, line.captured_at_s)
+            self._schedule_controller()
 
     @staticmethod
     def _native(

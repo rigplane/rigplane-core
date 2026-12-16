@@ -185,6 +185,11 @@
         return 'core.overlay.sdrUnavailable';
     }
   }
+  const sdrPlacementMessages = {
+    frequencyOutOfRange: 'core.overlay.sdrFrequencyOutOfRange',
+    retuning: 'core.overlay.sdrRetuning',
+    timeout: 'core.overlay.sdrRetuneTimeout',
+  } as const;
   let sdrTxFrozen = $derived(sdrState?.txFrozen === true);
   // Every source the info payload advertises next to the selected SDR
   // source; the selector renders itself only when more than one exists.
@@ -263,6 +268,13 @@
   );
   let scopeStatusOverlay = $derived.by(() => {
     if (!scopeDemandOn) return 'off';
+    if (scopeAttached && sdrState?.frequencyInRange === false) return 'sdr-frequency-unavailable';
+    // An active provider failure outranks placement progress/timeout: a
+    // connection that dies mid-retune leaves the waiting frame stuck at
+    // "timeout", which would hide the actionable reason forever.
+    if (scopeAttached && sdrState?.retuneStatus != null) {
+      return sdrState?.reasonCode != null ? 'sdr-reason' : 'sdr-retune-status';
+    }
     if (sdrSource && !scopeConnected) {
       if (!scopeAttached) return 'disconnected';
       if (sdrState?.reasonCode != null) return 'sdr-reason';
@@ -2074,6 +2086,10 @@
         <div class="scope-disconnected-overlay" data-testid="scope-no-source-overlay">{t('core.overlay.scopeNoSource')}</div>
       {:else if scopeStatusOverlay === 'disconnected'}
         <div class="scope-disconnected-overlay">{t('core.overlay.scopeDisconnected')}</div>
+      {:else if scopeStatusOverlay === 'sdr-frequency-unavailable'}
+        <div class="scope-disconnected-overlay" role="status">{t(sdrPlacementMessages.frequencyOutOfRange)}</div>
+      {:else if scopeStatusOverlay === 'sdr-retune-status'}
+        <div class="scope-disconnected-overlay" role="status">{t(sdrPlacementMessages[sdrState?.retuneStatus ?? 'retuning'])}</div>
       {:else if scopeStatusOverlay === 'sdr-reason'}
         <div class="scope-disconnected-overlay" data-testid="scope-sdr-reason-overlay">{t(sdrReasonKey(sdrState?.reasonCode))}</div>
       {:else if scopeStatusOverlay === 'sdr-reconnecting'}

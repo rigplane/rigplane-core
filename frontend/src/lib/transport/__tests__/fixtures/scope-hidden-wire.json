@@ -1712,10 +1712,12 @@
    "sdr": {
     "device": "",
     "engineDegraded": null,
+    "frequencyInRange": true,
     "lastError": null,
     "overflowCount": 0,
     "overflowPerMin": 0,
     "reasonCode": null,
+    "retuneStatus": null,
     "sampleRateHz": 0,
     "spanHz": 0,
     "state": "disabled",

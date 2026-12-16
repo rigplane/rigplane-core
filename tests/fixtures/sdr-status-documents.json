@@ -7,6 +7,8 @@
     "txFrozen": false,
     "overflowCount": 0,
     "overflowPerMin": 0,
+    "frequencyInRange": true,
+    "retuneStatus": null,
     "engineDegraded": null,
     "reasonCode": null,
     "lastError": null
@@ -19,6 +21,8 @@
     "txFrozen": false,
     "overflowCount": 0,
     "overflowPerMin": 0,
+    "frequencyInRange": true,
+    "retuneStatus": null,
     "engineDegraded": null,
     "reasonCode": "no_device",
     "lastError": "Connect the IQ device and check that the provider can discover it."
@@ -31,6 +35,8 @@
     "txFrozen": false,
     "overflowCount": 0,
     "overflowPerMin": 0,
+    "frequencyInRange": true,
+    "retuneStatus": null,
     "engineDegraded": null,
     "reasonCode": null,
     "lastError": null
@@ -43,6 +49,8 @@
     "txFrozen": false,
     "overflowCount": 0,
     "overflowPerMin": 0,
+    "frequencyInRange": true,
+    "retuneStatus": null,
     "engineDegraded": null,
     "reasonCode": null,
     "lastError": null
@@ -55,6 +63,8 @@
     "txFrozen": false,
     "overflowCount": 0,
     "overflowPerMin": 0,
+    "frequencyInRange": true,
+    "retuneStatus": null,
     "engineDegraded": null,
     "reasonCode": "binding_missing",
     "lastError": "IQ binding unavailable"

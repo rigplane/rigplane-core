@@ -378,8 +378,11 @@ Representative strings:
   `Decrease span`, `Increase span`, `Scope span`,
   `Decrease speed`, `Increase speed`, `Scope sweep speed`,
   `Scope hold`, `Dual scope`, `Switch scope receiver`,
-  `Scope mode: {label}`, `Scope settings`, `Toggle fullscreen`,
+  `Scope mode: {label}`, `Scope settings`,
   `Drag to resize filter width`, `Resize filter width`.
+  The corner key's tooltip is already cataloged (`core.spectrum.expandTitle`
+  and `core.spectrum.restoreTitle`, MOR-5789): it only grows the spectrum
+  panel inside the window, so it is named for the panel, never "fullscreen".
 - Toolbar labels: `STEP`, `EDGE`, `SPAN`, `SPEED`, `HOLD`, `DUAL`, `REF`,
   `BRT`, `AVG`, `PEAK`, `BANDS`.
 - Toolbar select options: `Classic`, `Thermal`, `Gray` (color schemes).

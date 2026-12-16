@@ -1,0 +1,72 @@
+{
+  "out_of_range": {
+    "state": "starting",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "frequencyInRange": false,
+    "retuneStatus": null,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "engineDegraded": null,
+    "reasonCode": null,
+    "lastError": null
+  },
+  "retuning": {
+    "state": "starting",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "frequencyInRange": true,
+    "retuneStatus": "retuning",
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "engineDegraded": null,
+    "reasonCode": null,
+    "lastError": null
+  },
+  "timeout": {
+    "state": "starting",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "frequencyInRange": true,
+    "retuneStatus": "timeout",
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "engineDegraded": null,
+    "reasonCode": null,
+    "lastError": null
+  },
+  "provider_failure": {
+    "state": "starting",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "frequencyInRange": true,
+    "retuneStatus": "timeout",
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "engineDegraded": null,
+    "reasonCode": "remote_connection_refused",
+    "lastError": "the SoapyRemote server refused the connection"
+  },
+  "recovery": {
+    "state": "streaming",
+    "device": "driver=fake",
+    "sampleRateHz": 48000,
+    "spanHz": 12000,
+    "txFrozen": false,
+    "frequencyInRange": true,
+    "retuneStatus": null,
+    "overflowCount": 0,
+    "overflowPerMin": 0,
+    "engineDegraded": null,
+    "reasonCode": null,
+    "lastError": null
+  }
+}
