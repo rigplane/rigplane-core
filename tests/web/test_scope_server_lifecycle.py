@@ -101,7 +101,9 @@ async def test_scope_capabilities_match_sources_registered_later(model):
     assert hub.source_ids() == ("radio", "audio_fft", "iq_fft")
     iq_caps = before["scopeSourceCaps"]["iq_fft"]
     assert iq_caps["maxSpanHz"] is None
-    iq_caps["maxSpanHz"] = 24_000
+    iq_caps["maxSpanHz"] = (
+        22_798  # 48 kS/s: half the band minus the LO spike and margin
+    )
     assert before["scopeSourceCaps"] == scope_source_caps(hub)
     assert server._scope_source_capabilities(server._get_profile()) == before
     radio.scope_session.assert_called_once_with()

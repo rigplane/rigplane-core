@@ -47,9 +47,9 @@ from rigplane.scope.levels import (
 from rigplane.scope.models import RenderRequest, View
 from rigplane.scope.stats import EnginePlan, EngineStats
 
-from .types import IqBlock
+from .types import IqBlock, IqSourceFacts
 
-__all__ = ["EngineLine", "IqFftScope", "RenderPlan"]
+__all__ = ["EngineLine", "IqFftScope", "RenderPlan", "effective_dc_blank_hz"]
 
 _log = logging.getLogger(__name__)
 
@@ -67,9 +67,21 @@ _MAX_WINDOW_S = 0.5
 _CANONICAL_BIN_HZ = 125
 _RENDER_FPS = 30
 _ZOOM_ALIAS_FREE = 0.8
-_DC_BLANK_HZ = 1200
+DEFAULT_DC_BLANK_HZ = 1200
 _OVERLOAD_S = 1.0
 _RECOVERY_S = 10.0
+
+
+def effective_dc_blank_hz(facts: IqSourceFacts) -> int:
+    """The DC blank placement and FFT blanking both apply.
+
+    The provider's measured fact when it declares one, else the default.
+    Keeping one resolution stops the renderer from blanking a signal the
+    placement considers clear of DC.
+    """
+    blank = facts.dc_blank_hz
+    return DEFAULT_DC_BLANK_HZ if blank is None else blank
+
 
 # FFT bins blanked around DC (±2) to hide the RTL-SDR LO spike before
 # the max-hold resample can spread it into neighbouring pixels.
@@ -125,6 +137,8 @@ class EngineLine:
     out_of_range: bool = False
     degraded: Literal["cpu"] | None = None
     level_max: int = DEFAULT_PIXEL_MAX
+    capture_center_hz: int = 0
+    captured_at_s: float = 0.0
 
 
 def _next_pow2(value: float) -> int:
@@ -464,6 +478,12 @@ class IqFftScope:
             use. ``False`` keeps the sink fully synchronous — ``feed``
             enqueues and :meth:`process_pending` steps — for
             deterministic tests.
+        dc_blank_hz: Returns the half-width of the DC region replaced by
+            the median before resampling, read at each transform: a
+            provider publishes its measured blank only after it is opened.
+            The wiring returns the provider's effective blank
+            (:func:`effective_dc_blank_hz`) so the render matches the
+            placement's DC clearance.
     """
 
     def __init__(
@@ -475,6 +495,7 @@ class IqFftScope:
         *,
         invert_spectrum: bool = False,
         start_worker: bool = True,
+        dc_blank_hz: Callable[[], int] = lambda: DEFAULT_DC_BLANK_HZ,
     ) -> None:
         self._np = _import_numpy()
 
@@ -484,6 +505,7 @@ class IqFftScope:
         self._pixel_width = int(pixel_width)
         self._invert_spectrum = bool(invert_spectrum)
         self._start_worker = bool(start_worker)
+        self._dc_blank_hz = dc_blank_hz
 
         self._window = _blackman_harris(self._fft_size)
 
@@ -1043,8 +1065,9 @@ class IqFftScope:
         else:
             db = self._fft_db(samples, window)
         bin_hz = rate / size
-        lo = max(0, math.ceil(size / 2 + (dc_offset - _DC_BLANK_HZ) / bin_hz))
-        hi = min(size, math.floor(size / 2 + (dc_offset + _DC_BLANK_HZ) / bin_hz) + 1)
+        blank = self._dc_blank_hz()
+        lo = max(0, math.ceil(size / 2 + (dc_offset - blank) / bin_hz))
+        hi = min(size, math.floor(size / 2 + (dc_offset + blank) / bin_hz) + 1)
         if hi > lo:
             db[lo:hi] = self._np.median(db)
         if self._invert_spectrum:
@@ -1121,6 +1144,8 @@ class IqFftScope:
                                 mapper.map_with_scale(crop),
                                 crop.size,
                                 degraded=self._line_degradation(size, wanted),
+                                capture_center_hz=center,
+                                captured_at_s=newest.timestamp_s,
                             )
                             self._last_canonical = line
                             self._emit(canonical_callback, line)
@@ -1203,6 +1228,8 @@ class IqFftScope:
                         levels,
                         plan.width,
                         degraded=self._line_degradation(size, wanted),
+                        capture_center_hz=center,
+                        captured_at_s=newest.timestamp_s,
                     ),
                 )
         if plans is self._plans and callback is self._render_callback:
