@@ -34,6 +34,7 @@ from ...core.exceptions import (
     ReceiverNotSelectedError,
 )
 from ...core.exceptions import TimeoutError as RigplaneTimeoutError
+from ...core.radio_protocol import TuningSource
 from ...core.state_pipeline_contracts import CommandIntent, CommandSource, FieldPath
 from ...core.types import MemoryProfile
 from ...runtime.controller_authority import ControllerAuthority, ControllerError
@@ -1540,7 +1541,11 @@ class ControlHandler:
         # read-only commands pass through. MOR-1427: a command arriving
         # inside the pacing window is coalesced (last-value-wins) instead
         # of hard-dropped — see _coalesce_command / _flush_coalesced_command.
-        if name.startswith("set_") and name != "set_vfo_freq":
+        if (
+            name.startswith("set_")
+            and name != "set_vfo_freq"
+            and not (name == "set_memory_mode" and "source" in params)
+        ):
             now = self._clock()
             key = self._coalesce_key(name, params)
             if name == "set_memory_mode" and params.get("recall") is True:
@@ -1752,7 +1757,9 @@ class ControlHandler:
             )
             return
 
-        if name == "set_memory_mode" and params.get("recall") is True:
+        if name == "set_memory_mode" and (
+            params.get("recall") is True or "source" in params
+        ):
             queued = asyncio.Event()
             task = asyncio.create_task(
                 self._respond_to_command(cmd_id, name, params, recall_queued=queued)
@@ -1767,7 +1774,7 @@ class ControlHandler:
                     and (exc := response.exception()) is not None
                 ):
                     logger.debug(
-                        "control: failed to send recall response", exc_info=exc
+                        "control: failed to send memory selection response", exc_info=exc
                     )
 
             task.add_done_callback(finish)
@@ -3671,6 +3678,20 @@ class ControlHandler:
     # Memory channels / BSR
     # ------------------------------------------------------------------
 
+    async def _queue_memory_selection(
+        self, command: SetMemoryMode, q: _CommandMetadataQueue, *, confirm: bool
+    ) -> None:
+        if not confirm or q.source != "websocket":
+            q.put(command)
+            return
+        from ..server import _COMMAND_BATCH_STEP_TIMEOUT  # noqa: TID251
+
+        completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        q.put_ordered(command, future=completion)
+        if q.recall_queued is not None:
+            q.recall_queued.set()
+        await asyncio.wait_for(completion, timeout=_COMMAND_BATCH_STEP_TIMEOUT)
+
     async def _enqueue_rc_memory(
         self,
         name: str,
@@ -3680,6 +3701,30 @@ class ControlHandler:
     ) -> dict[str, Any] | None:
         match name:
             case "set_memory_mode":
+                if "source" in params:
+                    if {"channel", "group", "recall"} & params.keys():
+                        raise ValueError(
+                            "source cannot be combined with channel, group or recall"
+                        )
+                    source = params["source"]
+                    match source:
+                        case "vfo":
+                            target = TuningSource.VFO
+                        case "memory":
+                            target = TuningSource.MEMORY
+                        case _:
+                            raise ValueError("source must be 'vfo' or 'memory'")
+                    if (
+                        not isinstance(radio, MemoryCapable)
+                        or not radio.supports_command("select_tuning_source")
+                    ):
+                        raise CommandUnsupportedError(
+                            "this radio does not support VFO/Memory selection"
+                        )
+                    await self._queue_memory_selection(
+                        SetMemoryMode(target), q, confirm=True
+                    )
+                    return {"source": source}
                 recall = params.get("recall", False)
                 if not isinstance(recall, bool):
                     raise ValueError("recall must be a boolean")
@@ -3734,21 +3779,9 @@ class ControlHandler:
                         f"channel must be {memory.first_channel}-"
                         f"{memory.last_channel}, got {channel}"
                     )
-                command = SetMemoryMode(channel, group)
-                if recall and q.source == "websocket":
-                    from ..server import _COMMAND_BATCH_STEP_TIMEOUT  # noqa: TID251
-
-                    completion: asyncio.Future[None] = (
-                        asyncio.get_running_loop().create_future()
-                    )
-                    q.put_ordered(command, future=completion)
-                    if q.recall_queued is not None:
-                        q.recall_queued.set()
-                    await asyncio.wait_for(
-                        completion, timeout=_COMMAND_BATCH_STEP_TIMEOUT
-                    )
-                else:
-                    q.put(command)
+                await self._queue_memory_selection(
+                    SetMemoryMode(channel, group), q, confirm=recall
+                )
                 return {"group": group, "channel": channel}
             case "memory_write":
                 if not isinstance(radio, MemoryCapable):

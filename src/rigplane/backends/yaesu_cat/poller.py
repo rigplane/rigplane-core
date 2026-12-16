@@ -1177,6 +1177,7 @@ class YaesuCatPoller:
             SetIpPlus,
             SetKeySpeed,
             SetManualNotch,
+            SetMemoryMode,
             SetNarrow,
             SetMicGain,
             SetMode,
@@ -1414,6 +1415,9 @@ class YaesuCatPoller:
             # ── APF (Audio Peak Filter) ──
             case SetApf(mode=mode, receiver=rx):
                 await radio.set_audio_peak_filter(mode, receiver=rx)
+
+            case SetMemoryMode(channel=channel, group=group):
+                await radio.set_memory_mode(channel, group)
 
             # ── IC-7610-specific (not applicable) ──
             case SetIpPlus() | SetTwinPeak() | SetDigiSel():

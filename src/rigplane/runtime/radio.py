@@ -62,6 +62,7 @@ from rigplane.audio.route import (
     resolve_lan_audio_stream_request,
 )
 from rigplane.core.civ import is_directed_ptt_reply
+from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.runtime._civ_rx import (
     CivRuntime,
     RawCivExpectation,
@@ -183,6 +184,7 @@ from rigplane.commands import (
     parse_tsql_freq_response,
     parse_utc_offset_response,
     parse_powerstat,
+    set_vfo,
 )
 from rigplane.commands import get_main_sub_tracking as _get_main_sub_tracking_cmd
 from rigplane.commands import get_repeater_tone as _get_repeater_tone_cmd
@@ -207,6 +209,7 @@ from rigplane.core.radio_protocol import (
     ManagedTxSupervisor,
     RadioIdentity,
     RadioIdentityStatus,
+    TuningSource,
 )
 from rigplane.core.radio_transport import control_transport_of
 from rigplane.core.state_pipeline_contracts import FieldPath
@@ -424,6 +427,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
         """Return support derived from this radio's profile and call graph."""
+        if command == "select_tuning_source":
+            commands = self._profile.command_map
+            return (
+                receiver is None
+                and commands is not None
+                and commands.has("set_vfo")
+                and commands.get("set_vfo") == (0x07,)
+                and commands.has("set_memory_mode")
+                and commands.get("set_memory_mode") == (0x08,)
+            )
         supported = supports_callable(
             self._profile, command, transport=control_transport_of(self)
         )
@@ -6409,6 +6422,30 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     # --- Memory Commands ---
 
+    async def select_tuning_source(self, source: TuningSource) -> None:
+        source = TuningSource(source)
+        if not self.supports_command("select_tuning_source"):
+            raise CommandUnsupportedError(
+                "this profile does not support VFO/Memory selection"
+            )
+        self._check_connected()
+        async with memory_slot_operation(self):
+            if source is TuningSource.VFO:
+                command, sub, prefix = self._commands.expect(set_vfo)
+                frame = build_civ_frame(
+                    self._radio_addr, CONTROLLER_ADDR, command, sub=sub, data=prefix
+                )
+            else:
+                frame = self._commands.build_memory_mode_select(to_addr=self._radio_addr)
+            await self._expect_memory_ack(frame, f"{source.name} mode selection")
+
+    async def _expect_memory_ack(self, frame: bytes, operation: str) -> None:
+        answer = parse_ack_nak(await self._send_civ_expect(frame, label=operation))
+        if answer is False:
+            raise CommandRejectedError(f"Radio rejected {operation}")
+        if answer is not True:
+            raise CommandError(f"Expected ACK for {operation}")
+
     async def get_memory_mode(self) -> int:
         """Get currently selected memory channel (1-101).
 
@@ -6439,6 +6476,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         writes no memory contents and sends no transmit-start command; the
         operating frequency and mode become the stored channel's.
         """
+        if isinstance(channel, TuningSource):
+            if group is not None:
+                raise ValueError("group is only valid with a memory channel")
+            await self.select_tuning_source(channel)
+            return
         if group is None:
             if not 1 <= channel <= 101:
                 raise ValueError(f"Channel must be 1-101, got {channel}")
@@ -6470,14 +6512,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         frames.append(self._commands.build_memory_mode_select(to_addr=self._radio_addr))
         async with memory_slot_operation(self):
             for civ in frames:
-                resp = await self._send_civ_expect(civ, label="recall_memory_channel")
-                answer = parse_ack_nak(resp)
-                if answer is False:
-                    raise CommandRejectedError(
-                        f"Radio rejected memory recall {group}/{channel}"
-                    )
-                if answer is not True:
-                    raise CommandError("Expected ACK for memory recall")
+                await self._expect_memory_ack(civ, f"memory recall {group}/{channel}")
 
     async def memory_write(self) -> None:
         """Write current VFO state to selected memory channel."""

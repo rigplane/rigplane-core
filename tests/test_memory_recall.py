@@ -12,14 +12,18 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from _helpers import CIV_HEADER_SIZE, wrap_civ_in_udp
+from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.commands import CONTROLLER_ADDR, _CMD_ACK
 from rigplane.commands._frame import build_civ_frame
 from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandError, CommandRejectedError
+from rigplane.core.radio_protocol import TuningSource
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -27,15 +31,18 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.profiles import get_radio_profile
 from rigplane.radio import IcomRadio
+from rigplane.rig_loader import load_rig
 from rigplane.runtime import radio as radio_module
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.types import CivFrame
 from rigplane.web.radio_poller import RadioPoller, SetMemoryMode
 from rigplane.web.server import WebConfig, WebServer
 from support.command_consumer import run_command_consumer
+from test_ftx1_memory_read import _serial_radio
 from test_memory_commands import TestHandlerMemoryDispatch
 from test_radio import MockTransport
 from test_web_split_writes import _request
+from test_yaesu_cat_transport import FakeStreamReader, FakeStreamWriter
 
 _NAK = 0xFA
 
@@ -92,6 +99,96 @@ async def test_ic705_recall_selects_group_channel_then_memory_mode() -> None:
     assert len(transport.sent_packets) == 3
     for packet, frame in zip(transport.sent_packets, expected, strict=True):
         assert packet.endswith(bytes.fromhex(frame))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "addr"), [("IC-7300", 0x94), ("IC-705", 0xA4), ("IC-7610", 0x98)]
+)
+async def test_icom_switch_uses_bare_selects(model: str, addr: int) -> None:
+    transport = MockTransport()
+    _ack_each(transport, 2, addr)
+    radio = _radio(model, transport)
+    try:
+        await radio.select_tuning_source(TuningSource.MEMORY)
+        await radio.select_tuning_source(TuningSource.VFO)
+    finally:
+        radio._connected = False
+    assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets] == [
+        bytes.fromhex(f"fefe{addr:02x}e008fd"),
+        bytes.fromhex(f"fefe{addr:02x}e007fd"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "token"),
+    [(TuningSource.VFO, b"VM000;"), (TuningSource.MEMORY, b"VM011;")],
+)
+async def test_ftx1_switch_confirms_source(
+    source: TuningSource, token: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    radio, wire = _ftx1_mode_readback(token, monkeypatch)
+    await YaesuCatPoller(radio)._execute_command(SetMemoryMode(source))
+    assert wire.written == [token, b"VM0;"]
+
+
+def _ftx1_mode_readback(
+    reply: bytes, monkeypatch: pytest.MonkeyPatch
+) -> tuple[YaesuCatRadio, FakeStreamWriter]:
+    radio, wire = _serial_radio([])
+    write = wire.write
+
+    def write_with_reply(data: bytes) -> None:
+        write(data)
+        if data == b"VM0;":
+            monkeypatch.setattr(radio._transport, "_reader", FakeStreamReader([reply]))
+
+    monkeypatch.setattr(wire, "write", write_with_reply)
+    return radio, wire
+
+
+@pytest.mark.asyncio
+async def test_ftx1_switch_reports_a_nak() -> None:
+    radio, wire = _serial_radio([b"?;"])
+    with pytest.raises(CommandRejectedError):
+        await radio.select_tuning_source(TuningSource.VFO)
+    assert wire.written == [b"VM000;"]
+
+
+@pytest.mark.asyncio
+async def test_ftx1_switch_refuses_a_different_readback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radio, wire = _ftx1_mode_readback(b"VM010;", monkeypatch)
+    with pytest.raises(CommandError, match="did not confirm"):
+        await radio.select_tuning_source(TuningSource.MEMORY)
+    assert wire.written == [b"VM011;", b"VM0;"]
+
+
+@pytest.mark.asyncio
+async def test_ftx1_recall_selects_channel_then_switches_to_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radio, wire = _ftx1_mode_readback(b"VM011;", monkeypatch)
+    await YaesuCatPoller(radio)._execute_command(SetMemoryMode(25, 0))
+    assert wire.written == [b"MC000025;", b"VM011;", b"VM0;"]
+
+
+@pytest.mark.asyncio
+async def test_ftx1_recall_stops_after_channel_nak() -> None:
+    radio, wire = _serial_radio([b"?;"])
+    with pytest.raises(CommandRejectedError):
+        await YaesuCatPoller(radio)._execute_command(SetMemoryMode(25, 0))
+    assert wire.written == [b"MC000025;"]
+
+
+@pytest.mark.asyncio
+async def test_ft991a_without_directional_profile_data_refuses_switch() -> None:
+    rig = load_rig(Path(__file__).parents[1] / "rigs" / "ft991a.toml")
+    radio = YaesuCatRadio("/dev/null", profile=rig)
+    with pytest.raises(CommandUnsupportedError):
+        await radio.select_tuning_source(TuningSource.VFO)
 
 
 @pytest.mark.asyncio
@@ -422,6 +519,67 @@ async def test_explicit_web_recall_surfaces_memory_mode_nak(
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
+@pytest.mark.parametrize("reply", [_CMD_ACK, _NAK])
+@pytest.mark.parametrize("recall_model", ["IC-7300"])
+async def test_web_tuning_source_switch_reports_radio_outcome(
+    recall_web, protocol: str, reply: int
+) -> None:
+    web, transport, _entries, consumer = recall_web
+    transport.queue_response_on_send(1, _answer(reply, 0x94))
+    request = asyncio.create_task(
+        _request(web, protocol, "set_memory_mode", {"source": "vfo"})
+    )
+    status, result = await _await_request(request, "the tuning source response")
+    if reply == _NAK:
+        with pytest.raises(CommandRejectedError):
+            await consumer
+        assert status == (409 if protocol == "http" else None)
+        assert result["ok"] is False
+        assert result["error"] == "radio_nak"
+    else:
+        await consumer
+        assert status == (200 if protocol == "http" else None)
+        assert result["ok"] is True
+        assert result["result"] == {"source": "vfo"}
+    assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets] == [
+        bytes.fromhex("fefe94e007fd")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+@pytest.mark.parametrize("recall_model", ["X6100"])
+async def test_web_tuning_source_switch_refuses_profile_without_data(
+    recall_web, protocol: str
+) -> None:
+    web, transport, entries, _consumer = recall_web
+    request = asyncio.create_task(
+        _request(web, protocol, "set_memory_mode", {"source": "memory"})
+    )
+    status, result = await _await_request(request, "the unsupported source response")
+    assert status == (409 if protocol == "http" else None)
+    assert result["ok"] is False
+    assert result["error"] == "unsupported_command"
+    assert entries == []
+    assert transport.sent_packets == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [{"source": True}, {"source": "unknown"}, {"source": "vfo", "channel": 4}],
+)
+async def test_tuning_source_rejects_invalid_parameters(params: dict) -> None:
+    handler, queue = TestHandlerMemoryDispatch()._make_handler()
+    with pytest.raises(ValueError, match="source"):
+        await handler._enqueue_command("set_memory_mode", params, source="http")
+    assert queue.drain() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize("recall_model", ["IC-9700"])
 async def test_explicit_web_recall_refuses_band_channel_profile(
     recall_web, protocol: str
@@ -600,8 +758,8 @@ class TestRecallThroughTheControlHandler:
         assert queue.drain() == [SetMemoryMode(0, 3)]
 
     @pytest.mark.asyncio
-    async def test_explicit_ftx1_recall_is_unsupported(self) -> None:
-        handler, queue = self._handler("FTX-1")
+    async def test_explicit_ft991a_recall_is_unsupported(self) -> None:
+        handler, queue = self._handler("FT-991A")
         with pytest.raises(CommandUnsupportedError, match="does not support recall"):
             await handler._enqueue_command(
                 "set_memory_mode", {"channel": 4, "recall": True}

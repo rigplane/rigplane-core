@@ -54,7 +54,7 @@ first_group = 0
 last_group = 0
 first_channel = 1
 last_channel = 99
-recall = false
+recall = true
 
 [capabilities]
 # NOTE: ``notch`` KEEPS the capability tag but intentionally declares NO
@@ -1642,6 +1642,9 @@ get_if_status  = { cat = { read = "IF;", parse = "IF{chan}{freq:09d}{sign}{offse
 # answers ``?;`` to both. MR carries no tone frequency, DCS code or offset.
 get_memory_channel = { cat = { read = "MR{chan};", parse = "MR{chan}{freq:09d}{sign}{offset:04d}{rx}{tx}{mode}{vfo}{tone}00{shift};" } }
 get_memory_tag = { cat = { read = "MT{chan};", parse = "MT{chan}{tag};" } }
+select_memory_channel = { cat = { write = "MC0{chan:05d};" } }
+select_tuning_source_vfo = { cat = { write = "VM000;", read = "VM0;", parse = "VM000;" } }
+select_tuning_source_memory = { cat = { write = "VM011;", read = "VM0;", parse = "VM011;" } }
 
 # ── System ──
 get_powerstat  = { cat = { read = "PS;", parse = "PS{state};" } }
