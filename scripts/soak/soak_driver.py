@@ -101,7 +101,9 @@ _TRANSIENT_DRAIN_TIMEOUT_S = 40.0
 # draining (MOR-3575): settle first — gc once, then resample in small
 # steps until _STABILITY_SETTLE_STABLE_READINGS consecutive resamples
 # show no decrease and no surplus over pre, then validate with a new trio.
-_STABILITY_SETTLE_WINDOW_S = 5.0
+# The window is only a stuck-run bound, shared with the transient-work drain;
+# the calm streak plus a validating trio ends the settle within that bound.
+_STABILITY_SETTLE_WINDOW_S = _TRANSIENT_DRAIN_TIMEOUT_S
 _STABILITY_SETTLE_STEP_S = 0.25
 _STABILITY_SETTLE_STABLE_READINGS = 3
 _DRIVER_TASK_PREFIX = "soak-"
