@@ -274,7 +274,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
     def test_development_and_trend_jobs_use_the_public_heavy_pool(self) -> None:
         workflows = ROOT / ".github" / "workflows"
         for name, job_count in (
-            ("focused.yml", 1),
             ("mutmut-weekly.yml", 1),
             ("soak-nightly.yml", 2),
             ("stryker-nightly.yml", 1),
@@ -291,6 +290,18 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                     job_count,
                 )
                 self.assertIn("  workflow_dispatch:", text)
+
+    def test_focused_checks_run_on_any_build_runner(self) -> None:
+        # Owner 2026-12-16: a developer's test run must not wait for one host, so
+        # focused.yml takes home build runners and the DOKS build scale set.
+        text = (ROOT / ".github" / "workflows" / "focused.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(
+            text.count("    runs-on: [self-hosted, linux, build]\n"), 1
+        )
+        self.assertNotIn("group: rigplane-ci", text)
+        self.assertIn("  workflow_dispatch:", text)
 
     def test_frontend_check_step_sets_the_node_heap_svelte_check_needs(self) -> None:
         quick = QUICK_YML.read_text(encoding="utf-8")
