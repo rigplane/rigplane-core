@@ -340,25 +340,12 @@ class RadioState:
     data2_mod_input: int | None = None
     data3_mod_input: int | None = None
     tx_band_edges: list[TxBandEdge] = field(default_factory=list)
-    # Tuning source + selected memory channel (MOR-5759 A2). ``tuning_source``
-    # carries a TuningSourceState value ("vfo" / "memory") or None when the
-    # source is unknown (never guessed). ``memory_channel`` /
-    # ``memory_channel_name`` are meaningful in memory mode only; None means
-    # unknown or not applicable. These three hold ONLY what the radio itself
-    # reported: the Yaesu CAT poller (IF; P7 + MC0; + MT reads). Icom CI-V
-    # 07/08 are select-only, so Icom backends never publish them.
-    tuning_source: str | None = None
-    memory_channel: int | None = None
-    memory_channel_name: str | None = None
-    # What WE last commanded (MOR-5759 A2), kept strictly separate from the
-    # radio-reported facts above: the source of the last ACKed select/recall
-    # and the channel of the last ACKed recall. Published by the Icom command
-    # path (the radio's own ACK of CI-V 07/08); a front-panel V/M press can
-    # silently invalidate them, and a provider-generation advance (reconnect,
-    # watchdog, power cycle) clears them. ``last_recalled_channel`` is None
-    # after a VFO or bare memory select.
-    last_commanded_source: str | None = None
-    last_recalled_channel: int | None = None
+    # MOR-5759 A2: the VFO/memory tuning leaves (``global.vfo.tuning_source``,
+    # ``memory_channel``, ``memory_channel_name``, ``last_commanded_source``,
+    # ``last_recalled_channel``) are StateStore facts with no attribute here;
+    # their wire defaults live in ``web/runtime_helpers.py``. A field added
+    # above ``scope_controls`` shifts every positional constructor argument
+    # (``tests/test_radio_state.py`` pins that order).
     scope_controls: ScopeControlsState = field(default_factory=ScopeControlsState)
     radio_owned_modes: tuple[RadioOwnedModeState, ...] = field(default=(), kw_only=True)
 
@@ -433,11 +420,6 @@ class RadioState:
             "tx_band_edges": [
                 {"start_hz": e.start_hz, "end_hz": e.end_hz} for e in self.tx_band_edges
             ],
-            "tuning_source": self.tuning_source,
-            "memory_channel": self.memory_channel,
-            "memory_channel_name": self.memory_channel_name,
-            "last_commanded_source": self.last_commanded_source,
-            "last_recalled_channel": self.last_recalled_channel,
             "scope_controls": asdict(self.scope_controls),
             "main": _receiver_to_dict(self.main),
             "sub": _receiver_to_dict(self.sub),

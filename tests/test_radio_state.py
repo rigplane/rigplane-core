@@ -2,11 +2,77 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
+
 from rigplane.radio_state import (
     RadioState,
     ReceiverState,
     VfoSlotState,
     YaesuStateExtension,
+)
+
+# The constructor parameters an SDK user may pass positionally, in the order
+# they had before MOR-5759 A2 (``diagnostics`` takes no argument and
+# ``radio_owned_modes`` is keyword-only). ``test_positional_constructor_order``
+# pins it.
+_POSITIONAL_PARAMETERS = (
+    "main",
+    "sub",
+    "active",
+    "power_on",
+    "ptt",
+    "power_level",
+    "split",
+    "dual_watch",
+    "scanning",
+    "scan_type",
+    "scan_resume_mode",
+    "tuning_step",
+    "overflow",
+    "tuner_status",
+    "rit_freq",
+    "rit_on",
+    "rit_tx",
+    "comp_meter",
+    "vd_meter",
+    "id_meter",
+    "power_meter",
+    "swr_meter",
+    "alc_meter",
+    "cw_pitch",
+    "mic_gain",
+    "key_speed",
+    "notch_filter",
+    "main_sub_tracking",
+    "compressor_on",
+    "compressor_level",
+    "monitor_on",
+    "break_in_delay",
+    "cw_spot",
+    "break_in",
+    "dial_lock",
+    "drive_gain",
+    "monitor_gain",
+    "vfo_select",
+    "yaesu",
+    "vox_on",
+    "vox_gain",
+    "anti_vox_gain",
+    "vox_delay",
+    "ssb_tx_bandwidth",
+    "ref_adjust",
+    "dash_ratio",
+    "nb_depth",
+    "nb_width",
+    "tx_antenna",
+    "rx_antenna_1",
+    "rx_antenna_2",
+    "data_off_mod_input",
+    "data1_mod_input",
+    "data2_mod_input",
+    "data3_mod_input",
+    "tx_band_edges",
+    "scope_controls",
 )
 
 # ---------------------------------------------------------------------------
@@ -206,13 +272,6 @@ def test_to_dict_structure() -> None:
         "data2_mod_input",
         "data3_mod_input",
         "tx_band_edges",
-        # MOR-5759 A2: VFO/memory tuning source + selected memory channel
-        # (radio-reported only), plus what we last commanded.
-        "tuning_source",
-        "memory_channel",
-        "memory_channel_name",
-        "last_commanded_source",
-        "last_recalled_channel",
         "scope_controls",
         "radio_owned_modes",
         "main",
@@ -348,6 +407,25 @@ def test_to_dict_is_json_serialisable() -> None:
     reloaded = json.loads(payload)
     assert reloaded["main"]["freq"] == 14_074_000
     assert reloaded["main"]["nb"] is True
+
+
+def test_positional_constructor_order() -> None:
+    """A positional ``scope_controls`` argument still lands in ``scope_controls``.
+
+    An SDK user building a ``RadioState`` argument by argument binds by
+    position, so one field inserted anywhere above ``scope_controls`` moves
+    the value meant for it into the new field and nothing raises. MOR-5759 A2
+    put five fields there; they are store facts now, and a new field is
+    appended to ``_POSITIONAL_PARAMETERS`` or declared ``kw_only=True``.
+    """
+    parameters = [f.name for f in fields(RadioState) if f.init and not f.kw_only]
+    assert parameters == list(_POSITIONAL_PARAMETERS)
+
+    # One distinct value per position, the way a positional caller passes them.
+    values = [object() for _ in parameters]
+    state = RadioState(*values)  # type: ignore[arg-type]
+    for name, value in zip(parameters, values, strict=True):
+        assert getattr(state, name) is value
 
 
 # --- Transceiver status family (#136) ---
