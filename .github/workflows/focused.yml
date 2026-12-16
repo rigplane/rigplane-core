@@ -37,9 +37,9 @@ concurrency:
 
 jobs:
   focused:
-    runs-on:
-      group: rigplane-ci
-      labels: [self-hosted, linux, arm64, heavy]
+    # Any home build runner, with DOKS core-build as overflow (owner 2026-12-16: a test run must not
+    # wait for one busy host). The arm64 heavy slot this used to require is a single runner.
+    runs-on: [self-hosted, linux, build]
     timeout-minutes: 15
     steps:
       - name: Check out trusted workflow controls
