@@ -1225,9 +1225,7 @@ def _field_value(snapshot: StateSnapshot, path: FieldPath) -> object:
     A radio-reported field no producer publishes is ABSENT from the store —
     that absence is the honest unknown this asserts.
     """
-    return next(
-        (field.value for field in snapshot.fields if field.path == path), None
-    )
+    return next((field.value for field in snapshot.fields if field.path == path), None)
 
 
 def _receiver_count(radio: IcomRadio) -> int:
