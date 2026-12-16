@@ -121,7 +121,7 @@ async def test_missing_memory_tag_is_not_a_transport_error() -> None:
 
 def test_the_shipped_profile_declares_a_numbered_channel_list() -> None:
     profile = get_radio_profile("FTX-1")
-    assert profile.memory == MemoryProfile("channel", 0, 0, 1, 99)
+    assert profile.memory == MemoryProfile("channel", 0, 0, 1, 99, recall=True)
     assert "memory_read" in profile.capabilities
     assert isinstance(_radio({}), MemoryReadCapable)
 
@@ -245,7 +245,7 @@ async def test_the_memories_endpoint_lists_an_ftx1(
     status, body = await _get(radio, "/api/v1/memories?group=0&start=25&count=2")
     assert status == 200
     assert body["addressing"] == "channel"
-    assert body["recall"] is False
+    assert body["recall"] is True
     entry, empty = body["entries"]
     assert (entry["mode"], entry["dataMode"]) == (mode_name, data_mode)
     assert (entry["name"], entry["frequencyHz"], entry["toneMode"]) == (
