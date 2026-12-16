@@ -324,7 +324,9 @@ async def test_hidden_diagnostics_carry_the_evidence(virtual_clock) -> None:
     assert diagnostics == ScopeHiddenDiagnostics(
         scope_on=True,
         output_on=True,
-        seconds_since_frame=3,
+        # A difference of two float clock readings: 3 only up to rounding, and
+        # which way it rounds depends on where the clock started.
+        seconds_since_frame=pytest.approx(3),
         last_frames_all_zero=True,
     )
 
