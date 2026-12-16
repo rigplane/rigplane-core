@@ -3165,9 +3165,8 @@ class TestStartupBusyHoldOrdering:
         try:
             await await_until(condition, timeout=self.STARTUP_TIMEOUT)
         except AssertionError as exc:
-            elapsed = (
-                time.monotonic() - started
-            )  # real-time: measure startup wait duration
+            now = time.monotonic()  # real-time: measure startup wait duration
+            elapsed = now - started
             instances = _BusyHoldWebServer.instances
             events = repr(instances[-1].events) if instances else "no server created"
             radio_state = (
