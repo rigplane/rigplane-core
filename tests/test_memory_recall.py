@@ -1563,13 +1563,24 @@ async def _finish(task: asyncio.Task[_T], clock: VirtualClock, description: str)
     )
 
 
+def _wire(envelope: StateUpdateEnvelope) -> dict[str, object]:
+    """A validated envelope back in its wire shape: absent fields stay absent.
+
+    ``model_dump`` gives every optional envelope field its ``None`` default,
+    and ``apply_delta`` reads the fields the wire leaves out, not null ones.
+    """
+    return {
+        key: value for key, value in envelope.model_dump().items() if value is not None
+    }
+
+
 def _client_view(
     envelopes: Iterable[StateUpdateEnvelope], start: Mapping[str, object] | None = None
 ) -> dict[str, object]:
     """What a client holds after applying the validated envelopes in order."""
     view: dict[str, object] = {} if start is None else dict(start)
     for envelope in envelopes:
-        view = apply_delta(view, envelope.model_dump())
+        view = apply_delta(view, _wire(envelope))
     return view
 
 
@@ -1969,27 +1980,35 @@ async def recall_web_live(
     virtual_clock.scope_to(monkeypatch, server_module)
     monkeypatch.setattr(server_module, "asyncio", asyncio)
     monkeypatch.setattr(RadioPoller, "start", _parked_radio_poller)
-    await _finish(asyncio.create_task(web.start()), virtual_clock, "the web startup")
-
-    executed = asyncio.Event()
-    consumer = asyncio.create_task(
-        run_command_consumer(
-            web.command_queue,
-            web._radio_poller._execute_queued_entry,
-            entries=[],
-            count=None,
-            suppress=(CommandRejectedError,),
-            executed=executed,
-        )
-    )
+    # A failed step from here on still releases the radio and, once the
+    # startup completed, the server.
+    started = False
+    consumer: asyncio.Task[None] | None = None
     try:
+        await _finish(
+            asyncio.create_task(web.start()), virtual_clock, "the web startup"
+        )
+        started = True
+        executed = asyncio.Event()
+        consumer = asyncio.create_task(
+            run_command_consumer(
+                web.command_queue,
+                web._radio_poller._execute_queued_entry,
+                entries=[],
+                count=None,
+                suppress=(CommandRejectedError,),
+                executed=executed,
+            )
+        )
         yield web, transport, [], executed
     finally:
-        consumer.cancel()
-        await asyncio.gather(consumer, return_exceptions=True)
-        await _finish(
-            asyncio.create_task(web.stop()), virtual_clock, "the web shutdown"
-        )
+        if consumer is not None:
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+        if started:
+            await _finish(
+                asyncio.create_task(web.stop()), virtual_clock, "the web shutdown"
+            )
         radio._connected = False
         await radio._force_cleanup_civ()
 
