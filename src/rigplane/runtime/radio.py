@@ -6488,7 +6488,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             )
             for observation in (source_observation, channel_observation)
         )
-        self._state_store.apply_batch(observations)
+        changeset = self._state_store.apply_batch(observations)
+        self._civ_runtime._notify_state_store_changed(changeset)
 
     async def _expect_memory_ack(self, frame: bytes, operation: str) -> CivFrame:
         resp = await self._send_civ_expect(frame, label=operation)
