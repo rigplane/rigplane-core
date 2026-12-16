@@ -52,7 +52,11 @@ from ...profiles import (
     resolve_radio_profile,
 )
 from ...profiles.control_domain import encode_legacy_control, validate_control_raw_value
-from ...runtime._poller_types import POSITIVE_TX_ADMISSION_REJECTED, SetNarrow
+from ...runtime._poller_types import (
+    POSITIVE_TX_ADMISSION_REJECTED,
+    SetNarrow,
+    TuningWriteOutcome,
+)
 from ...runtime._dual_rx_runtime import require_receiver_for_profile
 from ...runtime.tx_interlock import (
     RfState,
@@ -333,12 +337,14 @@ class _ControlCommandExecutor:
     handler: "ControlHandler"
     wait_for_completion: bool = True
     recall_queued: asyncio.Event | None = None
+    tuning_timeout: float | None = None
 
     async def execute(self, intent: CommandIntent) -> CommandExecutionResult:
         return await self.handler._execute_intent(  # noqa: SLF001
             intent,
             wait_for_completion=self.wait_for_completion,
             recall_queued=self.recall_queued,
+            tuning_timeout=self.tuning_timeout,
         )
 
 
@@ -350,8 +356,19 @@ class _CommandMetadataQueue:
     session_id: str | None
     command_service: CommandService
     recall_queued: asyncio.Event | None = None
+    tuning_reply: asyncio.Future[TuningWriteOutcome | None] | None = None
 
     def put(self, command: Any) -> None:
+        if isinstance(command, SetFreq) and self.tuning_reply is not None:
+            self.queue.put(
+                command,
+                future=self.tuning_reply,
+                command_id=self.command_id,
+                source=self.source,
+                session_id=self.session_id,
+                command_service=self.command_service,
+            )
+            return
         try:
             self.queue.put(
                 command,
@@ -1535,6 +1552,16 @@ class ControlHandler:
                 await self._send_command_failure(cmd_id, name, exc)
                 return
 
+        if name == "set_freq" and isinstance(
+            getattr(self._server, "command_queue", None), CommandQueue
+        ):
+            from ..server import _COMMAND_BATCH_STEP_TIMEOUT  # noqa: TID251
+
+            await self._dispatch_command(
+                cmd_id, name, params, tuning_timeout=_COMMAND_BATCH_STEP_TIMEOUT
+            )
+            return
+
         # ── Server-side rate limiting (per client, per command) ──
         # Only pace SET commands (continuous slider/knob drag). GET and
         # read-only commands pass through. MOR-1427: a command arriving
@@ -1721,7 +1748,12 @@ class ControlHandler:
         self._cmd_pending.clear()
 
     async def _dispatch_command(
-        self, cmd_id: Any, name: str, params: dict[str, Any]
+        self,
+        cmd_id: Any,
+        name: str,
+        params: dict[str, Any],
+        *,
+        tuning_timeout: float | None = None,
     ) -> None:
         """Validate, enqueue, and ACK a single command.
 
@@ -1752,10 +1784,18 @@ class ControlHandler:
             )
             return
 
-        if name == "set_memory_mode" and params.get("recall") is True:
+        if tuning_timeout is not None or (
+            name == "set_memory_mode" and params.get("recall") is True
+        ):
             queued = asyncio.Event()
             task = asyncio.create_task(
-                self._respond_to_command(cmd_id, name, params, recall_queued=queued)
+                self._respond_to_command(
+                    cmd_id,
+                    name,
+                    params,
+                    recall_queued=queued,
+                    tuning_timeout=tuning_timeout,
+                )
             )
             self._recall_response_tasks.add(task)
 
@@ -1767,7 +1807,7 @@ class ControlHandler:
                     and (exc := response.exception()) is not None
                 ):
                     logger.debug(
-                        "control: failed to send recall response", exc_info=exc
+                        "control: failed to send queued command response", exc_info=exc
                     )
 
             task.add_done_callback(finish)
@@ -1782,6 +1822,7 @@ class ControlHandler:
         params: dict[str, Any],
         *,
         recall_queued: asyncio.Event | None = None,
+        tuning_timeout: float | None = None,
     ) -> None:
         try:
             result = await self._enqueue_command(
@@ -1790,6 +1831,7 @@ class ControlHandler:
                 command_id=str(cmd_id),
                 source="websocket",
                 recall_queued=recall_queued,
+                tuning_timeout=tuning_timeout,
             )
         except Exception as exc:
             await self._send_command_failure(cmd_id, name, exc)
@@ -1982,6 +2024,7 @@ class ControlHandler:
         command_id: str | None = None,
         source: CommandSource = "websocket",
         recall_queued: asyncio.Event | None = None,
+        tuning_timeout: float | None = None,
     ) -> dict[str, Any]:
         tx_owner = self._validate_controller_command(name, params)
         if name in self._MANAGED_PTT_COMMANDS:
@@ -2039,6 +2082,7 @@ class ControlHandler:
                 source=source,
                 command_id=command_id,
                 session_id=self._session_id if source == "websocket" else None,
+                timeout=2.0 if tuning_timeout is None else tuning_timeout,
                 power_native_unit=power_native_unit,
                 power_max_watts=power_max_watts,
                 power_min_watts=power_min_watts,
@@ -2047,8 +2091,10 @@ class ControlHandler:
         executor = None
         if descriptor is not None and descriptor.queue_policy == "coalesced":
             executor = _ControlCommandExecutor(self, wait_for_completion=False)
-        elif recall_queued is not None:
-            executor = _ControlCommandExecutor(self, recall_queued=recall_queued)
+        elif recall_queued is not None or tuning_timeout is not None:
+            executor = _ControlCommandExecutor(
+                self, recall_queued=recall_queued, tuning_timeout=tuning_timeout
+            )
         result = await self._command_service.execute(intent, executor=executor)
         return dict(result.executor_result.details or {})
 
@@ -2166,6 +2212,7 @@ class ControlHandler:
         *,
         wait_for_completion: bool = True,
         recall_queued: asyncio.Event | None = None,
+        tuning_timeout: float | None = None,
     ) -> CommandExecutionResult:
         # A websocket intent is built only by ``_enqueue_command``, which ran
         # the owner check as the issuing socket; this executor may be a fresh
@@ -2298,6 +2345,11 @@ class ControlHandler:
         params = dict(intent.params)
         params.pop("_control_server", None)
         params.pop(_TX_OWNER_PARAM, None)
+        tuning_reply: asyncio.Future[TuningWriteOutcome | None] | None = (
+            None
+            if tuning_timeout is None
+            else asyncio.get_running_loop().create_future()
+        )
         result = await self._enqueue_legacy_command(
             intent.name,
             params,
@@ -2305,7 +2357,16 @@ class ControlHandler:
             source=intent.source,
             command_service=self._command_service,
             recall_queued=recall_queued,
+            tuning_reply=tuning_reply,
         )
+        if tuning_reply is not None:
+            if recall_queued is not None:
+                recall_queued.set()
+            outcome = await asyncio.wait_for(tuning_reply, timeout=tuning_timeout)
+            if outcome is TuningWriteOutcome.SUPERSEDED:
+                return CommandExecutionResult(
+                    details={"superseded": True}, superseded=True
+                )
         details = _with_admitted_level(intent, result)
         if intent.name == "set_filter_width":
             receiver = int(params.get("receiver", 0))
@@ -2327,6 +2388,7 @@ class ControlHandler:
         source: CommandSource,
         command_service: CommandService,
         recall_queued: asyncio.Event | None = None,
+        tuning_reply: asyncio.Future[TuningWriteOutcome | None] | None = None,
     ) -> dict[str, Any]:
         """Build a Command dataclass, enqueue it, and return the ack result.
 
@@ -2358,6 +2420,7 @@ class ControlHandler:
             else str(params["session_id"]),
             command_service=command_service,
             recall_queued=recall_queued,
+            tuning_reply=tuning_reply,
         )
 
         # Dispatch to group handlers

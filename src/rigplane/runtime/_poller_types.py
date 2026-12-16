@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Literal, TypeAlias
 
 from rigplane.core.command_dispatch import DispatchRadio, prepare_command_intent
@@ -171,6 +172,10 @@ __all__ = [
 class SetFreq:
     freq: int
     receiver: int = 0
+
+
+class TuningWriteOutcome(Enum):
+    SUPERSEDED = "superseded"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1293,9 +1298,9 @@ async def execute_command_queue_entry(
 
 @dataclass(slots=True)
 class _CommandQueueSegment:
-    kind: Literal["coalesced", "ordered"]
+    kind: Literal["coalesced", "ordered", "tuning"]
     ptt: list[CommandQueueEntry] = field(default_factory=list)
-    dedup: dict[type | tuple[str, FieldPath | None], CommandQueueEntry] = field(
+    dedup: dict[int | type | tuple[str, FieldPath | None], CommandQueueEntry] = field(
         default_factory=dict,
     )
     ordered: list[CommandQueueEntry] = field(default_factory=list)
@@ -1415,6 +1420,7 @@ class CommandQueue:
         self,
         cmd: Command | None,
         *,
+        future: asyncio.Future[TuningWriteOutcome | None] | None = None,
         command_id: str | None = None,
         source: CommandSource | None = None,
         session_id: str | None = None,
@@ -1426,6 +1432,7 @@ class CommandQueue:
         controller_ticket = self._controller_ticket(cmd)
         entry = CommandQueueEntry(
             cmd,
+            future=future,
             command_id=command_id,
             source=source,
             session_id=session_id,
@@ -1435,15 +1442,30 @@ class CommandQueue:
             connection_generation=connection_generation,
             controller_ticket=controller_ticket,
         )
-        segment = self._coalesced_tail()
-        if isinstance(cmd, (PttOn, PttOff)):
-            segment.ptt.append(entry)
+        if isinstance(cmd, SetFreq):
+            # A tuning segment ends at a command that can change the target.
+            if not self._segments or self._segments[-1].kind != "tuning":
+                self._segments.append(_CommandQueueSegment(kind="tuning"))
+            segment = self._segments[-1]
+            previous = segment.dedup.pop(cmd.receiver, None)
+            segment.dedup[cmd.receiver] = entry
+            if previous is not None and (reply := previous.future) is not None:
+                if not reply.done():
+                    reply.set_result(TuningWriteOutcome.SUPERSEDED)
+        elif isinstance(cmd, (PttOn, PttOff)):
+            ptt_segment: _CommandQueueSegment | None = None
+            for pending in reversed(self._segments):
+                if pending.kind == "ordered":
+                    break
+                ptt_segment = pending
+            (ptt_segment or self._coalesced_tail()).ptt.append(entry)
         else:
             key = (
                 (cmd.name, cmd.target) if isinstance(cmd, CommandIntent) else type(cmd)
             )
-            segment.dedup[key] = entry
+            self._coalesced_tail().dedup[key] = entry
         self._notify.set()
+        self._watch_pending_reply(entry)
 
     def put_ordered(
         self,
@@ -1477,6 +1499,11 @@ class CommandQueue:
         )
         self._segments.append(_CommandQueueSegment.ordered_entry(entry))
         self._notify.set()
+        self._watch_pending_reply(entry)
+        return entry
+
+    def _watch_pending_reply(self, entry: CommandQueueEntry) -> None:
+        future = entry.future
         if future is not None:
 
             def remove_cancelled(reply: asyncio.Future[Any]) -> None:
@@ -1485,7 +1512,6 @@ class CommandQueue:
                     self.remove_pending(entry)
 
             future.add_done_callback(remove_cancelled)
-        return entry
 
     @property
     def pending_count(self) -> int:

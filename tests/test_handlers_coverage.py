@@ -51,6 +51,7 @@ from rigplane.web.protocol import (
     encode_json,
 )
 from rigplane.web.radio_poller import (
+    CommandQueue,
     QuickDwTrigger,
     QuickSplitTrigger,
     ResetFilterWidth,
@@ -2361,36 +2362,53 @@ async def test_handle_command_response_paths() -> None:
     assert msg["ok"] is False and msg["error"] == "command_failed"
 
 
-async def test_websocket_set_freq_enters_command_service_and_preserves_queue() -> None:
+async def test_websocket_tuning_burst_settles_each_response() -> None:
     ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
-    queue = _QueueRecorder()
+    queue = CommandQueue()
     handler = _control_handler(
         ws=ws,
         radio=SimpleNamespace(connected=True),
         server=SimpleNamespace(command_queue=queue),
     )
 
-    await handler._handle_command(
-        {
-            "id": "ws-set-freq",
-            "name": "set_freq",
-            "params": {"freq": 14_074_000, "receiver": 0},
-        }
-    )
+    for cmd_id, freq in (("first", 14_074_000), ("latest", 14_075_000)):
+        await handler._handle_command(
+            {
+                "id": cmd_id,
+                "name": "set_freq",
+                "params": {"freq": freq, "receiver": 0},
+            }
+        )
+    entry = queue.take_entry()
+    assert entry is not None and entry.future is not None
+    assert entry.command == SetFreq(14_075_000)
+    assert queue.take_entry() is None
+    entry.future.set_result(None)
+    await asyncio.gather(*handler._recall_response_tasks)
 
-    msg = decode_json(ws.send_text.await_args_list[-1].args[0])
-    assert msg["ok"] is True
-    assert msg["result"] == {"freq": 14_074_000, "receiver": 0}
-    assert isinstance(queue.items[-1], SetFreq)
+    replies = {
+        msg["id"]: msg
+        for call in ws.send_text.await_args_list
+        if (msg := decode_json(call.args[0]))["type"] == "response"
+    }
+    assert replies["first"]["ok"] is True
+    assert replies["first"]["result"] == {"superseded": True}
+    assert replies["latest"]["ok"] is True
+    assert replies["latest"]["result"] == {"freq": 14_075_000, "receiver": 0}
     events = handler._command_service.lifecycle_events()  # noqa: SLF001
-    assert [event.state for event in events[:4]] == [
+    assert [event.state for event in events if event.command_id == "first"] == [
+        "accepted",
+        "queued",
+        "sent",
+        "superseded",
+    ]
+    assert [event.state for event in events if event.command_id == "latest"] == [
         "accepted",
         "queued",
         "sent",
         "acknowledged",
     ]
-    assert events[0].command_id == "ws-set-freq"
-    assert events[0].source == "websocket"
+    assert all(event.source == "websocket" for event in events)
 
 
 async def test_ws_radio_connect_messages_are_unknown_types() -> None:

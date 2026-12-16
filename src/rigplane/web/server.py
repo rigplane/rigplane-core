@@ -6788,26 +6788,19 @@ class WebServer:
         try:
             if (
                 raw_name in ControlHandler._READ_ONLY_HANDLERS  # noqa: SLF001
-                or raw_name == "set_vfo_freq"
+                or raw_name in ("set_freq", "set_vfo_freq")
             ):
-                # Queue-bypass commands (get_*, send_cw_text, ...) execute
-                # inline through _enqueue_command and already report their
-                # outcome; the batch rejects them, so they keep this path.
-                # set_vfo_freq already awaits its own completion (write plus
-                # readback under the bound connection generation) inside
-                # _enqueue_command, so it keeps this path too — the batch
-                # proxy collector cannot supply capture_connection_generation.
-                # It is the only such command: managed PTT awaits submission
-                # but refuses non-websocket sources, and every other queued
-                # command completes on the poller-settled ordered future.
                 params = _consume_normalized_level_unit(raw_name, raw_params)
                 result = await self._control_handler_for()._enqueue_command(  # noqa: SLF001
                     raw_name,
                     params,
                     command_id=None
-                    if payload.get("id") is None
+                    if raw_name == "set_freq" or payload.get("id") is None
                     else str(payload["id"]),
                     source="http",
+                    tuning_timeout=(
+                        _COMMAND_BATCH_STEP_TIMEOUT if raw_name == "set_freq" else None
+                    ),
                 )
             else:
                 # Every other command runs the batch step path — prepare,

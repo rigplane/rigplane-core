@@ -107,6 +107,7 @@ class CommandExecutionResult:
 
     observations: tuple[Observation, ...] = ()
     details: Mapping[str, Any] | None = None
+    superseded: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "observations", tuple(self.observations))
@@ -264,19 +265,24 @@ class CommandService:
             )
             raise CommandExecutionInvalidatedError(message)
 
-        self.emit_lifecycle(intent, "acknowledged", details=executor_result.details)
         changes: list[ChangeSet] = []
-        for observation in executor_result.observations:
-            changes.append(
-                self.apply_observation(
-                    replace(
-                        observation,
-                        provider_generation=provider_generation,
+        if executor_result.superseded:
+            self.expire_command(
+                intent.id, source=intent.source, session_id=_session_id(intent)
+            )
+            self.emit_lifecycle(intent, "superseded", details=executor_result.details)
+        else:
+            self.emit_lifecycle(intent, "acknowledged", details=executor_result.details)
+            for observation in executor_result.observations:
+                changes.append(
+                    self.apply_observation(
+                        replace(
+                            observation,
+                            provider_generation=provider_generation,
+                        )
                     )
                 )
-            )
-
-        self._request_write_confirmation(intent, executor_result)
+            self._request_write_confirmation(intent, executor_result)
 
         return CommandServiceResult(
             lifecycle_events=tuple(self._events[start:]),
