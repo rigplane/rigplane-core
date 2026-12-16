@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import re
 import struct
 import sys
@@ -490,7 +491,7 @@ async def _wait_ptt(sim: MockIcomRadio, expected: bool, deadline_s: float) -> fl
     except AssertionError:
         raise AssertionError(
             f"simulator PTT stayed {not expected} for {deadline_s:.1f}s; "
-            f"transitions={sim.ptt_transitions}"
+            f"transitions={sim.ptt_transitions}; writes={sim.ptt_set_writes}"
         ) from None
     return time.monotonic() - started
 
@@ -885,7 +886,11 @@ _AUDIO_SETTLE_S = 0.5
 
 
 @pytest.mark.parametrize("lane", _MULTI_SESSION_LANES)
-async def test_multi_session_tx_lanes(lane: str, tmp_path: Path) -> None:
+async def test_multi_session_tx_lanes(
+    lane: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # MOR-5212: a release that misses its budget must show its attempts.
+    caplog.set_level(logging.INFO, logger="rigplane.runtime")
     stack = await _stand_up_stack(
         tmp_path, loss="hold", tot_seconds=_LINK_FAULT_TOT_S, unsolicited=False
     )
