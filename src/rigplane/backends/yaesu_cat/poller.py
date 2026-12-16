@@ -731,13 +731,12 @@ class YaesuCatPoller:
         connect: a wrong radio is ``refused``, silence is ``silent`` and an
         answered ID is ``answered``. A bare transport reopen probes nothing;
         there the link's silence evidence (the reason the reconnect runs)
-        stands in, and a link with no verdict reports ``None``.
+        outranks the stale connect-time identity, and a link with no
+        verdict reports ``None``.
         """
         identity = getattr(self._radio, "connection_identity", None)
         status = getattr(identity, "status", None)
         value = getattr(status, "value", status)
-        if value in ("verified", "unverified"):
-            return "answered"
         if value == "identity_mismatch":
             return "refused"
         if value in ("no_response", "checking"):
@@ -745,6 +744,8 @@ class YaesuCatPoller:
         transport = getattr(self._radio, "_transport", None)
         if getattr(transport, "no_reply", None) is True:
             return "silent"
+        if value in ("verified", "unverified"):
+            return "answered"
         return None
 
     def _record_reconnect_attempt(

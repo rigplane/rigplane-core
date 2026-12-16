@@ -124,6 +124,27 @@ async def test_poller_records_refused_probe_on_identity_mismatch() -> None:
 
 
 @pytest.mark.asyncio
+async def test_poller_silence_outranks_stale_verified_identity() -> None:
+    # A mid-session drop keeps the connect-time verified identity; the
+    # attempt must still record the link's current silence (MOR-5664).
+    radio, poller = _poller()
+    transport = radio._transport  # noqa: SLF001
+    transport._maybe_reconnect_needed = lambda: True  # noqa: SLF001
+    transport.reconnect = AsyncMock()  # noqa: SLF001
+    transport._link_health.no_reply = True  # noqa: SLF001
+    transport._last_reconnect = 0  # noqa: SLF001
+    radio._connection_identity = RadioIdentity(  # noqa: SLF001
+        status=RadioIdentityStatus.VERIFIED,
+        expected_model="ftx1",
+    )
+    await poller._try_reconnect()  # noqa: SLF001
+    latest = poller._reconnect_attempt_log.latest  # noqa: SLF001
+    assert latest is not None
+    assert latest.open_result == "opened"
+    assert latest.probe == "silent"
+
+
+@pytest.mark.asyncio
 async def test_poller_log_survives_poller_recreation() -> None:
     radio, poller = _poller()
     second = YaesuCatPoller(radio)
