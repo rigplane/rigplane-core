@@ -641,6 +641,11 @@ class _SideEffectingYaesuRadio:
         self.radio_state.cw_spot = value
         return value
 
+    async def read_tuning_state(self) -> TuningStateReading:
+        # MOR-5759 A2: pure read, VFO mode — no channel facts, no legacy-state
+        # write (the pre-seeded legacy fields prove no mutation).
+        return TuningStateReading("vfo", None, None)
+
     async def read_sql_type(self, receiver: int = 0) -> int:
         # CAT ``CT`` P2 code 1 = "TONE" (ENC ON / DEC OFF). Pure read: the
         # derived neutral booleans must come from the observation pipeline, not
@@ -1364,7 +1369,8 @@ async def test_drain_meters_ride_the_slow_lane_and_not_the_tx_meter_lane() -> No
 
     slow = await adapter.poll_slow_controls()
 
-    assert [str(item.path) for item in slow][-2:] == [
+    # The MOR-5759 A2 tuning-state triple (global.vfo.*) tails the lane.
+    assert [str(item.path) for item in slow][-5:-3] == [
         "global.meters.vd",
         "global.meters.id",
     ]
@@ -2636,6 +2642,11 @@ async def test_happy_path_slow_poll_unchanged_when_all_reads_succeed() -> None:
         ("global.slow_state.cw_spot", True),
         ("global.meters.vd", 13.8),
         ("global.meters.id", 0.0),
+        # Tuning source + memory channel (MOR-5759 A2): one ``read_tuning_state``
+        # triple (IF; P7 / MC0; / MT) per cycle; VFO mode carries no channel.
+        ("global.vfo.tuning_source", "vfo"),
+        ("global.vfo.memory_channel", None),
+        ("global.vfo.memory_channel_name", None),
     ]
 
 

@@ -1837,9 +1837,10 @@ def test_ftx1_acquisition_contract() -> None:
     # MOR-3677: +2 filter_width_radio_default (MAIN, SUB), each with a field
     # policy that mirrors the filter_width one.
     # MOR-4795: add MAIN's squelch-open observation and its fast RX policy.
-    # MOR-5759 A2: +3 global.vfo tuning-state fields (one slow-lane read).
+    # MOR-5759 A2: +3 global.vfo tuning-state fields (one slow-lane read),
+    # each with a 1.0s/2.0s field policy mirroring the drain-meter pair.
     assert len(acquisition.capabilities) == 81
-    assert len(acquisition.field_policies) == 73
+    assert len(acquisition.field_policies) == 76
     assert acquisition.default_policy.cadence_seconds == 2.0
     assert acquisition.default_policy.freshness_ttl_seconds == 8.0
 

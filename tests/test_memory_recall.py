@@ -1148,7 +1148,7 @@ async def test_ftx1_tag_is_re_read_only_when_the_channel_changes() -> None:
     await radio.read_tuning_state()
     assert _mt_query_count(radio) == 1
 
-    answers["MC0;"] = "MC00007"
+    answers["MC0;"] = "MC000007"
     reading = await radio.read_tuning_state()
 
     assert reading.memory_channel == 7
@@ -1264,7 +1264,9 @@ async def test_ic705_recall_remembers_the_commanded_channel() -> None:
 @pytest.mark.asyncio
 async def test_icom_vfo_select_clears_the_memory_claim() -> None:
     transport = MockTransport()
-    _ack_each(transport, 4)
+    # IC-7300 (CI-V addr 0x94, channel addressing): the recall sends the
+    # channel set + the bare 08 mode select, the VFO select one more 07.
+    _ack_each(transport, 3, 0x94)
     radio = _radio("IC-7300", transport)
     try:
         await radio.set_memory_mode(5, group=0)

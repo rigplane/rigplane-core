@@ -356,6 +356,21 @@ freshness_ttl_seconds = 2.0
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 
+# MOR-5759 A2: the tuning-state triple rides the same 1.0s slow-control
+# group as the drain meters above (one ``read_tuning_state`` per cycle), so
+# it carries the same cadence/TTL pair.
+[state_acquisition.field_policies."global.vfo.tuning_source"]
+cadence_seconds = 1.0
+freshness_ttl_seconds = 2.0
+
+[state_acquisition.field_policies."global.vfo.memory_channel"]
+cadence_seconds = 1.0
+freshness_ttl_seconds = 2.0
+
+[state_acquisition.field_policies."global.vfo.memory_channel_name"]
+cadence_seconds = 1.0
+freshness_ttl_seconds = 2.0
+
 # CAT RI has a fixed selector. MAIN in single receive is the verified route.
 [state_acquisition.field_policies."receiver.main.operator_toggles.dcd"]
 reason = "LIVE audio needs a timely squelch-open reading in receive. Omit it in TX to preserve the CAT poll budget (MOR-4795)"
