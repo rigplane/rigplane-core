@@ -264,7 +264,18 @@ class RigctldClientObservationAdapter:
         self.clock = clock
 
     async def read_freq_mode_controls(self) -> tuple[Observation, ...]:
-        observations = [await self.read_freq(), *(await self.read_mode())]
+        scheduler = getattr(self.radio, "_acquisition_scheduler", None)
+        observations: list[Observation] = []
+        for path, read in ((_FREQ, self.read_freq), (_MODE, self.read_mode)):
+            if isinstance(
+                scheduler, AcquisitionScheduler
+            ) and scheduler.declared_read_deferred((path,), now=self.clock()):
+                continue
+            result = await read()
+            if isinstance(result, tuple):
+                observations.extend(result)
+            else:
+                observations.append(result)
         observations.extend(
             await self._optional_controls(
                 (
@@ -514,8 +525,28 @@ class RigctldClientObservationAdapter:
         not an unanswered attempt, and does not count.
         """
 
+        scheduler = getattr(self.radio, "_acquisition_scheduler", None)
+        if isinstance(scheduler, AcquisitionScheduler):
+            scheduler.record_declared_read_dispatch((path,))
         try:
             value = await read()
+        except RigctldCommandError as exc:
+            self._note_critical_read_answers(path)
+            if isinstance(scheduler, AcquisitionScheduler) and startup_critical_path(
+                path
+            ):
+                scheduler.record_declared_read_failure(
+                    DeclaredCommandDefect(
+                        label=label,
+                        paths=(path,),
+                        command=command,
+                        frame=f"RPRT {exc.code}",
+                        detail=str(exc),
+                    ),
+                    reason="refused",
+                    now=self.clock(),
+                )
+            raise
         except RadioTimeoutError as exc:
             self._count_unanswered_critical_reads(label, exc, path, command=command)
             raise

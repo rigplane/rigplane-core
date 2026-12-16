@@ -48,7 +48,6 @@ from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
 from rigplane.core.acquisition_scheduler import (
     AcquisitionRequest,
     AcquisitionScheduler,
-    DeclaredCommandDefect,
     resolve_available_when,
 )
 from rigplane.core.civ import CivFrame
@@ -503,34 +502,20 @@ def test_yaesu_observation_paths_need_no_receiver_alias() -> None:
 # ---------------------------------------------------------------------------
 
 
-class _RecordingScheduler:
-    """Stands in for :class:`AcquisitionScheduler` at the gate's call sites."""
+class _RecordingScheduler(AcquisitionScheduler):
+    """Real scheduler with a recording, non-dispatching startup sweep."""
 
     def __init__(self, required: Sequence[FieldPath]) -> None:
-        self._required = tuple(required)
-        # ``_observed_paths`` resolves store paths against this profile.
-        self._profile = RadioAcquisitionProfile(
-            provider="test_provider",
-            capabilities=tuple(
-                FieldCapability(path=path, polling=True) for path in required
-            ),
+        super().__init__(
+            profile=RadioAcquisitionProfile(
+                provider="test_provider",
+                capabilities=tuple(
+                    FieldCapability(path=path, polling=True) for path in required
+                ),
+            )
         )
         self.prime_limits: list[int | None] = []
         self.on_prime: Callable[[], None] | None = None
-        self.startup_defect: DeclaredCommandDefect | None = None
-
-    def unobserved_startup_paths(
-        self,
-        observed_paths: Iterable[FieldPath],
-        *,
-        availability: Mapping[FieldPath, bool | None] = MappingProxyType({}),
-    ) -> tuple[FieldPath, ...]:
-        observed = frozenset(observed_paths)
-        return tuple(
-            path
-            for path in self._required
-            if path not in observed and availability.get(path, True) is not False
-        )
 
     def prime_unobserved(
         self,
@@ -539,17 +524,11 @@ class _RecordingScheduler:
         reason: str = "prime-unobserved",
         limit: int | None = 5,
         availability: Mapping[FieldPath, bool | None] = MappingProxyType({}),
-    ) -> tuple[object, ...]:
+    ) -> tuple[AcquisitionRequest, ...]:
         self.prime_limits.append(limit)
         if self.on_prime is not None:
             self.on_prime()
         return ()
-
-    def consecutive_request_timeouts(self, _path: FieldPath) -> int:
-        return 0
-
-    def consecutive_refusals(self, _path: FieldPath) -> int:
-        return 0
 
 
 class _FakeSocket:
@@ -3885,18 +3864,13 @@ async def test_shipped_profile_opens_by_the_deadline_with_every_non_critical_pat
 
 
 @pytest.mark.asyncio
-async def test_never_answered_critical_path_fails_startup_after_three_attempts() -> (
-    None
-):
-    """MOR-2749 (c): three failed attempts on a critical path end startup.
+async def test_never_answered_critical_path_fails_startup_after_five_attempts() -> None:
+    """MOR-5748: five unanswered attempts on a critical path end startup.
 
     MOR-4456: PTT and split left the critical set, so the live tuning pair
     carries this proof now — ``main.freq_mode.freq_hz`` is cadence-owned
-    and never answered: the initial fetch plus two re-reads that time out
-    for real (the MOR-2614 consecutive-timeout accounting) reach three
-    attempts, and the gate fails through the declared-command defect
-    record, naming the field and the CI-V command the radio never
-    answered.
+    and never answered. The existing timeout accounting exhausts the initial
+    budget and two extra attempts, then records the named defect.
     """
 
     from rigplane.core.acquisition_scheduler import AcquisitionPriority
@@ -3938,7 +3912,7 @@ async def test_never_answered_critical_path_fails_startup_after_three_attempts()
     assert message.startswith("web startup aborted: ")
     assert message.endswith("Refusing to start a half-working server.")
     assert "receiver.main.active.freq_mode.freq_hz" in message
-    assert "still unanswered after 3 failed reads of its request group" in message
+    assert "still unanswered after 5 read attempts" in message
     assert "[reason=critical_path_unanswered]" in message
     assert scheduler.startup_defect is not None
     assert (
@@ -4105,7 +4079,7 @@ def _silent_link_radio(server: WebServer, scheduler: AcquisitionScheduler) -> Ic
     the connection state to ``RECONNECTING`` on consecutive CI-V timeouts —
     the state a powered-off IC-7300 on an open serial port produces. The
     scheduler is attached after ``WebServer`` construction, mirroring
-    ``test_never_answered_critical_path_fails_startup_after_three_attempts``.
+    ``test_never_answered_critical_path_fails_startup_after_five_attempts``.
     """
 
     from rigplane.runtime._connection_state import RadioConnectionState
@@ -4148,9 +4122,8 @@ async def test_silent_link_serves_instead_of_failing_startup(
 ) -> None:
     """MOR-2841 (a): zero fields observed + link down = powered-off radio.
 
-    The same three failed reads that end startup through the named defect
-    (see ``test_never_answered_critical_path_fails_startup_after_three_attempts``,
-    unchanged) release the gate instead when the link answers NOTHING: one
+    The initial three failed reads release the gate when the link answers
+    NOTHING, before the MOR-5748 extension for a partially answering radio: one
     WARNING names the radio-not-answering state, no defect is recorded, and
     the wait returns so the listener binds.
     """
@@ -4171,6 +4144,8 @@ async def test_silent_link_serves_instead_of_failing_startup(
             # _GateWindowClosed either (the gate released before 6 s).
             await _await_initial_state_acquisition(server, sweep=True)
 
+    assert scheduler.consecutive_request_timeouts(FREQ) == 3
+    assert not scheduler.startup_read_retry_pending(FREQ)
     assert scheduler.startup_defect is None
     warnings = [
         r
@@ -5671,15 +5646,15 @@ async def test_present_but_silent_port_still_serves_not_answering(
     radio._SERIAL_WATCHDOG_INTERVAL_S = 3600.0
     radio._civ_link_down_ever_declared = True
 
-    # Zero decides a critical path, so the gate reaches the MOR-2841
-    # decision on its first pass instead of after real timeouts. With
-    # honest counting (MOR-4995) the old value 1 worked only through the
-    # phantom +1 for the initial fetch — a serial link never runs that
-    # fetch, so 1 + 0 >= 1 fired on no real read at all. 0 means the
-    # budget is already exhausted on the first pass, and the restored
-    # abort-point MOR-2841 check decides before any read can land.
+    # Exhaust both budgets on the first pass: this row pins the MOR-2841
+    # silent-link decision before a read lands, rather than retry timing.
+    # MOR-4995: the former threshold of one relied on a phantom initial-fetch
+    # attempt. Without a real initial frequency read, only actual sends count.
     with (
         patch.object(web_startup, "_STARTUP_GATE_CRITICAL_ATTEMPTS", 0),
+        patch(
+            "rigplane.core.acquisition_scheduler.STARTUP_CRITICAL_READ_EXTRA_SECONDS", 0
+        ),
         caplog.at_level(logging.WARNING, logger="rigplane.web.web_startup"),
     ):
         async with _served_through_cli(radio) as server:

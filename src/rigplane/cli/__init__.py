@@ -3197,8 +3197,29 @@ async def _run_with_startup_output(
             else:
                 return await _cmd_status(radio, args)
     except Exception as exc:
-        from rigplane.startup_abort import startup_os_error_token
+        from rigplane.startup_abort import (
+            StartupAborted,
+            StartupExitEvent,
+            startup_os_error_token,
+        )
 
+        if (
+            isinstance(exc, StartupAborted)
+            and exc.critical_read is not None
+            and bool(getattr(args, "managed_runtime", False))
+        ):
+            message = (
+                "The radio refused a required safety read."
+                if exc.critical_read.outcome == "refused"
+                else "The radio did not answer a required safety read."
+            )
+            print(
+                StartupExitEvent(
+                    critical_read=exc.critical_read, message=message
+                ).to_json(),
+                file=sys.stdout,
+                flush=True,
+            )
         token = startup_os_error_token(getattr(exc, "serial_open_os_error", None))
         print(f"Error: {exc}{token}", file=sys.stderr)
         logger.debug("Traceback:", exc_info=True)
