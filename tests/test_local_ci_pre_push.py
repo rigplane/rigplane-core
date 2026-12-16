@@ -301,10 +301,21 @@ def test_a_python_change_runs_ruff_imports_goldens_and_the_tests_that_mention_it
         "--timeout=300" in pytest_calls[0]
         and "--timeout-method=thread" in pytest_calls[0]
     )
-    assert not any(
-        "mypy" in s for s in uv
-    )  # CI runs the strict web check only with the frontend
+    # The web check runs in CI only with the frontend; the SDR one with any core change.
+    assert [s for s in uv if "mypy" in s] == [
+        "uv run mypy --strict --follow-imports=silent src/rigplane/sdr"
+    ]
     assert not any(s.startswith(("npm", "npx")) for s in _steps(env))
+
+
+def test_a_failing_sdr_type_check_fails_the_gate(sandbox) -> None:
+    repo, env = sandbox
+    _change(repo, "src/rigplane/audio/bridge.py")
+    result = _host_run(
+        repo, env, FAKE_FAIL="mypy --strict --follow-imports=silent src/rigplane/sdr"
+    )
+    assert "PRE-PUSH-HOST: FAIL" in result.stdout, result.stdout + result.stderr
+    assert result.returncode == 1, result.stdout + result.stderr
 
 
 def test_a_frontend_change_runs_install_check_tests_and_build_with_ci_heap_size(

@@ -228,7 +228,13 @@ def test_validate_reuses_a_passed_full_matrix_only_after_the_receipts_gate() -> 
     gated = {
         str(step["name"]) for step in steps if str(step.get("if", "")).strip() == gate
     }
-    assert {"Install dependencies", "Ruff", "Run tests"} <= gated
+    assert {
+        "Install dependencies",
+        "Ruff",
+        "Type-check web boundary",
+        "Type-check SDR package",
+        "Run tests",
+    } <= gated
     # a rehearsal has no release: the reuse step is release-only, so it always runs the suite
     assert steps[reuse]["if"] == "github.event_name == 'release'"
     build = yaml.safe_load(PUBLISH.read_text())["jobs"]["build"]["steps"]

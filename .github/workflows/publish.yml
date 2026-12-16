@@ -173,6 +173,7 @@ jobs:
           uv run mypy --strict --python-version "$(uv run python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" src/rigplane/web
 
       - name: Type-check SDR package
+        if: steps.reuse.outputs.reuse != 'true'
         run: |
           # Follow imports silently: with them skipped, types from other packages are Any.
           uv run mypy --strict --follow-imports=silent --python-version "$(uv run python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" src/rigplane/sdr
