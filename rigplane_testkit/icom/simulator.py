@@ -999,6 +999,7 @@ class MockIcomRadio(AudioPortMixin):
         # Scope output belongs to a currently open CI-V owner epoch. The
         # legacy owner address remains after graceful close for other paths.
         self._scope_owner_open: bool = False
+        self.civ_openclose_history: deque[dict[str, object]] = deque(maxlen=256)
         # Post-event fence (reboot / drop_session): CI-V data is ignored until
         # a fresh OpenClose(open) — and only the client whose fresh login's
         # own conninfo was accepted after the event may lift the fence with
@@ -2204,6 +2205,27 @@ class MockIcomRadio(AudioPortMixin):
         # checks (radio_ready), so we emit a tiny unsolicited CI-V frame on open to mark
         # the stream as active for mock-based integration tests.
         if n == 0x16:
+            tracker = self._civ_gap.get((addr, sender_id))
+            event: dict[str, object] = {
+                "time": self.clock(),
+                "addr": addr,
+                "sender_id": sender_id,
+                "receiver_id": struct.unpack_from("<I", data, 12)[0],
+                "seq": seq,
+                "ptype": ptype,
+                "operation": data[0x15],
+                "packet": data.hex(" "),
+                "server_ports": (self.control_port, self.civ_port),
+                "last_login": self._last_login,
+                "owner_before": (self._civ_owner_addr, self._civ_owner_id),
+                "scope_open_before": self._scope_owner_open,
+                "fenced": self._fence_civ_until_open,
+                "allowed_login": (self._fence_login_ip, self._fence_login_civ_port),
+                "next_expected_before": tracker.next_expected if tracker else None,
+                "decision": "ignored_unknown_operation",
+                "sequence_processed": None,
+            }
+            self.civ_openclose_history.append(event)
             if data[0x15] == _OPENCLOSE_OPEN:  # open_stream
                 self._openclose_open_count += 1
                 if self._fence_civ_until_open and not self._fence_open_allowed_for(
@@ -2214,6 +2236,9 @@ class MockIcomRadio(AudioPortMixin):
                     # (MOR-3315) — a stale client's open gets no stream
                     # unless the accepted client declared port 0, which
                     # falls back to the login's IP alone.
+                    event["decision"] = "ignored_fenced_open"
+                    event["owner_after"] = (self._civ_owner_addr, self._civ_owner_id)
+                    event["scope_open_after"] = self._scope_owner_open
                     return
                 if self._scope_stream and (
                     not self._scope_owner_open
@@ -2226,6 +2251,9 @@ class MockIcomRadio(AudioPortMixin):
                 self._civ_owner_id = sender_id
                 if self._scope_stream:
                     self._scope_owner_open = True
+                event["decision"] = "accepted_open"
+                event["owner_after"] = (self._civ_owner_addr, self._civ_owner_id)
+                event["scope_open_after"] = self._scope_owner_open
                 # The open consumes its header sequence number like any
                 # tracked packet (the production client sends it through
                 # ``send_tracked``), while sequence tracking itself
@@ -2250,9 +2278,11 @@ class MockIcomRadio(AudioPortMixin):
                     else:
                         self._send(proto, marker, addr, "civ")
                 key = (addr, sender_id)
-                if self._civ_gap_gate(
+                processed = self._civ_gap_gate(
                     key, "openclose", data, addr, sender_id, seq, proto
-                ):
+                )
+                event["sequence_processed"] = processed
+                if processed:
                     # The drain runs in standby too: it consumes held
                     # packets without processing them (see
                     # ``_civ_gap_drain``) — only the marker above is
@@ -2264,6 +2294,11 @@ class MockIcomRadio(AudioPortMixin):
                     self._civ_owner_id,
                 ):
                     self._scope_end_session()
+                    event["decision"] = "accepted_close"
+                else:
+                    event["decision"] = "ignored_foreign_close"
+                event["owner_after"] = (self._civ_owner_addr, self._civ_owner_id)
+                event["scope_open_after"] = self._scope_owner_open
                 # The CI-V stream owner's OpenClose(close) frees the single
                 # held session immediately and ends its token epoch — the
                 # only retirement under the production logout order (close,
@@ -2288,9 +2323,11 @@ class MockIcomRadio(AudioPortMixin):
                 # other), without any stream marker. The drain runs in
                 # standby too (consume without processing).
                 key = (addr, sender_id)
-                if self._civ_gap_gate(
+                processed = self._civ_gap_gate(
                     key, "openclose", data, addr, sender_id, seq, proto
-                ):
+                )
+                event["sequence_processed"] = processed
+                if processed:
                     self._civ_gap_drain(key, proto)
             return
 
