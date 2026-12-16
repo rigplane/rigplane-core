@@ -1198,45 +1198,125 @@ async def test_ftx1_tuning_state_poll_reaches_the_public_state() -> None:
     assert payload["memoryChannelName"] is None
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("model", "addr"), [("IC-7300", 0x94), ("IC-705", 0xA4)])
-async def test_icom_commanded_tuning_source_reaches_the_public_state(
-    model: str, addr: int
-) -> None:
-    """CI-V 07/08 are select-only: the state retains the ACKed command.
+def _select_tuning_source_models() -> list[str]:
+    """Every rig-file profile whose radio reports
+    ``supports_command("select_tuning_source")`` — discovered from the rig
+    files, never a hand-written list (MOR-5759 A2)."""
+    rigs_dir = Path(__file__).resolve().parents[1] / "rigs"
+    models: list[str] = []
+    for path in sorted(rigs_dir.glob("*.toml")):
+        radio = IcomRadio("192.168.1.100", profile=load_rig(path).to_profile())
+        if radio.supports_command("select_tuning_source"):
+            models.append(radio.model)
+    return models
 
-    The claim is distinguishable from a polled read by its
-    ``command_response`` source; nothing is guessed before the first
-    command (the leaves publish ``None``).
+
+_SELECT_TUNING_SOURCE_MODELS = _select_tuning_source_models()
+
+_LAST_COMMANDED_SOURCE_PATH = FieldPath.global_("vfo", "last_commanded_source")
+_LAST_RECALLED_CHANNEL_PATH = FieldPath.global_("vfo", "last_recalled_channel")
+
+
+def _receiver_count(radio: IcomRadio) -> int:
+    return 2 if "dual_rx" in radio.capabilities else 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", _SELECT_TUNING_SOURCE_MODELS)
+async def test_commanded_tuning_state_behaves_the_same_on_every_profile(
+    model: str,
+) -> None:
+    """One mechanism on EVERY select_tuning_source profile (MOR-5759 A2).
+
+    CI-V 07/08 are select-only, so the radio-reported triple
+    (``tuning_source`` / ``memory_channel`` / ``memory_channel_name``) stays
+    unknown (None) no matter what we command; our own ACKed select/recall
+    lands only in the clearly separate ``last_commanded_source`` /
+    ``last_recalled_channel`` leaves. A VFO or bare memory select clears the
+    recalled channel.
     """
     transport = MockTransport()
     radio = _radio(model, transport)
+    receivers = _receiver_count(radio)
     try:
-        before = _tuning_public_state(radio, radio._state_store, receiver_count=1)
+        before = _tuning_public_state(
+            radio, radio._state_store, receiver_count=receivers
+        )
         assert before["tuningSource"] is None
         assert before["memoryChannel"] is None
+        assert before["memoryChannelName"] is None
+        assert before["lastCommandedSource"] is None
+        assert before["lastRecalledChannel"] is None
 
-        _ack_each(transport, 2, addr)
+        # One memory select, one VFO select, up to three recall frames.
+        _ack_each(transport, 5, radio._radio_addr)
         await radio.select_tuning_source(TuningSource.MEMORY)
     finally:
         radio._connected = False
 
     snapshot = radio._state_store.snapshot()
-    source = snapshot.field(_TUNING_SOURCE_PATH)
+    source = snapshot.field(_LAST_COMMANDED_SOURCE_PATH)
     assert source.value == "memory"
     assert source.source.source == "command_response"
-    # A bare switch carries no channel: unknown, never the last recall's.
+    # A bare select carries no channel: unknown, never the last recall's.
+    assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value is None
+    # The radio never reported its own mode: the real fields stay unknown.
+    assert snapshot.field(_TUNING_SOURCE_PATH).value is None
     assert snapshot.field(_MEMORY_CHANNEL_PATH).value is None
     assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value is None
 
-    payload = _tuning_public_state(radio, radio._state_store, receiver_count=1)
-    assert payload["tuningSource"] == "memory"
+    payload = _tuning_public_state(
+        radio, radio._state_store, receiver_count=receivers
+    )
+    assert payload["lastCommandedSource"] == "memory"
+    assert payload["lastRecalledChannel"] is None
+    assert payload["tuningSource"] is None
     assert payload["memoryChannel"] is None
     assert payload["memoryChannelName"] is None
-    assert payload["fieldStatus"]["tuningSource"]["observed"] is True
+    assert payload["fieldStatus"]["lastCommandedSource"]["observed"] is True
     assert (
-        payload["fieldStatus"]["tuningSource"]["source"]["source"] == "command_response"
+        payload["fieldStatus"]["lastCommandedSource"]["source"]["source"]
+        == "command_response"
     )
+
+    memory = radio.profile.memory
+    if memory is None or not memory.recall:
+        return
+
+    try:
+        radio._connected = True
+        await radio.set_memory_mode(4, group=memory.first_group)
+    finally:
+        radio._connected = False
+
+    # The ACKed recall is retained as OUR last command — the radio's own
+    # reported triple never moves.
+    snapshot = radio._state_store.snapshot()
+    assert snapshot.field(_LAST_COMMANDED_SOURCE_PATH).value == "memory"
+    assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value == 4
+    assert snapshot.field(_TUNING_SOURCE_PATH).value is None
+    assert snapshot.field(_MEMORY_CHANNEL_PATH).value is None
+    assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value is None
+
+    payload = _tuning_public_state(
+        radio, radio._state_store, receiver_count=receivers
+    )
+    assert payload["lastCommandedSource"] == "memory"
+    assert payload["lastRecalledChannel"] == 4
+    assert payload["tuningSource"] is None
+    assert payload["memoryChannel"] is None
+    assert payload["memoryChannelName"] is None
+
+    try:
+        radio._connected = True
+        await radio.select_tuning_source(TuningSource.VFO)
+    finally:
+        radio._connected = False
+
+    # The VFO select clears the recalled channel.
+    snapshot = radio._state_store.snapshot()
+    assert snapshot.field(_LAST_COMMANDED_SOURCE_PATH).value == "vfo"
+    assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value is None
 
 
 @pytest.mark.asyncio
@@ -1250,14 +1330,19 @@ async def test_ic705_recall_remembers_the_commanded_channel() -> None:
         radio._connected = False
 
     snapshot = radio._state_store.snapshot()
-    assert snapshot.field(_TUNING_SOURCE_PATH).value == "memory"
-    assert snapshot.field(_MEMORY_CHANNEL_PATH).value == 4
-    # Icom has no documented name read: unknown, never fabricated.
+    # Only OUR command is retained: CI-V has no documented read of the
+    # VFO/memory state, so the radio-reported triple stays unknown.
+    assert snapshot.field(_LAST_COMMANDED_SOURCE_PATH).value == "memory"
+    assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value == 4
+    assert snapshot.field(_TUNING_SOURCE_PATH).value is None
+    assert snapshot.field(_MEMORY_CHANNEL_PATH).value is None
     assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value is None
 
     payload = _tuning_public_state(radio, radio._state_store, receiver_count=1)
-    assert payload["tuningSource"] == "memory"
-    assert payload["memoryChannel"] == 4
+    assert payload["lastCommandedSource"] == "memory"
+    assert payload["lastRecalledChannel"] == 4
+    assert payload["tuningSource"] is None
+    assert payload["memoryChannel"] is None
     assert payload["memoryChannelName"] is None
 
 
@@ -1275,6 +1360,8 @@ async def test_icom_vfo_select_clears_the_memory_claim() -> None:
         radio._connected = False
 
     payload = _tuning_public_state(radio, radio._state_store, receiver_count=1)
-    assert payload["tuningSource"] == "vfo"
+    assert payload["lastCommandedSource"] == "vfo"
+    assert payload["lastRecalledChannel"] is None
+    assert payload["tuningSource"] is None
     assert payload["memoryChannel"] is None
     assert payload["memoryChannelName"] is None

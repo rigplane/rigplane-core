@@ -206,10 +206,13 @@ def test_to_dict_structure() -> None:
         "data2_mod_input",
         "data3_mod_input",
         "tx_band_edges",
-        # MOR-5759 A2: VFO/memory tuning source + selected memory channel.
+        # MOR-5759 A2: VFO/memory tuning source + selected memory channel
+        # (radio-reported only), plus what we last commanded.
         "tuning_source",
         "memory_channel",
         "memory_channel_name",
+        "last_commanded_source",
+        "last_recalled_channel",
         "scope_controls",
         "radio_owned_modes",
         "main",

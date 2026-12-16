@@ -207,9 +207,13 @@ def _golden_value(path: FieldPath, value_type: str, profile: RadioProfile) -> ob
             "mode": profile.modes[0],
             "tone_squelch_type": ToneSquelchType.OFF.value,
             # MOR-5759 A2: the golden tuning state is memory mode on channel 1
-            # (``_INT_BY_NAME``) with a tag.
+            # (``_INT_BY_NAME``) with a tag. ``last_commanded_source`` /
+            # ``last_recalled_channel`` (declared on the Icom profiles, whose
+            # CI-V 07/08 are select-only) mirror what an ACKed recall would
+            # leave behind.
             "tuning_source": "memory",
             "memory_channel_name": "TEST RPT",
+            "last_commanded_source": "memory",
         }
     elif value_type == "object":
         by_name = {

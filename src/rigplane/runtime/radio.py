@@ -6453,22 +6453,24 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     def _publish_commanded_tuning_state(
         self, source: str, channel: int | None, frame: CivFrame
     ) -> None:
-        """Retain the last commanded VFO/memory state (MOR-5759 A2).
+        """Retain the last VFO/memory state WE commanded (MOR-5759 A2).
 
         Icom CI-V 07/08 are select-only — no documented read exists
         (IC-7300 Advanced Manual 11a §19 command table; IC-705 and IC-7610
-        CI-V Reference Guides) — so the state is the radio's own ACK of our
-        command, published as ``command_response`` observations; the source
-        metadata keeps that distinguishable from a polled read. A front-panel
-        V/M change we cannot see never overwrites the claim with a guess:
-        the freshness service marks it stale after the profile's TTL, and
-        the next provider-generation advance (reconnect, watchdog, power
-        cycle) clears it from the store entirely.
+        CI-V Reference Guides) — so the radio's own mode is never claimed:
+        ``global.vfo.tuning_source`` / ``memory_channel`` /
+        ``memory_channel_name`` stay unknown on this backend family. What
+        the radio DID answer is the ACK of our select/recall, published as
+        ``command_response`` observations of the clearly separate
+        ``last_commanded_source`` / ``last_recalled_channel`` fields. A
+        front-panel V/M change we cannot see can silently invalidate them;
+        they are dropped on every provider-generation advance (reconnect,
+        watchdog recovery, power cycle) and aged stale by the freshness
+        service after the profile's TTL.
         """
         claims = (
-            (FieldPath.global_("vfo", "tuning_source"), source),
-            (FieldPath.global_("vfo", "memory_channel"), channel),
-            (FieldPath.global_("vfo", "memory_channel_name"), None),
+            (FieldPath.global_("vfo", "last_commanded_source"), source),
+            (FieldPath.global_("vfo", "last_recalled_channel"), channel),
         )
         for path, value in claims:
             observation = _replace_dataclass(
@@ -6559,7 +6561,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 )
             if ack is not None:
                 # The bare 08 came last and put the radio on the channel, so
-                # the ACKed recall is evidence for source=memory + channel.
+                # the ACKed recall is evidence for our last commanded
+                # source=memory + recalled channel (never the radio's own
+                # reported state).
                 self._publish_commanded_tuning_state(
                     TuningSourceState.MEMORY.value, channel, ack
                 )

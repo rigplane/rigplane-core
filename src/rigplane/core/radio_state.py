@@ -344,12 +344,21 @@ class RadioState:
     # carries a TuningSourceState value ("vfo" / "memory") or None when the
     # source is unknown (never guessed). ``memory_channel`` /
     # ``memory_channel_name`` are meaningful in memory mode only; None means
-    # unknown or not applicable. Producers: the Yaesu CAT poller (IF; P7 +
-    # MC0; + MT reads) and the Icom command path (the radio's own ACK of a
-    # commanded select/recall — CI-V 07/08 have no documented read).
+    # unknown or not applicable. These three hold ONLY what the radio itself
+    # reported: the Yaesu CAT poller (IF; P7 + MC0; + MT reads). Icom CI-V
+    # 07/08 are select-only, so Icom backends never publish them.
     tuning_source: str | None = None
     memory_channel: int | None = None
     memory_channel_name: str | None = None
+    # What WE last commanded (MOR-5759 A2), kept strictly separate from the
+    # radio-reported facts above: the source of the last ACKed select/recall
+    # and the channel of the last ACKed recall. Published by the Icom command
+    # path (the radio's own ACK of CI-V 07/08); a front-panel V/M press can
+    # silently invalidate them, and a provider-generation advance (reconnect,
+    # watchdog, power cycle) clears them. ``last_recalled_channel`` is None
+    # after a VFO or bare memory select.
+    last_commanded_source: str | None = None
+    last_recalled_channel: int | None = None
     scope_controls: ScopeControlsState = field(default_factory=ScopeControlsState)
     radio_owned_modes: tuple[RadioOwnedModeState, ...] = field(default=(), kw_only=True)
 
@@ -427,6 +436,8 @@ class RadioState:
             "tuning_source": self.tuning_source,
             "memory_channel": self.memory_channel,
             "memory_channel_name": self.memory_channel_name,
+            "last_commanded_source": self.last_commanded_source,
+            "last_recalled_channel": self.last_recalled_channel,
             "scope_controls": asdict(self.scope_controls),
             "main": _receiver_to_dict(self.main),
             "sub": _receiver_to_dict(self.sub),

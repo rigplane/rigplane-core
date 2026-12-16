@@ -215,10 +215,16 @@ _GLOBAL_SLOW_STATE_FIELDS = {
 }
 # VFO/memory tuning source + selected memory channel (MOR-5759 A2): the
 # ``global.vfo.*`` store paths projected to the top-level camelCase leaves.
+# ``tuning_source``/``memory_channel``/``memory_channel_name`` are only what
+# the radio itself reported; ``last_commanded_source``/
+# ``last_recalled_channel`` are what we last commanded (ACKed), never the
+# radio's mode.
 _GLOBAL_VFO_FIELDS = {
     "tuning_source",
     "memory_channel",
     "memory_channel_name",
+    "last_commanded_source",
+    "last_recalled_channel",
 }
 _CONNECTION_PUBLIC_PATHS = {
     "connected": "connection.rigConnected",

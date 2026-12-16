@@ -72,20 +72,13 @@ _UNPRIMABLE_COMMAND_RESPONSE_EXEMPTIONS: dict[str, frozenset[FieldPath]] = {
     # MOR-5759 A2: CI-V 07/08 select the VFO/memory state but no documented
     # read exists on these radios, so there is nothing prime_unobserved
     # could ask for — the fields are populated by the command's own ACK.
-    "IC-7300": frozenset(
+    model: frozenset(
         {
-            FieldPath.global_("vfo", "tuning_source"),
-            FieldPath.global_("vfo", "memory_channel"),
-            FieldPath.global_("vfo", "memory_channel_name"),
+            FieldPath.global_("vfo", "last_commanded_source"),
+            FieldPath.global_("vfo", "last_recalled_channel"),
         }
-    ),
-    "IC-705": frozenset(
-        {
-            FieldPath.global_("vfo", "tuning_source"),
-            FieldPath.global_("vfo", "memory_channel"),
-            FieldPath.global_("vfo", "memory_channel_name"),
-        }
-    ),
+    )
+    for model in ("IC-7300", "IC-705", "IC-7610", "IC-9700", "IC-7300MK2", "IC-905")
 }
 
 

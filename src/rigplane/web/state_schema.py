@@ -761,6 +761,13 @@ class ServerStatePublic(_Strict):
     tuningSource: str | None = None
     memoryChannel: int | None = None
     memoryChannelName: str | None = None
+    # What we last commanded (MOR-5759 A2), the radio's ACK of our own
+    # select/recall — never the radio's reported mode. ``lastCommandedSource``
+    # is the source of the last ACKed select/recall; ``lastRecalledChannel``
+    # is the channel of the last ACKed recall (``None`` after a VFO or bare
+    # memory select). A front-panel change can silently invalidate both.
+    lastCommandedSource: str | None = None
+    lastRecalledChannel: int | None = None
     # Opaque compatibility only; generic controls must not treat it as truth.
     yaesu: dict[str, int | None] | None = None
     voxOn: bool | None = None

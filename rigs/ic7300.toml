@@ -352,11 +352,12 @@ command_response_observable = [
     "receiver.main.operator_controls.tone_freq",
     "receiver.main.operator_controls.tsql_freq",
     # MOR-5759 A2: CI-V 07/08 are select-only (no documented read), so the
-    # VFO/memory tuning state is retained from the radio's own ACK of a
-    # commanded select/recall — command-response only, never polled.
-    "global.vfo.tuning_source",
-    "global.vfo.memory_channel",
-    "global.vfo.memory_channel_name",
+    # radio never reports its VFO/memory state — tuning_source /
+    # memory_channel / memory_channel_name stay unknown here. What can be
+    # retained is our own ACKed select/recall: command-response only, never
+    # polled.
+    "global.vfo.last_commanded_source",
+    "global.vfo.last_recalled_channel",
 ]
 supported_controls = [
     "receiver.main.active.freq_mode.freq_hz",
