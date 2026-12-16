@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from rigplane.sdr import IqBlock, IqSource
+from rigplane.sdr import IqBlock, IqSource, soapy_source
 from rigplane.sdr.soapy_source import SoapyIqSource
 from rigplane.sdr.types import IqSourceFacts, SdrConfig
 from rigplane.testing.timing import wait_until
@@ -665,10 +665,11 @@ def test_stream_error_reconnects_without_leaking_threads(
 def test_reconnect_backoff_after_device_error(
     soapy: _FakeSoapyHarness, caplog: pytest.LogCaptureFixture
 ) -> None:
-    soapy.read_script = [1024, RuntimeError("device unplugged")]
+    soapy.read_script = [1024, -4, RuntimeError("device unplugged"), 1024, 1024]
     soapy.failing_device_attempts = {1}
     collector = _Collector()
     source = _make_source(soapy)
+    source.set_center_freq(14_100_000)
     source.on_block(collector)
     with caplog.at_level(logging.INFO, logger="rigplane.sdr.soapy_source"):
         source.open()
@@ -694,6 +695,11 @@ def test_reconnect_backoff_after_device_error(
     assert len(blocks) >= 2
     assert np.all(blocks[0].samples == 0.0)
     assert np.all(blocks[1].samples == 1.0)
+    assert blocks[0].source_epoch < blocks[1].source_epoch
+    assert all(block.source_epoch == blocks[1].source_epoch for block in blocks[1:])
+    assert blocks[0].sample_rate_hz == blocks[1].sample_rate_hz
+    assert blocks[0].center_freq_hz == blocks[1].center_freq_hz
+    assert not blocks[1].overflow
 
     warnings = [
         record
@@ -753,6 +759,59 @@ def test_clean_close_is_idempotent_and_quiet(
     assert [
         record for record in caplog.records if record.levelno >= logging.WARNING
     ] == []
+
+
+def test_failed_reader_start_can_be_closed_and_reopened(soapy, monkeypatch):
+    class FailedThread(threading.Thread):
+        def start(self):
+            raise RuntimeError("cannot start reader")
+
+    source = _make_source(soapy)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            soapy_source, "threading", types.SimpleNamespace(Thread=FailedThread)
+        )
+        with pytest.raises(RuntimeError, match="cannot start reader"):
+            source.open()
+    assert not source.is_open
+    source.close()
+
+    collector = _Collector()
+    source.on_block(collector)
+    source.open()
+    try:
+        assert collector.wait_for(1)[0].source_epoch == 1
+    finally:
+        source.close()
+
+
+def test_close_retains_reader_on_join_timeout(soapy, monkeypatch):
+    entered = threading.Event()
+    resume = threading.Event()
+    read = _FakeDevice.readStream
+
+    def blocked_read(device, stream, buffs, num_elems, timeoutUs):
+        entered.set()
+        resume.wait()
+        return read(device, stream, buffs, num_elems, timeoutUs)
+
+    monkeypatch.setattr(_FakeDevice, "readStream", blocked_read)
+    source = _make_source(soapy)
+    source.open()
+    try:
+        wait_until(entered.is_set)
+        with monkeypatch.context() as patch:
+            patch.setattr(soapy_source, "_CLOSE_JOIN_TIMEOUT_S", 0)
+            with pytest.raises(TimeoutError, match="reader did not stop"):
+                source.close()
+            assert source.is_open
+            source.open()
+            assert soapy.attempts() == 1
+    finally:
+        resume.set()
+        source.close()
+    assert not source.is_open
+    assert len(soapy.named("closeStream")) == 1
 
 
 def test_frequency_range_default_then_device(soapy: _FakeSoapyHarness) -> None:

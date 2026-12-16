@@ -28,6 +28,7 @@ from rigplane.scope.models import (
 )
 from rigplane.scope.resample import max_hold
 from rigplane.sdr.controller import (
+    IqTxSink,
     RetuneStatus,
     SdrScopeController,
     max_follow_span_hz,
@@ -42,12 +43,15 @@ from rigplane.sdr.iq_scope import (
 from rigplane.sdr.protocol import (
     IqFailureSource,
     IqResolvedSource,
-    IqRetuneSource,
-    IqScopeSink,
     IqSource,
     IqSourceStats,
-    IqStartGuard,
     IqStartupTiming,
+)
+from rigplane.sdr.stream_hub import (
+    IqStationState,
+    IqStreamHub,
+    IqStreamLease,
+    _finish_lifecycle,
 )
 from rigplane.sdr.types import (
     IqBlock,
@@ -87,7 +91,7 @@ class IqFftSource:
 
     def __init__(
         self,
-        provider: IqSource | None,
+        provider: IqSource | None = None,
         *,
         fft_size: int = 4096,
         native_width: int = _DEFAULT_NATIVE_WIDTH,
@@ -95,33 +99,38 @@ class IqFftSource:
         start_worker: bool = True,
         invert_spectrum: bool = False,
         provider_factory: Callable[[], IqSource] | None = None,
-        controller_factory: Callable[[IqScopeSink], SdrScopeController] | None = None,
+        controller_factory: Callable[[IqTxSink], SdrScopeController] | None = None,
+        stream_hub: IqStreamHub | None = None,
         on_placement_status_change: Callable[[], None] | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
         device_id: str | None = None,
     ) -> None:
-        self._provider = provider
+        self._stream_hub = stream_hub or IqStreamHub(
+            provider,
+            provider_factory=provider_factory,
+            controller_factory=(
+                (lambda _provider, sink: controller_factory(sink))
+                if controller_factory is not None
+                else None
+            ),
+        )
         self._device_id = device_id or uuid4().hex
-        self._provider_factory = provider_factory
         self._fft_size = fft_size
         self._width = native_width
         self._fps = fps
         self._start_worker = start_worker
         self._invert_spectrum = invert_spectrum
-        self._controller_factory = controller_factory
         self._on_placement_status_change = on_placement_status_change
-        self._placement_status: tuple[bool, RetuneStatus | None] = (True, None)
-        self._controller: SdrScopeController | None = None
         self._loop = loop
-        self._timer: asyncio.TimerHandle | None = None
         self._lag_timer: asyncio.TimerHandle | None = None
         self._event_loop_lag_max_s = 0.0
         self._callbacks: list[Callable[[NativeFrame], None]] = []
         self._render_callbacks: list[Callable[[RenderedFrame], None]] = []
         self._requests: tuple[RenderRequest, ...] = ()
         self._active = False
-        self._close_pending = False
-        self._close_task: asyncio.Task[BaseException | None] | None = None
+        self._lifecycle = asyncio.Lock()
+        self._lease: IqStreamLease | None = None
+        self._engine_close_task: asyncio.Task[None] | None = None
         self._started_at: float | None = None
         self.last_live_frame_at: float | None = None
         self._overflow_count = 0
@@ -129,7 +138,31 @@ class IqFftSource:
         self._stats_lock = threading.Lock()
         self._failure_reason: IqFailureReason | None = None
         self._failure_detail: str | None = None
-        self._producer = self._make_producer() if provider is not None else None
+        self._producer = self._make_producer() if self._provider is not None else None
+
+    @property
+    def stream_hub(self) -> IqStreamHub:
+        return self._stream_hub
+
+    @property
+    def _provider(self) -> IqSource | None:
+        return self._stream_hub.provider
+
+    @property
+    def _controller(self) -> SdrScopeController | None:
+        return self._stream_hub.controller if self._active else None
+
+    @property
+    def _timer(self) -> asyncio.TimerHandle | None:
+        return self._stream_hub._timer if self._active else None
+
+    @property
+    def _close_task(self) -> asyncio.Task[None] | None:
+        return self._engine_close_task or self._stream_hub.close_task
+
+    @property
+    def _close_pending(self) -> bool:
+        return self._close_task is not None
 
     @property
     def device_id(self) -> str:
@@ -150,18 +183,23 @@ class IqFftSource:
         return self._producer
 
     def _make_producer(self) -> IqFftScope:
-        provider = self._provider
+        hub = self._stream_hub
+
+        def dc_blank_hz() -> int:
+            provider = hub.provider
+            return (
+                effective_dc_blank_hz(provider.facts)
+                if provider is not None
+                else DEFAULT_DC_BLANK_HZ
+            )
+
         return IqFftScope(
             fft_size=self._fft_size,
             fps=self._fps,
             pixel_width=self._width,
             start_worker=self._start_worker,
             invert_spectrum=self._invert_spectrum,
-            dc_blank_hz=lambda: (
-                effective_dc_blank_hz(provider.facts)
-                if provider is not None
-                else DEFAULT_DC_BLANK_HZ
-            ),
+            dc_blank_hz=dc_blank_hz,
         )
 
     @property
@@ -263,7 +301,7 @@ class IqFftSource:
     def _max_follow_span(self, rate: int) -> float:
         if self._controller is not None:
             return self._controller.max_follow_span(rate)
-        if self._controller_factory is not None and self._provider is not None:
+        if self._stream_hub.controls_placement and self._provider is not None:
             return max_follow_span_hz(rate, self._provider.facts)
         return self._usable_bandwidth(rate) / 2
 
@@ -356,179 +394,138 @@ class IqFftSource:
 
     def set_renders(self, requests: tuple[RenderRequest, ...]) -> None:
         """Replace render demand. The next capture tick resolves the absolute plans."""
-        self._set_fit_span(requests)
+        if self._lease is not None:
+            self._lease.set_fit_span(self._fit_span(requests))
         self._requests = tuple(dict.fromkeys(requests))
 
-    def _set_fit_span(self, requests: tuple[RenderRequest, ...]) -> None:
-        if self._controller is not None:
-            widest = max(
-                (r.view.span_hz for r in requests if isinstance(r.view, FollowView)),
-                default=None,
-            )
-            self._controller.set_fit_span(widest)
-            self._schedule_controller()
+    @staticmethod
+    def _fit_span(requests: tuple[RenderRequest, ...]) -> float | None:
+        return max(
+            (r.view.span_hz for r in requests if isinstance(r.view, FollowView)),
+            default=None,
+        )
 
     def view_settled(self, receiver: int | None = None) -> bool:
         # No radio write: the view is settled once set_view returns.
         return True
 
     async def start(self) -> None:
-        if self._active:
-            return
-        if self._close_pending:
-            await self.stop()
-        self._active = True
-        self._failure_detail = None
-        self.last_live_frame_at = None
-        with self._stats_lock:
-            self._overflow_count = 0
-            self._overflow_times.clear()
-        try:
-            provider = self._provider
-            if provider is None:
-                assert self._provider_factory is not None
-                provider = self._provider = self._provider_factory()
-            self._producer = self._make_producer()
-            if self._loop is None:
-                self._loop = asyncio.get_running_loop()
-            self._started_at = self._loop.time()
-            producer = self.producer
-            if self._controller_factory is not None:
-                self._controller = self._controller_factory(producer)
-                self._set_fit_span(self._requests)
-            self._connect_output(producer, self.device_id)
-            provider.on_block(
-                lambda block: (
-                    self._feed(block, producer=producer)
-                    if self._producer is producer
-                    else None
-                )
-            )
-            controller = self._controller
-            loop = self._loop
-            if controller is not None and isinstance(provider, IqRetuneSource):
-
-                def retuned(event: IqRetune) -> None:
-                    loop.call_soon_threadsafe(self._external_retuned, controller, event)
-
-                provider.on_retune(retuned)
-            provider.open()
-            self._event_loop_lag_max_s = 0.0
-            self._schedule_lag_probe()
-            self._failure_reason = None
-            self._schedule_controller()
-        except BaseException as exc:
+        async with self._lifecycle:
+            if self._active:
+                return
+            if self._lease is not None:
+                await self._stop()
+            self._active = True
+            self._failure_detail = None
+            self.last_live_frame_at = None
+            with self._stats_lock:
+                self._overflow_count = 0
+                self._overflow_times.clear()
             try:
-                await self.stop()
-            finally:
-                if isinstance(exc, Exception):
-                    self._failure_detail = str(exc)
-                    self._failure_reason = (
-                        exc.reason
-                        if isinstance(exc, IqSourceError)
-                        else "binding_missing"
-                        if isinstance(exc, ImportError)
-                        else "device_busy"
-                        if isinstance(exc, OSError)
-                        and exc.errno in (errno.EADDRINUSE, errno.EBUSY)
-                        else "unknown"
-                    )
-            raise
+                producer = self._producer = self._make_producer()
+                if self._loop is None:
+                    self._loop = asyncio.get_running_loop()
+                self._started_at = self._loop.time()
+                self._connect_output(producer, self.device_id)
+                self._lease = await self._stream_hub.acquire(
+                    lambda block: self._feed(block, producer=producer),
+                    tx_sink=self,
+                    fit_span_hz=self._fit_span(self._requests),
+                    on_status_change=self._on_placement_status_change,
+                )
+                self._lease.set_fit_span(self._fit_span(self._requests))
+                self._event_loop_lag_max_s = 0.0
+                self._schedule_lag_probe()
+                self._failure_reason = None
+            except BaseException as exc:
+                try:
+                    await self._stop()
+                finally:
+                    if isinstance(exc, Exception):
+                        self._failure_detail = str(exc)
+                        self._failure_reason = (
+                            exc.reason
+                            if isinstance(exc, IqSourceError)
+                            else "binding_missing"
+                            if isinstance(exc, ImportError)
+                            else "device_busy"
+                            if isinstance(exc, OSError)
+                            and exc.errno in (errno.EADDRINUSE, errno.EBUSY)
+                            else "unknown"
+                        )
+                raise
 
     async def stop(self, *, release: bool = True) -> None:
-        if self._close_task is not None:
-            close_error = await asyncio.shield(self._close_task)
-            if close_error is not None:
-                raise close_error
+        async with self._lifecycle:
+            await self._stop()
+
+    async def _stop(self) -> None:
+        if not self._active and self._lease is None:
             return
-        if not self._active and not self._close_pending:
-            return
+        close_engine = self._active
         if self._active:
             self._failure_reason = None
             self._failure_detail = None
         self._started_at = None
         self._active = False
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
         if self._lag_timer is not None:
             self._lag_timer.cancel()
             self._lag_timer = None
-        self._controller = None
-        self._placement_status = (True, None)
-        provider = self._provider
         producer = self._producer
-        revocation_error: BaseException | None = None
+
+        def close_producer() -> None:
+            if producer is not None:
+                try:
+                    producer.on_render(None)
+                finally:
+                    try:
+                        producer.on_canonical(None)
+                    finally:
+                        producer.close()
+
+        error: BaseException | None = None
+
+        async def finish_close() -> None:
+            nonlocal error
+            try:
+                try:
+                    if self._lease is not None:
+                        await self._lease.aclose()
+                        self._lease = None
+                finally:
+                    if close_engine:
+                        await asyncio.to_thread(close_producer)
+            except BaseException as exc:
+                error = exc
+
+        self._engine_close_task = asyncio.create_task(finish_close())
         try:
-            if isinstance(provider, IqStartGuard):
-                provider.set_start_allowed_until(None)
-        except BaseException as exc:
-            revocation_error = exc
-
-        def close() -> None:
-            try:
-                try:
-                    if isinstance(provider, IqRetuneSource):
-                        provider.on_retune(None)
-                finally:
-                    if provider is not None:
-                        provider.on_block(None)
-            finally:
-                try:
-                    if provider is not None:
-                        provider.close()
-                finally:
-                    if producer is not None:
-                        try:
-                            producer.on_render(None)
-                        finally:
-                            try:
-                                producer.on_canonical(None)
-                            finally:
-                                producer.close()
-
-        self._close_pending = True
-
-        async def finish_close() -> BaseException | None:
-            try:
-                await asyncio.to_thread(close)
-            finally:
-                self._close_pending = False
-                self._close_task = None
-            return revocation_error
-
-        self._close_task = asyncio.create_task(finish_close())
-        close_error = await asyncio.shield(self._close_task)
-        if close_error is not None:
-            raise close_error
+            await _finish_lifecycle(self._engine_close_task)
+        finally:
+            self._engine_close_task = None
+        if error is not None:
+            raise error
 
     def replace_provider(self, replacement: IqFftSource) -> None:
-        """Apply a replacement during a hub-owned restart."""
-        if self._active or self._close_pending:
+        """Apply a replacement during a scope restart."""
+        if self._lifecycle.locked() or self._active or self._stream_hub.owns_provider:
             raise RuntimeError("stop IQ acquisition before replacing its provider")
-        self._provider = replacement._provider
+        self._stream_hub = replacement.stream_hub
         self._device_id = replacement.device_id
-        self._provider_factory = replacement._provider_factory
-        self._controller_factory = replacement._controller_factory
         self._invert_spectrum = replacement._invert_spectrum
         self._failure_reason = None
         self._failure_detail = None
 
-    def _external_retuned(
-        self, controller: SdrScopeController, event: IqRetune
-    ) -> None:
-        if self._controller is controller:
-            controller.on_external_retune(event)
-            self._schedule_controller()
-
     def on_radio_state(
         self, freq_hz: int | None, tx_active: bool, rx_until_s: float | None = None
     ) -> None:
-        if self._active and self._controller is not None:
-            was_frozen = self.tx_frozen
-            self._controller.on_radio_state(freq_hz, tx_active, rx_until_s)
-            self._resume_capture_clock(was_frozen)
-            self._schedule_controller()
+        self._stream_hub.update_station(IqStationState(freq_hz, tx_active, rx_until_s))
+
+    def set_tx_active(self, active: bool) -> None:
+        self.producer.set_tx_active(active)
+        if not active and self.tx_frozen and self._loop is not None:
+            self._started_at = self._loop.time()
+            self.last_live_frame_at = None
 
     def _schedule_lag_probe(self) -> None:
         if self._active and self._loop is not None:
@@ -542,40 +539,6 @@ class IqFftSource:
                 self._event_loop_lag_max_s, self._loop.time() - deadline
             )
             self._schedule_lag_probe()
-
-    def _schedule_controller(self) -> None:
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-        if self._active and self._controller is not None and self._loop is not None:
-            status = (self.frequency_in_range, self.retune_status)
-            if status != self._placement_status:
-                self._placement_status = status
-                if self._on_placement_status_change is not None:
-                    self._loop.call_soon(self._on_placement_status_change)
-            delay = self._controller.next_action_delay
-            if delay is not None:
-                # asyncio may fire one clock resolution early. A pending
-                # retry must clear that window and advance representable time.
-                delay = max(
-                    delay,
-                    time.get_clock_info("monotonic").resolution,
-                    math.ulp(self._loop.time()),
-                )
-                self._timer = self._loop.call_later(delay, self._tick_controller)
-
-    def _tick_controller(self) -> None:
-        self._timer = None
-        if self._active and self._controller is not None:
-            was_frozen = self.tx_frozen
-            self._controller.tick()
-            self._resume_capture_clock(was_frozen)
-            self._schedule_controller()
-
-    def _resume_capture_clock(self, was_frozen: bool) -> None:
-        if was_frozen and not self.tx_frozen and self._loop is not None:
-            self._started_at = self._loop.time()
-            self.last_live_frame_at = None
 
     def on_frame(self, callback: Callable[[NativeFrame], None]) -> Callable[[], None]:
         self._callbacks.append(callback)
@@ -633,7 +596,7 @@ class IqFftSource:
             if not self._active or self._producer is not producer:
                 return
             out_of_range = line.out_of_range or not self.frequency_in_range
-            self._note_live_line(line)
+            self._note_live_line(producer, line)
             frame = self._native(
                 line,
                 Coverage(line.view.start_hz, line.view.end_hz),
@@ -703,7 +666,7 @@ class IqFftSource:
                 mode="center" if follow else "free",
             )
             if frame.pixels is not None:
-                self._note_live_line(line)
+                self._note_live_line(producer, line)
             rendered = RenderedFrame(plan.key, view, frame)
             for callback in tuple(self._render_callbacks):
                 callback(rendered)
@@ -711,7 +674,7 @@ class IqFftSource:
         producer.on_canonical(emit_canonical, coverage_for=coverage_for)
         producer.on_render(emit_render)
 
-    def _note_live_line(self, line: EngineLine) -> None:
+    def _note_live_line(self, producer: IqFftScope, line: EngineLine) -> None:
         if not line.out_of_range and line.levels is not None and self._loop is not None:
             self.last_live_frame_at = self._loop.time()
             self._failure_reason = None
@@ -721,15 +684,16 @@ class IqFftSource:
                 line.capture_center_hz
             ):
                 self._loop.call_soon_threadsafe(
-                    self._acknowledge_frame, controller, line
+                    self._acknowledge_frame, producer, controller, line
                 )
 
     def _acknowledge_frame(
-        self, controller: SdrScopeController, line: EngineLine
+        self, producer: IqFftScope, controller: SdrScopeController, line: EngineLine
     ) -> None:
-        if self._active and self._controller is controller:
-            controller.on_frame(line.capture_center_hz, line.captured_at_s)
-            self._schedule_controller()
+        if self._active and self._producer is producer:
+            self._stream_hub.on_frame(
+                controller, line.capture_center_hz, line.captured_at_s
+            )
 
     @staticmethod
     def _native(
@@ -755,7 +719,9 @@ class IqFftSource:
         )
 
     def _feed(self, block: IqBlock, *, producer: IqFftScope | None = None) -> None:
-        if not self._active:
+        if not self._active or (
+            producer is not None and self._producer is not producer
+        ):
             return
         if block.overflow:
             now = time.monotonic()
