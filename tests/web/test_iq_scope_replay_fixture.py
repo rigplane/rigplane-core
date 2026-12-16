@@ -1,4 +1,4 @@
-IQ zoom and managed passband exercised through HTTP and WS handlers.
+"""IQ zoom and managed passband exercised through HTTP and WS handlers.
 
 The frontend replay fixtures in scope-iq-replay capture the S1 wire contract
 for older-server compatibility.
