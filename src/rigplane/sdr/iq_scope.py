@@ -452,8 +452,7 @@ class IqFftScope:
 
     Args:
         fft_size: FFT window size in samples (power of 2 recommended).
-        fps: Worker ticks per second for legacy-only delivery. Typed delivery
-            enables the 30 Hz render worker.
+        fps: Worker ticks per second for legacy delivery.
         avg_count: Exponential-averaging length in frames; the blend
             weight of a new frame is ``1 / avg_count``.
         pixel_width: Output pixel count per frame (ScopeFrame
@@ -461,7 +460,7 @@ class IqFftScope:
         invert_spectrum: Mirror the frequency axis (equivalent to
             conjugating the samples; wired from
             :class:`~rigplane.sdr.types.SdrConfig.invert_spectrum`).
-        start_worker: Start the ``fps`` worker thread lazily on first
+        start_worker: Start the worker thread lazily on first
             use. ``False`` keeps the sink fully synchronous — ``feed``
             enqueues and :meth:`process_pending` steps — for
             deterministic tests.
@@ -510,6 +509,7 @@ class IqFftScope:
         self._raw_samples = 0
         self._render_last_drops = 0
         self._queue_capacity = _QUEUE_LIMIT
+        self._legacy_plans: tuple[EnginePlan, ...] = ()
         self._render_plans: tuple[EnginePlan, ...] = ()
         self._windows: dict[int, Any] = {self._fft_size: self._window}
         self._fft_limit: int | None = None
@@ -518,6 +518,8 @@ class IqFftScope:
         self._overrun_since: float | None = None
         self._headroom_since: float | None = None
         self._queue: deque[IqBlock] = deque()
+        self._legacy_pending: deque[IqBlock] = deque(maxlen=_QUEUE_LIMIT)
+        self._render_pending: deque[IqBlock] = deque(maxlen=_RENDER_QUEUE_LIMIT)
         self._dropped_blocks = 0
         self._tick_durations: deque[float] = deque(maxlen=2048)
         self._late_ticks = 0
@@ -598,7 +600,7 @@ class IqFftScope:
                 tick_max_s=durations[-1] if durations else None,
                 late_ticks=self._late_ticks,
                 frames_rendered=self._frames_rendered,
-                active_plans=self._render_plans,
+                active_plans=self._legacy_plans + self._render_plans,
                 degraded=self.degraded,
             )
 
@@ -664,6 +666,8 @@ class IqFftScope:
                 self._dropped_blocks += 1
         if not self._render_enabled:
             self._reset_renders()
+            self._render_pending.clear()
+            self._render_plans = ()
             self._fft_limit = None
             self._slow = False
             self._overrun_since = self._headroom_since = None
@@ -703,6 +707,9 @@ class IqFftScope:
                 self._queue.clear()
             self._zoom_resume_reset = True
             self._reset_renders()
+            self._legacy_pending.clear()
+            self._render_pending.clear()
+            self._legacy_plans = ()
             self._render_plans = ()
             self._overrun_since = self._headroom_since = None
 
@@ -710,6 +717,10 @@ class IqFftScope:
         """Set (or clear with ``None``) the single frame callback."""
         with self._lock:
             self._callback = callback
+            if callback is None:
+                self._legacy_pending.clear()
+                self._legacy_plans = ()
+                self._zoom_resume_reset = True
         if callback is not None:
             self._ensure_worker()
 
@@ -725,6 +736,8 @@ class IqFftScope:
             self._zoom_buf = []
             self._zoom_len = 0
             self._reset_renders()
+            self._legacy_pending.clear()
+            self._render_pending.clear()
             thread = self._thread
         self._stop_event.set()
         if thread is not None and thread is not threading.current_thread():
@@ -735,9 +748,8 @@ class IqFftScope:
     def process_pending(self) -> None:
         """Drain the queue and step the registered outputs once.
 
-        The worker thread calls this at ``fps``; with
-        ``start_worker=False`` it is the synchronous stepping entry
-        point for deterministic tests.
+        With ``start_worker=False`` this is the synchronous stepping
+        entry point for deterministic tests.
         """
         with self._lock:
             if self._closed:
@@ -747,7 +759,7 @@ class IqFftScope:
     # -- internals ---------------------------------------------------------------
 
     def _ensure_worker(self) -> None:
-        """Start the fps worker thread once, lazily."""
+        """Start the worker thread once, lazily."""
         if not self._start_worker:
             return
         with self._queue_lock:
@@ -761,19 +773,42 @@ class IqFftScope:
             thread.start()
 
     def _worker_loop(self) -> None:
-        delay = self._tick_interval
+        legacy_interval = 1 / self._fps
+        now = time.monotonic()
+        legacy_at = now + legacy_interval
+        render_at = now + self._tick_interval
+        delay = 0.0
         while not self._stop_event.wait(delay):
             with self._lock:
                 if self._closed:
                     break
-                try:
-                    elapsed = self._drain_and_process()
-                except Exception:
-                    _log.exception("IqFftScope: frame processing error")
-                    elapsed = 0.0
-                delay = self._tick_interval
-                if self._render_enabled:
-                    delay = max(0.0, delay - elapsed)
+                now = time.monotonic()
+                # Coalesce deadlines that differ only by floating-point roundoff.
+                due_by = now + 1e-9
+                render_due = self._render_enabled and render_at <= due_by
+                legacy_due = (
+                    self._callback is not None or not self._render_enabled
+                ) and legacy_at <= due_by
+                if legacy_due or render_due:
+                    try:
+                        self._drain_and_process(
+                            legacy_due=legacy_due, render_due=render_due
+                        )
+                    except Exception:
+                        _log.exception("IqFftScope: frame processing error")
+                    if legacy_due:
+                        # Keep the cadence after a late tick and skip missed slots.
+                        periods = int((due_by - legacy_at) / legacy_interval) + 1
+                        legacy_at += periods * legacy_interval
+                    if render_due:
+                        render_at = now + self._tick_interval
+                next_tick = min(
+                    legacy_at
+                    if self._callback is not None or not self._render_enabled
+                    else math.inf,
+                    render_at if self._render_enabled else math.inf,
+                )
+                delay = max(0.0, next_tick - time.monotonic())
 
     @property
     def _tick_interval(self) -> float:
@@ -781,23 +816,26 @@ class IqFftScope:
             return (2 if self._slow else 1) / _RENDER_FPS
         return 1 / self._fps
 
-    def _drain_and_process(self) -> float:
+    def _drain_and_process(
+        self, *, legacy_due: bool = True, render_due: bool = True
+    ) -> None:
         started = time.monotonic()
-        interval = self._tick_interval
+        interval = self._tick_interval if render_due else 1 / self._fps
         tiers: tuple[EnginePlan, ...] = ()
         try:
-            tiers = self._process_tick()
+            tiers = self._process_tick(legacy_due=legacy_due, render_due=render_due)
         finally:
             now = time.monotonic()
             elapsed = now - started
             self._tick_durations.append(elapsed)
             if elapsed > interval:
                 self._late_ticks += 1
-            if self._render_enabled and not self._tx_active:
+            if render_due and self._render_enabled and not self._tx_active:
                 self._update_cpu_budget(started, now, elapsed, interval, tiers)
-        return elapsed
 
-    def _process_tick(self) -> tuple[EnginePlan, ...]:
+    def _process_tick(
+        self, *, legacy_due: bool, render_due: bool
+    ) -> tuple[EnginePlan, ...]:
         """Process the newest capture epoch. Caller holds the DSP lock."""
         callback = self._callback
         with self._queue_lock:
@@ -808,12 +846,27 @@ class IqFftScope:
             return ()
 
         if self._tx_active:
-            self._emit_frozen()
+            self._emit_frozen(legacy_due=legacy_due, render_due=render_due)
             return ()
 
-        if not blocks:
-            return ()
+        if blocks:
+            self._stage_capture(blocks)
+        if legacy_due and callback is not None and self._legacy_pending:
+            legacy_blocks = list(self._legacy_pending)
+            self._legacy_pending.clear()
+            legacy = self._legacy_tick(callback, legacy_blocks)
+            if not self._tx_active and not self._closed and self._callback is not None:
+                self._legacy_plans = legacy
+        if render_due and self._render_enabled and self._render_pending:
+            render_blocks = list(self._render_pending)
+            self._render_pending.clear()
+            renders = self._render_tick(render_blocks, drops)
+            if not self._tx_active and not self._closed and self._render_enabled:
+                self._render_plans = renders
+            return renders
+        return ()
 
+    def _stage_capture(self, blocks: list[IqBlock]) -> None:
         newest = blocks[-1]
         geometry = (newest.center_freq_hz, newest.sample_rate_hz)
         # A tick can span a provider retune; only the newest capture geometry
@@ -839,16 +892,19 @@ class IqFftScope:
             self._zoom_buf = []
             self._zoom_len = 0
             self._reset_renders()
+            self._legacy_pending.clear()
+            self._render_pending.clear()
         blocks = blocks[first:]
-        legacy = self._legacy_tick(callback, blocks) if callback is not None else ()
-        renders = (
-            self._render_tick(blocks, drops)
-            if self._render_enabled and not self._closed and not self._tx_active
-            else ()
-        )
-        if not self._tx_active and not self._closed:
-            self._render_plans = legacy + renders
-        return renders
+        # Keep samples for each output until its own deadline, including zoom input.
+        if self._callback is not None:
+            if len(self._legacy_pending) + len(blocks) > _QUEUE_LIMIT:
+                self._zoom_resume_reset = True
+                self._avg_db = None
+            self._legacy_pending.extend(blocks)
+        if self._render_enabled:
+            if len(self._render_pending) + len(blocks) > _RENDER_QUEUE_LIMIT:
+                self._reset_renders()
+            self._render_pending.extend(blocks)
 
     def _legacy_tick(
         self, callback: Callable[[ScopeFrame], None], blocks: list[IqBlock]
@@ -881,9 +937,11 @@ class IqFftScope:
         self._render_states.clear()
         self._canonical_mapper.reset()
 
-    def _emit_frozen(self) -> None:
-        if self._callback is not None:
+    def _emit_frozen(self, *, legacy_due: bool, render_due: bool) -> None:
+        if legacy_due and self._callback is not None:
             self._emit(self._callback, self._tx_frame())
+        if not render_due or not self._tx_active or self._closed:
+            return
         if self._canonical_callback is not None and self._last_canonical is not None:
             last = self._last_canonical
             self._emit(
@@ -921,7 +979,9 @@ class IqFftScope:
                 self._overrun_since = None
         else:
             self._overrun_since = None
-            if self._fft_limit is None or not tiers or elapsed > 1 / _RENDER_FPS:
+            if not tiers:
+                return
+            if self._fft_limit is None or elapsed > 1 / _RENDER_FPS:
                 self._headroom_since = None
             elif self._headroom_since is None:
                 self._headroom_since = started

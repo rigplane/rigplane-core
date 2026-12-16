@@ -238,6 +238,103 @@ def test_render_cpu_backpressure_and_recovery(monkeypatch, virtual_clock) -> Non
     assert scope.stats().active_plans == (EnginePlan("direct", 4096),)
 
 
+@pytest.mark.parametrize("typed_output", ["canonical", "render"])
+def test_worker_preserves_legacy_cadence_during_typed_throttling(
+    monkeypatch, virtual_clock, typed_output
+) -> None:
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
+    virtual_clock.scope_to(monkeypatch, iq_scope)
+    scope = _make_scope(fps=20)
+    source = _make_source(sample_rate_hz=48_000)
+    origin = virtual_clock.now
+    legacy = []
+    typed = []
+
+    def record_typed(_line):
+        at = virtual_clock.now - origin
+        typed.append(at)
+        if 1 <= at < 3.5:
+            virtual_clock.advance(0.1)
+
+    scope.on_frame(lambda frame: legacy.append((virtual_clock.now - origin, frame)))
+    if typed_output == "canonical":
+        scope.on_canonical(record_typed)
+    else:
+        scope.on_render(lambda _, line: record_typed(line))
+        scope.set_plans((_plan(10_000_000, 20_000),))
+
+    def wait(delay):
+        virtual_clock.advance(delay)
+        at = virtual_clock.now - origin
+        scope.set_tx_active(at >= 5)
+        source.pump(1)
+        return at >= 6
+
+    monkeypatch.setattr(scope._stop_event, "wait", wait)
+    source.on_block(scope.feed)
+    source.open()
+    try:
+        scope._worker_loop()
+    finally:
+        source.close()
+
+    def gaps(times, start, stop):
+        window = [at for at in times if start < at < stop]
+        assert len(window) >= 10
+        return np.diff(window)
+
+    legacy_times = [at for at, _ in legacy]
+    assert gaps(legacy_times, 0.1, 0.9) == pytest.approx(1 / 20)
+    assert gaps(typed, 0.1, 0.9) == pytest.approx(1 / 30)
+    assert scope.degraded == "cpu"
+    assert gaps(legacy_times, 3.7, 4.9) == pytest.approx(1 / 20)
+    assert gaps(typed, 3.7, 4.9) == pytest.approx(1 / 15)
+    assert gaps(legacy_times, 5.1, 5.9) == pytest.approx(1 / 20)
+    assert all(frame.out_of_range for at, frame in legacy if at >= 5.1)
+
+
+def test_render_cpu_recovers_with_40_ms_iq_batches(monkeypatch, virtual_clock) -> None:
+    monkeypatch.setattr(iq_scope, "asyncio", asyncio, raising=False)
+    virtual_clock.scope_to(monkeypatch, iq_scope)
+    scope = _make_scope()
+    source = _make_source(sample_rate_hz=48_000, block_size=1920)
+    lines = []
+    cost_s = 0.1
+
+    def on_render(_plan, line):
+        lines.append(line)
+        virtual_clock.advance(cost_s)
+
+    scope.on_render(on_render)
+    scope.set_plans((_plan(10_000_000, 20_000),))
+    _drive(scope, source, [], 14)
+    assert scope.stats().active_plans == (EnginePlan("direct", 2048),)
+    assert scope.degraded == "cpu"
+    assert scope._tick_interval == pytest.approx(1 / 30)
+
+    cost_s = 0.005
+    origin = virtual_clock.now
+    tick_hz = 30
+    batch_ms = 40
+    batches = 0
+    source.open()
+    try:
+        for tick in range(1, 316):
+            virtual_clock.advance(origin + tick / tick_hz - virtual_clock.now)
+            if tick * 1000 >= (batches + 1) * batch_ms * tick_hz:
+                source.pump(1)
+                batches += 1
+            scope.process_pending()
+            if tick == 300:
+                assert scope.degraded == "cpu"
+    finally:
+        source.close()
+
+    assert batches == 262  # 53 of the 315 render ticks had no input.
+    assert scope.degraded is None and lines[-1].degraded is None
+    assert scope.stats().active_plans == (EnginePlan("direct", 4096),)
+
+
 _WORKER_NAME = "IqFftScope-worker"
 
 
