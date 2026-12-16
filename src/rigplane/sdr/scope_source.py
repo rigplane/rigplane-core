@@ -9,6 +9,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Literal
 from uuid import uuid4
 
@@ -25,6 +26,7 @@ from rigplane.scope.models import (
     ViewRequest,
     intersect_coverage,
 )
+from rigplane.scope.resample import max_hold
 from rigplane.sdr.controller import SdrScopeController
 from rigplane.sdr.iq_scope import EngineLine, IqFftScope, RenderPlan
 from rigplane.sdr.protocol import (
@@ -622,6 +624,28 @@ class IqFftSource:
                     )
                 )
             )
+            levels = line.levels
+            if (
+                levels is not None
+                and not out_of_range
+                and (
+                    line.view.start_hz != view.start_hz
+                    or line.view.end_hz != view.end_hz
+                )
+            ):
+                # The engine rendered only the covered interval; the wire
+                # contract publishes pixels spanning the whole requested
+                # view, with the intersection kept as coverage metadata.
+                pixels = max_hold(
+                    levels.pixels,
+                    Coverage(line.view.start_hz, line.view.end_hz),
+                    view,
+                    len(levels.pixels),
+                )
+                line = replace(
+                    line,
+                    levels=None if pixels is None else replace(levels, pixels=pixels),
+                )
             frame = self._native(
                 line,
                 coverage if coverage is not None and not out_of_range else capture,

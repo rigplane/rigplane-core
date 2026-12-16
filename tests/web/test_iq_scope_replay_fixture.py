@@ -138,6 +138,90 @@ async def test_iq_zoom_and_levels_through_real_server() -> None:
     assert not provider.is_open and not source.active
 
 
+@pytest.mark.timeout(10)
+async def test_iq_partial_pinned_view_render_spans_full_view() -> None:
+    """A render covering only part of the pinned view is reprojected onto
+    the complete requested view before publishing: pixels span the view,
+    the intersection stays as coverage, uncovered columns stay zero."""
+    provider = FakeIqSource(
+        sample_rate_hz=48_000,
+        tones=((18_000, -6),),
+        noise_floor_dbfs=-100,
+        block_size=8192,
+    )
+    server = make_server(provider, port=0)
+    server.scope_hub
+    source = server._iq_scope_source
+    assert source is not None
+    source._start_worker = False
+    subscribe = json.loads(
+        encode_scope_subscription(
+            Subscription(
+                "iq_fft",
+                None,
+                View(14_101_000, 14_121_000),
+                200,
+                20,
+                features=("ext",),
+            )
+        )
+    )
+    await server.start()
+    try:
+        port = server._server.sockets[0].getsockname()[1]
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(
+                f"http://127.0.0.1:{port}/api/v1/scope"
+            ) as ws:
+                await ws.send_json(subscribe)
+                reply = await ws.receive(timeout=5)
+                assert reply.type == aiohttp.WSMsgType.TEXT, reply
+                grant = json.loads(reply.data)
+                assert grant["type"] == "granted"
+                assert grant["view"] == {
+                    "startHz": 14_101_000,
+                    "endHz": 14_121_000,
+                }
+                assert grant["coverage"] == {
+                    "startHz": 14_101_000,
+                    "endHz": 14_113_000,
+                }
+                provider.pump(1)
+                source.producer.process_pending()
+                while True:
+                    message = await ws.receive(timeout=5)
+                    if message.type == aiohttp.WSMsgType.BINARY:
+                        decoded = decode_scope_frame_v2(bytes(message.data))
+                        # The first sequence belongs to the canonical fallback.
+                        if decoded.seq > 1:
+                            break
+                        continue
+                    assert message.type == aiohttp.WSMsgType.TEXT, message
+                assert decoded.source_id == "iq_fft"
+                assert decoded.width == len(decoded.pixels) == 200
+                assert decoded.levels is not None
+                assert (decoded.view_start_hz, decoded.view_end_hz) == (
+                    14_101_000,
+                    14_121_000,
+                )
+                # Only [14_101_000, 14_113_000] is inside the capture.
+                assert (decoded.coverage_start_hz, decoded.coverage_end_hz) == (
+                    14_101_000,
+                    14_113_000,
+                )
+                # The tone at 14_107_000 Hz belongs near pixel 60 of the
+                # requested 20 kHz view (100 Hz per column), not near pixel
+                # 100 of the covered 12 kHz interval.
+                peak = max(
+                    range(len(decoded.pixels)), key=decoded.pixels.__getitem__
+                )
+                assert abs(peak - 60) <= 2
+                assert not any(decoded.pixels[120:])
+    finally:
+        await server.stop()
+    assert not provider.is_open and not source.active
+
+
 async def _capture_g7250_passband() -> dict:
     provider = FakeIqSource(sample_rate_hz=48_000, tones=((6000, -6),), block_size=8192)
     radio = IcomRadio("127.0.0.1", model="G7250")
