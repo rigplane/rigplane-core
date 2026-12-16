@@ -1504,47 +1504,59 @@ async def test_audio_openclose_close_stops_rx(
     await _assert_rx_stopped(server, client)
 
 
+@pytest.mark.timeout(60)
 async def test_audio_port_silence_honours_delayed_start(
-    server: MockIcomRadio, client: _UdpClient
+    paced_server: MockIcomRadio,
+    client: _StampedUdpClient,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``audio_port_silence(at=...)`` with a non-zero ``at``: the port
     still answers and streams during the delay, goes quiet for the window,
     and answers again after."""
+    server = paced_server
+    virtual_clock.scope_to(monkeypatch, simulator_audio)
+    # Thresholds follow the clock; background sleeps wait for elapse().
+    monkeypatch.setattr(simulator_audio, "asyncio", asyncio)
     await _open_audio(client, server)
-    # The open's IAH arrives before the first burst is emitted, so a fixed
-    # window from here races a loaded loop (MOR-5270: zero frames in 0.1 s
-    # on the merge queue). Wait for the stream's own first emission, then
-    # measure the window.
-    await await_until(
-        lambda: server.audio_rx_frames_sent > 0,
-        description="first simulator RX audio emission",
-    )
-    assert _rx_frames(await _collect_audio(client, 0.1))
+    await _await_audio_open(server)
+    assert _rx_frames(await _collect_audio_while(client, server, virtual_clock, 0.1))
 
-    t0 = time.monotonic()
+    t0 = virtual_clock.now
     server.audio_port_silence(at=0.3, for_seconds=0.6)
-    # The delay is honoured, not immediate: the port still answers and the
-    # stream still flows during it. A lone pre-window reply would also win
-    # a race against a broken immediate arming, so the stream's stop time
-    # is the pin: the last RX arrival lands just after `at`, not at the
-    # arming and not at the collection's end.
+    await virtual_clock.elapse(0)
     client.send(_ayt(), server.audio_port)
-    await _recv_type(client, _PT_I_AM_HERE)
-    pre_window = _rx_frames(await _collect_audio(client, 0.6))
+    await await_until(
+        lambda: _take_i_am_here(client), description="audio reply during the delay"
+    )
+    pre_window = _rx_frames(
+        await _collect_audio_while(client, server, virtual_clock, 0.6)
+    )
     assert pre_window, "no RX at all after arming a delayed silence"
     last = pre_window[-1][0] - t0
-    # The lower bound is what catches "`at` ignored" (an immediate arming
-    # stops the stream at ~0); the upper bound is generous on purpose — CI
-    # load can delay the loop, and the window itself ends at 0.9 s.
-    assert 0.15 <= last <= 2.0, f"stream stopped at {last:.3f} s into the delay"
+    assert 0.15 <= last < 0.3, f"stream stopped at {last:.3f} s into the delay"
 
-    await _drain(client)  # pre-window packets still arriving
+    # The collector awaited delivery of every emitted RX frame.
+    while not client.queue.empty():
+        client.queue.get_nowait()
+    frozen = server.audio_rx_frames_sent
     client.send(_ayt(), server.audio_port)
-    await client.expect_silence(0.1)  # during the window: nothing
+    assert not await _collect_audio_while(client, server, virtual_clock, 0.2)
+    quiet_until = time.monotonic() + 0.1
 
-    await asyncio.sleep(0.3)  # window expired
+    def quiet_window_elapsed() -> bool:
+        assert client.queue.empty(), "expected silence during the window"
+        assert server.audio_rx_frames_sent == frozen
+        return time.monotonic() >= quiet_until
+
+    # Keep virtual time inside the window while real UDP delivery settles.
+    await await_until(quiet_window_elapsed, description="audio-port quiet window")
+
+    await virtual_clock.elapse(0.11)  # past the window's end at t0 + 0.9
     client.send(_ayt(), server.audio_port)
-    await _recv_type(client, _PT_I_AM_HERE)  # answers again
+    await await_until(
+        lambda: _take_i_am_here(client), description="audio reply after the window"
+    )
 
 
 async def test_status_audio_port_equals_bound_port(
