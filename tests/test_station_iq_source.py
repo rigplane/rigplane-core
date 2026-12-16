@@ -308,6 +308,7 @@ async def test_cli_iq_selection_delivers_scope_and_status(
     assert not provider.is_open
 
 
+@pytest.mark.timeout(10)
 @pytest.mark.parametrize("model", ["IC-705", "IC-7300", "IC-7610"])
 async def test_selection_uses_shared_controller_hub_and_status(
     model: str,
@@ -355,10 +356,15 @@ async def test_selection_uses_shared_controller_hub_and_status(
         assert source._controller is not None
         source.on_radio_state(14_074_000, False)
         assert provider.center_freq_hz == 14_074_000 - provider.sample_rate_hz // 4
-        provider.pump(1)
-        source.producer.process_pending()
+        # At 2.4 MS/s the canonical FFT needs four 4096-sample blocks.
+        for _ in range(4):
+            provider.pump(1)
+            source.producer.process_pending()
         await virtual_clock.elapse(0)
-        assert await subscription.receive()
+        frame = decode_scope_frame_v2(await subscription.receive())
+        assert frame.source_id == "iq_fft"
+        assert frame.pixels is not None and len(frame.pixels) == 689
+        assert not frame.out_of_range
         status = SdrStatusPublic.model_validate(server.build_public_state()["sdr"])
         assert status.state == "streaming"
         assert status.reasonCode is None
