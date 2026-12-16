@@ -3762,6 +3762,22 @@ describe('SDR scope source routing (MOR-3158)', () => {
         .toBe(enUS[key]);
     });
 
+    it('shows the provider failure over a stuck retune timeout and recovers', () => {
+      selectSdrSource(sdrLeaf({ retuneStatus: 'timeout' }));
+      const target = mountPanel();
+      expect(target.querySelector('.spectrum-area .scope-disconnected-overlay[role="status"]')?.textContent)
+        .toBe(enUS['core.overlay.sdrRetuneTimeout']);
+      replaceSdrLeaf(sdrLeaf({ retuneStatus: 'timeout', reasonCode: 'remote_connection_refused' }));
+      flushSync();
+      expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')?.textContent)
+        .toBe(enUS['core.overlay.sdrReason.remote_connection_refused']);
+      expect(target.textContent).not.toContain(enUS['core.overlay.sdrRetuneTimeout']);
+      replaceSdrLeaf(sdrLeaf({ retuneStatus: null, reasonCode: null }));
+      flushSync();
+      expect(target.querySelector('[data-testid="scope-sdr-reason-overlay"]')).toBeNull();
+      expect(target.querySelector('.spectrum-area .scope-disconnected-overlay')).toBeNull();
+    });
+
     it('shows no placement overlay for an ordinary streaming state', () => {
       selectSdrSource(sdrLeaf({ frequencyInRange: true, retuneStatus: null }));
       const target = mountPanel();

@@ -269,7 +269,12 @@
   let scopeStatusOverlay = $derived.by(() => {
     if (!scopeDemandOn) return 'off';
     if (scopeAttached && sdrState?.frequencyInRange === false) return 'sdr-frequency-unavailable';
-    if (scopeAttached && sdrState?.retuneStatus != null) return 'sdr-retune-status';
+    // An active provider failure outranks placement progress/timeout: a
+    // connection that dies mid-retune leaves the waiting frame stuck at
+    // "timeout", which would hide the actionable reason forever.
+    if (scopeAttached && sdrState?.retuneStatus != null) {
+      return sdrState?.reasonCode != null ? 'sdr-reason' : 'sdr-retune-status';
+    }
     if (sdrSource && !scopeConnected) {
       if (!scopeAttached) return 'disconnected';
       if (sdrState?.reasonCode != null) return 'sdr-reason';
