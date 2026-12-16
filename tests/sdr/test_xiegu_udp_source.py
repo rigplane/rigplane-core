@@ -125,6 +125,7 @@ async def test_stop_revokes_udp_start_before_executor_and_cannot_miss_tx(
     virtual_clock, monkeypatch
 ):
     from rigplane.sdr import scope_source as source_module
+    from rigplane.sdr import stream_hub as hub_module
 
     virtual_clock.scope_to(monkeypatch, source_module)
     original_to_thread = asyncio.to_thread
@@ -136,7 +137,8 @@ async def test_stop_revokes_udp_start_before_executor_and_cannot_miss_tx(
         await release_executor.wait()
         return await original_to_thread(function)
 
-    monkeypatch.setattr(source_module.asyncio, "to_thread", delayed_teardown)
+    # The stream hub closes the provider, so its executor hop is the one to hold.
+    monkeypatch.setattr(hub_module.asyncio, "to_thread", delayed_teardown)
     provider = XieguUdpIqSource(_spec(12345), clock=virtual_clock)
     sock = Mock(spec_set=socket.socket)
 
