@@ -27,7 +27,11 @@ from rigplane.scope.models import (
     intersect_coverage,
 )
 from rigplane.scope.resample import max_hold
-from rigplane.sdr.controller import RetuneStatus, SdrScopeController
+from rigplane.sdr.controller import (
+    RetuneStatus,
+    SdrScopeController,
+    max_follow_span_hz,
+)
 from rigplane.sdr.iq_scope import EngineLine, IqFftScope, RenderPlan
 from rigplane.sdr.protocol import (
     IqFailureSource,
@@ -247,6 +251,8 @@ class IqFftSource:
     def _max_follow_span(self, rate: int) -> float:
         if self._controller is not None:
             return self._controller.max_follow_span(rate)
+        if self._controller_factory is not None and self._provider is not None:
+            return max_follow_span_hz(rate, self._provider.facts)
         return self._usable_bandwidth(rate) / 2
 
     def _usable_bandwidth(self, rate: int) -> int:

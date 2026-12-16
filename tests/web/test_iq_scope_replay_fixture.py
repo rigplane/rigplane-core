@@ -186,6 +186,121 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
 
 
 @pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    ("sample_rate_hz", "max_span_hz"),
+    [(48_000, 22_798), (50_402, 24_000)],
+)
+async def test_iq_zoom_and_levels_through_real_server(
+    sample_rate_hz: int, max_span_hz: int
+) -> None:
+    vfo_hz = 14_100_000
+    dc_clearance_hz = 1_201
+    initial_lo_hz = vfo_hz - (6_000 + dc_clearance_hz)
+    wide_lo_hz = vfo_hz - (max_span_hz // 2 + dc_clearance_hz)
+    wide_view = {
+        "startHz": vfo_hz - max_span_hz // 2,
+        "endHz": vfo_hz + max_span_hz // 2,
+    }
+    provider = FakeIqSource(
+        sample_rate_hz=sample_rate_hz,
+        tones=((15_000, -6),),
+        noise_floor_dbfs=-100,
+        block_size=8192,
+    )
+    server = make_server(provider, port=0)
+    config = server._config.sdr_config
+    assert config is not None
+    server._config = replace(
+        server._config,
+        sdr_config=replace(config, sample_rate_hz=sample_rate_hz, freq_offset_hz=0),
+        iq_source=None,
+    )
+    server.scope_hub
+    source = server._iq_scope_source
+    assert source is not None
+    source._start_worker = False
+    initial_subscribe = _subscribe(100_000)
+    subscribe = _subscribe(12_000)
+    await server.start()
+    try:
+        port = server._server.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        async with aiohttp.ClientSession() as client:
+            async with client.get(f"{url}/api/v1/capabilities") as response:
+                assert response.status == 200
+                capabilities = await response.json()
+            assert capabilities["scopeDefaultSourceId"] == "iq_fft"
+            assert "ext" in capabilities["scopeFeatures"]
+            assert capabilities["scopeSourceCaps"]["iq_fft"] == {
+                "resolution": "view",
+                "spanChoicesHz": [],
+                "minSpanHz": 1_000,
+                "maxSpanHz": max_span_hz,
+                "maxFps": 30,
+            }
+            async with client.ws_connect(f"{url}/api/v1/scope") as ws:
+                await ws.send_json(initial_subscribe)
+                first = await ws.receive(timeout=5)
+                assert first.type == aiohttp.WSMsgType.TEXT, first
+                initial_grant = json.loads(first.data)
+                assert initial_grant["type"] == "granted"
+                assert initial_grant["view"] == wide_view
+                assert initial_grant["coverage"] == {
+                    "startHz": initial_lo_hz - sample_rate_hz // 2,
+                    "endHz": initial_lo_hz + sample_rate_hz // 2,
+                }
+                await await_until(lambda: provider.center_freq_hz == wide_lo_hz)
+                provider.pump(1)
+                source.producer.process_pending()
+                while True:
+                    wide = await ws.receive(timeout=5)
+                    if wide.type == aiohttp.WSMsgType.BINARY:
+                        wide_frame = decode_scope_frame_v2(bytes(wide.data))
+                        if wide_frame.levels is not None:
+                            break
+                    else:
+                        assert wide.type == aiohttp.WSMsgType.TEXT, wide
+                assert wide_frame.view_start_hz == wide_view["startHz"]
+                assert wide_frame.view_end_hz == wide_view["endHz"]
+                assert wide_frame.coverage_start_hz == wide_lo_hz + dc_clearance_hz
+                assert wide_frame.coverage_end_hz == wide_view["endHz"]
+                assert wide_frame.coverage_end_hz <= wide_lo_hz + sample_rate_hz // 2
+                await ws.send_json(subscribe)
+                zoom_view = {"startHz": 14_094_000, "endHz": 14_106_000}
+                while True:
+                    reply = await ws.receive(timeout=5)
+                    assert reply.type == aiohttp.WSMsgType.TEXT, reply
+                    grant = json.loads(reply.data)
+                    assert grant["type"] == "granted"
+                    if grant["view"] == zoom_view:
+                        break
+                assert grant["width"] == 200
+                provider.pump(1)
+                source.producer.process_pending()
+                while True:
+                    message = await ws.receive(timeout=5)
+                    if message.type == aiohttp.WSMsgType.BINARY:
+                        wire = bytes(message.data)
+                        decoded = decode_scope_frame_v2(wire)
+                        if decoded.levels is not None and (
+                            decoded.view_start_hz,
+                            decoded.view_end_hz,
+                        ) == (zoom_view["startHz"], zoom_view["endHz"]):
+                            break
+                        continue
+                    assert message.type == aiohttp.WSMsgType.TEXT, message
+                assert decoded.source_id == "iq_fft"
+                assert decoded.width == len(decoded.pixels) == 200
+                assert decoded.levels is not None
+                assert wire[2] & 0x08
+                assert decoded.view_start_hz == decoded.coverage_start_hz == 14_094_000
+                assert decoded.view_end_hz == decoded.coverage_end_hz == 14_106_000
+    finally:
+        await server.stop()
+    assert not provider.is_open and not source.active
+
+
+@pytest.mark.timeout(10)
 async def test_iq_follow_demand_widening_retunes_the_provider() -> None:
     """MOR-5509 S2b: a follow-demand change re-evaluates the capture fit and
     retunes the provider, through the real /api/v1/scope WebSocket. The 1 kHz

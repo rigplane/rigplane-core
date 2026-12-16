@@ -92,6 +92,8 @@ _DISABLED_SDR = {
     "sampleRateHz": 0,
     "spanHz": 0,
     "txFrozen": False,
+    "frequencyInRange": True,
+    "retuneStatus": None,
     "overflowCount": 0,
     "overflowPerMin": 0,
     "engineDegraded": None,

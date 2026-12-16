@@ -16,7 +16,7 @@ from typing import Callable, Literal
 
 from .iq_scope import DEFAULT_DC_BLANK_HZ
 from .protocol import IqScopeSink, IqSource, IqStartGuard
-from .types import IqDisplaySettings, IqRetune
+from .types import IqDisplaySettings, IqRetune, IqSourceFacts
 
 __all__ = [
     "DEFAULT_SPAN_DIVISOR",
@@ -39,6 +39,21 @@ INITIAL_TRAVEL_DIRECTION = 1  # Place the LO below the VFO on first tune.
 LO_MARGIN_HZ = 1  # Keep even an integer-Hz window edge outside the blank.
 RETUNE_FRAME_TIMEOUT_S = 2.0
 RetuneStatus = Literal["retuning", "timeout"]
+
+
+def _dc_clearance_hz(facts: IqSourceFacts) -> int:
+    blank = facts.dc_blank_hz
+    return (DEFAULT_DC_BLANK_HZ if blank is None else blank) + LO_MARGIN_HZ
+
+
+def max_follow_span_hz(rate: int, facts: IqSourceFacts) -> float:
+    """Limit centred follow to the span the provider can place."""
+    usable = min(facts.usable_bandwidth_hz or rate, rate)
+    if facts.tuning == "slaved":
+        return usable / 2
+    # One side of the usable band, with DC clearance and a whole-Hz LO.
+    room = usable // 2 - _dc_clearance_hz(facts)
+    return max(1, room - room % 2)
 
 
 class SdrScopeController:
@@ -174,10 +189,9 @@ class SdrScopeController:
 
     def _capture_geometry(self, rate: int) -> tuple[int, int]:
         facts = self._source.facts
-        blank = facts.dc_blank_hz
         return (
             min(facts.usable_bandwidth_hz or rate, rate),
-            (DEFAULT_DC_BLANK_HZ if blank is None else blank) + LO_MARGIN_HZ,
+            _dc_clearance_hz(facts),
         )
 
     def _capture_limits(self) -> tuple[int, int, int, int]:
@@ -186,14 +200,7 @@ class SdrScopeController:
         return usable, clearance, low, high
 
     def max_follow_span(self, rate: int) -> float:
-        """Limit centred follow to a single usable side of DC."""
-        usable, clearance = self._capture_geometry(rate)
-        if self._facts.tuning == "slaved":
-            return usable / 2
-        # Reserve the DC clearance at one end of the lobe and account for
-        # the integral tuner centre. Tiny bands can have no spike-free view.
-        room = usable // 2 - clearance
-        return max(1, room - room % 2)
+        return max_follow_span_hz(rate, self._source.facts)
 
     def follow_window_clear(self, center: int, low: float, high: float) -> bool:
         """Whether a follow frame is clear of DC at its actual capture centre."""
@@ -276,7 +283,7 @@ class SdrScopeController:
 
     @property
     def next_action_delay(self) -> float | None:
-        """Seconds until a pending retune or TX release, or no pending action."""
+        """Seconds until the next retune, TX release or frame deadline."""
         deadlines = []
         if self._retune_pending:
             deadlines.append(self._last_retune_s + RETUNE_DEBOUNCE_S)

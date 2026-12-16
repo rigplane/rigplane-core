@@ -22,6 +22,7 @@ from rigplane.sdr.xiegu_udp_source import XieguUdpIqSource
 from rigplane.sdr.controller import (
     DEFAULT_SPAN_DIVISOR,
     RETUNE_DEBOUNCE_S,
+    RETUNE_FRAME_TIMEOUT_S,
     SdrScopeController,
     TX_HOLD_S,
 )
@@ -805,4 +806,13 @@ def test_pending_action_delay_and_rf_target_use_controller_clock() -> None:
     clock.advance(TX_HOLD_S - RETUNE_DEBOUNCE_S)
     controller.tick()
     assert not controller.tx_frozen
+    assert controller.retune_status == "retuning"
+    assert controller.next_action_delay == pytest.approx(RETUNE_FRAME_TIMEOUT_S)
+    clock.advance(RETUNE_FRAME_TIMEOUT_S - 0.001)
+    controller.tick()
+    assert controller.retune_status == "retuning"
+    assert controller.next_action_delay == pytest.approx(0.001)
+    clock.advance(0.002)
+    controller.tick()
+    assert controller.retune_status == "timeout"
     assert controller.next_action_delay is None
