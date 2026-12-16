@@ -12,9 +12,15 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
 
-def _assert_mypy_args(args: list[str], version: str) -> None:
+STEPS = {
+    "Type-check web boundary": "src/rigplane/web",
+    "Type-check SDR package": "src/rigplane/sdr",
+}
+
+
+def _assert_mypy_args(args: list[str], version: str, target: str) -> None:
     assert "--strict" in args
-    assert "src/rigplane/web" in args
+    assert target in args
     assert any(
         args[index : index + 2] == ["--python-version", version]
         for index in range(len(args))
@@ -23,15 +29,17 @@ def _assert_mypy_args(args: list[str], version: str) -> None:
 
 @pytest.mark.parametrize("workflow", ["quick.yml", "full.yml", "publish.yml"])
 @pytest.mark.parametrize("version", ["3.11", "3.12", "3.13"])
-def test_web_mypy_uses_interpreter_version(
-    workflow: str, version: str, tmp_path: Path
+@pytest.mark.parametrize("step_name", sorted(STEPS))
+def test_mypy_steps_use_interpreter_version(
+    workflow: str, version: str, step_name: str, tmp_path: Path
 ) -> None:
+    target = STEPS[step_name]
     doc = yaml.safe_load((WORKFLOWS / workflow).read_text())
     steps = [
         step
         for job in doc["jobs"].values()
         for step in job.get("steps", [])
-        if step.get("name") == "Type-check web boundary"
+        if step.get("name") == step_name
     ]
     assert len(steps) == 1
 
@@ -61,6 +69,6 @@ def test_web_mypy_uses_interpreter_version(
         env=env,
         check=True,
     )
-    _assert_mypy_args(args_file.read_text().splitlines(), version)
+    _assert_mypy_args(args_file.read_text().splitlines(), version, target)
     with pytest.raises(AssertionError):
-        _assert_mypy_args(["--strict", "src/rigplane/web"], version)
+        _assert_mypy_args(["--strict", target], version, target)

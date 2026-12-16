@@ -327,10 +327,11 @@ class XieguUdpIqSource:
                         if center == 0:
                             pending_overflow = True
                         else:
-                            pairs = self._np.frombuffer(payload, dtype="<i2").astype(
-                                self._np.float32
+                            pairs = (
+                                self._np.frombuffer(payload, dtype="<i2")
+                                .astype(self._np.float32)
+                                .reshape(-1, 2)
                             )
-                            pairs = pairs.reshape(-1, 2)
                             samples = self._np.empty(
                                 sample_count, dtype=self._np.complex64
                             )
