@@ -32,7 +32,13 @@ from rigplane.sdr.controller import (
     SdrScopeController,
     max_follow_span_hz,
 )
-from rigplane.sdr.iq_scope import EngineLine, IqFftScope, RenderPlan
+from rigplane.sdr.iq_scope import (
+    DEFAULT_DC_BLANK_HZ,
+    EngineLine,
+    IqFftScope,
+    RenderPlan,
+    effective_dc_blank_hz,
+)
 from rigplane.sdr.protocol import (
     IqFailureSource,
     IqResolvedSource,
@@ -144,12 +150,18 @@ class IqFftSource:
         return self._producer
 
     def _make_producer(self) -> IqFftScope:
+        provider = self._provider
         return IqFftScope(
             fft_size=self._fft_size,
             fps=self._fps,
             pixel_width=self._width,
             start_worker=self._start_worker,
             invert_spectrum=self._invert_spectrum,
+            dc_blank_hz=(
+                effective_dc_blank_hz(provider.facts)
+                if provider is not None
+                else DEFAULT_DC_BLANK_HZ
+            ),
         )
 
     @property

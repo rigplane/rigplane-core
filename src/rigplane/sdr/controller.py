@@ -14,7 +14,7 @@ import math
 import time
 from typing import Callable, Literal
 
-from .iq_scope import DEFAULT_DC_BLANK_HZ
+from .iq_scope import effective_dc_blank_hz
 from .protocol import IqScopeSink, IqSource, IqStartGuard
 from .types import IqDisplaySettings, IqRetune, IqSourceFacts
 
@@ -42,8 +42,7 @@ RetuneStatus = Literal["retuning", "timeout"]
 
 
 def _dc_clearance_hz(facts: IqSourceFacts) -> int:
-    blank = facts.dc_blank_hz
-    return (DEFAULT_DC_BLANK_HZ if blank is None else blank) + LO_MARGIN_HZ
+    return effective_dc_blank_hz(facts) + LO_MARGIN_HZ
 
 
 def max_follow_span_hz(rate: int, facts: IqSourceFacts) -> float:

@@ -23,7 +23,7 @@ from rigplane.runtime import _civ_rx
 from rigplane.runtime.radio import IcomRadio
 from rigplane.scope.models import FollowView, Subscription, View
 from rigplane.sdr.fake import FakeIqSource
-from rigplane.sdr.types import SdrConfig
+from rigplane.sdr.types import IqSourceFacts, SdrConfig
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web import server as server_module
 from rigplane.web._delta_encoder import apply_delta
@@ -198,6 +198,98 @@ async def test_iq_zoom_levels_fixture_is_what_the_real_server_sends() -> None:
         return
     assert document == json.loads(DOCUMENT.read_text())
     assert wire == FRAME.read_bytes()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    ("dc_blank_hz", "tone_offset_hz"),
+    [(500, 1_001), (None, 1_701)],
+)
+async def test_iq_narrow_follow_tone_survives_the_effective_dc_blank(
+    dc_blank_hz: int | None, tone_offset_hz: int
+) -> None:
+    """Placement and FFT blanking consume the same effective DC blank.
+
+    A retune parks the LO half the 1 kHz follow span plus the DC
+    clearance behind the follow target. With the measured 500 Hz fact
+    that is only 1,001 Hz away, so a renderer still blanking the default
+    ±1,200 Hz would replace the tuned tone itself with the median; the
+    default 1,200 Hz blank parks the LO 1,701 Hz away and stays visible
+    either way. The tone sits at the follow target (the VFO plus the 1
+    kHz configured offset), at the centre of the narrow follow view.
+    """
+    provider = FakeIqSource(
+        sample_rate_hz=48_000,
+        tones=((tone_offset_hz, -6),),
+        noise_floor_dbfs=-100,
+        block_size=8192,
+        facts=None if dc_blank_hz is None else IqSourceFacts(dc_blank_hz=dc_blank_hz),
+    )
+    server = make_server(provider, port=0)
+    server.scope_hub
+    source = server._iq_scope_source
+    assert source is not None
+    source._start_worker = False
+    subscribe = json.loads(
+        encode_scope_subscription(
+            Subscription(
+                "iq_fft", None, FollowView("vfo", 1_000), 200, 20, features=("ext",)
+            )
+        )
+    )
+    await server.start()
+    try:
+        port = server._server.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(f"{url}/api/v1/scope") as ws:
+                await ws.send_json(subscribe)
+                reply = await ws.receive(timeout=5)
+                assert reply.type == aiohttp.WSMsgType.TEXT, reply
+                grant = json.loads(reply.data)
+                assert grant["type"] == "granted"
+                # Follow target: VFO 14_100_000 + the 1 kHz offset.
+                assert grant["view"] == {
+                    "startHz": 14_100_500,
+                    "endHz": 14_101_500,
+                }
+                # A 13 kHz VFO move can no longer fit the guarded capture
+                # window, so the controller retunes the LO to half the
+                # span plus the effective DC clearance behind the new
+                # follow target (14_114_000).
+                _seed_audio_facts(server, frequency=14_113_000)
+                server._update_iq_radio_state()
+                retuned_lo_hz = 14_114_000 - tone_offset_hz
+                await await_until(
+                    lambda: provider.center_freq_hz == retuned_lo_hz, timeout=2
+                )
+                provider.pump(3)
+                source.producer.process_pending()
+                view = {"startHz": 14_113_500, "endHz": 14_114_500}
+                while True:
+                    message = await ws.receive(timeout=5)
+                    if message.type == aiohttp.WSMsgType.BINARY:
+                        decoded = decode_scope_frame_v2(bytes(message.data))
+                        # The first sequence belongs to the canonical fallback.
+                        if decoded.seq > 1 and decoded.levels is not None and (
+                            decoded.view_start_hz,
+                            decoded.view_end_hz,
+                        ) == (view["startHz"], view["endHz"]):
+                            break
+                        continue
+                    assert message.type == aiohttp.WSMsgType.TEXT, message
+                assert decoded.source_id == "iq_fft"
+                assert decoded.width == len(decoded.pixels) == 200
+                # The tone at the follow target is the view's centre
+                # column, far above the noise floor — not blanked as DC.
+                top = max(decoded.pixels)
+                plateau = [i for i, value in enumerate(decoded.pixels) if value == top]
+                assert abs((plateau[0] + plateau[-1]) / 2 - 100) <= 6
+                floor = sorted(decoded.pixels)[len(decoded.pixels) // 2]
+                assert top - floor > 60
+    finally:
+        await server.stop()
+    assert not provider.is_open and not source.active
 
 
 @pytest.mark.timeout(10)

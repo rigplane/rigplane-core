@@ -47,9 +47,9 @@ from rigplane.scope.levels import (
 from rigplane.scope.models import RenderRequest, View
 from rigplane.scope.stats import EnginePlan, EngineStats
 
-from .types import IqBlock
+from .types import IqBlock, IqSourceFacts
 
-__all__ = ["EngineLine", "IqFftScope", "RenderPlan"]
+__all__ = ["EngineLine", "IqFftScope", "RenderPlan", "effective_dc_blank_hz"]
 
 _log = logging.getLogger(__name__)
 
@@ -70,6 +70,17 @@ _ZOOM_ALIAS_FREE = 0.8
 DEFAULT_DC_BLANK_HZ = 1200
 _OVERLOAD_S = 1.0
 _RECOVERY_S = 10.0
+
+
+def effective_dc_blank_hz(facts: IqSourceFacts) -> int:
+    """The DC blank placement and FFT blanking both apply.
+
+    The provider's measured fact when it declares one, else the default.
+    Keeping one resolution stops the renderer from blanking a signal the
+    placement considers clear of DC.
+    """
+    blank = facts.dc_blank_hz
+    return DEFAULT_DC_BLANK_HZ if blank is None else blank
 
 # FFT bins blanked around DC (±2) to hide the RTL-SDR LO spike before
 # the max-hold resample can spread it into neighbouring pixels.
@@ -466,6 +477,10 @@ class IqFftScope:
             use. ``False`` keeps the sink fully synchronous — ``feed``
             enqueues and :meth:`process_pending` steps — for
             deterministic tests.
+        dc_blank_hz: Half-width of the DC region replaced by the median
+            before resampling. The wiring passes the provider's effective
+            blank (:func:`effective_dc_blank_hz`) so the render matches
+            the placement's DC clearance.
     """
 
     def __init__(
@@ -477,6 +492,7 @@ class IqFftScope:
         *,
         invert_spectrum: bool = False,
         start_worker: bool = True,
+        dc_blank_hz: int = DEFAULT_DC_BLANK_HZ,
     ) -> None:
         self._np = _import_numpy()
 
@@ -486,6 +502,7 @@ class IqFftScope:
         self._pixel_width = int(pixel_width)
         self._invert_spectrum = bool(invert_spectrum)
         self._start_worker = bool(start_worker)
+        self._dc_blank_hz = int(dc_blank_hz)
 
         self._window = _blackman_harris(self._fft_size)
 
@@ -1045,10 +1062,9 @@ class IqFftScope:
         else:
             db = self._fft_db(samples, window)
         bin_hz = rate / size
-        lo = max(0, math.ceil(size / 2 + (dc_offset - DEFAULT_DC_BLANK_HZ) / bin_hz))
-        hi = min(
-            size, math.floor(size / 2 + (dc_offset + DEFAULT_DC_BLANK_HZ) / bin_hz) + 1
-        )
+        blank = self._dc_blank_hz
+        lo = max(0, math.ceil(size / 2 + (dc_offset - blank) / bin_hz))
+        hi = min(size, math.floor(size / 2 + (dc_offset + blank) / bin_hz) + 1)
         if hi > lo:
             db[lo:hi] = self._np.median(db)
         if self._invert_spectrum:
