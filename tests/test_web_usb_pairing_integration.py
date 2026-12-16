@@ -989,7 +989,7 @@ async def test_macos_same_named_codec_pair_browser_audio_start_uses_own_records(
         )
     else:
         radio = YaesuCatRadio(device=port)
-        radio._transport = FakeCatTransport(["ID0840"])
+        radio._transport = FakeCatTransport(["ID0840"], device=port)
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     writer = None
     try:
@@ -1077,8 +1077,9 @@ def _ic7610_on_an_absent_port(monkeypatch):
 def _ftx1_on_an_absent_port(monkeypatch):
     backend, _ = _inject_macos(monkeypatch, _macos_session())
     monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
-    radio = YaesuCatRadio(device="/dev/cu.usbserial-absent")
-    radio._transport = FakeCatTransport(["ID0840"])
+    port = "/dev/cu.usbserial-absent"
+    radio = YaesuCatRadio(device=port)
+    radio._transport = FakeCatTransport(["ID0840"], device=port)
     return radio
 
 

@@ -164,8 +164,9 @@ def _make_yaesu(
     audio_driver = (
         _RefusingUsbAudioDriver() if refusing_audio else _FakeUsbAudioDriver()
     )
+    device = "/dev/fake-cat"
     radio = YaesuCatRadio(
-        "/dev/fake-cat",
+        device,
         profile=config,
         audio_driver=audio_driver,
     )
@@ -175,7 +176,7 @@ def _make_yaesu(
     # MOR-3845 liveness work added to the backend's query path — answers the
     # scripted queries in order, and raises ``CatTimeoutError`` once the
     # answers run out (the silent, powered-off radio).
-    radio._transport = FakeCatTransport(answers)
+    radio._transport = FakeCatTransport(answers, device=device)
     return radio
 
 

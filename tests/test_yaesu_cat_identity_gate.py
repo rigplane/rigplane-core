@@ -54,6 +54,8 @@ _RIGS_DIR = Path(__file__).parents[1] / "rigs"
 # TestGetIfStatus.MEASURED_FRAME) — used verbatim so the seed assertions
 # ride on a frame the parser is already known to accept.
 _IF_FRAME = "IF00000014228000+000000200003"
+# The serial node ``make_radio`` opens its radio and the fake on.
+_FAKE_CAT_DEVICE = "/dev/fake-cat"
 
 
 class FakeCatTransport:
@@ -69,7 +71,9 @@ class FakeCatTransport:
     ``answers`` are consumed one per ``query`` in order; an exhausted list
     answers with ``CatTimeoutError`` (a silent radio). An ``Exception`` entry
     is raised instead of returned. ``on_probe`` runs before each ``ID;``
-    answer resolves, so a test can mutate the radio mid-probe.
+    answer resolves, so a test can mutate the radio mid-probe. ``device`` is
+    the serial node the transport stands for: the node its radio opens, as
+    the real ``YaesuCatTransport(device=...)`` takes it.
 
     Reply evidence is the real transport's own, not a parallel counter: the
     same ``SerialLinkHealth``, fed the way ``YaesuCatTransport.query`` feeds
@@ -88,8 +92,10 @@ class FakeCatTransport:
         answers: Sequence[str | Exception] = (),
         *,
         open_port: bool = True,
+        device: str = _FAKE_CAT_DEVICE,
     ) -> None:
         self._port_open = False
+        self._device = device
         self._writer: object | None = None
         self._link_health = SerialLinkHealth()
         self.stats = SimpleNamespace(reconnects=0)
@@ -111,6 +117,16 @@ class FakeCatTransport:
     @property
     def io_available(self) -> bool:
         return self._port_open
+
+    @property
+    def device(self) -> str:
+        """The serial node this transport opens; read-only, as the real one's.
+
+        MOR-5664 made the real transport's ``device`` public: a reconnect can
+        move a re-enumerated adapter onto another node, so a reader that
+        records the path takes it from the transport in use.
+        """
+        return self._device
 
     @property
     def connected(self) -> bool:
@@ -239,8 +255,8 @@ def make_radio(
         load_rig(_RIGS_DIR / "ftx1.toml"), expected_identity_ids=expected_ids
     )
     driver = SimpleNamespace(stop_rx=AsyncMock(), stop_tx=AsyncMock())
-    radio = YaesuCatRadio("/dev/fake-cat", profile=config, audio_driver=driver)
-    transport = FakeCatTransport(answers, open_port=open_port)
+    radio = YaesuCatRadio(_FAKE_CAT_DEVICE, profile=config, audio_driver=driver)
+    transport = FakeCatTransport(answers, open_port=open_port, device=_FAKE_CAT_DEVICE)
     radio._transport = transport
     return radio, transport
 
@@ -304,10 +320,30 @@ def test_fake_cat_transport_exposes_the_real_transport_data_surface() -> None:
     """
     expected = _public_data_attributes(YaesuCatTransport(device="/dev/unused"))
     # The derivation must find the real surface; an empty set would pass for free.
-    assert {"connected", "last_reply_monotonic", "serial_open_os_error"} <= expected
+    assert {
+        "connected",
+        "device",
+        "last_reply_monotonic",
+        "serial_open_os_error",
+    } <= expected
     fake = FakeCatTransport()
     missing = sorted(name for name in expected if not hasattr(fake, name))
     assert missing == [], f"FakeCatTransport lacks real-transport attributes: {missing}"
+
+
+def test_fake_cat_transport_device_is_the_node_in_use() -> None:
+    """``device`` names the serial node in use, read-only — as the real one's.
+
+    MOR-5664: a reconnect can re-resolve the real transport onto another
+    node, so ``YaesuCatTransport.device`` is where the path in use is read.
+    """
+    fake = FakeCatTransport(device="/dev/unused")
+    assert fake.device == YaesuCatTransport(device="/dev/unused").device
+    with pytest.raises(AttributeError):
+        fake.device = "/dev/other"  # type: ignore[misc]
+    # Installed over a radio, the fake names that radio's node.
+    radio, transport = make_radio()
+    assert transport.device == radio._device == _FAKE_CAT_DEVICE
 
 
 async def test_fake_cat_transport_reply_evidence_follows_the_real_transport() -> None:
@@ -528,11 +564,11 @@ async def test_profile_without_identity_read_connects_unverified() -> None:
     config = load_rig(_RIGS_DIR / "ftx1.toml")
     del config.commands["get_id"]
     radio = YaesuCatRadio(
-        "/dev/fake-cat",
+        _FAKE_CAT_DEVICE,
         profile=config,
         audio_driver=SimpleNamespace(stop_rx=AsyncMock(), stop_tx=AsyncMock()),
     )
-    transport = FakeCatTransport([_IF_FRAME])
+    transport = FakeCatTransport([_IF_FRAME], device=_FAKE_CAT_DEVICE)
     radio._transport = transport
 
     await radio.connect()

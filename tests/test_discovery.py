@@ -1152,12 +1152,20 @@ def test_setup_payload_preserves_usb_audio_metadata_without_credentials() -> Non
 class _FakeCatTransport:
     """Minimal fake of YaesuCatTransport for probe tests."""
 
-    def __init__(self, response: str | None, *, fail_connect: bool = False) -> None:
+    def __init__(
+        self, response: str | None, *, device: str, fail_connect: bool = False
+    ) -> None:
         self._response = response
+        self._device = device
         self._fail_connect = fail_connect
         self.connected = False
         self.closed = False
         self.queries: list[str] = []
+
+    @property
+    def device(self) -> str:
+        """The serial node this transport opens; read-only, as the real one's."""
+        return self._device
 
     async def connect(self) -> None:
         if self._fail_connect:
@@ -1181,7 +1189,9 @@ def _make_yaesu_factory(response: str | None, *, fail_connect: bool = False):
     instances: list[_FakeCatTransport] = []
 
     def factory(**kwargs: object) -> _FakeCatTransport:
-        t = _FakeCatTransport(response, fail_connect=fail_connect)
+        t = _FakeCatTransport(
+            response, device=str(kwargs["device"]), fail_connect=fail_connect
+        )
         instances.append(t)
         return t
 
@@ -1253,10 +1263,11 @@ class TestProbeSerialYaesuCat:
         def factory(**kwargs: object) -> _FakeCatTransport:
             nonlocal call_count
             call_count += 1
+            device = str(kwargs["device"])
             baud = kwargs.get("baudrate")
             if baud == 38400:
-                return _FakeCatTransport(None)  # timeout
-            return _FakeCatTransport("ID0840")
+                return _FakeCatTransport(None, device=device)  # timeout
+            return _FakeCatTransport("ID0840", device=device)
 
         result = await probe_serial_yaesu_cat(
             "/dev/ttyUSB0",
@@ -1311,6 +1322,8 @@ class TestProbeSerialYaesuCat:
             _transport_factory=factory,
         )
         assert factory.instances[0].queries == ["ID;"]
+        # The probe hands the transport the node it was asked to open.
+        assert factory.instances[0].device == "/dev/ttyUSB0"
 
     @pytest.mark.asyncio
     async def test_closes_transport_after_success(self) -> None:
@@ -1340,7 +1353,7 @@ class TestProbeSerialYaesuCat:
 
         def factory(**kwargs: object) -> _FakeCatTransport:
             seen_bauds.append(int(str(kwargs["baudrate"])))
-            return _FakeCatTransport(None)
+            return _FakeCatTransport(None, device=str(kwargs["device"]))
 
         await probe_serial_yaesu_cat(
             "/dev/ttyUSB0", timeout=0.01, _transport_factory=factory
@@ -2111,9 +2124,10 @@ class TestDiscoverSerialRadiosConcurrent:
             )
 
         def _factory(**kwargs: object) -> _FakeCatTransport:
-            if kwargs.get("device") == "/dev/ttyUSB3":
-                return _FakeCatTransport("ID0840")
-            return _FakeCatTransport(None)
+            device = str(kwargs["device"])
+            if device == "/dev/ttyUSB3":
+                return _FakeCatTransport("ID0840", device=device)
+            return _FakeCatTransport(None, device=device)
 
         with (
             _fast_probes(),
