@@ -23,7 +23,23 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeAlias
+
+if TYPE_CHECKING:
+    # NumPy is imported for types only; callers pass the module as ``np``.
+    import numpy
+    import numpy.typing as npt
+
+    #: One-dimensional IQ block at the shared interface.
+    IqSamples: TypeAlias = npt.NDArray[numpy.complex64]
+    #: One-dimensional real block (the demodulator's FM multiplex).
+    RealSamples: TypeAlias = npt.NDArray[numpy.float32] | npt.NDArray[numpy.float64]
+    #: One-dimensional stage output; complex128 only for float64 input.
+    ComplexSamples: TypeAlias = (
+        npt.NDArray[numpy.complex64] | npt.NDArray[numpy.complex128]
+    )
+    #: One-dimensional FIR coefficients: designed (real) or translated.
+    Taps: TypeAlias = npt.NDArray[numpy.float64] | npt.NDArray[numpy.complex64]
 
 __all__ = [
     "DecimStage",
@@ -51,21 +67,27 @@ def kaiser_tap_count(fs: float, fp: float, sb: float) -> int:
     return max(n, _MIN_TAPS)
 
 
-def kaiser_lowpass(np: Any, fs: float, fp: float, sb: float) -> Any:
+def kaiser_lowpass(
+    np: Any, fs: float, fp: float, sb: float
+) -> npt.NDArray[numpy.float64]:
     """Windowed-sinc low-pass (Kaiser window), odd length, unity DC gain."""
     n = kaiser_tap_count(fs, fp, sb)
     k = np.arange(n) - (n - 1) / 2.0
     fc = 0.5 * (fp + sb) / fs
     taps = (2.0 * fc) * np.sinc(2.0 * fc * k) * np.kaiser(n, _KAISER_BETA)
-    return taps / taps.sum()
+    normalized: npt.NDArray[numpy.float64] = taps / taps.sum()
+    return normalized
 
 
-def translate_taps(np: Any, taps: Any, rad_per_tap: float) -> Any:
+def translate_taps(
+    np: Any, taps: npt.NDArray[numpy.float64], rad_per_tap: float
+) -> IqSamples:
     """Multiply ``taps`` by the NCO phasor e^{+j*rad_per_tap*k} at tap k."""
     if rad_per_tap == 0.0:
         return taps.astype(np.complex64)
     phasor = np.exp(1j * rad_per_tap * np.arange(taps.size))
-    return (taps * phasor).astype(np.complex64)
+    translated: IqSamples = (taps * phasor).astype(np.complex64)
+    return translated
 
 
 class DecimStage:
@@ -78,7 +100,7 @@ class DecimStage:
     the cost is ``outputs * taps`` rather than ``inputs * taps``.
     """
 
-    def __init__(self, np: Any, taps: Any, factor: int) -> None:
+    def __init__(self, np: Any, taps: Taps, factor: int) -> None:
         self._np = np
         self._rev = np.ascontiguousarray(taps[::-1]).astype(np.complex64)
         self._factor = factor
@@ -110,7 +132,7 @@ class DecimStage:
             max(self._rev.size - 1, 0), dtype=self._np.complex64
         )
 
-    def process(self, samples: Any) -> tuple[Any, int]:
+    def process(self, samples: IqSamples | RealSamples) -> tuple[ComplexSamples, int]:
         """Filter and decimate one contiguous block.
 
         Returns ``(outputs, first_output_index)`` where ``first_output_index``
@@ -148,7 +170,7 @@ class DecimatorStagePlan:
     stage normalizes them to complex64.
     """
 
-    taps: Any
+    taps: Taps
     factor: int
 
 
@@ -180,19 +202,21 @@ class TranslatingDecimator:
         self._rotate_after = plan.rotate_after
         self._rotation_step = plan.rotation_step_rad
 
-    def process(self, samples: Any) -> Any:
-        """Filter, decimate and de-rotate one contiguous block."""
+    def process(self, samples: IqSamples) -> IqSamples:
+        """Filter, decimate and de-rotate one contiguous complex64 block."""
         np = self._np
+        block: Any = samples
         for index, stage in enumerate(self._stages):
-            samples, first = stage.process(samples)
-            if samples.size == 0:
-                return samples
+            block, first = stage.process(block)
+            if block.size == 0:
+                break
             if index == self._rotate_after:
                 rot = np.exp(
-                    1j * (self._rotation_step * np.arange(first, first + samples.size))
+                    1j * (self._rotation_step * np.arange(first, first + block.size))
                 )
-                samples = (samples * rot).astype(np.complex64)
-        return samples
+                block = (block * rot).astype(np.complex64)
+        result: IqSamples = block
+        return result
 
     def skip(self, count: int) -> None:
         """Advance past ``count`` input samples without filtering them.

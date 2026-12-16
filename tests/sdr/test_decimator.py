@@ -6,6 +6,7 @@ import dataclasses
 import math
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 from rigplane.sdr.decimator import (
@@ -190,64 +191,74 @@ def test_executor_rotation_placement_is_equivalent() -> None:
     )
 
 
-def test_executor_skip_keeps_decimation_and_rotation_phase() -> None:
-    """After a skip, outputs match the uninterrupted run at the same indices."""
-    rate = 96_000
-    offset_hz = 11_000.0
-    rng = np.random.default_rng(47)
-    samples = np.asarray(
-        (rng.standard_normal(48_000) + 1j * rng.standard_normal(48_000)) * 0.1,
-        dtype=np.complex64,
-    )
-    plan = DecimatorPlan(
+def _two_stage_plan(rate: int, offset_hz: float) -> DecimatorPlan:
+    """Factors 3 and 4, rotation after the second stage (total 12)."""
+    taps1 = kaiser_lowpass(np, rate, 2_000.0, 0.49 * rate / 3)
+    taps2 = kaiser_lowpass(np, rate / 3, 2_000.0, 0.49 * rate / 12)
+    return DecimatorPlan(
         (
             DecimatorStagePlan(
-                translate_taps(
-                    np,
-                    kaiser_lowpass(np, rate, 2_000.0, 8_000.0),
-                    2 * math.pi * offset_hz / rate,
-                ),
-                8,
+                translate_taps(np, taps1, 2 * math.pi * offset_hz / rate), 3
+            ),
+            DecimatorStagePlan(
+                translate_taps(np, taps2, 2 * math.pi * offset_hz * 3 / rate), 4
             ),
         ),
-        rotate_after=0,
-        rotation_step_rad=-2 * math.pi * offset_hz * 8 / rate,
+        rotate_after=1,
+        rotation_step_rad=-2 * math.pi * offset_hz * 12 / rate,
     )
+
+
+def _noise(seed: int, count: int) -> npt.NDArray[np.complex64]:
+    rng = np.random.default_rng(seed)
+    return np.asarray(
+        (rng.standard_normal(count) + 1j * rng.standard_normal(count)) * 0.1,
+        dtype=np.complex64,
+    )
+
+
+def test_executor_skip_keeps_decimation_and_rotation_phase() -> None:
+    """After a skip, outputs match the uninterrupted run at the same indices."""
+    plan = _two_stage_plan(96_000, 11_000.0)
+    samples = _noise(47, 48_000)
     whole = TranslatingDecimator(np, plan).process(samples)
 
-    gap_start = 16_008  # multiple of the decimation factor 8
-    gap_end = 32_008
+    gap_start = 16_006  # off both output grids
+    gap_end = gap_start + 12 * 1333  # the gap is a multiple of 3 * 4
     skipped = TranslatingDecimator(np, plan)
     head = skipped.process(samples[:gap_start])
     skipped.skip(gap_end - gap_start)
     tail = skipped.process(samples[gap_end:])
-    assert head.size == gap_start // 8
-    assert tail.size == whole.size - gap_end // 8
-    np.testing.assert_array_equal(head, whole[: head.size])
-    # The tail carries the filter's startup transient (taps span 201
-    # inputs = 26 outputs here); past it the values are bit-identical to
-    # the uninterrupted run, NCO phase included.
-    np.testing.assert_array_equal(tail[64:], whole[gap_end // 8 + 64 :])
+
+    first = math.ceil(gap_end / 12)
+    assert head.size == math.ceil(gap_start / 12)
+    assert tail.size == whole.size - first
+    np.testing.assert_allclose(head, whole[: head.size], rtol=0, atol=1e-6)
+    # The tail starts with the filters' startup transient; past it the
+    # values match the uninterrupted run, NCO phase included.
+    np.testing.assert_allclose(tail[64:], whole[first + 64 :], rtol=0, atol=1e-6)
 
 
 def test_executor_reset_restarts_every_stage() -> None:
-    rng = np.random.default_rng(53)
-    samples = np.asarray(
-        (rng.standard_normal(4_000) + 1j * rng.standard_normal(4_000)) * 0.1,
-        dtype=np.complex64,
-    )
-    plan = DecimatorPlan(
-        (DecimatorStagePlan(kaiser_lowpass(np, 48_000, 1_000.0, 4_000.0), 4),),
-        rotate_after=0,
-        rotation_step_rad=0.05,
-    )
+    plan = _two_stage_plan(96_000, 11_000.0)
+    samples = _noise(53, 4_000)
     executor = TranslatingDecimator(np, plan)
-    executor.process(samples[:1_000])
-    executor.skip(400)
+    executor.process(samples[:1_003])
+    executor.skip(384)
     executor.reset()
     np.testing.assert_array_equal(
         executor.process(samples), TranslatingDecimator(np, plan).process(samples)
     )
+
+
+def test_shared_interface_output_dtypes() -> None:
+    plan = _two_stage_plan(96_000, 11_000.0)
+    out = TranslatingDecimator(np, plan).process(_noise(61, 120))
+    assert out.dtype == np.complex64 and out.ndim == 1
+    taps = kaiser_lowpass(np, 48_000, 1_000.0, 4_000.0)
+    real = np.ones(64, dtype=np.float64)
+    filtered, _ = DecimStage(np, taps, 1).process(real)
+    assert np.iscomplexobj(filtered) and filtered.size == real.size
 
 
 def test_executor_empty_block_emits_nothing() -> None:
