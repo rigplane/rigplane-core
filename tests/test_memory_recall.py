@@ -26,7 +26,7 @@ from rigplane.commands._frame import build_civ_frame
 from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandError, CommandRejectedError
 from rigplane.core.radio_protocol import TuningSource
-from rigplane.core.state_store import StateStore
+from rigplane.core.state_store import StateSnapshot, StateStore
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -1219,6 +1219,17 @@ _LAST_COMMANDED_SOURCE_PATH = FieldPath.global_("vfo", "last_commanded_source")
 _LAST_RECALLED_CHANNEL_PATH = FieldPath.global_("vfo", "last_recalled_channel")
 
 
+def _field_value(snapshot: StateSnapshot, path: FieldPath) -> object:
+    """The store value of ``path``, or None when never observed (unknown).
+
+    A radio-reported field no producer publishes is ABSENT from the store —
+    that absence is the honest unknown this asserts.
+    """
+    return next(
+        (field.value for field in snapshot.fields if field.path == path), None
+    )
+
+
 def _receiver_count(radio: IcomRadio) -> int:
     return 2 if "dual_rx" in radio.capabilities else 1
 
@@ -1262,10 +1273,11 @@ async def test_commanded_tuning_state_behaves_the_same_on_every_profile(
     assert source.source.source == "command_response"
     # A bare select carries no channel: unknown, never the last recall's.
     assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value is None
-    # The radio never reported its own mode: the real fields stay unknown.
-    assert snapshot.field(_TUNING_SOURCE_PATH).value is None
-    assert snapshot.field(_MEMORY_CHANNEL_PATH).value is None
-    assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value is None
+    # The radio never reported its own mode: the real fields stay unknown
+    # (absent from the store).
+    assert _field_value(snapshot, _TUNING_SOURCE_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_NAME_PATH) is None
 
     payload = _tuning_public_state(radio, radio._state_store, receiver_count=receivers)
     assert payload["lastCommandedSource"] == "memory"
@@ -1290,13 +1302,13 @@ async def test_commanded_tuning_state_behaves_the_same_on_every_profile(
         radio._connected = False
 
     # The ACKed recall is retained as OUR last command — the radio's own
-    # reported triple never moves.
+    # reported triple never moves (never even enters the store).
     snapshot = radio._state_store.snapshot()
     assert snapshot.field(_LAST_COMMANDED_SOURCE_PATH).value == "memory"
     assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value == 4
-    assert snapshot.field(_TUNING_SOURCE_PATH).value is None
-    assert snapshot.field(_MEMORY_CHANNEL_PATH).value is None
-    assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value is None
+    assert _field_value(snapshot, _TUNING_SOURCE_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_NAME_PATH) is None
 
     payload = _tuning_public_state(radio, radio._state_store, receiver_count=receivers)
     assert payload["lastCommandedSource"] == "memory"
@@ -1329,12 +1341,12 @@ async def test_ic705_recall_remembers_the_commanded_channel() -> None:
 
     snapshot = radio._state_store.snapshot()
     # Only OUR command is retained: CI-V has no documented read of the
-    # VFO/memory state, so the radio-reported triple stays unknown.
+    # VFO/memory state, so the radio-reported triple stays unknown (absent).
     assert snapshot.field(_LAST_COMMANDED_SOURCE_PATH).value == "memory"
     assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value == 4
-    assert snapshot.field(_TUNING_SOURCE_PATH).value is None
-    assert snapshot.field(_MEMORY_CHANNEL_PATH).value is None
-    assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value is None
+    assert _field_value(snapshot, _TUNING_SOURCE_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_NAME_PATH) is None
 
     payload = _tuning_public_state(radio, radio._state_store, receiver_count=1)
     assert payload["lastCommandedSource"] == "memory"
