@@ -36,6 +36,7 @@ import rigplane.backends.yaesu_cat.transport as _yaesu_transport_module
 from rigplane.backends.discovery import SerialPortCandidate
 from rigplane.backends.icom7610 import Icom7610SerialRadio
 from rigplane.backends.yaesu_cat.transport import CatTransportError, YaesuCatTransport
+from rigplane.core.exceptions import ConnectionError as RigplaneConnectionError
 from rigplane.testing.timing import VirtualClock
 
 from test_icom7610_serial_radio import _FakeSerialCivLink, _FakeUsbAudioDriver
@@ -634,7 +635,7 @@ async def test_icom_dual_port_reenumeration_waits_for_our_interface(
         new_sibling.write_text("")
         topology["candidates"] = [_candidate(str(new_sibling), location=_IFACE_1)]
 
-        with pytest.raises(ConnectionError, match="Failed to reconnect"):
+        with pytest.raises(RigplaneConnectionError, match="Failed to reconnect"):
             await _icom_soft_reconnect(radio, link)
 
         assert radio._serial_device == str(old_path)  # noqa: SLF001
@@ -679,7 +680,7 @@ async def test_icom_dual_port_macos_never_switches_to_the_sibling(
         old_path.unlink()
         topology["candidates"] = [_candidate(str(twin_path), location=None)]
 
-        with pytest.raises(ConnectionError, match="Failed to reconnect"):
+        with pytest.raises(RigplaneConnectionError, match="Failed to reconnect"):
             await _icom_soft_reconnect(radio, link)
 
         assert radio._serial_device == str(old_path)  # noqa: SLF001
