@@ -17,6 +17,7 @@ import asyncio
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -103,6 +104,9 @@ def main():
     parser.add_argument("--count", type=int, required=True)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--load", type=int, default=4)
+    parser.add_argument(
+        "--max-load-s", type=int, default=3600, help="burner lifetime cap in seconds"
+    )
     parser.add_argument("--node", default=DEFAULT_NODE)
     parser.add_argument("--seed", type=int, default=1, help="first PYTHONHASHSEED")
     parser.add_argument("--output-dir", type=Path)
@@ -113,9 +117,26 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     print(f"Capture directory: {output.resolve()}", flush=True)
     loads = []
+
+    def stop_on_signal(signum, frame):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
     try:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, stop_on_signal)
         for _ in range(args.load):
-            loads.append(subprocess.Popen([sys.executable, "-c", "while True: pass"]))
+            burner = (
+                "import os, sys, time\n"
+                "parent = int(sys.argv[1])\n"
+                "deadline = time.monotonic() + int(sys.argv[2])\n"
+                "while os.getppid() == parent and time.monotonic() < deadline:\n"
+                "    for _ in range(100000): pass\n"
+            )
+            loads.append(subprocess.Popen(
+                [sys.executable, "-c", burner, str(os.getpid()), str(args.max_load_s)]
+            ))
         with tempfile.TemporaryDirectory(prefix="soak-capture-") as scratch:
             scratch_path = Path(scratch)
             for iteration in range(1, args.count + 1):
@@ -150,7 +171,11 @@ def main():
         for process in loads:
             process.terminate()
         for process in loads:
-            process.wait()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
     return 0
 
 
