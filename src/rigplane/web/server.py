@@ -2057,6 +2057,7 @@ class WebServer:
             provider,
             invert_spectrum=display_config.invert_spectrum,
             controller_factory=controller_factory,
+            on_placement_status_change=self._broadcast_state_update,
             loop=loop,
         )
         hub.register("iq_fft", source)
@@ -2162,6 +2163,8 @@ class WebServer:
             else False,
             "overflowCount": source.overflow_count if source is not None else 0,
             "overflowPerMin": source.overflow_per_min if source is not None else 0,
+            "frequencyInRange": source is None or source.frequency_in_range,
+            "retuneStatus": source.retune_status if source is not None else None,
             "engineDegraded": source.producer.degraded
             if source is not None and source.active
             else None,

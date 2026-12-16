@@ -8,7 +8,12 @@ import numpy as np
 import pytest
 
 from rigplane.sdr import FakeIqSource, scope_source
-from rigplane.sdr.controller import RETUNE_DEBOUNCE_S, SdrScopeController, TX_HOLD_S
+from rigplane.sdr.controller import (
+    RETUNE_DEBOUNCE_S,
+    RETUNE_FRAME_TIMEOUT_S,
+    SdrScopeController,
+    TX_HOLD_S,
+)
 from rigplane.sdr.iq_scope import EngineLine
 from rigplane.sdr.scope_source import IqFftSource
 from rigplane.sdr.protocol import IqFailureSource
@@ -29,6 +34,8 @@ from rigplane.scope.models import (
     View,
 )
 from rigplane.testing.timing import VirtualClock
+from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.state_schema import SdrStatusPublic
 
 
 class FailingProvider(FakeIqSource):
@@ -195,7 +202,7 @@ async def test_external_retune_updates_follow_and_old_provider_events_are_ignore
         source.on_radio_state(14_200_000, False)
         await virtual_clock.elapse(0.151)
         assert source.external_retune is None
-        assert provider.center_freq_hz == 22_188_000
+        assert provider.center_freq_hz == 22_195_799
         delayed = provider._retune_callback
         await source.stop()
         replacement_provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48000)
@@ -204,7 +211,7 @@ async def test_external_retune_updates_follow_and_old_provider_events_are_ignore
         delayed(IqRetune(99_000_000, "AM"))
         await virtual_clock.elapse(0)
         assert source.external_retune is None
-        assert replacement_provider.center_freq_hz == 22_088_000
+        assert replacement_provider.center_freq_hz == 22_095_799
     finally:
         await source.stop()
 
@@ -250,13 +257,13 @@ async def test_controller_seeds_rf_before_open_without_cropping_capture(
     await source.start()
     try:
         assert source.active
-        assert provider.opened_at == 22_088_000
-        assert source.resolve_view(FollowView("vfo", 20000)) == View(
-            22_090_000, 22_110_000
+        assert provider.opened_at == 22_095_799
+        assert source.resolve_view(FollowView("vfo", 6000)) == View(
+            22_097_000, 22_103_000
         )
         provider.pump(1)
         source.producer.process_pending()
-        assert frames[-1].coverage == Coverage(22_064_000, 22_112_000)
+        assert frames[-1].coverage == Coverage(22_071_799, 22_119_799)
         assert frames[-1].native_width == len(frames[-1].pixels) == 4096
         assert frames[-1].db_floor < 0
         assert frames[-1].db_per_pixel is not None and frames[-1].db_per_pixel > 0
@@ -287,7 +294,7 @@ async def test_controller_initial_tx_freeze_releases_after_hold(virtual_clock):
         provider.pump(1)
         source.producer.process_pending()
         assert not frames[-1].out_of_range and frames[-1].pixels
-        assert frames[-1].coverage == Coverage(22_064_000, 22_112_000)
+        assert frames[-1].coverage == Coverage(22_071_799, 22_119_799)
     finally:
         await source.stop()
 
@@ -354,20 +361,20 @@ async def test_controller_retune_debounce_and_stop_cancel_pending_actions(
     await source.start()
     try:
         source.on_radio_state(14_200_000, False)
-        assert provider.center_freq_hz == 22_088_000
+        assert provider.center_freq_hz == 22_095_799
         await virtual_clock.elapse(0.1)
         source.on_radio_state(14_300_000, False)
         assert source.resolve_view(FollowView("vfo", 20000)) == View(
             22_290_000, 22_310_000
         )
         await virtual_clock.elapse(0.051)
-        assert provider.center_freq_hz == 22_288_000
+        assert provider.center_freq_hz == 22_295_799
         source.on_radio_state(14_400_000, True)
         source.on_radio_state(None, False)
         await source.stop()
         await virtual_clock.elapse(1)
         source.on_radio_state(14_500_000, True)
-        assert provider.center_freq_hz == 22_288_000
+        assert provider.center_freq_hz == 22_295_799
         assert not source.active and not source.tx_frozen
     finally:
         await source.stop()
@@ -376,6 +383,8 @@ async def test_controller_retune_debounce_and_stop_cancel_pending_actions(
 async def test_controller_outside_provider_range_marks_native_frame(virtual_clock):
     provider = FakeIqSource(center_freq_hz=0, sample_rate_hz=48000)
     source = controlled_source(provider, virtual_clock)
+    server = WebServer(None, WebConfig())
+    server._iq_scope_source = source
     frames = []
     source.on_frame(frames.append)
     await source.start()
@@ -384,7 +393,52 @@ async def test_controller_outside_provider_range_marks_native_frame(virtual_cloc
         provider.pump(1)
         source.producer.process_pending()
         assert not source.frequency_in_range
+        assert (
+            SdrStatusPublic.model_validate(
+                server._sdr_status_payload()
+            ).frequencyInRange
+            is False
+        )
         assert frames[-1].out_of_range
+    finally:
+        await source.stop()
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+async def test_retuning_status_requires_a_frame_at_the_requested_center(
+    virtual_clock, stuck
+):
+    provider = FakeIqSource(sample_rate_hz=48_000, block_size=4096)
+    source = controlled_source(provider, virtual_clock)
+    server = WebServer(None, WebConfig())
+    server._iq_scope_source = source
+
+    def wire_status():
+        return SdrStatusPublic.model_validate(server._sdr_status_payload()).retuneStatus
+
+    await source.start()
+    try:
+        old_center = provider.center_freq_hz
+        await virtual_clock.elapse(1)
+        provider.pump(1)
+        source.on_radio_state(14_300_000, False)
+        assert provider.center_freq_hz == 22_295_799
+        assert wire_status() == "retuning"
+
+        # A queued FFT from the old centre cannot acknowledge the retune.
+        source.producer.process_pending()
+        await virtual_clock.elapse(0)
+        assert wire_status() == "retuning"
+        assert old_center != provider.center_freq_hz
+
+        if stuck:
+            await virtual_clock.elapse(RETUNE_FRAME_TIMEOUT_S + 0.001)
+            assert wire_status() == "timeout"
+        provider.pump(1)
+        source.producer.process_pending()
+        await virtual_clock.elapse(0)
+        assert wire_status() is None
+        assert provider.center_freq_hz == 22_295_799
     finally:
         await source.stop()
 
