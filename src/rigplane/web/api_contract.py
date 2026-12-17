@@ -283,7 +283,8 @@ class AudioStartFailureDetailRecord(TypedDict):
     is the error text as reported. Pro forwards the endpoint name, the mode,
     the raw error code, the holder class and the holder's executable name to
     Sentry (adviser decision on MOR-5628). ``holderInfo.pid`` is diagnostic:
-    it is shown to the user's own clients and Pro never forwards it to Sentry.
+    Core exposes it through the status API and the public state stream under
+    the listener's existing access rules; Pro never forwards it to Sentry.
     ``candidates`` stays name-free as before.
     """
 

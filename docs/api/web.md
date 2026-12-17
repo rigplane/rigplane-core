@@ -1505,9 +1505,10 @@ PortAudio supplies for the device, and it can contain text the operator entered
 (a Windows input renamed to `Alice's radio mic`, for example). `osError.text` is
 the error text as reported. Pro forwards the endpoint name, the mode, the raw
 error code, the holder class and the holder's executable name to Sentry.
-`holderInfo.pid` is diagnostic: it is shown to the user's own clients (to say
-which program holds the sound card) and Pro never forwards it to Sentry
-(adviser decision on MOR-5628). The `/api/v1/audio`
+`holderInfo.pid` is diagnostic: Core exposes it through the status API
+(`GET /api/v1/info`) and the public state stream under the listener's existing
+access rules, so any client that can reach the listener can read it. Pro never
+forwards it to Sentry (adviser decision on MOR-5628). The `/api/v1/audio`
 error frame does not change. This is additive; the schema version remains 1
 (`src/rigplane/audio/backend.py: AudioBusyFacts`,
 `src/rigplane/audio/_usb_holder.py: pick_holder`,
