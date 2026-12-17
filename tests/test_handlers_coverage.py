@@ -29,6 +29,7 @@ from rigplane.core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from rigplane.core.state_store import StateStore
+from rigplane.testing.timing import VirtualClock, virtual_clock
 from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.scope import ScopeFrame
@@ -51,6 +52,7 @@ from rigplane.web.protocol import (
     encode_json,
 )
 from rigplane.web.radio_poller import (
+    CommandQueue,
     QuickDwTrigger,
     QuickSplitTrigger,
     ResetFilterWidth,
@@ -2359,6 +2361,72 @@ async def test_handle_command_response_paths() -> None:
     await handler._handle_command({"id": "d", "name": "set_freq", "params": {}})
     msg = decode_json(ws.send_text.await_args_list[-1].args[0])
     assert msg["ok"] is False and msg["error"] == "command_failed"
+
+
+@virtual_clock
+async def test_websocket_queued_tuning_write_replaced_ends_superseded(
+    clock: VirtualClock,
+) -> None:
+    ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
+    queue = CommandQueue()
+    # Built directly (not via _control_handler) so the session id and the
+    # pacing clock are the virtual one: nothing here reads the real clock or
+    # sleeps for real.
+    handler = ControlHandler(
+        ws,
+        SimpleNamespace(connected=True),
+        "9.9.9",
+        "IC-7610",
+        server=SimpleNamespace(command_queue=queue),
+        session_id="tuning-burst",
+        clock=clock,
+    )
+
+    await clock.elapse(1)
+    for cmd_id, freq in (("first", 14_074_000), ("latest", 14_075_000)):
+        await handler._handle_command(
+            {
+                "id": cmd_id,
+                "name": "set_freq",
+                "params": {"freq": freq, "receiver": 0},
+            }
+        )
+        # Past the 50 ms pacing window the next frame dispatches immediately,
+        # so the still-queued earlier write is replaced inside the queue's
+        # tuning segment rather than by the pacing coalescer.
+        await clock.elapse(0.06)
+
+    entry = queue.take_entry()
+    assert entry is not None
+    assert entry.command == SetFreq(14_075_000)
+    assert queue.take_entry() is None
+
+    replies = {
+        msg["id"]: msg
+        for call in ws.send_text.await_args_list
+        if (msg := decode_json(call.args[0]))["type"] == "response"
+    }
+    # Both frames got the enqueue ACK; the replaced write reports its outcome
+    # as a lifecycle event, never as a second response frame.
+    assert replies["first"]["ok"] is True
+    assert replies["first"]["result"] == {"freq": 14_074_000, "receiver": 0}
+    assert replies["latest"]["ok"] is True
+    assert replies["latest"]["result"] == {"freq": 14_075_000, "receiver": 0}
+    events = handler._command_service.lifecycle_events()  # noqa: SLF001
+    assert [event.state for event in events if event.command_id == "first"] == [
+        "accepted",
+        "queued",
+        "sent",
+        "acknowledged",
+        "superseded",
+    ]
+    assert [event.state for event in events if event.command_id == "latest"] == [
+        "accepted",
+        "queued",
+        "sent",
+        "acknowledged",
+    ]
+    assert all(event.source == "websocket" for event in events)
 
 
 async def test_websocket_set_freq_enters_command_service_and_preserves_queue() -> None:

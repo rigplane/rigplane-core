@@ -13,10 +13,10 @@ from typing import Protocol
 import numpy as np
 import pytest
 
+from rigplane.sdr.decimator import kaiser_lowpass
 from rigplane.sdr.demod import AUDIO_RATE, MODES, Demodulator, StageSeconds
 from rigplane.sdr.demod_core import DemodCore
 from rigplane.sdr.demod_tool import DemodMetrics, StageTiming
-from rigplane.sdr.iq_scope import _kaiser_lowpass
 from rigplane.sdr.types import IqBlock
 from rigplane.testing.timing import VirtualClock
 
@@ -387,10 +387,43 @@ def test_core_blocks_match_full_rate_mix_and_fir(rate: int) -> None:
     np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=0)
 
     stop = min(whole.output_rate_hz / 2 * 0.98, AUDIO_RATE / 2 * 0.98)
-    taps = _kaiser_lowpass(np, rate, min(width * 1.05, stop * 0.8), stop)
+    taps = kaiser_lowpass(np, rate, min(width * 1.05, stop * 0.8), stop)
     mixed = signal * np.exp(-2j * np.pi * offset * np.arange(len(signal)) / rate)
     reference = np.convolve(mixed, taps, mode="full")[: len(signal) : whole.factor]
     np.testing.assert_allclose(expected, reference, atol=1e-6, rtol=0)
+
+
+def test_core_two_stage_blocks_match_full_rate_mix_and_fir() -> None:
+    """The planned second stage, pinned against plain full-rate convolution."""
+    rate = 6_000_000
+    offset = 7100.0
+    width = 3000.0
+    rng = np.random.default_rng(5787)
+    signal = np.asarray(
+        (rng.normal(size=rate // 20) + 1j * rng.normal(size=rate // 20)) * 0.1,
+        dtype=np.complex64,
+    )
+    core = DemodCore(rate, offset, width)
+    first, second = 25, 5  # the planner's split of 125 at this rate and width
+    assert core.factor == first * second
+    outputs = []
+    start = 0
+    index = 0
+    sizes = (777, 13, 4096, 1, 999)
+    while start < len(signal):
+        stop_at = start + sizes[index % len(sizes)]
+        outputs.append(core.process(signal[start:stop_at]))
+        start, index = stop_at, index + 1
+    actual = np.concatenate(outputs)
+
+    stop = min(core.output_rate_hz / 2 * 0.98, AUDIO_RATE / 2 * 0.98)
+    passed = min(width * 1.05, stop * 0.8)
+    taps1 = kaiser_lowpass(np, rate, passed, rate / first * 0.49)
+    taps2 = kaiser_lowpass(np, rate / first, passed, stop)
+    mixed = signal * np.exp(-2j * np.pi * offset * np.arange(len(signal)) / rate)
+    middle = np.convolve(mixed, taps1, mode="full")[: len(signal) : first]
+    reference = np.convolve(middle, taps2, mode="full")[: len(middle) : second]
+    np.testing.assert_allclose(actual, reference, atol=1e-6, rtol=0)
 
 
 @pytest.mark.parametrize("tone", [700.0, 1100.0])

@@ -126,15 +126,15 @@ from ..runtime.tx_interlock import (
     send_civ_frame,
 )
 from ..sdr import (
-    IqScopeSink,
     IqSource,
     IqSourceSpec,
     SdrConfig,
-    SdrScopeController,
     SoapySourceSpec,
 )
+from ..sdr.controller import IqTxSink, SdrScopeController
 from ..sdr.runtime import build_source
 from ..sdr.scope_source import FRAME_STALE_S, IqFftSource, iq_scope_capabilities
+from ..sdr.stream_hub import IqStationState, IqStreamHub
 from ..sdr.types import (
     IqDisplayConfig,
     IqFailureReason,
@@ -2053,17 +2053,17 @@ class WebServer:
             raise
         loop = asyncio.get_running_loop()
 
-        def controller_factory(sink: IqScopeSink) -> SdrScopeController:
-            controller = SdrScopeController(
-                provider, sink, display_config, clock=loop.time
-            )
-            controller.on_radio_state(*self._primary_vfo_freq_and_tx())
-            return controller
+        def controller_factory(iq: IqSource, sink: IqTxSink) -> SdrScopeController:
+            return SdrScopeController(iq, sink, display_config, clock=loop.time)
 
-        source = IqFftSource(
+        stream_hub = IqStreamHub(
             provider,
-            invert_spectrum=display_config.invert_spectrum,
             controller_factory=controller_factory,
+            station_access=self._primary_vfo_freq_and_tx,
+        )
+        source = IqFftSource(
+            stream_hub=stream_hub,
+            invert_spectrum=display_config.invert_spectrum,
             on_placement_status_change=self._broadcast_state_update,
             loop=loop,
         )
@@ -2142,7 +2142,7 @@ class WebServer:
             if (
                 last_frame is None
                 and activated_at is not None
-                and activated_at - source.started_at <= source.start_grace_s
+                and 0 <= activated_at - source.started_at <= source.start_grace_s
             ):
                 last = activated_at
             grace = FRAME_STALE_S if current_frame else source.start_grace_s
@@ -2220,7 +2220,7 @@ class WebServer:
                 self._broadcast_state_update()
                 last_key = key
 
-    def _primary_vfo_freq_and_tx(self) -> tuple[int | None, bool, float | None]:
+    def _primary_vfo_freq_and_tx(self) -> IqStationState:
         snapshot = self.command_state_store.snapshot()
         frequency = self._active_primary_freq_mode_value(snapshot, "freq_hz")
         freq_hz = frequency if isinstance(frequency, int) and frequency > 0 else None
@@ -2231,12 +2231,12 @@ class WebServer:
             field = snapshot.field(OBSERVED_PTT_PATH)
             if field.max_age is not None:
                 rx_until_s = field.last_observed_monotonic + field.max_age
-        return freq_hz, tx_active, rx_until_s
+        return IqStationState(freq_hz, tx_active, rx_until_s)
 
     def _update_iq_radio_state(self) -> None:
         source = self._iq_scope_source
-        if not self._stopping and source is not None and source.active:
-            source.on_radio_state(*self._primary_vfo_freq_and_tx())
+        if not self._stopping and source is not None:
+            source.stream_hub.update_station(self._primary_vfo_freq_and_tx())
 
     # ------------------------------------------------------------------
     # RadioPoller integration
@@ -4103,7 +4103,16 @@ class WebServer:
         self.scope_hub
         self._attach_audio_session_listener()
         self._attach_reconnect_status_listener()
-        await start_web_server(self)
+        try:
+            await start_web_server(self)
+        except asyncio.CancelledError:
+            self._detach_audio_session_listener()
+            self._detach_reconnect_status_listener()
+            raise
+        if self._stopping:
+            self._detach_audio_session_listener()
+            self._detach_reconnect_status_listener()
+            return
         if self._config.iq_source is not None:
             self._spawn(self._sdr_status_monitor())
         deferred_bridge = self._deferred_bridge_start
@@ -4336,6 +4345,8 @@ class WebServer:
         """
         self._on_tx_release = on_tx_release
         await self.start()
+        if self._stopping and self._server is None:
+            return
         assert self._server is not None
         if on_started is not None:
             on_started()

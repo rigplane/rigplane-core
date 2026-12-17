@@ -5,13 +5,16 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import numpy as np
 
+from rigplane.sdr.decimator import DecimStage, kaiser_lowpass, translate_taps
 from rigplane.sdr.demod_core import DemodCore
-from rigplane.sdr.iq_scope import _DecimStage, _kaiser_lowpass, _translate
 from rigplane.sdr.types import IqBlock
+
+if TYPE_CHECKING:
+    from rigplane.sdr.decimator import Taps
 
 Mode = Literal["USB", "LSB", "CW", "AM", "NFM", "WFM"]
 AUDIO_RATE = 48_000
@@ -124,25 +127,28 @@ class Demodulator:
         self._resample_pos = 0.0
         self._resample_count = 0
         self._last: complex | None = None
+        taps: Taps
         if spec.sideband:
             low = 0.0 if spec.detector == "cw" else min(200.0, bandwidth_hz / 4)
             mid = (bandwidth_hz + low) / 2
             half = (bandwidth_hz - low) / 2
-            taps = _kaiser_lowpass(np, self._rate, half * 0.90, half * 1.10)
-            taps = _translate(np, taps, spec.sideband * 2 * math.pi * mid / self._rate)
+            taps = kaiser_lowpass(np, self._rate, half * 0.90, half * 1.10)
+            taps = translate_taps(
+                np, taps, spec.sideband * 2 * math.pi * mid / self._rate
+            )
         else:
             edge = bandwidth_hz / 2
-            taps = _kaiser_lowpass(
+            taps = kaiser_lowpass(
                 np, self._rate, edge * 0.85, min(edge * 1.15, self._rate * 0.49)
             )
-        self._channel = _DecimStage(np, taps, 1)
+        self._channel = DecimStage(np, taps, 1)
         tail_samples = int(taps.size) - 1
-        self._audio_filter: _DecimStage | None = None
+        self._audio_filter: DecimStage | None = None
         if spec.audio_passband_hz:
-            audio_taps = _kaiser_lowpass(
+            audio_taps = kaiser_lowpass(
                 np, self._rate, spec.audio_passband_hz, spec.audio_stopband_hz
             )
-            self._audio_filter = _DecimStage(np, audio_taps, 1)
+            self._audio_filter = DecimStage(np, audio_taps, 1)
             tail_samples += int(audio_taps.size) - 1
         self._drain_input_samples = (
             self._core.tail_input_samples
@@ -178,14 +184,12 @@ class Demodulator:
         index = np.floor(pos).astype(np.int64)
         fraction = pos - index
         local = index - start + 1
-        return cast(
-            np.ndarray,
-            np.asarray(
-                data[local] * (1 - fraction)
-                + data[np.minimum(local + 1, len(data) - 1)] * fraction,
-                dtype=np.complex64,
-            ),
+        resampled: np.ndarray = np.asarray(
+            data[local] * (1 - fraction)
+            + data[np.minimum(local + 1, len(data) - 1)] * fraction,
+            dtype=np.complex64,
         )
+        return resampled
 
     def process(self, block: IqBlock) -> list[np.ndarray]:
         if (
@@ -259,7 +263,7 @@ class Demodulator:
         """Mono extraction; extension point for later WFM pilot/stereo decoding."""
         assert self._audio_filter is not None
         audio, _ = self._audio_filter.process(multiplex)
-        mono: np.ndarray[Any, np.dtype[np.float64]] = audio.real
+        mono: np.ndarray[Any, np.dtype[np.floating[Any]]] = audio.real
         return mono
 
     def _frames(self, *, partial: bool = False) -> list[np.ndarray]:

@@ -1,0 +1,47 @@
+name: Main version gate
+
+# After a release, main's version must move past the newest release tag
+# (X.Y.(Z+1).dev0 after vX.Y.Z, MOR-4714). Three releases (3.6.4-3.6.6)
+# shipped while main still said 3.6.4.dev0: a build from main reported an
+# older version than the last release in /api/v1/info, support reports and
+# Sentry release names, and nothing ran the checker (MOR-5813).
+#
+# Its own workflow, not a job in `Tests (full matrix)`. There the push to main
+# shared the matrix's concurrency group (it could replace a pending matrix
+# run), and a green push run passed for a green matrix, both for the next
+# scheduled tick and for main-red-policy. Here a red run is a red `Main
+# version gate` that `main-red-policy.yml` reports as a `main-red` issue, and
+# a green run of this workflow recovers it.
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Daily, off the 06:00 cluster. A push sees the version at every merge
+    # into main; the schedule sees the other side, a release tag pushed while
+    # main stayed behind, which moves no branch.
+    - cron: "30 6 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: [self-hosted, Linux, light]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # The checker compares the version with the newest release tag.
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          # The checker reads tomllib, stdlib from 3.11.
+          python-version: "3.11"
+
+      - name: Main version is newer than the latest release
+        # Exit 1: main is behind the newest release tag, or pyproject.toml
+        # and uv.lock disagree. Exit 2: the check cannot run (no tags, git
+        # error); red as well, never a silent pass.
+        run: python3 scripts/release/check_main_version.py --repo "$GITHUB_WORKSPACE"

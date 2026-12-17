@@ -21,6 +21,7 @@ EXPECTED_BROWSER_JOBS = {
     ("quick.yml", "quick-frontend"),
     ("quick.yml", "quick-frontend-e2e"),
     ("full.yml", "capture-harness"),
+    ("full.yml", "panorama-performance"),
     ("visual.yml", "visual"),
 }
 BROWSER_ENTRY_POINTS = (

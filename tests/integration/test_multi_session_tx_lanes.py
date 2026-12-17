@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import struct
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ from rigplane.web.protocol import (  # noqa: E402
     MSG_TYPE_AUDIO_TX,
 )
 
+from integration._tx_release_diagnostics import TxReleaseDiagnostics  # noqa: E402
 from test_tx_under_fault_matrix import (  # noqa: E402
     _GATE_TIMEOUT_S,
     _KEY_DEADLINE_S,
@@ -120,6 +122,10 @@ class _Arena:
             web_max_clients=self._web_max_clients,
         )
         self.sim = self.stack.sim
+        self._diagnostics_patch = pytest.MonkeyPatch()
+        self.diagnostics = TxReleaseDiagnostics(
+            self.sim, self.stack.radio, self._diagnostics_patch
+        )
         self.web = self.stack.web
         self.authority = self.stack.composition.authority
         self.controller = self.web._controller  # noqa: SLF001
@@ -130,12 +136,15 @@ class _Arena:
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
-        for ws in self._clients:
-            with contextlib.suppress(Exception):
-                await ws.close()
-        for rig in self._rigs:
-            await rig.close()
-        await _tear_down_stack(self.stack)
+        try:
+            for ws in self._clients:
+                with contextlib.suppress(Exception):
+                    await ws.close()
+            for rig in self._rigs:
+                await rig.close()
+            await _tear_down_stack(self.stack)
+        finally:
+            self._diagnostics_patch.undo()
 
     async def ws(
         self, key: str | None = None, path: str = "/api/v1/ws"
@@ -181,8 +190,12 @@ class _Arena:
     def holder(self) -> str | None:
         return self.authority.tx_holder_nowait()
 
-    async def released(self) -> None:
-        await _wait_released(self.stack.composition)
+    async def released(self, *, detail: Callable[[], str] | None = None) -> None:
+        try:
+            await _wait_released(self.stack.composition, detail=detail)
+        except AssertionError as exc:
+            exc.add_note(f"TX release diagnostics: {self.diagnostics.dump()}")
+            raise
         assert self.holder() is None
 
     def on_writes(self) -> list[tuple[float, bool]]:
@@ -615,7 +628,7 @@ async def test_path6_operator_mic_held_through_a_remote_unkey_blocks_until_it_le
             rig = len(arena._rigs)  # noqa: SLF001
             return f"sim_ptt={arena.sim.ptt_on} off_wire={off_wire} rf={rf} ws={ws} rig={rig}"
 
-        await _wait_released(arena.stack.composition, detail=release_detail)
+        await arena.released(detail=release_detail)
         await _wait_tx_read_after_unkey(arena)
         writes = len(arena.sim.ptt_set_writes)
         for ws in (a.primary, b.primary, legacy):

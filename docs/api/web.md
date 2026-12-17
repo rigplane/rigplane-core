@@ -1325,7 +1325,14 @@ test_main_frequency_startup_failure_and_second_start`.
 | `declared_read_malformed` | declared read answered in another shape (`reason="malformed"`) |
 | `declared_read_timeout` | declared read never answered (`reason="timeout"`, incl. the rigctld client's unanswered critical read) |
 | `radio_not_ready` | radio not ready at the instant of the check (`runtime/startup_checks.py`) |
-| `radio_not_fully_ready` | radio never fully ready within the wait (`runtime/startup_checks.py`) |
+| `radio_not_fully_ready` | radio never fully ready within the wait (`runtime/startup_checks.py: wait_for_radio_startup_ready`); the normal web startup check and standalone rigctld startup wait up to the default 5 seconds |
+
+The normal web startup check (`web/web_startup.py: _start_web_server`) and
+standalone rigctld startup (`rigctld/server.py: RigctldServer.start`) log the
+readiness state on refusal after that wait: `connected`, `radio_ready`,
+`control_connected` when available, and CI-V data age and recovery state when
+the backend exposes them. Bundled rigctld with `allow_not_ready` keeps its
+immediate warning and binds without waiting.
 
 The set is closed: one code per abort cause that exists today, no
 per-radio codes. The human text around the token is stable per cause —
@@ -1801,6 +1808,9 @@ radio NAKs the write — delivered to clients subscribed to the `events` (or
 ```json
 {"type":"command_lifecycle","commandId":"42","state":"failed","message":"..."}
 ```
+
+A queued write a newer queued write for the same receiver replaces before it
+reaches the radio ends the same way, with state `superseded`.
 
 ### State update stream (`/api/v1/ws`)
 

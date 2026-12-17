@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -93,7 +94,10 @@ async def test_a_silent_identity_read_never_blocks_the_link() -> None:
         assert await radio.get_freq() == 3_573_000
 
 
-async def test_disconnect_clears_identity_and_a_new_connect_reads_it_again() -> None:
+async def test_disconnect_clears_identity_and_a_new_connect_reads_it_again(
+    caplog,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="rigplane_testkit.icom.simulator")
     async with _connected() as (radio, _sim):
         await _wait_status(radio, RadioIdentityStatus.VERIFIED)
         await radio.disconnect()

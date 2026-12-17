@@ -93,6 +93,7 @@ env:
 jobs:
   classify:
     runs-on: [self-hosted, Linux, light]
+    timeout-minutes: 5
     outputs:
       core: ${{ steps.paths.outputs.core }}
       frontend: ${{ steps.paths.outputs.frontend }}
@@ -308,7 +309,7 @@ jobs:
       - name: Install Playwright Chromium system dependencies
         if: needs.classify.outputs.frontend == 'true'
         working-directory: frontend
-        run: sudo -E env "PATH=$PATH" npx playwright install-deps chromium
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-playwright-deps.sh"
 
       - name: Verify portable component-kit package
         if: needs.classify.outputs.frontend == 'true'
@@ -429,7 +430,9 @@ jobs:
 
       - name: Install Playwright Chromium system dependencies
         working-directory: frontend
-        run: sudo -E env "PATH=$PATH" npx playwright install-deps chromium
+        env:
+          PLAYWRIGHT_DEPS_REQUIRED: ${{ matrix.group == 'visual' && '1' || '0' }}
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-playwright-deps.sh"
 
       - name: Frontend i18n visual smoke (RP-ML-006)
         id: i18n-visual
@@ -657,6 +660,10 @@ jobs:
         if: needs.classify.outputs.ci == 'true'
         run: python3 .github/scripts/playwright-browser-env.test.py
 
+      - name: Playwright system-dependency install contract
+        if: needs.classify.outputs.ci == 'true'
+        run: python3 .github/scripts/install-playwright-deps.test.py
+
       - name: Workflow artifact hidden-files contract tests
         if: needs.classify.outputs.ci == 'true'
         # MOR-4609: this regression used to run only under the core class
@@ -722,6 +729,12 @@ jobs:
         run: |
           # numpy 2.5 stubs use `type` statements: check with the interpreter's own version (MOR-5699)
           uv run mypy --strict --python-version "$(uv run python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" src/rigplane/web
+
+      - name: Type-check SDR package
+        if: needs.classify.outputs.core == 'true'
+        run: |
+          # Follow imports silently: with them skipped, types from other packages are Any.
+          uv run mypy --strict --follow-imports=silent --python-version "$(uv run python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" src/rigplane/sdr
 
       - name: Web Python subset (frontend-only changes)
         # Core selection already runs all of tests/ below — in
