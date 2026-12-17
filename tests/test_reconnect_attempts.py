@@ -330,7 +330,10 @@ async def _socket_health_with_attempts(
         "than the shortest retry delay"
     )
     return await await_until(
-        caught_up, timeout=_FRAME_ARRIVAL_S, interval=0.001, description="attempts on the socket"
+        caught_up,
+        timeout=_FRAME_ARRIVAL_S,
+        interval=0.001,
+        description="attempts on the socket",
     )
 
 
@@ -447,6 +450,9 @@ async def test_a_recorded_attempt_reaches_control_clients_with_no_poller_tick(
     push goes out at once: no server task ever ran.
     """
     _patch_serial_monotonic(clock, monkeypatch)
+    # The server measures its broadcast gap with ``time.monotonic`` and sleeps
+    # it on the loop: both must read this clock (MOR-3920: one clock).
+    monkeypatch.setattr(server_module, "time", SimpleNamespace(monotonic=clock))
     cable = _NotFoundCable(personality)
     radio, link = _serial_radio(personality, cable, monkeypatch)
     server = WebServer(
@@ -466,7 +472,9 @@ async def test_a_recorded_attempt_reaches_control_clients_with_no_poller_tick(
         _assert_opens_of_the_missing_port(health["reconnectAttempts"])
         assert not server._bg_tasks
     finally:
-        await _finish(clock, link.close() if personality == "yaesu" else link.disconnect())
+        await _finish(
+            clock, link.close() if personality == "yaesu" else link.disconnect()
+        )
 
 
 @virtual_clock
@@ -483,6 +491,9 @@ async def test_a_held_back_push_that_wakes_inside_its_gap_is_still_delivered(
     virtual: no real sleep is involved.
     """
     _patch_serial_monotonic(clock, monkeypatch)
+    # The server measures its broadcast gap with ``time.monotonic`` and sleeps
+    # it on the loop: both must read this clock (MOR-3920: one clock).
+    monkeypatch.setattr(server_module, "time", SimpleNamespace(monotonic=clock))
     cable = _NotFoundCable(personality)
     radio, link = _serial_radio(personality, cable, monkeypatch)
     server = WebServer(
@@ -511,7 +522,9 @@ async def test_a_held_back_push_that_wakes_inside_its_gap_is_still_delivered(
         await clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
         assert _drain(queue) == []  # and nothing is sent twice
     finally:
-        await _finish(clock, link.close() if personality == "yaesu" else link.disconnect())
+        await _finish(
+            clock, link.close() if personality == "yaesu" else link.disconnect()
+        )
 
 
 @virtual_clock
@@ -533,6 +546,10 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
     retry that produced it.
     """
     _patch_serial_monotonic(clock, monkeypatch)
+    # The server measures its broadcast gap with ``time.monotonic`` and sleeps
+    # it on the loop: both must read this clock, or a push held back for the
+    # gap never fires while the virtual clock is held.
+    monkeypatch.setattr(server_module, "time", SimpleNamespace(monotonic=clock))
     cable = _NotFoundCable(personality)
     radio, _link = _serial_radio(personality, cable, monkeypatch)
     assert isinstance(radio, ReconnectAttemptsCapable)

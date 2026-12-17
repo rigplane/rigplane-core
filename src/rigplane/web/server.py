@@ -365,22 +365,11 @@ LIVENESS_DELIVERY_INTERVAL_S = 1.0
 # for this long so a same-value post-write read-back confirms the command at once.
 COMMAND_FOLLOWUP_WINDOW_S = 3.0
 # MOR-5847: the least gap between two state broadcasts to control clients.
-# A change inside the gap is held back for the rest of it, on the loop's own
-# clock — the one ``asyncio.sleep`` waits on — so the held-back push never
-# measures its window on a clock its wait did not move.
+# A change inside the gap is held back for the rest of it.
+# ``time.monotonic`` is what ``asyncio.sleep`` waits on (a loop's ``time()``
+# is that same clock), and MOR-4244's liveness tests pin these windows on
+# this module's own ``time`` name.
 STATE_BROADCAST_MIN_INTERVAL_S = 0.05
-
-
-def _loop_time() -> float:
-    """The clock every state-delivery window is measured on (MOR-5847).
-
-    The running loop's, which is what ``asyncio.sleep`` waits on. With no
-    running loop nothing waits and the wall clock stands in.
-    """
-    try:
-        return asyncio.get_running_loop().time()
-    except RuntimeError:
-        return time.monotonic()
 
 
 # SDR scope tick cadence (MOR-3157): within the issue's 50-100 ms
@@ -2491,10 +2480,13 @@ class WebServer:
         if self._stopping:
             return
         self._update_iq_radio_state()
-        now = _loop_time()
+        now = time.monotonic()
         pending = self._pending_state_broadcast_task
         me: asyncio.Task[Any] | None = None
-        if not force and now - self._last_state_broadcast < STATE_BROADCAST_MIN_INTERVAL_S:
+        if (
+            not force
+            and now - self._last_state_broadcast < STATE_BROADCAST_MIN_INTERVAL_S
+        ):
             try:
                 me = asyncio.current_task()
             except RuntimeError:
@@ -2507,7 +2499,8 @@ class WebServer:
                 if pending is None or pending.done():
                     delay = max(
                         0.0,
-                        STATE_BROADCAST_MIN_INTERVAL_S - (now - self._last_state_broadcast),
+                        STATE_BROADCAST_MIN_INTERVAL_S
+                        - (now - self._last_state_broadcast),
                     )
                     self._pending_state_broadcast_task = self._spawn(
                         self._delayed_state_broadcast(delay)
@@ -2601,7 +2594,7 @@ class WebServer:
             self._public_state_delivery_key(
                 snapshot, health_revision=int(body.get("healthRevision", 0))
             ),
-            _loop_time(),
+            time.monotonic(),
         )
         self._fanout_state_update(peers, encoded, body)
         baseline = self._derive_full_state_update(encoded, body)
@@ -3408,7 +3401,7 @@ class WebServer:
         would leak a hand-maintained "currently acknowledged" set forever.
         Recomputing from history has no such failure mode: nothing to leak.
         """
-        self._liveness_unthrottled_until = _loop_time() + COMMAND_FOLLOWUP_WINDOW_S
+        self._liveness_unthrottled_until = time.monotonic() + COMMAND_FOLLOWUP_WINDOW_S
         if not self._send_lifecycle(event, check=True):
             return
         if event.state not in ("failed", "timed_out"):
