@@ -54,6 +54,7 @@ from typing import (
     Literal,
     Protocol,
     Sequence,
+    TypeGuard,
     cast,
     runtime_checkable,
 )
@@ -79,6 +80,7 @@ __all__ = [
     "ReplyObservable",
     "VfoSlotState",
     "AudioCapable",
+    "RxAudioCapable",
     "AudioRetryCapable",
     "AudioTransport",
     "CivCommandCapable",
@@ -1213,6 +1215,24 @@ class AudioCapable(Protocol):
 
 
 @runtime_checkable
+class RxAudioCapable(Protocol):
+    """Codec-neutral receive audio with a shared backend bus."""
+
+    @property
+    def audio_bus(self) -> "AudioBus": ...
+
+    @property
+    def audio_codec(self) -> AudioCodec: ...
+
+    @property
+    def audio_sample_rate(self) -> int: ...
+
+    async def start_rx(self, callback: Callable[..., None]) -> None: ...
+
+    async def stop_rx(self) -> None: ...
+
+
+@runtime_checkable
 class AudioRetryCapable(Protocol):
     """Optional explicit retry command for session-managed audio."""
 
@@ -1369,6 +1389,13 @@ class UsbAudioCapable(Protocol):
         :attr:`PowerControlCapable.native_power_unit` pattern.
         """
         ...
+
+
+def is_rx_only_audio_provider(radio: object) -> TypeGuard[RxAudioCapable]:
+    """Identify receive providers outside the legacy audio and USB paths."""
+    return not isinstance(radio, AudioCapable | UsbAudioCapable) and isinstance(
+        radio, RxAudioCapable
+    )
 
 
 @runtime_checkable

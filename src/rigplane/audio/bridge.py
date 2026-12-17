@@ -36,11 +36,12 @@ import sys
 import time
 from array import array
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import math
 
 from rigplane.core._optional_deps import _require_opuslib, _require_sounddevice
+from rigplane.core.radio_protocol import RxAudioCapable, is_rx_only_audio_provider
 from rigplane.core.types import _AUDIO_CODEC_CHANNELS
 
 from ._bridge_metrics import BridgeMetrics
@@ -318,9 +319,10 @@ class AudioBridge:
     """Bidirectional PCM audio bridge between radio and a system audio device.
 
     Args:
-        radio: A connected radio instance implementing :class:`AudioCapable`.
+        radio: A connected :class:`RxAudioCapable` or legacy :class:`AudioCapable` provider.
         device_name: Name (or substring) of the audio device to use.
-        sample_rate: PCM sample rate (default 48000).
+        sample_rate: PCM sample rate (defaults to the RX-only provider's rate
+                     or 48000 for legacy bridges).
         channels: Number of audio channels (default 1, mono).
         frame_ms: PCM frame duration in milliseconds (default 20).
         input_gain_db: Gain applied to device-to-radio PCM (default 0 dB).
@@ -347,11 +349,11 @@ class AudioBridge:
 
     def __init__(
         self,
-        radio: "AudioCapable",
+        radio: "RxAudioCapable | AudioCapable",
         *,
         device_name: str | None = None,
         tx_device_name: str | None = None,
-        sample_rate: int = SAMPLE_RATE,
+        sample_rate: int | None = None,
         channels: int = CHANNELS,
         frame_ms: int = FRAME_MS,
         input_gain_db: float = 0.0,
@@ -372,6 +374,12 @@ class AudioBridge:
         self._label = label
         self._device_name = device_name
         self._tx_device_name = tx_device_name
+        if sample_rate is None:
+            sample_rate = (
+                radio.audio_sample_rate
+                if is_rx_only_audio_provider(radio)
+                else SAMPLE_RATE
+            )
         self._sample_rate = sample_rate
         self._channels = channels
         self._frame_ms = frame_ms
@@ -548,6 +556,11 @@ class AudioBridge:
         )
 
     @property
+    def direction(self) -> str:
+        """Current audio bridge direction."""
+        return "RX+TX" if self._tx_enabled else "RX only"
+
+    @property
     def stats(self) -> dict[str, Any]:
         """Bridge statistics as a dict (backward-compatible)."""
         return self.metrics.to_dict()
@@ -658,7 +671,12 @@ class AudioBridge:
         # Codec detection
         from rigplane.core.types import AudioCodec
 
-        _codec = getattr(self._radio, "audio_codec", None)
+        rx_radio = self._radio if isinstance(self._radio, RxAudioCapable) else None
+        _codec = (
+            rx_radio.audio_codec
+            if rx_radio is not None
+            else getattr(self._radio, "audio_codec", None)
+        )
         self._is_opus = isinstance(_codec, AudioCodec) and _codec in (
             AudioCodec.OPUS_1CH,
             AudioCodec.OPUS_2CH,
@@ -720,7 +738,7 @@ class AudioBridge:
             # fallback keeps bare radio doubles (no ``audio_session``
             # property) working with a bridge-local session.
             session = getattr(self._radio, "audio_session", None) or AudioSession(
-                self._radio
+                self._radio, bus=rx_radio.audio_bus if rx_radio is not None else None
             )
             self._session = session
 
@@ -776,7 +794,7 @@ class AudioBridge:
             # Legacy ``*_audio_tx_pcm`` TX path (no neutral AudioTransport
             # surface) — armed directly, outside the session.
             try:
-                await self._radio.start_audio_tx_pcm(
+                await cast("AudioCapable", self._radio).start_audio_tx_pcm(
                     sample_rate=self._sample_rate,
                     channels=self._channels,
                     frame_ms=self._frame_ms,
@@ -1059,11 +1077,10 @@ class AudioBridge:
         self._running = True
         self._set_state(BridgeState.RUNNING, "started")
 
-        direction = "RX+TX" if self._tx_enabled else "RX only"
         logger.info(
             "%s: started (%s, %dHz, %dch, %dms frames)",
             self._label,
-            direction,
+            self.direction,
             self._sample_rate,
             self._channels,
             self._frame_ms,
@@ -1109,7 +1126,7 @@ class AudioBridge:
                 # order leaks a running RX stream (``stop_rx``
                 # early-returns while TRANSMITTING).
                 try:
-                    await self._radio.stop_audio_tx_pcm()
+                    await cast("AudioCapable", self._radio).stop_audio_tx_pcm()
                 except Exception:
                     logger.debug("%s: stop TX error", self._label, exc_info=True)
 
@@ -1370,7 +1387,9 @@ class AudioBridge:
                         # guard in _setup_streams.
                         await lease.push(pcm_bytes)
                     else:
-                        await self._radio.push_audio_tx_pcm(pcm_bytes)
+                        await cast("AudioCapable", self._radio).push_audio_tx_pcm(
+                            pcm_bytes
+                        )
                 except (RuntimeError, NotImplementedError) as exc:
                     # The radio cannot accept PCM TX frames (TX path not armed).
                     # Degrade to RX-only and stop the loop instead of rejecting

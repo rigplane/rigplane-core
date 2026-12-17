@@ -141,6 +141,7 @@ from rigplane.core.radio_protocol import (  # noqa: E402
     PrivilegedTxApi,
     Radio,
     RadioIdentityStatus,
+    is_rx_only_audio_provider,
     radio_audio_ready,
     serial_identity_hold,
 )
@@ -4736,6 +4737,10 @@ async def _cmd_audio_bridge(radio: Radio, args: argparse.Namespace) -> int:
         return 0
 
     bridge_label = derive_bridge_label(radio, getattr(args, "bridge_label", None))
+    tx_enabled = not args.rx_only
+    if tx_enabled and is_rx_only_audio_provider(radio):
+        tx_enabled = False
+        print("TX was not enabled for this RX-only provider.", file=sys.stderr)
 
     try:
         bridge = AudioBridge(
@@ -4744,7 +4749,7 @@ async def _cmd_audio_bridge(radio: Radio, args: argparse.Namespace) -> int:
             tx_device_name=getattr(args, "tx_device", None),
             input_gain_db=getattr(args, "input_gain_db", 0.0),
             output_gain_db=getattr(args, "output_gain_db", 0.0),
-            tx_enabled=not args.rx_only,
+            tx_enabled=tx_enabled,
             label=bridge_label,
             max_retries=getattr(args, "max_retries", 5),
             retry_base_delay=getattr(args, "retry_delay", 1.0),
@@ -4757,8 +4762,7 @@ async def _cmd_audio_bridge(radio: Radio, args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    direction = "RX only" if args.rx_only else "RX+TX"
-    print(f"Audio bridge running ({direction}). Press Ctrl+C to stop.")
+    print(f"Audio bridge running ({bridge.direction}). Press Ctrl+C to stop.")
 
     try:
         while True:
@@ -5129,7 +5133,7 @@ async def _cmd_web(
                 startup_event_output(config.emit_startup_event),
                 startup_step("audio-bridge"),
             ):
-                await server.start_audio_bridge(
+                direction = await server.start_audio_bridge(
                     device_name=device_name,
                     tx_device_name=tx_device_name,
                     tx_enabled=not rx_only,
@@ -5139,7 +5143,6 @@ async def _cmd_web(
                     max_retries=getattr(args, "web_bridge_max_retries", 5),
                     retry_base_delay=getattr(args, "web_bridge_retry_delay", 1.0),
                 )
-            direction = "RX only" if rx_only else "RX+TX"
             bridge_info = (
                 f"auto-enabled ({direction})" if is_auto else f"active ({direction})"
             )

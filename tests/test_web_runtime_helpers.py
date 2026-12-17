@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from asyncio import Queue
 from collections.abc import Callable
 from dataclasses import replace
 from itertools import permutations
@@ -9,6 +10,7 @@ from typing import Any, cast
 
 import pytest
 from unittest.mock import MagicMock
+from test_audio_bridge import _RxOnlyRadio, _split_cable_backend
 
 from rigplane.web.runtime_helpers import (
     build_public_state_payload,
@@ -482,7 +484,77 @@ def test_runtime_capabilities_uses_explicit_caps_without_protocol_fallback() -> 
     assert caps == set()
 
 
-def test_runtime_capabilities_falls_back_to_protocols_when_caps_missing() -> None:
+@pytest.mark.parametrize(
+    ("caps", "expected"), [(None, {"audio"}), ({"audio"}, {"audio"}), (set(), set())]
+)
+def test_runtime_capabilities_admits_rx_only_audio(
+    caps: set[str] | None, expected: set[str]
+) -> None:
+    radio = _RxOnlyRadio(caps)
+    assert runtime_capabilities(radio) == expected
+
+
+@pytest.mark.parametrize("entry", ["direct", "deferred", "http"])
+async def test_web_bridge_rx_only_provider_forces_tx_off(entry, monkeypatch, caplog):
+    from rigplane.audio import bridge as bridge_module
+
+    radio = _RxOnlyRadio({"audio"})
+    backend = _split_cable_backend()
+    monkeypatch.setattr(bridge_module, "PortAudioBackend", lambda: backend)
+    caplog.set_level("INFO", logger=bridge_module.__name__)
+    server = WebServer(radio)
+    events = Queue()
+    server._control_event_queues.add(events)
+    try:
+        if entry == "direct":
+            await server.start_audio_bridge()
+        elif entry == "deferred":
+            server.defer_audio_bridge_start()
+            await server._run_deferred_audio_bridge_start(
+                **server._deferred_bridge_start
+            )
+        else:
+            writer = _FakeWriter()
+            await server._handle_bridge("POST", writer)
+            assert b"200 OK" in writer.buffer
+
+        assert len(backend.tx_streams) == 1 and backend.tx_streams[0].running
+        assert not backend.rx_streams and not backend.duplex_streams
+        assert radio.audio_session.tx_demand == 0
+        assert "started (RX only," in caplog.text
+        assert "TX was not enabled" in caplog.text
+        notification = events.get_nowait()
+        assert notification["level"] == "warning"
+        assert "RX only" in notification["message"]
+    finally:
+        await server.stop_audio_bridge()
+
+
+async def test_cli_web_reports_rx_only_provider_direction(monkeypatch, capsys):
+    from rigplane.audio import bridge as bridge_module
+    from rigplane.cli import _build_parser, _cmd_web
+
+    class LocalWebServer(WebServer):
+        async def serve_forever(self, *, on_started):
+            try:
+                on_started()
+            finally:
+                await self.stop_audio_bridge()
+
+    radio = _RxOnlyRadio({"audio"})
+    backend = _split_cable_backend()
+    monkeypatch.setattr(bridge_module, "PortAudioBackend", lambda: backend)
+    monkeypatch.setattr("rigplane.web.server.WebServer", LocalWebServer)
+    args = _build_parser().parse_args(["web", "--no-rigctld", "--bridge", "auto"])
+
+    assert await _cmd_web(radio, args) == 0
+    assert len(backend.tx_streams) == 1
+    assert not backend.rx_streams and not backend.duplex_streams
+    assert "auto-enabled (RX only)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_runtime_capabilities_keeps_legacy_audio(declared: bool) -> None:
     from rigplane.radio_protocol import (
         AudioCapable,
         DualReceiverCapable,
@@ -494,7 +566,7 @@ def test_runtime_capabilities_falls_back_to_protocols_when_caps_missing() -> Non
         ScopeCapable, AudioCapable, DualReceiverCapable, RepeaterShiftCapable
     ):
         def __init__(self) -> None:
-            self.capabilities = None
+            self.capabilities = set(expected) if declared else None
 
         async def enable_scope(self, **kwargs: Any) -> None:  # noqa: ARG002
             ...
@@ -531,13 +603,13 @@ def test_runtime_capabilities_falls_back_to_protocols_when_caps_missing() -> Non
         async def set_repeater_shift(self, direction: int, receiver: int = 0) -> None:
             pass
 
-    radio = _ProtoRadio()
-    caps = runtime_capabilities(radio)
-    assert caps == {"scope", "audio", "dual_rx", "repeater_shift"}
+    expected = {"scope", "audio", "dual_rx", "repeater_shift"}
+    assert runtime_capabilities(_ProtoRadio()) == expected
 
 
-def test_runtime_capabilities_fallback_recognises_usb_audio_only() -> None:
-    """Fallback path (no `capabilities` set) must recognise USB-audio backends.
+@pytest.mark.parametrize("declared", [False, True])
+def test_runtime_capabilities_recognises_usb_audio_only(declared: bool) -> None:
+    """Both capability paths must recognise USB-audio backends.
 
     Regression for #1356: Yaesu CAT radios that satisfy only ``UsbAudioCapable``
     (and not in-band ``AudioCapable``) must still get the ``"audio"`` tag when
@@ -549,10 +621,13 @@ def test_runtime_capabilities_fallback_recognises_usb_audio_only() -> None:
         has_usb_audio: bool = True
 
     radio = _UsbOnlyRadio()
-    # Sanity: no `capabilities` attribute → fallback path is used.
-    assert not hasattr(radio, "capabilities")
-    caps = runtime_capabilities(radio)
-    assert caps == {"audio"}
+    if declared:
+        radio.capabilities = {"audio"}
+    assert runtime_capabilities(radio) == {"audio"}
+
+
+def test_runtime_capabilities_no_audio_in_structural_fallback() -> None:
+    assert "audio" not in runtime_capabilities(_FakeRadio())
 
 
 def test_runtime_capabilities_filters_incompatible_tags() -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import concurrent.futures
 import ctypes.util
@@ -10,6 +11,7 @@ import importlib.machinery
 import sys
 import time
 import types
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,7 +27,9 @@ from rigplane.audio.backend import (
     FakeRxStream,
     RxStreamHealth,
 )
+from rigplane.audio.bus import AudioBus
 from rigplane.audio.lan_stream import AudioPacket
+from rigplane.audio.session import AudioSession
 from rigplane.audio_bridge import (
     AudioBridge,
     CHANNELS,
@@ -37,6 +41,9 @@ from rigplane.audio_bridge import (
     find_loopback_device,
     list_audio_devices,
 )
+from rigplane.core.radio_protocol import RxAudioCapable
+from rigplane.core.types import AudioCodec
+from rigplane.testing.timing import await_until
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +130,28 @@ def _make_radio() -> types.SimpleNamespace:
 def _bare_radio(**kwargs: object) -> types.SimpleNamespace:
     """Minimal radio stub for tests that don't call bridge.start()."""
     return types.SimpleNamespace(**kwargs)
+
+
+class _RxOnlyRadio(RxAudioCapable):
+    audio_codec = AudioCodec.PCM_1CH_16BIT
+    audio_sample_rate = 16_000
+    connected = True
+
+    def __init__(self, caps: set[str] | None = None) -> None:
+        self.capabilities = caps
+        self._audio_bus = AudioBus(self)
+        self.audio_session = AudioSession(self)
+        self.callback: Callable[[AudioPacket | None], None] | None = None
+
+    @property
+    def audio_bus(self) -> AudioBus:
+        return self._audio_bus
+
+    async def start_rx(self, callback: Callable[[AudioPacket | None], None]) -> None:
+        self.callback = callback
+
+    async def stop_rx(self) -> None:
+        self.callback = None
 
 
 async def _drain_bridge_callbacks() -> None:
@@ -445,7 +474,9 @@ async def test_bridge_auto_mode_starts_rx_and_tx_on_split_cable():
     try:
         assert len(backend.tx_streams) == 1  # radio→device playback (open_tx)
         assert len(backend.rx_streams) == 1  # device→radio capture (open_rx)
+        assert backend.rx_streams[0].running
         assert bridge._tx_started
+        radio.start_audio_tx_pcm.assert_awaited_once()
     finally:
         await bridge.stop()
 
@@ -453,6 +484,57 @@ async def test_bridge_auto_mode_starts_rx_and_tx_on_split_cable():
 # ---------------------------------------------------------------------------
 # AudioBridge start + stop — happy path
 # ---------------------------------------------------------------------------
+
+
+async def test_bridge_from_rx_only_provider_plays_audio_without_capture(monkeypatch):
+    radio = _RxOnlyRadio()
+    backend = _split_cable_backend()
+    acquire_tx = AsyncMock(side_effect=AssertionError("RX-only provider requested TX"))
+    monkeypatch.setattr(radio.audio_session, "acquire_tx", acquire_tx)
+    bridge = AudioBridge(radio, tx_enabled=False, backend=backend)
+    with patch.object(backend, "open_tx", wraps=backend.open_tx) as open_playback:
+        await bridge.start()
+    try:
+        assert open_playback.call_args.kwargs["sample_rate"] == radio.audio_sample_rate
+        assert radio.callback is not None
+        frame = b"\x01\x02" * (radio.audio_sample_rate * FRAME_MS // 1000)
+        radio.callback(AudioPacket(ident=0x80, send_seq=1, data=frame))
+        await _drain_bridge_callbacks()
+        assert backend.tx_streams[0].written_frames == [frame]
+        assert not backend.rx_streams and not backend.duplex_streams
+        assert radio.audio_session.rx_demand == 1
+        acquire_tx.assert_not_called()
+    finally:
+        await bridge.stop()
+    assert radio.callback is None
+
+
+async def test_cli_standalone_rx_only_provider_ignores_default_tx(
+    monkeypatch, capsys, caplog
+):
+    from rigplane.audio import bridge as bridge_module
+    from rigplane.cli import _cmd_audio_bridge
+
+    radio = _RxOnlyRadio({"audio"})
+    backend = _split_cable_backend()
+    monkeypatch.setattr(bridge_module, "PortAudioBackend", lambda: backend)
+    caplog.set_level("INFO", logger=bridge_module.__name__)
+    args = argparse.Namespace(list_devices=False, device=None, rx_only=False)
+    task = asyncio.create_task(_cmd_audio_bridge(radio, args))
+    try:
+        await await_until(lambda: task.done() or "started (" in caplog.text, timeout=2)
+        assert not task.done(), capsys.readouterr()
+        assert len(backend.tx_streams) == 1 and backend.tx_streams[0].running
+        assert not backend.rx_streams and not backend.duplex_streams
+        assert radio.audio_session.tx_demand == 0
+    finally:
+        if not task.done():
+            task.cancel()
+        await task
+    assert task.result() == 0
+    output = capsys.readouterr()
+    assert "running (RX only)" in output.out
+    assert "TX was not enabled" in output.err
 
 
 async def test_bridge_start_stop_rx_only():
