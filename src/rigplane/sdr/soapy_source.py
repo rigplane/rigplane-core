@@ -208,27 +208,32 @@ def _discovery_main() -> None:
 
 
 async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
-    if getattr(sys, "frozen", False):
-        return IqProviderDiscovery(
-            "unknown", "not_probed", reason="packaged_probe_unavailable"
-        )
     args = params.get("device_args", "")
     rate = params.get("sample_rate_hz")
     if not isinstance(args, str):
         raise ValueError("device_args: expected string")
     if rate is not None and (type(rate) is not int or rate <= 0):
         raise ValueError("sample_rate_hz: expected positive integer")
+    if getattr(sys, "frozen", False):
+        child_args = ("--internal-soapy-discovery",)
+    else:
+        child_args = (
+            "-c",
+            "from rigplane.sdr.soapy_source import _discovery_main; _discovery_main()",
+        )
     # Keep probing independent of the live process's Soapy plugin loader.
     with tempfile.TemporaryDirectory(prefix="rigplane-iq-probe-") as root:
         with Path(root, "native.log").open("wb") as log:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-c",
-                "from rigplane.sdr.soapy_source import _discovery_main; _discovery_main()",
-                stdin=asyncio.subprocess.PIPE,
-                stdout=log,
-                stderr=log,
-            )
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    *child_args,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=log,
+                    stderr=log,
+                )
+            except OSError:
+                return IqProviderDiscovery("unknown", "error")
         try:
             await process.communicate(json.dumps((args, rate, root)).encode())
         except asyncio.CancelledError:

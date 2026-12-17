@@ -4,6 +4,7 @@ import argparse
 import io
 import logging
 import signal
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
@@ -11,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 import platformdirs
 import pytest
 
+from rigplane import cli
 from rigplane.cli import (
     _HOST_NOT_SET,
     _ShutdownBackstop,
@@ -41,7 +43,35 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxState,
     ReleasePlan,
 )
+from rigplane.sdr import soapy_source
 from rigplane.testing.timing import VirtualClock, await_until
+
+
+def test_internal_soapy_discovery_runs_before_parser(monkeypatch):
+    calls = []
+
+    def run_discovery():
+        calls.append("discovery")
+
+    monkeypatch.setattr(sys, "argv", ["rigplane", "--internal-soapy-discovery"])
+    monkeypatch.setattr(soapy_source, "_discovery_main", run_discovery)
+    monkeypatch.setattr(cli, "_build_parser", lambda: pytest.fail("built normal parser"))
+
+    assert main() is None
+    assert calls == ["discovery"]
+
+
+def test_normal_main_argv_reaches_parser(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["rigplane", "--version"])
+    monkeypatch.setattr(
+        soapy_source, "_discovery_main", lambda: pytest.fail("ran discovery helper")
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 0
+    assert capsys.readouterr().out.startswith("rigplane ")
 
 
 class TestParseFrequency:
