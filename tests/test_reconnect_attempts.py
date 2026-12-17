@@ -252,6 +252,7 @@ async def _socket_health_with_attempts(
 
 async def _api_state(server: WebServer) -> dict[str, Any]:
     """``GET /api/v1/state`` from the running production server."""
+
     async def request() -> dict[str, Any]:
         reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
         try:
