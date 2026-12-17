@@ -6,6 +6,7 @@ import asyncio
 import errno
 import json
 import os
+import shlex
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -367,7 +368,8 @@ async def test_frozen_discovery_runs_the_real_cli_handler(
 ):
     launcher = tmp_path / "rigplane-frozen"
     launcher.write_text(
-        f"#!{sys.executable}\nfrom rigplane.cli import main\nmain()\n",
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c "
+        "'from rigplane.cli import main; main()' \"$@\"\n",
         encoding="utf-8",
     )
     launcher.chmod(0o755)
