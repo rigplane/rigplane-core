@@ -55,7 +55,9 @@ def test_internal_soapy_discovery_runs_before_parser(monkeypatch):
 
     monkeypatch.setattr(sys, "argv", ["rigplane", "--internal-soapy-discovery"])
     monkeypatch.setattr(soapy_source, "_discovery_main", run_discovery)
-    monkeypatch.setattr(cli, "_build_parser", lambda: pytest.fail("built normal parser"))
+    monkeypatch.setattr(
+        cli, "_build_parser", lambda: pytest.fail("built normal parser")
+    )
 
     assert main() is None
     assert calls == ["discovery"]
