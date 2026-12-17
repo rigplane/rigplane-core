@@ -45,7 +45,12 @@ from rigplane.runtime._poller_types import (
     CommandQueueEntry,
     execute_command_queue_entry,
 )
-from rigplane.testing.timing import ManualClock, VirtualClock, await_until
+from rigplane.testing.timing import (
+    ManualClock,
+    VirtualClock,
+    await_until,
+    await_until_released,
+)
 from rigplane.types import CivFrame
 from rigplane.web import server as server_module
 from rigplane.web._delta_encoder import apply_delta
@@ -1655,12 +1660,15 @@ async def _delivered(
     envelopes: list[StateUpdateEnvelope],
     expected: dict[str, object],
     description: str,
+    clock: VirtualClock,
 ) -> ServerStatePublic:
     """Wait until the state rebuilt from the deltas shows ``expected``.
 
     The deltas are applied on top of the client's initial full state and the
     result is validated as ``ServerStatePublic``, so a leaf that only ever
-    came in a full state never satisfies ``expected``.
+    came in a full state never satisfies ``expected``. The wait releases
+    ``clock`` in steps while polling: a delta the server's broadcast
+    throttle deferred waits for the virtual clock to move.
     """
     initial = envelopes[0]
     assert initial.type == "full" and initial.data is not None
@@ -1677,7 +1685,7 @@ async def _delivered(
             return state
         return None
 
-    return await await_until(shown, description=description)
+    return await await_until_released(shown, clock, description=description)
 
 
 def _leaves(state: ServerStatePublic, leaves: Sequence[str]) -> dict[str, object]:
@@ -1755,12 +1763,22 @@ async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
         protocol: str, params: dict[str, object]
     ) -> tuple[int | None, dict[str, object]]:
         executed.clear()
+        # The server's 50 ms broadcast throttle window opens first, so what
+        # the acknowledged command makes the radio publish is delivered at
+        # once rather than deferred behind the window (``poll`` in the FTX-1
+        # journey below says why a deferred update is not waited for).
+        await virtual_clock.elapse(_BROADCAST_RELEASE_S)
         status, result = await _await_request(
             asyncio.create_task(_request(web, protocol, "set_memory_mode", params)),
             f"the {params} request to complete",
         )
         await await_until(executed.is_set, description="the command consumer to finish")
-        await virtual_clock.elapse(_BROADCAST_RELEASE_S)
+        # A WebSocket command comes from a client of its own, and a control
+        # client leaving makes the server deliver one more state update.
+        await await_until(
+            lambda: len(web._control_event_queues) == 1,
+            description="the command's own client to leave",
+        )
         return status, result
 
     async with _state_client(web) as envelopes:
@@ -1773,6 +1791,7 @@ async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
             envelopes,
             {"lastCommandedSource": "memory", "lastRecalledChannel": 4},
             "the acknowledged recall to reach the client",
+            virtual_clock,
         )
         # The radio never reported its own mode: only what we commanded moved.
         assert _leaves(state, _REPORTED_LEAVES) == dict.fromkeys(_REPORTED_LEAVES)
@@ -1784,6 +1803,7 @@ async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
             envelopes,
             {"lastCommandedSource": "vfo", "lastRecalledChannel": None},
             "the acknowledged VFO select to reach the client",
+            virtual_clock,
         )
         assert _leaves(state, _REPORTED_LEAVES) == dict.fromkeys(_REPORTED_LEAVES)
 
@@ -1816,8 +1836,10 @@ async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
                     return index
             return None
 
-        closed_at = await await_until(
-            next_claim, description="the acknowledged recall of 7 to reach the client"
+        closed_at = await await_until_released(
+            next_claim,
+            virtual_clock,
+            description="the acknowledged recall of 7 to reach the client",
         )
         assert not any(
             _writes(envelope, leaf)
@@ -2153,18 +2175,34 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
             f"the {params} request to complete",
         )
         await await_until(executed.is_set, description="the command consumer to finish")
+        # A WebSocket command comes from a client of its own, and a control
+        # client leaving makes the server deliver one more state update.
+        # That update belongs to the command: it is waited for here, so it
+        # cannot land in the same instant of virtual time as what the next
+        # poll publishes (see ``poll``).
+        await await_until(
+            lambda: len(web._control_event_queues) == 1,
+            description="the command's own client to leave",
+        )
         return status, result
 
     async def poll() -> None:
-        """One slow-lane poll, then the window a broadcast may wait in.
+        """The server's 50 ms broadcast throttle window first, then one slow-lane poll.
 
-        The server's 50 ms broadcast throttle starts with the last state
-        update it delivered, and a command's own client leaving sends one.
-        A polled change that lands inside that window is deferred behind
-        it, and only virtual time releases it.
+        The server delivers a state update at once unless it delivered one
+        in the last 50 ms of virtual time; inside that window the update is
+        deferred to a timer. A deferred update must not be waited for here.
+        It wakes exactly on the window's edge, where the server's own
+        re-check can judge it still inside the window and then re-arms
+        nothing: the task holding it is the one running. Whether that
+        happens depends only on the rounding of the clock's offset (never
+        at the Mac mini's uptime, always on a runner up for three to six
+        days), and with the poller's loop parked nothing re-sends a dropped
+        update (MOR-5759). Opening the window before the poll keeps the
+        polled change out of the throttle.
         """
-        await poller._poll_slow()
         await virtual_clock.elapse(_BROADCAST_RELEASE_S)
+        await poller._poll_slow()
 
     memory = {
         "tuningSource": "memory",
@@ -2180,7 +2218,10 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
 
         await poll()
         state = await _delivered(
-            envelopes, vfo, "the polled VFO mode to reach the client"
+            envelopes,
+            vfo,
+            "the polled VFO mode to reach the client",
+            virtual_clock,
         )
         assert _leaves(state, _TUNING_LEAVES[3:]) == no_claim
         assert cat.vm0_if_agree()
@@ -2189,7 +2230,10 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         assert (status, result["ok"]) == (200, True)
         await poll()
         state = await _delivered(
-            envelopes, memory, "the polled memory mode to reach the client"
+            envelopes,
+            memory,
+            "the polled memory mode to reach the client",
+            virtual_clock,
         )
         assert _leaves(state, _TUNING_LEAVES[3:]) == no_claim
         # After the recall the wire's memory flag and the simulator agree.
@@ -2200,7 +2244,10 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         await poll()
         # The VFO select clears the channel: the radio reports VFO, no channel.
         state = await _delivered(
-            envelopes, vfo, "the polled VFO mode after the select to reach the client"
+            envelopes,
+            vfo,
+            "the polled VFO mode after the select to reach the client",
+            virtual_clock,
         )
         assert _leaves(state, _TUNING_LEAVES[3:]) == no_claim
         # After the VFO select the wire's memory flag and the simulator agree.
@@ -2228,8 +2275,9 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
                     return index
             return None
 
-        closed_at = await await_until(
+        closed_at = await await_until_released(
             next_report,
+            virtual_clock,
             description="the polled memory mode after the refused select to arrive",
         )
         assert not any(
