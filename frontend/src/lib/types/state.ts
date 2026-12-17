@@ -364,18 +364,18 @@ export interface SerialOpenOsError {
   name: string | null;
 }
 /**
- * One recorded serial reconnect attempt (MOR-5664).
+ * One recorded reopen of a serial link (MOR-5664).
  *
  * ``open`` is ``"opened"`` or the closed class token of a failed open
  * (``serial_not_found`` and siblings from ``core.serial_open``); it stays
  * a plain string so receivers tolerate classes a newer Core adds.
+ * ``osError`` is present only on a failed open that raised an OS error.
  */
 export interface ReconnectAttemptPublic {
   attempt: number;
   atMs: number;
   device: string | null;
   open: string;
-  probe: ("answered" | "silent" | "refused") | null;
   osError?: SerialOpenOsError | null;
 }
 /**
