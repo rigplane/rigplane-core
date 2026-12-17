@@ -179,7 +179,7 @@ _POLLED_SQUELCH_DELTAS = (
 )
 _SQUELCH_PATH = FieldPath.receiver("main", "operator_controls", "squelch")
 
-_INT_BY_NAME = {"filter_width": 2400, "receiver": 0}
+_INT_BY_NAME = {"filter_width": 2400, "receiver": 0, "memory_channel": 1}
 # The golden width carries a Hz value, so the radio-default flag is False.
 _BOOL_BY_NAME = {"ptt": False, "filter_width_radio_default": False}
 
@@ -206,6 +206,14 @@ def _golden_value(path: FieldPath, value_type: str, profile: RadioProfile) -> ob
             "active": "MAIN",
             "mode": profile.modes[0],
             "tone_squelch_type": ToneSquelchType.OFF.value,
+            # MOR-5759 A2: the golden tuning state is memory mode on channel 1
+            # (``_INT_BY_NAME``) with a tag. ``last_commanded_source`` /
+            # ``last_recalled_channel`` (declared on the Icom profiles, whose
+            # CI-V 07/08 are select-only) mirror what an ACKed recall would
+            # leave behind.
+            "tuning_source": "memory",
+            "memory_channel_name": "TEST RPT",
+            "last_commanded_source": "memory",
         }
     elif value_type == "object":
         by_name = {

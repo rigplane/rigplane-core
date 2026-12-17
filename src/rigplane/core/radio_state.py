@@ -12,6 +12,7 @@ This is intentionally additive: it runs *alongside* the existing
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
+from enum import StrEnum
 from typing import Any
 
 from .state_diagnostics import StateDiagnosticsRecorder
@@ -21,11 +22,26 @@ from .types import ScopeFixedEdge
 __all__ = [
     "ReceiverState",
     "ScopeControlsState",
+    "TuningSourceState",
     "TxBandEdge",
     "RadioState",
     "VfoSlotState",
     "YaesuStateExtension",
 ]
+
+
+class TuningSourceState(StrEnum):
+    """The radio's tuning source as a state value (MOR-5759 A2).
+
+    Distinct from :class:`rigplane.core.radio_protocol.TuningSource`, the
+    command-side selector: this is the observed/retained fact. It serializes
+    as its plain ``str`` value; absent from the enum on the wire is ``None``
+    (unknown — never guessed), and receivers must tolerate string values
+    outside this set so a newer server never breaks an older client.
+    """
+
+    VFO = "vfo"
+    MEMORY = "memory"
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +340,12 @@ class RadioState:
     data2_mod_input: int | None = None
     data3_mod_input: int | None = None
     tx_band_edges: list[TxBandEdge] = field(default_factory=list)
+    # MOR-5759 A2: the VFO/memory tuning leaves (``global.vfo.tuning_source``,
+    # ``memory_channel``, ``memory_channel_name``, ``last_commanded_source``,
+    # ``last_recalled_channel``) are StateStore facts with no attribute here;
+    # their wire defaults live in ``web/runtime_helpers.py``. A field added
+    # above ``scope_controls`` shifts every positional constructor argument
+    # (``tests/test_radio_state.py`` pins that order).
     scope_controls: ScopeControlsState = field(default_factory=ScopeControlsState)
     radio_owned_modes: tuple[RadioOwnedModeState, ...] = field(default=(), kw_only=True)
 
