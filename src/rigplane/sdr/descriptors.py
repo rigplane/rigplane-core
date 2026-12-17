@@ -6,9 +6,14 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Final, Literal
 
 from .types import IqSourceFacts
+
+# The one spelling of the argument a frozen app re-runs itself with to probe
+# SoapySDR. Core's launcher and CLI use it here; rigplane-pro forwards it
+# through rigplane.cli.INTERNAL_SOAPY_DISCOVERY_FLAG.
+INTERNAL_SOAPY_DISCOVERY_FLAG: Final = "--internal-soapy-discovery"
 
 IqParameterType = Literal["string", "integer", "number", "boolean", "string_map"]
 IqParameterValue = str | int | float | bool | Mapping[str, str] | None

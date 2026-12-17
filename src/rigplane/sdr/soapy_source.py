@@ -27,6 +27,7 @@ from rigplane.core._optional_deps import _require_numpy, _require_soapysdr
 from rigplane.scope.stats import SourceStatsRecorder
 
 from .descriptors import (
+    INTERNAL_SOAPY_DISCOVERY_FLAG,
     SOAPY_AGC,
     SOAPY_AGC_SETPOINT,
     SOAPY_ANTENNA,
@@ -216,7 +217,7 @@ async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
         raise ValueError("sample_rate_hz: expected positive integer")
     child_args: tuple[str, ...]
     if getattr(sys, "frozen", False):
-        child_args = ("--internal-soapy-discovery",)
+        child_args = (INTERNAL_SOAPY_DISCOVERY_FLAG,)
     else:
         child_args = (
             "-c",

@@ -47,6 +47,12 @@ from rigplane.sdr import soapy_source
 from rigplane.testing.timing import VirtualClock, await_until
 
 
+def test_discovery_flag_is_the_public_contract_with_rigplane_pro():
+    # Pro forwards this exact argument; renaming it must be a deliberate, visible change.
+    assert cli.INTERNAL_SOAPY_DISCOVERY_FLAG == "--internal-soapy-discovery"
+    assert "INTERNAL_SOAPY_DISCOVERY_FLAG" in cli.__all__
+
+
 def test_internal_soapy_discovery_runs_before_parser(monkeypatch):
     calls = []
 

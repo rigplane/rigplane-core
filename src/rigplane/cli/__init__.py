@@ -20,7 +20,12 @@ Usage:
     rigplane discover
 """
 
-__all__ = ["main", "check_ports_available", "probe_main"]
+__all__ = [
+    "INTERNAL_SOAPY_DISCOVERY_FLAG",
+    "main",
+    "check_ports_available",
+    "probe_main",
+]
 
 import argparse
 import asyncio
@@ -76,6 +81,7 @@ from rigplane.backends.config import (  # noqa: E402
     YaesuCatBackendConfig,
 )
 from rigplane.backends.factory import create_radio  # noqa: E402
+from rigplane.sdr.descriptors import INTERNAL_SOAPY_DISCOVERY_FLAG  # noqa: E402
 from rigplane.core.capabilities import (  # noqa: E402
     CAP_AF_LEVEL,
     CAP_ANTENNA,
@@ -5663,7 +5669,7 @@ def main(
 ) -> None:
     import logging
 
-    if _argv_tokens(None) == ["--internal-soapy-discovery"]:
+    if _argv_tokens(None) == [INTERNAL_SOAPY_DISCOVERY_FLAG]:
         from rigplane.sdr.soapy_source import _discovery_main
 
         _discovery_main()
