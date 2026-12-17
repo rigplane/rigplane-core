@@ -384,7 +384,7 @@ def test_full_push_runs_rc_tags_and_on_main_only_the_freshness_job() -> None:
     # does start the workflow, for the main-version check in `fresh` alone;
     # candidate tags push for the full run.
     lines = _non_comment_lines(_push_trigger_body("full.yml"))
-    assert lines == ['branches: [main]', 'tags: ["v*rc*"]'], (
+    assert lines == ["branches: [main]", 'tags: ["v*rc*"]'], (
         f"full.yml push trigger must be main and the release-candidate tags; found {lines!r}"
     )
 
@@ -423,7 +423,10 @@ def test_full_push_to_main_checks_the_version_and_skips_the_matrix() -> None:
     assert check, "full.yml `fresh` job must have the main-version check step"
     step = check.group(1)
     assert "        if: github.ref == 'refs/heads/main'\n" in step
-    assert 'python3 scripts/release/check_main_version.py --repo "$GITHUB_WORKSPACE"' in step
+    assert (
+        'python3 scripts/release/check_main_version.py --repo "$GITHUB_WORKSPACE"'
+        in step
+    )
     assert (
         'if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then\n'
         "            run=false\n" in fresh

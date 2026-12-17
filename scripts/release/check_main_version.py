@@ -201,9 +201,7 @@ def check(repo: Path, ref: str | None = None) -> tuple[int, list[str]]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="check_main_version.py",
-        description=(
-            "Fail when the version is not newer than the newest release tag."
-        ),
+        description=("Fail when the version is not newer than the newest release tag."),
     )
     parser.add_argument(
         "--repo",

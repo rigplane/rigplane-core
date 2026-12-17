@@ -261,7 +261,9 @@ def test_other_patch_rc_tag_blocks(
 def test_own_final_tag_blocks_its_dev_version(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _build_repo(tmp_path, version="3.3.1.dev0", tags=("v3.3.0", "v3.3.1rc1", "v3.3.1"))
+    repo = _build_repo(
+        tmp_path, version="3.3.1.dev0", tags=("v3.3.0", "v3.3.1rc1", "v3.3.1")
+    )
     code, _, err = _run(repo, capsys)
     assert code == 1
     assert "v3.3.1.dev0" in err and "v3.3.1" in err
