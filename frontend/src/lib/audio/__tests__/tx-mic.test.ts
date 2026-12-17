@@ -271,7 +271,9 @@ describe('TxMic', () => {
       await mic.start(); mic.stop();
       setTxInputDevice(null);
       await mic.start(); mic.stop();
-      expect(requestedIds()).toEqual([undefined, { exact: 'cable-out' }, { exact: 'headset' }, undefined]);
+      // Three starts: the reloaded choice, the device picked while the first
+      // capture ran, then the default after the choice was cleared.
+      expect(requestedIds()).toEqual([{ exact: 'cable-out' }, { exact: 'headset' }, undefined]);
     });
   });
   it('handles permission denied', async () => {
