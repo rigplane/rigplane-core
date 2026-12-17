@@ -41,7 +41,12 @@ from rigplane.audio_bridge import (
     find_loopback_device,
     list_audio_devices,
 )
-from rigplane.core.radio_protocol import RxAudioCapable
+from rigplane.core.radio_protocol import (
+    AudioCapable,
+    RxAudioCapable,
+    UsbAudioCapable,
+    is_rx_only_audio_provider,
+)
 from rigplane.core.types import AudioCodec
 from rigplane.testing.timing import await_until
 
@@ -484,6 +489,20 @@ async def test_bridge_auto_mode_starts_rx_and_tx_on_split_cable():
 # ---------------------------------------------------------------------------
 # AudioBridge start + stop — happy path
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("legacy_path", "expected"),
+    [(None, True), (AudioCapable, False), (UsbAudioCapable, False)],
+)
+def test_receive_provider_is_rx_only_unless_it_has_a_legacy_audio_path(
+    legacy_path, expected
+):
+    bases = (_RxOnlyRadio,) if legacy_path is None else (_RxOnlyRadio, legacy_path)
+    attrs = {"has_usb_audio": True} if legacy_path is UsbAudioCapable else {}
+    provider = type("_Provider", bases, attrs)()
+    assert isinstance(provider, RxAudioCapable)
+    assert is_rx_only_audio_provider(provider) is expected
 
 
 async def test_bridge_from_rx_only_provider_plays_audio_without_capture(monkeypatch):
