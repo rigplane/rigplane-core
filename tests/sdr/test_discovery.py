@@ -6,6 +6,7 @@ import asyncio
 import errno
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -340,17 +341,47 @@ async def test_soapy_discovery_launches_child_and_decodes_rows(
     assert source.path == expected.paths[0].params
 
 
-async def test_frozen_soapy_discovery_reports_spawn_failure(monkeypatch):
-    async def spawn(executable, flag, *, stdin, stdout, stderr):
-        assert executable == soapy_source.sys.executable
-        assert flag == "--internal-soapy-discovery"
-        raise FileNotFoundError(executable)
+async def test_frozen_spawn_failure_leaves_other_providers_intact(
+    registry, monkeypatch
+):
+    async def spawn(*command, stdin, stdout, stderr):
+        raise FileNotFoundError(command[0])
 
+    async def fast(_params):
+        return IqProviderDiscovery("available", "empty")
+
+    registry.register_source_kind(
+        "soapy", lambda spec: FakeIqSource(), discover=soapy_source.discover_soapy
+    )
+    registry.register_source_kind("fast", lambda spec: FakeIqSource(), discover=fast)
     monkeypatch.setattr(soapy_source.sys, "frozen", True, raising=False)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    assert await soapy_source.discover_soapy({}) == IqProviderDiscovery(
-        "unknown", "error"
+    result = await registry.discover_iq_sources()
+    assert result.providers["soapy"] == IqProviderDiscovery("unknown", "error")
+    assert result.providers["fast"].state == "empty"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the launcher is a script")
+async def test_frozen_discovery_runs_the_real_cli_handler(
+    sdrplay_binding, tmp_path, monkeypatch
+):
+    launcher = tmp_path / "rigplane-frozen"
+    launcher.write_text(
+        f"#!{sys.executable}\nfrom rigplane.cli import main\nmain()\n",
+        encoding="utf-8",
     )
+    launcher.chmod(0o755)
+    monkeypatch.setattr(soapy_source.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(soapy_source.sys, "executable", str(launcher))
+    result = await runtime.discover_iq_sources(
+        params_by_kind={
+            "soapy": {"device_args": "driver=sdrplay", "sample_rate_hz": 2_000_000}
+        }
+    )
+    assert result.providers["soapy"].state == "found"
+    assert len(result.sources) == 2
+    spec = runtime.parse_iq_source_spec(result.sources[0].kind, result.sources[0].path)
+    assert isinstance(spec, SoapySourceSpec)
 
 
 @pytest.mark.parametrize(

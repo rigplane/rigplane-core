@@ -225,16 +225,13 @@ async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
     # Keep probing independent of the live process's Soapy plugin loader.
     with tempfile.TemporaryDirectory(prefix="rigplane-iq-probe-") as root:
         with Path(root, "native.log").open("wb") as log:
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    sys.executable,
-                    *child_args,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=log,
-                    stderr=log,
-                )
-            except OSError:
-                return IqProviderDiscovery("unknown", "error")
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                *child_args,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=log,
+                stderr=log,
+            )
         try:
             await process.communicate(json.dumps((args, rate, root)).encode())
         except asyncio.CancelledError:
