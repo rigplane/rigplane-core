@@ -2449,9 +2449,9 @@ class AudioHandler:
             # MOR-5829: the facts of the input the browser opened, sent
             # right after ``audio_start``. The latest usable report wins;
             # one with no usable fact is ignored.
-            facts = parse_tx_input_facts(msg)
-            if facts is not None:
-                self._tx_input_facts = facts
+            tx_input = parse_tx_input_facts(msg)
+            if tx_input is not None:
+                self._tx_input_facts = tx_input
 
     async def _send_rx_noise_suppression_type_error(self) -> None:
         """Reject a non-boolean ``rx_noise_suppression`` request field."""
