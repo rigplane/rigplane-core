@@ -2492,4 +2492,25 @@ describe('mobile header memory tag (MOR-5759)', () => {
     vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? TAG : null));
     expect(mountMobile().querySelector('[data-memory-tag]')).toBeNull();
   });
+
+  it('keeps the tag through a rotation to landscape and drops it back in VFO mode', () => {
+    const inVfoMode = vi.mocked(toVfoProps).getMockImplementation()!;
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? TAG : null));
+    const t = mountMobile();
+    expect(t.querySelector('.m-vfo-meta [data-memory-tag]')?.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+
+    // Same mounted layout, same radio state: the landscape frequency line
+    // draws the same tag, once.
+    rotate(true);
+    expect(t.querySelector('.m-landscape')).not.toBeNull();
+    expect(t.querySelector('.m-ls-vfo [data-memory-tag]')?.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    expect(t.querySelectorAll('[data-memory-tag]')).toHaveLength(1);
+
+    // The radio returns to VFO mode: neither orientation draws a tag.
+    vi.mocked(toVfoProps).mockImplementation(inVfoMode);
+    const back = mountLandscape();
+    expect(back.querySelector('[data-memory-tag]')).toBeNull();
+    rotate(false);
+    expect(back.querySelector('[data-memory-tag]')).toBeNull();
+  });
 });

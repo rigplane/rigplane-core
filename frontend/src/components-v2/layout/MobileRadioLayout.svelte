@@ -619,6 +619,11 @@
     <div class="m-ls-vfo">
       <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}"></span>
       <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
+      <!-- MOR-5759: the same tag the portrait meta row draws — rotation
+           must not drop the memory channel the radio still tunes. -->
+      {#if activeVfo.memoryTag}
+        <span class="m-vfo-memory" data-memory-tag title={activeVfo.memoryTag.text}>{activeVfo.memoryTag.text}</span>
+      {/if}
     </div>
     <div class="m-ls-quick-modes">
       {#each QUICK_MODES as m}
@@ -1336,6 +1341,13 @@
 
   .m-ls-vfo > :global(:first-child) {
     flex-shrink: 0;
+  }
+
+  /* MOR-5759: on the landscape frequency line the tag is the item that gives
+     way (never the digits) — `min-width: 0` lets it shrink into the shared
+     `.m-vfo-memory` ellipsis. */
+  .m-ls-vfo .m-vfo-memory {
+    min-width: 0;
   }
 
   .m-ls-quick-modes {
