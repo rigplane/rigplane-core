@@ -155,6 +155,8 @@ class VirtualClock(ManualClock):
         # The loop resolution `install` replaced; restored by `uninstall`
         # (MOR-3938). ``None`` while nothing is installed.
         self._real_clock_resolution: float | None = None
+        # The resolution `install` gave the loop; the bound of `_move_into_resolution`.
+        self._installed_resolution: float | None = None
 
     @property
     def now(self) -> float:
@@ -192,7 +194,8 @@ class VirtualClock(ManualClock):
         self._real_clock_resolution = loop._clock_resolution  # type: ignore[attr-defined]
         # As fine as possible while still representable at the offset the
         # clock starts from (see _representable_clock_resolution).
-        loop._clock_resolution = _representable_clock_resolution(self())  # type: ignore[attr-defined]
+        self._installed_resolution = _representable_clock_resolution(self())
+        loop._clock_resolution = self._installed_resolution  # type: ignore[attr-defined]
 
     def uninstall(self, loop: asyncio.AbstractEventLoop) -> None:
         """Give ``loop`` its own clock back."""
@@ -200,6 +203,7 @@ class VirtualClock(ManualClock):
         loop.__dict__.pop("time", None)
         real_resolution = self._real_clock_resolution
         self._real_clock_resolution = None
+        self._installed_resolution = None
         if real_resolution is not None:
             loop._clock_resolution = real_resolution  # type: ignore[attr-defined]
 
@@ -366,10 +370,10 @@ def _move_into_resolution(loop: asyncio.AbstractEventLoop) -> None:
     that in one turn.
     """
     clock = loop.time
-    if not isinstance(clock, VirtualClock):
+    if not isinstance(clock, VirtualClock) or clock._installed_resolution is None:
         return
     now = clock()
-    horizon = now + _representable_clock_resolution(now)
+    horizon = now + clock._installed_resolution
     due = [
         handle.when()
         for handle in list(loop._ready)  # type: ignore[attr-defined]
