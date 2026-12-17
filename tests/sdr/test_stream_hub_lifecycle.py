@@ -23,8 +23,15 @@ from rigplane.web.server import WebConfig, WebServer
 
 
 class Provider(FakeIqSource):
-    def __init__(self, *, facts: IqSourceFacts | None = None) -> None:
-        super().__init__(center_freq_hz=14_100_000, sample_rate_hz=48_000, facts=facts)
+    def __init__(
+        self,
+        *,
+        facts: IqSourceFacts | None = None,
+        tones: tuple[tuple[float, float], ...] = (),
+    ) -> None:
+        super().__init__(
+            center_freq_hz=14_100_000, sample_rate_hz=48_000, facts=facts, tones=tones
+        )
         self.opens = self.closes = 0
         self.callbacks: list[Callable[[IqBlock], None]] = []
         self.fail_open = self.fail_close = False
@@ -262,14 +269,20 @@ async def test_web_panorama_shares_acquisition_in_both_orders(
     assert provider.closes == 1 and not provider.is_open
 
 
-@pytest.mark.timeout(20)
+LOW_TONE = ((-6_000.0, -30.0),)
+HIGH_TONE = ((6_000.0, -30.0),)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("panorama_first", [True, False])
 @pytest.mark.parametrize("close_panorama_first", [True, False])
 async def test_panorama_websocket_shares_acquisition_in_both_orders(
-    close_panorama_first,
+    panorama_first, close_panorama_first
 ):
     import aiohttp
 
-    provider = Provider()
+    width = 512
+    provider = Provider(tones=LOW_TONE)
     server = WebServer(
         None,
         WebConfig(
@@ -285,28 +298,44 @@ async def test_panorama_websocket_shares_acquisition_in_both_orders(
     source = server._iq_scope_source
     assert source is not None
     samples: list[IqBlock] = []
-    receiver = await source.stream_hub.acquire(samples.append)
 
-    async def next_frame(ws):
-        for _ in range(100):
+    async def open_panorama(client):
+        ws = await client.ws_connect(f"http://127.0.0.1:{port}/api/v1/scope")
+        await ws.send_str(
+            encode_scope_subscription(
+                Subscription("iq_fft", None, View(14_090_000, 14_110_000), width, 20)
+            )
+        )
+        return ws
+
+    async def peak_frame(ws, tone, expected_px):
+        # Blocks pumped after the lifecycle step carry the new tone; frames
+        # already in flight carry the old one, so wait for the new peak.
+        provider._tones = tone
+        for _ in range(200):
             provider.pump(1)
             try:
                 message = await ws.receive(timeout=0.1)
             except asyncio.TimeoutError:
                 continue
-            if message.type == aiohttp.WSMsgType.BINARY:
-                return decode_scope_frame_v2(message.data)
-        raise AssertionError("no panorama frame")
+            if message.type != aiohttp.WSMsgType.BINARY:
+                continue
+            pixels = decode_scope_frame_v2(message.data).pixels
+            if abs(max(range(len(pixels)), key=pixels.__getitem__) - expected_px) <= 8:
+                return
+        raise AssertionError("no frame with the expected peak")
 
+    low_px, high_px = width * 0.2, width * 0.8
+    receiver = None
     try:
         async with aiohttp.ClientSession() as client:
-            ws = await client.ws_connect(f"http://127.0.0.1:{port}/api/v1/scope")
-            await ws.send_str(
-                encode_scope_subscription(
-                    Subscription("iq_fft", None, View(14_090_000, 14_110_000), 512, 20)
-                )
-            )
-            assert (await next_frame(ws)).seq >= 1
+            if not panorama_first:
+                receiver = await source.stream_hub.acquire(samples.append)
+            ws = await open_panorama(client)
+            await peak_frame(ws, LOW_TONE, low_px)
+            if panorama_first:
+                receiver = await source.stream_hub.acquire(samples.append)
+            await peak_frame(ws, HIGH_TONE, high_px)
             assert source.active and provider.opens == 1 and samples
             if close_panorama_first:
                 await ws.close()
@@ -315,18 +344,115 @@ async def test_panorama_websocket_shares_acquisition_in_both_orders(
                 provider.pump(1)
                 assert len(samples) == before + 1
                 assert provider.is_open and provider.closes == 0
+                ws = await open_panorama(client)
+                await peak_frame(ws, LOW_TONE, low_px)
+                assert provider.opens == 1 and provider.closes == 0
+                await ws.close()
+                await await_until(lambda: not source.active, description="panorama off")
+                await receiver.aclose()
             else:
                 await receiver.aclose()
                 assert provider.is_open and provider.closes == 0
-                assert (await next_frame(ws)).seq >= 2
+                await peak_frame(ws, LOW_TONE, low_px)
                 await ws.close()
-                await await_until(
-                    lambda: provider.closes == 1, description="device closed"
-                )
+            await await_until(lambda: provider.closes == 1, description="device closed")
     finally:
-        await receiver.aclose()
+        if receiver is not None:
+            await receiver.aclose()
         await server.stop()
     assert provider.opens == provider.closes == 1 and not provider.is_open
+
+
+class FreezeSink:
+    frozen = False
+
+    def set_tx_active(self, active: bool) -> None:
+        self.frozen = active
+
+
+async def test_reacquired_sink_resumes_after_closing_during_tx(virtual_clock):
+    def controller_factory(iq: IqSource, sink: IqTxSink) -> SdrScopeController:
+        return SdrScopeController(iq, sink, SdrConfig("fake"), clock=virtual_clock)
+
+    provider = Provider()
+    hub = IqStreamHub(provider, controller_factory=controller_factory)
+    sink = FreezeSink()
+    seen: list[IqBlock] = []
+    hub.update_station(IqStationState(14_100_000, True))
+    lease = await hub.acquire(lambda block: None, tx_sink=sink)
+    assert sink.frozen
+    await lease.aclose()
+    hub.update_station(IqStationState(14_100_000, False, virtual_clock() + 10))
+    lease = await hub.acquire(seen.append, tx_sink=sink)
+    assert not sink.frozen
+    provider.pump(1)
+    assert len(seen) == 1
+    await lease.aclose()
+
+
+async def test_failed_late_join_delivers_nothing_to_the_rejected_lease(virtual_clock):
+    provider = Provider()
+
+    class Refusing(SdrScopeController):
+        def set_fit_span(self, hz: float | None) -> None:
+            if hz == 30_000:
+                provider.pump(1)
+                raise RuntimeError("tuner refused")
+            super().set_fit_span(hz)
+
+    hub = IqStreamHub(
+        provider,
+        controller_factory=lambda iq, sink: Refusing(
+            iq, sink, SdrConfig("fake"), clock=virtual_clock
+        ),
+    )
+    kept: list[IqBlock] = []
+    rejected: list[IqBlock] = []
+    lease = await hub.acquire(kept.append, fit_span_hz=2_000)
+    with pytest.raises(RuntimeError, match="tuner refused"):
+        await hub.acquire(rejected.append, fit_span_hz=30_000)
+    provider.pump(1)
+    assert rejected == [] and len(kept) == 2
+    await lease.aclose()
+
+
+async def test_panorama_status_starts_at_its_own_start_on_a_held_stream(
+    virtual_clock,
+):
+    loop = asyncio.get_running_loop()
+
+    class HeldStream(Provider):
+        @property
+        def stream_activated_at(self) -> float:
+            return loop.time() - 60
+
+        @property
+        def startup_high_water_s(self) -> float:
+            return 0.0
+
+    provider = HeldStream()
+    server = WebServer(
+        None,
+        WebConfig(
+            radio_model="IC-7610",
+            sdr_config=SdrConfig("fake", sample_rate_hz=48_000),
+            sdr_source_factory=lambda _config: provider,
+        ),
+    )
+    scope = server.scope_hub
+    source = server._iq_scope_source
+    assert source is not None
+    source._start_worker = False
+    receiver = await source.stream_hub.acquire(lambda block: None)
+    panorama = await scope.subscribe(ScopeTarget("iq_fft", None))
+    try:
+        assert server._sdr_status_payload()["state"] == "starting"
+        provider.pump(1)
+        source.producer.process_pending()
+        assert server._sdr_status_payload()["state"] == "streaming"
+    finally:
+        await panorama.close()
+        await receiver.aclose()
 
 
 async def test_cached_station_freeze_fit_and_hold_outlive_panorama(virtual_clock):

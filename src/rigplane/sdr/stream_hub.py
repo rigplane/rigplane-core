@@ -165,6 +165,8 @@ class IqStreamHub:
                     if state is not None:
                         self.update_station(state)
                     self._apply_fit_span()
+                    if tx_sink is not None:
+                        tx_sink.set_tx_active(self.controller.tx_frozen)
                 await _finish(loop.run_in_executor(None, open_provider))
             except BaseException:
                 self._leases = ()

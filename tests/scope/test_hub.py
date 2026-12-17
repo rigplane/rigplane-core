@@ -149,10 +149,10 @@ async def test_retry_acquires_real_iq_once_for_retained_clients(virtual_clock):
         provider.busy = False
         await virtual_clock.elapse(0.25)
         await await_until(
-            lambda: provider.attempts == 3 and provider.is_open,
-            description="third IQ attempt opened",
+            lambda: provider.is_open and source.failure_reason is None,
+            description="third IQ attempt acquired",
         )
-        assert source.failure_reason is None
+        assert provider.attempts == 3
         provider.pump(1)
         source.producer.process_pending()
         assert decode_scope_frame_v2(await wire.receive()).seq == 1
@@ -242,10 +242,10 @@ async def test_retry_waits_for_real_iq_close_before_rearming_interval(virtual_cl
         assert provider.attempts == 2 and not provider.is_open
         await virtual_clock.elapse(0.125)
         await await_until(
-            lambda: provider.attempts == 3 and provider.is_open,
-            description="third IQ attempt opened",
+            lambda: provider.is_open and source.failure_reason is None,
+            description="third IQ attempt acquired",
         )
-        assert source.failure_reason is None
+        assert provider.attempts == 3
         await virtual_clock.elapse(1)
         assert provider.attempts == 3
     finally:

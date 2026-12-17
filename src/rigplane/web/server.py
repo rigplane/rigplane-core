@@ -2135,7 +2135,7 @@ class WebServer:
             if (
                 last_frame is None
                 and activated_at is not None
-                and activated_at - source.started_at <= source.start_grace_s
+                and 0 <= activated_at - source.started_at <= source.start_grace_s
             ):
                 last = activated_at
             grace = FRAME_STALE_S if current_frame else source.start_grace_s
