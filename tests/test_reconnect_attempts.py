@@ -6,6 +6,7 @@ import asyncio
 import errno
 import json
 import logging
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
@@ -243,35 +244,46 @@ async def test_link_records_only_the_opens_after_its_first_success(
 # ------------------------------------------- the production web server
 
 
-async def _collect_state_updates(
-    reader: asyncio.StreamReader, sink: list[dict[str, Any]]
-) -> None:
-    """Keep every control-WebSocket message as JSON in *sink*."""
-    while True:
-        try:
-            _, payload = await _ws_recv_frame(reader, timeout=3600.0)
-        except (asyncio.TimeoutError, asyncio.IncompleteReadError):
-            return
-        try:
-            sink.append(json.loads(payload))
-        except ValueError:
-            continue
+class _ControlSocket:
+    """What one control socket carried, read through the public wire contract.
 
+    Every ``state_update`` message is decoded with :class:`StateUpdateEnvelope`
+    and folded into the running state by the server's own ``apply_delta``;
+    :attr:`states` keeps each folded state as a validated
+    :class:`ServerStatePublic`, one entry per frame, oldest first. A queue a
+    test registered starts from that queue's baseline; a real socket gets
+    its baseline as its first frame.
+    """
 
-def _socket_health(sink: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """``radioHealth`` from the newest state update that carries it, if any."""
-    for message in reversed(sink):
+    def __init__(self, baseline: Mapping[str, Any] | None = None) -> None:
+        self._state: dict[str, Any] = dict(baseline or {})
+        self.states: list[ServerStatePublic] = []
+
+    def feed(self, message: dict[str, Any]) -> None:
+        """Keep one control-socket message."""
         if message.get("type") != "state_update":
-            continue
-        data = message["data"]
-        health = (
-            data.get("changed", {}).get("radioHealth")
-            if data.get("type") == "delta"
-            else (data.get("data") or {}).get("radioHealth")
-        )
-        if health is not None:
-            return health
-    return None
+            return
+        StateUpdateEnvelope.model_validate(message["data"])
+        self._state = apply_delta(self._state, message["data"])
+        self.states.append(ServerStatePublic.model_validate(self._state))
+
+    async def read(self, reader: asyncio.StreamReader) -> None:
+        """Collect from the real socket until it closes or this is cancelled."""
+        while True:
+            try:
+                _, payload = await _ws_recv_frame(reader, timeout=3600.0)
+            except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+                return
+            try:
+                message = json.loads(payload)
+            except ValueError:
+                continue
+            self.feed(message)
+
+
+def _attempts(state: ServerStatePublic) -> list[ReconnectAttemptPublic]:
+    """The reopen records a validated state carries (none before the first)."""
+    return state.radioHealth.reconnectAttempts or []
 
 
 async def _state_with_attempts(
@@ -279,8 +291,9 @@ async def _state_with_attempts(
     server: WebServer,
     radio: ReconnectAttemptsCapable,
     count: int,
-) -> dict[str, Any]:
-    """``GET /api/v1/state`` once the radio's log holds *count* attempts.
+) -> ServerStatePublic:
+    """``GET /api/v1/state``, validated, once the radio's log holds *count*
+    attempts.
 
     The clock advances one timer at a time and stops at the retry that
     recorded the attempt, so no later retry has run; the request is real I/O
@@ -295,13 +308,13 @@ async def _state_with_attempts(
     return await _api_state(server)
 
 
-async def _socket_health_with_attempts(
+async def _socket_state_with_attempts(
     clock: VirtualClock,
-    sink: list[dict[str, Any]],
+    socket: _ControlSocket,
     radio: ReconnectAttemptsCapable,
     count: int,
-) -> dict[str, Any]:
-    """The control socket's newest ``radioHealth`` once it carries attempt ``count``.
+) -> ServerStatePublic:
+    """The first state the socket carried once the log held attempt ``count``.
 
     Three steps, so the frame is built after attempt ``count`` and read
     before any later retry:
@@ -317,13 +330,11 @@ async def _socket_health_with_attempts(
         carries is the whole log.
     """
 
-    def caught_up() -> dict[str, Any] | None:
-        health = _socket_health(sink)
-        if health is None:
-            return None
-        recorded = len(radio.reconnect_attempts())
-        carried = len(health.get("reconnectAttempts", ()))
-        return health if 0 < carried and carried >= recorded else None
+    def carried() -> ServerStatePublic | None:
+        for state in socket.states:
+            if len(_attempts(state)) >= count:
+                return state
+        return None
 
     await clock.elapse_until(
         lambda: len(radio.reconnect_attempts()) >= count,
@@ -337,15 +348,16 @@ async def _socket_health_with_attempts(
         "than the shortest retry delay"
     )
     return await await_until(
-        caught_up,
+        carried,
         timeout=_FRAME_ARRIVAL_S,
         interval=0.001,
-        description="attempts on the socket",
+        description=f"attempt {count} on the socket",
     )
 
 
-async def _api_state(server: WebServer) -> dict[str, Any]:
-    """``GET /api/v1/state`` from the running production server.
+async def _api_state(server: WebServer) -> ServerStatePublic:
+    """``GET /api/v1/state`` from the running production server, validated
+    against the public schema.
 
     The request is real I/O: it is awaited with the virtual clock held, so no
     retry can run while the answer is on its way.
@@ -374,32 +386,27 @@ async def _api_state(server: WebServer) -> dict[str, Any]:
     task = asyncio.create_task(request())
     try:
         await await_until(task.done, interval=0.001, description="state response")
-        return task.result()
+        return ServerStatePublic.model_validate(task.result())
     finally:
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
 
-def _assert_radio_gone(state: dict[str, Any]) -> None:
-    connection = state["connection"]
-    assert connection["rigConnected"] is False
-    assert connection["radioReady"] is False
-    assert state["radioHealth"]["radioLink"] == "reconnecting"
+def _assert_radio_gone(state: ServerStatePublic) -> None:
+    assert state.connection.rigConnected is False
+    assert state.connection.radioReady is False
+    assert state.radioHealth.radioLink == "reconnecting"
 
 
-def _assert_opens_of_the_missing_port(rows: list[dict[str, Any]]) -> None:
+def _assert_opens_of_the_missing_port(rows: list[ReconnectAttemptPublic]) -> None:
     """Numbered from 1, every row is the same failed open of the missing port."""
-    assert [row["attempt"] for row in rows] == list(range(1, len(rows) + 1)), rows
+    assert [row.attempt for row in rows] == list(range(1, len(rows) + 1)), rows
     for row in rows:
-        assert isinstance(row["atMs"], int)
-        assert row["device"] == _DEVICE
-        assert row["open"] == "serial_not_found", rows
-        assert row["osError"] == {
-            "kind": "posix",
-            "code": errno.ENOENT,
-            "name": "ENOENT",
-        }
+        assert isinstance(row.atMs, int)
+        assert row.device == _DEVICE
+        assert row.open == "serial_not_found", rows
+        assert row.osError == _NOT_FOUND_OS_ERROR, rows
 
 
 def _serial_radio(
@@ -467,16 +474,16 @@ async def test_a_recorded_attempt_reaches_control_clients_with_no_poller_tick(
         WebConfig(host="127.0.0.1", port=0, discovery=False, read_only=True),
     )
     queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=64)
-    server.register_control_event_queue(queue)
+    baseline = server.register_control_event_queue(queue)["data"]
     try:
         await _finish(clock, link.connect())
         await clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
         await _failed_reopen(clock, personality, cable, link)
         events = _drain(queue)
         assert len(events) == 1, events
-        health = _socket_health(events)
-        assert health is not None
-        _assert_opens_of_the_missing_port(health["reconnectAttempts"])
+        socket = _ControlSocket(baseline)
+        socket.feed(events[0])
+        _assert_opens_of_the_missing_port(_attempts(socket.states[0]))
         assert not server._bg_tasks
     finally:
         await _finish(
@@ -508,7 +515,7 @@ async def test_a_held_back_push_that_wakes_inside_its_gap_is_still_delivered(
         WebConfig(host="127.0.0.1", port=0, discovery=False, read_only=True),
     )
     queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=64)
-    server.register_control_event_queue(queue)
+    baseline = server.register_control_event_queue(queue)["data"]
     try:
         await _finish(clock, link.connect())
         # A registered queue gets its baseline from its own WebSocket handler,
@@ -523,9 +530,9 @@ async def test_a_held_back_push_that_wakes_inside_its_gap_is_still_delivered(
         await clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
         events = _drain(queue)
         assert len(events) == 1, events
-        health = _socket_health(events)
-        assert health is not None
-        assert [row["attempt"] for row in health["reconnectAttempts"]] == [1]
+        socket = _ControlSocket(baseline)
+        socket.feed(events[0])
+        assert [row.attempt for row in _attempts(socket.states[0])] == [1]
         await clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
         assert _drain(queue) == []  # and nothing is sent twice
     finally:
@@ -618,7 +625,7 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         radio,
         WebConfig(host="127.0.0.1", port=0, discovery=False, read_only=True),
     )
-    sink: list[dict[str, Any]] = []
+    socket = _ControlSocket()
     collector: asyncio.Task[None] | None = None
     socket_writer: asyncio.StreamWriter | None = None
     try:
@@ -632,7 +639,7 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         )
         await await_until(connect.done, interval=0.001, description="ws upgrade")
         socket_reader, socket_writer, _ = connect.result()
-        collector = asyncio.create_task(_collect_state_updates(socket_reader, sink))
+        collector = asyncio.create_task(socket.read(socket_reader))
 
         # The cable is gone and the link drops: the production poller reopens.
         cable.present = False
@@ -640,41 +647,37 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
 
         first = await _state_with_attempts(clock, server, radio, count=1)
         _assert_radio_gone(first)
-        first_health = first["radioHealth"]
-        _assert_opens_of_the_missing_port(first_health["reconnectAttempts"])
-        ServerStatePublic.model_validate(first)
+        _assert_opens_of_the_missing_port(_attempts(first))
 
         # The connected control socket carried the same attempts.
-        socket_first = await _socket_health_with_attempts(
-            clock, sink, radio, count=len(first_health["reconnectAttempts"])
+        socket_first = await _socket_state_with_attempts(
+            clock, socket, radio, count=len(_attempts(first))
         )
-        served_again = (await _api_state(server))["radioHealth"]
-        assert socket_first["reconnectAttempts"] == served_again["reconnectAttempts"]
+        served_again = await _api_state(server)
+        assert _attempts(socket_first) == _attempts(served_again)
 
         # The next retry fails the same way: a new attempt, the same verdict.
-        seen = len(first_health["reconnectAttempts"])
+        seen = len(_attempts(first))
         second = await _state_with_attempts(clock, server, radio, count=seen + 1)
         _assert_radio_gone(second)
-        second_health = second["radioHealth"]
-        attempts = second_health["reconnectAttempts"]
-        _assert_opens_of_the_missing_port(attempts)
+        _assert_opens_of_the_missing_port(_attempts(second))
         for fact in ("radioLink", "readiness", "likelyCause", "lastError", "osError"):
-            assert second_health[fact] == first_health[fact], fact
-        assert second["healthRevision"] > first["healthRevision"]
-        assert second_health["sinceMs"] > first_health["sinceMs"]
-        ServerStatePublic.model_validate(second)
+            assert getattr(second.radioHealth, fact) == getattr(
+                first.radioHealth, fact
+            ), fact
+        assert second.healthRevision > first.healthRevision
+        assert second.radioHealth.sinceMs > first.radioHealth.sinceMs
 
         # The cable is back: the successful reopen is exactly the next
         # attempt and is public before the radio reports ready.
         cable.present = True
-        seen = len(attempts)
+        seen = len(_attempts(second))
         state = await _state_with_attempts(clock, server, radio, count=seen + 1)
-        reopened = state["radioHealth"]["reconnectAttempts"]
+        reopened = _attempts(state)
         _assert_opens_of_the_missing_port(reopened[:seen])
-        assert reopened[seen]["attempt"] == attempts[-1]["attempt"] + 1, reopened
-        assert reopened[seen]["open"] == "opened"
-        assert "osError" not in reopened[seen]
-        ServerStatePublic.model_validate(state)
+        assert reopened[seen].attempt == reopened[seen - 1].attempt + 1, reopened
+        assert reopened[seen].open == "opened"
+        assert "osError" not in reopened[seen].model_fields_set
 
         # The radio recovers on the reopened port. With the port back every
         # later open succeeds too: the CAT poll loops each reopen from their
@@ -687,14 +690,13 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
             recovered, limit=_VIRTUAL_BUDGET_S, description="the radio to recover"
         )
         recovered_state = await _api_state(server)
-        assert recovered_state["connection"]["radioReady"] is True
-        assert recovered_state["radioHealth"]["radioLink"] == "connected"
-        final = recovered_state["radioHealth"]["reconnectAttempts"]
+        assert recovered_state.connection.radioReady is True
+        assert recovered_state.radioHealth.radioLink == "connected"
+        final = _attempts(recovered_state)
         assert final[: len(reopened)] == reopened
-        assert [row["attempt"] for row in final] == list(range(1, len(final) + 1))
-        assert all(row["open"] == "opened" for row in final[seen:]), final
-        assert all("osError" not in row for row in final[seen:]), final
-        ServerStatePublic.model_validate(recovered_state)
+        assert [row.attempt for row in final] == list(range(1, len(final) + 1))
+        assert all(row.open == "opened" for row in final[seen:]), final
+        assert all("osError" not in row.model_fields_set for row in final[seen:]), final
     finally:
         if collector is not None:
             collector.cancel()
