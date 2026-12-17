@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from rigplane.sdr import FakeIqSource, scope_source
+from rigplane.sdr import FakeIqSource, stream_hub
 from rigplane.sdr.controller import (
     RETUNE_DEBOUNCE_S,
     RETUNE_FRAME_TIMEOUT_S,
@@ -286,11 +286,17 @@ async def test_controller_initial_tx_freeze_releases_after_hold(virtual_clock):
         source.producer.process_pending()
         assert source.tx_frozen
         assert not frames  # No measured pre-TX frame exists to freeze yet.
+        started_at = source.started_at
+        assert started_at is not None
+        source.last_live_frame_at = started_at
         source.on_radio_state(None, False)
         await virtual_clock.elapse(0.299)
-        assert source.tx_frozen
+        assert source.tx_frozen and source.started_at == started_at
         await virtual_clock.elapse(0.002)
         assert not source.tx_frozen
+        # Frame staleness is measured from the release, not from before TX.
+        assert source.started_at is not None and source.started_at > started_at
+        assert source.last_live_frame_at is None
         provider.pump(1)
         source.producer.process_pending()
         assert not frames[-1].out_of_range and frames[-1].pixels
@@ -316,7 +322,7 @@ async def test_early_tx_deadline_callback_waits_without_spinning(
     loop = asyncio.get_running_loop()
     clock_info = SimpleNamespace(resolution=EARLY_FIRE_RESOLUTION_S)
     monkeypatch.setattr(
-        scope_source, "time", SimpleNamespace(get_clock_info=lambda _name: clock_info)
+        stream_hub, "time", SimpleNamespace(get_clock_info=lambda _name: clock_info)
     )
     clock = VirtualClock(start=start)
     clock.install(loop)
@@ -327,8 +333,8 @@ async def test_early_tx_deadline_callback_waits_without_spinning(
         source = controlled_source(
             provider, clock, tx_active=True, clock_offset=clock_offset
         )
-        tick = Mock(wraps=source._tick_controller)
-        monkeypatch.setattr(source, "_tick_controller", tick)
+        tick = Mock(wraps=source.stream_hub._tick_controller)
+        monkeypatch.setattr(source.stream_hub, "_tick_controller", tick)
         await source.start()
         try:
             source.on_radio_state(None, False)
@@ -341,12 +347,12 @@ async def test_early_tx_deadline_callback_waits_without_spinning(
             await clock.elapse(0)
             tick.assert_called_once_with()
             assert source.tx_frozen
-            assert source._timer is not None
+            assert source.stream_hub._timer is not None
             # The retry itself releases the freeze once the hold is over.
             await clock.elapse(0.02)
             assert tick.call_count == 2
             assert not source.tx_frozen
-            assert source._timer is None
+            assert source.stream_hub._timer is None
         finally:
             await source.stop()
     finally:
@@ -562,14 +568,19 @@ class SampleProvider(FakeIqSource):
         return self.samples
 
 
-@pytest.mark.parametrize("center,rate", [(11_000_000, 48000), (10_000_000, 96000)])
-async def test_new_iq_geometry_discards_old_fft_average(center, rate):
+@pytest.mark.parametrize(
+    "center,rate,epoch",
+    [(11_000_000, 48000, 0), (10_000_000, 96000, 0), (10_000_000, 48000, 1)],
+)
+async def test_new_iq_geometry_discards_old_fft_average(center, rate, epoch):
     from rigplane.sdr.types import IqBlock
 
     noise = (
         np.random.default_rng(22).normal(size=4096)
         + 1j * np.random.default_rng(23).normal(size=4096)
     ).astype(np.complex64) * 0.001
+    if epoch:
+        noise = noise[:1024]
     tone = np.exp(2j * np.pi * 6000 * np.arange(4096) / 48000).astype(np.complex64)
     provider = SampleProvider(tone, center_freq_hz=10_000_000, sample_rate_hz=48000)
     source = IqFftSource(provider, start_worker=False)
@@ -578,9 +589,13 @@ async def test_new_iq_geometry_discards_old_fft_average(center, rate):
     await source.start()
     provider.pump(1)
     source.producer.process_pending()
-    block = IqBlock(noise, center, rate, 1.0)
-    source._feed(block)
+    # The previous capture can still be queued when the first new block arrives.
+    provider.pump(1)
+    block = IqBlock(noise, center, rate, 1.0, source_epoch=epoch)
+    assert provider._callback is not None
+    provider._callback(block)
     source.producer.process_pending()
+    assert source.overflow_count == 0
     reference_provider = SampleProvider(
         noise, center_freq_hz=center, sample_rate_hz=rate
     )

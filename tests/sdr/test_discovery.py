@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
-from dataclasses import dataclass
+import shlex
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -282,17 +286,104 @@ async def test_discovery_validates_candidates_before_ranking(registry):
     assert registry.parse_iq_source_spec(picked.kind, picked.path) == _AudioSpec("usb")
 
 
-async def test_frozen_discovery_reports_packaging_reason(monkeypatch):
-    async def spawn(*_args, **_kwargs):
-        pytest.fail("The unpackaged probe must not start inside a frozen app")
+@pytest.mark.parametrize("frozen", [False, True])
+async def test_soapy_discovery_launches_child_and_decodes_rows(
+    monkeypatch, frozen, virtual_clock
+):
+    expected = IqProviderDiscovery(
+        "available",
+        "found",
+        (
+            IqDevicePath(
+                "soapy",
+                "Test SDR",
+                {"device_args": "driver=test,serial=001", "sample_rate_hz": 2_000_000},
+                capabilities=IqSourceFacts(antennas=("RX",)),
+                sample_rate_hz=2_000_000,
+                serial="001",
+            ),
+        ),
+    )
 
+    async def spawn(*command, stdin, stdout, stderr):
+        assert command == (
+            ("/test/rigplane", "--internal-soapy-discovery")
+            if frozen
+            else (
+                "/test/rigplane",
+                "-c",
+                "from rigplane.sdr.soapy_source import _discovery_main; _discovery_main()",
+            )
+        )
+        assert stdin == asyncio.subprocess.PIPE
+        assert stdout is stderr
+        log_path = Path(stdout.name)
+        assert log_path.name == "native.log"
+
+        async def communicate(data):
+            assert json.loads(data) == ["driver=test", 2_000_000, str(log_path.parent)]
+            log_path.with_name("result.json").write_text(
+                json.dumps(asdict(expected)), encoding="utf-8"
+            )
+
+        return SimpleNamespace(communicate=communicate, returncode=0)
+
+    monkeypatch.setattr(soapy_source.sys, "frozen", frozen, raising=False)
+    monkeypatch.setattr(soapy_source.sys, "executable", "/test/rigplane")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    result = await runtime.discover_iq_sources(
+        params_by_kind={
+            "soapy": {"device_args": "driver=test", "sample_rate_hz": 2_000_000}
+        }
+    )
+    assert result.providers["soapy"] == expected
+    [source] = result.sources
+    assert source.capabilities == expected.paths[0].capabilities
+    assert source.path == expected.paths[0].params
+
+
+async def test_frozen_spawn_failure_leaves_other_providers_intact(
+    registry, monkeypatch
+):
+    async def spawn(*command, stdin, stdout, stderr):
+        raise FileNotFoundError(command[0])
+
+    async def fast(_params):
+        return IqProviderDiscovery("available", "empty")
+
+    registry.register_source_kind(
+        "soapy", lambda spec: FakeIqSource(), discover=soapy_source.discover_soapy
+    )
+    registry.register_source_kind("fast", lambda spec: FakeIqSource(), discover=fast)
     monkeypatch.setattr(soapy_source.sys, "frozen", True, raising=False)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    result = await runtime.discover_iq_sources()
-    assert result.providers["soapy"] == IqProviderDiscovery(
-        "unknown", "not_probed", reason="packaged_probe_unavailable"
+    result = await registry.discover_iq_sources()
+    assert result.providers["soapy"] == IqProviderDiscovery("unknown", "error")
+    assert result.providers["fast"].state == "empty"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the launcher is a script")
+async def test_frozen_discovery_runs_the_real_cli_handler(
+    sdrplay_binding, tmp_path, monkeypatch
+):
+    launcher = tmp_path / "rigplane-frozen"
+    launcher.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c "
+        "'from rigplane.cli import main; main()' \"$@\"\n",
+        encoding="utf-8",
     )
-    assert not result.sources
+    launcher.chmod(0o755)
+    monkeypatch.setattr(soapy_source.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(soapy_source.sys, "executable", str(launcher))
+    result = await runtime.discover_iq_sources(
+        params_by_kind={
+            "soapy": {"device_args": "driver=sdrplay", "sample_rate_hz": 2_000_000}
+        }
+    )
+    assert result.providers["soapy"].state == "found"
+    assert len(result.sources) == 2
+    spec = runtime.parse_iq_source_spec(result.sources[0].kind, result.sources[0].path)
+    assert isinstance(spec, SoapySourceSpec)
 
 
 @pytest.mark.parametrize(

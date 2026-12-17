@@ -27,6 +27,7 @@ from rigplane.core._optional_deps import _require_numpy, _require_soapysdr
 from rigplane.scope.stats import SourceStatsRecorder
 
 from .descriptors import (
+    INTERNAL_SOAPY_DISCOVERY_FLAG,
     SOAPY_AGC,
     SOAPY_AGC_SETPOINT,
     SOAPY_ANTENNA,
@@ -208,23 +209,26 @@ def _discovery_main() -> None:
 
 
 async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
-    if getattr(sys, "frozen", False):
-        return IqProviderDiscovery(
-            "unknown", "not_probed", reason="packaged_probe_unavailable"
-        )
     args = params.get("device_args", "")
     rate = params.get("sample_rate_hz")
     if not isinstance(args, str):
         raise ValueError("device_args: expected string")
     if rate is not None and (type(rate) is not int or rate <= 0):
         raise ValueError("sample_rate_hz: expected positive integer")
+    child_args: tuple[str, ...]
+    if getattr(sys, "frozen", False):
+        child_args = (INTERNAL_SOAPY_DISCOVERY_FLAG,)
+    else:
+        child_args = (
+            "-c",
+            "from rigplane.sdr.soapy_source import _discovery_main; _discovery_main()",
+        )
     # Keep probing independent of the live process's Soapy plugin loader.
     with tempfile.TemporaryDirectory(prefix="rigplane-iq-probe-") as root:
         with Path(root, "native.log").open("wb") as log:
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
-                "-c",
-                "from rigplane.sdr.soapy_source import _discovery_main; _discovery_main()",
+                *child_args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=log,
                 stderr=log,
@@ -525,6 +529,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._callback_warned = False
+        self._source_epoch = 0
         self._stream_activated_at: float | None = None
         self._first_sample_delay_s: float | None = None
         self._startup_high_water_s = 0.0
@@ -576,21 +581,25 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
             name="SoapyIqSource-reader",
             daemon=True,
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except RuntimeError:
+            self._thread = None
+            self._is_open = False
+            raise
 
     def close(self) -> None:
         """Stop the reader thread and tear down any live stream; idempotent."""
-        self._is_open = False
         self._stop.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=_CLOSE_JOIN_TIMEOUT_S)
             if thread.is_alive():
-                logger.error(
-                    "SoapyIqSource reader thread did not stop within %.1f s",
-                    _CLOSE_JOIN_TIMEOUT_S,
+                raise TimeoutError(
+                    f"SoapyIqSource reader did not stop within {_CLOSE_JOIN_TIMEOUT_S:.1f} s"
                 )
         self._thread = None
+        self._is_open = False
 
     @property
     def is_open(self) -> bool:
@@ -757,6 +766,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
             session.close()
             raise
         with self._lock:
+            self._source_epoch += 1
             self._stream_activated_at = activated_at
             self._first_sample_delay_s = None
             self._reader_stats.activate(self._stream_activated_at)
@@ -781,6 +791,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         sdr = self._sdr
         saw_live_read = False
         pending_overflow = False
+        source_epoch = self._source_epoch
         next_gain_read_at = self._clock() + IqLevelMeter.WINDOW_S
         while not self._stop.is_set():
             generation, center, rate, agc, gain = self._config_snapshot()
@@ -829,6 +840,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
                 sample_rate_hz=rate,
                 timestamp_s=now,
                 overflow=pending_overflow,
+                source_epoch=source_epoch,
             )
             pending_overflow = False
             self._levels.read(block)

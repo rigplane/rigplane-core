@@ -448,7 +448,7 @@ class IqFftScope:
         self._late_ticks = 0
         self._frames_rendered = 0
         self._avg_db: Any = None
-        self._input_geometry: tuple[int, int] | None = None
+        self._input_geometry: tuple[int, int, int] | None = None
         # (start_freq_hz, end_freq_hz, pixels) of the last live frame,
         # repeated while TX is active.
         self._last_live: tuple[int, int, bytes] | None = None
@@ -791,15 +791,15 @@ class IqFftScope:
 
     def _stage_capture(self, blocks: list[IqBlock]) -> None:
         newest = blocks[-1]
-        geometry = (newest.center_freq_hz, newest.sample_rate_hz)
-        # A tick can span a provider retune; only the newest capture geometry
-        # belongs to the current stream epoch, including on the zoom path.
+        geometry = (newest.center_freq_hz, newest.sample_rate_hz, newest.source_epoch)
+        # A tick can span a retune or stream reactivation.
         first = len(blocks) - 1
         while (
             first
             and (
                 blocks[first - 1].center_freq_hz,
                 blocks[first - 1].sample_rate_hz,
+                blocks[first - 1].source_epoch,
             )
             == geometry
         ):
