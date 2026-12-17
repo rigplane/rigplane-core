@@ -1406,6 +1406,52 @@ class TestAutoDiscovery:
         assert isinstance(config, RigctldBackendConfig)
         assert config.port == 4540
 
+    @pytest.mark.parametrize(
+        ("argv", "expected_port"),
+        [
+            # MOR-5718: the customer's command line (core issue #5243). The
+            # port given before ``web`` must reach the backend, not the
+            # default port of the web command's own rigctld listener.
+            (
+                [
+                    "--backend",
+                    "rigctld",
+                    "--host",
+                    "127.0.0.1",
+                    "--control-port",
+                    "4533",
+                    "web",
+                ],
+                4533,
+            ),
+            (
+                [
+                    "--backend",
+                    "rigctld",
+                    "--host",
+                    "127.0.0.1",
+                    "web",
+                    "--radio-control-port",
+                    "4533",
+                ],
+                4533,
+            ),
+            (["--backend", "rigctld", "--host", "127.0.0.1", "web"], 4532),
+        ],
+        ids=["control-port-before-web", "radio-control-port-after-web", "no-port"],
+    )
+    async def test_web_rigctld_backend_gets_the_port_the_user_typed(
+        self, argv: list[str], expected_port: int
+    ):
+        p = _build_parser()
+        args = p.parse_args(argv)
+        config = await _build_backend_config(args)
+        assert isinstance(config, RigctldBackendConfig)
+        assert config.host == "127.0.0.1"
+        assert config.port == expected_port
+        # The web command's own rigctld listener keeps its own default port.
+        assert args.web_rigctld_port == 4532
+
 
 class TestPresets:
     """Tests for --preset flag expansion."""
