@@ -45,8 +45,8 @@ let svelte: { mount: typeof Mount; unmount: typeof Unmount; flushSync: typeof Fl
 let mounted: ReturnType<typeof Mount> | null = null;
 let getUserMedia: ReturnType<typeof vi.fn>;
 let enumerateDevices: ReturnType<typeof vi.fn>;
-/** What the browser lists right now. */
-let listed: MediaDeviceInfo[];
+/** What the browser lists right now (plain entries; `device()` casts them for the browser API). */
+let listed: typeof CABLE[];
 const originalNavigator = globalThis.navigator;
 
 class FakeWebSocket {
@@ -73,10 +73,10 @@ function streamOf(entry: typeof CABLE): MediaStream {
  * `exact` id names, else the laptop microphone as the system default. An id
  * that names nothing is refused the way Chrome and Firefox refuse it.
  */
-function installMedia(present: MediaDeviceInfo[]): void {
+function installMedia(present: typeof CABLE[]): void {
   getUserMedia = vi.fn(async (constraints: MediaStreamConstraints) => {
     const wanted = (constraints?.audio as MediaTrackConstraints | undefined)?.deviceId;
-    const exact = typeof wanted === 'object' ? wanted.exact : undefined;
+    const exact = typeof wanted === 'object' && 'exact' in wanted ? wanted.exact : undefined;
     const opened = exact === undefined ? LAPTOP : present.find((entry) => entry.deviceId === exact);
     if (!opened) {
       throw new DOMException('Could not start audio source',
