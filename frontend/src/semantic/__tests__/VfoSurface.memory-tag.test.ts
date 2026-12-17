@@ -1,11 +1,13 @@
 /**
- * MOR-5759 — the memory channel number and name in the main VFO block of the
- * Standard (desktop) layout. The one shared derivation (`memoryChannelTag`)
- * feeds `RadioViewModel.memoryTag`; only MAIN's active-slot panel draws it.
+ * MOR-5759 — the memory channel number and name in the main VFO block. The
+ * one shared derivation (`memoryChannelTag`) feeds `RadioViewModel.memoryTag`;
+ * only MAIN's selected slot draws it — in the Standard panel tray and on the
+ * SDR / semantic VFO tiles. The sub receiver never shows it.
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { ComponentProps } from 'svelte';
+import type { ServerState } from '$lib/types/state';
 import VfoSurface from '../VfoSurface.svelte';
 import { topologyFixtures } from '../fixtures/topologies';
 import { validateRadioViewModel, type RadioViewModel } from '../radio-view-model';
@@ -16,21 +18,27 @@ import {
 
 // Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
 const TAG = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
-const MEMORY = { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' };
+const MEMORY: Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'> = {
+  tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral',
+};
 
 let components: ReturnType<typeof mount>[] = [];
 
-function mountStandard(viewModel: RadioViewModel): HTMLElement {
+function mountFace(
+  viewModel: RadioViewModel,
+  appearance: 'standard' | 'sdr' | 'semantic' = 'standard',
+): HTMLElement {
   const target = document.createElement('div');
   document.body.appendChild(target);
   components.push(mount(VfoSurface, {
-    target, props: { viewModel, appearance: 'standard' } as ComponentProps<typeof VfoSurface>,
+    target, props: { viewModel, appearance } as ComponentProps<typeof VfoSurface>,
   }));
   flushSync();
   return target;
 }
 
 const tags = (root: HTMLElement) => Array.from(root.querySelectorAll('[data-tray-tab="mem"]'));
+const tileTags = (root: HTMLElement) => Array.from(root.querySelectorAll('[data-vfo-tile] [data-memory-tag]'));
 
 afterEach(() => {
   components.forEach((component) => unmount(component));
@@ -44,11 +52,11 @@ describe('the radio view model carries the memory tag (MOR-5759)', () => {
   });
 
   it.each([
-    ['VFO mode', { ...MEMORY, tuningSource: 'vfo' }],
-    ['a null channel', { ...MEMORY, memoryChannel: null }],
-    ['an unknown source string', { ...MEMORY, tuningSource: 'satellite' }],
-  ])('omits the key with %s', (_label, overrides) => {
-    const view = toRadioViewModel({ ...FTX1_STATE, ...overrides } as typeof FTX1_STATE, FTX1_CAPABILITIES);
+    ['VFO mode', { tuningSource: 'vfo' }],
+    ['a null channel', { memoryChannel: null }],
+    ['an unknown source string', { tuningSource: 'satellite' }],
+  ] satisfies [string, Pick<ServerState, 'tuningSource' | 'memoryChannel'>][])('omits the key with %s', (_label, override) => {
+    const view = toRadioViewModel({ ...FTX1_STATE, ...MEMORY, ...override }, FTX1_CAPABILITIES);
     expect(view !== null && Object.hasOwn(view, 'memoryTag')).toBe(false);
   });
 
@@ -60,20 +68,20 @@ describe('the radio view model carries the memory tag (MOR-5759)', () => {
 
 describe('the Standard VFO block draws the memory tag (MOR-5759)', () => {
   it('single receiver: the tag sits in the main block tray', () => {
-    const root = mountStandard(validateRadioViewModel({ ...topologyFixtures['1/single'], memoryTag: TAG }));
+    const root = mountFace(validateRadioViewModel({ ...topologyFixtures['1/single'], memoryTag: TAG }));
     expect(tags(root)).toHaveLength(1);
     expect(tags(root)[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
   });
 
   it('shows only the number when the radio sent no name', () => {
-    const root = mountStandard(validateRadioViewModel({
+    const root = mountFace(validateRadioViewModel({
       ...topologyFixtures['1/single'], memoryTag: { ...TAG, name: null, text: 'MEM 25' },
     }));
     expect(tags(root)[0].textContent?.trim()).toBe('MEM 25');
   });
 
   it('draws no tag and adds no tray tab in VFO mode', () => {
-    const root = mountStandard(topologyFixtures['1/single']);
+    const root = mountFace(topologyFixtures['1/single']);
     expect(tags(root)).toHaveLength(0);
     root.querySelectorAll('[data-tray-tab]').forEach((tab) => {
       expect(['band', 'ant', 'bw']).toContain(tab.getAttribute('data-tray-tab'));
@@ -81,7 +89,7 @@ describe('the Standard VFO block draws the memory tag (MOR-5759)', () => {
   });
 
   it('dual receiver: MAIN shows the tag, the sub receiver never does', () => {
-    const root = mountStandard(validateRadioViewModel({ ...topologyFixtures['2/main_sub'], memoryTag: TAG }));
+    const root = mountFace(validateRadioViewModel({ ...topologyFixtures['2/main_sub'], memoryTag: TAG }));
     expect(tags(root)).toHaveLength(1);
     expect(root.querySelector('[data-receiver-instrument="MAIN"] [data-tray-tab="mem"]')).not.toBeNull();
     expect(root.querySelector('[data-receiver-instrument="SUB"] [data-tray-tab="mem"]')).toBeNull();
@@ -91,7 +99,7 @@ describe('the Standard VFO block draws the memory tag (MOR-5759)', () => {
     const base = topologyFixtures['1/ab'];
     const onActive = (vfo: RadioViewModel['vfos'][number]) =>
       vfo.slot.kind === 'slotted' && vfo.slot.id === active;
-    const root = mountStandard(validateRadioViewModel({
+    const root = mountFace(validateRadioViewModel({
       ...base,
       memoryTag: TAG,
       vfos: base.vfos.map((vfo) => ({ ...vfo, isActive: onActive(vfo), isActiveSlot: onActive(vfo) })),
@@ -100,5 +108,26 @@ describe('the Standard VFO block draws the memory tag (MOR-5759)', () => {
     expect(tags(root)).toHaveLength(1);
     expect(root.querySelector(`[data-standard-vfo-slot="${active}"] [data-tray-tab="mem"]`)).not.toBeNull();
     expect(root.querySelector(`[data-standard-vfo-slot="${other}"] [data-tray-tab="mem"]`)).toBeNull();
+  });
+});
+
+describe('the SDR and semantic VFO tiles draw the memory tag (MOR-5759)', () => {
+  // The FTX-1 topology: two unslotted receivers, each one selected slot.
+  const inMemory = () => validateRadioViewModel({ ...topologyFixtures['2/ab_shared'], memoryTag: TAG });
+
+  it.each(['sdr', 'semantic'] as const)('%s: MAIN\'s tile carries the tag, SUB\'s tile never does', (appearance) => {
+    const root = mountFace(inMemory(), appearance);
+    expect(root.querySelector(`[data-vfo-appearance="${appearance}"]`)).not.toBeNull();
+    expect(root.querySelectorAll('[data-vfo-tile][data-vfo-receiver="SUB"]')).toHaveLength(1);
+    expect(tileTags(root)).toHaveLength(1);
+    expect(tileTags(root)[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    expect(tileTags(root)[0].closest('[data-vfo-tile][data-vfo-receiver="MAIN"]')).not.toBeNull();
+    expect(root.querySelector('[data-vfo-tile][data-vfo-receiver="SUB"] [data-memory-tag]')).toBeNull();
+  });
+
+  it.each(['sdr', 'semantic'] as const)('%s: draws no tag in VFO mode', (appearance) => {
+    const root = mountFace(topologyFixtures['2/ab_shared'], appearance);
+    expect(root.querySelector('[data-vfo-tile][data-vfo-receiver="MAIN"]')).not.toBeNull();
+    expect(tileTags(root)).toHaveLength(0);
   });
 });

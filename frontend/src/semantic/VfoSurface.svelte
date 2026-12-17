@@ -962,6 +962,11 @@
           {/if}
         </span>
         <span class="vfo-mode" class:vfo-mode-unlit={displayMode === null}>{displayMode ?? ''}{displayFilter ? ` / ${displayFilter}` : ''}</span>
+        {#if vfo.receiver === 'MAIN' && vfo.isActiveSlot && viewModel.memoryTag}
+          <!-- MOR-5759: the same tag the Standard panel tray draws. On the
+               SDR and semantic tiles only MAIN's selected slot carries it. -->
+          <span class="vfo-badge vfo-badge-memory" data-memory-tag title={viewModel.memoryTag.text}>{viewModel.memoryTag.text}</span>
+        {/if}
         {#if vfo.isTxTarget}
           <span class="vfo-badge" data-vfo-tx-badge>{t('core.vfo.txTarget.label')}</span>
         {/if}
@@ -1296,6 +1301,9 @@
   .vfo-mode-unlit { min-width: 16ch; }
   [data-vfo-appearance='semantic'] .vfo-tile { position: relative; }
   .vfo-badge { padding: 1px 4px; border-radius: 3px; font-size: 10px; color: var(--v2-accent-red, #ff2020); border: 1px solid var(--v2-accent-red, #ff2020); }
+
+  /* MOR-5759: the memory tag is a quiet label, not the red TX mark. */
+  .vfo-badge-memory { color: var(--v2-text-secondary, rgba(255, 255, 255, 0.8)); border-color: var(--v2-border-panel, rgba(255, 255, 255, 0.12)); white-space: nowrap; }
   .vfo-select { border: 1px solid var(--v2-border-panel, rgba(255, 255, 255, 0.12)); border-radius: 4px; background: transparent; color: inherit; cursor: pointer; padding: 3px 6px; }
   .vfo-select:disabled { color: var(--v2-text-disabled, rgba(255, 255, 255, 0.3)); cursor: not-allowed; }
   .vfo-identity-selectors { display: flex; gap: 6px; flex-wrap: wrap; }
