@@ -166,9 +166,13 @@ const TX_FAILURE_TOAST_CODES: Readonly<Record<TxCaptureFailureCode, string>> = {
   'sample-rate': 'txAudioSampleRateUnsupported',
 };
 
-/** Sink for an operator-facing error banner: (level, message, code). */
+/**
+ * Sink for an operator-facing message: (level, message, code). `error` stays
+ * until dismissed; `warning` is a transmission that works on something other
+ * than the operator chose (MOR-5701).
+ */
 type OperatorNotifier = (
-  level: 'error',
+  level: 'warning' | 'error',
   message: string,
   code: string,
   params?: Record<string, string>,
@@ -333,7 +337,7 @@ class AudioManager {
           console.warn(`[audio-ws] TX frame dropped, transport state=${this.ws?.state}`);
         }
       }
-    }, (failure) => this._failTxAudio(failure));
+    }, (failure) => this._failTxAudio(failure), () => this._notifyTxInputFallback());
   }
 
   /** Inject (or clear, with null) the sink for audio-failure banners. */
@@ -1024,6 +1028,20 @@ class AudioManager {
       `TX audio failed to start: ${failure.reason}`,
       TX_FAILURE_TOAST_CODES[failure.code],
       { reason: failure.reason },
+    );
+  }
+
+  /**
+   * MOR-5701: the saved TX input device was not there, so this capture
+   * opened the default microphone. The transmission works, but it goes out
+   * with a source the operator did not pick, so that is said, not logged
+   * away. The saved choice is left alone.
+   */
+  private _notifyTxInputFallback(): void {
+    this._operatorNotifier?.(
+      'warning',
+      'TX input device not found, using the default microphone',
+      'txAudioInputDeviceMissing',
     );
   }
 

@@ -61,6 +61,7 @@
   import LcdLayout from './LcdLayout.svelte';
   import CollapsiblePanel from '../controls/CollapsiblePanel.svelte';
   import TxMicProcessingControl from '../controls/TxMicProcessingControl.svelte';
+  import TxInputDeviceControl from '../controls/TxInputDeviceControl.svelte';
   import BandSelector from '../controls/BandSelector.svelte';
   import LanguageSelector from '../controls/LanguageSelector.svelte';
   import { readHostDeclaration } from '$lib/local-extensions/host-ui';
@@ -1032,10 +1033,12 @@
         {/if}
 
         <!-- MOR-4596: TxPanel carries this switch in its levels dialog; with
-             TxPanel replaced by the semantic deck, Settings is its home. -->
+             TxPanel replaced by the semantic deck, Settings is its home.
+             MOR-5701: the TX input device picker sits beside it. -->
         {#if semanticRxTx}
           <CollapsiblePanel title="TX AUDIO" panelId="desktop-tx-audio">
             <TxMicProcessingControl />
+            <TxInputDeviceControl />
           </CollapsiblePanel>
         {/if}
 
