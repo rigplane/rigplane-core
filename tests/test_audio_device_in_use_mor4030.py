@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import threading
 from contextlib import nullcontext
 
@@ -34,15 +35,20 @@ from test_audio_backend_capture_mode_mor4030 import (
 )
 
 from rigplane.audio import _windows_audio_sessions
+from rigplane.audio._usb_holder import UNKNOWN_HOLDER, HolderInfo
 from rigplane.audio.backend import (
+    AudioBusyFacts,
     AudioDeviceBusyError,
     AudioDeviceId,
     AudioDeviceInfo,
+    AudioOsError,
     FakeAudioBackend,
+    _in_use_os_error,
 )
 from rigplane.audio.usb_driver import (
     UsbAudioDriver,
     audio_start_failure_reason,
+    classify_audio_start_failure,
 )
 from rigplane.profiles import get_radio_profile
 
@@ -255,7 +261,7 @@ async def test_windows_shared_capture_busy_through_driver(
     monkeypatch.setattr("rigplane.audio.backend.sys.platform", "win32")
     sd = FakeSd(shared_error=_real_refusal(), refuse_shared=True, refuse_at=refuse_at)
     portaudio = _backend(sd, "shared")
-    portaudio._capture_policy.holder_lookup = lambda _name: holder
+    portaudio._capture_policy.holder_lookup = _lookup_returning(holder)
     backend = _backend_whose_rx_open_is_busy()
     backend.block_rx_open = None
     backend.open_rx = portaudio.open_rx  # type: ignore[method-assign,assignment]
@@ -360,12 +366,19 @@ def test_the_category_is_one_of_the_publishable_reasons():
 # --- the holder-name seam (production lookup returns None for now) ----------
 
 
+def _held(exe, pid=100, holder_class="other"):
+    """A holder answer built from the producer's own type."""
+    return HolderInfo(exe=exe, pid=pid, holder_class=holder_class)
+
+
 def _lookup_returning(value):
+    """A holder lookup answering *value*: an exe (path or name) held by pid
+    100, or ``None`` for nothing found."""
     calls: list[str] = []
 
     def lookup(device_name: str):
         calls.append(device_name)
-        return value
+        return _held(value) if value else UNKNOWN_HOLDER
 
     lookup.calls = calls  # type: ignore[attr-defined]
     return lookup
@@ -409,17 +422,25 @@ async def test_a_raising_holder_lookup_never_breaks_the_failure():
 
 
 async def test_a_slow_holder_lookup_is_abandoned_after_its_bound():
+    """The refusal comes out while the lookup is still blocked, and the
+    answer it would give is never used. That answer is a valid ``HolderInfo``:
+    had the open waited for it, the error would name its executable."""
     release = threading.Event()
+    answered = threading.Event()
 
     def slow(_device_name):
         release.wait(5)
-        return "late.exe"
+        answered.set()
+        return _held("late.exe")
 
     try:
         error = await _busy_with_lookup(slow, timeout=0.05)
+        assert error.holder is None
+        assert error.facts.holder == UNKNOWN_HOLDER
+        # Raised while the lookup was still blocked, before it answered.
+        assert not answered.is_set()
     finally:
         release.set()
-    assert error.holder is None
 
 
 async def test_the_lookup_is_not_asked_when_the_open_is_not_a_busy_refusal():
@@ -544,3 +565,229 @@ async def test_the_lookup_is_only_asked_for_the_capture_direction():
         await _start(backend, "tx")
     assert lookup.calls == []
     assert raised.value.holder is None
+
+
+# --- MOR-5628: the refusal says what was opened, how, why and by whom ----------
+#
+# The same shared audio path serves every radio: the facts do not depend on the
+# profile, so they are pinned for several (the MOR-4030 pair and the Yaesu
+# FTX-1). The fake backend's device carries the WASAPI index so the
+# exclusive-then-shared path is the real one.
+
+_MODELS = ["IC-7300", "IC-7610", "FTX-1"]
+# The real sounddevice shape: the message names the PaErrorCode, and the
+# code is the exception's own argument.
+_DEVICE_UNAVAILABLE = FakePortAudioError(
+    "Error opening InputStream: Device unavailable [PaErrorCode -9985]", -9985
+)
+_HOST_IN_USE = _in_use_shared_errors()["host-error-in-use"]
+
+
+def _fake_backend_whose_device(device: int) -> FakeAudioBackend:
+    backend = FakeAudioBackend(
+        [
+            AudioDeviceInfo(
+                id=AudioDeviceId(device),
+                name="USB Audio CODEC",
+                input_channels=1,
+                output_channels=1,
+                default_samplerate=48_000,
+                is_default_input=True,
+                is_default_output=True,
+            )
+        ]
+    )
+    backend.block_rx_open = None
+    return backend
+
+
+async def _busy_through_driver(model, sd, capture_mode, holder):
+    """Start RX through the real PortAudio open layer and the real driver."""
+    portaudio = _backend(sd, capture_mode)
+    portaudio._capture_policy.holder_lookup = lambda _name: holder
+    backend = _fake_backend_whose_device(WASAPI_DEVICE)
+    backend.open_rx = portaudio.open_rx  # type: ignore[method-assign,assignment]
+    driver = UsbAudioDriver(
+        backend=backend, usb_identity=get_radio_profile(model).usb_identity
+    )
+    with pytest.raises(AudioDeviceBusyError) as raised:
+        await driver.start_rx(lambda _frame: None)
+    return raised.value
+
+
+@pytest.mark.parametrize("model", _MODELS)
+@pytest.mark.parametrize(
+    "capture_mode,both_refused,failed_mode,opened",
+    [
+        (EXCLUSIVE, True, "shared", [True, False]),
+        ("shared", False, "shared", [None]),
+    ],
+    ids=["exclusive-then-shared", "shared-only"],
+)
+@pytest.mark.parametrize(
+    "holder",
+    [
+        _held("rigplane-pro.exe", 3100, "rigplane"),
+        _held("rigplane.exe", os.getpid(), "self"),
+        _held("wsjtx.exe", 100),
+        UNKNOWN_HOLDER,
+    ],
+    ids=["stale-pro", "this-core", "other-program", "nothing-found"],
+)
+async def test_the_in_use_refusal_says_what_was_opened_how_and_by_whom(
+    monkeypatch,
+    no_windows_com,
+    model,
+    capture_mode,
+    both_refused,
+    failed_mode,
+    opened,
+    holder,
+):
+    """Fails on the old code: ``facts`` did not exist."""
+    monkeypatch.setattr("rigplane.audio.backend.sys.platform", "win32")
+    sd = FakeSd(
+        exclusive_error=_real_refusal() if both_refused else None,
+        shared_error=_DEVICE_UNAVAILABLE,
+        refuse_shared=True,
+    )
+    error = await _busy_through_driver(model, sd, capture_mode, holder)
+    assert error.device_index == WASAPI_DEVICE
+    # The old reader keeps its bare executable name.
+    assert error.holder == holder.exe
+    assert error.facts == AudioBusyFacts(
+        endpoint_name="Microphone (USB Audio CODEC)",
+        endpoint_index=WASAPI_DEVICE,
+        requested_mode=capture_mode,
+        failed_mode=failed_mode,
+        os_error=AudioOsError(
+            -9985, "Error opening InputStream: Device unavailable [PaErrorCode -9985]"
+        ),
+        holder=holder,
+    )
+    # The mode reported is the open that failed last, as the fake saw them.
+    assert [
+        o["extra_settings"].exclusive if o.get("extra_settings") is not None else None
+        for o in sd.opened
+    ] == opened
+    detail = classify_audio_start_failure(error)
+    assert detail.reason == "device_in_use"
+    assert detail.busy is error.facts
+    assert detail.holder == error.holder
+
+
+@pytest.mark.parametrize("model", _MODELS)
+@pytest.mark.parametrize(
+    "shared,os_error",
+    [
+        (_real_refusal(), AudioOsError(-9996, REAL_INVALID_DEVICE)),
+        (
+            _DEVICE_UNAVAILABLE,
+            AudioOsError(
+                -9985,
+                "Error opening InputStream: Device unavailable [PaErrorCode -9985]",
+            ),
+        ),
+        (
+            _HOST_IN_USE,
+            AudioOsError(-2004287478, "AUDCLNT_E_DEVICE_IN_USE (0x8889000A)"),
+        ),
+    ],
+    ids=["real-invalid-device", "pa-device-unavailable", "wasapi-hresult"],
+)
+async def test_the_in_use_refusal_carries_the_raw_code_and_text_of_the_last_refusal(
+    monkeypatch, no_windows_com, model, shared, os_error
+):
+    """PortAudio's own code, or the WASAPI HRESULT when PortAudio only said
+    "unanticipated host error". The exclusive refusal's code is not reported:
+    the shared one decided in-use."""
+    sd = FakeSd(
+        exclusive_error=_real_refusal(), shared_error=shared, refuse_shared=True
+    )
+    error = await _busy_through_driver(model, sd, EXCLUSIVE, _held("obs64.exe"))
+    assert error.facts.os_error == os_error
+    assert error.facts.failed_mode == "shared"
+    assert error.facts.requested_mode == EXCLUSIVE
+
+
+async def test_a_refusal_that_decided_by_text_only_carries_no_code(no_windows_com):
+    """No code said "in use", so none is invented: ``osError`` is omitted."""
+    refused = OSError("Error opening InputStream: device is in use")
+    sd = FakeSd(
+        exclusive_error=_real_refusal(), shared_error=refused, refuse_shared=True
+    )
+    error = await _busy_through_driver("IC-7300", sd, EXCLUSIVE, UNKNOWN_HOLDER)
+    assert error.facts is not None and error.facts.os_error is None
+
+
+def test_the_raw_error_is_read_from_the_portaudio_error_shape_only():
+    host = ("Windows WASAPI", -2004287478, "AUDCLNT_E_DEVICE_IN_USE (0x8889000A)")
+    assert _in_use_os_error(FakePortAudioError(REAL_INVALID_DEVICE, -9996)) == (
+        AudioOsError(-9996, REAL_INVALID_DEVICE)
+    )
+    assert _in_use_os_error(
+        FakePortAudioError("Unanticipated host error", -9999, host)
+    ) == (AudioOsError(-2004287478, "AUDCLNT_E_DEVICE_IN_USE (0x8889000A)"))
+    for not_a_code in (
+        OSError("device is in use"),
+        FakePortAudioError("Unanticipated host error"),
+        FakePortAudioError("Unanticipated host error", True),
+        FakePortAudioError("Unanticipated host error", -9999, ("Windows WASAPI",)),
+        ACCESS_DENIED,
+    ):
+        assert _in_use_os_error(not_a_code) is None
+
+
+async def test_the_in_use_log_line_says_the_endpoint_the_mode_the_code_and_the_class(
+    caplog,
+):
+    lookup = _lookup_returning("rigplane-pro.exe")
+    portaudio = _backend(_real_sd())
+    portaudio._capture_policy.holder_lookup = lookup
+    with caplog.at_level(logging.WARNING, logger=_BACKEND_LOGGER):
+        with pytest.raises(AudioDeviceBusyError):
+            await _start(portaudio, "rx")
+    lines = [r.getMessage() for r in caplog.records if "is in use by" in r.getMessage()]
+    assert len(lines) == 1
+    line = lines[0]
+    for fact in (
+        "[19]",
+        "Microphone (USB Audio CODEC)",
+        "rigplane-pro.exe",
+        "holder class: other",
+        "requested mode exclusive-preferred",
+        "shared open refused",
+        "error -9996",
+        REAL_INVALID_DEVICE,
+    ):
+        assert fact in line
+
+
+async def test_the_in_use_log_line_says_when_no_code_or_holder_is_known(caplog):
+    portaudio = _backend(_real_sd())
+    portaudio._capture_policy.holder_lookup = _lookup_returning(None)
+    with caplog.at_level(logging.WARNING, logger=_BACKEND_LOGGER):
+        with pytest.raises(AudioDeviceBusyError) as raised:
+            await _start(portaudio, "rx")
+    assert raised.value.facts is not None
+    assert raised.value.facts.holder == UNKNOWN_HOLDER
+    line = next(
+        r.getMessage() for r in caplog.records if "is in use by" in r.getMessage()
+    )
+    assert "another program [holder class: unknown]" in line
+    assert "error -9996" in line
+
+
+async def test_a_tx_in_use_refusal_carries_the_facts_but_no_holder(no_windows_com):
+    backend = _backend(_real_sd())
+    backend._capture_policy.holder_lookup = _lookup_returning("wsjtx.exe")
+    with pytest.raises(AudioDeviceBusyError) as raised:
+        await _start(backend, "tx")
+    assert raised.value.facts == AudioBusyFacts(
+        endpoint_name="Microphone (USB Audio CODEC)",
+        endpoint_index=WASAPI_DEVICE,
+        requested_mode=EXCLUSIVE,
+        failed_mode="shared",
+        os_error=AudioOsError(-9996, REAL_INVALID_DEVICE),
+        holder=UNKNOWN_HOLDER,
+    )

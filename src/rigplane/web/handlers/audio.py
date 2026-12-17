@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, TypedDict, cast
 
 from rigplane.audio._codecs import decode_ulaw_to_pcm16
-from rigplane.audio.backend import AudioLibraryMissingError
+from rigplane.audio.backend import AudioBusyFacts, AudioLibraryMissingError
 from rigplane.audio._transcoder import PcmOpusTranscoder, create_pcm_opus_transcoder
 from ...audio import route as audio_route
 from ...audio.bus import STAGE_RX_POST_DSP
@@ -45,6 +45,9 @@ from ...profiles import RadioProfile
 from ...runtime.managed_tx_state import ManagedTxIntentKind
 from ...types import AudioCodec
 from ..api_contract import (  # noqa: TID251
+    AudioBusyFactsRecord,
+    AudioBusyHolderRecord,
+    AudioBusyOsErrorRecord,
     AudioCandidatesRecord,
     AudioCandidateSummaryRecord,
     AudioDeviceCandidateRecord,
@@ -271,6 +274,40 @@ def audio_candidate_summary(candidate: AudioCandidate) -> AudioCandidateSummaryR
         "nearRadio": candidate.near_radio,
         "nameClass": audio_candidate_name_class(candidate.display_name),
     }
+
+
+def audio_busy_facts_record(facts: AudioBusyFacts) -> AudioBusyFactsRecord:
+    """The one :class:`AudioBusyFacts` → wire-record mapper (MOR-5628).
+
+    What an in-use refusal saw, merged into the ``audioReceive`` failure
+    ``detail``: the endpoint that was opened, the modes, the raw error when
+    the refusal carried one, and who holds the endpoint. Unlike the candidate
+    summary, ``endpoint.name`` carries the device name on purpose: the Pro
+    app shows it to the user (``api_contract``:
+    ``AudioStartFailureDetailRecord``).
+    """
+    holder: AudioBusyHolderRecord = {"holderClass": facts.holder.holder_class}
+    if facts.holder.exe:
+        holder["exe"] = facts.holder.exe
+    if facts.holder.pid is not None:
+        holder["pid"] = facts.holder.pid
+    record: AudioBusyFactsRecord = {
+        "endpoint": {
+            "name": facts.endpoint_name,
+            "portAudioIndex": facts.endpoint_index,
+        },
+        "mode": {
+            "requested": facts.requested_mode,
+            "failed": facts.failed_mode,
+        },
+        "holderInfo": holder,
+    }
+    if facts.os_error is not None:
+        os_error: AudioBusyOsErrorRecord = {"code": facts.os_error.code}
+        if facts.os_error.text:
+            os_error["text"] = facts.os_error.text
+        record["osError"] = os_error
+    return record
 
 
 # Failure categories for which the OS is not asked what it lists after an RX
@@ -1026,7 +1063,8 @@ class AudioBroadcaster:
                     audio_candidate_record(candidate) for candidate in detail.offered
                 ]
             # MOR-5389: the internal reason and what the OS lists, none of
-            # it exception text or anything that identifies a machine.
+            # it exception text or anything that identifies a machine. The
+            # in-use facts below are the one deliberate exception (MOR-5628).
             payload["detail"] = {
                 "reason": detail.detail_reason,
                 "candidates": (
@@ -1048,6 +1086,15 @@ class AudioBroadcaster:
                     payload["detail"]["treeSource"] = tree.tree_source
                 if tree.tree_age_ms is not None:
                     payload["detail"]["treeAgeMs"] = tree.tree_age_ms
+            if detail.busy is not None:
+                # MOR-5628: what the in-use refusal saw. The one part of
+                # the detail that carries a device name, on purpose.
+                busy = audio_busy_facts_record(detail.busy)
+                payload["detail"]["endpoint"] = busy["endpoint"]
+                payload["detail"]["mode"] = busy["mode"]
+                payload["detail"]["holderInfo"] = busy["holderInfo"]
+                if "osError" in busy:
+                    payload["detail"]["osError"] = busy["osError"]
         return {"schemaVersion": 1, "failure": payload}
 
     async def _radio_audio_candidates(self) -> AudioCandidateList | None:
