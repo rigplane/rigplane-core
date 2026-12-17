@@ -349,7 +349,10 @@ def _next_timer(loop: asyncio.AbstractEventLoop) -> float | None:
 
 
 #: Settle turns after which a still-busy loop is taken to be spinning on a sub-resolution timer.
-_SPIN_TURNS = 200
+#: The longest settle in the Pro and Core suites takes 199 turns (measured 2026-12-17), the failing
+#: loop cycles every 5 turns, and the give-up limit is 10 000: 1000 keeps a wide margin each way.
+#: Pro (tests/timing.py) and Core (rigplane/testing/timing.py) use the same rule and number.
+_SPIN_TURNS = 1000
 
 
 def _move_into_resolution(loop: asyncio.AbstractEventLoop) -> None:
