@@ -4075,7 +4075,16 @@ class WebServer:
         self.scope_hub
         self._attach_audio_session_listener()
         self._attach_reconnect_status_listener()
-        await start_web_server(self)
+        try:
+            await start_web_server(self)
+        except asyncio.CancelledError:
+            self._detach_audio_session_listener()
+            self._detach_reconnect_status_listener()
+            raise
+        if self._stopping:
+            self._detach_audio_session_listener()
+            self._detach_reconnect_status_listener()
+            return
         if self._config.iq_source is not None:
             self._spawn(self._sdr_status_monitor())
         deferred_bridge = self._deferred_bridge_start
@@ -4308,6 +4317,8 @@ class WebServer:
         """
         self._on_tx_release = on_tx_release
         await self.start()
+        if self._stopping and self._server is None:
+            return
         assert self._server is not None
         if on_started is not None:
             on_started()

@@ -51,7 +51,7 @@ from ..startup_abort import (
     StartupCriticalReadFailure,
     startup_abort_reason_token,
 )
-from ..startup_checks import assert_radio_startup_ready
+from ..startup_checks import wait_for_radio_startup_ready
 from .discovery import DiscoveryResponder, RadioInfo  # noqa: TID251
 from .dx_cluster import DXClusterClient  # noqa: TID251
 from .radio_poller import _SHUTDOWN_TX_DRAIN_TIMEOUT_S, RadioPoller  # noqa: TID251
@@ -977,7 +977,14 @@ async def _start_web_server(
         # the re-read task completes the connect when the radio answers.
         _serve_with_identity_pending(server)
     else:
-        assert_radio_startup_ready(server._radio, component="web startup")
+        try:
+            await wait_for_radio_startup_ready(server._radio, component="web startup")
+        except RuntimeError as exc:
+            logger.error("%s", exc)
+            raise
+
+    if server._stopping:
+        return
 
     managed_tx_authority = None if managed_tx is None else managed_tx.authority
     if managed_tx_authority is not None:

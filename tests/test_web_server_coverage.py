@@ -1111,7 +1111,8 @@ async def test_start_aborts_before_listening_when_radio_not_ready() -> None:
 
     with (
         patch(
-            "rigplane.web.web_startup.assert_radio_startup_ready",
+            "rigplane.web.web_startup.wait_for_radio_startup_ready",
+            new_callable=AsyncMock,
             side_effect=RuntimeError("web startup aborted"),
         ),
         patch(
