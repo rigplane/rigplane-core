@@ -36,7 +36,7 @@ import sys
 import time
 from array import array
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import math
 
@@ -70,8 +70,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+BridgeDirection = Literal["RX+TX", "RX only"]
+
 __all__ = [
     "AudioBridge",
+    "BridgeDirection",
     "BridgeMetrics",
     "BridgeState",
     "BridgeStateChange",
@@ -554,7 +557,7 @@ class AudioBridge:
         )
 
     @property
-    def direction(self) -> str:
+    def direction(self) -> BridgeDirection:
         """Current audio bridge direction."""
         return "RX+TX" if self._tx_enabled else "RX only"
 

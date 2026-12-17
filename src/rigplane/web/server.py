@@ -261,7 +261,7 @@ from ..radio_protocol import (
 )
 
 if TYPE_CHECKING:
-    from rigplane.audio.bridge import AudioBridge
+    from rigplane.audio.bridge import AudioBridge, BridgeDirection
 
     from ..radio_protocol import Radio
     from ..runtime.managed_tx_composition import ManagedTxCompositionPort
@@ -4132,7 +4132,7 @@ class WebServer:
         *,
         input_gain_db: float = 0.0,
         output_gain_db: float = 0.0,
-    ) -> str:
+    ) -> "BridgeDirection":
         """Start the audio bridge to a virtual audio device and return its direction.
 
         Args:
@@ -4148,8 +4148,7 @@ class WebServer:
 
         if self._audio_bridge is not None and self._audio_bridge.running:
             logger.warning("audio-bridge: already running")
-            direction: str = self._audio_bridge.direction
-            return direction
+            return self._audio_bridge.direction
         if self._radio is None:
             raise RuntimeError("No radio connected")
         if not _supports_audio(self._radio):
@@ -4188,8 +4187,7 @@ class WebServer:
                 "bridge",
                 code="audioBridgeStarted",
             )
-        direction = bridge.direction
-        return direction
+        return bridge.direction
 
     async def stop_audio_bridge(self) -> None:
         """Stop the audio bridge."""

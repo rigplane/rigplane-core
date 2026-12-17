@@ -1405,14 +1405,14 @@ class UsbAudioCapable(Protocol):
 
 
 def is_rx_only_audio_provider(radio: object) -> TypeGuard[RxAudioCapable]:
-    """A receive provider with no bridge TX path.
+    """A receive provider with no method the bridge arms TX through.
 
-    The bridge transmits through the legacy ``*_audio_tx_pcm`` surface
-    (:class:`AudioCapable`) or the neutral ``start_tx`` surface
-    (:class:`AudioTransport`); a provider with neither can only receive.
+    ``AudioBridge`` arms TX with ``start_tx`` (neutral surface) or, without
+    it, ``start_audio_tx_pcm`` (legacy surface); a provider with neither can
+    only receive.
     """
-    return isinstance(radio, RxAudioCapable) and not isinstance(
-        radio, AudioCapable | AudioTransport
+    return isinstance(radio, RxAudioCapable) and not (
+        hasattr(radio, "start_tx") or hasattr(radio, "start_audio_tx_pcm")
     )
 
 

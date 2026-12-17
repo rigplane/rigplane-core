@@ -21,6 +21,9 @@ from rigplane.web.runtime_helpers import (
     runtime_capabilities,
     snapshot_field_status_inputs,
 )
+from rigplane.audio.bridge import FRAME_MS
+from rigplane.audio.lan_stream import AudioPacket
+from rigplane.testing.timing import await_until
 from rigplane.web.server import WebServer
 from rigplane.core.acquisition_scheduler import (
     AcquisitionScheduler,
@@ -523,6 +526,14 @@ async def test_web_bridge_rx_only_provider_forces_tx_off(entry, monkeypatch, cap
         assert len(backend.tx_streams) == 1 and backend.tx_streams[0].running
         assert not backend.rx_streams and not backend.duplex_streams
         assert radio.audio_session.tx_demand == 0
+        frame = b"\x01\x02" * (radio.audio_sample_rate * FRAME_MS // 1000)
+        assert radio.callback is not None
+        radio.callback(AudioPacket(ident=0x80, send_seq=1, data=frame))
+        await await_until(
+            lambda: backend.tx_streams[0].written_frames == [frame],
+            timeout=2,
+            description="packet reaches playback",
+        )
         assert "started (RX only," in caplog.text
         assert "TX was not enabled" in caplog.text
         notification = events.get_nowait()

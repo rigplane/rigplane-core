@@ -508,15 +508,26 @@ async def test_rx_only_bridge_that_never_asked_for_tx_has_nothing_to_report():
     [
         (None, True),
         (UsbAudioCapable, True),  # a USB marker alone gives the bridge no TX path
-        (AudioCapable, False),  # legacy ``*_audio_tx_pcm`` path
-        (AudioTransport, False),  # neutral ``start_tx`` path
+        (AudioCapable, False),  # full legacy surface
+        (AudioTransport, False),  # full neutral surface
+        ("start_tx", False),  # the one method the neutral path needs
+        ("start_audio_tx_pcm", False),  # the one method the legacy path needs
     ],
 )
 def test_receive_provider_is_rx_only_only_without_a_bridge_tx_path(
     tx_surface, expected
 ):
-    bases = (_RxOnlyRadio,) if tx_surface is None else (_RxOnlyRadio, tx_surface)
-    attrs = {"has_usb_audio": True} if tx_surface is UsbAudioCapable else {}
+    async def arm_tx(self, *args, **kwargs):
+        return None
+
+    attrs: dict[str, object] = {}
+    bases: tuple[type, ...] = (_RxOnlyRadio,)
+    if isinstance(tx_surface, str):
+        attrs[tx_surface] = arm_tx
+    elif tx_surface is not None:
+        bases += (tx_surface,)
+        if tx_surface is UsbAudioCapable:
+            attrs["has_usb_audio"] = True
     provider = type("_Provider", bases, attrs)()
     assert isinstance(provider, RxAudioCapable)
     assert is_rx_only_audio_provider(provider) is expected
