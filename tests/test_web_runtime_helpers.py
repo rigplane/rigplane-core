@@ -11,6 +11,7 @@ from typing import Any, cast
 import pytest
 from unittest.mock import MagicMock
 from test_audio_bridge import _RxOnlyRadio, _split_cable_backend
+from test_web_server_coverage import _bridge_http_request
 
 from rigplane.web.runtime_helpers import (
     build_public_state_payload,
@@ -514,13 +515,10 @@ async def test_web_bridge_rx_only_provider_forces_tx_off(entry, monkeypatch, cap
                 **server._deferred_bridge_start
             )
         else:
-            writer = _FakeWriter()
-            await server._handle_bridge("POST", writer)
-            assert b"200 OK" in writer.buffer
-            assert b'"direction":"RX only"' in writer.buffer
-            status = _FakeWriter()
-            await server._handle_bridge("GET", status)
-            assert b'"direction":"RX only"' in status.buffer
+            code, reply = await _bridge_http_request(server, "POST")
+            assert (code, reply["direction"]) == (200, "RX only")
+            code, reply = await _bridge_http_request(server, "GET")
+            assert (code, reply["direction"]) == (200, "RX only")
 
         assert len(backend.tx_streams) == 1 and backend.tx_streams[0].running
         assert not backend.rx_streams and not backend.duplex_streams
