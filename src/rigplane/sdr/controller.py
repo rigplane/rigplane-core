@@ -1,8 +1,7 @@
 """SdrScopeController: keep the IQ panorama on the radio VFO (MOR-3156).
 
 Pure decision logic between the :class:`~rigplane.sdr.protocol.IqSource`
-and :class:`~rigplane.sdr.protocol.IqScopeSink` contracts: no threads,
-no I/O, no DSP. The server feeds radio state through
+and the TX sink. The stream hub feeds station state through
 :meth:`SdrScopeController.on_radio_state` and calls
 :meth:`SdrScopeController.tick` when an action is due; time comes from the
 injectable ``clock``.
@@ -12,10 +11,10 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Callable, Literal
+from typing import Callable, Literal, Protocol
 
 from .iq_scope import effective_dc_blank_hz
-from .protocol import IqScopeSink, IqSource, IqStartGuard
+from .protocol import IqSource, IqStartGuard
 from .types import IqDisplaySettings, IqRetune, IqSourceFacts
 
 __all__ = [
@@ -53,6 +52,10 @@ def max_follow_span_hz(rate: int, facts: IqSourceFacts) -> float:
     # One side of the usable band, with DC clearance and a whole-Hz LO.
     room = usable // 2 - _dc_clearance_hz(facts)
     return max(1, room - room % 2)
+
+
+class IqTxSink(Protocol):
+    def set_tx_active(self, active: bool) -> None: ...
 
 
 class SdrScopeController:
@@ -117,7 +120,7 @@ class SdrScopeController:
     def __init__(
         self,
         source: IqSource,
-        sink: IqScopeSink,
+        sink: IqTxSink,
         config: IqDisplaySettings,
         clock: Callable[[], float] = time.monotonic,
         *,

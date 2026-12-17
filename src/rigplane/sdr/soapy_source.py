@@ -525,6 +525,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._callback_warned = False
+        self._source_epoch = 0
         self._stream_activated_at: float | None = None
         self._first_sample_delay_s: float | None = None
         self._startup_high_water_s = 0.0
@@ -576,21 +577,25 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
             name="SoapyIqSource-reader",
             daemon=True,
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except RuntimeError:
+            self._thread = None
+            self._is_open = False
+            raise
 
     def close(self) -> None:
         """Stop the reader thread and tear down any live stream; idempotent."""
-        self._is_open = False
         self._stop.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=_CLOSE_JOIN_TIMEOUT_S)
             if thread.is_alive():
-                logger.error(
-                    "SoapyIqSource reader thread did not stop within %.1f s",
-                    _CLOSE_JOIN_TIMEOUT_S,
+                raise TimeoutError(
+                    f"SoapyIqSource reader did not stop within {_CLOSE_JOIN_TIMEOUT_S:.1f} s"
                 )
         self._thread = None
+        self._is_open = False
 
     @property
     def is_open(self) -> bool:
@@ -757,6 +762,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
             session.close()
             raise
         with self._lock:
+            self._source_epoch += 1
             self._stream_activated_at = activated_at
             self._first_sample_delay_s = None
             self._reader_stats.activate(self._stream_activated_at)
@@ -781,6 +787,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
         sdr = self._sdr
         saw_live_read = False
         pending_overflow = False
+        source_epoch = self._source_epoch
         next_gain_read_at = self._clock() + IqLevelMeter.WINDOW_S
         while not self._stop.is_set():
             generation, center, rate, agc, gain = self._config_snapshot()
@@ -829,6 +836,7 @@ class SoapyIqSource(IqStartupTiming, IqSourceStats):
                 sample_rate_hz=rate,
                 timestamp_s=now,
                 overflow=pending_overflow,
+                source_epoch=source_epoch,
             )
             pending_overflow = False
             self._levels.read(block)
