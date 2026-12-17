@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TypeVar
 
 import pytest
@@ -2312,7 +2313,7 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
 def _throttled_server(virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch):
     """A server whose broadcast throttle reads the virtual clock, and one control
     client's queue that nothing else feeds."""
-    virtual_clock.scope_to(monkeypatch, server_module)
+    monkeypatch.setattr(server_module, "time", SimpleNamespace(monotonic=virtual_clock))
     web = WebServer(
         None,
         WebConfig(
