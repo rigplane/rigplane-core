@@ -1620,6 +1620,10 @@ class WebServer:
             if isinstance(radio, ReconnectAttemptsCapable)
             else None
         )
+        # The link keeps the record before it writes what the open returned,
+        # so the push waits for that synchronous section to end; records kept
+        # in one section share it.
+        self._reconnect_attempt_push_pending: bool = False
         self._health_since_monotonic: float = time.monotonic()
         # MOR-2841: set once the startup gate released for a completely
         # silent link; ``_build_radio_health`` combines it with the gate's
@@ -3287,7 +3291,22 @@ class WebServer:
         ]
 
     def _on_reconnect_attempt(self, _attempt: ReconnectAttempt) -> None:
-        """A reopen was recorded: the state that carries it goes out now."""
+        """A reopen was recorded: the state that carries it goes out now.
+
+        Both serial links keep the record inside the open, before their
+        handler writes what the open returned (``serial_open_error``,
+        ``serial_open_os_error``). Pushed from here, the first frame of a
+        failed open carried the attempt next to the health facts of the
+        previous one. The push is therefore made on the loop's next turn,
+        after that write; records kept in one synchronous section share it.
+        """
+        if self._reconnect_attempt_push_pending:
+            return
+        self._reconnect_attempt_push_pending = True
+        asyncio.get_running_loop().call_soon(self._push_reconnect_attempts)
+
+    def _push_reconnect_attempts(self) -> None:
+        self._reconnect_attempt_push_pending = False
         self._broadcast_state_update()
 
     def broadcast_notification(

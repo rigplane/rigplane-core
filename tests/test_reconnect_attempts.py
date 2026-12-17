@@ -412,6 +412,29 @@ def _assert_opens_of_the_missing_port(rows: list[ReconnectAttemptPublic]) -> Non
         assert row.osError == _NOT_FOUND_OS_ERROR, rows
 
 
+def _health_facts(state: ServerStatePublic) -> tuple[Any, ...]:
+    """The classified health facts a state carries."""
+    health = state.radioHealth
+    return (
+        health.radioLink,
+        health.readiness,
+        health.likelyCause,
+        health.lastError,
+        health.osError,
+    )
+
+
+def _assert_failed_open_facts(state: ServerStatePublic) -> None:
+    """A state whose newest attempt is a failed open carries its OS error.
+
+    ``radioHealth.osError`` mirrors the link's ``serial_open_os_error``,
+    which its handler writes after the open returned (MOR-5847 round 2).
+    """
+    attempt = _attempts(state)[-1]
+    assert attempt.open == "serial_not_found"
+    assert state.radioHealth.osError == attempt.osError == _NOT_FOUND_OS_ERROR
+
+
 def _serial_radio(
     personality: str, cable: _NotFoundCable, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Ic7300SerialRadio | YaesuCatRadio, Any]:
@@ -463,8 +486,9 @@ async def test_a_recorded_attempt_reaches_control_clients_with_no_poller_tick(
 
     The server is never started, so no poller exists: whichever family's
     link records the reopen, the server is told and pushes the state that
-    carries it (MOR-5847). The record lands after the broadcast gap, so the
-    push goes out at once: no server task ever ran.
+    carries it (MOR-5847). The push is made on the loop's next turn, once
+    the link wrote what the open returned; the record lands after the
+    broadcast gap, so it goes out at once: no server task ever ran.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     # The server measures its broadcast gap with ``time.monotonic`` and sleeps
@@ -662,12 +686,16 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         _assert_radio_gone(first)
         _assert_opens_of_the_missing_port(_attempts(first))
 
-        # The connected control socket carried the same attempts.
+        # The connected control socket carried the same attempts, with the
+        # health facts the link wrote after the open returned: the ones the
+        # server serves over HTTP at that moment.
         socket_first = await _socket_state_with_attempts(
             clock, socket, radio, count=len(_attempts(first))
         )
+        _assert_failed_open_facts(socket_first)
         served_again = await _api_state(server)
         assert _attempts(socket_first) == _attempts(served_again)
+        assert _health_facts(socket_first) == _health_facts(served_again)
 
         # The next retry fails the same way: a new attempt, the same verdict.
         # Its update is the record's own: the same socket carries attempt 2
@@ -678,14 +706,13 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         )
         assert len(_attempts(socket_second)) == seen + 1  # its own update
         assert update_of(socket_first) < update_of(socket_second)
+        _assert_failed_open_facts(socket_second)
         second = await _state_with_attempts(clock, server, radio, count=seen + 1)
         _assert_radio_gone(second)
         assert _attempts(socket_second) == _attempts(second)
+        assert _health_facts(socket_second) == _health_facts(second)
         _assert_opens_of_the_missing_port(_attempts(second))
-        for fact in ("radioLink", "readiness", "likelyCause", "lastError", "osError"):
-            assert getattr(second.radioHealth, fact) == getattr(
-                first.radioHealth, fact
-            ), fact
+        assert _health_facts(second) == _health_facts(first)
         assert second.healthRevision > first.healthRevision
         assert second.radioHealth.sinceMs > first.radioHealth.sinceMs
 
