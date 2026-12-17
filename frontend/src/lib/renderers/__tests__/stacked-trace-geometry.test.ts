@@ -174,9 +174,9 @@ describe('MOR-4463 stacked-trace perspective', () => {
 });
 
 describe('MOR-4463 stacked-trace adjustable settings', () => {
-  it('starts from the agreed values', () => {
+  it('starts with frequency softening off', () => {
     expect(defaultStackedTraceSettings).toEqual({ rows: 96, rowPeriodMs: 100, frontInsetPx: 16, floorRise: 0.58,
-      traceHeight: 0.46, recede: 2 / 3, haze: 0.16, rowBlend: 0.6, rowSoften: 1, floorDrop: 8, colorGain: 70 });
+      traceHeight: 0.46, recede: 2 / 3, haze: 0.16, rowBlend: 0.6, rowSoften: 0, floorDrop: 8, colorGain: 70 });
   });
 
   it('offers every adjustable value a range that holds its default', () => {

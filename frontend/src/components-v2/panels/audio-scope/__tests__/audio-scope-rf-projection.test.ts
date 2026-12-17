@@ -1,5 +1,5 @@
 import { webglFixture } from '$lib/renderers/__tests__/webgl-fixture';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { audioScopeGoldenNames, loadAudioScopeGolden } from '$lib/runtime/__tests__/scope-wire-fixture';
 import { ingressScopeFrame } from '$lib/runtime/adapters/scope-adapter';
 import { renderAudioSpectrum as rawRenderAudioSpectrum, AudioSpectrumRendererState, type SpectrumState } from '../audio-spectrum-renderer';
@@ -9,6 +9,7 @@ function renderAudioSpectrum(ctx: CanvasRenderingContext2D, width: number, heigh
 }
 import { renderSpectrum as rawRenderSpectrum, SpectrumRenderer as RawSpectrumRenderer, defaultSpectrumOptions } from '$lib/renderers/spectrum-renderer';
 import { WaterfallRenderer, defaultWaterfallOptions } from '$lib/renderers/waterfall-renderer';
+afterEach(() => { vi.restoreAllMocks(); });
 
 function context() {
   let style = '', path: number[][] = [];
@@ -41,6 +42,7 @@ describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
 
   if (expected.input.mode === 'LSB' || expected.input.mode === 'CW-L') {
     it('returns right to left along the retained lower-sideband peak envelope', () => {
+      vi.spyOn(performance, 'now').mockReturnValue(0);
       const renderer = new SpectrumRenderer();
       renderer.setAvgEnabled(false);
       const options = { ...defaultSpectrumOptions, showRfOverlays: false,
@@ -92,12 +94,8 @@ describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
         colorScheme: 'grayscale', sampleWindow, sampleAmplitudeMax: 160 });
     waterfall.pushRow(frame.pixels!);
     const upload = f.named('texSubImage2D').at(-1)!;
-    // MOR-4383: the ring stores the [1 2 1]-filtered row in a reused upload
-    // buffer (fresh renderer: the IIR restarts from raw, no blend).
     const bins = frame.pixels!;
-    const expectedRow = Array.from(bins, (_, i) => Math.round(
-      (bins[i > 0 ? i - 1 : 0] + 2 * bins[i] + bins[i + 1 < bins.length ? i + 1 : bins.length - 1]) / 4));
-    expect(Array.from((upload.args[8] as Uint8Array).subarray(0, bins.length))).toEqual(expectedRow);
+    expect((upload.args[8] as Uint8Array).subarray(0, bins.length)).toEqual(bins);
     const mapping = f.named('bufferSubData').at(-1)!.args[2] as Float32Array;
     const bin = (expected.input.toneHz - projection.spanHz / 2 - mapping[0] - mapping[1]) / mapping[2];
     const peakBin = frame.pixels!.indexOf(Math.max(...frame.pixels!)) / frame.width;
