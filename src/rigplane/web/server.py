@@ -261,7 +261,7 @@ from ..radio_protocol import (
 )
 
 if TYPE_CHECKING:
-    from rigplane.audio.bridge import AudioBridge
+    from rigplane.audio.bridge import AudioBridge, BridgeDirection
 
     from ..radio_protocol import Radio
     from ..runtime.managed_tx_composition import ManagedTxCompositionPort
@@ -4154,8 +4154,8 @@ class WebServer:
         *,
         input_gain_db: float = 0.0,
         output_gain_db: float = 0.0,
-    ) -> None:
-        """Start the audio bridge to a virtual audio device.
+    ) -> "BridgeDirection":
+        """Start the audio bridge to a virtual audio device and return its direction.
 
         Args:
             device_name: Device name for RX (e.g. "RigPlane Virtual Cable Output"). Auto-detects if None.
@@ -4170,7 +4170,7 @@ class WebServer:
 
         if self._audio_bridge is not None and self._audio_bridge.running:
             logger.warning("audio-bridge: already running")
-            return
+            return self._audio_bridge.direction
         if self._radio is None:
             raise RuntimeError("No radio connected")
         if not _supports_audio(self._radio):
@@ -4180,7 +4180,7 @@ class WebServer:
 
         label = derive_bridge_label(self._radio, label)
 
-        self._audio_bridge = AudioBridge(
+        bridge = AudioBridge(
             self._radio,  # type: ignore[arg-type]
             device_name=device_name,
             tx_device_name=tx_device_name,
@@ -4192,13 +4192,24 @@ class WebServer:
             retry_base_delay=retry_base_delay,
             tx_gate=self._bridge_tx_gate_open,
         )
-        await self._audio_bridge.start()
-        self.broadcast_notification(
-            "success",
-            "Audio bridge started",
-            "bridge",
-            code="audioBridgeStarted",
-        )
+        self._audio_bridge = bridge
+        if bridge.tx_refused:
+            logger.warning("%s: TX was not enabled for this RX-only provider", label)
+        await bridge.start()
+        if bridge.tx_refused:
+            self.broadcast_notification(
+                "warning",
+                "Audio bridge started (RX only). TX was not enabled.",
+                "bridge",
+            )
+        else:
+            self.broadcast_notification(
+                "success",
+                "Audio bridge started",
+                "bridge",
+                code="audioBridgeStarted",
+            )
+        return bridge.direction
 
     async def stop_audio_bridge(self) -> None:
         """Stop the audio bridge."""
@@ -8419,6 +8430,7 @@ class WebServer:
                     "outputGainDb": (
                         bridge.output_gain_db if bridge is not None else 0.0
                     ),
+                    "direction": bridge.direction if bridge is not None else None,
                     **(stats or {}),
                 },
                 separators=(",", ":"),
@@ -8432,8 +8444,11 @@ class WebServer:
             )
         elif method == "POST":
             try:
-                await self.start_audio_bridge()
-                body = json.dumps({"status": "started"}, separators=(",", ":")).encode()
+                direction = await self.start_audio_bridge()
+                body = json.dumps(
+                    {"status": "started", "direction": direction},
+                    separators=(",", ":"),
+                ).encode()
                 await _send_response(
                     writer,
                     200,

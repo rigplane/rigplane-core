@@ -498,9 +498,12 @@ async def test_await_until_released_fires_a_timer_the_loop_is_waiting_on(
         )
     finally:
         handle.cancel()
-    # Released in steps up to the timer, and never beyond one step past it.
+    # Released in steps up to the timer, and never beyond one step past it. The
+    # loop fires a timer that is due within its clock resolution, and a sum of
+    # steps added to a large clock value carries a rounding error: the lower
+    # bound is the timer's delay minus a microsecond, not the delay itself.
     elapsed = virtual_clock() - started
-    assert 0.25 <= elapsed < 0.31
+    assert 0.25 - 1e-6 <= elapsed < 0.31
 
 
 @pytest.mark.timeout(30)

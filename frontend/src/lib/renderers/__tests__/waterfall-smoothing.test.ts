@@ -1,17 +1,95 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { WaterfallRenderer, defaultWaterfallOptions, type WaterfallFrameIdentity } from '../waterfall-renderer';
+import {
+  WaterfallRenderer, defaultWaterfallOptions, type WaterfallFrameIdentity,
+} from '../waterfall-renderer';
+import { defaultStackedTraceSettings } from '../stacked-trace-geometry';
+import { StackedTraceRenderer } from '../stacked-trace-renderer';
+import { estimateNoiseFloor } from '../noise-floor';
 import { countTypedArrays, webglFixture } from './webgl-fixture';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-// MOR-4383: the waterfall's single render path smooths native bins before the
-// texture ring: temporal IIR (alpha 0.5 per NEW frame, optional), spatial
-// [1 2 1]/4 with repeated edges, and one row group per new frame blending the
-// previous filtered frame to the current one (1/3, 2/3, 1 for the 3-row
-// group). Ported from the RigDeck presenter (tmp/lane/rd_presenter.c,
-// render_console): the group is row_px = 3 ring rows; without a previous
-// frame of the same geometry every group row is the current frame.
 const options = { ...defaultWaterfallOptions, centerHz: 14_050_000, spanHz: 100_000 };
+
+const carrierBin = 237;
+const noise = Uint8Array.from({ length: 475 }, (_, i) => Math.abs(i - carrierBin) < 4 ? 10 : 9 + i % 3);
+const carrier = noise.slice();
+carrier[carrierBin] = 60;
+
+function profile(row: Uint8Array, shade: (sample: number) => number, shadeBeforeLerp = false) {
+  return (distance: number): number => {
+    const bin = carrierBin + distance;
+    const left = Math.floor(bin);
+    const weight = bin - left;
+    return shadeBeforeLerp
+      ? shade(row[left]) * (1 - weight) + shade(row[left + 1]) * weight
+      : shade(row[left] * (1 - weight) + row[left + 1] * weight);
+  };
+}
+
+function measure(row: Uint8Array, pulse: Uint8Array, shade: (sample: number) => number, shadeBeforeLerp = false) {
+  const signal = profile(row, shade, shadeBeforeLerp);
+  const floor = shade(noise[carrierBin]);
+  const width = (db: number): number => {
+    const threshold = floor + (signal(0) - floor) * 10 ** (db / 20);
+    let lo = 0, hi = 3;
+    for (let i = 0; i < 25; i++) {
+      const mid = (lo + hi) / 2;
+      if (signal(mid) >= threshold) lo = mid;
+      else hi = mid;
+    }
+    return Number((lo + hi).toFixed(3));
+  };
+  const retention = (shade(pulse[carrierBin]) - floor) / (shade(carrier[carrierBin]) - floor);
+  return [width(-6), width(-20), Number((100 * retention).toFixed(1))];
+}
+
+/** The rows the waterfall and the 3D stack actually upload; no filter is applied in this test. */
+function measurePanorama(waterSteady: Uint8Array, waterPulse: Uint8Array, stackedSteady: Uint8Array, stackedPulse: Uint8Array) {
+  const waterFloor = estimateNoiseFloor(noise);
+  const waterShade = (sample: number) => Math.floor(Math.sqrt(Math.min(1, Math.max(0, sample / 80))) * 255) / 255;
+
+  const stackedFloor = waterFloor - defaultStackedTraceSettings.floorDrop;
+  const stackedShade = (sample: number) => Math.min(1, Math.max(0, (sample - stackedFloor) / 80)) ** 0.7;
+
+  return {
+    waterfall: measure(waterSteady, waterPulse, waterShade),
+    stacked: measure(stackedSteady, stackedPulse, stackedShade),
+  };
+}
+
+it('measures the carrier widths and pulse height of what the waterfall and the 3D stack upload', () => {
+  const lastRow = (f: ReturnType<typeof webglFixture>) => Uint8Array.from(uploadedRows(f).at(-1)!.bytes);
+
+  const wf = webglFixture(475, 100);
+  const waterfall = new WaterfallRenderer(wf.canvas, options);
+  waterfall.pushRow(noise);
+  waterfall.pushRow(carrier);
+  const waterPulse = lastRow(wf);
+  for (let i = 0; i < 64; i++) waterfall.pushRow(carrier);
+  const waterSteady = lastRow(wf);
+
+  const f = webglFixture(2375, 100);
+  const stacked = new StackedTraceRenderer(f.canvas, options);
+  const history = () => Uint8Array.from(uploadedRows(f).at(-2)!.bytes);
+  const period = defaultStackedTraceSettings.rowPeriodMs;
+  stacked.pushRow(noise, options, 0);
+  stacked.pushRow(carrier, options, period / 2);
+  stacked.pushRow(noise, options, period);
+  const pulse = history();
+  for (let i = 2; i <= 65; i++) stacked.pushRow(carrier, options, i * period);
+  const measured = measurePanorama(waterSteady, waterPulse, history(), pulse);
+
+  // Node baseline at 302c1d10f9 using these same inputs: -6 dB width, -20 dB width, pulse %.
+  // Waterfall [2.340, 3.721, 35.4], stacked history [2.116, 3.663, 36.3].
+  for (const [halfHeight, skirt] of [measured.waterfall, measured.stacked]) {
+    expect(halfHeight).toBeGreaterThanOrEqual(1);
+    expect(halfHeight).toBeLessThanOrEqual(2);
+    expect(skirt).toBeLessThan(2);
+  }
+  expect(measured.stacked[2]).toBeGreaterThanOrEqual(65);
+  expect(measured.waterfall[2]).toBeGreaterThan(35.4);
+});
 
 /** Uploaded ring rows of one pushRow call: [bytes, y] per texSubImage2D. */
 function uploadedRows(f: ReturnType<typeof webglFixture>): { bytes: number[]; y: number }[] {
@@ -28,31 +106,23 @@ const expectBytes = (f: ReturnType<typeof webglFixture>, expected: number[][]): 
 };
 
 describe('MOR-4383 waterfall smoothing', () => {
-  it('applies [1 2 1]/4 with repeated edges and fills the 3-row group with the first frame', () => {
+  it('preserves the carrier bin and fills the 3-row group with the first frame', () => {
     const f = webglFixture(100, 50);
     const r = new WaterfallRenderer(f.canvas, options);
     r.pushRow(new Uint8Array([0, 80, 0]));
-    // filtered = [(0+0+80)/4, (0+160+0)/4, (80+0+0)/4] = [20, 40, 20]; no
-    // previous frame: rd_presenter pushes wf_cols for every group row.
-    expectBytes(f, [[20, 40, 20], [20, 40, 20], [20, 40, 20]]);
+    expectBytes(f, [[0, 80, 0], [0, 80, 0], [0, 80, 0]]);
     expect(f.named('texSubImage2D').map(call => call.args[3])).toEqual([0, 1, 2]);
     // One draw per delivered frame, not per group row.
     expect(f.named('drawArrays')).toHaveLength(1);
   });
 
-  it('blends the previous filtered frame across the group as 1/3, 2/3, 1', () => {
+  it('blends the previous frame across the group without spreading its carrier', () => {
     const f = webglFixture(100, 50);
     const r = new WaterfallRenderer(f.canvas, options);
     r.pushRow(new Uint8Array([0, 80, 0]));
     f.calls.length = 0;
     r.pushRow(new Uint8Array([0, 0, 0]));
-    // IIR: state = [(0+0)/2, (80+0)/2, 0] = [0, 40, 0];
-    // filtered = [(0+0+40)/4, (0+80+0)/4, (40+0+0)/4] = [10, 20, 10];
-    // prev = [20, 40, 20]; blend k/3 rounded:
-    //   k=1: [round(50/3), round(100/3), round(50/3)] = [17, 33, 17]
-    //   k=2: [round(40/3), round(80/3), round(40/3)]  = [13, 27, 13]
-    //   k=3: the current frame itself.
-    expectBytes(f, [[17, 33, 17], [13, 27, 13], [10, 20, 10]]);
+    expectBytes(f, [[0, 67, 0], [0, 53, 0], [0, 40, 0]]);
   });
 
   it('runs the temporal IIR at alpha 0.5 per new frame', () => {
@@ -61,7 +131,6 @@ describe('MOR-4383 waterfall smoothing', () => {
     r.pushRow(new Uint8Array([80, 80, 80]));
     f.calls.length = 0;
     r.pushRow(new Uint8Array([0, 0, 0]));
-    // state [40,40,40] -> filtered [40,40,40]; blend from prev [80,80,80]:
     expectBytes(f, [[67, 67, 67], [53, 53, 53], [40, 40, 40]]);
     f.calls.length = 0;
     r.pushRow(new Uint8Array([0, 0, 0]));
@@ -81,22 +150,19 @@ describe('MOR-4383 waterfall smoothing', () => {
     r.updateOptions({ spanHz: 200_000, panoramaShiftHz: 1000 });
     f.calls.length = 0;
     r.pushRow(new Uint8Array([80, 0, 0]));
-    // Sample-centre change resets: raw [80,0,0] -> [(80+160)/4, (80+0)/4, 0].
-    expectBytes(f, [[60, 20, 0], [60, 20, 0], [60, 20, 0]]);
+    expectBytes(f, [[80, 0, 0], [80, 0, 0], [80, 0, 0]]);
     f.calls.length = 0;
     r.pushRow(new Uint8Array([0, 80, 0, 0]));
-    // Bin count change (3 -> 4) resets: raw + [1 2 1] = [20, 40, 20, 0].
-    expectBytes(f, [[20, 40, 20, 0], [20, 40, 20, 0], [20, 40, 20, 0]]);
+    expectBytes(f, [[0, 80, 0, 0], [0, 80, 0, 0], [0, 80, 0, 0]]);
   });
 
-  it('keeps the spatial filter with temporalSmoothing off and skips the IIR', () => {
+  it('skips the IIR with temporalSmoothing off and keeps the row-group blend', () => {
     const f = webglFixture(100, 50);
     const r = new WaterfallRenderer(f.canvas, { ...options, temporalSmoothing: false });
     r.pushRow(new Uint8Array([0, 80, 0]));
     f.calls.length = 0;
     r.pushRow(new Uint8Array([0, 0, 0]));
-    // No IIR: raw zeros filter to zeros; the blend still crosses group rows.
-    expectBytes(f, [[13, 27, 13], [7, 13, 7], [0, 0, 0]]);
+    expectBytes(f, [[0, 53, 0], [0, 27, 0], [0, 0, 0]]);
   });
 
   it('dedupes repeated frame identities and resets on epoch change', () => {
@@ -140,7 +206,6 @@ describe('MOR-4383 waterfall smoothing', () => {
     r.pushRow(new Uint8Array([0, 0, 0]), on(1, 20));
     expect(f.named('texSubImage2D')).toHaveLength(3);
     // The stream switch resets the smoothing state like a geometry change:
-    // raw zeros through the spatial filter, no blend from MAIN's rows.
     expectBytes(f, [[0, 0, 0], [0, 0, 0], [0, 0, 0]]);
     // A valid seq 0 on a fresh stream is a real row, never a replay.
     const g = webglFixture(100, 50);
