@@ -256,7 +256,6 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
             gapFrames = [live[i - 1], live[i]];
           }
         }
-        expect.soft(largestGap, `Largest frame gap: ${largestGap} ms; frames: ${JSON.stringify(gapFrames.map(({ seq, receivedAt }) => ({ seq, receivedAt })))}`).toBeLessThan(1000);
         expect.soft(live.at(-1)?.seq ?? 0).toBeGreaterThan(live[0]?.seq ?? 0);
         expect.soft(live.every(frame => frame.pixels && frame.view.every((hz, i) => hz === view[i])
           && frame.coverage.every((hz, i) => hz === view[i]))).toBe(true);
@@ -276,9 +275,13 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
         await observePanorama(page, 5000);
         const idleEnd = await work();
         expect.soft(frames.length).toBe(idleFrames);
+        const timing = { largestGap, idleRafMs: idleEnd.rafMs - idleStart.rafMs };
         const report = { model, before, quietStart, quietEnd, idleStart, idleEnd, sent, grants, frames,
-          writes: await writes(), commands, errors };
+          writes: await writes(), commands, errors, ...timing, gapFrames };
         await writeFile(info.outputPath('measurement.json'), JSON.stringify(report, null, 2));
+        await info.attach('panorama-settle-performance', {
+          body: JSON.stringify(timing), contentType: 'application/json',
+        });
         console.log(JSON.stringify({ model, before, quietStart, quietEnd, idleStart, idleEnd, errors },
           // The attribution log stays in measurement.json; the console gets the counters.
           (_key, value: unknown) => _key === 'events' ? undefined : value));
@@ -312,7 +315,6 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
         expect.soft(idleEnd.raf - idleStart.raf).toBeLessThanOrEqual(4);
         expect.soft(idleEnd.draw - idleStart.draw).toBe(0);
         expect.soft(idleEnd.static - idleStart.static).toBe(0);
-        expect.soft(idleEnd.rafMs - idleStart.rafMs).toBeLessThan(20);
         // MOR-4392: no page error and no Svelte effect-depth loop anywhere
         // in the scenario (shared panorama guard).
         expectPanoramaSettled(watch);

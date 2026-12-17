@@ -398,17 +398,18 @@ def test_only_the_docs_deploy_runs_on_a_push_to_main() -> None:
     assert pushing_main == ["docs.yml"], pushing_main
 
 
-def test_full_has_both_jobs_in_jobs_section() -> None:
+def test_full_has_required_jobs_in_jobs_section() -> None:
     jobs_text = _jobs_text("full.yml")
     job_names = {name for name, _ in _JOB_RE.findall(jobs_text)}
     assert "test" in job_names, "full.yml must have a `test` job"
     assert "capture-harness" in job_names, "full.yml must have a `capture-harness` job"
+    assert "panorama-performance" in job_names, "full.yml must have a `panorama-performance` job"
 
 
-def test_full_test_and_capture_harness_are_gated_only_by_the_freshness_job() -> None:
+def test_full_required_jobs_are_gated_only_by_the_freshness_job() -> None:
     jobs_text = _jobs_text("full.yml")
     for name, body in _JOB_RE.findall(jobs_text):
-        if name not in ("test", "capture-harness"):
+        if name not in ("test", "capture-harness", "panorama-performance"):
             continue
         job_ifs = re.findall(r"^    if: (.*)$", body, re.MULTILINE)
         assert job_ifs == ["needs.fresh.outputs.run == 'true'"], (
