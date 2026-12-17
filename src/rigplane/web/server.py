@@ -359,6 +359,14 @@ LIVENESS_DELIVERY_INTERVAL_S = 1.0
 # After any command lifecycle event, liveness-only changes go out unthrottled
 # for this long so a same-value post-write read-back confirms the command at once.
 COMMAND_FOLLOWUP_WINDOW_S = 3.0
+# MOR-5847: the least gap between two state broadcasts to control clients.
+# A change inside the gap is held back for the rest of it.
+# ``time.monotonic`` is what ``asyncio.sleep`` waits on (a loop's ``time()``
+# is that same clock), and MOR-4244's liveness tests pin these windows on
+# this module's own ``time`` name.
+STATE_BROADCAST_MIN_INTERVAL_S = 0.05
+
+
 # SDR scope tick cadence (MOR-3157): within the issue's 50-100 ms
 # window, faster than the 150 ms retune debounce.
 _SDR_TICK_INTERVAL_S = 0.075
@@ -2457,24 +2465,38 @@ class WebServer:
             return
         self._update_iq_radio_state()
         now = time.monotonic()
-        if not force and now - self._last_state_broadcast < 0.05:
+        pending = self._pending_state_broadcast_task
+        me: asyncio.Task[Any] | None = None
+        if (
+            not force
+            and now - self._last_state_broadcast < STATE_BROADCAST_MIN_INTERVAL_S
+        ):
             try:
-                asyncio.get_running_loop()
+                me = asyncio.current_task()
             except RuntimeError:
                 return
-            if (
-                self._pending_state_broadcast_task is None
-                or self._pending_state_broadcast_task.done()
-            ):
-                delay = max(0.0, 0.05 - (now - self._last_state_broadcast))
-                self._pending_state_broadcast_task = self._spawn(
-                    self._delayed_state_broadcast(delay)
-                )
-            return
+            # MOR-5847: the held-back push itself has done its waiting; woken
+            # a rounding error short of its window it sends all the same (it
+            # used to find itself still pending, re-arm nothing and end with
+            # nothing sent). The bypass is that push's own: a caller that is
+            # no task at all (``loop.call_soon``, the SDR placement notifier)
+            # has ``me`` None, which must not read as "another push is
+            # pending" when nothing is.
+            if pending is None or pending is not me:
+                if pending is None or pending.done():
+                    delay = max(
+                        0.0,
+                        STATE_BROADCAST_MIN_INTERVAL_S
+                        - (now - self._last_state_broadcast),
+                    )
+                    self._pending_state_broadcast_task = self._spawn(
+                        self._delayed_state_broadcast(delay)
+                    )
+                return
         self._last_state_broadcast = now
-        if self._pending_state_broadcast_task is not None:
-            self._pending_state_broadcast_task.cancel()
-            self._pending_state_broadcast_task = None
+        if pending is not None and pending is not me:
+            pending.cancel()
+        self._pending_state_broadcast_task = None
 
         try:
             snapshot = self._snapshot_for_delivery()
