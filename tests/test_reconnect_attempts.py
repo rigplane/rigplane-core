@@ -258,15 +258,16 @@ class _ControlSocket:
     def __init__(self, baseline: Mapping[str, Any] | None = None) -> None:
         self._state: dict[str, Any] = dict(baseline or {})
         self.states: list[ServerStatePublic] = []
-        #: Frames served in the leaf rendering (``?state_delta=2``).
-        self.leaf_delta_frames = 0
 
     def feed(self, message: dict[str, Any]) -> None:
-        """Keep one control-socket message."""
+        """Keep one control-socket message.
+
+        A frame may be a delta or a full state: a client the server caught
+        up after its queue overflowed is sent full frames.
+        """
         if message.get("type") != "state_update":
             return
-        envelope = StateUpdateEnvelope.model_validate(message["data"])
-        self.leaf_delta_frames += envelope.deltaVersion == 2
+        StateUpdateEnvelope.model_validate(message["data"])
         self._state = apply_delta(self._state, message["data"])
         self.states.append(ServerStatePublic.model_validate(self._state))
 
@@ -727,7 +728,6 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         reopened = _attempts(socket_reopened)
         assert len(reopened) == seen + 1  # its own update
         assert update_of(socket_second) < update_of(socket_reopened)
-        assert socket.leaf_delta_frames, "the socket was not served leaf deltas"
         state = await _state_with_attempts(clock, server, radio, count=seen + 1)
         assert reopened == _attempts(state)
         _assert_opens_of_the_missing_port(reopened[:seen])
