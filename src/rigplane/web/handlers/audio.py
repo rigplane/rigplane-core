@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     import numpy as np
 
     from ...audio.session import TxLease
+    from ...diagnostics.contributor import TxInputFacts
     from ...dsp.pipeline import DSPPipeline
     from ...radio_protocol import Radio
     from ...runtime.managed_tx_authority import ManagedTxAuthority
@@ -88,6 +89,7 @@ __all__ = [
     "RxPcmTapSource",
     "audio_tx_format_message",
     "parse_rx_noise_suppression_request",
+    "parse_tx_input_facts",
     "rx_noise_suppression_status",
 ]
 
@@ -146,6 +148,10 @@ _CAPTURE_ERROR_NAMES = frozenset(
 # the nominal browser cadence (~50 frames/s) this is a few hundred
 # milliseconds of dead carrier; a single lost frame never toasts.
 TX_DROP_NOTIFY_AFTER = 10
+
+# The plain no-frames toast text (MOR-4602). The catalog's
+# ``core.toast.txAudioNoFrames`` is its localized form.
+_TX_NO_FRAMES_MESSAGE = "TX stopped with no audio frames received from the browser"
 
 
 class AudioTxFormat(TypedDict):
@@ -341,6 +347,52 @@ def _bounded_audio_stats(message: dict[str, Any]) -> dict[str, Any]:
         return stats
     stats["playback"] = dict(playback)
     return stats
+
+
+# Bounds of the ``audio_tx_input`` uplink (MOR-5829). Its facts reach a
+# toast and a log line, so every string is cut and cleared of control
+# characters (a label holding a newline would forge a log line), and a
+# number outside its bound reads as not reported.
+_TX_INPUT_TEXT_MAX = 128
+_TX_INPUT_RATE_MAX = 384000
+_TX_INPUT_CHANNELS_MAX = 64
+
+
+def _tx_input_text(value: Any, maximum: int) -> str | None:
+    """One bounded, control-free string fact; ``None`` when unusable.
+
+    Whitespace controls (a newline) become a space so the words around them
+    stay apart; every other control or format character is dropped.
+    """
+    if not isinstance(value, str):
+        return None
+    text = "".join(" " if c.isspace() else c if c.isprintable() else "" for c in value)
+    return " ".join(text.split())[:maximum] or None
+
+
+def _tx_input_count(value: Any, maximum: int) -> int | None:
+    """One positive integer fact below ``maximum``; ``None`` when unusable."""
+    if type(value) is not int or not 0 < value <= maximum:
+        return None
+    return value
+
+
+def parse_tx_input_facts(msg: Mapping[str, Any]) -> TxInputFacts | None:
+    """Parse the ``audio_tx_input`` uplink (MOR-5829).
+
+    Tolerant like ``_bounded_audio_stats``: unknown fields are ignored, and
+    a field that is absent or malformed reads as not reported. ``None`` when
+    no fact survived, which leaves the caller with the plain no-frames
+    message — the same as a client that never sends the uplink.
+    """
+    facts: TxInputFacts = {
+        "label": _tx_input_text(msg.get("label"), _TX_INPUT_TEXT_MAX) or "",
+        "device_id": _tx_input_text(msg.get("device_id"), _TX_INPUT_TEXT_MAX),
+        "sample_rate": _tx_input_count(msg.get("sample_rate"), _TX_INPUT_RATE_MAX),
+        "channels": _tx_input_count(msg.get("channels"), _TX_INPUT_CHANNELS_MAX),
+        "context_state": _tx_input_text(msg.get("context_state"), _TX_INPUT_TEXT_MAX),
+    }
+    return facts if any(facts.values()) else None
 
 
 _TX_CLEANUP_STOP_TIMEOUT_SECONDS = 2.0
@@ -675,6 +727,11 @@ class AudioBroadcaster:
         # One anonymous, allowlisted failure retained for this process lifetime.
         # A client report is not proof of an OS permission denial or freshness.
         self._last_capture_failure_category: str | None = None
+        # MOR-5829: the browser input of the last transmission that ended
+        # with no frame, kept for the support report only. It names a
+        # device, so it is never part of ``capture_diagnostics``: the
+        # runtime endpoint serves that to every client.
+        self._last_tx_no_frames_input: TxInputFacts | None = None
         # MOR-4740: process-lifetime latch — any subscribed client ever
         # reported "frames arrive, playback silent". Like the capture
         # category above, a client self-report retained for diagnostics,
@@ -1416,6 +1473,21 @@ class AudioBroadcaster:
             "lastFailureCategory": self._last_capture_failure_category,
         }
 
+    def record_tx_no_frames(self, facts: TxInputFacts) -> None:
+        """Retain the browser input of a transmission that ended with no
+        frame (MOR-5829). Latest wins; kept for the process lifetime, like
+        the capture failure category."""
+        self._last_tx_no_frames_input = facts
+
+    def tx_no_frames_input(self) -> TxInputFacts | None:
+        """The retained no-frame transmission's browser input (MOR-5829).
+
+        For the support report (``audio/audio.json``). Unlike
+        :meth:`capture_diagnostics` it carries a device label and id, so it
+        has no other reader.
+        """
+        return self._last_tx_no_frames_input
+
     def playback_diagnostics(self) -> dict[str, Any]:
         """Anonymous, bounded latest self-reports from current subscriptions.
 
@@ -2142,6 +2214,10 @@ class AudioHandler:
         self._tx_frames_pushed = 0
         self._tx_drop_streak = 0
         self._tx_drop_notified = False
+        # What the browser opened as its TX input (MOR-5829): the
+        # ``audio_tx_input`` uplink, sent right after ``audio_start`` and
+        # kept for the transmission so a zero-frame stop can name it.
+        self._tx_input_facts: TxInputFacts | None = None
         self._tx_stop_lock = asyncio.Lock()
         self._seq: int = 0
         self._last_logged_capture_category: str | None = None
@@ -2244,10 +2320,14 @@ class AudioHandler:
     async def _handle_control(self, msg: dict[str, Any]) -> None:
         """Handle audio_start / audio_stop messages."""
         msg_type = msg.get("type", "")
-        # Periodic audio_stats (~1.5 s per client, MOR-585) stays at DEBUG;
-        # everything else keeps the established INFO trace.
+        # Browser self-reports stay at DEBUG: the periodic audio_stats
+        # (~1.5 s per client, MOR-585) and the audio_tx_input facts with
+        # their device label (MOR-5829). Their content reaches the support
+        # report through their own structured lines; everything else keeps
+        # the established INFO trace.
+        self_report = msg_type in ("audio_stats", "audio_tx_input")
         logger.log(
-            logging.DEBUG if msg_type == "audio_stats" else logging.INFO,
+            logging.DEBUG if self_report else logging.INFO,
             "audio: control msg: %s",
             _bounded_audio_stats(msg) if msg_type == "audio_stats" else msg,
         )
@@ -2365,6 +2445,13 @@ class AudioHandler:
             await self._handle_audio_config(msg)
         elif msg_type == "audio_stats":
             self._handle_audio_stats(msg)
+        elif msg_type == "audio_tx_input":
+            # MOR-5829: the facts of the input the browser opened, sent
+            # right after ``audio_start``. The latest usable report wins;
+            # one with no usable fact is ignored.
+            facts = parse_tx_input_facts(msg)
+            if facts is not None:
+                self._tx_input_facts = facts
 
     async def _send_rx_noise_suppression_type_error(self) -> None:
         """Reject a non-boolean ``rx_noise_suppression`` request field."""
@@ -2935,11 +3022,17 @@ class AudioHandler:
             )
 
     def _reset_tx_frame_accounting(self) -> None:
-        """Zero the per-transmission TX frame counters (MOR-4602)."""
+        """Zero the per-transmission TX frame counters (MOR-4602).
+
+        The browser's TX input facts go with them (MOR-5829): a new
+        transmission reports its own, so the previous one must not be
+        named by its toast.
+        """
         self._tx_frames_received = 0
         self._tx_frames_pushed = 0
         self._tx_drop_streak = 0
         self._tx_drop_notified = False
+        self._tx_input_facts = None
 
     def _close_tx_frame_accounting(self) -> tuple[int, int]:
         """Close the counters of a transmission that just ended (MOR-4602).
@@ -2951,11 +3044,66 @@ class AudioHandler:
         """
         totals = (self._tx_frames_received, self._tx_frames_pushed)
         if self._tx_frames_received == 0:
-            self._notify_tx_session(
-                code="txAudioNoFrames",
-                message="TX stopped with no audio frames received from the browser",
-            )
+            self._notify_tx_no_frames()
         return totals
+
+    def _notify_tx_no_frames(self) -> None:
+        """One log line and one toast for a transmission that carried no frame (MOR-5829).
+
+        The line always carries the browser's TX input facts when it
+        reported them, and ``None`` for each fact it did not (an older
+        client). With a device label the toast names the input and says
+        what to do; without one the toast is the plain no-frames message.
+        The report also goes to the broadcaster for the support report.
+        """
+        facts = self._tx_input_facts
+        fields = (
+            (
+                facts["label"],
+                facts["device_id"],
+                facts["sample_rate"],
+                facts["channels"],
+                facts["context_state"],
+            )
+            if facts is not None
+            else (None, None, None, None, None)
+        )
+        logger.warning(
+            "audio.tx.no_frames: label=%r device_id=%s sample_rate=%s "
+            "channels=%s context_state=%s",
+            *fields,
+        )
+        if facts is None:
+            self._notify_tx_session(
+                code="txAudioNoFrames", message=_TX_NO_FRAMES_MESSAGE
+            )
+            return
+        if self._broadcaster is not None:
+            self._broadcaster.record_tx_no_frames(facts)
+        if not facts["label"]:
+            self._notify_tx_session(
+                code="txAudioNoFrames", message=_TX_NO_FRAMES_MESSAGE
+            )
+            return
+        # The localized line has a place for each value; "?" fills one the
+        # browser did not report.
+        rate = facts["sample_rate"]
+        channels = facts["channels"]
+        values = {
+            "label": facts["label"],
+            "rate": rate if rate is not None else "?",
+            "channels": channels if channels is not None else "?",
+        }
+        self._notify_tx_session(
+            code="txAudioNoFramesInput",
+            message=(
+                f"{_TX_NO_FRAMES_MESSAGE} — input: {values['label']} "
+                f"({values['rate']} Hz, {values['channels']} ch). Choose the "
+                "audio source JTDX/WSJT-X sends to as the default recording "
+                "device in Windows, or close the other program using it."
+            ),
+            params=values,
+        )
 
     def _account_tx_drop(self, site: str) -> None:
         """Account one TX frame dropped at the codec/push boundary (MOR-4602).

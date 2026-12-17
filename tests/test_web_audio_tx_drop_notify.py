@@ -19,6 +19,10 @@ channel, resolved through the real ControllerAuthority (each channel
 attaches with its own label; the control channel registers for targeted
 sends under its own). No clocks anywhere: the sustained-drop streak is
 counted in frames.
+
+MOR-5829 extends the zero-frames class only: the browser reports the
+input it opened (``audio_tx_input``), and the same toast then names the
+device, with one structured log line and a copy for the support report.
 """
 
 from __future__ import annotations
@@ -44,7 +48,11 @@ from rigplane.runtime.controller_authority import (
 )
 from rigplane.web import server as server_module
 from rigplane.web.handlers import AudioHandler
-from rigplane.web.handlers.audio import TX_DROP_NOTIFY_AFTER
+from rigplane.web.handlers.audio import (
+    TX_DROP_NOTIFY_AFTER,
+    AudioBroadcaster,
+    parse_tx_input_facts,
+)
 from rigplane.web.protocol import (
     AUDIO_CODEC_OPUS,
     AUDIO_CODEC_PCM16,
@@ -238,6 +246,7 @@ def _make_handler(
     channels: _Channels | None = None,
     server: Any = None,
     tx_gate: Any = None,
+    broadcaster: AudioBroadcaster | None = None,
 ) -> tuple[AudioHandler, _CapturingWs]:
     """Handler with decoder availability injected, not discovered.
 
@@ -249,7 +258,7 @@ def _make_handler(
     handler = AudioHandler(
         ws,
         radio,
-        None,
+        broadcaster,
         tx_gate=tx_gate,
         controller=channels.ctrl if channels is not None else None,
         controller_ticket=channels.audio if channels is not None else None,
@@ -304,9 +313,349 @@ def test_every_emitted_tx_toast_code_has_a_catalog_entry_in_every_locale() -> No
     assert shipped, "the locale catalog directory moved — update this test"
     for name in shipped:
         catalog = _json.loads((locales / name).read_text(encoding="utf-8"))
-        for code in ("txAudioDropped", "txAudioNoFrames"):
+        for code in ("txAudioDropped", "txAudioNoFrames", "txAudioNoFramesInput"):
             key = f"core.toast.{code}"
             assert catalog.get(key), f"{name} lacks {key}"
+
+
+# ---- MOR-5829: the no-frames toast names the input the browser opened ------
+
+_INPUT_LABEL = "CABLE Output (VB-Audio Virtual Cable)"
+_INPUT_FACTS = {
+    "label": _INPUT_LABEL,
+    "device_id": "7f3a9c21",
+    "sample_rate": 48000,
+    "channels": 2,
+    "context_state": "suspended",
+}
+
+
+def _input_report(**overrides: Any) -> dict[str, Any]:
+    """The ``audio_tx_input`` uplink as the browser sends it after
+    ``audio_start``: the wire names of ``TxInputFacts``, nothing else."""
+    report: dict[str, Any] = {"type": "audio_tx_input", **_INPUT_FACTS}
+    report.update(overrides)
+    return report
+
+
+def _no_frames_lines(caplog: Any) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("audio.tx.no_frames:")
+    ]
+
+
+async def test_zero_frame_transmission_names_the_reported_input(
+    local_channels, caplog
+) -> None:
+    """With the browser's report the toast names the input and says what
+    to do, the log line carries every fact, and the broadcaster keeps the
+    report for the support report."""
+    radio = _SessionLanRadio()
+    server = _CapturingServer()
+    broadcaster = AudioBroadcaster(None)
+    handler, _ws = _make_handler(
+        radio,
+        opus_to_pcm=_healthy_decoder,
+        channels=local_channels,
+        server=server,
+        broadcaster=broadcaster,
+    )
+    await _start_tx(handler)
+    await handler._handle_control(_input_report())
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _stop_tx(handler)
+
+    assert [note["code"] for note in server.sent] == ["txAudioNoFramesInput"] * 2
+    note = server.sent[0]
+    assert note["level"] == "error"
+    assert note["params"] == {"label": _INPUT_LABEL, "rate": 48000, "channels": 2}
+    assert note["message"] == (
+        "TX stopped with no audio frames received from the browser — input: "
+        "CABLE Output (VB-Audio Virtual Cable) (48000 Hz, 2 ch). Choose the "
+        "audio source JTDX/WSJT-X sends to as the default recording device "
+        "in Windows, or close the other program using it."
+    )
+    assert _no_frames_lines(caplog) == [
+        "audio.tx.no_frames: label='CABLE Output (VB-Audio Virtual Cable)' "
+        "device_id=7f3a9c21 sample_rate=48000 channels=2 context_state=suspended"
+    ]
+    assert broadcaster.tx_no_frames_input() == _INPUT_FACTS
+    # The runtime endpoint's identity-free capture diagnostics are not
+    # where a device name goes.
+    assert broadcaster.capture_diagnostics() == {
+        "schemaVersion": 1,
+        "lastFailureCategory": None,
+    }
+
+
+async def test_zero_frame_transmission_without_a_report_keeps_the_plain_message(
+    local_channels, caplog
+) -> None:
+    """An older client never sends ``audio_tx_input``: the toast is the
+    unchanged MOR-4602 message with no parameters, the log line says that
+    nothing was reported, and nothing is retained for the support report."""
+    radio = _SessionLanRadio()
+    server = _CapturingServer()
+    broadcaster = AudioBroadcaster(None)
+    handler, _ws = _make_handler(
+        radio,
+        opus_to_pcm=_healthy_decoder,
+        channels=local_channels,
+        server=server,
+        broadcaster=broadcaster,
+    )
+    await _start_tx(handler)
+    await handler._handle_control({"type": "future_message", "label": "ignored"})
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _stop_tx(handler)
+
+    assert [(n["code"], n["params"]) for n in server.sent] == [
+        ("txAudioNoFrames", None),
+        ("txAudioNoFrames", None),
+    ]
+    assert server.sent[0]["message"] == (
+        "TX stopped with no audio frames received from the browser"
+    )
+    assert _no_frames_lines(caplog) == [
+        "audio.tx.no_frames: label=None device_id=None sample_rate=None "
+        "channels=None context_state=None"
+    ]
+    assert broadcaster.tx_no_frames_input() is None
+
+
+async def test_input_facts_belong_to_one_transmission(local_channels) -> None:
+    """The latest report of a transmission wins, and a new transmission
+    starts without one: the previous device is never named by its toast."""
+    radio = _SessionLanRadio()
+    server = _CapturingServer()
+    handler, _ws = _make_handler(
+        radio, opus_to_pcm=_healthy_decoder, channels=local_channels, server=server
+    )
+
+    await _start_tx(handler)
+    await handler._handle_control(_input_report(label="first"))
+    await handler._handle_control(_input_report(label="latest"))
+    await _stop_tx(handler)
+    await _start_tx(handler)  # reports nothing
+    await _stop_tx(handler)
+
+    assert [note["code"] for note in server.sent] == (
+        ["txAudioNoFramesInput"] * 2 + ["txAudioNoFrames"] * 2
+    )
+    assert server.sent[0]["params"]["label"] == "latest"
+    assert handler._tx_input_facts is None
+
+
+async def test_report_without_a_label_keeps_the_plain_toast_and_the_facts(
+    local_channels, caplog
+) -> None:
+    """A browser that names no device gets the plain toast; its other
+    facts still reach the log line and the support report."""
+    radio = _SessionLanRadio()
+    server = _CapturingServer()
+    broadcaster = AudioBroadcaster(None)
+    handler, _ws = _make_handler(
+        radio,
+        opus_to_pcm=_healthy_decoder,
+        channels=local_channels,
+        server=server,
+        broadcaster=broadcaster,
+    )
+    await _start_tx(handler)
+    await handler._handle_control(_input_report(label="", device_id=None))
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _stop_tx(handler)
+
+    assert [note["code"] for note in server.sent] == ["txAudioNoFrames"] * 2
+    assert _no_frames_lines(caplog) == [
+        "audio.tx.no_frames: label='' device_id=None sample_rate=48000 "
+        "channels=2 context_state=suspended"
+    ]
+    assert broadcaster.tx_no_frames_input() == {
+        "label": "",
+        "device_id": None,
+        "sample_rate": 48000,
+        "channels": 2,
+        "context_state": "suspended",
+    }
+
+
+async def test_report_without_rate_or_channels_fills_their_place_with_a_question_mark(
+    local_channels,
+) -> None:
+    radio = _SessionLanRadio()
+    server = _CapturingServer()
+    handler, _ws = _make_handler(
+        radio, opus_to_pcm=_healthy_decoder, channels=local_channels, server=server
+    )
+    await _start_tx(handler)
+    await handler._handle_control(_input_report(sample_rate="48000", channels=None))
+    await _stop_tx(handler)
+
+    assert server.sent[0]["code"] == "txAudioNoFramesInput"
+    assert server.sent[0]["params"] == {
+        "label": _INPUT_LABEL,
+        "rate": "?",
+        "channels": "?",
+    }
+    assert "(? Hz, ? ch)" in server.sent[0]["message"]
+
+
+async def test_unusable_report_does_not_replace_a_usable_one(local_channels) -> None:
+    radio = _SessionLanRadio()
+    server = _CapturingServer()
+    handler, _ws = _make_handler(
+        radio, opus_to_pcm=_healthy_decoder, channels=local_channels, server=server
+    )
+    await _start_tx(handler)
+    await handler._handle_control(_input_report())
+    await handler._handle_control(
+        {"type": "audio_tx_input", "label": {"nested": "not a string"}}
+    )
+    await _stop_tx(handler)
+
+    assert server.sent[0]["params"]["label"] == _INPUT_LABEL
+
+
+async def test_input_report_is_dumped_nowhere_but_the_debug_trace(
+    local_channels, caplog
+) -> None:
+    """The label reaches the INFO log once, as the structured line of the
+    transmission that failed; the generic control-message trace of a
+    browser self-report stays at DEBUG like ``audio_stats``."""
+    radio = _SessionLanRadio()
+    handler, _ws = _make_handler(
+        radio, opus_to_pcm=_healthy_decoder, channels=local_channels
+    )
+    await _start_tx(handler)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await handler._handle_control(_input_report())
+    assert _INPUT_LABEL not in caplog.text
+    assert "7f3a9c21" not in caplog.text
+
+    with caplog.at_level(logging.DEBUG, logger=_LOGGER):
+        await handler._handle_control(_input_report())
+    assert _INPUT_LABEL in caplog.text
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("label", 123),
+        ("label", None),
+        ("label", " \n\t "),
+        ("device_id", b"bytes"),
+        ("device_id", 42),
+        ("sample_rate", True),
+        ("sample_rate", 48000.0),
+        ("sample_rate", 0),
+        ("sample_rate", -1),
+        ("sample_rate", 384001),
+        ("sample_rate", "48000"),
+        ("channels", True),
+        ("channels", 0),
+        ("channels", 65),
+        ("channels", 2.5),
+        ("context_state", ["running"]),
+    ],
+)
+def test_input_report_field_that_is_not_usable_reads_as_not_reported(
+    field: str, value: Any
+) -> None:
+    report = _input_report()
+    report[field] = value
+
+    facts = parse_tx_input_facts(report)
+
+    assert facts is not None
+    assert facts[field] == ("" if field == "label" else None)  # type: ignore[literal-required]
+
+
+def test_input_report_bounds_strings_and_clears_control_characters() -> None:
+    """A label holding a newline must not forge a second log line, and an
+    oversized value must not swell the toast or the log."""
+    facts = parse_tx_input_facts(
+        _input_report(
+            label="Mic\r\naudio: TX stopped (faked) frames=9\x00",
+            device_id="x" * 500,
+            context_state="running\x1b[31m",
+        )
+    )
+
+    assert facts is not None
+    assert facts["label"] == "Mic audio: TX stopped (faked) frames=9"
+    assert facts["device_id"] == "x" * 128
+    assert facts["context_state"] == "running[31m"
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        {"type": "audio_tx_input"},
+        {"type": "audio_tx_input", "label": "", "sample_rate": None},
+        {"type": "audio_tx_input", "future_field": {"nested": 1}},
+    ],
+)
+def test_input_report_with_no_usable_fact_is_no_report(report: dict[str, Any]) -> None:
+    assert parse_tx_input_facts(report) is None
+
+
+def test_input_report_keeps_unknown_fields_out_and_keeps_unknown_states() -> None:
+    """A newer client's extra fields are ignored; a context state this
+    server has never seen is kept, not rejected."""
+    facts = parse_tx_input_facts(_input_report(context_state="running/suspended"))
+
+    assert facts is not None
+    assert facts["context_state"] == "running/suspended"
+    assert set(facts) == set(_INPUT_FACTS)
+
+
+async def test_input_toast_reaches_the_real_registered_control_queue(
+    local_channels,
+) -> None:
+    """The same seam with a report: the wire notification on the BROWSER
+    control queue carries the device as toast parameters, and the real
+    server's broadcaster — the one the support report reads — keeps them."""
+    radio = _SessionLanRadio()
+    server = WebServer(None, WebConfig(radio_model="IC-7300"))
+    queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=100)
+    server.register_control_event_queue(
+        queue, session_id=local_channels.browser.session_id
+    )
+
+    handler, _ws = _make_handler(
+        radio,
+        opus_to_pcm=_healthy_decoder,
+        channels=local_channels,
+        server=server,
+        broadcaster=server._audio_broadcaster,
+    )
+    await _start_tx(handler)
+    await handler._handle_control(_input_report())
+    await _stop_tx(handler)
+
+    frames = [queue.get_nowait() for _ in range(queue.qsize())]
+    assert [f["type"] for f in frames] == ["notification"]
+    assert frames[0] == {
+        "type": "notification",
+        "level": "error",
+        "message": (
+            "TX stopped with no audio frames received from the browser — "
+            "input: CABLE Output (VB-Audio Virtual Cable) (48000 Hz, 2 ch). "
+            "Choose the audio source JTDX/WSJT-X sends to as the default "
+            "recording device in Windows, or close the other program using it."
+        ),
+        "category": "audio",
+        "code": "txAudioNoFramesInput",
+        "params": {"label": _INPUT_LABEL, "rate": 48000, "channels": 2},
+    }
+    assert server._audio_broadcaster.tx_no_frames_input() == _INPUT_FACTS
 
 
 async def test_sustained_no_decoder_drops_send_one_operator_toast(
