@@ -6,7 +6,7 @@
   import { deriveAmberScopeProps } from '$lib/runtime/adapters/panel-adapters';
   import {
     toTxProps, toRitXitProps, toVfoOpsProps, toDspProps, toFilterProps,
-    formatPreLabel,
+    formatPreLabel, memoryChannelTag,
   } from '$lib/runtime/props/panel-props';
   import AmberFrequency from './AmberFrequency.svelte';
   import AmberAfScope from './AmberAfScope.svelte';
@@ -140,6 +140,8 @@
   let mainFreqHz = $derived(radioState?.main?.freqHz ?? 0);
   let mainMode = $derived(radioState?.main?.mode ?? '');
   let mainBand = $derived(freqToBand(mainFreqHz));
+  // MOR-5759: the main VFO's memory tag, from the one shared derivation.
+  let memoryTag = $derived(memoryChannelTag(radioState));
   // Fallback 2400 Hz matches `toFilterProps()` adapter default (codex P2 on
   // PR #916): keeps the VFO A filter badge visible with a stable width when
   // `main.filterWidth` is null (initial state or rig without filter reporting).
@@ -335,6 +337,9 @@
         <div class="vfo-badges">
           {#if mainBand}
             <span class="vfo-band-box">{mainBand}</span>
+          {/if}
+          {#if memoryTag}
+            <span class="vfo-band-box vfo-mem-box" data-memory-tag title={memoryTag.text}>{memoryTag.text}</span>
           {/if}
           <!-- MOR-2673: inline min-width derived from the profile's mode
                catalog. The App mounts this skin before the capabilities
@@ -574,6 +579,14 @@
 
   .vfo-band-box {
     background: rgba(26, 16, 0, var(--lcd-alpha-ghost));
+  }
+
+  /* MOR-5759: a long channel name ends in an ellipsis inside this cap. */
+  .vfo-mem-box {
+    max-width: 16ch;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* Compact badges for sub-VFO B row */

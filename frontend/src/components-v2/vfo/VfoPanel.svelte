@@ -39,7 +39,7 @@
    *  the slot choices; built by `VfoSurface` (semantic) or the legacy
    *  adapter, never invented here. */
   export interface VfoPanelSections {
-    tray: { band?: VfoPanelSlot; ant?: VfoPanelSlot; bw?: VfoPanelSlot };
+    tray: { band?: VfoPanelSlot; ant?: VfoPanelSlot; bw?: VfoPanelSlot; mem?: VfoPanelSlot };
     annunciators: VfoPanelAnnunciator[];
     dsp: VfoPanelDspChip[];
     under: { rit?: VfoPanelSlot; xit?: VfoPanelSlot; split?: VfoPanelSlot };
@@ -196,6 +196,10 @@
     {#if sections.tray.bw}
       <span class="tab" data-tray-tab="bw" data-lit={sections.tray.bw.lit}
         data-state={sections.tray.bw.state}>{sections.tray.bw.text}</span>
+    {/if}
+    {#if sections.tray.mem}
+      <span class="tab tab-mem" data-tray-tab="mem" data-memory-tag data-lit={sections.tray.mem.lit}
+        data-state={sections.tray.mem.state} title={sections.tray.mem.text}>{sections.tray.mem.text}</span>
     {/if}
   </div>
 
@@ -512,6 +516,20 @@
 
   .tab[data-tray-tab='band'] { width: 56px; }
   .tab[data-tray-tab='bw'] { width: 84px; }
+
+  /* MOR-5759: the memory tag is as wide as its text — the channel number
+     and the radio's own name — and a long name ends in an ellipsis inside
+     this cap instead of pushing the tray. A block box, so the ellipsis
+     applies to the text itself. */
+  .tab-mem {
+    display: inline-block;
+    width: auto;
+    max-width: 220px;
+    line-height: 18px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   .tab-ant {
     background: var(--vfo-ant-fill);

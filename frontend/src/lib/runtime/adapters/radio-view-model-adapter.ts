@@ -51,7 +51,7 @@ import { getFrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
 import {
   relativeVfoIdentityUnknown, hasFrequencyOnlySlots,
   resolveFilterModeConfig,
-  modeHasTwinPbt,
+  modeHasTwinPbt, memoryChannelTag,
 } from '$lib/runtime/props/panel-props';
 import {
   deriveIfShift, measuredPbtDisplayDomain, measuredPbtRawToHz, pbtRangeFromCaps,
@@ -2440,6 +2440,7 @@ function deriveRadioViewModel(
   }
   disabledReasons.push(...deriveCwKeyerReasons(cwKeyer, modeFilter));
 
+  const memoryTag = memoryChannelTag(state);
   return {
     topologyId: `${topology.structuralCount}/${topology.scheme}`,
     vfoScheme: topology.scheme,
@@ -2453,6 +2454,7 @@ function deriveRadioViewModel(
     disabledReasons,
     receiverIndicators,
     radioWideIndicators,
+    ...(memoryTag !== null ? { memoryTag } : {}),
     ...(txAux !== undefined ? { txAux } : {}),
     ...(meters !== undefined ? { meters } : {}),
     ...(rxAudio !== undefined ? { rxAudio } : {}),

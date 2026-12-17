@@ -769,6 +769,9 @@
       <div class="m-vfo-meta">
         <span class="m-vfo-mode">{activeVfo.mode}</span>
         <span class="m-vfo-filter">{activeVfo.filter}</span>
+        {#if activeVfo.memoryTag}
+          <span class="m-vfo-memory" data-memory-tag title={activeVfo.memoryTag.text}>{activeVfo.memoryTag.text}</span>
+        {/if}
         {#if ritXit.ritActive}
           <span class="m-vfo-rit" title="RIT offset">
             RIT {formatOffsetDisplay(ritXit.ritOffset)}
@@ -1676,6 +1679,19 @@
     display: inline-block;
     min-width: 4ch;
     box-sizing: content-box;
+  }
+
+  /* MOR-5759: the memory channel tag — the radio's own channel name keeps
+     its case (the row uppercases its chips), and a long name ends in an
+     ellipsis instead of widening the row. */
+  .m-vfo-memory {
+    color: var(--v2-text-secondary, #aaa);
+    font-size: 11px;
+    text-transform: none;
+    max-width: 38vw;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* RIT/XIT offset badge in sticky header meta row (#842). Only renders

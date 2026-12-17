@@ -1644,3 +1644,37 @@ describe('unread mode/filter sentinel is the empty string (MOR-2673)', () => {
     }
   });
 });
+
+describe('toVfoProps memory tag (MOR-5759)', () => {
+  // Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
+  const MEMORY = { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' };
+  const TAG = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
+  const mainTag = (overrides: Record<string, unknown> | null) =>
+    toVfoProps(overrides === null ? null : makeState(overrides), 'main').memoryTag ?? null;
+
+  it('carries the memory tag on the main receiver in memory mode', () => {
+    expect(mainTag(MEMORY)).toEqual(TAG);
+  });
+
+  it('never carries it on the sub receiver', () => {
+    expect(toVfoProps(makeState(MEMORY), 'sub').memoryTag).toBeUndefined();
+  });
+
+  it.each([
+    ['VFO mode', { ...MEMORY, tuningSource: 'vfo' }],
+    ['a null channel', { ...MEMORY, memoryChannel: null }],
+    ['an unknown source string', { ...MEMORY, tuningSource: 'satellite' }],
+    ['no tuning source at all', { memoryChannel: 25, memoryChannelName: 'Cape Coral' }],
+    ['no state at all', null],
+  ])('carries no tag with %s', (_label, overrides) => {
+    expect(mainTag(overrides)).toBeNull();
+  });
+
+  it.each([
+    ['a null name', null],
+    ['an empty name', ''],
+    ['a blank name', '   '],
+  ])('keeps the number and drops the name with %s', (_label, memoryChannelName) => {
+    expect(mainTag({ ...MEMORY, memoryChannelName })).toEqual({ channel: 25, name: null, text: 'MEM 25' });
+  });
+});

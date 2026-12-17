@@ -166,6 +166,33 @@ export function absoluteSlotFrequenciesObserved(
 
 /* ── VFO ─────────────────────────────────────────────────────── */
 
+/**
+ * MOR-5759: the memory-channel tag the main VFO block draws while the radio
+ * tunes a memory. `MEM` is the label radios print; the number and the name
+ * are the radio's own data and are not translated (owner, 2026-12-17).
+ */
+export interface MemoryChannelTag {
+  channel: number;
+  /** The radio's channel name, or `null` when it sent none. */
+  name: string | null;
+  /** The drawn label: `MEM 25 · Cape Coral`, or `MEM 25` without a name. */
+  text: string;
+}
+
+/**
+ * MOR-5759: one derivation of the memory tag from the top-level
+ * `tuningSource`/`memoryChannel`/`memoryChannelName` state, shared by every
+ * layout that draws the main VFO. `null` in VFO mode, for an absent or
+ * unknown `tuningSource`, and without a channel number.
+ */
+export function memoryChannelTag(state: ServerState | null): MemoryChannelTag | null {
+  if (state?.tuningSource !== 'memory') return null;
+  const channel = state.memoryChannel;
+  if (typeof channel !== 'number' || !Number.isFinite(channel)) return null;
+  const name = state.memoryChannelName?.trim() || null;
+  return { channel, name, text: name ? `MEM ${channel} · ${name}` : `MEM ${channel}` };
+}
+
 export interface VfoStateProps {
   receiver: 'main' | 'sub';
   freq: number;
@@ -175,6 +202,9 @@ export interface VfoStateProps {
   isActive: boolean;
   badges: Record<string, boolean | string>;
   rit?: { active: boolean; offset: number };
+  /** MOR-5759: present on the MAIN receiver only while the radio tunes a
+   *  memory; absent in VFO mode and on the sub receiver. */
+  memoryTag?: MemoryChannelTag | null;
 }
 
 export function toVfoProps(
@@ -251,6 +281,10 @@ export function toVfoProps(
   const fil = rx.filter;
   const filterLabel = fil == null ? '' : (filters[fil - 1] ?? `FIL${fil}`);
 
+  // MOR-5759: absent (not `null`) in VFO mode and on the sub receiver, so a
+  // radio that never reports the fields projects exactly as before.
+  const memoryTag = receiver === 'main' ? memoryChannelTag(state) : null;
+
   return {
     receiver,
     freq: rx.freqHz ?? Number.NaN,
@@ -262,6 +296,7 @@ export function toVfoProps(
     rit: state.ritOn
       ? { active: true, offset: state.ritFreq ?? 0 }
       : undefined,
+    ...(memoryTag !== null ? { memoryTag } : {}),
   };
 }
 

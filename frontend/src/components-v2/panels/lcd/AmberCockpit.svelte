@@ -9,7 +9,7 @@
   } from '$lib/runtime/adapters/panel-adapters';
   import {
     toTxProps, toRitXitProps, toVfoOpsProps, toMeterProps,
-    toDspProps, toFilterProps, formatPreLabel,
+    toDspProps, toFilterProps, formatPreLabel, memoryChannelTag,
   } from '$lib/runtime/props/panel-props';
   import AmberFrequency from './AmberFrequency.svelte';
   import { activeTuneReceiver } from '../../wiring/dual-receiver-strips';
@@ -407,6 +407,8 @@
   let mainMode = $derived(radioState?.main?.mode ?? '');
   let mainFilter = $derived(radioState?.main?.filter ?? '');
   let mainBand = $derived(freqToBand(mainFreqHz));
+  // MOR-5759: the main VFO's memory tag, from the one shared derivation.
+  let memoryTag = $derived(memoryChannelTag(radioState));
   let mainSMeter = $derived(finiteValue(radioState?.main?.sMeter));
 
   let subVfoFreqHz = $derived(radioState?.sub?.freqHz ?? 0);
@@ -499,6 +501,9 @@
           {/if}
           {#if mainBand}
             <span class="vfo-band-box">{mainBand}</span>
+          {/if}
+          {#if memoryTag}
+            <span class="vfo-band-box vfo-mem-box" data-memory-tag title={memoryTag.text}>{memoryTag.text}</span>
           {/if}
         </div>
       </div>
@@ -786,6 +791,14 @@
     border-radius: 4px;
     padding: 2px 8px;
     background: rgba(26, 16, 0, var(--lcd-alpha-ghost));
+  }
+
+  /* MOR-5759: a long channel name ends in an ellipsis inside this cap. */
+  .vfo-mem-box {
+    max-width: 18ch;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .vfo-mode-box {

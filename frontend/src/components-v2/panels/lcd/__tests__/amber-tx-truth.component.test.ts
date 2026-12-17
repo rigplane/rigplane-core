@@ -155,6 +155,29 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+describe('Amber LCD main VFO shows the memory channel (MOR-5759)', () => {
+  // Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
+  const MEMORY = { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' };
+  const tags = (root: HTMLElement) => Array.from(root.querySelectorAll('[data-memory-tag]'));
+
+  it.each(FACES)('shows the number and the name on VFO A in memory mode (%s)', (face) => {
+    const root = mountFace(face, radioState(MEMORY));
+    expect(tags(root)).toHaveLength(1);
+    expect(tags(root)[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
+  });
+
+  it.each(FACES)('shows only the number when the radio sent no name (%s)', (face) => {
+    const root = mountFace(face, radioState({ ...MEMORY, memoryChannelName: null }));
+    expect(tags(root)[0].textContent?.trim()).toBe('MEM 25');
+  });
+
+  it.each(FACES)('draws no tag in VFO mode (%s)', (face) => {
+    const root = mountFace(face, radioState({ tuningSource: 'vfo', memoryChannel: null, memoryChannelName: null }));
+    expect(tags(root)).toHaveLength(0);
+    expect(lcdRoot(root).textContent).not.toContain('MEM');
+  });
+});
+
 describe('Amber LCD TX truth follows the managed TX snapshot, not state.ptt (MOR-2855, R9)', () => {
   it.each(FACES)('stale ptt echo with an idle managed snapshot shows no TX look (%s)', (face) => {
     // Managed snapshot idle: radioTx unknown, txRisk none.

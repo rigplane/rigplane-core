@@ -18,6 +18,7 @@
 import type { VfoScheme } from '$lib/types/capabilities';
 import type { FieldStatusPublic } from '$lib/types/state';
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
+import type { MemoryChannelTag } from '$lib/runtime/props/panel-props';
 import type { FrequencyPermit, TxPermit } from '$lib/utils/tx-permit';
 import type { MeterSourceIdentity as PrimitiveMeterSourceIdentity } from '../primitives/meters/meter-ballistics.svelte';
 import { invalid, record, exactKeys, str } from './validator-primitives';
@@ -1465,6 +1466,11 @@ export interface RadioViewModel {
    *  capability and no audio-FFT scope source — see
    *  `radio-view-model-adapter.ts`'s `deriveScopeDisplay`. */
   readonly scopeDisplay?: ScopeDisplayViewModel;
+  /** MOR-5759: present only while the radio tunes a memory channel
+   *  (`tuningSource === 'memory'` with a channel number) — a radio-wide
+   *  fact the MAIN receiver's active slot draws. Absent ⇒ VFO mode, or a
+   *  radio that never reports the fields. */
+  readonly memoryTag?: MemoryChannelTag;
 }
 
 const RECEIVER_IDS: readonly ReceiverId[] = ['MAIN', 'SUB'];
@@ -1944,6 +1950,18 @@ function validateDualActionBlock(value: unknown, path: string): DualActionBlockV
     sub: validateAvailability(v.sub, `${path}.sub`),
     equalize: validateAvailability(v.equalize, `${path}.equalize`),
     swap: validateAvailability(v.swap, `${path}.swap`),
+  };
+}
+
+/** MOR-5759: the memory tag — a channel number, the radio's name or `null`,
+ *  and the label drawn from them. */
+function validateMemoryChannelTag(value: unknown, path: string): MemoryChannelTag {
+  const v = record(value, path);
+  exactKeys(v, ['channel', 'name', 'text'], path);
+  return {
+    channel: num(v.channel, `${path}.channel`),
+    name: nullableString(v.name, `${path}.name`),
+    text: str(v.text, `${path}.text`),
   };
 }
 
@@ -2539,6 +2557,7 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
     'txTarget', 'txPermit', 'scope', 'disabledReasons', 'txAux', 'meters', 'rxAudio', 'modeFilter',
     'filterPassband', 'dsp', 'rfFrontEnd', 'band', 'repeater', 'ritXit', 'antenna', 'scan', 'cwKeyer',
     'scopeControls', 'scopeDisplay', 'receiverIndicators', 'radioWideIndicators',
+    'memoryTag',
   ], '$');
   if (!Array.isArray(v.vfos)) invalid('$.vfos', 'an array');
   if (!Array.isArray(v.disabledReasons)) invalid('$.disabledReasons', 'an array');
@@ -2616,6 +2635,7 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
   const radioWideIndicators = optionalGroup(
     v.radioWideIndicators, '$.radioWideIndicators', validateRadioWideIndicators,
   );
+  const memoryTag = optionalGroup(v.memoryTag, '$.memoryTag', validateMemoryChannelTag);
   let receiverIndicators: readonly ReceiverIndicatorViewModel[] | undefined;
   if (v.receiverIndicators !== undefined) {
     if (!Array.isArray(v.receiverIndicators)) invalid('$.receiverIndicators', 'an array');
@@ -2645,6 +2665,7 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
     disabledReasons,
     ...(receiverIndicators !== undefined ? { receiverIndicators } : {}),
     ...(radioWideIndicators !== undefined ? { radioWideIndicators } : {}),
+    ...(memoryTag !== undefined ? { memoryTag } : {}),
     ...(txAux !== undefined ? { txAux } : {}),
     ...(meters !== undefined ? { meters } : {}),
     ...(rxAudio !== undefined ? { rxAudio } : {}),

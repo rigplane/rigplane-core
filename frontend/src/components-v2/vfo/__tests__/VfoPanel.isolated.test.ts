@@ -9,6 +9,43 @@ import { formatRitOffset } from '../vfo-utils';
 // formatRitOffset
 // ---------------------------------------------------------------------------
 
+describe('memory tag in the tray (MOR-5759)', () => {
+  // Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
+  const memoryTag = { key: 'mem', text: 'MEM 25 · Cape Coral', lit: true, state: 'known' };
+  const withTag = (text = memoryTag.text): ComponentProps<typeof VfoPanel> => ({
+    ...baseProps,
+    sections: { ...bandSections, tray: { ...bandSections.tray, mem: { ...memoryTag, text } } },
+  });
+
+  it('draws the tag as a tray tab with the channel number and the name', () => {
+    const tab = mountPanel(withTag()).querySelector('[data-tray-tab="mem"]');
+    expect(tab?.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    expect(tab?.hasAttribute('data-memory-tag')).toBe(true);
+  });
+
+  it('shows the number alone when the radio sent no name', () => {
+    expect(mountPanel(withTag('MEM 25')).querySelector('[data-tray-tab="mem"]')?.textContent?.trim())
+      .toBe('MEM 25');
+  });
+
+  it('renders no tag element and adds nothing to the tray in VFO mode', () => {
+    const tray = mountPanel(baseProps).querySelector('[data-vfo-row="tray"]');
+    expect(tray?.querySelector('[data-tray-tab="mem"]')).toBeNull();
+    expect(tray?.children.length).toBe(1);
+  });
+
+  it('renders the name as text, never as markup', () => {
+    const tab = mountPanel(withTag('MEM 25 · <b>Cape Coral</b>')).querySelector('[data-tray-tab="mem"]');
+    expect(tab?.querySelector('b')).toBeNull();
+    expect(tab?.textContent?.trim()).toBe('MEM 25 · <b>Cape Coral</b>');
+  });
+
+  it('caps a long name with a CSS ellipsis', () => {
+    const css = readFileSync('src/components-v2/vfo/VfoPanel.svelte', 'utf8');
+    expect(css).toMatch(/\.tab-mem\s*\{[^}]*text-overflow:\s*ellipsis/);
+  });
+});
+
 describe('formatRitOffset', () => {
   it('positive offset shows + sign in Hz', () => {
     expect(formatRitOffset(120)).toBe('+120');

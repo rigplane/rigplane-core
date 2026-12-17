@@ -2450,3 +2450,46 @@ describe('MobileRadioLayout TX settings sheet carries the mic processing switch 
     expect(getTxMicProcessing()).toBe('raw');
   });
 });
+
+describe('mobile header memory tag (MOR-5759)', () => {
+  // Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
+  const TAG = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
+  const vfo = (receiver: 'main' | 'sub', memoryTag: typeof TAG | null): VfoStateProps => ({
+    receiver, freq: 14074000, mode: 'USB', filter: 'FIL1', sValue: 3,
+    isActive: receiver === 'main', badges: {}, memoryTag,
+  });
+  let defaultVfo: VfoStateProps;
+
+  beforeEach(() => {
+    defaultVfo = toVfoProps(null, 'main');
+  });
+
+  afterEach(() => {
+    vi.mocked(toVfoProps).mockImplementation(() => defaultVfo);
+    (radio as unknown as { current: { active?: 'MAIN' | 'SUB' } | null }).current = null;
+  });
+
+  it('shows the tag in the main VFO meta row in memory mode', () => {
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? TAG : null));
+    const tag = mountMobile().querySelector('[data-memory-tag]');
+    expect(tag?.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    expect(tag?.closest('.m-vfo-meta')).not.toBeNull();
+  });
+
+  it('shows only the number when the radio sent no name', () => {
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) =>
+      vfo(receiver, receiver === 'main' ? { ...TAG, name: null, text: 'MEM 25' } : null));
+    expect(mountMobile().querySelector('[data-memory-tag]')?.textContent?.trim()).toBe('MEM 25');
+  });
+
+  it('renders no tag element in VFO mode', () => {
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, null));
+    expect(mountMobile().querySelector('[data-memory-tag]')).toBeNull();
+  });
+
+  it('renders none while the sub receiver is the one on screen', () => {
+    (radio as unknown as { current: { active?: 'MAIN' | 'SUB' } | null }).current = { active: 'SUB' };
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? TAG : null));
+    expect(mountMobile().querySelector('[data-memory-tag]')).toBeNull();
+  });
+});

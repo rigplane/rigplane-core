@@ -694,6 +694,13 @@
         state: reading.status,
       };
     }
+    // MOR-5759: the memory channel is a radio-wide fact; only MAIN's active
+    // slot panel draws it — the sub receiver and the inactive slot of an A/B
+    // pair show nothing.
+    const memoryTag = receiver === 'MAIN' && vfo?.isActiveSlot ? viewModel.memoryTag : undefined;
+    if (memoryTag) {
+      sections.tray.mem = { key: 'mem', text: memoryTag.text, lit: true, state: 'known' };
+    }
     if (indicator?.bandwidthHz.availability.structural) {
       // MOR-4711: the receiver's `filterWidth` leaf describes its ACTIVE
       // slot. A panel drawing another slot of the same receiver must not
