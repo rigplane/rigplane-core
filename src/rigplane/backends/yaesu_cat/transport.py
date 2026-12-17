@@ -42,7 +42,11 @@ from typing import Any
 
 from ...core._optional_deps import _require_pyserial_asyncio
 from ...core.priority_exchange import ExchangeTier, PriorityExchangeGate
-from ...core.reconnect_attempts import ReconnectAttempt, ReconnectAttemptLog
+from ...core.reconnect_attempts import (
+    ReconnectAttempt,
+    ReconnectAttemptListener,
+    ReconnectAttemptLog,
+)
 from ...core.serial_health import SerialLinkHealth, serial_poll_timeouts_count
 from ...core.serial_open import (
     SerialOpenOsError,
@@ -289,6 +293,12 @@ class YaesuCatTransport:
     def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
         """Every open after this port's first successful one (MOR-5664)."""
         return self._reconnect_attempts.attempts
+
+    def on_reconnect_attempt(
+        self, listener: ReconnectAttemptListener
+    ) -> Callable[[], None]:
+        """Told of each record of :meth:`reconnect_attempts` as it is kept."""
+        return self._reconnect_attempts.subscribe(listener)
 
     # ── Connection lifecycle ──────────────────────────────────────────
 

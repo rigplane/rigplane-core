@@ -24,6 +24,7 @@ from ..audio.lan_stream import SYNTHETIC_RX_IDENT
 from ..core.radio_protocol import RadioIdentity, RadioIdentityStatus
 from ..core.reconnect_attempts import (
     ReconnectAttempt,
+    ReconnectAttemptListener,
     ReconnectAttemptsCapable,
 )
 from ..core.serial_health import SerialLinkHealth
@@ -524,6 +525,13 @@ class _IcomSerialRadioBase(CoreRadio):
         """What each reopen of the serial CI-V port observed (MOR-5664)."""
         log = self._serial_reopen_log
         return log.reconnect_attempts() if log is not None else ()
+
+    def on_reconnect_attempt(
+        self, listener: ReconnectAttemptListener
+    ) -> Callable[[], None]:
+        """Told of each record of :meth:`reconnect_attempts` as it is kept."""
+        log = self._serial_reopen_log
+        return log.on_reconnect_attempt(listener) if log is not None else (lambda: None)
 
     def _count_serial_link_episode(self) -> None:
         """Count one link-loss episode (a CONNECTED -> RECONNECTING edge).

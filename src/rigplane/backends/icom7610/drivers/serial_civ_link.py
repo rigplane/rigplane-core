@@ -11,7 +11,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from ....core.exceptions import CommandError
-from ....core.reconnect_attempts import ReconnectAttempt, ReconnectAttemptLog
+from ....core.reconnect_attempts import (
+    ReconnectAttempt,
+    ReconnectAttemptListener,
+    ReconnectAttemptLog,
+)
 from ....core.serial_health import SerialLinkHealth, SerialResponse
 from ....core.serial_open import open_serial_port
 
@@ -236,6 +240,12 @@ class SerialCivLink:
     def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
         """Every open after this port's first successful one (MOR-5664)."""
         return self._reconnect_attempts.attempts
+
+    def on_reconnect_attempt(
+        self, listener: ReconnectAttemptListener
+    ) -> Callable[[], None]:
+        """Told of each record of :meth:`reconnect_attempts` as it is kept."""
+        return self._reconnect_attempts.subscribe(listener)
 
     def set_device(self, device: str) -> None:
         """Rebind this link to a different device node path (MOR-1453).

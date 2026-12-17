@@ -13,10 +13,11 @@ discovery or probe open has no link and records nothing either.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from collections import deque
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -25,6 +26,7 @@ from .serial_open import SerialOpenOsError, serial_open_details
 __all__ = [
     "MAX_RECONNECT_ATTEMPTS",
     "ReconnectAttempt",
+    "ReconnectAttemptListener",
     "ReconnectAttemptLog",
     "ReconnectAttemptsCapable",
 ]
@@ -55,11 +57,16 @@ class ReconnectAttempt:
     os_error: SerialOpenOsError | None = None
 
 
+#: Told of one record as soon as it is kept (MOR-5847).
+ReconnectAttemptListener = Callable[[ReconnectAttempt], None]
+
+
 class ReconnectAttemptLog:
     """Bounded history of a link's reopens, written where the port is opened."""
 
     def __init__(self, *, limit: int = MAX_RECONNECT_ATTEMPTS) -> None:
         self._attempts: deque[ReconnectAttempt] = deque(maxlen=limit)
+        self._listeners: list[ReconnectAttemptListener] = []
         self._total = 0
         self._ever_opened = False
 
@@ -67,6 +74,21 @@ class ReconnectAttemptLog:
     def attempts(self) -> tuple[ReconnectAttempt, ...]:
         """The retained records, oldest first."""
         return tuple(self._attempts)
+
+    def subscribe(self, listener: ReconnectAttemptListener) -> Callable[[], None]:
+        """Have *listener* told of every record from now on.
+
+        The returned callable removes it. A listener runs on the loop that
+        recorded the attempt, right after the record is kept. It only
+        observes: what it raises is logged and cannot fail the open.
+        """
+        self._listeners.append(listener)
+
+        def unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._listeners.remove(listener)
+
+        return unsubscribe
 
     async def open(
         self, device: str, port_open: Awaitable[tuple[Any, Any]]
@@ -114,6 +136,14 @@ class ReconnectAttemptLog:
                 else ""
             ),
         )
+        for notify in tuple(self._listeners):
+            try:
+                notify(attempt)
+            except Exception:
+                logger.exception(
+                    "serial link: a reopen-attempt listener failed on attempt %d",
+                    attempt.attempt,
+                )
 
 
 @runtime_checkable
@@ -129,4 +159,11 @@ class ReconnectAttemptsCapable(Protocol):
     def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
         """The retained reopen records, oldest first; empty before the
         link's first reopen."""
+        ...
+
+    def on_reconnect_attempt(
+        self, listener: ReconnectAttemptListener
+    ) -> Callable[[], None]:
+        """Have *listener* told of every record as it is kept; the returned
+        callable removes it."""
         ...

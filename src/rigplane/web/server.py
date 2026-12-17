@@ -253,6 +253,7 @@ from .tx_safety_view import build_tx_safety_payload  # noqa: TID251
 from .protocol import ScopeSourceCapabilities, encode_scope_frame_v2  # noqa: TID251
 from ..ws import WS_KEEPALIVE_INTERVAL, WebSocketConnection  # noqa: TID251
 from ..core.reconnect_attempts import (  # noqa: TID251
+    ReconnectAttempt,
     ReconnectAttemptsCapable,
 )
 from ..radio_protocol import (
@@ -363,6 +364,25 @@ LIVENESS_DELIVERY_INTERVAL_S = 1.0
 # After any command lifecycle event, liveness-only changes go out unthrottled
 # for this long so a same-value post-write read-back confirms the command at once.
 COMMAND_FOLLOWUP_WINDOW_S = 3.0
+# MOR-5847: the least gap between two state broadcasts to control clients.
+# A change inside the gap is held back for the rest of it, on the loop's own
+# clock — the one ``asyncio.sleep`` waits on — so the held-back push never
+# measures its window on a clock its wait did not move.
+STATE_BROADCAST_MIN_INTERVAL_S = 0.05
+
+
+def _loop_time() -> float:
+    """The clock every state-delivery window is measured on (MOR-5847).
+
+    The running loop's, which is what ``asyncio.sleep`` waits on. With no
+    running loop nothing waits and the wall clock stands in.
+    """
+    try:
+        return asyncio.get_running_loop().time()
+    except RuntimeError:
+        return time.monotonic()
+
+
 # SDR scope tick cadence (MOR-3157): within the issue's 50-100 ms
 # window, faster than the 150 ms retune debounce.
 _SDR_TICK_INTERVAL_S = 0.075
@@ -1603,6 +1623,14 @@ class WebServer:
         # MOR-5664: the newest reopen attempt number already carried by a
         # revision; a new one bumps the revision without touching the age.
         self._health_attempt_seen = 0
+        # MOR-5847: a recorded reopen pushes the state itself, whichever
+        # backend recorded it; no poller tick is waited for. A radio without
+        # a reopen record (LAN, rigctld, a test double) offers nothing.
+        self._unsubscribe_reconnect_attempts: Callable[[], None] | None = (
+            radio.on_reconnect_attempt(self._on_reconnect_attempt)
+            if isinstance(radio, ReconnectAttemptsCapable)
+            else None
+        )
         self._health_since_monotonic: float = time.monotonic()
         # MOR-2841: set once the startup gate released for a completely
         # silent link; ``_build_radio_health`` combines it with the gate's
@@ -2463,25 +2491,32 @@ class WebServer:
         if self._stopping:
             return
         self._update_iq_radio_state()
-        now = time.monotonic()
-        if not force and now - self._last_state_broadcast < 0.05:
+        now = _loop_time()
+        pending = self._pending_state_broadcast_task
+        me: asyncio.Task[Any] | None = None
+        if not force and now - self._last_state_broadcast < STATE_BROADCAST_MIN_INTERVAL_S:
             try:
-                asyncio.get_running_loop()
+                me = asyncio.current_task()
             except RuntimeError:
                 return
-            if (
-                self._pending_state_broadcast_task is None
-                or self._pending_state_broadcast_task.done()
-            ):
-                delay = max(0.0, 0.05 - (now - self._last_state_broadcast))
-                self._pending_state_broadcast_task = self._spawn(
-                    self._delayed_state_broadcast(delay)
-                )
-            return
+            # MOR-5847: the held-back push itself has done its waiting; woken
+            # a rounding error short of its window it sends all the same (it
+            # used to find itself still pending, re-arm nothing and end with
+            # nothing sent).
+            if pending is not me:
+                if pending is None or pending.done():
+                    delay = max(
+                        0.0,
+                        STATE_BROADCAST_MIN_INTERVAL_S - (now - self._last_state_broadcast),
+                    )
+                    self._pending_state_broadcast_task = self._spawn(
+                        self._delayed_state_broadcast(delay)
+                    )
+                return
         self._last_state_broadcast = now
-        if self._pending_state_broadcast_task is not None:
-            self._pending_state_broadcast_task.cancel()
-            self._pending_state_broadcast_task = None
+        if pending is not None and pending is not me:
+            pending.cancel()
+        self._pending_state_broadcast_task = None
 
         try:
             snapshot = self._snapshot_for_delivery()
@@ -2566,7 +2601,7 @@ class WebServer:
             self._public_state_delivery_key(
                 snapshot, health_revision=int(body.get("healthRevision", 0))
             ),
-            time.monotonic(),
+            _loop_time(),
         )
         self._fanout_state_update(peers, encoded, body)
         baseline = self._derive_full_state_update(encoded, body)
@@ -3255,6 +3290,10 @@ class WebServer:
             for record in radio.reconnect_attempts()
         ]
 
+    def _on_reconnect_attempt(self, _attempt: ReconnectAttempt) -> None:
+        """A reopen was recorded: the state that carries it goes out now."""
+        self._broadcast_state_update()
+
     def broadcast_notification(
         self,
         level: str,
@@ -3369,7 +3408,7 @@ class WebServer:
         would leak a hand-maintained "currently acknowledged" set forever.
         Recomputing from history has no such failure mode: nothing to leak.
         """
-        self._liveness_unthrottled_until = time.monotonic() + COMMAND_FOLLOWUP_WINDOW_S
+        self._liveness_unthrottled_until = _loop_time() + COMMAND_FOLLOWUP_WINDOW_S
         if not self._send_lifecycle(event, check=True):
             return
         if event.state not in ("failed", "timed_out"):
@@ -4315,6 +4354,10 @@ class WebServer:
         unsubscribe = self._managed_tx_change_unsubscribe
         self._managed_tx_change_unsubscribe = None
         self._managed_tx_hint_authority = None
+        if unsubscribe is not None:
+            unsubscribe()
+        unsubscribe = self._unsubscribe_reconnect_attempts
+        self._unsubscribe_reconnect_attempts = None
         if unsubscribe is not None:
             unsubscribe()
         self._unsubscribe_provider_generation()

@@ -15,6 +15,7 @@ from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.yaesu_cat import transport as cat_transport
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.core._bounded_queue import BoundedQueue
 from rigplane.core.reconnect_attempts import (
     MAX_RECONNECT_ATTEMPTS,
     ReconnectAttempt,
@@ -23,6 +24,7 @@ from rigplane.core.reconnect_attempts import (
 )
 from rigplane.core.serial_open import SerialOpenOsError
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
+from rigplane.web import server as server_module
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import (
     ReconnectAttemptPublic,
@@ -40,6 +42,9 @@ _NOT_FOUND_OS_ERROR = SerialOpenOsError("posix", errno.ENOENT, "ENOENT")
 #: back off to 10 s (CAT poll loops) and 5 s (web radio poller), so this is a
 #: bound for a stuck run, never the expected wait.
 _VIRTUAL_BUDGET_S = 60.0
+#: Real seconds a frame released on the loopback may take to reach the socket.
+#: It is read within a few loop turns; a longer wait means no push came.
+_FRAME_ARRIVAL_S = 1.0
 
 
 def _not_found() -> FileNotFoundError:
@@ -127,6 +132,35 @@ async def test_each_recorded_attempt_writes_one_log_line(
         f"serial link: reopen attempt 1 on {_DEVICE}: open=serial_not_found "
         "os_error=posix/2/ENOENT"
     ) in messages[0]
+
+
+async def test_kept_records_reach_listeners_and_a_failing_one_cannot_fail_the_open(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A listener observes: what it raises is logged, and the open it reports
+    is the open that happened."""
+    log = ReconnectAttemptLog()
+    told: list[ReconnectAttempt] = []
+
+    def failing(_record: ReconnectAttempt) -> None:
+        raise RuntimeError("listener broke")
+
+    unsubscribe = log.subscribe(told.append)
+    log.subscribe(failing)
+    await log.open(_DEVICE, _opens())  # the first open is a connect, not an attempt
+    with (
+        caplog.at_level(logging.ERROR, logger="rigplane.core.reconnect_attempts"),
+        pytest.raises(FileNotFoundError),
+    ):
+        await log.open(_DEVICE, _raises(_not_found()))
+    assert "reopen-attempt listener failed on attempt 1" in caplog.text
+    unsubscribe()
+    assert await log.open(_DEVICE, _opens()) == ("reader", "writer")
+    assert [record.attempt for record in told] == [1]
+    assert [record.open_result for record in log.attempts] == [
+        "serial_not_found",
+        "opened",
+    ]
 
 
 # ------------------------------------------------- the two production links
@@ -258,13 +292,22 @@ async def _socket_health_with_attempts(
     clock: VirtualClock,
     sink: list[dict[str, Any]],
     radio: ReconnectAttemptsCapable,
+    count: int,
 ) -> dict[str, Any]:
-    """The control socket's newest ``radioHealth`` once it carries the whole log.
+    """The control socket's newest ``radioHealth`` once it carries attempt ``count``.
 
-    A push waits for the server's deferred broadcast (a timer) and is then
-    delivered by real I/O, so the clock advances a timer at a time and the
-    frame is read with the clock held. A push built before the newest attempt
-    is not waited for: the next one carries everything on record.
+    Three steps, so the frame is built after attempt ``count`` and read
+    before any later retry:
+
+    (a) the clock advances one timer at a time and stops at the retry that
+        recorded attempt ``count``: virtual time only, nothing real happened;
+    (b) the clock moves by the server's broadcast gap. A push the server
+        held back is a loop timer inside that gap, so it fires there and is
+        built from exactly the log on record. No retry delay fits in the
+        gap, so no later attempt exists (asserted);
+    (c) the frame is real I/O: it is awaited with the clock held, so the log
+        does not grow while the frame is on its way and what the socket
+        carries is the whole log.
     """
 
     def caught_up() -> dict[str, Any] | None:
@@ -275,8 +318,19 @@ async def _socket_health_with_attempts(
         carried = len(health.get("reconnectAttempts", ()))
         return health if 0 < carried and carried >= recorded else None
 
-    return await clock.elapse_until(
-        caught_up, limit=_VIRTUAL_BUDGET_S, description="the control socket's attempts"
+    await clock.elapse_until(
+        lambda: len(radio.reconnect_attempts()) >= count,
+        limit=_VIRTUAL_BUDGET_S,
+        description=f"reopen attempt {count}",
+    )
+    gap = server_module.STATE_BROADCAST_MIN_INTERVAL_S
+    await clock.elapse(gap)
+    assert len(radio.reconnect_attempts()) == count, (
+        f"a retry ran inside the {gap}s broadcast gap: it must stay shorter "
+        "than the shortest retry delay"
+    )
+    return await await_until(
+        caught_up, timeout=_FRAME_ARRIVAL_S, interval=0.001, description="attempts on the socket"
     )
 
 
@@ -338,6 +392,128 @@ def _assert_opens_of_the_missing_port(rows: list[dict[str, Any]]) -> None:
         }
 
 
+def _serial_radio(
+    personality: str, cable: _NotFoundCable, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Ic7300SerialRadio | YaesuCatRadio, Any]:
+    """A production serial radio of either family, and the link that opens
+    its port (the CI-V link itself; the CAT radio's own transport)."""
+    if personality == "icom":
+        link = _civ_link(cable)
+        return (
+            Ic7300SerialRadio(
+                device=_DEVICE,
+                civ_link=link,
+                audio_driver=_FakeUsbAudioDriver(),
+                _enumerate_serial_ports_fn=lambda: [],
+            ),
+            link,
+        )
+    monkeypatch.setattr(cat_transport, "open_serial_port", cable.open)
+    radio = YaesuCatRadio(
+        device=_DEVICE, profile="ftx1", audio_driver=FakeAudioDriver()
+    )
+    return radio, radio._transport
+
+
+async def _failed_reopen(
+    clock: VirtualClock, personality: str, cable: _NotFoundCable, link: Any
+) -> None:
+    """Open the port once, remove the cable, let the next open fail."""
+    cat = personality == "yaesu"
+    await _finish(clock, link.connect())
+    cable.present = False
+    await _finish(clock, link.close() if cat else link.disconnect())
+    with pytest.raises(cat_transport.CatTransportError if cat else FileNotFoundError):
+        await _finish(clock, link.connect())
+
+
+def _drain(queue: BoundedQueue[dict[str, Any]]) -> list[dict[str, Any]]:
+    events = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+    return events
+
+
+@virtual_clock
+@pytest.mark.parametrize("personality", ["icom", "yaesu"])
+async def test_a_recorded_attempt_reaches_control_clients_with_no_poller_tick(
+    clock: VirtualClock, personality: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record alone puts the state update in a control client's queue.
+
+    The server is never started, so no poller exists: whichever family's
+    link records the reopen, the server is told and pushes the state that
+    carries it (MOR-5847). The record lands after the broadcast gap, so the
+    push goes out at once: no server task ever ran.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    cable = _NotFoundCable(personality)
+    radio, link = _serial_radio(personality, cable, monkeypatch)
+    server = WebServer(
+        radio,
+        WebConfig(host="127.0.0.1", port=0, discovery=False, read_only=True),
+    )
+    queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=64)
+    server.register_control_event_queue(queue)
+    try:
+        await _finish(clock, link.connect())
+        await clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+        await _failed_reopen(clock, personality, cable, link)
+        events = _drain(queue)
+        assert len(events) == 1, events
+        health = _socket_health(events)
+        assert health is not None
+        _assert_opens_of_the_missing_port(health["reconnectAttempts"])
+        assert not server._bg_tasks
+    finally:
+        await _finish(clock, link.close() if personality == "yaesu" else link.disconnect())
+
+
+@virtual_clock
+@pytest.mark.parametrize("personality", ["icom", "yaesu"])
+async def test_a_held_back_push_that_wakes_inside_its_gap_is_still_delivered(
+    clock: VirtualClock, personality: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The broadcast throttle never loses the push it held back.
+
+    The record lands inside the gap, so the server holds the push back for
+    the rest of it. Woken a rounding error short of that — a loop may take a
+    timer as due inside its clock resolution — the push used to find itself
+    still pending, re-arm nothing and end with nothing sent. The clock is
+    virtual: no real sleep is involved.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    cable = _NotFoundCable(personality)
+    radio, link = _serial_radio(personality, cable, monkeypatch)
+    server = WebServer(
+        radio,
+        WebConfig(host="127.0.0.1", port=0, discovery=False, read_only=True),
+    )
+    queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=64)
+    server.register_control_event_queue(queue)
+    try:
+        await _finish(clock, link.connect())
+        # A registered queue gets its baseline from its own WebSocket handler,
+        # so the queue is still empty here.
+        server._last_state_broadcast = clock.now  # noqa: SLF001  the record lands inside the gap
+        await _failed_reopen(clock, personality, cable, link)
+        assert _drain(queue) == []  # held back
+        held = server._pending_state_broadcast_task  # noqa: SLF001
+        assert held is not None and not held.done()
+        # The loop wakes the held-back push one nanosecond short of its gap.
+        server._last_state_broadcast += 1e-9  # noqa: SLF001
+        await clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+        events = _drain(queue)
+        assert len(events) == 1, events
+        health = _socket_health(events)
+        assert health is not None
+        assert [row["attempt"] for row in health["reconnectAttempts"]] == [1]
+        await clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+        assert _drain(queue) == []  # and nothing is sent twice
+    finally:
+        await _finish(clock, link.close() if personality == "yaesu" else link.disconnect())
+
+
 @virtual_clock
 @pytest.mark.usefixtures("isolated_eibi_cache")
 @pytest.mark.parametrize("personality", ["icom", "yaesu"])
@@ -351,25 +527,14 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
     the age of the unchanged verdict, the successful reopen is exactly the
     next attempt, and every response validates against the public schema.
 
-    The clock moves only between retries, one timer at a time, and is held
-    while a request or a push is on its way, so the state a read returns is
-    the log as it stood at the retry that produced it.
+    The clock moves only between retries, one timer at a time, and across
+    the server's broadcast gap, and is held while a request or a push is on
+    its way, so the state a read returns is the log as it stood at the
+    retry that produced it.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     cable = _NotFoundCable(personality)
-    if personality == "icom":
-        link = _civ_link(cable)
-        radio: Ic7300SerialRadio | YaesuCatRadio = Ic7300SerialRadio(
-            device=_DEVICE,
-            civ_link=link,
-            audio_driver=_FakeUsbAudioDriver(),
-            _enumerate_serial_ports_fn=lambda: [],
-        )
-    else:
-        monkeypatch.setattr(cat_transport, "open_serial_port", cable.open)
-        radio = YaesuCatRadio(
-            device=_DEVICE, profile="ftx1", audio_driver=FakeAudioDriver()
-        )
+    radio, _link = _serial_radio(personality, cable, monkeypatch)
     assert isinstance(radio, ReconnectAttemptsCapable)
     assert radio.reconnect_attempts() == ()
 
@@ -404,7 +569,9 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         ServerStatePublic.model_validate(first)
 
         # The connected control socket carried the same attempts.
-        socket_first = await _socket_health_with_attempts(clock, sink, radio)
+        socket_first = await _socket_health_with_attempts(
+            clock, sink, radio, count=len(first_health["reconnectAttempts"])
+        )
         served_again = (await _api_state(server))["radioHealth"]
         assert socket_first["reconnectAttempts"] == served_again["reconnectAttempts"]
 
@@ -502,7 +669,8 @@ def test_radios_without_a_serial_link_report_no_attempts() -> None:
     serial = SimpleNamespace(
         reconnect_attempts=lambda: (
             ReconnectAttempt(3, 4000, "/dev/ttyUSB0", "serial_busy"),
-        )
+        ),
+        on_reconnect_attempt=ReconnectAttemptLog().subscribe,
     )
     assert read(SimpleNamespace(_radio=serial)) == [
         {"attempt": 3, "atMs": 4000, "device": "/dev/ttyUSB0", "open": "serial_busy"}
