@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ....core.exceptions import CommandError
+from ....core.reconnect_attempts import ReconnectAttempt, ReconnectAttemptLog
 from ....core.serial_health import SerialLinkHealth, SerialResponse
 from ....core.serial_open import open_serial_port
 
