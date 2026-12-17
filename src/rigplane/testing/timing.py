@@ -216,7 +216,9 @@ class VirtualClock(ManualClock):
             self.advance(max(0.0, next_timer - self()))
             await _settle(loop)
         # Never back: a timer due within the resolution of now may have moved the clock on.
-        self.advance(max(0.0, target - self()))
+        remaining = target - self()
+        # NaN is not "behind": advance() still refuses it.
+        self.advance(0.0 if remaining < 0 else remaining)
         await _settle(loop)
 
     def run(
@@ -351,14 +353,16 @@ def _move_into_resolution(loop: asyncio.AbstractEventLoop) -> None:
     0.05 s steps sum to 4.9999999999999964, not 5.0) would run the same sub-resolution
     timer for ever and ``_settle`` would report a spinning task (Pro MOR-5545). Move
     the clock to that timer instead. A timer taken as due waits in ``loop._ready``
-    until the end of the iteration that took it. Only a timer inside the loop's (virtual)
-    resolution counts, so the clock never moves more than that in one turn.
+    until the end of the iteration that took it. Only a timer inside the resolution that
+    ``install`` gives the loop counts (not the loop's current one: a test may set a coarser
+    resolution on purpose to see timers fire early), so the clock never moves more than
+    that in one turn.
     """
     clock = loop.time
     if not isinstance(clock, VirtualClock):
         return
     now = clock()
-    horizon = now + loop._clock_resolution  # type: ignore[attr-defined]
+    horizon = now + _representable_clock_resolution(now)
     due = [
         handle.when()
         for handle in list(loop._ready)  # type: ignore[attr-defined]

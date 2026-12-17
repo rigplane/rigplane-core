@@ -215,6 +215,18 @@ async def test_a_deadline_a_float_hair_ahead_does_not_spin_at_frozen_time() -> N
 
 
 @pytest.mark.timeout(30)
+async def test_elapse_refuses_a_nan_target() -> None:
+    loop = asyncio.get_running_loop()
+    clock = VirtualClock(start=0.0)
+    clock.install(loop)
+    try:
+        with pytest.raises(ValueError):
+            await clock.elapse(float("nan"))
+    finally:
+        clock.uninstall(loop)
+
+
+@pytest.mark.timeout(30)
 async def test_a_coarse_host_resolution_does_not_fire_virtual_timers_early() -> None:
     """MOR-3938 regression: a Windows-scale host resolution must not leak
     into virtual time. With the real resolution left on the loop, a settle
