@@ -96,7 +96,9 @@ async def test_a_cancelled_open_is_not_an_outcome() -> None:
 
 async def test_history_is_bounded_and_attempt_numbers_keep_counting() -> None:
     log = ReconnectAttemptLog()
-    for _ in range(MAX_RECONNECT_ATTEMPTS + 5):
+    # The first open is the link's first success and records nothing; the
+    # MAX + 5 attempts after it are numbered past the retained window.
+    for _ in range(MAX_RECONNECT_ATTEMPTS + 6):
         await log.open(_DEVICE, _opens())
     assert len(log.attempts) == MAX_RECONNECT_ATTEMPTS
     assert log.attempts[0].attempt == 6
