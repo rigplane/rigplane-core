@@ -20,9 +20,11 @@ import {
   toTxProps,
   toVfoControlProps,
   toVfoProps,
+  type MemoryChannelTag,
 } from '../panel-props';
 import { findActiveBand } from '$lib/radio/band-plan';
 import type { FreqRange } from '$lib/types/capabilities';
+import type { ServerState } from '$lib/types/state';
 
 function fieldStatus(
   availability: 'available' | 'missing' | 'stale' | 'unavailable' | 'undeclared',
@@ -1647,17 +1649,21 @@ describe('unread mode/filter sentinel is the empty string (MOR-2673)', () => {
 
 describe('toVfoProps memory tag (MOR-5759)', () => {
   // Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
-  const MEMORY = { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' };
-  const TAG = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
-  const mainTag = (overrides: Record<string, unknown> | null) =>
-    toVfoProps(overrides === null ? null : makeState(overrides), 'main').memoryTag ?? null;
+  type MemoryTuning = Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'>;
+  const MEMORY: MemoryTuning = { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' };
+  const TAG: MemoryChannelTag = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
+  // The overrides are typed against the state contract: a misspelled leaf or a
+  // wrong value is a type error here, not a silent fixture bug.
+  const memoryState = (overrides: Partial<MemoryTuning>): ServerState => ({ ...makeState(), ...overrides });
+  const mainTag = (overrides: Partial<MemoryTuning> | null): MemoryChannelTag | null =>
+    toVfoProps(overrides === null ? null : memoryState(overrides), 'main').memoryTag ?? null;
 
   it('carries the memory tag on the main receiver in memory mode', () => {
     expect(mainTag(MEMORY)).toEqual(TAG);
   });
 
   it('never carries it on the sub receiver', () => {
-    expect(toVfoProps(makeState(MEMORY), 'sub').memoryTag).toBeUndefined();
+    expect(toVfoProps(memoryState(MEMORY), 'sub').memoryTag).toBeUndefined();
   });
 
   it.each([
@@ -1666,7 +1672,7 @@ describe('toVfoProps memory tag (MOR-5759)', () => {
     ['an unknown source string', { ...MEMORY, tuningSource: 'satellite' }],
     ['no tuning source at all', { memoryChannel: 25, memoryChannelName: 'Cape Coral' }],
     ['no state at all', null],
-  ])('carries no tag with %s', (_label, overrides) => {
+  ] satisfies [string, Partial<MemoryTuning> | null][])('carries no tag with %s', (_label, overrides) => {
     expect(mainTag(overrides)).toBeNull();
   });
 
