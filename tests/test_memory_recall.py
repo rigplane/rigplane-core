@@ -2081,12 +2081,22 @@ async def ftx1_web_live(monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualC
     delta reaches a client. The poller's loop is parked (see
     ``recall_web_live``): the test polls the slow lane by hand and drains the
     production queue through the poller's command executor.
+
+    The server module reads the virtual clock the way ``recall_web_live``
+    sets it up (its docstring says why). Both halves of the state
+    broadcast throttle must share one clock: the 50 ms window it measures
+    and the delayed flush it schedules, a loop timer on virtual time. On
+    the real clock the window is judged in real time while the flush still
+    waits for virtual time, so a delta deferred inside the window stayed
+    deferred for good (MOR-5759).
     """
     radio, wire = _serial_radio([])
     cat = _Ftx1OnTheWire(radio)
     monkeypatch.setattr(wire, "write", cat.answer)
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
     monkeypatch.setattr(YaesuCatPoller, "start", _parked_poller_loop)
+    virtual_clock.scope_to(monkeypatch, server_module)
+    monkeypatch.setattr(server_module, "asyncio", asyncio)
     await _finish(asyncio.create_task(web.start()), virtual_clock, "the web startup")
     poller = web._state_poller
     assert isinstance(poller, YaesuCatPoller)
@@ -2121,7 +2131,7 @@ async def ftx1_web_live(monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualC
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
-    ftx1_web_live,
+    ftx1_web_live, virtual_clock: VirtualClock
 ) -> None:
     """The radio-reported leaves follow the CAT wire to a WS client.
 
@@ -2145,6 +2155,17 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         await await_until(executed.is_set, description="the command consumer to finish")
         return status, result
 
+    async def poll() -> None:
+        """One slow-lane poll, then the window a broadcast may wait in.
+
+        The server's 50 ms broadcast throttle starts with the last state
+        update it delivered, and a command's own client leaving sends one.
+        A polled change that lands inside that window is deferred behind
+        it, and only virtual time releases it.
+        """
+        await poller._poll_slow()
+        await virtual_clock.elapse(_BROADCAST_RELEASE_S)
+
     memory = {
         "tuningSource": "memory",
         "memoryChannel": 25,
@@ -2157,7 +2178,7 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         state = _client_state(envelopes)
         assert _leaves(state, _TUNING_LEAVES) == dict.fromkeys(_TUNING_LEAVES)
 
-        await poller._poll_slow()
+        await poll()
         state = await _delivered(
             envelopes, vfo, "the polled VFO mode to reach the client"
         )
@@ -2166,7 +2187,7 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
 
         status, result = await command("http", {"channel": 25, "recall": True})
         assert (status, result["ok"]) == (200, True)
-        await poller._poll_slow()
+        await poll()
         state = await _delivered(
             envelopes, memory, "the polled memory mode to reach the client"
         )
@@ -2176,7 +2197,7 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
 
         status, result = await command("ws", {"source": "vfo"})
         assert (status, result["ok"]) == (None, True)
-        await poller._poll_slow()
+        await poll()
         # The VFO select clears the channel: the radio reports VFO, no channel.
         state = await _delivered(
             envelopes, vfo, "the polled VFO mode after the select to reach the client"
@@ -2196,7 +2217,7 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         cat.refuse_channel_read = False
         status, result = await command("ws", {"source": "memory"})
         assert (status, result["ok"]) == (None, True)
-        await poller._poll_slow()
+        await poll()
 
         def next_report() -> int | None:
             for index, view in _views_from(envelopes, refused_at):
