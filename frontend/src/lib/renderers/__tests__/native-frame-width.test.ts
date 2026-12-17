@@ -12,7 +12,7 @@ import { webglFixture } from './webgl-fixture';
 // carrier as three equal neighbouring points (here 40, 38, 38); the panorama
 // must not make it wider than that.
 
-const capture = readFileSync(new URL('./fixtures/ic705-native-475-7074.frames', import.meta.url));
+const capture = readFileSync('src/lib/renderers/__tests__/fixtures/ic705-native-475-7074.frames');
 const wires: ArrayBuffer[] = [];
 for (let offset = 0; offset < capture.length;) {
   const length = capture.readUInt32LE(offset); offset += 4;
