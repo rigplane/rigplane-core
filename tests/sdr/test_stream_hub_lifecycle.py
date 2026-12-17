@@ -418,3 +418,31 @@ async def test_first_open_waits_for_last_close(virtual_clock):
     next_lease = await reopening
     assert provider.opens == 2 and provider.closes == 1
     await next_lease.aclose()
+
+
+@pytest.mark.timeout(10)
+async def test_cancelled_close_finishes_the_device_close(virtual_clock):
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    finish = threading.Event()
+
+    class SlowClose(Provider):
+        def close(self) -> None:
+            loop.call_soon_threadsafe(entered.set)
+            finish.wait()
+            super().close()
+
+    provider = SlowClose()
+    hub = IqStreamHub(provider)
+    lease = await hub.acquire(lambda block: None)
+    closing = asyncio.create_task(lease.aclose())
+    await entered.wait()
+    closing.cancel()
+    try:
+        await virtual_clock.elapse(0)
+        assert not closing.done() and hub.owns_provider
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert provider.closes == 1 and not hub.owns_provider
