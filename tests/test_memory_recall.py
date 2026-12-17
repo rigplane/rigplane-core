@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import pytest
 from pydantic import ValidationError
@@ -28,6 +28,7 @@ from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.commands import CONTROLLER_ADDR, _CMD_ACK, parse_civ_frame
 from rigplane.commands._frame import build_civ_frame
+from rigplane.core._bounded_queue import BoundedQueue
 from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandError, CommandRejectedError
 from rigplane.core.radio_protocol import TuningSource
@@ -2303,3 +2304,97 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         == "yaesu_poll_response"
     )
     assert not {"lastCommandedSource", "lastRecalledChannel"} & set(final.fieldStatus)
+
+
+# -- the broadcast throttle never loses the push it held back (MOR-5759) -------------------
+
+
+def _throttled_server(virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch):
+    """A server whose broadcast throttle reads the virtual clock, and one control
+    client's queue that nothing else feeds."""
+    virtual_clock.scope_to(monkeypatch, server_module)
+    web = WebServer(
+        None,
+        WebConfig(
+            radio_model="IC-7610",
+            host="127.0.0.1",
+            port=0,
+            discovery=False,
+            read_only=True,
+        ),
+    )
+    queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=64)
+    baseline = web.register_control_event_queue(queue)["data"]
+    web.command_state_store.apply(
+        Observation(
+            path=FieldPath.active("0", "freq_mode", "freq_hz"),
+            value=14_074_000,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=virtual_clock(),
+            max_age=None,
+        )
+    )
+    return web, queue, baseline
+
+
+def _drained(queue: BoundedQueue[dict[str, Any]]) -> list[dict[str, Any]]:
+    events = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+    return events
+
+
+async def test_a_held_back_push_woken_short_of_its_window_is_still_delivered(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delayed push sends even when the loop wakes it a hair short of the gap.
+
+    A change inside the 50 ms gap is held back for the rest of it. A loop may
+    take a timer as due inside its clock resolution, so the held-back push can
+    wake with ``now - last < gap`` by a rounding error: it used to find itself
+    still pending, arm nothing and end with nothing sent, and the change stayed
+    undelivered until an unrelated event (merge-queue run 50151229205: the
+    acknowledged recall never reached the client). The wake is one nanosecond
+    short here, on the virtual clock.
+    """
+    web, queue, baseline = _throttled_server(virtual_clock, monkeypatch)
+    web._last_state_broadcast = virtual_clock()  # the change lands inside the gap
+    web._broadcast_state_update()
+    assert _drained(queue) == []  # held back
+    held = web._pending_state_broadcast_task
+    assert held is not None and not held.done()
+
+    web._last_state_broadcast += 1e-9  # the wake is a hair short of the gap
+    await virtual_clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+    [delivered] = _drained(queue)
+    view = ServerStatePublic.model_validate(apply_delta(baseline, delivered["data"]))
+    assert view.main.freqHz == 14_074_000
+    await virtual_clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+    assert _drained(queue) == []  # and nothing is sent twice
+    assert web._pending_state_broadcast_task is None
+
+
+async def test_a_push_a_plain_loop_callback_makes_inside_the_gap_is_held_back(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A push that no task makes is held back and sent once, not sent at once.
+
+    The SDR placement notifier reports a change through ``loop.call_soon``,
+    where ``asyncio.current_task()`` is ``None``; with nothing held back the
+    pending task is ``None`` too, and the bypass meant for the held-back push
+    itself must not read those two as "this is the held-back push".
+    """
+    web, queue, baseline = _throttled_server(virtual_clock, monkeypatch)
+    web._last_state_broadcast = virtual_clock()  # the change lands inside the gap
+    asyncio.get_running_loop().call_soon(web._broadcast_state_update)
+    await virtual_clock.elapse(0)
+    assert _drained(queue) == []  # held back
+    held = web._pending_state_broadcast_task
+    assert held is not None and not held.done()
+
+    await virtual_clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+    [deferred] = _drained(queue)
+    await virtual_clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+    assert _drained(queue) == []  # and nothing is sent twice
+    view = ServerStatePublic.model_validate(apply_delta(baseline, deferred["data"]))
+    assert view.main.freqHz == 14_074_000
