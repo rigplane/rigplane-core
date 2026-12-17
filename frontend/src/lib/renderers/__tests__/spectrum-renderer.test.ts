@@ -282,11 +282,112 @@ describe('SpectrumRenderer', () => {
   });
 
   it('peak hold retains peaks from prior high-amplitude frames', () => {
+    vi.spyOn(performance, 'now').mockReturnValue(0);
     const { ctx: c1 } = createMockCtx();
     renderer.render(c1, new Uint8Array(10).fill(70), 10, 100, opts());
     const { ctx: c2, log: l2 } = createMockCtx();
     renderer.render(c2, new Uint8Array(10).fill(10), 10, 100, opts());
     expect(l2.fills).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('SpectrumRenderer AVG and PEAK through render (MOR-5844)', () => {
+  const yOf = (sample: number) => 100 * (1 - spectrumDisplayAmplitude(sample, 0));
+  const reaches = (log: { lineTo: number[][] }, sample: number) => log.lineTo.some(([, y]) => Math.abs(y - yOf(sample)) < 0.5);
+  const paint = (renderer: SpectrumRenderer, level: number, sweep?: number) => {
+    const { ctx, log } = createMockCtx();
+    renderer.render(ctx, new Uint8Array(10).fill(level), 10, 100, opts(), sweep);
+    return log;
+  };
+
+  it('AVG weighs the new sweep 4:1 against the previous one', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    paint(renderer, 10, 1);
+    const log = paint(renderer, 60, 2);
+    expect(reaches(log, 50)).toBe(true);
+    expect(reaches(log, 60)).toBe(false);
+  });
+
+  it('a repaint of the same sweep shows the stored average and does not feed it again', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    paint(renderer, 10, 1);
+    paint(renderer, 60, 2);
+    const repaint = paint(renderer, 60, 2);
+    expect(reaches(repaint, 50)).toBe(true);
+    expect(reaches(repaint, 60)).toBe(false);
+    const next = paint(renderer, 60, 3);
+    expect(reaches(next, 60)).toBe(true);
+  });
+
+  it('turning AVG off shows the raw sweep at once, even for the same sweep', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    paint(renderer, 10, 1);
+    paint(renderer, 60, 2);
+    renderer.setAvgEnabled(false);
+    expect(reaches(paint(renderer, 60, 2), 60)).toBe(true);
+  });
+
+  it('toggling PEAK does not change the averaged trace', () => {
+    const renderer = new SpectrumRenderer();
+    paint(renderer, 10, 1);
+    paint(renderer, 60, 2);
+    renderer.setPeakHoldEnabled(false);
+    const off = paint(renderer, 60, 2);
+    expect(reaches(off, 50)).toBe(true);
+    expect(reaches(off, 60)).toBe(false);
+    renderer.setPeakHoldEnabled(true);
+    expect(reaches(paint(renderer, 60, 2), 50)).toBe(true);
+  });
+
+  it('toggling AVG does not refresh the held peak', () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const renderer = new SpectrumRenderer();
+    renderer.setAvgEnabled(true);
+    now = 0; paint(renderer, 60, 1);
+    now = 100; renderer.setAvgEnabled(false);
+    expect(reaches(paint(renderer, 60, 1), 60)).toBe(true);
+    now = 200;
+    expect(reaches(paint(renderer, 10, 2), 60)).toBe(false);
+  });
+
+  it('a repaint of the same sweep lets an expired held peak go', () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const renderer = new SpectrumRenderer();
+    renderer.setAvgEnabled(false);
+    now = 0; paint(renderer, 60, 1);
+    now = 40; paint(renderer, 10, 2);
+    now = 100;
+    expect(reaches(paint(renderer, 10, 2), 60)).toBe(true);
+    now = 200;
+    expect(reaches(paint(renderer, 10, 2), 60)).toBe(false);
+  });
+
+  it('forget() (a 3D round trip) shows the raw sweep again', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    paint(renderer, 10, 1);
+    paint(renderer, 60, 2);
+    renderer.forget();
+    expect(reaches(paint(renderer, 60, 2), 60)).toBe(true);
+  });
+
+  it('PEAK keeps the held level for 150 ms after the last time it was observed', () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const renderer = new SpectrumRenderer();
+    renderer.setAvgEnabled(false);
+    const peakAt = (t: number, level: number, sweep: number) => { now = t; return reaches(paint(renderer, level, sweep), 60); };
+    expect(peakAt(0, 60, 1)).toBe(true);
+    expect(peakAt(140, 60, 2)).toBe(true);
+    // 11 ms after the sweep that still read 60, the held line is still there.
+    expect(peakAt(151, 10, 3)).toBe(true);
+    // 151 ms after the last sweep that read 60 it is gone.
+    expect(peakAt(292, 10, 4)).toBe(false);
   });
 });
 
@@ -464,6 +565,7 @@ describe('panorama viewport shift (MOR-2464)', () => {
   });
 
   it('shifts the peak-hold line with the same viewport', () => {
+    vi.spyOn(performance, 'now').mockReturnValue(0);
     const renderer = new SpectrumRenderer();
     renderer.setPeakHoldEnabled(true);
     const first = createMockCtx();
@@ -486,6 +588,7 @@ describe('bin-centre rule shared by trace and peak hold (MOR-4496)', () => {
     name: string, n: number, width: number, bin: number, expectedX: number,
     o: Partial<SpectrumOptions> = {},
   ) => it(name, () => {
+    vi.spyOn(performance, 'now').mockReturnValue(0);
     const carrier = new Uint8Array(n); carrier[bin] = 80;
     const base = opts({ spanHz: 100, centerHz: 50, scopeMode: 0, showRfOverlays: false, ...o });
     // Trace measured on its own, with peak hold off.
@@ -522,6 +625,7 @@ describe('bin-centre rule shared by trace and peak hold (MOR-4496)', () => {
   // inside the plane although floor(24.75) is an uncovered column; the held
   // peak must survive (the truncated trace has no symmetric tent to measure).
   it('keeps a held carrier at the left plane boundary', () => {
+    vi.spyOn(performance, 'now').mockReturnValue(0);
     const carrier = new Uint8Array(100); carrier[0] = 80;
     const base = opts({ spanHz: 200, centerHz: 100, sampleSpanHz: 100, scopeMode: 0, showRfOverlays: false });
     const renderer = new SpectrumRenderer();
@@ -560,6 +664,7 @@ describe('SpectrumRenderer source-geometry reset (MOR-2464)', () => {
   });
 
   it('keeps peak hold across viewport-only changes, drops it on geometry change', () => {
+    vi.spyOn(performance, 'now').mockReturnValue(0);
     const peakY = 100 * (1 - Math.sqrt(70 / 80));
     const renderer = new SpectrumRenderer();
     renderer.render(createMockCtx().ctx, new Uint8Array(10).fill(70), 10, 100, opts({ geometryKey: 'window-a' }));
