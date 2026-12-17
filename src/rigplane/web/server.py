@@ -257,9 +257,9 @@ from ..radio_protocol import (
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
     StateStoreCapable,
+    is_rx_only_audio_provider,
     radio_audio_ready,
 )
-from ..core.radio_protocol import is_rx_only_audio_provider
 
 if TYPE_CHECKING:
     from rigplane.audio.bridge import AudioBridge
