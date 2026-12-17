@@ -34,9 +34,9 @@ for (const scheme of ['classic', 'thermal', 'grayscale'] as const) {
     }, scheme);
     // MOR-4383: one row group (3 rows) per frame; 25 frames upload 75 rows.
     expect(result.error).toBe(0); expect(result.uploads).toBe(75);
-    // The peak bin filters to (40 + 2*80 + 40)/4 = 60 -> t = sqrt(60/80).
-    expect(result.bright).toEqual(scheme === 'classic' ? [255, 175, 0, 255]
-      : scheme === 'thermal' ? [255, 197, 0, 255] : [220, 220, 220, 255]);
+    // The peak bin is stored unfiltered: 80 -> t = sqrt(80/80) = 1, the top of each palette.
+    expect(result.bright).toEqual(scheme === 'classic' ? [255, 0, 0, 255]
+      : scheme === 'thermal' ? [255, 255, 0, 255] : [255, 255, 255, 255]);
     expect(result.shifted).toEqual(result.bright);
     // MOR-4383 B1: no hatch — both uncovered pixels read as background.
     expect(result.gap).toEqual(result.stripe);
@@ -118,7 +118,7 @@ test('preserves distinct historical rows across width, height and incoming raste
     expect(result.short).toEqual(result.newRaster.slice(0, 4));
     // 520 steady frames scroll 1560 rows through the 1298-row ring, crossing
     // every uniform-block boundary repeatedly; all surviving rows are the
-    // steady filtered 80 (white).
+    // steady 80 (white).
     expect(result.retainedAcrossBlocks.every(row => row.join(',') === '255,255,255,255')).toBe(true);
     expect(result.newest).toEqual([255, 255, 255, 255]);
   });
@@ -217,21 +217,22 @@ test('retains each row calibration and the reversed AF sample window', async ({ 
     return { before, old, converted, reversed: read(0), error: gl.getError() };
   });
   expect(result.error).toBe(0);
-  // Push 1 stores [(40+40+160)/4, (40+160+160)/4] = [70,130] at calibration
-  // 160. Push 2 keeps the geometry: the IIR runs on RAW bins,
-  // [(40+20)/2, (160+80)/2] = [30,120], filtering to [53,98], blended 1/3
-  // and 2/3 towards it from [70,130] at calibration 80. Push 3 reverses the
-  // sample window (geometry reset, raw + [1 2 1] of [80,20] = [65,35]).
-  // Column centres x=25/75 sample bin positions 0.01 and 1.0 (0.245 ->
-  // clamped 0 through the reversed window).
+  // Push 1 stores the raw bins [40,160] at calibration 160, i.e. levels
+  // [20,80] on the 80 scale. Push 2 keeps the geometry: the IIR runs on RAW
+  // bins, [(40+20)/2, (160+80)/2] = [30,120]; the group blends 1/3 and 2/3
+  // from [40,160] towards it (stored at calibration 80): [37,147], [33,133],
+  // then [30,120]. Push 3 reverses the sample window (geometry reset, raw
+  // [80,20], no filter). Column centres x=25/75 sample bin positions 0.01
+  // and 1.0 (0.245 -> clamped 0 through the reversed window), so the first
+  // column reads 1% of the way from bin 0 to bin 1.
   const near = (channels: number[], expected: number[]) =>
     channels.every((value, i) => Math.abs(value - expected[i]) <= 1);
-  expect(near(result.before[0], [169, 169, 169, 255])).toBe(true);
-  expect(near(result.before[1], [229, 229, 229, 255])).toBe(true);
-  expect(near(result.old[0], [219, 219, 219, 255])).toBe(true);
+  expect(near(result.before[0], [129, 129, 129, 255])).toBe(true);
+  expect(near(result.before[1], [255, 255, 255, 255])).toBe(true);
+  expect(near(result.old[0], [166, 166, 166, 255])).toBe(true);
   expect(near(result.old[1], [255, 255, 255, 255])).toBe(true);
-  expect(near(result.converted[0], [208, 208, 208, 255])).toBe(true);
+  expect(near(result.converted[0], [158, 158, 158, 255])).toBe(true);
   expect(result.converted[1]).toEqual([255, 255, 255, 255]);
-  expect(near(result.reversed[0], [169, 169, 169, 255])).toBe(true);
-  expect(near(result.reversed[1], [229, 229, 229, 255])).toBe(true);
+  expect(near(result.reversed[0], [129, 129, 129, 255])).toBe(true);
+  expect(near(result.reversed[1], [255, 255, 255, 255])).toBe(true);
 });
