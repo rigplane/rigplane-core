@@ -16,7 +16,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable
-from typing import TYPE_CHECKING, Callable, Literal, Protocol
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
 
 from .._connection_state import RadioConnectionState
 from ..audio import AudioPacket
@@ -36,7 +36,7 @@ from ..runtime.startup_steps import startup_step
 from ..types import AudioCodec, ScopeCompletionPolicy, get_audio_capabilities
 
 if TYPE_CHECKING:
-    from ..audio.backend import CaptureMode
+    from ..audio.backend import CaptureMode, TxStreamHealth
     from ..audio.usb_driver import AudioCandidateList
     from .discovery import SerialPortCandidate
     from .icom7610.drivers.serial_civ_link import SerialCivLink
@@ -421,6 +421,19 @@ class _IcomSerialRadioBase(CoreRadio):
         """Effective OS audio contract reported by the USB audio driver."""
 
         return getattr(self._serial_audio_driver, "usb_audio_contract", None)
+
+    @property
+    def tx_output_health(self) -> TxStreamHealth | None:
+        """Write health of the station's TX output stream (MOR-5849).
+
+        Delegates to the USB audio driver via ``getattr``, like
+        :attr:`usb_audio_contract`; ``None`` when the driver offers no
+        TX-carrying stream.
+        """
+        return cast(
+            "TxStreamHealth | None",
+            getattr(self._serial_audio_driver, "tx_write_health", None),
+        )
 
     def audio_candidates(self) -> Awaitable[AudioCandidateList] | None:
         """On-demand USB audio device candidates (MOR-3883).

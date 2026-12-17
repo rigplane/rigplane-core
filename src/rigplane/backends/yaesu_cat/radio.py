@@ -84,7 +84,7 @@ from .transport import (
 
 if TYPE_CHECKING:
     from ..._poller_types import CommandQueue
-    from ...audio.backend import CaptureMode
+    from ...audio.backend import CaptureMode, TxStreamHealth
     from ...audio.session import AudioSession
     from ...audio.usb_driver import AudioCandidateList, UsbAudioDriver
     from ...audio_bus import AudioBus
@@ -1078,6 +1078,19 @@ class YaesuCatRadio:
         """Effective OS audio contract reported by the USB audio driver."""
 
         return getattr(self._audio_driver, "usb_audio_contract", None)
+
+    @property
+    def tx_output_health(self) -> TxStreamHealth | None:
+        """Write health of the station's TX output stream (MOR-5849).
+
+        Delegates to the USB audio driver via ``getattr``, like
+        :attr:`usb_audio_contract`; ``None`` when the driver offers no
+        TX-carrying stream.
+        """
+        return cast(
+            "TxStreamHealth | None",
+            getattr(self._audio_driver, "tx_write_health", None),
+        )
 
     def audio_candidates(self) -> Awaitable[AudioCandidateList] | None:
         """On-demand USB audio device candidates (MOR-3883).

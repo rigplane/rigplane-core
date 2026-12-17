@@ -57,6 +57,7 @@ from .backend import (
     PortAudioBackend,
     RxStream,
     TxStream,
+    TxStreamHealth,
     _ACCESS_DENIED_CODES,
     _platform_uid_from_device_name,
     portaudio_native_access,
@@ -1809,6 +1810,20 @@ class UsbAudioDriver:
         if self._usb_audio_contract.rx is None and self._usb_audio_contract.tx is None:
             return None
         return self._usb_audio_contract
+
+    @property
+    def tx_write_health(self) -> TxStreamHealth | None:
+        """Write health of the stream that carries TX (MOR-5849).
+
+        The TX leg is its own stream, or the single duplex stream where
+        the codec is opened duplex; the counters are that stream's since
+        it opened, so a caller measuring one transmission takes a
+        baseline at its start. ``None`` while no TX-carrying stream exists.
+        """
+        stream = (
+            self._duplex_stream if self._duplex_stream is not None else self._tx_stream
+        )
+        return None if stream is None else stream.write_health
 
     def _ensure_selected_devices(self) -> tuple[UsbAudioDevice, UsbAudioDevice]:
         devices = _devices_from_backend(self._backend)

@@ -23,16 +23,23 @@ counted in frames.
 MOR-5829 extends the zero-frames class only: the browser reports the
 input it opened (``audio_tx_input``), and the same toast then names the
 device, with one structured log line and a copy for the support report.
+
+MOR-5849 adds what tells a crackle apart: the stop line and the support
+report count the gaps in the browser's frame sequence, the frames that
+arrived late or twice, and the underruns of the station's TX output.
 """
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
+import zipfile
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -40,7 +47,11 @@ from _order_sensitive_radios import LanLikeRadio
 from test_managed_tx_authority import authority
 from test_web_controller import request
 
+from rigplane.audio.backend import TxStreamHealth
 from rigplane.audio.session import AudioSession
+from rigplane.audio.usb_driver import UsbAudioDriver
+from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core._bounded_queue import BoundedQueue
 from rigplane.runtime.controller_authority import (
     ControllerAuthority,
@@ -60,6 +71,9 @@ from rigplane.web.protocol import (
     MSG_TYPE_AUDIO_TX,
 )
 from rigplane.web.server import WebConfig, WebServer
+
+if TYPE_CHECKING:
+    from rigplane.diagnostics.contributor import TxStreamFacts
 
 _LOGGER = "rigplane.web.handlers.audio"
 
@@ -278,10 +292,13 @@ def _make_handler(
     return handler, ws
 
 
+_tx_frame_seqs = itertools.count()
+
+
 def _tx_frame(codec: int, payload: bytes) -> bytes:
-    return (
-        bytes([MSG_TYPE_AUDIO_TX, codec]) + b"\x00" * (AUDIO_HEADER_SIZE - 2) + payload
-    )
+    """A TX frame with the next in-order sequence number, as a healthy
+    browser sends them."""
+    return _tx_seq_frame(next(_tx_frame_seqs), payload, codec=codec)
 
 
 async def _start_tx(handler: AudioHandler) -> None:
@@ -298,6 +315,57 @@ def _stop_lines(caplog) -> list[str]:
         for record in caplog.records
         if record.levelno == logging.INFO and "TX stopped" in record.message
     ]
+
+
+def _tx_seq_frame(seq: int, payload: bytes, *, codec: int = AUDIO_CODEC_PCM16) -> bytes:
+    """A TX frame carrying ``seq`` in header bytes 2-3, as the browser
+    stamps every frame (``buildTxHeader``; a wrapping uint16)."""
+    return (
+        bytes([MSG_TYPE_AUDIO_TX, codec, seq & 0xFF, (seq >> 8) & 0xFF])
+        + b"\x00" * (AUDIO_HEADER_SIZE - 4)
+        + payload
+    )
+
+
+def _stop_line(
+    frames: int,
+    pushed: int,
+    *,
+    gaps: int = 0,
+    late: int = 0,
+    underruns: str = "n/a",
+    underrun_ms: str = "n/a",
+) -> str:
+    """The one stop line of a transmission (MOR-4602 counts, MOR-5849
+    gaps and underruns). ``n/a``: the radio reports no TX output health."""
+    return (
+        f"audio: TX stopped (client request) frames={frames} pushed={pushed} "
+        f"seq_gaps={gaps} seq_reordered_or_duplicate={late} "
+        f"out_underruns={underruns} out_underrun_ms={underrun_ms}"
+    )
+
+
+def _audio_report(tmp_path: Path, facts: TxStreamFacts | None) -> dict[str, Any]:
+    """``audio/audio.json`` as the support report writes it."""
+    from rigplane.diagnostics.contributor import BundleContext
+    from rigplane.diagnostics.contributors.audio import AudioContributor
+
+    ctx = BundleContext(
+        radio=None,
+        config_dir=tmp_path,
+        log_dir=tmp_path,
+        user_description=None,
+        issue_ref=None,
+        contact_email=None,
+        contact_callsign=None,
+        submission_id="test",
+        generated_at_unix=0,
+        last_tx_stream=facts,
+    )
+    out = tmp_path / "audio"
+    out.mkdir()
+    AudioContributor().contribute(ctx, out)
+    return json.loads((out / "audio.json").read_text(encoding="utf-8"))
 
 
 def test_every_emitted_tx_toast_code_has_a_catalog_entry_in_every_locale() -> None:
@@ -806,9 +874,7 @@ async def test_zero_frame_transmission_notifies_once_at_stop(
         local_channels.browser.session_id,
     }
     assert server.sent[0]["level"] == "error"
-    assert _stop_lines(caplog) == [
-        "audio: TX stopped (client request) frames=0 pushed=0"
-    ]
+    assert _stop_lines(caplog) == [_stop_line(0, 0)]
 
 
 async def test_healthy_transmission_logs_frame_count_without_toast(
@@ -828,9 +894,221 @@ async def test_healthy_transmission_logs_frame_count_without_toast(
         await _stop_tx(handler)
 
     assert server.sent == []
-    assert _stop_lines(caplog) == [
-        "audio: TX stopped (client request) frames=3 pushed=3"
-    ]
+    assert _stop_lines(caplog) == [_stop_line(3, 3)]
+
+
+# ---- MOR-5849: the stop line and the report count gaps and underruns ------
+
+
+class _UnderrunRadio(_SessionLanRadio):
+    """Session radio whose TX output reports health the test can move, as
+    the USB audio driver's stream does while it runs."""
+
+    def __init__(self, events: int = 0, audio_ms: float = 0.0) -> None:
+        super().__init__()
+        self.tx_output_health = TxStreamHealth(
+            callback_underrun_events=events, callback_underrun_audio_ms=audio_ms
+        )
+
+
+async def test_stop_line_and_report_count_sequence_gaps_and_repeats(
+    local_channels, caplog, tmp_path
+) -> None:
+    """Frames the handler never sees and frames that arrive late or twice
+    are counted per transmission and named on the stop line. The sequence
+    wraps at 16 bits like the browser's counter: 65534 and 65535 in order,
+    2 skips 0 and 1, 2 again is a repeat, 1 is late, 3 in order."""
+    radio = _SessionLanRadio()
+    broadcaster = AudioBroadcaster(None)
+    handler, _ws = _make_handler(
+        radio,
+        opus_to_pcm=_healthy_decoder,
+        channels=local_channels,
+        broadcaster=broadcaster,
+    )
+    await _start_tx(handler)
+    for seq in (65534, 65535, 2, 2, 1, 3):
+        await handler._handle_tx_audio(_tx_seq_frame(seq, b"pcm"))
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _stop_tx(handler)
+
+    assert _stop_lines(caplog) == [_stop_line(6, 6, gaps=2, late=2)]
+    facts = broadcaster.last_tx_stream()
+    assert facts == {
+        "frames_received": 6,
+        "frames_pushed": 6,
+        "seq_gaps": 2,
+        "seq_reordered_or_duplicate": 2,
+        "output_underruns": None,
+        "output_underrun_audio_ms": None,
+    }
+    report = _audio_report(tmp_path, facts)
+    assert report["last_tx_stream"] == facts
+
+
+async def test_a_radio_without_tx_output_health_reports_no_underruns(
+    local_channels, caplog, tmp_path
+) -> None:
+    """No output ring on the TX path is stated as not measured, never as
+    a clean zero; and a process without an ended transmission has no
+    ``last_tx_stream`` in the report at all."""
+    radio = _SessionLanRadio()
+    broadcaster = AudioBroadcaster(None)
+    assert broadcaster.last_tx_stream() is None
+    assert "last_tx_stream" not in _audio_report(tmp_path, None)
+    handler, _ws = _make_handler(
+        radio, opus_to_pcm=_healthy_decoder, channels=local_channels
+    )
+    await _start_tx(handler)
+    await handler._handle_tx_audio(_tx_seq_frame(0, b"pcm"))
+    await _stop_tx(handler)
+
+    assert radio.pushed, "the frame reached the radio"
+    assert getattr(radio, "tx_output_health", None) is None
+
+
+async def test_stop_line_and_report_count_tx_output_underruns(
+    local_channels, caplog, tmp_path
+) -> None:
+    """The underruns of the station's TX output during the transmission:
+    counted from the baseline taken at TX start, so a stream that outlives
+    the transmission (duplex) reports only what it underran while keyed."""
+    radio = _UnderrunRadio(events=5, audio_ms=100.0)
+    broadcaster = AudioBroadcaster(None)
+    handler, _ws = _make_handler(
+        radio,
+        opus_to_pcm=_healthy_decoder,
+        channels=local_channels,
+        broadcaster=broadcaster,
+    )
+    await _start_tx(handler)  # the baseline: 5 underruns, 100 ms
+    await handler._handle_tx_audio(_tx_seq_frame(0, b"pcm"))
+    radio.tx_output_health = TxStreamHealth(
+        callback_underrun_events=8, callback_underrun_audio_ms=160.0
+    )
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _stop_tx(handler)
+
+    assert _stop_lines(caplog) == [_stop_line(1, 1, underruns="3", underrun_ms="60.0")]
+    facts = broadcaster.last_tx_stream()
+    assert facts is not None
+    assert facts["output_underruns"] == 3
+    assert facts["output_underrun_audio_ms"] == 60.0
+    assert _audio_report(tmp_path, facts)["last_tx_stream"] == facts
+
+
+async def test_wrapped_and_restarted_sequences_are_not_gaps(
+    local_channels, caplog
+) -> None:
+    """The counter wraps like the browser's: 65535 then 0 is in order.
+    The browser numbers from 0 at every capture start, so a 0 that does
+    not follow 65535 is a restarted capture inside the transmission, not
+    some 65000 missing frames and then 1500 repeats."""
+    radio = _SessionLanRadio()
+    handler, _ws = _make_handler(
+        radio, opus_to_pcm=_healthy_decoder, channels=local_channels
+    )
+    await _start_tx(handler)
+    for seq in (65535, 0, 1, 0, 2, 2):
+        await handler._handle_tx_audio(_tx_seq_frame(seq, b"pcm"))
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _stop_tx(handler)
+
+    assert _stop_lines(caplog) == [_stop_line(6, 6, gaps=1, late=1)]
+
+
+def test_usb_driver_reports_the_tx_carrying_stream_health() -> None:
+    """The driver reads the health off the stream that carries TX: the
+    TX stream, or the single duplex stream where the codec is opened
+    duplex; nothing while neither exists."""
+    driver = object.__new__(UsbAudioDriver)
+    driver._tx_stream = None
+    driver._duplex_stream = None
+    assert driver.tx_write_health is None
+    health = TxStreamHealth(callback_underrun_events=1, callback_underrun_audio_ms=20.0)
+    driver._tx_stream = SimpleNamespace(write_health=health)
+    assert driver.tx_write_health is health
+    duplex = TxStreamHealth(callback_underrun_events=4, callback_underrun_audio_ms=80.0)
+    driver._duplex_stream = SimpleNamespace(write_health=duplex)
+    assert driver.tx_write_health is duplex
+
+
+def test_both_usb_audio_backends_forward_the_tx_output_health() -> None:
+    """The handler reads ``tx_output_health`` off the radio it pushes to.
+    Both backends that own a USB audio driver answer with that driver's
+    TX-carrying stream, and with ``None`` for a driver that offers none
+    (a test double, a LAN transport)."""
+    health = TxStreamHealth(callback_underrun_events=2, callback_underrun_audio_ms=40.0)
+    icom = object.__new__(_IcomSerialRadioBase)
+    icom._serial_audio_driver = SimpleNamespace(tx_write_health=health)
+    assert icom.tx_output_health is health
+    yaesu = object.__new__(YaesuCatRadio)
+    yaesu._audio_driver = SimpleNamespace(tx_write_health=health)
+    assert yaesu.tx_output_health is health
+    icom._serial_audio_driver = object()
+    assert icom.tx_output_health is None
+
+
+async def test_support_report_carries_the_last_transmission_facts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The facts the audio broadcaster kept reach ``audio/audio.json`` of
+    a report built through the real server preview and save, as the
+    no-frame browser input does. A server that saw no ended transmission
+    reports none."""
+    from rigplane.diagnostics import _discovery
+    from rigplane.diagnostics.contributors import AudioContributor
+    from test_web_diagnostics import (
+        _FakeWriter,
+        _do_preview,
+        _make_reader,
+        _make_server,
+        _post_headers,
+        _stub_dirs,
+    )
+
+    built_in = list(_discovery._BUILT_IN_CONTRIBUTORS)
+    _discovery._BUILT_IN_CONTRIBUTORS.append(AudioContributor)
+    _stub_dirs(monkeypatch, tmp_path)
+    facts: TxStreamFacts = {
+        "frames_received": 6,
+        "frames_pushed": 6,
+        "seq_gaps": 2,
+        "seq_reordered_or_duplicate": 2,
+        "output_underruns": 3,
+        "output_underrun_audio_ms": 60.0,
+    }
+    reported = _make_server()
+    reported._audio_broadcaster.record_tx_stream(facts)
+    silent = _make_server()
+    reports: list[dict[str, Any]] = []
+    try:
+        for srv in (reported, silent):
+            preview = await _do_preview(srv)
+            body = json.dumps({"preview_id": preview["preview_id"]}).encode()
+            writer = _FakeWriter()
+            await srv._handle_diagnose_save(
+                writer,  # type: ignore[arg-type]
+                headers=_post_headers(
+                    body, **{"x-diagnostic-csrf": preview["csrf_token"]}
+                ),
+                reader=_make_reader(body),
+            )
+            assert writer.response_status == 200
+            zip_path = tmp_path / f"report-{len(reports)}.zip"
+            zip_path.write_bytes(writer.response_body)
+            with zipfile.ZipFile(zip_path) as zf:
+                reports.append(json.loads(zf.read("audio/audio.json")))
+    finally:
+        _discovery._BUILT_IN_CONTRIBUTORS[:] = built_in
+        for srv in (reported, silent):
+            await srv._diagnostics.stop()
+
+    assert reports[0]["last_tx_stream"] == facts
+    assert "last_tx_stream" not in reports[1]
 
 
 async def test_duplicate_audio_start_keeps_the_transmission_totals(
@@ -878,9 +1156,7 @@ async def test_accounting_resets_between_transmissions(local_channels, caplog) -
         "txAudioNoFrames",
         "txAudioNoFrames",
     ]
-    assert _stop_lines(caplog) == [
-        "audio: TX stopped (client request) frames=0 pushed=0"
-    ]
+    assert _stop_lines(caplog) == [_stop_line(0, 0)]
 
 
 async def test_without_server_target_degrades_to_log_only(caplog) -> None:
@@ -896,9 +1172,7 @@ async def test_without_server_target_degrades_to_log_only(caplog) -> None:
             await handler._handle_tx_audio(_tx_frame(AUDIO_CODEC_OPUS, b"opus"))
         await _stop_tx(handler)
 
-    assert _stop_lines(caplog) == [
-        "audio: TX stopped (client request) frames=%d pushed=0" % TX_DROP_NOTIFY_AFTER
-    ]
+    assert _stop_lines(caplog) == [_stop_line(TX_DROP_NOTIFY_AFTER, 0)]
 
 
 async def test_toast_reaches_the_real_registered_control_queue(
