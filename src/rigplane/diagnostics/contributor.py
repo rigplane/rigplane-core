@@ -4,9 +4,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypedDict, runtime_checkable
 
 from rigplane.scope.stats import ScopePipelineStats
+
+
+class TxInputFacts(TypedDict):
+    """What the browser opened as its TX input (MOR-5829).
+
+    The browser reports it once per TX capture start in the
+    ``audio_tx_input`` uplink; the producer is
+    ``rigplane.web.handlers.audio.parse_tx_input_facts`` and these are the
+    wire names. ``None`` in a field means the browser did not report it.
+    """
+
+    label: str
+    device_id: str | None
+    sample_rate: int | None
+    channels: int | None
+    context_state: str | None
 
 
 @runtime_checkable
@@ -50,3 +66,7 @@ class BundleContext:
     submission_id: str
     generated_at_unix: int
     scope_pipeline: ScopePipelineStats | None = None
+    # The browser input of the last transmission that ended with no frame
+    # (MOR-5829), retained by the web server's audio broadcaster. None for
+    # the CLI and any embedder without a browser TX client.
+    browser_tx_input: TxInputFacts | None = None
