@@ -69,6 +69,7 @@ permissions:
 jobs:
   changes:
     runs-on: [self-hosted, Linux, light]
+    timeout-minutes: 5
     outputs:
       frontend: ${{ steps.filter.outputs.frontend || steps.manual.outputs.frontend }}
     steps:
