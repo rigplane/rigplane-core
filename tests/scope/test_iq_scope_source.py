@@ -286,11 +286,17 @@ async def test_controller_initial_tx_freeze_releases_after_hold(virtual_clock):
         source.producer.process_pending()
         assert source.tx_frozen
         assert not frames  # No measured pre-TX frame exists to freeze yet.
+        started_at = source.started_at
+        assert started_at is not None
+        source.last_live_frame_at = started_at
         source.on_radio_state(None, False)
         await virtual_clock.elapse(0.299)
-        assert source.tx_frozen
+        assert source.tx_frozen and source.started_at == started_at
         await virtual_clock.elapse(0.002)
         assert not source.tx_frozen
+        # Frame staleness is measured from the release, not from before TX.
+        assert source.started_at is not None and source.started_at > started_at
+        assert source.last_live_frame_at is None
         provider.pump(1)
         source.producer.process_pending()
         assert not frames[-1].out_of_range and frames[-1].pixels

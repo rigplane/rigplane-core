@@ -131,6 +131,23 @@ async def test_failed_close_retains_ownership_until_retry():
     assert not hub.owns_provider and provider.closes == 3
 
 
+async def test_panorama_replacement_waits_for_a_failed_close():
+    provider = Provider()
+    source = IqFftSource(provider, start_worker=False)
+    await source.start()
+    provider.fail_close = True
+    with pytest.raises(RuntimeError, match="device still closing"):
+        await source.stop()
+    replacement = IqFftSource(Provider(), start_worker=False)
+    assert not source.active
+    with pytest.raises(RuntimeError, match="stop IQ acquisition"):
+        source.replace_provider(replacement)
+    provider.fail_close = False
+    await source.stop()
+    source.replace_provider(replacement)
+    assert source.stream_hub is replacement.stream_hub
+
+
 async def test_consumer_failure_leaves_peer_streaming():
     provider = Provider()
     hub = IqStreamHub(provider)
@@ -234,6 +251,10 @@ async def test_cached_station_freeze_fit_and_hold_outlive_panorama(virtual_clock
     try:
         assert provider.opened_with[0] != 14_100_000
         assert provider.opened_with[1] is None and receiver.frozen
+        late = Receiver()
+        late_lease = await hub.acquire(lambda block: None, tx_sink=late)
+        assert late.frozen
+        await late_lease.aclose()
         await panorama.start()
         assert panorama.tx_frozen
         panorama.set_renders((RenderRequest(FollowView("vfo", 30_000), 64),))
@@ -249,6 +270,12 @@ async def test_cached_station_freeze_fit_and_hold_outlive_panorama(virtual_clock
         assert receiver.frozen and provider.permit is None
         await virtual_clock.elapse(0.002)
         assert not receiver.frozen and provider.permit == deadline
+
+        hub.update_station(IqStationState(14_150_000, True))
+        hub.update_station(IqStationState(14_150_000, False, virtual_clock() + 1))
+        assert hub._timer is not None  # the pending TX release
+        await lease.aclose()
+        assert hub._timer is None
     finally:
         await panorama.stop()
         await lease.aclose()
