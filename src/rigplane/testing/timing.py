@@ -215,7 +215,8 @@ class VirtualClock(ManualClock):
         while (next_timer := _next_timer(loop)) is not None and next_timer <= target:
             self.advance(max(0.0, next_timer - self()))
             await _settle(loop)
-        self.advance(target - self())
+        # Never back: a timer due within the resolution of now may have moved the clock on.
+        self.advance(max(0.0, target - self()))
         await _settle(loop)
 
     def run(
@@ -341,10 +342,39 @@ def _next_timer(loop: asyncio.AbstractEventLoop) -> float | None:
     return min(due) if due else None
 
 
+def _move_into_resolution(loop: asyncio.AbstractEventLoop) -> None:
+    """Let the clock reach a timer that asyncio has already taken as due.
+
+    asyncio runs every timer due within the loop's clock resolution of now. A real
+    clock has moved on by the time that timer runs; this one is frozen, so a loop that
+    re-arms ``deadline - now`` a float rounding error short of its deadline (a hundred
+    0.05 s steps sum to 4.9999999999999964, not 5.0) would run the same sub-resolution
+    timer for ever and ``_settle`` would report a spinning task (Pro MOR-5545). Move
+    the clock to that timer instead. A timer taken as due waits in ``loop._ready``
+    until the end of the iteration that took it. Only a timer inside the loop's (virtual)
+    resolution counts, so the clock never moves more than that in one turn.
+    """
+    clock = loop.time
+    if not isinstance(clock, VirtualClock):
+        return
+    now = clock()
+    horizon = now + loop._clock_resolution  # type: ignore[attr-defined]
+    due = [
+        handle.when()
+        for handle in list(loop._ready)  # type: ignore[attr-defined]
+        if isinstance(handle, asyncio.TimerHandle)
+        and not handle.cancelled()
+        and now < handle.when() <= horizon
+    ]
+    if due:
+        clock.advance(max(due) - now)
+
+
 async def _settle(loop: asyncio.AbstractEventLoop) -> None:
     """Yield until no callback is left ready (CPython: ``loop._ready``)."""
     for _ in range(_MAX_SETTLE_TURNS):
         await asyncio.sleep(0)
+        _move_into_resolution(loop)
         if not loop._ready:  # type: ignore[attr-defined]
             return
     raise AssertionError(
