@@ -13,6 +13,7 @@
     type SpectrumOptions,
   } from '../../lib/renderers/spectrum-renderer';
   import {
+    defaultWaterfallAutoRef,
     defaultWaterfallOptions,
     type WaterfallFrameIdentity,
     type WaterfallOptions,
@@ -112,21 +113,13 @@
   // — its controls move to the SCOPE chip tab; every other layout keeps the
   // toolbar. Pure pass-through, no logic of its own.
   //
-  // MOR-2851: `enableAvg`, `enablePeakHold` and `showBandPlan` were local
-  // `$state` and become `$bindable` props with unchanged defaults, so the
-  // phone layout can own them from its SCOPE chip tab. Callers that do not
-  // bind them behave exactly as before. MOR-4383 adds `enableSmooth` (the
-  // waterfall temporal-smoothing toggle, default ON) to the same mechanism.
-  // MOR-4605 adds `autoFloor` (the AUTO waterfall noise-floor toggle,
-  // default OFF until the owner's bench look) the same way.
-  //
   // `colorRoles` is resolved over the defaults once, and the one resolved
   // record feeds the canvas renderer options, the CSS custom properties the
   // DOM overlay below reads, and the `data-scope-color-roles` JSON on the
   // panel root — one resolution for all three, pinned by `resolves the roles
   // once per mount for both the root attribute and the renderer options`.
   let { hideSourceControls = false, hideScopeControls = false, hideAutoStepToggle = false, hideToolbar = false,
-    enableAvg = $bindable(true), enablePeakHold = $bindable(true), enableSmooth = $bindable(true), autoFloor = $bindable(false), showBandPlan = $bindable(true), scopeControls,
+    enableAvg = $bindable(true), enablePeakHold = $bindable(true), enableSmooth = $bindable(true), autoFloor = $bindable(true), showBandPlan = $bindable(true), scopeControls,
     scopeStatusIndicator, scopeRegion, scopeDemanded = true, onScopeDemandChange, colorRoles,
     captureTraceTimeline = false, onTraceComplete, defaultSplitRatio = 0.3 }: {
     hideSourceControls?: boolean; hideScopeControls?: boolean; hideAutoStepToggle?: boolean; hideToolbar?: boolean;
@@ -293,7 +286,7 @@
   let brtLevel = $state(0);
   // MOR-4605: while AUTO is on, the REF keys step this client-side offset
   // from the tracked noise floor (bound to the toolbar like brtLevel).
-  let autoFloorRef = $state(0);
+  let autoFloorRef = $state(defaultWaterfallAutoRef);
   let colorScheme = $state<ColorSchemeName>('classic');
   let spectrumPush: ((data: Uint8Array, token?: TraceToken | null) => void) | null = null;
   let waterfallPush: ((data: Uint8Array, options?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity) => void) | null = null;
@@ -1306,8 +1299,7 @@
   // MOR-4605: while AUTO is on, REF is an offset from the tracked floor —
   // the waterfall alone receives it (the spectrum trace keeps true levels,
   // so its calibration stays BRT-only) and the toolbar never writes the
-  // radio REF then. With AUTO off the waterfall keeps the BRT scale,
-  // pixel-identical to before the toggle existed.
+  // radio REF then.
   let waterfallRefLevel = $derived(autoFloor ? brtLevel + autoFloorRef : refLevel);
 
   // MOR-5509 S1 (design 3.10): a frame's levels TLV states its own scale —

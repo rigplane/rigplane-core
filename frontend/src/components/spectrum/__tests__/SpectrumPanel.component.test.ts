@@ -7007,8 +7007,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         emitFrame({ pixels: pixels(80), sequence: 2 });
         await flushWaterfallPaint();
         expect(capture.uploads()).toBeGreaterThan(0);
-        // IIR at alpha 0.5: state 40, spatial [1 2 1]/4 stays 40, blended
-        // against the previous all-zero row as 1/3, 2/3, 1.
+        // IIR at alpha 0.5: state 40 blended against the previous row.
         const solid = (value: number): number[] => new Array(475).fill(value);
         expect(capture.lastGroupBytes()).toEqual([solid(13), solid(27), solid(40)]);
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ temporalSmoothing: true });
@@ -7041,18 +7040,16 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
       try {
         emitFrame({ sequence: 1 });
         await flushWaterfallPaint();
-        // Default OFF: the toolbar key beside REF renders unlit and the
-        // renderer gets autoFloor false.
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false });
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: -5 });
         const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]');
         expect(auto).not.toBeNull();
-        expect(auto!.getAttribute('aria-pressed')).toBe('false');
+        expect(auto!.getAttribute('aria-pressed')).toBe('true');
         auto!.click();
         flushSync();
         emitFrame({ sequence: 2 });
         await flushWaterfallPaint();
-        expect(auto!.getAttribute('aria-pressed')).toBe('true');
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true });
+        expect(auto!.getAttribute('aria-pressed')).toBe('false');
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0 });
       } finally {
         update.mockRestore();
       }
@@ -7070,14 +7067,15 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         emitFrame({ sequence: 1 });
         await flushWaterfallPaint();
         const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
-        auto.click();
-        flushSync();
         // The desktop REF cluster of the panel's own toolbar: [−, value, +].
         const refGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
           .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'REF')!;
         const refButtons = Array.from(refGroup.querySelectorAll<HTMLButtonElement>('button'));
         // No radio REF intent was dispatched while stepping the offset
         // (SpectrumToolbar.component.test.ts pins the dispatch side).
+        refButtons[1]!.click();
+        flushSync();
+        expect(refGroup.querySelector('.toolbar-value')!.textContent).toBe('0');
         refButtons[1]!.click();
         flushSync();
         expect(refGroup.querySelector('.toolbar-value')!.textContent).toBe('+5');

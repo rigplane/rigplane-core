@@ -46,13 +46,10 @@ export interface WaterfallOptions {
   // Viewport center minus sample-window center, Hz (MOR-2464). Samples the
   // NEW row only; history is projected from its retained frequency coordinates.
   panoramaShiftHz: number;
-  // MOR-4383: temporal per-bin IIR (alpha 0.5 per new frame) on the
-  // waterfall rows. Default on; the spatial [1 2 1]/4 and the 3-row blended
-  // groups are part of the single render path and always apply.
+  // Temporal per-bin IIR (alpha 0.5 per new frame).
   temporalSmoothing?: boolean;
   /** MOR-4605: subtract the tracked per-row noise floor when colouring (the
-   * AUTO toggle beside REF); `refLevel` is then an offset from that floor.
-   * Default off: the fixed colour scale, pixel-identical to before. */
+   * AUTO toggle beside REF); `refLevel` is then an offset from that floor. */
   autoFloor?: boolean;
 }
 
@@ -66,6 +63,8 @@ export const defaultWaterfallOptions: WaterfallOptions = {
   temporalSmoothing: true,
   autoFloor: false,
 };
+
+export const defaultWaterfallAutoRef = -5;
 
 /** Frame identity for the per-frame dedupe (MOR-4383): one row group per NEW
  * frame on the SAME qualified stream. A repeated or stale identity is a
@@ -162,6 +161,16 @@ void main() {
 }`;
 }
 
+export function prepareWaterfallRow(
+  data: Uint8Array, offset: number, state: Float32Array, row: Uint8Array, temporal: boolean,
+): void {
+  for (let i = 0; i < state.length; i++) {
+    const value = data[offset + i];
+    state[i] = temporal ? (state[i] + value) / 2 : value;
+    row[i] = Math.round(state[i]);
+  }
+}
+
 export class WaterfallRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly options: WaterfallOptions;
@@ -195,7 +204,6 @@ export class WaterfallRenderer {
   // frame. Reset by geometry change (bins, span, window, sample centre)
   // or clear().
   private smoothState = new Float32Array(0);
-  private filtered = new Float32Array(0);
   private currentRow = new Uint8Array(0);
   private previousRow = new Uint8Array(0);
   private rowUpload = new Uint8Array(0);
@@ -410,23 +418,13 @@ export class WaterfallRenderer {
       estimateNoiseFloor(data, offset + floorLo, floorHi - floorLo + 1) * 80 / amplitudeMax, 24);
     if (this.smoothState.length !== samples) {
       this.smoothState = new Float32Array(samples);
-      this.filtered = new Float32Array(samples);
       this.currentRow = new Uint8Array(samples);
       this.previousRow = new Uint8Array(samples);
     }
     if (this.rowUpload.length < data.length) this.rowUpload = new Uint8Array(data.length);
     for (let i = 0; i < offset; i++) this.rowUpload[i] = data[i];
     const temporal = o.temporalSmoothing !== false && keep;
-    for (let i = 0; i < samples; i++) {
-      const value = data[offset + i];
-      this.smoothState[i] = temporal ? (this.smoothState[i] + value) / 2 : value;
-    }
-    for (let i = 0; i < samples; i++) {
-      const left = this.smoothState[i > 0 ? i - 1 : 0];
-      const right = this.smoothState[i + 1 < samples ? i + 1 : samples - 1];
-      this.filtered[i] = (left + 2 * this.smoothState[i] + right) / 4;
-      this.currentRow[i] = Math.round(this.filtered[i]);
-    }
+    prepareWaterfallRow(data, offset, this.smoothState, this.currentRow, temporal);
     const delta = sampleStart - this.originHz;
     this.row[0] = Math.fround(delta); this.row[1] = delta - this.row[0]; this.row[2] = span / range;
     this.row[3] = (o.coverage?.startHz ?? Math.min(sampleStart, sampleStart + span / range)) - sampleStart;

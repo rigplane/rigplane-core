@@ -38,7 +38,7 @@ export const defaultStackedTraceSettings: StackedTraceSettings = {
   recede: 2 / 3,
   haze: 0.16,
   rowBlend: 0.6,
-  rowSoften: 1,
+  rowSoften: 0,
   floorDrop: 8,
   colorGain: 70,
 };
