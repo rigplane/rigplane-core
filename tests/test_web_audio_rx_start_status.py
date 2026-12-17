@@ -1012,7 +1012,10 @@ async def test_in_use_detail_says_what_was_opened_how_why_and_by_whom(model):
             "shared",
         )
         assert detail.osError is not None
-        assert (detail.osError.code, detail.osError.text) == (-9996, REAL_INVALID_DEVICE)
+        assert (detail.osError.code, detail.osError.text) == (
+            -9996,
+            REAL_INVALID_DEVICE,
+        )
         assert detail.holderInfo is not None
         assert (
             detail.holderInfo.holderClass,
