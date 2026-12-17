@@ -23,12 +23,19 @@ from rigplane.core.reconnect_attempts import (
     ReconnectAttemptsCapable,
 )
 from rigplane.core.serial_open import SerialOpenOsError
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 from rigplane.web import server as server_module
+from rigplane.web._delta_encoder import apply_delta
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import (
     ReconnectAttemptPublic,
     ServerStatePublic,
+    StateUpdateEnvelope,
 )
 
 from test_icom7610_serial_radio import _FakeUsbAudioDriver
@@ -525,6 +532,58 @@ async def test_a_held_back_push_that_wakes_inside_its_gap_is_still_delivered(
         await _finish(
             clock, link.close() if personality == "yaesu" else link.disconnect()
         )
+
+
+@virtual_clock
+async def test_a_push_a_plain_loop_callback_makes_inside_the_gap_is_held_back(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The throttle holds back a push that no task makes, and sends it once.
+
+    The SDR placement notifier reports a change through ``loop.call_soon``,
+    where ``asyncio.current_task()`` is ``None``. With nothing held back the
+    pending task is ``None`` as well, and the early-wake bypass — meant for
+    the held-back push that woke a rounding error short of its window —
+    took those two for "another push is pending" and sent at once, inside
+    the gap.
+    """
+    monkeypatch.setattr(server_module, "time", SimpleNamespace(monotonic=clock))
+    server = WebServer(
+        None,
+        WebConfig(
+            radio_model="IC-7610",
+            host="127.0.0.1",
+            port=0,
+            discovery=False,
+            read_only=True,
+        ),
+    )
+    queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=64)
+    baseline = server.register_control_event_queue(queue)["data"]
+    server.command_state_store.apply(
+        Observation(
+            path=FieldPath.active("0", "freq_mode", "freq_hz"),
+            value=14_074_000,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=clock.now,
+            max_age=None,
+        )
+    )
+    server._last_state_broadcast = clock.now  # noqa: SLF001  the change lands inside the gap
+    asyncio.get_running_loop().call_soon(server._broadcast_state_update)
+    await clock.elapse(0)
+    assert _drain(queue) == []  # held back
+    held = server._pending_state_broadcast_task  # noqa: SLF001
+    assert held is not None and not held.done()
+
+    await clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+    [deferred] = _drain(queue)
+    await clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+    assert _drain(queue) == []  # and nothing is sent twice
+    # The one deferred update is the change that was held back.
+    StateUpdateEnvelope.model_validate(deferred["data"])
+    view = ServerStatePublic.model_validate(apply_delta(baseline, deferred["data"]))
+    assert view.main.freqHz == 14_074_000
 
 
 @virtual_clock

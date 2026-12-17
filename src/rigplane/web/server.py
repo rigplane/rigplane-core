@@ -2494,8 +2494,11 @@ class WebServer:
             # MOR-5847: the held-back push itself has done its waiting; woken
             # a rounding error short of its window it sends all the same (it
             # used to find itself still pending, re-arm nothing and end with
-            # nothing sent).
-            if pending is not me:
+            # nothing sent). The bypass is that push's own: a caller that is
+            # no task at all (``loop.call_soon``, the SDR placement notifier)
+            # has ``me`` None, which must not read as "another push is
+            # pending" when nothing is.
+            if pending is None or pending is not me:
                 if pending is None or pending.done():
                     delay = max(
                         0.0,
