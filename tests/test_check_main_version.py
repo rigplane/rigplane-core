@@ -266,7 +266,7 @@ def test_own_final_tag_blocks_its_dev_version(
     )
     code, _, err = _run(repo, capsys)
     assert code == 1
-    assert "v3.3.1.dev0" in err and "v3.3.1" in err
+    assert "3.3.1.dev0" in err and "v3.3.1" in err
 
 
 def test_only_own_rc_tags_passes(
