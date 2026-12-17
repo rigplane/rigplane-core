@@ -422,17 +422,25 @@ async def test_a_raising_holder_lookup_never_breaks_the_failure():
 
 
 async def test_a_slow_holder_lookup_is_abandoned_after_its_bound():
+    """The refusal comes out while the lookup is still blocked, and the
+    answer it would give is never used. That answer is a valid ``HolderInfo``:
+    had the open waited for it, the error would name its executable."""
     release = threading.Event()
+    answered = threading.Event()
 
     def slow(_device_name):
         release.wait(5)
-        return "late.exe"
+        answered.set()
+        return _held("late.exe")
 
     try:
         error = await _busy_with_lookup(slow, timeout=0.05)
+        assert error.holder is None
+        assert error.facts.holder == UNKNOWN_HOLDER
+        # Raised while the lookup was still blocked, before it answered.
+        assert not answered.is_set()
     finally:
         release.set()
-    assert error.holder is None
 
 
 async def test_the_lookup_is_not_asked_when_the_open_is_not_a_busy_refusal():

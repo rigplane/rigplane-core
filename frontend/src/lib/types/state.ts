@@ -523,7 +523,7 @@ export interface AudioBusyModePublic {
  */
 export interface AudioBusyOsErrorPublic {
   code: number;
-  text?: string | null;
+  text?: string;
 }
 /**
  * Who holds the endpoint (MOR-5628): ``holderClass`` is ``self``,
@@ -532,8 +532,8 @@ export interface AudioBusyOsErrorPublic {
  */
 export interface AudioBusyHolderPublic {
   holderClass: string;
-  exe?: string | null;
-  pid?: number | null;
+  exe?: string;
+  pid?: number;
 }
 /**
  * Per-field freshness / availability entry (snapshot path only).

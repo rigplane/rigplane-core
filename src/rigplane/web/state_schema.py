@@ -487,7 +487,10 @@ class AudioBusyOsErrorPublic(_Strict):
     """The raw error of the refused open as PortAudio gave it (MOR-5628)."""
 
     code: int
-    text: str | None = None
+    # Optional without ``None`` in the type, as the producer contract has it
+    # (``api_contract``: ``NotRequired[str]``), like ``pairingCheck``: absent
+    # when nothing is known, and ``null`` is refused. Same for ``exe``/``pid``.
+    text: str = Field(default=None)
 
 
 class AudioBusyHolderPublic(_Strict):
@@ -496,8 +499,8 @@ class AudioBusyHolderPublic(_Strict):
     do not know. ``exe`` is a file name only, never a path or a user name."""
 
     holderClass: str
-    exe: str | None = None
-    pid: int | None = None
+    exe: str = Field(default=None)
+    pid: int = Field(default=None)
 
 
 class AudioStartFailureDetailPublic(_Strict):

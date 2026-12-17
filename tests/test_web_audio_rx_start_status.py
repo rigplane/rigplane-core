@@ -896,14 +896,43 @@ def test_generated_typescript_carries_the_in_use_facts_records():
         "osError?: AudioBusyOsErrorPublic;",
         "holderInfo?: AudioBusyHolderPublic;",
         "export interface AudioBusyHolderPublic {",
-        # The class is always there and kept as sent; the rest is optional.
+        # The class is always there and kept as sent; the rest is optional
+        # without ``null``, as the producer contract has it.
         "holderClass: string;",
-        "exe?: string | null;",
-        "pid?: number | null;",
+        "exe?: string;",
+        "pid?: number;",
         "code: number;",
-        "text?: string | null;",
+        "text?: string;",
     ):
         assert line in generated, line
+
+
+@pytest.mark.parametrize(
+    ("nested", "record", "key"),
+    [
+        ("osError", {"code": -9996, "text": None}, "text"),
+        ("holderInfo", {"holderClass": "other", "exe": None}, "exe"),
+        ("holderInfo", {"holderClass": "other", "pid": None}, "pid"),
+    ],
+)
+def test_a_nested_busy_key_is_optional_and_never_null(nested, record, key):
+    """The nested in-use records follow the detail's rule: a key is absent
+    or carries its value. Fails on the old code, where ``text``, ``exe`` and
+    ``pid`` accepted an explicit ``null`` that the producer never sends."""
+    from pydantic import ValidationError
+
+    from rigplane.web.state_schema import AudioStartFailureDetailPublic
+
+    base = {"reason": "device_in_use", "candidates": None}
+    # Omitted: the record parses and the key is simply not set.
+    omitted = {name: value for name, value in record.items() if name != key}
+    parsed = AudioStartFailureDetailPublic.model_validate({**base, nested: omitted})
+    inner = getattr(parsed, nested)
+    assert getattr(inner, key) is None
+    assert key not in inner.model_fields_set
+    # Present as ``null``: refused.
+    with pytest.raises(ValidationError):
+        AudioStartFailureDetailPublic.model_validate({**base, nested: record})
 
 
 async def test_a_holder_name_never_rides_a_refusal_of_another_category(station):

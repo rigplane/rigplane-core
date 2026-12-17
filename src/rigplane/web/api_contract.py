@@ -278,11 +278,12 @@ class AudioStartFailureDetailRecord(TypedDict):
     index, and ``osError.text`` quotes PortAudio's error message: the Pro app
     shows the endpoint name to the user, and support needs the raw refusal
     and the holder's class to tell a foreign program from a stale RigPlane
-    process (Sentry RIGPLANE-PRO-A2/C1/8Q/AV). Neither carries a path or a
-    user name. Pro forwards the endpoint name, the mode, the raw error code,
-    the holder class and the holder's executable name to Sentry (adviser
-    decision on MOR-5628); ``holderInfo.pid`` is for local use only and Pro
-    does not forward it. ``candidates`` stays name-free as before.
+    process (Sentry RIGPLANE-PRO-A2/C1/8Q/AV). ``endpoint.name`` is the label
+    PortAudio supplies and can contain operator-entered text; ``osError.text``
+    is the error text as reported. Pro forwards the endpoint name, the mode,
+    the raw error code, the holder class and the holder's executable name to
+    Sentry (adviser decision on MOR-5628); PIDs do not go: ``holderInfo.pid``
+    is for local use only. ``candidates`` stays name-free as before.
     """
 
     reason: str

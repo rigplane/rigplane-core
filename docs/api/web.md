@@ -1500,11 +1500,13 @@ receivers that read only it.
 Unlike the rest of `detail`, this local API (Core to the Pro app) carries the
 endpoint's name and index on purpose: the Pro app shows the name to the user,
 and the raw refusal with the holder's class is what tells a foreign program from
-a stale RigPlane process in a support event. `osError.text` is PortAudio's own
-fixed English message; neither carries a path or a user name. Pro forwards the
-endpoint name, the mode, the raw error code, the holder class and the holder's
-executable name to Sentry; `holderInfo.pid` is for local use only and is not
-forwarded (adviser decision on MOR-5628). The `/api/v1/audio`
+a stale RigPlane process in a support event. `endpoint.name` is the label
+PortAudio supplies for the device, and it can contain text the operator entered
+(a Windows input renamed to `Alice's radio mic`, for example). `osError.text` is
+the error text as reported. Pro forwards the endpoint name, the mode, the raw
+error code, the holder class and the holder's executable name to Sentry; PIDs
+do not go: `holderInfo.pid` is for local use only (adviser decision on
+MOR-5628). The `/api/v1/audio`
 error frame does not change. This is additive; the schema version remains 1
 (`src/rigplane/audio/backend.py: AudioBusyFacts`,
 `src/rigplane/audio/_usb_holder.py: pick_holder`,
