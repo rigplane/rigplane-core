@@ -597,8 +597,15 @@ test('workflow keeps main completion/replay triggers, read-only defaults and job
   assert.match(workflow, /workflow_dispatch:/u);
   assert.match(workflow, /default: true/u);
   assert.match(workflow, /runs-on: \[self-hosted, Linux, light\]/u);
-  assert.match(workflow, /cancel-in-progress: false/u);
-  assert.match(workflow, /group: main-red-policy-\$\{\{ github.repository \}\}/u);
+  // Three workflows report into one concurrency group. The default queue keeps a
+  // single pending run and a newer pending report cancels the older one, so a red
+  // full matrix could be replaced by a version-gate report and open no incident.
+  // `queue: max` keeps up to 100 pending reports and is valid only with
+  // cancel-in-progress false. Whole lines: the workflow's comment names the key.
+  const concurrency = /\nconcurrency:\n((?: {2}[^\n]+\n)+)/u.exec(workflow)[1];
+  assert.match(concurrency, /^ {2}group: main-red-policy-\$\{\{ github\.repository \}\}$/mu);
+  assert.match(concurrency, /^ {2}cancel-in-progress: false$/mu);
+  assert.match(concurrency, /^ {2}queue: max$/mu);
   const defaults = workflow.split('\npermissions:\n')[1].split('\nconcurrency:')[0];
   assert.doesNotMatch(defaults, /write/u);
   assert.match(workflow, /\n  report:\n    permissions:\n(?:      [^\n]+\n)*      issues: write\n/u);
