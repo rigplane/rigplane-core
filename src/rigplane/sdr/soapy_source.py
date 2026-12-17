@@ -214,6 +214,7 @@ async def discover_soapy(params: Mapping[str, object]) -> IqProviderDiscovery:
         raise ValueError("device_args: expected string")
     if rate is not None and (type(rate) is not int or rate <= 0):
         raise ValueError("sample_rate_hz: expected positive integer")
+    child_args: tuple[str, ...]
     if getattr(sys, "frozen", False):
         child_args = ("--internal-soapy-discovery",)
     else:
