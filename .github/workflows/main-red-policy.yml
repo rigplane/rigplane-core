@@ -2,7 +2,7 @@ name: Main red policy
 
 on:
   workflow_run:
-    workflows: ['Tests (full matrix)', 'Tests (quick)']
+    workflows: ['Tests (full matrix)', 'Tests (quick)', 'Main version gate']
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -24,6 +24,11 @@ permissions:
 concurrency:
   group: main-red-policy-${{ github.repository }}
   cancel-in-progress: false
+  # Tests (full matrix), Tests (quick) and Main version gate all report here.
+  # The default queue keeps one pending run per group and a newer pending report
+  # cancels the older one: a red full matrix could be replaced by a version-gate
+  # report and open no incident. queue: max keeps up to 100 pending reports.
+  queue: max
 
 jobs:
   report:
