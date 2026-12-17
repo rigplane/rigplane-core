@@ -26,7 +26,7 @@ The vocabulary is defined in
 | `tx-settings` | Change TX input, audio, monitor, VOX or keyer settings |
 | `cw-break-in` | Change CW break-in mode or delay |
 | `tx-timeout-save` | Apply the managed TX time-out limit |
-| `tx-mic-path` | Select the TX microphone processing path |
+| `tx-mic-path` | Select the TX microphone input device or processing path |
 | `tx-antenna` | Select the transmit antenna port |
 | `tx-repeater` | Change TX tone, duplex shift or repeater offset |
 

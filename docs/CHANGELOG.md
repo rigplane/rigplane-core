@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- New TX setting **TX input device**: the browser microphone a transmission captures can be chosen in the web client (for a digital-mode program such as JTDX or WSJT-X: the virtual audio cable it sends to). It is next to **Microphone processing** in the TX levels dialog, the phone's TX settings sheet and under TX AUDIO in the desktop Settings dialog; the choice is kept per browser and applies from the next transmission. When the saved device is not found, the transmission uses the system default microphone and a message says so. New strings `core.txMic.inputDevice.*` and `core.toast.txAudioInputDeviceMissing` in en-US, ru-RU and ja-JP. (MOR-5701)
+
 ### Fixed
 
 - A phone or second computer whose controller session expired at the station (Core forgets a session after 6 s without a heartbeat, e.g. while the device was locked or backgrounded) no longer loses audio and the spectrum until reload: a refused audio/scope WebSocket now re-claims the session once through the control channel's own claim and reconnects once with the fresh key, so both resume on their own. Only if that retry is also refused does the page show "Audio was refused by the station: \<reason\>. Reconnect." (or the spectrum twin), never on the first refusal and never at page load; the station also logs the refused upgrade with its closed refusal code, so the support report carries it. (MOR-5728)

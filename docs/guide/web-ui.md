@@ -57,6 +57,22 @@ sidebar TX panel, or under **TX AUDIO** in Settings on the desktop layout
 where the sidebar TX panel is replaced by the instrument deck. The choice is
 kept per browser or desktop app and applies from the next transmission.
 
+### TX input device
+
+By default the browser captures its default microphone for transmission. To
+transmit what a digital-mode program such as JTDX or WSJT-X plays from the same
+computer, choose the virtual audio cable that program sends to under **TX
+input device**. The picker is next to **Microphone processing**: in the
+phone's TX settings sheet, in the TX levels dialog of the sidebar TX panel, or
+under **TX AUDIO** in Settings on the desktop layout where the sidebar TX
+panel is replaced by the instrument deck.
+
+The browser shows device names only after it is allowed to use the microphone;
+**Show device names** asks for that permission. The choice is kept per browser
+and applies from the next transmission. When the saved device is not found
+(for example it was unplugged), the transmission uses the system default
+microphone and a message says so; the saved choice is kept.
+
 ## What Runs Where
 
 | Layer | Implementation | Notes |
