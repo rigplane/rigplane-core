@@ -2,6 +2,7 @@
  * MOR-5728 channel policy probes. Production runtime + resource retirement replay:
  * audio-manager-reauth.isolated.test.ts; paired Python handler replay:
  * tests/test_web_controller.py::test_reauth_controller_and_media_documents.
+ * MOR-5837: the same gate also runs BEFORE a reconnect re-sends a stored grant.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import hostWire from '../../../../../tests/fixtures/host-api-v3-wire.json';
@@ -25,6 +26,10 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
   let WsChannel: typeof import('../ws-client')['WsChannel'];
   let issued: string[];
   let posts: number;
+  /** The key the station holds a session for; any other credential is refused. */
+  let live: string | null;
+  /** Core is down (a restart in progress): nothing answers the page. */
+  let down: boolean;
 
   beforeEach(async () => {
     vi.resetModules(); vi.useFakeTimers(); instances.length = 0;
@@ -32,11 +37,19 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
     vi.stubGlobal('location', { protocol: 'https:', host: 'station.test' });
     issued = [KEY1, KEY2, KEY3];
     posts = 0;
+    live = null;
+    down = false;
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
-      if (_url === '/api/v1/managed-transmit') return new Response(JSON.stringify(hostWire.controllerInvalidRefusal), { status: 403 });
+      if (down) throw new TypeError('Failed to fetch');
+      if (_url === '/api/v1/managed-transmit') {
+        return new Headers(init?.headers).get('X-RigPlane-Controller') === live
+          ? new Response('{}', { status: 200 })
+          : new Response(JSON.stringify(hostWire.controllerInvalidRefusal), { status: 403 });
+      }
       if (init?.method === 'POST') {
         posts += 1;
         const key = issued[posts - 1] ?? issued[issued.length - 1];
+        live = key;
         return new Response(JSON.stringify(
           { controller_key: key, generation: posts, ttl_ms: 6000, heartbeat_ms: 2000 },
         ), { status: 201 });
@@ -79,14 +92,17 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
   it('re-claims once after a keyed refusal and retries with the fresh key; success shows no message', async () => {
     const { scope, refusal } = await bringUp();
     expect(posts).toBe(1);
-    // Mid-session drop: the ordinary reconnect takes the CURRENT key.
+    // Mid-session drop: the ordinary reconnect probes the CURRENT key, finds it
+    // live and takes it.
     instances.at(-1)!.simulateClose();
     await vi.advanceTimersByTimeAsync(1250);
     const retried = instances.at(-1)! as ControllerSocket;
     expect(retried.protocols).toEqual([token(KEY1)]);
     expect(retried.url).not.toContain(KEY1);
-    // The station refuses that stale key at the upgrade (the anonymous 1006
-    // a browser reports for an HTTP 403 handshake refusal).
+    // The session dies between that probe and the upgrade: the station refuses
+    // the key at the upgrade (the anonymous 1006 a browser reports for an HTTP
+    // 403 handshake refusal).
+    live = null;
     retried.simulateClose();
     await vi.advanceTimersByTimeAsync(0);
     // Exactly ONE re-claim, and the control channel re-attached with the
@@ -110,6 +126,7 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
     const { refusal } = await bringUp();
     instances.at(-1)!.simulateClose();
     await vi.advanceTimersByTimeAsync(1250);
+    live = null;                                     // the session died after the reconnect's probe
     instances.at(-1)!.simulateClose();               // first keyed refusal
     await vi.advanceTimersByTimeAsync(0);
     expect(posts).toBe(2);
@@ -131,6 +148,59 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(posts).toBe(2);
     expect(refusal).toEqual([null]);
+  });
+
+  // MOR-5837: a refused WebSocket upgrade is an error in the station's log and
+  // in the remote-access edge, while the browser hands the page only an
+  // anonymous 1006. A reconnect that would re-send a stored grant therefore
+  // probes it first and re-claims a session the station no longer holds.
+  const carried = () => instances.map((socket) => (socket as ControllerSocket).protocols[0]);
+
+  it('MOR-5837: a reconnect probes the stored key first — an expired session is re-claimed before any refused upgrade', async () => {
+    const { control, scope, refusal } = await bringUp();
+    // No heartbeat reached the station (a suspended page): it forgot the session
+    // and aborted the spectrum channel. The control channel's own close is still
+    // queued behind it, so the page still believes in the stored key.
+    live = null;
+    instances[1].simulateClose();
+    await vi.advanceTimersByTimeAsync(1250);
+    // The forgotten key never reached the wire. Exactly one re-claim, and the
+    // re-auth cascade re-attached the control channel with the fresh key first.
+    expect(posts).toBe(2);
+    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY2)]);
+    expect(instances[2].url).toContain('/api/v1/ws');
+    instances[2].simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY2), token(KEY2)]);
+    expect(instances[3].url).toContain('/api/v1/scope');
+    instances[3].simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(control.state).toBe('connected');
+    expect(scope.state).toBe('connected');
+    expect(refusal).toEqual([]);
+  });
+
+  it('MOR-5837: after a station restart the first retry that reaches the new Core re-claims instead of presenting the forgotten key', async () => {
+    // The page holds KEY1 with its control socket still connecting when Core exits.
+    await controllerClient.prepare();
+    const control = new WsChannel();
+    control.connect('wss://station.test/api/v1/ws');
+    await vi.advanceTimersByTimeAsync(0);
+    down = true;
+    instances[0].simulateClose();                    // close before open: the grant is kept
+    await vi.advanceTimersByTimeAsync(1250);
+    // Nothing answers the probes, and the retry itself never reaches Core.
+    expect(carried()).toEqual([token(KEY1), token(KEY1)]);
+    instances[1].simulateClose();
+    // Core is back within the 6 s heartbeat-absence watchdog; it holds no session.
+    down = false;
+    live = null;
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(posts).toBe(2);
+    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY2)]);
+    expect(instances[2].url).toContain('/api/v1/ws');
+    instances[2].simulateOpen();
+    expect(control.state).toBe('connected');
   });
 
   it('the first connect before the key exists stays silent and claims nothing', async () => {

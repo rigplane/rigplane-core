@@ -319,7 +319,15 @@ export class WsChannel {
       .then(() => {
         if (controllerClient.remote && !controllerClient.session) throw new ControllerClientError('controller_lost');
         const epoch = controllerClient.epoch;
-        const ready = this.control ? Promise.resolve() : controllerClient.waitForPrimary();
+        // MOR-5837: a channel about to re-send the grant it already put on the wire
+        // probes it through recover()'s read-only gate first. A session the station
+        // forgot (Core restart, missed heartbeats) is re-claimed there, and the
+        // re-auth cascade re-opens this channel with the fresh key. Sent unprobed, the
+        // station refuses the upgrade and the browser reports only an anonymous 1006.
+        const probe = canReconnectChannel() && this.controllerEpoch === epoch
+          ? controllerClient.recover(this, epoch, this._keyedRefusalReport(), false, undefined, !this.control)
+          : Promise.resolve(true);
+        const ready = this.control ? probe : probe.then(() => controllerClient.waitForPrimary());
         return ready.then(() => {
           if (opening === this.opening && !this.intentionalClose && controllerClient.valid(epoch)) this._openSocket();
         });
@@ -481,15 +489,7 @@ export class WsChannel {
       this._keyedRefusalOwned = keyedRefusal;
       this.setState('disconnected', !opened && !this.intentionalClose ? 'pre-open-close' : undefined);
       if (keyedRefusal) {
-        // Capture the notification sink before control teardown retires its subscriber.
-        const notify = this._keyedRefusalHandler;
-        const report = (error: ControllerClientError | null) => {
-          if (this.control) {
-            const code = error?.code ?? 'controller_invalid';
-            this.emitLocalNotification('error', error?.message ?? 'The station denied access to remote control.', CONTROLLER_TOAST_CODES[code]);
-          } else notify?.(error?.code ?? null);
-        };
-        void controllerClient.recover(this, epoch, report, false, undefined, !this.control)
+        void controllerClient.recover(this, epoch, this._keyedRefusalReport(), false, undefined, !this.control)
           .then(() => {
             if (!this.intentionalClose) this._scheduleMediaRetry();
           });
@@ -566,6 +566,22 @@ export class WsChannel {
     this._keyedRefusalHandler = handler;
     return () => {
       if (this._keyedRefusalHandler === handler) this._keyedRefusalHandler = null;
+    };
+  }
+
+  /**
+   * What a keyed-refusal episode reports: `recover()` calls it when the
+   * re-claim fails, or when the episode's one retry is refused as well. The
+   * media sink is captured up front — the control teardown retires its
+   * subscriber.
+   */
+  private _keyedRefusalReport(): (error: ControllerClientError | null) => void {
+    const notify = this._keyedRefusalHandler;
+    return (error) => {
+      if (this.control) {
+        const code = error?.code ?? 'controller_invalid';
+        this.emitLocalNotification('error', error?.message ?? 'The station denied access to remote control.', CONTROLLER_TOAST_CODES[code]);
+      } else notify?.(error?.code ?? null);
     };
   }
 
