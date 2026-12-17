@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ManagedTxController } from '../../runtime/tx-controller/managed-controller';
 import type { ControllerRole } from '../../transport/message-transport';
 import type { RxAudioFocus, RxPlaybackDiagnostics, RxPlayer } from '../rx-player';
-import type { TxCaptureFailure, TxCaptureFailureCode } from '../tx-mic';
+import type { TxCaptureFailure, TxCaptureFailureCode, TxInputFacts } from '../tx-mic';
 import { validateCapabilities } from '$lib/types/capabilities';
 import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 
@@ -37,6 +37,7 @@ const txStart = vi.fn().mockResolvedValue(null);
 const txStop = vi.fn();
 const txApplyServerCodec = vi.fn(() => ({ switched: false, error: null }));
 let txCaptureFailureCategory: string | null = null;
+let txInputFacts: TxInputFacts | null = null;
 let txCaptureEpoch = 0;
 let txCaptureDied: ((failure: TxCaptureFailure) => void) | null = null;
 let txSend: ((data: ArrayBuffer) => void) | null = null;
@@ -76,6 +77,7 @@ vi.mock('../tx-mic', () => ({
     applyServerCodec = txApplyServerCodec;
     get active() { return true; }
     get lastCaptureFailureCategory() { return txCaptureFailureCategory; }
+    get inputFacts() { return txInputFacts; }
     get captureEpoch() { return txCaptureEpoch; }
     static supported() { return true; }
     constructor(
@@ -1209,6 +1211,7 @@ describe('local controller session audio', () => {
     vi.stubGlobal('location', { protocol: 'https:', host: 'station.test' });
   });
   afterEach(async () => {
+    txInputFacts = null;
     const { audioManager } = await import('../audio-manager');
     audioManager.destroy(); vi.useRealTimers(); vi.unstubAllGlobals();
   });
@@ -1265,6 +1268,56 @@ describe('local controller session audio', () => {
       const msg = JSON.parse(raw as string);
       return msg.type === 'audio_start' && msg.direction === 'tx';
     })).toBe(true);
+  });
+
+  // MOR-5829: the server forgets a transmission's input facts at every
+  // `audio_start`, so the report has to travel right behind it — at the
+  // first start and again on a reconnect, whose server channel is new.
+  const inputReport = {
+    label: 'CABLE Output (VB-Audio Virtual Cable)', device_id: 'a1b2c3',
+    sample_rate: 48000, channels: 2, context_state: 'running',
+  };
+  const txStarts = (socket: FakeWebSocket) => socket.sent
+    .map((raw) => JSON.parse(raw as string))
+    .filter((msg) => msg.type === 'audio_tx_input' || (msg.type === 'audio_start' && msg.direction === 'tx'));
+
+  it('sends the TX input facts right after audio_start, at the first start and after a reconnect', async () => {
+    txInputFacts = inputReport;
+    const { audioManager } = await import('../audio-manager');
+    const state = { ready: true, current: true };
+    audioManager.setControllerBinding(localBinding(state));
+    audioManager.startRx();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    const starting = audioManager.startTx();
+    await vi.advanceTimersByTimeAsync(0);
+    socket.onmessage?.({ data: JSON.stringify({ type: 'audio_tx_format', codec: 'opus', sample_rate: 48000 }) });
+    await starting;
+
+    const expected = [
+      { type: 'audio_start', direction: 'tx' },
+      { type: 'audio_tx_input', ...inputReport },
+    ];
+    expect(txStarts(socket)).toEqual(expected);
+
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(500);
+    const resumed = FakeWebSocket.instances[1];
+    resumed.open();
+    expect(txStarts(resumed)).toEqual(expected);
+  });
+
+  it('sends no audio_tx_input when the capture reports no facts', async () => {
+    txInputFacts = null;
+    const { audioManager } = await import('../audio-manager');
+    const state = { ready: true, current: true };
+    audioManager.setControllerBinding(localBinding(state));
+    audioManager.startRx();
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    await audioManager.startTx();
+
+    expect(txStarts(socket)).toEqual([{ type: 'audio_start', direction: 'tx' }]);
   });
 
   it('defers the audio socket while a lost local session is re-acquired', async () => {

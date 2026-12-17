@@ -13,7 +13,7 @@ from rigplane.types import AudioCodec
 from rigplane.diagnostics.redaction import redact_paths
 
 if TYPE_CHECKING:
-    from rigplane.diagnostics.contributor import BundleContext
+    from rigplane.diagnostics.contributor import BundleContext, TxInputFacts
 
 
 def _safe_attr(obj: Any, name: str, default: Any = None) -> Any:
@@ -173,8 +173,25 @@ def _redact_device_name(name: str | None) -> str | None:
     return name
 
 
+def _browser_tx_input(facts: TxInputFacts) -> dict[str, Any]:
+    """The browser input of the last transmission that ended with no frame (MOR-5829).
+
+    The label is an OS device name like the radio's own, so it gets the same
+    username scrub. The browser's ``deviceId`` stays, like a USB device's
+    ``platform_uid``: it is what tells two same-named inputs apart.
+    """
+    return {
+        "label": _redact_device_name(facts["label"]),
+        "device_id": facts["device_id"],
+        "sample_rate_hz": facts["sample_rate"],
+        "channels": facts["channels"],
+        "context_state": facts["context_state"],
+    }
+
+
 class AudioContributor:
-    """Emits ``audio/audio.json`` with codec, channels, sample rate, devices."""
+    """Emits ``audio/audio.json`` with codec, channels, sample rate, devices
+    and the browser input of the last no-frame transmission (MOR-5829)."""
 
     name = "audio"
 
@@ -205,5 +222,9 @@ class AudioContributor:
             usb_audio = _usb_audio_contract(radio)
             if usb_audio is not None:
                 payload["usb_audio"] = usb_audio
+        # Added outside the radio branch: the no-frame transmission may have
+        # happened before the radio went away.
+        if ctx.browser_tx_input is not None:
+            payload["browser_tx_input"] = _browser_tx_input(ctx.browser_tx_input)
         text = json.dumps(payload, indent=2, sort_keys=True)
         (output_dir / "audio.json").write_text(text + "\n", encoding="utf-8")

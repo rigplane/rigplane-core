@@ -29,6 +29,7 @@ from ..radio_protocol import (
     DualReceiverCapable,
     RepeaterOffsetCapable,
     RepeaterShiftCapable,
+    RxAudioCapable,
     ScopeCapable,
     UsbAudioCapable,
 )
@@ -659,12 +660,9 @@ def runtime_capabilities(radio: "Radio | None") -> set[str]:
             caps = profile.capabilities_for_transport(control_transport_of(radio), caps)
         if "scope" in caps and not isinstance(radio, ScopeCapable):
             caps.discard("scope")
-        if "audio" in caps and not isinstance(radio, AudioCapable | UsbAudioCapable):
-            # Radios that don't implement in-band ``AudioCapable`` and
-            # don't expose OS-level USB Audio Class devices (via the
-            # ``UsbAudioCapable`` marker) cannot deliver audio to the
-            # frontend — drop the tag so the UI doesn't render dead
-            # controls.
+        if "audio" in caps and not isinstance(
+            radio, AudioCapable | UsbAudioCapable | RxAudioCapable
+        ):
             caps.discard("audio")
         # ``dual_rx`` is deliberately not gated on ``DualReceiverCapable``:
         # owner ruling, 2026-09-08. Structural existence of the second
@@ -679,7 +677,7 @@ def runtime_capabilities(radio: "Radio | None") -> set[str]:
     result: set[str] = set()
     if isinstance(radio, ScopeCapable):
         result.add("scope")
-    if isinstance(radio, AudioCapable | UsbAudioCapable):
+    if isinstance(radio, AudioCapable | UsbAudioCapable | RxAudioCapable):
         result.add("audio")
     if isinstance(radio, DualReceiverCapable):
         result.add("dual_rx")

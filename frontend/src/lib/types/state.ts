@@ -491,7 +491,9 @@ export interface AudioDeviceCandidatePublic {
  * Why an RX-start failure happened behind its category (MOR-5389):
  * the internal reason, and what the OS lists (``None`` when no list was
  * taken). ``pairingCheck`` can give a more specific cause for a pairing
- * refusal.
+ * refusal. On ``device_in_use`` only, MOR-5628 adds the endpoint that was
+ * opened (with its PortAudio device name), the modes, the raw error and
+ * who holds it; see ``api_contract.AudioStartFailureDetailRecord``.
  */
 export interface AudioStartFailureDetailPublic {
   reason: string;
@@ -501,6 +503,10 @@ export interface AudioStartFailureDetailPublic {
   treeReadDurationMs?: number;
   treeSource?: "last_good";
   treeAgeMs?: number;
+  endpoint?: AudioBusyEndpointPublic;
+  mode?: AudioBusyModePublic;
+  osError?: AudioBusyOsErrorPublic;
+  holderInfo?: AudioBusyHolderPublic;
 }
 /**
  * One device the OS lists for the radio, without its id, name or path
@@ -511,6 +517,39 @@ export interface AudioCandidateSummaryPublic {
   hostApi: string;
   nearRadio: boolean;
   nameClass: string;
+}
+/**
+ * The PortAudio endpoint an in-use refusal opened (MOR-5628): its
+ * device name and index, as PortAudio lists them.
+ */
+export interface AudioBusyEndpointPublic {
+  name: string;
+  portAudioIndex: number;
+}
+/**
+ * The capture mode an in-use refusal was asked for and the mode of the
+ * open refused last (MOR-5628). Receivers keep a value they do not know.
+ */
+export interface AudioBusyModePublic {
+  requested: string;
+  failed: string;
+}
+/**
+ * The raw error of the refused open as PortAudio gave it (MOR-5628).
+ */
+export interface AudioBusyOsErrorPublic {
+  code: number;
+  text?: string;
+}
+/**
+ * Who holds the endpoint (MOR-5628): ``holderClass`` is ``self``,
+ * ``rigplane``, ``other`` or ``unknown``, and receivers keep a value they
+ * do not know. ``exe`` is a file name only, never a path or a user name.
+ */
+export interface AudioBusyHolderPublic {
+  holderClass: string;
+  exe?: string;
+  pid?: number;
 }
 /**
  * Per-field freshness / availability entry (snapshot path only).

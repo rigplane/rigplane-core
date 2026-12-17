@@ -4757,8 +4757,9 @@ async def _cmd_audio_bridge(radio: Radio, args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    direction = "RX only" if args.rx_only else "RX+TX"
-    print(f"Audio bridge running ({direction}). Press Ctrl+C to stop.")
+    if bridge.tx_refused:
+        print("TX was not enabled for this RX-only provider.", file=sys.stderr)
+    print(f"Audio bridge running ({bridge.direction}). Press Ctrl+C to stop.")
 
     try:
         while True:
@@ -5129,7 +5130,7 @@ async def _cmd_web(
                 startup_event_output(config.emit_startup_event),
                 startup_step("audio-bridge"),
             ):
-                await server.start_audio_bridge(
+                direction = await server.start_audio_bridge(
                     device_name=device_name,
                     tx_device_name=tx_device_name,
                     tx_enabled=not rx_only,
@@ -5139,7 +5140,6 @@ async def _cmd_web(
                     max_retries=getattr(args, "web_bridge_max_retries", 5),
                     retry_base_delay=getattr(args, "web_bridge_retry_delay", 1.0),
                 )
-            direction = "RX only" if rx_only else "RX+TX"
             bridge_info = (
                 f"auto-enabled ({direction})" if is_auto else f"active ({direction})"
             )
