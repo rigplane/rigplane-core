@@ -386,16 +386,72 @@ def test_full_runs_on_schedule_dispatch_and_rc_tags_not_on_a_push_to_main() -> N
     )
 
 
-def test_only_the_docs_deploy_runs_on_a_push_to_main() -> None:
+def test_only_the_docs_deploy_and_the_main_version_gate_run_on_a_push_to_main() -> None:
     """Every other workflow gets its main signal from the merge queue, the
-    schedule or a tag, never a re-run on the push that follows the queue."""
+    schedule or a tag, never a re-run on the push that follows the queue.
+
+    The main version gate is the one addition: its push-to-main run is not a
+    test re-run but the check that main's version is past the latest release
+    (MOR-5813).
+    """
     pushing_main = []
     for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
         on_match = _ON_SECTION_RE.search(path.read_text())
         push = _PUSH_TRIGGER_RE.search(on_match.group(1)) if on_match else None
         if push and re.search(r"^    branches:", push.group(1), re.MULTILINE):
             pushing_main.append(path.name)
-    assert pushing_main == ["docs.yml"], pushing_main
+    assert pushing_main == ["docs.yml", "main-version-gate.yml"], pushing_main
+
+
+def test_main_version_gate_checks_main_on_every_push_and_daily() -> None:
+    """MOR-5813 / MOR-4714: main's version must be newer than the latest
+    release tag (``X.Y.(Z+1).dev0`` after ``vX.Y.Z``).
+
+    A push to main sees the version at every merge into main; the daily
+    schedule sees the other side, a release tag pushed while main stayed
+    behind, which moves no branch. The check itself is never skipped: it has
+    no ``if:``, so neither trigger can drop it.
+    """
+    gate = "main-version-gate.yml"
+    push = _non_comment_lines(_push_trigger_body(gate))
+    assert push == ["branches: [main]"], (
+        f"main-version-gate.yml push trigger must be main only; found {push!r}"
+    )
+    crons = re.findall(r'^\s*-\s*cron:\s*"([^"]+)"', _on_section(gate), re.M)
+    assert len(crons) == 1, crons
+    assert crons[0].split()[2:] == ["*", "*", "*"], crons
+    body = _job_body(gate, "check")
+    assert "fetch-depth: 0\n" in body, "the check needs the release tags"
+    step = re.search(
+        r"^      - name: Main version is newer than the latest release\n(.*?)(?=^      - |\Z)",
+        body,
+        re.M | re.S,
+    )
+    assert step, "main-version-gate.yml `check` job lost the main-version step"
+    assert (
+        'python3 scripts/release/check_main_version.py --repo "$GITHUB_WORKSPACE"'
+        in step.group(1)
+    )
+    assert not re.search(r"^\s+if:", step.group(1), re.M), step.group(1)
+
+
+def test_main_version_check_stays_out_of_the_full_matrix() -> None:
+    """The check lived in ``full.yml``'s ``fresh`` job first, and the push to
+    main broke two rules of that workflow: it shared the matrix's concurrency
+    group (it could replace a pending matrix run), and its success passed for
+    a green matrix (the next scheduled tick then skipped the matrix, and
+    main-red-policy could close a matrix incident on it). The matrix keeps
+    its own triggers and group; the check runs in ``main-version-gate.yml``.
+    """
+    full = (WORKFLOWS_DIR / "full.yml").read_text()
+    assert "check_main_version.py" not in full, (
+        "the main-version check belongs to main-version-gate.yml, not the matrix"
+    )
+    assert (
+        "concurrency:\n"
+        "  group: tests-full-${{ github.workflow }}-${{ github.ref }}\n"
+        "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" in full
+    ), "full.yml concurrency group changed"
 
 
 def test_full_has_both_jobs_in_jobs_section() -> None:

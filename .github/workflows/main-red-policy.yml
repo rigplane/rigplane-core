@@ -2,7 +2,7 @@ name: Main red policy
 
 on:
   workflow_run:
-    workflows: ['Tests (full matrix)', 'Tests (quick)']
+    workflows: ['Tests (full matrix)', 'Tests (quick)', 'Main version gate']
     types: [completed]
     branches: [main]
   workflow_dispatch:

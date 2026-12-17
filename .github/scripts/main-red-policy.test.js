@@ -148,7 +148,7 @@ test('shared Core/Pro implementation matches the pinned body digest', () => {
   const {createHash} = require('node:crypto');
   const body = fs.readFileSync(path.join(__dirname, 'main-red-policy.js'), 'utf8').replace(/^(?:\/\/[^\n]*\n)*/u, '');
   assert.equal(createHash('sha256').update(body).digest('hex'),
-    '66db51eb2dfe218921d99b987b643083d6cd029a77cbd6ca099bd7677cebe4cb');
+    '019db56e9b5cbe4cddc00087bd32e9377e2437c0a773ea606359ac399bb7cada');
 });
 
 test('Octokit-shaped paginator normalizes workflow-run pages but preserves compare objects', async () => {
@@ -591,7 +591,7 @@ test('reporter ignores PR runs, foreign repositories, unfinished runs and unobse
 
 test('workflow keeps main completion/replay triggers, read-only defaults and job-scoped issues permission', () => {
   const workflow = fs.readFileSync(path.join(__dirname, '../workflows/main-red-policy.yml'), 'utf8');
-  assert.match(workflow, /workflows: \['Tests \(full matrix\)', 'Tests \(quick\)'\]/u);
+  assert.match(workflow, /workflows: \['Tests \(full matrix\)', 'Tests \(quick\)', 'Main version gate'\]/u);
   assert.match(workflow, /types: \[completed\]/u);
   assert.match(workflow, /branches: \[main\]/u);
   assert.match(workflow, /workflow_dispatch:/u);
@@ -607,6 +607,57 @@ test('workflow keeps main completion/replay triggers, read-only defaults and job
   assert.match(workflow, /persist-credentials: false/u);
   assert.doesNotMatch(workflow, /LINEAR|OWNER_MAP|secrets\[|secrets\.|vars\./u);
   assert.doesNotMatch(workflow, /ref:.*workflow_run/u);
+});
+
+test('every workflow the policy listens to is observed, by name and by file path', async () => {
+  // The trigger filters by workflow name, the script by file path: a workflow
+  // added to only one of them completes unreported (MOR-5813).
+  const workflowDir = path.join(__dirname, '../workflows');
+  const names = /workflows: \[([^\]]*)\]/u
+    .exec(fs.readFileSync(path.join(workflowDir, 'main-red-policy.yml'), 'utf8'))[1]
+    .split(',').map(item => item.trim().slice(1, -1));
+  assert.deepEqual(names, ['Tests (full matrix)', 'Tests (quick)', 'Main version gate']);
+  for (const name of names) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    const files = fs.readdirSync(workflowDir).filter(file => /\.ya?ml$/u.test(file))
+      .filter(file => new RegExp(`^name: ${escaped}\\s*$`, 'mu')
+        .test(fs.readFileSync(path.join(workflowDir, file), 'utf8')));
+    assert.equal(files.length, 1, `${name} must name exactly one workflow file; found ${files}`);
+    const h = harness();
+    h.setCurrent({path: `.github/workflows/${files[0]}`, workflow_id: 8});
+    await h.run();
+    assert.equal(h.mutations[0]?.method, 'create', `${name} (${files[0]}) is not observed by main-red-policy.js`);
+  }
+});
+
+test('a red main version gate opens its own incident and its next green run closes it', async () => {
+  const gate = {path: '.github/workflows/main-version-gate.yml', workflow_id: 8};
+  const h = harness();
+  h.setCurrent(gate);
+  await h.run();
+  assert.equal(h.mutations.length, 1);
+  assert.equal(h.mutations[0].method, 'create');
+  assert.equal(h.mutations[0].title, 'Main red [example/repo/8]');
+  assert.ok(h.mutations[0].body.includes('<!-- main-red:episode:example/repo/8:green-11 -->'));
+  h.setCurrent({...gate, id: 14, run_number: 14, conclusion: 'success',
+    html_url: 'https://github.com/example/repo/actions/runs/14'});
+  await h.run();
+  assert.equal(h.stored.length, 1);
+  assert.equal(h.stored[0].state, 'closed');
+  assert.match(h.stored[0].comments[0].body, /Green main run: .*actions\/runs\/14/u);
+});
+
+test('a green main version gate does not recover a full-matrix incident', async () => {
+  // The gate inside `Tests (full matrix)` let a green push run close a matrix incident.
+  const h = harness();
+  await h.run();
+  assert.equal(h.stored.length, 1);
+  h.setCurrent({path: '.github/workflows/main-version-gate.yml', workflow_id: 8, id: 14,
+    run_number: 14, conclusion: 'success'});
+  await h.run();
+  assert.equal(h.stored[0].state, 'open');
+  assert.equal(h.stored[0].comments.length, 0);
+  assert.equal(h.mutations.length, 1);
 });
 
 for (const corePolicy of [true]) {
