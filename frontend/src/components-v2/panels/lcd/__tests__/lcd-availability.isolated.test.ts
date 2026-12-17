@@ -64,7 +64,13 @@ vi.mock('$lib/runtime', async () => {
 // None of these three fields are asserted on by the tests in this file
 // (AGC-gating only), so the honest values are inert here — updated for
 // contract accuracy, not because a test requires it.
-vi.mock('$lib/runtime/props/panel-props', () => ({
+//
+// MOR-5853: only the adapters listed below are replaced; the rest of the
+// module stays real (`importOriginal`), because AmberScope also reads
+// `memoryChannelTag` (MOR-5759), which this file has no reason to stub — a
+// bare factory makes vitest throw on the first read of an unstubbed export.
+vi.mock('$lib/runtime/props/panel-props', async (importOriginal) => ({
+  ...await importOriginal<typeof import('$lib/runtime/props/panel-props')>(),
   toTxProps: () => ({
     voxActive: false, compActive: false, compLevel: 0,
     atuActive: false, atuTuning: false, hasTx: false, hasTuner: false, hasMonitor: false,
