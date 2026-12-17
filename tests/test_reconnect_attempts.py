@@ -36,6 +36,10 @@ from test_yaesu_audio import FakeAudioDriver
 
 _DEVICE = "COM3"
 _NOT_FOUND_OS_ERROR = SerialOpenOsError("posix", errno.ENOENT, "ENOENT")
+#: Virtual seconds one wait of the server test may take. The production retries
+#: back off to 10 s (CAT poll loops) and 5 s (web radio poller), so this is a
+#: bound for a stuck run, never the expected wait.
+_VIRTUAL_BUDGET_S = 60.0
 
 
 def _not_found() -> FileNotFoundError:
@@ -230,30 +234,58 @@ def _socket_health(sink: list[dict[str, Any]]) -> dict[str, Any] | None:
 
 
 async def _state_with_attempts(
-    clock: VirtualClock, server: WebServer, count: int
+    clock: VirtualClock,
+    server: WebServer,
+    radio: ReconnectAttemptsCapable,
+    count: int,
 ) -> dict[str, Any]:
-    """Elapse virtual time until the public state carries *count* attempts."""
-    for _ in range(400):
-        state = await _api_state(server)
-        if len(state["radioHealth"].get("reconnectAttempts", ())) >= count:
-            return state
-        await clock.elapse(0.2)
-    pytest.fail(f"the public state never carried {count} reopen attempts")
+    """``GET /api/v1/state`` once the radio's log holds *count* attempts.
+
+    The clock advances one timer at a time and stops at the retry that
+    recorded the attempt, so no later retry has run; the request is real I/O
+    and is answered with the clock held. The public state is exactly the log
+    as it stood at that retry.
+    """
+    await clock.elapse_until(
+        lambda: len(radio.reconnect_attempts()) >= count,
+        limit=_VIRTUAL_BUDGET_S,
+        description=f"reopen attempt {count}",
+    )
+    return await _api_state(server)
 
 
 async def _socket_health_with_attempts(
-    clock: VirtualClock, server: WebServer, sink: list[dict[str, Any]], count: int
+    clock: VirtualClock,
+    sink: list[dict[str, Any]],
+    radio: ReconnectAttemptsCapable,
 ) -> dict[str, Any]:
-    for _ in range(100):
+    """The control socket's newest ``radioHealth`` once it carries the whole log.
+
+    A push waits for the server's deferred broadcast (a timer) and is then
+    delivered by real I/O, so the clock advances a timer at a time and the
+    frame is read with the clock held. A push built before the newest attempt
+    is not waited for: the next one carries everything on record.
+    """
+
+    def caught_up() -> dict[str, Any] | None:
         health = _socket_health(sink)
-        if health is not None and len(health.get("reconnectAttempts", ())) >= count:
-            return health
-        await clock.elapse(0.2)
-    pytest.fail(f"the control WebSocket never carried {count} reopen attempts")
+        if health is None:
+            return None
+        recorded = len(radio.reconnect_attempts())
+        carried = len(health.get("reconnectAttempts", ()))
+        return health if 0 < carried and carried >= recorded else None
+
+    return await clock.elapse_until(
+        caught_up, limit=_VIRTUAL_BUDGET_S, description="the control socket's attempts"
+    )
 
 
 async def _api_state(server: WebServer) -> dict[str, Any]:
-    """``GET /api/v1/state`` from the running production server."""
+    """``GET /api/v1/state`` from the running production server.
+
+    The request is real I/O: it is awaited with the virtual clock held, so no
+    retry can run while the answer is on its way.
+    """
 
     async def request() -> dict[str, Any]:
         reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
@@ -292,6 +324,20 @@ def _assert_radio_gone(state: dict[str, Any]) -> None:
     assert state["radioHealth"]["radioLink"] == "reconnecting"
 
 
+def _assert_opens_of_the_missing_port(rows: list[dict[str, Any]]) -> None:
+    """Numbered from 1, every row is the same failed open of the missing port."""
+    assert [row["attempt"] for row in rows] == list(range(1, len(rows) + 1)), rows
+    for row in rows:
+        assert isinstance(row["atMs"], int)
+        assert row["device"] == _DEVICE
+        assert row["open"] == "serial_not_found", rows
+        assert row["osError"] == {
+            "kind": "posix",
+            "code": errno.ENOENT,
+            "name": "ENOENT",
+        }
+
+
 @virtual_clock
 @pytest.mark.usefixtures("isolated_eibi_cache")
 @pytest.mark.parametrize("personality", ["icom", "yaesu"])
@@ -300,16 +346,20 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
 ) -> None:
     """A failed reopen is public at once, over HTTP and the control socket.
 
-    Both transports serve the same attempt while the radio is still gone,
-    two identical failures advance the health revision but not the age of
-    the unchanged verdict, and the response validates against the public
-    schema.
+    Both transports serve the same attempts while the radio is still gone,
+    two successive identical failures advance the health revision but not
+    the age of the unchanged verdict, the successful reopen is exactly the
+    next attempt, and every response validates against the public schema.
+
+    The clock moves only between retries, one timer at a time, and is held
+    while a request or a push is on its way, so the state a read returns is
+    the log as it stood at the retry that produced it.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     cable = _NotFoundCable(personality)
     if personality == "icom":
         link = _civ_link(cable)
-        radio = Ic7300SerialRadio(
+        radio: Ic7300SerialRadio | YaesuCatRadio = Ic7300SerialRadio(
             device=_DEVICE,
             civ_link=link,
             audio_driver=_FakeUsbAudioDriver(),
@@ -331,6 +381,8 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
     collector: asyncio.Task[None] | None = None
     socket_writer: asyncio.StreamWriter | None = None
     try:
+        # A connect and a server start wait on timers; the WebSocket upgrade
+        # is real I/O and is awaited with the clock held.
         await _finish(clock, radio.connect())
         assert radio.reconnect_attempts() == ()
         await _finish(clock, server.start())
@@ -345,55 +397,61 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         cable.present = False
         cable.reader.feed_eof()
 
-        first = await _state_with_attempts(clock, server, count=1)
+        first = await _state_with_attempts(clock, server, radio, count=1)
         _assert_radio_gone(first)
         first_health = first["radioHealth"]
-        assert first_health["reconnectAttempts"] == [
-            {
-                "attempt": 1,
-                "atMs": first_health["reconnectAttempts"][0]["atMs"],
-                "device": _DEVICE,
-                "open": "serial_not_found",
-                "osError": {"kind": "posix", "code": errno.ENOENT, "name": "ENOENT"},
-            }
-        ]
+        _assert_opens_of_the_missing_port(first_health["reconnectAttempts"])
         ServerStatePublic.model_validate(first)
 
-        # The connected control socket carried the same attempt.
-        socket_first = await _socket_health_with_attempts(clock, server, sink, count=1)
-        assert socket_first["reconnectAttempts"] == first_health["reconnectAttempts"]
+        # The connected control socket carried the same attempts.
+        socket_first = await _socket_health_with_attempts(clock, sink, radio)
+        served_again = (await _api_state(server))["radioHealth"]
+        assert socket_first["reconnectAttempts"] == served_again["reconnectAttempts"]
 
         # The next retry fails the same way: a new attempt, the same verdict.
-        second = await _state_with_attempts(clock, server, count=2)
+        seen = len(first_health["reconnectAttempts"])
+        second = await _state_with_attempts(clock, server, radio, count=seen + 1)
         _assert_radio_gone(second)
         second_health = second["radioHealth"]
         attempts = second_health["reconnectAttempts"]
-        assert [item["open"] for item in attempts] == [
-            "serial_not_found",
-            "serial_not_found",
-        ]
-        assert [item["attempt"] for item in attempts] == [1, 2]
+        _assert_opens_of_the_missing_port(attempts)
         for fact in ("radioLink", "readiness", "likelyCause", "lastError", "osError"):
             assert second_health[fact] == first_health[fact], fact
         assert second["healthRevision"] > first["healthRevision"]
         assert second_health["sinceMs"] > first_health["sinceMs"]
         ServerStatePublic.model_validate(second)
 
-        # The cable is back: the successful reopen is the next attempt.
+        # The cable is back: the successful reopen is exactly the next
+        # attempt and is public before the radio reports ready.
         cable.present = True
-        for _ in range(100):
-            state = await _api_state(server)
-            if state["connection"]["radioReady"] is True:
-                break
-            await clock.elapse(0.2)
-        else:
-            pytest.fail("the radio never recovered")
-        assert state["radioHealth"]["radioLink"] == "connected"
+        seen = len(attempts)
+        state = await _state_with_attempts(clock, server, radio, count=seen + 1)
         reopened = state["radioHealth"]["reconnectAttempts"]
-        assert reopened[-1]["open"] == "opened"
-        assert reopened[-1]["attempt"] == attempts[-1]["attempt"] + 1
-        assert "osError" not in reopened[-1]
+        _assert_opens_of_the_missing_port(reopened[:seen])
+        assert reopened[seen]["attempt"] == attempts[-1]["attempt"] + 1, reopened
+        assert reopened[seen]["open"] == "opened"
+        assert "osError" not in reopened[seen]
         ServerStatePublic.model_validate(state)
+
+        # The radio recovers on the reopened port. With the port back every
+        # later open succeeds too: the CAT poll loops each reopen from their
+        # own backoff, so more ``opened`` rows may follow before the radio is
+        # ready. They are numbered on from the successful reopen.
+        def recovered() -> bool:
+            return radio.radio_ready is True and radio.control_connected is True
+
+        await clock.elapse_until(
+            recovered, limit=_VIRTUAL_BUDGET_S, description="the radio to recover"
+        )
+        recovered_state = await _api_state(server)
+        assert recovered_state["connection"]["radioReady"] is True
+        assert recovered_state["radioHealth"]["radioLink"] == "connected"
+        final = recovered_state["radioHealth"]["reconnectAttempts"]
+        assert final[: len(reopened)] == reopened
+        assert [row["attempt"] for row in final] == list(range(1, len(final) + 1))
+        assert all(row["open"] == "opened" for row in final[seen:]), final
+        assert all("osError" not in row for row in final[seen:]), final
+        ServerStatePublic.model_validate(recovered_state)
     finally:
         if collector is not None:
             collector.cancel()

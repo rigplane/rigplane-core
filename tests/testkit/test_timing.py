@@ -236,6 +236,93 @@ def test_scope_to_changes_only_the_named_module(
 async def test_elapse_outside_an_installed_loop_is_refused() -> None:
     with pytest.raises(RuntimeError, match="installed"):
         await VirtualClock().elapse(1.0)
+    with pytest.raises(RuntimeError, match="installed"):
+        await VirtualClock().elapse_until(lambda: True, limit=1.0)
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_until_stops_at_the_timer_that_made_the_condition_true(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+    seen: list[str] = []
+
+    async def ticker(name: str, period: float) -> None:
+        while True:
+            await asyncio.sleep(period)
+            seen.append(name)
+
+    def both() -> bool:
+        return "a" in seen and "b" in seen
+
+    tasks = [
+        asyncio.ensure_future(ticker("a", 1.0)),
+        asyncio.ensure_future(ticker("b", 1.7)),
+    ]
+    try:
+        assert await virtual_clock.elapse_until(both, limit=10.0) is True
+        # The 1.7 s tick made it true: the next one of "a" (2.0 s) has not fired.
+        assert seen == ["a", "b"]
+        assert virtual_clock() == pytest.approx(started + 1.7)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_until_moves_nothing_for_a_condition_already_true(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+    assert await virtual_clock.elapse_until(lambda: "here", limit=5.0) == "here"
+    assert virtual_clock() == started
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_until_stops_at_the_virtual_limit_and_names_the_wait(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+
+    async def ticks() -> None:
+        for _ in range(10):
+            await asyncio.sleep(1.0)
+
+    task = asyncio.ensure_future(ticks())
+    try:
+        with pytest.raises(
+            AssertionError, match="2.5s of virtual time waiting for the bell"
+        ):
+            await virtual_clock.elapse_until(
+                lambda: False, limit=2.5, description="the bell"
+            )
+        # The ticks at 1.0 s and 2.0 s fired; the one at 3.0 s is past the limit.
+        assert virtual_clock() == pytest.approx(started + 2.0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_until_without_a_timer_names_the_real_event_it_needs(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+    with pytest.raises(AssertionError, match="the reply.*real event"):
+        await virtual_clock.elapse_until(
+            lambda: False, limit=5.0, description="the reply"
+        )
+    assert virtual_clock() == started
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_until_refuses_a_limit_that_is_not_a_non_negative_number(
+    virtual_clock: VirtualClock,
+) -> None:
+    for limit in (-1.0, math.inf, math.nan):
+        with pytest.raises(ValueError, match="limit"):
+            await virtual_clock.elapse_until(lambda: True, limit=limit)
 
 
 def test_wait_until_returns_the_value_once_a_real_thread_delivers_it() -> None:
