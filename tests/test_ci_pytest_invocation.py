@@ -403,7 +403,9 @@ def test_full_has_required_jobs_in_jobs_section() -> None:
     job_names = {name for name, _ in _JOB_RE.findall(jobs_text)}
     assert "test" in job_names, "full.yml must have a `test` job"
     assert "capture-harness" in job_names, "full.yml must have a `capture-harness` job"
-    assert "panorama-performance" in job_names, "full.yml must have a `panorama-performance` job"
+    assert "panorama-performance" in job_names, (
+        "full.yml must have a `panorama-performance` job"
+    )
 
 
 def test_full_required_jobs_are_gated_only_by_the_freshness_job() -> None:
