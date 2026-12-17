@@ -1453,6 +1453,63 @@ audio_candidate_summary`). The `/api/v1/audio` error frame does not change: it
 carries the category, never the detail reason. This is an additive field; the
 schema version remains 1.
 
+On `device_in_use` only, `detail` also says what the refusal saw (MOR-5628):
+
+```json
+{
+  "reason": "device_in_use",
+  "holder": "rigplane-pro.exe",
+  "detail": {
+    "reason": "device_in_use",
+    "candidates": null,
+    "endpoint": {
+      "name": "Microphone (USB Audio CODEC)",
+      "portAudioIndex": 19
+    },
+    "mode": {
+      "requested": "exclusive-preferred",
+      "failed": "shared"
+    },
+    "osError": {
+      "code": -9996,
+      "text": "Error opening InputStream: Invalid device [PaErrorCode -9996]"
+    },
+    "holderInfo": {
+      "holderClass": "rigplane",
+      "exe": "rigplane-pro.exe",
+      "pid": 3100
+    }
+  }
+}
+```
+
+`endpoint` is the PortAudio device that was opened and its index. `mode.requested`
+is the configured capture mode; `mode.failed` is the mode of the open refused
+last (`exclusive-preferred` tries exclusive first, then shared). `osError` is the
+raw error of that refusal — a PaErrorCode, or the host API's own code (a WASAPI
+HRESULT) with its text, as PortAudio gave it — and is omitted when no code said
+"in use": Core never invents one. `holderInfo.holderClass` is `self` (this Core
+process), `rigplane` (another RigPlane process: a stale Core or a second Pro),
+`other` (another program) or `unknown` (the lookup failed, is not available on
+this OS, or found no active session; it is never guessed); keep a value you do
+not know. `holderInfo.exe` is the holder's executable file name and
+`holderInfo.pid` its process id, present only when a session was resolved — never
+a path, never a user name. `holder` keeps its meaning: the same file name, for
+receivers that read only it.
+
+Unlike the rest of `detail`, this local API (Core to the Pro app) carries the
+endpoint's name and index on purpose: the Pro app shows the name to the user,
+and the raw refusal with the holder's class is what tells a foreign program from
+a stale RigPlane process in a support event. `osError.text` is PortAudio's own
+fixed English message; neither carries a path or a user name. Pro forwards the
+endpoint name, the mode, the raw error code, the holder class and the holder's
+executable name to Sentry; `holderInfo.pid` is for local use only and is not
+forwarded (adviser decision on MOR-5628). The `/api/v1/audio`
+error frame does not change. This is additive; the schema version remains 1
+(`src/rigplane/audio/backend.py: AudioBusyFacts`,
+`src/rigplane/audio/_usb_holder.py: pick_holder`,
+`src/rigplane/web/handlers/audio.py: audio_busy_facts_record`).
+
 ```json
 {
   "server": "rigplane",
