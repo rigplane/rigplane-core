@@ -42,6 +42,7 @@ import pytest
 import serial
 
 from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
+from rigplane.backends.rigctld_client.observations import _FREQ as _RIGCTLD_FREQ
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_civ_frame
@@ -2369,6 +2370,166 @@ async def test_rigctld_connection_drop_never_builds_a_declared_defect() -> None:
     assert radio._critical_read_timeouts == {}
     # The cycles really ran against a dropping server and reconnected.
     assert fake.connections >= 3
+
+
+@pytest.mark.asyncio
+async def test_rigctld_failed_poll_is_named_for_the_report_and_the_page() -> None:
+    """MOR-5718: a failed observation poll is said in plain words.
+
+    The poller's warning reaches the log only. ``last_error`` is the
+    sentence the support report (``radio.json#/connection/last_error``)
+    and the web radio health (``radioHealth.lastError``) already read.
+    Any failed lane sets it; only a medium lane that reads frequency and
+    mode again clears it — what the page is missing while the poll fails.
+    The slow lane never clears it.
+    """
+    from rigplane.backends.rigctld_client.radio import (
+        RigctldClientObservationPoller,
+    )
+    from rigplane.diagnostics.contributors.radio import _connection_facts
+    from rigplane.exceptions import ConnectionError as RadioConnectionError
+    from rigplane.web.runtime_helpers import classify_radio_health
+
+    fake = _TcpRigctldServer()
+    await fake.start()
+    radio = _real_rigctld_radio(fake)
+    await radio.connect()
+    poller = RigctldClientObservationPoller(
+        radio,
+        lambda _observations: None,
+        medium_interval=60.0,
+        slow_interval=60.0,
+    )
+    endpoint = f"{fake.host}:{fake.port}"
+    reason = f"External rigctld at {endpoint} closed the connection while handling 'f'."
+    sentence = f"No connection to rigctld at {endpoint}: {reason}"
+    try:
+        poller._note_failed_poll(RadioConnectionError(reason))
+        assert radio.last_error == sentence
+        assert _connection_facts(radio)["last_error"] == sentence
+        assert classify_radio_health(radio)["lastError"] == sentence
+
+        await poller._poll_slow()
+        assert radio.last_error == sentence
+
+        await poller._poll_medium()
+        assert radio.last_error is None
+        assert _connection_facts(radio)["last_error"] is None
+        assert classify_radio_health(radio)["lastError"] is None
+    finally:
+        await radio.disconnect()
+        await fake.stop()
+
+
+class _DeferredFrequencyScheduler(AcquisitionScheduler):
+    """The lane's frequency read is deferred while ``deferred`` is set."""
+
+    def __init__(self, *, profile: RadioAcquisitionProfile, deferred: bool) -> None:
+        super().__init__(profile=profile)
+        self.deferred = deferred
+
+    def declared_read_deferred(
+        self, paths: tuple[FieldPath, ...], *, now: float
+    ) -> bool:
+        return self.deferred and _RIGCTLD_FREQ in paths
+
+
+@pytest.mark.asyncio
+async def test_rigctld_cycle_that_skips_frequency_does_not_clear_the_sentence() -> None:
+    """MOR-5718: a cycle that did not read frequency has not answered.
+
+    ``read_freq_mode_controls`` skips a read the scheduler defers, so a
+    medium cycle can finish without frequency. "The cycle finished" is
+    not what clears the failed-poll sentence: only a cycle that read
+    frequency and mode again does.
+    """
+    from rigplane.backends.rigctld_client.radio import (
+        RigctldClientObservationPoller,
+    )
+    from rigplane.exceptions import ConnectionError as RadioConnectionError
+
+    fake = _TcpRigctldServer()
+    await fake.start()
+    radio = _real_rigctld_radio(fake)
+    scheduler = _DeferredFrequencyScheduler(
+        profile=_rigctld_critical_profile(), deferred=True
+    )
+    radio._acquisition_scheduler = scheduler
+    await radio.connect()
+    poller = RigctldClientObservationPoller(
+        radio,
+        lambda _observations: None,
+        medium_interval=60.0,
+        slow_interval=60.0,
+    )
+    endpoint = f"{fake.host}:{fake.port}"
+    try:
+        poller._note_failed_poll(
+            RadioConnectionError(
+                f"External rigctld at {endpoint} closed the connection while "
+                "handling 'f'."
+            )
+        )
+        sentence = radio.last_error
+
+        # Frequency deferred: the cycle reads mode and finishes.
+        await poller._poll_medium()
+        assert radio.last_error == sentence
+
+        scheduler.deferred = False
+        await poller._poll_medium()
+        assert radio.last_error is None
+    finally:
+        await radio.disconnect()
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+async def test_rigctld_dropping_server_is_named_until_the_poll_answers_again() -> None:
+    """MOR-5718: the running poller keeps the sentence while every cycle fails.
+
+    Against a server that closes the connection on the first command —
+    the customer's log line (core issue #5243) — the sentence names the
+    endpoint after the failing cycles; once the server answers, an
+    answered medium poll clears it.
+    """
+    from rigplane.backends.rigctld_client.radio import (
+        RigctldClientObservationPoller,
+    )
+
+    fake = _TcpRigctldServer(drop=True)
+    await fake.start()
+    radio = _real_rigctld_radio(fake)
+    poller = RigctldClientObservationPoller(
+        radio,
+        lambda _observations: None,
+        medium_interval=0.05,
+        slow_interval=0.05,
+    )
+    prefix = f"No connection to rigctld at {fake.host}:{fake.port}: "
+    try:
+        await poller.start()
+        # The sentence is set before the reconnect that opens the next
+        # connection, so three connections reached the dropping server
+        # means at least two failing cycles have named it.
+        await await_until(
+            lambda: fake.connections >= 3,
+            timeout=30.0,
+            description="the poller's failing cycles to reconnect three times",
+        )
+        assert radio.last_error is not None
+        assert radio.last_error.startswith(prefix)
+
+        fake.drop = False
+        await await_until(
+            lambda: radio.last_error is None,
+            timeout=30.0,
+            description="an answered poll to clear the sentence",
+        )
+    finally:
+        await poller.stop()
+        await radio.disconnect()
+        await fake.stop()
 
 
 @pytest.mark.asyncio

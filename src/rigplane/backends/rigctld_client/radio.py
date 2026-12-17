@@ -199,14 +199,30 @@ class RigctldClientObservationPoller:
                 await poll()
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
                 if self._stop_requested:
                     return
                 logger.warning("rigctld-client observation poll failed", exc_info=True)
+                self._note_failed_poll(exc)
                 await self._reconnect_transport()
             if self._stop_requested:
                 return
             await asyncio.sleep(interval)
+
+    def _note_failed_poll(self, exc: Exception) -> None:
+        """Name a failed observation poll where the report and the page read it.
+
+        MOR-5718: the warning above reaches the log only. ``last_error`` is
+        the backend's plain-words sentence the support report
+        (``radio.json#/connection/last_error``) and the web radio health
+        (``radioHealth.lastError``) read. Any failed lane sets it here;
+        only a medium lane that reads frequency and mode again clears it
+        (``_poll_medium``) — what the page is missing while the poll fails.
+        """
+        transport = self._radio._transport
+        self._radio.last_error = (
+            f"No connection to rigctld at {transport.host}:{transport.port}: {exc}"
+        )
 
     async def _reconnect_transport(self) -> None:
         """Reopen the transport a failed poll cycle left closed (MOR-2757).
@@ -240,7 +256,7 @@ class RigctldClientObservationPoller:
             logger.warning("rigctld-client transport reconnect failed", exc_info=True)
 
     async def _poll_medium(self) -> None:
-        from .observations import RigctldClientObservationAdapter
+        from .observations import _FREQ, _MODE, RigctldClientObservationAdapter
 
         capture = self._capture_provider_generation
         provider_generation = None if capture is None else capture()
@@ -249,6 +265,11 @@ class RigctldClientObservationPoller:
         observations: list["Observation"] = list(
             await adapter.read_freq_mode_controls()
         )
+        # A read the scheduler defers is not an answer: only a cycle that
+        # read both clears the failed-poll sentence (MOR-5718).
+        freq_mode_answered = {_FREQ, _MODE} <= {
+            observation.path for observation in observations
+        }
         # MOR-4456: publish the answered critical reads BEFORE asking `t` —
         # a `t` timeout retires the transport and the raise below would
         # discard these unpublished observations, starving the startup
@@ -331,6 +352,9 @@ class RigctldClientObservationPoller:
                 self._stamp_provider_generation(observations, provider_generation)
             )
         )
+        # Frequency and mode were read again this cycle (MOR-5718).
+        if freq_mode_answered:
+            self._radio.last_error = None
 
     async def _poll_slow(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -829,6 +853,12 @@ class RigctldClientRadio:
         # disconnect(), cleared by connect(), checked by the poller's
         # reconnect so an operator's disconnect is never undone.
         self._intentional_disconnect = False
+        # MOR-5718: the latest failed observation poll in plain words — the
+        # ``last_error`` surface the serial and Yaesu CAT backends carry and
+        # the support report and web radio health read. Set by the poller on
+        # any failed lane; cleared by a medium lane that reads frequency and
+        # mode again.
+        self.last_error: str | None = None
         self._physical_write_result_callback: (
             Callable[[PhysicalWriteReadbackResult], None] | None
         ) = None
