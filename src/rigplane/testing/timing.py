@@ -344,6 +344,10 @@ def _next_timer(loop: asyncio.AbstractEventLoop) -> float | None:
     return min(due) if due else None
 
 
+#: Settle turns after which a still-busy loop is taken to be spinning on a sub-resolution timer.
+_SPIN_TURNS = 200
+
+
 def _move_into_resolution(loop: asyncio.AbstractEventLoop) -> None:
     """Let the clock reach a timer that asyncio has already taken as due.
 
@@ -352,7 +356,10 @@ def _move_into_resolution(loop: asyncio.AbstractEventLoop) -> None:
     re-arms ``deadline - now`` a float rounding error short of its deadline (a hundred
     0.05 s steps sum to 4.9999999999999964, not 5.0) would run the same sub-resolution
     timer for ever and ``_settle`` would report a spinning task (Pro MOR-5545). Move
-    the clock to that timer instead. A timer taken as due waits in ``loop._ready``
+    the clock to that timer instead, but only once ``_settle`` has been spinning for
+    ``_SPIN_TURNS`` turns: a timer that fires a resolution early and then settles is a
+    behaviour tests pin on purpose (a reply timer dispatched one ulp before its deadline),
+    and only a spin used to fail. A timer taken as due waits in ``loop._ready``
     until the end of the iteration that took it. Only a timer inside the resolution that
     ``install`` gives the loop counts (not the loop's current one: a test may set a coarser
     resolution on purpose to see timers fire early), so the clock never moves more than
@@ -376,11 +383,12 @@ def _move_into_resolution(loop: asyncio.AbstractEventLoop) -> None:
 
 async def _settle(loop: asyncio.AbstractEventLoop) -> None:
     """Yield until no callback is left ready (CPython: ``loop._ready``)."""
-    for _ in range(_MAX_SETTLE_TURNS):
+    for turn in range(_MAX_SETTLE_TURNS):
         await asyncio.sleep(0)
-        _move_into_resolution(loop)
         if not loop._ready:  # type: ignore[attr-defined]
             return
+        if turn >= _SPIN_TURNS:
+            _move_into_resolution(loop)
     raise AssertionError(
         "the event loop never went quiet; a task is spinning on sleep(0)"
     )
