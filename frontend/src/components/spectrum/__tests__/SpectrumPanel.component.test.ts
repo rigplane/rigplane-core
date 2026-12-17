@@ -1253,12 +1253,15 @@ describe('SpectrumPanel component', () => {
     mountPanel();
     const bytes = new Uint8Array(scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null, viewStartHz: 0, viewEndHz: 48_000, pixels: new Uint8Array([1, 2, 40, 160]) }));
     const push = vi.spyOn(WaterfallRenderer.prototype, 'pushRow');
+    const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
     harnessChannels.scope.fire(bytes); flushSync(); await flushWaterfallPaint();
     const pixels = spectrumRendererHarness.render.mock.calls.at(-1)![1];
     expect(pixels.buffer).toBe(bytes.buffer);
     expect(pixels.byteOffset).toBe(56 + 'audio_fft'.length);
     expect([...pixels]).toEqual([1, 2, 40, 160]);
     expect(push.mock.calls.at(-1)![0]).toBe(pixels);
+    expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0 });
+    update.mockRestore();
     expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleOffset: 2, sampleAmplitudeMax: 160 });
   });
 
@@ -7041,23 +7044,34 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
       try {
         emitFrame({ sequence: 1 });
         await flushWaterfallPaint();
-        // Default OFF: the toolbar key beside REF renders unlit and the
-        // renderer gets autoFloor false.
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false });
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: -5 });
         const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]');
         expect(auto).not.toBeNull();
-        expect(auto!.getAttribute('aria-pressed')).toBe('false');
+        expect(auto!.getAttribute('aria-pressed')).toBe('true');
         auto!.click();
         flushSync();
         emitFrame({ sequence: 2 });
         await flushWaterfallPaint();
-        expect(auto!.getAttribute('aria-pressed')).toBe('true');
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true });
+        expect(auto!.getAttribute('aria-pressed')).toBe('false');
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0 });
       } finally {
         update.mockRestore();
       }
     } finally {
       capture.restore();
+    }
+  });
+
+  it.each([{ hideToolbar: true }, { hideScopeControls: true }])('keeps fixed mapping without AUTO controls (%j)', async props => {
+    const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+    try {
+      const target = mountPanel(props);
+      emitFrame({ sequence: 1 });
+      await flushWaterfallPaint();
+      expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')).toBeNull();
+      expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0 });
+    } finally {
+      update.mockRestore();
     }
   });
 
@@ -7070,8 +7084,6 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         emitFrame({ sequence: 1 });
         await flushWaterfallPaint();
         const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
-        auto.click();
-        flushSync();
         // The desktop REF cluster of the panel's own toolbar: [−, value, +].
         const refGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
           .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'REF')!;
@@ -7080,12 +7092,10 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         // (SpectrumToolbar.component.test.ts pins the dispatch side).
         refButtons[1]!.click();
         flushSync();
-        expect(refGroup.querySelector('.toolbar-value')!.textContent).toBe('+5');
+        expect(refGroup.querySelector('.toolbar-value')!.textContent).toBe('0');
         emitFrame({ sequence: 2 });
         await flushWaterfallPaint();
-        // The REF adjustment feeds the waterfall offset (BRT 0 + offset 5);
-        // with AUTO off this same click would have written the radio REF.
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 5 });
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0 });
         // BRT keeps shifting the waterfall on top of the REF offset.
         const brtGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
           .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'BRT')!;
@@ -7093,7 +7103,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         flushSync();
         emitFrame({ sequence: 3 });
         await flushWaterfallPaint();
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0 });
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: -5 });
         // AUTO off: the waterfall returns to the pure BRT scale and the
         // offset stops applying.
         auto.click();
