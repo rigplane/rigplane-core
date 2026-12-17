@@ -20,11 +20,13 @@ version files at a git ref instead: a release branch carries the version being
 released, so the release pre-flight checks MAIN's version, never the branch's
 own.
 
-One tag does not count: a pre-release of the checked version's own ``X.Y.Z``
-(``v3.6.7rc1`` while main says ``3.6.7.dev0``). That is the candidate being cut
-from main's work, not a release main is behind; main moves to
+One tag does not count: a release candidate of the checked version's own
+``X.Y.Z`` (``v3.6.7rc1`` while main says ``3.6.7.dev0``). That is the candidate
+being cut from main's work, not a release main is behind; main moves to
 ``X.Y.(Z+1).dev0`` once the final ``vX.Y.Z`` exists (release skill, step 10.1).
-Every other tag counts, including a pre-release of any other version.
+Every other tag counts: the final of that version, an alpha, beta or dev tag
+of it (``v3.6.7b1`` is not a candidate the release flow cuts), and a
+pre-release of any other version.
 
 Version scheme: the repo's PEP 440 forms ``X.Y.Z``, ``X.Y.ZrcN``, ``X.Y.ZbN``,
 ``X.Y.Z.devN`` (plus the legacy ``alpha`` spelling and an optional ``-_.``
@@ -155,10 +157,15 @@ def _read_versions(repo: Path, ref: str | None) -> tuple[ProjectMetadata, LockMe
     raise ValueError(f"uv.lock has no {project.name!r} entry")
 
 
-def _is_own_prerelease(tag: str, tree_key: tuple[int, int, int, int, int]) -> bool:
-    """True for a pre-release tag of the checked version's own X.Y.Z."""
+def _is_own_rc(tag: str, tree_key: tuple[int, int, int, int, int]) -> bool:
+    """True for a release-candidate tag (``vX.Y.ZrcN``) of the checked version's own X.Y.Z.
+
+    Only ``rc`` is a candidate: the release flow tags ``v*rc*`` and nothing
+    else (``full.yml`` tests exactly those). An alpha, beta or dev tag of the
+    same X.Y.Z still counts, so a tag the flow never cuts is never excused.
+    """
     key = version_key(tag.removeprefix("v"))
-    return key[:3] == tree_key[:3] and key[3] < 4
+    return key[:3] == tree_key[:3] and key[3] == _PHASES["rc"]
 
 
 def check(repo: Path, ref: str | None = None) -> tuple[int, list[str]]:
@@ -173,7 +180,7 @@ def check(repo: Path, ref: str | None = None) -> tuple[int, list[str]]:
         newest_any = latest_release_tag(tags)
         project, lock = _read_versions(repo, ref)
         tree_key = version_key(project.version)
-        counted = [tag for tag in tags if not _is_own_prerelease(tag, tree_key)]
+        counted = [tag for tag in tags if not _is_own_rc(tag, tree_key)]
         newest = latest_release_tag(counted) if counted else None
         tag_key = version_key(newest.removeprefix("v")) if newest else None
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
@@ -193,7 +200,7 @@ def check(repo: Path, ref: str | None = None) -> tuple[int, list[str]]:
     if newest is None:
         return 0, [
             f"version {version}{where} is newer than every release tag "
-            f"(the newest, {newest_any}, is a pre-release of its own version): OK"
+            f"(the newest, {newest_any}, is a release candidate of its own version): OK"
         ]
     return 0, [f"version {version}{where} > latest release tag {newest}: OK"]
 

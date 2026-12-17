@@ -59,16 +59,24 @@ branches"); `main` itself is never tagged.
 # 2c. Main is not behind the releases (MOR-5813). origin/main must be newer
 # than the newest release tag. A release branch carries the version being
 # released, so this reads MAIN's version files — never the branch's own,
-# which equals its own tag. Same gate as CI on main (full.yml, `fresh`) and
-# as phase 0 of scripts/validate-release.sh.
-git fetch origin --prune --no-prune-tags
-git fetch origin --tags --no-prune-tags
-uv run python scripts/release/check_main_version.py --ref origin/main
+# which equals its own tag. Same gate as CI on main (main-version-gate.yml)
+# and as phase 0 of scripts/validate-release.sh.
+# One chain: a fetch that fails stops before the checker, so the checker
+# never judges cached refs. The last fetch writes origin/main itself, so a
+# clone whose fetch refspec leaves main out cannot serve a stale one.
+# --no-project: a plain `uv run` may rewrite uv.lock before the checker
+# reads it. --python: the checker needs 3.11+ (tomllib).
+git fetch origin --prune --no-prune-tags \
+  && git fetch origin --tags --no-prune-tags \
+  && git fetch origin --no-prune-tags +refs/heads/main:refs/remotes/origin/main \
+  && uv run --no-project --python '>=3.11' \
+    python scripts/release/check_main_version.py --ref origin/main
 ```
 Exit 0 → continue. Exit 1 → **stop**: set main to `X.Y.(Z+1).dev0` (step
 10.1), let that PR merge, then start over. Exit 2 → the check could not run
 (no tags fetched, old Python, unknown ref): fix that, never continue past it.
-Nothing else in this pre-flight matters while main is behind.
+Any other non-zero exit is a failed fetch: same rule, fix it and start the
+step over. Nothing else in this pre-flight matters while main is behind.
 
 ```bash
 # 2d. Sync deps (all extras, MOR-1978: the same set publish.yml's
@@ -331,22 +339,27 @@ smoke counts for the final with no re-smoke, while `publish.yml`'s
    the project's own `version` line in `uv.lock`, through a normal PR to `main`.
    The bump never goes on the release branch itself — a dev-version commit
    there is not release bookkeeping and fails the `git cherry` check. Verify
-   with `uv run python scripts/release/check_main_version.py`: exit 0 only when
-   the tree's version is strictly newer than the newest `v*` tag and the two
-   version files agree. Without this step a build from main reports a version
-   older than the last release in `/api/v1/info`, support reports and Sentry
-   release names.
+   the commit, not the working copy:
+   `uv run --no-project --python '>=3.11' python scripts/release/check_main_version.py --ref HEAD`.
+   Exit 0 only when the version files **of the commit** are strictly newer
+   than the newest `v*` tag and agree with each other. `--ref HEAD` reads
+   `HEAD`, so a `uv.lock` committed at the old version is exit 1 even while
+   the working copy already says the new one; `--no-project` because a plain
+   `uv run` may rewrite `uv.lock` before the checker reads it. Without this
+   step a build from main reports a version older than the last release in
+   `/api/v1/info`, support reports and Sentry release names.
 
    Nothing has to remember this step any more; three releases (3.6.4–3.6.6)
    shipped with main still on `3.6.4.dev0`:
-   - `full.yml`'s `fresh` job runs the checker on every push to `main` and on
-     every scheduled tick. A red there is a red `Tests (full matrix)` run, which
-     `main-red-policy.yml` reports as a `main-red` issue until a green run.
+   - `main-version-gate.yml` runs the checker on every push to `main` and
+     once a day. A red there is a red `Main version gate` run, which
+     `main-red-policy.yml` reports as a `main-red` issue until a green run of
+     that workflow.
    - The pre-flight (step 2c) refuses to cut the next candidate while
      `origin/main` is behind.
-   - A pre-release tag of main's own version (`v3.6.7rc1` while main says
-     `3.6.7.dev0`) does not count as a release main is behind; the final
-     `v3.6.7` does.
+   - A release-candidate tag of main's own version (`v3.6.7rc1` while main
+     says `3.6.7.dev0`) does not count as a release main is behind; the final
+     `v3.6.7` does, and so does any alpha, beta or dev tag of that version.
 2. Update `.claude/metrics.json`: `releases_count` += 1, `last_release_version = "NEW"`.
 3. Append to `.claude/workflow/release-notes.md`: version, date, commit count, headline.
 4. Print monitor link: `https://github.com/rigplane/rigplane-core/actions`.

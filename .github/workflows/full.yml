@@ -4,8 +4,7 @@ name: Tests (full matrix)
 # and on release-candidate tags. It does not run on every push to main: every
 # change reaches main through the merge queue, whose merge_group run already
 # tested the exact tree that lands (a squash keeps the tree), so a push run
-# only repeated it (MOR-3878). A push to main does start the `fresh` job, for
-# the main-version check and nothing else (MOR-5813).
+# only repeated it (MOR-3878).
 on:
   schedule:
     # Daily at 06:00 UTC: CI audit MOR-5301 identified about 200 runner-min/day
@@ -21,10 +20,6 @@ on:
   push:
     # Release-candidate tags (vX.Y.ZrcN) are tested here exactly once; the
     # final tag goes on the same commit, so no later run repeats them.
-    # A push to main runs the `fresh` job only (MOR-5813): it checks that
-    # main's version is newer than the latest release tag. The matrix is not
-    # re-run on that push.
-    branches: [main]
     tags: ["v*rc*"]
 
 # A reusable workflow may not ask for more than its caller grants, and the
@@ -43,8 +38,6 @@ jobs:
     # Scheduled runs only: skip a tick when this exact commit already passed
     # this workflow (an earlier tick, a dispatch or the candidate tag run).
     # `test` and `capture-harness` are skipped with a false answer.
-    # A push to main always answers false (MOR-5813): that run is the
-    # main-version check in this job and nothing else.
     runs-on: [self-hosted, Linux, light]
     timeout-minutes: 5
     outputs:
@@ -52,28 +45,10 @@ jobs:
       # RC tag pushes and every dispatch retain all three Python versions.
       python-versions: ${{ github.event_name == 'schedule' && '["3.12", "3.13"]' || '["3.11", "3.12", "3.13"]' }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          # History with tags (MOR-5813): the version check below compares
-          # main's version with the newest release tag.
-          fetch-depth: 0
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Main version is newer than the latest release
-        # MOR-5813 / MOR-4714: after a release, main must move to the next
-        # development version (X.Y.(Z+1).dev0 after vX.Y.Z). Three releases
-        # shipped with main still on the old version and nothing ran this
-        # checker, so it runs on every push to main and on every scheduled
-        # tick. Main only: a release branch or a candidate tag carries the
-        # version being released, which equals its own tag. Red here is a red
-        # `Tests (full matrix)` run on main, which main-red-policy.yml
-        # reports like any other.
-        if: github.ref == 'refs/heads/main'
-        run: python3 scripts/release/check_main_version.py --repo "$GITHUB_WORKSPACE"
 
       - name: Has this commit already passed the full matrix
         id: check
@@ -91,11 +66,6 @@ jobs:
             if [ "$passed" != "0" ]; then
               run=false
             fi
-          fi
-          # A push to main (MOR-5813) runs this job for the version check only:
-          # the merge queue already tested the tree (MOR-3878).
-          if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            run=false
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "full matrix needed for this commit: $run"

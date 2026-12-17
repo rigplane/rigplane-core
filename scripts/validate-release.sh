@@ -67,12 +67,16 @@ note() { printf '\n==> %s\n' "$*"; }
 # vX.Y.Z, main carries X.Y.(Z+1).dev0 (MOR-4714). A release branch holds the
 # version being released, so the gate reads MAIN's version files
 # (origin/main), never the branch's own. The checker is the one CI runs on
-# main (full.yml, `fresh`); it fails closed when it cannot decide.
+# main (main-version-gate.yml); it fails closed when it cannot decide. One
+# chain: a failed fetch stops before the checker, so it never judges cached
+# refs. --no-project: a plain `uv run` may rewrite uv.lock before the checker
+# reads it. --python: the checker needs 3.11+ (tomllib).
 note "Phase 0: main version vs the latest release tag"
 if git fetch --quiet origin --tags --no-prune-tags \
         && git fetch --quiet origin --no-prune-tags \
             +refs/heads/main:refs/remotes/origin/main \
-        && uv run python scripts/release/check_main_version.py --ref origin/main; then
+        && uv run --no-project --python '>=3.11' \
+            python scripts/release/check_main_version.py --ref origin/main; then
     echo "[main version] gate: PASS"
 else
     echo "[main version] gate: FAIL (origin/main is behind the latest release," \

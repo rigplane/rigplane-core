@@ -48,11 +48,10 @@ pins read the `uv run pytest tests/` line, so a `-m` on a later physical line
 of a `run: >` block, such as `quick.yml`'s web-subset step, is not seen.
 
 Also pins `full.yml`'s triggers (schedule, dispatch, release-candidate tags,
-and a push to `main` that runs the `fresh` job only: the merge queue already
-tested that tree, MOR-3878; MOR-5813 added the push for the main-version
-check) and its two jobs so that an accidental guard regression — a dropped
-trigger, or a `jobs.test`/`jobs.capture-harness` `if:` other than the freshness
-guard that silently disables the matrix — turns red.
+and no push to `main`: the merge queue already tested that tree, MOR-3878)
+and its two jobs so that an accidental guard regression — a dropped trigger,
+or a `jobs.test`/`jobs.capture-harness` `if:` other than the freshness guard
+that silently disables the matrix — turns red.
 
 Also pins that `full.yml`'s `test` job `timeout-minutes` uses the same
 `(inputs.rc || github.ref_type == 'tag')` gate as its `Run tests` marker
@@ -373,67 +372,30 @@ def test_full_declares_a_boolean_rc_input_defaulting_to_false() -> None:
     assert re.search(r"^\s+default:\s*false\s*$", body, re.MULTILINE), body
 
 
-def test_full_push_runs_rc_tags_and_on_main_only_the_freshness_job() -> None:
+def test_full_runs_on_schedule_dispatch_and_rc_tags_not_on_a_push_to_main() -> None:
     on_sec = _on_section("full.yml")
     assert re.search(r"^  schedule:\n", on_sec, re.MULTILINE), (
         "full.yml lost its schedule"
     )
     assert re.search(r"^  workflow_dispatch:\n", on_sec, re.MULTILINE)
     # The merge queue already tested the tree that lands on main, so a push to
-    # main must not run the matrix again (MOR-3878). Since MOR-5813 that push
-    # does start the workflow, for the main-version check in `fresh` alone;
-    # candidate tags push for the full run.
+    # main would test it a second time (MOR-3878): only candidate tags push.
     lines = _non_comment_lines(_push_trigger_body("full.yml"))
-    assert lines == ["branches: [main]", 'tags: ["v*rc*"]'], (
-        f"full.yml push trigger must be main and the release-candidate tags; found {lines!r}"
+    assert lines == ['tags: ["v*rc*"]'], (
+        f"full.yml push trigger must be exactly the release-candidate tags; found {lines!r}"
     )
 
 
-def test_only_the_docs_deploy_and_the_freshness_job_run_on_a_push_to_main() -> None:
+def test_only_the_docs_deploy_runs_on_a_push_to_main() -> None:
     """Every other workflow gets its main signal from the merge queue, the
-    schedule or a tag, never a re-run on the push that follows the queue.
-
-    The one addition is `full.yml` (MOR-5813): its push-to-main run is the
-    `fresh` job, which checks main's version and answers the matrix off.
-    """
+    schedule or a tag, never a re-run on the push that follows the queue."""
     pushing_main = []
     for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
         on_match = _ON_SECTION_RE.search(path.read_text())
         push = _PUSH_TRIGGER_RE.search(on_match.group(1)) if on_match else None
         if push and re.search(r"^    branches:", push.group(1), re.MULTILINE):
             pushing_main.append(path.name)
-    assert pushing_main == ["docs.yml", "full.yml"], pushing_main
-
-
-def test_full_push_to_main_checks_the_version_and_skips_the_matrix() -> None:
-    """MOR-5813: main's version must be newer than the latest release tag.
-
-    The check lives in `fresh`, the one job that runs on every scheduled tick,
-    and the push to main answers the matrix off, so the merge-queue rule
-    (MOR-3878) holds. It is scoped to main: a release branch or a candidate
-    tag carries the version being released.
-    """
-    fresh = _job_body("full.yml", "fresh")
-    assert "fetch-depth: 0\n" in fresh, "the check needs the tags"
-    check = re.search(
-        r"^      - name: Main version is newer than the latest release\n(.*?)(?=^      - |\Z)",
-        fresh,
-        re.M | re.S,
-    )
-    assert check, "full.yml `fresh` job must have the main-version check step"
-    step = check.group(1)
-    assert "        if: github.ref == 'refs/heads/main'\n" in step
-    assert (
-        'python3 scripts/release/check_main_version.py --repo "$GITHUB_WORKSPACE"'
-        in step
-    )
-    assert (
-        'if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then\n'
-        "            run=false\n" in fresh
-    ), "a push to main must answer the matrix off"
-    assert fresh.index("- name: Main version is newer") < fresh.index(
-        "- name: Has this commit already passed"
-    )
+    assert pushing_main == ["docs.yml"], pushing_main
 
 
 def test_full_has_both_jobs_in_jobs_section() -> None:
