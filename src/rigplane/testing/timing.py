@@ -155,6 +155,8 @@ class VirtualClock(ManualClock):
         # The loop resolution `install` replaced; restored by `uninstall`
         # (MOR-3938). ``None`` while nothing is installed.
         self._real_clock_resolution: float | None = None
+        # The resolution `install` gave the loop; the bound of `_move_into_resolution`.
+        self._installed_resolution: float | None = None
 
     @property
     def now(self) -> float:
@@ -192,7 +194,8 @@ class VirtualClock(ManualClock):
         self._real_clock_resolution = loop._clock_resolution  # type: ignore[attr-defined]
         # As fine as possible while still representable at the offset the
         # clock starts from (see _representable_clock_resolution).
-        loop._clock_resolution = _representable_clock_resolution(self())  # type: ignore[attr-defined]
+        self._installed_resolution = _representable_clock_resolution(self())
+        loop._clock_resolution = self._installed_resolution  # type: ignore[attr-defined]
 
     def uninstall(self, loop: asyncio.AbstractEventLoop) -> None:
         """Give ``loop`` its own clock back."""
@@ -200,6 +203,7 @@ class VirtualClock(ManualClock):
         loop.__dict__.pop("time", None)
         real_resolution = self._real_clock_resolution
         self._real_clock_resolution = None
+        self._installed_resolution = None
         if real_resolution is not None:
             loop._clock_resolution = real_resolution  # type: ignore[attr-defined]
 
@@ -215,7 +219,10 @@ class VirtualClock(ManualClock):
         while (next_timer := _next_timer(loop)) is not None and next_timer <= target:
             self.advance(max(0.0, next_timer - self()))
             await _settle(loop)
-        self.advance(target - self())
+        # Never back: a timer due within the resolution of now may have moved the clock on.
+        remaining = target - self()
+        # NaN is not "behind": advance() still refuses it.
+        self.advance(0.0 if remaining < 0 else remaining)
         await _settle(loop)
 
     def run(
@@ -341,12 +348,54 @@ def _next_timer(loop: asyncio.AbstractEventLoop) -> float | None:
     return min(due) if due else None
 
 
+#: Settle turns after which a still-busy loop is taken to be spinning on a sub-resolution timer.
+#: The longest settle in the Pro and Core suites takes 199 turns (measured 2026-12-17), the failing
+#: loop cycles every 5 turns, and the give-up limit is 10 000: 1000 keeps a wide margin each way.
+#: Pro (tests/timing.py) and Core (rigplane/testing/timing.py) use the same rule and number.
+_SPIN_TURNS = 1000
+
+
+def _move_into_resolution(loop: asyncio.AbstractEventLoop) -> None:
+    """Let the clock reach a timer that asyncio has already taken as due.
+
+    asyncio runs every timer due within the loop's clock resolution of now. A real
+    clock has moved on by the time that timer runs; this one is frozen, so a loop that
+    re-arms ``deadline - now`` a float rounding error short of its deadline (a hundred
+    0.05 s steps sum to 4.9999999999999964, not 5.0) would run the same sub-resolution
+    timer for ever and ``_settle`` would report a spinning task (Pro MOR-5545). Move
+    the clock to that timer instead, but only once ``_settle`` has been spinning for
+    ``_SPIN_TURNS`` turns: a timer that fires a resolution early and then settles is a
+    behaviour tests pin on purpose (a reply timer dispatched one ulp before its deadline),
+    and only a spin used to fail. A timer taken as due waits in ``loop._ready``
+    until the end of the iteration that took it. Only a timer inside the resolution that
+    ``install`` gives the loop counts (not the loop's current one: a test may set a coarser
+    resolution on purpose to see timers fire early), so the clock never moves more than
+    that in one turn.
+    """
+    clock = loop.time
+    if not isinstance(clock, VirtualClock) or clock._installed_resolution is None:
+        return
+    now = clock()
+    horizon = now + clock._installed_resolution
+    due = [
+        handle.when()
+        for handle in list(loop._ready)  # type: ignore[attr-defined]
+        if isinstance(handle, asyncio.TimerHandle)
+        and not handle.cancelled()
+        and now < handle.when() <= horizon
+    ]
+    if due:
+        clock.advance(max(due) - now)
+
+
 async def _settle(loop: asyncio.AbstractEventLoop) -> None:
     """Yield until no callback is left ready (CPython: ``loop._ready``)."""
-    for _ in range(_MAX_SETTLE_TURNS):
+    for turn in range(_MAX_SETTLE_TURNS):
         await asyncio.sleep(0)
         if not loop._ready:  # type: ignore[attr-defined]
             return
+        if turn >= _SPIN_TURNS:
+            _move_into_resolution(loop)
     raise AssertionError(
         "the event loop never went quiet; a task is spinning on sleep(0)"
     )
