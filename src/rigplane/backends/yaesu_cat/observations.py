@@ -41,7 +41,12 @@ from rigplane.core.types import ctcss_booleans_for_tone_squelch_type
 from rigplane.runtime.meter_cal import interpolate_meter
 
 from .parser import CatFormatError, CatParseError
-from .radio import CatReadParseError, FilterWidthReading, _ctcss_index_to_centihz
+from .radio import (
+    CatReadParseError,
+    FilterWidthReading,
+    TuningStateReading,
+    _ctcss_index_to_centihz,
+)
 from .transport import CatCommandRejected, CatTimeoutError, CatTransportError
 
 if TYPE_CHECKING:
@@ -272,6 +277,11 @@ _SUB_TSQL_FREQ = FieldPath.receiver("sub", "operator_controls", "tsql_freq")
 # ``IF`` would not.
 _MAIN_REPEATER_SHIFT = FieldPath.receiver("main", "operator_controls", "repeater_shift")
 _SUB_REPEATER_SHIFT = FieldPath.receiver("sub", "operator_controls", "repeater_shift")
+# VFO/memory tuning source + selected memory channel (MOR-5759 A2): the
+# slow-lane ``read_tuning_state`` triple (IF; P7, MC0;, MT).
+_TUNING_SOURCE = FieldPath.global_("vfo", "tuning_source")
+_MEMORY_CHANNEL = FieldPath.global_("vfo", "memory_channel")
+_MEMORY_CHANNEL_NAME = FieldPath.global_("vfo", "memory_channel_name")
 YAESU_PTT_PATH = _PTT
 
 
@@ -379,6 +389,8 @@ class YaesuObservationRadio(Protocol):
     async def read_ctcss_tone_index(self, receiver: int = 0) -> int: ...
 
     async def read_repeater_shift(self, receiver: int = 0) -> int: ...
+
+    async def read_tuning_state(self) -> TuningStateReading: ...
 
 
 @dataclass(slots=True)
@@ -1722,6 +1734,41 @@ class YaesuObservationAdapter:
                         value,
                         native_id="get_id_meter",
                         quality=quality,
+                    )
+                )
+        # Tuning source + selected memory channel (MOR-5759 A2). One radio
+        # read carries the whole fact triple: IF; P7 for the source, MC0;
+        # for the channel (memory mode only), MT for the tag — and the radio
+        # reads the tag only when the channel changes. A front-panel V/M or
+        # channel change surfaces here within one slow-lane cycle; an MT
+        # rejection publishes the number with a null name.
+        if self._can_poll(_TUNING_SOURCE):
+            ok, reading = await self._safe_read(
+                "tuning_source",
+                self.radio.read_tuning_state,
+                paths=(_TUNING_SOURCE, _MEMORY_CHANNEL, _MEMORY_CHANNEL_NAME),
+                contain_timeout=True,
+            )
+            if ok and reading is not None:
+                observations.append(
+                    adapter.observation(
+                        _TUNING_SOURCE,
+                        reading.tuning_source,
+                        native_id="get_if_status",
+                    )
+                )
+                observations.append(
+                    adapter.observation(
+                        _MEMORY_CHANNEL,
+                        reading.memory_channel,
+                        native_id="select_memory_channel",
+                    )
+                )
+                observations.append(
+                    adapter.observation(
+                        _MEMORY_CHANNEL_NAME,
+                        reading.memory_channel_name,
+                        native_id="get_memory_tag",
                     )
                 )
         return tuple(observations)

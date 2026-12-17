@@ -15,6 +15,7 @@ import pytest
 from rigplane.core.command_dispatch import bind_command_intent
 from rigplane.core.command_service import CommandService
 from rigplane.core.observation_adapter import ProviderObservationAdapter
+from rigplane.core.radio_state import TuningSourceState
 from rigplane.core.state_acquisition_policy import (
     FieldCapability,
     RadioAcquisitionProfile,
@@ -31,7 +32,11 @@ from rigplane.core.tx_target import KnownTxTarget, UnknownTxTarget
 from rigplane.exceptions import CommandError
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
-from rigplane.backends.yaesu_cat.radio import FilterWidthReading, YaesuCatRadio
+from rigplane.backends.yaesu_cat.radio import (
+    FilterWidthReading,
+    TuningStateReading,
+    YaesuCatRadio,
+)
 from rigplane.backends.yaesu_cat.parser import CatParseError
 from rigplane.backends.yaesu_cat.transport import (
     CatCommandRejected,
@@ -1498,6 +1503,16 @@ class _SideEffectingYaesuRadio:
         self.radio_state.active = "SUB" if value else "MAIN"
         return value
 
+    # Tuning state (MOR-5759 A2): one pure ``read_*`` carrying the whole
+    # VFO/memory triple. Like the drain meters it has no legacy mirror, so
+    # no ``legacy_getter_calls`` bump here and no state to mutate.
+    async def read_tuning_state(self) -> TuningStateReading:
+        return TuningStateReading(
+            tuning_source=TuningSourceState.MEMORY.value,
+            memory_channel=7,
+            memory_channel_name="TEST RPT",
+        )
+
 
 def _profile_state_acquisition() -> RadioAcquisitionProfile:
     profile = get_radio_profile("FTX-1")
@@ -2819,11 +2834,17 @@ async def test_observation_poller_uses_read_only_paths_when_getters_mutate_state
         # coerces to the neutral "SUB" str. split is skipped: this radio lacks
         # the ``split`` runtime cap.
         ("global.slow_state.active", "SUB"),
-        # Drain voltage/current (MOR-2425/T147) close the slow-control lane,
-        # scaled through the FTX-1 profile's two-point tables. cw_spot is
-        # skipped: this radio lacks the ``cw`` runtime cap.
+        # Drain voltage/current (MOR-2425/T147) then the VFO/memory tuning
+        # state (MOR-5759 A2: one ``read_tuning_state`` per slow cycle,
+        # published as the three declared paths) close the slow-control
+        # lane; the drain meters are scaled through the FTX-1 profile's
+        # two-point tables. cw_spot is skipped: this radio lacks the
+        # ``cw`` runtime cap.
         ("global.meters.vd", 13.8),
         ("global.meters.id", 0.0),
+        ("global.vfo.tuning_source", "memory"),
+        ("global.vfo.memory_channel", 7),
+        ("global.vfo.memory_channel_name", "TEST RPT"),
         (
             "global.operator_controls.power_level",
             pytest.approx(_normalized_power(55)),

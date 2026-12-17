@@ -42,7 +42,11 @@ from rigplane.web.server import WebServer
 from rigplane.web.state_schema import ServerStatePublic
 
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
-from rigplane.backends.yaesu_cat.radio import FilterWidthReading, YaesuCatRadio
+from rigplane.backends.yaesu_cat.radio import (
+    FilterWidthReading,
+    TuningStateReading,
+    YaesuCatRadio,
+)
 
 # (store path, public fieldStatus key, expected value) for the five TX controls.
 _TX_CONTROL_CASES = (
@@ -314,6 +318,11 @@ def _make_radio() -> MagicMock:
     # returns the CAT ``CN`` P3 tone-chart index; index 8 (88.5 Hz) maps to 8850
     # centiHz, emitted to BOTH tone_freq and tsql_freq (single Yaesu tone).
     radio.read_ctcss_tone_index = AsyncMock(return_value=8)
+    # VFO/memory tuning-state read (MOR-5759 A2), slow-control lane. VFO mode:
+    # no channel facts.
+    radio.read_tuning_state = AsyncMock(
+        return_value=TuningStateReading("vfo", None, None)
+    )
     return radio
 
 

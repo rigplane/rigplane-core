@@ -4,7 +4,7 @@
 // browser tests can compare the WebGL renderer against an independent
 // implementation of the same rules:
 //   * temporal IIR per bin, alpha 0.5 per NEW frame (optional);
-//   * spatial [1 2 1]/4 across bins with repeated edges, always;
+//   * no spatial filter across bins (MOR-5844: it widened every signal);
 //   * one row group per new frame, row_px = 3 ring rows, blended from the
 //     previous filtered frame as k/3 (1/3, 2/3, 1), the last row being the
 //     current frame; without a previous frame of the same geometry every
@@ -175,9 +175,7 @@ export class WaterfallRenderer {
       this.state[i] = iir ? (this.state[i] + value) / 2 : value;
     }
     for (let i = 0; i < n; i++) {
-      const left = this.state[i > 0 ? i - 1 : 0];
-      const right = this.state[i + 1 < n ? i + 1 : n - 1];
-      this.filtered[i] = (left + 2 * this.state[i] + right) / 4;
+      this.filtered[i] = this.state[i];
       this.current[i] = Math.round(this.filtered[i]);
     }
     const group = Math.min(GROUP_ROWS, this.height);

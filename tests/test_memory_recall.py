@@ -11,20 +11,29 @@ operation writes no contents and sends no transmit-start command.
 from __future__ import annotations
 
 import asyncio
+import json
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, TypeVar
 
 import pytest
+from pydantic import ValidationError
 
 from _helpers import CIV_HEADER_SIZE, wrap_civ_in_udp
+from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
-from rigplane.commands import CONTROLLER_ADDR, _CMD_ACK
+from rigplane.commands import CONTROLLER_ADDR, _CMD_ACK, parse_civ_frame
 from rigplane.commands._frame import build_civ_frame
+from rigplane.core._bounded_queue import BoundedQueue
 from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandError, CommandRejectedError
 from rigplane.core.radio_protocol import TuningSource
+from rigplane.core.state_store import StateSnapshot, StateStore
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -38,18 +47,39 @@ from rigplane.runtime._poller_types import (
     CommandQueueEntry,
     execute_command_queue_entry,
 )
-from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.testing.timing import (
+    ManualClock,
+    VirtualClock,
+    await_until,
+    await_until_released,
+)
 from rigplane.types import CivFrame
+from rigplane.web import server as server_module
+from rigplane.web._delta_encoder import apply_delta
 from rigplane.web.radio_poller import RadioPoller, SetMemoryMode
+from rigplane.web.runtime_helpers import (
+    build_public_state_payload_from_snapshot,
+    snapshot_field_status_inputs,
+)
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.state_schema import (
+    FieldStatusPublic,
+    ServerStatePublic,
+    StateUpdateEnvelope,
+)
+from rigplane_testkit.sim.model.yaesu_cat import YaesuCatModel, build_ftx1_engine
+from rigplane_testkit.sim.profiles import load_sim_profile
 from support.command_consumer import run_command_consumer
+from test_ftx1_memory_read import _radio as _ftx1_answers_radio
 from test_ftx1_memory_read import _serial_radio
 from test_memory_commands import TestHandlerMemoryDispatch
 from test_radio import MockTransport
+from test_web_server import _ws_connect, _ws_recv_frame
 from test_web_split_writes import _request
 from test_yaesu_cat_transport import FakeStreamReader, FakeStreamWriter
 
 _NAK = 0xFA
+_REPO = Path(__file__).parents[1]
 
 
 def _answer(command: int, addr: int = 0xA4) -> bytes:
@@ -145,15 +175,29 @@ def _ftx1_mode_readback(
 
 
 @asynccontextmanager
-async def _ftx1_web_peer(radio: YaesuCatRadio):
-    """A real WebServer over the radio's fake CAT wire, mirroring ``recall_web``.
+async def _ftx1_web_stack(
+    radio: YaesuCatRadio,
+    *,
+    observation_callback: Callable[[Sequence[Observation]], None] | None = None,
+    count: int | None = 1,
+    suppress: tuple[type[BaseException], ...] = (),
+    executed: asyncio.Event | None = None,
+):
+    """A real WebServer over the radio's CAT wire, mirroring ``recall_web``.
 
     The queued command runs through the production queue consumer path —
     ``execute_command_queue_entry`` around the real Yaesu dispatcher — so an
     HTTP/WS ``set_memory_mode`` is exercised end to end down to the wire.
+    With ``observation_callback`` the poller is the one the radio builds for
+    that callback, as ``web_startup`` builds it.
     """
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
-    poller = YaesuCatPoller(radio, command_queue=web.command_queue)
+    if observation_callback is None:
+        poller = YaesuCatPoller(radio, command_queue=web.command_queue)
+    else:
+        poller = radio.create_observation_poller(
+            callback=observation_callback, command_queue=web.command_queue
+        )
 
     async def execute(entry: CommandQueueEntry) -> None:
         await execute_command_queue_entry(
@@ -163,10 +207,17 @@ async def _ftx1_web_peer(radio: YaesuCatRadio):
     web._server = await asyncio.start_server(web._accept_client, "127.0.0.1", 0)
     entries = []
     consumer = asyncio.create_task(
-        run_command_consumer(web.command_queue, execute, entries=entries, count=1)
+        run_command_consumer(
+            web.command_queue,
+            execute,
+            entries=entries,
+            count=count,
+            suppress=suppress,
+            executed=executed,
+        )
     )
     try:
-        yield web, entries, consumer
+        yield web, entries, consumer, poller
     finally:
         web._server.close()
         await web._server.wait_closed()
@@ -177,6 +228,12 @@ async def _ftx1_web_peer(radio: YaesuCatRadio):
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         radio._transport._connected = False
+
+
+@asynccontextmanager
+async def _ftx1_web_peer(radio: YaesuCatRadio):
+    async with _ftx1_web_stack(radio) as (web, entries, consumer, _poller):
+        yield web, entries, consumer
 
 
 @pytest.mark.asyncio
@@ -462,9 +519,15 @@ def recall_model() -> str:
     return "IC-705"
 
 
-@pytest.fixture
-async def recall_web(
-    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, recall_model: str
+@asynccontextmanager
+async def _recall_web_stack(
+    model: str,
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    count: int | None,
+    suppress: tuple[type[BaseException], ...] = (),
+    executed: asyncio.Event | None = None,
 ):
     # ``IcomRadio.radio_ready`` subtracts ``_last_civ_data_received`` from the
     # radio module's own ``time.monotonic``: scope that module to the shared
@@ -474,7 +537,7 @@ async def recall_web(
     # control handler's 0.1 s readiness polls could never elapse).
     virtual_clock.scope_to(monkeypatch, radio_module)
     transport = MockTransport()
-    radio = _radio(recall_model, transport)
+    radio = _radio(model, transport)
     radio._civ_stream_ready = True
     radio._last_civ_data_received = virtual_clock()
     web = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
@@ -494,7 +557,12 @@ async def recall_web(
 
     consumer = asyncio.create_task(
         run_command_consumer(
-            web.command_queue, poller._execute_queued_entry, entries=entries, count=1
+            web.command_queue,
+            poller._execute_queued_entry,
+            entries=entries,
+            count=count,
+            suppress=suppress,
+            executed=executed,
         )
     )
     try:
@@ -510,6 +578,19 @@ async def recall_web(
         await asyncio.gather(*tasks, return_exceptions=True)
         radio._connected = False
         await radio._force_cleanup_civ()
+
+
+@pytest.fixture
+async def recall_web(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, recall_model: str
+):
+    async with _recall_web_stack(recall_model, virtual_clock, monkeypatch, count=1) as (
+        web,
+        transport,
+        entries,
+        consumer,
+    ):
+        yield web, transport, entries, consumer
 
 
 @pytest.mark.asyncio
@@ -1013,3 +1094,1308 @@ class TestRecallThroughTheControlHandler:
             await handler._enqueue_command(
                 "set_memory_mode", {"group": 1, "channel": 5}
             )
+
+
+# ---------------------------------------------------------------------------
+# MOR-5759 A2: the VFO/memory tuning state (source, channel, channel name).
+#
+# The reply shapes are the real radios': the FTX-1 answers per the profile's
+# get_if_status / select_memory_channel / get_memory_tag templates (bench
+# 2026-12-15: P7=1 in memory mode, VM0; then answers VM011;), the Icom
+# fakes answer the CI-V ACK the real radio sends. All payloads are built
+# through the real public-state serialization and schema-validated.
+# ---------------------------------------------------------------------------
+
+# IF; answer layout (profile get_if_status): chan(5) freq(9) sign offset(4)
+# rx tx mode P7 tone "00" shift. P7=1 memory, P7=0 VFO, P7=2 unknown here.
+_IF_MEMORY = "IF00025146940000+000000412000"
+_IF_VFO = "IF00025146940000+000000402000"
+_IF_UNKNOWN_P7 = "IF00025146940000+000000422000"
+_MT_25 = "MT00025TEST RPT    "
+
+_TUNING_SOURCE_PATH = FieldPath.global_("vfo", "tuning_source")
+_MEMORY_CHANNEL_PATH = FieldPath.global_("vfo", "memory_channel")
+_MEMORY_CHANNEL_NAME_PATH = FieldPath.global_("vfo", "memory_channel_name")
+
+
+def _tuning_public_state(
+    radio: IcomRadio | YaesuCatRadio,
+    store: StateStore,
+    *,
+    receiver_count: int,
+) -> dict[str, object]:
+    """The real public-state serialization of one store for one radio."""
+    acquisition = radio.profile.state_acquisition
+    assert acquisition is not None
+    blocked: dict[FieldPath, str | None] = {}
+    availability, declared = snapshot_field_status_inputs(
+        acquisition, store.snapshot(), mode_blocked_fields=blocked
+    )
+    payload = build_public_state_payload_from_snapshot(
+        store.snapshot(),
+        radio=radio,
+        receiver_count=receiver_count,
+        availability=availability,
+        declared=declared,
+        mode_blocked_fields=blocked,
+    )
+    ServerStatePublic.model_validate(payload)
+    return payload
+
+
+def _mt_query_count(radio: YaesuCatRadio) -> int:
+    return sum(
+        1
+        for call in radio._transport.query.await_args_list
+        if str(call.args[0]).startswith("MT")
+    )
+
+
+@pytest.mark.asyncio
+async def test_ftx1_memory_mode_reads_source_channel_and_tag() -> None:
+    radio = _ftx1_answers_radio(
+        {"IF;": _IF_MEMORY, "MC0;": "MC000025", "MT00025;": _MT_25}
+    )
+
+    reading = await radio.read_tuning_state()
+
+    assert reading.tuning_source == "memory"
+    assert reading.memory_channel == 25
+    assert reading.memory_channel_name == "TEST RPT"
+
+
+@pytest.mark.asyncio
+async def test_ftx1_vfo_mode_reports_no_channel_and_never_asks_mc() -> None:
+    radio = _ftx1_answers_radio({"IF;": _IF_VFO})
+
+    reading = await radio.read_tuning_state()
+
+    assert reading.tuning_source == "vfo"
+    assert reading.memory_channel is None
+    assert reading.memory_channel_name is None
+    queried = [str(call.args[0]) for call in radio._transport.query.await_args_list]
+    assert queried == ["IF;"]
+
+
+@pytest.mark.asyncio
+async def test_ftx1_unknown_if_p7_is_unknown_not_guessed() -> None:
+    radio = _ftx1_answers_radio({"IF;": _IF_UNKNOWN_P7})
+
+    reading = await radio.read_tuning_state()
+
+    assert reading.tuning_source is None
+    assert reading.memory_channel is None
+    assert reading.memory_channel_name is None
+    queried = [str(call.args[0]) for call in radio._transport.query.await_args_list]
+    assert queried == ["IF;"]
+
+
+@pytest.mark.asyncio
+async def test_ftx1_rejected_tag_keeps_the_number_only() -> None:
+    # No MT00025; answer: the radio rejects the tag read with ``?;``.
+    radio = _ftx1_answers_radio({"IF;": _IF_MEMORY, "MC0;": "MC000025"})
+
+    reading = await radio.read_tuning_state()
+
+    assert reading.tuning_source == "memory"
+    assert reading.memory_channel == 25
+    assert reading.memory_channel_name is None
+    # The rejection is cached: the same channel is not re-asked every poll.
+    await radio.read_tuning_state()
+    assert _mt_query_count(radio) == 1
+
+
+@pytest.mark.asyncio
+async def test_ftx1_tag_is_re_read_only_when_the_channel_changes() -> None:
+    # The fake answers from this dict, so a front-panel channel change is a
+    # dict update here.
+    answers = {
+        "IF;": _IF_MEMORY,
+        "MC0;": "MC000025",
+        "MT00025;": _MT_25,
+        "MT00007;": "MT00007CLUB       ",
+    }
+    radio = _ftx1_answers_radio(answers)
+
+    await radio.read_tuning_state()
+    await radio.read_tuning_state()
+    assert _mt_query_count(radio) == 1
+
+    answers["MC0;"] = "MC000007"
+    reading = await radio.read_tuning_state()
+
+    assert reading.memory_channel == 7
+    assert reading.memory_channel_name == "CLUB"
+    assert _mt_query_count(radio) == 2
+
+
+@pytest.mark.asyncio
+async def test_ftx1_tuning_state_poll_reaches_the_public_state() -> None:
+    """The slow-lane poll feeds the store; the payload carries all three facts.
+
+    A front-panel switch to VFO between polls shows up in the very next
+    cycle, with the channel facts cleared — the state never keeps a stale
+    memory claim the radio no longer holds.
+    """
+    answers = {"IF;": _IF_MEMORY, "MC0;": "MC000025", "MT00025;": _MT_25}
+    radio = _ftx1_answers_radio(answers)
+    adapter = YaesuObservationAdapter.from_radio(radio, clock=lambda: 123.456)
+    store = StateStore()
+
+    for observation in await adapter.poll_slow_controls():
+        store.apply(observation)
+
+    snapshot = store.snapshot()
+    assert snapshot.field(_TUNING_SOURCE_PATH).value == "memory"
+    assert snapshot.field(_MEMORY_CHANNEL_PATH).value == 25
+    assert snapshot.field(_MEMORY_CHANNEL_NAME_PATH).value == "TEST RPT"
+
+    payload = _tuning_public_state(radio, store, receiver_count=2)
+    assert payload["tuningSource"] == "memory"
+    assert payload["memoryChannel"] == 25
+    assert payload["memoryChannelName"] == "TEST RPT"
+    assert payload["fieldStatus"]["tuningSource"]["observed"] is True
+    assert (
+        payload["fieldStatus"]["tuningSource"]["source"]["source"]
+        == "yaesu_poll_response"
+    )
+
+    # Front-panel change to VFO: the next poll reports it, channel cleared.
+    answers["IF;"] = _IF_VFO
+    for observation in await adapter.poll_slow_controls():
+        store.apply(observation)
+
+    payload = _tuning_public_state(radio, store, receiver_count=2)
+    assert payload["tuningSource"] == "vfo"
+    assert payload["memoryChannel"] is None
+    assert payload["memoryChannelName"] is None
+
+
+def _select_tuning_source_models() -> list[str]:
+    """Every rig-file profile whose radio reports
+    ``supports_command("select_tuning_source")`` — discovered from the rig
+    files, never a hand-written list (MOR-5759 A2)."""
+    from rigplane.rig_loader import discover_rigs
+
+    rigs_dir = Path(__file__).resolve().parents[1] / "rigs"
+    models: list[str] = []
+    for rig in discover_rigs(rigs_dir).values():
+        radio = IcomRadio("192.168.1.100", profile=rig.to_profile())
+        if radio.supports_command("select_tuning_source"):
+            models.append(radio.model)
+    return sorted(models)
+
+
+_SELECT_TUNING_SOURCE_MODELS = _select_tuning_source_models()
+
+_LAST_COMMANDED_SOURCE_PATH = FieldPath.global_("vfo", "last_commanded_source")
+_LAST_RECALLED_CHANNEL_PATH = FieldPath.global_("vfo", "last_recalled_channel")
+
+
+def _field_value(snapshot: StateSnapshot, path: FieldPath) -> object:
+    """The store value of ``path``, or None when never observed (unknown).
+
+    A radio-reported field no producer publishes is ABSENT from the store —
+    that absence is the honest unknown this asserts.
+    """
+    return next((field.value for field in snapshot.fields if field.path == path), None)
+
+
+def _receiver_count(radio: IcomRadio) -> int:
+    return 2 if "dual_rx" in radio.capabilities else 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", _SELECT_TUNING_SOURCE_MODELS)
+async def test_commanded_tuning_state_behaves_the_same_on_every_profile(
+    model: str,
+) -> None:
+    """One mechanism on EVERY select_tuning_source profile (MOR-5759 A2).
+
+    CI-V 07/08 are select-only, so the radio-reported triple
+    (``tuning_source`` / ``memory_channel`` / ``memory_channel_name``) stays
+    unknown (None) no matter what we command; our own ACKed select/recall
+    lands only in the clearly separate ``last_commanded_source`` /
+    ``last_recalled_channel`` leaves. A VFO or bare memory select clears the
+    recalled channel.
+    """
+    transport = MockTransport()
+    radio = _radio(model, transport)
+    receivers = _receiver_count(radio)
+    try:
+        before = _tuning_public_state(
+            radio, radio._state_store, receiver_count=receivers
+        )
+        assert before["tuningSource"] is None
+        assert before["memoryChannel"] is None
+        assert before["memoryChannelName"] is None
+        assert before["lastCommandedSource"] is None
+        assert before["lastRecalledChannel"] is None
+
+        # One memory select, one VFO select, up to three recall frames.
+        _ack_each(transport, 5, radio._radio_addr)
+        await radio.select_tuning_source(TuningSource.MEMORY)
+    finally:
+        radio._connected = False
+
+    snapshot = radio._state_store.snapshot()
+    source = snapshot.field(_LAST_COMMANDED_SOURCE_PATH)
+    assert source.value == "memory"
+    assert source.source.source == "command_response"
+    # A bare select carries no channel: unknown, never the last recall's.
+    assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value is None
+    # The radio never reported its own mode: the real fields stay unknown
+    # (absent from the store).
+    assert _field_value(snapshot, _TUNING_SOURCE_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_NAME_PATH) is None
+
+    payload = _tuning_public_state(radio, radio._state_store, receiver_count=receivers)
+    assert payload["lastCommandedSource"] == "memory"
+    assert payload["lastRecalledChannel"] is None
+    assert payload["tuningSource"] is None
+    assert payload["memoryChannel"] is None
+    assert payload["memoryChannelName"] is None
+    assert payload["fieldStatus"]["lastCommandedSource"]["observed"] is True
+    assert (
+        payload["fieldStatus"]["lastCommandedSource"]["source"]["source"]
+        == "command_response"
+    )
+
+    memory = radio.profile.memory
+    if memory is None or not memory.recall:
+        return
+
+    try:
+        radio._connected = True
+        await radio.set_memory_mode(4, group=memory.first_group)
+    finally:
+        radio._connected = False
+
+    # The ACKed recall is retained as OUR last command — the radio's own
+    # reported triple never moves (never even enters the store).
+    snapshot = radio._state_store.snapshot()
+    assert snapshot.field(_LAST_COMMANDED_SOURCE_PATH).value == "memory"
+    assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value == 4
+    assert _field_value(snapshot, _TUNING_SOURCE_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_NAME_PATH) is None
+
+    payload = _tuning_public_state(radio, radio._state_store, receiver_count=receivers)
+    assert payload["lastCommandedSource"] == "memory"
+    assert payload["lastRecalledChannel"] == 4
+    assert payload["tuningSource"] is None
+    assert payload["memoryChannel"] is None
+    assert payload["memoryChannelName"] is None
+
+    try:
+        radio._connected = True
+        await radio.select_tuning_source(TuningSource.VFO)
+    finally:
+        radio._connected = False
+
+    # The VFO select clears the recalled channel.
+    snapshot = radio._state_store.snapshot()
+    assert snapshot.field(_LAST_COMMANDED_SOURCE_PATH).value == "vfo"
+    assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value is None
+
+
+@pytest.mark.asyncio
+async def test_ic705_recall_remembers_the_commanded_channel() -> None:
+    transport = MockTransport()
+    _ack_each(transport, 3)
+    radio = _radio("IC-705", transport)
+    try:
+        await radio.set_memory_mode(4, group=12)
+    finally:
+        radio._connected = False
+
+    snapshot = radio._state_store.snapshot()
+    # Only OUR command is retained: CI-V has no documented read of the
+    # VFO/memory state, so the radio-reported triple stays unknown (absent).
+    assert snapshot.field(_LAST_COMMANDED_SOURCE_PATH).value == "memory"
+    assert snapshot.field(_LAST_RECALLED_CHANNEL_PATH).value == 4
+    assert _field_value(snapshot, _TUNING_SOURCE_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_PATH) is None
+    assert _field_value(snapshot, _MEMORY_CHANNEL_NAME_PATH) is None
+
+    payload = _tuning_public_state(radio, radio._state_store, receiver_count=1)
+    assert payload["lastCommandedSource"] == "memory"
+    assert payload["lastRecalledChannel"] == 4
+    assert payload["tuningSource"] is None
+    assert payload["memoryChannel"] is None
+    assert payload["memoryChannelName"] is None
+
+
+@pytest.mark.asyncio
+async def test_icom_vfo_select_clears_the_memory_claim() -> None:
+    transport = MockTransport()
+    # IC-7300 (CI-V addr 0x94, channel addressing): the recall sends the
+    # channel set + the bare 08 mode select, the VFO select one more 07.
+    _ack_each(transport, 3, 0x94)
+    radio = _radio("IC-7300", transport)
+    try:
+        await radio.set_memory_mode(5, group=0)
+        await radio.select_tuning_source(TuningSource.VFO)
+    finally:
+        radio._connected = False
+
+    payload = _tuning_public_state(radio, radio._state_store, receiver_count=1)
+    assert payload["lastCommandedSource"] == "vfo"
+    assert payload["lastRecalledChannel"] is None
+    assert payload["tuningSource"] is None
+    assert payload["memoryChannel"] is None
+    assert payload["memoryChannelName"] is None
+
+
+_COMMAND_TUNING_PATHS = frozenset(
+    str(path) for path in (_LAST_COMMANDED_SOURCE_PATH, _LAST_RECALLED_CHANNEL_PATH)
+)
+
+
+def _commanded_tuning_pair(radio: IcomRadio) -> tuple[object, object]:
+    """The two commanded leaves as the store holds them right now."""
+    snapshot = radio._state_store.snapshot()
+    return (
+        _field_value(snapshot, _LAST_COMMANDED_SOURCE_PATH),
+        _field_value(snapshot, _LAST_RECALLED_CHANNEL_PATH),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "addr"), [("IC-7300", 0x94), ("IC-705", 0xA4)])
+async def test_commanded_tuning_state_reaches_listeners_as_one_change(
+    model: str, addr: int
+) -> None:
+    """A listener never sees the new source next to the old channel.
+
+    ``_publish_commanded_tuning_state`` writes two leaves of one fact. The
+    store is read on every ``state_store_changed`` notification during a
+    recall, a bare memory select and a VFO select: each reading is the whole
+    pair as it was before the command or the whole pair as it is after it,
+    and exactly one notification, naming both paths, follows each command.
+    """
+    transport = MockTransport()
+    _ack_each(transport, 5, addr)
+    radio = _radio(model, transport)
+    memory = radio.profile.memory
+    assert memory is not None and memory.recall
+    seen: list[tuple[object, object]] = []
+    tuning_notifications: list[list[str]] = []
+
+    def on_state_change(event: str, data: dict[str, object]) -> None:
+        if event != "state_store_changed":
+            return
+        seen.append(_commanded_tuning_pair(radio))
+        paths = [str(path) for path in data.get("paths", ())]
+        if _COMMAND_TUNING_PATHS.intersection(paths):
+            tuning_notifications.append(paths)
+
+    radio.set_state_change_callback(on_state_change)
+    steps = (
+        (
+            "a recall",
+            ("memory", 4),
+            lambda: radio.set_memory_mode(4, group=memory.first_group),
+        ),
+        (
+            "a bare memory select",
+            ("memory", None),
+            lambda: radio.select_tuning_source(TuningSource.MEMORY),
+        ),
+        (
+            "a VFO select",
+            ("vfo", None),
+            lambda: radio.select_tuning_source(TuningSource.VFO),
+        ),
+    )
+    try:
+        for command, after, run in steps:
+            before = _commanded_tuning_pair(radio)
+            seen.clear()
+            tuning_notifications.clear()
+            await run()
+            assert seen and set(seen) <= {before, after}, (command, seen)
+            assert seen[-1] == after, command
+            assert tuning_notifications == [sorted(_COMMAND_TUNING_PATHS)], command
+            # One timestamp and one provider generation for both leaves.
+            snapshot = radio._state_store.snapshot()
+            source = snapshot.field(_LAST_COMMANDED_SOURCE_PATH)
+            recalled = snapshot.field(_LAST_RECALLED_CHANNEL_PATH)
+            assert source.last_observed_monotonic == recalled.last_observed_monotonic
+            assert source.provider_generation == recalled.provider_generation
+    finally:
+        radio._connected = False
+
+
+# ---------------------------------------------------------------------------
+# MOR-5759 A2 over the real local API. Both servers are started by the
+# production startup (``WebServer.start`` → ``web/web_startup.py``) with only
+# the hardware transport faked, so the delivery wiring under test is the one
+# ``rigplane web`` installs. A WebSocket client connected the way the browser
+# connects (``state_delta=2``) validates every envelope it is served, rebuilds
+# its state from them and watches what is delivered. Only the deltas count: a
+# full state reaches a late client whatever the live delivery does.
+# ---------------------------------------------------------------------------
+
+_TUNING_LEAVES = (
+    "tuningSource",
+    "memoryChannel",
+    "memoryChannelName",
+    "lastCommandedSource",
+    "lastRecalledChannel",
+)
+_REPORTED_LEAVES = _TUNING_LEAVES[:3]
+# Well past the server's 50 ms broadcast throttle window.
+_BROADCAST_RELEASE_S = 0.2
+# Virtual time given to the production start and stop: their own deadlines
+# (the connect-time PTT read, the stop timeouts) are loop-clock ones, and
+# the loop clock moves only when the virtual clock does.
+_STARTUP_STEP_S = 0.05
+_STARTUP_STEPS = 600
+# Real time given to each step. ``WebServer.start`` first probes WebRTC
+# through ``asyncio.to_thread``: a worker thread answers in real time, and
+# ``clock.elapse`` alone gives it none, so the startup "did not finish" in
+# virtual time it was never waiting on.
+_REAL_STEP_S = 0.01
+
+_T = TypeVar("_T")
+
+
+async def _finish(task: asyncio.Task[_T], clock: VirtualClock, description: str) -> _T:
+    """Await ``task`` while moving ``clock`` for the deadlines it waits on.
+
+    Each step first lets real time pass for what the task awaits off the
+    loop (a worker thread), then moves the virtual clock for what it awaits
+    on it (a timer).
+    """
+    for _ in range(_STARTUP_STEPS):
+        if task.done():
+            return task.result()
+        # A real-time wait that adds no timer to the virtual loop.
+        await asyncio.get_running_loop().run_in_executor(None, time.sleep, _REAL_STEP_S)
+        await clock.elapse(_STARTUP_STEP_S)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    raise AssertionError(
+        f"{description} did not finish in "
+        f"{_STARTUP_STEPS * _STARTUP_STEP_S:.0f}s of virtual time"
+    )
+
+
+def _wire(envelope: StateUpdateEnvelope) -> dict[str, object]:
+    """A validated envelope back in its wire shape: absent fields stay absent.
+
+    ``model_dump`` gives every optional envelope field its ``None`` default,
+    and ``apply_delta`` reads the fields the wire leaves out, not null ones.
+    """
+    return {
+        key: value for key, value in envelope.model_dump().items() if value is not None
+    }
+
+
+def _client_view(
+    envelopes: Iterable[StateUpdateEnvelope], start: Mapping[str, object] | None = None
+) -> dict[str, object]:
+    """What a client holds after applying the validated envelopes in order."""
+    view: dict[str, object] = {} if start is None else dict(start)
+    for envelope in envelopes:
+        view = apply_delta(view, _wire(envelope))
+    return view
+
+
+def _client_state(envelopes: Sequence[StateUpdateEnvelope]) -> ServerStatePublic:
+    """The state a client holds, read through the public contract."""
+    return ServerStatePublic.model_validate(_client_view(envelopes))
+
+
+async def _collect_state_updates(
+    reader: asyncio.StreamReader, envelopes: list[StateUpdateEnvelope]
+) -> None:
+    while True:
+        _opcode, payload = await _ws_recv_frame(reader)
+        message = json.loads(payload)
+        if message.get("type") == "state_update":
+            envelopes.append(StateUpdateEnvelope.model_validate(message["data"]))
+
+
+@asynccontextmanager
+async def _state_client(web: WebServer):
+    """A control WebSocket client collecting every ``state_update`` it is served.
+
+    It connects the way the browser does (``state_delta=2``: leaf deltas) and
+    every envelope is validated as ``StateUpdateEnvelope``; one that is not
+    the contract ends the collector, and that failure is re-raised on exit."""
+    reader, writer, _ = await _ws_connect(
+        "127.0.0.1", web.port, "/api/v1/ws?state_delta=2"
+    )
+    envelopes: list[StateUpdateEnvelope] = []
+    collector = asyncio.create_task(_collect_state_updates(reader, envelopes))
+    try:
+        await await_until(
+            lambda: envelopes, description="the client's initial state to arrive"
+        )
+        yield envelopes
+    finally:
+        # Close the socket first: the EOF ends the collector's read wherever
+        # that read is. A bare cancel() parks it forever on Python 3.11 when
+        # the request lands while the collector is between two ``wait_for``
+        # reads (the request is recorded, never thrown in), so ``gather``
+        # never returns (MOR-5759). The cancel stays as the backstop.
+        writer.close()
+        try:
+            await await_until(
+                lambda: collector.done(), description="the collector to finish"
+            )
+        finally:
+            collector.cancel()
+            await asyncio.gather(collector, return_exceptions=True)
+            await writer.wait_closed()
+        # The EOF above ends the collector with a read error: that is the
+        # normal exit. An envelope outside the contract is not.
+        failure = None if collector.cancelled() else collector.exception()
+        if isinstance(failure, ValidationError):
+            raise failure
+
+
+async def _delivered(
+    envelopes: list[StateUpdateEnvelope],
+    expected: dict[str, object],
+    description: str,
+    clock: VirtualClock,
+) -> ServerStatePublic:
+    """Wait until the state rebuilt from the deltas shows ``expected``.
+
+    The deltas are applied on top of the client's initial full state and the
+    result is validated as ``ServerStatePublic``, so a leaf that only ever
+    came in a full state never satisfies ``expected``. The wait releases
+    ``clock`` in steps while polling: a delta the server's broadcast
+    throttle deferred waits for the virtual clock to move.
+    """
+    initial = envelopes[0]
+    assert initial.type == "full" and initial.data is not None
+    full = initial.data.model_dump()
+
+    def shown() -> ServerStatePublic | None:
+        state = ServerStatePublic.model_validate(
+            _client_view(
+                (envelope for envelope in envelopes if envelope.type == "delta"),
+                start=full,
+            )
+        )
+        if all(getattr(state, leaf) == value for leaf, value in expected.items()):
+            return state
+        return None
+
+    return await await_until_released(shown, clock, description=description)
+
+
+def _leaves(state: ServerStatePublic, leaves: Sequence[str]) -> dict[str, object]:
+    return {leaf: getattr(state, leaf) for leaf in leaves}
+
+
+def _command(packet: bytes) -> int:
+    """The CI-V command number of one UDP-wrapped frame the wire carried."""
+    return parse_civ_frame(packet[CIV_HEADER_SIZE:]).command
+
+
+def _views_from(
+    envelopes: Sequence[StateUpdateEnvelope], start: int
+) -> Iterable[tuple[int, dict[str, object]]]:
+    """``(index, view)`` per envelope from ``start`` on.
+
+    ``view`` is what a client holds once that envelope is applied, on top
+    of everything it was served before it: a delta is applied on top of a
+    state, never on top of an empty one.
+    """
+    view = _client_view(envelopes[:start])
+    for index in range(start, len(envelopes)):
+        view = apply_delta(view, _wire(envelopes[index]))
+        yield index, view
+
+
+def _writes(envelope: StateUpdateEnvelope, leaf: str) -> bool:
+    """Whether this delta envelope writes under the top-level state key ``leaf``.
+
+    Read from the envelope's own ``set`` / ``unset`` paths, whose first key
+    is the state root's. Applying the delta to an empty state instead is
+    not what it carries: a nested path (``radioHealth.sinceMs``) has no
+    parent there, and a leaf written with the value it already held shows
+    no change.
+    """
+    assert envelope.type == "delta" and envelope.deltaVersion == 2
+    paths = [path for path, _value in envelope.set or ()]
+    paths.extend(envelope.unset or ())
+    return any(path[0] == leaf for path in paths)
+
+
+def _status(state: ServerStatePublic, leaf: str) -> FieldStatusPublic:
+    return FieldStatusPublic.model_validate(state.fieldStatus[leaf])
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("recall_model", ["IC-7300"])
+async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
+    recall_web_live, virtual_clock: VirtualClock
+) -> None:
+    """The commanded leaves follow the acknowledged commands to a WS client.
+
+    Only the CI-V transport is faked; the server is the one the production
+    startup built. Commands go in through the real HTTP and WebSocket command
+    paths. CI-V 07/08 are select-only, so the radio-reported leaves stay
+    unknown while the commanded leaves move. A refused select publishes
+    nothing: no observation reaches the store and no delta writes a commanded
+    leaf before the next acknowledged recall.
+    """
+    web, transport, _entries, executed = recall_web_live
+    # The radio ACKs the first three selects (the recall of 4 and the VFO
+    # select), refuses the fourth (the memory select) and ACKs the rest. The
+    # startup's own frames are already on the wire, so the count starts there.
+    first = len(transport.sent_packets)
+
+    def answer(select: int, command: int) -> None:
+        transport.queue_response_on_send(first + select, _answer(command, 0x94))
+
+    for select in (1, 2, 3, 5, 6):
+        answer(select, _CMD_ACK)
+    answer(4, _NAK)
+
+    async def command(
+        protocol: str, params: dict[str, object]
+    ) -> tuple[int | None, dict[str, object]]:
+        executed.clear()
+        # The server's 50 ms broadcast throttle window opens first, so what
+        # the acknowledged command makes the radio publish is delivered at
+        # once rather than deferred behind the window (``poll`` in the FTX-1
+        # journey below says why a deferred update is not waited for).
+        await virtual_clock.elapse(_BROADCAST_RELEASE_S)
+        status, result = await _await_request(
+            asyncio.create_task(_request(web, protocol, "set_memory_mode", params)),
+            f"the {params} request to complete",
+        )
+        await await_until(executed.is_set, description="the command consumer to finish")
+        # A WebSocket command comes from a client of its own, and a control
+        # client leaving makes the server deliver one more state update.
+        await await_until(
+            lambda: len(web._control_event_queues) == 1,
+            description="the command's own client to leave",
+        )
+        return status, result
+
+    async with _state_client(web) as envelopes:
+        state = _client_state(envelopes)
+        assert _leaves(state, _TUNING_LEAVES) == dict.fromkeys(_TUNING_LEAVES)
+
+        status, result = await command("http", {"channel": 4, "recall": True})
+        assert (status, result["ok"]) == (200, True)
+        state = await _delivered(
+            envelopes,
+            {"lastCommandedSource": "memory", "lastRecalledChannel": 4},
+            "the acknowledged recall to reach the client",
+            virtual_clock,
+        )
+        # The radio never reported its own mode: only what we commanded moved.
+        assert _leaves(state, _REPORTED_LEAVES) == dict.fromkeys(_REPORTED_LEAVES)
+
+        status, result = await command("ws", {"source": "vfo"})
+        assert (status, result["ok"]) == (None, True)
+        # The VFO select clears the recalled channel.
+        state = await _delivered(
+            envelopes,
+            {"lastCommandedSource": "vfo", "lastRecalledChannel": None},
+            "the acknowledged VFO select to reach the client",
+            virtual_clock,
+        )
+        assert _leaves(state, _REPORTED_LEAVES) == dict.fromkeys(_REPORTED_LEAVES)
+
+        store = web.command_state_store
+        before = store.snapshot()
+        commanded_before = (
+            before.field(_LAST_COMMANDED_SOURCE_PATH),
+            before.field(_LAST_RECALLED_CHANNEL_PATH),
+        )
+        refused_at = len(envelopes)
+        status, result = await command("http", {"source": "memory"})
+        assert (status, result["ok"], result["error"]) == (409, False, "radio_nak")
+        # No observation was applied: the same two entries, timestamps included.
+        after = store.snapshot()
+        assert (
+            after.field(_LAST_COMMANDED_SOURCE_PATH),
+            after.field(_LAST_RECALLED_CHANNEL_PATH),
+        ) == commanded_before
+
+        # The next acknowledged recall closes the window the refusal opened.
+        status, result = await command("ws", {"channel": 7, "recall": True})
+        assert (status, result["ok"]) == (None, True)
+
+        def next_claim() -> int | None:
+            for index, view in _views_from(envelopes, refused_at):
+                if (
+                    envelopes[index].type == "delta"
+                    and view.get("lastRecalledChannel") == 7
+                ):
+                    return index
+            return None
+
+        closed_at = await await_until_released(
+            next_claim,
+            virtual_clock,
+            description="the acknowledged recall of 7 to reach the client",
+        )
+        assert not any(
+            _writes(envelope, leaf)
+            for envelope in envelopes[refused_at:closed_at]
+            if envelope.type == "delta"
+            for leaf in ("lastCommandedSource", "lastRecalledChannel")
+        )
+        state = _client_state(envelopes[:closed_at])
+        assert _leaves(state, ("lastCommandedSource", "lastRecalledChannel")) == {
+            "lastCommandedSource": "vfo",
+            "lastRecalledChannel": None,
+        }
+
+    async with _state_client(web) as late:
+        final = _client_state(late)
+    assert _leaves(final, _TUNING_LEAVES) == {
+        "tuningSource": None,
+        "memoryChannel": None,
+        "memoryChannelName": None,
+        "lastCommandedSource": "memory",
+        "lastRecalledChannel": 7,
+    }
+    # A leaf CI-V never reports is null with no status row (the goldens'
+    # ``allUnobserved`` shape); each commanded leaf has an observed row whose
+    # source metadata decodes as the command's own response.
+    assert not set(_REPORTED_LEAVES) & set(final.fieldStatus)
+    for leaf in ("lastCommandedSource", "lastRecalledChannel"):
+        row = _status(final, leaf)
+        assert row.observed is True
+        assert SourceMetadata.from_dict(row.source).source == "command_response"
+
+    # A tuning status row is read through ``FieldStatusPublic``, not as loose
+    # keys: the delivered row without a required field is not a status row.
+    without_observed = _status(final, "lastRecalledChannel").model_dump()
+    del without_observed["observed"]
+    with pytest.raises(ValidationError):
+        FieldStatusPublic.model_validate(without_observed)
+
+    # Only the memory/VFO selects the test commanded: the startup's
+    # connect-time VFO A select, unanswered here, is on the wire before
+    # them, so the frames are counted from where the first command began.
+    selects = [
+        packet[CIV_HEADER_SIZE:]
+        for packet in transport.sent_packets[first:]
+        if _command(packet) in (0x07, 0x08)
+    ]
+    assert selects == [
+        bytes.fromhex(frame)
+        for frame in (
+            "fefe94e0080004fd",
+            "fefe94e008fd",
+            "fefe94e007fd",
+            "fefe94e008fd",
+            "fefe94e0080007fd",
+            "fefe94e008fd",
+        )
+    ]
+
+
+_SIMULATED_FTX1 = _REPO / "rigplane_testkit" / "sim" / "profiles" / "ftx1.toml"
+# Where a selection sits in an ``IF;`` answer (the simulator's own format):
+# ``IF``, a 5-digit channel, a 9-digit frequency, a sign, a 4-digit offset,
+# two status digits, the mode code, then the memory flag.
+_IF_CHANNEL = slice(2, 7)
+_IF_MEMORY_FLAG = 24
+
+
+class _Ftx1OnTheWire:
+    """The FTX-1 at the far end of the fake serial wire.
+
+    Every line the testkit simulator models is answered by its FTX-1 model.
+    The memory-channel lines that model lacks are answered here from the
+    radio's own VFO/memory state: an ``MC`` channel select or the ``VM`` VFO
+    select changes it, ``MC0;`` / ``MT…;`` / ``VM0;`` read it, and the ``IF;``
+    memory flag and channel number come from the simulator. A selection is
+    taught to the simulator through its own ``IF`` seeding parser (the
+    inverse of the ``IF;`` answer it gives), never by writing its state, and
+    ``vm0_if_agree`` pins that ``VM0;`` and ``IF;`` tell the same mode. With
+    ``refuse_channel_read`` the ``MC0;`` read is answered ``?;``.
+    """
+
+    def __init__(self, radio: YaesuCatRadio) -> None:
+        self._transport = radio._transport
+        self._write = self._transport._writer.write
+        rig = load_rig(_REPO / "rigs" / "ftx1.toml")
+        self._model = YaesuCatModel(
+            build_ftx1_engine(
+                load_sim_profile(_SIMULATED_FTX1, root=_REPO),
+                rig,
+                clock=ManualClock(),
+                seed=7,
+            ),
+            identity=rig.expected_identity_ids[0],
+        )
+        self.memory = False
+        self.channel = "00025"
+        self.tags = {"00025": "TEST RPT    "}
+        self.selects: list[str] = []
+        self.refuse_channel_read = False
+        self._enter(memory=False)
+
+    def _if_reply(self, memory: bool) -> str:
+        """The simulator's own ``IF;`` answer with the selection substituted.
+
+        Seeding that reply back moves only what a selection governs, the
+        channel number and the memory flag; frequency, mode, offset, tone
+        and tail are whatever the simulator already answers.
+        """
+        answer = self._model.handle("IF;")
+        assert answer is not None
+        return (
+            f"{answer[: _IF_CHANNEL.start]}{self.channel}"
+            f"{answer[_IF_CHANNEL.stop : _IF_MEMORY_FLAG]}{int(memory)}"
+            f"{answer[_IF_MEMORY_FLAG + 1 :]}"
+        )
+
+    def _enter(self, *, memory: bool, channel: str | None = None) -> None:
+        self.memory = memory
+        if channel is not None:
+            self.channel = channel
+            self.selects.append(channel)
+        self._model._seed("IF;", self._if_reply(memory))
+
+    def vm0_if_agree(self) -> bool:
+        """Whether the simulator's own ``IF;`` answer carries what ``VM0;`` answers.
+
+        ``VM0;`` is answered from the selection recorded here and ``IF;`` by
+        the simulator from what its seeding parser was given.
+        """
+        vm0 = self._tuning_reply("VM0")[1]
+        assert vm0 is not None
+        return self._model.handle("IF;") == self._if_reply(vm0[3:4] == "1")
+
+    def answer(self, data: bytes) -> None:
+        self._write(data)
+        line = data.decode("ascii")
+        handled, reply = self._tuning_reply(line.rstrip(";"))
+        if not handled:
+            reply = self._model.handle(line)
+        if reply is not None:
+            self._transport._reader = FakeStreamReader([reply.encode("ascii")])
+
+    def _tuning_reply(self, body: str) -> tuple[bool, str | None]:
+        """Answer a memory-channel line as ``(handled, reply)``.
+
+        ``None`` replies to a handled line are a SET the radio answers with
+        silence; the simulator answers everything else.
+        """
+        if body.startswith("MT"):
+            tag = self.tags.get(body[2:])
+            return True, "?;" if tag is None else f"{body}{tag};"
+        if body == "MC0":
+            return True, "?;" if self.refuse_channel_read else f"MC0{self.channel};"
+        if body == "VM0":
+            return True, "VM011;" if self.memory else "VM000;"
+        if body.startswith("MC0"):
+            self._enter(memory=True, channel=body[3:])
+        elif body == "VM000":
+            self._enter(memory=False)
+        else:
+            return False, None
+        return True, None
+
+
+def _parked_radio_poller(self: RadioPoller) -> None:
+    """``RadioPoller.start`` replaced: the production poller is built, its loop never runs."""  # fmt: skip
+
+
+async def _parked_poller_loop(self: YaesuCatPoller) -> None:
+    """``YaesuCatPoller.start`` replaced: see ``_parked_radio_poller``."""
+
+
+@pytest.fixture
+async def recall_web_live(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch, recall_model: str
+):
+    """A web server the production startup built over a faked CI-V wire.
+
+    ``WebServer.start`` runs ``web_startup._start_web_server``: that code
+    builds the server's ``RadioPoller``, registers the radio's state-change
+    callback (what carries a store change the radio publishes to the control
+    WebSocket clients) and binds the listener, exactly as ``rigplane web``
+    does. Nothing here wires delivery: without the startup's callback
+    registration no delta reaches a client.
+
+    The poller's own loop is the one call not made (its ``start`` is parked):
+    its connect-time reads wait on deadlines the scripted wire never answers.
+    The test's consumer drains the production queue through that poller's
+    entry executor instead. The radio and server modules read the virtual
+    clock (``asyncio`` stays real, as in ``test_scope_hidden_states_mor5640``),
+    so the startup's connect-time read and a broadcast that the 50 ms throttle
+    delays are released by ``virtual_clock.elapse`` and not by a sleep.
+    """
+    # ``IcomRadio.radio_ready`` subtracts ``_last_civ_data_received`` from the
+    # radio module's own ``time.monotonic``: scope that module to the shared
+    # virtual clock so the seed below and the reader share one time domain.
+    virtual_clock.scope_to(monkeypatch, radio_module)
+    transport = MockTransport()
+    # A connected CI-V session's control link: the startup refuses a radio
+    # whose control transport is not open (``IcomRadio.control_connected``).
+    transport._udp_transport = object()  # type: ignore[attr-defined]
+    radio = _radio(recall_model, transport)
+    radio._civ_stream_ready = True
+    radio._last_civ_data_received = virtual_clock()
+    web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+    # Publish observed receive state before consuming, as a connected radio
+    # would have.
+    web.command_state_store.apply_current(
+        Observation(
+            path=FieldPath.global_("tx_state", "ptt"),
+            value=False,
+            source=SourceMetadata(source="test", provider="tests"),
+            timestamp_monotonic=asyncio.get_running_loop().time(),
+            max_age=60,
+        )
+    )
+    virtual_clock.scope_to(monkeypatch, server_module)
+    monkeypatch.setattr(server_module, "asyncio", asyncio)
+    monkeypatch.setattr(RadioPoller, "start", _parked_radio_poller)
+    # A failed step from here on still releases the radio and, once the
+    # startup completed, the server.
+    started = False
+    consumer: asyncio.Task[None] | None = None
+    try:
+        await _finish(
+            asyncio.create_task(web.start()), virtual_clock, "the web startup"
+        )
+        started = True
+        executed = asyncio.Event()
+        consumer = asyncio.create_task(
+            run_command_consumer(
+                web.command_queue,
+                web._radio_poller._execute_queued_entry,
+                entries=[],
+                count=None,
+                suppress=(CommandRejectedError,),
+                executed=executed,
+            )
+        )
+        yield web, transport, [], executed
+    finally:
+        if consumer is not None:
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+        if started:
+            await _finish(
+                asyncio.create_task(web.stop()), virtual_clock, "the web shutdown"
+            )
+        radio._connected = False
+        await radio._force_cleanup_civ()
+
+
+@pytest.fixture
+async def ftx1_web_live(monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock):
+    """A web server the production startup built over the FTX-1's fake serial wire.
+
+    ``WebServer.start`` runs ``web_startup``'s observation branch: it builds
+    the server's poller around the startup's own poller callback, the one
+    that applies each observation to the store and broadcasts a state update.
+    Nothing here restates that callback: without the startup's wiring no
+    delta reaches a client. The poller's loop is parked (see
+    ``recall_web_live``): the test polls the slow lane by hand and drains the
+    production queue through the poller's command executor.
+
+    The server module reads the virtual clock the way ``recall_web_live``
+    sets it up (its docstring says why). Both halves of the state
+    broadcast throttle must share one clock: the 50 ms window it measures
+    and the delayed flush it schedules, a loop timer on virtual time. On
+    the real clock the window is judged in real time while the flush still
+    waits for virtual time, so a delta deferred inside the window stayed
+    deferred for good (MOR-5759).
+    """
+    radio, wire = _serial_radio([])
+    cat = _Ftx1OnTheWire(radio)
+    monkeypatch.setattr(wire, "write", cat.answer)
+    web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+    monkeypatch.setattr(YaesuCatPoller, "start", _parked_poller_loop)
+    virtual_clock.scope_to(monkeypatch, server_module)
+    monkeypatch.setattr(server_module, "asyncio", asyncio)
+    await _finish(asyncio.create_task(web.start()), virtual_clock, "the web startup")
+    poller = web._state_poller
+    assert isinstance(poller, YaesuCatPoller)
+
+    async def execute(entry: CommandQueueEntry) -> None:
+        await execute_command_queue_entry(
+            entry, lambda claimed: poller._execute_command(claimed.command)
+        )
+
+    executed = asyncio.Event()
+    consumer = asyncio.create_task(
+        run_command_consumer(
+            web.command_queue,
+            execute,
+            entries=[],
+            count=None,
+            suppress=(CommandRejectedError,),
+            executed=executed,
+        )
+    )
+    try:
+        yield web, cat, poller, executed
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await _finish(
+            asyncio.create_task(web.stop()), virtual_clock, "the web shutdown"
+        )
+        radio._transport._connected = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
+    ftx1_web_live, virtual_clock: VirtualClock
+) -> None:
+    """The radio-reported leaves follow the CAT wire to a WS client.
+
+    Only the serial wire is faked; the server is the one the production
+    startup built and the simulator's FTX-1 model answers the slow lane. A
+    recall goes in over HTTP and a VFO select over the WebSocket command
+    path, and the slow lane then reports what the radio holds, with ``VM0;``
+    and ``IF;`` telling the same mode. The CAT path claims nothing for a
+    command, acknowledged or refused: neither commanded leaf is ever observed.
+    """
+    web, cat, poller, executed = ftx1_web_live
+
+    async def command(
+        protocol: str, params: dict[str, object]
+    ) -> tuple[int | None, dict[str, object]]:
+        executed.clear()
+        status, result = await _await_request(
+            asyncio.create_task(_request(web, protocol, "set_memory_mode", params)),
+            f"the {params} request to complete",
+        )
+        await await_until(executed.is_set, description="the command consumer to finish")
+        # A WebSocket command comes from a client of its own, and a control
+        # client leaving makes the server deliver one more state update.
+        # That update belongs to the command: it is waited for here, so it
+        # cannot land in the same instant of virtual time as what the next
+        # poll publishes (see ``poll``).
+        await await_until(
+            lambda: len(web._control_event_queues) == 1,
+            description="the command's own client to leave",
+        )
+        return status, result
+
+    async def poll() -> None:
+        """The server's 50 ms broadcast throttle window first, then one slow-lane poll.
+
+        The server delivers a state update at once unless it delivered one
+        in the last 50 ms of virtual time; inside that window the update is
+        deferred to a timer. A deferred update must not be waited for here.
+        It wakes exactly on the window's edge, where the server's own
+        re-check can judge it still inside the window and then re-arms
+        nothing: the task holding it is the one running. Whether that
+        happens depends only on the rounding of the clock's offset (never
+        at the Mac mini's uptime, always on a runner up for three to six
+        days), and with the poller's loop parked nothing re-sends a dropped
+        update (MOR-5759). Opening the window before the poll keeps the
+        polled change out of the throttle.
+        """
+        await virtual_clock.elapse(_BROADCAST_RELEASE_S)
+        await poller._poll_slow()
+
+    memory = {
+        "tuningSource": "memory",
+        "memoryChannel": 25,
+        "memoryChannelName": "TEST RPT",
+    }
+    vfo = {"tuningSource": "vfo", "memoryChannel": None, "memoryChannelName": None}
+    no_claim = {"lastCommandedSource": None, "lastRecalledChannel": None}
+
+    async with _state_client(web) as envelopes:
+        state = _client_state(envelopes)
+        assert _leaves(state, _TUNING_LEAVES) == dict.fromkeys(_TUNING_LEAVES)
+
+        await poll()
+        state = await _delivered(
+            envelopes,
+            vfo,
+            "the polled VFO mode to reach the client",
+            virtual_clock,
+        )
+        assert _leaves(state, _TUNING_LEAVES[3:]) == no_claim
+        assert cat.vm0_if_agree()
+
+        status, result = await command("http", {"channel": 25, "recall": True})
+        assert (status, result["ok"]) == (200, True)
+        await poll()
+        state = await _delivered(
+            envelopes,
+            memory,
+            "the polled memory mode to reach the client",
+            virtual_clock,
+        )
+        assert _leaves(state, _TUNING_LEAVES[3:]) == no_claim
+        # After the recall the wire's memory flag and the simulator agree.
+        assert cat.vm0_if_agree()
+
+        status, result = await command("ws", {"source": "vfo"})
+        assert (status, result["ok"]) == (None, True)
+        await poll()
+        # The VFO select clears the channel: the radio reports VFO, no channel.
+        state = await _delivered(
+            envelopes,
+            vfo,
+            "the polled VFO mode after the select to reach the client",
+            virtual_clock,
+        )
+        assert _leaves(state, _TUNING_LEAVES[3:]) == no_claim
+        # After the VFO select the wire's memory flag and the simulator agree.
+        assert cat.vm0_if_agree()
+
+        # The radio refuses its channel read, so the memory select is refused.
+        cat.refuse_channel_read = True
+        refused_at = len(envelopes)
+        status, result = await command("http", {"source": "memory"})
+        assert (status, result["ok"], result["error"]) == (409, False, "radio_nak")
+        assert cat.memory is False
+
+        # The next acknowledged select closes the window the refusal opened.
+        cat.refuse_channel_read = False
+        status, result = await command("ws", {"source": "memory"})
+        assert (status, result["ok"]) == (None, True)
+        await poll()
+
+        def next_report() -> int | None:
+            for index, view in _views_from(envelopes, refused_at):
+                if (
+                    envelopes[index].type == "delta"
+                    and view.get("tuningSource") == "memory"
+                ):
+                    return index
+            return None
+
+        closed_at = await await_until_released(
+            next_report,
+            virtual_clock,
+            description="the polled memory mode after the refused select to arrive",
+        )
+        assert not any(
+            _writes(envelope, leaf)
+            for envelope in envelopes[refused_at:closed_at]
+            if envelope.type == "delta"
+            for leaf in ("lastCommandedSource", "lastRecalledChannel")
+        )
+
+    assert cat.selects == ["00025", "00025"]  # the recall, then the memory select
+    observed = {field.path for field in web.command_state_store.snapshot().fields}
+    assert not observed & {
+        _LAST_COMMANDED_SOURCE_PATH,
+        _LAST_RECALLED_CHANNEL_PATH,
+    }
+    async with _state_client(web) as late:
+        final = _client_state(late)
+    assert _leaves(final, _TUNING_LEAVES) == {**memory, **no_claim}
+    for leaf in _REPORTED_LEAVES:
+        assert _status(final, leaf).observed is True
+    assert (
+        SourceMetadata.from_dict(_status(final, "tuningSource").source).source
+        == "yaesu_poll_response"
+    )
+    assert not {"lastCommandedSource", "lastRecalledChannel"} & set(final.fieldStatus)
+
+
+# -- the broadcast throttle never loses the push it held back (MOR-5759) -------------------
+
+
+def _throttled_server(virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch):
+    """A server whose broadcast throttle reads the virtual clock, and one control
+    client's queue that nothing else feeds."""
+    monkeypatch.setattr(server_module, "time", SimpleNamespace(monotonic=virtual_clock))
+    web = WebServer(
+        None,
+        WebConfig(
+            radio_model="IC-7610",
+            host="127.0.0.1",
+            port=0,
+            discovery=False,
+            read_only=True,
+        ),
+    )
+    queue: BoundedQueue[dict[str, Any]] = BoundedQueue(maxsize=64)
+    baseline = web.register_control_event_queue(queue)["data"]
+    web.command_state_store.apply(
+        Observation(
+            path=FieldPath.active("0", "freq_mode", "freq_hz"),
+            value=14_074_000,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=virtual_clock(),
+            max_age=None,
+        )
+    )
+    return web, queue, baseline
+
+
+def _drained(queue: BoundedQueue[dict[str, Any]]) -> list[dict[str, Any]]:
+    events = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+    return events
+
+
+async def test_a_held_back_push_woken_short_of_its_window_is_still_delivered(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delayed push sends even when the loop wakes it a hair short of the gap.
+
+    A change inside the 50 ms gap is held back for the rest of it. A loop may
+    take a timer as due inside its clock resolution, so the held-back push can
+    wake with ``now - last < gap`` by a rounding error: it used to find itself
+    still pending, arm nothing and end with nothing sent, and the change stayed
+    undelivered until an unrelated event (merge-queue run 50151229205: the
+    acknowledged recall never reached the client). The wake is one nanosecond
+    short here, on the virtual clock.
+    """
+    web, queue, baseline = _throttled_server(virtual_clock, monkeypatch)
+    web._last_state_broadcast = virtual_clock()  # the change lands inside the gap
+    web._broadcast_state_update()
+    assert _drained(queue) == []  # held back
+    held = web._pending_state_broadcast_task
+    assert held is not None and not held.done()
+
+    web._last_state_broadcast += 1e-9  # the wake is a hair short of the gap
+    await virtual_clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+    [delivered] = _drained(queue)
+    view = ServerStatePublic.model_validate(apply_delta(baseline, delivered["data"]))
+    assert view.main.freqHz == 14_074_000
+    await virtual_clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+    assert _drained(queue) == []  # and nothing is sent twice
+    assert web._pending_state_broadcast_task is None
+
+
+async def test_a_push_a_plain_loop_callback_makes_inside_the_gap_is_held_back(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A push that no task makes is held back and sent once, not sent at once.
+
+    The SDR placement notifier reports a change through ``loop.call_soon``,
+    where ``asyncio.current_task()`` is ``None``; with nothing held back the
+    pending task is ``None`` too, and the bypass meant for the held-back push
+    itself must not read those two as "this is the held-back push".
+    """
+    web, queue, baseline = _throttled_server(virtual_clock, monkeypatch)
+    web._last_state_broadcast = virtual_clock()  # the change lands inside the gap
+    asyncio.get_running_loop().call_soon(web._broadcast_state_update)
+    await virtual_clock.elapse(0)
+    assert _drained(queue) == []  # held back
+    held = web._pending_state_broadcast_task
+    assert held is not None and not held.done()
+
+    await virtual_clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+    [deferred] = _drained(queue)
+    await virtual_clock.elapse(server_module.STATE_BROADCAST_MIN_INTERVAL_S)
+    assert _drained(queue) == []  # and nothing is sent twice
+    view = ServerStatePublic.model_validate(apply_delta(baseline, deferred["data"]))
+    assert view.main.freqHz == 14_074_000

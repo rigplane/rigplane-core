@@ -406,7 +406,7 @@ describe('MobileRadioLayout SCOPE -> SMTH reaches the waterfall rows (MOR-4383)'
       await deliverFrame(0, 1);
       await deliverFrame(80, 2);
       expect(capture.uploads()).toBeGreaterThan(0);
-      // IIR at alpha 0.5: state 40, spatial [1 2 1]/4 stays 40, blended
+      // IIR at alpha 0.5: state 40, blended
       // against the previous all-zero row as 1/3, 2/3, 1.
       const solid = (value: number): number[] => new Array(475).fill(value);
       expect(capture.lastGroupBytes()).toEqual([solid(13), solid(27), solid(40)]);
