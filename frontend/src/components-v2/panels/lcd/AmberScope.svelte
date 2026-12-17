@@ -329,7 +329,7 @@
     <!-- ═══ Header: VFO A (always) + VFO B (dual-RX only) ═══ -->
     <div class="lcd-header" style:grid-area="header">
       <!-- VFO A row (main receiver — always shown) -->
-      <div class="vfo-row" class:inactive={!isAActive}>
+      <div class="vfo-row" class:inactive={!isAActive} class:has-memory-tag={!!memoryTag}>
         <span class="vfo-tag">►A</span>
         <div class="vfo-freq">
           <AmberFrequency freqHz={mainFreqHz} size="large" />
@@ -533,6 +533,24 @@
     flex-shrink: 0;
   }
 
+  /* MOR-5759: a row that carries the memory tag may wrap — the badges box
+     moves onto its own line (the way the narrow container query below already
+     lays it out) instead of taking width from the digits, and the tag wraps
+     past the band, mode and filter boxes. The digits never give way. */
+  .vfo-row.has-memory-tag {
+    flex-wrap: wrap;
+  }
+
+  .vfo-row.has-memory-tag .vfo-freq {
+    flex-shrink: 0;
+  }
+
+  .vfo-row.has-memory-tag .vfo-badges {
+    flex-shrink: 1;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
   @container (max-width: 600px) {
     .vfo-row {
       flex-wrap: wrap;
@@ -581,9 +599,14 @@
     background: rgba(26, 16, 0, var(--lcd-alpha-ghost));
   }
 
-  /* MOR-5759: a long channel name ends in an ellipsis inside this cap. */
+  /* MOR-5759: room for the whole label — `MEM 25 · Cape Coral` is 19 glyphs
+     plus their letter spacing, more than any ch cap below it could hold. Only
+     a really long name ends in an ellipsis, at the full width of the badges
+     line; the badge is the item that gives way, never the digits. */
   .vfo-mem-box {
-    max-width: 16ch;
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

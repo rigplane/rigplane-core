@@ -482,7 +482,7 @@
       style:grid-area="vfo-a"
     >
       <!-- VFO tag + freq + badges (subgrid row 1) -->
-      <div class="lcd-vfo-row lcd-vfo-main">
+      <div class="lcd-vfo-row lcd-vfo-main" class:has-memory-tag={!!memoryTag}>
         <span class="vfo-tag">
           [A]<span class="vfo-dot" class:active={vfoAActive}>●</span>
         </span>
@@ -747,6 +747,26 @@
     flex-shrink: 0;
   }
 
+  /* MOR-5759: a row that carries the memory tag lays out as a wrapping flex
+     line instead of the fixed three-column grid. The badges box moves onto
+     its own line when it would crowd the digits — never the other way round
+     — and the tag wraps past the band and mode boxes. */
+  .lcd-vfo-main.has-memory-tag {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .lcd-vfo-main.has-memory-tag .vfo-freq {
+    flex-grow: 1;
+    flex-shrink: 0;
+  }
+
+  .lcd-vfo-main.has-memory-tag .vfo-badges {
+    flex-shrink: 1;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
   .vfo-tag {
     font-family: 'JetBrains Mono', 'Courier New', monospace;
     font-size: 22px;
@@ -793,9 +813,14 @@
     background: rgba(26, 16, 0, var(--lcd-alpha-ghost));
   }
 
-  /* MOR-5759: a long channel name ends in an ellipsis inside this cap. */
+  /* MOR-5759: room for the whole label — `MEM 25 · Cape Coral` is 19 glyphs
+     plus their letter spacing, more than any ch cap below it could hold. Only
+     a really long name ends in an ellipsis, at the full width of the badges
+     line; the badge is the item that gives way, never the digits. */
   .vfo-mem-box {
-    max-width: 18ch;
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
