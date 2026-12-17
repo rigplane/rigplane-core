@@ -20,6 +20,7 @@ declare global {
     stopPassbandSampler: () => void;
     /** Page-clock arrival of every binary message of the scope socket (MOR-5192). */
     scopeFrameArrivals: number[];
+    panoramaSocketEvents: Array<{ t: number; path: string; event: 'open' | 'close'; code?: number; wasClean?: boolean }>;
   }
 }
 
@@ -51,10 +52,22 @@ export async function installSampler(page: import('@playwright/test').Page): Pro
     // product's own inside the same `message` dispatch: an arrival is on
     // record before any sample the frame's processing can produce.
     window.scopeFrameArrivals = [];
+    window.panoramaSocketEvents = [];
     const NativeWebSocket = window.WebSocket;
     window.WebSocket = class extends NativeWebSocket {
       constructor(url: string | URL, protocols?: string | string[]) {
         super(url, protocols);
+        const path = new URL(String(url), window.location.href).pathname;
+        if (path === '/api/v1/ws' || path === '/api/v1/scope') {
+          this.addEventListener('open', () => {
+            window.panoramaSocketEvents.push({ t: performance.now(), path, event: 'open' });
+            window.panoramaSocketEvents = window.panoramaSocketEvents.slice(-100);
+          });
+          this.addEventListener('close', (event: CloseEvent) => {
+            window.panoramaSocketEvents.push({ t: performance.now(), path, event: 'close', code: event.code, wasClean: event.wasClean });
+            window.panoramaSocketEvents = window.panoramaSocketEvents.slice(-100);
+          });
+        }
         if (!String(url).endsWith('/api/v1/scope')) return;
         this.addEventListener('message', (event: MessageEvent) => {
           if (typeof event.data !== 'string') window.scopeFrameArrivals.push(performance.now());
@@ -279,6 +292,30 @@ interface PassbandDumpContext {
 
 export function readPassbandTrace(page: Page) {
   return page.evaluate(() => ({ samples: window.passbandSamples, zoomClicks: window.passbandZoomClicks }));
+}
+
+export async function readPassbandFailureDiagnostics(page: Page) {
+  const dump = await page.evaluate(({ samplesLimit, historyLimit }) => {
+    const samples = window.passbandSamples ?? [];
+    const stateHistory = samples.filter((sample, index) => {
+      const previous = samples[index - 1];
+      return !previous || previous.state !== sample.state
+        || previous.gates?.tupleReason !== sample.gates?.tupleReason;
+    });
+    const panel = document.querySelector('.spectrum-panel');
+    return {
+      atMs: performance.now(),
+      state: panel?.getAttribute('data-passband-state') ?? null,
+      gatesRaw: panel?.getAttribute('data-passband-gates') ?? null,
+      sampleCount: samples.length,
+      samples: samples.slice(-samplesLimit),
+      stateHistoryCount: stateHistory.length,
+      stateHistory: stateHistory.slice(-historyLimit),
+      socketEvents: window.panoramaSocketEvents ?? [],
+    };
+  }, { samplesLimit: MAX_DUMP_SAMPLES, historyLimit: MAX_DUMP_GAPS });
+  const { gatesRaw, ...rest } = dump;
+  return { ...rest, gates: readPassbandDiagnostics(gatesRaw) };
 }
 
 export function passbandFailureDump(
