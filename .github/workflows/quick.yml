@@ -93,6 +93,7 @@ env:
 jobs:
   classify:
     runs-on: [self-hosted, Linux, light]
+    timeout-minutes: 5
     outputs:
       core: ${{ steps.paths.outputs.core }}
       frontend: ${{ steps.paths.outputs.frontend }}
