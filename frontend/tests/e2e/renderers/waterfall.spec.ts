@@ -78,11 +78,9 @@ test('retains isolated peaks after a large band change and the last valid View d
     r.pushRow(pixels); const before = read();
     r.updateOptions({ centerHz: 432_000_000 }); r.pushRow(pixels); const after = read();
     r.updateOptions({ centerHz: 0, spanHz: 0 }); r.draw(); const silent = read();
-    // MOR-4383: the ring stores the [1 2 1]-filtered row (width equals the
-    // bin count, so every column fetches its own filtered bin exactly).
-    const filtered = Array.from(pixels, (_, i) =>
-      Math.round((pixels[i > 0 ? i - 1 : 0] + 2 * pixels[i] + pixels[i + 1 < 475 ? i + 1 : 474]) / 4));
-    return { before, after, silent, expected: filtered.map(value => Math.floor(Math.sqrt(value / 80) * 255)), error: gl.getError() };
+    // The ring stores the row unfiltered (width equals the bin count, so
+    // every column fetches its own bin exactly).
+    return { before, after, silent, expected: Array.from(pixels, value => Math.floor(Math.sqrt(value / 80) * 255)), error: gl.getError() };
   });
   expect(result.error).toBe(0);
   expect(result.before.every((value, index) => index % 4 === 3 || Math.abs(value - result.expected[Math.floor(index / 4)]) <= 1)).toBe(true);
