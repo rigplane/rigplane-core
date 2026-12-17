@@ -4,7 +4,7 @@
 
 const RED = new Set(['failure', 'timed_out', 'startup_failure']);
 const EVENTS = new Set(['push', 'schedule', 'workflow_dispatch']);
-const PATHS = new Set(['.github/workflows/full.yml', '.github/workflows/quick.yml']);
+const PATHS = new Set(['.github/workflows/full.yml', '.github/workflows/quick.yml', '.github/workflows/main-version-gate.yml']);
 const eligible = run => run.head_branch === 'main' && run.status === 'completed' && EVENTS.has(run.event);
 const marker = value => `<!-- main-red:${value} -->`;
 

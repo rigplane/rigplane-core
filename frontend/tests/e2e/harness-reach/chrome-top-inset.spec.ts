@@ -254,7 +254,7 @@ for (const inset of [0, 48]) {
   test(`fullscreen spectrum fits both viewport edges with ${inset}px chrome`, async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await open(page, '/fixtures/spectrum-witness.html', inset);
-    await page.getByTitle('Toggle fullscreen', { exact: true }).click();
+    await page.getByTitle('Expand spectrum', { exact: true }).click();
     const panel = page.locator('.spectrum-panel.fullscreen');
     await fits(panel, inset, 800);
     const box = await panel.boundingBox();
@@ -265,7 +265,7 @@ for (const inset of [0, 48]) {
   test(`fullscreen spectrum inside the desktop shell fits both viewport edges with ${inset}px chrome`, async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await open(page, '/fixtures/skin-witness.html?skin=desktop-v2', inset);
-    await page.getByTitle('Toggle fullscreen', { exact: true }).first().click();
+    await page.getByTitle('Expand spectrum', { exact: true }).first().click();
     const panel = page.locator('.spectrum-panel.fullscreen');
     await fits(panel, inset, 800);
     const box = await panel.boundingBox();
@@ -276,7 +276,7 @@ for (const inset of [0, 48]) {
   test(`landscape mobile fullscreen fits both viewport edges with ${inset}px chrome`, async ({ page }) => {
     await page.setViewportSize({ width: 812, height: 375 });
     await open(page, '/fixtures/mobile-witness.html', inset);
-    const fullscreen = page.getByTitle('Toggle fullscreen', { exact: true });
+    const fullscreen = page.getByTitle('Expand spectrum', { exact: true });
     await fullscreen.focus();
     await fullscreen.press('Enter');
     const panel = page.locator('.spectrum-panel.fullscreen');

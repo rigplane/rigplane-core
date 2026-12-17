@@ -8,14 +8,22 @@ from pathlib import Path
 
 import pytest
 
+from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.commands import CONTROLLER_ADDR, parse_civ_frame
 from rigplane.core.exceptions import CommandError
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.types import CivFrame, bcd_decode, bcd_encode
 from rigplane.profiles.rig_loader import load_rig
+from rigplane.runtime._poller_types import (
+    CommandQueue,
+    PttOff,
+    SelectVfo,
+    SetFreq,
+)
 from rigplane.runtime.radio import CoreRadio
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
+from rigplane.web.radio_poller import RadioPoller
 
 _RIGS = Path(__file__).resolve().parents[1] / "rigs"
 _INITIAL_A = 14_000_000
@@ -136,16 +144,14 @@ async def test_burst_verifies_latest_after_radio_settles(
     second = asyncio.create_task(radio.set_freq(_TARGETS[1]))
     latest = asyncio.create_task(radio.set_freq(_TARGETS[2]))
     await clock.elapse(_RADIO_LAG_S)
-    earlier_writes_finished = first.done() and second.done()
-    latest_waited = not latest.done()
-    saw_target_before_settle = (0, _TARGETS[2]) in fake.reads
+    assert not first.done()
+    assert fake.writes == [(0, _TARGETS[0])]
 
     await clock.elapse(1)
     await await_until(latest.done, description="final tuning command")
     results = await asyncio.gather(first, second, latest, return_exceptions=True)
     assert all(result is None for result in results), results
-    assert first_waited and earlier_writes_finished
-    assert latest_waited and not saw_target_before_settle
+    assert first_waited
     assert fake.writes[-1] == (0, _TARGETS[2])
     assert fake.reads[-1] == (0, _TARGETS[2])
     assert fake.hz == [_TARGETS[2], _INITIAL_B]
@@ -153,7 +159,7 @@ async def test_burst_verifies_latest_after_radio_settles(
 
 @pytest.mark.parametrize("selected", (0, 1))
 @virtual_clock
-async def test_burst_reuses_inferred_slot_while_earlier_write_settles(
+async def test_burst_reuses_verified_slot_for_the_next_write(
     clock: VirtualClock, selected: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = LaggingFrequency(clock)
@@ -188,12 +194,12 @@ async def test_burst_reuses_inferred_slot_while_earlier_write_settles(
 
         release_first_reply.set()
         await clock.elapse(0)
+        assert not first.done() and not latest.done()
+        await clock.elapse(0.2)
         assert first.done() and not latest.done()
         assert fake.writes[-1] == (selected, _TARGETS[1])
-        with pytest.raises(KeyError):
-            radio._state_store.field(active_slot)
-        with pytest.raises(KeyError):
-            radio._state_store.field(slot_frequency)
+        assert radio._state_store.field(active_slot).value == slot
+        assert radio._state_store.field(slot_frequency).value == _TARGETS[0]
         await clock.elapse(1)
 
     assert fake.slot_queries == [0, 1]
@@ -251,6 +257,42 @@ async def test_cancelled_pending_tune_leaves_previous_verification_in_place(
 
 
 @virtual_clock
+async def test_successor_cancelled_after_first_readback_sample_cannot_hide_noop(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LaggingFrequency(clock)
+    fake.ignored_hz = _TARGETS[0]
+    radio = await _g7250_with_vfo_a(fake, monkeypatch)
+    sampled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_first_sample() -> None:
+        fake.after_selected_read = None
+        sampled.set()
+        await release.wait()
+
+    fake.after_selected_read = hold_first_sample
+    first = asyncio.create_task(radio.set_freq(_TARGETS[0]))
+    await clock.elapse(0)
+    assert sampled.is_set()
+    successor = asyncio.create_task(radio.set_freq(_TARGETS[1]))
+    await clock.elapse(0)
+    assert not successor.done()
+
+    # Resume A's sampled reply while B is still registered. Cancel B before
+    # the lock wakeup could let it send its SET.
+    release.set()
+    asyncio.get_running_loop().call_soon(successor.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await successor
+    await clock.elapse(1)
+    with pytest.raises(CommandError, match=f"VFO A took {_TARGETS[0]}"):
+        await first
+    assert fake.writes == [(0, _TARGETS[0])]
+    assert fake.hz[0] == _INITIAL_A
+
+
+@virtual_clock
 async def test_burst_reports_a_mismatch_on_the_last_write(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -271,7 +313,7 @@ async def test_burst_reports_a_mismatch_on_the_last_write(
 
 
 @virtual_clock
-async def test_burst_reports_a_real_selected_slot_change(
+async def test_inflight_tune_reports_a_real_selected_slot_change(
     clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = LaggingFrequency(clock)
@@ -279,15 +321,13 @@ async def test_burst_reports_a_real_selected_slot_change(
 
     first = asyncio.create_task(radio.set_freq(_TARGETS[0]))
     await clock.elapse(0)
-    latest = asyncio.create_task(radio.set_freq(_TARGETS[2]))
     fake.selected = 1
     await clock.elapse(1)
 
-    early, final = await asyncio.gather(first, latest, return_exceptions=True)
-    assert early is None
-    assert isinstance(final, CommandError)
-    assert str(final) == (
-        f"VFO A took {_TARGETS[2]} Hz but the selected VFO reads {_INITIAL_B} Hz: "
+    with pytest.raises(CommandError) as failure:
+        await first
+    assert str(failure.value) == (
+        f"VFO A took {_TARGETS[0]} Hz but the selected VFO reads {_INITIAL_B} Hz: "
         "the VFO selection changed on the radio"
     )
     assert fake.read(1) == _INITIAL_B
@@ -328,3 +368,71 @@ async def test_selected_unselected_tuning_keeps_plain_ack_path(
     assert fake.reads == []
     await clock.elapse(_RADIO_LAG_S)
     assert await radio.get_freq(bypass_cache=True) == _TARGETS[2]
+
+
+class _SupersedeRecorder:
+    """Stand-in command service: records the commands ended as superseded."""
+
+    def __init__(self) -> None:
+        self.superseded: list[str] = []
+
+    def supersede_command(self, command_id: str, **kwargs: object) -> bool:
+        self.superseded.append(command_id)
+        return True
+
+
+@pytest.mark.parametrize("model", ["ic7300", "ft991a"])
+@virtual_clock
+async def test_queued_tuning_writes_only_latest_to_native_transport(
+    clock: VirtualClock, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LaggingFrequency(clock)
+    queue = CommandQueue()
+    service = _SupersedeRecorder()
+    for index, hz in enumerate(_TARGETS):
+        queue.put(
+            SetFreq(hz),
+            command_id=f"tune-{index}",
+            source="websocket",
+            session_id="tuning",
+            command_service=service,
+        )
+
+    if model == "ft991a":
+        cat = _cat_radio(fake, monkeypatch)
+        await YaesuCatPoller(cat, command_queue=queue)._drain_commands()
+    else:
+        civ = _civ_radio(model, fake, monkeypatch)
+        poller = RadioPoller(civ, queue)
+        while (entry := queue.take_entry()) is not None:
+            await poller._execute_queued_entry(entry)
+
+    assert service.superseded == ["tune-0", "tune-1"]
+    assert fake.writes == [(0, _TARGETS[-1])]
+    assert fake.reads == []
+    await clock.elapse(_RADIO_LAG_S)
+    assert fake.read(0) == _TARGETS[-1]
+
+
+@pytest.mark.asyncio
+async def test_tuning_queue_preserves_distinct_receivers_and_selection_order() -> None:
+    queue = CommandQueue()
+    service = _SupersedeRecorder()
+    sub = SetFreq(_TARGETS[0], receiver=1)
+    queue.put(SetFreq(_TARGETS[0]), command_id="older", command_service=service)
+    queue.put(sub)
+    queue.put(SetFreq(_TARGETS[1]), command_id="before-select", command_service=service)
+    queue.put(SelectVfo("B"))
+    queue.put(PttOff())
+    queue.put(SetFreq(_TARGETS[2]))
+
+    # Only the still-queued receiver-0 write was replaced; the one the
+    # selection change separated from its successor survives.
+    assert service.superseded == ["older"]
+    assert queue.drain() == [
+        PttOff(),
+        sub,
+        SetFreq(_TARGETS[1]),
+        SelectVfo("B"),
+        SetFreq(_TARGETS[2]),
+    ]

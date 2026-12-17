@@ -17,7 +17,8 @@
 #
 # What runs on the host is decided by scripts/pre_push_scope.py from the diff against the merge
 # base, through CI's own path classifier:
-#   python    ruff == uv.lock version, ruff check/format, lint-imports, validation dry-run
+#   python    ruff == uv.lock version, ruff check/format, lint-imports, mypy --strict
+#             src/rigplane/sdr, validation dry-run
 #             goldens, the assertion-free ledger freshness check (the ledger goes stale
 #             exactly when Python test/src changes land, MOR-4890) and the tests that
 #             mention a changed file (a changed test file counts as mentioning)
@@ -207,6 +208,7 @@ pre_push_on_host() {
         run_step "Ruff check"               uv run ruff check src/ tests/
         run_step "Ruff format --check"      uv run ruff format --check src/ tests/
         run_step "Import boundaries"        uv run lint-imports
+        run_step "Mypy --strict (sdr)"      uv run mypy --strict --follow-imports=silent src/rigplane/sdr
         run_step "Validation dry-run goldens" pre_push_goldens
         run_step "Assertion-free ledger fresh" pre_push_ledger_fresh
     fi

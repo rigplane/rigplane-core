@@ -1506,9 +1506,15 @@ async def test_late_busy_completion_runs_the_one_time_fetches_after_grant(
 
 
 @pytest.mark.asyncio
-async def test_standalone_rigctld_still_aborts_against_identity_hold() -> None:
+async def test_standalone_rigctld_still_aborts_against_identity_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The default seat keeps the fail-hard check; only web mode opts out."""
 
+    from rigplane.runtime import startup_checks
+
+    clock = VirtualClock()
+    clock.scope_to(monkeypatch, startup_checks)
     radio = _HoldRadio()
     rig = RigctldServer(
         radio,
@@ -1517,6 +1523,7 @@ async def test_standalone_rigctld_still_aborts_against_identity_hold() -> None:
     )
     with pytest.raises(RuntimeError, match="rigctld startup aborted"):
         await rig.start()
+    assert 5.0 <= clock() <= 5.1 + 1e-9
 
 
 class _RecoveringRadio(_OperableRadio):

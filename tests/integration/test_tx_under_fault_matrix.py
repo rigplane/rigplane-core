@@ -87,6 +87,7 @@ from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
 from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
 
 from _perf_helpers import fast_connect  # noqa: E402
+from integration._tx_release_diagnostics import TxReleaseDiagnostics  # noqa: E402
 from test_web_server import (  # noqa: E402
     _ws_connect,
     _ws_recv_frame,
@@ -584,6 +585,7 @@ async def test_tx_under_fault_matrix(
         sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
     )
     client: _WsKeyClient | _RigctldKeyClient
+    diagnostics = TxReleaseDiagnostics(stack.sim, stack.radio, monkeypatch)
     try:
         sim, radio, composition = stack.sim, stack.radio, stack.composition
         if lane == "ws":
@@ -703,6 +705,9 @@ async def test_tx_under_fault_matrix(
         cell.note("lease released, debt cleared")
 
         print(f"[{cell.id}] {'; '.join(cell.timeline)}")
+    except BaseException:
+        print(f"[{cell.id}] TX release diagnostics: {diagnostics.dump()}")
+        raise
     finally:
         with contextlib.suppress(Exception):
             await client.close()

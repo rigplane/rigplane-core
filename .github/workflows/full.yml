@@ -151,6 +151,11 @@ jobs:
           # numpy 2.5 stubs use `type` statements: check with the interpreter's own version (MOR-5699)
           uv run mypy --strict --python-version "$(uv run python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" src/rigplane/web
 
+      - name: Type-check SDR package
+        run: |
+          # Follow imports silently: with them skipped, types from other packages are Any.
+          uv run mypy --strict --follow-imports=silent --python-version "$(uv run python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" src/rigplane/sdr
+
       - name: Lint architecture (import-linter)
         run: uv run lint-imports
 
@@ -296,6 +301,64 @@ jobs:
           cd frontend
           npx vitest run
 
+  panorama-performance:
+    needs: fresh
+    if: needs.fresh.outputs.run == 'true'
+    runs-on: [self-hosted, Linux, X64, build]
+    timeout-minutes: 45
+    env:
+      DBUS_SESSION_BUS_ADDRESS: 'disabled:'
+      FC_FONTATIONS: '1'
+      VK_ICD_FILENAMES: ''
+      UV_PYTHON: '3.11'
+      JOURNEY_PORT_OFFSET: '12000'
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --all-extras
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+      - name: Ensure Playwright chromium
+        working-directory: frontend
+        run: npx playwright install chromium
+
+      - name: Install Playwright Chromium system dependencies
+        working-directory: frontend
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-playwright-deps.sh"
+
+      - name: Panorama settle performance medians (five runs per scenario)
+        working-directory: frontend
+        run: >-
+          npx playwright test -c ./playwright.journey.config.ts panorama-settle.spec.ts
+          --grep 'settles subscriptions and WebKit renderer work' --repeat-each=5
+          --reporter=list,./tests/e2e/journey/panorama-performance-reporter.ts
+
   capture-harness:
     needs: fresh
     if: needs.fresh.outputs.run == 'true'
@@ -379,7 +442,7 @@ jobs:
 
       - name: Install Playwright Chromium system dependencies
         working-directory: frontend
-        run: sudo -E env "PATH=$PATH" npx playwright install-deps chromium
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-playwright-deps.sh"
 
       # Blocking since MOR-1386 gate promotion — see the job header comment.
       # The browser and system-dependency steps above fail loud on their own,

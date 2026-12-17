@@ -41,10 +41,23 @@ def _format_error(
     control_connected: bool | None,
     timeout: float | None = None,
     reason: StartupAbortReason,
+    radio: "Radio | None" = None,
 ) -> str:
     details = [f"connected={connected}", f"radio_ready={ready}"]
     if control_connected is not None:
         details.append(f"control_connected={control_connected}")
+    missing = object()
+    last_civ = getattr(radio, "_last_civ_data_received", missing)
+    if last_civ is not missing:
+        age = (
+            f"{time.monotonic() - last_civ:.3f}s"
+            if isinstance(last_civ, (int, float)) and not isinstance(last_civ, bool)
+            else "unknown"
+        )
+        details.append(f"civ_data_age={age}")
+    recovering = getattr(radio, "_civ_recovering", None)
+    if isinstance(recovering, bool):
+        details.append(f"civ_recovering={recovering}")
     token = startup_abort_reason_token(reason)
     if timeout is None:
         return (
@@ -112,5 +125,6 @@ async def wait_for_radio_startup_ready(
             control_connected=control_connected,
             timeout=timeout,
             reason=StartupAbortReason.RADIO_NOT_FULLY_READY,
+            radio=radio,
         )
     )

@@ -335,6 +335,8 @@
   "core.spectrum.more": "Ещё",
   "core.spectrum.toggleOff": "Выкл",
   "core.spectrum.toggleOn": "Вкл",
+  "core.spectrum.expandTitle": "Панорама на всё окно",
+  "core.spectrum.restoreTitle": "Вернуть обычный размер панорамы",
   "core.modePanel.modInputLabel": "MOD IN",
   "core.modePanel.modInputAria": "Источник входной модуляции",
   "core.modePanel.pendingAnnouncement": "В ожидании, ещё не подтверждено",

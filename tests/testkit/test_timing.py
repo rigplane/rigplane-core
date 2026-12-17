@@ -188,6 +188,50 @@ async def test_an_exactly_due_timer_completes_at_a_large_clock_offset() -> None:
 
 
 @pytest.mark.timeout(30)
+async def test_a_deadline_a_float_hair_ahead_does_not_spin_at_frozen_time() -> None:
+    """A loop that re-arms ``deadline - now`` a few femtoseconds ahead (Pro MOR-5545).
+
+    A hundred 0.05 s steps left 4.9999999999999964, a hair under 5.0. asyncio runs a
+    timer due within the clock resolution of now at once, and the frozen virtual clock
+    never moved, so the loop re-armed the same timer for ever and ``elapse`` reported
+    "a task is spinning on sleep(0)". A real clock moves on while the timer runs.
+
+    Red without ``_move_into_resolution``: ``elapse`` raised "never went quiet".
+    """
+    loop = asyncio.get_running_loop()
+    clock = VirtualClock(start=4.9999999999999964)
+    clock.install(loop)
+    try:
+        deadline = 5.0
+        woke: list[float] = []
+
+        async def poll_to_deadline() -> None:
+            while (left := deadline - clock()) > 0:
+                await asyncio.sleep(left)
+            woke.append(clock())
+
+        poller = asyncio.ensure_future(poll_to_deadline())
+        await clock.elapse(0)
+        await poller
+        assert woke == [deadline]
+        assert clock() == deadline  # elapse(0) did not set the clock back
+    finally:
+        clock.uninstall(loop)
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_refuses_a_nan_target() -> None:
+    loop = asyncio.get_running_loop()
+    clock = VirtualClock(start=0.0)
+    clock.install(loop)
+    try:
+        with pytest.raises(ValueError):
+            await clock.elapse(float("nan"))
+    finally:
+        clock.uninstall(loop)
+
+
+@pytest.mark.timeout(30)
 async def test_a_coarse_host_resolution_does_not_fire_virtual_timers_early() -> None:
     """MOR-3938 regression: a Windows-scale host resolution must not leak
     into virtual time. With the real resolution left on the loop, a settle
