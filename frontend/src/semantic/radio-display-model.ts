@@ -3,7 +3,7 @@ import type {
   RadioViewModel, ReceiverId, ReceiverIndicatorViewModel, TxAuxField,
   VfoSlotId, VfoViewModel,
 } from './radio-view-model';
-import type { MemoryChannelTag } from '$lib/runtime/props/panel-props';
+import type { MemoryChannelTag } from '$lib/types/state';
 import { projectTxMeterDisplay, type TxMeterDisplay } from './tx-meter-display';
 
 export type DisplayValue<T> =

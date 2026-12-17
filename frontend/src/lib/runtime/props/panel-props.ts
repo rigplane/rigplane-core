@@ -11,7 +11,7 @@
  *  - Import types from `$lib/types/*`
  */
 
-import type { ServerState, ReceiverState } from '$lib/types/state';
+import type { MemoryChannelTag, ReceiverState, ServerState } from '$lib/types/state';
 import type { Capabilities, FilterModeConfig } from '$lib/types/capabilities';
 import type { BreakInChoice, ControlDomain } from '$lib/types/capabilities';
 import {
@@ -166,18 +166,10 @@ export function absoluteSlotFrequenciesObserved(
 
 /* ── VFO ─────────────────────────────────────────────────────── */
 
-/**
- * MOR-5759: the memory-channel tag the main VFO block draws while the radio
- * tunes a memory. `MEM` is the label radios print; the number and the name
- * are the radio's own data and are not translated (owner, 2026-12-17).
- */
-export interface MemoryChannelTag {
-  channel: number;
-  /** The radio's channel name, or `null` when it sent none. */
-  name: string | null;
-  /** The drawn label: `MEM 25 · Cape Coral`, or `MEM 25` without a name. */
-  text: string;
-}
+// The tag's shape is declared in `$lib/types/state` — the semantic view-model
+// contract types it too and may import nothing from `$lib/runtime/` — and is
+// re-exported for the consumers of `VfoStateProps.memoryTag`.
+export type { MemoryChannelTag };
 
 /**
  * MOR-5759: one derivation of the memory tag from the top-level

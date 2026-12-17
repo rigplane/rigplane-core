@@ -665,6 +665,25 @@ export interface ServerState extends ServerStatePublic {
   sub: ReceiverState;
 }
 
+/**
+ * MOR-5759: the memory-channel tag the main VFO block draws while the radio
+ * tunes a memory. `MEM` is the label radios print; the number and the name
+ * are the radio's own data and are not translated (owner, 2026-12-17).
+ *
+ * Declared here, not beside its derivation
+ * (`lib/runtime/props/panel-props.ts::memoryChannelTag`): the semantic
+ * view-model contract (`semantic/radio-view-model.ts`) types the tag too, it
+ * may import nothing from `$lib/runtime/`, and `lib/runtime` may import
+ * nothing from `semantic/`. `$lib/types` is the layer both may read.
+ */
+export interface MemoryChannelTag {
+  channel: number;
+  /** The radio's channel name, or `null` when it sent none. */
+  name: string | null;
+  /** The drawn label: `MEM 25 · Cape Coral`, or `MEM 25` without a name. */
+  text: string;
+}
+
 export interface UiState {
   layout: 'desktop' | 'mobile';
   activePanel: 'main' | 'audio' | 'memories' | 'settings';
