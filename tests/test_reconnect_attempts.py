@@ -23,6 +23,7 @@ from rigplane.core.reconnect_attempts import (
 )
 from rigplane.core.serial_open import SerialOpenOsError
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
+from rigplane.web import server as web_server
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.state_schema import (
     ReconnectAttemptPublic,
@@ -306,6 +307,11 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
     schema.
     """
     _patch_serial_monotonic(clock, monkeypatch)
+    # The server's broadcast throttle and the health age read their module's
+    # own ``time.monotonic``. Keep those on the virtual clock too: on the real
+    # one the 50 ms re-broadcast waits out real time the test never spends, so
+    # only ``clock.elapse`` may decide when a deferred broadcast goes out.
+    monkeypatch.setattr(web_server, "time", SimpleNamespace(monotonic=clock))
     cable = _NotFoundCable(personality)
     if personality == "icom":
         link = _civ_link(cable)
