@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -25,7 +26,7 @@ from _helpers import CIV_HEADER_SIZE, wrap_civ_in_udp
 from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
-from rigplane.commands import CONTROLLER_ADDR, _CMD_ACK
+from rigplane.commands import CONTROLLER_ADDR, _CMD_ACK, parse_civ_frame
 from rigplane.commands._frame import build_civ_frame
 from rigplane.core.command_dispatch import CommandUnsupportedError
 from rigplane.core.exceptions import CommandError, CommandRejectedError
@@ -1545,15 +1546,27 @@ _BROADCAST_RELEASE_S = 0.2
 # the loop clock moves only when the virtual clock does.
 _STARTUP_STEP_S = 0.05
 _STARTUP_STEPS = 600
+# Real time given to each step. ``WebServer.start`` first probes WebRTC
+# through ``asyncio.to_thread``: a worker thread answers in real time, and
+# ``clock.elapse`` alone gives it none, so the startup "did not finish" in
+# virtual time it was never waiting on.
+_REAL_STEP_S = 0.01
 
 _T = TypeVar("_T")
 
 
 async def _finish(task: asyncio.Task[_T], clock: VirtualClock, description: str) -> _T:
-    """Await ``task`` while moving ``clock`` for the deadlines it waits on."""
+    """Await ``task`` while moving ``clock`` for the deadlines it waits on.
+
+    Each step first lets real time pass for what the task awaits off the
+    loop (a worker thread), then moves the virtual clock for what it awaits
+    on it (a timer).
+    """
     for _ in range(_STARTUP_STEPS):
         if task.done():
             return task.result()
+        # A real-time wait that adds no timer to the virtual loop.
+        await asyncio.get_running_loop().run_in_executor(None, time.sleep, _REAL_STEP_S)
         await clock.elapse(_STARTUP_STEP_S)
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
@@ -1671,9 +1684,39 @@ def _leaves(state: ServerStatePublic, leaves: Sequence[str]) -> dict[str, object
     return {leaf: getattr(state, leaf) for leaf in leaves}
 
 
+def _command(packet: bytes) -> int:
+    """The CI-V command number of one UDP-wrapped frame the wire carried."""
+    return parse_civ_frame(packet[CIV_HEADER_SIZE:]).command
+
+
+def _views_from(
+    envelopes: Sequence[StateUpdateEnvelope], start: int
+) -> Iterable[tuple[int, dict[str, object]]]:
+    """``(index, view)`` per envelope from ``start`` on.
+
+    ``view`` is what a client holds once that envelope is applied, on top
+    of everything it was served before it: a delta is applied on top of a
+    state, never on top of an empty one.
+    """
+    view = _client_view(envelopes[:start])
+    for index in range(start, len(envelopes)):
+        view = apply_delta(view, _wire(envelopes[index]))
+        yield index, view
+
+
 def _writes(envelope: StateUpdateEnvelope, leaf: str) -> bool:
-    """Whether this delta envelope writes the top-level state key ``leaf``."""
-    return leaf in _client_view([envelope])
+    """Whether this delta envelope writes under the top-level state key ``leaf``.
+
+    Read from the envelope's own ``set`` / ``unset`` paths, whose first key
+    is the state root's. Applying the delta to an empty state instead is
+    not what it carries: a nested path (``radioHealth.sinceMs``) has no
+    parent there, and a leaf written with the value it already held shows
+    no change.
+    """
+    assert envelope.type == "delta" and envelope.deltaVersion == 2
+    paths = [path for path, _value in envelope.set or ()]
+    paths.extend(envelope.unset or ())
+    return any(path[0] == leaf for path in paths)
 
 
 def _status(state: ServerStatePublic, leaf: str) -> FieldStatusPublic:
@@ -1765,11 +1808,11 @@ async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
         assert (status, result["ok"]) == (None, True)
 
         def next_claim() -> int | None:
-            for index in range(refused_at, len(envelopes)):
-                envelope = envelopes[index]
-                if envelope.type != "delta":
-                    continue
-                if _client_view([envelope]).get("lastRecalledChannel") == 7:
+            for index, view in _views_from(envelopes, refused_at):
+                if (
+                    envelopes[index].type == "delta"
+                    and view.get("lastRecalledChannel") == 7
+                ):
                     return index
             return None
 
@@ -1813,12 +1856,13 @@ async def test_icom_commanded_tuning_state_reaches_a_websocket_client(
     with pytest.raises(ValidationError):
         FieldStatusPublic.model_validate(without_observed)
 
-    # Only the memory/VFO selects: the startup's connect-time PTT read,
-    # unanswered here, is on the wire before them.
+    # Only the memory/VFO selects the test commanded: the startup's
+    # connect-time VFO A select, unanswered here, is on the wire before
+    # them, so the frames are counted from where the first command began.
     selects = [
         packet[CIV_HEADER_SIZE:]
-        for packet in transport.sent_packets
-        if packet[CIV_HEADER_SIZE : CIV_HEADER_SIZE + 1] in (b"\x07", b"\x08")
+        for packet in transport.sent_packets[first:]
+        if _command(packet) in (0x07, 0x08)
     ]
     assert selects == [
         bytes.fromhex(frame)
@@ -1972,6 +2016,9 @@ async def recall_web_live(
     # virtual clock so the seed below and the reader share one time domain.
     virtual_clock.scope_to(monkeypatch, radio_module)
     transport = MockTransport()
+    # A connected CI-V session's control link: the startup refuses a radio
+    # whose control transport is not open (``IcomRadio.control_connected``).
+    transport._udp_transport = object()  # type: ignore[attr-defined]
     radio = _radio(recall_model, transport)
     radio._civ_stream_ready = True
     radio._last_civ_data_received = virtual_clock()
@@ -2152,11 +2199,11 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         await poller._poll_slow()
 
         def next_report() -> int | None:
-            for index in range(refused_at, len(envelopes)):
-                envelope = envelopes[index]
-                if envelope.type != "delta":
-                    continue
-                if _client_view([envelope]).get("tuningSource") == "memory":
+            for index, view in _views_from(envelopes, refused_at):
+                if (
+                    envelopes[index].type == "delta"
+                    and view.get("tuningSource") == "memory"
+                ):
                     return index
             return None
 
