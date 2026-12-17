@@ -8166,6 +8166,14 @@ class WebServer:
             return  # response already sent
 
         config_dir, log_dir = self._resolve_diagnostic_dirs()
+        # MOR-5829: the browser input of the last no-frame transmission,
+        # read here on the event loop before the bundle builds on a thread.
+        broadcaster = getattr(self, "_audio_broadcaster", None)
+        browser_tx_input = (
+            broadcaster.tx_no_frames_input()
+            if isinstance(broadcaster, AudioBroadcaster)
+            else None
+        )
         try:
             result = await self._diagnostics.handle_preview(
                 body_dict,
@@ -8175,6 +8183,7 @@ class WebServer:
                 scope_pipeline=self._iq_scope_source.pipeline_stats()
                 if self._iq_scope_source is not None
                 else None,
+                browser_tx_input=browser_tx_input,
             )
         except _ClientError as exc:
             await _send_diag_error(writer, exc.status, exc.code, exc.message)

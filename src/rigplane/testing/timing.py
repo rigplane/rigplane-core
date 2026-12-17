@@ -586,7 +586,9 @@ async def await_until_released(
     lets real time pass for ``interval``, so what the released timers
     produced travels the real way (socket, thread) before the next poll.
     The first release comes after the first poll, so an event that already
-    happened returns without moving time.
+    happened returns without moving time. Every timer due inside the released
+    span fires, so this wait is not for a test that needs a later timer to
+    stay unfired.
 
     The deadline is real time, as for :func:`await_until`; the failure
     names how much virtual time was released without the event appearing.

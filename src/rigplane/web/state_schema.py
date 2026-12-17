@@ -62,6 +62,10 @@ __all__ = [
     "AudioStartFailureDetailPublic",
     "AudioReceiveFailurePublic",
     "AudioReceivePublic",
+    "AudioBusyEndpointPublic",
+    "AudioBusyModePublic",
+    "AudioBusyOsErrorPublic",
+    "AudioBusyHolderPublic",
     "ManagedTxIntentPublic",
     "ManagedTxActuationPublic",
     "ManagedTxAbortErrorPublic",
@@ -463,11 +467,49 @@ class AudioCandidateSummaryPublic(_Strict):
     nameClass: str
 
 
+class AudioBusyEndpointPublic(_Strict):
+    """The PortAudio endpoint an in-use refusal opened (MOR-5628): its
+    device name and index, as PortAudio lists them."""
+
+    name: str
+    portAudioIndex: int
+
+
+class AudioBusyModePublic(_Strict):
+    """The capture mode an in-use refusal was asked for and the mode of the
+    open refused last (MOR-5628). Receivers keep a value they do not know."""
+
+    requested: str
+    failed: str
+
+
+class AudioBusyOsErrorPublic(_Strict):
+    """The raw error of the refused open as PortAudio gave it (MOR-5628)."""
+
+    code: int
+    # Optional without ``None`` in the type, as the producer contract has it
+    # (``api_contract``: ``NotRequired[str]``), like ``pairingCheck``: absent
+    # when nothing is known, and ``null`` is refused. Same for ``exe``/``pid``.
+    text: str = Field(default=None)
+
+
+class AudioBusyHolderPublic(_Strict):
+    """Who holds the endpoint (MOR-5628): ``holderClass`` is ``self``,
+    ``rigplane``, ``other`` or ``unknown``, and receivers keep a value they
+    do not know. ``exe`` is a file name only, never a path or a user name."""
+
+    holderClass: str
+    exe: str = Field(default=None)
+    pid: int = Field(default=None)
+
+
 class AudioStartFailureDetailPublic(_Strict):
     """Why an RX-start failure happened behind its category (MOR-5389):
     the internal reason, and what the OS lists (``None`` when no list was
     taken). ``pairingCheck`` can give a more specific cause for a pairing
-    refusal."""
+    refusal. On ``device_in_use`` only, MOR-5628 adds the endpoint that was
+    opened (with its PortAudio device name), the modes, the raw error and
+    who holds it; see ``api_contract.AudioStartFailureDetailRecord``."""
 
     reason: str
     candidates: list[AudioCandidateSummaryPublic] | None
@@ -478,6 +520,10 @@ class AudioStartFailureDetailPublic(_Strict):
     treeReadDurationMs: int = Field(default=None)
     treeSource: Literal["last_good"] = Field(default=None)
     treeAgeMs: int = Field(default=None)
+    endpoint: AudioBusyEndpointPublic = Field(default=None)
+    mode: AudioBusyModePublic = Field(default=None)
+    osError: AudioBusyOsErrorPublic = Field(default=None)
+    holderInfo: AudioBusyHolderPublic = Field(default=None)
 
 
 class AudioReceiveFailurePublic(_Strict):

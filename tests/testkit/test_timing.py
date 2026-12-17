@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import socket
 import threading
 import time
@@ -546,9 +547,9 @@ async def test_await_until_released_names_the_released_time_when_it_gives_up(
     started = virtual_clock()
     with pytest.raises(
         AssertionError,
-        match=r"timed out after 0\.1s and \d+(\.\d+)?s of released virtual "
-        r"time waiting for a missing event",
-    ):
+        match=r"timed out after 0\.1s and \d+(\.\d+)?s of released "
+        r"virtual time waiting for a missing event",
+    ) as failure:
         await await_until_released(
             lambda: False,
             virtual_clock,
@@ -556,7 +557,11 @@ async def test_await_until_released_names_the_released_time_when_it_gives_up(
             step=0.5,
             description="a missing event",
         )
-    assert virtual_clock() - started >= 0.5
+    # The message reports exactly the virtual time the clock moved, whether a
+    # slow host let the wait release once or many times before the deadline.
+    match = re.search(r"(?P<released>\d+(\.\d+)?)s of released", str(failure.value))
+    assert match is not None
+    assert float(match.group("released")) == pytest.approx(virtual_clock() - started)
 
 
 @pytest.mark.parametrize("step", [0.0, -0.05, math.nan, math.inf])

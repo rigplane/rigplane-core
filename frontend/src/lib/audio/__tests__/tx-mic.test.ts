@@ -589,6 +589,93 @@ describe('TxMic', () => {
     });
   });
 
+  // MOR-5829: a transmission that ends with no frame has to name the input
+  // that was opened. The facts are read from the device track (never the
+  // converted track the encoder consumes) as the device really runs.
+  describe('TX input facts (MOR-5829)', () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    function installContext(state: AudioContextState, rate = SAMPLE_RATE) {
+      const convertedTrack = Object.assign(new EventTarget(), { stop: vi.fn(), kind: 'audio' });
+      const context = {
+        sampleRate: rate,
+        state,
+        destination: {},
+        createMediaStreamSource: vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() })),
+        createMediaStreamDestination: vi.fn(() => ({
+          channelCount: 2, channelCountMode: 'max',
+          stream: { getAudioTracks: () => [convertedTrack], getTracks: () => [convertedTrack] },
+        })),
+        createScriptProcessor: vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null })),
+        resume: vi.fn().mockResolvedValue(undefined),
+        close: vi.fn().mockResolvedValue(undefined),
+      };
+      (globalThis as any).AudioContext = function () { return context; };
+      return context;
+    }
+
+    it('reports the opened device as it really runs, not as it was requested', async () => {
+      installContext('suspended');
+      mockTrack.label = 'CABLE Output (VB-Audio Virtual Cable)';
+      mockTrack.getSettings = vi.fn(() => ({ deviceId: 'a1b2c3', sampleRate: 44100, channelCount: 2 }));
+      const m = new TxMic(vi.fn());
+
+      expect(await m.start()).toBeNull();
+      expect(m.inputFacts).toEqual({
+        label: 'CABLE Output (VB-Audio Virtual Cable)',
+        device_id: 'a1b2c3',
+        sample_rate: 44100,
+        channels: 2,
+        context_state: 'suspended',
+      });
+      m.stop();
+      expect(m.inputFacts).toBeNull();
+    });
+
+    it('names the PCM16 capture context and falls back to its rate', async () => {
+      delete (globalThis as any).AudioEncoder;
+      delete (globalThis as any).MediaStreamTrackProcessor;
+      installContext('running');
+      mockTrack.label = 'Microphone Array (Realtek)';
+      const m = new TxMic(vi.fn());
+
+      expect(await m.start()).toBeNull();
+      expect(m.codec).toBe('pcm16');
+      expect(m.inputFacts).toEqual({
+        label: 'Microphone Array (Realtek)', device_id: null,
+        sample_rate: SAMPLE_RATE, channels: null, context_state: 'running',
+      });
+      m.stop();
+    });
+
+    it('says none when the raw track feeds the encoder and the engine reports no device facts', async () => {
+      const m = new TxMic(vi.fn());
+
+      expect(await m.start()).toBeNull();
+      expect(m.inputFacts).toEqual({
+        label: '', device_id: null, sample_rate: null, channels: null, context_state: 'none',
+      });
+      m.stop();
+    });
+
+    it('reports no device facts when getSettings throws, and the capture stays up', async () => {
+      mockTrack.getSettings = vi.fn(() => { throw new DOMException('not allowed', 'InvalidStateError'); });
+      const m = new TxMic(vi.fn());
+
+      expect(await m.start()).toBeNull();
+      expect(m.inputFacts).toEqual({
+        label: '', device_id: null, sample_rate: null, channels: null, context_state: 'none',
+      });
+      expect(m.active).toBe(true);
+      m.stop();
+    });
+
+    it('is null before a capture opened', () => {
+      expect(new TxMic(vi.fn()).inputFacts).toBeNull();
+    });
+  });
+
   it('cleans up all resources on stop', async () => {
     const m = new TxMic(vi.fn()); await m.start(); m.stop();
     expect(mockTrack.stop).toHaveBeenCalled();

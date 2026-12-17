@@ -21,7 +21,13 @@ from rigplane.audio._usb_pairing import (
     WindowsAudioTopologyError,
 )
 from rigplane.audio._usb_raw_windows import RawWindows
-from rigplane.audio.backend import AudioDeviceBusyError, AudioLibraryMissingError
+from rigplane.audio._usb_holder import UNKNOWN_HOLDER, HolderInfo
+from rigplane.audio.backend import (
+    AudioBusyFacts,
+    AudioDeviceBusyError,
+    AudioLibraryMissingError,
+    AudioOsError,
+)
 from rigplane.audio.usb_driver import (
     AudioCaptureOpenTimeoutError,
     AudioDeviceAmbiguousError,
@@ -806,6 +812,23 @@ def test_detail_records_match_the_wire_schema():
             api_contract.AudioCandidateSummaryRecord,
             state_schema.AudioCandidateSummaryPublic,
         ),
+        # MOR-5628: the in-use facts' nested records.
+        (
+            api_contract.AudioBusyEndpointRecord,
+            state_schema.AudioBusyEndpointPublic,
+        ),
+        (
+            api_contract.AudioBusyModeRecord,
+            state_schema.AudioBusyModePublic,
+        ),
+        (
+            api_contract.AudioBusyOsErrorRecord,
+            state_schema.AudioBusyOsErrorPublic,
+        ),
+        (
+            api_contract.AudioBusyHolderRecord,
+            state_schema.AudioBusyHolderPublic,
+        ),
     )
     for record, model in pairs:
         assert set(typing.get_type_hints(record)) == set(model.model_fields), (
@@ -861,6 +884,57 @@ def test_generated_typescript_carries_the_detail_record():
     assert "nameClass: string;" in generated
 
 
+def test_generated_typescript_carries_the_in_use_facts_records():
+    """MOR-5628: the generated contract knows the four optional keys and
+    their records. Fails on the old code: none of them existed."""
+    generated = (
+        Path(__file__).parents[1] / "frontend" / "src" / "lib" / "types" / "state.ts"
+    ).read_text()
+    for line in (
+        "endpoint?: AudioBusyEndpointPublic;",
+        "mode?: AudioBusyModePublic;",
+        "osError?: AudioBusyOsErrorPublic;",
+        "holderInfo?: AudioBusyHolderPublic;",
+        "export interface AudioBusyHolderPublic {",
+        # The class is always there and kept as sent; the rest is optional
+        # without ``null``, as the producer contract has it.
+        "holderClass: string;",
+        "exe?: string;",
+        "pid?: number;",
+        "code: number;",
+        "text?: string;",
+    ):
+        assert line in generated, line
+
+
+@pytest.mark.parametrize(
+    ("nested", "record", "key"),
+    [
+        ("osError", {"code": -9996, "text": None}, "text"),
+        ("holderInfo", {"holderClass": "other", "exe": None}, "exe"),
+        ("holderInfo", {"holderClass": "other", "pid": None}, "pid"),
+    ],
+)
+def test_a_nested_busy_key_is_optional_and_never_null(nested, record, key):
+    """The nested in-use records follow the detail's rule: a key is absent
+    or carries its value. Fails on the old code, where ``text``, ``exe`` and
+    ``pid`` accepted an explicit ``null`` that the producer never sends."""
+    from pydantic import ValidationError
+
+    from rigplane.web.state_schema import AudioStartFailureDetailPublic
+
+    base = {"reason": "device_in_use", "candidates": None}
+    # Omitted: the record parses and the key is simply not set.
+    omitted = {name: value for name, value in record.items() if name != key}
+    parsed = AudioStartFailureDetailPublic.model_validate({**base, nested: omitted})
+    inner = getattr(parsed, nested)
+    assert getattr(inner, key) is None
+    assert key not in inner.model_fields_set
+    # Present as ``null``: refused.
+    with pytest.raises(ValidationError):
+        AudioStartFailureDetailPublic.model_validate({**base, nested: record})
+
+
 async def test_a_holder_name_never_rides_a_refusal_of_another_category(station):
     server, radio, broadcaster = station
     ws = _make_ws()
@@ -868,3 +942,220 @@ async def test_a_holder_name_never_rides_a_refusal_of_another_category(station):
     frame = json.loads(ws.send_text.await_args[0][0])
     assert "holder" not in frame
     assert "holder" not in (await info(server))["failure"]
+
+
+# ---------------------------------------------------------------------------
+# MOR-5628: an in-use failure says what was opened, how, why it failed and who
+# holds the endpoint. The facts ride in ``detail`` only; ``holder`` and the
+# client frame are unchanged for old receivers.
+# ---------------------------------------------------------------------------
+
+REAL_INVALID_DEVICE = "Error opening InputStream: Invalid device [PaErrorCode -9996]"
+
+_IN_USE_FACTS = AudioBusyFacts(
+    endpoint_name="Microphone (USB Audio CODEC)",
+    endpoint_index=19,
+    requested_mode="exclusive-preferred",
+    failed_mode="shared",
+    os_error=AudioOsError(-9996, REAL_INVALID_DEVICE),
+    holder=HolderInfo(exe="rigplane-pro.exe", pid=3100, holder_class="rigplane"),
+)
+
+_IN_USE_DETAIL = {
+    "reason": "device_in_use",
+    "candidates": None,
+    "endpoint": {"name": "Microphone (USB Audio CODEC)", "portAudioIndex": 19},
+    "mode": {"requested": "exclusive-preferred", "failed": "shared"},
+    "osError": {"code": -9996, "text": REAL_INVALID_DEVICE},
+    "holderInfo": {"holderClass": "rigplane", "exe": "rigplane-pro.exe", "pid": 3100},
+}
+
+
+class _FactsBusyRadio(RefusingRadio):
+    """A radio whose RX start refuses with the in-use error and its facts."""
+
+    def __init__(self, facts: AudioBusyFacts):
+        super().__init__()
+        self.facts = facts
+
+    async def start_rx(self, callback, *, jitter_depth=None):
+        raise AudioDeviceBusyError(
+            "private device /private/example is in use",
+            device_index=self.facts.endpoint_index,
+            holder=self.facts.holder.exe,
+            facts=self.facts,
+        )
+
+
+async def _facts_station(model, facts):
+    """The station is built for several radios: the wire does not depend on
+    the profile, as the open path does not."""
+    server = WebServer(_FactsBusyRadio(facts), WebConfig(radio_model=model))
+    return server, server._audio_broadcaster
+
+
+_IN_USE_MODELS = ["IC-7300", "IC-7610", "FTX-1"]
+
+
+@pytest.mark.parametrize("model", _IN_USE_MODELS)
+async def test_in_use_detail_says_what_was_opened_how_why_and_by_whom(model):
+    """Fails on the old code: ``detail`` had no endpoint, mode, osError or
+    holderInfo."""
+    server, broadcaster = await _facts_station(model, _IN_USE_FACTS)
+    try:
+        ws = _make_ws()
+        await broadcaster.subscribe(ws=ws)
+        status = await info(server)
+        assert status == {
+            "schemaVersion": 1,
+            "failure": {
+                "stage": "rx_start",
+                "code": "core_rx_start_failed",
+                "reason": "device_in_use",
+                # The old key: still the bare executable file name.
+                "holder": "rigplane-pro.exe",
+                "detail": _IN_USE_DETAIL,
+            },
+        }
+        # The client frame is unchanged: the category and the holder only.
+        assert json.loads(ws.send_text.await_args[0][0]) == {
+            "type": "error",
+            "message": "audio_start: RX audio failed to start: device_in_use",
+            "reason": "device_in_use",
+            "holder": "rigplane-pro.exe",
+        }
+        # The wire record conforms to the public state schema, facts included.
+        from rigplane.web.state_schema import AudioReceivePublic
+
+        parsed = AudioReceivePublic.model_validate(status).failure
+        assert parsed is not None and parsed.detail is not None
+        detail = parsed.detail
+        assert detail.endpoint is not None
+        assert (detail.endpoint.name, detail.endpoint.portAudioIndex) == (
+            "Microphone (USB Audio CODEC)",
+            19,
+        )
+        assert detail.mode is not None
+        assert (detail.mode.requested, detail.mode.failed) == (
+            "exclusive-preferred",
+            "shared",
+        )
+        assert detail.osError is not None
+        assert (detail.osError.code, detail.osError.text) == (
+            -9996,
+            REAL_INVALID_DEVICE,
+        )
+        assert detail.holderInfo is not None
+        assert (
+            detail.holderInfo.holderClass,
+            detail.holderInfo.exe,
+            detail.holderInfo.pid,
+        ) == ("rigplane", "rigplane-pro.exe", 3100)
+    finally:
+        await broadcaster._stop_relay()
+
+
+async def test_in_use_detail_without_a_code_or_a_holder_says_unknown_and_nothing_else():
+    """Nothing guessed: no ``osError`` key when the refusal carried no code,
+    ``holderClass: unknown`` with no name and no pid, and no old ``holder``
+    key either."""
+    facts = AudioBusyFacts(
+        endpoint_name="Microphone (2- USB Audio CODEC)",
+        endpoint_index=17,
+        requested_mode="shared",
+        failed_mode="shared",
+        os_error=None,
+        holder=UNKNOWN_HOLDER,
+    )
+    server, broadcaster = await _facts_station("IC-7300", facts)
+    try:
+        # The relay's start is what refuses and retains the failure.
+        ws = _make_ws()
+        await broadcaster.subscribe(ws=ws)
+        # Nothing known about the holder: the client frame names no program.
+        frame = json.loads(ws.send_text.await_args[0][0])
+        assert frame["reason"] == "device_in_use"
+        assert "holder" not in frame
+        failure = (await info(server))["failure"]
+        assert failure == {
+            "stage": "rx_start",
+            "code": "core_rx_start_failed",
+            "reason": "device_in_use",
+            "detail": {
+                "reason": "device_in_use",
+                "candidates": None,
+                "endpoint": {
+                    "name": "Microphone (2- USB Audio CODEC)",
+                    "portAudioIndex": 17,
+                },
+                "mode": {"requested": "shared", "failed": "shared"},
+                "holderInfo": {"holderClass": "unknown"},
+            },
+        }
+        assert "holder" not in failure
+    finally:
+        await broadcaster._stop_relay()
+
+
+def test_the_wire_model_keeps_a_holder_class_it_does_not_know():
+    """Receivers tolerate the unknown: a class Core does not send today is
+    kept, not refused. Fails on the old code: ``holderInfo`` was unknown to
+    the strict model."""
+    from rigplane.web.state_schema import AudioStartFailureDetailPublic
+
+    parsed = AudioStartFailureDetailPublic.model_validate(
+        {
+            "reason": "device_in_use",
+            "candidates": None,
+            "holderInfo": {"holderClass": "martian"},
+            "mode": {"requested": "martian", "failed": "martian"},
+        }
+    )
+    assert parsed.holderInfo is not None
+    assert parsed.holderInfo.holderClass == "martian"
+    assert parsed.holderInfo.exe is None and parsed.holderInfo.pid is None
+    assert parsed.mode is not None
+    assert (parsed.mode.requested, parsed.mode.failed) == ("martian", "martian")
+
+
+def test_the_wire_model_refuses_a_null_fact_and_an_unknown_key():
+    """Optional, never null: the key is absent or carries its record."""
+    from pydantic import ValidationError
+
+    from rigplane.web.state_schema import AudioStartFailureDetailPublic
+
+    base = {"reason": "device_in_use", "candidates": None}
+    for bad in (
+        {"holderInfo": None},
+        {"osError": None},
+        {"endpoint": None},
+        {"mode": None},
+        {"holderInfo": {"holderClass": "other", "path": "C:\\Users\\someone"}},
+        {"osError": {"text": "no code"}},
+    ):
+        with pytest.raises(ValidationError):
+            AudioStartFailureDetailPublic.model_validate({**base, **bad})
+    plain = AudioStartFailureDetailPublic.model_validate(base)
+    assert plain.holderInfo is None and plain.osError is None
+    assert "holderInfo" not in plain.model_fields_set
+
+
+def test_the_busy_facts_are_in_the_detail_only_for_device_in_use():
+    """The classification publishes them with their category and nowhere
+    else."""
+    busy = AudioDeviceBusyError(
+        "private", device_index=19, holder="rigplane-pro.exe", facts=_IN_USE_FACTS
+    )
+    detail = classify_audio_start_failure(busy)
+    assert detail.reason == "device_in_use"
+    assert detail.busy is _IN_USE_FACTS
+    raised = None
+    try:
+        raise AudioLibraryMissingError() from busy
+    except AudioLibraryMissingError as exc:
+        raised = exc
+    other = classify_audio_start_failure(raised)
+    assert other.reason == "audio_library_missing" and other.busy is None
+    # A refusal raised without facts (an older caller) keeps the bare shape.
+    bare = classify_audio_start_failure(AudioDeviceBusyError("busy", device_index=1))
+    assert bare.reason == "device_in_use" and bare.busy is None and bare.holder is None

@@ -311,6 +311,65 @@ async def test_preview_returns_csrf_and_manifest(
 
 
 @pytest.mark.asyncio
+async def test_bundle_carries_the_no_frame_browser_input(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """MOR-5829: the input the browser opened for a transmission that
+    ended with no frame reaches ``audio/audio.json`` of the support report
+    — from the server's own audio broadcaster, through the preview and the
+    real contributor. A server that saw no such transmission reports no
+    browser input."""
+    from rigplane.diagnostics.contributors import AudioContributor
+    from rigplane.web.handlers.audio import parse_tx_input_facts
+
+    _discovery._BUILT_IN_CONTRIBUTORS.append(AudioContributor)
+    _stub_dirs(monkeypatch, tmp_path)
+    facts = parse_tx_input_facts(
+        {
+            "type": "audio_tx_input",
+            "label": "CABLE Output (VB-Audio Virtual Cable)",
+            "sample_rate": 48000,
+            "channels": 2,
+            "context_state": "suspended",
+        }
+    )
+    assert facts is not None
+    reported = _make_server()
+    reported._audio_broadcaster.record_tx_no_frames(facts)
+    silent = _make_server()
+    try:
+        reports = []
+        for srv in (reported, silent):
+            preview = await _do_preview(srv)
+            body = json.dumps({"preview_id": preview["preview_id"]}).encode()
+            writer = _FakeWriter()
+            await srv._handle_diagnose_save(
+                writer,  # type: ignore[arg-type]
+                headers=_post_headers(
+                    body, **{"x-diagnostic-csrf": preview["csrf_token"]}
+                ),
+                reader=_make_reader(body),
+            )
+            assert writer.response_status == 200
+            zip_path = tmp_path / f"report-{len(reports)}.zip"
+            zip_path.write_bytes(writer.response_body)
+            with zipfile.ZipFile(zip_path) as zf:
+                reports.append(json.loads(zf.read("audio/audio.json")))
+    finally:
+        for srv in (reported, silent):
+            await srv._diagnostics.stop()
+
+    assert reports[0]["browser_tx_input"] == {
+        "label": "CABLE Output (VB-Audio Virtual Cable)",
+        "device_id": None,
+        "sample_rate_hz": 48000,
+        "channels": 2,
+        "context_state": "suspended",
+    }
+    assert "browser_tx_input" not in reports[1]
+
+
+@pytest.mark.asyncio
 async def test_send_requires_csrf_header(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

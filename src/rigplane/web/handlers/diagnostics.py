@@ -47,6 +47,7 @@ from rigplane.diagnostics import (
     build_bundle,
     upload_bundle,
 )
+from rigplane.diagnostics.contributor import TxInputFacts
 from rigplane.scope.stats import ScopePipelineStats
 
 from rigplane.diagnostics.upload import _resolve_endpoint  # noqa: TID251
@@ -183,11 +184,15 @@ class DiagnosticsHandler:
         log_dir: Path,
         *,
         scope_pipeline: ScopePipelineStats | None = None,
+        browser_tx_input: TxInputFacts | None = None,
     ) -> dict[str, Any]:
         """Build a bundle and create a preview session.
 
         ``body`` accepts: ``description`` (str), ``issue_ref`` (str),
         ``email`` (str), ``callsign`` (str). Unknown keys are ignored.
+
+        ``browser_tx_input`` is the browser input of the last transmission
+        that ended with no frame (MOR-5829); it reaches ``audio/audio.json``.
 
         Cancellation-safe: if the caller goes away while the bundle builds,
         the worker is owned to completion and its staging directory removed.
@@ -215,6 +220,7 @@ class DiagnosticsHandler:
             submission_id=submission_id,
             generated_at_unix=now_unix,
             scope_pipeline=scope_pipeline,
+            browser_tx_input=browser_tx_input,
         )
 
         staging_dir = Path(tempfile.mkdtemp(prefix="rigplane-report-"))
