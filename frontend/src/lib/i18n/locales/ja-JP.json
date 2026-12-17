@@ -313,6 +313,7 @@
   "core.toast.txAudioSampleRateUnsupported": "このマイクのサンプリングレートには対応していません — TX オーディオを開始できません",
   "core.toast.txAudioDropped": "マイク音声が無線機に届いていません。TX オーディオのフレームが破棄されています",
   "core.toast.txAudioNoFrames": "TX オーディオが停止しました — ブラウザからオーディオフレームが 1 つも受信されませんでした",
+  "core.toast.txAudioNoFramesInput": "TX オーディオが停止しました — ブラウザからオーディオフレームが 1 つも受信されませんでした。入力デバイス: {label}（{rate} Hz、{channels} ch）。Windows の既定の録音デバイスを、JTDX/WSJT-X が音声を出力しているデバイスに変更するか、そのデバイスを使用している他のプログラムを閉じてください。",
   "core.toast.modInputNotUsb": "MOD 入力が {source} のため USB 経由の音声は送信されません。無線機の MOD 入力を USB に設定してください。",
   "core.toast.modInputUnreadable": "MOD 入力を読み取れませんでした（{reason}）— 音声が送信されない可能性があります。無線機の MOD 入力を確認してください。",
   "core.toast.audioAttachFailed": "ステーションの音声に接続できませんでした。再接続をお試しください。同じ問題が続く場合は、ステーションからサポートレポートを送信してください。",

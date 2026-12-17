@@ -32,6 +32,7 @@ from rigplane.diagnostics.contributors import (
 from rigplane.diagnostics.contributors.radio import RadioConnectionFacts
 from rigplane import RadioConnectionState
 from rigplane.types import AudioCodec
+from rigplane.web.handlers.audio import parse_tx_input_facts
 
 
 @pytest.fixture(autouse=True)
@@ -533,6 +534,83 @@ def test_audio_no_false_positive_on_normal_device_name(tmp_path: Path) -> None:
     payload = json.loads((tmp_path / "audio.json").read_text())
     assert payload["rx_device"] == "Built-in Output"
     assert payload["tx_device"] == "External USB"
+
+
+def _reported_input(**overrides: Any) -> dict[str, Any]:
+    """The browser's ``audio_tx_input`` uplink through the real parser
+    (MOR-5829), so the report reads what the web handler would retain."""
+    report: dict[str, Any] = {
+        "type": "audio_tx_input",
+        "label": "CABLE Output (VB-Audio Virtual Cable)",
+        "device_id": "7f3a9c21",
+        "sample_rate": 48000,
+        "channels": 2,
+        "context_state": "suspended",
+    }
+    report.update(overrides)
+    facts = parse_tx_input_facts(report)
+    assert facts is not None
+    return facts
+
+
+def test_audio_names_the_browser_input_of_the_last_no_frame_transmission(
+    tmp_path: Path,
+) -> None:
+    """MOR-5829: a transmission that keyed the radio with no frame leaves
+    the browser's input in the report, so triage sees which device was
+    opened without reading the log."""
+    AudioContributor().contribute(
+        _make_ctx(radio=_AudioCapableStub(), browser_tx_input=_reported_input()),
+        tmp_path,
+    )
+    payload = json.loads((tmp_path / "audio.json").read_text())
+    assert payload["browser_tx_input"] == {
+        "label": "CABLE Output (VB-Audio Virtual Cable)",
+        "device_id": "7f3a9c21",
+        "sample_rate_hz": 48000,
+        "channels": 2,
+        "context_state": "suspended",
+    }
+
+
+def test_audio_browser_input_is_reported_even_without_a_radio(tmp_path: Path) -> None:
+    """The no-frame transmission may predate the radio going away."""
+    AudioContributor().contribute(
+        _make_ctx(radio=None, browser_tx_input=_reported_input()), tmp_path
+    )
+    payload = json.loads((tmp_path / "audio.json").read_text())
+    assert payload["available"] is False
+    assert payload["browser_tx_input"]["label"] == (
+        "CABLE Output (VB-Audio Virtual Cable)"
+    )
+
+
+def test_audio_browser_input_label_gets_the_device_name_scrub(tmp_path: Path) -> None:
+    """The browser's label is an OS device name: the same username scrub as
+    the radio's own device names (PR #1410 review)."""
+    AudioContributor().contribute(
+        _make_ctx(
+            radio=_AudioCapableStub(),
+            browser_tx_input=_reported_input(
+                label="MacBook Pro Microphone (moroz's MacBook Pro)"
+            ),
+        ),
+        tmp_path,
+    )
+    text = (tmp_path / "audio.json").read_text()
+    payload = json.loads(text)
+    assert "moroz" not in text
+    assert payload["browser_tx_input"]["label"] == (
+        "MacBook Pro Microphone (<USER>'s Mac)"
+    )
+
+
+def test_audio_has_no_browser_input_without_a_reported_transmission(
+    tmp_path: Path,
+) -> None:
+    AudioContributor().contribute(_make_ctx(radio=_AudioCapableStub()), tmp_path)
+    payload = json.loads((tmp_path / "audio.json").read_text())
+    assert "browser_tx_input" not in payload
 
 
 def test_audio_json_loads_round_trip(tmp_path: Path) -> None:

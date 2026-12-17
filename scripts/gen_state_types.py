@@ -144,6 +144,11 @@ _REQUIRED_BY_MODEL: dict[str, set[str]] = {
     # offered any; both keys are absent on an ordinary failure.
     "AudioReceiveFailurePublic": {"stage", "code", "reason"},
     "AudioStartFailureDetailPublic": {"reason", "candidates"},
+    # MOR-5628: an in-use refusal's raw error always carries its code and
+    # its holder its class; the text, the executable name and the pid are
+    # present only when known (the key is absent, never null).
+    "AudioBusyOsErrorPublic": {"code"},
+    "AudioBusyHolderPublic": {"holderClass"},
     # Envelope framing is always present; ``data`` (full) vs ``changed`` +
     # ``removed`` (delta) and the echoed revisions are frame-conditional.
     "StateUpdateEnvelope": {"type", "revision", "transportSeq"},
