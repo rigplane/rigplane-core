@@ -585,3 +585,41 @@ it.each(['radio', 'iq_fft'] as const)('keeps receiver-neutral IQ demand and pain
     expect(target.querySelectorAll('[data-scope-state="frame"]')).toHaveLength(2);
   } finally { await unmount(component); stream.dispose(); target.remove(); }
 });
+
+// MOR-5759: the memory channel in the MAIN cluster header. The SUB cluster
+// never carries it, and VFO mode draws none.
+describe('DualSdrFace memory tag (MOR-5759)', () => {
+  const TAG = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
+  function mountFace(viewModel: RadioViewModel) {
+    const target = document.createElement('div');
+    const component = mount(DualSdrFace, { target, props: { view: viewModel, scopeSource: realScopeSource().source } });
+    flushSync();
+    return { target, component };
+  }
+
+  it('places the tag in the MAIN cluster header after the VFO label', async () => {
+    const { target, component } = mountFace({ ...view(), memoryTag: TAG });
+    try {
+      const tags = [...target.querySelectorAll('[data-memory-tag]')];
+      expect(tags).toHaveLength(1);
+      expect(tags[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
+      const header = tags[0].closest('header')!;
+      expect(header.closest('[data-receiver-cluster="0"]')).not.toBeNull();
+      expect([...header.children].slice(0, 3).map((node) => node.textContent?.trim()))
+        .toEqual(['MAIN', 'VFO', 'MEM 25 · Cape Coral']);
+      expect(target.querySelector('[data-receiver-cluster="1"] [data-memory-tag]')).toBeNull();
+    } finally {
+      await unmount(component);
+    }
+  });
+
+  it('draws no tag in VFO mode', async () => {
+    const { target, component } = mountFace(view());
+    try {
+      expect(target.querySelector('[data-receiver-cluster="0"] header')).not.toBeNull();
+      expect(target.querySelectorAll('[data-memory-tag]')).toHaveLength(0);
+    } finally {
+      await unmount(component);
+    }
+  });
+});

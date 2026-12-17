@@ -78,6 +78,10 @@
 
 <section class="cluster" data-receiver-cluster={receiver} aria-label={`${receiverId} receiver`}>
   <header><b>{receiverId}</b><span>VFO</span>
+    {#if receiverId === 'MAIN' && vfo?.isActiveSlot && view.memoryTag}
+      <!-- MOR-5759: the channel this cluster's VFO is tuned to — MAIN only. -->
+      <span data-memory-tag title={view.memoryTag.text}>{view.memoryTag.text}</span>
+    {/if}
     {#if modeBadge}
       <span data-badge="mode" data-state={obsState(vfo?.display?.mode, vfo?.mode)} style:min-width={`${modeBadge.ch}ch`}>{modeText}</span>
     {/if}
@@ -95,6 +99,8 @@
 <style>
   .cluster { min-width: 0; display: grid; grid-template-rows: auto auto auto auto 1fr; gap: 5px; padding: 9px; border: 1px solid #687479; background: #020606; color: #edf3f2; }
   header { display: flex; gap: 8px; align-items: center; font: 13px ui-monospace, monospace; white-space: nowrap; } header b { color: #f4c35a; } header span { border: 1px solid #879397; padding: 2px 6px; }
+  /* MOR-5759: the memory tag gives way to the reserved badges and a long name ends in an ellipsis. */
+  header [data-memory-tag] { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .frequency { color: #f7f8f5; font: clamp(28px, 4vw, 70px)/.95 ui-monospace, monospace; letter-spacing: -.08em; text-align: center; }
   .secondary { text-align: center; color: #afbdbe; font: 12px ui-monospace, monospace; }
 </style>
