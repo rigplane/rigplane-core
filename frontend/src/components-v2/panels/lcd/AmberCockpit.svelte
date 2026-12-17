@@ -747,26 +747,6 @@
     flex-shrink: 0;
   }
 
-  /* MOR-5759: a row that carries the memory tag lays out as a wrapping flex
-     line instead of the fixed three-column grid. The badges box moves onto
-     its own line when it would crowd the digits — never the other way round
-     — and the tag wraps past the band and mode boxes. */
-  .lcd-vfo-main.has-memory-tag {
-    display: flex;
-    flex-wrap: wrap;
-  }
-
-  .lcd-vfo-main.has-memory-tag .vfo-freq {
-    flex-grow: 1;
-    flex-shrink: 0;
-  }
-
-  .lcd-vfo-main.has-memory-tag .vfo-badges {
-    flex-shrink: 1;
-    min-width: 0;
-    flex-wrap: wrap;
-  }
-
   .vfo-tag {
     font-family: 'JetBrains Mono', 'Courier New', monospace;
     font-size: 22px;
@@ -798,6 +778,26 @@
     align-items: center;
     min-width: 0;
     overflow: hidden;
+  }
+
+  /* MOR-5759: a row that carries the memory tag lays out as a wrapping flex
+     line instead of the fixed three-column grid. The badges box moves onto
+     its own line when it would crowd the digits — never the other way round
+     — and the tag wraps past the band and mode boxes. */
+  .lcd-vfo-main.has-memory-tag {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .lcd-vfo-main.has-memory-tag .vfo-freq {
+    flex-grow: 1;
+    flex-shrink: 0;
+  }
+
+  .lcd-vfo-main.has-memory-tag .vfo-badges {
+    flex-shrink: 1;
+    min-width: 0;
+    flex-wrap: wrap;
   }
 
   .vfo-band-box {

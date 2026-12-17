@@ -23,6 +23,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import type { ServerState } from '$lib/types/state';
 import {
   ManagedAppTxHarness,
@@ -78,6 +80,7 @@ import AmberScope from '../AmberScope.svelte';
 
 let component: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
+let removeFaceStyle: (() => void) | undefined;
 
 // A TX-capable radio: the TX chip is gated on `hasTx` alone, so it stays
 // rendered in every scenario below.
@@ -102,6 +105,21 @@ function radioState(overrides: Record<string, unknown> = {}): ServerState {
     ...overrides,
   } as unknown as ServerState;
 }
+
+// MOR-5759 review: the tuning leaves are typed against the state contract
+// (a `Pick`, not loose keys), so a misspelled leaf or a wrong value — a
+// number where the name goes — is a type error here, not a silent fixture bug.
+type MemoryTuning = Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'>;
+
+// Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
+const MEMORY: MemoryTuning = { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' };
+
+/** The base state in the given tuning mode. */
+function tuningState(memory: MemoryTuning): ServerState {
+  return { ...radioState(), ...memory };
+}
+
+const tags = (root: HTMLElement) => Array.from(root.querySelectorAll('[data-memory-tag]'));
 
 // The server's stale-echo shape: the last PTT value stays published while
 // the reading itself is stale (owner ruling R29 — stale-but-observed stays
@@ -152,29 +170,83 @@ afterEach(async () => {
   if (component) await unmount(component);
   component = undefined;
   target.remove();
+  removeFaceStyle?.();
+  removeFaceStyle = undefined;
   vi.unstubAllGlobals();
 });
 
-describe('Amber LCD main VFO shows the memory channel (MOR-5759)', () => {
-  // Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
-  const MEMORY = { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' };
-  const tags = (root: HTMLElement) => Array.from(root.querySelectorAll('[data-memory-tag]'));
+// MOR-5759 review: jsdom does not inject a mounted Svelte component's scoped
+// `<style>` (precedent: `ModePanel.isolated.test.ts`), but it does parse a
+// literal `<style>` placed in the document. The REAL face CSS is read off disk
+// and injected, and the declared layout contract is read back through
+// `getComputedStyle` on the mounted face. `:global(x)` is unwrapped the way
+// the Svelte compiler unwraps it.
+function injectFaceStyle(face: Face): () => void {
+  const file = face === 'cockpit' ? 'AmberCockpit' : 'AmberScope';
+  const source = readFileSync(
+    path.resolve(process.cwd(), `src/components-v2/panels/lcd/${file}.svelte`),
+    'utf8',
+  );
+  const css = source
+    .slice(source.indexOf('<style>') + '<style>'.length, source.lastIndexOf('</style>'))
+    .replace(/:global\(([^)]*)\)/g, '$1');
+  const style = document.createElement('style');
+  style.textContent = css;
+  document.head.appendChild(style);
+  return () => style.remove();
+}
 
+describe('Amber LCD main VFO shows the memory channel (MOR-5759)', () => {
   it.each(FACES)('shows the number and the name on VFO A in memory mode (%s)', (face) => {
-    const root = mountFace(face, radioState(MEMORY));
+    const root = mountFace(face, tuningState(MEMORY));
     expect(tags(root)).toHaveLength(1);
     expect(tags(root)[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
   });
 
   it.each(FACES)('shows only the number when the radio sent no name (%s)', (face) => {
-    const root = mountFace(face, radioState({ ...MEMORY, memoryChannelName: null }));
+    const root = mountFace(face, tuningState({ ...MEMORY, memoryChannelName: null }));
     expect(tags(root)[0].textContent?.trim()).toBe('MEM 25');
   });
 
   it.each(FACES)('draws no tag in VFO mode (%s)', (face) => {
-    const root = mountFace(face, radioState({ tuningSource: 'vfo', memoryChannel: null, memoryChannelName: null }));
+    const root = mountFace(face, tuningState({ tuningSource: 'vfo', memoryChannel: null, memoryChannelName: null }));
     expect(tags(root)).toHaveLength(0);
     expect(lcdRoot(root).textContent).not.toContain('MEM');
+  });
+});
+
+describe('Amber LCD memory tag layout contract (MOR-5759)', () => {
+  // Pins the DECLARED contract only: jsdom lays nothing out, so the real
+  // geometry (no truncation of `MEM 25 · Cape Coral`, the digits unclipped at
+  // narrow widths) was not measured here.
+  it.each(FACES)('gives the tag the whole badges line and never the digits (%s)', (face) => {
+    removeFaceStyle = injectFaceStyle(face);
+    const root = mountFace(face, tuningState(MEMORY));
+    const tag = tags(root)[0];
+    const row = tag.closest('.has-memory-tag');
+    const badges = tag.parentElement!;
+    const freq = root.querySelector('.vfo-freq')!;
+    const style = (el: Element) => getComputedStyle(el);
+
+    // The row that carries the tag may wrap, and so may its badges box.
+    expect(row).not.toBeNull();
+    expect(style(row!).display).toBe('flex');
+    expect(style(row!).flexWrap).toBe('wrap');
+    expect(style(badges).flexWrap).toBe('wrap');
+    expect(style(badges).flexShrink).toBe('1');
+
+    // No fixed ch cap below the label: the badge takes the whole badges line
+    // and is the item that gives way; only a really long name ends in an
+    // ellipsis, at that width.
+    expect(style(tag).maxWidth).toBe('100%');
+    expect(style(tag).minWidth).toBe('0px');
+    expect(style(tag).flexShrink).toBe('1');
+    expect(style(tag).whiteSpace).toBe('nowrap');
+    expect(style(tag).overflow).toBe('hidden');
+    expect(style(tag).textOverflow).toBe('ellipsis');
+
+    // The frequency is never squeezed by the badge.
+    expect(style(freq).flexShrink).toBe('0');
   });
 });
 
