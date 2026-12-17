@@ -46,6 +46,24 @@ export interface TxCaptureFailure {
   at: number;
 }
 
+/**
+ * Facts of the input a TX capture opened (MOR-5829), reported to the server
+ * when TX capture starts so a transmission that ends with no frame can name
+ * the device. Field names are the wire names of the server's `TxInputFacts`
+ * (src/rigplane/diagnostics/contributor.py); `null` = not reported.
+ */
+export interface TxInputFacts {
+  label: string;
+  device_id: string | null;
+  sample_rate: number | null;
+  channels: number | null;
+  context_state: string | null;
+}
+
+function positive(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
 /** How long the Opus conversion context may take to reach `running` (MOR-4594). */
 const CONTEXT_RUNNING_DEADLINE_MS = 500;
 
@@ -97,6 +115,37 @@ export class TxMic {
   /** Failure category of the last acquisition failure (diagnostic uplink). */
   get lastCaptureFailureCategory(): string | null {
     return this._lastCaptureFailure?.category ?? null;
+  }
+
+  /**
+   * Facts of the open input for the `audio_tx_input` uplink (MOR-5829);
+   * null when no capture is open. `sample_rate` and `channels` are what the
+   * device delivers per `getSettings()` (the constraints are only hints),
+   * with the conversion context's rate when the engine reports none.
+   * `context_state` is the state of each AudioContext of the capture graph
+   * — the PCM16 capture context, then the Opus conversion context — as read
+   * at that moment; `none` when the raw track feeds the encoder directly.
+   */
+  get inputFacts(): TxInputFacts | null {
+    const track = this.stream?.getAudioTracks()[0];
+    if (!this._active || !track) return null;
+    let settings: MediaTrackSettings = {};
+    try {
+      settings = track.getSettings?.() ?? {};
+    } catch {
+      // An engine without getSettings reports no device facts.
+    }
+    const states = [this.audioContext, this.opusContext]
+      .map((context) => context?.state)
+      .filter((state): state is AudioContextState => typeof state === 'string');
+    const contextRate = this.audioContext?.sampleRate ?? this.opusContext?.sampleRate;
+    return {
+      label: typeof track.label === 'string' ? track.label : '',
+      device_id: typeof settings.deviceId === 'string' ? settings.deviceId : null,
+      sample_rate: positive(settings.sampleRate) ?? positive(contextRate),
+      channels: positive(settings.channelCount),
+      context_state: states.length > 0 ? states.join('/') : 'none',
+    };
   }
   private removeTrackEnded: (() => void) | null = null;
   // Sticky: the server told us it cannot decode Opus (MOR-1791). Kept across

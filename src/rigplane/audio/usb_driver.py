@@ -46,6 +46,7 @@ from ._usb_snapshot import Flow, UsbSnapshot
 
 from .backend import (
     AudioBackend,
+    AudioBusyFacts,
     AudioDeviceBusyError,
     AudioDeviceConfig,
     AudioDeviceId,
@@ -270,6 +271,11 @@ class AudioStartFailureDetail:
     radio: that offered list, or one taken after the failure by
     ``AudioBroadcaster._start_relay``. Either is ``None`` when no list exists.
     ``holder`` is the program holding the device, on ``device_in_use`` only.
+    ``busy`` (:class:`AudioBusyFacts`, MOR-5628) is what that in-use refusal
+    saw — the endpoint, the modes, the raw error and who holds it — or
+    ``None`` for every other category and a refusal raised without them. It
+    carries the endpoint's PortAudio name and the refusal's PortAudio error
+    text: the local API publishes them (MOR-5628), and nothing else may.
     """
 
     reason: AudioStartFailureReason
@@ -279,6 +285,7 @@ class AudioStartFailureDetail:
     holder: str | None = None
     pairing_check: PairingCheckFailure | None = None
     tree_overrun: UsbTreeOverrun | None = None
+    busy: AudioBusyFacts | None = None
 
 
 def _exception_chain(exc: BaseException) -> list[BaseException]:
@@ -296,8 +303,9 @@ def audio_start_failure_holder(exc: BaseException) -> str | None:
     """The holding program's executable name for a ``device_in_use`` failure.
 
     ``None`` for every other category and when no name was found. The name is a
-    bare file name (see ``_usb_holder``): the one deliberate detail a start
-    failure publishes besides its category.
+    bare file name (see ``_usb_holder``). The typed facts behind it — the
+    holder's class and pid, with the endpoint, the modes and the raw error —
+    are ``AudioStartFailureDetail.busy`` (MOR-5628).
     """
     return classify_audio_start_failure(exc).holder
 
@@ -353,9 +361,11 @@ def audio_start_failure_access_code(exc: BaseException) -> int | None:
 def classify_audio_start_failure(exc: BaseException) -> AudioStartFailureDetail:
     """Classify an audio start failure for publication (MOR-5389).
 
-    Nothing here reads exception text: the category, the internal reason and
-    the offered devices are types and closed vocabularies, so the result is
-    safe to publish.
+    Nothing here decides by exception text: the category, the internal reason
+    and the offered devices are types and closed vocabularies, so the result
+    is safe to publish. The one exception text that is published is the
+    in-use refusal's own (``busy``, MOR-5628): the open layer takes it from
+    the PortAudio error's fixed message, see ``AudioBusyFacts``.
     """
     from ._usb_pairing import WindowsAudioTopologyError
 
@@ -415,6 +425,7 @@ def classify_audio_start_failure(exc: BaseException) -> AudioStartFailureDetail:
                     holder=(
                         _in_use_holder(chain) if category == "device_in_use" else None
                     ),
+                    busy=_in_use_facts(chain) if category == "device_in_use" else None,
                 )
     # Nothing typed before it: a selection refusal Core does not classify
     # still knows why it refused.
@@ -433,6 +444,14 @@ def _in_use_holder(chain: list[BaseException]) -> str | None:
     for error in chain:
         if isinstance(error, AudioDeviceBusyError):
             return error.holder
+    return None
+
+
+def _in_use_facts(chain: list[BaseException]) -> AudioBusyFacts | None:
+    """What the first busy refusal in *chain* saw, if it saw anything."""
+    for error in chain:
+        if isinstance(error, AudioDeviceBusyError):
+            return error.facts
     return None
 
 
