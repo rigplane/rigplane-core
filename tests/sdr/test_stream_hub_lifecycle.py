@@ -313,7 +313,8 @@ async def test_panorama_websocket_shares_acquisition_in_both_orders(
         # already in flight carry the old one, so wait for the new peak.
         provider._tones = tone
         for _ in range(200):
-            provider.pump(1)
+            if provider.is_open:  # the subscription opens it asynchronously
+                provider.pump(1)
             try:
                 message = await ws.receive(timeout=0.1)
             except asyncio.TimeoutError:
