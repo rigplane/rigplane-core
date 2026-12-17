@@ -64,8 +64,6 @@ export const defaultWaterfallOptions: WaterfallOptions = {
   autoFloor: false,
 };
 
-export const defaultWaterfallAutoRef = -5;
-
 /** Frame identity for the per-frame dedupe (MOR-4383): one row group per NEW
  * frame on the SAME qualified stream. A repeated or stale identity is a
  * registration replay, never a new row; a new stream restarts the sequence
@@ -200,7 +198,7 @@ export class WaterfallRenderer {
   private sentCount = -1;
   private destroyed = false;
   // MOR-4383 smoothing state, ported from the RigDeck presenter: temporal
-  // per-bin IIR, spatial [1 2 1]/4, and one blended 3-row group per new
+  // per-bin IIR and one blended 3-row group per new
   // frame. Reset by geometry change (bins, span, window, sample centre)
   // or clear().
   private smoothState = new Float32Array(0);

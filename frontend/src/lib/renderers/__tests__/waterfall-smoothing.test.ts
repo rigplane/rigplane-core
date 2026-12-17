@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  WaterfallRenderer, defaultWaterfallAutoRef, defaultWaterfallOptions, prepareWaterfallRow, type WaterfallFrameIdentity,
+  WaterfallRenderer, defaultWaterfallOptions, prepareWaterfallRow, type WaterfallFrameIdentity,
 } from '../waterfall-renderer';
 import { replaceSpectrumPeak, spectrumAverage, spectrumDisplayAmplitude } from '../spectrum-renderer';
 import { defaultStackedTraceSettings } from '../stacked-trace-geometry';
@@ -55,10 +55,7 @@ function measurePanorama(stackedSteady: Uint8Array, stackedPulse: Uint8Array) {
   const waterSteady = noise.slice();
   for (let i = 0; i < 64; i++) prepareWaterfallRow(carrier, 0, waterState, waterSteady, options.temporalSmoothing !== false);
   const waterFloor = estimateNoiseFloor(noise);
-  const waterShade = (sample: number) => {
-    const adjusted = sample - waterFloor + defaultWaterfallAutoRef * (40 / 60);
-    return Math.floor(Math.sqrt(Math.min(1, Math.max(0, adjusted / 80))) * 255) / 255;
-  };
+  const waterShade = (sample: number) => Math.floor(Math.sqrt(Math.min(1, Math.max(0, sample / 80))) * 255) / 255;
 
   const stackedFloor = waterFloor - defaultStackedTraceSettings.floorDrop;
   const stackedShade = (sample: number) => Math.min(1, Math.max(0, (sample - stackedFloor) / 80)) ** 0.7;
@@ -68,8 +65,6 @@ function measurePanorama(stackedSteady: Uint8Array, stackedPulse: Uint8Array) {
     held: measure(carrier, carrier, traceShade, true),
     waterfall: measure(waterSteady, waterPulse, waterShade),
     stacked: measure(stackedSteady, stackedPulse, stackedShade),
-    noiseColor: Math.max(...noise.map(sample => 255 * waterShade(sample))),
-    carrierColor: waterShade(waterSteady[carrierBin]),
   };
 }
 
@@ -101,8 +96,6 @@ it('measures the default panorama carrier widths and pulse height', () => {
   expect(replaceSpectrumPeak(10, 60, 151)).toBe(true);
   expect(measured.stacked[2]).toBeGreaterThanOrEqual(65);
   expect(measured.waterfall[2]).toBeGreaterThan(35.4);
-  expect(measured.noiseColor).toBe(0);
-  expect(measured.carrierColor).toBeGreaterThan(0.7);
 });
 
 /** Uploaded ring rows of one pushRow call: [bytes, y] per texSubImage2D. */

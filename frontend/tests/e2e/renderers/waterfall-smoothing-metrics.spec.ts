@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 // pre-fix resting behaviour (the rc3 2D reference: nearest-bin screen profile,
 // one hard row per frame — main's WebGL renderer is pixel-equivalent to it,
 // proven by the MOR-4348 parity suite). "After" is the production WebGL
-// renderer: bin-centre interpolation, temporal IIR, [1 2 1]/4 and 3-row
+// renderer: bin-centre interpolation, temporal IIR and 3-row
 // blended groups. The test fails while the production renderer still draws
 // the unsmoothed image: identical images give equal row/column difference
 // energy, failing the strict reduction factors.
@@ -86,7 +86,7 @@ for (const dpr of [1, 2]) {
       await info.attach('metrics', { body: JSON.stringify(result), contentType: 'application/json' });
       expect(result.width).toBe(1900 * dpr);
       // Speckle energy per direction drops: blended groups correlate rows,
-      // bin interpolation and [1 2 1] soften independent per-bin noise. The
+      // bin interpolation and the temporal average soften independent per-bin noise. The
       // noise floor dimming is the intended smoothing, so preservation is
       // asserted on the signal peaks, not the all-pixel mean.
       expect(result.after.rowDiff).toBeLessThan(0.75 * result.before.rowDiff);

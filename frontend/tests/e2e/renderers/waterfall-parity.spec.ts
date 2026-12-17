@@ -8,7 +8,7 @@ const recordings: Record<string, number[][]> = recordedWires;
 
 // MOR-4383: the rc3 2D reference no longer matches by design — the resting
 // rule changed from the nearest-bin screen profile to bin-centre linear
-// interpolation, and the ring now stores temporally/spatially smoothed rows
+// interpolation, and the ring now stores temporally smoothed rows
 // in 3-row blended groups. The reference is now an independent 2D
 // implementation of the approved RigDeck smoothing spec
 // (reference/waterfall-2d-smoothed.ts), not a historical release.

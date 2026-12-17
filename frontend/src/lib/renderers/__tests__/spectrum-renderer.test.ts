@@ -290,6 +290,60 @@ describe('SpectrumRenderer', () => {
   });
 });
 
+describe('SpectrumRenderer AVG and PEAK through render (MOR-5844)', () => {
+  const yOf = (sample: number) => 100 * (1 - spectrumDisplayAmplitude(sample, 0));
+  const reaches = (log: { lineTo: number[][] }, sample: number) => log.lineTo.some(([, y]) => Math.abs(y - yOf(sample)) < 0.5);
+  const paint = (renderer: SpectrumRenderer, level: number, sweep?: number) => {
+    const { ctx, log } = createMockCtx();
+    renderer.render(ctx, new Uint8Array(10).fill(level), 10, 100, opts(), sweep);
+    return log;
+  };
+
+  it('AVG weighs the new sweep 4:1 against the previous one', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    paint(renderer, 10, 1);
+    const log = paint(renderer, 60, 2);
+    expect(reaches(log, 50)).toBe(true);
+    expect(reaches(log, 60)).toBe(false);
+  });
+
+  it('a repaint of the same sweep shows the stored average and does not feed it again', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    paint(renderer, 10, 1);
+    paint(renderer, 60, 2);
+    const repaint = paint(renderer, 60, 2);
+    expect(reaches(repaint, 50)).toBe(true);
+    expect(reaches(repaint, 60)).toBe(false);
+    const next = paint(renderer, 60, 3);
+    expect(reaches(next, 60)).toBe(true);
+  });
+
+  it('turning AVG off shows the raw sweep at once, even for the same sweep', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    paint(renderer, 10, 1);
+    paint(renderer, 60, 2);
+    renderer.setAvgEnabled(false);
+    expect(reaches(paint(renderer, 60, 2), 60)).toBe(true);
+  });
+
+  it('PEAK keeps the held level for 150 ms after the last time it was observed', () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const renderer = new SpectrumRenderer();
+    renderer.setAvgEnabled(false);
+    const peakAt = (t: number, level: number, sweep: number) => { now = t; return reaches(paint(renderer, level, sweep), 60); };
+    expect(peakAt(0, 60, 1)).toBe(true);
+    expect(peakAt(140, 60, 2)).toBe(true);
+    // 11 ms after the sweep that still read 60, the held line is still there.
+    expect(peakAt(151, 10, 3)).toBe(true);
+    // 151 ms after the last sweep that read 60 it is gone.
+    expect(peakAt(292, 10, 4)).toBe(false);
+  });
+});
+
 describe('spectrumDisplayAmplitude', () => {
   it('preserves the established zero, mid-scale, and clamp transfer', () => {
     expect(spectrumDisplayAmplitude(0, 0)).toBe(0);

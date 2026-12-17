@@ -475,7 +475,7 @@ export function spectrumAverage(sample: number, previous: number): number {
 }
 
 export function replaceSpectrumPeak(sample: number, peak: number, elapsedMs: number): boolean {
-  return sample > peak || elapsedMs > PEAK_DECAY_MS;
+  return sample >= peak || elapsedMs > PEAK_DECAY_MS;
 }
 
 export class SpectrumRenderer {
@@ -487,14 +487,15 @@ export class SpectrumRenderer {
   private avgEnabled = true;
   private peakHoldEnabled = true;
   private lastGeometryKey: string | null = null;
+  private lastSweep: number | undefined;
   private readonly displayOptions = { ...defaultSpectrumOptions };
 
   setAvgEnabled(enabled: boolean): void {
-    if (enabled !== this.avgEnabled) this.hasPrevious = false;
+    if (enabled !== this.avgEnabled) { this.hasPrevious = false; this.lastSweep = undefined; }
     this.avgEnabled = enabled;
   }
   setPeakHoldEnabled(enabled: boolean): void {
-    if (enabled !== this.peakHoldEnabled) { this.peakValues.fill(0); this.peakTimestamps.fill(0); }
+    if (enabled !== this.peakHoldEnabled) { this.peakValues.fill(0); this.peakTimestamps.fill(0); this.lastSweep = undefined; }
     this.peakHoldEnabled = enabled;
   }
   /** Drops the averaging and peak history, keeping the AVG/PEAK choices: the next frame starts a new trace. */
@@ -502,20 +503,28 @@ export class SpectrumRenderer {
     this.hasPrevious = false;
     this.peakValues.fill(0); this.peakTimestamps.fill(0);
   }
-  render(ctx: CanvasRenderingContext2D, data: Uint8Array, width: number, height: number, options: SpectrumOptions): void {
+  /**
+   * `sweep` numbers the delivered sweeps: a repaint of the same sweep (resize,
+   * view change) shows the stored average and does not feed it again. Omitted,
+   * every call counts as a new sweep.
+   */
+  render(ctx: CanvasRenderingContext2D, data: Uint8Array, width: number, height: number, options: SpectrumOptions, sweep?: number): void {
     const offset = options.sampleOffset ?? 0, amplitudeMax = options.sampleAmplitudeMax ?? 80;
     const n = data.length - offset;
     if (n <= 0 || width <= 0 || height <= 0) return;
+    let fresh = sweep === undefined || sweep !== this.lastSweep;
+    this.lastSweep = sweep;
     if (this.averaged.length !== n) {
+      fresh = true;
       this.previous = new Uint8Array(n);
       this.averaged = new Uint8Array(n); this.peakValues = new Uint8Array(n); this.peakTimestamps = new Float64Array(n);
       this.hasPrevious = false;
     }
     if (options.geometryKey !== this.lastGeometryKey) {
-      this.lastGeometryKey = options.geometryKey; this.forget();
+      this.lastGeometryKey = options.geometryKey; this.forget(); fresh = true;
     }
     const now = performance.now();
-    for (let i = 0; i < n; i++) {
+    if (fresh) for (let i = 0; i < n; i++) {
       const sample = amplitudeMax === 80 ? data[offset + i] : Math.round(Math.min(data[offset + i], amplitudeMax) * 80 / amplitudeMax);
       this.averaged[i] = this.avgEnabled && this.hasPrevious ? spectrumAverage(sample, this.previous[i]) : sample;
       this.previous[i] = sample;
@@ -523,7 +532,7 @@ export class SpectrumRenderer {
         this.peakValues[i] = sample; this.peakTimestamps[i] = now;
       }
     }
-    this.hasPrevious = this.avgEnabled;
+    if (fresh) this.hasPrevious = this.avgEnabled;
     Object.assign(this.displayOptions, options);
     this.displayOptions.sampleOffset = 0; this.displayOptions.sampleAmplitudeMax = 80;
     renderSpectrum(ctx, this.averaged, width, height, this.displayOptions);
