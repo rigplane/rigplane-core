@@ -1,4 +1,5 @@
 import type { Reporter, Suite, TestCase, TestResult } from '@playwright/test/reporter';
+import * as os from 'node:os';
 
 const RUNS = 5;
 const LIMITS = { largestGap: 1000, idleRafMs: 20 } as const;
@@ -34,6 +35,8 @@ export default class PanoramaPerformanceReporter implements Reporter {
   }
 
   async onEnd(): Promise<{ status: 'failed' } | undefined> {
+    console.log(`Host: ${os.hostname()}; load averages: ${os.loadavg().map(load => load.toFixed(2)).join(', ')}; CPUs: ${os.cpus().length}`);
+    const measurements: string[] = [];
     for (const [label, samples] of this.rows) {
       samples.sort((a, b) => a.repeat - b.repeat);
       if (samples.length !== RUNS || new Set(samples.map(sample => sample.repeat)).size !== RUNS) {
@@ -43,12 +46,14 @@ export default class PanoramaPerformanceReporter implements Reporter {
         const values = samples.map(sample => sample.timing[metric]);
         const sorted = [...values].sort((a, b) => a - b);
         const median = sorted.length === RUNS ? sorted[Math.floor(RUNS / 2)] : NaN;
-        console.log(`${label}: ${metric} samples (ms)=${JSON.stringify(values)}; median=${median}; limit < ${LIMITS[metric]} ms`);
+        const measurement = `${label}: ${metric} samples (ms)=${JSON.stringify(values)}; median=${median}; limit < ${LIMITS[metric]} ms`;
+        measurements.push(measurement);
+        console.log(measurement);
         if (!(median < LIMITS[metric])) this.problems.push(`${label}: ${metric} median ${median} must be < ${LIMITS[metric]} ms`);
       }
     }
     if (this.problems.length === 0) return undefined;
-    console.error(`Panorama performance FAILED:\n${this.problems.join('\n')}`);
+    console.error(`Panorama performance FAILED:\n${measurements.join('\n')}\n${this.problems.join('\n')}\nRule: rerun once on a quiet build host; over the limit twice is a real regression and the release candidate stops.`);
     return { status: 'failed' };
   }
 }
