@@ -10,7 +10,7 @@
 # environment is configured.
 #
 # Usage:
-#   scripts/validate-release.sh                 # dry-run gates (CI-safe, default)
+#   scripts/validate-release.sh                 # main-version gate + dry-run gates (default)
 #   scripts/validate-release.sh --hardware      # + hardware runs (opt-in, see below)
 #   scripts/validate-release.sh --help
 #
@@ -20,11 +20,13 @@
 #   X6200:    X6200_SERIAL_PORT                       (serial 19200, CI-V 0xA4)
 #   FTX-1:    FTX1_SERIAL_PORT                        (yaesu-cat 38400)
 #
-# Exit code: non-zero if any executed step fails (golden-gate regression,
-# matrix generation error, or hardware failure). Skips never fail the run.
+# Exit code: non-zero if any executed step fails (main-version gate,
+# golden-gate regression, matrix generation error, or hardware failure).
+# Skips never fail the run.
 #
 # Idempotent: writes only timestamped artifacts under /tmp on hardware runs;
-# never modifies the repository.
+# never modifies the repository. The phase 0 fetch updates remote refs and
+# tags only, never the working tree.
 
 set -euo pipefail
 
@@ -38,7 +40,7 @@ for arg in "$@"; do
     case "$arg" in
         --hardware) HARDWARE=1 ;;
         --help|-h)
-            sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -57,6 +59,26 @@ RADIOS=(
 
 FAILURES=0
 note() { printf '\n==> %s\n' "$*"; }
+
+# ---------------------------------------------------------------------------
+# Phase 0 — main is past the last release (MOR-5813)
+# ---------------------------------------------------------------------------
+# The next candidate must not be cut while main is behind: after a released
+# vX.Y.Z, main carries X.Y.(Z+1).dev0 (MOR-4714). A release branch holds the
+# version being released, so the gate reads MAIN's version files
+# (origin/main), never the branch's own. The checker is the one CI runs on
+# main (full.yml, `fresh`); it fails closed when it cannot decide.
+note "Phase 0: main version vs the latest release tag"
+if git fetch --quiet origin --tags --no-prune-tags \
+        && git fetch --quiet origin --no-prune-tags \
+            +refs/heads/main:refs/remotes/origin/main \
+        && uv run python scripts/release/check_main_version.py --ref origin/main; then
+    echo "[main version] gate: PASS"
+else
+    echo "[main version] gate: FAIL (origin/main is behind the latest release," \
+         "or the gate could not run; bump main to the next .dev0 before cutting)" >&2
+    FAILURES=$((FAILURES + 1))
+fi
 
 # ---------------------------------------------------------------------------
 # Phase 1 — native dry-run golden gates (always runs; CI-safe, no hardware)

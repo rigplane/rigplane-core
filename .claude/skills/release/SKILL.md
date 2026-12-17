@@ -33,11 +33,12 @@ User-facing prompts in Russian. Commits / CHANGELOG / tags / release notes in En
 
 Pre-flight covers every gate in `publish.yml`'s `validate` job except the
 radio-smoke receipt gate (receipts are produced against the tag in Step 8 —
-there is nothing to pre-flight here) and the slow-marked tests: 2h below
+there is nothing to pre-flight here) and the slow-marked tests: 2i below
 reads a `quick` run, which deselects the slow tests that `validate` runs —
-the `full.yml` dispatch with `rc=true` at the end of 2h is what covers
-them. Otherwise: frontend (2g), ruff (2d), mypy (2f), import-linter (2e),
-pytest (2h). Run sequentially. STOP on first failure.
+the `full.yml` dispatch with `rc=true` at the end of 2i is what covers
+them. Otherwise: main's version vs the latest tag (2c), frontend (2h),
+ruff (2e), mypy (2g), import-linter (2f), pytest (2i). Run sequentially.
+STOP on first failure.
 
 ```bash
 # 2a. Clean tree
@@ -55,29 +56,44 @@ Not the release branch → warn, ask confirmation. The branch is cut from a
 branches"); `main` itself is never tagged.
 
 ```bash
-# 2c. Sync deps (all extras, MOR-1978: the same set publish.yml's
+# 2c. Main is not behind the releases (MOR-5813). origin/main must be newer
+# than the newest release tag. A release branch carries the version being
+# released, so this reads MAIN's version files — never the branch's own,
+# which equals its own tag. Same gate as CI on main (full.yml, `fresh`) and
+# as phase 0 of scripts/validate-release.sh.
+git fetch origin --prune --no-prune-tags
+git fetch origin --tags --no-prune-tags
+uv run python scripts/release/check_main_version.py --ref origin/main
+```
+Exit 0 → continue. Exit 1 → **stop**: set main to `X.Y.(Z+1).dev0` (step
+10.1), let that PR merge, then start over. Exit 2 → the check could not run
+(no tags fetched, old Python, unknown ref): fix that, never continue past it.
+Nothing else in this pre-flight matters while main is behind.
+
+```bash
+# 2d. Sync deps (all extras, MOR-1978: the same set publish.yml's
 # validate job installs)
 uv sync --all-extras
 ```
 
 ```bash
-# 2d. Lint + format
+# 2e. Lint + format
 uv run ruff check src/ tests/
 uv run ruff format --check src/ tests/
 ```
 
 ```bash
-# 2e. Architecture gate
+# 2f. Architecture gate
 uv run lint-imports
 ```
 
 ```bash
-# 2f. Type check (CI scope: web boundary only)
+# 2g. Type check (CI scope: web boundary only)
 uv run mypy --strict src/rigplane/web
 ```
 
 ```bash
-# 2g. Frontend gate
+# 2h. Frontend gate
 cd frontend
 npm ci
 npm run check
@@ -86,7 +102,7 @@ npm run build
 cd ..
 ```
 
-### 2h. Python tests — read the record, do not run the suite
+### 2i. Python tests — read the record, do not run the suite
 
 The suite is not run on the laptop or the remote testbed for a head CI has run
 (CLAUDE.md §Testing, §Agent working rules). `quick.yml` runs on pull requests to
@@ -122,22 +138,22 @@ Step 5 edits (a `pyproject.toml` version line and a `docs/CHANGELOG.md` entry);
 that version-only difference is the same one the rc-to-final rule allows.
 
 ```bash
-# 2i. Build smoke
+# 2j. Build smoke
 uv build && rm -rf dist/
 ```
 
 ```bash
-# 2j. Optional regression check (.claude/commands/regression-check.md).
+# 2k. Optional regression check (.claude/commands/regression-check.md).
 # Its step 1 reads "the run on its ready PR", which a release cut from
-# `main` does not have; 2h above is the record in that case.
+# `main` does not have; 2i above is the record in that case.
 ```
 
 ```bash
-# 2k. Warn-only: prior FAILED issues in .claude/queue/history.json
+# 2l. Warn-only: prior FAILED issues in .claude/queue/history.json
 ```
 
 ```bash
-# 2l. Warn-only, frontend/skins changes: review open gaps in
+# 2m. Warn-only, frontend/skins changes: review open gaps in
 # docs/internals/skins-presentation-boundary-gate.md (MOR-2034)
 ```
 
@@ -308,18 +324,29 @@ smoke counts for the final with no re-smoke, while `publish.yml`'s
 
 ## Step 10 — Post-release housekeeping
 
-1. **Next development version on main (MOR-4714).** After the release branch
-   is merged back into `main` (`AGENTS.md`, "Release branches"), main's
-   version must move past the release: for a released `X.Y.Z`, set
-   `X.Y.(Z+1).dev0` in the `version` line of `pyproject.toml` AND the
-   project's own `version` line in `uv.lock`, through a normal PR to `main`.
+1. **Next development version on main (MOR-4714, enforced since MOR-5813).**
+   After the release branch is merged back into `main` (`AGENTS.md`, "Release
+   branches"), main's version must move past the release: for a released
+   `X.Y.Z`, set `X.Y.(Z+1).dev0` in the `version` line of `pyproject.toml` AND
+   the project's own `version` line in `uv.lock`, through a normal PR to `main`.
    The bump never goes on the release branch itself — a dev-version commit
    there is not release bookkeeping and fails the `git cherry` check. Verify
-   with `python scripts/release/check_main_version.py`: exit 0 only when the
-   tree's version is strictly newer than the newest `v*` tag and the two
+   with `uv run python scripts/release/check_main_version.py`: exit 0 only when
+   the tree's version is strictly newer than the newest `v*` tag and the two
    version files agree. Without this step a build from main reports a version
    older than the last release in `/api/v1/info`, support reports and Sentry
    release names.
+
+   Nothing has to remember this step any more; three releases (3.6.4–3.6.6)
+   shipped with main still on `3.6.4.dev0`:
+   - `full.yml`'s `fresh` job runs the checker on every push to `main` and on
+     every scheduled tick. A red there is a red `Tests (full matrix)` run, which
+     `main-red-policy.yml` reports as a `main-red` issue until a green run.
+   - The pre-flight (step 2c) refuses to cut the next candidate while
+     `origin/main` is behind.
+   - A pre-release tag of main's own version (`v3.6.7rc1` while main says
+     `3.6.7.dev0`) does not count as a release main is behind; the final
+     `v3.6.7` does.
 2. Update `.claude/metrics.json`: `releases_count` += 1, `last_release_version = "NEW"`.
 3. Append to `.claude/workflow/release-notes.md`: version, date, commit count, headline.
 4. Print monitor link: `https://github.com/rigplane/rigplane-core/actions`.

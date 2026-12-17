@@ -11,6 +11,13 @@ the project's own ``uv.lock`` entry agrees with ``pyproject.toml``. Equal or
 older is exit 1; a check that cannot run (no tags, git error, missing or
 unparseable version) is exit 2 — never a silent pass.
 
+Two rules added by MOR-5813, when the checker started to run in CI on every
+push to ``main`` and in the release pre-flight: a pre-release tag of the
+checked version's own ``X.Y.Z`` (``v3.3.1rc1`` while main says ``3.3.1.dev0``)
+is the candidate cut from main's work and does not count — the final does;
+and ``--ref origin/main`` checks that ref's version files instead of the
+working tree, because a release branch carries the version being released.
+
 The script is loaded by path (same shape as ``tests/test_check_radio_smoke.py``)
 because ``scripts/`` is not a package. End-to-end cases run on real temporary
 git repos (``git init``, commits, annotated tags) — git is never mocked.
@@ -84,6 +91,17 @@ def test_unparseable_version_raises(bad: str) -> None:
 def test_latest_tag_is_numeric_not_lexicographic() -> None:
     tags = ["v3.9.0", "v3.10.0rc1", "v3.3.0"]
     assert checker.latest_release_tag(tags) == "v3.10.0rc1"
+
+
+def test_own_prerelease_is_narrow() -> None:
+    own = checker.version_key("3.3.1.dev0")
+    assert checker._is_own_prerelease("v3.3.1rc1", own)
+    assert checker._is_own_prerelease("v3.3.1rc9", own)
+    assert checker._is_own_prerelease("v3.3.1.dev2", own)
+    assert not checker._is_own_prerelease("v3.3.1", own)
+    assert not checker._is_own_prerelease("v3.3.0rc1", own)
+    assert not checker._is_own_prerelease("v3.3.2rc1", own)
+    assert not checker._is_own_prerelease("v3.4.0rc1", own)
 
 
 def test_latest_tag_prefers_final_over_its_rc() -> None:
@@ -167,10 +185,18 @@ def _build_repo(
     return repo
 
 
-def _run(repo: Path, capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
-    code = checker.main(["--repo", str(repo)])
+def _run(
+    repo: Path, capsys: pytest.CaptureFixture[str], *, ref: str | None = None
+) -> tuple[int, str, str]:
+    argv = ["--repo", str(repo)] + (["--ref", ref] if ref else [])
+    code = checker.main(argv)
     captured = capsys.readouterr()
     return code, captured.out, captured.err
+
+
+def _run_ref(repo: Path, capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
+    """Run the way a release pre-flight does: against ``origin/main``."""
+    return _run(repo, capsys, ref="origin/main")
 
 
 def test_dev_version_after_release_passes(
@@ -208,6 +234,94 @@ def test_newer_rc_tag_also_blocks(
     code, _, err = _run(repo, capsys)
     assert code == 1
     assert "v3.4.0rc1" in err
+
+
+def test_own_rc_tag_does_not_block(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # MOR-5813: v3.3.1rc1 is the candidate cut from main's 3.3.1.dev0 work,
+    # not a release main is behind. The bump follows the final.
+    repo = _build_repo(tmp_path, version="3.3.1.dev0", tags=("v3.3.0", "v3.3.1rc1"))
+    code, out, err = _run(repo, capsys)
+    assert code == 0, err
+    assert "v3.3.0" in out
+
+
+def test_other_patch_rc_tag_blocks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The release line moved on without main (3.6.4-3.6.6 shipped while main
+    # stayed on 3.6.4.dev0): another version's candidate is a release.
+    repo = _build_repo(tmp_path, version="3.3.1.dev0", tags=("v3.3.0", "v3.3.2rc1"))
+    code, _, err = _run(repo, capsys)
+    assert code == 1
+    assert "v3.3.2rc1" in err
+
+
+def test_own_final_tag_blocks_its_dev_version(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_repo(tmp_path, version="3.3.1.dev0", tags=("v3.3.0", "v3.3.1rc1", "v3.3.1"))
+    code, _, err = _run(repo, capsys)
+    assert code == 1
+    assert "v3.3.1.dev0" in err and "v3.3.1" in err
+
+
+def test_only_own_rc_tags_passes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_repo(tmp_path, version="3.3.1.dev0", tags=("v3.3.1rc1", "v3.3.1rc2"))
+    code, out, err = _run(repo, capsys)
+    assert code == 0, err
+    assert "v3.3.1rc2" in out
+
+
+# --- --ref: another ref's version files (the release pre-flight reads main) ---
+
+
+def test_ref_reads_that_ref_not_the_working_tree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # origin/main carries the bump; the working tree (a release branch) is
+    # still behind it, and must not be what the pre-flight judges.
+    repo = _build_repo(tmp_path, version="3.3.1.dev0")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (repo / "pyproject.toml").write_text(_pyproject("3.3.0"), encoding="utf-8")
+    (repo / "uv.lock").write_text(_uv_lock("3.3.0"), encoding="utf-8")
+    code, _, err = _run(repo, capsys)
+    assert code == 1, err
+    code, out, err = _run_ref(repo, capsys)
+    assert code == 0, err
+    assert "at origin/main" in out and "3.3.1.dev0" in out
+
+
+def test_ref_reports_the_ref_in_a_finding(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_repo(tmp_path, version="3.3.0")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    code, _, err = _run_ref(repo, capsys)
+    assert code == 1
+    assert "at origin/main" in err and "v3.3.0" in err
+
+
+def test_ref_lock_disagreement_names_the_ref(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_repo(tmp_path, version="3.3.1.dev0", lock_version="3.3.0")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    code, _, err = _run_ref(repo, capsys)
+    assert code == 1
+    assert "uv.lock" in err and "at origin/main" in err
+
+
+def test_unknown_ref_cannot_decide(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_repo(tmp_path, version="3.3.1.dev0")
+    code, _, err = _run(repo, capsys, ref="origin/no-such-ref")
+    assert code == 2
+    assert "origin/no-such-ref" in err
 
 
 def test_uv_lock_disagreement_fails(
@@ -323,3 +437,23 @@ def test_all_repo_tags_parse() -> None:
         pytest.skip("checkout has no tags (shallow clone or file mirror)")
     keys = [checker.version_key(t.removeprefix("v")) for t in tags]
     assert len(keys) == len(tags)
+
+
+# --- the pre-flight script ---
+
+
+def test_validate_release_script_gates_on_mains_version() -> None:
+    """MOR-5813: the pre-flight refuses to cut a candidate while main is behind."""
+    script = (_REPO_ROOT / "scripts" / "validate-release.sh").read_text(
+        encoding="utf-8"
+    )
+    phase0 = script.split("# Phase 0", 1)[1].split("# Phase 1", 1)[0]
+    # origin/main's version files, never the release branch's own.
+    assert (
+        "uv run python scripts/release/check_main_version.py --ref origin/main"
+        in phase0
+    )
+    assert "+refs/heads/main:refs/remotes/origin/main" in phase0
+    assert "git fetch --quiet origin --tags --no-prune-tags" in phase0
+    # A gate that cannot run (no network, old Python) is a failure, not a pass.
+    assert "FAILURES=$((FAILURES + 1))" in phase0
