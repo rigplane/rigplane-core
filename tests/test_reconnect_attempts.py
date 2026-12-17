@@ -258,12 +258,15 @@ class _ControlSocket:
     def __init__(self, baseline: Mapping[str, Any] | None = None) -> None:
         self._state: dict[str, Any] = dict(baseline or {})
         self.states: list[ServerStatePublic] = []
+        #: Frames served in the leaf rendering (``?state_delta=2``).
+        self.leaf_delta_frames = 0
 
     def feed(self, message: dict[str, Any]) -> None:
         """Keep one control-socket message."""
         if message.get("type") != "state_update":
             return
-        StateUpdateEnvelope.model_validate(message["data"])
+        envelope = StateUpdateEnvelope.model_validate(message["data"])
+        self.leaf_delta_frames += envelope.deltaVersion == 2
         self._state = apply_delta(self._state, message["data"])
         self.states.append(ServerStatePublic.model_validate(self._state))
 
@@ -599,12 +602,18 @@ async def test_a_push_a_plain_loop_callback_makes_inside_the_gap_is_held_back(
 async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone(
     clock: VirtualClock, personality: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failed reopen is public at once, over HTTP and the control socket.
+    """A failed reopen is public at once, over the control socket and HTTP.
 
-    Both transports serve the same attempts while the radio is still gone,
-    two successive identical failures advance the health revision but not
-    the age of the unchanged verdict, the successful reopen is exactly the
-    next attempt, and every response validates against the public schema.
+    One control socket stays open for the whole journey, asking for leaf
+    deltas the way the browser does (``?state_delta=2``). Each of the three
+    reopens — the first failure, the second identical failure and the
+    successful reopen — arrives on it as its own update, inside the
+    broadcast gap after the retry that recorded it, so the record's own
+    push carried it and no later retry, poll or request did; HTTP serves
+    the same attempts while the radio is still gone. Two identical failures
+    advance the health revision but not the age of the unchanged verdict,
+    the successful reopen is exactly the next attempt, and every frame and
+    body validates against the public schema.
 
     The clock moves only between retries, one timer at a time, and across
     the server's broadcast gap, and is held while a request or a push is on
@@ -635,11 +644,15 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         assert radio.reconnect_attempts() == ()
         await _finish(clock, server.start())
         connect = asyncio.create_task(
-            _ws_connect("127.0.0.1", server.port, "/api/v1/ws")
+            _ws_connect("127.0.0.1", server.port, "/api/v1/ws?state_delta=2")
         )
         await await_until(connect.done, interval=0.001, description="ws upgrade")
         socket_reader, socket_writer, _ = connect.result()
         collector = asyncio.create_task(socket.read(socket_reader))
+
+        def update_of(state: ServerStatePublic) -> int:
+            """Which frame of this socket carried *state*."""
+            return next(i for i, kept in enumerate(socket.states) if kept is state)
 
         # The cable is gone and the link drops: the production poller reopens.
         cable.present = False
@@ -657,9 +670,17 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         assert _attempts(socket_first) == _attempts(served_again)
 
         # The next retry fails the same way: a new attempt, the same verdict.
+        # Its update is the record's own: the same socket carries attempt 2
+        # inside the broadcast gap after the retry, with nothing later in it.
         seen = len(_attempts(first))
+        socket_second = await _socket_state_with_attempts(
+            clock, socket, radio, count=seen + 1
+        )
+        assert len(_attempts(socket_second)) == seen + 1  # its own update
+        assert update_of(socket_first) < update_of(socket_second)
         second = await _state_with_attempts(clock, server, radio, count=seen + 1)
         _assert_radio_gone(second)
+        assert _attempts(socket_second) == _attempts(second)
         _assert_opens_of_the_missing_port(_attempts(second))
         for fact in ("radioLink", "readiness", "likelyCause", "lastError", "osError"):
             assert getattr(second.radioHealth, fact) == getattr(
@@ -669,11 +690,19 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         assert second.radioHealth.sinceMs > first.radioHealth.sinceMs
 
         # The cable is back: the successful reopen is exactly the next
-        # attempt and is public before the radio reports ready.
+        # attempt, the same socket carries it the same way, and it is public
+        # before the radio reports ready.
         cable.present = True
         seen = len(_attempts(second))
+        socket_reopened = await _socket_state_with_attempts(
+            clock, socket, radio, count=seen + 1
+        )
+        reopened = _attempts(socket_reopened)
+        assert len(reopened) == seen + 1  # its own update
+        assert update_of(socket_second) < update_of(socket_reopened)
+        assert socket.leaf_delta_frames, "the socket was not served leaf deltas"
         state = await _state_with_attempts(clock, server, radio, count=seen + 1)
-        reopened = _attempts(state)
+        assert reopened == _attempts(state)
         _assert_opens_of_the_missing_port(reopened[:seen])
         assert reopened[seen].attempt == reopened[seen - 1].attempt + 1, reopened
         assert reopened[seen].open == "opened"
