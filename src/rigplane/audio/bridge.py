@@ -374,12 +374,9 @@ class AudioBridge:
         self._label = label
         self._device_name = device_name
         self._tx_device_name = tx_device_name
+        rx_only = is_rx_only_audio_provider(radio)
         if sample_rate is None:
-            sample_rate = (
-                radio.audio_sample_rate
-                if is_rx_only_audio_provider(radio)
-                else SAMPLE_RATE
-            )
+            sample_rate = radio.audio_sample_rate if rx_only else SAMPLE_RATE
         self._sample_rate = sample_rate
         self._channels = channels
         self._frame_ms = frame_ms
@@ -389,7 +386,8 @@ class AudioBridge:
             input_gain_db=input_gain_db,
             output_gain_db=output_gain_db,
         )
-        self._tx_enabled = tx_enabled
+        self._tx_refused = tx_enabled and rx_only
+        self._tx_enabled = tx_enabled and not rx_only
         self._tx_started = False
         self._backend: AudioBackend = backend or PortAudioBackend()
 
@@ -561,6 +559,11 @@ class AudioBridge:
         return "RX+TX" if self._tx_enabled else "RX only"
 
     @property
+    def tx_refused(self) -> bool:
+        """TX was requested but the provider has no TX path."""
+        return self._tx_refused
+
+    @property
     def stats(self) -> dict[str, Any]:
         """Bridge statistics as a dict (backward-compatible)."""
         return self.metrics.to_dict()
@@ -671,12 +674,7 @@ class AudioBridge:
         # Codec detection
         from rigplane.core.types import AudioCodec
 
-        rx_radio = self._radio if isinstance(self._radio, RxAudioCapable) else None
-        _codec = (
-            rx_radio.audio_codec
-            if rx_radio is not None
-            else getattr(self._radio, "audio_codec", None)
-        )
+        _codec = getattr(self._radio, "audio_codec", None)
         self._is_opus = isinstance(_codec, AudioCodec) and _codec in (
             AudioCodec.OPUS_1CH,
             AudioCodec.OPUS_2CH,
@@ -738,7 +736,7 @@ class AudioBridge:
             # fallback keeps bare radio doubles (no ``audio_session``
             # property) working with a bridge-local session.
             session = getattr(self._radio, "audio_session", None) or AudioSession(
-                self._radio, bus=rx_radio.audio_bus if rx_radio is not None else None
+                self._radio
             )
             self._session = session
 

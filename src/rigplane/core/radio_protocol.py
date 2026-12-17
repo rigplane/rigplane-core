@@ -69,6 +69,8 @@ if TYPE_CHECKING:
     from .state_acquisition_policy import RadioAcquisitionProfile
     from .state_pipeline_contracts import CommandSource, FieldPath, Observation
     from .state_store import StateStore
+    from rigplane.audio.lan_stream import AudioPacket
+    from rigplane.audio.session import AudioSession
     from rigplane.audio_bus import AudioBus
     from rigplane.runtime._poller_types import CommandQueue
     from rigplane.scope import ScopeFrame
@@ -1216,10 +1218,19 @@ class AudioCapable(Protocol):
 
 @runtime_checkable
 class RxAudioCapable(Protocol):
-    """Codec-neutral receive audio with a shared backend bus."""
+    """Codec-neutral receive audio with a shared backend bus.
+
+    ``audio_session`` is the one session of the provider: the bridge and the
+    web relay register their RX demand on it.  ``start_rx`` delivers
+    :class:`~rigplane.audio.lan_stream.AudioPacket` objects (``None`` when the
+    stream ends), the same callback shape as the neutral transport.
+    """
 
     @property
     def audio_bus(self) -> "AudioBus": ...
+
+    @property
+    def audio_session(self) -> "AudioSession": ...
 
     @property
     def audio_codec(self) -> AudioCodec: ...
@@ -1227,7 +1238,9 @@ class RxAudioCapable(Protocol):
     @property
     def audio_sample_rate(self) -> int: ...
 
-    async def start_rx(self, callback: Callable[..., None]) -> None: ...
+    async def start_rx(
+        self, callback: Callable[["AudioPacket | None"], None]
+    ) -> None: ...
 
     async def stop_rx(self) -> None: ...
 
@@ -1392,9 +1405,14 @@ class UsbAudioCapable(Protocol):
 
 
 def is_rx_only_audio_provider(radio: object) -> TypeGuard[RxAudioCapable]:
-    """Identify receive providers outside the legacy audio and USB paths."""
-    return not isinstance(radio, AudioCapable | UsbAudioCapable) and isinstance(
-        radio, RxAudioCapable
+    """A receive provider with no bridge TX path.
+
+    The bridge transmits through the legacy ``*_audio_tx_pcm`` surface
+    (:class:`AudioCapable`) or the neutral ``start_tx`` surface
+    (:class:`AudioTransport`); a provider with neither can only receive.
+    """
+    return isinstance(radio, RxAudioCapable) and not isinstance(
+        radio, AudioCapable | AudioTransport
     )
 
 

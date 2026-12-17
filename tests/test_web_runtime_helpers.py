@@ -517,6 +517,10 @@ async def test_web_bridge_rx_only_provider_forces_tx_off(entry, monkeypatch, cap
             writer = _FakeWriter()
             await server._handle_bridge("POST", writer)
             assert b"200 OK" in writer.buffer
+            assert b'"direction":"RX only"' in writer.buffer
+            status = _FakeWriter()
+            await server._handle_bridge("GET", status)
+            assert b'"direction":"RX only"' in status.buffer
 
         assert len(backend.tx_streams) == 1 and backend.tx_streams[0].running
         assert not backend.rx_streams and not backend.duplex_streams

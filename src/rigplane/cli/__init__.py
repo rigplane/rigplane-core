@@ -141,7 +141,6 @@ from rigplane.core.radio_protocol import (  # noqa: E402
     PrivilegedTxApi,
     Radio,
     RadioIdentityStatus,
-    is_rx_only_audio_provider,
     radio_audio_ready,
     serial_identity_hold,
 )
@@ -4737,10 +4736,6 @@ async def _cmd_audio_bridge(radio: Radio, args: argparse.Namespace) -> int:
         return 0
 
     bridge_label = derive_bridge_label(radio, getattr(args, "bridge_label", None))
-    tx_enabled = not args.rx_only
-    if tx_enabled and is_rx_only_audio_provider(radio):
-        tx_enabled = False
-        print("TX was not enabled for this RX-only provider.", file=sys.stderr)
 
     try:
         bridge = AudioBridge(
@@ -4749,7 +4744,7 @@ async def _cmd_audio_bridge(radio: Radio, args: argparse.Namespace) -> int:
             tx_device_name=getattr(args, "tx_device", None),
             input_gain_db=getattr(args, "input_gain_db", 0.0),
             output_gain_db=getattr(args, "output_gain_db", 0.0),
-            tx_enabled=tx_enabled,
+            tx_enabled=not args.rx_only,
             label=bridge_label,
             max_retries=getattr(args, "max_retries", 5),
             retry_base_delay=getattr(args, "retry_delay", 1.0),
@@ -4762,6 +4757,8 @@ async def _cmd_audio_bridge(radio: Radio, args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    if bridge.tx_refused:
+        print("TX was not enabled for this RX-only provider.", file=sys.stderr)
     print(f"Audio bridge running ({bridge.direction}). Press Ctrl+C to stop.")
 
     try:

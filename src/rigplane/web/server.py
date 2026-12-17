@@ -257,7 +257,6 @@ from ..radio_protocol import (
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
     StateStoreCapable,
-    is_rx_only_audio_provider,
     radio_audio_ready,
 )
 
@@ -4159,10 +4158,6 @@ class WebServer:
             )
 
         label = derive_bridge_label(self._radio, label)
-        tx_refused = tx_enabled and is_rx_only_audio_provider(self._radio)
-        if tx_refused:
-            tx_enabled = False
-            logger.warning("%s: TX was not enabled for this RX-only provider", label)
 
         bridge = AudioBridge(
             self._radio,  # type: ignore[arg-type]
@@ -4177,8 +4172,10 @@ class WebServer:
             tx_gate=self._bridge_tx_gate_open,
         )
         self._audio_bridge = bridge
+        if bridge.tx_refused:
+            logger.warning("%s: TX was not enabled for this RX-only provider", label)
         await bridge.start()
-        if tx_refused:
+        if bridge.tx_refused:
             self.broadcast_notification(
                 "warning",
                 "Audio bridge started (RX only). TX was not enabled.",
@@ -8404,6 +8401,7 @@ class WebServer:
                     "outputGainDb": (
                         bridge.output_gain_db if bridge is not None else 0.0
                     ),
+                    "direction": bridge.direction if bridge is not None else None,
                     **(stats or {}),
                 },
                 separators=(",", ":"),
@@ -8417,8 +8415,11 @@ class WebServer:
             )
         elif method == "POST":
             try:
-                await self.start_audio_bridge()
-                body = json.dumps({"status": "started"}, separators=(",", ":")).encode()
+                direction = await self.start_audio_bridge()
+                body = json.dumps(
+                    {"status": "started", "direction": direction},
+                    separators=(",", ":"),
+                ).encode()
                 await _send_response(
                     writer,
                     200,

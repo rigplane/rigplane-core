@@ -43,6 +43,7 @@ from rigplane.audio_bridge import (
 )
 from rigplane.core.radio_protocol import (
     AudioCapable,
+    AudioTransport,
     RxAudioCapable,
     UsbAudioCapable,
     is_rx_only_audio_provider,
@@ -145,12 +146,16 @@ class _RxOnlyRadio(RxAudioCapable):
     def __init__(self, caps: set[str] | None = None) -> None:
         self.capabilities = caps
         self._audio_bus = AudioBus(self)
-        self.audio_session = AudioSession(self)
+        self._audio_session = AudioSession(self)
         self.callback: Callable[[AudioPacket | None], None] | None = None
 
     @property
     def audio_bus(self) -> AudioBus:
         return self._audio_bus
+
+    @property
+    def audio_session(self) -> AudioSession:
+        return self._audio_session
 
     async def start_rx(self, callback: Callable[[AudioPacket | None], None]) -> None:
         self.callback = callback
@@ -491,15 +496,27 @@ async def test_bridge_auto_mode_starts_rx_and_tx_on_split_cable():
 # ---------------------------------------------------------------------------
 
 
+async def test_rx_only_bridge_that_never_asked_for_tx_has_nothing_to_report():
+    bridge = AudioBridge(
+        _RxOnlyRadio(), tx_enabled=False, backend=_split_cable_backend()
+    )
+    assert not bridge.tx_refused and bridge.direction == "RX only"
+
+
 @pytest.mark.parametrize(
-    ("legacy_path", "expected"),
-    [(None, True), (AudioCapable, False), (UsbAudioCapable, False)],
+    ("tx_surface", "expected"),
+    [
+        (None, True),
+        (UsbAudioCapable, True),  # a USB marker alone gives the bridge no TX path
+        (AudioCapable, False),  # legacy ``*_audio_tx_pcm`` path
+        (AudioTransport, False),  # neutral ``start_tx`` path
+    ],
 )
-def test_receive_provider_is_rx_only_unless_it_has_a_legacy_audio_path(
-    legacy_path, expected
+def test_receive_provider_is_rx_only_only_without_a_bridge_tx_path(
+    tx_surface, expected
 ):
-    bases = (_RxOnlyRadio,) if legacy_path is None else (_RxOnlyRadio, legacy_path)
-    attrs = {"has_usb_audio": True} if legacy_path is UsbAudioCapable else {}
+    bases = (_RxOnlyRadio,) if tx_surface is None else (_RxOnlyRadio, tx_surface)
+    attrs = {"has_usb_audio": True} if tx_surface is UsbAudioCapable else {}
     provider = type("_Provider", bases, attrs)()
     assert isinstance(provider, RxAudioCapable)
     assert is_rx_only_audio_provider(provider) is expected
@@ -510,7 +527,8 @@ async def test_bridge_from_rx_only_provider_plays_audio_without_capture(monkeypa
     backend = _split_cable_backend()
     acquire_tx = AsyncMock(side_effect=AssertionError("RX-only provider requested TX"))
     monkeypatch.setattr(radio.audio_session, "acquire_tx", acquire_tx)
-    bridge = AudioBridge(radio, tx_enabled=False, backend=backend)
+    bridge = AudioBridge(radio, backend=backend)  # default arguments ask for TX
+    assert bridge.tx_refused and bridge.direction == "RX only"
     with patch.object(backend, "open_tx", wraps=backend.open_tx) as open_playback:
         await bridge.start()
     try:
