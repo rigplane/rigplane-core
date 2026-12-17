@@ -96,6 +96,8 @@ describe('actual canvas trace callbacks', () => {
       // the waterfall's latest-wins replacement each trace one.
       expect(output.buckets[0].stages.coalesced.count).toBe(2);
       expect(output.buckets[0].stages.spectrum_render.count).toBe(1);
+      // MOR-5844: the canvas passes the sweep number of the latest push (two pushes → 2).
+      expect(renders.mock.calls[0]?.[5]).toBe(2);
       expect(Object.keys(output.geometry).sort()).toEqual(['spectrum', 'waterfall']);
       expect(output.burst.some((event: { stage: string; acceptedSequence?: number }) =>
         event.stage === 'coalesced' && event.acceptedSequence === 1)).toBe(true);

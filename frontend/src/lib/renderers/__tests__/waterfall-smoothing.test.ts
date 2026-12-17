@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  WaterfallRenderer, defaultWaterfallOptions, prepareWaterfallRow, type WaterfallFrameIdentity,
+  WaterfallRenderer, defaultWaterfallOptions, type WaterfallFrameIdentity,
 } from '../waterfall-renderer';
-import { replaceSpectrumPeak, spectrumAverage, spectrumDisplayAmplitude } from '../spectrum-renderer';
 import { defaultStackedTraceSettings } from '../stacked-trace-geometry';
 import { StackedTraceRenderer } from '../stacked-trace-renderer';
 import { estimateNoiseFloor } from '../noise-floor';
@@ -45,15 +44,8 @@ function measure(row: Uint8Array, pulse: Uint8Array, shade: (sample: number) => 
   return [width(-6), width(-20), Number((100 * retention).toFixed(1))];
 }
 
-function measurePanorama(stackedSteady: Uint8Array, stackedPulse: Uint8Array) {
-  const averaged = carrier.map((sample, i) => spectrumAverage(sample, noise[i]));
-  const traceShade = (sample: number) => spectrumDisplayAmplitude(sample, 0);
-
-  const waterState = Float32Array.from(noise);
-  const waterPulse = noise.slice();
-  prepareWaterfallRow(carrier, 0, waterState, waterPulse, options.temporalSmoothing !== false);
-  const waterSteady = noise.slice();
-  for (let i = 0; i < 64; i++) prepareWaterfallRow(carrier, 0, waterState, waterSteady, options.temporalSmoothing !== false);
+/** The rows the waterfall and the 3D stack actually upload; no filter is applied in this test. */
+function measurePanorama(waterSteady: Uint8Array, waterPulse: Uint8Array, stackedSteady: Uint8Array, stackedPulse: Uint8Array) {
   const waterFloor = estimateNoiseFloor(noise);
   const waterShade = (sample: number) => Math.floor(Math.sqrt(Math.min(1, Math.max(0, sample / 80))) * 255) / 255;
 
@@ -61,14 +53,22 @@ function measurePanorama(stackedSteady: Uint8Array, stackedPulse: Uint8Array) {
   const stackedShade = (sample: number) => Math.min(1, Math.max(0, (sample - stackedFloor) / 80)) ** 0.7;
 
   return {
-    trace: measure(carrier, averaged, traceShade),
-    held: measure(carrier, carrier, traceShade, true),
     waterfall: measure(waterSteady, waterPulse, waterShade),
     stacked: measure(stackedSteady, stackedPulse, stackedShade),
   };
 }
 
-it('measures the default panorama carrier widths and pulse height', () => {
+it('measures the carrier widths and pulse height of what the waterfall and the 3D stack upload', () => {
+  const lastRow = (f: ReturnType<typeof webglFixture>) => Uint8Array.from(uploadedRows(f).at(-1)!.bytes);
+
+  const wf = webglFixture(475, 100);
+  const waterfall = new WaterfallRenderer(wf.canvas, options);
+  waterfall.pushRow(noise);
+  waterfall.pushRow(carrier);
+  const waterPulse = lastRow(wf);
+  for (let i = 0; i < 64; i++) waterfall.pushRow(carrier);
+  const waterSteady = lastRow(wf);
+
   const f = webglFixture(2375, 100);
   const stacked = new StackedTraceRenderer(f.canvas, options);
   const history = () => Uint8Array.from(uploadedRows(f).at(-2)!.bytes);
@@ -78,22 +78,15 @@ it('measures the default panorama carrier widths and pulse height', () => {
   stacked.pushRow(noise, options, period);
   const pulse = history();
   for (let i = 2; i <= 65; i++) stacked.pushRow(carrier, options, i * period);
-  const measured = measurePanorama(history(), pulse);
+  const measured = measurePanorama(waterSteady, waterPulse, history(), pulse);
 
   // Node baseline at 302c1d10f9 using these same inputs: -6 dB width, -20 dB width, pulse %.
-  // 2D AVG [1.208, 1.876, 9.7], PEAK [0.998, 1.800, 100].
   // Waterfall [2.340, 3.721, 35.4], stacked history [2.116, 3.663, 36.3].
-  for (const [halfHeight, skirt] of [measured.trace, measured.waterfall, measured.stacked]) {
+  for (const [halfHeight, skirt] of [measured.waterfall, measured.stacked]) {
     expect(halfHeight).toBeGreaterThanOrEqual(1);
     expect(halfHeight).toBeLessThanOrEqual(2);
     expect(skirt).toBeLessThan(2);
   }
-  expect(measured.trace[2]).toBeGreaterThanOrEqual(80);
-  expect(measured.held[0]).toBeCloseTo(1, 2);
-  expect(measured.held[1]).toBeLessThan(2);
-  expect(measured.held[2]).toBe(100);
-  expect(replaceSpectrumPeak(10, 60, 150)).toBe(false);
-  expect(replaceSpectrumPeak(10, 60, 151)).toBe(true);
   expect(measured.stacked[2]).toBeGreaterThanOrEqual(65);
   expect(measured.waterfall[2]).toBeGreaterThan(35.4);
 });

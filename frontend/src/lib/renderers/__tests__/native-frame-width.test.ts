@@ -9,7 +9,7 @@ import { webglFixture } from './webgl-fixture';
 // Three native scope frames of a live IC-705 at 7.074 MHz, +-100 kHz, 475
 // points, as the server sent them on /api/v1/scope (source `radio`), encoded
 // by the production v2 encoder from the captured sweeps. The radio draws a
-// carrier as three equal neighbouring points (here 40, 38, 38); the panorama
+// carrier as three neighbouring points of nearly the same level (here 40, 38, 38); the panorama
 // must not make it wider than that.
 
 const capture = readFileSync('src/lib/renderers/__tests__/fixtures/ic705-native-475-7074.frames');

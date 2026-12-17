@@ -1,5 +1,5 @@
 import { webglFixture } from '$lib/renderers/__tests__/webgl-fixture';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { audioScopeGoldenNames, loadAudioScopeGolden } from '$lib/runtime/__tests__/scope-wire-fixture';
 import { ingressScopeFrame } from '$lib/runtime/adapters/scope-adapter';
 import { renderAudioSpectrum as rawRenderAudioSpectrum, AudioSpectrumRendererState, type SpectrumState } from '../audio-spectrum-renderer';
@@ -9,6 +9,7 @@ function renderAudioSpectrum(ctx: CanvasRenderingContext2D, width: number, heigh
 }
 import { renderSpectrum as rawRenderSpectrum, SpectrumRenderer as RawSpectrumRenderer, defaultSpectrumOptions } from '$lib/renderers/spectrum-renderer';
 import { WaterfallRenderer, defaultWaterfallOptions } from '$lib/renderers/waterfall-renderer';
+afterEach(() => { vi.restoreAllMocks(); });
 
 function context() {
   let style = '', path: number[][] = [];
@@ -41,6 +42,7 @@ describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
 
   if (expected.input.mode === 'LSB' || expected.input.mode === 'CW-L') {
     it('returns right to left along the retained lower-sideband peak envelope', () => {
+      vi.spyOn(performance, 'now').mockReturnValue(0);
       const renderer = new SpectrumRenderer();
       renderer.setAvgEnabled(false);
       const options = { ...defaultSpectrumOptions, showRfOverlays: false,

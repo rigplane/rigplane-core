@@ -479,6 +479,7 @@ export function replaceSpectrumPeak(sample: number, peak: number, elapsedMs: num
 }
 
 export class SpectrumRenderer {
+  /** The last delivered sweep, calibrated to the 0..80 scale. */
   private previous = new Uint8Array(0);
   private averaged = new Uint8Array(0);
   private peakValues = new Uint8Array(0);
@@ -486,27 +487,33 @@ export class SpectrumRenderer {
   private hasPrevious = false;
   private avgEnabled = true;
   private peakHoldEnabled = true;
+  // A key or a reset invalidated one display state; the next paint rebuilds
+  // only that state from the last sweep (neither counts as a new sweep).
+  private avgDirty = false;
+  private peakDirty = false;
   private lastGeometryKey: string | null = null;
   private lastSweep: number | undefined;
   private readonly displayOptions = { ...defaultSpectrumOptions };
 
   setAvgEnabled(enabled: boolean): void {
-    if (enabled !== this.avgEnabled) { this.hasPrevious = false; this.lastSweep = undefined; }
+    if (enabled !== this.avgEnabled) { this.hasPrevious = false; this.avgDirty = true; }
     this.avgEnabled = enabled;
   }
   setPeakHoldEnabled(enabled: boolean): void {
-    if (enabled !== this.peakHoldEnabled) { this.peakValues.fill(0); this.peakTimestamps.fill(0); this.lastSweep = undefined; }
+    if (enabled !== this.peakHoldEnabled) { this.peakValues.fill(0); this.peakTimestamps.fill(0); this.peakDirty = true; }
     this.peakHoldEnabled = enabled;
   }
-  /** Drops the averaging and peak history, keeping the AVG/PEAK choices: the next frame starts a new trace. */
+  /** Drops the averaging and peak history, keeping the AVG/PEAK choices: the next paint starts a new trace from the last sweep. */
   forget(): void {
     this.hasPrevious = false;
     this.peakValues.fill(0); this.peakTimestamps.fill(0);
+    this.avgDirty = true; this.peakDirty = true;
   }
   /**
    * `sweep` numbers the delivered sweeps: a repaint of the same sweep (resize,
-   * view change) shows the stored average and does not feed it again. Omitted,
-   * every call counts as a new sweep.
+   * view change) shows the stored average and does not feed it again, and a
+   * held peak is only observed by a new sweep. Omitted, every call counts as a
+   * new sweep.
    */
   render(ctx: CanvasRenderingContext2D, data: Uint8Array, width: number, height: number, options: SpectrumOptions, sweep?: number): void {
     const offset = options.sampleOffset ?? 0, amplitudeMax = options.sampleAmplitudeMax ?? 80;
@@ -524,15 +531,23 @@ export class SpectrumRenderer {
       this.lastGeometryKey = options.geometryKey; this.forget(); fresh = true;
     }
     const now = performance.now();
-    if (fresh) for (let i = 0; i < n; i++) {
-      const sample = amplitudeMax === 80 ? data[offset + i] : Math.round(Math.min(data[offset + i], amplitudeMax) * 80 / amplitudeMax);
-      this.averaged[i] = this.avgEnabled && this.hasPrevious ? spectrumAverage(sample, this.previous[i]) : sample;
-      this.previous[i] = sample;
-      if (this.peakHoldEnabled && replaceSpectrumPeak(sample, this.peakValues[i], now - this.peakTimestamps[i])) {
-        this.peakValues[i] = sample; this.peakTimestamps[i] = now;
+    for (let i = 0; i < n; i++) {
+      if (fresh) {
+        const sample = amplitudeMax === 80 ? data[offset + i] : Math.round(Math.min(data[offset + i], amplitudeMax) * 80 / amplitudeMax);
+        this.averaged[i] = this.avgEnabled && this.hasPrevious ? spectrumAverage(sample, this.previous[i]) : sample;
+        this.previous[i] = sample;
+        if (this.peakHoldEnabled && (this.peakDirty || replaceSpectrumPeak(sample, this.peakValues[i], now - this.peakTimestamps[i]))) {
+          this.peakValues[i] = sample; this.peakTimestamps[i] = now;
+        }
+      } else {
+        if (this.avgDirty) this.averaged[i] = this.previous[i];
+        if (this.peakHoldEnabled && (this.peakDirty || now - this.peakTimestamps[i] > PEAK_DECAY_MS)) {
+          this.peakValues[i] = this.previous[i]; this.peakTimestamps[i] = now;
+        }
       }
     }
-    if (fresh) this.hasPrevious = this.avgEnabled;
+    if (fresh || this.avgDirty) this.hasPrevious = this.avgEnabled;
+    this.avgDirty = false; this.peakDirty = false;
     Object.assign(this.displayOptions, options);
     this.displayOptions.sampleOffset = 0; this.displayOptions.sampleAmplitudeMax = 80;
     renderSpectrum(ctx, this.averaged, width, height, this.displayOptions);

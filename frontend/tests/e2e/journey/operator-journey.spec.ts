@@ -513,10 +513,8 @@ async function installPanoramaWitness(page: Page): Promise<void> {
     // bottom labels, edges, and central tuning/passband overlays. The remaining
     // opaque pixels can only come from the actual trace/fill, never DOM geometry.
     // `count` (opaque pixels) witnesses presence; `digest` (every RGBA byte of the
-    // same pixels) witnesses advance. The averaged trace of the alternating
-    // synthetic wave moves by under a pixel row per frame once the 15-frame
-    // average has filled, so the opaque count stays flat and only changed with
-    // the post-reset ramp or a 3 s peak-hold decay (MOR-3513 flake).
+    // same pixels) witnesses advance. The opaque count can stay flat from one
+    // frame to the next, so the digest is what shows the trace moving (MOR-3513 flake).
     const signalSample = (target: HTMLCanvasElement | null): { count: number; digest: number } => {
       if (!target?.isConnected || !target.width || !target.height) return { count: 0, digest: 0 };
       const context = target.getContext('2d');
