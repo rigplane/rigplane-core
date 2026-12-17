@@ -600,10 +600,9 @@ def _skill_text() -> str:
 
 def _skill_preflight_command(step: str) -> str:
     """The commands of one numbered pre-flight code block of the release skill."""
+    # A block opens with its fence and reads ```bash / # <step>. ... / commands / ```.
     match = re.search(
-        rf"^# {re.escape(step)}\. .*?\n```bash\n(.*?)\n```",
-        _skill_text(),
-        re.M | re.S,
+        rf"```bash\n# {re.escape(step)}\. [^\n]*\n(.*?)\n```", _skill_text(), re.S
     )
     assert match, f"the release skill has no `{step}.` code block"
     return "\n".join(
@@ -613,18 +612,25 @@ def _skill_preflight_command(step: str) -> str:
     )
 
 
-def _preflight_commands() -> list[tuple[str, str]]:
+def _preflight_commands() -> list[pytest.ParameterSet]:
     return [
-        ("skill-2c", _skill_preflight_command("2c")),
-        ("validate-release-phase-0", _validate_release_phase0_condition()),
+        pytest.param(_skill_preflight_command("2c"), id="skill-2c"),
+        pytest.param(
+            _validate_release_phase0_condition(), id="validate-release-phase-0"
+        ),
     ]
 
 
-@pytest.mark.parametrize(
-    ("name", "command"), _preflight_commands(), ids=[name for name, _ in _preflight_commands()]
-)
+def test_skill_preflight_command_is_the_version_gate() -> None:
+    """The block the tests run is step 2c itself, not a neighbouring one."""
+    command = _skill_preflight_command("2c")
+    assert command.startswith("git fetch origin --prune --no-prune-tags")
+    assert command.count("uv ") == 1 and "check_main_version.py" in command
+
+
+@pytest.mark.parametrize("command", _preflight_commands())
 def test_preflight_never_checks_cached_refs_after_a_failed_fetch(
-    tmp_path: Path, name: str, command: str
+    tmp_path: Path, command: str
 ) -> None:
     """A fetch that fails stops the chain before the checker (MOR-5813 review)."""
     repo, _, _ = _clone_of_local_origin(tmp_path)
@@ -632,7 +638,7 @@ def test_preflight_never_checks_cached_refs_after_a_failed_fetch(
     completed, uv_args = _run_documented(tmp_path, repo, command)
     assert completed.returncode != 0, completed.stdout
     assert "no-such-origin.git" in completed.stderr, completed.stderr
-    assert uv_args is None, f"{name} ran the checker on cached refs: {uv_args}"
+    assert uv_args is None, f"the pre-flight ran the checker on cached refs: {uv_args}"
 
 
 def test_skill_preflight_reads_a_fresh_origin_main(tmp_path: Path) -> None:
@@ -694,7 +700,17 @@ def test_bump_check_reads_the_commit_and_leaves_the_files_alone(
         in completed.stderr
     )
     assert {name: (repo / name).read_bytes() for name in names} == before
-    assert _git(repo, "status", "--porcelain").splitlines() == [" M uv.lock"]
+    # Only the operator's own correction is uncommitted (the checker copy this
+    # test plants under scripts/ is untracked and left out here).
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=no"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout
+    assert status == " M uv.lock\n", status
 
 
 def _build_commit(repo: Path, version: str, lock_version: str, message: str) -> None:

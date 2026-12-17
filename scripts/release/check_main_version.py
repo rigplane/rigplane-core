@@ -158,7 +158,7 @@ def _read_versions(repo: Path, ref: str | None) -> tuple[ProjectMetadata, LockMe
 
 
 def _is_own_rc(tag: str, tree_key: tuple[int, int, int, int, int]) -> bool:
-    """True for a release-candidate tag (``vX.Y.ZrcN``) of the checked version's own X.Y.Z.
+    """True for a release-candidate tag (``vX.Y.ZrcN``) of the checked version.
 
     Only ``rc`` is a candidate: the release flow tags ``v*rc*`` and nothing
     else (``full.yml`` tests exactly those). An alpha, beta or dev tag of the
