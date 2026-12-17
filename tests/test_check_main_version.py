@@ -660,9 +660,7 @@ def test_skill_preflight_reads_a_fresh_origin_main(tmp_path: Path) -> None:
     assert _git(repo, "rev-parse", "refs/remotes/origin/main") != _git(
         seed, "rev-parse", "HEAD"
     )
-    completed, uv_args = _run_documented(
-        tmp_path, repo, _skill_preflight_command("2c")
-    )
+    completed, uv_args = _run_documented(tmp_path, repo, _skill_preflight_command("2c"))
     assert uv_args is not None, completed.stderr
     assert uv_args.strip() == (
         "run --no-project --python >=3.11 python "
