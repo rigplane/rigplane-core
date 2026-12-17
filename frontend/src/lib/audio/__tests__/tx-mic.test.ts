@@ -245,7 +245,10 @@ describe('TxMic', () => {
       const mic = new TxMic(vi.fn(), undefined, fellBack);
 
       const starting = mic.start();
-      while (capture.mock.calls.length < 2) await Promise.resolve();
+      // Bounded: code that never asks for the default device fails here
+      // instead of spinning for ever (a micro-task loop starves the test timeout).
+      for (let turn = 0; capture.mock.calls.length < 2 && turn < 1000; turn += 1) await Promise.resolve();
+      expect(capture).toHaveBeenCalledTimes(2);
       mic.stop();
       openDefault(streamOf(lateTrack));
 
