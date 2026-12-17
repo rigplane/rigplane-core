@@ -14,6 +14,7 @@ from typing import Literal
 from uuid import uuid4
 
 from rigplane.scope.stats import ScopePipelineStats
+from rigplane.scope.hub import _finish
 from rigplane.scope.models import (
     Coverage,
     FollowView,
@@ -47,12 +48,7 @@ from rigplane.sdr.protocol import (
     IqSourceStats,
     IqStartupTiming,
 )
-from rigplane.sdr.stream_hub import (
-    IqStationState,
-    IqStreamHub,
-    IqStreamLease,
-    _finish_lifecycle,
-)
+from rigplane.sdr.stream_hub import IqStationState, IqStreamHub, IqStreamLease
 from rigplane.sdr.types import (
     IqBlock,
     IqFailureReason,
@@ -460,7 +456,11 @@ class IqFftSource:
             await self._stop()
 
     async def _stop(self) -> None:
-        if not self._active and self._lease is None:
+        if (
+            not self._active
+            and self._lease is None
+            and not self._stream_hub.retains_provider
+        ):
             return
         close_engine = self._active
         if self._active:
@@ -492,6 +492,8 @@ class IqFftSource:
                     if self._lease is not None:
                         await self._lease.aclose()
                         self._lease = None
+                    else:
+                        await self._stream_hub.settle()
                 finally:
                     if close_engine:
                         await asyncio.to_thread(close_producer)
@@ -500,7 +502,7 @@ class IqFftSource:
 
         self._engine_close_task = asyncio.create_task(finish_close())
         try:
-            await _finish_lifecycle(self._engine_close_task)
+            await _finish(self._engine_close_task)
         finally:
             self._engine_close_task = None
         if error is not None:

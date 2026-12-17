@@ -6,8 +6,10 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+
+from rigplane.scope.hub import _finish
 
 from .controller import IqTxSink, RetuneStatus, SdrScopeController
 from .protocol import IqRetuneSource, IqSource, IqStartGuard
@@ -27,23 +29,6 @@ IqStationAccess = Callable[[], IqStationState]
 ControllerFactory = Callable[[IqSource, IqTxSink], SdrScopeController]
 
 
-async def _finish_lifecycle(operation: Awaitable[None]) -> None:
-    """Keep ownership until a worker has finished, even on cancellation."""
-    task = asyncio.ensure_future(operation)
-    cancelled = False
-    try:
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                if not task.cancelled():
-                    cancelled = True
-        task.result()
-    finally:
-        if cancelled:
-            raise asyncio.CancelledError
-
-
 class IqStreamLease:
     """One subscription to a stream. Its block callback runs on the reader."""
 
@@ -60,6 +45,7 @@ class IqStreamLease:
         self._tx_sink = tx_sink
         self._fit_span_hz = fit_span_hz
         self._on_status_change = on_status_change
+        self._live = False
 
     def set_fit_span(self, hz: float | None) -> None:
         if self in self._hub._leases:
@@ -145,6 +131,7 @@ class IqStreamHub:
                     and on_status_change is not None
                 ):
                     asyncio.get_running_loop().call_soon(self._notify_status, lease)
+                lease._live = True
                 return lease
             if self._owned:
                 await self._finish_close()
@@ -178,7 +165,7 @@ class IqStreamHub:
                     if state is not None:
                         self.update_station(state)
                     self._apply_fit_span()
-                await _finish_lifecycle(loop.run_in_executor(None, open_provider))
+                await _finish(loop.run_in_executor(None, open_provider))
             except BaseException:
                 self._leases = ()
                 try:
@@ -186,7 +173,19 @@ class IqStreamHub:
                 except BaseException:
                     logger.exception("IQ acquisition rollback failed")
                 raise
+            lease._live = True
             return lease
+
+    async def settle(self) -> None:
+        """Retry a close that failed with no lease left to retry it."""
+        async with self._lock:
+            if self._owned and not self._leases:
+                await self._finish_close()
+
+    @property
+    def retains_provider(self) -> bool:
+        """Whether a failed close still leaves the provider owned."""
+        return self._owned and not self._leases and not self._lock.locked()
 
     async def _release(self, lease: IqStreamLease) -> None:
         async with self._lock:
@@ -218,7 +217,7 @@ class IqStreamHub:
 
         task = self.close_task = asyncio.create_task(self._close(provider))
         try:
-            await _finish_lifecycle(task)
+            await _finish(task)
         finally:
             self.close_task = None
         if revocation_error is not None:
@@ -329,7 +328,11 @@ class IqStreamHub:
             samples.flags.writeable = False
             block = replace(block, samples=samples)
         for lease in leases:
-            if generation != self._generation or lease not in self._leases:
+            if (
+                not lease._live
+                or generation != self._generation
+                or lease not in self._leases
+            ):
                 continue
             try:
                 lease._on_block(block)

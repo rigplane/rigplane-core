@@ -4,13 +4,21 @@ from collections.abc import Callable
 
 import pytest
 
-from rigplane.scope.models import FollowView, RenderRequest, ScopeTarget
+from rigplane.scope.models import (
+    FollowView,
+    RenderRequest,
+    ScopeTarget,
+    Subscription,
+    View,
+)
 from rigplane.sdr.controller import TX_HOLD_S, IqTxSink, SdrScopeController
 from rigplane.sdr.fake import FakeIqSource
 from rigplane.sdr.protocol import IqSource
 from rigplane.sdr.scope_source import IqFftSource
 from rigplane.sdr.stream_hub import IqStationState, IqStreamHub
 from rigplane.sdr.types import IqBlock, IqSourceError, IqSourceFacts, SdrConfig
+from rigplane.testing.timing import await_until
+from rigplane.web.protocol import decode_scope_frame_v2, encode_scope_subscription
 from rigplane.web.server import WebConfig, WebServer
 
 
@@ -93,12 +101,14 @@ async def test_cancelled_open_finishes_before_rollback_and_concurrent_acquire(
     class SlowProvider(Provider):
         def open(self) -> None:
             super().open()
+            self.pump(1)
             loop.call_soon_threadsafe(entered.set)
             finish.wait()
 
     provider = SlowProvider()
     hub = IqStreamHub(provider)
-    opening = asyncio.create_task(hub.acquire(lambda block: None))
+    seen: list[IqBlock] = []
+    opening = asyncio.create_task(hub.acquire(seen.append))
     await entered.wait()
     opening.cancel()
     next_open = asyncio.create_task(hub.acquire(lambda block: None))
@@ -110,9 +120,40 @@ async def test_cancelled_open_finishes_before_rollback_and_concurrent_acquire(
         finish.set()
     with pytest.raises(asyncio.CancelledError):
         await opening
+    assert seen == []
     lease = await next_open
     assert provider.opens == 2 and provider.closes == 1
     await lease.aclose()
+
+
+async def test_failed_open_delivers_nothing_to_the_pending_lease():
+    class EagerProvider(Provider):
+        def open(self) -> None:
+            try:
+                super().open()
+            finally:
+                self.pump(1)
+
+    provider = EagerProvider()
+    provider.fail_open = True
+    hub = IqStreamHub(provider)
+    seen: list[IqBlock] = []
+    with pytest.raises(IqSourceError):
+        await hub.acquire(seen.append)
+    assert seen == []
+
+
+async def test_stop_retries_the_close_that_failed_after_a_failed_open():
+    provider = Provider()
+    provider.fail_open = provider.fail_close = True
+    source = IqFftSource(provider, start_worker=False)
+    with pytest.raises(RuntimeError, match="device still closing"):
+        await source.start()
+    assert not source.active and provider.is_open
+    provider.fail_close = False
+    await source.stop()
+    assert provider.opens == 1 and not provider.is_open
+    assert not source.stream_hub.retains_provider
 
 
 async def test_failed_close_retains_ownership_until_retry():
@@ -219,6 +260,73 @@ async def test_web_panorama_shares_acquisition_in_both_orders(
         await panorama.close()
         await receiver.aclose()
     assert provider.closes == 1 and not provider.is_open
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("close_panorama_first", [True, False])
+async def test_panorama_websocket_shares_acquisition_in_both_orders(
+    close_panorama_first,
+):
+    import aiohttp
+
+    provider = Provider()
+    server = WebServer(
+        None,
+        WebConfig(
+            host="127.0.0.1",
+            port=0,
+            radio_model="IC-7610",
+            sdr_config=SdrConfig("fake", sample_rate_hz=48_000),
+            sdr_source_factory=lambda _config: provider,
+        ),
+    )
+    await server.start()
+    port = server._server.sockets[0].getsockname()[1]
+    source = server._iq_scope_source
+    assert source is not None
+    samples: list[IqBlock] = []
+    receiver = await source.stream_hub.acquire(samples.append)
+
+    async def next_frame(ws):
+        for _ in range(100):
+            provider.pump(1)
+            try:
+                message = await ws.receive(timeout=0.1)
+            except asyncio.TimeoutError:
+                continue
+            if message.type == aiohttp.WSMsgType.BINARY:
+                return decode_scope_frame_v2(message.data)
+        raise AssertionError("no panorama frame")
+
+    try:
+        async with aiohttp.ClientSession() as client:
+            ws = await client.ws_connect(f"http://127.0.0.1:{port}/api/v1/scope")
+            await ws.send_str(
+                encode_scope_subscription(
+                    Subscription("iq_fft", None, View(14_090_000, 14_110_000), 512, 20)
+                )
+            )
+            assert (await next_frame(ws)).seq >= 1
+            assert source.active and provider.opens == 1 and samples
+            if close_panorama_first:
+                await ws.close()
+                await await_until(lambda: not source.active, description="panorama off")
+                before = len(samples)
+                provider.pump(1)
+                assert len(samples) == before + 1
+                assert provider.is_open and provider.closes == 0
+            else:
+                await receiver.aclose()
+                assert provider.is_open and provider.closes == 0
+                assert (await next_frame(ws)).seq >= 2
+                await ws.close()
+                await await_until(
+                    lambda: provider.closes == 1, description="device closed"
+                )
+    finally:
+        await receiver.aclose()
+        await server.stop()
+    assert provider.opens == provider.closes == 1 and not provider.is_open
 
 
 async def test_cached_station_freeze_fit_and_hold_outlive_panorama(virtual_clock):
