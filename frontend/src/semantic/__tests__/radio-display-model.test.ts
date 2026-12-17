@@ -188,6 +188,29 @@ describe('projectPeerSplitDisplay', () => {
     };
     expect(() => visit(display)).not.toThrow();
   });
+
+  // MOR-5759: the typed tag rides the existing receiver display projection.
+  it('carries the memory tag to MAIN\'s readout only, with no other memory state', () => {
+    const tag = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
+    const display = projectPeerSplitDisplay({ ...view(), memoryTag: tag });
+    expect(display.receivers[0].memoryTag).toEqual(tag);
+    expect(display.receivers[1].memoryTag).toBeUndefined();
+    // The three tag fields and nothing else from the memory state; the tag
+    // rides MAIN's record alone (`activeReceiver` is that same record).
+    expect(JSON.stringify(display.receivers[0].memoryTag))
+      .toBe('{"channel":25,"name":"Cape Coral","text":"MEM 25 · Cape Coral"}');
+    expect(JSON.stringify(display.receivers).match(/"memoryTag"/g)).toHaveLength(1);
+  });
+
+  it('leaves the readout without a tag while MAIN\'s slot is not the selected one', () => {
+    const base = view();
+    const display = projectPeerSplitDisplay({
+      ...base,
+      vfos: base.vfos.map((vfo) => ({ ...vfo, isActiveSlot: vfo.receiver !== 'MAIN' })),
+      memoryTag: { channel: 25, name: null, text: 'MEM 25' },
+    });
+    expect(display.receivers[0].memoryTag).toBeUndefined();
+  });
 });
 
 function singleAb(active: 'A' | 'B' | null, knownB = true): RadioViewModel {

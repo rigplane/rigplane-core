@@ -84,3 +84,46 @@ for (const [index, name] of names.entries()) {
 let restoreAudioState: () => void;
 beforeEach(() => { restoreAudioState = installObservedAudioState(); vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} }); });
 afterEach(() => { restoreAudioState(); vi.unstubAllGlobals(); });
+
+// MOR-5759: the memory channel of the MAIN readout, carried by the receiver
+// display projection into every face this layout can select. The same memory
+// snapshot everywhere: one tag, on MAIN, whatever receiver is active.
+describe('memory tag in every segmentline face (MOR-5759)', () => {
+  const TAG = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
+  const MAIN_BOX = [
+    '[data-testid="lcd-peer-column"][data-receiver="MAIN"]',
+    '[data-testid="lcd-dominant-main"]',
+    '[data-testid="centerstage-hero"]',
+    '[data-testid="panadapter-frequency-column"][data-receiver="MAIN"]',
+  ];
+  const inMemory = (active: 'MAIN' | 'SUB'): RadioViewModel => {
+    const base = topologyFixtures['2/ab_shared'];
+    return {
+      ...base,
+      activeReceiver: { status: 'known', receiver: active },
+      vfos: base.vfos.map((vfo) => ({ ...vfo, isActive: vfo.receiver === active })),
+      memoryTag: TAG,
+    };
+  };
+  const tagIn = (root: HTMLElement) => [...root.querySelectorAll('[data-memory-tag]')];
+
+  // Centerstage's hero is the ACTIVE receiver, so MAIN's tag shows there only
+  // while MAIN is active; the three production faces label MAIN's own column.
+  const cases = names.flatMap((name, index) => (index === 2 ? ['MAIN'] : ['MAIN', 'SUB'])
+    .map((active) => [name, index, active] as [string, number, 'MAIN' | 'SUB']));
+
+  it.each(cases)('%s: exactly one MAIN tag while %s is active', (_name, index, active) => {
+    const root = render(index, inMemory(active));
+    const tags = tagIn(root);
+    expect(tags).toHaveLength(1);
+    expect(tags[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    expect(tags[0].closest(MAIN_BOX[index])).not.toBeNull();
+    expect(tags[0].closest('[data-testid="lcd-dominant-sub"], [data-testid="centerstage-secondary"]')).toBeNull();
+  });
+
+  it.each(names.map((name, index) => [name, index] as [string, number]))('%s: no tag in VFO mode', (_name, index) => {
+    const root = render(index, topologyFixtures['2/ab_shared']);
+    expect(root.querySelector('[data-testid^="lcd-frequency-"]')).not.toBeNull();
+    expect(tagIn(root)).toHaveLength(0);
+  });
+});

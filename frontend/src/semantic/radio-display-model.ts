@@ -3,6 +3,7 @@ import type {
   RadioViewModel, ReceiverId, ReceiverIndicatorViewModel, TxAuxField,
   VfoSlotId, VfoViewModel,
 } from './radio-view-model';
+import type { MemoryChannelTag } from '$lib/runtime/props/panel-props';
 import { projectTxMeterDisplay, type TxMeterDisplay } from './tx-meter-display';
 
 export type DisplayValue<T> =
@@ -48,6 +49,9 @@ export interface PeerSplitReceiverDisplay {
   readonly pbtInnerHz: DisplayValue<number>;
   readonly pbtOuterHz: DisplayValue<number>;
   readonly spectrum: 'inactive' | 'waiting' | 'unsupported' | 'unknown';
+  /** MOR-5759: the memory channel the readout is tuned to — on MAIN's
+   *  selected slot only while the radio tunes a memory; absent in VFO mode. */
+  readonly memoryTag?: MemoryChannelTag;
   readonly dsp: {
     readonly agc: DisplayValue<number | string>;
     readonly nb: DisplayIndicator;
@@ -169,6 +173,9 @@ function receiverDisplay(
     pbtInnerHz: isActive ? displayValue(view.filterPassband?.pbtInner) : { state: 'unsupported' },
     pbtOuterHz: isActive ? displayValue(view.filterPassband?.pbtOuter) : { state: 'unsupported' },
     spectrum,
+    // MOR-5759: the one view-model tag, on MAIN's selected slot readout only.
+    ...(receiver === 'MAIN' && vfo?.isActiveSlot && view.memoryTag
+      ? { memoryTag: view.memoryTag } : {}),
     dsp: {
       agc: displayValue(indicator?.agcMode, observed),
       nb: displayIndicator(indicator?.nbActive, observed),

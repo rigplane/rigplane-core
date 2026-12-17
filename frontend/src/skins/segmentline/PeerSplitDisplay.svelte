@@ -120,6 +120,10 @@
         <div class="column-accent" aria-hidden="true"></div>
         <div class="column-head">
           <span class="vfo-tag">{receiver.label}{receiver.activity === 'active' ? ' ●' : ''}</span>
+          {#if receiver.memoryTag}
+            <!-- MOR-5759: the channel this column's MAIN readout is tuned to. -->
+            <span class="lcd-pill memory-pill" data-memory-tag title={receiver.memoryTag.text}>{receiver.memoryTag.text}</span>
+          {/if}
           <div class="vfo-pills">
             <span class="lcd-pill" data-state={receiver.mode.state}>{stateText(receiver.mode)}</span>
             <span class="lcd-pill" data-state={receiver.filter.state}>{stateText(receiver.filter)}</span>
@@ -207,6 +211,9 @@
     white-space: nowrap;
   }
   .vfo-tag { font-size: 18px; }
+  /* MOR-5759: the memory pill has no reserved slot — it gives way to the
+     mode / filter / band pills and a long name ends in an ellipsis. */
+  .memory-pill { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .vfo-pills { display: flex; gap: 5px; min-width: 0; }
   .lcd-pill[data-state='unknown'] { opacity: 0.34; }
   .lcd-pill[data-state='unsupported'] { visibility: hidden; }

@@ -115,6 +115,10 @@
     style:visibility={primary.frequency.state === 'unsupported' ? 'hidden' : 'visible'}
   >
     <span class="receiver-tag">{primary.label}{primary.activity === 'active' ? ' ●' : ''}</span>
+    {#if primary.memoryTag}
+      <!-- MOR-5759: the channel the hero frequency is tuned to (MAIN only). -->
+      <span class="memory-tag" data-memory-tag title={primary.memoryTag.text}>{primary.memoryTag.text}</span>
+    {/if}
     <LcdFrequencyReadout receiver={primary.vfoSlot ?? primary.receiver} field={primary.frequency} />
   </section>
 
@@ -229,6 +233,21 @@
     position: absolute;
     top: 8px;
     left: 4px;
+    color: var(--ink-mid);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.2em;
+  }
+  /* MOR-5759: the memory tag sits in the corner opposite the receiver tag;
+     a long name ends in an ellipsis. */
+  .memory-tag {
+    position: absolute;
+    top: 8px;
+    right: 4px;
+    max-width: 50%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     color: var(--ink-mid);
     font-size: 11px;
     font-weight: 700;

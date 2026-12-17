@@ -136,6 +136,10 @@
       >
         {stateText(main.band)}
       </span>
+      {#if main.memoryTag}
+        <!-- MOR-5759: the channel the hero frequency is tuned to. -->
+        <span class="fact memory-fact" data-memory-tag title={main.memoryTag.text}>{main.memoryTag.text}</span>
+      {/if}
     </div>
   </section>
 
@@ -302,6 +306,9 @@
   }
   .fact[data-state='unknown'] { color: var(--ink-soft); }
   .fact[data-state='unsupported'] { visibility: hidden; }
+  /* MOR-5759: the memory fact has no reserved slot — it gives way to the
+     mode / filter / band facts and a long name ends in an ellipsis. */
+  .memory-fact { min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 
   .sub-strip {
     display: grid;

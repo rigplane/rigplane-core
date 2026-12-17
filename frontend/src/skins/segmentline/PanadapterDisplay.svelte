@@ -64,6 +64,10 @@
             <span data-state={receiver.mode.state}>{stateText(receiver.mode)}</span>
             <span data-state={receiver.filter.state}>{stateText(receiver.filter)}</span>
             <span data-state={receiver.band.state}>{stateText(receiver.band)}</span>
+            {#if receiver.memoryTag}
+              <!-- MOR-5759: the channel this column's MAIN frequency is tuned to. -->
+              <span class="memory-fact" data-memory-tag title={receiver.memoryTag.text}>{receiver.memoryTag.text}</span>
+            {/if}
           </div>
         </div>
         <LcdFrequencyReadout receiver={receiver.vfoSlot ?? receiver.receiver} field={receiver.frequency} />
@@ -167,6 +171,9 @@
   }
   .receiver-label { font-size: 14px; }
   .receiver-facts { display: flex; gap: 4px; min-width: 0; }
+  /* MOR-5759: the memory fact has no reserved slot — it gives way to the
+     mode / filter / band facts and a long name ends in an ellipsis. */
+  .receiver-facts .memory-fact { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .receiver-facts [data-state='unknown'] { opacity: 0.34; }
   .receiver-facts [data-state='unsupported'] { visibility: hidden; }
 
