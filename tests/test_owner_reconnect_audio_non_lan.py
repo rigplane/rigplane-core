@@ -54,6 +54,7 @@ silence window the same way.
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
 from unittest.mock import AsyncMock, MagicMock
 
 from rigplane.backends.ic7300 import Ic7300SerialRadio
@@ -239,6 +240,30 @@ async def test_icom_serial_soft_reconnect_reestablishes_held_rx_demand_once() ->
         assert packet is not None and packet.data == _PCM_FRAME
     finally:
         await sub.release()
+        await radio.disconnect()
+
+
+async def test_icom_serial_soft_reconnect_does_not_rearm_new_rx_demand() -> None:
+    recovery_cb = MagicMock()
+    radio, driver, _link = _icom_serial_radio(recovery_cb)
+    await radio.connect()
+    try:
+        await radio._declare_serial_link_down()
+        async with AsyncExitStack() as stack:
+
+            async def subscribe_after_ready() -> None:
+                assert radio.connected
+                sub = await radio.audio_session.subscribe_rx("deferred-bridge")
+                stack.push_async_callback(sub.release)
+                assert driver.rx_running
+
+            radio._scope_session_ready = AsyncMock(side_effect=subscribe_after_ready)
+            await radio.soft_reconnect()
+
+            assert driver.rx_running
+            assert driver.rx_starts == 1
+            assert _recovery_events(recovery_cb) == []
+    finally:
         await radio.disconnect()
 
 

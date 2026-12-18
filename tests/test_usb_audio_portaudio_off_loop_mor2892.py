@@ -1384,7 +1384,12 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
         assert topology_reads[0].done()
         # The SDK gate holds the mapping worker. The topology future can
         # already be done while the pool's decrement callback is still pending.
-        assert bounded_portaudio_pool.inflight in (1, 2)
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == 1,
+            timeout=10.0,
+            description="topology worker to release its pool slot",
+        )
+        assert bounded_portaudio_pool.inflight == 1
         assert not backend.rx_streams
         assert driver.selected_rx_device is None
         assert driver.selected_tx_device is None

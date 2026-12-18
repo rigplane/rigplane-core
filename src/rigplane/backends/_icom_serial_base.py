@@ -43,6 +43,7 @@ from ..types import AudioCodec, ScopeCompletionPolicy, get_audio_capabilities
 if TYPE_CHECKING:
     from ..audio.backend import CaptureMode, TxOutputHealth
     from ..audio.usb_driver import AudioCandidateList
+    from ..runtime._audio_recovery import _AudioSnapshot
     from .discovery import SerialPortCandidate
     from .icom7610.drivers.serial_civ_link import SerialCivLink
     from .icom7610.drivers.serial_session import SerialSessionDriver
@@ -408,7 +409,7 @@ class _IcomSerialRadioBase(CoreRadio):
         # recovery deferred while the identity hold owned the open link (a
         # connect or soft_reconnect that returned into the hold); the
         # hold's completion (``_serial_identity_reread_loop``) consumes it.
-        self._serial_deferred_audio: tuple[object, int, int] | None = None
+        self._serial_deferred_audio: tuple[_AudioSnapshot, int, int] | None = None
 
     # ------------------------------------------------------------------
     # Backend identity
@@ -699,34 +700,25 @@ class _IcomSerialRadioBase(CoreRadio):
         finally:
             if self._civ_epoch == attempt_epoch:
                 self._serial_identity_gate_running = False
-        if not identity_answered:
-            # MOR-3436: connect() returns into the identity hold — the
-            # tail stashes the recovery for the hold's completion. The
-            # resident reconnect loop (``radio_reconnect.reconnect_loop``)
-            # runs its own recovery after this connect returns, so it is
-            # excluded by the same ``_reconnect_task`` identity test
-            # ``CoreRadio.connect`` uses — the guard mirrors it
-            # defensively.
-            if asyncio.current_task() is not getattr(self, "_reconnect_task", None):
-                await self._recover_serial_audio_after_connect(
-                    owner_stop_epoch, attempt_epoch
-                )
-            return
-        self._latch_serial_connected()
-        if (
-            self._managed_tx_composition is not None
-            and self._serial_session.ready
-            and self._civ_transport is not None
+        # Capture demand before CONNECTED lets the first subscriber start audio.
+        # The resident reconnect loop owns its own audio recovery.
+        audio_snapshot = None
+        if self._auto_recover_audio and asyncio.current_task() is not getattr(
+            self, "_reconnect_task", None
         ):
-            await self._arm_managed_tx()
-        await self._scope_session_ready()
-        # MOR-3436: an owner connect re-establishes session audio demand
-        # that survived its teardown, unless the resident reconnect loop
-        # — which recovers from its own snapshot — is the caller.
-        if asyncio.current_task() is not getattr(self, "_reconnect_task", None):
-            await self._recover_serial_audio_after_connect(
-                owner_stop_epoch, attempt_epoch
-            )
+            audio_snapshot = self._audio_runtime.capture_snapshot()
+        if identity_answered:
+            self._latch_serial_connected()
+            if (
+                self._managed_tx_composition is not None
+                and self._serial_session.ready
+                and self._civ_transport is not None
+            ):
+                await self._arm_managed_tx()
+            await self._scope_session_ready()
+        await self._recover_serial_audio_after_connect(
+            audio_snapshot, owner_stop_epoch, attempt_epoch
+        )
 
     async def soft_disconnect(self) -> None:
         await self.disconnect()
@@ -902,27 +894,19 @@ class _IcomSerialRadioBase(CoreRadio):
         finally:
             if self._civ_epoch == attempt_epoch:
                 self._serial_identity_gate_running = False
-        if not identity_answered:
-            if (
-                self._civ_epoch == attempt_epoch
-                and self._owner_stop_epoch == owner_stop_epoch
-            ):
-                # MOR-3064: only the attempt that still owns the current
-                # generation may park the radio in the hold state — a
-                # retired gate must not overwrite whatever replaced it
-                # (``disconnect``'s DISCONNECTED, a successor's latched
-                # CONNECTED), which left a hold nobody drives.
-                self._conn_state = RadioConnectionState.CONNECTING
-                # MOR-3436: this reconnect returned into the identity
-                # hold — stash the recovery for the hold's completion.
-                await self._recover_serial_audio_after_connect(
-                    owner_stop_epoch, attempt_epoch
-                )
-            return
         if (
             self._civ_epoch != attempt_epoch
             or self._owner_stop_epoch != owner_stop_epoch
         ):
+            return
+        audio_snapshot = (
+            self._audio_runtime.capture_snapshot() if self._auto_recover_audio else None
+        )
+        if not identity_answered:
+            self._conn_state = RadioConnectionState.CONNECTING
+            await self._recover_serial_audio_after_connect(
+                audio_snapshot, owner_stop_epoch, attempt_epoch
+            )
             return
         self._latch_serial_connected()
         # MOR-1440 review round 2 (B1 item 2): this is the RECONNECTING ->
@@ -951,7 +935,9 @@ class _IcomSerialRadioBase(CoreRadio):
         # MOR-3436: the backend's own reconnect path re-establishes the
         # session audio demand that survived the link-down teardown (the
         # watchdog's ``_declare_serial_link_down`` stopped the driver).
-        await self._recover_serial_audio_after_connect(owner_stop_epoch, attempt_epoch)
+        await self._recover_serial_audio_after_connect(
+            audio_snapshot, owner_stop_epoch, attempt_epoch
+        )
 
     def start_reconnect_recovery(self) -> None:
         """Keep retrying the port after :meth:`connect` failed to open it.
@@ -1610,7 +1596,7 @@ class _IcomSerialRadioBase(CoreRadio):
     # ------------------------------------------------------------------
 
     async def _recover_serial_audio_after_connect(
-        self, owner_stop_epoch: int, attempt_epoch: int
+        self, snapshot: _AudioSnapshot | None, owner_stop_epoch: int, attempt_epoch: int
     ) -> None:
         """Re-establish audio demand an owner teardown left held (MOR-3436).
 
@@ -1627,15 +1613,12 @@ class _IcomSerialRadioBase(CoreRadio):
         (a new CI-V generation owns the link) or the owner stopped the
         radio mid-attempt (the owner-stop counter moved).
         """
-        if not self._auto_recover_audio:
+        if snapshot is None:
             return
         if (
             self._civ_epoch != attempt_epoch
             or self._owner_stop_epoch != owner_stop_epoch
         ):
-            return
-        snapshot = self._audio_runtime.capture_snapshot()
-        if snapshot is None:
             return
         if self._identity_phase_owns_open_link():
             self._serial_deferred_audio = (
