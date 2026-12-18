@@ -223,21 +223,21 @@ def test_unreadable_cw_pitch_keeps_the_whole_range():
 
 @pytest.mark.parametrize("model", ["IC-7300", "IC-7610"])
 @pytest.mark.parametrize("mode", ["RTTY", "RTTY-R"])
-@pytest.mark.parametrize(
-    "width,low,high", [(500, 1897.5, 2522.5), (250, 2053.75, 2366.25)]
-)
-def test_rtty_window_holds_both_documented_tones(model, mode, width, low, high):
+@pytest.mark.parametrize("width", [500, 250])
+def test_rtty_is_never_cropped_to_the_documented_tones(model, mode, width):
     """MOR-5865 R4: the profile's `[rtty]` default is mark 2125, space 2295.
 
-    The window holds both tones and the whole filter plus its margin, with a
-    250 Hz filter as with a 500 Hz one, and the dial is the mark tone. The
+    They are the manual's defaults, not observed settings: with a 250 Hz
+    filter as with a 500 Hz one the frame is the whole audio range, so an
+    operator's other mark tone (1275 Hz, space 1445 Hz) stays in it. The dial
+    shows the mark tone and the follow view centres between the two tones. The
     side is not observed, so no RTTY name is mirrored.
     """
     server = WebServer(None, WebConfig(radio_model=model))
     _seed_audio_facts(server, mode=mode, width=width)
-    assert _facts(server) == AudioPassband(
-        14_074_000, low - 2125, high - 2125, "upper", -2125
-    )
+    facts = _facts(server)
+    assert facts == AudioPassband(14_074_000, -2125, NYQUIST - 2125, "upper", -2125, 85)
+    assert facts.low_offset_hz <= 1275 - 2125 < 1445 - 2125 <= facts.high_offset_hz
 
 
 def test_observed_if_shift_moves_the_cw_window_with_the_passband():

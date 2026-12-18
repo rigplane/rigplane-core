@@ -28,6 +28,10 @@ class AudioPassband:
     high_offset_hz: float
     sideband: Literal["upper", "lower", "both"]
     carrier_offset_hz: float = 0
+    # MOR-5865: the dial-relative RF a follow view is centred on while the
+    # frame carries more audio than the window the browser zooms to (the
+    # profile's RTTY tones). `None` centres it on the frame's own coverage.
+    follow_offset_hz: float | None = None
 
     def __post_init__(self) -> None:
         Coverage(
@@ -37,6 +41,10 @@ class AudioPassband:
             self.carrier_offset_hz
         ):
             raise ValueError("invalid audio passband mapping")
+        if self.follow_offset_hz is not None and not math.isfinite(
+            self.follow_offset_hz
+        ):
+            raise ValueError("invalid audio passband follow anchor")
         if self.sideband == "both" and self.carrier_offset_hz != 0:
             raise ValueError("invalid audio passband mapping")
 
@@ -100,12 +108,28 @@ class AudioFftSource:
             # the client, moves the window with every retune, mode or shift.
             facts = self._facts()
             passband = self._coverage(facts)
-            center = (
-                (passband.start_hz + passband.end_hz) / 2
-                if passband is not None
-                else facts.tuned_hz
-            )
-            return View(center - view.span_hz / 2, center + view.span_hz / 2)
+            if facts.follow_offset_hz is None:
+                center = (
+                    (passband.start_hz + passband.end_hz) / 2
+                    if passband is not None
+                    else facts.tuned_hz
+                )
+                return View(center - view.span_hz / 2, center + view.span_hz / 2)
+            # MOR-5865: the view centres on the follow anchor (the profile's
+            # RTTY tones) and stays inside the coverage, so every granted
+            # column is still real audio; a span as wide as the coverage is
+            # the coverage itself.
+            if passband is not None and view.span_hz >= (
+                passband.end_hz - passband.start_hz
+            ):
+                return View(passband.start_hz, passband.end_hz)
+            view_start = facts.tuned_hz + facts.follow_offset_hz - view.span_hz / 2
+            if passband is not None:
+                view_start = min(
+                    max(view_start, passband.start_hz),
+                    passband.end_hz - view.span_hz,
+                )
+            return View(view_start, view_start + view.span_hz)
         return view
 
     def resolve_follow(

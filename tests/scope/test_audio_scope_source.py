@@ -422,7 +422,8 @@ async def test_symmetric_web_mode_real_pcm_reaches_both_rf_halves(model, mode):
 
     server = WebServer(None, WebConfig(radio_model=model))
     _seed_audio_facts(server, mode=mode, frequency=14_100_000, width=2400)
-    facts = WebScopePcmTap(server).facts
+    # The production tap carries the PCM route's sample rate (MOR-5865).
+    facts = WebScopePcmTap(server, sample_rate=48000).facts
     tap = Tap()
     source = AudioFftSource(tap, facts, fft_size=2048, sample_rate=48000)
     encoded = []

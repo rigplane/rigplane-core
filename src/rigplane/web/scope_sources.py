@@ -87,13 +87,14 @@ class WebScopePcmTap:
 
         The crop is never narrower than what the selected filter can pass.
         It is built from observed facts only — the filter width, the CW
-        pitch, the profile's RTTY tones, the native IF shift — plus a margin
+        pitch, the native IF shift — plus a margin
         of an eighth of the filter width on each side. Where a fact is
         missing nothing is guessed: the window is the whole audio range and
         no narrower crop is made. SSB has no low/high cuts in the state, so
         it keeps the whole range; a CW passband sits on the observed pitch
-        whatever the side; RTTY holds both documented tones whatever the
-        filter width; the double-sideband modes show the whole PCM range.
+        whatever the side; RTTY is never cropped to its profile's tones
+        (documented defaults, not observed settings); the double-sideband
+        modes show the whole PCM range.
 
         ``low_offset_hz``/``high_offset_hz`` place the window relative to the
         dial and ``carrier_offset_hz`` places audio 0 Hz relative to it. A
@@ -125,6 +126,7 @@ class WebScopePcmTap:
         # is the whole audio range.
         audio: tuple[float, float] | None
         carrier_offset = 0.0
+        follow: float | None = None
         if mode in _CW_MODES:
             pitch = self._cw_pitch(snapshot)
             if pitch is None and mode in _CW_SIDED_MODES:
@@ -141,22 +143,24 @@ class WebScopePcmTap:
                 audio = None
             lower = mode == "CW-L"
         elif mode in _RTTY_MODES:
+            # MOR-5865: nothing is cropped to the profile's RTTY tones. They
+            # are the manual's documented defaults, not observed settings: an
+            # operator may run another mark tone (1275 Hz on an IC-7300), and
+            # both of their tones must stay in the data. The documented pair
+            # only places the frame (the dial reference) and centres the
+            # browser's follow view on it.
+            lower = False
+            carrier_offset = 0.0
+            follow = None
             tones = self._rtty_tones()
             if tones is not None:
                 mark, tone_shift, dial = tones
-                space = mark + tone_shift
-                centre = (mark + space) / 2
-                # Both tones, and the whole filter wherever it is centred on
-                # them, plus the margin: a 250 Hz filter keeps 2125 and 2295.
-                half = max(tone_shift / 2, width / 2 if width is not None else 0.0)
-                half += width / 8 if width is not None else tone_shift / 4
+                centre = mark + tone_shift / 2
                 shift = self._if_shift(snapshot)
-                audio = (centre + shift - half, centre + shift + half)
                 dial_tone = mark if dial == "mark" else centre
                 carrier_offset = -(dial_tone + shift)
-            else:
-                audio = None
-            lower = False
+                follow = carrier_offset + centre + shift
+            audio = None
         elif mode in ("USB", "LSB"):
             lower = mode == "LSB"
             audio = None
@@ -170,7 +174,7 @@ class WebScopePcmTap:
         sign = -1 if lower else 1
         a, b = sorted((carrier_offset + sign * low, carrier_offset + sign * high))
         return AudioPassband(
-            frequency, a, b, "lower" if lower else "upper", carrier_offset
+            frequency, a, b, "lower" if lower else "upper", carrier_offset, follow
         )
 
     def uses_default_width(self, snapshot: StateSnapshot) -> bool:

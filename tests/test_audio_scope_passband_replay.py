@@ -109,6 +109,14 @@ def _tone_pcm(*tones_hz: int) -> bytes:
     return wave.astype("<i2").tobytes()
 
 
+def _stereo_pcm(main_hz: tuple[int, ...]) -> bytes:
+    """Interleaved stereo s16le: the tones on the left channel, a silent right."""
+    left = np.frombuffer(_tone_pcm(*main_hz), dtype="<i2")
+    stereo = np.zeros(len(left) * 2, dtype="<i2")
+    stereo[0::2] = left
+    return stereo.tobytes()
+
+
 def _observe(server, path, value) -> None:
     """Apply one observation (`FieldPath.global_("operator_controls", "cw_pitch")`)."""
     from rigplane.core.state_pipeline_contracts import Observation, SourceMetadata
@@ -123,8 +131,14 @@ def _observe(server, path, value) -> None:
     )
 
 
-async def _record(server, subscribe: dict, pcm: bytes) -> tuple[list[dict], bytes]:
-    """One real socket session: the grant(s) and the first binary frame."""
+async def _record(
+    server, subscribe: dict, pcm: bytes | None
+) -> tuple[list[dict], bytes]:
+    """One real socket session: the grant(s) and the first binary frame.
+
+    ``pcm`` is fed at the broadcaster's RX tap; ``None`` feeds nothing, for
+    a packet the test delivers through the audio bus instead.
+    """
     socket = _Socket()
     handler = ScopeHandler(socket, server)
     task = asyncio.create_task(handler.run())
@@ -134,8 +148,11 @@ async def _record(server, subscribe: dict, pcm: bytes) -> tuple[list[dict], byte
         await await_until(lambda: len(socket.text) == 1)
         # The frozen clock lets exactly the first window through the
         # producer's fps limit.
-        with patch.object(fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))):
-            server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
+        if pcm is not None:
+            with patch.object(
+                fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))
+            ):
+                server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
         await await_until(lambda: len(socket.binary) == 1)
         return [json.loads(text) for text in socket.text], socket.binary[0]
     finally:
@@ -278,14 +295,16 @@ async def test_ssb_tone_above_the_filter_width_is_kept(mode: str, tone: int) -> 
 
 
 @pytest.mark.parametrize(
-    "width,low,high", [(250, 2053.75, 2366.25), (500, 1897.5, 2522.5)]
+    "width,low,high", [(250, -71.25, 241.25), (500, -227.5, 397.5)]
 )
 async def test_rtty_keeps_mark_and_space_with_a_narrow_filter(
     width: int, low: float, high: float
 ) -> None:
-    """MOR-5865 R4: the IC-7300's 2125/2295 Hz pair survives its 250 Hz filter.
+    """MOR-5865 R4: the IC-7300's 2125/2295 Hz pair centres the follow view.
 
-    The window is both tones and the whole filter plus an eighth of the width.
+    The pair is the manual's documented default, not an observed setting, so
+    the server crops nothing to it: the frame carries the whole audio range
+    and the view the browser asks for is centred between the two tones.
     """
     server = WebServer(
         _RelayRadio(sample_rate=SAMPLE_RATE), WebConfig(radio_model="ic7300")
@@ -297,18 +316,98 @@ async def test_rtty_keeps_mark_and_space_with_a_narrow_filter(
         _tone_pcm(2125, 2295),
     )
     grant = [message for message in messages if message["type"] == "granted"][-1]
+    # Dial-relative RF: the dial shows the mark tone (2125 Hz).
     assert grant["view"] == {
-        "startHz": TUNED_HZ + low - 2125,
-        "endHz": TUNED_HZ + high - 2125,
+        "startHz": TUNED_HZ + low,
+        "endHz": TUNED_HZ + high,
     }
+    # The frame's own coverage is the whole audio range, placed by the dial
+    # reference: an operator's other mark tone is in it.
+    assert grant["coverage"] == {"startHz": TUNED_HZ - 2125, "endHz": TUNED_HZ + 21875}
     frame = decode_scope_frame_v2(wire)
     assert frame.pixels is not None
-    peaks = _tone_peaks(frame.pixels, low, high, 2)
-    column_hz = (high - low) / len(frame.pixels)
+    columns = np.frombuffer(frame.pixels, dtype=np.uint8)
+    column_hz = (high - low) / len(columns)
+    # The whole-range frame holds about 26 bins across this view, so the hub
+    # max-hold resamples them to the requested columns: each tone is a run of
+    # columns at the ceiling, with a valley between the two.
+    runs: list[list[int]] = []
+    for index in np.flatnonzero(columns == columns.max()):
+        if runs and index - runs[-1][1] <= 1:
+            runs[-1][1] = int(index)
+        else:
+            runs.append([int(index), int(index)])
+    assert len(runs) == 2, runs
+    for (first, last), tone in zip(runs, (2125, 2295), strict=True):
+        centre = low + 2125 + (first + last + 1) / 2 * column_hz
+        assert abs(centre - tone) <= ((last - first) / 2 + 2) * column_hz
+
+
+@pytest.mark.parametrize("tones", [(1275, 1445), (1615, 1785)])
+async def test_rtty_keeps_another_mark_tone_in_the_whole_range(tones) -> None:
+    """MOR-5865: an operator's 1275 Hz mark is not the documented pair.
+
+    Nothing crops it away: the whole audio range is in the frame, and both
+    of their tones are where their audio frequencies are.
+    """
+    server = WebServer(
+        _RelayRadio(sample_rate=SAMPLE_RATE), WebConfig(radio_model="ic7300")
+    )
+    _seed_audio_facts(server, mode="RTTY", frequency=TUNED_HZ, width=250)
+    messages, wire = await _record(server, SUBSCRIBE, _tone_pcm(*tones))
+    grant = [message for message in messages if message["type"] == "granted"][-1]
+    # A span as wide as the coverage is the coverage itself.
+    assert grant["view"] == {"startHz": TUNED_HZ - 2125, "endHz": TUNED_HZ + 21875}
+    frame = decode_scope_frame_v2(wire)
+    assert frame.pixels is not None
+    peaks = _tone_peaks(frame.pixels, 0, 24000, 2)
+    column_hz = 24000 / len(frame.pixels)
+    assert all(
+        abs(peak - tone) <= 2 * column_hz
+        for peak, tone in zip(peaks, tones, strict=True)
+    ), peaks
+
+
+async def test_stereo_pcm_selects_main_before_the_fft() -> None:
+    """MOR-5865: the IC-7610 prefers stereo PCM and MAIN is the left channel.
+
+    Interleaved samples read as mono landed 2125/2295 Hz near 1062/1147 Hz.
+    The tones ride MAIN (left) with a silent SUB (right), through the
+    broadcaster's relay loop into the binary frame.
+    """
+    from rigplane.audio.lan_stream import AudioPacket
+    from rigplane.types import AudioCodec
+
+    server = WebServer(
+        _RelayRadio(codec=AudioCodec.PCM_2CH_16BIT, sample_rate=SAMPLE_RATE),
+        WebConfig(radio_model="ic7610"),
+    )
+    _seed_audio_facts(server, mode="RTTY", frequency=TUNED_HZ, width=250)
+    socket = _Socket()
+    handler = ScopeHandler(socket, server)
+    task = asyncio.create_task(handler.run())
+    try:
+        await await_until(lambda: handler in server._scope_handlers)
+        await socket.incoming.put(json.dumps(SUBSCRIBE))
+        await await_until(lambda: len(socket.text) == 1)
+        broadcaster = server._audio_broadcaster
+        assert broadcaster._channels == 2
+        with patch.object(fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))):
+            broadcaster._radio.audio_bus._on_opus_packet(
+                AudioPacket(ident=0x80, send_seq=1, data=_stereo_pcm((2125, 2295)))
+            )
+            await await_until(lambda: len(socket.binary) == 1)
+    finally:
+        await socket.incoming.put(None)
+        await task
+    frame = decode_scope_frame_v2(socket.binary[0])
+    assert frame.pixels is not None
+    peaks = _tone_peaks(frame.pixels, 0, 24000, 2)
+    column_hz = 24000 / len(frame.pixels)
     assert all(
         abs(peak - tone) <= 2 * column_hz
         for peak, tone in zip(peaks, (2125, 2295), strict=True)
-    )
+    ), peaks
 
 
 @pytest.mark.parametrize("mode", ["RTTY", "RTTY-R"])
@@ -391,6 +490,34 @@ async def test_the_fft_window_is_the_primary_receivers_whatever_is_active(
     assert facts.tuned_hz == TUNED_HZ
     assert facts.sideband == "upper"
     assert (facts.low_offset_hz, facts.high_offset_hz) == window
+
+
+async def test_sided_cw_without_a_reported_width_keeps_its_side_and_pitch() -> None:
+    """MOR-5865: `CW-L` with a known pitch and no filter width is still sided.
+
+    The frame is the whole audio range on the lower sideband, and a station
+    on the pitch sits at its audio frequency, not at a null mapping.
+    """
+    server = WebServer(
+        _RelayRadio(sample_rate=SAMPLE_RATE), WebConfig(radio_model="ic705")
+    )
+    _seed_audio_facts(server, mode="CW-L", frequency=TUNED_HZ, width=None)
+    _observe(server, FieldPath.global_("operator_controls", "cw_pitch"), 600)
+    facts = server._audio_scope_tap.facts()
+    assert facts.sideband == "lower"
+    assert (facts.low_offset_hz, facts.high_offset_hz) == (-24000, 0)
+    assert facts.carrier_offset_hz == 0
+    assert facts.follow_offset_hz is None
+    messages, wire = await _record(server, SUBSCRIBE, _tone_pcm(600))
+    grant = [message for message in messages if message["type"] == "granted"][-1]
+    assert grant["view"] == {"startHz": TUNED_HZ - 24000, "endHz": TUNED_HZ}
+    frame = decode_scope_frame_v2(wire)
+    assert frame.pixels is not None
+    columns = len(frame.pixels)
+    peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
+    span = frame.view_end_hz - frame.view_start_hz
+    audio_peak = -(frame.view_start_hz - TUNED_HZ + (peak + 0.5) * span / columns)
+    assert abs(audio_peak - 600) <= 2 * span / columns
 
 
 async def test_cw_tone_at_the_pitch_is_centred_in_the_follow_window() -> None:
