@@ -28,6 +28,7 @@ import AntennaInstrumentHostFixture from '../../semantic/__tests__/fixtures/Ante
 import RepeaterSurface from '../../semantic/RepeaterSurface.svelte';
 import ManagedTotControl from '../../components-v2/controls/ManagedTotControl.svelte';
 import TxMicProcessingControl from '../../components-v2/controls/TxMicProcessingControl.svelte';
+import TxInputDeviceControl from '../../components-v2/controls/TxInputDeviceControl.svelte';
 import PttFab from '../../components-v2/controls/PttFab.svelte';
 import TxPanel from '../../components-v2/panels/TxPanel.svelte';
 import RitXitPanel from '../../components-v2/panels/RitXitPanel.svelte';
@@ -164,6 +165,24 @@ function assertCapability(control: Element | null, capability: { readonly id: st
   expect(control, `harness case for ${capability.id}`).not.toBeNull();
   expect(control!.closest(markerSelector)?.getAttribute(CAPABILITY_ATTRIBUTE)).toBe(capability.id);
   seen.add(capability.id);
+}
+
+/**
+ * MOR-5701: the TX input device picker renders only where the browser offers
+ * a device list (jsdom has none). Returns the undo.
+ */
+function offerInputDevices(): () => void {
+  const device = (kind: string, deviceId: string, label: string) =>
+    ({ kind, deviceId, label, groupId: 'g1', toJSON: () => ({}) }) as MediaDeviceInfo;
+  Object.defineProperty(navigator, 'mediaDevices', {
+    value: {
+      enumerateDevices: async () => [device('audioinput', 'laptop', 'Laptop Microphone')],
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    configurable: true,
+  });
+  return () => { delete (navigator as { mediaDevices?: unknown }).mediaDevices; };
 }
 
 function assertIdentifiers() {
@@ -535,6 +554,51 @@ describe('timeout, microphone path and emergency power-off', () => {
     const choices = target.querySelectorAll('[data-testid="tx-mic-processing"] input');
     expect(choices).toHaveLength(2);
     for (const choice of choices) assertCapability(choice, TRANSMIT_CAPABILITIES.txMicPath);
+  });
+
+  // MOR-5701: the TX input device picker is the same operation ("which
+  // microphone the next capture opens") and sits in the same three hosts.
+  it('marks the TX input device picker at the shared definition', () => {
+    const undo = offerInputDevices();
+    try {
+      component = mount(TxInputDeviceControl, { target });
+      flushSync();
+      assertCapability(
+        target.querySelector('[data-testid="tx-input-device-select"]'), TRANSMIT_CAPABILITIES.txMicPath,
+      );
+      assertIdentifiers();
+    } finally {
+      undo();
+    }
+  });
+
+  it.each(['desktop', 'phone', 'nested'] as const)('hosts the TX input device picker in its %s host', async (host) => {
+    const undo = offerInputDevices();
+    try {
+      if (host === 'nested') {
+        component = mount(TxPanel, { target });
+        flushSync();
+        target.querySelector<HTMLButtonElement>('.tx-button-grid > button:last-child')!.click();
+      } else {
+        await render(host === 'phone' ? 'mobile' : 'desktop-v2');
+        if (host === 'phone') {
+          target.querySelector<HTMLButtonElement>('[aria-controls="m-chip-panel-tx"]')!.click();
+          flushSync();
+          target.querySelector<HTMLButtonElement>('.m-tx-settings-btn')!.click();
+        } else {
+          target.querySelector<HTMLButtonElement>('.settings-btn')!.click();
+        }
+      }
+      flushSync();
+      assertCapability(
+        target.querySelector('[data-testid="tx-input-device-select"]'), TRANSMIT_CAPABILITIES.txMicPath,
+      );
+      // Right after the processing switch, never somewhere else in the dialog.
+      const processing = target.querySelector('[data-testid="tx-mic-processing"]')!;
+      expect(processing.nextElementSibling?.querySelector('[data-testid="tx-input-device-select"]')).not.toBeNull();
+    } finally {
+      undo();
+    }
   });
 
   it.each(['status', 'phone'] as const)('marks timeout Save from the %s entry point', async (host) => {

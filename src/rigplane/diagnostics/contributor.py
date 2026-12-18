@@ -25,6 +25,28 @@ class TxInputFacts(TypedDict):
     context_state: str | None
 
 
+class TxStreamFacts(TypedDict):
+    """How the last transmission went on the station (MOR-5849).
+
+    The producer is ``rigplane.web.handlers.audio`` (the audio channel's
+    TX-end accounting) and these are the support-report names. The first
+    four count the browser's frames as they reached the handler;
+    ``seq_gaps`` is the number of frames missing from the 16-bit sequence
+    the browser stamps on each frame, and ``seq_reordered_or_duplicate``
+    the frames that arrived behind the highest sequence seen (a late frame
+    or a repeat). The last two are the underruns of the station's TX
+    output ring during the transmission; ``None`` when the radio's TX path
+    reports none (no output ring, or TX was never measurable).
+    """
+
+    frames_received: int
+    frames_pushed: int
+    seq_gaps: int
+    seq_reordered_or_duplicate: int
+    output_underruns: int | None
+    output_underrun_audio_ms: float | None
+
+
 @runtime_checkable
 class DiagnosticContributor(Protocol):
     """A pluggable source of diagnostic data.
@@ -70,3 +92,7 @@ class BundleContext:
     # (MOR-5829), retained by the web server's audio broadcaster. None for
     # the CLI and any embedder without a browser TX client.
     browser_tx_input: TxInputFacts | None = None
+    # How the last transmission went (MOR-5849): client sequence gaps and
+    # the station's TX output underruns, retained by the same broadcaster.
+    # None when no browser transmission ended in this process.
+    last_tx_stream: TxStreamFacts | None = None

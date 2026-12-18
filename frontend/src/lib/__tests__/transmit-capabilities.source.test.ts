@@ -21,6 +21,7 @@ const knownHosts = new Set([
   "../../AppGlobalHost.svelte",
   "../../components-v2/controls/ManagedTotControl.svelte",
   "../../components-v2/controls/PttFab.svelte",
+  "../../components-v2/controls/TxInputDeviceControl.svelte",
   "../../components-v2/controls/TxMicProcessingControl.svelte",
   "../../components-v2/dialogs/ConfirmDialog.svelte",
   "../../components-v2/layout/MobileRadioLayout.svelte",

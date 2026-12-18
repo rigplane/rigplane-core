@@ -10,6 +10,7 @@ import {
   buildTxHeader, TX_BITRATE, SAMPLE_RATE, TX_PCM_SAMPLE_RATES, CHANNELS, CODEC_PCM16,
 } from './constants';
 import { getTxMicProcessing } from '../stores/tx-mic-processing.svelte';
+import { getTxInputDevice } from '../stores/tx-input-device.svelte';
 
 export type TxSendFn = (data: ArrayBuffer) => void;
 type LegacyGetUserMedia = (
@@ -29,11 +30,13 @@ export type TxCodec = 'opus' | 'pcm16';
 /**
  * Stable classification of a TX microphone capture failure (MOR-4602).
  * Codes drive the operator toast; the English `reason` is display-only and
- * is never matched on.
+ * is never matched on. `device-substituted` (MOR-5701) is a stream the
+ * browser opened on another microphone than the chosen one.
  */
 export type TxCaptureFailureCode =
   | 'cancelled' | 'permission' | 'insecure-context' | 'unsupported'
-  | 'capture' | 'device-missing' | 'device-lost' | 'encoder' | 'sample-rate';
+  | 'capture' | 'device-missing' | 'device-substituted' | 'device-lost' | 'encoder'
+  | 'sample-rate';
 
 export interface TxCaptureFailure {
   /** Machine-readable classification; maps to the toast reason code. */
@@ -71,6 +74,64 @@ const CAPTURE_ERROR_NAMES = new Set([
   'NotAllowedError', 'NotFoundError', 'NotReadableError', 'OverconstrainedError',
   'AbortError', 'SecurityError', 'InvalidStateError', 'TypeError',
 ]);
+
+/**
+ * Refusals that mean the device an `exact` id named is not there (MOR-5701).
+ * Chrome answers `OverconstrainedError`, Firefox `NotFoundError`. A refused
+ * permission or a busy device is something else and is reported as before.
+ */
+const SAVED_DEVICE_NOT_FOUND = new Set(['OverconstrainedError', 'NotFoundError']);
+
+/** Said to the console when a stream is refused for coming from another microphone (MOR-5701). */
+const SUBSTITUTED_DEVICE_LOG =
+  '[TxMic] the browser opened another microphone than the TX input device chosen; capture not started';
+
+/**
+ * The device a stream's audio track says it captures (MOR-5701); null when
+ * the engine reports none, so there is nothing to compare.
+ */
+function reportedDeviceId(stream: MediaStream): string | null {
+  const track = stream.getAudioTracks()[0];
+  if (!track) return null;
+  try {
+    const deviceId = track.getSettings?.().deviceId;
+    return typeof deviceId === 'string' && deviceId !== '' ? deviceId : null;
+  } catch {
+    return null;
+  }
+}
+
+/** DOMException name of a getUserMedia refusal; `unknown` when it names none. */
+function refusalCategory(error: unknown): string {
+  const name = typeof error === 'object' && error !== null && 'name' in error ? error.name : undefined;
+  return typeof name === 'string' && CAPTURE_ERROR_NAMES.has(name) ? name : 'unknown';
+}
+
+/**
+ * What the capture asks of the microphone. `processing` is the operator's
+ * TX mic processing mode (MOR-4596). `inputDeviceId` is the saved TX input
+ * device (MOR-5701): `ideal` would let the browser hand over another
+ * microphone without a word, so only `exact` makes a missing device a
+ * refusal the capture can answer.
+ */
+function captureConstraints(processing: boolean, inputDeviceId?: string): MediaTrackConstraints {
+  // The default is raw (MOR-4312): the browser's voice-call processing is
+  // wrong for a radio transmitter — noise suppression gates and darkens
+  // speech, automatic gain control pumps and distorts it, and on Android
+  // echo cancellation also moves the capture to the band-limited call
+  // route; the radio's own speech processing shapes the audio. Echo
+  // cancellation has nothing to cancel: the receive audio is silent while
+  // the radio transmits. Operators who need the processing choose
+  // `browser`, which turns all three on.
+  return {
+    channelCount: CHANNELS,
+    sampleRate: SAMPLE_RATE,
+    echoCancellation: processing,
+    noiseSuppression: processing,
+    autoGainControl: processing,
+    ...(inputDeviceId === undefined ? {} : { deviceId: { exact: inputDeviceId } }),
+  };
+}
 
 /** Outcome of adopting a server-advertised TX codec. */
 export interface TxCodecSwitch {
@@ -125,6 +186,8 @@ export class TxMic {
    * `context_state` is the state of each AudioContext of the capture graph
    * — the PCM16 capture context, then the Opus conversion context — as read
    * at that moment; `none` when the raw track feeds the encoder directly.
+   * With a saved TX input device (MOR-5701) this is that device; after the
+   * fallback that follows a missing one, the default microphone.
    */
   get inputFacts(): TxInputFacts | null {
     const track = this.stream?.getAudioTracks()[0];
@@ -157,7 +220,17 @@ export class TxMic {
   // the bench radios that negotiate 48 kHz — keep today's behaviour.
   private pcm16Rate = SAMPLE_RATE;
 
-  constructor(sendFn: TxSendFn, private readonly onCaptureDied?: (failure: TxCaptureFailure) => void) {
+  /**
+   * `onCaptureDied` receives a failure that ends a running capture.
+   * `onInputDeviceFallback` runs when a capture opens on the default
+   * microphone because the saved TX input device was not there (MOR-5701):
+   * the transmission works, and the operator still gets to know.
+   */
+  constructor(
+    sendFn: TxSendFn,
+    private readonly onCaptureDied?: (failure: TxCaptureFailure) => void,
+    private readonly onInputDeviceFallback?: () => void,
+  ) {
     this.sendFn = sendFn;
   }
 
@@ -179,6 +252,18 @@ export class TxMic {
   private failStart(code: TxCaptureFailureCode, category: string, reason: string): TxCaptureFailure {
     const failure = this.makeFailure(code, category, reason);
     this._lastCaptureFailure = failure;
+    return failure;
+  }
+
+  /** Classify a refused getUserMedia (MOR-4602), record it and return it; the caller tears down. */
+  private failOpen(category: string): TxCaptureFailure {
+    const failure = category === 'NotAllowedError'
+      ? this.makeFailure('permission', category, 'permission denied')
+      : category === 'NotFoundError'
+        ? this.makeFailure('device-missing', category, 'no microphone found')
+        : this.makeFailure('capture', category, `capture failed (${category})`);
+    this._lastCaptureFailure = failure;
+    console.warn(`[TxMic] getUserMedia rejected: ${category}`);
     return failure;
   }
 
@@ -295,25 +380,15 @@ export class TxMic {
 
     const generation = ++this.captureGeneration;
     const processing = getTxMicProcessing() === 'browser';
+    const constraints = captureConstraints(processing);
+    // MOR-5701: the TX input device the operator chose, if any. Without a
+    // choice this is exactly the call made before the picker existed.
+    const chosen = getTxInputDevice();
     let stream: MediaStream;
+    let onDefaultDevice = false;
     try {
       stream = await getUserMedia({
-        audio: {
-          channelCount: CHANNELS,
-          sampleRate: SAMPLE_RATE,
-          // The operator's TX mic processing mode (MOR-4596). The default is
-          // raw (MOR-4312): the browser's voice-call processing is wrong for
-          // a radio transmitter — noise suppression gates and darkens
-          // speech, automatic gain control pumps and distorts it, and on
-          // Android echo cancellation also moves the capture to the
-          // band-limited call route; the radio's own speech processing
-          // shapes the audio. Echo cancellation has nothing to cancel: the
-          // receive audio is silent while the radio transmits. Operators who
-          // need the processing choose `browser`, which turns all three on.
-          echoCancellation: processing,
-          noiseSuppression: processing,
-          autoGainControl: processing,
-        },
+        audio: chosen === null ? constraints : captureConstraints(processing, chosen.deviceId),
       });
     } catch (error: unknown) {
       if (generation !== this.captureGeneration) {
@@ -321,23 +396,48 @@ export class TxMic {
         // a genuine refusal (MOR-3753): no category, no failure reason.
         return this.makeFailure('cancelled', 'cancelled', 'capture start cancelled');
       }
-      const name = typeof error === 'object' && error !== null && 'name' in error
-        ? error.name : undefined;
-      const category = typeof name === 'string' && CAPTURE_ERROR_NAMES.has(name)
-        ? name : 'unknown';
-      const failure = category === 'NotAllowedError'
-        ? this.makeFailure('permission', category, 'permission denied')
-        : category === 'NotFoundError'
-          ? this.makeFailure('device-missing', category, 'no microphone found')
-          : this.makeFailure('capture', category, `capture failed (${category})`);
-      this._lastCaptureFailure = failure;
-      console.warn(`[TxMic] getUserMedia rejected: ${category}`);
-      return failure;
+      const category = refusalCategory(error);
+      if (chosen === null || !SAVED_DEVICE_NOT_FOUND.has(category)) {
+        return this.failOpen(category);
+      }
+      // MOR-5701: the saved device is not there — unplugged, or the browser
+      // issued new ids after the microphone permission was granted afresh.
+      // The default microphone carries the transmission and the operator is
+      // told; the choice is kept for when the device is back.
+      console.warn(`[TxMic] saved TX input device not found (${category}); opening the default device`);
+      onDefaultDevice = true;
+      try {
+        stream = await getUserMedia({ audio: constraints });
+      } catch (fallbackError: unknown) {
+        if (generation !== this.captureGeneration) {
+          return this.makeFailure('cancelled', 'cancelled', 'capture start cancelled');
+        }
+        return this.failOpen(refusalCategory(fallbackError));
+      }
     }
 
     if (generation !== this.captureGeneration) {
       stream.getTracks().forEach(track => track.stop());
       return this.makeFailure('cancelled', 'cancelled', 'capture start cancelled');
+    }
+    // MOR-5701: `exact` asks for that device or a refusal, and Safari 26.3
+    // with a USB interface answers with the built-in microphone instead. A
+    // stream that is not the chosen device is closed here, before anything
+    // is adopted or TX is admitted: the operator chose what goes out, and is
+    // told rather than handed a substitution. The category names the
+    // constraint the browser violated — the refusal it owed — which is also
+    // what the server's capture diagnostics keep. An engine that reports no
+    // device id cannot be checked and opens as before. Only the stream opened
+    // for the chosen device is compared: the default microphone that stands in
+    // for a missing one was not asked for by id.
+    const openedId = chosen === null || onDefaultDevice ? null : reportedDeviceId(stream);
+    if (chosen !== null && openedId !== null && openedId !== chosen.deviceId) {
+      stream.getTracks().forEach(track => track.stop());
+      console.warn(SUBSTITUTED_DEVICE_LOG);
+      return this.failStart(
+        'device-substituted', 'OverconstrainedError',
+        'the browser opened another microphone than the TX input device chosen',
+      );
     }
     this.stream = stream;
     this._active = true;
@@ -354,6 +454,7 @@ export class TxMic {
       this.onCaptureDied?.(failure);
       return failure;
     }
+    if (onDefaultDevice) this.onInputDeviceFallback?.();
     this.seq = 0;
     this.pcmPending = [];
 
