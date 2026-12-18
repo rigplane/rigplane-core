@@ -2,7 +2,20 @@
 
 Tracked, reviewed screenshots compared by `npm run test:e2e:visual` (`playwright.visual.config.ts`, whose `testDir` runs every `*.spec.ts` under `tests/e2e/visual/`): `visual-baselines.spec.ts` for a representative slice of the MOR-1070/1085 fixture matrix, `gallery-baselines.spec.ts` (MOR-2219) for the `gallery-*` rows below, which preserve individual instrument looks rendered on the `?demo=control-buttons` page, and `spectrum-baselines.spec.ts` for the `spectrum-panel--managed-frame` row. Distinct from `frontend/fixtures-baselines/` (gitignored capture OUTPUT from `capture.mjs`/`capture-ptt.mjs`) — this directory is the APPROVED, committed comparison target.
 
-## Linux re-pin provenance — 2026-11-20 MOR-4386 panorama zoom overlay (current)
+## Linux re-pin provenance — 2026-12-17 MOR-5848 AUTO waterfall floor (current)
+
+Intentional re-pin of the spectrum witness for MOR-5848 (core#5349): the
+waterfall floor is drawn with the AUTO noise floor by default, so the
+`spectrum-panel--managed-frame` capture shows a darker floor.
+
+`spectrum-panel--managed-frame.png` and `manifest.json` come from the Linux
+regeneration run 50201451220 (`visual.yml` with `regenerate=true`) on branch
+`codex/MOR-5848-auto-floor` at `6c541340d38f94cd4867620d15a352dc2e2a9704`. That
+run re-pins every capture (`--update-snapshots=all`); only this PNG and the
+manifest were copied, and the other captures' same-tree antialiasing noise was
+left out. No other approved PNG was regenerated.
+
+## Linux re-pin provenance — 2026-11-20 MOR-4386 panorama zoom overlay (superseded)
 
 Intentional re-pin of the spectrum witness for MOR-4386 (#4677). The new
 zoom cluster ([-] [+] over [S] [B], bottom-right of the spectrum area)

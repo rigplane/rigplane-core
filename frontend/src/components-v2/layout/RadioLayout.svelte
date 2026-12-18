@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { useSurfacePlan } from '../../presentation/workspace/resolution';
   import { CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { onDestroy, onMount, tick, untrack, type Snippet } from 'svelte';
   import '../theme/index';
@@ -287,11 +286,6 @@
   let scopeControlsInRegionContent = $derived(
     (skinId === 'sdr-test' || skinId === 'desktop-v2') && declared.has('scopeControls') && hasSpectrum() && getScopeSource() === 'hardware',
   );
-  const surfacePlan = useSurfacePlan();
-  let scopeControlsVisible = $derived.by(() => {
-    const plan = surfacePlan();
-    return plan === null || [...plan.values()].some(surfaces => surfaces.includes('scopeControls'));
-  });
 
   /** MOR-2545 PR2 (review fix) — the status indicator is handed to the
    *  toolbar only when SpectrumPanel will actually mount SpectrumToolbar,
@@ -833,7 +827,7 @@
              standalone above the panorama. -->
         {#if !toolbarHostsScopeStatus}{@render instruments.scopeDisplay()}{/if}
         {@render scopeRegion(
-          scopeControlsInRegionContent && scopeControlsVisible ? instruments.scopeControls : undefined,
+          scopeControlsInRegionContent ? instruments.scopeControls : undefined,
           instruments.scopeControlsHasAutoFloor === true,
           instruments.managedScope,
           toolbarHostsScopeStatus ? instruments.scopeDisplay : undefined,
