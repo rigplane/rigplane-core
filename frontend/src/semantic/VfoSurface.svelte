@@ -60,9 +60,11 @@
   } from './vfo-operation-projection';
   import type { ReceiverInstrumentHandles } from './ReceiverInstrumentHost.svelte';
   import { splitFrequencyToDigits, groupDigitsForDisplay } from '../primitives/frequency/frequency-tuning';
+  import MemoryTag from '../primitives/memory-tag/MemoryTag.svelte';
   import { renderSlot } from './design-language-renderers';
   import { observationValue, readingText, readingValue } from '../primitives/reading-text';
   import type { MeterContinuitySession } from '../primitives/meters/meter-ballistics.svelte';
+  import { slotMemoryTag } from './radio-display-model';
   import type {
     BooleanFact, DisplayObservation, DspField, TxAuxField,
     RadioViewModel, ReceiverIndicatorViewModel, VfoViewModel,
@@ -694,12 +696,12 @@
         state: reading.status,
       };
     }
-    // MOR-5759: the memory channel is a radio-wide fact; only MAIN's active
-    // slot panel draws it — the sub receiver and the inactive slot of an A/B
-    // pair show nothing.
-    const memoryTag = receiver === 'MAIN' && vfo?.isActiveSlot ? viewModel.memoryTag : undefined;
+    // MOR-5759: the memory channel is a radio-wide fact behind the one show
+    // rule (`slotMemoryTag`) — the sub receiver and the inactive slot of an
+    // A/B pair show nothing.
+    const memoryTag = slotMemoryTag(viewModel, receiver, vfo);
     if (memoryTag) {
-      sections.tray.mem = { key: 'mem', text: memoryTag.text, lit: true, state: 'known' };
+      sections.tray.mem = { key: 'mem', lit: true, state: 'known', memoryTag };
     }
     if (indicator?.bandwidthHz.availability.structural) {
       // MOR-4711: the receiver's `filterWidth` leaf describes its ACTIVE
@@ -867,6 +869,7 @@
       {@const displayHz = observationValue(vfo.display?.frequencyHz, vfo.frequencyHz)}
       {@const displayMode = observationValue(vfo.display?.mode, vfo.mode)}
       {@const displayFilter = observationValue(vfo.display?.filter, vfo.filter)}
+      {@const memoryTag = slotMemoryTag(viewModel, vfo.receiver, vfo)}
       {#snippet hostedFrequency()}
         {#if vfo.receiver === 'MAIN'}
           {@render receiverInstruments!.mainFrequency({ compact: appearance === 'semantic', vfoFreqHook: false })}
@@ -962,10 +965,12 @@
           {/if}
         </span>
         <span class="vfo-mode" class:vfo-mode-unlit={displayMode === null}>{displayMode ?? ''}{displayFilter ? ` / ${displayFilter}` : ''}</span>
-        {#if vfo.receiver === 'MAIN' && vfo.isActiveSlot && viewModel.memoryTag}
-          <!-- MOR-5759: the same tag the Standard panel tray draws. On the
-               SDR and semantic tiles only MAIN's selected slot carries it. -->
-          <span class="vfo-badge vfo-badge-memory" data-memory-tag title={viewModel.memoryTag.text}>{viewModel.memoryTag.text}</span>
+        {#if memoryTag}
+          <!-- MOR-5759: the same tag the Standard panel tray draws, through the
+               one show rule. On the SDR and semantic tiles only MAIN's
+               selected slot carries it; the shared `MemoryTag` picks the form
+               that fits the tile. -->
+          <span class="vfo-badge vfo-badge-memory"><MemoryTag tag={memoryTag} /></span>
         {/if}
         {#if vfo.isTxTarget}
           <span class="vfo-badge" data-vfo-tx-badge>{t('core.vfo.txTarget.label')}</span>
@@ -1302,8 +1307,10 @@
   [data-vfo-appearance='semantic'] .vfo-tile { position: relative; }
   .vfo-badge { padding: 1px 4px; border-radius: 3px; font-size: 10px; color: var(--v2-accent-red, #ff2020); border: 1px solid var(--v2-accent-red, #ff2020); }
 
-  /* MOR-5759: the memory tag is a quiet label, not the red TX mark. */
-  .vfo-badge-memory { color: var(--v2-text-secondary, rgba(255, 255, 255, 0.8)); border-color: var(--v2-border-panel, rgba(255, 255, 255, 0.12)); white-space: nowrap; }
+  /* MOR-5759: the memory tag is a quiet label, not the red TX mark. MOR-5853:
+     it is the item of the tile that gives way — the digits and the mode never
+     are — and the shared `MemoryTag` inside draws the form that fits. */
+  .vfo-badge-memory { color: var(--v2-text-secondary, rgba(255, 255, 255, 0.8)); border-color: var(--v2-border-panel, rgba(255, 255, 255, 0.12)); min-width: 0; }
   .vfo-select { border: 1px solid var(--v2-border-panel, rgba(255, 255, 255, 0.12)); border-radius: 4px; background: transparent; color: inherit; cursor: pointer; padding: 3px 6px; }
   .vfo-select:disabled { color: var(--v2-text-disabled, rgba(255, 255, 255, 0.3)); cursor: not-allowed; }
   .vfo-identity-selectors { display: flex; gap: 6px; flex-wrap: wrap; }

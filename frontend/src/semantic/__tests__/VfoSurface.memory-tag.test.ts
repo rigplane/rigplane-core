@@ -38,8 +38,20 @@ function mountFace(
   return target;
 }
 
-const tags = (root: HTMLElement) => Array.from(root.querySelectorAll('[data-tray-tab="mem"]'));
-const tileTags = (root: HTMLElement) => Array.from(root.querySelectorAll('[data-vfo-tile] [data-memory-tag]'));
+// The label each face draws is the shared unit's own (`[data-memory-tag]`,
+// MOR-5853) — present only where a tag is drawn.
+const unit = (root: HTMLElement, scope: string) =>
+  Array.from(root.querySelectorAll(`${scope} [data-memory-tag]`));
+const tags = (root: HTMLElement) => unit(root, '[data-tray-tab="mem"]');
+const tileTags = (root: HTMLElement) => unit(root, '[data-vfo-tile]');
+
+/** What proves the label is the shared unit, not a face's own text: the unit
+ *  names the form it chose, and carries the full text as its title. */
+const drawnByTheUnit = (tag: Element, text: string) => {
+  expect(tag.textContent?.trim()).toBe(text);
+  expect(tag.getAttribute('data-memory-tag-form')).toBe('full');
+  expect(tag.getAttribute('title')).toBe(text);
+};
 
 afterEach(() => {
   components.forEach((component) => unmount(component));
@@ -68,10 +80,10 @@ describe('the radio view model carries the memory tag (MOR-5759)', () => {
 });
 
 describe('the Standard VFO block draws the memory tag (MOR-5759)', () => {
-  it('single receiver: the tag sits in the main block tray', () => {
+  it('single receiver: the tag sits in the main block tray, drawn by the shared unit', () => {
     const root = mountFace(validateRadioViewModel({ ...topologyFixtures['1/single'], memoryTag: TAG }));
     expect(tags(root)).toHaveLength(1);
-    expect(tags(root)[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    drawnByTheUnit(tags(root)[0], 'MEM 25 · Cape Coral');
   });
 
   it('shows only the number when the radio sent no name', () => {
@@ -121,7 +133,7 @@ describe('the SDR and semantic VFO tiles draw the memory tag (MOR-5759)', () => 
     expect(root.querySelector(`[data-vfo-appearance="${appearance}"]`)).not.toBeNull();
     expect(root.querySelectorAll('[data-vfo-tile][data-vfo-receiver="SUB"]')).toHaveLength(1);
     expect(tileTags(root)).toHaveLength(1);
-    expect(tileTags(root)[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    drawnByTheUnit(tileTags(root)[0], 'MEM 25 · Cape Coral');
     expect(tileTags(root)[0].closest('[data-vfo-tile][data-vfo-receiver="MAIN"]')).not.toBeNull();
     expect(root.querySelector('[data-vfo-tile][data-vfo-receiver="SUB"] [data-memory-tag]')).toBeNull();
   });
