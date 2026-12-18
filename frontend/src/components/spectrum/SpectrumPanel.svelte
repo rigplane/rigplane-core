@@ -312,7 +312,7 @@
     });
   });
   let colorScheme = $state<ColorSchemeName>('classic');
-  let spectrumPush: ((data: Uint8Array, token?: TraceToken | null) => void) | null = null;
+  let spectrumPush: ((data: Uint8Array, token?: TraceToken | null, sentAtMs?: number) => void) | null = null;
   let waterfallPush: ((data: Uint8Array, options?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity) => void) | null = null;
   let waterfallClear: ((options?: { repaint?: boolean }) => void) | null = null;
   let spectrumSnapshot: (() => PanoramaLayer | null) | null = null;
@@ -1358,7 +1358,8 @@
     tuneHz,
     passbandHz: tuneVisible ? passbandHz : 0,
     passbandShiftHz,
-    refLevel,
+    adaptiveLevels,
+    refLevel: adaptiveLevels ? waterfallRefLevel : refLevel,
     mode: rxMode,
     scopeMode: proportionalIndicator ? 1 : scopeMode,
   });
@@ -1925,7 +1926,6 @@
         samplePlaneLive = true;
         // MOR-5509 S1: the frame's own level scale reaches both renderer option sets above.
         if (frame.levels !== undefined && frameLevelMax !== frame.levels.levelMax) frameLevelMax = frame.levels.levelMax;
-        spectrumPush?.(pixels, token);
         // MOR-3158: a TX-frozen SDR source adds no waterfall row — the
         // panorama holds its last pre-transmit image under the TX marker;
         // only the paint is withheld.
@@ -1935,6 +1935,7 @@
         const identity: WaterfallFrameIdentity = {
           slot: slotKey, seq: frame.seq, epoch: frame.epoch, sentAtMs: frame.sentAtMs ?? Date.now(),
         };
+        spectrumPush?.(pixels, token, identity.sentAtMs);
         if (!sdrTxFrozen) waterfallPush?.(pixels, waterfallOptions, token, identity);
         else trace?.record('waterfall_suppressed', token, 0, true);
         if (traceStart) trace?.record('fanout', token, performance.now() - traceStart);
@@ -2073,7 +2074,7 @@
   >
   <div class="spectrum-with-scales">
     <div class="db-scale">
-      {#each audioFft ? [] : DB_TICKS as tick}
+      {#each audioFft || adaptiveLevels ? [] : DB_TICKS as tick}
         <div class="tick" style="top: {tick.position}%">{tick.label}</div>
       {/each}
     </div>
@@ -2128,7 +2129,7 @@
         const frame = geometry && scopeDemandOn && samplePlaneLive && (scopeWaiting || geometry.freshness === 'fresh')
           ? runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware')
             .latest(scopeSlotKey(geometry.sourceId, geometry.receiver)) : null;
-        if (frame?.pixels) fn(frame.pixels);
+        if (frame?.pixels) fn(frame.pixels, null, frame.sentAtMs ?? Date.now());
       }} onRegisterSnapshot={(fn) => { spectrumSnapshot = fn; }} {colorScheme} {waterfallOptions} />
       {/key}
       {/if}
