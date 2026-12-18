@@ -6,7 +6,7 @@
   import { runtime } from '$lib/runtime/frontend-runtime';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
   import type { ScopeStream } from '$lib/runtime/scope-stream';
-  import type { ScopeGeometry } from '$lib/runtime/scope-frame';
+  import type { ScopeAudioProjection, ScopeFrame, ScopeGeometry } from '$lib/runtime/scope-frame';
   export type LcdAfFftInputState = 'live' | 'missing' | 'stale' | 'unknown' | 'unsupported';
 
   interface Props {
@@ -27,12 +27,27 @@
   });
   let trace = $state<SVGPathElement>();
   let pixels: Uint8Array | null = null;
+  // MOR-5865: the projection belongs to the frame in hand. It is bound once
+  // per frame — as the frame arrives, or as a frame the stream already holds
+  // is adopted — and never recomputed from a later control-state change: a
+  // retune moves the server's follow view, and the retained bins keep the
+  // labels they were received with until the next frame lands with its own.
+  let projection: ScopeAudioProjection | null = null;
+  let boundFrame: ScopeFrame | null = null;
+
+  function adopt(frame: ScopeFrame | null): void {
+    if (frame === boundFrame) return;
+    boundFrame = frame;
+    pixels = frame?.pixels ?? null;
+    // The stream publishes a frame's geometry before its pixels, so the
+    // geometry in hand is this frame's own view.
+    projection = frame !== null && frame.pixels !== null
+      ? audioScopeProjection(geometry, runtime.state, runtime.caps) : null;
+  }
 
   const EMPTY_BINS = new Uint8Array(64);
   function paint() {
     if (!svg || !trace) return;
-    const state = runtime.state;
-    const projection = audioScopeProjection(geometry, state, runtime.caps);
     const viewSpan = geometry ? geometry.view.endHz - geometry.view.startHz : 0;
     const coverageEnd = projection && geometry && viewSpan > 0
       ? Math.max((geometry.coverage.startHz - geometry.view.startHz) / viewSpan - projection.zero,
@@ -65,21 +80,25 @@
   }
   $effect(() => {
     const stream = scopeStream;
-    pixels = null;
     geometry = null;
+    boundFrame = null;
+    projection = null;
+    adopt(null);
     if (!stream) { paint(); return; }
     const stopGeometry = stream.geometry.subscribe(value => { geometry = value; });
     const stopFrames = stream.subscribe((frame, slot) => {
       if (slot !== stream.selectedSlot) return;
-      pixels = frame.pixels;
+      adopt(frame);
       paint();
     });
-    return () => { stopFrames(); stopGeometry(); pixels = null; };
+    return () => { stopFrames(); stopGeometry(); };
   });
   $effect(() => {
-    void geometry; void receiver; void inputState; void receiverActivity; void runtime.state;
+    void geometry; void receiver; void inputState; void receiverActivity;
+    // A frame the stream already holds is adopted here with its projection;
+    // the same frame adopted again keeps the projection it was bound with.
     const slot = scopeStream?.selectedSlot;
-    pixels = slot ? scopeStream?.latest(slot)?.pixels ?? null : null;
+    adopt(slot ? scopeStream?.latest(slot) ?? null : null);
     paint();
   });
 </script>

@@ -426,7 +426,9 @@
   });
   // RF geometry stays wire-owned. AF axes use observed carrier/polarity;
   // the legacy symmetric fallback is presentation-only.
-  let audioProjection = $derived(audioFft ? audioScopeProjection(displayGeometry, runtime.state, runtime.caps) : null);
+  // MOR-5865: taken when an audio frame arrives (`acceptFrame`), and kept
+  // with it — see `audioScopeProjection`.
+  let audioProjection = $state.raw<import('$lib/runtime/scope-frame').ScopeAudioProjection | null>(null);
   let audioSampleWindow = $derived(audioProjection ? { start: audioProjection.zero,
     end: audioProjection.zero + audioProjection.perHz * audioProjection.spanHz } : undefined);
   let startFreq = $derived(audioFft ? 0 : displayGeometry?.view.startHz ?? 0);
@@ -1904,6 +1906,10 @@
       const acceptFrame = (frame: ScopeFrame, slotKey: string) => {
         const geometry = frameGeometry;
         if (geometry === null) return;
+        // MOR-5865: the audio projection belongs to the frame in hand — the
+        // facts as they were when its bins arrived, never the latest control
+        // state, so a retune does not relabel a retained bin.
+        if (audioFft) audioProjection = audioScopeProjection(geometry, runtime.state, runtime.caps);
         // Follow the qualified display slot (the geometry's own slot).
         if (slotKey !== scopeSlotKey(geometry.sourceId, geometry.receiver)) return;
         // MOR-4532: a frame after a settled grant is the settled geometry

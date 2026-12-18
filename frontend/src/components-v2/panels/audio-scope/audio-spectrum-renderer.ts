@@ -313,7 +313,9 @@ export function renderAudioSpectrum(
   // (`audioScopeWindow`) at its own audio edges — never moved by an IF shift
   // or PBT the server's crop did not apply — and without one no trapezoid is
   // drawn: the frame is already the window, so the whole canvas is trace.
-  const drawOutline = showFilterOverlay && (!axis || state.passband != null);
+  // It is the framed receiver's (MAIN's) own fact: it is drawn whether or
+  // not the ACTIVE receiver reports a width (SUB selected with none).
+  const drawOutline = axis && state.passband != null ? true : showFilterOverlay && !axis;
   if (axis && state.passband) {
     const left = axis.xOf(state.passband.lowHz);
     const right = axis.xOf(state.passband.highHz);

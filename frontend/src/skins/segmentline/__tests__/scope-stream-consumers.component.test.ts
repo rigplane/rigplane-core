@@ -40,8 +40,11 @@ function source(kind: 'radio' | 'audio_fft') {
   let receive = (_buffer: ArrayBuffer) => {};
   const stream = new ScopeStream({ subscribe(sink) { receive = sink; return () => {}; }, close() {} },
     { source: kind, sourceId: kind, epoch: 1 }, 'borrowed');
-  return { stream, frame(receiver = 0, pixels = [0, 128, 255], outOfRange = false) {
-    const bytes = scopeWire({ source: kind, sourceId: kind, receiver: kind === 'audio_fft' ? null : receiver, viewStartHz: 14_200_000, viewEndHz: kind === 'audio_fft' ? 14_202_400 : 14_300_000, outOfRange, pixels: pixels.length > 0 ? Uint8Array.from(pixels) : null });
+  return { stream, frame(receiver = 0, pixels = [0, 128, 255], outOfRange = false,
+    next: { view?: { startHz: number; endHz: number }; seq?: number } = {}) {
+    const bytes = scopeWire({ source: kind, sourceId: kind, receiver: kind === 'audio_fft' ? null : receiver,
+      viewStartHz: next.view?.startHz ?? 14_200_000, viewEndHz: next.view?.endHz ?? (kind === 'audio_fft' ? 14_202_400 : 14_300_000),
+      seq: next.seq ?? 0, outOfRange, pixels: pixels.length > 0 ? Uint8Array.from(pixels) : null });
     receive(bytes); flushSync();
   } };
 }
@@ -145,7 +148,12 @@ describe('LCD leaves consume ScopeStream directly', () => {
       flushSync(); wire.frame();
       expect(target.querySelector('[data-fft-mode]')?.getAttribute('data-fft-mode')).toBe('live');
       expect(target.querySelector('.fft-trace')?.getAttribute('d')).toBe('M0.00,92.00 L250.00,50.84 L500.00,10.00');
+      // MOR-5865: the projection is the frame's own. A control change alone
+      // does not relabel the retained bins; the next frame brings its own view
+      // (on LSB the server re-anchors it below the dial) and its own axis.
       radio.current = audioState(14_200_000, 'LSB'); flushSync();
+      expect(target.querySelector('.fft-trace')?.getAttribute('d')).toBe('M0.00,92.00 L250.00,50.84 L500.00,10.00');
+      wire.frame(0, [0, 128, 255], false, { view: { startHz: 14_197_600, endHz: 14_200_000 }, seq: 1 });
       expect(target.querySelector('.fft-trace')?.getAttribute('d')).not.toBe('M0.00,92.00 L250.00,50.84 L500.00,10.00');
       wire.stream.setFreshness('stale'); flushSync();
       expect(target.querySelector('[data-fft-mode]')?.getAttribute('data-fft-mode')).toBe('safe-empty');

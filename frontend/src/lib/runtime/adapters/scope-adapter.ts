@@ -199,8 +199,10 @@ function observedRttyTones(caps: Capabilities | null): { readonly markHz: number
  *  - CW: the pitch (plus an observed IF shift) ± BW/2, never mirrored unless
  *    the mode name itself says the side (`CW-L`) — plain `CW`/`CW-R` may sit
  *    on either side, and the audio band is the same on both;
- *  - RTTY: both documented tones and the whole filter, wherever it sits on
- *    them; markers only with mark, shift AND the dial reference;
+ *  - RTTY: the server crops nothing — the profile's tones are documented
+ *    defaults, not observed settings — so the frame is the whole audio range;
+ *    the browser zooms its view to the documented mark and space, and draws
+ *    markers only with mark, shift AND the dial reference;
  *  - AM/FM/WFM/DV: the whole PCM range, both sides of the dial.
  *
  * The follow span is the window's audio width itself. The server centres the
@@ -233,7 +235,10 @@ export function audioScopeWindow(state: ServerState | null, caps: Capabilities |
     const pitch = read('cwPitch', state.cwPitch);
     const atPitch = finiteNumber(pitch) && pitch > 0;
     if (!atPitch && SIDED_CW_MODES.has(mode)) return null;
-    if (!atPitch || !hasWidth) return full(false);
+    // MOR-5865: without a reported width the whole audio range is shown, and
+    // a sided name keeps its side — the server's own fallback — so the frame
+    // still has a projection and the pitch marker stays on the axis.
+    if (!atPitch || !hasWidth) return full(mode === 'CW-L');
     const centre = pitch + shift;
     return {
       fromHz: Math.max(0, centre - width * 0.625), toHz: centre + width * 0.625, spanHz: width * 1.25,
@@ -288,8 +293,9 @@ export function audioScopeToneMarkers(state: ServerState | null, caps: Capabilit
   if (state === null || window === null) return null;
   const rawMode = strictlySeen(state, 'main.mode') ? state.main?.mode?.toUpperCase().replace(/_/g, '-') : null;
   const mode = typeof rawMode === 'string' ? AUDIO_MODE_ALIASES[rawMode] ?? rawMode : null;
-  if (mode !== null && CW_MODES.has(mode) && window.outline !== null) {
-    const centre = (window.outline.lowHz + window.outline.highHz) / 2;
+  if (mode !== null && CW_MODES.has(mode)) {
+    // The observed pitch is a marker with or without a reported width: over
+    // the whole audio range it is still where the station sits.
     const pitch = strictlySeen(state, 'cwPitch') ? state.cwPitch : null;
     return finiteNumber(pitch) && pitch > 0
       ? [{ id: 'cw', hz: pitch, label: `CW ${pitch}` }] : null;
@@ -305,7 +311,14 @@ export function audioScopeToneMarkers(state: ServerState | null, caps: Capabilit
   return null;
 }
 
-/** Map the observed window into the qualified RF frame without copying bins. */
+/** Map the observed window into the qualified RF frame without copying bins.
+ *
+ * MOR-5865: the result belongs to the frame that produced the bins. Call it
+ * when a frame arrives and keep what it returned with that frame: derived
+ * from the latest control state instead, a retune moves the carrier under
+ * bins that were received before it and relabels a 600 Hz CW station as
+ * 500 Hz. The next frame brings its own view and its own projection.
+ */
 export function audioScopeProjection(geometry: ScopeGeometry | null, state: ServerState | null, caps: Capabilities | null): import('../scope-frame').ScopeAudioProjection | null {
   if (geometry?.source !== 'audio_fft') return null;
   const window = audioScopeWindow(state, caps);

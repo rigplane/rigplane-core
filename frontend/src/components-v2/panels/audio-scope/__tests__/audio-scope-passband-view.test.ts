@@ -11,6 +11,7 @@ import {
   audioScopePassband,
   audioScopePassbandView,
   audioScopeProjection,
+  audioScopeToneMarkers,
   audioScopeWindow,
 } from '$lib/runtime/adapters/scope-adapter';
 import { toAudioSpectrumProps } from '$lib/runtime/props/panel-props';
@@ -24,7 +25,7 @@ import {
   FTX1_CAPABILITIES,
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 import {
-  AXIS_H, AXIS_W, audioState, geometryOver, grantedFrame, passbandEdge, renderOnce, tracePeakX,
+  AXIS_H, AXIS_W, audioState, geometryOver, grantedFrame, hasOutline, passbandEdge, renderOnce, tracePeakX,
 } from './audio-scope-fixture';
 
 /** The IC-7300 and IC-7610 `[rtty]` row: mark 2125, shift 170, the dial on mark. */
@@ -192,5 +193,39 @@ describe('audioScopePassband (MOR-5865)', () => {
     expect(edge.bl).toBeCloseTo(AXIS_W * 0.1, 1);
     expect(edge.br).toBeCloseTo(AXIS_W * 0.9, 1);
     expect(Math.abs(tracePeakX(strokes) - AXIS_W / 2)).toBeLessThanOrEqual(2);
+  });
+});
+
+describe('audioScopeWindow fallbacks and the outline gate (MOR-5865)', () => {
+  it('CW-L with an unread filter width keeps its side and its pitch over the whole audio range (MOR-5865)', () => {
+    const state = audioState(IC7300_STATE, { mode: 'CW-L', filterWidth: null, cwPitch: 600 });
+    // The server's own fallback: a lower-sideband frame of the whole range, the carrier on the dial.
+    expect(audioScopeWindow(state, IC7300_CAPABILITIES)).toEqual({
+      fromHz: 24000, toHz: 0, spanHz: 24000, outline: null, carrierOffsetHz: 0, lower: true,
+    });
+    expect(audioScopePassbandView(state, IC7300_CAPABILITIES)).toEqual(SIDEBAND_RANGE);
+    const dial = state.main!.freqHz!;
+    // A projection, not null: the axis runs right to left from the dial.
+    expect(audioScopeProjection(geometryOver({ startHz: dial - 24000, endHz: dial }), state, IC7300_CAPABILITIES))
+      .toEqual({ zero: 1, perHz: -1 / 24000, spanHz: 24000 });
+    // The observed pitch is still marked where the station sits.
+    expect(audioScopeToneMarkers(state, IC7300_CAPABILITIES)).toEqual([{ id: 'cw', hz: 600, label: 'CW 600' }]);
+  });
+
+  it('draws MAIN’s known outline while the active receiver reports no width (MOR-5865 R6)', () => {
+    // MAIN CW: 600 Hz pitch, 500 Hz filter, so the passband is audio 350..850 Hz.
+    const state = audioState(IC7300_STATE, { mode: 'CW', filterWidth: 500, cwPitch: 600 });
+    const { spanHz, projection, pixels } = grantedFrame(state, IC7300_CAPABILITIES, 0, 600);
+    // SUB is selected and reports no width: the panel's `filterWidth` prop is
+    // the NaN `toAudioSpectrumProps` yields for an unread width. The outline is
+    // the framed receiver's own fact, not the active receiver's control state.
+    const props = toAudioSpectrumProps(state, IC7300_CAPABILITIES);
+    const { strokes } = renderOnce(AXIS_W, AXIS_H, {
+      pixels, bandwidth: spanHz, projection, passband: audioScopePassband(state, IC7300_CAPABILITIES),
+      ...props, filterWidth: Number.NaN,
+    });
+    const edge = passbandEdge(strokes);
+    expect(edge.bl).toBeCloseTo(AXIS_W * 0.1, 1);
+    expect(edge.br).toBeCloseTo(AXIS_W * 0.9, 1);
   });
 });
