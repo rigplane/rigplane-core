@@ -1268,7 +1268,6 @@ class TestReceiverDeclaredControlTags:
             assert (info, capabilities, hello) == (expected, expected, expected)
 
 
-
 # ── Profile-declared dual watch (MOR-2425) ─────────────────────
 
 
