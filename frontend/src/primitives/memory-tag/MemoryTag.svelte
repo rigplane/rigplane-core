@@ -30,7 +30,7 @@
   let { tag }: Props = $props();
 
   let box: HTMLSpanElement;
-  let glyphProbe: HTMLSpanElement;
+  let sizer: HTMLSpanElement;
   /** Glyphs the box holds; `null` until a real measurement. */
   let availableChars = $state<number | null>(null);
   const shown = $derived(availableChars === null ? tag.text : memoryTagFormFor(tag, availableChars));
@@ -42,11 +42,17 @@
 
   function measure(): void {
     const width = box.getBoundingClientRect().width;
-    const glyph = glyphProbe.getBoundingClientRect().width;
+    // The glyph width is the full text's own: its content width over its
+    // length. A box as wide as the full text then holds its whole length,
+    // whatever the font (a proportional font's digits are not its average).
+    // `scrollWidth` is a whole number of pixels and the box a fractional one
+    // (146 vs 145.95 on the FTX-1): one pixel of slack keeps a box that hugs
+    // the full text from losing a glyph to the rounding.
+    const glyph = sizer.scrollWidth / tag.text.length;
     // A box that is not laid out (hidden, or a DOM without layout) has no
     // width to divide: what is drawn stays, and the box clips it.
     if (width <= 0 || glyph <= 0) return;
-    availableChars = Math.floor(width / glyph);
+    availableChars = Math.floor((width + 1) / glyph);
   }
 
   $effect(() => {
@@ -61,8 +67,7 @@
 </script>
 
 <span class="memory-tag" bind:this={box}>
-  <span class="memory-tag-sizer" aria-hidden="true">{tag.text}</span>
-  <span class="memory-tag-probe" aria-hidden="true" bind:this={glyphProbe}>0</span>
+  <span class="memory-tag-sizer" aria-hidden="true" bind:this={sizer}>{tag.text}</span>
   <span
     class="memory-tag-text"
     data-memory-tag
@@ -87,10 +92,6 @@
     visibility: hidden;
     height: 0;
     overflow: hidden;
-  }
-  .memory-tag-probe {
-    position: absolute;
-    visibility: hidden;
   }
   .memory-tag-text {
     min-width: 0;
