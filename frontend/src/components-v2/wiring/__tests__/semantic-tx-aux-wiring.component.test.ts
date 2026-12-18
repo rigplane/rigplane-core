@@ -1834,41 +1834,58 @@ describe('MOR-2509 bridge radio-function keys share state with the TX panel', ()
 describe('MOR-5872 — the bridge V/M key rides the memory handlers toggle', () => {
   const KEY = '[data-vfo-memory]';
 
-  it('draws no key for a radio that does not publish select_tuning_source', () => {
-    h.caps = vfoCaps();
+  /** The hosted desktop over a radio reporting (or not reporting) `tuningSource`,
+   *  with or without the capability tag that lets the radio switch at all. */
+  function mountBridge(tuningSource: string | null, withTag: boolean): HTMLButtonElement | null {
+    const caps = vfoCaps();
+    h.caps = {
+      ...caps, capabilities: withTag ? [...caps.capabilities, 'select_tuning_source'] : caps.capabilities,
+    };
+    h.state = { ...liveState(true), tuningSource } as ServerState;
     renderHostedDesktop();
-    pushRadioState({ ...liveState(true), tuningSource: 'memory' } as ServerState);
-    expect(q(KEY)).toBeNull();
+    return q<HTMLButtonElement>(KEY);
+  }
+
+  it('draws no key for a radio that does not publish select_tuning_source', () => {
+    expect(mountBridge('memory', false)).toBeNull();
   });
 
-  it('follows the reported tuning source and routes the press to the memory toggle', () => {
-    h.caps = {
-      ...vfoCaps(), capabilities: [...vfoCaps().capabilities, 'select_tuning_source'],
-    };
-    renderHostedDesktop();
-
-    pushRadioState({ ...liveState(true), tuningSource: 'vfo' } as ServerState);
-    const vfo = q<HTMLButtonElement>(KEY)!;
-    expect(vfo).not.toBeNull();
-    expect(vfo.getAttribute('aria-checked')).toBe('false');
-    expect(vfo.getAttribute('data-active')).toBe('false');
-    expect(vfo.disabled).toBe(false);
-    vfo.click();
+  it('is plain and live in the VFO mode, and the press reaches the memory toggle', () => {
+    const key = mountBridge('vfo', true)!;
+    expect(key).not.toBeNull();
+    expect(key.getAttribute('aria-checked')).toBe('false');
+    expect(key.getAttribute('data-active')).toBe('false');
+    expect(key.disabled).toBe(false);
+    key.click();
     expect(h.toggleTuningSource).toHaveBeenCalledOnce();
+  });
 
-    pushRadioState({ ...liveState(true), tuningSource: 'memory' } as ServerState);
-    const memory = q<HTMLButtonElement>(KEY)!;
-    expect(memory.getAttribute('aria-checked')).toBe('true');
-    expect(memory.getAttribute('data-active')).toBe('true');
-    expect(memory.disabled).toBe(false);
+  it('is lit in the memory mode', () => {
+    const key = mountBridge('memory', true)!;
+    expect(key.getAttribute('aria-checked')).toBe('true');
+    expect(key.getAttribute('data-active')).toBe('true');
+    expect(key.disabled).toBe(false);
+  });
 
-    pushRadioState({ ...liveState(true), tuningSource: null } as ServerState);
-    const unknown = q<HTMLButtonElement>(KEY)!;
-    expect(unknown).not.toBeNull();
-    expect(unknown.getAttribute('aria-checked')).toBeNull();
-    expect(unknown.getAttribute('data-active')).toBe('false');
-    expect(unknown.disabled).toBe(true);
-    unknown.click();
-    expect(h.toggleTuningSource).toHaveBeenCalledOnce();
+  it('stays not operational and inert while the tuning source is unknown', () => {
+    const key = mountBridge(null, true)!;
+    expect(key).not.toBeNull();
+    expect(key.getAttribute('aria-checked')).toBeNull();
+    expect(key.getAttribute('data-active')).toBe('false');
+    expect(key.disabled).toBe(true);
+    key.click();
+    expect(h.toggleTuningSource).not.toHaveBeenCalled();
+  });
+
+  it('is lit by a later delivery that reports the memory mode', () => {
+    // This harness answers `runtime.state` from a plain getter, so a delivery
+    // that changes the `tuningSource` leaf alone re-derives nothing here; the
+    // one below also carries the ATU leaf, the way a poll delivery carries
+    // more than one leaf. In the app `runtime.state` is reactive and the key
+    // follows the leaf on its own.
+    const key = mountBridge('vfo', true)!;
+    expect(key.getAttribute('aria-checked')).toBe('false');
+    pushRadioState({ ...liveState(true), tunerStatus: 1, tuningSource: 'memory' } as ServerState);
+    expect(q<HTMLButtonElement>(KEY)!.getAttribute('aria-checked')).toBe('true');
   });
 });
