@@ -459,6 +459,24 @@
       localStorage.setItem('rigplane-hidden-layers', JSON.stringify(hiddenLayers));
     }
   });
+  // The user's AUTO choice outlives this panel instance: a workspace import can rebuild the panel and a
+  // reload starts a new page, and an explicit choice must stick. One saved flag, the same localStorage
+  // mechanism as the hidden layers; it is written only when the choice changes, never on mount.
+  const AUTO_FLOOR_KEY = 'rigplane-auto-floor';
+  if (typeof localStorage !== 'undefined') {
+    const saved = localStorage.getItem(AUTO_FLOOR_KEY);
+    if (saved === 'on' || saved === 'off') autoFloor = saved === 'on';
+  }
+  let autoFloorMounted = false;
+  $effect(() => {
+    const choice = autoFloor;
+    if (!autoFloorMounted) { autoFloorMounted = true; return; }
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(AUTO_FLOOR_KEY, choice ? 'on' : 'off');
+    } catch {
+      // A full or blocked store only costs the saved choice; the toggle itself keeps working.
+    }
+  });
   let dxSpots = $state<DxSpot[]>([]);
   let spectrumArea = $state<HTMLDivElement | null>(null);
   let waterfallContent = $state<HTMLDivElement | null>(null);

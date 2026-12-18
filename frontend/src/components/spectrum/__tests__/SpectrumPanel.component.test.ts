@@ -937,6 +937,7 @@ function mountPanel(props: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
+  localStorage.removeItem('rigplane-auto-floor');
   HTMLCanvasElement.prototype.getContext = vi.fn(panelCanvasContext) as any;
   components = [];
   traceReceiptCreations = 0;
@@ -7078,6 +7079,56 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
     } finally {
       capture.restore();
     }
+  });
+
+  it('keeps the AUTO choice when the panel is rebuilt', async () => {
+    const capture = captureWaterfallFixtures();
+    try {
+      const first = mountPanel();
+      first.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!.click();
+      flushSync();
+      expect(first.querySelector('[data-testid="scope-auto-floor-toggle"]')!.getAttribute('aria-pressed')).toBe('false');
+      expect(localStorage.getItem('rigplane-auto-floor')).toBe('off');
+      // A workspace import rebuilds the panel: the old instance goes away and a fresh one starts from the saved choice, not from the default.
+      await unmount(components.pop()!); flushSync();
+      first.remove();
+      const rebuilt = mountPanel();
+      emitFrame({ sequence: 1 });
+      await flushWaterfallPaint();
+      expect(rebuilt.querySelector('[data-testid="scope-auto-floor-toggle"]')!.getAttribute('aria-pressed')).toBe('false');
+      expect(spectrumRendererHarness.lastOptions).toMatchObject({ adaptiveLevels: false });
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it('replaces a saved OFF choice when AUTO is switched back on', () => {
+    localStorage.setItem('rigplane-auto-floor', 'off');
+    const target = mountPanel();
+    const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
+    expect(auto.getAttribute('aria-pressed')).toBe('false');
+    auto.click();
+    flushSync();
+    expect(auto.getAttribute('aria-pressed')).toBe('true');
+    expect(localStorage.getItem('rigplane-auto-floor')).toBe('on');
+  });
+
+  it('keeps the AUTO toggle working when the browser refuses to save the choice', () => {
+    const save = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('full', 'QuotaExceededError'); });
+    try {
+      const target = mountPanel();
+      const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
+      auto.click();
+      flushSync();
+      expect(auto.getAttribute('aria-pressed')).toBe('false');
+    } finally {
+      save.mockRestore();
+    }
+  });
+
+  it('does not save anything until the user changes the AUTO choice', () => {
+    mountPanel();
+    expect(localStorage.getItem('rigplane-auto-floor')).toBeNull();
   });
 
   it('returns to fixed mapping when the visible AUTO toggle is switched off', async () => {

@@ -174,7 +174,7 @@ for (const portrait of [false, true]) {
     : 'AUTO, REF and AVG move the painted trace from real scope sweeps',
   async ({ page }, info) => {
     // Each trace read waits for real sweeps from the simulator; a loaded runner needs more than the 60 s default.
-    test.setTimeout(150_000);
+    test.setTimeout(240_000);
     const server = await startJourneyServer(PORT, 14_250_000,
       ['--model', 'IC-7610', '--evidence', info.outputPath('radio.jsonl')],
       'frontend/tests/e2e/journey/waterfall-auto-floor-server.py');
@@ -324,12 +324,30 @@ for (const portrait of [false, true]) {
       await expect(settings).toHaveCount(0);
 
       const importedAt = frames.length;
-      await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels)).toBe(true);
+      await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels), { timeout: 30_000 }).toBe(true);
       await expect(more).toHaveCount(0);
       await expect(auto).toHaveCount(0);
       // The user switched AUTO off before the toggle disappeared: that choice holds, the new rows stay on the fixed mapping.
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       expect(writes()).toEqual([0, 5]);
+
+      // A second import restores the scope controls and rebuilds the panel; the user's AUTO choice must survive that and a page reload.
+      await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
+      const restoring = page.getByRole('dialog', { name: 'Settings', exact: true });
+      const restoreWorkspace = restoring.getByRole('button', { name: 'WORKSPACE', exact: true });
+      if (await restoreWorkspace.getAttribute('aria-expanded') === 'false') await restoreWorkspace.click({ timeout: 10_000 });
+      const restoreInput = restoring.getByTestId('workspace-import-textarea');
+      await restoreInput.fill(JSON.stringify(DEFAULT_WORKSPACE));
+      await restoring.getByTestId('workspace-import-button').click({ timeout: 10_000 });
+      await expect(restoreInput).toHaveValue('');
+      await page.keyboard.press('Escape');
+      await expect(restoring).toHaveCount(0);
+      await more.click({ timeout: 10_000 });
+      await expect(auto).toHaveAttribute('aria-pressed', 'false');
+      await page.keyboard.press('Escape');
+      await openPanorama(page, `${BASE_URL}/?ui=v2`);
+      await more.click({ timeout: 10_000 });
+      await expect(auto).toHaveAttribute('aria-pressed', 'false');
     } finally {
       await server.kill();
     }
