@@ -990,9 +990,6 @@ class RigConfig:
     # whenever span_presets_hz is declared; "half_width" on the Icom
     # rigs, "full_width" on the Xiegu G7250 (MOR-4436).
     scope_span_preset_semantics: SpanPresetSemantics = "half_width"
-    # MOR-5865: the manual's documented default RTTY tones and dial
-    # reference — see RadioProfile.rtty_tones.
-    rtty_tones: tuple[int, int, str] | None = None
     scope_fixed_edge_ranges: tuple[ScopeFixedEdgeRange, ...] = field(
         default=(), kw_only=True
     )
@@ -1058,6 +1055,10 @@ class RigConfig:
     radio_owned_modes: tuple[RadioOwnedModeDefinition, ...] = field(
         default=(), kw_only=True
     )
+    # MOR-5865: the manual's documented default RTTY tones and dial
+    # reference — see RadioProfile.rtty_tones. Keyword-only and appended
+    # so no positional argument shifts (tests/test_mode_families.py).
+    rtty_tones: tuple[int, int, str] | None = field(default=None, kw_only=True)
 
     def to_profile(self) -> RadioProfile:
         """Build a ``RadioProfile`` from this config."""

@@ -35,7 +35,6 @@ from rigplane.backends.factory import create_radio
 from rigplane.capabilities import CAP_AUDIO, CAP_SCOPE
 from rigplane.scope.models import Subscription, View
 from rigplane.web.protocol import decode_scope_frame_v2
-from rigplane.web.scope_sources import WebScopePcmTap
 from test_audio_scope_dispatch import _seed_audio_facts
 from rigplane.web.server import WebConfig, WebServer
 
@@ -75,7 +74,11 @@ async def test_x6200_audio_scope_delivers_fft_frames_on_real_hardware(
         _seed_audio_facts(
             server, mode=rx.mode, frequency=rx.freq, width=rx.filter_width
         )
-        facts = WebScopePcmTap(server).facts()
+        # MOR-5865: the granted window runs to the PCM Nyquist, so it is read
+        # from the server's own tap, which names the audio sample rate (a
+        # bare WebScopePcmTap has none).
+        assert server._audio_scope_tap is not None
+        facts = server._audio_scope_tap.facts()
         subscription = await server.scope_hub.subscribe(
             Subscription(
                 "audio_fft",
