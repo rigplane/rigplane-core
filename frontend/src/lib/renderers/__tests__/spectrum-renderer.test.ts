@@ -5,7 +5,7 @@ import {
   defaultSpectrumColorRoles, resolveSpectrumColorRoles, spectrumColorRolesToOptions,
   type SpectrumColorRoles, type SpectrumOptions,
 } from '../spectrum-renderer';
-import { trackLevels } from '../noise-floor';
+import { ADAPTIVE_LEVELS, trackLevels } from '../noise-floor';
 import captures from './fixtures/ic705-levels.json';
 
 import { recordCanvasLayers } from './canvas-layers-fixture';
@@ -436,7 +436,7 @@ describe('adaptive 2D spectrum range', () => {
     const { ctx, log } = createMockCtx();
     renderer.render(ctx, carrier, 50, 100, options, 2, 100);
     const averaged = traceY(log, 50);
-    expect(averaged[0]).toBeGreaterThanOrEqual(85);
+    expect(averaged[0]).toBeGreaterThanOrEqual(100 * (1 - ADAPTIVE_LEVELS.traceFloorHeight) - 1);
     expect(averaged[0]).toBeLessThan(100);
     expect(averaged[24]).toBeLessThan(70);
     expect(averaged.flatMap((y, i) => y < averaged[0] ? [i] : [])).toEqual([23, 24, 25]);
@@ -467,7 +467,8 @@ describe('adaptive 2D spectrum range', () => {
     const { ctx, log } = createMockCtx();
     new SpectrumRenderer().render(ctx, raw, 50, 100, opts({ adaptiveLevels: true, refLevel: 3 }), 1, 0);
     // Black = 20, white = 70, REF +3 dB = 2 steps. The trace and peak overlay both reach this level.
-    const noiseY = 100 * (1 - (0.09 + 2 / 50 * 0.91));
+    const floor = ADAPTIVE_LEVELS.traceFloorHeight;
+    const noiseY = 100 * (1 - (floor + 2 / 50 * (1 - floor)));
     const atNoiseY = ([x, y]: number[]) => x === 1 && Math.abs(y - noiseY) < 1e-5;
     expect(log.lineTo.slice(0, -raw.length).some(atNoiseY)).toBe(true);
     expect(log.lineTo.slice(-raw.length).some(atNoiseY)).toBe(true);

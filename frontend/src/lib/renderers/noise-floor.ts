@@ -13,7 +13,7 @@ export const ADAPTIVE_LEVELS = {
   releaseTauMs: 8000,
   gamma: 0.85,
   refStepPerDb: 40 / 60,
-  traceFloorHeight: 0.09,
+  traceFloorHeight: 0.16,
 } as const;
 
 export interface LevelState {
