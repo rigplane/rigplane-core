@@ -11,8 +11,14 @@ class ReferenceLevels(TypedDict):
     db_per_step: float
 
 
+class ReferenceAxis(TypedDict):
+    carrier_hz: float
+    lower: bool
+
+
 class ReferenceFrame(TypedDict):
     levels: NotRequired[ReferenceLevels]
+    audio_axis: NotRequired[ReferenceAxis]
     source: Literal["radio", "audio_fft", "iq_fft"]
     source_id: str
     device_id: NotRequired[str]
@@ -71,6 +77,7 @@ def decode(data: bytes) -> ReferenceFrame:
             raise ValueError("invalid device identity")
         device_id = device.decode("ascii")
     levels = None
+    axis = None
     if flags & 8:
         if offset + 2 > len(data):
             raise ValueError("missing extension length")
@@ -95,6 +102,14 @@ def decode(data: bytes) -> ReferenceFrame:
                 levels = ReferenceLevels(
                     level_max=maximum, db_floor=floor, db_per_step=step
                 )
+            elif tag == 2:
+                # MOR-5865: the frame's own audio axis.
+                if length != 9 or axis is not None:
+                    raise ValueError("invalid audio axis TLV")
+                lower, carrier = struct.unpack_from("<Bd", data, offset)
+                if lower > 1 or not math.isfinite(carrier) or carrier < 0:
+                    raise ValueError("invalid audio axis")
+                axis = ReferenceAxis(carrier_hz=carrier, lower=bool(lower))
             offset += length
     if len(data) != offset + (width if flags & 2 else 0):
         raise ValueError("invalid message length")
@@ -127,4 +142,6 @@ def decode(data: bytes) -> ReferenceFrame:
         result["device_id"] = device_id
     if levels is not None:
         result["levels"] = levels
+    if axis is not None:
+        result["audio_axis"] = axis
     return result

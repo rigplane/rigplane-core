@@ -1418,13 +1418,19 @@ class AudioBroadcaster:
         self._dsp_opus_warned = True
 
     def set_passive_pcm_tap(self, callback: Callable[[bytes], None] | None) -> None:
-        """Observe active RX without keeping the relay alive."""
+        """Observe active RX without keeping the relay alive.
+
+        MOR-5865: the analyzer reads the bytes as mono, so it names MAIN's
+        channel. On a stereo stream (L=MAIN / R=SUB) the stream as it comes
+        is interleaved, and read as mono every peak lands at half its
+        frequency.
+        """
         if self._passive_tap_handle is not None:
             self._tap_registry.unregister(self._passive_tap_handle)
             self._passive_tap_handle = None
         if callback is not None:
             self._passive_tap_handle = self._tap_registry.register(
-                "passive-analyzer", callback, passive=True
+                "passive-analyzer", callback, passive=True, channel="left"
             )
 
     async def release_relay_if_idle(self) -> None:
@@ -2262,7 +2268,15 @@ class AudioBroadcaster:
                     AudioCodec.OPUS_1CH,
                     AudioCodec.OPUS_2CH,
                 ):
-                    self._tap_registry.feed(audio_data)
+                    # MOR-5865: a PCM tap that reads the bytes as mono names
+                    # its channel. On a two-channel stream the left channel is
+                    # MAIN and the right one is SUB (the LAN contract above
+                    # keeps Phones Mix OFF, L=MAIN / R=SUB): the scope reads
+                    # MAIN, the CW tuner the receiver it corrects, and a tap
+                    # that names none gets the stream as it comes. Interleaved
+                    # samples read as mono land every peak at half its
+                    # frequency.
+                    self._tap_registry.feed(audio_data, self._channels)
 
                 if (
                     self._clients

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { audioScopeGoldenNames, loadAudioPassbandReplay, loadAudioScopeGolden, scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
+import { AUDIO_FFT_MIN_COLUMNS } from '$lib/runtime/scope-view';
 import { ScopeStream } from '../../../lib/runtime/scope-stream';
 import LcdAfFft from '../LcdAfFft.svelte';
 import LcdRfPanadapter from '../LcdRfPanadapter.svelte';
@@ -40,8 +41,11 @@ function source(kind: 'radio' | 'audio_fft') {
   let receive = (_buffer: ArrayBuffer) => {};
   const stream = new ScopeStream({ subscribe(sink) { receive = sink; return () => {}; }, close() {} },
     { source: kind, sourceId: kind, epoch: 1 }, 'borrowed');
-  return { stream, frame(receiver = 0, pixels = [0, 128, 255], outOfRange = false) {
-    const bytes = scopeWire({ source: kind, sourceId: kind, receiver: kind === 'audio_fft' ? null : receiver, viewStartHz: 14_200_000, viewEndHz: kind === 'audio_fft' ? 14_202_400 : 14_300_000, outOfRange, pixels: pixels.length > 0 ? Uint8Array.from(pixels) : null });
+  return { stream, frame(receiver = 0, pixels = [0, 128, 255], outOfRange = false,
+    next: { view?: { startHz: number; endHz: number }; seq?: number } = {}) {
+    const bytes = scopeWire({ source: kind, sourceId: kind, receiver: kind === 'audio_fft' ? null : receiver,
+      viewStartHz: next.view?.startHz ?? 14_200_000, viewEndHz: next.view?.endHz ?? (kind === 'audio_fft' ? 14_202_400 : 14_300_000),
+      seq: next.seq ?? 0, outOfRange, pixels: pixels.length > 0 ? Uint8Array.from(pixels) : null });
     receive(bytes); flushSync();
   } };
 }
@@ -86,7 +90,9 @@ describe('LCD leaves consume ScopeStream directly', () => {
     try {
       flushSync();
       expect(publish).toHaveBeenCalledTimes(1);
-      expect(publish.mock.lastCall?.[0]).toMatchObject({ width: Math.round(500 * (window.devicePixelRatio || 1)), maxFps: 20 });
+      // MOR-5865: an audio surface asks for at least AUDIO_FFT_MIN_COLUMNS
+      // whatever its pixel width (500 px here).
+      expect(publish.mock.lastCall?.[0]).toMatchObject({ width: AUDIO_FFT_MIN_COLUMNS, maxFps: 20 });
       stream.handleMessage({ type: 'error', message: 'audio mapping unavailable' }); flushSync();
       expect(target.querySelector('[data-fft-mode]')?.getAttribute('data-fft-mode')).toBe('safe-empty');
       const usable = audioState(14_200_000);
@@ -95,10 +101,12 @@ describe('LCD leaves consume ScopeStream directly', () => {
         storePath: 'receiver.main.active.freq_mode.filter_width' };
       radio.current = usable; flushSync();
       expect(publish).toHaveBeenCalledTimes(2);
-      // MOR-4604: an observed filter width turns the request into the shared
-      // audio_fft passband view (2400 Hz plus a 300 Hz margin each side).
+      // MOR-4604/MOR-5865 (R2): the request is the shared audio_fft view. SSB
+      // carries no observed low/high cuts, so an observed 2400 Hz width crops
+      // nothing: the whole audio range of the sideband (Nyquist), never a
+      // guessed 0..2400 Hz window.
       expect(publish.mock.lastCall?.[0]).toMatchObject({ receiver: null,
-        view: { follow: 'vfo', spanHz: 3000 } });
+        view: { follow: 'vfo', spanHz: 24000 } });
       stream.handleMessage({ type: 'error', message: 'same facts rejected' }); flushSync();
       radio.current = { ...radio.current! }; flushSync();
       expect(publish).toHaveBeenCalledTimes(2);
@@ -143,7 +151,12 @@ describe('LCD leaves consume ScopeStream directly', () => {
       flushSync(); wire.frame();
       expect(target.querySelector('[data-fft-mode]')?.getAttribute('data-fft-mode')).toBe('live');
       expect(target.querySelector('.fft-trace')?.getAttribute('d')).toBe('M0.00,92.00 L250.00,50.84 L500.00,10.00');
+      // MOR-5865: the projection is the frame's own. A control change alone
+      // does not relabel the retained bins; the next frame brings its own view
+      // (on LSB the server re-anchors it below the dial) and its own axis.
       radio.current = audioState(14_200_000, 'LSB'); flushSync();
+      expect(target.querySelector('.fft-trace')?.getAttribute('d')).toBe('M0.00,92.00 L250.00,50.84 L500.00,10.00');
+      wire.frame(0, [0, 128, 255], false, { view: { startHz: 14_197_600, endHz: 14_200_000 }, seq: 1 });
       expect(target.querySelector('.fft-trace')?.getAttribute('d')).not.toBe('M0.00,92.00 L250.00,50.84 L500.00,10.00');
       wire.stream.setFreshness('stale'); flushSync();
       expect(target.querySelector('[data-fft-mode]')?.getAttribute('data-fft-mode')).toBe('safe-empty');
@@ -177,8 +190,10 @@ describe('LCD leaves consume ScopeStream directly', () => {
   it('projects a producer USB tone embedded in a negotiated 48 kHz RF view', async () => {
     const { expected } = loadAudioScopeGolden('audio-usb-tone');
     const previous = radio.current; radio.current = audioState(expected.audioPassband.tunedHz);
-    const pixels = new Uint8Array(2041);
-    pixels.set(expected.frame.pixels!, 1020);
+    // MOR-5865 (R1): the USB golden is the whole 24 kHz sideband (1025 native
+    // columns); its first 1024 columns sit exactly at the dial of this view.
+    const pixels = new Uint8Array(2048);
+    pixels.set(expected.frame.pixels!.slice(0, 1024), 1024);
     const buffer = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
       viewStartHz: expected.audioPassband.tunedHz - 24_000,
       viewEndHz: expected.audioPassband.tunedHz + 24_000,

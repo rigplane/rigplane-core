@@ -238,6 +238,41 @@ async def test_audio_fft_is_explicit_and_last_unsubscribe_releases_real_rx(
 
 
 @pytest.mark.asyncio
+async def test_passive_analyzer_reads_mains_channel_not_interleaved_stereo():
+    """MOR-5865: the passive audio analyzer is fed MAIN, as mono.
+
+    On the IC-7610's stereo PCM the left channel is MAIN and the right one
+    SUB. A tap that names no channel gets the interleaved stream, and read
+    as mono a 2125 Hz tone lands near 1062 Hz. The analyzer reads mono, so
+    it is handed MAIN's channel alone.
+    """
+    from test_handlers_coverage import _RelayRadio
+    from rigplane.audio.bus import STAGE_RX_POST_DSP
+    from rigplane.types import AudioCodec
+    from rigplane.web.handlers.audio import AudioBroadcaster
+
+    radio = _RelayRadio(codec=AudioCodec.PCM_2CH_16BIT, sample_rate=48_000)
+    broadcaster = AudioBroadcaster(radio)
+    received: list[bytes] = []
+    as_it_comes: list[bytes] = []
+    broadcaster.set_passive_pcm_tap(received.append)
+    registry = broadcaster.taps(STAGE_RX_POST_DSP)
+    raw = registry.register("as-it-comes", as_it_comes.append)
+
+    # Interleaved s16le: MAIN (left) 8000, 6000, 4000, 2000; SUB (right) silent.
+    stereo = b"".join(
+        value.to_bytes(2, "little") + b"\x00\x00" for value in (8000, 6000, 4000, 2000)
+    )
+    registry.feed(stereo, 2)
+    assert as_it_comes == [stereo]
+    # MAIN's channel alone, as mono s16le: half the bytes, none of SUB's zeros.
+    assert received == [
+        b"".join(value.to_bytes(2, "little") for value in (8000, 6000, 4000, 2000))
+    ]
+    registry.unregister(raw)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("release", ["unsubscribe", "reap", "idle"])
 @pytest.mark.parametrize("demanding_tap", [False, True])
 async def test_passive_observer_receives_live_pcm_but_does_not_retain_rx(

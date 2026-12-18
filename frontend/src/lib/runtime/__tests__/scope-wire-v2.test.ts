@@ -36,6 +36,13 @@ describe('shared enable control documents (MOR-5640)', () => {
 
 const load = (name: string) => loadScopeWireGolden(name).buffer;
 const context = { source: 'radio' as const, sourceId: 'ignored-control-hint', epoch: 900, mode: 3 };
+/** The audio-axis TLV value (MOR-5865): u8 lower, f64 LE carrier Hz. */
+function axisBytes(lower: boolean, carrierHz: number): Uint8Array {
+  const bytes = new Uint8Array(9);
+  const view = new DataView(bytes.buffer);
+  view.setUint8(0, lower ? 1 : 0); view.setFloat64(1, carrierHz, true);
+  return bytes;
+}
 
 const malformedHeaderCases = [
   ['source', (wire: DataView) => wire.setUint8(1, 3)],
@@ -165,6 +172,7 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
       if (actual.ok) {
         expect(Object.isFrozen(actual.frame)).toBe(true);
         if (actual.frame.levels) expect(Object.isFrozen(actual.frame.levels)).toBe(true);
+        if (actual.frame.audioAxis) expect(Object.isFrozen(actual.frame.audioAxis)).toBe(true);
         if (actual.frame.pixels) {
           expect(actual.frame.pixels.buffer).toBe(buffer);
           expect(actual.frame.pixels.byteOffset).toBe(pixelOffset(buffer));
@@ -179,7 +187,9 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
     for (const buffer of [designFrame(), scopeWire(), scopeWire({ extension: [] }),
       scopeWire({ extension: [{ type: 0x01, levels: { ...LEVELS, dbPerStep: 0.1 } }] }),
       scopeWire({ extension: [{ type: 0x7f, value: new Uint8Array([1, 2, 3]) },
-        { type: 0x01, levels: LEVELS }, { type: 0x02, value: new Uint8Array() }] }),
+        { type: 0x01, levels: LEVELS }, { type: 0x7e, value: new Uint8Array() }] }),
+      // MOR-5865: the audio axis (u8 lower, f64 LE carrier Hz).
+      scopeWire({ extension: [{ type: 0x02, value: axisBytes(false, 14_099_400) }] }),
     ]) compare(buffer, true);
     for (const boundary of loadScopeLevelsContract().cases) {
       if (boundary.wireRepresentable) {
@@ -249,9 +259,16 @@ describe('v2 device-id block and extension area (MOR-5509 S1, design 3.7)', () =
     expect(frame.ok).toBe(true); if (!frame.ok) throw new Error(frame.reason);
     expect(frame.frame.levels).toEqual({ levelMax: 160, dbFloor: -130, dbPerStep: Math.fround(0.1) });
   });
+  it('reads the audio axis (TLV 0x02, MOR-5865) and refuses a wrong length', () => {
+    const frame = parseCurrentScopeFrame(scopeWire({ extension: [{ type: 0x02, value: axisBytes(true, 14_099_400) }] }), context);
+    expect(frame.ok).toBe(true); if (!frame.ok) throw new Error(frame.reason);
+    expect(frame.frame.audioAxis).toEqual({ carrierHz: 14_099_400, lower: true });
+    const short = parseCurrentScopeFrame(scopeWire({ extension: [{ type: 0x02, value: axisBytes(true, 14_099_400).slice(0, 8) }] }), context);
+    expect(short).toEqual({ ok: false, reason: 'extension' });
+  });
   it('skips unknown TLV types by their length, before and after the levels', () => {
     const buffer = scopeWire({ extension: [{ type: 0x7f, value: new Uint8Array([1, 2, 3]) },
-      { type: 0x01, levels: LEVELS }, { type: 0x02, value: new Uint8Array() }] });
+      { type: 0x01, levels: LEVELS }, { type: 0x7e, value: new Uint8Array() }] });
     const frame = parseCurrentScopeFrame(buffer, context);
     expect(frame.ok).toBe(true); if (!frame.ok) throw new Error(frame.reason);
     expect(frame.frame.levels).toEqual(LEVELS);

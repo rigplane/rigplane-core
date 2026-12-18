@@ -1,8 +1,8 @@
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
 import { webglFixture } from '$lib/renderers/__tests__/webgl-fixture';
 import { loadAudioPassbandReplay, scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
-import { audioSpectrumTraceSample } from '../../panels/audio-scope/audio-spectrum-renderer';
-import { audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
+import { audioAxisTraceSample } from '../../panels/audio-scope/audio-spectrum-renderer';
+import { audioScopeDisplayWindow, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { get } from 'svelte/store';
@@ -604,7 +604,7 @@ describe('MOR-4604 Audio Scope beside the audio SpectrumPanel', { timeout: LAYOU
     return { ctx, strokes, texts };
   }
 
-  it('both panels request one passband view; the Audio Scope renders the native grant with the tone under its label', async () => {
+  it('both panels request one passband view; the Audio Scope renders the native grant with the tone at its own frequency', async () => {
     const { replay, frame: wire } = loadAudioPassbandReplay('usb-tone');
     select(true);
     const fieldStatus = { ...IC7300_STATE.fieldStatus! };
@@ -654,20 +654,32 @@ describe('MOR-4604 Audio Scope beside the audio SpectrumPanel', { timeout: LAYOU
 
     const trace = audioDraw.strokes.filter(stroke => stroke.style === TRACE_STYLE).at(-1);
     expect(trace).toBeDefined();
-    const columns = trace!.points.length;
-    const projection = audioScopeProjection(geometry, radio.current as Parameters<typeof audioScopeProjection>[1])!;
+    const projection = audioScopeProjection(geometry, radio.current as Parameters<typeof audioScopeProjection>[1], null)!;
     expect(projection).not.toBeNull();
+    // MOR-5865 (R7): the canvas shows audio 0..4 kHz of the whole-range frame
+    // (`audioScopeDisplayWindow`): each trace column reads the frame columns
+    // at its own place in that window, holding the tallest.
+    const display = audioScopeDisplayWindow(radio.current as Parameters<typeof audioScopeDisplayWindow>[0], null)!;
+    expect(display).toEqual({ fromHz: 0, toHz: 4000 });
+    const frameAt = (x: number) => projection.zero + (display.fromHz + (x / 400) * (display.toHz - display.fromHz)) * projection.perHz;
     const bins = new Set<number>();
-    for (let i = 0; i < columns; i += 1) {
-      bins.add(audioSpectrumTraceSample(i, columns, latest!.pixels!.length, replay.case.filterWidthHz,
-        projection.spanHz, projection, true).index);
+    for (const [x] of trace!.points) {
+      const sample = audioAxisTraceSample(x, 400, latest!.pixels!.length, frameAt);
+      for (let column = sample.first; column <= sample.last; column += 1) bins.add(column);
     }
-    // Ticket acceptance: distinct source bins across at least half the trapezoid.
-    expect(bins.size).toBeGreaterThanOrEqual(columns / 2);
-    // The 1 kHz test tone peaks under the axis label '1k'.
-    const peakX = trace!.points.reduce((best, point) => (point[1] < best[1] ? point : best))[0];
-    const label = audioDraw.texts.filter(entry => entry.text === '1k').at(-1);
-    expect(label).toBeDefined();
-    expect(Math.abs(label!.x - peakX)).toBeLessThanOrEqual(4);
+    // Every frame column inside the window is read, and none outside it.
+    const windowColumns = latest!.pixels!.length * 4000 / 24000;
+    expect(bins.size).toBeGreaterThanOrEqual(Math.floor(windowColumns));
+    expect(Math.max(...bins)).toBeLessThan(Math.ceil(windowColumns));
+    // MOR-5865 (R1, R2): SSB has no observed low/high cuts, so the server
+    // crops nothing: the native columns span the whole 24 kHz audio range and
+    // the 1 kHz test tone peaks at its own place on the 0..4 kHz axis. (The
+    // adaptive level scale saturates on the synthetic tone, so its top is a
+    // plateau: compare the centre of that top, within one source column.)
+    const top = Math.min(...trace!.points.map(([, y]) => y));
+    const plateau = trace!.points.filter(([, y]) => y <= top + 1e-6).map(([x]) => x);
+    const peakX = plateau.reduce((sum, x) => sum + x, 0) / plateau.length;
+    const toneX = 400 * (replay.case.toneHz - display.fromHz) / (display.toHz - display.fromHz);
+    expect(Math.abs(toneX - peakX)).toBeLessThanOrEqual(Math.ceil(400 * 30 / (display.toHz - display.fromHz)) + 1);
   });
 });

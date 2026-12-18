@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
+  import { audioScopeDisplayWindow, audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { deriveAudioSpectrumProps } from '$lib/runtime/adapters/panel-adapters';
@@ -13,7 +13,11 @@
   // ── Scope WS connection ──
 
   let fftGeometry = $state.raw<import('$lib/runtime/scope-frame').ScopeGeometry | null>(null);
-  let fftProjection = $derived(audioScopeProjection(fftGeometry, runtime.state));
+  // MOR-5865: the projection of the frame in hand, taken when its bins
+  // arrived (below), never from the latest control state: a retune moves the
+  // server's follow view, and until the next frame lands the retained bins
+  // keep the labels they were received with.
+  let fftProjection = $state.raw<import('$lib/runtime/scope-frame').ScopeAudioProjection | null>(null);
   let fftBandwidth = $state(48000);
   let fftPush: ((data: Uint8Array | null) => void) | null = null;
   // MOR-4604: subscribe to the RF window the panel actually draws (the audio
@@ -21,6 +25,14 @@
   // native FFT bins; while the passband facts are unobserved the helper keeps
   // the full-band follow view.
   let audioView = $derived(audioScopePassbandView(runtime.state, runtime.caps));
+  // MOR-5865: the passband the receiver passes, as audio frequencies — the
+  // outline of the spectrum the frame carries (CW pitch ± BW/2, SSB 0..BW).
+  let fftPassband = $derived(audioScopePassband(runtime.state, runtime.caps));
+  // MOR-5865: the CW pitch, or RTTY mark/space, marked on the axis.
+  let fftTones = $derived(audioScopeToneMarkers(runtime.state, runtime.caps));
+  // MOR-5865 (R7): the audio the canvas shows — 0..4 kHz by default on one
+  // side of the dial — read out of the whole-range frame; the data is not cropped.
+  let fftDisplay = $derived(audioScopeDisplayWindow(runtime.state, runtime.caps));
   // MOR-4271: the canvas surface (IntersectionObserver ∧ !document.hidden)
   // is the one visibility mechanism; the panel gates its demand lease and
   // its streaming attribute on the facts the canvas reports.
@@ -40,7 +52,7 @@
     const clearPixels = () => { if (hasPixels) fftPush?.(null); hasPixels = false; };
     const stopGeometry = stream.geometry.subscribe((geometry) => {
       fftGeometry = geometry;
-      if (geometry === null) clearPixels();
+      if (geometry === null) { clearPixels(); fftProjection = null; }
       if (geometry && geometry.view.endHz > geometry.view.startHz) {
         fftBandwidth = geometry.view.endHz - geometry.view.startHz;
       }
@@ -48,6 +60,9 @@
     const unsubscribe = stream.subscribe((frame) => {
       if (!visible) return;
       hasPixels = frame.pixels !== null; fftPush?.(frame.pixels);
+      // The stream publishes a frame's geometry before its pixels, so the
+      // geometry in hand is this frame's own view.
+      fftProjection = audioScopeProjection(fftGeometry, runtime.state, runtime.caps, frame);
     });
     let released = false;
     return () => {
@@ -83,6 +98,9 @@
     notchFreqDomain={p.notchFreqDomain}
     contour={p.contour}
     contourFreq={p.contourFreq}
+    passband={fftPassband}
+    tones={fftTones}
+    display={fftDisplay}
   />
 </div>
 

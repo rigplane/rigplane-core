@@ -141,64 +141,279 @@ const strictlySeen = (state: ServerState, path: string): boolean => {
     && (status.availability === 'available' || status.availability === 'stale');
 };
 
-/** The observed RF carrier and sideband polarity the audio FFT is mapped from. */
-export function audioScopeCarrier(
-  state: ServerState | null,
-): { readonly carrierHz: number; readonly lower: boolean } | null {
+// ── MOR-5865: the Audio Scope window — the twin of `rigplane/web/scope_sources.py` ──
+// One function computes the window from observed facts; the follow view, the
+// RF projection, the outline and the tone markers all read it, so the canvas
+// can never shift or clip by a control the server's crop ignored.
+const AUDIO_MODE_ALIASES: Readonly<Record<string, string>> = {
+  'DATA-U': 'USB', 'DATA-L': 'LSB', 'AM-N': 'AM', 'FM-N': 'FM', 'DATA-FM': 'FM', 'DATA-FM-N': 'FM',
+};
+/** `CW-U`/`CW-L` name their side; the plain `CW`/`CW-R` pair does not. */
+const SIDED_CW_MODES: ReadonlySet<string> = new Set(['CW-U', 'CW-L']);
+const CW_MODES: ReadonlySet<string> = new Set(['CW', 'CW-R', 'CW-U', 'CW-L']);
+/** MOR-5865 R4: RTTY tones come from the profile's `rttyTones` or not at all. */
+const RTTY_MODES: ReadonlySet<string> = new Set(['RTTY', 'RTTY-R', 'RTTY-L', 'RTTY-U']);
+/** MOR-5865 R5: an IF filter width is never the displayed audio range. */
+const DOUBLE_SIDEBAND_MODES: ReadonlySet<string> = new Set([
+  'AM', 'FM', 'WFM', 'DV', 'AM-N', 'FM-N', 'DATA-FM', 'DATA-FM-N',
+]);
+/** The widest follow view: the whole PCM range of a 48 kHz stream, both sides of the dial. */
+const FULL_BAND_SPAN_HZ = 48000;
+
+/** What the Audio Scope shows: one window of audio, built from observed facts. */
+export interface AudioScopeWindow {
+  /** Audio Hz at the left and the right end of the axis. */
+  readonly fromHz: number;
+  readonly toHz: number;
+  /**
+   * The follow span the browser asks for: the window's audio width. The server
+   * centres the view on the window, so a span wider than it would spend granted
+   * columns on RF that carries no audio.
+   */
+  readonly spanHz: number;
+  /** The receiver's audio edges while they are observed, else null — nothing is invented. */
+  readonly outline: { readonly lowHz: number; readonly highHz: number } | null;
+  /** Dial-relative RF offset of audio 0 Hz; a `lower` axis runs towards lower RF. */
+  readonly carrierOffsetHz: number;
+  readonly lower: boolean;
+}
+
+/** The profile's documented RTTY demodulator tones, or null while any of the three facts is missing. */
+function observedRttyTones(caps: Capabilities | null): { readonly markHz: number; readonly shiftHz: number; readonly dial: 'mark' | 'centre' } | null {
+  const tones = caps?.rttyTones;
+  if (!tones || !positiveInteger(tones.markHz) || !positiveInteger(tones.shiftHz)
+    || (tones.dial !== 'mark' && tones.dial !== 'centre')) return null;
+  return { markHz: tones.markHz, shiftHz: tones.shiftHz, dial: tones.dial };
+}
+
+/**
+ * MOR-5865 (R1–R6): the window the Audio Scope displays and the outline it
+ * may draw inside it, from the PRIMARY receiver's observed facts — the same
+ * receiver the server's FFT tap reads, whether or not SUB is active. The
+ * server crops the FFT to this same window (its twin), so it never loses a
+ * tone the selected filter passes: it is the observed passband plus an eighth
+ * of the filter width on each side. A missing fact crops nothing — the whole
+ * audio range — and draws no outline:
+ *
+ *  - SSB: the state carries no low/high cuts, so the whole range, unoutlined;
+ *  - CW: the pitch (plus an observed IF shift) ± BW/2, never mirrored unless
+ *    the mode name itself says the side (`CW-L`) — plain `CW`/`CW-R` may sit
+ *    on either side, and the audio band is the same on both;
+ *  - RTTY: the profile's tones are documented defaults, not observed
+ *    settings, so nothing is cropped or zoomed to them: the window is the
+ *    whole audio range. The documented pair only places the frame (the dial
+ *    reference) and draws markers, labelled as defaults;
+ *  - AM/FM/WFM/DV: the whole PCM range, both sides of the dial.
+ *
+ * The follow span is the window's audio width itself. The server centres the
+ * view on the window, so a one-sided range asks for Nyquist (24 kHz): a 48 kHz
+ * span there would put half the granted columns outside the audio.
+ *
+ * Null while the server itself refuses the frame (frequency or mode unseen,
+ * or a sided CW name without its pitch).
+ */
+export function audioScopeWindow(state: ServerState | null, caps: Capabilities | null): AudioScopeWindow | null {
   if (state === null) return null;
   const read = <T>(path: string, value: T | undefined): T | null => strictlySeen(state, path) ? value ?? null : null;
   const frequency = read('main.freqHz', state.main?.freqHz);
-  const mode = read('main.mode', state.main?.mode)?.toUpperCase();
-  if (!finiteNumber(frequency) || frequency <= 0 || !mode) return null;
-  const lower = mode === 'LSB' || mode === 'DATA-L' || mode === 'CW-L';
-  let offset = 0;
-  if (mode === 'CW-U' || mode === 'CW-L') {
-    const pitch = read('cwPitch', state.cwPitch);
-    if (!finiteNumber(pitch) || pitch <= 0) return null;
-    offset = lower ? pitch : -pitch;
+  const rawMode = read('main.mode', state.main?.mode)?.toUpperCase().replace(/_/g, '-');
+  if (!finiteNumber(frequency) || frequency <= 0 || !rawMode) return null;
+  const mode = AUDIO_MODE_ALIASES[rawMode] ?? rawMode;
+  const sampleRate = positiveInteger(caps?.audioConfig?.sampleRate) ? caps.audioConfig.sampleRate : FULL_BAND_SPAN_HZ;
+  const nyquist = sampleRate / 2;
+  const full = (lower: boolean): AudioScopeWindow => ({
+    fromHz: lower ? nyquist : 0, toHz: lower ? 0 : nyquist, spanHz: nyquist, outline: null, carrierOffsetHz: 0, lower,
+  });
+  if (DOUBLE_SIDEBAND_MODES.has(mode)) {
+    return { fromHz: -nyquist, toHz: nyquist, spanHz: sampleRate, outline: null, carrierOffsetHz: 0, lower: false };
   }
-  // CW/CW-R, RTTY/RTTY-R and DV retain the source's symmetric main mapping.
-  // Their correct-side choice remains MOR-4288; no NormalSide is inferred.
-  return { carrierHz: frequency + offset, lower };
+  const width = read('main.filterWidth', state.main?.filterWidth);
+  const hasWidth = finiteNumber(width) && width > 0;
+  const ifShift = caps?.capabilities?.includes('if_shift') ? read('main.ifShift', state.main?.ifShift) : null;
+  const shift = finiteNumber(ifShift) ? ifShift : 0;
+  if (CW_MODES.has(mode)) {
+    const pitch = read('cwPitch', state.cwPitch);
+    const atPitch = finiteNumber(pitch) && pitch > 0;
+    if (!atPitch && SIDED_CW_MODES.has(mode)) return null;
+    // MOR-5865: without a reported width the whole audio range is shown, and
+    // a sided name keeps its side — the server's own fallback — so the frame
+    // still has a projection and the pitch marker stays on the axis.
+    if (!atPitch || !hasWidth) return full(mode === 'CW-L');
+    const centre = pitch + shift;
+    return {
+      fromHz: Math.max(0, centre - width * 0.625), toHz: centre + width * 0.625, spanHz: width * 1.25,
+      outline: { lowHz: Math.max(0, centre - width / 2), highHz: centre + width / 2 },
+      carrierOffsetHz: mode === 'CW-L' ? centre : -centre, lower: mode === 'CW-L',
+    };
+  }
+  if (RTTY_MODES.has(mode)) {
+    const tones = observedRttyTones(caps);
+    if (tones === null) return full(false);
+    // MOR-5865: the documented pair is a default, never a zoom. An operator
+    // may run another mark tone (1275 Hz on an IC-7300): the window is the
+    // whole audio range, and the pair only says where audio 0 Hz sits.
+    const dialTone = tones.dial === 'mark' ? tones.markHz : tones.markHz + tones.shiftHz / 2;
+    return {
+      fromHz: 0, toHz: nyquist, spanHz: nyquist, outline: null,
+      carrierOffsetHz: -(dialTone + shift), lower: false,
+    };
+  }
+  return full(mode === 'LSB');
 }
 
-/** Map observed audio carrier/polarity into the qualified RF frame without copying bins. */
-export function audioScopeProjection(geometry: ScopeGeometry | null, state: ServerState | null): import('../scope-frame').ScopeAudioProjection | null {
+/** MOR-5865 (R7): the audio the canvas shows by default on one side of the dial. */
+export const AUDIO_SCOPE_WINDOW_HZ = 4000;
+/** MOR-5865: the window shows at least this multiple of an observed filter width. */
+const AUDIO_SCOPE_FILTER_WIDTH_DISPLAY = 1.5;
+
+/**
+ * MOR-5865 (R7): the audio the canvas DISPLAYS — audio Hz at its left and
+ * right edge — inside the frame `audioScopeWindow` asks for. The data is
+ * never cropped to it: the server still sends the whole audio range, and
+ * the canvas reads its columns out of that frame.
+ *
+ * AM/FM keep the whole PCM range (null: the frame is the display). Every
+ * other mode shows audio 0..4 kHz, where the receiver's tones are: on a
+ * 184-px sidebar the documented RTTY pair (2125/2295 Hz) is 1.3 px apart
+ * over 24 kHz and 7.8 px here, so a valley can be drawn between the two.
+ * An observed passband that reaches above 4 kHz widens the window to its
+ * upper edge plus the crop's own margin (an eighth of the filter width),
+ * and nothing outside the frame is drawn: a window the server cropped
+ * narrower (CW at its pitch) is shown as it came.
+ *
+ * MOR-5865: an observed filter width widens the window to at least 1.5
+ * times the width (a 4 kHz filter shows 6 kHz). SSB draws no outline, and
+ * an IF shift moves a wide filter's top tones above 4 kHz while the
+ * server still sends them (FTX-1 USB, 4 kHz filter, 1.2 kHz shift: a
+ * 4.5 kHz tone is on the wire). A narrow or an unread width keeps 4 kHz.
+ */
+export function audioScopeDisplayWindow(
+  state: ServerState | null,
+  caps: Capabilities | null,
+): { readonly fromHz: number; readonly toHz: number } | null {
+  const window = audioScopeWindow(state, caps);
+  if (window === null) return null;
+  const low = Math.max(0, Math.min(window.fromHz, window.toHz));
+  const high = Math.max(window.fromHz, window.toHz);
+  // Both sides of the dial (AM/FM/WFM/DV): the whole range is the display.
+  if (Math.min(window.fromHz, window.toHz) < 0) return null;
+  const rawWidth = strictlySeen(state!, 'main.filterWidth') ? state!.main?.filterWidth : null;
+  const width = finiteNumber(rawWidth) && rawWidth > 0 ? rawWidth : null;
+  const outline = window.outline;
+  const top = Math.min(high, Math.max(
+    AUDIO_SCOPE_WINDOW_HZ,
+    outline === null ? 0 : outline.highHz + (width === null ? 0 : width / 8),
+    width === null ? 0 : width * AUDIO_SCOPE_FILTER_WIDTH_DISPLAY,
+  ));
+  // A `lower` axis runs right to left, as the frame's own projection does.
+  return window.lower ? { fromHz: top, toHz: low } : { fromHz: low, toHz: top };
+}
+
+/** The observed RF carrier and sideband polarity of `audioScopeWindow`. */
+export function audioScopeCarrier(
+  state: ServerState | null,
+  caps: Capabilities | null,
+): { readonly carrierHz: number; readonly lower: boolean } | null {
+  const window = audioScopeWindow(state, caps);
+  return window === null ? null : { carrierHz: state!.main!.freqHz! + window.carrierOffsetHz, lower: window.lower };
+}
+
+/** MOR-5865: the receiver's observed audio edges (`audioScopeWindow().outline`), or null. */
+export function audioScopePassband(state: ServerState | null, caps: Capabilities | null): AudioScopeWindow['outline'] {
+  return audioScopeWindow(state, caps)?.outline ?? null;
+}
+
+/** MOR-5865: a tone the Audio Scope marks on its axis — the CW pitch, or RTTY mark and space. */
+export interface AudioToneMarker {
+  readonly id: 'cw' | 'rtty-mark' | 'rtty-space';
+  /** The tone's audio frequency in Hz, on the axis `audioScopeWindow` places. */
+  readonly hz: number;
+  readonly label: string;
+}
+
+/**
+ * MOR-5865 (R3, R4): the tones the operator tunes a station onto by eye.
+ * CW: the observed pitch. RTTY: the profile's documented mark and space
+ * (space is the shift above mark) — only with mark, shift AND the dial
+ * reference; a radio without them gets no marker, never an invented pair.
+ * They are the manual's defaults, so each label says so. Audio frequencies
+ * are audio frequencies: no side mirrors a marker.
+ */
+export function audioScopeToneMarkers(state: ServerState | null, caps: Capabilities | null): AudioToneMarker[] | null {
+  const window = audioScopeWindow(state, caps);
+  if (state === null || window === null) return null;
+  const rawMode = strictlySeen(state, 'main.mode') ? state.main?.mode?.toUpperCase().replace(/_/g, '-') : null;
+  const mode = typeof rawMode === 'string' ? AUDIO_MODE_ALIASES[rawMode] ?? rawMode : null;
+  if (mode !== null && CW_MODES.has(mode)) {
+    // The observed pitch is a marker with or without a reported width: over
+    // the whole audio range it is still where the station sits.
+    const pitch = strictlySeen(state, 'cwPitch') ? state.cwPitch : null;
+    return finiteNumber(pitch) && pitch > 0
+      ? [{ id: 'cw', hz: pitch, label: `CW ${pitch}` }] : null;
+  }
+  if (mode !== null && RTTY_MODES.has(mode)) {
+    const tones = observedRttyTones(caps);
+    if (tones === null) return null;
+    return [
+      { id: 'rtty-mark', hz: tones.markHz, label: `M ${tones.markHz} (default)` },
+      { id: 'rtty-space', hz: tones.markHz + tones.shiftHz, label: `S ${tones.markHz + tones.shiftHz} (default)` },
+    ];
+  }
+  return null;
+}
+
+/** Map the observed window into the qualified RF frame without copying bins.
+ *
+ * MOR-5865: the result belongs to the frame that produced the bins. Call it
+ * when a frame arrives and keep what it returned with that frame. The frame
+ * carries its own axis (TLV 0x02: the carrier and its polarity as they were
+ * when its bins were made), so a frame produced before a retune and delivered
+ * after the control update keeps 600 Hz where 600 Hz was. Only a frame
+ * without the TLV (a sender that states no axis) falls back to the control
+ * state at arrival.
+ */
+export function audioScopeProjection(
+  geometry: ScopeGeometry | null,
+  state: ServerState | null,
+  caps: Capabilities | null,
+  frame?: Pick<ScopeFrame, 'audioAxis'> | null,
+): import('../scope-frame').ScopeAudioProjection | null {
   if (geometry?.source !== 'audio_fft') return null;
-  const carrier = audioScopeCarrier(state);
-  if (carrier === null) return null;
   const span = geometry.view.endHz - geometry.view.startHz;
-  const sign = carrier.lower ? -1 : 1;
-  const spanHz = carrier.lower ? carrier.carrierHz - geometry.view.startHz : geometry.view.endHz - carrier.carrierHz;
+  const axis = frame?.audioAxis;
+  if (axis !== undefined && axis !== null) {
+    const spanHz = axis.lower ? axis.carrierHz - geometry.view.startHz : geometry.view.endHz - axis.carrierHz;
+    return span > 0 && spanHz > 0
+      ? { zero: (axis.carrierHz - geometry.view.startHz) / span, perHz: (axis.lower ? -1 : 1) / span, spanHz }
+      : null;
+  }
+  const window = audioScopeWindow(state, caps);
+  if (window === null) return null;
+  const dial = state!.main!.freqHz!;
+  const carrierHz = dial + window.carrierOffsetHz;
+  const sign = window.lower ? -1 : 1;
+  const spanHz = window.lower ? carrierHz - geometry.view.startHz : geometry.view.endHz - carrierHz;
   return span > 0 && spanHz > 0
-    ? { zero: (carrier.carrierHz - geometry.view.startHz) / span, perHz: sign / span, spanHz }
+    ? { zero: (carrierHz - geometry.view.startHz) / span, perHz: sign / span, spanHz }
     : null;
 }
 
-/** The full-band follow view an audio_fft surface requests until the passband is observed. */
-const AUDIO_FFT_FULL_BAND_VIEW: ScopeViewRequest = { follow: 'vfo', spanHz: 48000 };
-
 /**
- * MOR-4604: THE view every audio_fft surface requests (Audio Scope, the
- * SpectrumPanel in audio mode, the LCD AF scopes). The source only has bins
- * inside the receiver passband, and the hub grants at most the source's
- * native bin count across the WHOLE view (no upsampling), so a 48 kHz view
- * left the passband a handful of stretched columns. The request is a follow
- * view as wide as the drawn passband (audio 0..filterWidth, Nyquist-bounded)
- * plus a 1/8 margin on each side; the audio source anchors a follow window on
- * the passband itself (`AudioFftSource.resolve_view`), so the server moves it
- * with every retune, mode or shift and the request changes only when the
- * filter width does: tuning sends no new subscription. All surfaces share one
+ * MOR-4604/MOR-5865: THE view every audio_fft surface requests (Audio Scope,
+ * the SpectrumPanel in audio mode, the LCD AF scopes). All surfaces share one
  * wire subscription per source (ScopeStream keeps the widest surface's
- * request), so they must agree on the view: one helper, no per-panel views.
- * While the width is unobserved the full-band follow view stays.
+ * request), so they must agree: one helper. The server crops the FFT to the
+ * observed window and anchors a follow view on it, so the request is only the
+ * window's audio width: tuning, a mode or a pitch change moves the window on
+ * the server and sends no new subscription. Without an observed window (SSB,
+ * AM/FM, a missing pitch or tone table) the whole audio range is requested:
+ * 24 kHz on one side of the dial, 48 kHz across both.
  */
 export function audioScopePassbandView(state: ServerState | null, caps: Capabilities | null): ScopeViewRequest {
-  const width = state !== null && strictlySeen(state, 'main.filterWidth') ? state.main?.filterWidth : null;
-  if (!finiteNumber(width) || width <= 0) return AUDIO_FFT_FULL_BAND_VIEW;
-  const sampleRate = caps?.audioConfig?.sampleRate;
-  const drawn = Math.min(width, positiveInteger(sampleRate) ? sampleRate / 2 : 24000);
-  return { follow: 'vfo', spanHz: Math.ceil(drawn * 1.25) };
+  const spanHz = audioScopeWindow(state, caps)?.spanHz ?? FULL_BAND_SPAN_HZ;
+  return spanHz >= FULL_BAND_SPAN_HZ
+    ? { follow: 'vfo', spanHz: FULL_BAND_SPAN_HZ }
+    : { follow: 'vfo', spanHz: Math.ceil(spanHz) };
 }
 
 /** A retry token for observed primary audio-mapping facts, independent of UI VFO qualification. */

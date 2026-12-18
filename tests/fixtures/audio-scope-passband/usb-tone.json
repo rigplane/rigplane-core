@@ -11,7 +11,7 @@
       "receiver": null,
       "view": {
         "follow": "vfo",
-        "spanHz": 3000
+        "spanHz": 24000
       },
       "width": 800,
       "maxFps": 20
@@ -23,29 +23,14 @@
       "sourceId": "audio_fft",
       "receiver": null,
       "view": {
-        "startHz": 14099700.0,
-        "endHz": 14102700.0
-      },
-      "coverage": {
-        "startHz": 14100000,
-        "endHz": 14102400
-      },
-      "width": 800,
-      "fps": 20
-    },
-    {
-      "type": "granted",
-      "sourceId": "audio_fft",
-      "receiver": null,
-      "view": {
-        "startHz": 14099700.0,
-        "endHz": 14102700.0
+        "startHz": 14100000.0,
+        "endHz": 14124000.0
       },
       "coverage": {
         "startHz": 14100000.0,
-        "endHz": 14102390.625
+        "endHz": 14124000.0
       },
-      "width": 205,
+      "width": 800,
       "fps": 20
     }
   ]

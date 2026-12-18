@@ -203,8 +203,13 @@ class NativeFrame:
     db_floor: float = 0.0
     device_id: str | None = None
     level_max: int | None = None
+    audio_axis: ScopeAudioAxis | None = None
 
     def __post_init__(self) -> None:
+        if self.audio_axis is not None and not isinstance(
+            self.audio_axis, ScopeAudioAxis
+        ):
+            raise ValueError("audio_axis must be ScopeAudioAxis")
         if self.level_max is not None:
             _integer(self.level_max, "level_max", 255)
         if self.device_id is not None:
@@ -364,6 +369,25 @@ class ScopeLevels:
 
 
 @dataclass(frozen=True)
+class ScopeAudioAxis:
+    """An `audio_fft` frame's own audio axis (extension TLV 0x02, MOR-5865).
+
+    `carrier_hz` is the RF of audio 0 Hz and `lower` says the audio axis runs
+    towards lower RF, both as they were when the frame's bins were produced:
+    a browser projects a late frame with the axis it was made with, whatever
+    the control state says when it arrives.
+    """
+
+    carrier_hz: float
+    lower: bool
+
+    def __post_init__(self) -> None:
+        _number(self.carrier_hz, "carrier_hz")
+        if type(self.lower) is not bool:
+            raise ValueError("lower must be bool")
+
+
+@dataclass(frozen=True)
 class ScopeWireFrame:
     source: SourceKind
     source_id: str
@@ -380,10 +404,15 @@ class ScopeWireFrame:
     sent_at_ms: int | None
     device_id: str | None = None
     levels: ScopeLevels | None = None
+    audio_axis: ScopeAudioAxis | None = None
 
     def __post_init__(self) -> None:
         if self.levels is not None and not isinstance(self.levels, ScopeLevels):
             raise ValueError("levels must be ScopeLevels")
+        if self.audio_axis is not None and not isinstance(
+            self.audio_axis, ScopeAudioAxis
+        ):
+            raise ValueError("audio_axis must be ScopeAudioAxis")
         if self.device_id is not None:
             _identity(self.device_id)
         if self.source not in ("radio", "audio_fft", "iq_fft"):

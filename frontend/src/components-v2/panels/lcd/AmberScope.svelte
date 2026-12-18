@@ -277,7 +277,10 @@
 
   // FFT scope connection — reactive to capabilities
   let fftGeometry = $state.raw<import('$lib/runtime/scope-frame').ScopeGeometry | null>(null);
-  let fftProjection = $derived(audioScopeProjection(fftGeometry, runtime.state));
+  // MOR-5865: bound to the frame in hand — the facts as they were when its
+  // bins arrived, never the latest control state (a retune does not relabel a
+  // retained bin).
+  let fftProjection = $state.raw<import('$lib/runtime/scope-frame').ScopeAudioProjection | null>(null);
   let fftBandwidth = $state<number | undefined>(undefined);
   let surfaceFacts = $state<CanvasSurfaceFacts | null>(null);
   let fftPush: ((data: Uint8Array | null) => void) | null = null;
@@ -296,12 +299,13 @@
     const clearPixels = () => { if (hasPixels) fftPush?.(null); hasPixels = false; };
     const stopGeometry = stream.geometry.subscribe((geometry) => {
       fftGeometry = geometry;
-      if (geometry === null) clearPixels();
+      if (geometry === null) { clearPixels(); fftProjection = null; }
       fftBandwidth = geometry && geometry.view.endHz > geometry.view.startHz
         ? geometry.view.endHz - geometry.view.startHz : undefined;
     });
     const unsubscribe = stream.subscribe((frame) => {
       hasPixels = frame.pixels !== null; fftPush?.(frame.pixels);
+      fftProjection = audioScopeProjection(fftGeometry, runtime.state, runtime.caps, frame);
     });
     let released = false;
     return () => {

@@ -13,6 +13,7 @@ from rigplane.scope.models import (
     FollowView,
     GrantedSubscription,
     Resolution,
+    ScopeAudioAxis,
     ScopeLevels,
     ScopeTarget,
     ScopeWireFrame,
@@ -170,13 +171,22 @@ def encode_scope_frame_v2(frame: ScopeWireFrame) -> bytes:
     device_id = frame.device_id.encode("ascii") if frame.device_id else b""
     device_identity = bytes([len(device_id)]) + device_id if device_id else b""
     pixels: bytes = frame.pixels if frame.pixels is not None else b""
-    extension = b""
+    tlvs = b""
     if frame.levels is not None:
         levels = frame.levels
-        tlv = struct.pack(
+        tlvs += struct.pack(
             "<BBBff", 1, 9, levels.level_max, levels.db_floor, levels.db_per_step
         )
-        extension = struct.pack("<H", len(tlv)) + tlv
+    if frame.audio_axis is not None:
+        # TLV 0x02 (MOR-5865): u8 lower, f64 carrier Hz.
+        tlvs += struct.pack(
+            "<BBBd",
+            2,
+            9,
+            int(frame.audio_axis.lower),
+            frame.audio_axis.carrier_hz,
+        )
+    extension = struct.pack("<H", len(tlvs)) + tlvs if tlvs else b""
     return (
         SCOPE_V2_HEADER.pack(
             MSG_TYPE_SCOPE_V2,
@@ -238,6 +248,7 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
         except UnicodeDecodeError as exc:
             raise ValueError("invalid device identity") from exc
     levels = None
+    audio_axis = None
     if flags & 8:
         if offset + 2 > len(data):
             raise ValueError("missing extension length")
@@ -257,6 +268,13 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
                 if size != 9 or levels is not None:
                     raise ValueError("invalid levels TLV")
                 levels = ScopeLevels(*struct.unpack_from("<Bff", data, offset))
+            elif kind == 2:
+                if size != 9 or audio_axis is not None:
+                    raise ValueError("invalid audio axis TLV")
+                lower, carrier_hz = struct.unpack_from("<Bd", data, offset)
+                if lower > 1:
+                    raise ValueError("invalid audio axis TLV")
+                audio_axis = ScopeAudioAxis(carrier_hz, bool(lower))
             offset += size
     if len(data) != offset + (width if flags & 2 else 0):
         raise ValueError("invalid v2 message length")
@@ -280,6 +298,7 @@ def decode_scope_frame_v2(data: bytes) -> ScopeWireFrame:
         None if stamp == -1 else stamp,
         device_id,
         levels,
+        audio_axis,
     )
 
 

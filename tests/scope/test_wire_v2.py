@@ -9,6 +9,7 @@ from rigplane.scope.models import (
     Coverage,
     FollowView,
     GrantedSubscription,
+    ScopeAudioAxis,
     ScopeLevels,
     ScopeTarget,
     ScopeWireFrame,
@@ -16,6 +17,7 @@ from rigplane.scope.models import (
     View,
 )
 from rigplane.web.protocol import (
+    SCOPE_V2_HEADER_SIZE,
     decode_scope_frame_v2,
     encode_scope_frame_v2,
     decode_scope_subscription,
@@ -394,3 +396,23 @@ def test_targeted_scope_unsubscribe_contract():
 def test_invalid_targeted_unsubscribe_is_rejected(text):
     with pytest.raises(ValueError):
         decode_scope_unsubscribe(text)
+
+
+def test_audio_axis_tlv_roundtrip_and_malformed():
+    """MOR-5865: TLV 0x02 carries the frame's own audio axis."""
+    axis = ScopeAudioAxis(14_100_000.0, False)
+    decoded = decode_scope_frame_v2(encode_scope_frame_v2(frame(audio_axis=axis)))
+    assert decoded.audio_axis == axis
+    assert decode_scope_frame_v2(encode_scope_frame_v2(frame())).audio_axis is None
+    # Both TLVs in one extension area, and a wrong length is a malformed frame.
+    both = frame(
+        levels=ScopeLevels(160, -40.0, 0.5),
+        audio_axis=ScopeAudioAxis(14_099_400.0, True),
+    )
+    decoded = decode_scope_frame_v2(encode_scope_frame_v2(both))
+    assert decoded.levels == both.levels
+    assert decoded.audio_axis == both.audio_axis
+    wire = bytearray(encode_scope_frame_v2(frame(audio_axis=axis)))
+    wire[SCOPE_V2_HEADER_SIZE + len("radio:main") + 3] = 8
+    with pytest.raises(ValueError, match="invalid audio axis TLV"):
+        decode_scope_frame_v2(bytes(wire))

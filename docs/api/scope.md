@@ -171,8 +171,15 @@ the standalone decoder are in `tests/fixtures/scope-wire/`.
 The device ID block, when present, is a byte length and ASCII identity. Current
 hub deliveries omit it. The extension block, when present, is a uint16 byte
 length followed by TLVs: a byte type, a byte value length, then that many value
-bytes. Type 1 has length 9 and carries `level_max` (uint8), `db_floor`
-(float32), and `db_per_step` (float32). Skip unknown TLVs by length; drop a
+bytes. Type 1 (0x01) has length 9 and carries `level_max` (uint8), `db_floor`
+(float32), and `db_per_step` (float32). Type 2 (0x02) has length 9 and is sent
+by the audio FFT source only: it carries the frame's own audio axis as they
+were when the bins were made — `lower` (uint8, 1 when the axis runs towards
+lower RF) and `carrier_hz` (float64), the RF frequency of audio 0 Hz. The client
+places the bins with the axis of the frame they arrived with, so a frame
+produced before a retune and delivered after the control update keeps its
+tones where they were; a frame without the TLV states no axis. Skip unknown
+TLVs by length; drop a
 frame with unknown flags without clearing the last displayed trace. Equal
 coverage edges represent no covered range.
 

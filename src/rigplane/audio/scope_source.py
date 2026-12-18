@@ -15,6 +15,7 @@ from rigplane.scope.models import (
     FollowView,
     GrantedView,
     NativeFrame,
+    ScopeAudioAxis,
     SourceCapabilities,
     View,
     ViewRequest,
@@ -98,6 +99,9 @@ class AudioFftSource:
             # the source has no bins outside it, so a passband-sized span
             # keeps every granted pixel on real audio while the server, not
             # the client, moves the window with every retune, mode or shift.
+            # MOR-5865: a follow view is centred on the passband itself.
+            # Nothing centres it on the profile's RTTY tones: they are
+            # documented defaults, not observed settings.
             facts = self._facts()
             passband = self._coverage(facts)
             center = (
@@ -248,6 +252,10 @@ class AudioFftSource:
             db_per_pixel=frame.db_per_pixel,
             db_floor=frame.db_floor,
             level_max=DEFAULT_PIXEL_MAX,
+            # MOR-5865: the axis these bins were produced with rides the frame.
+            audio_axis=ScopeAudioAxis(
+                facts.tuned_hz + facts.carrier_offset_hz, facts.sideband == "lower"
+            ),
         )
         for callback in tuple(self._callbacks):
             callback(native)
@@ -284,6 +292,7 @@ class AudioFftSource:
             db_per_pixel=frame.db_per_pixel,
             db_floor=frame.db_floor,
             level_max=DEFAULT_PIXEL_MAX,
+            audio_axis=ScopeAudioAxis(facts.tuned_hz, False),
         )
         for callback in tuple(self._callbacks):
             callback(native)
