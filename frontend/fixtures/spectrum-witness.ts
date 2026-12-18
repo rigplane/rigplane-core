@@ -76,7 +76,9 @@ const filterHandlers = getFilterHandlers();
 vfoHandlers.onFreqChange = (...args) => commands.push({ kind: 'frequency', args });
 filterHandlers.onFilterWidthCommit = (...args) => commands.push({ kind: 'filter', args });
 
-if (new URLSearchParams(location.search).has('legacyBaseline')) {
+const legacyBaseline = new URLSearchParams(location.search).has('legacyBaseline');
+if (legacyBaseline) {
+  setCapabilities(ic7300CapsJson as unknown as Parameters<typeof setCapabilities>[0]);
   const style = document.createElement('style');
   style.textContent = `
     .spectrum-split-region { display: contents !important; }
@@ -281,9 +283,7 @@ mount(SpectrumPanel, {
   props: {
     scopeRegion: REGION,
     scopeDemanded: true,
-    // MOR-4605 mode shows the toolbar's REF cluster (the AUTO key beside
-    // REF); the default frozen witness keeps its original props untouched.
-    hideScopeControls: !autoFloorMode,
+    hideScopeControls: !autoFloorMode && !legacyBaseline,
     hideSourceControls: true,
     hideAutoStepToggle: true,
   },

@@ -20,7 +20,7 @@
     formatSpanHz, SPEED_LABELS, SPEED_STATIC_LABEL, MODE_BUTTONS,
     toggleLayer as toggleLayerFn, isLayerVisible,
     isSpanApplicable, isEdgeApplicable,
-    clampSpeed, clampBrt, stepRef, type ScopeRefOffset,
+    clampSpeed, clampBrt, stepRef, stepWaterfallRef, type ScopeRefOffset,
   } from './spectrum-toolbar-logic';
   import { acceptedBoolean, acceptedLevel, acceptedNumber } from '../../semantic/accepted-scope-values';
 
@@ -34,9 +34,8 @@
     enableAvg?: boolean;
     enablePeakHold?: boolean;
     enableSmooth?: boolean;
-    /** MOR-4605: AUTO waterfall noise floor — a client-side view option
-     * (same category as BRT/SMTH), default OFF until the owner's bench look. */
     autoFloor?: boolean;
+    autoFloorEnabled?: boolean;
     /** MOR-4605: while AUTO is on, REF steps THIS client-side offset from
      * the tracked floor (dB, −30..30 like BRT) instead of the radio REF;
      * owned by the panel, which feeds it to the waterfall renderer only. */
@@ -68,6 +67,7 @@
     enablePeakHold = $bindable(true),
     enableSmooth = $bindable(true),
     autoFloor = $bindable(false),
+    autoFloorEnabled,
     autoFloorRef = $bindable(0),
     brtLevel = $bindable(0),
     colorScheme = $bindable('classic' as ColorSchemeName),
@@ -305,9 +305,10 @@
    *  range BRT uses, never a scope intent: a radio REF write shifts the
    *  wire data, which the floor tracker subtracts again, so only the
    *  local offset changes what the user asked for. */
+  let useAutoFloor = $derived(autoFloorEnabled ?? autoFloor);
   function changeRef(delta: -5 | 0 | 5) {
-    if (autoFloor) {
-      autoFloorRef = delta === 0 ? 0 : clampBrt(autoFloorRef, delta);
+    if (useAutoFloor) {
+      autoFloorRef = stepWaterfallRef(autoFloorRef, delta);
       return;
     }
     if (scopeRef === null || scopeRefRange === null) return;
@@ -319,13 +320,13 @@
   /* While AUTO is on the REF slot shows the local offset from the tracked
    * floor (live without any radio REF readback); otherwise the radio's own
    * readback, EMPTY while unread (MOR-2658). */
-  let refText = $derived(autoFloor
+  let refText = $derived(useAutoFloor
     ? `${autoFloorRef > 0 ? '+' : ''}${autoFloorRef}`
     : scopeRef === null ? '' : `${scopeRef > 0 ? '+' : ''}${scopeRef}`);
-  let refDisabled = $derived(!autoFloor && scopeRef === null);
+  let refDisabled = $derived(!useAutoFloor && scopeRef === null);
   /* The hosted semantic REF slot follows the same AUTO mode and the same
    * local offset as the unhosted keys above (one binding, two faces). */
-  let hostedRefOffset = $derived<ScopeRefOffset | undefined>(autoFloor
+  let hostedRefOffset = $derived<ScopeRefOffset | undefined>(useAutoFloor
     ? { db: autoFloorRef, step: (delta) => changeRef(delta) }
     : undefined);
 
