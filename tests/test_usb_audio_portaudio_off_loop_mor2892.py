@@ -951,9 +951,10 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
             caplog.at_level(logging.WARNING, logger="rigplane.audio.usb_driver"),
             pytest.raises(AudioTopologyUnavailableError, match="ambiguous") as raised,
         ):
-            await clock.elapse(5.01)
+            await clock.elapse(0.021)  # windows_selection gives topology 20 ms.
             await task
         assert audio_start_failure_reason(raised.value) == "usb_topology_unavailable"
+        assert raised.value.pairing_check == "device_tree_read_budget_exceeded"
         warnings = [
             r
             for r in caplog.records
@@ -963,7 +964,7 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
         overrun = raised.value.tree_overrun
         assert overrun is not None
         assert overrun.cause == "native_pending"
-        assert overrun.duration_ms == pytest.approx(5000, abs=1)
+        assert overrun.duration_ms == 20
         assert not flight.future.done()
         assert f"cause={overrun.cause}" in warnings[0].getMessage()
         assert f"{overrun.duration_ms / 1000:.3f}s" in warnings[0].getMessage()

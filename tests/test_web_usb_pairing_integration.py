@@ -1370,14 +1370,22 @@ async def test_cached_tree_restart_over_web_audio(clock, monkeypatch, missing_en
     entered = Event()
     release = Event()
     pending = False
+    waiting_reads = []
+    wait = usb_driver._UsbTreeRead.wait
 
     def reader(timeout):
         if pending:
             entered.set()
-            release.wait(10)
+            release.wait()
         return read(timeout)
 
+    async def observed_wait(flight, timeout):
+        if pending:
+            waiting_reads.append(flight)
+        return await wait(flight, timeout)
+
     monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", reader)
+    monkeypatch.setattr(usb_driver._UsbTreeRead, "wait", observed_wait)
     radio = Ic7300SerialRadio(
         device="COM3",
         profile=get_radio_profile("IC-7300"),
@@ -1389,11 +1397,8 @@ async def test_cached_tree_restart_over_web_audio(clock, monkeypatch, missing_en
     driver._monotonic = clock
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     writer = None
+    flight = None
     start = {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
-
-    def waiting():
-        flight = driver._usb_tree_read
-        return flight if flight is not None and flight.waiter is not None else None
 
     try:
         await _connect_driven(radio, clock)
@@ -1425,9 +1430,21 @@ async def test_cached_tree_restart_over_web_audio(clock, monkeypatch, missing_en
             backend._devices = [d for d in backend._devices if int(d.id) != 1]
         pending = True
         await _ws_send_text(writer, json.dumps(start))
-        await await_until(entered.is_set)
-        flight = await await_until(waiting)
+        await await_until(entered.is_set, description="the gated USB tree worker")
+        (flight,) = await await_until(
+            lambda: waiting_reads, description="the RX topology wait"
+        )
+        assert not flight.future.done()
         await clock.elapse(5.01)
+        if missing_endpoint:
+            # The web error is sent after diagnostic candidate listing, which
+            # joins the same read with its own topology budget.
+            await await_until(
+                lambda: len(waiting_reads) >= 2,
+                description="the diagnostic candidate topology wait",
+            )
+            assert waiting_reads[1] is flight
+            await clock.elapse(5.01)
         async with asyncio.timeout(5):
             while True:
                 opcode, payload = await _ws_recv_frame(reader_ws)
@@ -1441,6 +1458,7 @@ async def test_cached_tree_restart_over_web_audio(clock, monkeypatch, missing_en
             status, _, body = await _http_get("127.0.0.1", server.port, "/api/v1/info")
             assert status == 200
             detail = json.loads(body)["audioReceive"]["failure"]["detail"]
+            assert detail["reason"] == "topology_mismatch"
             assert detail["treeSource"] == "last_good"
             assert detail["treeReadCause"] == "native_pending"
             assert detail["treeReadDurationMs"] == pytest.approx(5000, abs=1)
@@ -1457,6 +1475,8 @@ async def test_cached_tree_restart_over_web_audio(clock, monkeypatch, missing_en
     finally:
         release.set()
         try:
+            if flight is not None:
+                await await_until(flight.future.done)
             await await_until(lambda: usb_driver.bounded_portaudio_pool.inflight == 0)
             if writer is not None:
                 await _close_ws(writer)
