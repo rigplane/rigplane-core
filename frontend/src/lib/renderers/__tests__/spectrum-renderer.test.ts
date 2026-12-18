@@ -469,13 +469,16 @@ describe('adaptive 2D spectrum range', () => {
     const after = (carrier: number) => {
       const renderer = new SpectrumRenderer();
       renderer.setPeakHoldEnabled(false);
-      renderer.render(createMockCtx().ctx, new Uint8Array(50).fill(20).fill(carrier, 24, 25), 50, 100, options, 1, 0);
+      // Five carrier bins keep the 99th percentile on the carrier, so white sits at full scale.
+      renderer.render(createMockCtx().ctx, new Uint8Array(50).fill(20).fill(carrier, 22, 27), 50, 100, options, 1, 0);
       const { ctx, log } = createMockCtx();
       renderer.render(ctx, quiet, 50, 100, options, 2, 100);
       return traceY(log, 50);
     };
     // A byte of 160 on a scale of 80 reads as full scale: an unclamped 160 would still average to about 129 after 100 ms.
     expect(after(160)).toEqual(after(80));
+    // The decaying carrier is still on its way down, not pinned at the top.
+    expect(after(160)[24]).toBeGreaterThan(5);
   });
 
   it('keeps the bytes above the declared scale in the fixed transfer', () => {
