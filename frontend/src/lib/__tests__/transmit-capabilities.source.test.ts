@@ -61,6 +61,9 @@ const text = (node: Node, source: string) => source.slice(node.start, node.end).
 // Duplicate sites are counted: adding an identical button still needs review.
 const notTx = (reason: string, count = 1) => ({ count, reason });
 const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> = {
+  "../../primitives/memory-tag/MemoryTag.svelte": {
+    "button class=\"memory-tag-leave\"": notTx("Returns the radio from memory to VFO mode; does not key TX."),
+  },
   "../../components/spectrum/SpectrumPanel.svelte": {
     "button class=\"passband-resize-zone\"": notTx("Adjusts the receive filter; does not key TX.", 2),
     "button data-testid=\"scope-turn-on\"": notTx("Enables the spectrum display; does not key TX."),

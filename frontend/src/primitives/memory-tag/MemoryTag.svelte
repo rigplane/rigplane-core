@@ -160,11 +160,8 @@
   .memory-tag-leave .memory-tag-text {
     display: block;
   }
-  .memory-tag-leave:hover .memory-tag-text {
+  .memory-tag-leave:hover .memory-tag-text,
+  .memory-tag-leave:focus-visible .memory-tag-text {
     text-decoration: underline;
-  }
-  .memory-tag-leave:focus-visible {
-    outline: 1px solid currentColor;
-    outline-offset: 2px;
   }
 </style>
