@@ -23,7 +23,7 @@
     enableAvg?: boolean;
     enablePeakHold?: boolean;
     trace?: ScopeRenderTrace | null;
-    onRegisterPush?: (fn: (data: Uint8Array, token?: TraceToken | null) => void) => void;
+    onRegisterPush?: (fn: (data: Uint8Array, token?: TraceToken | null, sentAtMs?: number) => void) => void;
     /** Surface facts on every size/visibility change (MOR-4271). */
     onSurfaceChange?: (facts: CanvasSurfaceFacts) => void;
     surface?: CanvasSurface;
@@ -77,6 +77,7 @@
   let latestPixels: Uint8Array | null = null;
   let latestToken: TraceToken | null = null;
   let latestSweep = 0;
+  let latestSentAtMs: number | undefined;
   let scheduledAt = 0;
 
   // The 2D canvas keeps its last paint, so the flat pane is read as it is;
@@ -112,7 +113,7 @@
     if (canvas && pixels && surface.sized) {
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        renderer.render(ctx, pixels, cssWidth, cssHeight, options, pixels === latestPixels ? latestSweep : undefined);
+        renderer.render(ctx, pixels, cssWidth, cssHeight, options, pixels === latestPixels ? latestSweep : undefined, latestSentAtMs);
         if (measuring) trace?.record('spectrum_render', token, performance.now() - drawAt);
       }
     }
@@ -150,13 +151,14 @@
     mounted = true;
     onRegisterSnapshot?.(snapshot);
     // Register push callback with parent — parent handles WS subscription
-    onRegisterPush?.((pixels: Uint8Array, token?: TraceToken | null) => {
+    onRegisterPush?.((pixels, token, sentAtMs) => {
       const measuring = trace?.status === 'recording';
       if (measuring && scheduler.pending && latestToken && token && latestToken !== token) {
         trace?.record('coalesced', latestToken, 0, true);
       }
       latestPixels = pixels;
       latestSweep++;
+      latestSentAtMs = sentAtMs ?? performance.now();
       latestToken = token ?? null;
       if (measuring) trace?.record('spectrum_push', latestToken);
       if (stacked && stackedPush) stackedPush(pixels, latestToken);

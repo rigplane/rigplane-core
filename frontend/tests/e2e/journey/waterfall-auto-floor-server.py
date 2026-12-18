@@ -37,11 +37,14 @@ class WaterfallSimulator(harness.PanoramaSimulator):
         span = bcd_encode(self.profile.scope_span_presets_hz[self.span_index])
         floor = max(0, round(25 + self.ref_db))
         for receiver, templates in self._scope_templates.items():
+            ripple = 8 * ((self._scope_template_index[receiver] // 3) % 2)
             shaped = []
             for template in templates:
                 pixels = bytearray([floor] * (len(template) - 22))
+                start, end = len(pixels) // 10, len(pixels) // 5
+                pixels[start:end] = bytes([floor + ripple]) * (end - start)
                 middle = len(pixels) // 2
-                pixels[middle - 2 : middle + 3] = bytes([80] * 5)
+                pixels[middle - 2 : middle + 3] = bytes([70] * 5)
                 shaped.append(
                     template[:9] + b"\x00" + center + span + b"\x00" + pixels + template[-1:]
                 )

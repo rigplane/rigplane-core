@@ -1,9 +1,12 @@
+import { Buffer } from 'node:buffer';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   renderSpectrum as rawRenderSpectrum, SpectrumRenderer as RawSpectrumRenderer, defaultSpectrumOptions, spectrumDisplayAmplitude,
   defaultSpectrumColorRoles, resolveSpectrumColorRoles, spectrumColorRolesToOptions,
   type SpectrumColorRoles, type SpectrumOptions,
 } from '../spectrum-renderer';
+import { ADAPTIVE_LEVELS, trackLevels } from '../noise-floor';
+import captures from './fixtures/ic705-levels.json';
 
 import { recordCanvasLayers } from './canvas-layers-fixture';
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -294,19 +297,32 @@ describe('SpectrumRenderer', () => {
 describe('SpectrumRenderer AVG and PEAK through render (MOR-5844)', () => {
   const yOf = (sample: number) => 100 * (1 - spectrumDisplayAmplitude(sample, 0));
   const reaches = (log: { lineTo: number[][] }, sample: number) => log.lineTo.some(([, y]) => Math.abs(y - yOf(sample)) < 0.5);
-  const paint = (renderer: SpectrumRenderer, level: number, sweep?: number) => {
+  const paint = (renderer: SpectrumRenderer, level: number, sweep = 1, sentAtMs = (sweep - 1) * 100) => {
     const { ctx, log } = createMockCtx();
-    renderer.render(ctx, new Uint8Array(10).fill(level), 10, 100, opts(), sweep);
+    renderer.render(ctx, new Uint8Array(10).fill(level), 10, 100, opts(), sweep, sentAtMs);
     return log;
   };
+  const stepLevel = (elapsedMs: number) => 60 - 50 * Math.exp(-elapsedMs / 400);
 
-  it('AVG weighs the new sweep 4:1 against the previous one', () => {
-    const renderer = new SpectrumRenderer();
-    renderer.setPeakHoldEnabled(false);
-    paint(renderer, 10, 1);
-    const log = paint(renderer, 60, 2);
-    expect(reaches(log, 50)).toBe(true);
-    expect(reaches(log, 60)).toBe(false);
+  it('follows the same step at 10 and 30 fps and reaches 63% at 400 ms', () => {
+    const trajectory = (fps: number) => {
+      const renderer = new SpectrumRenderer();
+      renderer.setPeakHoldEnabled(false);
+      paint(renderer, 10, 1, 0);
+      const path: number[] = [];
+      for (let i = 1; i <= fps; i++) {
+        const log = paint(renderer, 60, i + 1, i * 1000 / fps);
+        if (i % (fps / 10) === 0) path.push(log.lineTo.at(-1)![1]);
+      }
+      return path;
+    };
+    const slow = trajectory(10);
+    trajectory(30).forEach((y, i) => {
+      expect(y).toBeCloseTo(slow[i], 4);
+      expect(y).toBeCloseTo(yOf(stepLevel((i + 1) * 100)), 4);
+    });
+    const levelAtTau = 80 * (1 - slow[3] / 100) ** 2;
+    expect((levelAtTau - 10) / 50).toBeCloseTo(1 - 1 / Math.E, 6);
   });
 
   it('a repaint of the same sweep shows the stored average and does not feed it again', () => {
@@ -314,11 +330,11 @@ describe('SpectrumRenderer AVG and PEAK through render (MOR-5844)', () => {
     renderer.setPeakHoldEnabled(false);
     paint(renderer, 10, 1);
     paint(renderer, 60, 2);
-    const repaint = paint(renderer, 60, 2);
-    expect(reaches(repaint, 50)).toBe(true);
+    const repaint = paint(renderer, 60, 2, 180);
+    expect(reaches(repaint, stepLevel(100))).toBe(true);
     expect(reaches(repaint, 60)).toBe(false);
     const next = paint(renderer, 60, 3);
-    expect(reaches(next, 60)).toBe(true);
+    expect(reaches(next, stepLevel(200))).toBe(true);
   });
 
   it('turning AVG off shows the raw sweep at once, even for the same sweep', () => {
@@ -336,10 +352,10 @@ describe('SpectrumRenderer AVG and PEAK through render (MOR-5844)', () => {
     paint(renderer, 60, 2);
     renderer.setPeakHoldEnabled(false);
     const off = paint(renderer, 60, 2);
-    expect(reaches(off, 50)).toBe(true);
+    expect(reaches(off, stepLevel(100))).toBe(true);
     expect(reaches(off, 60)).toBe(false);
     renderer.setPeakHoldEnabled(true);
-    expect(reaches(paint(renderer, 60, 2), 50)).toBe(true);
+    expect(reaches(paint(renderer, 60, 2), stepLevel(100))).toBe(true);
   });
 
   it('toggling AVG does not refresh the held peak', () => {
@@ -403,6 +419,173 @@ describe('spectrumDisplayAmplitude', () => {
     expect(spectrumDisplayAmplitude(40, 30)).toBeCloseTo(Math.sqrt(0.75), 8);
     expect(spectrumDisplayAmplitude(40, -30)).toBe(0.5);
   });
+});
+
+function traceY(log: ReturnType<typeof createMockCtx>['log'], width: number): number[] {
+  return [log.moveTo.at(-1)![1], ...log.lineTo.slice(1 - width).map(([, y]) => y)];
+}
+
+describe('adaptive 2D spectrum range', () => {
+  it('places the noise near the bottom and white at the top without widening a three-bin carrier', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    const noise = new Uint8Array(50).fill(40);
+    const carrier = noise.slice().fill(140, 23, 26);
+    const options = opts({ adaptiveLevels: true, sampleAmplitudeMax: 160 });
+    renderer.render(createMockCtx().ctx, noise, 50, 100, options, 1, 0);
+    const { ctx, log } = createMockCtx();
+    renderer.render(ctx, carrier, 50, 100, options, 2, 100);
+    const averaged = traceY(log, 50);
+    expect(averaged[0]).toBeGreaterThanOrEqual(100 * (1 - ADAPTIVE_LEVELS.traceFloorHeight) - 1);
+    expect(averaged[0]).toBeLessThan(100);
+    expect(averaged[24]).toBeLessThan(70);
+    expect(averaged.flatMap((y, i) => y < averaged[0] ? [i] : [])).toEqual([23, 24, 25]);
+
+    const raw = createMockCtx();
+    const fresh = new SpectrumRenderer();
+    fresh.setPeakHoldEnabled(false);
+    fresh.render(raw.ctx, carrier, 50, 100, options, 2, 100);
+    expect(traceY(raw.log, 50)[24]).toBe(0);
+  });
+
+  it('restarts the average from the current sweep when the adaptive range snaps down', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    const before = new Uint8Array(50).fill(60).fill(75, 23, 26);
+    const after = new Uint8Array(50).fill(10).fill(40, 23, 26);
+    const options = opts({ adaptiveLevels: true });
+    renderer.render(createMockCtx().ctx, before, 50, 100, options, 1, 0);
+    const { ctx, log } = createMockCtx();
+    renderer.render(ctx, after, 50, 100, options, 2, 100);
+    const y = traceY(log, 50);
+    // The background is near the bottom at once, not blended with the old level, and the carrier stays above it.
+    expect(y[0]).toBeGreaterThanOrEqual(100 * (1 - ADAPTIVE_LEVELS.traceFloorHeight) - 1);
+    expect(y[24]).toBeLessThan(y[0] - 20);
+  });
+
+  it('clamps samples above the declared scale before they enter the average', () => {
+    const quiet = new Uint8Array(50).fill(20);
+    const options = opts({ adaptiveLevels: true, sampleAmplitudeMax: 80 });
+    const after = (carrier: number) => {
+      const renderer = new SpectrumRenderer();
+      renderer.setPeakHoldEnabled(false);
+      // Five carrier bins keep the 99th percentile on the carrier, so white sits at full scale.
+      renderer.render(createMockCtx().ctx, new Uint8Array(50).fill(20).fill(carrier, 22, 27), 50, 100, options, 1, 0);
+      const { ctx, log } = createMockCtx();
+      renderer.render(ctx, quiet, 50, 100, options, 2, 100);
+      return traceY(log, 50);
+    };
+    // A byte of 160 on a scale of 80 reads as full scale: an unclamped 160 would still average to about 129 after 100 ms.
+    expect(after(160)).toEqual(after(80));
+    // The decaying carrier is still on its way down, not pinned at the top.
+    expect(after(160)[24]).toBeGreaterThan(5);
+  });
+
+  it('keeps the bytes above the declared scale in the fixed transfer', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    renderer.setAvgEnabled(false);
+    const loud = new Uint8Array(50).fill(20).fill(100, 24, 25);
+    const { ctx, log } = createMockCtx();
+    renderer.render(ctx, loud, 50, 100, opts({ adaptiveLevels: false, sampleAmplitudeMax: 80, refLevel: -30 }), 1, 0);
+    // The reference shift is applied to the byte as sent, as before the adaptive range existed.
+    expect(traceY(log, 50)[24]).toBeCloseTo(100 * (1 - spectrumDisplayAmplitude(100, -30)), 5);
+  });
+
+  it('restarts the held peak from the current sweep when the adaptive range snaps down', () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const renderer = new SpectrumRenderer();
+    const options = opts({ adaptiveLevels: true });
+    const sweep = (background: number, carrier: number) => new Uint8Array(50).fill(background).fill(carrier, 23, 26);
+    renderer.render(createMockCtx().ctx, sweep(60, 75), 50, 100, options, 1, 0);
+    now = 100;
+    const snapped = createMockCtx();
+    renderer.render(snapped.ctx, sweep(10, 40), 50, 100, options, 2, 100);
+    // Held peaks from before the snap would sit above the new white point everywhere; the overlay now follows the new sweep.
+    const overlay = snapped.log.lineTo.slice(-50).map(([, y]) => y);
+    expect(Math.max(...overlay)).toBeGreaterThanOrEqual(100 * (1 - ADAPTIVE_LEVELS.traceFloorHeight) - 1);
+    // An ordinary sweep that is not a snap keeps the held peak for the hold time.
+    now = 130;
+    const ordinary = createMockCtx();
+    renderer.render(ordinary.ctx, sweep(10, 10), 50, 100, options, 3, 130);
+    const held = ordinary.log.lineTo.slice(-50).map(([, y]) => y);
+    expect(Math.min(...held)).toBeLessThan(100 * (1 - ADAPTIVE_LEVELS.traceFloorHeight) - 20);
+  });
+
+  it('returns exactly to the fixed transfer with AUTO off and keeps AVG off raw', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setAvgEnabled(false);
+    renderer.setPeakHoldEnabled(false);
+    const options = opts({ adaptiveLevels: true, refLevel: 3, sampleAmplitudeMax: 160 });
+    const raw = Uint8Array.of(0, 41, 90, 160);
+    renderer.render(createMockCtx().ctx, raw, 4, 100, options, 1, 0);
+    const actual = createMockCtx();
+    renderer.render(actual.ctx, raw, 4, 100, { ...options, adaptiveLevels: false }, 1, 0);
+    const fixed = createMockCtx();
+    renderSpectrum(fixed.ctx, raw, 4, 100, opts({ refLevel: 3, sampleAmplitudeMax: 160 }));
+    expect(actual.log).toEqual(fixed.log);
+  });
+
+  it('uses the same range and REF nudge for the trace and peak overlay', () => {
+    const raw = new Uint8Array(50).fill(20).fill(70, 22, 27);
+    const { ctx, log } = createMockCtx();
+    new SpectrumRenderer().render(ctx, raw, 50, 100, opts({ adaptiveLevels: true, refLevel: 3 }), 1, 0);
+    // Black = 20, white = 70, REF +3 dB = 2 steps. The trace and peak overlay both reach this level.
+    const floor = ADAPTIVE_LEVELS.traceFloorHeight;
+    const noiseY = 100 * (1 - (floor + 2 / 50 * (1 - floor)));
+    const atNoiseY = ([x, y]: number[]) => x === 1 && Math.abs(y - noiseY) < 1e-5;
+    expect(log.lineTo.slice(0, -raw.length).some(atNoiseY)).toBe(true);
+    expect(log.lineTo.slice(-raw.length).some(atNoiseY)).toBe(true);
+  });
+});
+
+function median(values: number[]): number {
+  values.sort((a, b) => a - b);
+  const mid = (values.length - 1) / 2;
+  return (values[Math.floor(mid)] + values[Math.ceil(mid)]) / 2;
+}
+
+it.each(captures.captures)('reduces displayed noise jitter on $name at REF $refDb', ({ name, refDb, frames }) => {
+  const sampleAmplitudeMax = captures.levelMax;
+  const sweeps = frames.map(({ pixels }) => Buffer.from(pixels, 'base64'));
+  const width = sweeps[0].length;
+  const estimates = sweeps.map(raw => trackLevels(null, raw, 0, { amplitudeMax: sampleAmplitudeMax }));
+  const noiseLimit = median(estimates.map(levels => levels.floor)) + median(estimates.map(levels => levels.spread));
+  const noiseColumns = Array.from({ length: width }, (_, i) => i).filter(i =>
+    median(sweeps.map(raw => raw[i] * 80 / sampleAmplitudeMax)) <= noiseLimit);
+  expect(noiseColumns.length).toBeGreaterThan(0);
+
+  const legacy = createMockCtx(), adaptive = createMockCtx();
+  const renderer = new SpectrumRenderer();
+  renderer.setPeakHoldEnabled(false);
+  let previousRaw: Uint8Array | undefined;
+  let previousBefore: number[] = [], previousAfter: number[] = [];
+  let before = 0, after = 0;
+  for (const [i, raw] of sweeps.entries()) {
+    const steps = Uint8Array.from(raw, value => Math.round(value * 80 / sampleAmplitudeMax));
+    const oldAverage = steps.map((value, bin) => previousRaw ? Math.round((4 * value + previousRaw[bin]) / 5) : value);
+    renderSpectrum(legacy.ctx, oldAverage, width, 100, opts());
+    renderer.render(adaptive.ctx, raw, width, 100, opts({ adaptiveLevels: true, sampleAmplitudeMax }), i, Math.round(frames[i].t * 1000));
+    const beforeY = traceY(legacy.log, width), afterY = traceY(adaptive.log, width);
+    if (i > 0) {
+      for (const bin of noiseColumns) {
+        before += Math.abs(beforeY[bin] - previousBefore[bin]);
+        after += Math.abs(afterY[bin] - previousAfter[bin]);
+      }
+    }
+    previousRaw = steps;
+    previousBefore = beforeY;
+    previousAfter = afterY;
+    legacy.log.lineTo.length = legacy.log.moveTo.length = 0;
+    adaptive.log.lineTo.length = adaptive.log.moveTo.length = 0;
+  }
+  const observations = (sweeps.length - 1) * noiseColumns.length;
+  const beforeMean = before / observations, afterMean = after / observations;
+  console.log(JSON.stringify({ name, refDb, noiseColumns: noiseColumns.length,
+    beforeMean, afterMean, ratio: afterMean / beforeMean, units: '% of plot height per sweep' }));
+  expect(beforeMean).toBeGreaterThan(0);
+  expect(afterMean).toBeLessThanOrEqual(0.6 * beforeMean);
 });
 
 // ── Colour roles ────────────────────────────────────────────────────────────
@@ -605,10 +788,10 @@ describe('bin-centre rule shared by trace and peak hold (MOR-4496)', () => {
     expect(weight).toBeGreaterThan(0);
     const renderer = new SpectrumRenderer();
     renderer.setPeakHoldEnabled(true);
-    renderer.render(createMockCtx().ctx, carrier, width, H, base);
-    // Second frame is silent: the held carrier peak is the only point at full height.
+    renderer.render(createMockCtx().ctx, carrier, width, H, base, 1, 0);
+    // Second frame is silent, 5 s later (the time-based average has forgotten the carrier): the held carrier peak is the only point at full height.
     const second = createMockCtx();
-    renderer.render(second.ctx, new Uint8Array(n), width, H, base);
+    renderer.render(second.ctx, new Uint8Array(n), width, H, base, 2, 5000);
     const peaks = second.log.lineTo.filter(([x, y]) => x !== width && y === 0);
     expect(peaks).toHaveLength(1);
     expect(traceX).toBeCloseTo(expectedX, 6);
@@ -801,9 +984,9 @@ describe('central audio sample interpretation (MOR-4270)', () => {
 it('preserves audio clamp/rounding order through averaging and peak hold', () => {
   const actual = createMockCtx(); const expected = createMockCtx();
   const a = new SpectrumRenderer(); const b = new SpectrumRenderer();
-  for (const raw of [new Uint8Array([5, 6, 40, 160]), new Uint8Array([5, 6, 255, 0])]) {
-    a.render(actual.ctx, raw, 100, 40, opts({ sampleOffset: 2, sampleAmplitudeMax: 160 }));
-    b.render(expected.ctx, raw.slice(2).map(value => Math.round(Math.min(value, 160) / 2)), 100, 40, opts());
+  for (const [i, raw] of [Uint8Array.of(5, 6, 41, 160), Uint8Array.of(5, 6, 255, 0)].entries()) {
+    a.render(actual.ctx, raw, 100, 40, opts({ sampleOffset: 2, sampleAmplitudeMax: 160 }), i, i * 100);
+    b.render(expected.ctx, raw.slice(2).map(value => Math.round(Math.min(value, 160) / 2)), 100, 40, opts(), i, i * 100);
   }
   expect(actual.log).toEqual(expected.log);
 });
