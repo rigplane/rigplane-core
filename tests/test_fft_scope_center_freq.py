@@ -162,6 +162,69 @@ def test_explicit_cw_side_from_producer_profile_maps_observed_pitch(
     )
 
 
+@pytest.mark.parametrize("receiver", ["0", "main"])
+@pytest.mark.parametrize(
+    "model,mode,sideband,offset",
+    [
+        ("IC-705", "CW", "upper", -600),
+        ("IC-7300", "CW", "upper", -600),
+        ("IC-7610", "CW-R", "lower", 600),
+        ("X6200", "CW-R", "lower", 600),
+    ],
+)
+def test_plain_cw_with_observed_pitch_sits_at_the_pitch(
+    receiver, model, mode, sideband, offset
+):
+    """MOR-5865: `CW`/`CW-R` map like `CW-U`/`CW-L` once the pitch is observed.
+
+    A 500 Hz CW filter at a 600 Hz pitch passes audio 350..850 Hz. The legacy
+    dial-centred crop ignored the pitch, so the follow window held the audio
+    around the dial and never the signal.
+    """
+    from rigplane.audio.scope_source import AudioPassband
+    from rigplane.core.state_pipeline_contracts import (
+        FieldPath,
+        Observation,
+        SourceMetadata,
+    )
+
+    server = WebServer(None, WebConfig(radio_model=model))
+    _seed_audio_facts(server, receiver=receiver, mode=mode, width=500)
+    server.command_state_store.apply_current(
+        Observation(
+            path=FieldPath.global_("operator_controls", "cw_pitch"),
+            value=600,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=0,
+        )
+    )
+    assert WebScopePcmTap(server).facts() == AudioPassband(
+        14_074_000, -250, 250, sideband, offset
+    )
+
+
+def test_unreadable_cw_pitch_keeps_the_legacy_crop():
+    """A pitch the radio cannot report keeps today's crop: no blank scope."""
+    from rigplane.core.state_pipeline_contracts import (
+        FieldPath,
+        Observation,
+        SourceMetadata,
+    )
+
+    server = WebServer(None, WebConfig(radio_model="IC-705"))
+    _seed_audio_facts(server, mode="CW", width=500)
+    server.command_state_store.apply_current(
+        Observation(
+            path=FieldPath.global_("operator_controls", "cw_pitch"),
+            value=0,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=0,
+        )
+    )
+    facts = WebScopePcmTap(server).facts()
+    assert facts.sideband == "both" and facts.carrier_offset_hz == 0
+
+
 @pytest.mark.parametrize("code", ["3", "7"])
 def test_explicit_cw_side_still_requires_observed_pitch(code):
     from pathlib import Path

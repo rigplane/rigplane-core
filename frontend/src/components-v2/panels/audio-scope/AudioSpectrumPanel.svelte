@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
+  import { audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { deriveAudioSpectrumProps } from '$lib/runtime/adapters/panel-adapters';
@@ -21,6 +21,9 @@
   // native FFT bins; while the passband facts are unobserved the helper keeps
   // the full-band follow view.
   let audioView = $derived(audioScopePassbandView(runtime.state, runtime.caps));
+  // MOR-5865: the passband the receiver passes, as audio frequencies — the
+  // outline of the spectrum the frame carries (CW pitch ± BW/2, SSB 0..BW).
+  let fftPassband = $derived(audioScopePassband(runtime.state));
   // MOR-4271: the canvas surface (IntersectionObserver ∧ !document.hidden)
   // is the one visibility mechanism; the panel gates its demand lease and
   // its streaming attribute on the facts the canvas reports.
@@ -83,6 +86,7 @@
     notchFreqDomain={p.notchFreqDomain}
     contour={p.contour}
     contourFreq={p.contourFreq}
+    passband={fftPassband}
   />
 </div>
 

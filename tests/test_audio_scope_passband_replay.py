@@ -163,6 +163,65 @@ async def test_passband_grant_gives_the_trapezoid_native_resolution() -> None:
     assert abs(peak_hz - TONE_HZ) <= 2 * span / frame.width
 
 
+async def test_cw_tone_at_the_pitch_is_centred_in_the_follow_window() -> None:
+    """MOR-5865, the owner's case: Icom CW, pitch 600 Hz, filter 500 Hz.
+
+    The browser asks for a follow view 1.25x the filter width (625 Hz). The
+    plain CW modes used to keep a dial-centred crop, so that window held the
+    audio around the dial (nothing of the signal). The passband is the audio
+    around the pitch, 350..850 Hz, and a station on the pitch sits in the
+    middle of the window.
+    """
+    from rigplane.core.state_pipeline_contracts import (
+        FieldPath,
+        Observation,
+        SourceMetadata,
+    )
+
+    server = WebServer(
+        _RelayRadio(sample_rate=SAMPLE_RATE), WebConfig(radio_model="ic705")
+    )
+    assert server._audio_scope_source is not None
+    _seed_audio_facts(server, mode="CW", frequency=TUNED_HZ, width=500)
+    server.command_state_store.apply_current(
+        Observation(
+            path=FieldPath.global_("operator_controls", "cw_pitch"),
+            value=600,
+            source=SourceMetadata(source="poll_response", provider="test"),
+            timestamp_monotonic=0,
+        )
+    )
+    socket = _Socket()
+    handler = ScopeHandler(socket, server)
+    task = asyncio.create_task(handler.run())
+    pitch_hz = 600
+    pcm = (
+        (8000 * np.sin(2 * np.pi * pitch_hz * np.arange(16384) / SAMPLE_RATE))
+        .astype("<i2")
+        .tobytes()
+    )
+    try:
+        await await_until(lambda: handler in server._scope_handlers)
+        subscribe = {**SUBSCRIBE, "view": {"follow": "vfo", "spanHz": 625}}
+        await socket.incoming.put(json.dumps(subscribe))
+        await await_until(lambda: len(socket.text) == 1)
+        with patch.object(fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))):
+            server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
+            await await_until(lambda: len(socket.binary) == 1)
+    finally:
+        await socket.incoming.put(None)
+        await task
+    messages = [json.loads(text) for text in socket.text]
+    grant = [message for message in messages if message["type"] == "granted"][-1]
+    assert grant["view"] == {"startHz": 14_099_687.5, "endHz": 14_100_312.5}
+    frame = decode_scope_frame_v2(socket.binary[0])
+    assert frame.pixels is not None
+    peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
+    # The window is the passband plus a 78 Hz margin per side: audio 287.5..912.5.
+    audio_peak = 287.5 + (peak + 0.5) * 625 / frame.width
+    assert abs(audio_peak - pitch_hz) <= 2 * 625 / frame.width
+
+
 async def test_retune_moves_the_follow_window_without_a_new_subscription() -> None:
     """The browser never re-subscribes while tuning: the source re-anchors."""
     server = WebServer(

@@ -1,7 +1,7 @@
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
 import { webglFixture } from '$lib/renderers/__tests__/webgl-fixture';
 import { loadAudioPassbandReplay, scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
-import { audioSpectrumTraceSample } from '../../panels/audio-scope/audio-spectrum-renderer';
+import { audioAxisTraceSample } from '../../panels/audio-scope/audio-spectrum-renderer';
 import { audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
@@ -618,17 +618,19 @@ describe('MOR-4604 Audio Scope beside the audio SpectrumPanel', { timeout: LAYOU
     const columns = trace!.points.length;
     const projection = audioScopeProjection(geometry, radio.current as Parameters<typeof audioScopeProjection>[1])!;
     expect(projection).not.toBeNull();
+    // MOR-5865: the canvas is the granted view — each trace column reads the
+    // bin at its own position in the frame.
     const bins = new Set<number>();
-    for (let i = 0; i < columns; i += 1) {
-      bins.add(audioSpectrumTraceSample(i, columns, latest!.pixels!.length, replay.case.filterWidthHz,
-        projection.spanHz, projection, true).index);
-    }
+    for (const [x] of trace!.points) bins.add(audioAxisTraceSample(x, 400, latest!.pixels!.length).index);
     // Ticket acceptance: distinct source bins across at least half the trapezoid.
     expect(bins.size).toBeGreaterThanOrEqual(columns / 2);
-    // The 1 kHz test tone peaks under the axis label '1k'.
-    const peakX = trace!.points.reduce((best, point) => (point[1] < best[1] ? point : best))[0];
+    // The 1 kHz test tone peaks under the axis label '1k'. The tone saturates,
+    // so its peak is a plateau: compare the centre of that top.
+    const top = Math.min(...trace!.points.map(([, y]) => y));
+    const plateau = trace!.points.filter(([, y]) => y <= top + 1e-6).map(([x]) => x);
+    const peakX = plateau.reduce((sum, x) => sum + x, 0) / plateau.length;
     const label = audioDraw.texts.filter(entry => entry.text === '1k').at(-1);
     expect(label).toBeDefined();
-    expect(Math.abs(label!.x - peakX)).toBeLessThanOrEqual(4);
+    expect(Math.abs(label!.x - peakX)).toBeLessThanOrEqual(Math.ceil(400 / latest!.pixels!.length) + 1);
   });
 });

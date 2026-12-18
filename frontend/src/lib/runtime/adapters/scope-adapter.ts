@@ -141,6 +141,19 @@ const strictlySeen = (state: ServerState, path: string): boolean => {
     && (status.availability === 'available' || status.availability === 'stale');
 };
 
+// CW modes whose passband sits the CW pitch from the dial. `CW-U`/`CW-L` name
+// their side and cannot be mapped without the observed pitch; the plain
+// `CW`/`CW-R` pair (MOR-5865) uses an observed pitch the same way and keeps
+// the source's dial-centred crop without one, so a radio that cannot report
+// its pitch never loses its scope. The twin of `rigplane/web/scope_sources.py`.
+const SIDED_CW_MODES: ReadonlySet<string> = new Set(['CW-U', 'CW-L']);
+const PLAIN_CW_MODES: ReadonlySet<string> = new Set(['CW', 'CW-R']);
+const REVERSE_CW_MODES: ReadonlySet<string> = new Set(['CW-L', 'CW-R']);
+/** Double-sideband modes, the server's `_SYMMETRIC_AUDIO_MODES`: the passband is ±BW/2 around the dial. */
+const SYMMETRIC_AUDIO_MODES: ReadonlySet<string> = new Set([
+  'AM', 'FM', 'WFM', 'AM-N', 'FM-N', 'DATA-FM', 'DATA-FM-N', 'RTTY', 'RTTY-R', 'DV',
+]);
+
 /** The observed RF carrier and sideband polarity the audio FFT is mapped from. */
 export function audioScopeCarrier(
   state: ServerState | null,
@@ -150,16 +163,46 @@ export function audioScopeCarrier(
   const frequency = read('main.freqHz', state.main?.freqHz);
   const mode = read('main.mode', state.main?.mode)?.toUpperCase();
   if (!finiteNumber(frequency) || frequency <= 0 || !mode) return null;
-  const lower = mode === 'LSB' || mode === 'DATA-L' || mode === 'CW-L';
-  let offset = 0;
-  if (mode === 'CW-U' || mode === 'CW-L') {
-    const pitch = read('cwPitch', state.cwPitch);
-    if (!finiteNumber(pitch) || pitch <= 0) return null;
-    offset = lower ? pitch : -pitch;
-  }
-  // CW/CW-R, RTTY/RTTY-R and DV retain the source's symmetric main mapping.
-  // Their correct-side choice remains MOR-4288; no NormalSide is inferred.
-  return { carrierHz: frequency + offset, lower };
+  const cwMode = SIDED_CW_MODES.has(mode) || PLAIN_CW_MODES.has(mode);
+  const pitch = cwMode ? read('cwPitch', state.cwPitch) : null;
+  const atPitch = finiteNumber(pitch) && pitch > 0;
+  if (cwMode && !atPitch && SIDED_CW_MODES.has(mode)) return null;
+  // The dial is the pitch below the passband on a normal side and above it
+  // on a reverse side. RTTY/RTTY-R and DV retain the source's symmetric
+  // mapping: their mark/space and carrier facts are MOR-4288, never inferred.
+  const lower = mode === 'LSB' || mode === 'DATA-L' || (atPitch && REVERSE_CW_MODES.has(mode));
+  return { carrierHz: frequency + (atPitch ? (lower ? pitch : -pitch) : 0), lower };
+}
+
+/** The receiver passband as audio frequencies; 0 Hz is the carrier `audioScopeCarrier` reports. */
+export interface AudioScopePassband {
+  readonly lowHz: number;
+  readonly highHz: number;
+}
+
+/**
+ * MOR-5865: the passband the receiver actually passes, in audio Hz — the
+ * audio twin of the server's `AudioPassband`, which the follow window is
+ * anchored on: CW is the pitch ± BW/2, SSB 0..BW (the same numbers on a
+ * mirrored sideband, the axis alone runs the other way), double-sideband
+ * modes ±BW/2. A CW filter wider than twice the pitch is clipped at the
+ * carrier, where the audio starts. Null until the filter width or the
+ * carrier is observed.
+ */
+export function audioScopePassband(state: ServerState | null): AudioScopePassband | null {
+  const carrier = audioScopeCarrier(state);
+  const width = state !== null && strictlySeen(state, 'main.filterWidth') ? state.main?.filterWidth : null;
+  if (state === null || carrier === null || !finiteNumber(width) || width <= 0) return null;
+  const mode = state.main?.mode?.toUpperCase() ?? '';
+  const dial = state.main!.freqHz!;
+  const carrierOffsetHz = carrier.carrierHz - dial;
+  const symmetric = SYMMETRIC_AUDIO_MODES.has(mode) || (PLAIN_CW_MODES.has(mode) && carrierOffsetHz === 0);
+  const [lowOffsetHz, highOffsetHz] = symmetric || carrierOffsetHz !== 0 ? [-width / 2, width / 2]
+    : carrier.lower ? [-width, 0] : [0, width];
+  const edges = [lowOffsetHz, highOffsetHz]
+    .map((offsetHz) => carrier.lower ? carrierOffsetHz - offsetHz : offsetHz - carrierOffsetHz)
+    .sort((a, b) => a - b);
+  return { lowHz: symmetric ? edges[0] : Math.max(0, edges[0]), highHz: edges[1] };
 }
 
 /** Map observed audio carrier/polarity into the qualified RF frame without copying bins. */

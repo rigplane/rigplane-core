@@ -212,7 +212,7 @@ export type AudioScopeGolden = {
   audioPassband: { tunedHz: number; carrierOffsetHz: number; sideband: 'upper' | 'lower' | 'both'; lowOffsetHz: number; highOffsetHz: number };
   input: { mode: string; cwPitchHz: number | null; sampleRateHz: number; fftSize: number; toneHz: number };
 };
-export const audioScopeGoldenNames = ['audio-usb-tone', 'audio-lsb-tone', 'audio-cwu-tone', 'audio-cwl-tone'] as const;
+export const audioScopeGoldenNames = ['audio-usb-tone', 'audio-lsb-tone', 'audio-cwu-tone', 'audio-cwl-tone', 'audio-cw-tone'] as const;
 export function loadAudioScopeGolden(name: string): { buffer: ArrayBuffer; expected: AudioScopeGolden } {
   const root = resolve(process.cwd(), '../tests/fixtures/audio-scope-render');
   const bytes = readFileSync(resolve(root, `${name}.bin`));

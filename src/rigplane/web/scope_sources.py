@@ -25,6 +25,14 @@ _AUDIO_MODE_ALIASES = {
 }
 _LEGACY_SYMMETRIC_MODES = frozenset({"CW", "CW-R", "RTTY", "RTTY-R", "DV"})
 _SYMMETRIC_AUDIO_MODES = _LEGACY_SYMMETRIC_MODES | {"AM", "FM", "WFM"}
+# CW names whose passband sits at the CW pitch, an audio band of
+# pitch ± BW/2 around the dial. `CW-U`/`CW-L` name their side and cannot be
+# mapped without the observed pitch. The plain pair (MOR-5865) uses an
+# observed pitch the same way and keeps the legacy crop without one, so a
+# radio that cannot report its pitch never loses its scope.
+_SIDED_CW_MODES = frozenset({"CW-U", "CW-L"})
+_PLAIN_CW_MODES = frozenset({"CW", "CW-R"})
+_REVERSE_CW_MODES = frozenset({"CW-L", "CW-R"})
 
 
 class WebScopePcmTap:
@@ -62,6 +70,17 @@ class WebScopePcmTap:
         )
         return default
 
+    @staticmethod
+    def _cw_pitch(snapshot: StateSnapshot) -> int | None:
+        """The observed CW pitch, or `None` while it is missing or unreadable."""
+        try:
+            pitch = snapshot.field(
+                FieldPath.global_("operator_controls", "cw_pitch")
+            ).value
+        except KeyError:
+            return None
+        return pitch if type(pitch) is int and pitch > 0 else None
+
     def facts(self, snapshot: StateSnapshot | None = None) -> AudioPassband:
         if snapshot is None:
             snapshot = self._server.command_state_store.snapshot()
@@ -73,12 +92,16 @@ class WebScopePcmTap:
             raise ValueError("audio FFT requires observed frequency and mode")
         profile_mode = mode.upper().replace("_", "-")
         mode = _AUDIO_MODE_ALIASES.get(profile_mode, profile_mode)
+        cw_mode = mode in _SIDED_CW_MODES or mode in _PLAIN_CW_MODES
+        pitch = self._cw_pitch(snapshot) if cw_mode else None
+        if cw_mode and pitch is None and mode in _SIDED_CW_MODES:
+            raise ValueError("audio FFT requires observed CW pitch")
         width: float | None = (
             observed_width
             if type(observed_width) is int and observed_width > 0
             else None
         )
-        if width is None or mode in _LEGACY_SYMMETRIC_MODES:
+        if width is None or (mode in _LEGACY_SYMMETRIC_MODES and pitch is None):
             # For the legacy mirrored mapping, an IF width cannot crop
             # the observed audio safely until its carrier offset is known.
             width = self._profile_width(
@@ -95,16 +118,8 @@ class WebScopePcmTap:
                 if mode in _SYMMETRIC_AUDIO_MODES
                 else self._sample_rate / 2
             )
-        if mode in ("CW-U", "CW-L"):
-            try:
-                pitch = snapshot.field(
-                    FieldPath.global_("operator_controls", "cw_pitch")
-                ).value
-            except KeyError:
-                raise ValueError("audio FFT requires observed CW pitch") from None
-            if type(pitch) is not int or pitch <= 0:
-                raise ValueError("audio FFT requires observed CW pitch")
-            lower = mode == "CW-L"
+        if pitch is not None:
+            lower = mode in _REVERSE_CW_MODES
             return AudioPassband(
                 frequency,
                 -width / 2,

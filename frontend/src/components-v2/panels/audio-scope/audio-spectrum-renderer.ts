@@ -3,6 +3,13 @@
  *
  * The trapezoid represents the filter passband. Spectrum line + gradient fill
  * are clipped to the trapezoid shape. Outside the passband nothing is shown.
+ *
+ * MOR-5865: while the frame's audio projection is known the axis is drawn to
+ * scale — the canvas is the granted view, every column reads the bin at its
+ * own position in the frame, and the outline sits at the passband's real
+ * audio edges, so a tone peaks under its own frequency label. Without a
+ * projection (the carrier facts are unobserved) the schematic geometry
+ * remains: the outline spans audio 0..filterHz from the carrier.
  */
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -52,6 +59,11 @@ export interface SpectrumState {
   contour: number;
   /** Contour center frequency offset (0-255 raw) */
   contourFreq: number;
+  /** MOR-5865: the passband as audio frequencies (`audioScopePassband`; 0 Hz
+   *  is the carrier of `projection`). Read only with a projection, where it
+   *  places the outline; absent, the outline spans audio 0..filterHz from
+   *  the carrier as before. */
+  passband?: { readonly lowHz: number; readonly highHz: number } | null;
 }
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -148,14 +160,66 @@ export function audioSpectrumTraceSample(
   };
 }
 
-function chooseGridStep(halfBw: number): number {
-  // 10/20/50 Hz serve the narrowest CW filters (50-150 Hz) on the audio axis.
-  const steps = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000];
-  for (const s of steps) {
-    const n = halfBw / s;
-    if (n >= 2 && n <= 8) return s;
+/**
+ * MOR-5865: the source bin canvas column `x` reads on an axis drawn to
+ * scale. The canvas is then exactly the granted view, so the column reads
+ * the bin at its own position in the frame and no bin is skipped.
+ */
+export function audioAxisTraceSample(x: number, width: number, pixelCount: number): TraceSample {
+  const coordinate = (x + 0.5) / width;
+  return {
+    index: Math.max(0, Math.min(pixelCount - 1, Math.floor(coordinate * pixelCount))),
+    outOfFrame: coordinate < 0 || coordinate > 1,
+  };
+}
+
+// ── Audio axis ticks ────────────────────────────────────────────────────────
+
+/** Widest estimate of a 9 px system-ui tick label: 6 px per glyph. */
+function tickLabelWidth(label: string): number {
+  return label.length * 6;
+}
+
+/** Gap between neighbouring tick centres that keeps their labels apart. */
+const MIN_TICK_PX = 40;
+
+/** The smallest 1/2/5×10ⁿ step whose ticks lie at least `MIN_TICK_PX` apart
+ *  across an axis `pxSpan` wide that covers `hzSpan`. */
+export function chooseAxisStep(hzSpan: number, pxSpan: number): number {
+  if (!(hzSpan > 0) || !(pxSpan > 0)) return 1;
+  const minimum = hzSpan * (MIN_TICK_PX / pxSpan);
+  const decade = 10 ** Math.floor(Math.log10(minimum));
+  return [1, 2, 5, 10].map((multiple) => multiple * decade).find((step) => step >= minimum) ?? decade;
+}
+
+export interface AxisTick {
+  readonly hz: number;
+  readonly x: number;
+  readonly label: string;
+}
+
+/**
+ * MOR-5865: the round-frequency ticks of an audio axis. `xOf` places a
+ * frequency on the canvas (it decreases to the right on a mirrored,
+ * lower-sideband axis); `hzFrom`/`hzTo` are the frequencies at the axis ends.
+ * The step follows the span and the pixel width, so no two labels overlap,
+ * and a label a canvas edge would cut off is left out.
+ */
+export function audioAxisTicks(
+  xOf: (hz: number) => number, hzFrom: number, hzTo: number, width: number,
+): AxisTick[] {
+  const low = Math.min(hzFrom, hzTo);
+  const high = Math.max(hzFrom, hzTo);
+  const step = chooseAxisStep(high - low, Math.abs(xOf(high) - xOf(low)));
+  const ticks: AxisTick[] = [];
+  for (let index = Math.ceil(low / step); index * step <= high + step * 1e-9; index += 1) {
+    const hz = index * step;
+    const label = hz < 0 ? `−${formatAudioHz(-hz)}` : formatAudioHz(hz);
+    const x = xOf(hz);
+    const half = tickLabelWidth(label) / 2;
+    if (x - half >= 0 && x + half <= width) ticks.push({ hz, x, label });
   }
-  return steps[steps.length - 1];
+  return ticks;
 }
 
 // ── Main render ──────────────────────────────────────────────────────────────
@@ -215,24 +279,43 @@ export function renderAudioSpectrum(
   const showFilterOverlay = Number.isFinite(filterWidth) && filterWidth > 0 && rs.animFilterWidth > 0
     && Number.isFinite(centerOffsetHz) && Number.isFinite(filterWidthMax);
   const shiftRef = Math.max(rs.animFilterWidth, filterWidthMax * 0.5);
-  const cx = showFilterOverlay
-    ? width / 2 + (centerOffsetHz / shiftRef) * totalHalfW * 0.6
-    : width / 2;
-
-  const slopeExtra = trapH * 0.35;
-  const filterRatio = Math.max(0.05, Math.min(1, rs.animFilterWidth / Math.max(1, filterWidthMax))) * 0.75;
-  const maxTopHalfW = totalHalfW - slopeExtra;
-  const topHalfW = Math.max(trapH * 0.08, maxTopHalfW * filterRatio);
+  const halfBw = state.projection?.spanHz ?? bandwidth / 2;
+  // The legacy trace spans audio 0..filterHz from the carrier; the same value
+  // drives the legacy bin mapping below and the raw notch overlay.
+  const filterHz = Math.round(rs.animFilterWidth);
+  // MOR-5865: with the frame's projection the axis is drawn to scale — the
+  // canvas is the granted view. `xOf` places an audio frequency on it (to
+  // the left on a mirrored, lower-sideband axis) and the outline sits at the
+  // passband's real edges, `state.passband` moved by the shift above.
+  const projection = state.projection ?? null;
+  const axis = projection && projection.perHz !== 0 && Number.isFinite(projection.zero) ? {
+    xOf: (hz: number) => width * (projection.zero + hz * projection.perHz),
+    hzAt: (x: number) => (x / width - projection.zero) / projection.perHz,
+    pxPerHz: width * projection.perHz,
+  } : null;
+  const slopeCap = trapH * 0.35;
+  let slopeExtra = slopeCap;
+  let topHalfW: number;
+  let cx: number;
+  if (axis && showFilterOverlay) {
+    const band = state.passband ?? { lowHz: 0, highHz: filterHz };
+    const left = axis.xOf(band.lowHz + centerOffsetHz);
+    const right = axis.xOf(band.highHz + centerOffsetHz);
+    const lo = Math.min(left, right);
+    const hi = Math.max(left, right);
+    cx = (lo + hi) / 2;
+    slopeExtra = Math.min(slopeCap, Math.max(0, (hi - lo) / 2 - 2));
+    topHalfW = (hi - lo) / 2 - slopeExtra;
+  } else {
+    const filterRatio = Math.max(0.05, Math.min(1, rs.animFilterWidth / Math.max(1, filterWidthMax))) * 0.75;
+    topHalfW = Math.max(trapH * 0.08, (totalHalfW - slopeCap) * filterRatio);
+    cx = showFilterOverlay ? width / 2 + (centerOffsetHz / shiftRef) * totalHalfW * 0.6 : width / 2;
+  }
 
   const tl = cx - topHalfW;
   const tr = cx + topHalfW;
   const bl = cx - topHalfW - slopeExtra;
   const br = cx + topHalfW + slopeExtra;
-
-  const halfBw = state.projection?.spanHz ?? bandwidth / 2;
-  // The drawn trace spans audio 0..filterHz from the carrier; the same value
-  // drives the bin mapping below and the notch/contour overlays.
-  const filterHz = Math.round(rs.animFilterWidth);
   const target = ctx;
   const redraw = audioStaticChanged(rs, ctx, width, height, state);
   if (redraw) {
@@ -258,14 +341,16 @@ export function renderAudioSpectrum(
   ctx.strokeStyle = GRID_LINE_COLOR;
   ctx.lineWidth = 1;
 
-  if (showFilterOverlay && filterHz > 0) {
-    // MOR-4604: the trace maps audio 0..filterHz across the trapezoid bottom
-    // [bl, br] — the axis labels that same mapping, so a tone sits under its
-    // own audio-frequency label.
-    const step = chooseGridStep(filterHz);
-    for (let hz = 0; hz <= filterHz; hz += step) {
-      const x = bl + (hz / filterHz) * (br - bl);
-      ctx.fillText(formatAudioHz(hz), x, height - 3);
+  // MOR-5865: the axis labels the frequencies the trace is drawn at, so a
+  // tone sits under its own label — the frame's own audio range across the
+  // canvas on a scaled axis; audio 0..filterHz across the legacy outline's
+  // bottom edge [bl, br] (MOR-4604).
+  const passbandTicks = axis ? audioAxisTicks(axis.xOf, axis.hzAt(0), axis.hzAt(width), width)
+    : showFilterOverlay && filterHz > 0
+      ? audioAxisTicks((hz) => bl + (hz / filterHz) * (br - bl), 0, filterHz, width) : null;
+  if (passbandTicks) {
+    for (const { hz, x, label } of passbandTicks) {
+      ctx.fillText(label, x, height - 3);
       if (hz === 0) continue;
       ctx.beginPath();
       ctx.moveTo(x, trapTop);
@@ -273,7 +358,7 @@ export function renderAudioSpectrum(
       ctx.stroke();
     }
   } else {
-    const step = chooseGridStep(halfBw);
+    const step = chooseAxisStep(2 * halfBw, width);
 
     // Center label
     ctx.fillText('0', width / 2, height - 3);
@@ -286,8 +371,10 @@ export function renderAudioSpectrum(
       const frac = hz / halfBw;
       const xPlus = width / 2 + frac * (width / 2);
       const xMinus = width / 2 - frac * (width / 2);
-      ctx.fillText(formatHz(hz), xPlus, height - 3);
-      ctx.fillText(formatHz(-hz), xMinus, height - 3);
+      const plus = formatHz(hz);
+      const minus = formatHz(-hz);
+      if (xPlus + tickLabelWidth(plus) / 2 <= width) ctx.fillText(plus, xPlus, height - 3);
+      if (xMinus - tickLabelWidth(minus) / 2 >= 0) ctx.fillText(minus, xMinus, height - 3);
       // Grid lines (subtle)
       ctx.beginPath();
       ctx.moveTo(xPlus, trapTop);
@@ -309,9 +396,15 @@ export function renderAudioSpectrum(
       // Twin PBT: draw two separate trapezoids with distinct colors
       const innerHz = innerPbtHz ?? 0;
       const outerHz = outerPbtHz ?? 0;
+      // Each edge's own displacement from the shifted passband centre: the
+      // passband moved by that edge on a scaled axis (MOR-5865), the
+      // established schematic offset otherwise.
+      const centreAt = (hz: number): number => axis
+        ? cx + (hz - centerOffsetHz) * axis.pxPerHz
+        : width / 2 + (hz / shiftRef) * totalHalfW * 0.6;
 
       // Inner PBT trapezoid (cyan/blue)
-      const innerCx = width / 2 + (innerHz / shiftRef) * totalHalfW * 0.6;
+      const innerCx = centreAt(innerHz);
       const iTl = innerCx - topHalfW;
       const iTr = innerCx + topHalfW;
       const iBl = innerCx - topHalfW - slopeExtra;
@@ -329,7 +422,7 @@ export function renderAudioSpectrum(
       ctx.stroke();
 
       // Outer PBT trapezoid (orange)
-      const outerCx = width / 2 + (outerHz / shiftRef) * totalHalfW * 0.6;
+      const outerCx = centreAt(outerHz);
       const oTl = outerCx - topHalfW;
       const oTr = outerCx + topHalfW;
       const oBl = outerCx - topHalfW - slopeExtra;
@@ -391,9 +484,12 @@ export function renderAudioSpectrum(
     for (let i = 0; i < numPoints; i++) {
       const x = botLeft + i;
 
-      // Map x position to passband FFT bin
-      const sample = audioSpectrumTraceSample(i, numPoints, pixels.length, filterHz, halfBw,
-        state.projection, showFilterOverlay);
+      // Map x position to its audio frequency's bin: the column's own place
+      // in the frame on a scaled axis (MOR-5865), the legacy mapping otherwise.
+      const sample = axis
+        ? audioAxisTraceSample(x, width, pixels.length)
+        : audioSpectrumTraceSample(i, numPoints, pixels.length, filterHz, halfBw,
+          state.projection, showFilterOverlay);
       const rawAmp = sample.outOfFrame ? 0
         : Math.min(pixels[sample.index], MAX_AMPLITUDE) / MAX_AMPLITUDE;
 
@@ -487,13 +583,16 @@ export function renderAudioSpectrum(
   // trapezoid's tl/tr, both NaN-tainted) — see `showFilterOverlay` above.
   if (showFilterOverlay && manualNotch) {
     // With a published domain `notchFreq` is a display-units frequency
-    // placed over the drawn passband (0..filterHz across tl..tr), clamped
-    // to the trapezoid edge when it falls outside; without one it stays
-    // the raw 0-255 code, placed exactly as before.
+    // placed at its own audio frequency on a scaled axis (MOR-5865), else
+    // over the drawn passband (0..filterHz across tl..tr); either way it is
+    // clamped to the trapezoid edge when it falls outside. Without a domain
+    // it stays the raw 0-255 code, placed exactly as before.
     const notchFrac = notchFreqDomain
       ? Math.max(0, Math.min(1, filterHz > 0 ? notchFreq / filterHz : 0))
       : notchFreq / 255;
-    const notchX = tl + notchFrac * (tr - tl);
+    const notchX = notchFreqDomain && axis
+      ? Math.max(tl, Math.min(tr, axis.xOf(notchFreq)))
+      : tl + notchFrac * (tr - tl);
     const depth = trapH * 0.55;
     const nHalfW = (tr - tl) * 0.06;
 
@@ -519,6 +618,8 @@ function audioStaticChanged(rs: AudioSpectrumRendererState, ctx: CanvasRendering
   if (!old || width !== rs.width || height !== rs.height || ctx.canvas.width !== rs.backingW || ctx.canvas.height !== rs.backingH
     || rs.animFilterWidth !== rs.cachedFilterWidth) return true;
   for (const key of STATIC_AUDIO_KEYS) if (!Object.is(old[key], state[key])) return true;
+  // `passband` is derived per state delivery: compare it by value.
+  if (old.passband?.lowHz !== state.passband?.lowHz || old.passband?.highHz !== state.passband?.highHz) return true;
   return old.projection?.zero !== state.projection?.zero || old.projection?.perHz !== state.projection?.perHz
     || old.projection?.spanHz !== state.projection?.spanHz || old.pbtRange !== state.pbtRange || old.notchFreqDomain !== state.notchFreqDomain;
 }

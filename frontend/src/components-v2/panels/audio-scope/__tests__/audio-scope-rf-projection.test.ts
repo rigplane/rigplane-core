@@ -15,18 +15,20 @@ function context() {
   let style = '', path: number[][] = [];
   const strokes: { style: string; points: number[][] }[] = [];
   const fills: number[][][] = [];
+  const texts: { text: string; x: number }[] = [];
   const ctx = new Proxy({
     canvas: { width: 480, height: 160 },
     beginPath() { path = []; }, moveTo(x: number, y: number) { path.push([x, y]); },
     lineTo(x: number, y: number) { path.push([x, y]); },
     stroke() { strokes.push({ style, points: [...path] }); },
     fill() { fills.push([...path]); },
+    fillText(text: string, x: number) { texts.push({ text: String(text), x }); },
     createLinearGradient: () => ({ addColorStop() {} }),
     createImageData: (width: number) => ({ width, height: 1, data: new Uint8ClampedArray(width * 4) }),
     putImageData: vi.fn(),
     set strokeStyle(value: string) { style = value; },
   }, { get: (target, key) => key in target ? Reflect.get(target, key) : () => {} }) as unknown as CanvasRenderingContext2D;
-  return { ctx, strokes, fills };
+  return { ctx, strokes, fills, texts };
 }
 
 describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
@@ -39,6 +41,31 @@ describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
   const rfSpan = geometry.view.endHz - geometry.view.startHz;
   const projection = { zero: (carrier - geometry.view.startHz) / rfSpan, perHz: sign / rfSpan,
     spanHz: sign === 1 ? geometry.view.endHz - carrier : carrier - geometry.view.startHz };
+  // MOR-5865: the passband as audio frequencies, from the server's recorded
+  // mapping facts — what `audioScopePassband` derives from the radio state.
+  const facts = expected.audioPassband;
+  const passbandHz = facts.highOffsetHz - facts.lowOffsetHz;
+  const afHz = (offsetHz: number) => sign * (offsetHz - facts.carrierOffsetHz);
+  // The passband as audio frequencies, from the server's recorded mapping facts.
+  const passband = {
+    lowHz: Math.max(0, Math.min(afHz(facts.lowOffsetHz), afHz(facts.highOffsetHz))),
+    highHz: Math.max(afHz(facts.lowOffsetHz), afHz(facts.highOffsetHz)),
+  };
+  const rendererState: SpectrumState = {
+    pixels: frame.pixels, bandwidth: rfSpan, projection, filterWidth: passbandHz, filterWidthMax: passbandHz, ifShift: 0,
+    pbtInner: 128, pbtOuter: 128, manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128, passband,
+  };
+  /** Columns one FFT bin is wide on the 480-px canvas. */
+  const binPx = 480 / frame.pixels!.length;
+  const TRACE_STYLE = 'rgba(0, 220, 220, 0.9)';
+  const OUTLINE_STYLE = 'rgba(240, 240, 240, 0.8)';
+  /** Centre of the trace's top: the PCM tone saturates, so its peak is a plateau. */
+  function peakX(strokes: { style: string; points: number[][] }[]): number {
+    const trace = strokes.find(stroke => stroke.style === TRACE_STYLE)!;
+    const top = Math.min(...trace.points.map(([, y]) => y));
+    const plateau = trace.points.filter(([, y]) => y <= top + 1e-6).map(([x]) => x);
+    return plateau.reduce((sum, x) => sum + x, 0) / plateau.length;
+  }
 
   if (expected.input.mode === 'LSB' || expected.input.mode === 'CW-L') {
     it('returns right to left along the retained lower-sideband peak envelope', () => {
@@ -65,20 +92,31 @@ describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
     });
   }
 
-  it('places the real 1kHz tone in the native AF trace without a transformed pixel buffer', () => {
+  it('places the real tone in the native AF trace at its own audio frequency, without a transformed pixel buffer', () => {
     const { ctx, strokes } = context();
-    renderAudioSpectrum(ctx, 480, 160, { pixels: frame.pixels, bandwidth: rfSpan,
-      projection, filterWidth: 2400, filterWidthMax: 2400, ifShift: 0,
-      pbtInner: 128, pbtOuter: 128, manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128 },
-    new AudioSpectrumRendererState());
-    const trace = strokes.find(stroke => stroke.style === 'rgba(0, 220, 220, 0.9)')!;
-    const peak = trace.points.reduce((best, point) => point[1] < best[1] ? point : best);
-    const slope = (160 - 18 - 16) * 0.35;
-    const topHalf = (480 * 0.45 - slope) * 0.75;
-    const left = Math.floor(240 - topHalf - slope), right = Math.ceil(240 + topHalf + slope);
-    expect(Math.abs(peak[0] - (left + (right - left) * expected.input.toneHz / 2400))).toBeLessThan(10);
+    renderAudioSpectrum(ctx, 480, 160, rendererState, new AudioSpectrumRendererState());
+    // MOR-5865: the canvas is the frame, so the tone peaks where its label stands.
+    const toneX = 480 * (projection.zero + expected.input.toneHz * projection.perHz);
+    expect(Math.abs(peakX(strokes) - toneX)).toBeLessThan(binPx + 1);
     expect(frame.pixels?.buffer).toBe(buffer);
   });
+
+  const pitchHz = expected.input.cwPitchHz;
+  if (pitchHz !== null && pitchHz === expected.input.toneHz) {
+    it('puts a station on the pitch in the middle of the drawn passband (MOR-5865)', () => {
+      const { ctx, strokes, texts } = context();
+      renderAudioSpectrum(ctx, 480, 160, rendererState, new AudioSpectrumRendererState());
+      const pitchX = 480 * (projection.zero + pitchHz * projection.perHz);
+      const outline = strokes.find(stroke => stroke.style === OUTLINE_STYLE)!.points;
+      const centre = (outline[1][0] + outline[4][0]) / 2;
+      // This golden's filter is twice the pitch: the passband is centred on it.
+      expect((passband.lowHz + passband.highHz) / 2).toBe(pitchHz);
+      expect(Math.abs(centre - pitchX)).toBeLessThan(1);
+      expect(Math.abs(peakX(strokes) - pitchX)).toBeLessThan(binPx + 1);
+      expect(Math.abs(texts.find(entry => entry.text === '600')!.x - pitchX)).toBeLessThan(1);
+      expect(frame.pixels?.buffer).toBe(buffer);
+    });
+  }
 
   it('maps the same RF pixels through the main spectrum and waterfall at the AF tone position', () => {
     const { ctx, strokes } = context();
