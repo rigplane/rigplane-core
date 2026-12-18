@@ -180,7 +180,8 @@ for (const portrait of [false, true]) {
       await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels)).toBe(true);
       await expect(more).toHaveCount(0);
       await expect(auto).toHaveCount(0);
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK, { timeout: 22_000 });
+      // The user switched AUTO off before the toggle disappeared: that choice holds, the new rows stay on the fixed mapping.
+      await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       expect(writes()).toEqual([0, 5]);
     } finally {
       await server.kill();
