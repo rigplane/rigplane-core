@@ -2115,7 +2115,7 @@ describe('bridge hardware keys (MOR-2509 package C)', () => {
       expect(keyOf(root)).toBeNull();
     });
 
-    it('stands in the latching row after SPLIT and DW, above the divider, as the block own edge-bar key', () => {
+    it('stands in the latching row after SPLIT and DW, above the divider, drawn like every bridge key', () => {
       const root = mountSurface({
         viewModel: functionsFixture(), appearance: 'standard', operationInput: vfoMemoryInput('vfo'),
       });
