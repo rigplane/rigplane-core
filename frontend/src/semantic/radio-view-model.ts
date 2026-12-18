@@ -16,7 +16,7 @@
  * boolean or a default is the failure mode this contract exists to prevent.
  */
 import type { VfoScheme } from '$lib/types/capabilities';
-import type { FieldStatusPublic } from '$lib/types/state';
+import type { FieldStatusPublic, MemoryChannelTag } from '$lib/types/state';
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
 import type { FrequencyPermit, TxPermit } from '$lib/utils/tx-permit';
 import type { MeterSourceIdentity as PrimitiveMeterSourceIdentity } from '../primitives/meters/meter-ballistics.svelte';
@@ -1465,6 +1465,11 @@ export interface RadioViewModel {
    *  capability and no audio-FFT scope source — see
    *  `radio-view-model-adapter.ts`'s `deriveScopeDisplay`. */
   readonly scopeDisplay?: ScopeDisplayViewModel;
+  /** MOR-5759: present only while the radio tunes a memory channel
+   *  (`tuningSource === 'memory'` with a channel number) — a radio-wide
+   *  fact the MAIN receiver's active slot draws. Absent ⇒ VFO mode, or a
+   *  radio that never reports the fields. */
+  readonly memoryTag?: MemoryChannelTag;
 }
 
 const RECEIVER_IDS: readonly ReceiverId[] = ['MAIN', 'SUB'];
@@ -1945,6 +1950,25 @@ function validateDualActionBlock(value: unknown, path: string): DualActionBlockV
     equalize: validateAvailability(v.equalize, `${path}.equalize`),
     swap: validateAvailability(v.swap, `${path}.swap`),
   };
+}
+
+/** MOR-5759: the memory tag — a channel number, the radio's name or `null`,
+ *  and the labels drawn from them. MOR-5853: `forms` is checked for the two
+ *  properties `memoryTagFormFor` relies on — never empty, longest first,
+ *  starting with `text`. */
+function validateMemoryChannelTag(value: unknown, path: string): MemoryChannelTag {
+  const v = record(value, path);
+  exactKeys(v, ['channel', 'name', 'text', 'forms'], path);
+  const channel = num(v.channel, `${path}.channel`);
+  const name = nullableString(v.name, `${path}.name`);
+  const text = str(v.text, `${path}.text`);
+  if (!Array.isArray(v.forms) || v.forms.length === 0) invalid(`${path}.forms`, 'a non-empty array');
+  const [first, ...rest] = strArray(v.forms, `${path}.forms`);
+  const forms: MemoryChannelTag['forms'] = [first, ...rest];
+  if (forms[0] !== text || forms.some((form, i) => i > 0 && form.length > forms[i - 1].length)) {
+    invalid(`${path}.forms`, 'the longest form first, starting with text');
+  }
+  return { channel, name, text, forms };
 }
 
 function validateRadioWideIndicators(value: unknown, path: string): RadioWideIndicatorsViewModel {
@@ -2539,6 +2563,7 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
     'txTarget', 'txPermit', 'scope', 'disabledReasons', 'txAux', 'meters', 'rxAudio', 'modeFilter',
     'filterPassband', 'dsp', 'rfFrontEnd', 'band', 'repeater', 'ritXit', 'antenna', 'scan', 'cwKeyer',
     'scopeControls', 'scopeDisplay', 'receiverIndicators', 'radioWideIndicators',
+    'memoryTag',
   ], '$');
   if (!Array.isArray(v.vfos)) invalid('$.vfos', 'an array');
   if (!Array.isArray(v.disabledReasons)) invalid('$.disabledReasons', 'an array');
@@ -2616,6 +2641,7 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
   const radioWideIndicators = optionalGroup(
     v.radioWideIndicators, '$.radioWideIndicators', validateRadioWideIndicators,
   );
+  const memoryTag = optionalGroup(v.memoryTag, '$.memoryTag', validateMemoryChannelTag);
   let receiverIndicators: readonly ReceiverIndicatorViewModel[] | undefined;
   if (v.receiverIndicators !== undefined) {
     if (!Array.isArray(v.receiverIndicators)) invalid('$.receiverIndicators', 'an array');
@@ -2645,6 +2671,7 @@ export function validateRadioViewModel(value: unknown): RadioViewModel {
     disabledReasons,
     ...(receiverIndicators !== undefined ? { receiverIndicators } : {}),
     ...(radioWideIndicators !== undefined ? { radioWideIndicators } : {}),
+    ...(memoryTag !== undefined ? { memoryTag } : {}),
     ...(txAux !== undefined ? { txAux } : {}),
     ...(meters !== undefined ? { meters } : {}),
     ...(rxAudio !== undefined ? { rxAudio } : {}),

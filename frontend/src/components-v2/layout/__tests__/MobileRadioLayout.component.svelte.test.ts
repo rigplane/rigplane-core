@@ -265,7 +265,7 @@ import MobileRadioLayout from '../MobileRadioLayout.svelte';
 import mobileLayoutSource from '../MobileRadioLayout.svelte?raw';
 import { hasTx, hasDualReceiver, hasSpectrum, getCapabilities, getScopeSource } from '$lib/stores/capabilities.svelte';
 import type { Capabilities } from '$lib/types/capabilities';
-import type { FieldStatus, ServerState } from '$lib/types/state';
+import type { FieldStatus, MemoryChannelTag, ServerState } from '$lib/types/state';
 import {
   FTX1_CAPABILITIES, FTX1_STATE_FULLY_UNOBSERVED,
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
@@ -290,6 +290,7 @@ import {
   getTxMicProcessing, reloadTxMicProcessingForTests, TX_MIC_PROCESSING_KEY,
 } from '$lib/stores/tx-mic-processing.svelte';
 import { toVfoProps, type VfoStateProps } from '$lib/runtime/props/panel-props';
+import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 import {
   getRadioHealth, getRadioLinkState, getRadioPowerOn, getRadioReady, getRigConnected,
 } from '$lib/stores/connection.svelte';
@@ -2384,9 +2385,22 @@ describe('MOR-4298 real mobile split TX wire seam', () => {
       mounted = svelte.mount(HostedMobile, { target }); svelte.flushSync();
       const header = () => target.querySelector(landscape ? '.m-ls-vfo .freq' : '.m-vfo-freq .freq')
         ?.textContent?.replace(/\s/g, '');
+      // MOR-5853: the radio also tunes a memory channel (leaves the golden's
+      // deltas never touch). The tag names the RX readout, so it goes with the
+      // digits: shown on the RX frequency, gone while the header shows the
+      // observed transmit frequency (the other VFO's). The fields arrive the
+      // way the producer sends them, as leaf entries of the first delta.
+      const memoryLeaves = [
+        [['tuningSource'], 'memory'], [['memoryChannel'], 25], [['memoryChannelName'], 'Cape Coral'],
+      ];
+      let first = true;
       for (const step of golden.steps) {
         document = step.managedTransmit;
-        socket.simulateMessage(JSON.stringify({ type: 'state_update', data: step.envelope }));
+        const envelope = first
+          ? { ...step.envelope, set: [...step.envelope.set, ...memoryLeaves] }
+          : step.envelope;
+        first = false;
+        socket.simulateMessage(JSON.stringify({ type: 'state_update', data: envelope }));
         const previousRevision = managedStore.managedTransmitAppliedRevision();
         socket.simulateMessage(JSON.stringify({ type: 'event', name: 'managed_transmit_changed' }));
         await vi.waitFor(() => expect(managedStore.managedTransmitAppliedRevision()).toBeGreaterThan(previousRevision));
@@ -2394,6 +2408,12 @@ describe('MOR-4298 real mobile split TX wire seam', () => {
         expect(radioStore.getRadioState()?.main.freqHz, step.name).toBe(29_600_000);
         const expected = step.expectedHeaderHz === 29_100_000 ? '29.100.000' : '29.600.000';
         expect(header(), step.name).toBe(expected);
+        const tag = target.querySelector('[data-memory-tag]');
+        if (step.expectedHeaderHz === 29_100_000) {
+          expect(tag, `${step.name}: the RX memory tag must not sit beside the TX frequency`).toBeNull();
+        } else {
+          expect(tag?.getAttribute('title'), `${step.name}: the tag returns with the observed RX frequency`).toBe('MEM 25 · Cape Coral');
+        }
         if (step.expectedHeaderHz === 29_100_000) {
           const commands = await import('$lib/stores/commands.svelte');
           const id = `mor4298-${step.name}`;
@@ -2448,5 +2468,78 @@ describe('MobileRadioLayout TX settings sheet carries the mic processing switch 
     raw.click();
     flushSync();
     expect(getTxMicProcessing()).toBe('raw');
+  });
+});
+
+describe('mobile header memory tag (MOR-5759)', () => {
+  // The tag comes from the one derivation (MOR-5853: short forms included).
+  const TAG = memoryTagFixture(CAPE_CORAL);
+  const NO_NAME = memoryTagFixture({ ...CAPE_CORAL, memoryChannelName: null });
+  const vfo = (receiver: 'main' | 'sub', memoryTag: MemoryChannelTag | null): VfoStateProps => ({
+    receiver, freq: 14074000, mode: 'USB', filter: 'FIL1', sValue: 3,
+    isActive: receiver === 'main', badges: {}, memoryTag,
+  });
+  let defaultVfo: VfoStateProps;
+
+  beforeEach(() => {
+    defaultVfo = toVfoProps(null, 'main');
+  });
+
+  afterEach(() => {
+    vi.mocked(toVfoProps).mockImplementation(() => defaultVfo);
+    (radio as unknown as { current: { active?: 'MAIN' | 'SUB' } | null }).current = null;
+  });
+
+  /** What proves the label is the shared `MemoryTag`, not the face's own
+   *  text (MOR-5853): the unit names the form it chose and carries the full
+   *  text as its title. */
+  const drawnByTheUnit = (tag: Element | null, text: string) => {
+    expect(tag?.textContent?.trim()).toBe(text);
+    expect(tag?.getAttribute('data-memory-tag-form')).toBe('full');
+    expect(tag?.getAttribute('title')).toBe(text);
+  };
+
+  it('shows the tag in the main VFO meta row in memory mode, drawn by the shared unit', () => {
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? TAG : null));
+    const tag = mountMobile().querySelector('[data-memory-tag]');
+    drawnByTheUnit(tag, 'MEM 25 · Cape Coral');
+    expect(tag?.closest('.m-vfo-meta')).not.toBeNull();
+  });
+
+  it('shows only the number when the radio sent no name', () => {
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? NO_NAME : null));
+    expect(mountMobile().querySelector('[data-memory-tag]')?.textContent?.trim()).toBe('MEM 25');
+  });
+
+  it('renders no tag element in VFO mode', () => {
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, null));
+    expect(mountMobile().querySelector('[data-memory-tag]')).toBeNull();
+  });
+
+  it('renders none while the sub receiver is the one on screen', () => {
+    (radio as unknown as { current: { active?: 'MAIN' | 'SUB' } | null }).current = { active: 'SUB' };
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? TAG : null));
+    expect(mountMobile().querySelector('[data-memory-tag]')).toBeNull();
+  });
+
+  it('keeps the tag through a rotation to landscape and drops it back in VFO mode', () => {
+    const inVfoMode = vi.mocked(toVfoProps).getMockImplementation()!;
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? TAG : null));
+    const t = mountMobile();
+    drawnByTheUnit(t.querySelector('.m-vfo-meta [data-memory-tag]'), 'MEM 25 · Cape Coral');
+
+    // Same mounted layout, same radio state: the landscape frequency line
+    // draws the same tag, once.
+    rotate(true);
+    expect(t.querySelector('.m-landscape')).not.toBeNull();
+    drawnByTheUnit(t.querySelector('.m-ls-vfo [data-memory-tag]'), 'MEM 25 · Cape Coral');
+    expect(t.querySelectorAll('[data-memory-tag]')).toHaveLength(1);
+
+    // The radio returns to VFO mode: neither orientation draws a tag.
+    vi.mocked(toVfoProps).mockImplementation(inVfoMode);
+    const back = mountLandscape();
+    expect(back.querySelector('[data-memory-tag]')).toBeNull();
+    rotate(false);
+    expect(back.querySelector('[data-memory-tag]')).toBeNull();
   });
 });

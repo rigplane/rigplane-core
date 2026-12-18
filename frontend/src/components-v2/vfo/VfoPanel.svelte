@@ -4,10 +4,12 @@
 
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import type { MemoryChannelTag } from '$lib/types/state';
   import LinearSMeter from '../meters/LinearSMeter.svelte';
   import FrequencyDisplayInteractive from '../../primitives/frequency/FrequencyDisplayInteractive.svelte';
   import { splitFrequencyToDigits, groupDigitsForDisplay } from '../../primitives/frequency/frequency-tuning';
   import { finiteValue, valueText } from '../../primitives/reading-text';
+  import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
   import type { VfoLayoutProfile } from '../layout/vfo-layout-tokens';
   import type {
     MeterContinuitySession, MeterSourceIdentity,
@@ -35,11 +37,23 @@
     key: 'nb' | 'nr' | 'notch';
   }
 
+  /** MOR-5853: the memory tag is not a text slot. The tab hands the whole
+   *  tag to the shared `MemoryTag` unit, which draws the longest of its forms
+   *  that fits the tab — the panel never shortens a tag its own way. */
+  export interface VfoPanelMemorySlot {
+    key: 'mem';
+    lit: boolean;
+    state?: string;
+    memoryTag: MemoryChannelTag;
+  }
+
   /** Everything the panel screen draws besides the readout, the meter and
    *  the slot choices; built by `VfoSurface` (semantic) or the legacy
    *  adapter, never invented here. */
   export interface VfoPanelSections {
-    tray: { band?: VfoPanelSlot; ant?: VfoPanelSlot; bw?: VfoPanelSlot };
+    tray: {
+      band?: VfoPanelSlot; ant?: VfoPanelSlot; bw?: VfoPanelSlot; mem?: VfoPanelMemorySlot;
+    };
     annunciators: VfoPanelAnnunciator[];
     dsp: VfoPanelDspChip[];
     under: { rit?: VfoPanelSlot; xit?: VfoPanelSlot; split?: VfoPanelSlot };
@@ -196,6 +210,10 @@
     {#if sections.tray.bw}
       <span class="tab" data-tray-tab="bw" data-lit={sections.tray.bw.lit}
         data-state={sections.tray.bw.state}>{sections.tray.bw.text}</span>
+    {/if}
+    {#if sections.tray.mem}
+      <span class="tab tab-mem" data-tray-tab="mem" data-lit={sections.tray.mem.lit}
+        data-state={sections.tray.mem.state}><MemoryTag tag={sections.tray.mem.memoryTag} /></span>
     {/if}
   </div>
 
@@ -512,6 +530,24 @@
 
   .tab[data-tray-tab='band'] { width: 56px; }
   .tab[data-tray-tab='bw'] { width: 84px; }
+
+  /* MOR-5853: the tab is as wide as the tag's full form and never wider than
+     this cap. It is the tray item that gives way (`min-width: 0`); the shared
+     `MemoryTag` inside draws the longest form that fits what is left. */
+  .tab-mem {
+    width: auto;
+    max-width: 220px;
+    min-width: 0;
+    text-align: center;
+  }
+
+  /* MOR-5853: while the memory tab is in the tray the other tabs keep their
+     width. Every tab shrinks by default, so a crowded tray squeezed the band
+     and bandwidth tabs for a longer tag; now the tag alone takes what the
+     tray lacks. */
+  .tray:has(.tab-mem) > .tab:not(.tab-mem) {
+    flex-shrink: 0;
+  }
 
   .tab-ant {
     background: var(--vfo-ant-fill);

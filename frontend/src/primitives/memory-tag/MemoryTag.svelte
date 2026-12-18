@@ -1,0 +1,121 @@
+<!--
+  MemoryTag — the one unit that draws the radio's memory-channel tag
+  (MOR-5853).
+
+  A face hands it the tag and decides only WHERE the box sits: its chip, its
+  place in the row. The unit decides WHAT is shown — the longest of the tag's
+  forms that fits the width the face leaves (`memoryTagFormFor`) — and owns
+  the `data-memory-tag` hook, the full text as `title`, and the clipping. No
+  face shortens a tag its own way, and none lets the tag squeeze the
+  frequency digits: the tag is always what gives way.
+
+  The box keeps the FULL form's width. A hidden sizer per form sits in the
+  same cell (a hugging chip, a shrink-to-fit tab), the widest one holding the
+  full text, so the width measured here never depends on the form being
+  drawn — a shorter form must not shrink its own box and lock itself in. A
+  face may instead give the box a definite width (`flex: 1 1 0; min-width: 0`,
+  a grid cell); both work.
+
+  Everything is measured in LAYOUT pixels, never through a transformed
+  rectangle: a scaled stage (the Segmentline `ScaledStage`) halves
+  `getBoundingClientRect()`, while `clientWidth` and `scrollWidth` keep the
+  unscaled widths the text is laid out at.
+
+  The full form is drawn until a real measurement (server rendering, a box
+  that is not laid out yet); from then on `overflow: hidden` clips anything
+  that does not fit.
+-->
+<script lang="ts">
+  import type { MemoryChannelTag } from '$lib/types/state';
+  import { memoryTagFormFor } from './memory-tag';
+
+  interface Props {
+    tag: MemoryChannelTag;
+  }
+
+  let { tag }: Props = $props();
+
+  let box: HTMLSpanElement;
+  /** One hidden sizer per form of the tag, in `forms` order. */
+  let sizers = $state<HTMLSpanElement[]>([]);
+  /** The last real measurement: the box's layout width and each form's own
+   *  width, taken for the tag whose `text` it names. `null` until one. */
+  let measured = $state<{
+    text: string;
+    box: number;
+    widths: (number | undefined)[];
+  } | null>(null);
+  // A tag whose text the measurement was not taken for (a new channel, a
+  // new name) has no widths of its own yet: it draws the full form until
+  // the effect below has measured it.
+  const shown = $derived(measured !== null && measured.text === tag.text
+    ? memoryTagFormFor(tag, measured.widths, measured.box)
+    : tag.text);
+  const form = $derived(shown === tag.text ? 'full'
+    : shown === tag.forms[tag.forms.length - 1] ? 'short' : 'medium');
+  // The derivation builds every form from channel and name, so the full
+  // text identifies the tag: a new object with the same text is no change.
+  const fullText = $derived(tag.text);
+
+  function measure(): void {
+    const width = box.clientWidth;
+    // A box that is not laid out (hidden, or a DOM without layout) has no
+    // width to compare: what is drawn stays, and the box clips it.
+    if (width <= 0) return;
+    measured = {
+      text: tag.text,
+      box: width,
+      // Each form's own intrinsic width. `scrollWidth` is never less than
+      // the sizer's own box: a form narrower than the box reports the box's
+      // width — and fits either way.
+      widths: tag.forms.map((_form, index) => sizers[index]?.scrollWidth),
+    };
+  }
+
+  $effect(() => {
+    // A new tag can be wider or narrower: measure again, and observe the box.
+    void fullText;
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(box);
+    return () => observer.disconnect();
+  });
+</script>
+
+<span class="memory-tag" bind:this={box}>
+  {#each tag.forms as candidate, index}
+    <span class="memory-tag-sizer" aria-hidden="true" bind:this={sizers[index]}>{candidate}</span>
+  {/each}
+  <span
+    class="memory-tag-text"
+    data-memory-tag
+    data-memory-tag-form={form}
+    title={tag.text}
+  >{shown}</span>
+</span>
+
+<style>
+  .memory-tag {
+    position: relative;
+    display: inline-grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    vertical-align: top;
+  }
+  .memory-tag-sizer,
+  .memory-tag-text {
+    grid-area: 1 / 1;
+    white-space: nowrap;
+  }
+  .memory-tag-sizer {
+    visibility: hidden;
+    height: 0;
+    overflow: hidden;
+  }
+  .memory-tag-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+</style>

@@ -3,6 +3,7 @@ import type {
   RadioViewModel, ReceiverId, ReceiverIndicatorViewModel, TxAuxField,
   VfoSlotId, VfoViewModel,
 } from './radio-view-model';
+import type { MemoryChannelTag } from '$lib/types/state';
 import { projectTxMeterDisplay, type TxMeterDisplay } from './tx-meter-display';
 
 export type DisplayValue<T> =
@@ -48,6 +49,9 @@ export interface PeerSplitReceiverDisplay {
   readonly pbtInnerHz: DisplayValue<number>;
   readonly pbtOuterHz: DisplayValue<number>;
   readonly spectrum: 'inactive' | 'waiting' | 'unsupported' | 'unknown';
+  /** MOR-5759: the memory channel the readout is tuned to — on MAIN's
+   *  selected slot only while the radio tunes a memory; absent in VFO mode. */
+  readonly memoryTag?: MemoryChannelTag;
   readonly dsp: {
     readonly agc: DisplayValue<number | string>;
     readonly nb: DisplayIndicator;
@@ -128,6 +132,20 @@ function receiverIndicator(
   return view.receiverIndicators?.find((indicator) => indicator.receiver === receiver);
 }
 
+/**
+ * MOR-5853: the ONE show rule for the memory tag. The tag is the radio's
+ * (`view.memoryTag`, absent in VFO mode) and belongs to the readout of
+ * MAIN's selected slot — the sub receiver and the unselected slot of an A/B
+ * pair draw nothing. Every face that reads the view model directly calls
+ * this; `projectPeerSplitDisplay` applies it for the faces that read the
+ * display projection.
+ */
+export function slotMemoryTag(
+  view: RadioViewModel, receiver: ReceiverId, vfo: VfoViewModel | undefined,
+): MemoryChannelTag | undefined {
+  return receiver === 'MAIN' && vfo?.isActiveSlot ? view.memoryTag : undefined;
+}
+
 function receiverDisplay(
   view: RadioViewModel, receiver: ReceiverId, vfoSlot?: VfoSlotId,
 ): PeerSplitReceiverDisplay {
@@ -150,6 +168,7 @@ function receiverDisplay(
   const spectrum = !scopeStructural ? 'unsupported'
     : activity === 'unknown' ? 'unknown'
       : isActive ? 'waiting' : 'inactive';
+  const memoryTag = slotMemoryTag(view, receiver, vfo);
 
   return {
     receiver,
@@ -169,6 +188,8 @@ function receiverDisplay(
     pbtInnerHz: isActive ? displayValue(view.filterPassband?.pbtInner) : { state: 'unsupported' },
     pbtOuterHz: isActive ? displayValue(view.filterPassband?.pbtOuter) : { state: 'unsupported' },
     spectrum,
+    // MOR-5759: the one view-model tag, through the one show rule.
+    ...(memoryTag !== undefined ? { memoryTag } : {}),
     dsp: {
       agc: displayValue(indicator?.agcMode, observed),
       nb: displayIndicator(indicator?.nbActive, observed),

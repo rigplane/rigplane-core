@@ -3,8 +3,9 @@ import type {
   DisplayObservation, MeterRfState, RadioViewModel, ReceiverIndicatorViewModel, TxAuxField,
 } from '../radio-view-model';
 import { topologyFixtures } from '../fixtures/topologies';
-import { projectPeerSplitDisplay } from '../radio-display-model';
+import { projectPeerSplitDisplay, slotMemoryTag } from '../radio-display-model';
 import { projectTxMeterDisplay } from '../tx-meter-display';
+import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 
 const availability = (structural = true, operational = true) => ({ structural, operational });
 const known = <T>(value: T): TxAuxField<T> => ({ reading: { status: 'known', value }, availability: availability() });
@@ -188,6 +189,58 @@ describe('projectPeerSplitDisplay', () => {
     };
     expect(() => visit(display)).not.toThrow();
   });
+
+  // MOR-5759: the typed tag rides the existing receiver display projection.
+  // MOR-5853: the tag comes from the one derivation, short forms included.
+  const TAG = memoryTagFixture(CAPE_CORAL);
+  const NO_NAME = memoryTagFixture({ ...CAPE_CORAL, memoryChannelName: null });
+
+  it('carries the memory tag to MAIN\'s readout only, with no other memory state', () => {
+    const display = projectPeerSplitDisplay({ ...view(), memoryTag: TAG });
+    expect(display.receivers[0].memoryTag).toEqual(TAG);
+    expect(display.receivers[1].memoryTag).toBeUndefined();
+    // The tag and nothing else from the memory state; it rides MAIN's record
+    // alone (`activeReceiver` is that same record).
+    expect(JSON.stringify(display.receivers[0].memoryTag))
+      .toBe('{"channel":25,"name":"Cape Coral","text":"MEM 25 · Cape Coral",'
+        + '"forms":["MEM 25 · Cape Coral","MEM 25","M25"]}');
+    expect(JSON.stringify(display.receivers).match(/"memoryTag"/g)).toHaveLength(1);
+  });
+
+  it('leaves the readout without a tag while MAIN\'s slot is not the selected one', () => {
+    const base = view();
+    const display = projectPeerSplitDisplay({
+      ...base,
+      vfos: base.vfos.map((vfo) => ({ ...vfo, isActiveSlot: vfo.receiver !== 'MAIN' })),
+      memoryTag: NO_NAME,
+    });
+    expect(display.receivers[0].memoryTag).toBeUndefined();
+  });
+});
+
+// MOR-5853: the one show rule every reader of the view model calls.
+describe('slotMemoryTag (MOR-5853)', () => {
+  const TAG = memoryTagFixture(CAPE_CORAL);
+  const inMemory = (): RadioViewModel => ({ ...view(), memoryTag: TAG });
+  const [main, sub] = view().vfos;
+
+  it('gives the tag to MAIN\'s selected slot', () => {
+    expect(slotMemoryTag(inMemory(), 'MAIN', main)).toBe(TAG);
+  });
+
+  it.each([
+    ['the sub receiver', inMemory(), 'SUB', sub],
+    ['a receiver with no VFO on screen', inMemory(), 'MAIN', undefined],
+    ['VFO mode', view(), 'MAIN', main],
+    ['MAIN\'s unselected slot', {
+      ...inMemory(),
+      vfos: [{ ...main, isActive: false, isActiveSlot: false }, { ...main, isActive: true, isActiveSlot: true }],
+    }, 'MAIN', { ...main, isActiveSlot: false }],
+  ] satisfies [string, RadioViewModel, 'MAIN' | 'SUB', typeof main | undefined][])(
+    'draws nothing for %s', (_name, model, receiver, vfo) => {
+      expect(slotMemoryTag(model, receiver, vfo)).toBeUndefined();
+    },
+  );
 });
 
 function singleAb(active: 'A' | 'B' | null, knownB = true): RadioViewModel {
