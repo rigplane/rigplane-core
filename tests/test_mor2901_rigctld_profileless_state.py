@@ -510,7 +510,7 @@ def _double_passing_the_provider_owned_probe() -> MagicMock:
     server with a bare ``MagicMock``, which satisfies the ``hasattr`` probe of
     Python 3.11 without it. This double states no contract scheme either way.
     """
-    radio = MagicMock()
+    radio = MagicMock(spec=RigctldClientRadio)
     radio.capabilities = set()
     radio.provider_vfo_scheme = MagicMock()
     return radio
