@@ -193,8 +193,10 @@ from ..radio_poller import (  # noqa: TID251
     Speak,
 )
 from ..runtime_helpers import (  # noqa: TID251
+    VFO_CAPABILITY_TAGS,
     primary_receiver_snapshot_ids,
-    projected_runtime_capabilities,
+    projected_tuning_source_tag,
+    projected_vfo_capability_tags,
     radio_ready,
     runtime_capabilities,
 )
@@ -1265,8 +1267,23 @@ class ControlHandler:
         await self._send_direct(encode_json(msg))
 
     def _capabilities(self) -> set[str]:
-        return projected_runtime_capabilities(
-            self._radio, getattr(self, "_radio_model", None)
+        caps = set(runtime_capabilities(self._radio)) - (
+            VFO_CAPABILITY_TAGS | {"select_tuning_source"}
+        )
+        if self._radio is None:
+            return caps
+        # getattr, not self._radio_model: a few TestCommandGuards fixtures
+        # build ControlHandler via __new__ (bypassing __init__), setting
+        # only ._radio. Those radios always carry a resolved RadioProfile,
+        # so this argument is never actually read for them.
+        configured_model = getattr(self, "_radio_model", None)
+        # The hello carries the VFO primitives and the tuning-source tag
+        # from the same admissions the HTTP endpoints use; the per-receiver
+        # tags of ``projected_runtime_capabilities`` stay on the HTTP side.
+        return (
+            caps
+            | projected_vfo_capability_tags(self._radio, configured_model)
+            | projected_tuning_source_tag(self._radio)
         )
 
     def _ensure_capability(self, capability: str, command_name: str) -> None:
