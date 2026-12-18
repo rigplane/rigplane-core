@@ -471,7 +471,11 @@
   $effect(() => {
     const choice = autoFloor;
     if (!autoFloorMounted) { autoFloorMounted = true; return; }
-    if (typeof localStorage !== 'undefined') localStorage.setItem(AUTO_FLOOR_KEY, choice ? 'on' : 'off');
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(AUTO_FLOOR_KEY, choice ? 'on' : 'off');
+    } catch {
+      // A full or blocked store only costs the saved choice; the toggle itself keeps working.
+    }
   });
   let dxSpots = $state<DxSpot[]>([]);
   let spectrumArea = $state<HTMLDivElement | null>(null);

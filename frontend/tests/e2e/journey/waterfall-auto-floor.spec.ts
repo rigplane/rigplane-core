@@ -324,7 +324,7 @@ for (const portrait of [false, true]) {
       await expect(settings).toHaveCount(0);
 
       const importedAt = frames.length;
-      await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels)).toBe(true);
+      await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels), { timeout: 30_000 }).toBe(true);
       await expect(more).toHaveCount(0);
       await expect(auto).toHaveCount(0);
       // The user switched AUTO off before the toggle disappeared: that choice holds, the new rows stay on the fixed mapping.

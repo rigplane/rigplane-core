@@ -7089,7 +7089,9 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
       flushSync();
       expect(first.querySelector('[data-testid="scope-auto-floor-toggle"]')!.getAttribute('aria-pressed')).toBe('false');
       expect(localStorage.getItem('rigplane-auto-floor')).toBe('off');
-      // A workspace import rebuilds the panel: a fresh instance starts from the saved choice, not from the default.
+      // A workspace import rebuilds the panel: the old instance goes away and a fresh one starts from the saved choice, not from the default.
+      await unmount(components.pop()!); flushSync();
+      first.remove();
       const rebuilt = mountPanel();
       emitFrame({ sequence: 1 });
       await flushWaterfallPaint();
@@ -7097,6 +7099,30 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
       expect(spectrumRendererHarness.lastOptions).toMatchObject({ adaptiveLevels: false });
     } finally {
       capture.restore();
+    }
+  });
+
+  it('replaces a saved OFF choice when AUTO is switched back on', () => {
+    localStorage.setItem('rigplane-auto-floor', 'off');
+    const target = mountPanel();
+    const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
+    expect(auto.getAttribute('aria-pressed')).toBe('false');
+    auto.click();
+    flushSync();
+    expect(auto.getAttribute('aria-pressed')).toBe('true');
+    expect(localStorage.getItem('rigplane-auto-floor')).toBe('on');
+  });
+
+  it('keeps the AUTO toggle working when the browser refuses to save the choice', () => {
+    const save = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('full', 'QuotaExceededError'); });
+    try {
+      const target = mountPanel();
+      const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
+      auto.click();
+      flushSync();
+      expect(auto.getAttribute('aria-pressed')).toBe('false');
+    } finally {
+      save.mockRestore();
     }
   });
 
