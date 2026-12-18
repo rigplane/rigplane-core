@@ -754,11 +754,20 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
         assert all(row.open == "opened" for row in final[seen:]), final
         assert all("osError" not in row.model_fields_set for row in final[seen:]), final
     finally:
-        if collector is not None:
-            collector.cancel()
-            await asyncio.gather(collector, return_exceptions=True)
+        # Close the socket first: the EOF ends the collector's read wherever
+        # that read is. A bare cancel() parks it forever on Python 3.11 when
+        # the request lands while the collector is between two ``wait_for``
+        # reads, so ``gather`` never returns (the same teardown as
+        # ``tests/test_memory_recall.py``). The cancel stays as the backstop.
         if socket_writer is not None:
             socket_writer.close()
+        if collector is not None:
+            try:
+                await await_until(collector.done, description="the collector to finish")
+            finally:
+                collector.cancel()
+                await asyncio.gather(collector, return_exceptions=True)
+        if socket_writer is not None:
             try:
                 await socket_writer.wait_closed()
             except Exception:
@@ -797,7 +806,7 @@ def test_wire_row_carries_the_record_and_tolerates_unknown_open_classes() -> Non
 
 
 def test_radios_without_a_serial_link_report_no_attempts() -> None:
-    read = WebServer._reconnect_attempt_payloads
+    read = WebServer._reconnect_attempt_rows
     assert read(SimpleNamespace(_radio=None)) == []
     assert read(SimpleNamespace(_radio=object())) == []
     serial = SimpleNamespace(
@@ -806,6 +815,7 @@ def test_radios_without_a_serial_link_report_no_attempts() -> None:
         ),
         on_reconnect_attempt=ReconnectAttemptLog().subscribe,
     )
-    assert read(SimpleNamespace(_radio=serial)) == [
-        {"attempt": 3, "atMs": 4000, "device": "/dev/ttyUSB0", "open": "serial_busy"}
-    ]
+    assert [
+        row.model_dump(exclude_unset=True)
+        for row in read(SimpleNamespace(_radio=serial))
+    ] == [{"attempt": 3, "atMs": 4000, "device": "/dev/ttyUSB0", "open": "serial_busy"}]

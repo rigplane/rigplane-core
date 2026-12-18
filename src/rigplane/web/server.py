@@ -3270,23 +3270,25 @@ class WebServer:
         # revision alone. It is not a classified health fact, so the age of
         # the current verdict (``sinceMs``) keeps running across retries
         # that changed nothing else.
-        attempts = self._reconnect_attempt_payloads()
+        attempts = self._reconnect_attempt_rows()
         if attempts:
-            health["reconnectAttempts"] = attempts
-            newest = attempts[-1]["attempt"]
+            health["reconnectAttempts"] = [
+                row.model_dump(exclude_unset=True) for row in attempts
+            ]
+            newest = attempts[-1].attempt
             if newest != self._health_attempt_seen:
                 self._health_attempt_seen = newest
                 self._health_revision += 1
         health["sinceMs"] = int(max(0.0, now - self._health_since_monotonic) * 1000)
         return health
 
-    def _reconnect_attempt_payloads(self) -> list[dict[str, Any]]:
-        """The radio's serial reopen records as their typed wire payloads."""
+    def _reconnect_attempt_rows(self) -> list[ReconnectAttemptPublic]:
+        """The radio's serial reopen records as their typed wire rows."""
         radio = self._radio
         if radio is None or not isinstance(radio, ReconnectAttemptsCapable):
             return []
         return [
-            ReconnectAttemptPublic.from_record(record).model_dump(exclude_unset=True)
+            ReconnectAttemptPublic.from_record(record)
             for record in radio.reconnect_attempts()
         ]
 
