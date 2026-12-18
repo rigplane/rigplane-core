@@ -294,10 +294,10 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await page.keyboard.down('v'); // Browser key repeat.
     await page.keyboard.up('v');
     await expect(tag).toBeVisible();
-    await tag.click();
+    await tag.click({ timeout: 5_000 });
     await expect(tag).toHaveCount(0);
 
-    await bridge.click();
+    await bridge.click({ timeout: 5_000 });
     await expect(tag).toBeVisible();
 
     const commands = await sentCommands(page, ['set_memory_mode']);

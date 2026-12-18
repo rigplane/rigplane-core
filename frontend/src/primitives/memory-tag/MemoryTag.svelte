@@ -103,7 +103,6 @@
       class="memory-tag-leave"
       title={tag.text}
       aria-label={leave.label}
-      aria-description={tag.text}
       onclick={leave.run}
     >
       <span class="memory-tag-text" data-memory-tag data-memory-tag-form={form}>{shown}</span>
