@@ -140,8 +140,10 @@
       <option value="">{t('core.txMic.inputDevice.default')}</option>
       <!-- A device the browser cannot yet name is not offered: the operator
            could not tell it apart, and its id changes once the permission
-           is granted. -->
-      {#each devices as device, index (device.deviceId)}
+           is granted. Keyed by position: until then every input has the same
+           empty id, which is no key (two inputs would be one, and the list
+           would be lost). -->
+      {#each devices as device, index (index)}
         <option value={device.deviceId} disabled={device.label === ''}>{nameOf(device, index)}</option>
       {/each}
       {#if choice !== null && savedNotFound}

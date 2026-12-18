@@ -238,6 +238,39 @@ describe('TX input device: control -> AudioManager -> getUserMedia (MOR-5701)', 
     expect(getUserMedia).toHaveBeenCalledTimes(1);
   });
 
+  it('lists every input while the browser gives them all the same empty id, and names them once the microphone is allowed', async () => {
+    // Until the browser may use the microphone it lists its inputs with one
+    // empty id for all of them. Two inputs are two entries: the list is not
+    // keyed by that id, which would be the same for both and lose the list.
+    listed = [{ ...CABLE, deviceId: '', label: '' }, { ...LAPTOP, deviceId: '', label: '' }, SPEAKERS];
+    installMedia([CABLE, LAPTOP]);
+    const { audioManager } = await loadPage();
+    expect(entries()).toEqual([
+      ['System default microphone', false],
+      ['Microphone 1 (name hidden)', true],
+      ['Microphone 2 (name hidden)', true],
+    ]);
+    // The way to the names is on the page.
+    expect(target.textContent).toContain('Device names appear once the browser is allowed to use the microphone.');
+    expect(target.querySelector('[data-testid="tx-input-device-show-names"]')).not.toBeNull();
+
+    // The permission gives the inputs their ids and names: they are offered
+    // under those, and the one picked carries the transmission.
+    getUserMedia.mockResolvedValueOnce(streamOf(LAPTOP));
+    listed = [CABLE, LAPTOP];
+    target.querySelector<HTMLButtonElement>('[data-testid="tx-input-device-show-names"]')!.click();
+    await settle();
+    expect(entries()).toEqual([
+      ['System default microphone', false],
+      [CABLE.label, false],
+      [LAPTOP.label, false],
+    ]);
+
+    pick(target, CABLE.deviceId);
+    expect(JSON.parse(localStorage.getItem(KEY)!)).toEqual(SAVED_CABLE);
+    expect(await transmit(audioManager)).toMatchObject({ deviceId: { exact: CABLE.deviceId } });
+  });
+
   it('keeps unnamed devices unselectable, asks for the microphone, and names them once allowed', async () => {
     listed = [CABLE, LAPTOP].map(unnamed);
     await loadPage();
