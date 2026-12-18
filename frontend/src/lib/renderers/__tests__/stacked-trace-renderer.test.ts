@@ -589,7 +589,7 @@ describe('MOR-4463 stacked-trace height from the noise floor', () => {
     const r = new StackedTraceRenderer(f.canvas, options, settings);
     r.pushRow(noisy(12), options, 0);
     r.pushRow(noisy(22), options, 100);
-    expect(level(f, r, 100)[0]).toBeCloseTo(12.4 - defaultStackedTraceSettings.floorDrop, 9);
+    expect(level(f, r, 100)[0]).toBeCloseTo(12 + 10 * (1 - Math.exp(-0.1 / 3)) - defaultStackedTraceSettings.floorDrop, 9);
     r.pushRow(noisy(60), options, 200);
     expect(level(f, r, 200)[0]).toBe(60 - defaultStackedTraceSettings.floorDrop);
   });

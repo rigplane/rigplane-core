@@ -1,6 +1,6 @@
 import type { View } from '../runtime/scope-view';
 import type { ScopeFrame } from '../runtime/scope-frame';
-import { estimateNoiseFloor, followNoiseFloor } from './noise-floor';
+import { ADAPTIVE_LEVELS, trackLevels, type LevelState } from './noise-floor';
 import { readDrawingBuffer, type PixelFrame } from '../canvas/panorama-snapshot';
 
 interface ColorStop {
@@ -48,8 +48,7 @@ export interface WaterfallOptions {
   panoramaShiftHz: number;
   // Temporal per-bin IIR (alpha 0.5 per new frame).
   temporalSmoothing?: boolean;
-  /** MOR-4605: subtract the tracked per-row noise floor when colouring (the
-   * AUTO toggle beside REF); `refLevel` is then an offset from that floor. */
+  /** Use the row's adaptive black and white points with the REF nudge. */
   autoFloor?: boolean;
 }
 
@@ -72,7 +71,8 @@ export const defaultWaterfallOptions: WaterfallOptions = {
  * (`scopeSlotKey(sourceId, receiver)`) the scope adapter derives: hub
  * sequences are per receiver while radio wire epochs stay 0, so only
  * (slot, epoch) tells a new row from a replay. */
-export type WaterfallFrameIdentity = Pick<ScopeFrame, 'epoch' | 'seq'> & { readonly slot: string };
+export type WaterfallFrameIdentity = Pick<ScopeFrame, 'epoch' | 'seq'> &
+  Partial<Pick<ScopeFrame, 'sentAtMs'>> & { readonly slot: string };
 
 export class WaterfallRenderError extends Error {
   readonly code = 'webgl-required';
@@ -85,12 +85,16 @@ void main() {
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
+const ROW_PARTS = 4;
+const ROW_FLOATS = ROW_PARTS * 4;
+const ROW_BYTES = ROW_FLOATS * Float32Array.BYTES_PER_ELEMENT;
+
 function fragmentShader(height: number, blockRows: number): string {
   const blocks = Math.ceil(height / blockRows);
   let declarations = '', lookup = '';
   for (let i = 0; i < blocks; i++) {
-    declarations += `layout(std140) uniform Rows${i} { vec4 rows${i}[${blockRows * 3}]; };\n`;
-    lookup += `if (row < ${(i + 1) * blockRows}) return rows${i}[(row - ${i * blockRows}) * 3 + part];\n`;
+    declarations += `layout(std140) uniform Rows${i} { vec4 rows${i}[${blockRows * ROW_PARTS}]; };\n`;
+    lookup += `if (row < ${(i + 1) * blockRows}) return rows${i}[(row - ${i * blockRows}) * ${ROW_PARTS} + part];\n`;
   }
   return `#version 300 es
 precision highp float;
@@ -159,9 +163,16 @@ void main() {
       + (x + 0.5) * (spanScale / grid.z) * pixelScale;
     sampleValue = profile(column, grid, extra, row);
   }
-  // MOR-4605: grid.w is the row's tracked noise floor, subtracted only while
-  // AUTO is on (uAutoFloor 0 and a 0 floor leave the mapping untouched).
-  float t = floor(sqrt(clamp((sampleValue - uAutoFloor * grid.w + uRef * (40.0/60.0)) / 80.0, 0.0, 1.0)) * 255.0) / 255.0;
+  float t;
+  float white = rowInfo(row, 3).x;
+  if (uAutoFloor > 0.0 && white > 0.0) {
+    float black = grid.w;
+    float nudge = uRef * ${ADAPTIVE_LEVELS.refStepPerDb};
+    t = pow(clamp((sampleValue + nudge - black) / (white - black), 0.0, 1.0), ${ADAPTIVE_LEVELS.gamma});
+  } else {
+    t = sqrt(clamp((sampleValue + uRef * (40.0/60.0)) / 80.0, 0.0, 1.0));
+  }
+  t = floor(t * 255.0) / 255.0;
   vec3 rgb = uColors[0];
   for (int i = 1; i < 6; i++) {
     if (i >= uColorCount) break;
@@ -188,7 +199,7 @@ export class WaterfallRenderer {
   private texture: WebGLTexture | null = null;
   private readonly blocks: WebGLBuffer[] = [];
   private readonly uniforms = new Map<string, WebGLUniformLocation | null>();
-  private readonly row = new Float32Array(12);
+  private readonly row = new Float32Array(ROW_FLOATS);
   private metadata = new Float32Array(0);
   private readonly colors = new Float32Array(18);
   private readonly stops = new Float32Array(6);
@@ -227,13 +238,7 @@ export class WaterfallRenderer {
   // a valid seq 0 is a real row, never a replay) and its latest sequence.
   private lastStream: { slot: string; epoch: number } | null = null;
   private lastSeq = -1;
-  // MOR-4605 AUTO floor: the tracked noise floor in the shader's 0..80
-  // scale (the MOR-4463 estimator/follower shared with the stacked-trace
-  // renderer), null until the first frame of a run seeds it. It reaches the
-  // per-row metadata slot 11 (grid.w) only while AUTO is on; the shader
-  // subtracts it only while uAutoFloor is 1, so AUTO off leaves the colour
-  // mapping — and the uploaded row bytes — untouched.
-  private floor: number | null = null;
+  private levels: LevelState | null = null;
 
   constructor(private readonly canvas: HTMLCanvasElement, options: WaterfallOptions) {
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
@@ -293,7 +298,7 @@ export class WaterfallRenderer {
       if (!buffer) throw new WaterfallRenderError();
       this.blocks.push(buffer);
       gl.bindBuffer(gl.UNIFORM_BUFFER, buffer);
-      gl.bufferData(gl.UNIFORM_BUFFER, this.blockRows * 48, gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.UNIFORM_BUFFER, this.blockRows * ROW_BYTES, gl.DYNAMIC_DRAW);
       gl.bindBufferBase(gl.UNIFORM_BUFFER, i, buffer);
       gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, `Rows${i}`), i);
     }
@@ -303,9 +308,9 @@ export class WaterfallRenderer {
   private uploadMetadata(): void {
     const gl = this.gl;
     for (let i = 0; i < this.blocks.length; i++) {
-      const offset = i * this.blockRows * 12;
+      const offset = i * this.blockRows * ROW_FLOATS;
       gl.bindBuffer(gl.UNIFORM_BUFFER, this.blocks[i]);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.metadata, offset, Math.min(this.blockRows * 12, this.metadata.length - offset));
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.metadata, offset, Math.min(this.blockRows * ROW_FLOATS, this.metadata.length - offset));
     }
   }
 
@@ -343,20 +348,20 @@ export class WaterfallRenderer {
     this.sizeDirty = true;
     if (width <= 0 || height <= 0 || height === this.rows) return;
     const gl = this.gl;
-    this.blockRows = Math.floor(gl.getParameter(gl.MAX_UNIFORM_BLOCK_SIZE) / 48);
+    this.blockRows = Math.floor(gl.getParameter(gl.MAX_UNIFORM_BLOCK_SIZE) / ROW_BYTES);
     if (height > gl.getParameter(gl.MAX_TEXTURE_SIZE)
       || Math.ceil(height / this.blockRows) > gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_BLOCKS)) throw new WaterfallRenderError();
-    const metadata = new Float32Array(height * 12), retained = Math.min(this.count, height);
+    const metadata = new Float32Array(height * ROW_FLOATS), retained = Math.min(this.count, height);
     const texture = this.createTexture(Math.max(1, this.textureWidth), height);
     try {
       if (this.texture && retained > 0) this.copyTexture(this.texture, () => {
         const oldest = (this.head - retained + 1 + this.rows) % this.rows;
         const first = Math.min(retained, this.rows - oldest), second = retained - first;
         gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, oldest, this.textureWidth, first);
-        metadata.set(this.metadata.subarray(oldest * 12, (oldest + first) * 12));
+        metadata.set(this.metadata.subarray(oldest * ROW_FLOATS, (oldest + first) * ROW_FLOATS));
         if (second > 0) {
           gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, first, 0, 0, this.textureWidth, second);
-          metadata.set(this.metadata.subarray(0, second * 12), first * 12);
+          metadata.set(this.metadata.subarray(0, second * ROW_FLOATS), first * ROW_FLOATS);
         }
       });
     } catch (error) { gl.deleteTexture(texture); throw error; }
@@ -393,7 +398,7 @@ export class WaterfallRenderer {
         this.lastSeq = -1;
         this.smoothBins = 0;
         this.previousValid = false;
-        this.floor = null;
+        this.levels = null;
       }
       if (identity.seq <= this.lastSeq) return;
       this.lastSeq = identity.seq;
@@ -405,27 +410,11 @@ export class WaterfallRenderer {
     const centre = o.centerHz - o.panoramaShiftHz;
     const keep = this.smoothBins === samples && this.smoothSpan === span
       && this.smoothStart === start && this.smoothRange === range && this.smoothCentre === centre;
-    // MOR-4605: the row's noise floor is tracked with the shared MOR-4463
-    // estimator/follower, converted to the 0..80 scale the shader colours in
-    // (jump 24 of 80 — another band, not drift — as in the stacked trace).
-    // Tracking also runs with AUTO off, so enabling AUTO starts from a
-    // converged floor instead of seeding at that frame; but the floor enters
-    // the row metadata only while AUTO is on, keeping the uniform bytes with
-    // AUTO off identical to before this option existed. A new stream (above)
-    // or clear() reseeds; geometry runs keep following, so an animated pan
-    // cannot unsmooth the floor. Only the covered bins estimate: rows can
-    // carry zero-filled columns outside the granted coverage, and zeros
-    // would drag the estimate down.
     const amplitudeMax = o.sampleAmplitudeMax ?? 80;
     const sampleStart = centre - span / 2 - start * span / range;
-    let floorLo = 0, floorHi = samples - 1;
-    if (o.coverage) {
-      const binHz = span / range / samples;
-      floorLo = Math.min(Math.max(Math.ceil((o.coverage.startHz - sampleStart) / binHz - 0.5), 0), samples - 1);
-      floorHi = Math.min(Math.max(Math.floor((o.coverage.endHz - sampleStart) / binHz - 0.5), floorLo), samples - 1);
-    }
-    this.floor = followNoiseFloor(this.floor,
-      estimateNoiseFloor(data, offset + floorLo, floorHi - floorLo + 1) * 80 / amplitudeMax, 24);
+    this.levels = trackLevels(this.levels, data, identity?.sentAtMs ?? Date.now(), {
+      amplitudeMax, offset, sampleStartHz: sampleStart, sampleSpanHz: span / range, coverage: o.coverage,
+    });
     if (this.smoothState.length !== samples) {
       this.smoothState = new Float32Array(samples);
       this.currentRow = new Uint8Array(samples);
@@ -441,7 +430,8 @@ export class WaterfallRenderer {
     this.row[4] = (o.coverage?.endHz ?? Math.max(sampleStart, sampleStart + span / range)) - sampleStart;
     this.row[5] = amplitudeMax; this.row[6] = samples; this.row[7] = offset;
     this.row[8] = this.width; this.row[9] = start; this.row[10] = range;
-    this.row[11] = o.autoFloor ? (this.floor ?? 0) : 0;
+    this.row[11] = o.autoFloor ? this.levels.black : 0;
+    this.row[12] = o.autoFloor ? this.levels.white : 0;
     const group = Math.min(3, this.rows);
     const blend = this.previousValid && keep;
     for (let k = 1; k <= group; k++) {
@@ -453,9 +443,9 @@ export class WaterfallRenderer {
       } else this.rowUpload.set(this.currentRow, offset);
       this.head = (this.head + 1) % this.rows;
       this.count = Math.min(this.rows, this.count + 1);
-      this.metadata.set(this.row, this.head * 12);
+      this.metadata.set(this.row, this.head * ROW_FLOATS);
       gl.bindBuffer(gl.UNIFORM_BUFFER, this.blocks[Math.floor(this.head / this.blockRows)]);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, (this.head % this.blockRows) * 48, this.row);
+      gl.bufferSubData(gl.UNIFORM_BUFFER, (this.head % this.blockRows) * ROW_BYTES, this.row);
       gl.bindTexture(gl.TEXTURE_2D, this.texture);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, this.head, data.length, 1, gl.RED, gl.UNSIGNED_BYTE, this.rowUpload, 0);
     }
@@ -539,7 +529,7 @@ export class WaterfallRenderer {
     this.head = -1; this.count = 0;
     this.smoothBins = 0; this.previousValid = false;
     this.lastStream = null; this.lastSeq = -1;
-    this.floor = null;
+    this.levels = null;
     if (repaint) this.draw();
   }
   destroy(): void {

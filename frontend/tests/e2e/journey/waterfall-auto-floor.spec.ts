@@ -13,8 +13,10 @@ const DARK = '0,16,32,255';
 const FIXED_FLOOR_AT_5DB = '15,255,0,255';
 const FIXED_FLOOR_AT_10DB = '75,255,0,255';
 const FIXED_FLOOR_AT_0DB = '0,241,41,255';
-const CARRIER_MINUS_5DB = '205,255,0,255';
-const CARRIER_ZERO_DB = '240,255,0,255';
+// The simulator's five carrier bins leave P99 at the floor. White is
+// floor + 27 steps; the 5 dB nudge moves the background by 10/3 steps.
+const CARRIER_AT_WHITE = '255,0,0,255';
+const FLOOR_NUDGED_5DB = '0,56,140,255';
 
 async function watchWaterfall(page: Page) {
   await page.addInitScript(() => {
@@ -117,22 +119,23 @@ for (const portrait of [false, true]) {
       }
 
       await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
-      await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_MINUS_5DB));
-      await expect(ref).toHaveText('-5');
+      await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
+      await expect(ref).toHaveText('0');
       const more = page.getByRole('button', { name: 'More scope controls' });
       await more.click({ timeout: 10_000 });
       await expect(auto).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
 
       await increase.click({ timeout: 10_000 });
-      await expect(ref).toHaveText('0');
-      await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_ZERO_DB));
+      await expect(ref).toHaveText('+5');
+      await expect(waterfall).toHaveAttribute('data-floor-pixel', FLOOR_NUDGED_5DB);
+      await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
       expect(await radioRef(page)).toBe(5);
       expect(writes()).toEqual([]);
 
       await page.keyboard.press('-');
-      await expect(ref).toHaveText('-5');
-      await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_MINUS_5DB));
+      await expect(ref).toHaveText('0');
+      await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
       expect(await radioRef(page)).toBe(5);
       expect(writes()).toEqual([]);
 

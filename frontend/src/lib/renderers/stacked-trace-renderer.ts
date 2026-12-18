@@ -5,7 +5,7 @@
 // the view retunes or zooms.
 
 import { COLOR_SCHEMES, type ColorSchemeName, type WaterfallOptions } from './waterfall-renderer';
-import { estimateNoiseFloor, followNoiseFloor } from './noise-floor';
+import { trackLevels, type LevelState } from './noise-floor';
 import { readDrawingBuffer, type PixelFrame } from '../canvas/panorama-snapshot';
 import {
   defaultStackedTraceSettings, projectStackedDepth, projectStackedRow, stackedColumnCount,
@@ -186,8 +186,7 @@ export class StackedTraceRenderer {
   private readonly blendedRow: StackedRowGeometry = {
     startHz: 0, spanHz: 1, coverStartHz: 0, coverEndHz: 0, samples: 0, sampleOffset: 0, amplitudeMax: 80,
   };
-  /** The noise floor the surface stands on, on the 0..80 level scale; null before the first frame. */
-  private floor: number | null = null;
+  private levels: LevelState | null = null;
   private maxTextureWidth = 0;
   private readonly rowView: StackedRowView = { scale: 1, offset: 0, coverLo: 0, coverHi: 1 };
   private readonly depth: StackedDepth = { baseline: 0, scale: 1, fog: 0 };
@@ -415,9 +414,10 @@ export class StackedTraceRenderer {
     let live = (this.head + 1) % this.slots;
     const row = this.rows[live];
     if (!stackedRowGeometry(frame, data.length, row)) return;
-    // A change of 18 dB (24 of the 80 units) is another band, not drift.
-    this.floor = followNoiseFloor(this.floor,
-      estimateNoiseFloor(data, row.sampleOffset, row.samples) * 80 / row.amplitudeMax, 24);
+    this.levels = trackLevels(this.levels, data, now, {
+      amplitudeMax: row.amplitudeMax, offset: row.sampleOffset, sampleStartHz: row.startHz,
+      sampleSpanHz: row.spanHz, coverage: frame.coverage,
+    });
     this.accumulate(data, row);
     if (this.pushed) {
       const gap = Math.min(Math.max(now - this.lastPushAt, 0), MAX_GAP_MS);
@@ -524,7 +524,7 @@ export class StackedTraceRenderer {
     gl.uniform4f(this.row.get('uFrame')!, this.columns, this.width / (this.columns - 1), 2 / this.height,
       1.25 * this.pixelScale);
     // The colour window is 45 dB of the nominal 60 dB the 0..80 scale stands for.
-    gl.uniform3f(this.row.get('uLevel')!, (this.floor ?? 0) - s.floorDrop, 4 ** ((50 - s.colorGain) / 50), 60);
+    gl.uniform3f(this.row.get('uLevel')!, (this.levels?.floor ?? 0) - s.floorDrop, 4 ** ((50 - s.colorGain) / 50), 60);
     gl.uniform3fv(this.row.get('uColors')!, this.colors);
     gl.uniform1fv(this.row.get('uStops')!, this.stops);
     gl.uniform1i(this.row.get('uColorCount')!, COLOR_SCHEMES[this.options.colorScheme].length);

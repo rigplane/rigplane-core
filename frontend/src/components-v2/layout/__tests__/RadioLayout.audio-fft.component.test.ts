@@ -231,9 +231,9 @@ it.each([false, true])('desktop REF and waterfall use the available controls (fi
   await vi.waitFor(() => expect(hardware.connect).toHaveBeenCalledWith('/api/v1/scope'));
   hardware.fire(frame(14100000, 14200000, undefined, 'radio').data);
   draw();
-  expect(options).toHaveBeenLastCalledWith(expect.objectContaining({ autoFloor: !finite, refLevel: finite ? 0 : -5 }));
+  expect(options).toHaveBeenLastCalledWith(expect.objectContaining({ autoFloor: !finite, refLevel: 0 }));
   const ref = target.querySelector('[data-testid="scope-ref"]')!;
-  expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe(finite ? '5' : '-5');
+  expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe(finite ? '5' : '0');
   if (finite) {
     ref.querySelector<HTMLButtonElement>('[data-testid="external-+"]')!.click();
   } else {
@@ -242,7 +242,7 @@ it.each([false, true])('desktop REF and waterfall use the available controls (fi
     expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
     ref.querySelector<HTMLButtonElement>('[aria-label="Increase scope reference"]')!.click();
     draw();
-    expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe('0');
+    expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe('+5');
   }
   expect(send.mock.calls.filter(([name]) => name === 'set_scope_ref').map(([, params]) => params))
     .toEqual(finite ? [{ ref: 10 }] : []);

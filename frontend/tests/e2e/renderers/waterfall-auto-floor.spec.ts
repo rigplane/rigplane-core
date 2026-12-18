@@ -42,25 +42,26 @@ function pixel(read: RowRead, x: number): number[] {
   return read.row.slice(x * 4, x * 4 + 4);
 }
 
-/** The brightest (r+g) column of the row — the carrier. */
+/** The peak reaches the warm end of the classic palette in these frames. */
 function carrierPixel(read: RowRead): number[] {
+  const score = (x: number) => 256 * read.row[x * 4] - read.row[x * 4 + 1];
   let best = 0;
   for (let x = 1; x < read.width; x += 1) {
-    if (read.row[x * 4] + read.row[x * 4 + 1] > read.row[best * 4] + read.row[best * 4 + 1]) best = x;
+    if (score(x) > score(best)) best = x;
   }
   return pixel(read, best);
 }
 
-/** A column far left of the carrier (bins 120..124 of 256) — flat noise. */
 function backgroundPixel(read: RowRead): number[] {
   return pixel(read, Math.floor(read.width * 0.1));
 }
 
 const PALETTE_START = [0, 16, 32, 255];
-const CARRIER_MINUS_5DB = [95, 255, 0, 255];
-const CARRIER_ABOVE_FLOOR = [135, 255, 0, 255];
-const BACKGROUND_PLUS_5DB = [0, 67, 161, 255];
-const CARRIER_PLUS_5DB = [170, 255, 0, 255];
+// The 5 of 256 carrier bins set P99. With a 40-step range, ±5 dB
+// shifts the palette input by 10/3 steps before gamma and byte rounding.
+const CARRIER_MINUS_5DB = [255, 95, 0, 255];
+const CARRIER_AT_WHITE = [255, 0, 0, 255];
+const BACKGROUND_PLUS_5DB = [0, 44, 107, 255];
 
 async function openWitness(page: Page): Promise<void> {
   await page.goto('/fixtures/spectrum-witness.html?autoFloor');
@@ -73,50 +74,30 @@ function deliver(page: Page, count: number, noise: number, carrier: number): Pro
     window.__spectrumWitness.autoFloor!.deliverFrames(count, noise, carrier), { count, noise, carrier });
 }
 
-test('AUTO normalizes the noise floor through the real panel, ingress and shader', async ({ page }) => {
+test('AUTO preserves the background and carrier colours across a floor jump', async ({ page }) => {
   await openWitness(page);
-  // The readiness frame (noise 10, carrier 50) plus settling frames: flat
-  // levels converge to exact row bytes.
   await deliver(page, 3, 10, 50);
 
-  // AUTO is on by default, REF at its default of -5 dB: the background
-  // already reads exactly the palette start, and the carrier sits below the
-  // zero-offset colour.
   const toggle = page.getByTestId('scope-auto-floor-toggle');
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
   const refGroup = page.locator('div.toolbar-group:has(span.toolbar-label:text-is("REF"))');
-  await expect(refGroup.locator('.toolbar-value')).toHaveText('-5');
+  await expect(refGroup.locator('.toolbar-value')).toHaveText('0');
   const initial = await readRow(page);
   expect(initial.error).toBe(0);
   expect(backgroundPixel(initial)).toEqual(PALETTE_START);
-  expect(carrierPixel(initial)).toEqual(CARRIER_MINUS_5DB);
+  expect(carrierPixel(initial)).toEqual(CARRIER_AT_WHITE);
 
-  // One REF + step puts the offset at 0 dB above the tracked floor.
-  await refGroup.locator('button', { hasText: /^\+$/ }).click();
-  await deliver(page, 3, 10, 50);
-
-  const floored = await readRow(page);
-  expect(floored.error).toBe(0);
-  expect(backgroundPixel(floored)).toEqual(PALETTE_START);
-  expect(carrierPixel(floored)).toEqual(CARRIER_ABOVE_FLOOR);
-
-  // The noise floor rises 30 of 80 (at or beyond the follower's instant
-  // reseed distance) with the carrier still 40 above it. The background
-  // keeps the palette start and the carrier keeps its exact colour.
   await deliver(page, 9, 40, 80);
   const risen = await readRow(page);
   expect(risen.error).toBe(0);
   expect(backgroundPixel(risen)).toEqual(PALETTE_START);
-  expect(carrierPixel(risen)).toEqual(CARRIER_ABOVE_FLOOR);
+  expect(carrierPixel(risen)).toEqual(CARRIER_AT_WHITE);
 
-  // AUTO off again: the same rows, the fixed scale — the background leaves
-  // the palette start immediately.
-  await page.getByTestId('scope-auto-floor-toggle').click();
+  await toggle.click();
   await deliver(page, 1, 40, 80);
   const unmapped = await readRow(page);
   expect(unmapped.error).toBe(0);
-  expect(backgroundPixel(unmapped)).not.toEqual(PALETTE_START);
-  expect(backgroundPixel(unmapped).slice(0, 3).reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(300);
+  expect(backgroundPixel(unmapped)).toEqual([135, 255, 0, 255]);
 });
 
 test('with AUTO on the REF keys change the waterfall offset and pixels', async ({ page }) => {
@@ -127,13 +108,18 @@ test('with AUTO on the REF keys change the waterfall offset and pixels', async (
   const refMinus = refGroup.locator('button', { hasText: '−' });
   const refPlus = refGroup.locator('button', { hasText: /^\+$/ });
 
-  await expect(refGroup.locator('.toolbar-value')).toHaveText('-5');
+  await expect(refGroup.locator('.toolbar-value')).toHaveText('0');
   expect(backgroundPixel(await readRow(page))).toEqual(PALETTE_START);
+
+  await refMinus.click();
+  await deliver(page, 1, 10, 50);
+  await expect(refGroup.locator('.toolbar-value')).toHaveText('-5');
+  expect(carrierPixel(await readRow(page))).toEqual(CARRIER_MINUS_5DB);
 
   await refPlus.click();
   await deliver(page, 1, 10, 50);
   await expect(refGroup.locator('.toolbar-value')).toHaveText('0');
-  expect(carrierPixel(await readRow(page))).toEqual(CARRIER_ABOVE_FLOOR);
+  expect(carrierPixel(await readRow(page))).toEqual(CARRIER_AT_WHITE);
 
   await refPlus.click();
   await deliver(page, 1, 10, 50);
@@ -141,16 +127,7 @@ test('with AUTO on the REF keys change the waterfall offset and pixels', async (
   const offset = await readRow(page);
   expect(offset.error).toBe(0);
   expect(backgroundPixel(offset)).toEqual(BACKGROUND_PLUS_5DB);
-  expect(carrierPixel(offset)).toEqual(CARRIER_PLUS_5DB);
-
-  // REF back down: the offset returns to the tracked floor itself.
-  await refMinus.click();
-  await deliver(page, 1, 10, 50);
-  await expect(refGroup.locator('.toolbar-value')).toHaveText('0');
-  const back = await readRow(page);
-  expect(back.error).toBe(0);
-  expect(backgroundPixel(back)).toEqual(PALETTE_START);
-  expect(carrierPixel(back)).toEqual(CARRIER_ABOVE_FLOOR);
+  expect(carrierPixel(offset)).toEqual(CARRIER_AT_WHITE);
 });
 
 test('retained carrier occupies one column when the displayed span quadruples', async ({ page }) => {

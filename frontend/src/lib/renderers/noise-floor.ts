@@ -1,33 +1,88 @@
-// Noise floor of a spectrum frame (MOR-4463). One estimate for every view
-// that wants to stand its picture on the noise instead of on a fixed level.
+import type { View } from '../runtime/scope-view';
 
-/** At most this many samples of a frame are read; a floor needs no more. */
 const MAX_SAMPLES = 512;
 
-/**
- * The noise floor of `length` samples of `data` from `offset`, in sample
- * units: the mean of the samples that do not exceed the frame's own mean, so
- * signals leave themselves out. Returns 0 for an empty frame.
- */
-export function estimateNoiseFloor(data: Uint8Array, offset = 0, length = data.length - offset): number {
-  if (length <= 0) return 0;
-  const step = Math.max(1, Math.floor(length / MAX_SAMPLES));
-  let sum = 0, count = 0;
-  for (let i = 0; i < length; i += step) { sum += data[offset + i]; count++; }
-  const mean = sum / count;
-  let low = 0, lows = 0;
-  for (let i = 0; i < length; i += step) {
-    const value = data[offset + i];
-    if (value <= mean) { low += value; lows++; }
-  }
-  return low / lows;
+// Levels, spread, minRange and snap are steps on the normalized 0..80 scale
+// (raw * 80 / amplitudeMax). REF is a manual nudge of 2/3 step per dB.
+export const ADAPTIVE_LEVELS = {
+  spreadMultiplier: 1.5,
+  minRange: 27,
+  snap: 24,
+  noiseTauMs: 3000,
+  attackTauMs: 500,
+  releaseTauMs: 8000,
+  gamma: 0.85,
+  refStepPerDb: 40 / 60,
+} as const;
+
+export interface LevelState {
+  readonly timestampMs: number;
+  readonly floor: number;
+  readonly spread: number;
+  readonly whiteEstimate: number;
+  readonly black: number;
+  readonly white: number;
 }
 
-/**
- * The floor a picture stands on: it follows the estimates slowly, `share` of
- * the way per frame, and takes an estimate at once when it differs by more
- * than `jump` (another band, an attenuator) or when there is no floor yet.
- */
-export function followNoiseFloor(current: number | null, estimate: number, jump: number, share = 0.04): number {
-  return current === null || Math.abs(estimate - current) > jump ? estimate : current + share * (estimate - current);
+interface LevelFrame {
+  amplitudeMax?: number;
+  offset?: number;
+  sampleStartHz?: number;
+  sampleSpanHz?: number;
+  coverage?: View;
+}
+
+function percentile(sorted: number[], p: number): number {
+  const i = (sorted.length - 1) * p;
+  const lower = Math.floor(i);
+  return sorted[lower] + (sorted[Math.ceil(i)] - sorted[lower]) * (i - lower);
+}
+
+function follow(current: number, target: number, elapsedMs: number, tauMs: number): number {
+  return current + (target - current) * -Math.expm1(-elapsedMs / tauMs);
+}
+
+export function trackLevels(
+  previous: LevelState | null, data: Uint8Array, timestampMs: number,
+  { amplitudeMax = 80, offset = 0, sampleStartHz = 0, sampleSpanHz = 1, coverage }: LevelFrame = {},
+): LevelState {
+  const count = data.length - offset;
+  let first = 0, end = count;
+  if (coverage) {
+    const startBin = (coverage.startHz - sampleStartHz) * count / sampleSpanHz;
+    const endBin = (coverage.endHz - sampleStartHz) * count / sampleSpanHz;
+    first = Math.max(0, Math.ceil(Math.min(startBin, endBin) - 0.5));
+    end = Math.min(count, Math.ceil(Math.max(startBin, endBin) - 0.5));
+  }
+
+  const length = end - first;
+  const size = Math.min(MAX_SAMPLES, length);
+  const samples: number[] = [];
+  for (let i = 0; i < size; i++) {
+    const raw = data[offset + first + Math.floor(i * length / size)];
+    samples.push(Math.min(raw, amplitudeMax) * 80 / amplitudeMax);
+  }
+  if (samples.length === 0) {
+    return previous ?? { timestampMs, floor: 0, spread: 0, black: 0,
+      whiteEstimate: ADAPTIVE_LEVELS.minRange, white: ADAPTIVE_LEVELS.minRange };
+  }
+  samples.sort((a, b) => a - b);
+
+  const median = percentile(samples, 0.5);
+  const lowerSpread = median - percentile(samples, 0.16);
+  const { snap, noiseTauMs, spreadMultiplier, minRange, attackTauMs, releaseTauMs } = ADAPTIVE_LEVELS;
+  const estimatedBlack = median + spreadMultiplier * lowerSpread;
+  const targetWhite = Math.max(percentile(samples, 0.99), estimatedBlack + minRange);
+  timestampMs = Math.max(previous?.timestampMs ?? timestampMs, timestampMs);
+  if (previous === null || Math.abs(previous.floor - median) > snap) {
+    return { timestampMs, floor: median, spread: lowerSpread, black: estimatedBlack,
+      whiteEstimate: targetWhite, white: targetWhite };
+  }
+  const elapsedMs = timestampMs - previous.timestampMs;
+  const floor = follow(previous.floor, median, elapsedMs, noiseTauMs);
+  const spread = follow(previous.spread, lowerSpread, elapsedMs, noiseTauMs);
+  const black = floor + spreadMultiplier * spread;
+  const whiteTauMs = targetWhite > previous.whiteEstimate ? attackTauMs : releaseTauMs;
+  const whiteEstimate = follow(previous.whiteEstimate, targetWhite, elapsedMs, whiteTauMs);
+  return { timestampMs, floor, spread, whiteEstimate, black, white: Math.max(whiteEstimate, black + minRange) };
 }

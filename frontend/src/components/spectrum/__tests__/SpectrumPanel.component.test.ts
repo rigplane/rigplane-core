@@ -4988,7 +4988,7 @@ describe('managed scope projection (MOR-2367)', () => {
       await flushWaterfallPaint();
       // MOR-4383: the raw pixels still flow unfiltered; the delivery now
       // carries the frame identity (wire defaults seq 1, epoch 1).
-      expect(push).toHaveBeenCalledWith(frame.pixels, { slot: 'radio:0', seq: 1, epoch: 1 });
+      expect(push).toHaveBeenCalledWith(frame.pixels, { slot: 'radio:0', seq: 1, epoch: 1, sentAtMs: expect.any(Number) });
     } finally { push.mockRestore(); }
   });
   it('consolidates backlog handling into the rAF pump: a burst before one animation frame paints only the latest delivery (MOR-4206)', async () => {
@@ -7044,7 +7044,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
       try {
         emitFrame({ sequence: 1 });
         await flushWaterfallPaint();
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: -5 });
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0 });
         const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]');
         expect(auto).not.toBeNull();
         expect(auto!.getAttribute('aria-pressed')).toBe('true');
@@ -7092,10 +7092,10 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         // (SpectrumToolbar.component.test.ts pins the dispatch side).
         refButtons[1]!.click();
         flushSync();
-        expect(refGroup.querySelector('.toolbar-value')!.textContent).toBe('0');
+        expect(refGroup.querySelector('.toolbar-value')!.textContent).toBe('+5');
         emitFrame({ sequence: 2 });
         await flushWaterfallPaint();
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0 });
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 5 });
         // BRT keeps shifting the waterfall on top of the REF offset.
         const brtGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
           .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'BRT')!;
@@ -7103,7 +7103,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         flushSync();
         emitFrame({ sequence: 3 });
         await flushWaterfallPaint();
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: -5 });
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0 });
         // AUTO off: the waterfall returns to the pure BRT scale and the
         // offset stops applying.
         auto.click();

@@ -292,7 +292,7 @@
   });
   let scopeLease: ReturnType<typeof runtime.acquireHardwareScope> | null = null;
   let brtLevel = $state(0);
-  let autoFloorRef = $state(-REF_STEP_DB);
+  let autoFloorRef = $state(0);
   let autoFloorEnabled = $derived(
     autoFloor && !audioFft && !hideToolbar && hasCapability('scope')
     && (!hideScopeControls || (scopeControls !== undefined && scopeControlsHasAutoFloor)),
@@ -1927,7 +1927,9 @@
         // MOR-4383: the delivery carries the frame identity so the renderer
         // paints one row group per NEW frame (registration replays dedupe).
         // Field names come straight from the ScopeFrame contract.
-        const identity: WaterfallFrameIdentity = { slot: slotKey, seq: frame.seq, epoch: frame.epoch };
+        const identity: WaterfallFrameIdentity = {
+          slot: slotKey, seq: frame.seq, epoch: frame.epoch, sentAtMs: frame.sentAtMs ?? Date.now(),
+        };
         if (!sdrTxFrozen) waterfallPush?.(pixels, waterfallOptions, token, identity);
         else trace?.record('waterfall_suppressed', token, 0, true);
         if (traceStart) trace?.record('fanout', token, performance.now() - traceStart);
