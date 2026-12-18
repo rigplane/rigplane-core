@@ -245,7 +245,7 @@ export class ControllerClient {
             // MOR-5837: the body of a 200 is read apart from its decoding. A reply
             // cut off after its headers is not "another grant holds the session".
             const body = this.remote && probe.ok
-              ? await probe.clone().json().then(decodeControllerStatus, () => UNREADABLE) : null;
+              ? await probe.clone().json().then(decodeControllerStatus, (): typeof UNREADABLE => UNREADABLE) : null;
             return { probe, error, body };
           }), PROBE_DEADLINE_MS, signal);
           const probe = probed?.probe ?? null;
