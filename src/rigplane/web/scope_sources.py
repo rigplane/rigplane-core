@@ -33,6 +33,12 @@ _SYMMETRIC_AUDIO_MODES = _LEGACY_SYMMETRIC_MODES | {"AM", "FM", "WFM"}
 _SIDED_CW_MODES = frozenset({"CW-U", "CW-L"})
 _PLAIN_CW_MODES = frozenset({"CW", "CW-R"})
 _REVERSE_CW_MODES = frozenset({"CW-L", "CW-R"})
+# MOR-5865: RTTY modes whose two tones the profile documents (``[rtty]``).
+# A normal side (RTTY, RTTY-L) demodulates mark at ``mark_hz`` of audio above
+# the dial; a reverse side (RTTY-R, RTTY-U) mirrors it. Without the tones the
+# legacy dial-centred symmetric crop stays and no tone is assumed.
+_RTTY_MODES = frozenset({"RTTY", "RTTY-R", "RTTY-L", "RTTY-U"})
+_REVERSE_RTTY_MODES = frozenset({"RTTY-R", "RTTY-U"})
 
 
 class WebScopePcmTap:
@@ -81,6 +87,14 @@ class WebScopePcmTap:
             return None
         return pitch if type(pitch) is int and pitch > 0 else None
 
+    def _rtty_tones(self) -> tuple[int, int] | None:
+        """The profile's documented ``(mark_hz, shift_hz)``, or `None`."""
+        try:
+            profile = self._server._resolve_profile_if_identified()
+        except ValueError:
+            return None
+        return profile.rtty_tones if profile is not None else None
+
     def facts(self, snapshot: StateSnapshot | None = None) -> AudioPassband:
         if snapshot is None:
             snapshot = self._server.command_state_store.snapshot()
@@ -96,12 +110,17 @@ class WebScopePcmTap:
         pitch = self._cw_pitch(snapshot) if cw_mode else None
         if cw_mode and pitch is None and mode in _SIDED_CW_MODES:
             raise ValueError("audio FFT requires observed CW pitch")
+        tones = self._rtty_tones() if mode in _RTTY_MODES else None
+        # An anchored passband (CW at its pitch, RTTY on its tones) crops the
+        # observed audio width directly, like SSB; the legacy mirrored crop
+        # of an unanchored one cannot.
+        anchored = pitch is not None or tones is not None
         width: float | None = (
             observed_width
             if type(observed_width) is int and observed_width > 0
             else None
         )
-        if width is None or (mode in _LEGACY_SYMMETRIC_MODES and pitch is None):
+        if width is None or (mode in _LEGACY_SYMMETRIC_MODES and not anchored):
             # For the legacy mirrored mapping, an IF width cannot crop
             # the observed audio safely until its carrier offset is known.
             width = self._profile_width(
@@ -126,6 +145,18 @@ class WebScopePcmTap:
                 width / 2,
                 "lower" if lower else "upper",
                 pitch if lower else -pitch,
+            )
+        if tones is not None:
+            # The RTTY filter passes the two tones: its centre is midway
+            # between mark and space, `mark - shift/2` of audio from the dial.
+            centre = tones[0] - tones[1] / 2
+            lower = mode in _REVERSE_RTTY_MODES
+            return AudioPassband(
+                frequency,
+                -width / 2,
+                width / 2,
+                "lower" if lower else "upper",
+                centre if lower else -centre,
             )
         if mode in _SYMMETRIC_AUDIO_MODES:
             return AudioPassband(frequency, -width / 2, width / 2, "both")

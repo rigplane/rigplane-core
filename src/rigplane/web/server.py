@@ -5541,6 +5541,13 @@ class WebServer:
                 "jitterFloorMs": get_audio_rx_jitter_floor_ms(),
                 "jitterCeilingMs": get_audio_rx_jitter_ceiling_ms(),
             },
+            # MOR-5865: the profile's documented default RTTY tones, when it
+            # declares them; the Audio Scope's mark/space markers follow them.
+            **(
+                {"rttyTones": {"markHz": profile.rtty_tones[0], "shiftHz": profile.rtty_tones[1]}}
+                if profile is not None and profile.rtty_tones is not None
+                else {}
+            ),
         }
         if profile is not None:
             unapplied_writes = (

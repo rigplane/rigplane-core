@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
+  import { audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { deriveAudioSpectrumProps } from '$lib/runtime/adapters/panel-adapters';
@@ -13,7 +13,7 @@
   // ── Scope WS connection ──
 
   let fftGeometry = $state.raw<import('$lib/runtime/scope-frame').ScopeGeometry | null>(null);
-  let fftProjection = $derived(audioScopeProjection(fftGeometry, runtime.state));
+  let fftProjection = $derived(audioScopeProjection(fftGeometry, runtime.state, runtime.caps));
   let fftBandwidth = $state(48000);
   let fftPush: ((data: Uint8Array | null) => void) | null = null;
   // MOR-4604: subscribe to the RF window the panel actually draws (the audio
@@ -23,7 +23,9 @@
   let audioView = $derived(audioScopePassbandView(runtime.state, runtime.caps));
   // MOR-5865: the passband the receiver passes, as audio frequencies — the
   // outline of the spectrum the frame carries (CW pitch ± BW/2, SSB 0..BW).
-  let fftPassband = $derived(audioScopePassband(runtime.state));
+  let fftPassband = $derived(audioScopePassband(runtime.state, runtime.caps));
+  // MOR-5865: the CW pitch, or RTTY mark/space, marked on the axis.
+  let fftTones = $derived(audioScopeToneMarkers(runtime.state, runtime.caps));
   // MOR-4271: the canvas surface (IntersectionObserver ∧ !document.hidden)
   // is the one visibility mechanism; the panel gates its demand lease and
   // its streaming attribute on the facts the canvas reports.
@@ -87,6 +89,7 @@
     contour={p.contour}
     contourFreq={p.contourFreq}
     passband={fftPassband}
+    tones={fftTones}
   />
 </div>
 

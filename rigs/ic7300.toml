@@ -1740,3 +1740,14 @@ refused_during_tx = []
 # transmitting byte (and anything unrecognised) is correctly not-receiving
 # without inventing an attribution the radio never reported.
 tx_state_map = { "0" = "rx" }
+
+# MOR-5865: the Audio Scope's RTTY mark and space markers and the centre of
+# its RTTY passband. Not readable over CI-V by this profile yet — 1A 05 00 36
+# (mark) and 1A 05 00 37 (shift) are unassigned in
+# docs/validation/cat-audits/ic7300-command-gaps.csv — so this is the
+# manual's documented factory default: "RTTY mark frequency" 2125 Hz (of
+# 1275/1615/2125) and "RTTY shift width" 170 Hz (of 170/200/425), Advanced
+# Manual 19-4 (PDF 162).
+[rtty]
+mark_hz = 2125
+shift_hz = 170

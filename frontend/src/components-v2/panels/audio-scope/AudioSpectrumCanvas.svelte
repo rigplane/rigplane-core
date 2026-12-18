@@ -43,6 +43,8 @@
     /** MOR-5865: the passband as audio frequencies (`audioScopePassband`),
      *  placing the outline on the axis while `projection` is known */
     passband?: SpectrumState['passband'];
+    /** MOR-5865: the tones to mark on the axis (`audioScopeToneMarkers`) */
+    tones?: SpectrumState['tones'];
   }
 
   let {
@@ -64,6 +66,7 @@
     contour = 0,
     contourFreq = 128,
     passband = null,
+    tones = null,
   }: Props = $props();
 
   let canvas: HTMLCanvasElement;
@@ -93,7 +96,7 @@
         state.filterWidth = filterWidth; state.filterWidthMax = filterWidthMax; state.ifShift = ifShift;
         state.pbtInner = pbtInner; state.pbtOuter = pbtOuter; state.pbtRange = pbtRange; state.pbtStepHz = pbtStepHz;
         state.manualNotch = manualNotch; state.notchFreq = notchFreq; state.notchFreqDomain = notchFreqDomain;
-        state.contour = contour; state.contourFreq = contourFreq; state.passband = passband;
+        state.contour = contour; state.contourFreq = contourFreq; state.passband = passband; state.tones = tones;
         // The pre-surface component floored the observer rect for drawing;
         // the surface now carries the fractional box, so the historical
         // floor lives here.
@@ -105,7 +108,7 @@
   // A control/readout change must repaint even between FFT frames.
   $effect(() => {
     data; bandwidth; filterWidth; filterWidthMax; ifShift; pbtInner; pbtOuter;
-    pbtRange; pbtStepHz; manualNotch; notchFreq; notchFreqDomain; contour; contourFreq; passband;
+    pbtRange; pbtStepHz; manualNotch; notchFreq; notchFreqDomain; contour; contourFreq; passband; tones;
     scheduler.wake('view');
   });
 

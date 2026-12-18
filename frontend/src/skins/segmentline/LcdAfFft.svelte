@@ -32,7 +32,7 @@
   function paint() {
     if (!svg || !trace) return;
     const state = runtime.state;
-    const projection = audioScopeProjection(geometry, state);
+    const projection = audioScopeProjection(geometry, state, runtime.caps);
     const viewSpan = geometry ? geometry.view.endHz - geometry.view.startHz : 0;
     const coverageEnd = projection && geometry && viewSpan > 0
       ? Math.max((geometry.coverage.startHz - geometry.view.startHz) / viewSpan - projection.zero,

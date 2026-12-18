@@ -426,7 +426,7 @@
   });
   // RF geometry stays wire-owned. AF axes use observed carrier/polarity;
   // the legacy symmetric fallback is presentation-only.
-  let audioProjection = $derived(audioFft ? audioScopeProjection(displayGeometry, runtime.state) : null);
+  let audioProjection = $derived(audioFft ? audioScopeProjection(displayGeometry, runtime.state, runtime.caps) : null);
   let audioSampleWindow = $derived(audioProjection ? { start: audioProjection.zero,
     end: audioProjection.zero + audioProjection.perHz * audioProjection.spanHz } : undefined);
   let startFreq = $derived(audioFft ? 0 : displayGeometry?.view.startHz ?? 0);

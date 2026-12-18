@@ -990,6 +990,9 @@ class RigConfig:
     # whenever span_presets_hz is declared; "half_width" on the Icom
     # rigs, "full_width" on the Xiegu G7250 (MOR-4436).
     scope_span_preset_semantics: SpanPresetSemantics = "half_width"
+    # MOR-5865: the manual's documented default RTTY tones — see
+    # RadioProfile.rtty_tones.
+    rtty_tones: tuple[int, int] | None = None
     scope_fixed_edge_ranges: tuple[ScopeFixedEdgeRange, ...] = field(
         default=(), kw_only=True
     )
@@ -1279,6 +1282,7 @@ class RigConfig:
             scope_ref_max_db=self.scope_ref_max_db,
             scope_ref_step_db=self.scope_ref_step_db,
             scope_span_presets_hz=self.scope_span_presets_hz,
+            rtty_tones=self.rtty_tones,
             scope_span_preset_semantics=self.scope_span_preset_semantics,
             scope_span_value_bytes=self.scope_span_value_bytes,
             # MOR-4563: recorded fixed-edge data reaches runtime consumers
@@ -4053,6 +4057,18 @@ def load_rig(path: Path) -> RigConfig:
 
     # Parse [scope] (optional)
     scope_section = data.get("scope", {})
+    # MOR-5865: the manual's documented factory RTTY tones, ``[rtty]`` with
+    # ``mark_hz`` and ``shift_hz``; absent means the radio declares none.
+    rtty_section = data.get("rtty", {})
+    rtty_tones: tuple[int, int] | None = None
+    if rtty_section:
+        mark_hz = rtty_section.get("mark_hz")
+        shift_hz = rtty_section.get("shift_hz")
+        if type(mark_hz) is not int or mark_hz <= 0 or type(shift_hz) is not int or shift_hz <= 0:
+            raise RigLoadError(
+                f"{filename}: [rtty] needs positive integer mark_hz and shift_hz"
+            )
+        rtty_tones = (mark_hz, shift_hz)
     scope_ref_min_db: float | None = None
     scope_ref_max_db: float | None = None
     scope_ref_step_db: float | None = None
@@ -4879,6 +4895,7 @@ def load_rig(path: Path) -> RigConfig:
         scope_ref_max_db=scope_ref_max_db,
         scope_ref_step_db=scope_ref_step_db,
         scope_span_presets_hz=scope_span_presets_hz,
+        rtty_tones=rtty_tones,
         scope_span_preset_semantics=scope_span_preset_semantics,
         scope_span_value_bytes=scope_span_value_bytes,
         scope_fixed_edge_ranges=scope_fixed_edge_ranges,

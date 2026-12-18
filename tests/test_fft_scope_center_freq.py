@@ -87,10 +87,10 @@ async def test_audio_scope_grants_mode_width_or_pcm_bandwidth(
     [
         ("IC-7610", "CW", 1800),
         ("IC-7610", "CW-R", 1800),
-        ("IC-7610", "RTTY", 1350),
-        ("IC-7610", "RTTY-R", 1350),
         ("IC-7300", "CW", 1800),
-        ("IC-7300", "RTTY", 1350),
+        # MOR-5865: a radio that documents no RTTY tones keeps the legacy crop.
+        ("IC-705", "RTTY", 1350),
+        ("IC-705", "RTTY-R", 1350),
     ],
 )
 def test_ambiguous_modes_keep_the_legacy_observed_crop(model, mode, half):
@@ -223,6 +223,44 @@ def test_unreadable_cw_pitch_keeps_the_legacy_crop():
     )
     facts = WebScopePcmTap(server).facts()
     assert facts.sideband == "both" and facts.carrier_offset_hz == 0
+
+
+@pytest.mark.parametrize(
+    "model,mode,sideband,offset",
+    [
+        ("IC-7300", "RTTY", "upper", -2040),
+        ("IC-7300", "RTTY-R", "lower", 2040),
+        ("IC-7610", "RTTY", "upper", -2040),
+        ("IC-7610", "RTTY-R", "lower", 2040),
+    ],
+)
+def test_rtty_passband_is_centred_on_the_documented_tones(model, mode, sideband, offset):
+    """MOR-5865: a 500 Hz RTTY filter passes the two documented tones.
+
+    The profile's `[rtty]` default (mark 2125 Hz, shift 170 Hz) puts the
+    passband centre 2040 Hz of audio from the dial, so the window holds
+    audio 1790..2290 Hz — mark and space inside it. The legacy dial-centred
+    crop (audio −250..250 Hz) never contained a tone.
+    """
+    from rigplane.audio.scope_source import AudioPassband
+
+    server = WebServer(None, WebConfig(radio_model=model))
+    _seed_audio_facts(server, mode=mode, width=500)
+    assert WebScopePcmTap(server).facts() == AudioPassband(
+        14_074_000, -250, 250, sideband, offset
+    )
+
+
+def test_profile_rtty_tones_are_declared_data_or_absent():
+    """MOR-5865: the tones are profile data; a radio without a row has none."""
+    from pathlib import Path
+
+    from rigplane.profiles.rig_loader import load_rig
+
+    rigs = Path(__file__).resolve().parents[1] / "rigs"
+    assert load_rig(rigs / "ic7300.toml").rtty_tones == (2125, 170)
+    assert load_rig(rigs / "ic7610.toml").rtty_tones == (2125, 170)
+    assert load_rig(rigs / "ft991a.toml").rtty_tones is None
 
 
 @pytest.mark.parametrize("code", ["3", "7"])

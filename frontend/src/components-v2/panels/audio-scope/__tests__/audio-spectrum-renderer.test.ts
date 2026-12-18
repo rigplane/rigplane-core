@@ -99,8 +99,10 @@ describe('renderAudioSpectrum', () => {
     pixels[75] = 160;
     renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels, filterWidth: NaN }, rs);
     expect(labels.mock.calls.some(([label]) => String(label).startsWith('Filter:'))).toBe(false);
-    expect(points.some(([x, y]) => x === 100 && y < 80)).toBe(true);
-    expect(points.some(([x, y]) => x === 300 && y < 80)).toBe(true);
+    // A column's first frame is half its bin (TRACE_TEMPORAL_SMOOTHING = 0.5,
+    // MOR-5865): y = 144 − 0.5 × 126 = 81.
+    expect(points.some(([x, y]) => x === 100 && y < 82)).toBe(true);
+    expect(points.some(([x, y]) => x === 300 && y < 82)).toBe(true);
   });
 
   it('does not poison smoothing when bandwidth is unknown', () => {

@@ -972,6 +972,13 @@ class RadioProfile:
         default_factory=TransportCapabilityGaps, kw_only=True
     )
 
+    #: MOR-5865: the RTTY demodulator's ``(mark_hz, shift_hz)`` the manual
+    #: documents as the radio's factory default — the Audio Scope draws the
+    #: two tones and centres the RTTY passband on them. Data only, from the
+    #: profile's ``[rtty]`` section; ``None`` (the default) means the radio
+    #: declares none and no RTTY marker is drawn for it.
+    rtty_tones: tuple[int, int] | None = None
+
     @property
     def vfo_swap_code(self) -> int | None:
         """Deprecated alias; use ``swap_ab_code`` or ``swap_main_sub_code``.

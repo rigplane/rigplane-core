@@ -196,7 +196,7 @@
   let dataActive = $derived(!!rx?.dataMode);
 
   let fftGeometry = $state.raw<import('$lib/runtime/scope-frame').ScopeGeometry | null>(null);
-  let fftProjection = $derived(audioScopeProjection(fftGeometry, runtime.state));
+  let fftProjection = $derived(audioScopeProjection(fftGeometry, runtime.state, runtime.caps));
   let fftBandwidth = $state<number | undefined>(undefined);
   let surfaceFacts = $state<CanvasSurfaceFacts | null>(null);
   let fftPush: ((data: Uint8Array | null) => void) | null = null;

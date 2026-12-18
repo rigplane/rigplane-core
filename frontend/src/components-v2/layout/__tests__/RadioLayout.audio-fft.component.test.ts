@@ -655,7 +655,7 @@ describe('MOR-4604 Audio Scope beside the audio SpectrumPanel', { timeout: LAYOU
     const trace = audioDraw.strokes.filter(stroke => stroke.style === TRACE_STYLE).at(-1);
     expect(trace).toBeDefined();
     const columns = trace!.points.length;
-    const projection = audioScopeProjection(geometry, radio.current as Parameters<typeof audioScopeProjection>[1])!;
+    const projection = audioScopeProjection(geometry, radio.current as Parameters<typeof audioScopeProjection>[1], null)!;
     expect(projection).not.toBeNull();
     // MOR-5865: the canvas is the granted view — each trace column reads the
     // bin at its own position in the frame.

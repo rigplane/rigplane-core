@@ -65,15 +65,15 @@ const BINS = 400;
  * line across it and `toneHz` as the only signal.
  */
 export function grantedFrame(
-  state: ServerState, caps: Capabilities | null, rfMidHz: number, toneHz: number | null,
+  state: ServerState, caps: Capabilities | null, rfMidHz: number, toneHz: number | readonly number[] | null,
 ): { spanHz: number; projection: ScopeAudioProjection; pixels: Uint8Array } {
   const { spanHz } = audioScopePassbandView(state, caps) as { spanHz: number };
   const dial = state.main!.freqHz!;
   const view = { startHz: dial + rfMidHz - spanHz / 2, endHz: dial + rfMidHz + spanHz / 2 };
-  const projection = audioScopeProjection(geometryOver(view), state) as ScopeAudioProjection;
+  const projection = audioScopeProjection(geometryOver(view), state, caps) as ScopeAudioProjection;
   const pixels = new Uint8Array(BINS).fill(8);
-  if (toneHz !== null) {
-    pixels[Math.floor((projection.zero + toneHz * projection.perHz) * BINS)] = 160;
+  for (const hz of toneHz === null ? [] : typeof toneHz === 'number' ? [toneHz] : toneHz) {
+    pixels[Math.floor((projection.zero + hz * projection.perHz) * BINS)] = 160;
   }
   return { spanHz, projection, pixels };
 }
@@ -90,7 +90,9 @@ const TRAPEZOID_STYLE = 'rgba(240, 240, 240, 0.8)';
 /** The default box: the 400×160 the notch and PBT placement tests pin. */
 export const AXIS_W = 400, AXIS_H = 160;
 
-export function renderOnce(width: number, height: number, state: SpectrumState): { strokes: Stroke[]; texts: Text[] } {
+export function renderOnce(
+  width: number, height: number, state: SpectrumState, rs = new AudioSpectrumRendererState(),
+): { strokes: Stroke[]; texts: Text[] } {
   let style = '';
   let path: Point[] = [];
   const strokes: Stroke[] = [];
@@ -108,7 +110,7 @@ export function renderOnce(width: number, height: number, state: SpectrumState):
     set strokeStyle(value: string) { style = value; },
   }, { get: (target, key) => key in target ? Reflect.get(target, key) : () => {} }) as unknown as CanvasRenderingContext2D;
   recordCanvasLayers(ctx);
-  renderAudioSpectrum(ctx, width, height, state, new AudioSpectrumRendererState());
+  renderAudioSpectrum(ctx, width, height, state, rs);
   return { strokes, texts };
 }
 

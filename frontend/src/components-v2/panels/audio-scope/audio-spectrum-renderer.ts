@@ -20,6 +20,7 @@ import {
 } from '$lib/radio/filter-controls';
 
 import type { ScopeAudioProjection } from '$lib/runtime/scope-frame';
+import type { AudioToneMarker } from '$lib/runtime/adapters/scope-adapter';
 
 export interface SpectrumState {
   projection?: ScopeAudioProjection | null;
@@ -64,6 +65,10 @@ export interface SpectrumState {
    *  places the outline; absent, the outline spans audio 0..filterHz from
    *  the carrier as before. */
   passband?: { readonly lowHz: number; readonly highHz: number } | null;
+  /** MOR-5865: the tones to mark on the axis (`audioScopeToneMarkers`) —
+   *  the CW pitch, RTTY mark and space — or null when the mode has none.
+   *  Drawn only on a scaled axis, at each tone's own audio frequency. */
+  tones?: readonly AudioToneMarker[] | null;
 }
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -80,10 +85,17 @@ const CONTOUR_COLOR = 'rgba(180, 140, 255, 0.4)';
 const GRID_LINE_COLOR = 'rgba(255, 255, 255, 0.06)';
 const GRID_LABEL_COLOR = 'rgba(255, 255, 255, 0.35)';
 const FILTER_LABEL_COLOR = 'rgba(180, 220, 255, 0.7)';
+const TONE_MARKER_COLOR = 'rgba(255, 196, 60, 0.85)';
 
-// Smoothing — fast attack shows transients, moderate decay avoids flicker
-const ATTACK = 0.55;
-const DECAY = 0.25;
+// MOR-5865: the trace's ONLY smoothing — a per-column exponential average
+// over frames, in this one place. Light on purpose: 0.5 blends half of the
+// new frame into the running mean (a ~2-frame, ~100 ms time constant at the
+// source's 20 fps), so a steady tone's peak holds still while modulation
+// detail (a syllable, a keying edge) still shows. Nothing is averaged
+// across columns: each column reads its own bin alone. It replaces the
+// asymmetric attack 0.55 / decay 0.25, whose ~550 ms release tail kept
+// peaks on screen long after the audio had moved off them.
+const TRACE_TEMPORAL_SMOOTHING = 0.5;
 
 /** Per-instance renderer state (avoids module-level singleton sharing). */
 export class AudioSpectrumRendererState {
@@ -493,11 +505,9 @@ export function renderAudioSpectrum(
       const rawAmp = sample.outOfFrame ? 0
         : Math.min(pixels[sample.index], MAX_AMPLITUDE) / MAX_AMPLITUDE;
 
-      // Smooth
+      // The one temporal smoothing (see TRACE_TEMPORAL_SMOOTHING).
       const prev = rs.smoothed[i];
-      rs.smoothed[i] = rawAmp > prev
-        ? prev + (rawAmp - prev) * ATTACK
-        : prev + (rawAmp - prev) * DECAY;
+      rs.smoothed[i] = prev + (rawAmp - prev) * TRACE_TEMPORAL_SMOOTHING;
 
       // Clip to trapezoid height at this x
       const distFromCenter = Math.abs(x - cx);
@@ -604,6 +614,32 @@ export function renderAudioSpectrum(
     ctx.closePath();
     ctx.fill();
   }
+
+  // ── Tone markers: the CW pitch, RTTY mark and space (MOR-5865) ──
+  // Each at its own audio frequency on the scaled axis, so a station tuned
+  // onto the tone peaks under its marker. RTTY tones are the profile's
+  // documented default, and the caption says so.
+  if (axis && state.tones) {
+    ctx.font = '9px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    for (const marker of state.tones) {
+      const x = axis.xOf(marker.hz);
+      if (x < 0 || x > width) continue;
+      ctx.strokeStyle = TONE_MARKER_COLOR;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x, trapTop);
+      ctx.lineTo(x, trapBottom);
+      ctx.stroke();
+      ctx.fillStyle = TONE_MARKER_COLOR;
+      ctx.fillText(marker.label, x, trapTop + 9);
+    }
+    if (state.tones.some((marker) => marker.id === 'rtty-mark')) {
+      ctx.textAlign = 'right';
+      ctx.fillStyle = GRID_LABEL_COLOR;
+      ctx.fillText('RTTY tones: profile default', width - 4, TOP_LABEL_H - 5);
+    }
+  }
     rs.cached = { ...state, pixels: null };
     rs.width = width; rs.height = height; rs.backingW = target.canvas.width; rs.backingH = target.canvas.height;
     rs.cachedFilterWidth = rs.animFilterWidth;
@@ -621,5 +657,6 @@ function audioStaticChanged(rs: AudioSpectrumRendererState, ctx: CanvasRendering
   // `passband` is derived per state delivery: compare it by value.
   if (old.passband?.lowHz !== state.passband?.lowHz || old.passband?.highHz !== state.passband?.highHz) return true;
   return old.projection?.zero !== state.projection?.zero || old.projection?.perHz !== state.projection?.perHz
-    || old.projection?.spanHz !== state.projection?.spanHz || old.pbtRange !== state.pbtRange || old.notchFreqDomain !== state.notchFreqDomain;
+    || old.projection?.spanHz !== state.projection?.spanHz || old.pbtRange !== state.pbtRange || old.notchFreqDomain !== state.notchFreqDomain
+    || JSON.stringify(old.tones ?? null) !== JSON.stringify(state.tones ?? null);
 }

@@ -149,14 +149,20 @@ const strictlySeen = (state: ServerState, path: string): boolean => {
 const SIDED_CW_MODES: ReadonlySet<string> = new Set(['CW-U', 'CW-L']);
 const PLAIN_CW_MODES: ReadonlySet<string> = new Set(['CW', 'CW-R']);
 const REVERSE_CW_MODES: ReadonlySet<string> = new Set(['CW-L', 'CW-R']);
+/** MOR-5865: RTTY modes whose two tones the profile documents (`rttyTones`, the twin of the server's `_RTTY_MODES`); a reverse side (RTTY-R, RTTY-U) mirrors them. */
+const RTTY_MODES: ReadonlySet<string> = new Set(['RTTY', 'RTTY-R', 'RTTY-L', 'RTTY-U']);
+const REVERSE_RTTY_MODES: ReadonlySet<string> = new Set(['RTTY-R', 'RTTY-U']);
 /** Double-sideband modes, the server's `_SYMMETRIC_AUDIO_MODES`: the passband is ±BW/2 around the dial. */
 const SYMMETRIC_AUDIO_MODES: ReadonlySet<string> = new Set([
-  'AM', 'FM', 'WFM', 'AM-N', 'FM-N', 'DATA-FM', 'DATA-FM-N', 'RTTY', 'RTTY-R', 'DV',
+  'AM', 'FM', 'WFM', 'AM-N', 'FM-N', 'DATA-FM', 'DATA-FM-N', 'DV',
+  // RTTY only while its tones are unknown (the legacy dial-centred crop).
+  'RTTY', 'RTTY-R',
 ]);
 
 /** The observed RF carrier and sideband polarity the audio FFT is mapped from. */
 export function audioScopeCarrier(
   state: ServerState | null,
+  caps: Capabilities | null,
 ): { readonly carrierHz: number; readonly lower: boolean } | null {
   if (state === null) return null;
   const read = <T>(path: string, value: T | undefined): T | null => strictlySeen(state, path) ? value ?? null : null;
@@ -168,8 +174,16 @@ export function audioScopeCarrier(
   const atPitch = finiteNumber(pitch) && pitch > 0;
   if (cwMode && !atPitch && SIDED_CW_MODES.has(mode)) return null;
   // The dial is the pitch below the passband on a normal side and above it
-  // on a reverse side. RTTY/RTTY-R and DV retain the source's symmetric
-  // mapping: their mark/space and carrier facts are MOR-4288, never inferred.
+  // on a reverse side. RTTY sits the same way on its tones (MOR-5865): the
+  // dial is mark − shift/2 below the two-tone passband, when the profile
+  // documents them. DV keeps the source's symmetric mapping: its carrier
+  // facts are MOR-4288, never inferred.
+  const tones = RTTY_MODES.has(mode) ? caps?.rttyTones ?? null : null;
+  if (tones && positiveInteger(tones.markHz) && positiveInteger(tones.shiftHz)) {
+    const centreHz = tones.markHz - tones.shiftHz / 2;
+    const lower = REVERSE_RTTY_MODES.has(mode);
+    return { carrierHz: frequency + (lower ? centreHz : -centreHz), lower };
+  }
   const lower = mode === 'LSB' || mode === 'DATA-L' || (atPitch && REVERSE_CW_MODES.has(mode));
   return { carrierHz: frequency + (atPitch ? (lower ? pitch : -pitch) : 0), lower };
 }
@@ -189,14 +203,15 @@ export interface AudioScopePassband {
  * carrier, where the audio starts. Null until the filter width or the
  * carrier is observed.
  */
-export function audioScopePassband(state: ServerState | null): AudioScopePassband | null {
-  const carrier = audioScopeCarrier(state);
+export function audioScopePassband(state: ServerState | null, caps: Capabilities | null): AudioScopePassband | null {
+  const carrier = audioScopeCarrier(state, caps);
   const width = state !== null && strictlySeen(state, 'main.filterWidth') ? state.main?.filterWidth : null;
   if (state === null || carrier === null || !finiteNumber(width) || width <= 0) return null;
   const mode = state.main?.mode?.toUpperCase() ?? '';
   const dial = state.main!.freqHz!;
   const carrierOffsetHz = carrier.carrierHz - dial;
-  const symmetric = SYMMETRIC_AUDIO_MODES.has(mode) || (PLAIN_CW_MODES.has(mode) && carrierOffsetHz === 0);
+  // A dial-centred (symmetric) passband only while the carrier sits on the dial.
+  const symmetric = carrierOffsetHz === 0 && (SYMMETRIC_AUDIO_MODES.has(mode) || PLAIN_CW_MODES.has(mode));
   const [lowOffsetHz, highOffsetHz] = symmetric || carrierOffsetHz !== 0 ? [-width / 2, width / 2]
     : carrier.lower ? [-width, 0] : [0, width];
   const edges = [lowOffsetHz, highOffsetHz]
@@ -205,10 +220,46 @@ export function audioScopePassband(state: ServerState | null): AudioScopePassban
   return { lowHz: symmetric ? edges[0] : Math.max(0, edges[0]), highHz: edges[1] };
 }
 
+/** MOR-5865: a tone the Audio Scope marks on its axis — the CW pitch, or RTTY mark and space. */
+export interface AudioToneMarker {
+  readonly id: 'cw' | 'rtty-mark' | 'rtty-space';
+  /** The tone's audio frequency in Hz, on the axis `audioScopePassband` uses. */
+  readonly hz: number;
+  readonly label: string;
+}
+
+/**
+ * MOR-5865: the tones the operator tunes a station onto by eye. CW: the
+ * observed pitch (`cwPitch`), on every CW side — a reverse side mirrors
+ * the axis, the marker follows it. RTTY: the profile's documented
+ * `rttyTones`; space is mark − shift (normal keying polarity, mark the
+ * higher tone). Null when the mode has no such tone or the fact is
+ * unobserved or undeclared — never an invented constant.
+ */
+export function audioScopeToneMarkers(state: ServerState | null, caps: Capabilities | null): AudioToneMarker[] | null {
+  if (state === null) return null;
+  const mode = strictlySeen(state, 'main.mode') ? state.main?.mode?.toUpperCase() : null;
+  if (!mode) return null;
+  if (SIDED_CW_MODES.has(mode) || PLAIN_CW_MODES.has(mode)) {
+    const pitch = strictlySeen(state, 'cwPitch') ? state.cwPitch : null;
+    return finiteNumber(pitch) && pitch > 0 ? [{ id: 'cw', hz: pitch, label: `CW ${pitch}` }] : null;
+  }
+  if (RTTY_MODES.has(mode)) {
+    const tones = caps?.rttyTones;
+    if (!tones || !positiveInteger(tones.markHz) || !positiveInteger(tones.shiftHz)) return null;
+    const spaceHz = tones.markHz - tones.shiftHz;
+    return [
+      { id: 'rtty-mark', hz: tones.markHz, label: `M ${tones.markHz}` },
+      { id: 'rtty-space', hz: spaceHz, label: `S ${spaceHz}` },
+    ];
+  }
+  return null;
+}
+
 /** Map observed audio carrier/polarity into the qualified RF frame without copying bins. */
-export function audioScopeProjection(geometry: ScopeGeometry | null, state: ServerState | null): import('../scope-frame').ScopeAudioProjection | null {
+export function audioScopeProjection(geometry: ScopeGeometry | null, state: ServerState | null, caps: Capabilities | null): import('../scope-frame').ScopeAudioProjection | null {
   if (geometry?.source !== 'audio_fft') return null;
-  const carrier = audioScopeCarrier(state);
+  const carrier = audioScopeCarrier(state, caps);
   if (carrier === null) return null;
   const span = geometry.view.endHz - geometry.view.startHz;
   const sign = carrier.lower ? -1 : 1;

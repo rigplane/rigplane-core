@@ -353,6 +353,11 @@ export interface Capabilities {
    *  band's rated maximum, `watts` (Yaesu CAT) a fraction of the flat
    *  `maxPowerW`. Absent when the radio does not declare it. */
   powerUnit?: 'raw_255' | 'watts';
+  /** MOR-5865: the profile's documented factory RTTY tones (`[rtty]` in the
+   *  rig profile, the manual's default). The Audio Scope's mark/space markers
+   *  and the centre of its RTTY passband follow them. Absent when the radio
+   *  declares none and on older servers: no RTTY marker is drawn then. */
+  rttyTones?: Readonly<{ markHz: number; shiftHz: number }>;
   meterCalibrations?: Record<string, MeterCalPoint[]>;
   meterRedlines?: Record<string, number>;
 }
@@ -902,6 +907,11 @@ export function validateCapabilities(value: unknown): Capabilities {
   if ('maxPowerW' in raw) requireInteger(raw.maxPowerW, '$.maxPowerW', true);
   if ('powerUnit' in raw && raw.powerUnit !== 'raw_255' && raw.powerUnit !== 'watts') {
     invalid('$.powerUnit', '"raw_255" or "watts"');
+  }
+  if ('rttyTones' in raw && raw.rttyTones != null) {
+    const tones = requireRecord(raw.rttyTones, '$.rttyTones');
+    requireInteger(tones.markHz, '$.rttyTones.markHz', true);
+    requireInteger(tones.shiftHz, '$.rttyTones.shiftHz', true);
   }
 
   if ('controls' in raw) {
