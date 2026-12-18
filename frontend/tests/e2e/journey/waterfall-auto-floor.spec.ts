@@ -40,13 +40,17 @@ async function radioRef(page: Page) {
   return ((await response.json()) as ServerState).scopeControls?.refDb;
 }
 
-function decodeRefWrite(payload: string): Extract<RadioIntent, { name: 'set_scope_ref' }> | undefined {
+type RefIntent = Extract<RadioIntent, { name: 'set_scope_ref' }>;
+// Fails to compile when `set_scope_ref` gains or loses a parameter, so the probe cannot drift from the intent.
+const REF_PARAM_KEYS = { ref: true } satisfies Record<keyof RefIntent['params'], true>;
+
+function decodeRefWrite(payload: string): RefIntent | undefined {
   const message: Partial<WsCommand> | null = JSON.parse(payload);
   if (message?.name !== 'set_scope_ref') return;
   const params = message.params;
   const ref = params?.ref;
   if (message.type !== 'cmd' || typeof message.id !== 'string' || !message.id
-    || !params || typeof params !== 'object' || Object.keys(params).length !== 1
+    || !params || typeof params !== 'object' || Object.keys(params).some(key => !(key in REF_PARAM_KEYS))
     || typeof ref !== 'number' || !Number.isSafeInteger(ref)) {
     throw new Error(`Malformed REF frame: ${payload}`);
   }
@@ -54,7 +58,8 @@ function decodeRefWrite(payload: string): Extract<RadioIntent, { name: 'set_scop
 }
 
 test('the REF probe rejects malformed command frames', () => {
-  const envelope = { type: 'cmd', name: 'set_scope_ref', id: 'ref-1', params: { ref: 5 } } satisfies WsCommand;
+  const intent = { name: 'set_scope_ref', id: 'ref-1', params: { ref: 5 } } satisfies RefIntent;
+  const envelope = { type: 'cmd', ...intent } satisfies WsCommand;
   expect(decodeRefWrite(JSON.stringify(envelope))?.params).toEqual({ ref: 5 });
   for (const malformed of [{ id: 1 }, { params: {} }, { params: { ref: '5' } }, { params: { ref: 5.5 } }]) {
     expect(() => decodeRefWrite(JSON.stringify({ ...envelope, ...malformed }))).toThrow('Malformed REF frame');
