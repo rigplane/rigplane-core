@@ -7007,27 +7007,28 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         const pixels = (value: number): Uint8Array => new Uint8Array(475).fill(value);
         emitFrame({ pixels: pixels(0), sequence: 1 });
         await flushWaterfallPaint();
-        emitFrame({ pixels: pixels(80), sequence: 2 });
+        emitFrame({ pixels: pixels(20), sequence: 2 });
         await flushWaterfallPaint();
         expect(capture.uploads()).toBeGreaterThan(0);
-        // IIR at alpha 0.5: state 40, blended
-        // against the previous all-zero row as 1/3, 2/3, 1.
+        // IIR at alpha 0.5: state 10, blended
+        // against the previous all-zero row as 1/3, 2/3, 1. The step of 20
+        // stays under the level snap (24 steps), which would reseed the smoothing.
         const solid = (value: number): number[] => new Array(475).fill(value);
-        expect(capture.lastGroupBytes()).toEqual([solid(13), solid(27), solid(40)]);
+        expect(capture.lastGroupBytes()).toEqual([solid(3), solid(7), solid(10)]);
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ temporalSmoothing: true });
         // The panel toolbar carries the SMTH key bound to enableSmooth.
         const smth = [...target.querySelectorAll('button')]
           .find((button) => button.textContent?.trim() === 'SMTH');
         expect(smth).toBeDefined();
         smth!.click(); flushSync();
-        emitFrame({ pixels: pixels(80), sequence: 3 });
+        emitFrame({ pixels: pixels(20), sequence: 3 });
         await flushWaterfallPaint();
         // Disabling smoothing reaches the renderer through the enableSmooth
-        // → temporalSmoothing binding: raw 80s, blended against the
-        // previous smoothed row (all 40) as 53, 67, 80 — never the
-        // smoothed 13, 27, 40 above.
+        // → temporalSmoothing binding: raw 20s, blended against the
+        // previous smoothed row (all 10) as 13, 17, 20 — never the
+        // smoothed 3, 7, 10 above.
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ temporalSmoothing: false });
-        expect(capture.lastGroupBytes()).toEqual([solid(53), solid(67), solid(80)]);
+        expect(capture.lastGroupBytes()).toEqual([solid(13), solid(17), solid(20)]);
       } finally {
         update.mockRestore();
       }
