@@ -843,8 +843,6 @@ async def test_optional_pnp_timeout_falls_back_while_worker_stays_tracked(
 ) -> None:
     from rigplane.audio.usb_driver import bounded_portaudio_pool
 
-    # The gate must be reached from the timed selection, not from prefetch.
-    monkeypatch.setattr(UsbAudioDriver, "_warm_usb_tree", lambda self: None)
     gate = threading.Event()
     entered = threading.Event()
     driver, backend = _make_driver(capture_open_timeout=0.5, monotonic=clock)
@@ -1040,8 +1038,6 @@ async def test_windows_cancelled_or_rebound_pnp_cannot_publish_selection(
 ) -> None:
     from rigplane.audio.usb_driver import AudioDriverLifecycleError
 
-    # Wait until the selection itself has reached the worker before rebind.
-    monkeypatch.setattr(UsbAudioDriver, "_warm_usb_tree", lambda self: None)
     for cancel in (False, True):
         gate = threading.Event()
         entered = threading.Event()
@@ -1285,8 +1281,6 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
     total_budget = 0.25
     enum_budget_consumed = 0.07
     backend, sd = _inject_windows(monkeypatch, _synthetic_session())
-    # Exercise the cold selection path and measure its own topology wait.
-    monkeypatch.setattr(UsbAudioDriver, "_warm_usb_tree", lambda self: None)
     driver = UsbAudioDriver(
         backend=backend,
         serial_port="COM3",

@@ -4289,6 +4289,13 @@ class WebServer:
         )
         return gate_open
 
+    def _warm_usb_audio_tree(self) -> None:
+        if not radio_audio_ready(self._radio):
+            return
+        warm = getattr(self._radio, "_warm_usb_audio_tree", None)
+        if callable(warm):
+            warm()
+
     async def start_audio_bridge(
         self,
         device_name: str | None = None,
@@ -4324,6 +4331,7 @@ class WebServer:
                 "Audio bridge is unavailable: active radio does not support audio streaming."
             )
 
+        self._warm_usb_audio_tree()
         label = derive_bridge_label(self._radio, label)
 
         bridge = AudioBridge(
@@ -8978,6 +8986,7 @@ class WebServer:
         elif kind == "scope":
             handler = ScopeHandler(conn, server=self)
         elif kind == "audio":
+            self._warm_usb_audio_tree()
             audio_source = object()
             handler = AudioHandler(
                 conn,

@@ -1140,6 +1140,11 @@ class YaesuCatRadio:
         getter = getattr(self._audio_driver, "audio_candidates", None)
         return getter() if callable(getter) else None
 
+    def _warm_usb_audio_tree(self) -> None:
+        warm = getattr(self._audio_driver, "warm_usb_tree", None)
+        if callable(warm):
+            warm()
+
     @property
     def audio_bus(self) -> "AudioBus":
         """AudioBus instance for pub/sub audio distribution."""

@@ -1254,12 +1254,16 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
     start = {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
     try:
         await radio.connect()
+        driver = radio._serial_audio_driver
+        assert driver._usb_tree_read is None
         server._server = await asyncio.start_server(
             server._accept_client, "127.0.0.1", 0
         )
         reader_ws, writer, _ = await _ws_connect(
             "127.0.0.1", server.port, "/api/v1/audio"
         )
+        await await_until(lambda: driver._last_good_tree is not None)
+        assert not driver.rx_running
         await _ws_send_text(writer, json.dumps(start))
         async with asyncio.timeout(5):
             while True:
@@ -1269,7 +1273,6 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
                 assert message["type"] != "error"
                 if message["type"] == "audio_format":
                     break
-        driver = radio._serial_audio_driver
         driver._capture_open_timeout = 0.8
         await _ws_send_text(
             writer, json.dumps({"type": "audio_stop", "direction": "rx"})

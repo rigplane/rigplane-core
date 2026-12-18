@@ -691,16 +691,14 @@ async def test_late_tree_is_shared_and_reused_on_retry(
         return read(timeout_s)
 
     monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", blocked)
-    if not warm:
-        monkeypatch.setattr(
-            usb_driver.UsbAudioDriver, "_warm_usb_tree", lambda self: None
-        )
     driver = usb_driver.UsbAudioDriver(
         backend=backend,
         serial_port="COM3",
         monotonic=clock,
         usb_identity=get_radio_profile("IC-7300").usb_identity,
     )
+    if warm:
+        driver.warm_usb_tree()
     waiting = []
     wait = usb_driver._UsbTreeRead.wait
 
@@ -768,6 +766,7 @@ async def test_rebound_driver_discards_late_tree(monkeypatch, rebind):
 
     monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", blocked)
     driver = usb_driver.UsbAudioDriver(backend=backend, serial_port="COM3")
+    driver.warm_usb_tree()
     flight = driver._usb_tree_read
     assert flight is not None
     try:
@@ -792,6 +791,7 @@ async def test_warm_read_leaves_worker_capacity_for_foreground(monkeypatch):
     backend, _ = _inject_windows(monkeypatch, _w1_session())
     monkeypatch.setattr(usb_driver, "_CAPTURE_OPEN_MAX_WORKERS", 2)
     driver = usb_driver.UsbAudioDriver(backend=backend, serial_port="COM3")
+    driver.warm_usb_tree()
     assert driver._usb_tree_read is None
     await driver.start_rx(lambda _: None)
     try:

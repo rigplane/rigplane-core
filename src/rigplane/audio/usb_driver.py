@@ -1792,7 +1792,6 @@ class UsbAudioDriver:
 
         self._rx_lock = asyncio.Lock()
         self._tx_lock = asyncio.Lock()
-        self._warm_usb_tree()
 
     @property
     def rx_silent(self) -> bool:
@@ -1846,7 +1845,6 @@ class UsbAudioDriver:
             self._last_good_tree = None
             self._selected_rx = None
             self._selected_tx = None
-        self._warm_usb_tree()
 
     @property
     def selected_rx_device(self) -> UsbAudioDevice | None:
@@ -2026,7 +2024,8 @@ class UsbAudioDriver:
         self._usb_tree_read = _UsbTreeRead(key, config, future, fallback_started)
         return self._usb_tree_read
 
-    def _warm_usb_tree(self) -> None:
+    def warm_usb_tree(self) -> None:
+        """Prefetch topology when an audio route is preparing to start."""
         with self._usb_tree_lock:
             system = platform.system()
             if not self._serial_port or not self._uses_usb_topology(system):

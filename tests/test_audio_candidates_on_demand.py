@@ -180,17 +180,21 @@ async def test_warm_read_fills_cache_before_first_rx(
 
     monkeypatch.setattr(module, name, blocked)
     driver = _driver(backend, port, identity)
+    assert driver._usb_tree_read is None
+    driver.set_serial_port(port)
+    assert driver._usb_tree_read is None
+    driver.warm_usb_tree()
     flight = driver._usb_tree_read
     assert flight is not None
     try:
         await await_until(entered.is_set)
-        driver._warm_usb_tree()
+        driver.warm_usb_tree()
         assert driver._usb_tree_read is flight
         assert not backend.rx_streams
         release.set()
         await await_until(flight.future.done)
         assert driver._last_good_tree is not None
-        driver._warm_usb_tree()
+        driver.warm_usb_tree()
         await driver.start_rx(lambda _: None)
         assert calls == 1
         assert driver.rx_running
