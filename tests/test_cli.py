@@ -1694,7 +1694,7 @@ class TestWebRigctldDefault:
                 pass
 
             async def start_audio_bridge(self, **_kwargs):
-                pass
+                return "RX+TX"
 
             async def serve_forever(self, *, on_started=None):
                 on_started()
@@ -1746,7 +1746,7 @@ class TestWebRigctldDefault:
                 pass
 
             async def start_audio_bridge(self, **_kwargs):
-                pass
+                return "RX+TX"
 
             async def serve_forever(self, *, on_started=None):
                 on_started()
@@ -1777,7 +1777,7 @@ class TestWebRigctldDefault:
         assert captured[0].wsjtx_compat is True
         assert captured[0].wsjtx_data_mode is None
         assert captured[0].wsjtx_data_mod_input is None
-        capsys.readouterr()
+        assert "active (RX+TX)" in capsys.readouterr().out
 
     async def test_cli_web_direct_lan_single_data_profile_keeps_legacy_data1(
         self, capsys
@@ -1809,7 +1809,7 @@ class TestWebRigctldDefault:
                 pass
 
             async def start_audio_bridge(self, **_kwargs):
-                pass
+                return "RX+TX"
 
             async def serve_forever(self, *, on_started=None):
                 on_started()
@@ -1869,7 +1869,7 @@ class TestWebRigctldDefault:
                 pass
 
             async def start_audio_bridge(self, **_kwargs):
-                pass
+                return "RX+TX"
 
             async def serve_forever(self, *, on_started=None):
                 on_started()
@@ -3170,9 +3170,9 @@ class _BridgeRecordingWebServer(_BusyHoldWebServer):
     which the CLI's auto path degrades from gracefully.
     """
 
-    async def start_audio_bridge(self, **kwargs: Any) -> None:
+    async def start_audio_bridge(self, **kwargs: Any) -> str:
         self.events.append("bridge-started")
-        await super().start_audio_bridge(**kwargs)
+        return await super().start_audio_bridge(**kwargs)
 
     async def serve_forever(self, **kwargs: Any) -> None:
         import asyncio

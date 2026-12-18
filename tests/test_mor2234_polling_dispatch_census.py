@@ -58,11 +58,12 @@ from rigplane.core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from rigplane.core.state_store import FreshnessClock, StateStore
+from rigplane.core.radio_state import TuningSourceState
 from rigplane.core.radio_transport import RadioTransport
 from rigplane.core.tx_observation import TxStateReading
 from rigplane.core.tx_target import KnownTxTarget
 from rigplane.core.types import BreakInMode
-from rigplane.backends.yaesu_cat.radio import FilterWidthReading
+from rigplane.backends.yaesu_cat.radio import FilterWidthReading, TuningStateReading
 from rigplane.profiles import get_radio_profile
 from rigplane.profiles.rig_loader import load_rig
 from rigplane.runtime._state_queries import acquisition_profile_for_transport
@@ -348,6 +349,17 @@ def _make_ftx1_radio() -> MagicMock:
     radio.read_sql_type = AsyncMock(return_value=1)
     radio.read_ctcss_tone_index = AsyncMock(return_value=8)
     radio.read_repeater_shift = AsyncMock(return_value=0)
+    # MOR-5759 A2: the slow lane awaits one typed ``read_tuning_state``
+    # (IF; P7, MC0;, MT) carrying the tuning-source / channel / tag triple.
+    # A bare MagicMock attribute is not awaitable, so the read must be an
+    # AsyncMock answering the declared ``TuningStateReading``.
+    radio.read_tuning_state = AsyncMock(
+        return_value=TuningStateReading(
+            tuning_source=TuningSourceState.MEMORY.value,
+            memory_channel=1,
+            memory_channel_name="TEST RPT",
+        )
+    )
     return radio
 
 
@@ -430,6 +442,7 @@ async def _run_ftx1_poll_cycles(
             "get_tx_func",
             "get_vd_meter",
             "get_id_meter",
+            "read_tuning_state",
         )
         fast_names = (
             ("read_dcd", "read_s_meter")

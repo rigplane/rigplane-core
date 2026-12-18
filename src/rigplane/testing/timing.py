@@ -46,7 +46,9 @@ scheduling (switch it off with ``inline_threads=False``).
 
 Real I/O on a virtual loop: ``elapse`` settles the loop's own callbacks, not bytes
 still in the kernel. Wait for the delivery condition with ``await_until`` before
-advancing time past the timer that depends on it.
+advancing time past the timer that depends on it. When the delivery itself may
+sit behind a timer of the loop (a throttled broadcast), await it with
+:func:`await_until_released`: that wait releases the clock in steps while polling.
 
 Example::
 
@@ -90,6 +92,7 @@ __all__ = [
     "ManualClock",
     "VirtualClock",
     "await_until",
+    "await_until_released",
     "virtual_clock",
     "wait_until",
 ]
@@ -562,3 +565,49 @@ async def await_until(
             await asyncio.sleep(0)
         else:
             await asyncio.sleep(interval)
+
+
+async def await_until_released(
+    condition: Callable[[], T],
+    clock: VirtualClock,
+    *,
+    timeout: float = 5.0,
+    step: float = 0.05,
+    interval: float = 0.01,
+    description: str = "the condition",
+) -> T:
+    """:func:`await_until` for a real event that waits on ``clock`` to move.
+
+    The code under test may hold the event back behind a timer on the
+    virtual loop (a delivery the server's throttle deferred): only
+    ``clock.elapse`` fires that timer, and :func:`await_until` never moves
+    the clock. This wait polls ``condition`` on a real-time deadline and,
+    after every poll that found nothing, advances ``clock`` by ``step`` and
+    lets real time pass for ``interval``, so what the released timers
+    produced travels the real way (socket, thread) before the next poll.
+    The first release comes after the first poll, so an event that already
+    happened returns without moving time. Every timer due inside the released
+    span fires, so this wait is not for a test that needs a later timer to
+    stay unfired.
+
+    The deadline is real time, as for :func:`await_until`; the failure
+    names how much virtual time was released without the event appearing.
+    """
+    if not isfinite(step) or step <= 0:
+        raise ValueError("virtual release step must be finite and positive")
+    _wait_clock(clock, interval)
+    deadline = time.monotonic() + timeout
+    released = 0.0
+    while True:
+        value = condition()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"timed out after {timeout}s and {released:g}s of released virtual "
+                f"time waiting for {description}"
+            )
+        await clock.elapse(step)
+        released += step
+        time.sleep(interval)
+        await asyncio.sleep(0)
