@@ -313,7 +313,11 @@
   .fact[data-state='unsupported'] { visibility: hidden; }
   /* MOR-5853: the memory fact has no reserved slot — it is the fact that
      gives way to the mode / filter / band facts, and the `MemoryTag` inside
-     draws the longest of its forms that fits what is left. */
+     draws the longest of its forms that fits what is left. The facts box may
+     be narrower than its content (`min-width: 0`): it is the hero grid's
+     item, and one that keeps its content as its minimum would carry the
+     tag's full width past the hero's edge. */
+  .hero-facts { min-width: 0; }
   .memory-fact { min-width: 0; text-align: left; }
 
   .sub-strip {

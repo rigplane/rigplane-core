@@ -9,11 +9,17 @@
   face shortens a tag its own way, and none lets the tag squeeze the
   frequency digits: the tag is always what gives way.
 
-  The box keeps the FULL form's width. The hidden sizer holds a content-sized
-  slot (a hugging chip, a shrink-to-fit tab) at the widest text, so the width
-  measured here never depends on the form being drawn — a shorter form must
-  not shrink its own box and lock itself in. A face may instead give the box
-  a definite width (`flex: 1 1 0; min-width: 0`, a grid cell); both work.
+  The box keeps the FULL form's width. A hidden sizer per form sits in the
+  same cell (a hugging chip, a shrink-to-fit tab), the widest one holding the
+  full text, so the width measured here never depends on the form being
+  drawn — a shorter form must not shrink its own box and lock itself in. A
+  face may instead give the box a definite width (`flex: 1 1 0; min-width: 0`,
+  a grid cell); both work.
+
+  Everything is measured in LAYOUT pixels, never through a transformed
+  rectangle: a scaled stage (the Segmentline `ScaledStage`) halves
+  `getBoundingClientRect()`, while `clientWidth` and `scrollWidth` keep the
+  unscaled widths the text is laid out at.
 
   The full form is drawn until a real measurement (server rendering, a box
   that is not laid out yet); from then on `overflow: hidden` clips anything
@@ -30,10 +36,21 @@
   let { tag }: Props = $props();
 
   let box: HTMLSpanElement;
-  let sizer: HTMLSpanElement;
-  /** Glyphs the box holds; `null` until a real measurement. */
-  let availableChars = $state<number | null>(null);
-  const shown = $derived(availableChars === null ? tag.text : memoryTagFormFor(tag, availableChars));
+  /** One hidden sizer per form of the tag, in `forms` order. */
+  let sizers = $state<HTMLSpanElement[]>([]);
+  /** The last real measurement: the box's layout width and each form's own
+   *  width, taken for the tag whose `text` it names. `null` until one. */
+  let measured = $state<{
+    text: string;
+    box: number;
+    widths: (number | undefined)[];
+  } | null>(null);
+  // A tag whose text the measurement was not taken for (a new channel, a
+  // new name) has no widths of its own yet: it draws the full form until
+  // the effect below has measured it.
+  const shown = $derived(measured !== null && measured.text === tag.text
+    ? memoryTagFormFor(tag, measured.widths, measured.box)
+    : tag.text);
   const form = $derived(shown === tag.text ? 'full'
     : shown === tag.forms[tag.forms.length - 1] ? 'short' : 'medium');
   // The derivation builds every form from channel and name, so the full
@@ -41,18 +58,18 @@
   const fullText = $derived(tag.text);
 
   function measure(): void {
-    const width = box.getBoundingClientRect().width;
-    // The glyph width is the full text's own: its content width over its
-    // length. A box as wide as the full text then holds its whole length,
-    // whatever the font (a proportional font's digits are not its average).
-    // `scrollWidth` is a whole number of pixels and the box a fractional one
-    // (146 vs 145.95 on the FTX-1): one pixel of slack keeps a box that hugs
-    // the full text from losing a glyph to the rounding.
-    const glyph = sizer.scrollWidth / tag.text.length;
+    const width = box.clientWidth;
     // A box that is not laid out (hidden, or a DOM without layout) has no
-    // width to divide: what is drawn stays, and the box clips it.
-    if (width <= 0 || glyph <= 0) return;
-    availableChars = Math.floor((width + 1) / glyph);
+    // width to compare: what is drawn stays, and the box clips it.
+    if (width <= 0) return;
+    measured = {
+      text: tag.text,
+      box: width,
+      // Each form's own intrinsic width. `scrollWidth` is never less than
+      // the sizer's own box: a form narrower than the box reports the box's
+      // width — and fits either way.
+      widths: tag.forms.map((_form, index) => sizers[index]?.scrollWidth),
+    };
   }
 
   $effect(() => {
@@ -67,7 +84,9 @@
 </script>
 
 <span class="memory-tag" bind:this={box}>
-  <span class="memory-tag-sizer" aria-hidden="true" bind:this={sizer}>{tag.text}</span>
+  {#each tag.forms as candidate, index}
+    <span class="memory-tag-sizer" aria-hidden="true" bind:this={sizers[index]}>{candidate}</span>
+  {/each}
   <span
     class="memory-tag-text"
     data-memory-tag

@@ -541,6 +541,14 @@
     text-align: center;
   }
 
+  /* MOR-5853: while the memory tab is in the tray the other tabs keep their
+     width. Every tab shrinks by default, so a crowded tray squeezed the band
+     and bandwidth tabs for a longer tag; now the tag alone takes what the
+     tray lacks. */
+  .tray:has(.tab-mem) > .tab:not(.tab-mem) {
+    flex-shrink: 0;
+  }
+
   .tab-ant {
     background: var(--vfo-ant-fill);
     border-color: var(--vfo-ant-frame);

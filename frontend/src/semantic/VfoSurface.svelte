@@ -1311,6 +1311,12 @@
      it is the item of the tile that gives way — the digits and the mode never
      are — and the shared `MemoryTag` inside draws the form that fits. */
   .vfo-badge-memory { color: var(--v2-text-secondary, rgba(255, 255, 255, 0.8)); border-color: var(--v2-border-panel, rgba(255, 255, 255, 0.12)); min-width: 0; }
+  /* MOR-5853: for that to hold the tile itself must be allowed to be narrower
+     than its content — a tile of the wrapping `.vfo-list` otherwise keeps at
+     least the tag's full width and overflows the list — and every other item
+     of the tile must keep its width. */
+  .vfo-tile { min-width: 0; }
+  .vfo-tile:has(.vfo-badge-memory) > :not(.vfo-badge-memory) { flex-shrink: 0; }
   .vfo-select { border: 1px solid var(--v2-border-panel, rgba(255, 255, 255, 0.12)); border-radius: 4px; background: transparent; color: inherit; cursor: pointer; padding: 3px 6px; }
   .vfo-select:disabled { color: var(--v2-text-disabled, rgba(255, 255, 255, 0.3)); cursor: not-allowed; }
   .vfo-identity-selectors { display: flex; gap: 6px; flex-wrap: wrap; }

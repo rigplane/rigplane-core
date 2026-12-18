@@ -107,7 +107,11 @@
   .cluster { min-width: 0; display: grid; grid-template-rows: auto auto auto auto 1fr; gap: 5px; padding: 9px; border: 1px solid #687479; background: #020606; color: #edf3f2; }
   header { display: flex; gap: 8px; align-items: center; font: 13px ui-monospace, monospace; white-space: nowrap; } header b { color: #f4c35a; } header > span { border: 1px solid #879397; padding: 2px 6px; }
   /* MOR-5853: the memory chip is the header item that gives way to the
-     reserved badges; the `MemoryTag` inside picks the form that fits. */
+     reserved badges; the `MemoryTag` inside picks the form that fits. The
+     header itself may be narrower than its content (`min-width: 0`): it is
+     the cluster grid's item, and a grid item that keeps its content as its
+     minimum would carry the tag's full width past the cluster's edge. */
+  header { min-width: 0; }
   header .memory { min-width: 0; }
   .frequency { color: #f7f8f5; font: clamp(28px, 4vw, 70px)/.95 ui-monospace, monospace; letter-spacing: -.08em; text-align: center; }
   .secondary { text-align: center; color: #afbdbe; font: 12px ui-monospace, monospace; }

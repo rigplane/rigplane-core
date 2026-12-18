@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -74,7 +75,7 @@ from test_ftx1_memory_read import _radio as _ftx1_answers_radio
 from test_ftx1_memory_read import _serial_radio
 from test_memory_commands import TestHandlerMemoryDispatch
 from test_radio import MockTransport
-from test_web_server import _ws_connect, _ws_recv_frame
+from test_web_server import _read_http_response, _ws_connect, _ws_recv_frame
 from test_web_split_writes import _request
 from test_yaesu_cat_transport import FakeStreamReader, FakeStreamWriter
 
@@ -1594,6 +1595,124 @@ def _wire(envelope: StateUpdateEnvelope) -> dict[str, object]:
     }
 
 
+# -- the frontend's replay fixture (MOR-5853) ------------------------------------
+# What this journey's server served is committed as data and replayed by
+# ``frontend/src/lib/transport/__tests__/memory-tag-state-path.integration.isolated.test.ts``
+# through the real ws-client, store, props mapper and mounted faces: the
+# capabilities, the first client's frames (its full state, the polled VFO mode,
+# the recall and the select back to VFO) and the full state a later client
+# starts from. The frames are the server's own; nothing in the frontend test
+# spells out a wire shape. ``UPDATE_GOLDENS=1`` rewrites the file from a run
+# of ``test_ftx1_reported_tuning_state_reaches_a_websocket_client``, as
+# ``tests/test_civ_split_tx_frequency.py`` does for the split-TX golden.
+_FRONTEND_REPLAY = (
+    _REPO / "frontend/src/lib/transport/__tests__/fixtures/ftx1-memory-tuning-wire.json"
+)
+# Leaves the frames derive from the clocks (wall and monotonic — the journey's
+# virtual clock starts at the host's uptime): pinned to sentinels, or left
+# out of a delta, so the committed file is byte-stable, the way
+# ``gen_frontend_producer_fixtures.py`` pins the liveness trace. No frontend
+# reader of these frames depends on them.
+_REPLAY_SENTINELS: dict[str, Any] = {
+    "updatedAt": "2000-01-01T00:00:00+00:00",
+    "lastObservedMonotonic": 0.0,
+    "sinceMs": 0,
+    "lastFrameAgeMs": 0,
+}
+
+
+def _pinned(value: Any) -> Any:
+    """The wire value with its clock-derived fields replaced by sentinels."""
+    if isinstance(value, dict):
+        return {
+            key: (_REPLAY_SENTINELS[key] if key in _REPLAY_SENTINELS else _pinned(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_pinned(item) for item in value]
+    return value
+
+
+def _path_of(entry: list[Any]) -> tuple[str, ...]:
+    """The sort key of a leaf delta's ``set`` entry: its path."""
+    return tuple(entry[0])
+
+
+def _wire_frame(envelope: StateUpdateEnvelope) -> dict[str, Any]:
+    """A validated envelope in its wire shape, canonical.
+
+    Absent fields stay out. A full state keeps its clock-derived fields in
+    place, pinned (``updatedAt`` is required); a delta's ``set`` entry naming
+    one is dropped: whether the server had it to send depends on the wall
+    clock. A delta's paths are sorted — the server lists them in the order
+    of the batch it applied — parents before their own leaves.
+    """
+    wire = envelope.model_dump(mode="json")
+    frame = _pinned({key: value for key, value in wire.items() if value is not None})
+    if "set" in frame:
+        frame["set"] = sorted(
+            (entry for entry in frame["set"] if entry[0][-1] not in _REPLAY_SENTINELS),
+            key=_path_of,
+        )
+    if "unset" in frame:
+        frame["unset"] = sorted(frame["unset"], key=tuple)
+    return frame
+
+
+def _replay_frames(envelopes: Sequence[StateUpdateEnvelope]) -> list[dict[str, Any]]:
+    """Every frame a client was served, in order."""
+    return [_wire_frame(envelope) for envelope in envelopes]
+
+
+def _line(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _render_replay(document: dict[str, Any]) -> str:
+    """Canonical JSON: sorted keys, one frame per line."""
+    frames = ",\n".join("    " + _line(frame) for frame in document["frames"])
+    capabilities = _line(document["capabilities"])
+    late_join = _line(document["lateJoin"])
+    return (
+        '{\n  "capabilities": '
+        + capabilities
+        + ',\n  "frames": [\n'
+        + frames
+        + '\n  ],\n  "lateJoin": '
+        + late_join
+        + "\n}\n"
+    )
+
+
+async def _served_capabilities(web: WebServer) -> dict[str, Any]:
+    """The capabilities body the journey's server serves, as a browser gets it.
+
+    The same server, so the same provider generation as its state frames: the
+    frontend pairs the two. WebRTC's availability depends on the host's
+    installed packages, so it is pinned off, as the wire goldens do.
+    """
+    reader, writer = await asyncio.open_connection("127.0.0.1", web.port)
+    try:
+        writer.write(
+            (
+                "GET /api/v1/capabilities HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{web.port}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode()
+        )
+        await writer.drain()
+        status, _headers, response = await asyncio.wait_for(
+            _read_http_response(reader), timeout=5.0
+        )
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    assert status == 200, status
+    capabilities = json.loads(response)
+    capabilities["webrtc"]["available"] = False
+    return capabilities
+
+
 def _client_view(
     envelopes: Iterable[StateUpdateEnvelope], start: Mapping[str, object] | None = None
 ) -> dict[str, object]:
@@ -2214,6 +2333,11 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
     vfo = {"tuningSource": "vfo", "memoryChannel": None, "memoryChannelName": None}
     no_claim = {"lastCommandedSource": None, "lastRecalledChannel": None}
 
+    # MOR-5853: what this server serves a browser — its capabilities and,
+    # below, the state frames its client is served — is the frontend's replay
+    # fixture, and must equal what is committed (``_FRONTEND_REPLAY``).
+    capabilities = await _served_capabilities(web)
+
     async with _state_client(web) as envelopes:
         state = _client_state(envelopes)
         assert _leaves(state, _TUNING_LEAVES) == dict.fromkeys(_TUNING_LEAVES)
@@ -2254,6 +2378,11 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         assert _leaves(state, _TUNING_LEAVES[3:]) == no_claim
         # After the VFO select the wire's memory flag and the simulator agree.
         assert cat.vm0_if_agree()
+
+        # MOR-5853: what this client was served so far — its full state, the
+        # polled VFO mode, the recall and the select back. Compared with the
+        # committed frontend replay fixture at the end of the journey.
+        served = _replay_frames(list(envelopes))
 
         # The radio refuses its channel read, so the memory select is refused.
         cat.refuse_channel_read = True
@@ -2297,6 +2426,9 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
     }
     async with _state_client(web) as late:
         final = _client_state(late)
+        # A client joining now starts from the radio's memory mode with the
+        # server's counters well past their first values.
+        late_join = _replay_frames(list(late))[0]
     assert _leaves(final, _TUNING_LEAVES) == {**memory, **no_claim}
     for leaf in _REPORTED_LEAVES:
         assert _status(final, leaf).observed is True
@@ -2305,6 +2437,25 @@ async def test_ftx1_reported_tuning_state_reaches_a_websocket_client(
         == "yaesu_poll_response"
     )
     assert not {"lastCommandedSource", "lastRecalledChannel"} & set(final.fieldStatus)
+
+    # MOR-5853: the frontend replays what this server served — the
+    # capabilities, the first client's frames up to the select back to VFO,
+    # and the late client's full state — from the committed fixture
+    # (``_FRONTEND_REPLAY``), which must equal this run's.
+    document = {"capabilities": capabilities, "frames": served, "lateJoin": late_join}
+    if os.environ.get("UPDATE_GOLDENS") == "1":
+        _FRONTEND_REPLAY.write_text(_render_replay(document), encoding="utf-8")
+    assert _FRONTEND_REPLAY.exists(), (
+        "the frontend replay fixture is missing; regenerate it: "
+        "UPDATE_GOLDENS=1 uv run pytest "
+        "tests/test_memory_recall.py::test_ftx1_reported_tuning_state_reaches_a_websocket_client"
+    )
+    assert document == json.loads(_FRONTEND_REPLAY.read_text(encoding="utf-8")), (
+        "ftx1-memory-tuning-wire.json is stale: the server no longer serves "
+        "the frames the frontend replays; regenerate it: "
+        "UPDATE_GOLDENS=1 uv run pytest "
+        "tests/test_memory_recall.py::test_ftx1_reported_tuning_state_reaches_a_websocket_client"
+    )
 
 
 # -- the broadcast throttle never loses the push it held back (MOR-5759) -------------------

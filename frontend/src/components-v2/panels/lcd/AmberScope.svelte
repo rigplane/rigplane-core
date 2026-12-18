@@ -521,11 +521,12 @@
     font-size: 14px;
   }
 
-  /* MOR-5853: the digits are never squeezed for a badge and this row never
-     wraps. The badges box takes what is left of the row; inside it the
-     memory tag alone gives way (the shared `MemoryTag` draws the longest of
-     its forms that fits), while the band, mode and filter boxes keep their
-     width. */
+  /* MOR-5853: the digits are never squeezed for a badge and the badges box
+     never wraps its line around a badge (the narrow-container query below
+     keeps that too). The badges box takes what is left of the row; inside it
+     the memory tag alone gives way (the shared `MemoryTag` draws the longest
+     of its forms that fits), while the band, mode and filter boxes keep
+     their width. */
   .vfo-freq {
     flex: 0 0 auto;
     display: flex;
@@ -560,6 +561,16 @@
       flex-basis: 100%;
       flex-wrap: wrap;
     }
+
+    /* MOR-5853: with the memory chip in it the badges line never wraps. A
+       wrapping line is broken on the chip's FULL width, before anything
+       shrinks, so a long channel name pushed the mode and filter boxes onto
+       another line although a shorter tag fit. On one line the chip alone
+       takes the reduction (`.vfo-mem-box`); the band, mode and filter boxes
+       keep their width. */
+    .vfo-badges:has(.vfo-mem-box) {
+      flex-wrap: nowrap;
+    }
   }
 
   .vfo-band-box,
@@ -591,10 +602,12 @@
   }
 
   /* MOR-5853: the memory box keeps the other badge boxes' look and is the
-     badge that gives way; the shared `MemoryTag` inside draws the longest of
-     its forms that fits what is left of the badges. */
+     badge that gives way: it alone may shrink (`flex: 0 1 auto`) and may
+     shrink to nothing (`min-width: 0`), while the band, mode and filter
+     boxes keep their width. The shared `MemoryTag` inside draws the longest
+     of its forms that fits what is left of the badges. */
   .vfo-mem-box {
-    flex-shrink: 1;
+    flex: 0 1 auto;
     min-width: 0;
   }
 

@@ -804,10 +804,11 @@
   }
 
   /* MOR-5853: the memory box keeps the mode and band boxes' look and is the
-     badge that gives way; the shared `MemoryTag` inside draws the longest of
-     its forms that fits what is left of the badges column. */
+     badge that gives way: it alone may shrink (`flex: 0 1 auto`) and may
+     shrink to nothing (`min-width: 0`); the shared `MemoryTag` inside draws
+     the longest of its forms that fits what is left of the badges column. */
   .vfo-mem-box {
-    flex-shrink: 1;
+    flex: 0 1 auto;
     min-width: 0;
   }
 

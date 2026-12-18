@@ -447,6 +447,13 @@
   let headerPendingFrequencyHz = $derived(
     headerFrequency.showingTxFrequency ? null : activePendingFrequencyHz,
   );
+  // MOR-5853: the memory tag names the RX readout it sits at. In a split TX
+  // the header digits show the observed transmit frequency — the other
+  // VFO's — so, like the pending tune, the tag steps aside for it and returns
+  // with the observed RX frequency. Both orientations read this one value.
+  let memoryTag = $derived(
+    headerFrequency.showingTxFrequency ? null : (activeVfo.memoryTag ?? null),
+  );
   // Registered BEFORE the PTT teardown below on purpose: Svelte tears
   // effects down in creation order, so the subscription is dropped first and
   // the teardown release runs to completion inside the controller instead of
@@ -623,8 +630,8 @@
       <!-- MOR-5759 / MOR-5853: the same tag the portrait meta row draws —
            rotation must not drop the memory channel the radio still tunes —
            drawn by the shared `MemoryTag`. -->
-      {#if activeVfo.memoryTag}
-        <span class="m-vfo-memory"><MemoryTag tag={activeVfo.memoryTag} /></span>
+      {#if memoryTag}
+        <span class="m-vfo-memory"><MemoryTag tag={memoryTag} /></span>
       {/if}
     </div>
     <div class="m-ls-quick-modes">
@@ -776,8 +783,8 @@
       <div class="m-vfo-meta">
         <span class="m-vfo-mode">{activeVfo.mode}</span>
         <span class="m-vfo-filter">{activeVfo.filter}</span>
-        {#if activeVfo.memoryTag}
-          <span class="m-vfo-memory"><MemoryTag tag={activeVfo.memoryTag} /></span>
+        {#if memoryTag}
+          <span class="m-vfo-memory"><MemoryTag tag={memoryTag} /></span>
         {/if}
         {#if ritXit.ritActive}
           <span class="m-vfo-rit" title="RIT offset">
