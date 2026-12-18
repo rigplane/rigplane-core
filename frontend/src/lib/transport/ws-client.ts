@@ -10,7 +10,7 @@ import { isStateAdvance, type StateAdvanceBaseline } from '../stores/live-metada
 import { capabilitiesMatchGeneration, clearCapabilities, setCapabilities } from '../stores/capabilities.svelte';
 import { fetchCapabilities } from './http-client';
 import { authenticatedWsUrl, withoutWsAuthToken, withWsSearchParam } from './ws-url';
-import { controllerClient, ControllerClientError, CONTROLLER_TOAST_CODES, type RecoveryOutcome } from './controller-client';
+import { controllerClient, ControllerClientError, CONTROLLER_TOAST_CODES, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from './controller-client';
 import { applyStateDelta, stateDeltaOps } from './state-delta';
 import type { MessageTransport } from './message-transport';
 import { canReconnectChannel, currentBundle } from './transport-bundle';
@@ -196,7 +196,7 @@ export class WsChannel {
   private _everOpened = false;
   /** True when the keyed-refusal policy claimed the latest pre-open close. */
   private _keyedRefusalOwned = false;
-  private _keyedRefusalHandler: ((reason: string | null) => void) | null = null;
+  private _keyedRefusalHandler: ((reason: string | null, stopped?: RecoveryStop) => void) | null = null;
 
   constructor(private readonly control = true) {
     if (control) controllerClient.onRefusal((error) => {
@@ -215,10 +215,11 @@ export class WsChannel {
       }
       // MOR-3535: a lost local session recovers silently — reconnect through
       // prepare() so this channel re-attaches with the fresh session key.
-      // A channel closed on purpose stays closed.
+      // A channel closed on purpose stays closed. The cascade is a retry of
+      // the running episode, never its owner's reopen.
       const resume = canReconnectChannel() && !this.intentionalClose && !!this.url;
       this.disconnect();
-      if (resume) this.connect(this.url);
+      if (resume) this._resume(this.url, false);
     });
     controllerClient.onReauth(() => {
       // MOR-5728: the session was re-claimed after a keyed media refusal.
@@ -226,14 +227,14 @@ export class WsChannel {
       // without the remote-mode loss toast (nothing was reported lost) — so
       // the fresh session gets its primary control channel before auxiliary
       // retries. The refusal episode survives the teardown: this cascade IS
-      // the episode's one retry.
+      // the episode's one retry, so it is never treated as a reopen.
       this.sendQueue = [];
       this.pendingPttRelease = null;
       this.trackedPttCommands.clear();
       this.cancelNonPtt('controller_reauth');
       const resume = canReconnectChannel() && !this.intentionalClose && !!this.url;
       this._teardownChannel();
-      if (resume && controllerClient.session) this.connect(this.url);
+      if (resume && controllerClient.session) this._resume(this.url, false);
     });
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this._onVisibilityChange);
@@ -301,7 +302,22 @@ export class WsChannel {
   connect(url: string) {
     const st = this.ws?.state;
     if (st === 'open' || st === 'connecting') return;
+    // MOR-5837: the owner's connect onto a channel it closed itself is the
+    // owner's next attempt — the operator reopened the panel — not a retry of
+    // a refusal episode. A refusal the episode already reported ends here, so
+    // the stored grant is probed again before any upgrade instead of that
+    // report being reused to send a stale key.
+    this._resume(url, this.intentionalClose);
+  }
+
+  /**
+   * @param reopen The channel was closed on purpose by its owner before this
+   * call. The re-auth and local-loss cascades pass `false`: they are retries
+   * of the running episode.
+   */
+  private _resume(url: string, reopen: boolean) {
     this.url = withoutWsAuthToken(url);
+    if (reopen) controllerClient.reset(this);
     this.intentionalClose = false;
     // A fresh explicit connect supersedes any stale "reconnect once visible"
     // debt from a previous, unrelated hidden episode.
@@ -342,11 +358,13 @@ export class WsChannel {
           // neither sent nor replaced, and this channel asks again on the bounded
           // backoff. `false` is terminal for a retry: the refusal was reported,
           // or this owner's episode already ended, so no upgrade goes out behind
-          // the message. The owner's own connect still sends what the page holds
-          // now, once; a refusal of that attempt belongs to the ended episode.
-          if (outcome === 'inconclusive') this._scheduleMediaRetry();
+          // the message. A stop is terminal the same way, and says why once.
+          // The owner's own connect still sends what the page holds now, once;
+          // a refusal of that attempt belongs to the ended episode.
+          if (outcome === 'inconclusive') { this.setState('disconnected'); this._scheduleMediaRetry(); }
+          else if (typeof outcome === 'object') this._recoveryStopped(outcome.stopped);
           else if ((outcome === true || own) && controllerClient.valid(epoch)) { this._openSocket(); return; }
-          this.setState('disconnected');
+          else this.setState('disconnected');
         });
       })
       .catch(() => {
@@ -508,12 +526,16 @@ export class WsChannel {
       if (keyedRefusal) {
         void controllerClient.recover(this, epoch, this._keyedRefusalReport(), false, undefined, !this.control)
           .then((outcome) => {
+            if (this.intentionalClose) return;
+            // MOR-5837: a stop is terminal — recovery was given up and the
+            // operator is told once. The channel stays down until reopened.
+            if (typeof outcome === 'object') { this._recoveryStopped(outcome.stopped); return; }
             // MOR-5837: `false` is terminal — the refusal was reported, or this
             // owner's episode already ended. A retry would send the refused
             // upgrade again behind the message. `true` (the grant confirmed or
             // re-claimed) and `'inconclusive'` (no verdict yet) both ask once
             // more on the backoff.
-            if (outcome !== false && !this.intentionalClose) this._scheduleMediaRetry();
+            if (outcome !== false) this._scheduleMediaRetry();
           });
         return;
       }
@@ -583,8 +605,10 @@ export class WsChannel {
    * Fires exactly once per refusal episode, after the one re-claim + one
    * retry both failed; `reason` is the station's closed refusal code when
    * the re-claim carried one, `null` when the server sent none readable.
+   * MOR-5837: it also carries the one terminal notice of a recovery that was
+   * given up — `stopped` names why, and `reason` its English-stable wording.
    */
-  onKeyedRefusal(handler: (reason: string | null) => void): () => void {
+  onKeyedRefusal(handler: (reason: string | null, stopped?: RecoveryStop) => void): () => void {
     this._keyedRefusalHandler = handler;
     return () => {
       if (this._keyedRefusalHandler === handler) this._keyedRefusalHandler = null;
@@ -605,6 +629,20 @@ export class WsChannel {
         this.emitLocalNotification('error', error?.message ?? 'The station denied access to remote control.', CONTROLLER_TOAST_CODES[code]);
       } else notify?.(error?.code ?? null);
     };
+  }
+
+  /**
+   * MOR-5837: recovery was given up. One terminal notice through the owner's
+   * own surface — the control channel's toast bus, or the media owner's
+   * refusal sink — then the channel stays down until the owner reopens it.
+   */
+  private _recoveryStopped(stop: RecoveryStop): void {
+    this.setState('disconnected');
+    if (this.control) {
+      // The station denied the page (its 401), or never became ready to answer.
+      const code = stop === 'unauthorized' ? 'controller_invalid' : 'controller_not_ready';
+      this.emitLocalNotification('error', new ControllerClientError(code).message, CONTROLLER_TOAST_CODES[code]);
+    } else this._keyedRefusalHandler?.(RECOVERY_STOP_REASON[stop], stop);
   }
 
   private _scheduleMediaRetry(): void {

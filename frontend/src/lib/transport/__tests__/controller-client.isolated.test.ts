@@ -388,6 +388,34 @@ describe('controller protocol v1 client', () => {
     await client.release();
   });
 
+  // MOR-5837: the station's reply can be cut off after its headers. A 200
+  // whose body cannot be read says nothing about the grant. Read as "another
+  // grant holds the session" it sent a healthy remote session to a re-claim
+  // the station answers `controller_busy`, which closed the working primary.
+  it('keeps the grant on a 200 whose body cannot be read — no verdict, no re-claim, no report', async () => {
+    const fetcher = api();
+    vi.stubGlobal('fetch', fetcher);
+    const { ControllerClient } = await import('../controller-client');
+    const client = new ControllerClient();
+    await client.prepare();
+    client.controlOpened(vi.fn());
+    client.onReauth(() => client.controlOpened(vi.fn()));
+    const epoch = client.epoch;
+    const report = vi.fn();
+    const lost = vi.fn();
+    client.onLoss(lost);
+    fetcher.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(stream) { stream.error(new TypeError('network error')); },
+    }), { status: 200 }));
+    expect(await client.recover({}, epoch, report)).toBe('inconclusive');
+    expect(report).not.toHaveBeenCalled();
+    expect(lost).not.toHaveBeenCalled();
+    expect(client.epoch).toBe(epoch);
+    expect(client.headers()).toEqual({ 'X-RigPlane-Controller': key });
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    await client.release();
+  });
+
   it('expires on missing primary acknowledgements and fences before notifying consumers', async () => {
     vi.stubGlobal('fetch', api());
     const { ControllerClient } = await import('../controller-client');

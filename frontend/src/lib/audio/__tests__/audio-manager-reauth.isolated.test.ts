@@ -99,15 +99,23 @@ describe('production runtime controller recovery (MOR-5728)', () => {
   let cleanup: (() => Promise<void>) | undefined;
   let reads: string[];
   let mode: 'local' | 'remote';
+  /** MOR-5837: grant probes seen by the station, and a gateway's status answering in its place. */
+  let probes: number;
+  let gateway: number | null;
 
   beforeEach(() => {
     vi.resetModules(); vi.clearAllMocks(); vi.useFakeTimers();
     mode = 'remote'; ControllerSocket.generations.clear();
     instances.length = 0; posts = 0; invalid = false; refuseClaim = false; cleanup = undefined; reads = [];
+    probes = 0; gateway = null;
     vi.stubGlobal('WebSocket', ControllerSocket);
     vi.stubGlobal('location', { protocol: 'https:', host: 'station.test' });
     vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
       if (path === '/api/v1/controller') {
+        if (init?.method !== 'POST' && new Headers(init?.headers).has('X-RigPlane-Controller')) {
+          probes += 1;
+          if (gateway !== null) return reply({}, gateway);
+        }
         if (init?.method === 'POST') {
           posts += 1;
           if (refuseClaim) return reply(hostWire.controllerBusyRefusal, 409);
@@ -373,6 +381,35 @@ describe('production runtime controller recovery (MOR-5728)', () => {
     socket('audio').simulateClose(); await vi.advanceTimersByTimeAsync(1250);
     invalid = true; socket('audio').simulateClose(); await settle();
     expect(posts).toBe(3); expect(env.notices).toEqual([]);
+  });
+
+  // MOR-5837: an inconclusive probe is no licence to resend the retained key.
+
+  it('an inconclusive probe keeps the retained audio key unsent — another probe is scheduled, not connect()', async () => {
+    const env = await demand('audio');
+    const audioSockets = () => instances.filter(item => new URL(item.url, 'https://station.test').pathname === '/api/v1/audio');
+    const refused = socket('audio');
+    gateway = 502;                                    // a gateway answers in the station's place
+    refused.simulateClose(); await settle();          // the keyed refusal's probe gets no verdict
+    expect(probes).toBe(1); expect(posts).toBe(1); expect(env.notices).toEqual([]);
+    expect(audioSockets()).toHaveLength(2);
+    // Past its backoff the manager asks the station again; it does not connect
+    // with the retained key, which the station may already have dropped.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(probes).toBe(2);
+    expect(audioSockets()).toHaveLength(2);
+    expect(posts).toBe(1); expect(env.notices).toEqual([]);
+    // The station answers and still holds the grant: only now does the audio
+    // upgrade go out, with the same key, and nothing was reported.
+    gateway = null;
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(probes).toBe(3);
+    const fresh = socket('audio');
+    expect(fresh).not.toBe(refused);
+    expect(fresh.protocol).toBe(token(KEY1));
+    fresh.simulateOpen(); await settle();
+    expect(env.runtime.rxEnabled).toBe(true);
+    expect(posts).toBe(1); expect(env.notices).toEqual([]);
   });
 
   it('only producer-owned closed controller codes survive HTTP parsing', async () => {

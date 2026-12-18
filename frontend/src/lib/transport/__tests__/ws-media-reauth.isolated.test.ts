@@ -301,6 +301,9 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
   let heldKey: string | null;
   let heldGeneration: number;
   let outage: Outage | null;
+  /** MOR-5837: the probe is left hanging, or answered with the edge's own 401. */
+  let hang: boolean;
+  let signInRefused: boolean;
 
   beforeEach(async () => {
     vi.resetModules(); vi.useFakeTimers(); instances.length = 0;
@@ -314,10 +317,14 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
     heldKey = null;
     heldGeneration = 0;
     outage = null;
+    hang = false;
+    signInRefused = false;
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
       const presented = new Headers(init?.headers).get('X-RigPlane-Controller');
       if (init?.method === 'POST') posts += 1;
       if (presented !== null && init?.method !== 'POST') probes += 1;
+      if (signInRefused) return new Response('{}', { status: 401 });
+      if (hang) return new Promise<Response>(() => {});
       if (outage === 'down') throw new TypeError('Failed to fetch');
       if (outage !== null) return new Response('{}', { status: outage });
       if (init?.method === 'POST') {
@@ -501,6 +508,145 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
     expect(scope.state).toBe('connected');
     expect(control.state).toBe('connected');
     expect(refusal).not.toHaveBeenCalled();
+    control.disconnect(); scope.disconnect();
+  });
+
+  // MOR-5837: recovery must neither hang on a probe that never settles nor
+  // retry forever without a word.
+
+  it('MOR-5837: a probe that never settles is cut off at its deadline, and a station that stays silent ends in ONE notice, then silence', async () => {
+    const control = new WsChannel();
+    const scope = new WsChannel(false);
+    const refusal = vi.fn(); scope.onKeyedRefusal(refusal);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await controllerClient.prepare();
+    control.connect('wss://station.test/api/v1/ws'); await vi.advanceTimersByTimeAsync(0);
+    const primary = instances.at(-1)! as ControllerSocket; primary.simulateOpen();
+    scope.connect('wss://station.test/api/v1/scope'); await vi.advanceTimersByTimeAsync(0);
+    const first = instances.at(-1)! as ControllerSocket; first.simulateOpen();
+    hang = true;
+    first.simulateClose();                           // the spectrum channel drops; from now on no probe settles
+    // The reconnect's first probe hangs. Five seconds later it is cut off as no
+    // verdict, and the next attempt is scheduled regardless: nothing went out
+    // with the unprobed key, nothing was re-claimed, nothing was reported.
+    await stationTime(primary, 1, 7000);
+    expect(probes).toBe(1);
+    await stationTime(primary, 1, 2000);
+    expect(probes).toBe(2);
+    expect(carried()).toEqual([token(KEY1), token(KEY1)]);
+    expect(posts).toBe(1);
+    expect(controllerClient.protocols()).toEqual([token(KEY1)]);
+    expect(refusal).not.toHaveBeenCalled();
+    // The retry window closes: ONE terminal notice — the generic advice, with
+    // why it stopped — and one line for the support report.
+    for (let waited = 0; waited < 200_000 && refusal.mock.calls.length === 0; waited += 500) {
+      await stationTime(primary, 1, 500);
+    }
+    expect(refusal).toHaveBeenCalledTimes(1);
+    expect(refusal.mock.calls[0][1]).toBe('unanswered');
+    expect(log.mock.calls.some(([line]) => String(line).includes('recovery stopped: unanswered'))).toBe(true);
+    expect(scope.state).toBe('disconnected');
+    // The grant is neither dropped for a re-claim nor sent unprobed, and no
+    // probe or notice follows: the channel waits for its owner.
+    const asked = probes;
+    expect(posts).toBe(1);
+    expect(carried()).toEqual([token(KEY1), token(KEY1)]);
+    expect(controllerClient.protocols()).toEqual([token(KEY1)]);
+    expect(primary.readyState).toBe(MockWebSocket.OPEN);
+    await stationTime(primary, 1, 30_000);
+    expect(probes).toBe(asked);
+    expect(refusal).toHaveBeenCalledTimes(1);
+    expect(posts).toBe(1);
+    log.mockRestore();
+    control.disconnect(); scope.disconnect();
+  });
+
+  it('MOR-5837: a probe answered with 401 ends recovery at once — ONE notice, no re-claim, no further probe', async () => {
+    const control = new WsChannel();
+    const scope = new WsChannel(false);
+    const refusal = vi.fn(); scope.onKeyedRefusal(refusal);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await controllerClient.prepare();
+    control.connect('wss://station.test/api/v1/ws'); await vi.advanceTimersByTimeAsync(0);
+    const primary = instances.at(-1)! as ControllerSocket; primary.simulateOpen();
+    scope.connect('wss://station.test/api/v1/scope'); await vi.advanceTimersByTimeAsync(0);
+    const first = instances.at(-1)! as ControllerSocket; first.simulateOpen();
+    signInRefused = true;                            // the edge in front of the station refuses the page's sign-in
+    first.simulateClose();
+    await stationTime(primary, 1, 1250);
+    // The page's credentials are refused: asking again sends the same ones.
+    expect(refusal).toHaveBeenCalledTimes(1);
+    expect(refusal.mock.calls[0]).toEqual(["the page's sign-in was refused (HTTP 401)", 'unauthorized']);
+    expect(log.mock.calls.some(([line]) => String(line).includes('recovery stopped: unauthorized'))).toBe(true);
+    expect(probes).toBe(1);
+    expect(posts).toBe(1);
+    expect(carried()).toEqual([token(KEY1), token(KEY1)]);
+    expect(controllerClient.protocols()).toEqual([token(KEY1)]);
+    expect(scope.state).toBe('disconnected');
+    await stationTime(primary, 1, 30_000);
+    expect(probes).toBe(1);
+    expect(refusal).toHaveBeenCalledTimes(1);
+    expect(posts).toBe(1);
+    log.mockRestore();
+    control.disconnect(); scope.disconnect();
+  });
+
+  // MOR-5837: a refusal episode that already reported must not outlive the
+  // operator's reopen — the station may have dropped the grant since.
+
+  it('MOR-5837: reopening the scope after a reported refusal probes the stored grant again — a stale key is never sent, a new refusal is reported anew', async () => {
+    issued = [KEY1, KEY2, KEY3];
+    const control = new WsChannel();
+    const scope = new WsChannel(false);
+    const refusal = vi.fn(); scope.onKeyedRefusal(refusal);
+    await controllerClient.prepare();
+    control.connect('wss://station.test/api/v1/ws'); await vi.advanceTimersByTimeAsync(0);
+    const primary = instances.at(-1)! as ControllerSocket; primary.simulateOpen();
+    scope.connect('wss://station.test/api/v1/scope'); await vi.advanceTimersByTimeAsync(0);
+    const first = instances.at(-1)! as ControllerSocket; first.simulateOpen();
+    // Episode one: the station forgot KEY1, the re-claim got KEY2, and the
+    // retry with KEY2 was refused too — reported once, then the channel stopped.
+    heldKey = null;
+    first.simulateClose();
+    await stationTime(primary, 1, 1250);
+    expect(posts).toBe(2);
+    const second = instances.at(-1)! as ControllerSocket;       // the fresh primary, on KEY2
+    expect(second.url).toContain('/api/v1/ws');
+    second.simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    const retry = instances.at(-1)! as ControllerSocket;
+    expect(retry.url).toContain('/api/v1/scope');
+    expect(retry.protocols).toEqual([token(KEY2)]);
+    retry.simulateClose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refusal).toHaveBeenCalledTimes(1);
+    const sent = carried();
+    // The station drops the replacement grant. The operator closes and reopens
+    // the spectrum panel.
+    heldKey = null;
+    scope.disconnect();
+    scope.connect('wss://station.test/api/v1/scope');
+    await vi.advanceTimersByTimeAsync(0);
+    // The reopen is a fresh attempt: the stored grant is probed BEFORE any
+    // upgrade. KEY2 never reached the wire again; one re-claim follows, and
+    // only the control channel's re-attach went out so far.
+    expect(posts).toBe(3);
+    const third = instances.at(-1)! as ControllerSocket;
+    expect(third).not.toBe(second);
+    expect(third.url).toContain('/api/v1/ws');
+    expect(carried().slice(sent.length)).toEqual([token(KEY3)]);
+    third.simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(carried()).toEqual([...sent, token(KEY3), token(KEY3)]);
+    const again = instances.at(-1)! as ControllerSocket;
+    expect(again.url).toContain('/api/v1/scope');
+    // A refusal of this attempt is a new episode's to report: once, then stopped.
+    again.simulateClose();
+    await stationTime(third, 3, 2500);
+    expect(refusal).toHaveBeenCalledTimes(2);
+    expect(carried()).toEqual([...sent, token(KEY3), token(KEY3)]);
+    expect(posts).toBe(3);
+    expect(scope.state).toBe('disconnected');
     control.disconnect(); scope.disconnect();
   });
 });

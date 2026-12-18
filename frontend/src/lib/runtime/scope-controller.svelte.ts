@@ -384,11 +384,22 @@ export class ScopeController {
       };
       try {
       unsubscribeRefusal = typeof channel.onKeyedRefusal === 'function'
-        ? channel.onKeyedRefusal((reason) => {
+        ? channel.onKeyedRefusal((reason, stopped) => {
           // MOR-5728: the channel's re-auth policy reports the FINAL refusal
           // once per episode — after the one re-claim and the one retry both
           // failed. `reason` is the station's closed refusal code when the
           // re-claim carried one.
+          // MOR-5837: a recovery given up for silence is not a refusal — it
+          // takes the generic attach advice. A refused sign-in reads as the
+          // station's refusal below, with its reason.
+          if (stopped === 'unanswered') {
+            this._notify?.(
+              'error',
+              "Couldn't connect to station scope. Try reconnecting; if it repeats, send a support report from the station.",
+              'scopeAttachFailed',
+            );
+            return;
+          }
           this._notify?.(
             'error',
             reason === null
