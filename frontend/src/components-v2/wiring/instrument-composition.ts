@@ -101,6 +101,7 @@ export interface InstrumentComposition {
   readonly memory: Snippet<[allowBare?: boolean, chrome?: PanelChrome]>;
   readonly repeater?: Snippet<[allowBare?: boolean, chrome?: PanelChrome]>;
   readonly scopeDisplay: Snippet<[allowBare?: boolean]>;
+  readonly scopeControlsHasAutoFloor?: boolean;
   readonly scopeControls: Snippet<[
     allowBare?: boolean, screenGroup?: Snippet, rowTail?: Snippet, moreAsSheet?: boolean,
     refOffset?: ScopeRefOffset,

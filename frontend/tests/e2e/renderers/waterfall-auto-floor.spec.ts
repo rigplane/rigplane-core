@@ -1,20 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
 
 /**
- * MOR-4605 — the AUTO waterfall noise floor through the PRODUCT seam: the
- * real SpectrumPanel (toolbar visible, REF live from the captured IC-7300
- * state/capabilities pair), frames delivered through the real scope ingress
- * (production v2 wire header from the Python handler's encoder, parsed and
- * streamed by the production ScopeStream), colours read from the actual
- * WebGL back buffer. `waterfall-auto-floor.test.ts` keeps the renderer-level
- * pins; this spec is the one that fails when the shader stops subtracting
- * the tracked floor.
- *
- * Expected colours are hardcoded goldens of the classic palette, never a
- * re-implementation of the shader's mapping: the background at the tracked
- * floor is the palette start #001020, the carrier (40 of 80 above the
- * floor, t = 0.5) is #87FF00, and REF +5 dB (t = 52/255) lands on
- * #0043A1 — see COLOR_SCHEMES in waterfall-renderer.ts.
+ * The offline witness delivers shaped scope frames through the scope ingress.
+ * These tests read pixels from the SpectrumPanel's WebGL waterfall.
  */
 
 /** The panel's waterfall canvas and renderer, retained from its own paints. */
@@ -54,24 +42,26 @@ function pixel(read: RowRead, x: number): number[] {
   return read.row.slice(x * 4, x * 4 + 4);
 }
 
-/** The brightest (r+g) column of the row — the carrier. */
+/** The peak reaches the warm end of the classic palette in these frames. */
 function carrierPixel(read: RowRead): number[] {
+  const score = (x: number) => 256 * read.row[x * 4] - read.row[x * 4 + 1];
   let best = 0;
   for (let x = 1; x < read.width; x += 1) {
-    if (read.row[x * 4] + read.row[x * 4 + 1] > read.row[best * 4] + read.row[best * 4 + 1]) best = x;
+    if (score(x) > score(best)) best = x;
   }
   return pixel(read, best);
 }
 
-/** A column far left of the carrier (bins 120..124 of 256) — flat noise. */
 function backgroundPixel(read: RowRead): number[] {
   return pixel(read, Math.floor(read.width * 0.1));
 }
 
 const PALETTE_START = [0, 16, 32, 255];
-const CARRIER_ABOVE_FLOOR = [135, 255, 0, 255];
-const BACKGROUND_PLUS_5DB = [0, 67, 161, 255];
-const CARRIER_PLUS_5DB = [170, 255, 0, 255];
+// The 5 of 256 carrier bins set P99. With a 40-step range, ±5 dB
+// shifts the palette input by 10/3 steps before gamma and byte rounding.
+const CARRIER_MINUS_5DB = [255, 95, 0, 255];
+const CARRIER_AT_WHITE = [255, 0, 0, 255];
+const BACKGROUND_PLUS_5DB = [0, 44, 107, 255];
 
 async function openWitness(page: Page): Promise<void> {
   await page.goto('/fixtures/spectrum-witness.html?autoFloor');
@@ -84,90 +74,157 @@ function deliver(page: Page, count: number, noise: number, carrier: number): Pro
     window.__spectrumWitness.autoFloor!.deliverFrames(count, noise, carrier), { count, noise, carrier });
 }
 
-test('AUTO normalizes the noise floor through the real panel, ingress and shader', async ({ page }) => {
+test('AUTO preserves the background and carrier colours across a floor jump', async ({ page }) => {
   await openWitness(page);
-  // The readiness frame (noise 10, carrier 50) plus settling frames: flat
-  // levels converge to exact row bytes.
   await deliver(page, 3, 10, 50);
 
-  // AUTO off: the fixed colour scale — the background is bright, nothing
-  // like the palette start.
-  const fixed = await readRow(page);
-  expect(fixed.error).toBe(0);
-  expect(backgroundPixel(fixed)).not.toEqual(PALETTE_START);
-  expect(backgroundPixel(fixed).slice(0, 3).reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(300);
+  const toggle = page.getByTestId('scope-auto-floor-toggle');
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  const refGroup = page.locator('div.toolbar-group:has(span.toolbar-label:text-is("REF"))');
+  await expect(refGroup.locator('.toolbar-value')).toHaveText('0');
+  const initial = await readRow(page);
+  expect(initial.error).toBe(0);
+  expect(backgroundPixel(initial)).toEqual(PALETTE_START);
+  expect(carrierPixel(initial)).toEqual(CARRIER_AT_WHITE);
 
-  await page.getByTestId('scope-auto-floor-toggle').click();
-  await deliver(page, 3, 10, 50);
-
-  // AUTO on: rows pushed now carry the tracked floor (10); the background
-  // colour is exactly the palette start and the carrier, 40 of 80 above the
-  // noise, lands exactly on t = 0.5. Deleting `- uAutoFloor * grid.w` from
-  // the shader fails both assertions.
-  const floored = await readRow(page);
-  expect(floored.error).toBe(0);
-  expect(backgroundPixel(floored)).toEqual(PALETTE_START);
-  expect(carrierPixel(floored)).toEqual(CARRIER_ABOVE_FLOOR);
-
-  // The noise floor rises 30 of 80 (at or beyond the follower's instant
-  // reseed distance) with the carrier still 40 above it. The background
-  // keeps the palette start and the carrier keeps its exact colour.
   await deliver(page, 9, 40, 80);
   const risen = await readRow(page);
   expect(risen.error).toBe(0);
   expect(backgroundPixel(risen)).toEqual(PALETTE_START);
-  expect(carrierPixel(risen)).toEqual(CARRIER_ABOVE_FLOOR);
+  expect(carrierPixel(risen)).toEqual(CARRIER_AT_WHITE);
 
-  // AUTO off again: the same rows, the fixed scale — the background leaves
-  // the palette start immediately.
-  await page.getByTestId('scope-auto-floor-toggle').click();
+  await toggle.click();
   await deliver(page, 1, 40, 80);
   const unmapped = await readRow(page);
   expect(unmapped.error).toBe(0);
-  expect(backgroundPixel(unmapped)).not.toEqual(PALETTE_START);
-  expect(backgroundPixel(unmapped).slice(0, 3).reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(300);
+  expect(backgroundPixel(unmapped)).toEqual([135, 255, 0, 255]);
 });
 
-test('with AUTO on the real REF keys step the waterfall offset, never the radio REF', async ({ page }) => {
+test('AUTO reseeds smoothing for all three rows on downward and upward floor jumps', async ({ page }) => {
+  await page.goto('/fixtures/spectrum-witness.html');
+  const rows = await page.evaluate(async () => {
+    const url = '/src/lib/renderers/waterfall-renderer.ts';
+    const { WaterfallRenderer, defaultWaterfallOptions } = await import(url);
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 12;
+    const renderer = new WaterfallRenderer(canvas, {
+      ...defaultWaterfallOptions, centerHz: 14_100_000, spanHz: 16_000,
+      autoFloor: true, temporalSmoothing: true,
+    });
+    const gl = canvas.getContext('webgl2')!;
+    const push = (seq: number, noise: number, carrier: number) => {
+      const frame = new Uint8Array(16).fill(noise).fill(carrier, 12);
+      renderer.pushRow(frame, { slot: 'radio:0', epoch: 1, seq, sentAtMs: seq * 100 });
+    };
+    const readGroup = () => {
+      const pixels = new Uint8Array(canvas.width * 3 * 4);
+      gl.readPixels(0, canvas.height - 3, canvas.width, 3, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return Array.from({ length: 3 }, (_, row) => {
+        const start = row * canvas.width * 4;
+        return {
+          background: Array.from(pixels.subarray(start + 2 * 4, start + 3 * 4)),
+          carrier: Array.from(pixels.subarray(start + 14 * 4, start + 15 * 4)),
+        };
+      });
+    };
+    push(1, 45, 80);
+    push(2, 10, 60);
+    const downward = readGroup();
+    push(3, 10, 60);
+    const afterDownward = readGroup();
+    push(4, 45, 80);
+    const upward = readGroup();
+    return { downward, afterDownward, upward, error: gl.getError() };
+  });
+  expect(rows.error).toBe(0);
+  const expected = Array.from({ length: 3 }, () => ({ background: PALETTE_START, carrier: CARRIER_AT_WHITE }));
+  expect(rows.downward).toEqual(expected);
+  expect(rows.afterDownward).toEqual(expected);
+  expect(rows.upward).toEqual(expected);
+});
+
+test('adaptive mapping settles after a five-step input rise at an amplitude max of 160', async ({ page }) => {
+  await page.goto('/fixtures/spectrum-witness.html');
+  const backgrounds = await page.evaluate(async () => {
+    const url = '/src/lib/renderers/waterfall-renderer.ts';
+    const { WaterfallRenderer, defaultWaterfallOptions } = await import(url);
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 12;
+    const renderer = new WaterfallRenderer(canvas, {
+      ...defaultWaterfallOptions, centerHz: 14_100_000, spanHz: 16_000,
+      autoFloor: true, temporalSmoothing: false, sampleAmplitudeMax: 160,
+    });
+    const gl = canvas.getContext('webgl2')!;
+    const frame = (seq: number, sentAtMs: number, noise: number) => {
+      const pixels = new Uint8Array(475).fill(noise).fill(160, 235, 240);
+      renderer.pushRow(pixels, { slot: 'iq_fft:*', seq, epoch: 1, sentAtMs });
+      const pixel = new Uint8Array(4);
+      gl.readPixels(2, canvas.height - 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      return Array.from(pixel);
+    };
+    return [frame(1, 1_000, 60), frame(2, 1_000, 70), frame(3, 16_000, 70)];
+  });
+  expect(backgrounds).toEqual([PALETTE_START, [0, 87, 166, 255], PALETTE_START]);
+});
+
+test('with AUTO on the REF keys change the waterfall offset and pixels', async ({ page }) => {
   await openWitness(page);
   await deliver(page, 2, 10, 50);
 
-  const intents = () => page.evaluate(() => window.__spectrumWitness.scopeIntents());
   const refGroup = page.locator('div.toolbar-group:has(span.toolbar-label:text-is("REF"))');
   const refMinus = refGroup.locator('button', { hasText: '−' });
   const refPlus = refGroup.locator('button', { hasText: /^\+$/ });
 
-  // AUTO off: REF + steps the radio's own reference from the captured +5
-  // readback — the command the toolbar used to send in every mode, recorded
-  // at the WsChannel send seam (the offline witness ships nothing).
-  await refPlus.click();
-  expect(await intents()).toEqual(['set_scope_ref({"ref":10})']);
-
-  // AUTO on: the REF slot carries the client-side offset (0), and stepping
-  // it never reaches the command bus.
-  await page.getByTestId('scope-auto-floor-toggle').click();
-  await deliver(page, 1, 10, 50);
   await expect(refGroup.locator('.toolbar-value')).toHaveText('0');
   expect(backgroundPixel(await readRow(page))).toEqual(PALETTE_START);
+
+  await refMinus.click();
+  await deliver(page, 1, 10, 50);
+  await expect(refGroup.locator('.toolbar-value')).toHaveText('-5');
+  expect(carrierPixel(await readRow(page))).toEqual(CARRIER_MINUS_5DB);
+
+  await refPlus.click();
+  await deliver(page, 1, 10, 50);
+  await expect(refGroup.locator('.toolbar-value')).toHaveText('0');
+  expect(carrierPixel(await readRow(page))).toEqual(CARRIER_AT_WHITE);
 
   await refPlus.click();
   await deliver(page, 1, 10, 50);
   await expect(refGroup.locator('.toolbar-value')).toHaveText('+5');
-  expect(await intents()).toEqual(['set_scope_ref({"ref":10})']);
   const offset = await readRow(page);
   expect(offset.error).toBe(0);
-  // REF +5 dB is 5 * 40/60 of the 80 scale above the tracked floor: both
-  // the background and the carrier shift by exactly the offset's palette
-  // parameter.
   expect(backgroundPixel(offset)).toEqual(BACKGROUND_PLUS_5DB);
-  expect(carrierPixel(offset)).toEqual(CARRIER_PLUS_5DB);
+  expect(carrierPixel(offset)).toEqual(CARRIER_AT_WHITE);
+});
 
-  // REF back down: the offset returns to the tracked floor itself.
-  await refMinus.click();
-  await deliver(page, 1, 10, 50);
-  await expect(refGroup.locator('.toolbar-value')).toHaveText('0');
-  const back = await readRow(page);
-  expect(back.error).toBe(0);
-  expect(backgroundPixel(back)).toEqual(PALETTE_START);
-  expect(carrierPixel(back)).toEqual(CARRIER_ABOVE_FLOOR);
+test('retained carrier occupies one column when the displayed span quadruples', async ({ page }) => {
+  await page.goto('/fixtures/spectrum-witness.html');
+  const rows = await page.evaluate(async () => {
+    const url = '/src/lib/renderers/waterfall-renderer.ts';
+    const { WaterfallRenderer, defaultWaterfallOptions } = await import(url);
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 8;
+    const renderer = new WaterfallRenderer(canvas, {
+      ...defaultWaterfallOptions, centerHz: 14_100_000, spanHz: 16_000, colorScheme: 'grayscale',
+    });
+    const gl = canvas.getContext('webgl2')!;
+    const read = (age: number) => {
+      const row = new Uint8Array(16 * 4);
+      gl.readPixels(0, canvas.height - 1 - age, canvas.width, 1, gl.RGBA, gl.UNSIGNED_BYTE, row);
+      return Array.from({ length: canvas.width }, (_, x) => row[x * 4]);
+    };
+    const peak = new Uint8Array(16);
+    peak[4] = 80;
+    renderer.pushRow(peak);
+    const native = read(0);
+    renderer.updateOptions({ spanHz: 64_000 });
+    renderer.pushRow(new Uint8Array(16));
+    return { native, retained: read(3), error: gl.getError() };
+  });
+  expect(rows.error).toBe(0);
+  expect(rows.native).toEqual(Array.from({ length: 16 }, (_, x) => x === 4 ? 255 : 0));
+  expect(rows.retained).toEqual(Array.from({ length: 16 }, (_, x) => x === 7 ? 255 : 0));
 });

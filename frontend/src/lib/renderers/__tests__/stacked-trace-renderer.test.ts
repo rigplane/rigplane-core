@@ -589,7 +589,7 @@ describe('MOR-4463 stacked-trace height from the noise floor', () => {
     const r = new StackedTraceRenderer(f.canvas, options, settings);
     r.pushRow(noisy(12), options, 0);
     r.pushRow(noisy(22), options, 100);
-    expect(level(f, r, 100)[0]).toBeCloseTo(12.4 - defaultStackedTraceSettings.floorDrop, 9);
+    expect(level(f, r, 100)[0]).toBeCloseTo(12 + 10 * (1 - Math.exp(-0.1 / 3)) - defaultStackedTraceSettings.floorDrop, 9);
     r.pushRow(noisy(60), options, 200);
     expect(level(f, r, 200)[0]).toBe(60 - defaultStackedTraceSettings.floorDrop);
   });
@@ -610,5 +610,39 @@ describe('MOR-4463 stacked-trace height from the noise floor', () => {
     const before = level(f, r, 0);
     expect(r.updateOptions({ refLevel: 10 })).toBe(false);
     expect(level(f, r, 0)).toEqual(before);
+  });
+});
+
+describe('MOR-5859 stacked-trace adaptive levels', () => {
+  const adaptive = { ...options, autoFloor: true, sampleAmplitudeMax: 160 };
+  const signal = (floor: number) => {
+    const data = frame(128, 2 * floor);
+    data.fill(2 * (floor - 4), 0, 32);
+    data.fill(160, 60, 68);
+    return data;
+  };
+
+  it('keeps black and white at commit time, with REF and colour gain applied at draw time', () => {
+    const f = webglFixture(200, 100);
+    const r = new StackedTraceRenderer(f.canvas, options, { ...settings, colorGain: 50 });
+    const levels = (now: number) => {
+      f.calls.length = 0;
+      r.draw(now);
+      return f.named('uniform3f').filter(call => call.args[0] === 'uLevel').map(call => call.args.slice(1));
+    };
+    r.pushRow(signal(40), adaptive, 0);
+    expect(levels(0)).toEqual([[46, 1, 34], [46, 1, 34]]);
+    r.pushRow(signal(67), adaptive, 100);
+    expect(levels(100)).toEqual([[46, 1, 34], [73, 1, 7], [73, 1, 7]]);
+    expect(r.updateOptions({ refLevel: 6 })).toBe(true);
+    expect(levels(100)).toEqual([[42, 1, 34], [69, 1, 7], [69, 1, 7]]);
+    expect(f.named('uniform3f').find(call => call.args[0] === 'uFloor')!.args[1]).toBe(14.4);
+    r.setSettings({ ...settings, colorGain: 75, floorDrop: 0 });
+    expect(levels(100)).toEqual([[42, 0.5, 34], [69, 0.5, 7], [69, 0.5, 7]]);
+    expect(f.named('uniform3f').find(call => call.args[0] === 'uFloor')!.args[1]).toBe(16);
+
+    r.setSettings({ ...settings, colorGain: 50 });
+    r.pushRow(signal(67), { ...adaptive, autoFloor: false }, 110);
+    expect(levels(110)).toEqual([[59, 1, 60]]);
   });
 });

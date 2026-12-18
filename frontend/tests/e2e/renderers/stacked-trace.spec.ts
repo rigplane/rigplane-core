@@ -1,5 +1,47 @@
 import { test, expect } from '@playwright/test';
 
+test('real GL: AUTO keeps noise at the dark baseline and lifts a carrier in the palette', async ({ page }) => {
+  await page.goto('/fixtures/spectrum-witness.html');
+  const result = await page.evaluate(async () => {
+    const [{ StackedTraceRenderer }, { defaultWaterfallOptions }, { defaultStackedTraceSettings }] = await Promise.all([
+      import('/src/lib/renderers/stacked-trace-renderer.ts' as string),
+      import('/src/lib/renderers/waterfall-renderer.ts' as string),
+      import('/src/lib/renderers/stacked-trace-geometry.ts' as string),
+    ]);
+    const canvas = document.createElement('canvas');
+    canvas.width = 400; canvas.height = 200;
+    const options = { ...defaultWaterfallOptions, autoFloor: true, centerHz: 7_100_000, spanHz: 200_000 };
+    const settings = { ...defaultStackedTraceSettings, frontInsetPx: 16, traceHeight: 0.5, floorDrop: 8, colorGain: 50 };
+    const renderer = new StackedTraceRenderer(canvas, options, settings);
+    const gl = canvas.getContext('webgl2')!;
+    const rgb = (x: number, y: number) => {
+      const value = new Uint8Array(4);
+      gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, value);
+      return Array.from(value.subarray(0, 3));
+    };
+    const aboveBaseline = () => [50, 100, 200, 300].map(x => rgb(x, 26));
+    renderer.draw(0);
+    const background = aboveBaseline();
+    const noise = new Uint8Array(128).fill(44);
+    noise.fill(40, 0, 32);
+    noise[127] = 51;
+    renderer.pushRow(noise, options, 0);
+    renderer.draw(0);
+    const quiet = aboveBaseline(), baseline = rgb(200, 14), beforeCarrier = rgb(200, 62);
+    noise.fill(80, 60, 68);
+    renderer.pushRow(noise, options, 0);
+    renderer.draw(0);
+    return { background, quiet, baseline, beforeCarrier, carrier: rgb(200, 62), error: gl.getError() };
+  });
+  expect(result.error).toBe(0);
+  // Noise leaves the picture at the background colour (within one quantisation step per channel; the row's own shading may round differently).
+  result.quiet.forEach((pixel: number[], i: number) => pixel.forEach((value, channel) =>
+    expect(Math.abs(value - result.background[i][channel])).toBeLessThanOrEqual(2)));
+  expect(Math.max(...result.baseline)).toBeLessThan(80);
+  expect(result.carrier[0]).toBeGreaterThan(result.beforeCarrier[0] + 80);
+  expect(result.carrier[0]).toBeGreaterThan(result.carrier[1] * 2);
+});
+
 // MOR-4463: the stacked-trace renderer against a real WebGL2 context. The
 // vitest suite pins the call contract; shader compilation and pixels are
 // only provable here.
