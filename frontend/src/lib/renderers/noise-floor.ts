@@ -22,6 +22,7 @@ export interface LevelState {
   readonly whiteEstimate: number;
   readonly black: number;
   readonly white: number;
+  readonly snapped: boolean;
 }
 
 interface LevelFrame {
@@ -63,26 +64,35 @@ export function trackLevels(
     samples.push(Math.min(raw, amplitudeMax) * 80 / amplitudeMax);
   }
   if (samples.length === 0) {
-    return previous ?? { timestampMs, floor: 0, spread: 0, black: 0,
-      whiteEstimate: ADAPTIVE_LEVELS.minRange, white: ADAPTIVE_LEVELS.minRange };
+    return previous ? { ...previous, snapped: false } : { timestampMs, floor: 0, spread: 0, black: 0,
+      whiteEstimate: ADAPTIVE_LEVELS.minRange, white: ADAPTIVE_LEVELS.minRange, snapped: false };
   }
   samples.sort((a, b) => a - b);
 
   const median = percentile(samples, 0.5);
   const lowerSpread = median - percentile(samples, 0.16);
   const { snap, noiseTauMs, spreadMultiplier, minRange, attackTauMs, releaseTauMs } = ADAPTIVE_LEVELS;
-  const estimatedBlack = median + spreadMultiplier * lowerSpread;
+  let frameMax = samples[samples.length - 1];
+  if (size < length) {
+    let rawMax = 0;
+    for (let i = first; i < end; i++) rawMax = Math.max(rawMax, data[offset + i]);
+    frameMax = Math.min(rawMax, amplitudeMax) * 80 / amplitudeMax;
+  }
+  // One scale step leaves room for peak rounding in the waterfall shader.
+  const maxBlack = Math.max(0, Math.min(80 - minRange, frameMax - 1));
+  const estimatedBlack = Math.min(median + spreadMultiplier * lowerSpread, maxBlack);
   const targetWhite = Math.max(percentile(samples, 0.99), estimatedBlack + minRange);
   timestampMs = Math.max(previous?.timestampMs ?? timestampMs, timestampMs);
   if (previous === null || Math.abs(previous.floor - median) > snap) {
     return { timestampMs, floor: median, spread: lowerSpread, black: estimatedBlack,
-      whiteEstimate: targetWhite, white: targetWhite };
+      whiteEstimate: targetWhite, white: targetWhite, snapped: previous !== null };
   }
   const elapsedMs = timestampMs - previous.timestampMs;
   const floor = follow(previous.floor, median, elapsedMs, noiseTauMs);
   const spread = follow(previous.spread, lowerSpread, elapsedMs, noiseTauMs);
-  const black = floor + spreadMultiplier * spread;
+  const black = Math.min(floor + spreadMultiplier * spread, maxBlack);
   const whiteTauMs = targetWhite > previous.whiteEstimate ? attackTauMs : releaseTauMs;
   const whiteEstimate = follow(previous.whiteEstimate, targetWhite, elapsedMs, whiteTauMs);
-  return { timestampMs, floor, spread, whiteEstimate, black, white: Math.max(whiteEstimate, black + minRange) };
+  return { timestampMs, floor, spread, whiteEstimate, black,
+    white: Math.max(whiteEstimate, black + minRange), snapped: false };
 }

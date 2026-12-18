@@ -64,13 +64,44 @@ describe('adaptive waterfall levels', () => {
     expect(trackLevels(null, dense, 0).floor).toBe(10);
   });
 
+  it('keeps a full-scale carrier above the background on initial, snapped and smoothed frames', () => {
+    const frame = new Uint8Array(100).fill(30, 0, 20).fill(55, 20, 60).fill(65, 60, 99);
+    frame[99] = 80;
+    const low = trackLevels(null, flat(10, 50), 0);
+    const nearby = trackLevels(null, flat(40, 80), 0);
+    for (const previous of [null, low, nearby]) {
+      const { black, white } = trackLevels(previous, frame, 3000);
+      const shade = (value: number) => Math.min(1, Math.max(0,
+        (value - black) / (white - black))) ** ADAPTIVE_LEVELS.gamma;
+      expect(black).toBe(53);
+      expect(white).toBe(80);
+      expect(shade(80)).toBe(1);
+      expect(shade(55)).toBeLessThan(0.12);
+      expect(shade(65)).toBeLessThan(0.51);
+    }
+  });
+
+  it('reserves scale headroom on a flat high floor', () => {
+    expect(trackLevels(null, flat(75, 75), 0)).toMatchObject({ floor: 75, black: 53, white: 80 });
+  });
+
+  it('keeps black a step below the frame peak even during a smoothed transition', () => {
+    const initial = trackLevels(null, flat(50, 80), 0);
+    const frame = new Uint8Array(513).fill(40);
+    frame[512] = 42;
+    expect(trackLevels(initial, frame, 0)).toMatchObject({ floor: 50, black: 41, white: 80 });
+  });
+
   it('snaps the floor and spread when the floor jumps, even at the same timestamp', () => {
     const initial = trackLevels(null, flat(10, 50), 0);
     const frame = flat(40, 80);
     frame.fill(32, 5, 25);
     const jumped = trackLevels(initial, frame, 0);
-    expect(jumped).toMatchObject({ floor: 40, spread: 8, black: 52, white: 80 });
-    expect(trackLevels(jumped, flat(10, 50), 1)).toMatchObject({ floor: 10, spread: 0, black: 10, white: 50 });
+    expect(jumped).toMatchObject({ floor: 40, spread: 8, black: 52, white: 80, snapped: true });
+    expect(trackLevels(jumped, flat(10, 50), 1)).toMatchObject({ floor: 10, spread: 0, black: 10, white: 50, snapped: true });
+    expect(trackLevels(jumped, frame, 1).snapped).toBe(false);
+    expect(trackLevels(jumped, frame, 1, { coverage: { startHz: 2, endHz: 3 } }))
+      .toEqual({ ...jumped, snapped: false });
   });
 
   it('moves black and white by at most one step per second under steady noise with small frame variation', () => {
@@ -90,8 +121,8 @@ describe('adaptive waterfall levels', () => {
     const down = trackLevels(up, flat(10, 45), 8500);
     expect(down.white).toBeCloseTo(45 + (up.white - 45) / Math.E);
 
-    const highFloor = trackLevels(null, flat(20, 20), 0);
-    const lowFloor = trackLevels(highFloor, flat(10, 10), 8000);
+    const highFloor = trackLevels(null, flat(20, 25), 0);
+    const lowFloor = trackLevels(highFloor, flat(10, 15), 8000);
     expect(lowFloor.white).toBeCloseTo(37 + 10 / Math.E);
   });
 

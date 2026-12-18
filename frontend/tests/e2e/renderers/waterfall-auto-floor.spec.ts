@@ -100,6 +100,50 @@ test('AUTO preserves the background and carrier colours across a floor jump', as
   expect(backgroundPixel(unmapped)).toEqual([135, 255, 0, 255]);
 });
 
+test('AUTO reseeds smoothing for all three rows on downward and upward floor jumps', async ({ page }) => {
+  await page.goto('/fixtures/spectrum-witness.html');
+  const rows = await page.evaluate(async () => {
+    const url = '/src/lib/renderers/waterfall-renderer.ts';
+    const { WaterfallRenderer, defaultWaterfallOptions } = await import(url);
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 12;
+    const renderer = new WaterfallRenderer(canvas, {
+      ...defaultWaterfallOptions, centerHz: 14_100_000, spanHz: 16_000,
+      autoFloor: true, temporalSmoothing: true,
+    });
+    const gl = canvas.getContext('webgl2')!;
+    const push = (seq: number, noise: number, carrier: number) => {
+      const frame = new Uint8Array(16).fill(noise).fill(carrier, 12);
+      renderer.pushRow(frame, { slot: 'radio:0', epoch: 1, seq, sentAtMs: seq * 100 });
+    };
+    const readGroup = () => {
+      const pixels = new Uint8Array(canvas.width * 3 * 4);
+      gl.readPixels(0, canvas.height - 3, canvas.width, 3, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return Array.from({ length: 3 }, (_, row) => {
+        const start = row * canvas.width * 4;
+        return {
+          background: Array.from(pixels.subarray(start + 2 * 4, start + 3 * 4)),
+          carrier: Array.from(pixels.subarray(start + 14 * 4, start + 15 * 4)),
+        };
+      });
+    };
+    push(1, 45, 80);
+    push(2, 10, 60);
+    const downward = readGroup();
+    push(3, 10, 60);
+    const afterDownward = readGroup();
+    push(4, 45, 80);
+    const upward = readGroup();
+    return { downward, afterDownward, upward, error: gl.getError() };
+  });
+  expect(rows.error).toBe(0);
+  const expected = Array.from({ length: 3 }, () => ({ background: PALETTE_START, carrier: CARRIER_AT_WHITE }));
+  expect(rows.downward).toEqual(expected);
+  expect(rows.afterDownward).toEqual(expected);
+  expect(rows.upward).toEqual(expected);
+});
+
 test('with AUTO on the REF keys change the waterfall offset and pixels', async ({ page }) => {
   await openWitness(page);
   await deliver(page, 2, 10, 50);

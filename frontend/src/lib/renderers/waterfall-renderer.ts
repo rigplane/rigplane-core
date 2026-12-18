@@ -422,7 +422,8 @@ export class WaterfallRenderer {
     }
     if (this.rowUpload.length < data.length) this.rowUpload = new Uint8Array(data.length);
     for (let i = 0; i < offset; i++) this.rowUpload[i] = data[i];
-    const temporal = o.temporalSmoothing !== false && keep;
+    const reuseSmoothing = keep && !(o.autoFloor && this.levels.snapped);
+    const temporal = o.temporalSmoothing !== false && reuseSmoothing;
     prepareWaterfallRow(data, offset, this.smoothState, this.currentRow, temporal);
     const delta = sampleStart - this.originHz;
     this.row[0] = Math.fround(delta); this.row[1] = delta - this.row[0]; this.row[2] = span / range;
@@ -433,7 +434,7 @@ export class WaterfallRenderer {
     this.row[11] = o.autoFloor ? this.levels.black : 0;
     this.row[12] = o.autoFloor ? this.levels.white : 0;
     const group = Math.min(3, this.rows);
-    const blend = this.previousValid && keep;
+    const blend = this.previousValid && reuseSmoothing;
     for (let k = 1; k <= group; k++) {
       if (blend && k < group) {
         for (let i = 0; i < samples; i++) {
