@@ -38,6 +38,8 @@ const h = vi.hoisted(() => {
   const box = {
     /** Which configured model's server documents the HTTP seam answers with. */
     modelKey: 'FT-991A' as string,
+    /** A daemon that refused its VFO probe: the server publishes no `vfo` tag. */
+    withoutVfo: false,
     useLcd: false,
     layoutMode: 'standard' as string,
     audio: { rxEnabled: false, txEnabled: false, volume: 50, muted: false },
@@ -127,7 +129,13 @@ vi.mock('$lib/api/api-fetch', async (importOriginal) => {
         const documents = fixtures[h.modelKey as keyof typeof fixtures];
         return {
           ok: true, status: 200,
-          json: async () => structuredClone(documents.capabilities),
+          json: async () => {
+            const capabilities = structuredClone(documents.capabilities);
+            if (h.withoutVfo) {
+              capabilities.capabilities = capabilities.capabilities.filter((tag) => tag !== 'vfo');
+            }
+            return capabilities;
+          },
         } as unknown as Response;
       }
       return actual.apiFetch(path);
@@ -197,12 +205,12 @@ describe.each(RECOGNIZED_MODELS)(
     let store: RadioStore;
     let capabilities: CapabilitiesStore;
     let originalWebSocket: typeof WebSocket;
-    let mounted: Component[] = [];
+    let mounted: ReturnType<typeof mount>[] = [];
 
-    function render(Component: Component, props: Record<string, unknown> = {}): HTMLElement {
+    function render(component: Component, props: Record<string, unknown> = {}): HTMLElement {
       const target = document.createElement('div');
       document.body.appendChild(target);
-      mounted.push(mount(Component, { target, props }));
+      mounted.push(mount(component, { target, props }));
       flushSync();
       return target;
     }
@@ -229,6 +237,7 @@ describe.each(RECOGNIZED_MODELS)(
       h.useLcd = false;
       h.layoutMode = 'standard';
       h.modelKey = model;
+      h.withoutVfo = false;
       // One control session per model, opened the way the page opens it. The
       // server's registration baseline is the `full` envelope the real server
       // built for this radio; nothing is seeded into the stores by hand — the
@@ -315,11 +324,29 @@ describe.each(RECOGNIZED_MODELS)(
       expect(mode!.textContent?.trim()).toBe('PKTUSB');
     });
 
+    it('the A/B selection of a daemon that answers its VFO stays (MOR-5718 round 2)', () => {
+      // The readout is one (`single`) and the daemon advertises `vfo`: the
+      // two facts are gated independently, so the selectors stay.
+      expect(capabilities.getCapabilities()!.capabilities).toContain('vfo');
+      const target = render(HostedRadioLayout, { skinId: 'desktop-v2' });
+      const surface = target.querySelector('[data-testid="vfo-surface"]')!;
+      const selectors = surface.querySelector('[data-testid="vfo-identity-selectors"]');
+      expect(selectors, 'the A/B selectors mount').not.toBeNull();
+      expect(selectors!.querySelector('[data-vfo-select-absolute="A"]')).not.toBeNull();
+      expect(selectors!.querySelector('[data-vfo-select-absolute="B"]')).not.toBeNull();
+      // ...and the reading is still the one readout, not a blank A/B pair.
+      const row = surface.querySelector('[data-vfo-row="main"]')!;
+      expect(digits(row.querySelector('[data-vfo-freq]'))).toContain('7074000');
+    });
+
     it('the LCD Cockpit skin shows the frequency and the mode', async () => {
       const LcdCockpit = await loadSkin('lcd-cockpit');
       h.useLcd = true;
       h.layoutMode = 'lcd-cockpit';
-      const target = render(LcdCockpit);
+      const target = document.createElement('div');
+      document.body.appendChild(target);
+      mounted.push(mount(LcdCockpit, { target }));
+      flushSync();
       expect(target.querySelector('.lcd-frame[data-lcd-variant="cockpit"]')).not.toBeNull();
       const column = target.querySelector('.lcd-vfo-col.lcd-vfo-a');
       expect(column, 'the MAIN VFO cockpit column mounts').not.toBeNull();
@@ -329,3 +356,82 @@ describe.each(RECOGNIZED_MODELS)(
       expect(box!.textContent?.trim()).toBe('PKTUSB');
     });
   });
+
+/**
+ * MOR-5718 round 2 — the other side of the independent gate. A daemon that
+ * refused its VFO probe is published without the `vfo` tag; its readout is
+ * the same single one, and there is no A/B to select.
+ */
+describe('an external rigctld whose daemon has no VFO selection (MOR-5718)', () => {
+  let wsClient: WsClient;
+  let store: RadioStore;
+  let capabilities: CapabilitiesStore;
+  let originalWebSocket: typeof WebSocket;
+  let mounted: ReturnType<typeof mount>[] = [];
+
+  function render(component: Component, props: Record<string, unknown> = {}): HTMLElement {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    mounted.push(mount(component, { target, props }));
+    flushSync();
+    return target;
+  }
+
+  beforeAll(async () => {
+    originalWebSocket = globalThis.WebSocket;
+    // @ts-expect-error install the mock as the global WebSocket constructor
+    globalThis.WebSocket = MockWebSocket;
+    [wsClient, store, capabilities] = await Promise.all([
+      import('$lib/transport/ws-client'),
+      import('$lib/stores/radio.svelte'),
+      import('$lib/stores/capabilities.svelte'),
+    ]);
+  });
+
+  afterAll(() => {
+    wsClient.disconnect();
+    globalThis.WebSocket = originalWebSocket;
+  });
+
+  beforeEach(async () => {
+    txHarness.reset();
+    mounted = [];
+    h.useLcd = false;
+    h.layoutMode = 'standard';
+    h.modelKey = 'FT-991A';
+    h.withoutVfo = true;
+    wsClient.disconnect();
+    wsClient.connect('ws://test/api/v1/ws');
+    const socket = instances[instances.length - 1];
+    socket.simulateOpen();
+    socket.simulateMessage(JSON.stringify({
+      type: 'state_update', data: structuredClone(fixtures['FT-991A'].state),
+    }));
+    await vi.waitFor(() => {
+      expect(capabilities.getCapabilities()?.model).toBe('FT-991A');
+      expect(store.getRadioState()?.main.freqHz).toBe(7_074_000);
+    });
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1440 });
+    Object.defineProperty(window, 'innerHeight', { writable: true, configurable: true, value: 900 });
+  });
+
+  afterEach(() => {
+    mounted.forEach((component) => unmount(component));
+    expect(h.authoritySubscribers.size).toBe(0);
+    document.body.innerHTML = '';
+  });
+
+  it('shows its readout with no A/B selector', () => {
+    const caps = capabilities.getCapabilities()!;
+    expect(caps.capabilities).not.toContain('vfo');
+    expect(caps.vfoScheme).toBe('single');
+    const target = render(HostedRadioLayout, { skinId: 'desktop-v2' });
+    const surface = target.querySelector('[data-testid="vfo-surface"]')!;
+    expect(surface.querySelector('[data-testid="vfo-identity-selectors"]')).toBeNull();
+    expect(surface.querySelector('[data-vfo-select-absolute]')).toBeNull();
+    const row = surface.querySelector('[data-vfo-row="main"]')!;
+    expect(digits(row.querySelector('[data-vfo-freq]'))).toContain('7074000');
+    const mode = surface.querySelector('[data-vfo-row="receiver"] [data-chip="mode"]');
+    expect(mode?.textContent?.trim()).toBe('PKTUSB');
+  });
+});

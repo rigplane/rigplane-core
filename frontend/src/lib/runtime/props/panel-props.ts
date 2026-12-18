@@ -120,6 +120,21 @@ export function relativeVfoIdentityUnknown(
 }
 
 /**
+ * MOR-5718 — can the operator switch the radio's A/B selection on a `single`
+ * state? The state's SHAPE (one receiver-level readout: the selected VFO)
+ * and the SELECTION are two facts, gated independently. A provider-owned
+ * backend (an external rigctld) reports one readout whatever `--model` says,
+ * and its `vfo` tag says the daemon answered its VFO and accepts the switch.
+ * The same rule lets the selector render and the `set_vfo` intent through,
+ * so a daemon that refuses its VFO probe shows the readout with nothing
+ * to select.
+ */
+export function singleReadoutAbSelection(caps: Capabilities | null | undefined): boolean {
+  return caps != null && caps.vfoScheme === 'single'
+    && Array.isArray(caps.capabilities) && caps.capabilities.includes('vfo');
+}
+
+/**
  * Some slot reports a mode, filter or data mode of its own. Slot frequencies
  * alone do not, and a width read without a slot tag belongs to no named slot
  * (MOR-5291), so the passband must not be labelled with one.

@@ -209,6 +209,10 @@
      * to `false`: every other caller renders exactly as before.
      */
     suppressIdentitySelectors?: boolean;
+  /** MOR-5718: the state is one readout (`single`) and its provider still
+   *  switches the radio's A/B selection -- the identity selectors render
+   *  for that readout. False keeps the readout with no selector. */
+  abSelectionOnReadout?: boolean;
     continuitySession?: MeterContinuitySession | null;
     frequencyLifetimeKey?: string;
     receiverInstruments?: ReceiverInstrumentHandles;
@@ -264,6 +268,7 @@
     pendingFrequencyHz,
     indicatorReceiver,
     suppressIdentitySelectors = false,
+    abSelectionOnReadout = false,
     continuitySession,
     frequencyLifetimeKey,
     receiverInstruments,
@@ -290,8 +295,15 @@
   let vfoPool = $derived(selectionPoolSize ?? viewModel.vfos.length);
   let hasVfoPair = $derived(vfoPool > 1);
   let relativeIdentityUnknown = $derived(viewModel.vfos.some((vfo) => vfo.slot.kind === 'relative'));
+  // MOR-5718: a `single` state keeps ONE receiver-level readout, and when
+  // its provider still switches A/B (`abSelectionOnReadout`, the `vfo` tag)
+  // the selectors address that readout's receiver. A daemon without the
+  // tag shows the readout with no selector.
   let relativeReceiver = $derived(
-    viewModel.vfos.find((vfo) => vfo.slot.kind === 'relative')?.receiver ?? null,
+    viewModel.vfos.find((vfo) => vfo.slot.kind === 'relative')?.receiver
+      ?? (abSelectionOnReadout
+        ? viewModel.vfos.find((vfo) => vfo.receiver === 'MAIN')?.receiver ?? null
+        : null),
   );
   let relativeSelectionPending = $state(false);
   const relativeSelectionHelp = 'Current A/B identity is unknown. Selecting this VFO will change the radio selection and establish identity.';
@@ -1000,7 +1012,7 @@
       </div>
   {/snippet}
   {#snippet identitySelectors()}
-  {#if !suppressIdentitySelectors && relativeIdentityUnknown && relativeReceiver !== null}
+  {#if !suppressIdentitySelectors && relativeReceiver !== null}
     {@const absoluteReason = disabled
       ? t('core.vfo.select.receiverUnavailableReason')
       : relativeSelectionPending

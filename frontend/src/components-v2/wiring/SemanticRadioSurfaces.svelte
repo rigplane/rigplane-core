@@ -73,7 +73,7 @@
     getFilterShapeControlFeedback,
     deriveMemoryPanelProps, getMemoryHandlers,
   } from '$lib/runtime/adapters/panel-adapters';
-  import { rfPowerScale, toRitXitProps } from '$lib/runtime/props/panel-props';
+  import { rfPowerScale, singleReadoutAbSelection, toRitXitProps } from '$lib/runtime/props/panel-props';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
   import {
     compositionSurfaces, useSurfacePlan, zoneShowsSurface,
@@ -2238,6 +2238,7 @@
               disabled={!operational}
               indicatorReceiver={receiverId}
               suppressIdentitySelectors={stripBy === 'slot'}
+              abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
               {receiverInstruments}
               continuitySession={meterContinuitySession}
               {pendingFrequencyHz}
@@ -2290,6 +2291,7 @@
         operationInput={vfoOperationInput ?? undefined}
         {operationControls}
         onSelectVfo={selectVfo}
+        abSelectionOnReadout={singleReadoutAbSelection(runtime.caps)}
         onTuneFrequency={tuneFrequency}
         onOpenFrequencyEntry={frequencyEntrySupported ? openFrequencyEntry : undefined}
         {hasDualReceiver}

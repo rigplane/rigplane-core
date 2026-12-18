@@ -25,7 +25,11 @@ from typing import Any
 
 import pytest
 
-from fake_rigctld import FakeRigctldServer, FakeRigctldState
+from fake_rigctld import (
+    FakeRigctldBehavior,
+    FakeRigctldServer,
+    FakeRigctldState,
+)
 from rigplane.backends.rigctld_client import RigctldClientRadio
 from rigplane.core import state_store as state_store_module
 from rigplane.core._bounded_queue import BoundedQueue
@@ -405,6 +409,47 @@ async def test_recognized_model_lends_its_catalogs_never_the_state_shape(
         raise AssertionError(
             f"the committed documents for {model} differ from the server's output"
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", _RECOGNIZED_MODELS)
+async def test_recognized_model_keeps_the_ab_selection_its_daemon_supports(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-5718: the readout is one; the A/B SELECTION is the daemon's own.
+
+    The single readout describes the STATE (the VFO the radio has selected),
+    and it must not retire the selection the daemon still accepts: the
+    ``vfo`` tag -- published exactly when the daemon answered its VFO, the
+    same fact that admits ``set_vfo_slot`` -- stays in the document next to
+    ``vfoScheme: single``, whatever model is configured. A daemon that
+    refuses the VFO probe publishes no tag: the readout remains, with no A/B
+    to select. The client gates its selector and its ``set_vfo`` on the tag.
+    """
+    capabilities, _envelope = await _capture_recognized_model_documents(
+        monkeypatch, model
+    )
+    assert capabilities["vfoScheme"] == "single"
+    assert "vfo" in capabilities["capabilities"]
+
+    # The daemon refuses the VFO probe (the ``v`` query): nothing to select.
+    async with FakeRigctldServer(behavior=FakeRigctldBehavior(unsupported_commands={"v"})) as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port, model=model)
+        await radio.connect()
+        try:
+            assert not radio.supports_command("set_vfo_slot")
+            server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+            writer = _MemoryWriter()
+            await server._handle_http(  # noqa: SLF001
+                writer, "GET", "/api/v1/capabilities", {"host": "localhost:8470"}
+            )
+            status, without_vfo = _status_and_json(writer)
+            assert status == 200
+            assert without_vfo["vfoScheme"] == "single"
+            assert "vfo" not in without_vfo["capabilities"]
+            assert without_vfo["modes"] == capabilities["modes"]
+        finally:
+            await radio.disconnect()
 
 
 @pytest.mark.asyncio

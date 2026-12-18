@@ -200,12 +200,12 @@ describe('an external rigctld shows its frequency and mode (MOR-5718)', () => {
   let store: RadioStore;
   let capabilities: CapabilitiesStore;
   let originalWebSocket: typeof WebSocket;
-  let mounted: Component[] = [];
+  let mounted: ReturnType<typeof mount>[] = [];
 
-  function render(Component: Component, props: Record<string, unknown> = {}): HTMLElement {
+  function render(component: Component, props: Record<string, unknown> = {}): HTMLElement {
     const target = document.createElement('div');
     document.body.appendChild(target);
-    mounted.push(mount(Component, { target, props }));
+    mounted.push(mount(component, { target, props }));
     flushSync();
     return target;
   }
@@ -307,7 +307,10 @@ describe('an external rigctld shows its frequency and mode (MOR-5718)', () => {
     const LcdCockpit = await loadSkin('lcd-cockpit');
     h.useLcd = true;
     h.layoutMode = 'lcd-cockpit';
-    const target = render(LcdCockpit);
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    mounted.push(mount(LcdCockpit, { target }));
+    flushSync();
     expect(target.querySelector('.lcd-frame[data-lcd-variant="cockpit"]')).not.toBeNull();
     const column = target.querySelector('.lcd-vfo-col.lcd-vfo-a');
     expect(column, 'the MAIN VFO cockpit column mounts').not.toBeNull();

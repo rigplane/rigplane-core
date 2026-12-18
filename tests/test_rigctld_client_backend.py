@@ -1485,6 +1485,39 @@ def test_read_side_tags_follow_the_declared_read() -> None:
     assert _declared_read_side_tags(without_width) == frozenset()
 
 
+@pytest.mark.parametrize("model", ["FT-991A", "IC-7610"])
+async def test_ab_selection_reaches_a_vfo_daemon_whatever_model_is_configured(
+    model: str,
+) -> None:
+    """MOR-5718: ``set_vfo_slot`` follows the daemon's VFO support, not the
+    configured model. Both models resolve to a RigPlane profile, and the
+    server publishes their state as one unslotted readout; the daemon
+    answered its VFO, so the switch is admitted and sent as ``V``."""
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, model=model)
+        await radio.connect()
+        try:
+            assert "vfo" in radio.capabilities
+            assert radio.supports_command("set_vfo_slot")
+            await radio.set_vfo_slot("B")
+            assert await radio.get_vfo_slot() == "B"
+        finally:
+            await radio.disconnect()
+    assert "V VFOB" in server.commands_seen
+
+    # A daemon that refuses the VFO probe (the ``v`` query) publishes no tag
+    # and admits no switch, for the same configured model.
+    refusing = FakeRigctldBehavior(unsupported_commands={"v"})
+    async with FakeRigctldServer(behavior=refusing) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, model=model)
+        await radio.connect()
+        try:
+            assert "vfo" not in radio.capabilities
+            assert not radio.supports_command("set_vfo_slot")
+        finally:
+            await radio.disconnect()
+
+
 async def test_failed_core_setters_leave_radio_state_unchanged() -> None:
     behavior = FakeRigctldBehavior(unsupported_commands={"F", "M", "T", "V"})
     async with FakeRigctldServer(behavior=behavior) as server:
