@@ -2,12 +2,50 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createRawSnippet, mount, unmount, flushSync } from 'svelte';
 import type { ComponentProps } from 'svelte';
-import VfoPanel from '../VfoPanel.svelte';
+import VfoPanel, { type VfoPanelMemorySlot } from '../VfoPanel.svelte';
 import { formatRitOffset } from '../vfo-utils';
+import {
+  CAPE_CORAL, memoryTagFixture,
+} from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 
 // ---------------------------------------------------------------------------
 // formatRitOffset
 // ---------------------------------------------------------------------------
+
+describe('memory tag in the tray (MOR-5759)', () => {
+  // The tag always comes from the one derivation (MOR-5853: forms included);
+  // owner-observed FTX-1 state (2026-12-17) is memory mode, channel 25
+  // "Cape Coral" (`CAPE_CORAL`).
+  const withTag = (tuning: Parameters<typeof memoryTagFixture>[0] = CAPE_CORAL): ComponentProps<typeof VfoPanel> => {
+    const mem: VfoPanelMemorySlot = { key: 'mem', lit: true, state: 'known', memoryTag: memoryTagFixture(tuning) };
+    return { ...baseProps, sections: { ...bandSections, tray: { ...bandSections.tray, mem } } };
+  };
+  const tagIn = (props: ComponentProps<typeof VfoPanel>) =>
+    mountPanel(props).querySelector<HTMLElement>('[data-tray-tab="mem"] [data-memory-tag]');
+
+  it('draws the tag through the shared MemoryTag unit', () => {
+    const tag = tagIn(withTag());
+    expect(tag?.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    expect(tag?.getAttribute('data-memory-tag-form')).toBe('full');
+    expect(tag?.getAttribute('title')).toBe('MEM 25 · Cape Coral');
+  });
+
+  it('shows the number alone when the radio sent no name', () => {
+    expect(tagIn(withTag({ ...CAPE_CORAL, memoryChannelName: null }))?.textContent?.trim()).toBe('MEM 25');
+  });
+
+  it('renders no tag element and adds nothing to the tray in VFO mode', () => {
+    const tray = mountPanel(baseProps).querySelector('[data-vfo-row="tray"]');
+    expect(tray?.querySelector('[data-tray-tab="mem"]')).toBeNull();
+    expect(tray?.children.length).toBe(1);
+  });
+
+  it('renders the name as text, never as markup', () => {
+    const tag = tagIn(withTag({ ...CAPE_CORAL, memoryChannelName: '<b>Cape Coral</b>' }));
+    expect(tag?.querySelector('b')).toBeNull();
+    expect(tag?.textContent?.trim()).toBe('MEM 25 · <b>Cape Coral</b>');
+  });
+});
 
 describe('formatRitOffset', () => {
   it('positive offset shows + sign in Hz', () => {

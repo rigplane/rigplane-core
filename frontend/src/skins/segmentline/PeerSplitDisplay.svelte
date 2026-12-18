@@ -11,6 +11,7 @@
   import LcdLinearSMeter from './LcdLinearSMeter.svelte';
   import LcdOffsetRail from './LcdOffsetRail.svelte';
   import LcdTelemetryRail from './LcdTelemetryRail.svelte';
+  import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
   import { notchIndicators, stateText } from './lcd-display-helpers';
 
   interface Props {
@@ -120,6 +121,11 @@
         <div class="column-accent" aria-hidden="true"></div>
         <div class="column-head">
           <span class="vfo-tag">{receiver.label}{receiver.activity === 'active' ? ' ●' : ''}</span>
+          {#if receiver.memoryTag}
+            <!-- MOR-5853: the channel this column's MAIN readout is tuned to,
+                 drawn by the shared `MemoryTag`. -->
+            <span class="lcd-pill memory-pill"><MemoryTag tag={receiver.memoryTag} /></span>
+          {/if}
           <div class="vfo-pills">
             <span class="lcd-pill" data-state={receiver.mode.state}>{stateText(receiver.mode)}</span>
             <span class="lcd-pill" data-state={receiver.filter.state}>{stateText(receiver.filter)}</span>
@@ -207,7 +213,13 @@
     white-space: nowrap;
   }
   .vfo-tag { font-size: 18px; }
-  .vfo-pills { display: flex; gap: 5px; min-width: 0; }
+  /* MOR-5853: the memory pill has no reserved slot — it is the item of the
+     head that gives way to the VFO tag and the mode / filter / band pills,
+     which keep their width; the `MemoryTag` inside draws the longest of its
+     forms that fits what is left. */
+  .memory-pill { min-width: 0; }
+  .vfo-tag, .vfo-pills { flex-shrink: 0; }
+  .vfo-pills { display: flex; gap: 5px; }
   .lcd-pill[data-state='unknown'] { opacity: 0.34; }
   .lcd-pill[data-state='unsupported'] { visibility: hidden; }
 </style>

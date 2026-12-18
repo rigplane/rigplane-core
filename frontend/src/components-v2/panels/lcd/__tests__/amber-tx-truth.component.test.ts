@@ -103,6 +103,21 @@ function radioState(overrides: Record<string, unknown> = {}): ServerState {
   } as unknown as ServerState;
 }
 
+// MOR-5759 review: the tuning leaves are typed against the state contract
+// (a `Pick`, not loose keys), so a misspelled leaf or a wrong value — a
+// number where the name goes — is a type error here, not a silent fixture bug.
+type MemoryTuning = Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'>;
+
+// Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
+const MEMORY: MemoryTuning = { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' };
+
+/** The base state in the given tuning mode. */
+function tuningState(memory: MemoryTuning): ServerState {
+  return { ...radioState(), ...memory };
+}
+
+const tags = (root: HTMLElement) => Array.from(root.querySelectorAll('[data-memory-tag]'));
+
 // The server's stale-echo shape: the last PTT value stays published while
 // the reading itself is stale (owner ruling R29 — stale-but-observed stays
 // available, so the old chip gate did NOT hide it either).
@@ -113,13 +128,13 @@ const STALE_PTT_STATUS = {
   availability: 'stale',
 };
 
-function mountFace(face: Face, state: ServerState | null): HTMLDivElement {
+function mountFace(face: Face, state: ServerState | null, dual = false): HTMLDivElement {
   faceProps.value = {
     radioState: state,
     caps: TX_CAPS,
     hasCapability: () => false,
     hasAudioFft: false,
-    hasDualReceiver: false,
+    hasDualReceiver: dual,
   };
   target = document.createElement('div');
   document.body.appendChild(target);
@@ -153,6 +168,62 @@ afterEach(async () => {
   component = undefined;
   target.remove();
   vi.unstubAllGlobals();
+});
+
+describe('Amber LCD main VFO shows the memory channel (MOR-5759)', () => {
+  it.each(FACES)('shows the number and the name on VFO A in memory mode, drawn by the shared unit (%s)', (face) => {
+    const root = mountFace(face, tuningState(MEMORY), true);
+    expect(tags(root)).toHaveLength(1);
+    const tag = tags(root)[0];
+    expect(tag.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    // What proves it is the shared `MemoryTag`, not the face's own text
+    // (MOR-5853): the unit names the form it chose and carries the full text
+    // as its title.
+    expect(tag.getAttribute('data-memory-tag-form')).toBe('full');
+    expect(tag.getAttribute('title')).toBe('MEM 25 · Cape Coral');
+    // VFO A is MAIN; the sub VFO's row (B) never carries it.
+    expect(tag.closest('.lcd-vfo-a, .vfo-row:not(.vfo-row-b)')).not.toBeNull();
+    expect(root.querySelector('.lcd-vfo-b [data-memory-tag], .vfo-row-b [data-memory-tag]')).toBeNull();
+  });
+
+  it.each(FACES)('shows only the number when the radio sent no name (%s)', (face) => {
+    const root = mountFace(face, tuningState({ ...MEMORY, memoryChannelName: null }));
+    expect(tags(root)[0].textContent?.trim()).toBe('MEM 25');
+  });
+
+  it.each(FACES)('draws no tag in VFO mode (%s)', (face) => {
+    const root = mountFace(face, tuningState({ tuningSource: 'vfo', memoryChannel: null, memoryChannelName: null }), true);
+    expect(tags(root)).toHaveLength(0);
+    expect(lcdRoot(root).textContent).not.toContain('MEM');
+  });
+});
+
+describe('Amber LCD memory tag placement (MOR-5853)', () => {
+  // What jsdom can see of the layout: the structure the face's CSS is
+  // written against. The geometry itself (which form fits which width) is
+  // the `MemoryTag` unit's own test; the declared CSS contract — the digits
+  // are never shrunk or wrapped for a badge, the tag box alone gives way —
+  // is stated beside the rules in each face's `<style>`.
+  const A_ROW = '.lcd-vfo-a, .vfo-row:not(.vfo-row-b)';
+
+  it.each(FACES)('the tag is a badge of the main VFO row, beside the mode and band boxes (%s)', (face) => {
+    const root = mountFace(face, tuningState(MEMORY));
+    const tag = tags(root)[0];
+    const box = tag!.closest('.vfo-mem-box')!;
+    const badges = box.parentElement!;
+    expect(badges.classList.contains('vfo-badges')).toBe(true);
+    expect(badges.closest(A_ROW)).not.toBeNull();
+    // It shares the other badges' box: the digits' box is a sibling of that
+    // box, never the tag's own container.
+    expect(tag!.closest('.vfo-freq')).toBeNull();
+    expect(badges.parentElement!.querySelector('.vfo-freq')).not.toBeNull();
+  });
+
+  it.each(FACES)('a row that carries the tag gets no layout class of its own: nothing wraps (%s)', (face) => {
+    const root = mountFace(face, tuningState(MEMORY), true);
+    // The round-1 `has-memory-tag` wrapping hack is gone.
+    expect(root.querySelector('.has-memory-tag')).toBeNull();
+  });
 });
 
 describe('Amber LCD TX truth follows the managed TX snapshot, not state.ptt (MOR-2855, R9)', () => {

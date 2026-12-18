@@ -9,6 +9,7 @@ import type { ScopeFrame } from '../../../lib/runtime/scope-frame';
 import { scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
 import { parseCurrentScopeFrame } from '../../../lib/runtime/adapters/scope-adapter';
 import { findPlaceholderTokens } from '../../../lib/placeholder-token-rule';
+import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 
 const meter = vi.hoisted(() => ({
   instances: [] as Array<{ value: number; update: ReturnType<typeof vi.fn>; start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }>,
@@ -584,4 +585,49 @@ it.each(['radio', 'iq_fft'] as const)('keeps receiver-neutral IQ demand and pain
     expect(stream.subscriptions.map(request => request.receiver)).toEqual([null]);
     expect(target.querySelectorAll('[data-scope-state="frame"]')).toHaveLength(2);
   } finally { await unmount(component); stream.dispose(); target.remove(); }
+});
+
+// MOR-5759: the memory channel in the MAIN cluster header. The SUB cluster
+// never carries it, and VFO mode draws none.
+describe('DualSdrFace memory tag (MOR-5759)', () => {
+  // The tag comes from the one derivation (MOR-5853: short forms included).
+  const TAG = memoryTagFixture(CAPE_CORAL);
+  function mountFace(viewModel: RadioViewModel) {
+    const target = document.createElement('div');
+    const component = mount(DualSdrFace, { target, props: { view: viewModel, scopeSource: realScopeSource().source } });
+    flushSync();
+    return { target, component };
+  }
+
+  it('places the tag in the MAIN cluster header after the VFO label, drawn by the shared unit', async () => {
+    const { target, component } = mountFace({ ...view(), memoryTag: TAG });
+    try {
+      const tags = [...target.querySelectorAll('[data-memory-tag]')];
+      expect(tags).toHaveLength(1);
+      expect(tags[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
+      // What proves it is the shared `MemoryTag`, not the face's own text
+      // (MOR-5853): the unit names the form it chose and carries the full
+      // text as its title.
+      expect(tags[0].getAttribute('data-memory-tag-form')).toBe('full');
+      expect(tags[0].getAttribute('title')).toBe('MEM 25 · Cape Coral');
+      const header = tags[0].closest('header')!;
+      expect(header.closest('[data-receiver-cluster="0"]')).not.toBeNull();
+      expect([...header.children].slice(0, 2).map((node) => node.textContent?.trim()))
+        .toEqual(['MAIN', 'VFO']);
+      expect(tags[0].closest('header > span')).toBe(header.children[2]);
+      expect(target.querySelector('[data-receiver-cluster="1"] [data-memory-tag]')).toBeNull();
+    } finally {
+      await unmount(component);
+    }
+  });
+
+  it('draws no tag in VFO mode', async () => {
+    const { target, component } = mountFace(view());
+    try {
+      expect(target.querySelector('[data-receiver-cluster="0"] header')).not.toBeNull();
+      expect(target.querySelectorAll('[data-memory-tag]')).toHaveLength(0);
+    } finally {
+      await unmount(component);
+    }
+  });
 });

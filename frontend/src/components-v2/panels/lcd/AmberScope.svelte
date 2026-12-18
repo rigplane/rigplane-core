@@ -6,9 +6,10 @@
   import { deriveAmberScopeProps } from '$lib/runtime/adapters/panel-adapters';
   import {
     toTxProps, toRitXitProps, toVfoOpsProps, toDspProps, toFilterProps,
-    formatPreLabel,
+    formatPreLabel, memoryChannelTag,
   } from '$lib/runtime/props/panel-props';
   import AmberFrequency from './AmberFrequency.svelte';
+  import MemoryTag from '../../../primitives/memory-tag/MemoryTag.svelte';
   import AmberAfScope from './AmberAfScope.svelte';
   import AmberFilterGhost from './AmberFilterGhost.svelte';
   import AmberIndStrip from './AmberIndStrip.svelte';
@@ -140,6 +141,8 @@
   let mainFreqHz = $derived(radioState?.main?.freqHz ?? 0);
   let mainMode = $derived(radioState?.main?.mode ?? '');
   let mainBand = $derived(freqToBand(mainFreqHz));
+  // MOR-5759: the main VFO's memory tag, from the one shared derivation.
+  let memoryTag = $derived(memoryChannelTag(radioState));
   // Fallback 2400 Hz matches `toFilterProps()` adapter default (codex P2 on
   // PR #916): keeps the VFO A filter badge visible with a stable width when
   // `main.filterWidth` is null (initial state or rig without filter reporting).
@@ -336,6 +339,11 @@
           {#if mainBand}
             <span class="vfo-band-box">{mainBand}</span>
           {/if}
+          {#if memoryTag}
+            <!-- MOR-5853: the one derivation's tag, drawn by the shared
+                 `MemoryTag`, which takes what the badges leave. -->
+            <span class="vfo-band-box vfo-mem-box"><MemoryTag tag={memoryTag} /></span>
+          {/if}
           <!-- MOR-2673: inline min-width derived from the profile's mode
                catalog. The App mounts this skin before the capabilities
                fetch lands, so the box is not drawn at all until the catalog
@@ -513,8 +521,14 @@
     font-size: 14px;
   }
 
+  /* MOR-5853: the digits are never squeezed for a badge and the badges box
+     never wraps its line around a badge (the narrow-container query below
+     keeps that too). The badges box takes what is left of the row; inside it
+     the memory tag alone gives way (the shared `MemoryTag` draws the longest
+     of its forms that fits), while the band, mode and filter boxes keep
+     their width. */
   .vfo-freq {
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     min-width: 0;
@@ -525,7 +539,8 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    flex-shrink: 0;
+    flex-shrink: 1;
+    min-width: 0;
   }
 
   @container (max-width: 600px) {
@@ -574,6 +589,18 @@
 
   .vfo-band-box {
     background: rgba(26, 16, 0, var(--lcd-alpha-ghost));
+  }
+
+  /* MOR-5853: the memory box keeps the other badge boxes' look. It is drawn
+     after the band, mode and filter boxes (`order: 1`), so when the badges
+     line wraps it is the box that moves to its own line and the others stay
+     together; it is never wider than the line (`max-width: 100%`) and the
+     shared `MemoryTag` inside draws the longest of its forms that fits it. */
+  .vfo-mem-box {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    order: 1;
   }
 
   /* Compact badges for sub-VFO B row */

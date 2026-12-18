@@ -11,6 +11,7 @@
   // component the semantic scope surface uses on mobile — no second grammar.
   import ScopeFlatKey from '../../components/spectrum/ScopeFlatKey.svelte';
   import FrequencyDisplay from '../display/FrequencyDisplay.svelte';
+  import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
   import LinearSMeter from '../meters/LinearSMeter.svelte';
   // MOR-2816: the hoisted bar renders the card meter's own face — the same
   // frame contract the VFO surface's receiver instruments hand their meter.
@@ -446,6 +447,13 @@
   let headerPendingFrequencyHz = $derived(
     headerFrequency.showingTxFrequency ? null : activePendingFrequencyHz,
   );
+  // MOR-5853: the memory tag names the RX readout it sits at. In a split TX
+  // the header digits show the observed transmit frequency — the other
+  // VFO's — so, like the pending tune, the tag steps aside for it and returns
+  // with the observed RX frequency. Both orientations read this one value.
+  let memoryTag = $derived(
+    headerFrequency.showingTxFrequency ? null : (activeVfo.memoryTag ?? null),
+  );
   // Registered BEFORE the PTT teardown below on purpose: Svelte tears
   // effects down in creation order, so the subscription is dropped first and
   // the teardown release runs to completion inside the controller instead of
@@ -619,6 +627,12 @@
     <div class="m-ls-vfo">
       <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}"></span>
       <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
+      <!-- MOR-5759 / MOR-5853: the same tag the portrait meta row draws —
+           rotation must not drop the memory channel the radio still tunes —
+           drawn by the shared `MemoryTag`. -->
+      {#if memoryTag}
+        <span class="m-vfo-memory"><MemoryTag tag={memoryTag} /></span>
+      {/if}
     </div>
     <div class="m-ls-quick-modes">
       {#each QUICK_MODES as m}
@@ -769,6 +783,9 @@
       <div class="m-vfo-meta">
         <span class="m-vfo-mode">{activeVfo.mode}</span>
         <span class="m-vfo-filter">{activeVfo.filter}</span>
+        {#if memoryTag}
+          <span class="m-vfo-memory"><MemoryTag tag={memoryTag} /></span>
+        {/if}
         {#if ritXit.ritActive}
           <span class="m-vfo-rit" title="RIT offset">
             RIT {formatOffsetDisplay(ritXit.ritOffset)}
@@ -1676,6 +1693,19 @@
     display: inline-block;
     min-width: 4ch;
     box-sizing: content-box;
+  }
+
+  /* MOR-5853: the memory channel tag — the radio's own channel name keeps
+     its case (the row uppercases its chips), and in at most this share of
+     the screen. It is the row's item that gives way (`min-width: 0`, on the
+     landscape frequency line too): the shared `MemoryTag` inside draws the
+     longest of its forms that fits. */
+  .m-vfo-memory {
+    color: var(--v2-text-secondary, #aaa);
+    font-size: 11px;
+    text-transform: none;
+    max-width: 38vw;
+    min-width: 0;
   }
 
   /* RIT/XIT offset badge in sticky header meta row (#842). Only renders

@@ -44,12 +44,12 @@ const REQUIRED_KEYS = [
  *  modeFilter. Slice 4A′: filterPassband. Slice 5A: dsp. Slice 6A: rfFrontEnd.
  *  Slice 7A: band. Slice 8A: ritXit, antenna, scan. Slice 9A: cwKeyer. Slice
  *  11A: scopeControls. Slice 12A (MOR-1301): scopeDisplay. MOR-2299 slice 1:
- *  receiverIndicators. MOR-2309: radioWideIndicators.
+ *  receiverIndicators. MOR-2309: radioWideIndicators. MOR-5759: memoryTag.
  *  Add your key here when your family's slice lands. */
 const EXPECTED_OPTIONAL_GROUP_KEYS = [
   'txAux', 'meters', 'rxAudio', 'modeFilter', 'filterPassband', 'dsp', 'rfFrontEnd', 'band',
   'repeater', 'ritXit', 'antenna', 'scan', 'cwKeyer', 'scopeControls', 'scopeDisplay',
-  'receiverIndicators', 'radioWideIndicators',
+  'receiverIndicators', 'radioWideIndicators', 'memoryTag',
 ] as const;
 
 function extractTopLevelAllowList(): string[] {

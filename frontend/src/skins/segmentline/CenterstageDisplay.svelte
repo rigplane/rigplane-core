@@ -7,6 +7,7 @@
   import LcdFilterScope from './LcdFilterScope.svelte';
   import LcdFrequencyReadout from './LcdFrequencyReadout.svelte';
   import LcdLinearSMeter from './LcdLinearSMeter.svelte';
+  import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
   import type { ScopeStream } from '$lib/runtime/scope-stream';
   import { stateText, telemetryText, telemetryDescription } from './lcd-display-helpers';
 
@@ -115,6 +116,11 @@
     style:visibility={primary.frequency.state === 'unsupported' ? 'hidden' : 'visible'}
   >
     <span class="receiver-tag">{primary.label}{primary.activity === 'active' ? ' ●' : ''}</span>
+    {#if primary.memoryTag}
+      <!-- MOR-5853: the channel the hero frequency is tuned to (MAIN only),
+           drawn by the shared `MemoryTag`. -->
+      <span class="hero-memory-tag"><MemoryTag tag={primary.memoryTag} /></span>
+    {/if}
     <LcdFrequencyReadout receiver={primary.vfoSlot ?? primary.receiver} field={primary.frequency} />
   </section>
 
@@ -229,6 +235,19 @@
     position: absolute;
     top: 8px;
     left: 4px;
+    color: var(--ink-mid);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.2em;
+  }
+  /* MOR-5853: the memory tag sits in the corner opposite the receiver tag,
+     in at most half the hero — the `MemoryTag` inside draws the longest of
+     its forms that fits that room. */
+  .hero-memory-tag {
+    position: absolute;
+    top: 8px;
+    right: 4px;
+    max-width: 50%;
     color: var(--ink-mid);
     font-size: 11px;
     font-weight: 700;
