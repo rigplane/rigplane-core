@@ -39,6 +39,7 @@ import { adjustTuningStep, getTuningStep } from '$lib/stores/tuning.svelte';
 import { currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel } from './radio-intents';
 import { getCommandLifecycles } from '$lib/stores/commands.svelte';
 import { stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
+import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
 import {
   getSharedTuningAccumulator,
   type AcceptedTargetQuery,
@@ -1784,6 +1785,9 @@ export function dispatchKeyboardRadioAction({ action, params }: KeyboardRadioAct
   const safeParams = params === undefined ? {} : keyboardParams(params);
   if (safeParams === null) return true;
 
+  const refDirection = action === 'scope_ref_step' ? keyboardDirection(safeParams.direction) : null;
+  if (refDirection && requestWaterfallRefStep(refDirection === 'down' ? -1 : 1)) return true;
+
   // These declared primitives are deliberately blind to receiver and VFO
   // readback. Their shared panel handlers own the generation/topology/tag
   // gate; do this after parameter validation, before keyboard active-RX
@@ -1990,16 +1994,15 @@ export function dispatchKeyboardRadioAction({ action, params }: KeyboardRadioAct
     }
     case 'scope_ref_step': {
       const current = keyboardScopeField(context, 'refDb');
-      const direction = keyboardDirection(safeParams.direction);
       // MOR-3694: step on the 5 dB grid against the caps-declared range.
       // The readback may be off-grid or half-dB but must sit inside the
       // declared range; no declared range fails closed.
       const range = refRangeFromCaps(context.caps);
-      if (context.caps.scope === true && has('scope') && direction && range
+      if (context.caps.scope === true && has('scope') && refDirection && range
         && typeof current === 'number' && Number.isFinite(current)
         && current >= range.min && current <= range.max) {
         makeScopeControlsHandlers().onRefChange(
-          stepRef(current, direction === 'down' ? -1 : 1, range),
+          stepRef(current, refDirection === 'down' ? -1 : 1, range),
         );
       }
       return true;

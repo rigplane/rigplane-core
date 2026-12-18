@@ -484,6 +484,7 @@
 
 {#snippet scopeRegion(
   scopeControls: Snippet | undefined,
+  scopeControlsHasAutoFloor: boolean,
   managedScope: ManagedScopeRegion | undefined,
   scopeStatusIndicator: Snippet | undefined,
 )}
@@ -492,7 +493,7 @@
       {#if hasAnyScope()}
         <div class="spectrum-slot">
           <div class="spectrum-frame">
-            <SpectrumPanel hideSourceControls={true} hideScopeControls={declared.has('scopeControls')} {scopeControls} {scopeStatusIndicator}
+            <SpectrumPanel hideSourceControls={true} hideScopeControls={declared.has('scopeControls')} {scopeControls} {scopeControlsHasAutoFloor} {scopeStatusIndicator}
               scopeRegion={managedScope} scopeDemanded={managedScope?.demanded}
               onScopeDemandChange={managedScope?.setDemand} />
           </div>
@@ -827,6 +828,7 @@
         {#if !toolbarHostsScopeStatus}{@render instruments.scopeDisplay()}{/if}
         {@render scopeRegion(
           scopeControlsInRegionContent ? instruments.scopeControls : undefined,
+          instruments.scopeControlsHasAutoFloor === true,
           instruments.managedScope,
           toolbarHostsScopeStatus ? instruments.scopeDisplay : undefined,
         )}

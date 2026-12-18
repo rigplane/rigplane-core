@@ -404,12 +404,13 @@ describe('MobileRadioLayout SCOPE -> SMTH reaches the waterfall rows (MOR-4383)'
       expect([...target.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'SMTH')).toBe(false);
 
       await deliverFrame(0, 1);
-      await deliverFrame(80, 2);
+      await deliverFrame(20, 2);
       expect(capture.uploads()).toBeGreaterThan(0);
-      // IIR at alpha 0.5: state 40, blended
-      // against the previous all-zero row as 1/3, 2/3, 1.
+      // IIR at alpha 0.5: state 10, blended
+      // against the previous all-zero row as 1/3, 2/3, 1. The step of 20
+      // stays under the level snap (24 steps), which would reseed the smoothing.
       const solid = (value: number): number[] => new Array(475).fill(value);
-      expect(capture.lastGroupBytes()).toEqual([solid(13), solid(27), solid(40)]);
+      expect(capture.lastGroupBytes()).toEqual([solid(3), solid(7), solid(10)]);
       expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ temporalSmoothing: true });
 
       // The phone's SCOPE tab carries the SMTH key; the toolbar is hidden.
@@ -420,13 +421,13 @@ describe('MobileRadioLayout SCOPE -> SMTH reaches the waterfall rows (MOR-4383)'
       target.querySelector<HTMLButtonElement>('[data-testid="scope-key-smooth"]')!.click();
       flushSync();
 
-      await deliverFrame(80, 3);
+      await deliverFrame(20, 3);
       // Disabling smoothing reaches the renderer through the layout's
       // bind:enableSmooth and the panel's enableSmooth -> temporalSmoothing:
-      // raw 80s blended against the previous smoothed row (all 40) as
-      // 53, 67, 80 -- never the smoothed 13, 27, 40 above.
+      // raw 20s blended against the previous smoothed row (all 10) as
+      // 13, 17, 20 -- never the smoothed 3, 7, 10 above.
       expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ temporalSmoothing: false });
-      expect(capture.lastGroupBytes()).toEqual([solid(53), solid(67), solid(80)]);
+      expect(capture.lastGroupBytes()).toEqual([solid(13), solid(17), solid(20)]);
     } finally {
       update.mockRestore();
       capture.restore();
