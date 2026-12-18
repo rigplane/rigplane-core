@@ -4515,6 +4515,11 @@
       "webrtc": {
         "available": false,
         "enabled": false
+      },
+      "rttyTones": {
+        "dial": "mark",
+        "markHz": 2125,
+        "shiftHz": 170
       }
     },
     "state": {

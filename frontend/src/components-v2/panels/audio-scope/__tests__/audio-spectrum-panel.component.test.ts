@@ -131,11 +131,14 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
     });
   }
 
-  function patchAudioState(patch: { mode?: string; filterWidth?: number }): void {
+  function patchAudioState(patch: { mode?: string; filterWidth?: number; cwPitch?: number }): void {
     const state = structuredClone(IC7300_STATE);
     if (patch.mode !== undefined) state.main.mode = patch.mode;
     if (patch.filterWidth !== undefined) state.main.filterWidth = patch.filterWidth;
-    for (const path of ['main.freqHz', 'main.mode', 'main.filterWidth']) {
+    if (patch.cwPitch !== undefined) state.cwPitch = patch.cwPitch;
+    const paths = ['main.freqHz', 'main.mode', 'main.filterWidth'];
+    if (patch.cwPitch !== undefined) paths.push('cwPitch');
+    for (const path of paths) {
       state.fieldStatus![path] = { ...state.fieldStatus!['main.freqHz']!,
         observed: true, freshness: 'fresh', availability: 'available' };
     }
@@ -163,21 +166,30 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
   }
 
   it('requests the drawn passband width plus margin instead of the 48 kHz view', async () => {
-    patchAudioState({ filterWidth: 2400 });
+    // CW: 500 Hz drawn at a 600 Hz pitch, 62.5 Hz margin each side; the source
+    // anchors it on the passband.
+    patchAudioState({ mode: 'CW', filterWidth: 500, cwPitch: 600 });
     await mountAndSubscribe();
-    // 2400 Hz drawn, 300 Hz margin each side; the source anchors it on the passband.
-    expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 3000 });
+    expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 625 });
   });
 
-  it('sends the same request for LSB: the server mirrors the anchor', async () => {
-    patchAudioState({ mode: 'LSB', filterWidth: 2400 });
+  it('sends the same request for the plain reverse CW name: no side is assumed (MOR-5865)', async () => {
+    patchAudioState({ mode: 'CW-R', filterWidth: 500, cwPitch: 700 });
     await mountAndSubscribe();
-    expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 3000 });
+    expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 625 });
   });
 
-  it('keeps the 48 kHz follow view while the filter width is unobserved', async () => {
+  it.each(['USB', 'LSB'])('SSB (%s) has no observed low/high cuts: the whole audio range of the sideband, not 0..BW', async (mode) => {
+    patchAudioState({ mode, filterWidth: 2400 });
     await mountAndSubscribe();
-    expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 48000 });
+    // Nyquist is the whole audio range on one side of the dial; a 48 kHz span
+    // would spend half the granted columns on RF that carries no audio.
+    expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 24000 });
+  });
+
+  it('requests the whole audio range while the filter width is unobserved', async () => {
+    await mountAndSubscribe();
+    expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 24000 });
   });
 });
 

@@ -255,7 +255,9 @@ async def test_optional_sdr_factory_failure_keeps_http_radio_audio_and_retries()
     radio = RadioScopeSource(resolve_radio_profile(model="ic7610"), writer)
     server._audio_broadcaster = AudioBroadcaster(_RelayRadio())
     _seed_audio_facts(server)
-    tap = WebScopePcmTap(server)
+    # MOR-5865: the granted window runs to the PCM Nyquist, so a tap names
+    # its sample rate, as the server's own tap does.
+    tap = WebScopePcmTap(server, sample_rate=48000)
     server._audio_scope_source = AudioFftSource(tap, tap.facts, fft_size=2048)
     await server.start()
     assert (

@@ -564,6 +564,9 @@ class ScopeHub:
                         seq % (2**32),
                         None,
                         levels=levels if has_levels else None,
+                        audio_axis=frame.audio_axis
+                        if "ext" in client._request.features
+                        else None,
                     )
                 )
             grant = client.granted
@@ -624,7 +627,7 @@ class ScopeHub:
             frame.coverage,
             first_pixels_seq,
         )
-        encoded: dict[tuple[int, View, Coverage | None, bool], bytes] = {}
+        encoded: dict[tuple[int, View, Coverage | None, bool, bool], bytes] = {}
         native_width = (
             frame.native_width
             if frame.native_width is not None
@@ -698,7 +701,12 @@ class ScopeHub:
                 and frame.level_max is not None
                 and frame.db_per_pixel is not None
             )
-            key = grant.width, view, wire_coverage, has_levels
+            # MOR-5865: the frame's own audio axis (TLV 0x02) rides the
+            # same feature negotiation as the levels.
+            has_axis = frame.audio_axis is not None and (
+                "ext" in client._request.features
+            )
+            key = grant.width, view, wire_coverage, has_levels, has_axis
             if key not in encoded:
                 pixels = (
                     max_hold(frame.pixels, frame.coverage, view, grant.width)
@@ -727,6 +735,7 @@ class ScopeHub:
                         and frame.level_max is not None
                         and frame.db_per_pixel is not None
                         else None,
+                        audio_axis=frame.audio_axis if has_axis else None,
                     )
                 )
             client._offer((client.granted, encoded[key]))

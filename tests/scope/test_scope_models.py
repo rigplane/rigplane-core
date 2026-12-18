@@ -37,6 +37,7 @@ def test_frozen_views_and_native_contract():
         "sent_at_ms",
         "device_id",
         "levels",
+        "audio_axis",
     ]
 
 

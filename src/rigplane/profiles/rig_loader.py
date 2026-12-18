@@ -1055,6 +1055,10 @@ class RigConfig:
     radio_owned_modes: tuple[RadioOwnedModeDefinition, ...] = field(
         default=(), kw_only=True
     )
+    # MOR-5865: the manual's documented default RTTY tones and dial
+    # reference — see RadioProfile.rtty_tones. Keyword-only and appended
+    # so no positional argument shifts (tests/test_mode_families.py).
+    rtty_tones: tuple[int, int, str] | None = field(default=None, kw_only=True)
 
     def to_profile(self) -> RadioProfile:
         """Build a ``RadioProfile`` from this config."""
@@ -1279,6 +1283,7 @@ class RigConfig:
             scope_ref_max_db=self.scope_ref_max_db,
             scope_ref_step_db=self.scope_ref_step_db,
             scope_span_presets_hz=self.scope_span_presets_hz,
+            rtty_tones=self.rtty_tones,
             scope_span_preset_semantics=self.scope_span_preset_semantics,
             scope_span_value_bytes=self.scope_span_value_bytes,
             # MOR-4563: recorded fixed-edge data reaches runtime consumers
@@ -4053,6 +4058,27 @@ def load_rig(path: Path) -> RigConfig:
 
     # Parse [scope] (optional)
     scope_section = data.get("scope", {})
+    # MOR-5865: the manual's documented factory RTTY tones, ``[rtty]`` with
+    # ``mark_hz`` and ``shift_hz``; absent means the radio declares none.
+    rtty_section = data.get("rtty", {})
+    rtty_tones: tuple[int, int, str] | None = None
+    if rtty_section:
+        mark_hz = rtty_section.get("mark_hz")
+        shift_hz = rtty_section.get("shift_hz")
+        dial = rtty_section.get("dial")
+        if (
+            type(mark_hz) is not int
+            or mark_hz <= 0
+            or type(shift_hz) is not int
+            or shift_hz <= 0
+            or dial not in ("mark", "centre")
+        ):
+            raise RigLoadError(
+                f"{filename}: [rtty] needs positive integer mark_hz and shift_hz "
+                'and dial = "mark" or "centre"'
+            )
+        # Space is the shift above mark; `dial` names what the dial shows.
+        rtty_tones = (mark_hz, shift_hz, dial)
     scope_ref_min_db: float | None = None
     scope_ref_max_db: float | None = None
     scope_ref_step_db: float | None = None
@@ -4879,6 +4905,7 @@ def load_rig(path: Path) -> RigConfig:
         scope_ref_max_db=scope_ref_max_db,
         scope_ref_step_db=scope_ref_step_db,
         scope_span_presets_hz=scope_span_presets_hz,
+        rtty_tones=rtty_tones,
         scope_span_preset_semantics=scope_span_preset_semantics,
         scope_span_value_bytes=scope_span_value_bytes,
         scope_fixed_edge_ranges=scope_fixed_edge_ranges,

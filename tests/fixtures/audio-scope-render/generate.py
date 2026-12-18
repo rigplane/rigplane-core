@@ -42,6 +42,7 @@ class InputJson(TypedDict):
     sampleRateHz: int
     fftSize: int
     toneHz: int
+    filterWidthHz: int
 
 
 class RenderSidecar(TypedDict):
@@ -62,27 +63,35 @@ class PcmInput:
 
 async def generate(destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
-    for name, mode in (
-        ("audio-usb-tone", "USB"),
-        ("audio-lsb-tone", "LSB"),
-        ("audio-cwu-tone", "CW-U"),
-        ("audio-cwl-tone", "CW-L"),
+    # MOR-5865 `audio-cw-tone`: the plain Icom CW name at a 600 Hz pitch. The
+    # 1200 Hz default filter is twice the pitch, so the passband is audio
+    # 0..1200 Hz and a station on the pitch is in its middle.
+    # MOR-5865 (R1): the frame is the observed window, never a guessed crop —
+    # SSB is the whole audio range (1025 bins at 48 kHz), so the subscription
+    # asks for more columns than any window has, and the grant is the native
+    # width.
+    for name, mode, pitch, width, tone in (
+        ("audio-usb-tone", "USB", None, 2400, 1000),
+        ("audio-lsb-tone", "LSB", None, 2400, 1000),
+        ("audio-cwu-tone", "CW-U", 700, 2400, 1000),
+        ("audio-cwl-tone", "CW-L", 700, 2400, 1000),
+        ("audio-cw-tone", "CW", 600, 1200, 600),
     ):
         server = WebServer(None, WebConfig(radio_model="ic7300"))
-        pitch = 700 if mode.startswith("CW-") else None
         inputs: InputJson = {
             "mode": mode,
             "cwPitchHz": pitch,
             "sampleRateHz": 48000,
             "fftSize": 2048,
-            "toneHz": 1000,
+            "toneHz": tone,
+            "filterWidthHz": width,
         }
         observed = [
             (FieldPath.active("0", "freq_mode", field), value)
             for field, value in (
                 ("freq_hz", 14_100_000),
                 ("mode", mode),
-                ("filter_width", 2400),
+                ("filter_width", width),
             )
         ]
         if pitch is not None:
@@ -96,7 +105,7 @@ async def generate(destination: Path) -> None:
                     timestamp_monotonic=1,
                 )
             )
-        mapping = WebScopePcmTap(server).facts
+        mapping = WebScopePcmTap(server, sample_rate=inputs["sampleRateHz"]).facts
         facts = mapping()
         tap = PcmInput()
         source = AudioFftSource(
@@ -113,7 +122,7 @@ async def generate(destination: Path) -> None:
         view = View(
             facts.tuned_hz + facts.low_offset_hz, facts.tuned_hz + facts.high_offset_hz
         )
-        sub = await hub.subscribe(Subscription("audio_fft", None, view, 1024, 20))
+        sub = await hub.subscribe(Subscription("audio_fft", None, view, 2048, 20))
         try:
             pcm = (
                 (

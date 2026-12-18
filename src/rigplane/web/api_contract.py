@@ -668,6 +668,7 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
             "ref_max_db",
             "ref_step_db",
             "unappliedWrites",
+            "rttyTones",
             "memory",
         ),
     },

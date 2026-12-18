@@ -11,6 +11,16 @@ export interface ScopeLevels {
   readonly dbPerStep: number;
 }
 
+/**
+ * MOR-5865: an `audio_fft` frame's own audio axis (extension TLV 0x02).
+ * `carrierHz` is the RF of audio 0 Hz and `lower` says the audio axis runs
+ * towards lower RF, both as they were when the frame's bins were produced.
+ */
+export interface ScopeAudioAxis {
+  readonly carrierHz: number;
+  readonly lower: boolean;
+}
+
 export interface ScopeFrame {
   readonly source: 'radio' | 'audio_fft' | 'iq_fft';
   readonly sourceId: string;
@@ -29,6 +39,8 @@ export interface ScopeFrame {
   readonly deviceId?: string;
   /** MOR-5509 S1: the levels TLV (flag 0x08); absent when the frame states no scale. */
   readonly levels?: ScopeLevels;
+  /** MOR-5865: the audio-axis TLV (flag 0x08); absent when the frame carries none. */
+  readonly audioAxis?: ScopeAudioAxis;
 }
 
 export interface CurrentScopeContext {
@@ -59,6 +71,9 @@ export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScop
   /** Extension TLV type 0x01: u8 level_max, f32 LE db_floor, f32 LE db_per_step. */
   const SCOPE_TLV_LEVELS = 0x01;
   const SCOPE_LEVELS_BYTES = 9;
+  /** Extension TLV type 0x02: u8 lower, f64 LE carrier Hz. */
+  const SCOPE_TLV_AXIS = 0x02;
+  const SCOPE_AXIS_BYTES = 9;
 
   function validScopeLevels(levels: ScopeLevels): boolean {
     return Number.isInteger(levels.levelMax) && levels.levelMax >= 0 && levels.levelMax <= 255
@@ -76,12 +91,13 @@ export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScop
    * records. An unknown type is skipped by its length; a known type with the
    * wrong length, or a record running past the area, is a malformed frame.
    */
-  function parseScopeExtension(wire: DataView, start: number): { ok: true; levels?: ScopeLevels; end: number } | { ok: false } {
+  function parseScopeExtension(wire: DataView, start: number): { ok: true; levels?: ScopeLevels; audioAxis?: ScopeAudioAxis; end: number } | { ok: false } {
     const malformed = { ok: false as const };
     if (start + 2 > wire.byteLength) return malformed;
     const end = start + 2 + wire.getUint16(start, true);
     if (end > wire.byteLength) return malformed;
     let levels: ScopeLevels | undefined;
+    let audioAxis: ScopeAudioAxis | undefined;
     let offset = start + 2;
     while (offset < end) {
       if (offset + 2 > end) return malformed;
@@ -96,10 +112,16 @@ export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScop
         const dbPerStep = wire.getFloat32(offset + 5, true);
         if (!validScopeLevels({ levelMax, dbFloor, dbPerStep })) return malformed;
         levels = Object.freeze({ levelMax, dbFloor, dbPerStep });
+      } else if (type === SCOPE_TLV_AXIS) {
+        if (length !== SCOPE_AXIS_BYTES || audioAxis !== undefined) return malformed;
+        const lower = wire.getUint8(offset);
+        const carrierHz = wire.getFloat64(offset + 1, true);
+        if (lower > 1 || !Number.isFinite(carrierHz) || carrierHz < 0) return malformed;
+        audioAxis = Object.freeze({ carrierHz, lower: lower === 1 });
       }
       offset += length;
     }
-    return { ok: true, levels, end };
+    return { ok: true, levels, audioAxis, end };
   }
 
   if (buffer.byteLength < SCOPE_HEADER_BYTES) return { ok: false, reason: 'short header' };
@@ -128,10 +150,12 @@ export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScop
     offset += deviceLength;
   }
   let levels: ScopeLevels | undefined;
+  let audioAxis: ScopeAudioAxis | undefined;
   if ((flags & 8) !== 0) {
     const extension = parseScopeExtension(wire, offset);
     if (!extension.ok) return { ok: false, reason: 'extension' };
     levels = extension.levels;
+    audioAxis = extension.audioAxis;
     offset = extension.end;
   }
   if (width === 0 || !identityFits || buffer.byteLength !== offset + (hasPixels ? width : 0)) {
@@ -160,6 +184,7 @@ export function parseCurrentScopeFrame(buffer: ArrayBuffer, context: CurrentScop
     outOfRange: (flags & 1) !== 0,
     ...(deviceId === undefined ? {} : { deviceId }),
     ...(levels === undefined ? {} : { levels }),
+    ...(audioAxis === undefined ? {} : { audioAxis }),
   }) };
 }
 

@@ -472,14 +472,20 @@ async def test_real_websockets_negotiate_independent_views_and_audio_selection()
 
                 server._audio_broadcaster = AudioBroadcaster(_RelayRadio())
                 _seed_audio_facts(server)
-                tap = WebScopePcmTap(server)
+                # MOR-5865: the granted window runs to the PCM Nyquist, so a
+                # tap names its sample rate, as the server's own tap does.
+                tap = WebScopePcmTap(server, sample_rate=48000)
                 server.scope_hub.register(
                     "audio_fft", AudioFftSource(tap, tap.facts, fft_size=2048)
                 )
                 await a.send_str(
                     encode_scope_subscription(
                         Subscription(
-                            "audio_fft", None, View(14_074_000, 14_076_400), 1024, 20
+                            "audio_fft",
+                            None,
+                            View(14_074_000, 14_076_400),
+                            2800,
+                            20,
                         )
                     )
                 )
@@ -488,7 +494,10 @@ async def test_real_websockets_negotiate_independent_views_and_audio_selection()
                     np.ones(8192, dtype=np.int16).tobytes()
                 )
                 updated = await a.receive_json(timeout=5)
-                assert updated["type"] == "granted" and updated["width"] == 103
+                # MOR-5865: an SSB source keeps every bin from audio 0 Hz to
+                # the PCM Nyquist (24 kHz): a 2048-point rFFT has 1025 of
+                # them, so the 2800-px grant narrows to that native width.
+                assert updated["type"] == "granted" and updated["width"] == 1025
                 audio = await a.receive(timeout=5)
                 assert decode_scope_frame_v2(audio.data).source == "audio_fft"
                 await a.send_json({"type": "unsubscribe"})
@@ -1146,7 +1155,9 @@ async def test_one_real_scope_socket_multiplexes_radio_and_audio():
     server.scope_hub.register("radio", radio)
     server._audio_broadcaster = AudioBroadcaster(_RelayRadio())
     _seed_audio_facts(server)
-    tap = WebScopePcmTap(server)
+    # MOR-5865: the granted window runs to the PCM Nyquist, so a tap names
+    # its sample rate, as the server's own tap does.
+    tap = WebScopePcmTap(server, sample_rate=48000)
     server.scope_hub.register(
         "audio_fft", AudioFftSource(tap, tap.facts, fft_size=2048)
     )
@@ -1317,14 +1328,20 @@ async def test_cancelling_multiplex_socket_releases_every_subscription():
 @pytest.mark.parametrize(
     "model,mode,frequency,observed,offsets",
     [
-        ("IC-7610", "USB", 14_074_000, 2400, (0, 2400)),
+        # MOR-5865: the grant's coverage is built from observed facts only.
+        # SSB has no low/high cuts in the state, so the whole audio range up
+        # to the PCM Nyquist (24 kHz) is granted; a double-sideband mode
+        # mirrors it; a plain CW / CW-R name whose side and pitch are not
+        # observed is neither cropped to its filter nor mirrored: the whole
+        # range sits above the dial.
+        ("IC-7610", "USB", 14_074_000, 2400, (0, 24_000)),
         ("IC-705", "WFM", 98_500_000, None, (-24_000, 24_000)),
-        ("FTX-1", "FM", 14_100_000, None, (-8000, 8000)),
-        ("FTX-1", "AM", 14_100_000, None, (-4500, 4500)),
-        ("IC-705", "CW", 14_100_000, 1200, (-1800, 1800)),
-        ("IC-705", "CW-R", 14_100_000, 1200, (-1800, 1800)),
-        ("IC-7300", "CW", 14_100_000, 1200, (-1800, 1800)),
-        ("IC-7300", "CW-R", 14_100_000, 1200, (-1800, 1800)),
+        ("FTX-1", "FM", 14_100_000, None, (-24_000, 24_000)),
+        ("FTX-1", "AM", 14_100_000, None, (-24_000, 24_000)),
+        ("IC-705", "CW", 14_100_000, 1200, (0, 24_000)),
+        ("IC-705", "CW-R", 14_100_000, 1200, (0, 24_000)),
+        ("IC-7300", "CW", 14_100_000, 1200, (0, 24_000)),
+        ("IC-7300", "CW-R", 14_100_000, 1200, (0, 24_000)),
     ],
 )
 async def test_tagged_audio_fft_grant_is_settled_before_any_frame(
@@ -1333,7 +1350,11 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame(
     """MOR-4532: a tagged audio_fft subscription through the real scope
     WebSocket, real AudioFftSource, faked audio: the first message is the
     grant, echoing requestSeq and already settled (the FFT crop writes
-    nothing to a radio)."""
+    nothing to a radio).
+
+    MOR-5865: the grant's coverage is the window the frame's bins come
+    from (``offsets`` relative to the dial, see the parametrization), and
+    the follow view is centred on that window itself."""
     import aiohttp
     import numpy as np
     from rigplane.audio.bus import STAGE_RX_POST_DSP
@@ -1344,6 +1365,10 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame(
     from test_audio_scope_dispatch import _seed_audio_facts
     from test_web_server import _addr
 
+    # The follow view is centred on the granted window, so the tone is put
+    # at its centre: 700 Hz of audio for a window mirrored around the dial,
+    # the middle of the audio range for one that runs 0..24 kHz above it.
+    tone_hz = 700 if offsets[0] < 0 else (offsets[0] + offsets[1]) // 2
     radio = _RelayRadio()
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, radio_model=model))
     # The relay fixture provides PCM only. Keep its production audio tap
@@ -1374,6 +1399,11 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame(
                 assert grant.coverage == Coverage(
                     frequency + offsets[0], frequency + offsets[1]
                 )
+                centre = frequency + (offsets[0] + offsets[1]) / 2
+                assert (grant.view.start_hz, grant.view.end_hz) == (
+                    centre - 750,
+                    centre + 750,
+                )
                 radio._start_rx.assert_awaited_once()
                 if observed is None:
                     async with client.get(f"http://{host}:{port}/api/v1/state") as resp:
@@ -1382,7 +1412,7 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame(
                         assert not status["observed"]
                         assert "default" in status["quality"]
                 pcm = (
-                    16000 * np.sin(2 * np.pi * 700 * np.arange(8192) / 48000)
+                    16000 * np.sin(2 * np.pi * tone_hz * np.arange(8192) / 48000)
                 ).astype("<i2")
                 server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm.tobytes())
                 async with asyncio.timeout(5):

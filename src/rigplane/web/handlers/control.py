@@ -2820,9 +2820,13 @@ class ControlHandler:
             done.set()
 
         tuner.start_collection(_on_detected)
+        # MOR-5865: the tuner corrects the ACTIVE receiver, so it reads that
+        # receiver's channel (the stereo contract: L=MAIN, R=SUB). The shared
+        # tap hands out MAIN otherwise, and SUB was retuned from MAIN's tone.
         tap_handle = broadcaster._tap_registry.register(
             "cw_auto_tune",
             tuner.feed_audio,
+            channel="right" if receiver == 1 else "left",
         )
         await broadcaster.ensure_relay()
 

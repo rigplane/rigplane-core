@@ -1614,3 +1614,14 @@ fields = [
   { field = "name", offset = 15, length = 10, encoding = "name_nul" },
   { field = "pad", offset = 25, length = 1, encoding = "fixed", value = "00" },
 ]
+
+# MOR-5865: the Audio Scope's RTTY mark and space markers and the centre of
+# its RTTY passband. The documented factory default, 2125 Hz mark / 170 Hz
+# shift — the pair the twin-peak filter above is valid for (RMVR; see
+# docs/validation/cat-audits/ic7610.md).
+# The space tone is the shift above mark (2125 / 2295 Hz), and the dial
+# shows the mark frequency (`dial`).
+[rtty]
+mark_hz = 2125
+shift_hz = 170
+dial = "mark"

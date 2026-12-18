@@ -971,6 +971,16 @@ class RadioProfile:
     transport_capability_gaps: TransportCapabilityGaps = field(
         default_factory=TransportCapabilityGaps, kw_only=True
     )
+    #: MOR-5865: the RTTY demodulator's ``(mark_hz, shift_hz, dial)`` the
+    #: manual documents as the radio's factory default — space is the shift
+    #: above mark, and ``dial`` names what the dial shows: the mark tone's
+    #: frequency (``"mark"``) or the middle of the two tones (``"centre"``).
+    #: The Audio Scope draws the two tones and crops around both. Data only,
+    #: from the profile's ``[rtty]`` section; ``None`` (the default) means the
+    #: radio declares none and no RTTY marker is drawn for it.
+    #: Keyword-only and appended so no positional argument shifts
+    #: (tests/test_mode_families.py).
+    rtty_tones: tuple[int, int, str] | None = field(default=None, kw_only=True)
 
     @property
     def vfo_swap_code(self) -> int | None:

@@ -682,8 +682,11 @@ describe('MOR-4604 audio_fft consumers request the recorded passband view', () =
     expect(projection).toBeTruthy();
     const geometry = runtime.scope.stream('audio_fft').latest('audio_fft:*');
     expect(geometry?.pixels).toBe(pixels);
-    // Bins the sidebar trapezoid reads across the drawn passband: at least
-    // half of the ~226 columns a 400-px Audio Scope draws it over.
-    expect(pixels!.length * replay.case.filterWidthHz * Math.abs(projection!.perHz)).toBeGreaterThanOrEqual(113);
+    // MOR-5865 (R1, R2): SSB draws no passband — the canvas is the whole audio
+    // range — and the view is that range itself, so every granted column is
+    // audio (a 48 kHz span would have left half of them outside the audio):
+    // far more than the ~226 columns a 400-px Audio Scope draws it over.
+    expect(Math.round(Math.abs(1 / projection!.perHz))).toBe(24000);
+    expect(pixels!.length).toBeGreaterThanOrEqual(226);
   });
 });

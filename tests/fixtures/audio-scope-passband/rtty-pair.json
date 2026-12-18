@@ -1,0 +1,43 @@
+{
+  "case": {
+    "tunedHz": 14100000,
+    "mode": "RTTY",
+    "filterWidthHz": 250,
+    "tonesHz": [
+      2125,
+      2295
+    ],
+    "sampleRateHz": 48000,
+    "subscribe": {
+      "type": "subscribe",
+      "sourceId": "audio_fft",
+      "receiver": null,
+      "view": {
+        "follow": "vfo",
+        "spanHz": 24000
+      },
+      "width": 800,
+      "maxFps": 20,
+      "features": [
+        "ext"
+      ]
+    }
+  },
+  "messages": [
+    {
+      "type": "granted",
+      "sourceId": "audio_fft",
+      "receiver": null,
+      "view": {
+        "startHz": 14097875.0,
+        "endHz": 14121875.0
+      },
+      "coverage": {
+        "startHz": 14097875.0,
+        "endHz": 14121875.0
+      },
+      "width": 800,
+      "fps": 20
+    }
+  ]
+}

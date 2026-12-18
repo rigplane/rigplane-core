@@ -559,9 +559,23 @@ async def test_audio_scope_ws_receives_fft_frames(
             grant.view.end_hz,
         )
         assert grant.coverage is not None
+        # MOR-5865: the grant carries the source's truthful coverage -- for
+        # SSB the whole audio range, 0 Hz to the PCM Nyquist above the dial,
+        # no longer the filter-width crop -- and the wire frame carries its
+        # in-view part, which is what the pixels were resampled from.
+        assert grant.coverage.start_hz <= frame.view_start_hz
+        assert frame.view_end_hz <= grant.coverage.end_hz
+        assert (
+            grant.coverage.end_hz - grant.coverage.start_hz
+            > frame.view_end_hz - frame.view_start_hz
+        )
         assert (frame.coverage_start_hz, frame.coverage_end_hz) == (
-            grant.coverage.start_hz,
-            grant.coverage.end_hz,
+            max(grant.coverage.start_hz, frame.view_start_hz),
+            min(grant.coverage.end_hz, frame.view_end_hz),
+        )
+        assert (frame.coverage_start_hz, frame.coverage_end_hz) == (
+            frame.view_start_hz,
+            frame.view_end_hz,
         )
         assert frame.pixels and any(frame.pixels), "FFT pixels are all zero"
     finally:

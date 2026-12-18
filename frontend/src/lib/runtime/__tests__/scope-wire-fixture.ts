@@ -210,9 +210,9 @@ export function loadIqPassbandReplay(): { replay: IqPassbandReplay; buffer: Arra
 export type AudioScopeGolden = {
   frame: ScopeWireGolden;
   audioPassband: { tunedHz: number; carrierOffsetHz: number; sideband: 'upper' | 'lower' | 'both'; lowOffsetHz: number; highOffsetHz: number };
-  input: { mode: string; cwPitchHz: number | null; sampleRateHz: number; fftSize: number; toneHz: number };
+  input: { mode: string; cwPitchHz: number | null; sampleRateHz: number; fftSize: number; toneHz: number; filterWidthHz: number };
 };
-export const audioScopeGoldenNames = ['audio-usb-tone', 'audio-lsb-tone', 'audio-cwu-tone', 'audio-cwl-tone'] as const;
+export const audioScopeGoldenNames = ['audio-usb-tone', 'audio-lsb-tone', 'audio-cwu-tone', 'audio-cwl-tone', 'audio-cw-tone'] as const;
 export function loadAudioScopeGolden(name: string): { buffer: ArrayBuffer; expected: AudioScopeGolden } {
   const root = resolve(process.cwd(), '../tests/fixtures/audio-scope-render');
   const bytes = readFileSync(resolve(root, `${name}.bin`));
@@ -227,7 +227,9 @@ export function loadAudioScopeGolden(name: string): { buffer: ArrayBuffer; expec
  */
 export type AudioPassbandReplay = {
   case: {
-    tunedHz: number; mode: string; filterWidthHz: number; toneHz: number; sampleRateHz: number;
+    tunedHz: number; mode: string; filterWidthHz: number; toneHz: number; sampleRateHz?: number;
+    /** `rtty-pair` (MOR-5865 R7): the two tones of the frame, instead of `toneHz`. */
+    tonesHz?: readonly number[];
     subscribe: Record<string, unknown>;
   };
   messages: Record<string, unknown>[];
