@@ -1423,8 +1423,12 @@ class ProviderOwnedStateCapable(Protocol):
     A provider-owned backend (the external rigctld client) reports its
     capabilities and every observed value itself, with no RigPlane
     profile. The web layer may serve such a backend profile-less:
-    profile-derived fields become unavailable rather than a refusal
-    (MOR-2901, decision (b) of 2026-09-28).
+    profile-derived content becomes unavailable rather than a refusal
+    (MOR-2901, decision (b) of 2026-09-28) -- but not the fields the
+    published capabilities contract requires of every document. Those the
+    provider states itself (MOR-5718): the VFO shape of its state through
+    :attr:`provider_vfo_scheme`, and an empty catalog where it declares
+    none. The client rejects a document that lacks them.
 
     Backends WITHOUT this marker stay on the resolve-or-refuse path
     (MOR-2012): an unidentified radio on the Icom serial/LAN backends
@@ -1440,6 +1444,22 @@ class ProviderOwnedStateCapable(Protocol):
     def has_provider_owned_state(self) -> bool:
         """``True`` when this backend serves its own state contract and the
         web layer must not require a RigPlane profile for it."""
+        ...
+
+    @property
+    def provider_vfo_scheme(self) -> str:
+        """The public ``vfoScheme`` of the state this backend reports.
+
+        One of ``single``, ``ab``, ``ab_shared``, ``main_sub`` -- the values
+        ``GET /api/v1/capabilities`` publishes. A profile-backed radio
+        publishes ``profile.vfo_scheme``; a provider-owned one has no
+        profile, so it states the receiver/VFO shape of the state it serves
+        itself, and the web layer serves it verbatim. It names the SHAPE OF
+        THE STATE, not what the radio can switch: a backend that reports one
+        receiver-level readout is ``single`` even when the radio has an A/B
+        switch it can operate. The client's contract requires the field on
+        every document and rejects a body without it (MOR-5718).
+        """
         ...
 
 

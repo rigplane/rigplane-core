@@ -481,6 +481,15 @@
    * structural flag — collapse into the one undefined answer here.
    * MOR-2688 S4c: the value-or-strict rule is `observationValue` (
    * `primitives/reading-text.ts`).
+   *
+   * MOR-5718 — only the FILTER chip passes the group's flag. The MODE chip
+   * passes `undefined` for it and follows its observation alone: the group's
+   * `currentMode` flag says whether a mode can be CHOSEN (`caps.modes`
+   * non-empty), not whether one is read, and a provider that reports the
+   * mode the radio is on without declaring a choice set (an external
+   * rigctld) must still show the reading. A filter index with no declared
+   * filter set is not a reading this panel names, so the filter keeps the
+   * flag.
    */
   function displayModeOrFilter(
     vfo: VfoViewModel | undefined,
@@ -1169,7 +1178,7 @@
           tuneMaxHz={viewModel.band?.tuneMaxHz ?? null}
           controlsDisabled={fixed !== undefined && !fixed.isActiveSlot}
           mode={displayModeOrFilter(dominant, dominant?.display?.mode, dominant?.mode ?? null,
-            viewModel.modeFilter?.currentMode)}
+            undefined)}
           filter={displayModeOrFilter(dominant, dominant?.display?.filter, dominant?.filter ?? null,
             viewModel.modeFilter?.currentFilter)}
           sValue={indicator?.sMeter.availability.operational && indicator.sMeter.reading.status === 'known'

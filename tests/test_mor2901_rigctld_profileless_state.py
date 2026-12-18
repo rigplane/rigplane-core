@@ -19,11 +19,13 @@ Pins:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from fake_rigctld import FakeRigctldServer
 from rigplane.backends.rigctld_client import RigctldClientRadio
 from rigplane.core import state_store as state_store_module
 from rigplane.core._bounded_queue import BoundedQueue
@@ -33,10 +35,43 @@ from rigplane.core.state_pipeline_contracts import (
     SourceMetadata,
 )
 from rigplane.testing.timing import VirtualClock
+from rigplane.web import runtime_helpers
 from rigplane.web import server as web_server_module
+from rigplane.web.api_contract import RESPONSE_FIELD_CONTRACTS
 from rigplane.web.server import WebConfig, WebServer
 
 _SOURCE = SourceMetadata(source="test", provider="mor2901", transport="fake")
+
+#: MOR-5718: the two documents the frontend replays through its real client
+#: chain and two of its operator skins, the LCD Cockpit and the default
+#: desktop layout (``mor5718-provider-owned-readouts.component.test.ts``) --
+#: the capabilities body and the ``full`` state envelope of a connected
+#: external rigctld. This suite keeps the file equal to what the server
+#: emits; a producer change fails here until the file is recaptured and the
+#: diff reviewed.
+_FRONTEND_FIXTURE = (
+    Path(__file__).resolve().parents[1]
+    / "frontend"
+    / "src"
+    / "lib"
+    / "transport"
+    / "__tests__"
+    / "fixtures"
+    / "external-rigctld-capabilities.json"
+)
+
+#: What the daemon answered when the fixture was captured: its VFO, then the
+#: frequency, the mode and the passband width of one ``m`` read, and PTT.
+_ANSWERED: tuple[tuple[FieldPath, object], ...] = (
+    (FieldPath.active("main", "freq_mode", "freq_hz"), 145_000_000),
+    (FieldPath.active("main", "freq_mode", "mode"), "FM"),
+    (FieldPath.active("main", "freq_mode", "filter_width"), 2500),
+    (FieldPath.global_("tx_state", "ptt"), False),
+    (FieldPath.active_slot("main"), "A"),
+)
+_HAMLIB = SourceMetadata(
+    source="hamlib_response", provider="external_rigctld", transport="rigctld"
+)
 
 
 class _MemoryWriter:
@@ -132,8 +167,14 @@ async def test_api_state_serves_200_from_backend_observations_only(
 @pytest.mark.asyncio
 async def test_api_capabilities_serves_200_without_profile_derived_keys() -> None:
     """``/api/v1/capabilities`` answers 200 for a profile-less rigctld radio:
-    backend capabilities are served, every profile-derived key is absent
-    rather than fabricated (MOR-2901 decision (b))."""
+    backend capabilities are served and no profile content is fabricated
+    (MOR-2901 decision (b)).
+
+    MOR-5718 correction: "no profile" is not a smaller document. The client's
+    contract requires the topology and the catalogs whatever the radio, and
+    it rejects a body that lacks them -- which left an external rigctld with
+    no radio surface at all. The provider states them itself: the VFO shape
+    of the state it reports, and empty catalogs where it declares none."""
     server = _profileless_rigctld_server()
     writer = _MemoryWriter()
     await server._handle_http(  # noqa: SLF001
@@ -144,17 +185,27 @@ async def test_api_capabilities_serves_200_without_profile_derived_keys() -> Non
     assert payload["model"] == "External rigctld"
     assert "tx" in payload["capabilities"]
     assert payload["receivers"] == 1
+    # Required by the client's contract, stated by the provider.
+    assert payload["vfoScheme"] == "single"
+    assert payload["freqRanges"] == []
+    assert payload["modes"] == []
+    assert payload["modeFamilies"] == {}
+    assert payload["filters"] == []
+    assert payload["txBands"] is None
+    # The server's own declared contract, with its one documented exception:
+    # ``cwText`` is absent when no profile is resolved (docs/api/web.md).
+    required = set(RESPONSE_FIELD_CONTRACTS["/api/v1/capabilities"]["required"])
+    assert required - {"cwText"} <= set(payload)
+    # Profile content stays absent rather than fabricated.
     for key in (
-        "modes",
-        "filters",
-        "freqRanges",
-        "txBands",
-        "vfoScheme",
         "vfoReadback",
         "attValues",
         "preValues",
         "agcModes",
         "keyboard",
+        "cwText",
+        "filterConfig",
+        "controls",
     ):
         assert key not in payload, key
 
@@ -173,6 +224,70 @@ async def test_api_capabilities_omit_power_on_command_without_profile() -> None:
     status, payload = _status_and_json(writer)
     assert status == 200
     assert "powerOnCommand" not in payload
+
+
+@pytest.mark.asyncio
+async def test_documents_match_the_frontend_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-5718: the frontend fixture is what this server emits.
+
+    The frontend replays ``external-rigctld-capabilities.json`` through its
+    real client chain, so the file has to stay the server's own output for a
+    connected external rigctld that answered its reads: the capabilities body
+    and the ``full`` state envelope, in one provider epoch. Clock-derived
+    fields are pinned the way ``scripts/gen_state_wire_goldens.py`` pins the
+    profile goldens (same helpers, so both fixture families pin alike).
+    """
+    from tests.web.test_state_wire_goldens import _GENERATOR
+
+    for name in _GENERATOR._JITTER_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    clock = VirtualClock(start=_GENERATOR._PINNED_MONOTONIC)
+    clock.scope_to(monkeypatch, web_server_module)
+    monkeypatch.setattr(runtime_helpers, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(
+        state_store_module.FreshnessClock, "now", lambda self: clock.now
+    )
+
+    async with FakeRigctldServer() as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port)
+        await radio.connect()
+        server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+        store = server.command_state_store
+        for path, value in _ANSWERED:
+            store.apply(
+                Observation(
+                    path=path,
+                    value=value,
+                    source=_HAMLIB,
+                    timestamp_monotonic=clock.now,
+                    provider_generation=store.provider_generation,
+                )
+            )
+        with _GENERATOR._pinned_liveness():
+            envelope = await _GENERATOR._capture_http_state_envelope(server)
+        writer = _MemoryWriter()
+        await server._handle_http(  # noqa: SLF001
+            writer, "GET", "/api/v1/capabilities", {"host": "localhost:8470"}
+        )
+        status, capabilities = _status_and_json(writer)
+        assert status == 200
+        # The generator's own pin for every capabilities golden: whether the
+        # optional aiortc extra is installed is a fact of the machine.
+        capabilities["webrtc"]["available"] = False
+        await radio.disconnect()
+
+    committed = json.loads(_FRONTEND_FIXTURE.read_text(encoding="utf-8"))
+    assert capabilities == committed["capabilities"]
+    assert envelope == committed["state"]
+    # One provider epoch across both documents: the client accepts the state
+    # only against capabilities of the same generation.
+    assert envelope["providerGeneration"] == capabilities["providerGeneration"]
+    # The reading the page has to show is in the envelope, observed.
+    assert envelope["data"]["main"]["freqHz"] == 145_000_000
+    assert envelope["data"]["main"]["mode"] == "FM"
+    assert envelope["data"]["fieldStatus"]["main.mode"]["observed"] is True
 
 
 @pytest.mark.asyncio

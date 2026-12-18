@@ -994,6 +994,37 @@ def _serialize_max_power(profile: "RadioProfile", radio: object) -> dict[str, ob
     return payload
 
 
+def _provider_owned_capability_facts(radio: object) -> dict[str, object]:
+    """The contract-required facts a provider-owned backend states itself.
+
+    MOR-5718. ``WebServer._get_profile_unless_provider_owned`` answered
+    ``None``, so every ``_serialize_*`` above is off the table: there is no
+    profile to serialize. What is served is still the published capabilities
+    contract, and the client enforces it on every document -- it rejected the
+    profile-less body outright (no ``vfoScheme``, no catalogs), and a client
+    that rejects the capabilities commits no radio state at all. An external
+    rigctld therefore showed no radio surface while ``/api/v1/state`` did
+    carry its frequency and mode.
+
+    Nothing here is fabricated from another radio's profile. The provider
+    states the VFO shape of the state it reports
+    (``ProviderOwnedStateCapable.provider_vfo_scheme``), and the catalogs are
+    EMPTY because the provider declares none: "no band table" and "no mode
+    list", never an invented one. A reading the state carries (the mode the
+    daemon answered) is shown regardless of the catalog; a catalog only says
+    what can be chosen.
+    """
+    assert isinstance(radio, ProviderOwnedStateCapable)
+    return {
+        "vfoScheme": radio.provider_vfo_scheme,
+        "freqRanges": [],
+        "modes": [],
+        "modeFamilies": {},
+        "filters": [],
+        "txBands": None,
+    }
+
+
 def _startup_busy_session_payload(
     busy: bool, retry_in_seconds: float | None
 ) -> ConnectionSessionRecord:
@@ -5421,9 +5452,11 @@ class WebServer:
             _raw_model if isinstance(_raw_model, str) else self._config.radio_model
         )
         # A provider-owned backend (external rigctld, MOR-2901) resolves to
-        # no profile: the payload keeps only what the backend itself
-        # reports, and every profile-derived key is absent — never
-        # fabricated and never borrowed from another rig's profile.
+        # no profile: the payload keeps what the backend itself reports, and
+        # every profile-derived key is absent — never fabricated and never
+        # borrowed from another rig's profile. The keys the published
+        # contract requires of every document are not profile-derived: the
+        # provider states them itself (MOR-5718).
         profile = self._get_profile_unless_provider_owned()
 
         payload: dict[str, Any] = {
@@ -5570,6 +5603,8 @@ class WebServer:
                 payload["controls"] = profile.controls
             payload["txBands"] = _serialize_tx_bands(profile)
             payload.update(_serialize_max_power(profile, self._radio))
+        else:
+            payload.update(_provider_owned_capability_facts(self._radio))
         available = webrtc_available()
         payload["webrtc"] = WebRtcTransportStatus(
             available=available,
