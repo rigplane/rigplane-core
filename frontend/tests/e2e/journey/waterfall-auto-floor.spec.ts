@@ -324,14 +324,14 @@ for (const portrait of [false, true]) {
       await expect(settings).toHaveCount(0);
 
       const importedAt = frames.length;
-      await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels)).toBe(true);
+      await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels), { timeout: 30_000 }).toBe(true);
       await expect(more).toHaveCount(0);
       await expect(auto).toHaveCount(0);
       // The user switched AUTO off before the toggle disappeared: that choice holds, the new rows stay on the fixed mapping.
-      // The import rebuilds the waterfall; on a loaded runner its first rows arrive late, so wait for them explicitly.
+      // The import remounts the scope controls; on a loaded runner the next rows arrive late, so wait for them explicitly (30 s, like the frame poll above).
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB, { timeout: 30_000 });
       expect(writes()).toEqual([0, 5]);
-      // Restoring the scope controls with a second import rebuilds the panel: the AUTO choice must survive it.
+      // Restoring the scope controls with a second import remounts them: the AUTO choice lives in the panel and must still read off.
       await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
       const settings2 = page.getByRole('dialog', { name: 'Settings', exact: true });
       const workspace2 = settings2.getByRole('button', { name: 'WORKSPACE', exact: true });
