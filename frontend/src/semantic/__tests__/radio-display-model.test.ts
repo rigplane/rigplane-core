@@ -5,6 +5,7 @@ import type {
 import { topologyFixtures } from '../fixtures/topologies';
 import { projectPeerSplitDisplay } from '../radio-display-model';
 import { projectTxMeterDisplay } from '../tx-meter-display';
+import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 
 const availability = (structural = true, operational = true) => ({ structural, operational });
 const known = <T>(value: T): TxAuxField<T> => ({ reading: { status: 'known', value }, availability: availability() });
@@ -190,15 +191,19 @@ describe('projectPeerSplitDisplay', () => {
   });
 
   // MOR-5759: the typed tag rides the existing receiver display projection.
+  // MOR-5853: the tag comes from the one derivation, short forms included.
+  const TAG = memoryTagFixture(CAPE_CORAL);
+  const NO_NAME = memoryTagFixture({ ...CAPE_CORAL, memoryChannelName: null });
+
   it('carries the memory tag to MAIN\'s readout only, with no other memory state', () => {
-    const tag = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
-    const display = projectPeerSplitDisplay({ ...view(), memoryTag: tag });
-    expect(display.receivers[0].memoryTag).toEqual(tag);
+    const display = projectPeerSplitDisplay({ ...view(), memoryTag: TAG });
+    expect(display.receivers[0].memoryTag).toEqual(TAG);
     expect(display.receivers[1].memoryTag).toBeUndefined();
-    // The three tag fields and nothing else from the memory state; the tag
-    // rides MAIN's record alone (`activeReceiver` is that same record).
+    // The tag and nothing else from the memory state; it rides MAIN's record
+    // alone (`activeReceiver` is that same record).
     expect(JSON.stringify(display.receivers[0].memoryTag))
-      .toBe('{"channel":25,"name":"Cape Coral","text":"MEM 25 · Cape Coral"}');
+      .toBe('{"channel":25,"name":"Cape Coral","text":"MEM 25 · Cape Coral",'
+        + '"forms":["MEM 25 · Cape Coral","MEM 25","M25"]}');
     expect(JSON.stringify(display.receivers).match(/"memoryTag"/g)).toHaveLength(1);
   });
 
@@ -207,7 +212,7 @@ describe('projectPeerSplitDisplay', () => {
     const display = projectPeerSplitDisplay({
       ...base,
       vfos: base.vfos.map((vfo) => ({ ...vfo, isActiveSlot: vfo.receiver !== 'MAIN' })),
-      memoryTag: { channel: 25, name: null, text: 'MEM 25' },
+      memoryTag: NO_NAME,
     });
     expect(display.receivers[0].memoryTag).toBeUndefined();
   });

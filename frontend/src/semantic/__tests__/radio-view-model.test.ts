@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { validateRadioViewModel, type RadioViewModel } from '../radio-view-model';
 import { topologyFixtures, withMeters, withModeFilter, withFilterPassband } from '../fixtures/topologies';
+import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 
 function valid(): RadioViewModel {
   return {
@@ -662,5 +663,24 @@ describe('selected-slot marker (MOR-5388)', () => {
     ['a marker on the active slot', { isSelectedSlot: true, isActiveSlot: true }, {}],
   ])('rejects %s', (_name, a, b) => {
     expect(() => validateRadioViewModel(withSlotRows(a, b))).toThrow(TypeError);
+  });
+});
+
+describe('memory tag forms (MOR-5853)', () => {
+  const withTag = (memoryTag: unknown) => ({ ...valid(), memoryTag });
+  const { forms, ...fields } = memoryTagFixture(CAPE_CORAL);
+
+  it('round-trips the tag the one derivation builds', () => {
+    expect(validateRadioViewModel(withTag({ ...fields, forms })).memoryTag).toEqual({ ...fields, forms });
+  });
+
+  it.each([
+    ['a tag without forms', fields],
+    ['no forms at all', { ...fields, forms: [] }],
+    ['forms that are not strings', { ...fields, forms: ['MEM 25', 25] }],
+    ['a first form other than text', { ...fields, forms: ['MEM 25', 'M25'] }],
+    ['forms that grow instead of shrink', { ...fields, forms: ['MEM 25 · Cape Coral', 'M25', 'MEM 25'] }],
+  ])('rejects %s', (_name, memoryTag) => {
+    expect(() => validateRadioViewModel(withTag(memoryTag))).toThrow(TypeError);
   });
 });

@@ -680,8 +680,15 @@ export interface MemoryChannelTag {
   channel: number;
   /** The radio's channel name, or `null` when it sent none. */
   name: string | null;
-  /** The drawn label: `MEM 25 · Cape Coral`, or `MEM 25` without a name. */
+  /** The longest label (MOR-5853): `MEM 25 · Cape Coral`, or `MEM 25`
+   *  without a name. The same value as `forms[0]`. */
   text: string;
+  /** Every label the tag can take, longest first, each shorter one the form
+   *  for a narrower box: `MEM 25 · Cape Coral`, `MEM 25`, `M25` — without a
+   *  name `MEM 25`, `M25`. Built by the one derivation
+   *  (`lib/runtime/props/panel-props.ts::memoryChannelTag`); the shared
+   *  `MemoryTag` unit draws the longest one that fits. Never empty. */
+  forms: readonly [string, ...string[]];
 }
 
 export interface UiState {

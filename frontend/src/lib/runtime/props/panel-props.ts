@@ -177,12 +177,21 @@ export type { MemoryChannelTag };
  * layout that draws the main VFO. `null` in VFO mode, for an absent or
  * unknown `tuningSource`, and without a channel number.
  */
-export function memoryChannelTag(state: ServerState | null): MemoryChannelTag | null {
+export function memoryChannelTag(
+  state: Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'> | null,
+): MemoryChannelTag | null {
   if (state?.tuningSource !== 'memory') return null;
   const channel = state.memoryChannel;
   if (typeof channel !== 'number' || !Number.isFinite(channel)) return null;
   const name = state.memoryChannelName?.trim() || null;
-  return { channel, name, text: name ? `MEM ${channel} · ${name}` : `MEM ${channel}` };
+  // MOR-5853: the forms are built here, in the one derivation — `MEM 25` and
+  // `M25` are what a narrower box falls back to, so no face shortens a tag
+  // its own way. Without a name the full form already is the medium one.
+  const medium = `MEM ${channel}`;
+  const forms: MemoryChannelTag['forms'] = name
+    ? [`MEM ${channel} · ${name}`, medium, `M${channel}`]
+    : [medium, `M${channel}`];
+  return { channel, name, text: forms[0], forms };
 }
 
 export interface VfoStateProps {

@@ -20,6 +20,7 @@ import {
   toTxProps,
   toVfoControlProps,
   toVfoProps,
+  memoryChannelTag,
   type MemoryChannelTag,
 } from '../panel-props';
 import { findActiveBand } from '$lib/radio/band-plan';
@@ -1651,7 +1652,10 @@ describe('toVfoProps memory tag (MOR-5759)', () => {
   // Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
   type MemoryTuning = Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'>;
   const MEMORY: MemoryTuning = { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' };
-  const TAG: MemoryChannelTag = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
+  const TAG: MemoryChannelTag = {
+    channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral',
+    forms: ['MEM 25 · Cape Coral', 'MEM 25', 'M25'],
+  };
   // The overrides are typed against the state contract: a misspelled leaf or a
   // wrong value is a type error here, not a silent fixture bug.
   const memoryState = (overrides: Partial<MemoryTuning>): ServerState => ({ ...makeState(), ...overrides });
@@ -1660,6 +1664,19 @@ describe('toVfoProps memory tag (MOR-5759)', () => {
 
   it('carries the memory tag on the main receiver in memory mode', () => {
     expect(mainTag(MEMORY)).toEqual(TAG);
+  });
+
+  // MOR-5853: every form the tag can take comes from this one derivation,
+  // longest first — a named channel in three forms, an unnamed one in two,
+  // and each digit of the channel number carried into all of them.
+  it.each([
+    ['a named channel', MEMORY, ['MEM 25 · Cape Coral', 'MEM 25', 'M25']],
+    ['an unnamed channel', { ...MEMORY, memoryChannelName: null }, ['MEM 25', 'M25']],
+    ['a three-digit channel', { ...MEMORY, memoryChannel: 125 }, ['MEM 125 · Cape Coral', 'MEM 125', 'M125']],
+  ] satisfies [string, MemoryTuning, string[]][])('builds the forms of %s', (_label, tuning, forms) => {
+    const tag = memoryChannelTag(memoryState(tuning));
+    expect(tag?.forms).toEqual(forms);
+    expect(tag?.text).toBe(forms[0]);
   });
 
   it('never carries it on the sub receiver', () => {
@@ -1681,6 +1698,7 @@ describe('toVfoProps memory tag (MOR-5759)', () => {
     ['an empty name', ''],
     ['a blank name', '   '],
   ])('keeps the number and drops the name with %s', (_label, memoryChannelName) => {
-    expect(mainTag({ ...MEMORY, memoryChannelName })).toEqual({ channel: 25, name: null, text: 'MEM 25' });
+    expect(mainTag({ ...MEMORY, memoryChannelName }))
+      .toEqual({ channel: 25, name: null, text: 'MEM 25', forms: ['MEM 25', 'M25'] });
   });
 });

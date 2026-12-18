@@ -1953,15 +1953,21 @@ function validateDualActionBlock(value: unknown, path: string): DualActionBlockV
 }
 
 /** MOR-5759: the memory tag — a channel number, the radio's name or `null`,
- *  and the label drawn from them. */
+ *  and the labels drawn from them. MOR-5853: `forms` is checked for the two
+ *  properties `memoryTagFormFor` relies on — never empty, longest first,
+ *  starting with `text`. */
 function validateMemoryChannelTag(value: unknown, path: string): MemoryChannelTag {
   const v = record(value, path);
-  exactKeys(v, ['channel', 'name', 'text'], path);
-  return {
-    channel: num(v.channel, `${path}.channel`),
-    name: nullableString(v.name, `${path}.name`),
-    text: str(v.text, `${path}.text`),
-  };
+  exactKeys(v, ['channel', 'name', 'text', 'forms'], path);
+  const channel = num(v.channel, `${path}.channel`);
+  const name = nullableString(v.name, `${path}.name`);
+  const text = str(v.text, `${path}.text`);
+  if (!Array.isArray(v.forms) || v.forms.length === 0) invalid(`${path}.forms`, 'a non-empty array');
+  const forms = strArray(v.forms, `${path}.forms`) as MemoryChannelTag['forms'];
+  if (forms[0] !== text || forms.some((form, i) => i > 0 && form.length > forms[i - 1].length)) {
+    invalid(`${path}.forms`, 'the longest form first, starting with text');
+  }
+  return { channel, name, text, forms };
 }
 
 function validateRadioWideIndicators(value: unknown, path: string): RadioWideIndicatorsViewModel {

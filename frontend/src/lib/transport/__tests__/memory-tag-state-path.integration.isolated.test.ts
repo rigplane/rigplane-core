@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { validateCapabilities } from '../../types/capabilities';
-import type { ServerState } from '../../types/state';
+import type { MemoryChannelTag, ServerState } from '../../types/state';
 import { MockWebSocket, instances } from './support/fake-ws-backend';
 import goldenFile from './fixtures/state-wire-goldens.json';
 
@@ -96,10 +96,16 @@ describe('the memory tag through the real state path (MOR-5759)', () => {
     };
     const everywhere = () => [fromStore(), fromMainVfo(), fromViewModel()];
 
+    // MOR-5853: every reader gets the same tag, short forms included.
+    const tagOf = (channel: number, name: string): MemoryChannelTag => ({
+      channel, name, text: `MEM ${channel} · ${name}`,
+      forms: [`MEM ${channel} · ${name}`, `MEM ${channel}`, `M${channel}`],
+    });
+
     // Memory mode: the producer's snapshot reaches every reader as the tag.
     deliver(snapshot);
     expect(state()?.tuningSource).toBe('memory');
-    expect(everywhere()).toEqual(Array(3).fill({ channel: 1, name: 'TEST RPT', text: 'MEM 1 · TEST RPT' }));
+    expect(everywhere()).toEqual(Array(3).fill(tagOf(1, 'TEST RPT')));
     expect(toVfoProps(state(), 'sub').memoryTag).toBeUndefined();
 
     // The radio returns to VFO mode: one leaf delta, all three leaves.
@@ -111,6 +117,6 @@ describe('the memory tag through the real state path (MOR-5759)', () => {
     // A recall: the tag follows the next leaf delta back.
     const afterVfo = { ...snapshot, revision: 90, observationSeq: 90, transportSeq: 2, publicStateSeq: 2 };
     deliver(tuningDelta(afterVfo, { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' }));
-    expect(everywhere()).toEqual(Array(3).fill({ channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' }));
+    expect(everywhere()).toEqual(Array(3).fill(tagOf(25, 'Cape Coral')));
   });
 });

@@ -9,6 +9,7 @@ import type { ScopeFrame } from '../../../lib/runtime/scope-frame';
 import { scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
 import { parseCurrentScopeFrame } from '../../../lib/runtime/adapters/scope-adapter';
 import { findPlaceholderTokens } from '../../../lib/placeholder-token-rule';
+import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 
 const meter = vi.hoisted(() => ({
   instances: [] as Array<{ value: number; update: ReturnType<typeof vi.fn>; start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }>,
@@ -589,7 +590,8 @@ it.each(['radio', 'iq_fft'] as const)('keeps receiver-neutral IQ demand and pain
 // MOR-5759: the memory channel in the MAIN cluster header. The SUB cluster
 // never carries it, and VFO mode draws none.
 describe('DualSdrFace memory tag (MOR-5759)', () => {
-  const TAG = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
+  // The tag comes from the one derivation (MOR-5853: short forms included).
+  const TAG = memoryTagFixture(CAPE_CORAL);
   function mountFace(viewModel: RadioViewModel) {
     const target = document.createElement('div');
     const component = mount(DualSdrFace, { target, props: { view: viewModel, scopeSource: realScopeSource().source } });

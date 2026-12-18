@@ -12,15 +12,16 @@ import VfoSurface from '../VfoSurface.svelte';
 import { topologyFixtures } from '../fixtures/topologies';
 import { validateRadioViewModel, type RadioViewModel } from '../radio-view-model';
 import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
+import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 import {
   FTX1_CAPABILITIES, FTX1_STATE,
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 
-// Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
-const TAG = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
-const MEMORY: Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'> = {
-  tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral',
-};
+// Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral"
+// (`CAPE_CORAL`); the tag always comes from the one derivation (MOR-5853:
+// forms included).
+const MEMORY = CAPE_CORAL;
+const TAG = memoryTagFixture(MEMORY);
 
 let components: ReturnType<typeof mount>[] = [];
 
@@ -75,7 +76,7 @@ describe('the Standard VFO block draws the memory tag (MOR-5759)', () => {
 
   it('shows only the number when the radio sent no name', () => {
     const root = mountFace(validateRadioViewModel({
-      ...topologyFixtures['1/single'], memoryTag: { ...TAG, name: null, text: 'MEM 25' },
+      ...topologyFixtures['1/single'], memoryTag: memoryTagFixture({ ...MEMORY, memoryChannelName: null }),
     }));
     expect(tags(root)[0].textContent?.trim()).toBe('MEM 25');
   });

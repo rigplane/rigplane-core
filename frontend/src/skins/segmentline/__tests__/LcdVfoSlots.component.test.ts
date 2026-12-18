@@ -4,6 +4,7 @@ import { installObservedAudioState, lcdStreamFixture } from './scope-stream-fixt
 import { projectPeerSplitDisplay } from '../../../semantic/radio-display-model';
 import type { RadioViewModel } from '../../../semantic/radio-view-model';
 import { topologyFixtures, withAudioOnlyScope } from '../../../semantic/fixtures/topologies';
+import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 import PeerSplitDisplay from '../PeerSplitDisplay.svelte';
 import DominantUnifiedDisplay from '../DominantUnifiedDisplay.svelte';
 import CenterstageDisplay from '../CenterstageDisplay.svelte';
@@ -89,7 +90,8 @@ afterEach(() => { restoreAudioState(); vi.unstubAllGlobals(); });
 // display projection into every face this layout can select. The same memory
 // snapshot everywhere: one tag, on MAIN, whatever receiver is active.
 describe('memory tag in every segmentline face (MOR-5759)', () => {
-  const TAG = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
+  // The tag comes from the one derivation (MOR-5853: short forms included).
+  const TAG = memoryTagFixture(CAPE_CORAL);
   const MAIN_BOX = [
     '[data-testid="lcd-peer-column"][data-receiver="MAIN"]',
     '[data-testid="lcd-dominant-main"]',

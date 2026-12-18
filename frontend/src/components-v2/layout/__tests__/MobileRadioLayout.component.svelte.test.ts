@@ -265,7 +265,7 @@ import MobileRadioLayout from '../MobileRadioLayout.svelte';
 import mobileLayoutSource from '../MobileRadioLayout.svelte?raw';
 import { hasTx, hasDualReceiver, hasSpectrum, getCapabilities, getScopeSource } from '$lib/stores/capabilities.svelte';
 import type { Capabilities } from '$lib/types/capabilities';
-import type { FieldStatus, ServerState } from '$lib/types/state';
+import type { FieldStatus, MemoryChannelTag, ServerState } from '$lib/types/state';
 import {
   FTX1_CAPABILITIES, FTX1_STATE_FULLY_UNOBSERVED,
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
@@ -290,6 +290,7 @@ import {
   getTxMicProcessing, reloadTxMicProcessingForTests, TX_MIC_PROCESSING_KEY,
 } from '$lib/stores/tx-mic-processing.svelte';
 import { toVfoProps, type VfoStateProps } from '$lib/runtime/props/panel-props';
+import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 import {
   getRadioHealth, getRadioLinkState, getRadioPowerOn, getRadioReady, getRigConnected,
 } from '$lib/stores/connection.svelte';
@@ -2452,9 +2453,10 @@ describe('MobileRadioLayout TX settings sheet carries the mic processing switch 
 });
 
 describe('mobile header memory tag (MOR-5759)', () => {
-  // Owner-observed FTX-1 state (2026-12-17): memory mode, channel 25 "Cape Coral".
-  const TAG = { channel: 25, name: 'Cape Coral', text: 'MEM 25 · Cape Coral' };
-  const vfo = (receiver: 'main' | 'sub', memoryTag: typeof TAG | null): VfoStateProps => ({
+  // The tag comes from the one derivation (MOR-5853: short forms included).
+  const TAG = memoryTagFixture(CAPE_CORAL);
+  const NO_NAME = memoryTagFixture({ ...CAPE_CORAL, memoryChannelName: null });
+  const vfo = (receiver: 'main' | 'sub', memoryTag: MemoryChannelTag | null): VfoStateProps => ({
     receiver, freq: 14074000, mode: 'USB', filter: 'FIL1', sValue: 3,
     isActive: receiver === 'main', badges: {}, memoryTag,
   });
@@ -2477,8 +2479,7 @@ describe('mobile header memory tag (MOR-5759)', () => {
   });
 
   it('shows only the number when the radio sent no name', () => {
-    vi.mocked(toVfoProps).mockImplementation((_state, receiver) =>
-      vfo(receiver, receiver === 'main' ? { ...TAG, name: null, text: 'MEM 25' } : null));
+    vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? NO_NAME : null));
     expect(mountMobile().querySelector('[data-memory-tag]')?.textContent?.trim()).toBe('MEM 25');
   });
 
