@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.7rc1] - 2026-12-18
+
 ### Added
 
 - New TX setting **TX input device**: the browser microphone a transmission captures can be chosen in the web client (for a digital-mode program such as JTDX or WSJT-X: the virtual audio cable it sends to). It is next to **Microphone processing** in the TX levels dialog, the phone's TX settings sheet and under TX AUDIO in the desktop Settings dialog; the choice is kept per browser and applies from the next transmission. When the saved device is not found, the transmission uses the system default microphone and a message says so; when the browser opens another microphone instead of the chosen device, the transmission does not start and a message says so. New strings `core.txMic.inputDevice.*`, `core.toast.txAudioInputDeviceMissing` and `core.toast.txAudioInputDeviceSubstituted` in en-US, ru-RU and ja-JP. (MOR-5701)
