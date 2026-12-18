@@ -362,3 +362,42 @@ describe('makeFilterHandlers', () => {
     expect(sendCommand).toHaveBeenCalledWith('set_filter', { filter: 2, receiver: 0 });
   });
 });
+
+// MOR-5718 — an external rigctld reports ONE receiver-level readout
+// (`vfoScheme: 'single'`, whatever `--model` resolved to) while its daemon
+// still answers the VFO and accepts the switch (`vfo` tag). The readout's
+// shape and the selection are gated independently: the slot command stays
+// admitted exactly as it was, and a daemon that refuses `V` (no tag) has no
+// A/B to address. The documents are the real server's, per configured model
+// (`tests/test_mor2901_rigctld_profileless_state.py` keeps them equal).
+import recognized from '$lib/transport/__tests__/fixtures/external-rigctld-recognized-model.json';
+import { getCapabilities } from '$lib/stores/capabilities.svelte';
+
+describe.each(['FT-991A', 'IC-7610'] as const)('A/B selection on a single readout (%s)', (model) => {
+  beforeEach(() => {
+    vi.mocked(sendCommand).mockClear();
+    vi.mocked(getRadioState).mockReturnValue(receiverState('MAIN'));
+  });
+
+  it('keeps set_vfo for a daemon that advertises VFO selection', () => {
+    const caps = structuredClone(recognized[model].capabilities) as any;
+    expect(caps.vfoScheme).toBe('single');
+    expect(caps.capabilities).toContain('vfo');
+    vi.mocked(getCapabilities).mockReturnValue(caps);
+
+    makeVfoHandlers().onVfoSelect('MAIN', 'B');
+
+    expect(sendCommand).toHaveBeenCalledTimes(1);
+    expect(sendCommand).toHaveBeenCalledWith('set_vfo', { vfo: 'B' });
+  });
+
+  it('sends no slot command to a daemon without VFO selection', () => {
+    const caps = structuredClone(recognized[model].capabilities) as any;
+    caps.capabilities = caps.capabilities.filter((tag: string) => tag !== 'vfo');
+    vi.mocked(getCapabilities).mockReturnValue(caps);
+
+    makeVfoHandlers().onVfoSelect('MAIN', 'B');
+
+    expect(sendCommand).not.toHaveBeenCalled();
+  });
+});
