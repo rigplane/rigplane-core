@@ -2471,10 +2471,19 @@ describe('mobile header memory tag (MOR-5759)', () => {
     (radio as unknown as { current: { active?: 'MAIN' | 'SUB' } | null }).current = null;
   });
 
-  it('shows the tag in the main VFO meta row in memory mode', () => {
+  /** What proves the label is the shared `MemoryTag`, not the face's own
+   *  text (MOR-5853): the unit names the form it chose and carries the full
+   *  text as its title. */
+  const drawnByTheUnit = (tag: Element | null, text: string) => {
+    expect(tag?.textContent?.trim()).toBe(text);
+    expect(tag?.getAttribute('data-memory-tag-form')).toBe('full');
+    expect(tag?.getAttribute('title')).toBe(text);
+  };
+
+  it('shows the tag in the main VFO meta row in memory mode, drawn by the shared unit', () => {
     vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? TAG : null));
     const tag = mountMobile().querySelector('[data-memory-tag]');
-    expect(tag?.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    drawnByTheUnit(tag, 'MEM 25 · Cape Coral');
     expect(tag?.closest('.m-vfo-meta')).not.toBeNull();
   });
 
@@ -2498,13 +2507,13 @@ describe('mobile header memory tag (MOR-5759)', () => {
     const inVfoMode = vi.mocked(toVfoProps).getMockImplementation()!;
     vi.mocked(toVfoProps).mockImplementation((_state, receiver) => vfo(receiver, receiver === 'main' ? TAG : null));
     const t = mountMobile();
-    expect(t.querySelector('.m-vfo-meta [data-memory-tag]')?.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    drawnByTheUnit(t.querySelector('.m-vfo-meta [data-memory-tag]'), 'MEM 25 · Cape Coral');
 
     // Same mounted layout, same radio state: the landscape frequency line
     // draws the same tag, once.
     rotate(true);
     expect(t.querySelector('.m-landscape')).not.toBeNull();
-    expect(t.querySelector('.m-ls-vfo [data-memory-tag]')?.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    drawnByTheUnit(t.querySelector('.m-ls-vfo [data-memory-tag]'), 'MEM 25 · Cape Coral');
     expect(t.querySelectorAll('[data-memory-tag]')).toHaveLength(1);
 
     // The radio returns to VFO mode: neither orientation draws a tag.

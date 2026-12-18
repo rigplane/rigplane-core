@@ -11,6 +11,7 @@
   // component the semantic scope surface uses on mobile — no second grammar.
   import ScopeFlatKey from '../../components/spectrum/ScopeFlatKey.svelte';
   import FrequencyDisplay from '../display/FrequencyDisplay.svelte';
+  import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
   import LinearSMeter from '../meters/LinearSMeter.svelte';
   // MOR-2816: the hoisted bar renders the card meter's own face — the same
   // frame contract the VFO surface's receiver instruments hand their meter.
@@ -619,10 +620,11 @@
     <div class="m-ls-vfo">
       <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}"></span>
       <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
-      <!-- MOR-5759: the same tag the portrait meta row draws — rotation
-           must not drop the memory channel the radio still tunes. -->
+      <!-- MOR-5759 / MOR-5853: the same tag the portrait meta row draws —
+           rotation must not drop the memory channel the radio still tunes —
+           drawn by the shared `MemoryTag`. -->
       {#if activeVfo.memoryTag}
-        <span class="m-vfo-memory" data-memory-tag title={activeVfo.memoryTag.text}>{activeVfo.memoryTag.text}</span>
+        <span class="m-vfo-memory"><MemoryTag tag={activeVfo.memoryTag} /></span>
       {/if}
     </div>
     <div class="m-ls-quick-modes">
@@ -775,7 +777,7 @@
         <span class="m-vfo-mode">{activeVfo.mode}</span>
         <span class="m-vfo-filter">{activeVfo.filter}</span>
         {#if activeVfo.memoryTag}
-          <span class="m-vfo-memory" data-memory-tag title={activeVfo.memoryTag.text}>{activeVfo.memoryTag.text}</span>
+          <span class="m-vfo-memory"><MemoryTag tag={activeVfo.memoryTag} /></span>
         {/if}
         {#if ritXit.ritActive}
           <span class="m-vfo-rit" title="RIT offset">
@@ -1343,13 +1345,6 @@
     flex-shrink: 0;
   }
 
-  /* MOR-5759: on the landscape frequency line the tag is the item that gives
-     way (never the digits) — `min-width: 0` lets it shrink into the shared
-     `.m-vfo-memory` ellipsis. */
-  .m-ls-vfo .m-vfo-memory {
-    min-width: 0;
-  }
-
   .m-ls-quick-modes {
     display: flex;
     gap: 2px;
@@ -1693,17 +1688,17 @@
     box-sizing: content-box;
   }
 
-  /* MOR-5759: the memory channel tag — the radio's own channel name keeps
-     its case (the row uppercases its chips), and a long name ends in an
-     ellipsis instead of widening the row. */
+  /* MOR-5853: the memory channel tag — the radio's own channel name keeps
+     its case (the row uppercases its chips), and in at most this share of
+     the screen. It is the row's item that gives way (`min-width: 0`, on the
+     landscape frequency line too): the shared `MemoryTag` inside draws the
+     longest of its forms that fits. */
   .m-vfo-memory {
     color: var(--v2-text-secondary, #aaa);
     font-size: 11px;
     text-transform: none;
     max-width: 38vw;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    min-width: 0;
   }
 
   /* RIT/XIT offset badge in sticky header meta row (#842). Only renders
