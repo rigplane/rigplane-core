@@ -556,7 +556,9 @@ export class SpectrumRenderer {
     const reseed = fresh && options.adaptiveLevels === true && this.levels?.snapped === true;
     for (let i = 0; i < n; i++) {
       if (fresh) {
-        const sample = Math.round(Math.min(data[offset + i], amplitudeMax) * 80 / amplitudeMax);
+        // Adaptive levels clamp to the declared scale (the tracker does the same); the fixed transfer keeps the bytes as they were.
+        const sample = options.adaptiveLevels || amplitudeMax !== 80
+          ? Math.round(Math.min(data[offset + i], amplitudeMax) * 80 / amplitudeMax) : data[offset + i];
         const previous = this.averaged[i];
         this.averaged[i] = this.avgEnabled && this.hasPrevious && !reseed ? previous + alpha * (sample - previous) : sample;
         this.previous[i] = sample;

@@ -242,6 +242,23 @@ for (const portrait of [false, true]) {
       expect(await radioRef(page)).toBe(5);
       expect(writes()).toEqual([]);
 
+      // AVG while AUTO stays on, the default operator workflow: the ripple band is smoothed with AVG and follows the sweeps without it.
+      const avgToggle = page.getByRole('dialog', { name: 'More scope controls' }).getByRole('button', { name: 'AVG', exact: true });
+      await more.click({ timeout: 10_000 });
+      await expect(avgToggle).toHaveAttribute('aria-pressed', 'true');
+      await page.keyboard.press('Escape');
+      const adaptiveAveraged = await readTrace(page, frames, 30);
+      await more.click({ timeout: 10_000 });
+      await avgToggle.click({ timeout: 10_000 });
+      await expect(avgToggle).toHaveAttribute('aria-pressed', 'false');
+      await page.keyboard.press('Escape');
+      const adaptiveRaw = await readTrace(page, frames, 30);
+      expect(floorStep(adaptiveAveraged)).toBeLessThan(floorStep(adaptiveRaw) * 0.75);
+      await more.click({ timeout: 10_000 });
+      await avgToggle.click({ timeout: 10_000 });
+      await expect(avgToggle).toHaveAttribute('aria-pressed', 'true');
+      await page.keyboard.press('Escape');
+
       await more.click({ timeout: 10_000 });
       await auto.click({ timeout: 10_000 });
       await expect(auto).toHaveAttribute('aria-pressed', 'false');

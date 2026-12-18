@@ -464,16 +464,50 @@ describe('adaptive 2D spectrum range', () => {
   });
 
   it('clamps samples above the declared scale before they enter the average', () => {
+    const quiet = new Uint8Array(50).fill(20);
+    const options = opts({ adaptiveLevels: true, sampleAmplitudeMax: 80 });
+    const after = (carrier: number) => {
+      const renderer = new SpectrumRenderer();
+      renderer.setPeakHoldEnabled(false);
+      renderer.render(createMockCtx().ctx, new Uint8Array(50).fill(20).fill(carrier, 24, 25), 50, 100, options, 1, 0);
+      const { ctx, log } = createMockCtx();
+      renderer.render(ctx, quiet, 50, 100, options, 2, 100);
+      return traceY(log, 50);
+    };
+    // A byte of 160 on a scale of 80 reads as full scale: an unclamped 160 would still average to about 129 after 100 ms.
+    expect(after(160)).toEqual(after(80));
+  });
+
+  it('keeps the bytes above the declared scale in the fixed transfer', () => {
     const renderer = new SpectrumRenderer();
     renderer.setPeakHoldEnabled(false);
-    const loud = new Uint8Array(50).fill(20).fill(160, 24, 25);
-    const quiet = new Uint8Array(50).fill(20);
-    const options = opts({ adaptiveLevels: false, sampleAmplitudeMax: 80 });
-    renderer.render(createMockCtx().ctx, loud, 50, 100, options, 1, 0);
+    renderer.setAvgEnabled(false);
+    const loud = new Uint8Array(50).fill(20).fill(100, 24, 25);
     const { ctx, log } = createMockCtx();
-    renderer.render(ctx, quiet, 50, 100, options, 2, 100);
-    // An unclamped 160 would still average to about 129 after 100 ms and keep the bin at full height.
-    expect(traceY(log, 50)[24]).toBeGreaterThan(0);
+    renderer.render(ctx, loud, 50, 100, opts({ adaptiveLevels: false, sampleAmplitudeMax: 80, refLevel: -30 }), 1, 0);
+    // The reference shift is applied to the byte as sent, as before the adaptive range existed.
+    expect(traceY(log, 50)[24]).toBeCloseTo(100 * (1 - spectrumDisplayAmplitude(100, -30)), 5);
+  });
+
+  it('restarts the held peak from the current sweep when the adaptive range snaps down', () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const renderer = new SpectrumRenderer();
+    const options = opts({ adaptiveLevels: true });
+    const sweep = (background: number, carrier: number) => new Uint8Array(50).fill(background).fill(carrier, 23, 26);
+    renderer.render(createMockCtx().ctx, sweep(60, 75), 50, 100, options, 1, 0);
+    now = 100;
+    const snapped = createMockCtx();
+    renderer.render(snapped.ctx, sweep(10, 40), 50, 100, options, 2, 100);
+    // Held peaks from before the snap would sit above the new white point everywhere; the overlay now follows the new sweep.
+    const overlay = snapped.log.lineTo.slice(-50).map(([, y]) => y);
+    expect(Math.max(...overlay)).toBeGreaterThanOrEqual(100 * (1 - ADAPTIVE_LEVELS.traceFloorHeight) - 1);
+    // An ordinary sweep that is not a snap keeps the held peak for the hold time.
+    now = 130;
+    const ordinary = createMockCtx();
+    renderer.render(ordinary.ctx, sweep(10, 10), 50, 100, options, 3, 130);
+    const held = ordinary.log.lineTo.slice(-50).map(([, y]) => y);
+    expect(Math.min(...held)).toBeLessThan(100 * (1 - ADAPTIVE_LEVELS.traceFloorHeight) - 20);
   });
 
   it('returns exactly to the fixed transfer with AUTO off and keeps AVG off raw', () => {

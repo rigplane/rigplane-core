@@ -550,12 +550,14 @@ const passbandHarness = vi.hoisted(() => ({
   getFilterWidthFromRightEdgePx: vi.fn<typeof import('../passband-geometry')['getFilterWidthFromRightEdgePx']>(() => 2_700),
 }));
 
+// The fake takes its signature from the production method, so a changed argument list fails to compile here.
+type SpectrumRenderArgs = Parameters<import('$lib/renderers/spectrum-renderer').SpectrumRenderer['render']>;
 const spectrumRendererHarness = vi.hoisted(() => ({
-  lastOptions: null as any,
+  lastOptions: null as unknown as SpectrumRenderArgs[4],
   constructed: 0,
   resolveColorRolesCalls: 0,
-  render: vi.fn((_ctx: unknown, _data: Uint8Array, _width: number, _height: number, options: any, _sweep?: number, _sentAtMs?: number) => {
-    spectrumRendererHarness.lastOptions = options;
+  render: vi.fn((...args: SpectrumRenderArgs) => {
+    spectrumRendererHarness.lastOptions = args[4];
   }),
   setAvgEnabled: vi.fn(),
   setPeakHoldEnabled: vi.fn(),
@@ -976,7 +978,7 @@ beforeEach(() => {
   resetSharedTuningAccumulatorForTests();
   passbandHarness.rawWidth = 2_700;
   passbandHarness.getFilterWidthFromRightEdgePx.mockImplementation(() => passbandHarness.rawWidth);
-  spectrumRendererHarness.lastOptions = null;
+  spectrumRendererHarness.lastOptions = null as unknown as SpectrumRenderArgs[4];
   vi.clearAllMocks();
 });
 
