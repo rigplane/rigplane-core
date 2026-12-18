@@ -517,8 +517,11 @@ def _count_or_na(value: int | float | None) -> str:
 
 
 # One reading of the station's TX output underruns: ``(stream instance,
-# events, audio ms)``.
-_TxOutputSample = tuple[int, int, float]
+# events, audio ms, live)``.
+_TxOutputReading = tuple[int, int, float, bool]
+
+# The readings of one poll, oldest first.
+_TxOutputReadings = tuple[_TxOutputReading, ...]
 
 
 @dataclass
@@ -527,70 +530,161 @@ class _TxOutputUnderruns:
 
     The underrun counters belong to the stream that carries TX, and that
     stream is not the transmission's to control: a TX-only session opens
-    it on the first push, the last RX listener leaving closes it before
-    the transmission ends, and the driver can replace it midway — each
-    new instance counting from zero. So the counters are read as often
-    as the handler runs (every frame, before an RX teardown, at the end),
-    each reading is placed against the instance it came from, and the
-    transmission's total is the sum of per-instance deltas. An instance
-    first seen after TX start opened inside the transmission and counts
-    from zero; one that was there at TX start counts from its reading
-    then. Nothing is subtracted across two instances, and a reading that
-    was taken is kept when the stream is gone by the final read.
+    it on the first push, another handler's last RX listener leaving
+    closes it before the transmission ends, and the driver can replace it
+    midway — each new instance counting from zero. So the counters are
+    read as often as the handler runs (every frame, before an RX
+    teardown, at the end), each reading is placed against the instance it
+    came from, and the transmission's total is the sum of per-instance
+    deltas. A reading is final when its stream was torn down (``live`` is
+    ``False``), and the driver keeps handing it out with the readings
+    that follow, so a teardown ordered against the reads still leaves the
+    stream's last underruns with the transmission.
+
+    An instance counts from its reading at TX start when it was there
+    then, and from zero when it appeared inside the transmission, so its
+    whole life is the transmission's. When the TX start read told nothing
+    (``None``), the first read that does is the baseline instead: what a
+    stream underran before it is not charged to a transmission that could
+    not see it. ``None`` when no TX-carrying stream ran inside the
+    transmission — a stream torn down before it began is not measured.
     """
 
-    # The instance being tracked, with its first and latest reading.
-    _instance: int | None = None
-    _first: tuple[int, float] | None = None
-    _last: tuple[int, float] | None = None
-    # The deltas of the instances replaced inside the transmission.
-    _events: int = 0
-    _audio_ms: float = 0.0
+    # Per instance: the reading it counts from, and its latest reading.
+    _first: dict[int, tuple[int, float]] = field(default_factory=dict)
+    _last: dict[int, tuple[int, float]] = field(default_factory=dict)
+    # The TX start read told nothing: the next read is the baseline.
+    _awaiting_start: bool = False
+    _measured: bool = False
 
-    def reset(self, start: _TxOutputSample | None) -> None:
-        """Begin a transmission with the reading taken at TX start.
+    def reset(self, start: _TxOutputReadings | None) -> None:
+        """Begin a transmission with the readings taken at TX start.
 
-        The stream that reading names counts from it. With no stream
-        then (``None``), every stream seen later opened inside the
-        transmission and counts from zero.
+        Each instance in them counts from its reading there. With no
+        stream then (empty), every stream seen later opened inside the
+        transmission and counts from zero. With ``None`` the read told
+        nothing, and the first read that does takes this place.
         """
-        self._instance = self._first = self._last = None
-        self._events = 0
-        self._audio_ms = 0.0
+        self._first = {}
+        self._last = {}
+        self._awaiting_start = start is None
+        self._measured = False
         if start is not None:
-            self._instance = start[0]
-            self._first = self._last = (start[1], start[2])
+            self._place(start, at_start=True)
 
-    def observe(self, sample: _TxOutputSample | None) -> None:
-        """Place one reading; ``None`` (no stream, or unreadable) keeps
-        the latest one."""
-        if sample is None:
+    def observe(self, readings: _TxOutputReadings | None) -> None:
+        """Place the readings of one poll; ``None`` (unreadable) keeps
+        the latest ones."""
+        if readings is None:
             return
-        if sample[0] != self._instance:
-            events, audio_ms = self._delta()
-            self._events += events
-            self._audio_ms += audio_ms
-            self._instance = sample[0]
-            self._first = (0, 0.0)
-        self._last = (sample[1], sample[2])
+        self._place(readings, at_start=self._awaiting_start)
+        self._awaiting_start = False
 
     def total(self) -> tuple[int, float] | None:
-        """The transmission's underruns ``(events, audio ms)``.
-
-        ``None`` when no TX-carrying stream was ever seen.
-        """
-        if self._last is None:
+        """The transmission's underruns ``(events, audio ms)``."""
+        if not self._measured:
             return None
-        events, audio_ms = self._delta()
-        return self._events + events, round(self._audio_ms + audio_ms, 3)
+        events = 0
+        audio_ms = 0.0
+        for instance, first in self._first.items():
+            last = self._last[instance]
+            events += max(0, last[0] - first[0])
+            audio_ms += max(0.0, last[1] - first[1])
+        return events, round(audio_ms, 3)
 
-    def _delta(self) -> tuple[int, float]:
-        if self._first is None or self._last is None:
-            return (0, 0.0)
-        return (
-            max(0, self._last[0] - self._first[0]),
-            max(0.0, self._last[1] - self._first[1]),
-        )
+    def _place(self, readings: _TxOutputReadings, *, at_start: bool) -> None:
+        for instance, events, audio_ms, live in readings:
+            if instance in self._first:
+                last = self._last[instance]
+                self._last[instance] = (
+                    max(last[0], events),
+                    max(last[1], audio_ms),
+                )
+            else:
+                self._first[instance] = (events, audio_ms) if at_start else (0, 0.0)
+                self._last[instance] = (events, audio_ms)
+            # A live stream, or one that opened inside the transmission,
+            # carried TX while it was measured.
+            if live or not at_start:
+                self._measured = True
+
+
+# Frames a late TX frame may trail the newest one and still fill its place
+# in the browser's sequence (MOR-5849). The WebRTC audio channel is
+# unordered (``channel_attach.DATA_CHANNELS``), so a frame can arrive
+# behind a newer one. A number the sequence skips waits for this many
+# newer frames before it counts as a gap; it is one second at the
+# browser's 20 ms frames.
+TX_SEQ_REORDER_WINDOW = 50
+
+
+@dataclass
+class _TxFrameSequence:
+    """Places the browser's 16-bit frame sequence inside one transmission
+    (MOR-5849).
+
+    The sequence wraps like the browser's counter. A frame at or behind
+    the highest number seen is a reorder or a repeat: it fills a number
+    the sequence skipped a moment ago, or it is behind one that was never
+    skipped or already given up. Either way it counts once as reordered
+    or duplicate, and never as a gap. A frame ahead moves the highest and
+    leaves the numbers it skipped outstanding: one filled within
+    :data:`TX_SEQ_REORDER_WINDOW` newer frames was only late, one the
+    window passed is a gap.
+
+    Numbering restarts only at a capture boundary, which is the
+    ``audio_start`` that begins a transmission (:meth:`reset`); nothing
+    in the numbers themselves is read as a restart.
+    """
+
+    highest: int | None = None
+    gaps: int = 0
+    reordered_or_duplicate: int = 0
+    _outstanding: set[int] = field(default_factory=set)
+
+    def reset(self) -> None:
+        """Begin at the capture boundary: the next frame is the first."""
+        self.highest = None
+        self.gaps = 0
+        self.reordered_or_duplicate = 0
+        self._outstanding = set()
+
+    def place(self, seq: int) -> None:
+        """Place one received frame's sequence number."""
+        highest = self.highest
+        if highest is None:
+            self.highest = seq
+            return
+        steps = (seq - highest) & 0xFFFF
+        if steps == 0 or steps > 0x8000:
+            self._outstanding.discard(seq)
+            self.reordered_or_duplicate += 1
+            return
+        skipped = steps - 1
+        self.highest = seq
+        if skipped:
+            # The newest of the skipped numbers wait; the rest are already
+            # past the window and count now.
+            waiting = min(skipped, TX_SEQ_REORDER_WINDOW)
+            for offset in range(waiting):
+                self._outstanding.add((seq - 1 - offset) & 0xFFFF)
+            self.gaps += skipped - waiting
+        if self._outstanding:
+            self._give_up(seq)
+
+    def finish(self) -> None:
+        """The transmission ended: no frame fills an outstanding number."""
+        self.gaps += len(self._outstanding)
+        self._outstanding = set()
+
+    def _give_up(self, highest: int) -> None:
+        spent = {
+            seq
+            for seq in self._outstanding
+            if (highest - seq) & 0xFFFF > TX_SEQ_REORDER_WINDOW
+        }
+        self.gaps += len(spent)
+        self._outstanding -= spent
 
 
 def _tx_codec_for_radio(radio: object) -> AudioCodec | None:
@@ -2367,12 +2461,9 @@ class AudioHandler:
         # kept for the transmission so a zero-frame stop can name it.
         self._tx_input_facts: TxInputFacts | None = None
         # MOR-5849: the browser's 16-bit frame sequence, read from the
-        # frame header. ``_tx_seq_highest`` is the highest sequence seen
-        # (``None`` before the first frame); a frame ahead of it skips
-        # the difference, one at or behind it is late or a repeat.
-        self._tx_seq_highest: int | None = None
-        self._tx_seq_gaps = 0
-        self._tx_seq_reordered_or_duplicate = 0
+        # frame header; reset at every TX start by
+        # ``_reset_tx_frame_accounting``.
+        self._tx_seq = _TxFrameSequence()
         # MOR-5849: the station's TX output underruns over the
         # transmission, read per TX-carrying stream instance; reset at
         # every TX start by ``_reset_tx_frame_accounting``.
@@ -3173,7 +3264,7 @@ class AudioHandler:
         # take the transmission's readings ahead of the final one: keep
         # the stream's latest underruns before the teardown (MOR-5849).
         if self._tx_active:
-            self._tx_output_underruns.observe(self._tx_output_sample())
+            self._tx_output_underruns.observe(self._tx_output_readings())
         self._rx_active = False
         queue, self._frame_queue = self._frame_queue, asyncio.Queue()
         await asyncio.shield(self._broadcaster.unsubscribe(queue))
@@ -3218,57 +3309,37 @@ class AudioHandler:
         self._tx_drop_streak = 0
         self._tx_drop_notified = False
         self._tx_input_facts = None
-        self._tx_seq_highest = None
-        self._tx_seq_gaps = 0
-        self._tx_seq_reordered_or_duplicate = 0
-        self._tx_output_underruns.reset(self._tx_output_sample())
+        self._tx_seq.reset()
+        self._tx_output_underruns.reset(self._tx_output_readings())
 
-    def _tx_output_sample(self) -> _TxOutputSample | None:
-        """One reading of the station's TX output underruns (MOR-5849):
-        ``(stream instance, events, audio ms)``.
+    def _tx_output_readings(self) -> _TxOutputReadings | None:
+        """Readings of the station's TX output underruns (MOR-5849),
+        oldest first: ``(stream instance, events, audio ms, live)`` each.
 
-        ``None`` when there is nothing to read: the radio reports no TX
-        output health (no output ring on its TX path, no TX stream open),
-        or the read itself failed. The reading is telemetry: a failure
-        is logged and reads as not measured, so it can never stop the
-        transmission's cleanup.
+        Empty when nothing carries TX: no stream is open and none was
+        torn down lately. ``None`` when the read told nothing: the radio
+        reports no TX output health, answered something else, or the read
+        failed. The reading is telemetry: a failure is logged and reads as
+        not measured, so it can never stop the transmission's cleanup.
         """
         try:
             health = getattr(self._radio, "tx_output_health", None)
         except Exception:
             logger.debug("audio: TX output health unreadable", exc_info=True)
             return None
-        if not isinstance(health, TxOutputHealth):
+        if not isinstance(health, tuple) or not all(
+            isinstance(item, TxOutputHealth) for item in health
+        ):
             return None
-        return (
-            health.instance,
-            health.health.callback_underrun_events,
-            health.health.callback_underrun_audio_ms,
+        return tuple(
+            (
+                item.instance,
+                item.health.callback_underrun_events,
+                item.health.callback_underrun_audio_ms,
+                item.live,
+            )
+            for item in health
         )
-
-    def _count_tx_seq(self, seq: int) -> None:
-        """Place one received frame's 16-bit sequence (MOR-5849).
-
-        Against the highest sequence seen so far, modulo the 16-bit wrap:
-        the next one is in order; a frame further ahead skips the
-        difference, and each skipped frame is one gap; a frame at or
-        behind the highest is late or a repeat. The highest only moves
-        forward, so a late frame cannot make the next one look like a gap.
-
-        The browser numbers from 0 at every capture start, and a capture
-        can restart inside one transmission: a 0 that does not follow
-        65535 begins a new numbering and is placed as a first frame.
-        """
-        highest = self._tx_seq_highest
-        if highest is None or (seq == 0 and highest != 0xFFFF):
-            self._tx_seq_highest = seq
-            return
-        ahead = (seq - highest - 1) & 0xFFFF
-        if ahead >= 0x8000:
-            self._tx_seq_reordered_or_duplicate += 1
-            return
-        self._tx_seq_gaps += ahead
-        self._tx_seq_highest = seq
 
     def _close_tx_frame_accounting(self) -> TxStreamFacts:
         """Close the counters of a transmission that just ended (MOR-4602).
@@ -3276,21 +3347,24 @@ class AudioHandler:
         Returns the transmission's facts for the stop log line and the
         support report (MOR-5849). The TX output underruns are read here,
         before the radio's TX stream is stopped; a stream that closed
-        earlier counts to its last reading. A transmission that ends
-        with zero frames received — the 44.1 kHz encoder class, where the
-        browser opens TX and never sends a frame (MOR-4594) — is surfaced
-        to the operator's session as one toast.
+        earlier counts to the last reading its driver kept of it. A
+        transmission that ends with zero frames received — the 44.1 kHz
+        encoder class, where the browser opens TX and never sends a frame
+        (MOR-4594) — is surfaced to the operator's session as one toast.
         """
         totals = (self._tx_frames_received, self._tx_frames_pushed)
         if self._tx_frames_received == 0:
             self._notify_tx_no_frames()
-        self._tx_output_underruns.observe(self._tx_output_sample())
+        self._tx_output_underruns.observe(self._tx_output_readings())
         underruns = self._tx_output_underruns.total()
+        # Numbers still outstanding at the end of the transmission are
+        # never filled.
+        self._tx_seq.finish()
         facts: TxStreamFacts = {
             "frames_received": totals[0],
             "frames_pushed": totals[1],
-            "seq_gaps": self._tx_seq_gaps,
-            "seq_reordered_or_duplicate": self._tx_seq_reordered_or_duplicate,
+            "seq_gaps": self._tx_seq.gaps,
+            "seq_reordered_or_duplicate": self._tx_seq.reordered_or_duplicate,
             "output_underruns": None if underruns is None else underruns[0],
             "output_underrun_audio_ms": None if underruns is None else underruns[1],
         }
@@ -3470,10 +3544,10 @@ class AudioHandler:
             )
             return
         # The frame's 16-bit sequence number, header bytes 2-3 (MOR-5849).
-        self._count_tx_seq(payload[2] | (payload[3] << 8))
+        self._tx_seq.place(payload[2] | (payload[3] << 8))
         # The station's underruns are read as often as the handler runs,
         # so the reading outlives the stream (MOR-5849).
-        self._tx_output_underruns.observe(self._tx_output_sample())
+        self._tx_output_underruns.observe(self._tx_output_readings())
         browser_codec = payload[1]
         audio_data = payload[AUDIO_HEADER_SIZE:]
         tx_currency = None

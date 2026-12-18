@@ -47,17 +47,27 @@ from _order_sensitive_radios import LanLikeRadio
 from test_managed_tx_authority import authority
 from test_web_controller import request
 
-from rigplane.audio.backend import TxOutputHealth, TxStreamHealth
+from rigplane.audio.backend import (
+    AudioDeviceId,
+    AudioDeviceInfo,
+    FakeAudioBackend,
+    FakeTxStream,
+    TxOutputHealth,
+    TxStreamHealth,
+)
+from rigplane.audio.bus import AudioBus
 from rigplane.audio.session import AudioSession
-from rigplane.audio.usb_driver import UsbAudioDriver
+from rigplane.audio.usb_driver import TX_HEALTH_RETIRED, UsbAudioDriver
 from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core._bounded_queue import BoundedQueue
+from rigplane.core.types import AudioCodec
 from rigplane.runtime.controller_authority import (
     ControllerAuthority,
     ControllerTicket,
 )
 from rigplane.web import server as server_module
+from rigplane.web.channel_attach import data_channel_spec
 from rigplane.web.handlers import AudioHandler
 from rigplane.web.handlers.audio import (
     TX_DROP_NOTIFY_AFTER,
@@ -900,36 +910,48 @@ async def test_healthy_transmission_logs_frame_count_without_toast(
 # ---- MOR-5849: the stop line and the report count gaps and underruns ------
 
 
+def _underruns(events: int, audio_ms: float) -> TxStreamHealth:
+    return TxStreamHealth(
+        callback_underrun_events=events, callback_underrun_audio_ms=audio_ms
+    )
+
+
 class _UnderrunRadio(_SessionLanRadio):
     """Session radio whose TX output reports health the test can move, as
     the USB audio driver's stream does while it runs.
 
     ``set_health`` moves the counters of the stream that is open;
-    ``replace_stream`` is the driver opening another stream in its place
-    (a new instance, counting from zero); ``close_stream`` is the stream
-    closing before the transmission ends.
+    ``replace_stream`` is the driver tearing that stream down and opening
+    another in its place: the last reading is kept and a new instance
+    counts from zero, as ``UsbAudioDriver.tx_write_health`` reports.
+    ``close_stream`` is the stream vanishing and nothing kept of it.
     """
 
     def __init__(self, events: int = 0, audio_ms: float = 0.0) -> None:
         super().__init__()
         self._instance = 0
-        self.tx_output_health: TxOutputHealth | None = None
+        self._retired: tuple[TxOutputHealth, ...] = ()
+        self._live: TxOutputHealth | None = None
         self.set_health(events, audio_ms)
 
+    def read_health(self) -> tuple[TxOutputHealth, ...]:
+        return self._retired + (() if self._live is None else (self._live,))
+
+    @property
+    def tx_output_health(self) -> tuple[TxOutputHealth, ...]:
+        return self.read_health()
+
     def set_health(self, events: int, audio_ms: float) -> None:
-        self.tx_output_health = TxOutputHealth(
-            self._instance,
-            TxStreamHealth(
-                callback_underrun_events=events, callback_underrun_audio_ms=audio_ms
-            ),
-        )
+        self._live = TxOutputHealth(self._instance, _underruns(events, audio_ms), True)
 
     def replace_stream(self, events: int = 0, audio_ms: float = 0.0) -> None:
+        if self._live is not None:
+            self._retired = (self._live._replace(live=False),)
         self._instance += 1
         self.set_health(events, audio_ms)
 
     def close_stream(self) -> None:
-        self.tx_output_health = None
+        self._live = None
 
 
 async def test_stop_line_and_report_count_sequence_gaps_and_repeats(
@@ -938,7 +960,8 @@ async def test_stop_line_and_report_count_sequence_gaps_and_repeats(
     """Frames the handler never sees and frames that arrive late or twice
     are counted per transmission and named on the stop line. The sequence
     wraps at 16 bits like the browser's counter: 65534 and 65535 in order,
-    2 skips 0 and 1, 2 again is a repeat, 1 is late, 3 in order."""
+    2 skips 0 and 1, 2 again is a repeat, 1 arrives behind 2 and fills its
+    place, 0 never comes, 3 in order."""
     radio = _SessionLanRadio()
     broadcaster = AudioBroadcaster(None)
     handler, _ws = _make_handler(
@@ -954,12 +977,13 @@ async def test_stop_line_and_report_count_sequence_gaps_and_repeats(
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await _stop_tx(handler)
 
-    assert _stop_lines(caplog) == [_stop_line(6, 6, gaps=2, late=2)]
+    assert radio.pushed == [b"pcm"] * 6, "a late frame is pushed like any other"
+    assert _stop_lines(caplog) == [_stop_line(6, 6, gaps=1, late=2)]
     facts = broadcaster.last_tx_stream()
     assert facts == {
         "frames_received": 6,
         "frames_pushed": 6,
-        "seq_gaps": 2,
+        "seq_gaps": 1,
         "seq_reordered_or_duplicate": 2,
         "output_underruns": None,
         "output_underrun_audio_ms": None,
@@ -1018,25 +1042,51 @@ async def test_stop_line_and_report_count_tx_output_underruns(
     assert _audio_report(tmp_path, facts)["last_tx_stream"] == facts
 
 
-async def test_wrapped_and_restarted_sequences_are_not_gaps(
+async def test_reordered_frames_are_not_gaps_and_a_delayed_zero_is_no_restart(
     local_channels, caplog
 ) -> None:
-    """The counter wraps like the browser's: 65535 then 0 is in order.
-    The browser numbers from 0 at every capture start, so a 0 that does
-    not follow 65535 is a restarted capture inside the transmission, not
-    some 65000 missing frames and then 1500 repeats."""
+    """The audio data channel is unordered (``channel_attach.DATA_CHANNELS``).
+    Frames 10, 12, 11, 13 all arrive and all are pushed: 11 was late, not
+    lost. A number the sequence skips counts as a gap only once
+    ``TX_SEQ_REORDER_WINDOW`` newer frames came without it: 15, skipped
+    by 16, is still outstanding after 50 newer frames (through 65) and is
+    a gap after 51 (through 66); arriving later still, it is a late frame.
+
+    The counter wraps like the browser's, and a 0 that arrives behind 1
+    after 65535 is a late frame too, not a capture restart: numbering
+    restarts only at the ``audio_start`` that begins a transmission, which
+    is where the second transmission's counters start over."""
+    assert data_channel_spec("audio").ordered is False
     radio = _SessionLanRadio()
     handler, _ws = _make_handler(
         radio, opus_to_pcm=_healthy_decoder, channels=local_channels
     )
     await _start_tx(handler)
-    for seq in (65535, 0, 1, 0, 2, 2):
+    for seq in (10, 12, 11, 13):
         await handler._handle_tx_audio(_tx_seq_frame(seq, b"pcm"))
+    assert handler._tx_seq.gaps == 0
+    assert handler._tx_seq.reordered_or_duplicate == 1
+    # 14, then 16 skips 15: still outstanding after 50 newer frames.
+    for seq in (14, 16, *range(17, 66)):
+        await handler._handle_tx_audio(_tx_seq_frame(seq, b"pcm"))
+    assert handler._tx_seq.gaps == 0
+    await handler._handle_tx_audio(_tx_seq_frame(66, b"pcm"))
+    assert handler._tx_seq.gaps == 1, "the 51st newer frame gives 15 up"
+    await handler._handle_tx_audio(_tx_seq_frame(15, b"pcm"))  # too late
 
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await _stop_tx(handler)
+        await _start_tx(handler)  # the capture boundary
+        for seq in (65535, 1, 0, 2):
+            await handler._handle_tx_audio(_tx_seq_frame(seq, b"pcm"))
+        await _stop_tx(handler)
 
-    assert _stop_lines(caplog) == [_stop_line(6, 6, gaps=1, late=1)]
+    # 10, 12, 11, 13, 14, 16, 17..65, 66, 15 = 57 frames.
+    assert radio.pushed == [b"pcm"] * 61, "every frame that arrived was pushed"
+    assert _stop_lines(caplog) == [
+        _stop_line(57, 57, gaps=1, late=2),
+        _stop_line(4, 4, gaps=0, late=1),
+    ]
 
 
 class _ClosableGate:
@@ -1086,7 +1136,7 @@ class _LateStreamRadio(_UnderrunRadio):
 
     async def push_tx(self, audio_data: bytes) -> None:
         await super().push_tx(audio_data)
-        if self.tx_output_health is None:
+        if self._live is None:
             self.set_health(3, 40.0)
 
 
@@ -1117,7 +1167,7 @@ async def test_underruns_of_a_stream_opened_on_the_first_push_are_counted(
         radio, opus_to_pcm=_healthy_decoder, channels=local_channels
     )
     await _start_tx(handler)
-    assert radio.tx_output_health is None
+    assert radio.tx_output_health == ()
     await handler._handle_tx_audio(_tx_seq_frame(0, b"pcm"))
     assert radio.pushed, "the push opened the stream"
 
@@ -1150,7 +1200,7 @@ async def test_underruns_keep_their_last_reading_when_the_stream_closes_first(
         await handler._stop_rx()
         await _stop_tx(handler)
 
-    assert radio.tx_output_health is None
+    assert radio.tx_output_health == ()
     assert _stop_lines(caplog) == [_stop_line(1, 1, underruns="3", underrun_ms="60.0")]
     assert broadcaster.recorded[0]["output_underruns"] == 3
 
@@ -1178,13 +1228,189 @@ async def test_replaced_stream_is_never_subtracted_across_its_counter_reset(
     assert _stop_lines(caplog) == [_stop_line(2, 2, underruns="4", underrun_ms="80.0")]
 
 
+_TX_DEVICE = AudioDeviceInfo(
+    id=AudioDeviceId(0),
+    name="USB Audio CODEC",
+    input_channels=2,
+    output_channels=2,
+    default_samplerate=48_000,
+    is_default_input=True,
+    is_default_output=True,
+)
+
+_RX_DEVICE = AudioDeviceInfo(
+    id=AudioDeviceId(1),
+    name="BlackHole 2ch",
+    input_channels=2,
+    output_channels=2,
+)
+
+
+class _ReportingTxStream(FakeTxStream):
+    """FakeTxStream whose output ring reports the underruns the test moves."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.output = TxStreamHealth()
+
+    @property
+    def write_health(self) -> TxStreamHealth:
+        return self.output
+
+
+class _ReportingTxBackend(FakeAudioBackend):
+    """FakeAudioBackend whose TX streams report underruns."""
+
+    def open_tx(self, device: AudioDeviceId, **kwargs: Any) -> FakeTxStream:
+        if not any(d.id == device for d in self._devices):
+            raise ValueError(f"Unknown device id {device}")
+        stream = _ReportingTxStream()
+        self.tx_streams.append(stream)
+        return stream
+
+
+def _usb_driver() -> UsbAudioDriver:
+    return UsbAudioDriver(
+        rx_device=_RX_DEVICE.name,
+        tx_device=_TX_DEVICE.name,
+        backend=_ReportingTxBackend(devices=[_TX_DEVICE, _RX_DEVICE]),
+    )
+
+
+class _DriverRadio:
+    """Radio whose RX and TX legs are a real ``UsbAudioDriver`` on the
+    fake backend, wired as the USB backends wire theirs: the session is
+    radio-owned (MOR-579), the driver is ``_audio_driver`` and
+    ``tx_output_health`` is its ``tx_write_health``."""
+
+    capabilities = {"audio", "tx"}
+    backend_id = "rigplane"
+    has_usb_audio = True
+    audio_sample_rate = 48000
+    audio_tx_codec = AudioCodec.PCM_1CH_16BIT
+    audio_setup_order = "rx_first"
+
+    def __init__(self) -> None:
+        self.pushed: list[bytes] = []
+        self.audio_bus = AudioBus(self)
+        self._audio_session: AudioSession | None = None
+        self._audio_driver = _usb_driver()
+
+    @property
+    def audio_session(self) -> AudioSession:
+        if self._audio_session is None:
+            self._audio_session = AudioSession(self)
+        return self._audio_session
+
+    @property
+    def tx_output_health(self) -> tuple[TxOutputHealth, ...]:
+        return self._audio_driver.tx_write_health
+
+    async def start_rx(self, callback: Any) -> None:
+        await self._audio_driver.start_rx(callback)
+
+    async def stop_rx(self) -> None:
+        await self._audio_driver.stop_rx()
+
+    async def start_tx(self) -> None:
+        await self._audio_driver.start_tx()
+
+    async def push_tx(self, audio_data: bytes) -> None:
+        await self._audio_driver._push_tx_pcm(audio_data)
+        self.pushed.append(audio_data)
+
+    async def stop_tx(self) -> None:
+        await self._audio_driver.stop_tx()
+
+
+async def test_underruns_survive_another_handlers_rx_teardown(
+    local_channels, caplog
+) -> None:
+    """A second handler drops the last RX subscription after the last TX
+    frame of a transmission. The session tears the transmission's stream
+    down and opens another in its place. The old stream's underruns came
+    after its last frame, so no read of the transmitting handler saw them
+    live; they are still the transmission's: the driver keeps a stream's
+    last reading at its teardown and hands it out with the readings that
+    follow."""
+    radio = _DriverRadio()
+    broadcaster = AudioBroadcaster(radio)  # type: ignore[arg-type]
+    listener, _ws_listener = _make_handler(
+        radio,  # type: ignore[arg-type]
+        opus_to_pcm=_healthy_decoder,
+        channels=local_channels,
+        broadcaster=broadcaster,
+    )
+    transmitter, _ws_transmitter = _make_handler(
+        radio,  # type: ignore[arg-type]
+        opus_to_pcm=_healthy_decoder,
+        channels=local_channels,
+        broadcaster=broadcaster,
+    )
+    await listener._start_rx()
+    await _start_tx(transmitter)
+    await transmitter._handle_tx_audio(_tx_seq_frame(0, b"pcm"))
+    stream = radio._audio_driver._tx_stream
+    assert stream is not None and radio.pushed == [b"pcm"]
+    assert isinstance(stream, _ReportingTxStream)
+    stream.output = _underruns(3, 60.0)  # after the last frame
+
+    await listener._stop_rx()  # the last RX listener leaves
+
+    assert radio._audio_driver._tx_stream is not stream, (
+        "the session opened another stream in its place"
+    )
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _stop_tx(transmitter)
+
+    assert _stop_lines(caplog) == [_stop_line(1, 1, underruns="3", underrun_ms="60.0")]
+    assert broadcaster.last_tx_stream()["output_underruns"] == 3
+
+
 class _UnreadableHealthRadio(_SessionLanRadio):
     """Radio whose TX output health read fails, as a stream going away
     under the reader can."""
 
     @property
-    def tx_output_health(self) -> TxOutputHealth | None:
+    def tx_output_health(self) -> tuple[TxOutputHealth, ...]:
         raise OSError("device not connected")
+
+
+class _OnceUnreadableRadio(_UnderrunRadio):
+    """Radio whose TX output health read fails a set number of times, as a
+    stream going away under the reader can, then answers again."""
+
+    def __init__(self, events: int, audio_ms: float, failures: int) -> None:
+        super().__init__(events, audio_ms)
+        self.failures = failures
+
+    def read_health(self) -> tuple[TxOutputHealth, ...]:
+        if self.failures:
+            self.failures -= 1
+            raise OSError("device not connected")
+        return super().read_health()
+
+
+async def test_unreadable_baseline_charges_no_underruns_of_before(
+    local_channels, caplog
+) -> None:
+    """The stream was open before the transmission with 50 underruns of
+    its own, and the read at TX start fails once. The healthy reads that
+    follow charge none of them to a transmission that underran nothing: an
+    unreadable baseline counts from the first reading it could take, where
+    an absent stream at TX start counts what it sees later from zero."""
+    radio = _OnceUnreadableRadio(events=50, audio_ms=1000.0, failures=1)
+    handler, _ws = _make_handler(
+        radio, opus_to_pcm=_healthy_decoder, channels=local_channels
+    )
+    await _start_tx(handler)  # the baseline read fails
+    assert radio.failures == 0
+    await handler._handle_tx_audio(_tx_seq_frame(0, b"pcm"))
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _stop_tx(handler)
+
+    assert _stop_lines(caplog) == [_stop_line(1, 1, underruns="0", underrun_ms="0.0")]
 
 
 async def test_unreadable_tx_output_health_never_holds_tx(
@@ -1214,33 +1440,56 @@ async def test_unreadable_tx_output_health_never_holds_tx(
     )
 
 
-def test_usb_driver_reports_the_tx_carrying_stream_health() -> None:
-    """The driver reads the health off the stream that carries TX: the
-    TX stream, or the single duplex stream where the codec is opened
-    duplex; nothing while neither exists."""
-    driver = object.__new__(UsbAudioDriver)
-    driver._tx_stream = None
-    driver._duplex_stream = None
-    assert driver.tx_write_health is None
-    health = TxStreamHealth(callback_underrun_events=1, callback_underrun_audio_ms=20.0)
-    driver._tx_stream = SimpleNamespace(write_health=health)
-    assert driver.tx_write_health == TxOutputHealth(1, health)
-    duplex = TxStreamHealth(callback_underrun_events=4, callback_underrun_audio_ms=80.0)
-    driver._duplex_stream = SimpleNamespace(write_health=duplex)
-    assert driver.tx_write_health == TxOutputHealth(2, duplex)
-    # A stream opened in place of the old one is another instance, so a
-    # caller never subtracts the new counters from the old stream's baseline.
-    driver._duplex_stream = SimpleNamespace(write_health=TxStreamHealth())
-    assert driver.tx_write_health == TxOutputHealth(3, TxStreamHealth())
+async def test_usb_driver_keeps_the_last_reading_of_a_torn_down_tx_stream() -> None:
+    """The driver reads the health off the stream that carries TX — here
+    its own TX stream (the duplex stream where the codec is opened
+    duplex) — and nothing is reported before any exists. A stream it tears
+    down leaves its last reading with the driver, handed out before the
+    readings that follow: alone while no stream is open, then in front of
+    the next stream's. The last ``TX_HEALTH_RETIRED`` readings are kept,
+    oldest first, each under its own instance number."""
+    driver = _usb_driver()
+    assert driver.tx_write_health == ()
+
+    await driver.start_tx()
+    first = driver._tx_stream
+    assert isinstance(first, _ReportingTxStream)
+    first.output = _underruns(1, 20.0)
+    assert driver.tx_write_health == (TxOutputHealth(1, _underruns(1, 20.0), True),)
+    await driver.stop_tx()
+
+    retired = TxOutputHealth(1, _underruns(1, 20.0), False)
+    assert driver.tx_write_health == (retired,), "no stream is open"
+    await driver.start_tx()
+    assert driver.tx_write_health == (
+        retired,
+        TxOutputHealth(2, TxStreamHealth(), True),
+    )
+
+    for _ in range(TX_HEALTH_RETIRED + 1):
+        await driver.stop_tx()
+        await driver.start_tx()
+    readings = driver.tx_write_health
+    assert len(readings) == TX_HEALTH_RETIRED + 1
+    assert readings[-1].live is True
+    assert [reading.live for reading in readings[:-1]] == [False] * TX_HEALTH_RETIRED
+    newest = readings[-1].instance
+    assert [reading.instance for reading in readings] == list(
+        range(newest - TX_HEALTH_RETIRED, newest + 1)
+    )
 
 
 def test_both_usb_audio_backends_forward_the_tx_output_health() -> None:
     """The handler reads ``tx_output_health`` off the radio it pushes to.
     Both backends that own a USB audio driver answer with that driver's
-    TX-carrying stream, and with ``None`` for a driver that offers none
-    (a test double, a LAN transport)."""
-    health = TxOutputHealth(
-        1, TxStreamHealth(callback_underrun_events=2, callback_underrun_audio_ms=40.0)
+    TX-carrying stream readings, and with ``None`` for a driver that
+    offers none (a test double, a LAN transport)."""
+    health = (
+        TxOutputHealth(
+            1,
+            TxStreamHealth(callback_underrun_events=2, callback_underrun_audio_ms=40.0),
+            True,
+        ),
     )
     icom = object.__new__(_IcomSerialRadioBase)
     icom._serial_audio_driver = SimpleNamespace(tx_write_health=health)

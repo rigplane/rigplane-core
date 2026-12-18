@@ -290,10 +290,16 @@ class TxOutputHealth(NamedTuple):
     to: it changes whenever the driver opens or replaces the stream that
     carries TX. A caller measuring one transmission keeps a baseline per
     instance and never subtracts across two.
+
+    ``live`` is ``True`` for a reading taken off the open stream. ``False``
+    is the last reading of a stream the driver tore down: its counters
+    stopped there, and no reading of the stream that replaced it reaches
+    them.
     """
 
     instance: int
     health: TxStreamHealth
+    live: bool
 
 
 @dataclass(frozen=True, slots=True)

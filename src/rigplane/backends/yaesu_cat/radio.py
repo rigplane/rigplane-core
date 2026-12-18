@@ -1116,15 +1116,16 @@ class YaesuCatRadio:
         return getattr(self._audio_driver, "usb_audio_contract", None)
 
     @property
-    def tx_output_health(self) -> TxOutputHealth | None:
-        """Write health of the station's TX output stream (MOR-5849).
+    def tx_output_health(self) -> tuple[TxOutputHealth, ...] | None:
+        """Readings of the station's TX-carrying streams, oldest first
+        (MOR-5849).
 
         Delegates to the USB audio driver via ``getattr``, like
-        :attr:`usb_audio_contract`; ``None`` when the driver offers no
-        TX-carrying stream.
+        :attr:`usb_audio_contract`; ``None`` when the radio has no driver
+        that reports them.
         """
         return cast(
-            "TxOutputHealth | None",
+            "tuple[TxOutputHealth, ...] | None",
             getattr(self._audio_driver, "tx_write_health", None),
         )
 
