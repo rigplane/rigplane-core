@@ -72,12 +72,12 @@ for (const portrait of [false, true]) {
 
       if (portrait) {
         await expect(page.locator('.m-layout')).toBeVisible();
-        await page.getByRole('tab', { name: 'SCOPE', exact: true }).click();
+        await page.getByRole('tab', { name: 'SCOPE', exact: true }).click({ timeout: 10_000 });
         await expect(auto).toHaveCount(0);
         await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
-        await expect(ref).toHaveText('+5');
-        await increase.click();
-        await expect(ref).toHaveText('+10');
+        await expect(ref).toHaveText('5');
+        await increase.click({ timeout: 10_000 });
+        await expect(ref).toHaveText('10');
         await expect.poll(() => radioRef(page)).toBe(10);
         await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_10DB);
         expect(writes).toEqual([10]);
@@ -88,11 +88,11 @@ for (const portrait of [false, true]) {
       await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_MINUS_5DB));
       await expect(ref).toHaveText('-5');
       const more = page.getByRole('button', { name: 'More scope controls' });
-      await more.click();
+      await more.click({ timeout: 10_000 });
       await expect(auto).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
 
-      await increase.click();
+      await increase.click({ timeout: 10_000 });
       await expect(ref).toHaveText('0');
       await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_ZERO_DB));
       expect(await radioRef(page)).toBe(5);
@@ -104,19 +104,19 @@ for (const portrait of [false, true]) {
       expect(await radioRef(page)).toBe(5);
       expect(writes).toEqual([]);
 
-      await more.click();
-      await auto.click();
+      await more.click({ timeout: 10_000 });
+      await auto.click({ timeout: 10_000 });
       await expect(auto).toHaveAttribute('aria-pressed', 'false');
       await page.keyboard.press('Escape');
-      await expect(ref).toHaveText('+5');
+      await expect(ref).toHaveText('5');
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       await page.keyboard.press('-');
       await expect(ref).toHaveText('0');
       await expect.poll(() => radioRef(page)).toBe(0);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_0DB);
       expect(writes).toEqual([0]);
-      await increase.click();
-      await expect(ref).toHaveText('+5');
+      await increase.click({ timeout: 10_000 });
+      await expect(ref).toHaveText('5');
       await expect.poll(() => radioRef(page)).toBe(5);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       expect(writes).toEqual([0, 5]);

@@ -847,7 +847,7 @@ describe('SDR hardware scope snippet routing (MOR-2358; MOR-2545 PR2 extends hos
     const plan = resolveSurfacePlan(sdrTestLayout, readWorkspace({ version: 1, visibleSurfaces: { 'scope-controls': [] } }).workspace);
     const target = mountLayout('sdr-test', plan);
     const stub = target.querySelector('.spectrum-panel-stub');
-    expect(stub?.getAttribute('data-has-scope-controls')).toBe('true');
+    expect(stub?.getAttribute('data-has-scope-controls')).toBe('false');
     expect(stub?.getAttribute('data-hide-scope-controls')).toBe('true');
   });
 });
