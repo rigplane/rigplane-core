@@ -20,7 +20,7 @@ from rigplane.audio._codecs import decode_ulaw_to_pcm16
 from rigplane.audio.backend import (
     AudioBusyFacts,
     AudioLibraryMissingError,
-    TxStreamHealth,
+    TxOutputHealth,
 )
 from rigplane.audio._transcoder import PcmOpusTranscoder, create_pcm_opus_transcoder
 from ...audio import route as audio_route
@@ -514,6 +514,83 @@ class BrowserTxAudioFacts:
 def _count_or_na(value: int | float | None) -> str:
     """A count for the TX stop line, or ``n/a`` when it was not measured."""
     return "n/a" if value is None else str(value)
+
+
+# One reading of the station's TX output underruns: ``(stream instance,
+# events, audio ms)``.
+_TxOutputSample = tuple[int, int, float]
+
+
+@dataclass
+class _TxOutputUnderruns:
+    """The station's TX output underruns over one transmission (MOR-5849).
+
+    The underrun counters belong to the stream that carries TX, and that
+    stream is not the transmission's to control: a TX-only session opens
+    it on the first push, the last RX listener leaving closes it before
+    the transmission ends, and the driver can replace it midway — each
+    new instance counting from zero. So the counters are read as often
+    as the handler runs (every frame, before an RX teardown, at the end),
+    each reading is placed against the instance it came from, and the
+    transmission's total is the sum of per-instance deltas. An instance
+    first seen after TX start opened inside the transmission and counts
+    from zero; one that was there at TX start counts from its reading
+    then. Nothing is subtracted across two instances, and a reading that
+    was taken is kept when the stream is gone by the final read.
+    """
+
+    # The instance being tracked, with its first and latest reading.
+    _instance: int | None = None
+    _first: tuple[int, float] | None = None
+    _last: tuple[int, float] | None = None
+    # The deltas of the instances replaced inside the transmission.
+    _events: int = 0
+    _audio_ms: float = 0.0
+
+    def reset(self, start: _TxOutputSample | None) -> None:
+        """Begin a transmission with the reading taken at TX start.
+
+        The stream that reading names counts from it. With no stream
+        then (``None``), every stream seen later opened inside the
+        transmission and counts from zero.
+        """
+        self._instance = self._first = self._last = None
+        self._events = 0
+        self._audio_ms = 0.0
+        if start is not None:
+            self._instance = start[0]
+            self._first = self._last = (start[1], start[2])
+
+    def observe(self, sample: _TxOutputSample | None) -> None:
+        """Place one reading; ``None`` (no stream, or unreadable) keeps
+        the latest one."""
+        if sample is None:
+            return
+        if sample[0] != self._instance:
+            events, audio_ms = self._delta()
+            self._events += events
+            self._audio_ms += audio_ms
+            self._instance = sample[0]
+            self._first = (0, 0.0)
+        self._last = (sample[1], sample[2])
+
+    def total(self) -> tuple[int, float] | None:
+        """The transmission's underruns ``(events, audio ms)``.
+
+        ``None`` when no TX-carrying stream was ever seen.
+        """
+        if self._last is None:
+            return None
+        events, audio_ms = self._delta()
+        return self._events + events, round(self._audio_ms + audio_ms, 3)
+
+    def _delta(self) -> tuple[int, float]:
+        if self._first is None or self._last is None:
+            return (0, 0.0)
+        return (
+            max(0, self._last[0] - self._first[0]),
+            max(0.0, self._last[1] - self._first[1]),
+        )
 
 
 def _tx_codec_for_radio(radio: object) -> AudioCodec | None:
@@ -2296,11 +2373,10 @@ class AudioHandler:
         self._tx_seq_highest: int | None = None
         self._tx_seq_gaps = 0
         self._tx_seq_reordered_or_duplicate = 0
-        # TX output underruns of the station's audio driver as they stood
-        # when the transmission started: the driver counts per stream, and
-        # a duplex stream outlives the transmission. ``None`` when the
-        # radio reports no TX output health.
-        self._tx_output_underrun_base: tuple[int, float] | None = None
+        # MOR-5849: the station's TX output underruns over the
+        # transmission, read per TX-carrying stream instance; reset at
+        # every TX start by ``_reset_tx_frame_accounting``.
+        self._tx_output_underruns = _TxOutputUnderruns()
         self._tx_stop_lock = asyncio.Lock()
         self._seq: int = 0
         self._last_logged_capture_category: str | None = None
@@ -2625,8 +2701,17 @@ class AudioHandler:
             facts, self._tx_facts = self._tx_facts, None
             # Frames stop being counted the moment ``_tx_active`` drops;
             # close the transmission's accounting whatever happens to the
-            # radio stop below (MOR-4602).
-            tx_stream_facts = self._close_tx_frame_accounting() if was_active else None
+            # radio stop below (MOR-4602). The accounting is telemetry:
+            # a failure in it is logged and the release below runs anyway,
+            # so a diagnostics read can never keep TX held (MOR-5849).
+            tx_stream_facts = None
+            if was_active:
+                try:
+                    tx_stream_facts = self._close_tx_frame_accounting()
+                except Exception:
+                    logger.warning(
+                        "audio: TX accounting failed during %s", reason, exc_info=True
+                    )
 
             try:
                 lease = self._tx_lease
@@ -3084,6 +3169,11 @@ class AudioHandler:
         """
         if not self._rx_active or not self._broadcaster:
             return
+        # The last RX listener taking the duplex stream with it must not
+        # take the transmission's readings ahead of the final one: keep
+        # the stream's latest underruns before the teardown (MOR-5849).
+        if self._tx_active:
+            self._tx_output_underruns.observe(self._tx_output_sample())
         self._rx_active = False
         queue, self._frame_queue = self._frame_queue, asyncio.Queue()
         await asyncio.shield(self._broadcaster.unsubscribe(queue))
@@ -3131,18 +3221,30 @@ class AudioHandler:
         self._tx_seq_highest = None
         self._tx_seq_gaps = 0
         self._tx_seq_reordered_or_duplicate = 0
-        self._tx_output_underrun_base = self._tx_output_underruns()
+        self._tx_output_underruns.reset(self._tx_output_sample())
 
-    def _tx_output_underruns(self) -> tuple[int, float] | None:
-        """The station's TX output underruns so far: ``(events, audio ms)``.
+    def _tx_output_sample(self) -> _TxOutputSample | None:
+        """One reading of the station's TX output underruns (MOR-5849):
+        ``(stream instance, events, audio ms)``.
 
-        ``None`` when the radio reports no TX output health — no output
-        ring on its TX path, or no TX stream open (MOR-5849).
+        ``None`` when there is nothing to read: the radio reports no TX
+        output health (no output ring on its TX path, no TX stream open),
+        or the read itself failed. The reading is telemetry: a failure
+        is logged and reads as not measured, so it can never stop the
+        transmission's cleanup.
         """
-        health = getattr(self._radio, "tx_output_health", None)
-        if not isinstance(health, TxStreamHealth):
+        try:
+            health = getattr(self._radio, "tx_output_health", None)
+        except Exception:
+            logger.debug("audio: TX output health unreadable", exc_info=True)
             return None
-        return health.callback_underrun_events, health.callback_underrun_audio_ms
+        if not isinstance(health, TxOutputHealth):
+            return None
+        return (
+            health.instance,
+            health.health.callback_underrun_events,
+            health.health.callback_underrun_audio_ms,
+        )
 
     def _count_tx_seq(self, seq: int) -> None:
         """Place one received frame's 16-bit sequence (MOR-5849).
@@ -3173,7 +3275,8 @@ class AudioHandler:
 
         Returns the transmission's facts for the stop log line and the
         support report (MOR-5849). The TX output underruns are read here,
-        before the radio's TX stream is stopped. A transmission that ends
+        before the radio's TX stream is stopped; a stream that closed
+        earlier counts to its last reading. A transmission that ends
         with zero frames received — the 44.1 kHz encoder class, where the
         browser opens TX and never sends a frame (MOR-4594) — is surfaced
         to the operator's session as one toast.
@@ -3181,20 +3284,15 @@ class AudioHandler:
         totals = (self._tx_frames_received, self._tx_frames_pushed)
         if self._tx_frames_received == 0:
             self._notify_tx_no_frames()
-        base = self._tx_output_underrun_base
-        now = self._tx_output_underruns()
-        underruns: int | None = None
-        underrun_ms: float | None = None
-        if base is not None and now is not None:
-            underruns = max(0, now[0] - base[0])
-            underrun_ms = round(max(0.0, now[1] - base[1]), 3)
+        self._tx_output_underruns.observe(self._tx_output_sample())
+        underruns = self._tx_output_underruns.total()
         facts: TxStreamFacts = {
             "frames_received": totals[0],
             "frames_pushed": totals[1],
             "seq_gaps": self._tx_seq_gaps,
             "seq_reordered_or_duplicate": self._tx_seq_reordered_or_duplicate,
-            "output_underruns": underruns,
-            "output_underrun_audio_ms": underrun_ms,
+            "output_underruns": None if underruns is None else underruns[0],
+            "output_underrun_audio_ms": None if underruns is None else underruns[1],
         }
         if self._broadcaster is not None:
             self._broadcaster.record_tx_stream(facts)
@@ -3349,6 +3447,35 @@ class AudioHandler:
         # Per-transmission accounting (MOR-4602): every frame the browser
         # sent while TX was active counts as received, wherever it dies.
         self._tx_frames_received += 1
+        # MOR-5849: the header is placed at ingress, before any admission
+        # check. A frame that the gate, the controller or a missing radio
+        # turns away did arrive: left out of the sequence it would read as
+        # a frame the browser never sent. The push guards below are
+        # unchanged — nothing disabled reaches the radio.
+        if len(payload) < AUDIO_HEADER_SIZE:
+            self._warn_tx_throttled(
+                "frame_too_small",
+                "audio: TX frame too small (%d < %d), ignoring",
+                len(payload),
+                AUDIO_HEADER_SIZE,
+            )
+            return
+        # Anything but 0x11 is dropped, including the retired 0x12 frame
+        # (MOR-3921): fail-closed, never pushed.
+        if payload[0] != MSG_TYPE_AUDIO_TX:
+            self._warn_tx_throttled(
+                "wrong_type",
+                "audio: TX frame wrong type 0x%02x, ignoring",
+                payload[0],
+            )
+            return
+        # The frame's 16-bit sequence number, header bytes 2-3 (MOR-5849).
+        self._count_tx_seq(payload[2] | (payload[3] << 8))
+        # The station's underruns are read as often as the handler runs,
+        # so the reading outlives the stream (MOR-5849).
+        self._tx_output_underruns.observe(self._tx_output_sample())
+        browser_codec = payload[1]
+        audio_data = payload[AUDIO_HEADER_SIZE:]
         tx_currency = None
         ticket = self._controller_ticket
         if ticket is not None and ticket.remote:
@@ -3387,27 +3514,6 @@ class AudioHandler:
                 len(payload),
             )
             return
-        if len(payload) < AUDIO_HEADER_SIZE:
-            self._warn_tx_throttled(
-                "frame_too_small",
-                "audio: TX frame too small (%d < %d), ignoring",
-                len(payload),
-                AUDIO_HEADER_SIZE,
-            )
-            return
-        # Anything but 0x11 is dropped, including the retired 0x12 frame
-        # (MOR-3921): fail-closed, never pushed.
-        if payload[0] != MSG_TYPE_AUDIO_TX:
-            self._warn_tx_throttled(
-                "wrong_type",
-                "audio: TX frame wrong type 0x%02x, ignoring",
-                payload[0],
-            )
-            return
-        browser_codec = payload[1]
-        audio_data = payload[AUDIO_HEADER_SIZE:]
-        # The frame's 16-bit sequence number, header bytes 2-3 (MOR-5849).
-        self._count_tx_seq(payload[2] | (payload[3] << 8))
         if audio_data:
             try:
                 tx_codec = facts.codec if facts is not None else self._tx_codec()

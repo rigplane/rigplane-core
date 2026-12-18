@@ -57,7 +57,7 @@ from .backend import (
     PortAudioBackend,
     RxStream,
     TxStream,
-    TxStreamHealth,
+    TxOutputHealth,
     _ACCESS_DENIED_CODES,
     _platform_uid_from_device_name,
     portaudio_native_access,
@@ -1627,6 +1627,12 @@ class UsbAudioDriver:
     """
 
     _BYTES_PER_SAMPLE = 2  # s16le
+    # MOR-5849: the stream ``tx_write_health`` last reported and the
+    # instance number it goes by; the number moves to the next one
+    # whenever another stream object carries TX. Class-level so a driver
+    # built without ``__init__`` (test doubles) answers the property too.
+    _tx_health_stream: TxStream | DuplexStream | None = None
+    _tx_health_instance = 0
 
     def __init__(
         self,
@@ -1812,18 +1818,26 @@ class UsbAudioDriver:
         return self._usb_audio_contract
 
     @property
-    def tx_write_health(self) -> TxStreamHealth | None:
+    def tx_write_health(self) -> TxOutputHealth | None:
         """Write health of the stream that carries TX (MOR-5849).
 
         The TX leg is its own stream, or the single duplex stream where
         the codec is opened duplex; the counters are that stream's since
-        it opened, so a caller measuring one transmission takes a
-        baseline at its start. ``None`` while no TX-carrying stream exists.
+        it opened. ``instance`` of the answer names that stream: it moves
+        to a new number whenever another stream object takes over, so a
+        caller measuring one transmission keeps a baseline per instance
+        and never subtracts across two. ``None`` while no TX-carrying
+        stream exists.
         """
         stream = (
             self._duplex_stream if self._duplex_stream is not None else self._tx_stream
         )
-        return None if stream is None else stream.write_health
+        if stream is None:
+            return None
+        if stream is not self._tx_health_stream:
+            self._tx_health_stream = stream
+            self._tx_health_instance += 1
+        return TxOutputHealth(self._tx_health_instance, stream.write_health)
 
     def _ensure_selected_devices(self) -> tuple[UsbAudioDevice, UsbAudioDevice]:
         devices = _devices_from_backend(self._backend)

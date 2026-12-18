@@ -85,7 +85,7 @@ from .transport import (
 
 if TYPE_CHECKING:
     from ..._poller_types import CommandQueue
-    from ...audio.backend import CaptureMode, TxStreamHealth
+    from ...audio.backend import CaptureMode, TxOutputHealth
     from ...audio.session import AudioSession
     from ...audio.usb_driver import AudioCandidateList, UsbAudioDriver
     from ...audio_bus import AudioBus
@@ -1116,7 +1116,7 @@ class YaesuCatRadio:
         return getattr(self._audio_driver, "usb_audio_contract", None)
 
     @property
-    def tx_output_health(self) -> TxStreamHealth | None:
+    def tx_output_health(self) -> TxOutputHealth | None:
         """Write health of the station's TX output stream (MOR-5849).
 
         Delegates to the USB audio driver via ``getattr``, like
@@ -1124,7 +1124,7 @@ class YaesuCatRadio:
         TX-carrying stream.
         """
         return cast(
-            "TxStreamHealth | None",
+            "TxOutputHealth | None",
             getattr(self._audio_driver, "tx_write_health", None),
         )
 
