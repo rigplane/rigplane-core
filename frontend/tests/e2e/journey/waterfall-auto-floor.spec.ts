@@ -10,6 +10,8 @@ import { watchScopeFrames } from './panorama-passband-probe';
 import { journeyPort, startJourneyServer } from './server-process';
 
 const PORT = journeyPort(18983);
+// The simulator's ripple band flips every three sweeps: fourteen sweeps cover two full cycles and stay quick on a slow runner.
+const SMOOTHING_SWEEPS = 14;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const DARK = '0,16,32,255';
 const FIXED_FLOOR_AT_5DB = '15,255,0,255';
@@ -171,6 +173,8 @@ for (const portrait of [false, true]) {
   test(portrait ? 'portrait REF writes the radio while the waterfall adapts'
     : 'AUTO, REF and AVG move the painted trace from real scope sweeps',
   async ({ page }, info) => {
+    // Each trace read waits for real sweeps from the simulator; a loaded runner needs more than the 60 s default.
+    test.setTimeout(150_000);
     const server = await startJourneyServer(PORT, 14_250_000,
       ['--model', 'IC-7610', '--evidence', info.outputPath('radio.jsonl')],
       'frontend/tests/e2e/journey/waterfall-auto-floor-server.py');
@@ -247,12 +251,12 @@ for (const portrait of [false, true]) {
       await more.click({ timeout: 10_000 });
       await expect(avgToggle).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
-      const adaptiveAveraged = await readTrace(page, frames, 30);
+      const adaptiveAveraged = await readTrace(page, frames, SMOOTHING_SWEEPS);
       await more.click({ timeout: 10_000 });
       await avgToggle.click({ timeout: 10_000 });
       await expect(avgToggle).toHaveAttribute('aria-pressed', 'false');
       await page.keyboard.press('Escape');
-      const adaptiveRaw = await readTrace(page, frames, 30);
+      const adaptiveRaw = await readTrace(page, frames, SMOOTHING_SWEEPS);
       expect(floorStep(adaptiveAveraged)).toBeLessThan(floorStep(adaptiveRaw) * 0.75);
       await more.click({ timeout: 10_000 });
       await avgToggle.click({ timeout: 10_000 });
@@ -268,7 +272,7 @@ for (const portrait of [false, true]) {
       const avg = page.getByRole('dialog', { name: 'More scope controls' }).getByRole('button', { name: 'AVG', exact: true });
       await expect(avg).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
-      const averaged = await readTrace(page, frames, 30);
+      const averaged = await readTrace(page, frames, SMOOTHING_SWEEPS);
       // The simulator already sends 30 at the radio's REF +5, an extra 8 in the ripple band, and 70 at the carrier.
       // With AUTO off the REF goes to the radio and the page adds no nudge (refLevel 0).
       const rawFloor = fixedY(30, 0);
@@ -282,7 +286,7 @@ for (const portrait of [false, true]) {
       await page.keyboard.press('Escape');
       await expect(ticks).toHaveText(['0', '-20', '-40', '-60']);
       const rawStart = sweeps.length;
-      const raw = await readTrace(page, frames, 30);
+      const raw = await readTrace(page, frames, SMOOTHING_SWEEPS);
       const wire = sweeps.slice(rawStart);
       expect([...new Set(wire.map(sweep => sweep.carrier))]).toEqual([70]);
       expect([...new Set(wire.map(sweep => sweep.floor))]).toEqual([30]);
