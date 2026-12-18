@@ -16,6 +16,7 @@
   interface Props {
     options: SpectrumOptions;
     colorScheme: ColorSchemeName;
+    waterfallOptions?: Pick<WaterfallOptions, 'autoFloor' | 'refLevel'>;
     surface: CanvasSurface;
     onRegisterPush: (fn: (data: Uint8Array, token?: TraceToken | null) => void) => void;
     /** Diagnostic render trace of the host pane; records this view's geometry, paints and coalesced frames. */
@@ -26,7 +27,7 @@
     onRegisterSnapshot?: (fn: () => PanoramaLayer | null) => void;
   }
 
-  let { options, colorScheme, surface, onRegisterPush, onUnavailable, onRegisterSnapshot, trace = null }: Props = $props();
+  let { options, colorScheme, waterfallOptions, surface, onRegisterPush, onUnavailable, onRegisterSnapshot, trace = null }: Props = $props();
 
   let scene: HTMLCanvasElement;
   let chrome: HTMLCanvasElement;
@@ -54,7 +55,8 @@
   function rowOptions(source: SpectrumOptions, target: WaterfallOptions): WaterfallOptions {
     target.coverage = source.coverage;
     target.colorScheme = colorScheme;
-    target.refLevel = source.refLevel;
+    target.refLevel = waterfallOptions?.refLevel ?? source.refLevel;
+    target.autoFloor = waterfallOptions?.autoFloor ?? false;
     target.centerHz = source.centerHz;
     target.spanHz = source.spanHz;
     target.sampleSpanHz = source.sampleSpanHz;
@@ -122,7 +124,7 @@
   }
 
   $effect(() => {
-    options; colorScheme;
+    options; colorScheme; waterfallOptions;
     untrack(() => scheduler.wake('view'));
   });
   $effect(() => {

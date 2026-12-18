@@ -2129,7 +2129,7 @@
           ? runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware')
             .latest(scopeSlotKey(geometry.sourceId, geometry.receiver)) : null;
         if (frame?.pixels) fn(frame.pixels);
-      }} onRegisterSnapshot={(fn) => { spectrumSnapshot = fn; }} {colorScheme} />
+      }} onRegisterSnapshot={(fn) => { spectrumSnapshot = fn; }} {colorScheme} {waterfallOptions} />
       {/key}
       {/if}
       {#if scopeTraceVisible && scopeContentState !== 'out-of-range'}

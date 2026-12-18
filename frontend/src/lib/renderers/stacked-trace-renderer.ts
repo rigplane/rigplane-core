@@ -5,7 +5,7 @@
 // the view retunes or zooms.
 
 import { COLOR_SCHEMES, type ColorSchemeName, type WaterfallOptions } from './waterfall-renderer';
-import { trackLevels, type LevelState } from './noise-floor';
+import { ADAPTIVE_LEVELS, trackLevels, type LevelState } from './noise-floor';
 import { readDrawingBuffer, type PixelFrame } from '../canvas/panorama-snapshot';
 import {
   defaultStackedTraceSettings, projectStackedDepth, projectStackedRow, stackedColumnCount,
@@ -96,9 +96,6 @@ float peakAt(float coordinate, float width) {
   }
   return peak;
 }
-// Height is measured from the noise floor (uLevel.x, a little below it), so
-// the surface stands on the noise whatever the band or the gain; the 0.7
-// power lifts weak signals off it.
 float level(float amplitude80) {
   return pow(clamp((amplitude80 - uLevel.x) / 80.0, 0.0, 1.0), 0.7);
 }
@@ -171,7 +168,7 @@ export class StackedTraceRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly options: WaterfallOptions;
   private readonly slots: number;
-  private readonly rows: StackedRowGeometry[];
+  private readonly rows: (StackedRowGeometry & { black: number; white: number })[];
   /** Stream time at which each ring slot was committed. */
   private readonly times: Float64Array;
   private levels = new Uint8Array(0);
@@ -187,6 +184,7 @@ export class StackedTraceRenderer {
     startHz: 0, spanHz: 1, coverStartHz: 0, coverEndHz: 0, samples: 0, sampleOffset: 0, amplitudeMax: 80,
   };
   private levelTrack: LevelState | null = null;
+  private autoFloor = false;
   private maxTextureWidth = 0;
   private readonly rowView: StackedRowView = { scale: 1, offset: 0, coverLo: 0, coverHi: 1 };
   private readonly depth: StackedDepth = { baseline: 0, scale: 1, fog: 0 };
@@ -231,6 +229,7 @@ export class StackedTraceRenderer {
     this.times = new Float64Array(this.slots);
     this.rows = Array.from({ length: this.slots }, () => ({
       startHz: 0, spanHz: 1, coverStartHz: 0, coverEndHz: 0, samples: 0, sampleOffset: 0, amplitudeMax: 80,
+      black: 0, white: 0,
     }));
     try {
       this.backgroundProgram = this.program(BACKGROUND_VERTEX, BACKGROUND_FRAGMENT, BACKGROUND_UNIFORMS, this.background);
@@ -418,6 +417,9 @@ export class StackedTraceRenderer {
       amplitudeMax: row.amplitudeMax, offset: row.sampleOffset, sampleStartHz: row.startHz,
       sampleSpanHz: row.spanHz, coverage: frame.coverage,
     });
+    this.autoFloor = frame.autoFloor === true;
+    row.black = this.autoFloor ? this.levelTrack.black : this.levelTrack.floor;
+    row.white = this.autoFloor ? this.levelTrack.white : 0;
     this.accumulate(data, row);
     if (this.pushed) {
       const gap = Math.min(Math.max(now - this.lastPushAt, 0), MAX_GAP_MS);
@@ -441,6 +443,8 @@ export class StackedTraceRenderer {
       if (this.nextCommitAt <= this.streamTime) this.nextCommitAt = this.streamTime + period;
       live = (this.head + 1) % this.slots;
       stackedRowGeometry(frame, data.length, this.rows[live]);
+      this.rows[live].black = row.black;
+      this.rows[live].white = row.white;
     }
     this.upload(live, data, this.rows[live].sampleOffset);
   }
@@ -480,11 +484,11 @@ export class StackedTraceRenderer {
     }
   }
 
-  private drawRow(slot: number, depth: number, front: boolean): void {
+  private drawRow(slot: number, depth: number, front: boolean, insetPx: number, gamma: number): void {
     const gl = this.gl, row = this.rows[slot], view = this.rowView, placed = this.depth, s = this.settings;
     projectStackedRow(row, this.viewCenter - this.viewSpan / 2, this.viewSpan, view);
     projectStackedDepth(depth, s, placed);
-    const basePx = s.frontInsetPx * this.pixelScale + placed.baseline * this.height;
+    const basePx = insetPx + placed.baseline * this.height;
     const linePx = 1.25 * this.pixelScale;
     // Rows closer together than a few line widths dim their crest lines so
     // the far end of the stack reads as a surface, not as a solid block.
@@ -498,6 +502,9 @@ export class StackedTraceRenderer {
       Math.abs(view.scale) * row.samples / (this.columns - 1) / placed.scale, s.traceHeight * placed.scale * this.height,
       placed.scale);
     gl.uniform2f(this.row.get('uShade')!, placed.fog, lineGain);
+    if (this.autoFloor) gl.uniform3f(this.row.get('uLevel')!,
+      row.black - (row.white > 0 ? this.options.refLevel * ADAPTIVE_LEVELS.refStepPerDb : s.floorDrop),
+      gamma, row.white > 0 ? row.white - row.black : 60);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, this.columns * 2);
   }
 
@@ -511,10 +518,11 @@ export class StackedTraceRenderer {
     this.syncSize();
     if (this.width <= 0 || this.height <= 0) return false;
     const gl = this.gl, s = this.settings;
+    const insetPx = s.frontInsetPx * (this.autoFloor ? 1 - s.floorDrop / 80 : 1) * this.pixelScale;
     gl.disable(gl.BLEND);
     gl.useProgram(this.backgroundProgram);
     gl.uniform2f(this.background.get('uSize')!, this.width, this.height);
-    gl.uniform3f(this.background.get('uFloor')!, s.frontInsetPx * this.pixelScale,
+    gl.uniform3f(this.background.get('uFloor')!, insetPx,
       s.floorRise * (1 + s.recede) * this.height, s.recede);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     if (this.count === 0) return false;
@@ -523,8 +531,9 @@ export class StackedTraceRenderer {
     gl.enable(gl.BLEND);
     gl.uniform4f(this.row.get('uFrame')!, this.columns, this.width / (this.columns - 1), 2 / this.height,
       1.25 * this.pixelScale);
+    const gamma = 4 ** ((50 - s.colorGain) / 50);
     // The colour window is 45 dB of the nominal 60 dB the 0..80 scale stands for.
-    gl.uniform3f(this.row.get('uLevel')!, (this.levelTrack?.floor ?? 0) - s.floorDrop, 4 ** ((50 - s.colorGain) / 50), 60);
+    if (!this.autoFloor) gl.uniform3f(this.row.get('uLevel')!, (this.levelTrack?.floor ?? 0) - s.floorDrop, gamma, 60);
     gl.uniform3fv(this.row.get('uColors')!, this.colors);
     gl.uniform1fv(this.row.get('uStops')!, this.stops);
     gl.uniform1i(this.row.get('uColorCount')!, COLOR_SCHEMES[this.options.colorScheme].length);
@@ -533,9 +542,9 @@ export class StackedTraceRenderer {
     for (let k = this.count - 1; k >= 0; k--) {
       const slot = (this.head - k + this.slots) % this.slots;
       const depth = (clock - this.times[slot]) / span;
-      if (depth < 1) this.drawRow(slot, depth, false);
+      if (depth < 1) this.drawRow(slot, depth, false, insetPx, gamma);
     }
-    this.drawRow((this.head + 1) % this.slots, 0, true);
+    this.drawRow((this.head + 1) % this.slots, 0, true, insetPx, gamma);
     return phase < 1;
   }
 
@@ -551,6 +560,7 @@ export class StackedTraceRenderer {
   updateOptions(options: Partial<WaterfallOptions>): boolean {
     const o = this.options;
     let changed = options.colorScheme !== undefined && options.colorScheme !== o.colorScheme;
+    if (this.autoFloor && options.refLevel !== undefined && options.refLevel !== o.refLevel) changed = true;
     Object.assign(o, options);
     if (o.spanHz > 0 && Number.isFinite(o.centerHz)) {
       if (this.viewCenter !== o.centerHz || this.viewSpan !== o.spanHz) changed = true;
