@@ -101,6 +101,7 @@
     display: inline-grid;
     grid-template-columns: minmax(0, 1fr);
     min-width: 0;
+    vertical-align: top;
   }
   .memory-tag-sizer,
   .memory-tag-text {
