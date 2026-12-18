@@ -71,7 +71,9 @@ The browser shows device names only after it is allowed to use the microphone;
 **Show device names** asks for that permission. The choice is kept per browser
 and applies from the next transmission. When the saved device is not found
 (for example it was unplugged), the transmission uses the system default
-microphone and a message says so; the saved choice is kept.
+microphone and a message says so; the saved choice is kept. When the browser
+opens another microphone instead of the chosen device, the transmission does
+not start and a message says so; the saved choice is kept as well.
 
 ## What Runs Where
 
