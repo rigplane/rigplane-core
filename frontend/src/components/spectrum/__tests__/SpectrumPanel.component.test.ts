@@ -3886,7 +3886,7 @@ describe('SDR scope source routing (MOR-3158)', () => {
     expect(target.querySelector('.passband-overlay')).not.toBeNull();
   });
 
-  it('uses adaptive levels at the advertised SDR scale without native scope capability', async () => {
+  it('keeps the fixed level mapping on an SDR scope without native scope capability', async () => {
     selectSdrSource();
     runtimeHarness.state.currentCaps = { scopeSource: 'sdr', scope: false };
     const capability = vi.mocked(hasCapability);
@@ -3900,7 +3900,7 @@ describe('SDR scope source routing (MOR-3158)', () => {
         extension: [{ type: 0x01, levels: { levelMax: 160, dbFloor: -120, dbPerStep: 0.5 } }] })));
       flushSync(); await flushWaterfallPaint();
       expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')).toBeNull();
-      expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0, sampleAmplitudeMax: 160 });
+      expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0, sampleAmplitudeMax: 160 });
     } finally {
       capability.mockImplementation(original);
       update.mockRestore();
