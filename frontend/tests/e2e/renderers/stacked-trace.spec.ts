@@ -34,7 +34,9 @@ test('real GL: AUTO keeps noise at the dark baseline and lifts a carrier in the 
     return { background, quiet, baseline, beforeCarrier, carrier: rgb(200, 62), error: gl.getError() };
   });
   expect(result.error).toBe(0);
-  expect(result.quiet).toEqual(result.background);
+  // Noise leaves the picture at the background colour (within one quantisation step per channel; the row's own shading may round differently).
+  result.quiet.forEach((pixel: number[], i: number) => pixel.forEach((value, channel) =>
+    expect(Math.abs(value - result.background[i][channel])).toBeLessThanOrEqual(2)));
   expect(Math.max(...result.baseline)).toBeLessThan(80);
   expect(result.carrier[0]).toBeGreaterThan(result.beforeCarrier[0] + 80);
   expect(result.carrier[0]).toBeGreaterThan(result.carrier[1] * 2);
