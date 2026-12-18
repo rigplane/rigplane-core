@@ -24,7 +24,9 @@ import { runtime } from '../frontend-runtime';
 import { consumePendingFocus, setPendingFocus } from '$lib/radio/pending-focus';
 import { getModeFilter } from '$lib/radio/mode-filter-memory';
 import { relativeVfoIdentityUnknown, resolveFilterModeConfig } from '../props/panel-props';
-import type { Capabilities, FilterModeConfig, FilterSegmentConfig } from '$lib/types/capabilities';
+import type {
+  Capabilities, FilterModeConfig, FilterSegmentConfig, MemoryCapability,
+} from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import { modInputCommand, modInputStateKey } from '$lib/radio/mod-input';
 import {
@@ -36,8 +38,11 @@ import {
 import { audioManager } from '$lib/audio/audio-manager';
 import { RX_AF_LEVEL_MAX } from '$lib/audio/rx-player';
 import { adjustTuningStep, getTuningStep } from '$lib/stores/tuning.svelte';
-import { currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel } from './radio-intents';
+import {
+  currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel, notifyOperator,
+} from './radio-intents';
 import { getCommandLifecycles } from '$lib/stores/commands.svelte';
+import { messageFromReasonCode } from '$lib/i18n';
 import { stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
 import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
 import {
@@ -1414,6 +1419,65 @@ export function isTuningBurstObservation(receiver: number, frequency: number): b
   return tuningAccumulator().acceptsObservation(receiver, frequency, currentTuningMarker(receiver));
 }
 
+/* ── Relative tuning (MOR-5860) ──────────────────────────────────── */
+
+/**
+ * The memory channel `steps` away from `channel` on a radio whose channels
+ * are one numbered list, wrapping at both ends (the list is a ring, not a
+ * clamped range): past the last channel comes the first, and back.
+ */
+function steppedMemoryChannel(memory: MemoryCapability, channel: number, steps: number): number {
+  const span = memory.lastChannel - memory.firstChannel + 1;
+  return memory.firstChannel + (((channel - memory.firstChannel + steps) % span) + span) % span;
+}
+
+/**
+ * MOR-5860: the one relative-tuning entry point. Every arrow, step key and
+ * wheel gesture reaches the radio through the VFO step paths of
+ * `makeVfoHandlers`, and each of them calls this with the target it
+ * computed from the confirmed frequency. In memory mode the radio refuses
+ * a frequency write (the owner's FTX-1 answers `?;` to `FA` there, MOR-5860
+ * bench report), so the gesture steps the memory channel instead, through
+ * the same `set_memory_mode` intent the channel list recalls with; the
+ * sign of the gesture is the direction. The memory channel belongs to the
+ * MAIN receiver (`MC0` on the FTX-1): a SUB gesture is the frequency step it
+ * always was, and so is every gesture outside memory mode.
+ *
+ * A memory-mode gesture that cannot name a channel sends nothing to the
+ * radio; the operator sees why.
+ */
+function relativeTune(receiver: Receiver, confirmedFreq: number, requestedFreq: number): void {
+  if (receiver === 0 && memoryChannelStep(Math.sign(requestedFreq - confirmedFreq))) return;
+  tuningAccumulator().step(receiver, confirmedFreq, requestedFreq, currentTuningMarker(receiver));
+}
+
+/** Handles the gesture when the radio is in memory mode; says whether it did. */
+function memoryChannelStep(steps: number): boolean {
+  const context = currentA03cContext();
+  if (context === null || context.state.tuningSource !== 'memory') return false;
+  const refuse = (code: 'memoryChannelUnknown' | 'memoryStepUnsupported') =>
+    notifyOperator('warning', messageFromReasonCode(code), code);
+  const channel = context.state.memoryChannel;
+  if (typeof channel !== 'number' || !Number.isSafeInteger(channel)) {
+    refuse('memoryChannelUnknown');
+    return true;
+  }
+  // A channel is stepped only where the profile's select command recalls a
+  // channel by number on one numbered list (`[memory] recall = true`,
+  // `addressing = "channel"`). Which group a grouped radio is in is not in
+  // the state, so its channel is not guessed.
+  const memory = context.caps.memory;
+  if (!memory || memory.recall !== true || memory.addressing !== 'channel') {
+    refuse('memoryStepUnsupported');
+    return true;
+  }
+  dispatchRadioIntent({
+    name: 'set_memory_mode',
+    params: { channel: steppedMemoryChannel(memory, channel, steps), group: memory.firstGroup },
+  });
+  return true;
+}
+
 export function makeVfoHandlers() {
   return {
     onSwap: () => {
@@ -1491,14 +1555,14 @@ export function makeVfoHandlers() {
       const main = context?.state.main;
       if (!context || knownA03cReceiver(context, 'MAIN', 'freqHz') !== 0
         || !Number.isSafeInteger(freq) || !main || typeof main.freqHz !== 'number') return;
-      tuningAccumulator().step(0, main.freqHz, freq, currentTuningMarker(0));
+      relativeTune(0, main.freqHz, freq);
     },
     onSubFreqChange: (freq: number) => {
       const context = currentA03cContext();
       const sub = context?.state.sub;
       if (!context || knownA03cReceiver(context, 'SUB', 'freqHz') !== 1
         || !Number.isSafeInteger(freq) || !sub || typeof sub.freqHz !== 'number') return;
-      tuningAccumulator().step(1, sub.freqHz, freq, currentTuningMarker(1));
+      relativeTune(1, sub.freqHz, freq);
     },
     // MOR-1425 review B1: callers mix ABSOLUTE targets (spectrum click/
     // drag, EiBi/QSY recall) and RELATIVE steps (spectrum scroll, media
@@ -1517,7 +1581,7 @@ export function makeVfoHandlers() {
       }
       // MOR-2513: an unobserved current frequency (null) computes no step.
       if (!confirmed || typeof confirmed.freqHz !== 'number') return;
-      tuningAccumulator().step(receiver, confirmed.freqHz, freq, currentTuningMarker(receiver));
+      relativeTune(receiver, confirmed.freqHz, freq);
     },
     onModeChange: (mode: string, receiver?: Receiver) => {
       const context = currentA03cContext();
