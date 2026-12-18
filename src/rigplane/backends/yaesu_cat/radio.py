@@ -21,6 +21,7 @@ from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
 from ...core.command_dispatch import CommandUnsupportedError
 from ...core.priority_exchange import ExchangeTier
+from ...core.reconnect_attempts import ReconnectAttempt, ReconnectAttemptListener
 from ...core.radio_protocol import (
     RadioIdentity,
     RadioIdentityStatus,
@@ -652,6 +653,16 @@ class YaesuCatRadio:
     def start_reconnect_recovery(self) -> None:
         """Let the existing CAT poller retry a failed startup port open."""
         self._waiting_for_serial_port = self.last_error is not None
+
+    def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
+        """What each reopen of the CAT port observed (MOR-5664)."""
+        return self._transport.reconnect_attempts()
+
+    def on_reconnect_attempt(
+        self, listener: ReconnectAttemptListener
+    ) -> Callable[[], None]:
+        """Told of each record of :meth:`reconnect_attempts` as it is kept."""
+        return self._transport.on_reconnect_attempt(listener)
 
     @property
     def serial_reconnects_total(self) -> int:

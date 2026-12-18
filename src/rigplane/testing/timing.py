@@ -228,6 +228,55 @@ class VirtualClock(ManualClock):
         self.advance(0.0 if remaining < 0 else remaining)
         await _settle(loop)
 
+    async def elapse_until(
+        self,
+        condition: Callable[[], T],
+        *,
+        limit: float,
+        description: str = "the condition",
+    ) -> T:
+        """Advance one timer at a time until ``condition()`` is truthy and return it.
+
+        The virtual twin of :func:`await_until`, for a condition that only a
+        loop timer can make true (a retry backoff, a watchdog tick). The clock
+        stops at the timer that made the condition true: what it released runs
+        to quiescence and no later timer fires, so the test observes the loop
+        exactly at that boundary. A condition that is true already moves nothing.
+
+        ``limit`` bounds the VIRTUAL time this may spend. A run that would need
+        more, or that has no timer left to fire (what it waits for is a real
+        event: await that with :func:`await_until`), fails with an
+        ``AssertionError`` naming ``description`` instead of hanging.
+        """
+        if not isfinite(limit) or limit < 0:
+            raise ValueError(
+                f"elapse_until limit must be finite and non-negative: {limit}"
+            )
+        loop = asyncio.get_running_loop()
+        if loop.time is not self:
+            raise RuntimeError(
+                "elapse_until() needs the loop this clock is installed on"
+            )
+        deadline = self() + limit
+        while True:
+            await _settle(loop)
+            value = condition()
+            if value:
+                return value
+            next_timer = _next_timer(loop)
+            if next_timer is None:
+                raise AssertionError(
+                    f"nothing is scheduled that could deliver {description}: it awaits "
+                    "a real event, wait for it with await_until()"
+                )
+            if next_timer > deadline:
+                raise AssertionError(
+                    f"condition not met after {limit}s of virtual time waiting for "
+                    f"{description}"
+                )
+            self.advance(max(0.0, next_timer - self()))
+            await _settle(loop)
+
     def run(
         self,
         scenario: Callable[[], Awaitable[T]],
