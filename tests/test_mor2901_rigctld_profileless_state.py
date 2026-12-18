@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -33,11 +34,17 @@ from fake_rigctld import (
 from rigplane.backends.rigctld_client import RigctldClientRadio
 from rigplane.core import state_store as state_store_module
 from rigplane.core._bounded_queue import BoundedQueue
+from rigplane.core.radio_protocol import (
+    PROVIDER_VFO_SCHEMES,
+    provider_state_vfo_scheme,
+)
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
     SourceMetadata,
 )
+from rigplane.profiles import resolve_radio_profile
+from rigplane.profiles.rig_loader import VALID_VFO_SCHEMES
 from rigplane.testing.timing import VirtualClock
 from rigplane.web import runtime_helpers
 from rigplane.web import server as web_server_module
@@ -433,7 +440,9 @@ async def test_recognized_model_keeps_the_ab_selection_its_daemon_supports(
     assert "vfo" in capabilities["capabilities"]
 
     # The daemon refuses the VFO probe (the ``v`` query): nothing to select.
-    async with FakeRigctldServer(behavior=FakeRigctldBehavior(unsupported_commands={"v"})) as fake:
+    async with FakeRigctldServer(
+        behavior=FakeRigctldBehavior(unsupported_commands={"v"})
+    ) as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port, model=model)
         await radio.connect()
         try:
@@ -470,6 +479,84 @@ async def test_recognized_model_info_lends_its_catalogs_never_the_state_shape(
     assert facts["vfoScheme"] == "single"
     assert facts["maxReceivers"] == 1
     assert "vfoReadback" not in facts
+
+
+def test_provider_state_vfo_scheme_is_the_one_typed_lookup() -> None:
+    """MOR-5718: every radio class answers the lookup, and only a value of
+    the contract is a statement.
+
+    An unconstrained test double passes every ``hasattr`` probe the 3.11
+    ``isinstance`` check of ``ProviderOwnedStateCapable`` makes, so the marker
+    alone handed the web layer a ``Mock`` for ``vfoScheme`` and both documents
+    answered 500. The lookup answers ``None`` for that double, for a radio
+    without the member, and for a member holding anything but the four
+    contract values."""
+    assert PROVIDER_VFO_SCHEMES == VALID_VFO_SCHEMES
+    rigctld = RigctldClientRadio(host="127.0.0.1", port=0)
+    assert provider_state_vfo_scheme(rigctld) == "single"
+    assert provider_state_vfo_scheme(MagicMock()) is None
+    assert provider_state_vfo_scheme(SimpleNamespace(model="Mystery Rig")) is None
+    assert (
+        provider_state_vfo_scheme(SimpleNamespace(provider_vfo_scheme=MagicMock()))
+        is None
+    )
+    assert provider_state_vfo_scheme(SimpleNamespace(provider_vfo_scheme="ab")) == "ab"
+
+
+def _double_passing_the_provider_owned_probe() -> MagicMock:
+    """A radio that passes the provider-owned probe on every interpreter.
+
+    The member is set explicitly: ``tests/test_web_server.py`` drives the
+    server with a bare ``MagicMock``, which satisfies the ``hasattr`` probe of
+    Python 3.11 without it. This double states no contract scheme either way.
+    """
+    radio = MagicMock()
+    radio.capabilities = set()
+    radio.provider_vfo_scheme = MagicMock()
+    return radio
+
+
+@pytest.mark.asyncio
+async def test_double_stating_no_scheme_keeps_the_profile_topology() -> None:
+    """MOR-5718 regression: the provider topology overrides nothing a radio
+    did not state.
+
+    The double passes ``isinstance(radio, ProviderOwnedStateCapable)`` and its
+    ``provider_vfo_scheme`` is a ``Mock``. Served verbatim, that ``Mock``
+    reached ``json.dumps`` and turned ``/api/v1/info`` and
+    ``/api/v1/capabilities`` into a 500 for a radio with a resolved profile.
+    The profile's own shape is served instead.
+    """
+    profile = resolve_radio_profile(model="FT-991A")
+    radio = _double_passing_the_provider_owned_probe()
+    radio.profile = profile
+    radio.model = "FT-991A"
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    for route in ("/api/v1/info", "/api/v1/capabilities"):
+        writer = _MemoryWriter()
+        await server._handle_http(  # noqa: SLF001
+            writer, "GET", route, {"host": "localhost:8470"}
+        )
+        status, document = _status_and_json(writer)
+        assert status == 200, route
+        facts = document["capabilities"] if route.endswith("/info") else document
+        assert facts["vfoScheme"] == profile.vfo_scheme
+
+
+@pytest.mark.asyncio
+async def test_profile_less_double_stating_no_scheme_fabricates_no_shape() -> None:
+    """With no profile and no stated scheme the document invents neither: it
+    answers 200 with no ``vfoScheme``, as it did before MOR-5718."""
+    radio = _double_passing_the_provider_owned_probe()
+    radio.model = "Mystery Rig"
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writer = _MemoryWriter()
+    await server._handle_http(  # noqa: SLF001
+        writer, "GET", "/api/v1/capabilities", {"host": "localhost:8470"}
+    )
+    status, payload = _status_and_json(writer)
+    assert status == 200
+    assert "vfoScheme" not in payload
 
 
 @pytest.mark.asyncio

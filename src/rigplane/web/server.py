@@ -259,6 +259,7 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    provider_state_vfo_scheme,
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
     StateStoreCapable,
@@ -1059,10 +1060,16 @@ def _provider_owned_topology(radio: object, caps: Collection[str]) -> dict[str, 
     the profile's ``vfoReadback``: it names the slot identity of a slotted
     state, which this state does not have.
     """
-    assert isinstance(radio, ProviderOwnedStateCapable)
+    # A radio that states no scheme is not asked for one
+    # (:func:`provider_state_vfo_scheme`): nothing overrides the profile's
+    # topology, and a profile-less document carries no shape keys at all
+    # rather than an invented one.
+    scheme = provider_state_vfo_scheme(radio)
+    if scheme is None:
+        return {}
     return {
         "receivers": 2 if "dual_rx" in caps else 1,
-        "vfoScheme": radio.provider_vfo_scheme,
+        "vfoScheme": scheme,
     }
 
 
@@ -4811,8 +4818,8 @@ class WebServer:
             # MOR-5718: the sibling of the ``/api/v1/capabilities`` rule. A
             # configured model that resolved to this profile lends its
             # catalogs here too, never the shape of a provider-owned state.
-            if isinstance(self._radio, ProviderOwnedStateCapable):
-                topology = _provider_owned_topology(self._radio, caps)
+            topology = _provider_owned_topology(self._radio, caps)
+            if topology:
                 capabilities["maxReceivers"] = topology["receivers"]
                 capabilities["vfoScheme"] = topology["vfoScheme"]
                 capabilities.pop("vfoReadback", None)
@@ -5724,11 +5731,12 @@ class WebServer:
             payload.update(_serialize_max_power(profile, self._radio))
         else:
             payload.update(_provider_owned_capability_facts(self._radio, caps))
-        if profile is not None and isinstance(self._radio, ProviderOwnedStateCapable):
+        topology = _provider_owned_topology(self._radio, caps)
+        if profile is not None and topology:
             # MOR-5718: the model resolved to a profile, so its catalogs are
             # served above -- but the provider owns the state, and the shape
             # of the state is not a catalog. Its topology wins.
-            payload.update(_provider_owned_topology(self._radio, caps))
+            payload.update(topology)
             payload.pop("vfoReadback", None)
         available = webrtc_available()
         payload["webrtc"] = WebRtcTransportStatus(

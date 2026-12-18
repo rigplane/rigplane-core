@@ -1465,6 +1465,44 @@ class ProviderOwnedStateCapable(Protocol):
         ...
 
 
+#: The ``vfoScheme`` values the published capabilities contract allows: the
+#: four :attr:`ProviderOwnedStateCapable.provider_vfo_scheme` promises, the
+#: same ones ``rigplane.profiles.rig_loader.VALID_VFO_SCHEMES`` accepts from a
+#: profile. Named here because ``core`` does not import ``profiles``;
+#: ``tests/test_mor2901_rigctld_profileless_state.py`` keeps the two equal.
+PROVIDER_VFO_SCHEMES: frozenset[str] = frozenset(
+    {"single", "ab", "ab_shared", "main_sub"}
+)
+
+
+def provider_state_vfo_scheme(radio: object) -> str | None:
+    """The ``vfoScheme`` a provider-owned backend states for its own state.
+
+    MOR-5718. One typed lookup that answers for every radio class: the scheme
+    the backend states through
+    :attr:`ProviderOwnedStateCapable.provider_vfo_scheme`, or ``None`` for a
+    radio that states none. ``None`` covers every profile-backed backend and
+    every test double; the web layer keeps the profile's own topology then.
+
+    ``isinstance(radio, ProviderOwnedStateCapable)`` cannot draw that line on
+    3.11: it probes each member with ``hasattr``, which an unconstrained test
+    double passes, and the ``Mock`` its ``provider_vfo_scheme`` then hands back
+    reached ``json.dumps`` and turned ``/api/v1/info`` and
+    ``/api/v1/capabilities`` into a 500 for a radio that was never
+    provider-owned. ``getattr_static`` settles absence without running the
+    accessor (:meth:`ManagedTxApi.bind`, MOR-1193); the one explicit read is
+    then held to the contract -- anything but a value of
+    :data:`PROVIDER_VFO_SCHEMES` is no statement, by ``isinstance``, never by
+    truthiness.
+    """
+    if getattr_static(radio, "provider_vfo_scheme", None) is None:
+        return None
+    stated: object = cast(ProviderOwnedStateCapable, radio).provider_vfo_scheme
+    if not isinstance(stated, str) or stated not in PROVIDER_VFO_SCHEMES:
+        return None
+    return stated
+
+
 @runtime_checkable
 class ProviderAcquisitionProfileCapable(Protocol):
     """Backend supplies the acquisition contract for its own reads."""
