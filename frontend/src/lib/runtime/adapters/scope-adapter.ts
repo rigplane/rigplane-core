@@ -263,6 +263,8 @@ export function audioScopeWindow(state: ServerState | null, caps: Capabilities |
 
 /** MOR-5865 (R7): the audio the canvas shows by default on one side of the dial. */
 export const AUDIO_SCOPE_WINDOW_HZ = 4000;
+/** MOR-5865: the window shows at least this multiple of an observed filter width. */
+const AUDIO_SCOPE_FILTER_WIDTH_DISPLAY = 1.5;
 
 /**
  * MOR-5865 (R7): the audio the canvas DISPLAYS — audio Hz at its left and
@@ -278,6 +280,12 @@ export const AUDIO_SCOPE_WINDOW_HZ = 4000;
  * upper edge plus the crop's own margin (an eighth of the filter width),
  * and nothing outside the frame is drawn: a window the server cropped
  * narrower (CW at its pitch) is shown as it came.
+ *
+ * MOR-5865: an observed filter width widens the window to at least 1.5
+ * times the width (a 4 kHz filter shows 6 kHz). SSB draws no outline, and
+ * an IF shift moves a wide filter's top tones above 4 kHz while the
+ * server still sends them (FTX-1 USB, 4 kHz filter, 1.2 kHz shift: a
+ * 4.5 kHz tone is on the wire). A narrow or an unread width keeps 4 kHz.
  */
 export function audioScopeDisplayWindow(
   state: ServerState | null,
@@ -289,10 +297,14 @@ export function audioScopeDisplayWindow(
   const high = Math.max(window.fromHz, window.toHz);
   // Both sides of the dial (AM/FM/WFM/DV): the whole range is the display.
   if (Math.min(window.fromHz, window.toHz) < 0) return null;
-  const width = strictlySeen(state!, 'main.filterWidth') ? state!.main?.filterWidth : null;
-  const margin = finiteNumber(width) && width > 0 ? width / 8 : 0;
+  const rawWidth = strictlySeen(state!, 'main.filterWidth') ? state!.main?.filterWidth : null;
+  const width = finiteNumber(rawWidth) && rawWidth > 0 ? rawWidth : null;
   const outline = window.outline;
-  const top = Math.min(high, Math.max(AUDIO_SCOPE_WINDOW_HZ, outline === null ? 0 : outline.highHz + margin));
+  const top = Math.min(high, Math.max(
+    AUDIO_SCOPE_WINDOW_HZ,
+    outline === null ? 0 : outline.highHz + (width === null ? 0 : width / 8),
+    width === null ? 0 : width * AUDIO_SCOPE_FILTER_WIDTH_DISPLAY,
+  ));
   // A `lower` axis runs right to left, as the frame's own projection does.
   return window.lower ? { fromHz: top, toHz: low } : { fromHz: low, toHz: top };
 }
