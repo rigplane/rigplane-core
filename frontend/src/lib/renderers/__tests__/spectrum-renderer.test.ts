@@ -722,10 +722,10 @@ describe('bin-centre rule shared by trace and peak hold (MOR-4496)', () => {
     expect(weight).toBeGreaterThan(0);
     const renderer = new SpectrumRenderer();
     renderer.setPeakHoldEnabled(true);
-    renderer.render(createMockCtx().ctx, carrier, width, H, base);
-    // Second frame is silent: the held carrier peak is the only point at full height.
+    renderer.render(createMockCtx().ctx, carrier, width, H, base, 1, 0);
+    // Second frame is silent, 5 s later (the time-based average has forgotten the carrier): the held carrier peak is the only point at full height.
     const second = createMockCtx();
-    renderer.render(second.ctx, new Uint8Array(n), width, H, base);
+    renderer.render(second.ctx, new Uint8Array(n), width, H, base, 2, 5000);
     const peaks = second.log.lineTo.filter(([x, y]) => x !== width && y === 0);
     expect(peaks).toHaveLength(1);
     expect(traceX).toBeCloseTo(expectedX, 6);

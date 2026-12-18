@@ -1935,7 +1935,7 @@
         const identity: WaterfallFrameIdentity = {
           slot: slotKey, seq: frame.seq, epoch: frame.epoch, sentAtMs: frame.sentAtMs ?? Date.now(),
         };
-        spectrumPush?.(pixels, token, identity.sentAtMs);
+        spectrumPush?.(pixels, token, identity.sentAtMs ?? undefined);
         if (!sdrTxFrozen) waterfallPush?.(pixels, waterfallOptions, token, identity);
         else trace?.record('waterfall_suppressed', token, 0, true);
         if (traceStart) trace?.record('fanout', token, performance.now() - traceStart);
