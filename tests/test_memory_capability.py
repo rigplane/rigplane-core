@@ -101,9 +101,7 @@ def _server_for(model: str) -> WebServer:
     """
     rig = _RIGS[model]
     if rig.protocol_type in ("yaesu_cat", "civ"):
-        return WebServer(
-            _production_radio(rig), WebConfig(host="127.0.0.1", port=0)
-        )
+        return WebServer(_production_radio(rig), WebConfig(host="127.0.0.1", port=0))
     return WebServer(None, WebConfig(host="127.0.0.1", port=0, radio_model=model))
 
 
