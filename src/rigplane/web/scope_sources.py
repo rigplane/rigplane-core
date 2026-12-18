@@ -23,22 +23,15 @@ _AUDIO_MODE_ALIASES = {
     "DATA-FM": "FM",
     "DATA-FM-N": "FM",
 }
-_LEGACY_SYMMETRIC_MODES = frozenset({"CW", "CW-R", "RTTY", "RTTY-R", "DV"})
-_SYMMETRIC_AUDIO_MODES = _LEGACY_SYMMETRIC_MODES | {"AM", "FM", "WFM"}
-# CW names whose passband sits at the CW pitch, an audio band of
-# pitch ± BW/2 around the dial. `CW-U`/`CW-L` name their side and cannot be
-# mapped without the observed pitch. The plain pair (MOR-5865) uses an
-# observed pitch the same way and keeps the legacy crop without one, so a
-# radio that cannot report its pitch never loses its scope.
-_SIDED_CW_MODES = frozenset({"CW-U", "CW-L"})
-_PLAIN_CW_MODES = frozenset({"CW", "CW-R"})
-_REVERSE_CW_MODES = frozenset({"CW-L", "CW-R"})
-# MOR-5865: RTTY modes whose two tones the profile documents (``[rtty]``).
-# A normal side (RTTY, RTTY-L) demodulates mark at ``mark_hz`` of audio above
-# the dial; a reverse side (RTTY-R, RTTY-U) mirrors it. Without the tones the
-# legacy dial-centred symmetric crop stays and no tone is assumed.
+_CW_SIDED_MODES = frozenset({"CW-U", "CW-L"})
+_CW_MODES = _CW_SIDED_MODES | frozenset({"CW", "CW-R"})
+# MOR-5865: RTTY modes. Their tones and dial reference come from the profile
+# (``[rtty]``); the sideband they demodulate on is not observed, so nothing is
+# mirrored and the frame is placed by its audio frequencies alone.
 _RTTY_MODES = frozenset({"RTTY", "RTTY-R", "RTTY-L", "RTTY-U"})
-_REVERSE_RTTY_MODES = frozenset({"RTTY-R", "RTTY-U"})
+# Double-sideband modes: the audio range is the whole PCM range. An IF width
+# is never an audio range (MOR-5865, R5); the state carries no RX audio cuts.
+_SYMMETRIC_AUDIO_MODES = frozenset({"AM", "FM", "WFM", "DV"})
 
 
 class WebScopePcmTap:
@@ -51,31 +44,6 @@ class WebScopePcmTap:
         self._sample_rate = sample_rate
         self._handle: TapHandle | None = None
 
-    def _profile_width(
-        self, snapshot: StateSnapshot, mode: str, *, use_mode_limit: bool
-    ) -> int | None:
-        try:
-            profile = self._server._resolve_profile_if_identified()
-        except ValueError:
-            return None
-        if profile is None:
-            return None
-        read = self._server._active_primary_freq_mode_value
-        data = read(snapshot, "data_mode")
-        data_mode = data if type(data) is int else 0
-        if use_mode_limit:
-            rule = profile.resolve_filter_rule(mode, data_mode=data_mode)
-            limit: int | None = rule.max_hz if rule is not None else None
-            return limit
-        slot = read(snapshot, "filter_num")
-        default: int | None = profile.declared_filter_width(
-            mode,
-            slot if type(slot) is int else None,
-            data_mode=data_mode,
-            allow_mode_default=True,
-        )
-        return default
-
     @staticmethod
     def _cw_pitch(snapshot: StateSnapshot) -> int | None:
         """The observed CW pitch, or `None` while it is missing or unreadable."""
@@ -87,8 +55,8 @@ class WebScopePcmTap:
             return None
         return pitch if type(pitch) is int and pitch > 0 else None
 
-    def _rtty_tones(self) -> tuple[int, int] | None:
-        """The profile's documented ``(mark_hz, shift_hz)``, or `None`."""
+    def _rtty_tones(self) -> tuple[int, int, str] | None:
+        """The profile's documented ``(mark_hz, shift_hz, dial)``, or `None`."""
         try:
             profile = self._server._resolve_profile_if_identified()
         except ValueError:
@@ -96,6 +64,17 @@ class WebScopePcmTap:
         return profile.rtty_tones if profile is not None else None
 
     def facts(self, snapshot: StateSnapshot | None = None) -> AudioPassband:
+        """The audio window the FFT is cropped to (MOR-5865, R1).
+
+        The crop is never narrower than what the selected filter can pass:
+        the outline built from observed facts plus a margin of a eighth of
+        the filter width on each side. A fact that is not observed gives the
+        whole audio range and no narrower crop, so no real tone is lost:
+        SSB keeps the established default window around the observed width
+        (its low/high cuts are not in the state), CW sits on the observed
+        pitch, RTTY holds both documented tones whatever the filter width,
+        and the double-sideband modes show the whole PCM range.
+        """
         if snapshot is None:
             snapshot = self._server.command_state_store.snapshot()
         read = self._server._active_primary_freq_mode_value
@@ -106,67 +85,60 @@ class WebScopePcmTap:
             raise ValueError("audio FFT requires observed frequency and mode")
         profile_mode = mode.upper().replace("_", "-")
         mode = _AUDIO_MODE_ALIASES.get(profile_mode, profile_mode)
-        cw_mode = mode in _SIDED_CW_MODES or mode in _PLAIN_CW_MODES
-        pitch = self._cw_pitch(snapshot) if cw_mode else None
-        if cw_mode and pitch is None and mode in _SIDED_CW_MODES:
-            raise ValueError("audio FFT requires observed CW pitch")
-        tones = self._rtty_tones() if mode in _RTTY_MODES else None
-        # An anchored passband (CW at its pitch, RTTY on its tones) crops the
-        # observed audio width directly, like SSB; the legacy mirrored crop
-        # of an unanchored one cannot.
-        anchored = pitch is not None or tones is not None
         width: float | None = (
             observed_width
             if type(observed_width) is int and observed_width > 0
             else None
         )
-        if width is None or (mode in _LEGACY_SYMMETRIC_MODES and not anchored):
-            # For the legacy mirrored mapping, an IF width cannot crop
-            # the observed audio safely until its carrier offset is known.
-            width = self._profile_width(
-                snapshot, profile_mode, use_mode_limit=width is not None
-            )
-        if width is None:
-            if self._sample_rate is None:
-                raise ValueError(
-                    "audio FFT requires a PCM sample rate for its default width"
-                )
-            # A symmetric mapping mirrors positive PCM bins around the dial.
-            width = (
-                self._sample_rate
-                if mode in _SYMMETRIC_AUDIO_MODES
-                else self._sample_rate / 2
-            )
-        if pitch is not None:
-            lower = mode in _REVERSE_CW_MODES
-            return AudioPassband(
-                frequency,
-                -width / 2,
-                width / 2,
-                "lower" if lower else "upper",
-                pitch if lower else -pitch,
-            )
-        if tones is not None:
-            # The RTTY filter passes the two tones: its centre is midway
-            # between mark and space, `mark - shift/2` of audio from the dial.
-            centre = tones[0] - tones[1] / 2
-            lower = mode in _REVERSE_RTTY_MODES
-            return AudioPassband(
-                frequency,
-                -width / 2,
-                width / 2,
-                "lower" if lower else "upper",
-                centre if lower else -centre,
-            )
+        if self._sample_rate is None:
+            raise ValueError("audio FFT requires a PCM sample rate")
+        nyquist = self._sample_rate / 2
         if mode in _SYMMETRIC_AUDIO_MODES:
-            return AudioPassband(frequency, -width / 2, width / 2, "both")
-        if mode not in ("USB", "LSB"):
+            return AudioPassband(frequency, -nyquist, nyquist, "both")
+        # (audio Hz of the lowest and the highest bin the window keeps)
+        audio: tuple[float, float] | None
+        carrier_offset = 0.0
+        if mode in _CW_MODES:
+            pitch = self._cw_pitch(snapshot)
+            if pitch is None and mode in _CW_SIDED_MODES:
+                raise ValueError("audio FFT requires observed CW pitch")
+            if pitch is not None and width is not None:
+                # Polarity is not observed for the plain CW modes, and the
+                # audio band around the pitch does not depend on it; only
+                # the frame's RF placement follows the named side (CW-L).
+                carrier_offset = pitch if mode == "CW-L" else -pitch
+                audio = (pitch - width / 2 - width / 8, pitch + width / 2 + width / 8)
+            else:
+                audio = None
+            lower = mode == "CW-L"
+        elif mode in _RTTY_MODES:
+            tones = self._rtty_tones()
+            if tones is None:
+                audio = None
+            else:
+                mark, shift, dial = tones
+                space = mark + shift
+                centre = (mark + space) / 2
+                # Both tones, and the whole filter wherever it is centred on
+                # them, plus the margin: a 250 Hz filter keeps 2125 and 2295.
+                half = max(shift / 2, width / 2 if width is not None else 0.0)
+                half += width / 8 if width is not None else shift / 4
+                carrier_offset = -mark if dial == "mark" else -centre
+                audio = (centre - half, centre + half)
+            lower = False
+        elif mode in ("USB", "LSB"):
+            lower = mode == "LSB"
+            audio = (-width / 8, width * 1.125) if width is not None else None
+        else:
             raise ValueError(
                 f"audio FFT RF mapping unavailable for mode {mode}: carrier offset is not observed"
             )
-        lower = mode == "LSB"
-        low, high = (-width, 0) if lower else (0, width)
-        return AudioPassband(frequency, low, high, "lower" if lower else "upper")
+        if audio is None:
+            audio = (0.0, nyquist)
+        low, high = max(audio[0], 0.0), min(audio[1], nyquist)
+        sign = -1 if lower else 1
+        a, b = sorted((carrier_offset + sign * low, carrier_offset + sign * high))
+        return AudioPassband(frequency, a, b, "lower" if lower else "upper")
 
     def uses_default_width(self, snapshot: StateSnapshot) -> bool:
         width = self._server._active_primary_freq_mode_value(snapshot, "filter_width")

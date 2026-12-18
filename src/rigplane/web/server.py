@@ -5544,7 +5544,13 @@ class WebServer:
             # MOR-5865: the profile's documented default RTTY tones, when it
             # declares them; the Audio Scope's mark/space markers follow them.
             **(
-                {"rttyTones": {"markHz": profile.rtty_tones[0], "shiftHz": profile.rtty_tones[1]}}
+                {
+                    "rttyTones": {
+                        "markHz": profile.rtty_tones[0],
+                        "shiftHz": profile.rtty_tones[1],
+                        "dial": profile.rtty_tones[2],
+                    }
+                }
                 if profile is not None and profile.rtty_tones is not None
                 else {}
             ),

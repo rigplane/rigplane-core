@@ -990,9 +990,9 @@ class RigConfig:
     # whenever span_presets_hz is declared; "half_width" on the Icom
     # rigs, "full_width" on the Xiegu G7250 (MOR-4436).
     scope_span_preset_semantics: SpanPresetSemantics = "half_width"
-    # MOR-5865: the manual's documented default RTTY tones — see
-    # RadioProfile.rtty_tones.
-    rtty_tones: tuple[int, int] | None = None
+    # MOR-5865: the manual's documented default RTTY tones and dial
+    # reference — see RadioProfile.rtty_tones.
+    rtty_tones: tuple[int, int, str] | None = None
     scope_fixed_edge_ranges: tuple[ScopeFixedEdgeRange, ...] = field(
         default=(), kw_only=True
     )
@@ -4060,15 +4060,24 @@ def load_rig(path: Path) -> RigConfig:
     # MOR-5865: the manual's documented factory RTTY tones, ``[rtty]`` with
     # ``mark_hz`` and ``shift_hz``; absent means the radio declares none.
     rtty_section = data.get("rtty", {})
-    rtty_tones: tuple[int, int] | None = None
+    rtty_tones: tuple[int, int, str] | None = None
     if rtty_section:
         mark_hz = rtty_section.get("mark_hz")
         shift_hz = rtty_section.get("shift_hz")
-        if type(mark_hz) is not int or mark_hz <= 0 or type(shift_hz) is not int or shift_hz <= 0:
+        dial = rtty_section.get("dial")
+        if (
+            type(mark_hz) is not int
+            or mark_hz <= 0
+            or type(shift_hz) is not int
+            or shift_hz <= 0
+            or dial not in ("mark", "centre")
+        ):
             raise RigLoadError(
-                f"{filename}: [rtty] needs positive integer mark_hz and shift_hz"
+                f"{filename}: [rtty] needs positive integer mark_hz and shift_hz "
+                'and dial = "mark" or "centre"'
             )
-        rtty_tones = (mark_hz, shift_hz)
+        # Space is the shift above mark; `dial` names what the dial shows.
+        rtty_tones = (mark_hz, shift_hz, dial)
     scope_ref_min_db: float | None = None
     scope_ref_max_db: float | None = None
     scope_ref_step_db: float | None = None

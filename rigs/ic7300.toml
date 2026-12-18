@@ -1748,6 +1748,9 @@ tx_state_map = { "0" = "rx" }
 # manual's documented factory default: "RTTY mark frequency" 2125 Hz (of
 # 1275/1615/2125) and "RTTY shift width" 170 Hz (of 170/200/425), Advanced
 # Manual 19-4 (PDF 162).
+# The space tone is the shift above mark (2125 / 2295 Hz), and the dial
+# shows the mark frequency (`dial`).
 [rtty]
 mark_hz = 2125
 shift_hz = 170
+dial = "mark"
