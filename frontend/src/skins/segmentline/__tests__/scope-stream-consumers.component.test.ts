@@ -180,9 +180,9 @@ describe('LCD leaves consume ScopeStream directly', () => {
     const { expected } = loadAudioScopeGolden('audio-usb-tone');
     const previous = radio.current; radio.current = audioState(expected.audioPassband.tunedHz);
     // MOR-5865 (R1): the USB golden is the whole 24 kHz sideband (1025 native
-    // columns); it is embedded after the 24 kHz below the dial of this view.
+    // columns); its first 1024 columns sit exactly at the dial of this view.
     const pixels = new Uint8Array(2048);
-    pixels.set(expected.frame.pixels!, 1020);
+    pixels.set(expected.frame.pixels!.slice(0, 1024), 1024);
     const buffer = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
       viewStartHz: expected.audioPassband.tunedHz - 24_000,
       viewEndHz: expected.audioPassband.tunedHz + 24_000,
