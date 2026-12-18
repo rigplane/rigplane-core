@@ -8,7 +8,7 @@ import json
 import logging
 from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_type_hints
 
 import pytest
 
@@ -21,6 +21,7 @@ from rigplane.core.reconnect_attempts import (
     MAX_RECONNECT_ATTEMPTS,
     ReconnectAttempt,
     ReconnectAttemptLog,
+    ReconnectAttemptRow,
     ReconnectAttemptsCapable,
 )
 from rigplane.core.serial_open import SerialOpenOsError
@@ -782,27 +783,53 @@ async def test_failed_reopen_reaches_http_and_control_socket_while_radio_is_gone
 
 
 def test_wire_row_carries_the_record_and_tolerates_unknown_open_classes() -> None:
-    payload = ReconnectAttemptPublic.from_record(
-        ReconnectAttempt(7, 1_700_000_000_000, "/dev/ttyUSB0", "serial_hot_plugged")
-    )
-    assert payload.model_dump(exclude_unset=True) == {
+    row = ReconnectAttempt(
+        7, 1_700_000_000_000, "/dev/ttyUSB0", "serial_hot_plugged"
+    ).wire_row()
+    assert row == {
         "attempt": 7,
         "atMs": 1_700_000_000_000,
         "device": "/dev/ttyUSB0",
         "open": "serial_hot_plugged",
     }
-    failed = ReconnectAttemptPublic.from_record(
-        ReconnectAttempt(
-            8, 1_700_000_000_001, "/dev/ttyUSB0", "serial_busy", _NOT_FOUND_OS_ERROR
-        )
-    )
-    assert failed.model_dump(exclude_unset=True)["osError"] == {
+    failed = ReconnectAttempt(
+        8, 1_700_000_000_001, "/dev/ttyUSB0", "serial_busy", _NOT_FOUND_OS_ERROR
+    ).wire_row()
+    assert failed["osError"] == {
         "kind": "posix",
         "code": errno.ENOENT,
         "name": "ENOENT",
     }
     with pytest.raises(ValueError):
         ReconnectAttemptPublic.model_validate({"attempt": 9, "atMs": 1, "device": None})
+
+
+def test_wire_rows_validate_against_the_public_schema() -> None:
+    """The typed row is what ``ReconnectAttemptPublic`` accepts, key for key.
+
+    The server serves the rows as they are; the public schema, a dev-only
+    dependency, stays on the test bench as their contract. A field added
+    to one and not the other fails here.
+    """
+    assert set(get_type_hints(ReconnectAttemptRow)) == set(
+        ReconnectAttemptPublic.model_fields
+    )
+    opened = ReconnectAttempt(7, 1_700_000_000_000, "/dev/ttyUSB0", "opened")
+    failed = ReconnectAttempt(
+        8, 1_700_000_000_001, "/dev/ttyUSB0", "serial_busy", _NOT_FOUND_OS_ERROR
+    )
+    # A record always carries the path the link tried; an empty one is a
+    # row without a device.
+    without_device = ReconnectAttempt(9, 1_700_000_000_002, "", "opened")
+    for record in (opened, failed, without_device):
+        row = record.wire_row()
+        parsed = ReconnectAttemptPublic.model_validate(row)
+        assert parsed.attempt == record.attempt
+        assert parsed.atMs == record.at_epoch_ms
+        assert parsed.device == record.device
+        assert parsed.open == record.open_result
+        assert parsed.osError == record.os_error
+        assert ("osError" in row) == (record.os_error is not None)
 
 
 def test_radios_without_a_serial_link_report_no_attempts() -> None:
@@ -815,7 +842,6 @@ def test_radios_without_a_serial_link_report_no_attempts() -> None:
         ),
         on_reconnect_attempt=ReconnectAttemptLog().subscribe,
     )
-    assert [
-        row.model_dump(exclude_unset=True)
-        for row in read(SimpleNamespace(_radio=serial))
-    ] == [{"attempt": 3, "atMs": 4000, "device": "/dev/ttyUSB0", "open": "serial_busy"}]
+    assert read(SimpleNamespace(_radio=serial)) == [
+        {"attempt": 3, "atMs": 4000, "device": "/dev/ttyUSB0", "open": "serial_busy"}
+    ]

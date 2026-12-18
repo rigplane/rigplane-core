@@ -37,7 +37,6 @@ from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from rigplane.core.reconnect_attempts import ReconnectAttempt
 from rigplane.core.serial_open import SerialOpenOsError
 from rigplane.sdr.types import IqFailureReason
 
@@ -398,17 +397,6 @@ class ReconnectAttemptPublic(_Strict):
     device: str | None
     open: str
     osError: SerialOpenOsError | None = None
-
-    @classmethod
-    def from_record(cls, record: ReconnectAttempt) -> ReconnectAttemptPublic:
-        """Serialize one typed backend record for the wire."""
-        return cls(
-            attempt=record.attempt,
-            atMs=record.at_epoch_ms,
-            device=record.device,
-            open=record.open_result,
-            **({"osError": record.os_error} if record.os_error is not None else {}),
-        )
 
 
 class RadioHealthPublic(_Strict):
