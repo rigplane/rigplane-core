@@ -843,10 +843,11 @@ async def test_optional_pnp_timeout_falls_back_while_worker_stays_tracked(
 ) -> None:
     from rigplane.audio.usb_driver import bounded_portaudio_pool
 
+    # The gate must be reached from the timed selection, not from prefetch.
+    monkeypatch.setattr(UsbAudioDriver, "_warm_usb_tree", lambda self: None)
     gate = threading.Event()
     entered = threading.Event()
     driver, backend = _make_driver(capture_open_timeout=0.5, monotonic=clock)
-    driver.set_serial_port("COM3")
     before = bounded_portaudio_pool.inflight
     seen: list[list] = []
     select = driver._select_topology_devices
@@ -863,6 +864,7 @@ async def test_optional_pnp_timeout_falls_back_while_worker_stays_tracked(
         return RawWindows("cfgmgr32", ())
 
     monkeypatch.setattr("rigplane.audio._usb_raw_windows.read_raw_windows", slow_pnp)
+    driver.set_serial_port("COM3")
     started = clock()
     try:
         start_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
@@ -920,14 +922,14 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
         )
     ]
     backend = FakeAudioBackend(devices)
+    monkeypatch.setattr(
+        "rigplane.audio._usb_raw_windows.read_raw_windows",
+        lambda timeout_s: gate.wait(),
+    )
     driver = UsbAudioDriver(
         backend=backend,
         serial_port="COM3",
         capture_open_timeout=0.5,
-    )
-    monkeypatch.setattr(
-        "rigplane.audio._usb_raw_windows.read_raw_windows",
-        lambda timeout_s: gate.wait(),
     )
     try:
         with (
@@ -955,7 +957,7 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
 
 
 @pytest.mark.timeout(10)
-async def test_windows_selection_has_one_deadline_and_no_late_cache(
+async def test_windows_selection_has_one_deadline(
     monkeypatch: pytest.MonkeyPatch,
     windows_selection: None,
     virtual_clock: VirtualClock,
@@ -982,9 +984,9 @@ async def test_windows_selection_has_one_deadline_and_no_late_cache(
         capture_open_timeout=0.08,
         monotonic=virtual_clock,
     )
+    before = bounded_portaudio_pool.inflight
     driver.set_serial_port("COM3")
     devices = _fake_devices()
-    before = bounded_portaudio_pool.inflight
 
     def delayed_list():
         virtual_clock.advance(0.055)
@@ -1038,11 +1040,12 @@ async def test_windows_cancelled_or_rebound_pnp_cannot_publish_selection(
 ) -> None:
     from rigplane.audio.usb_driver import AudioDriverLifecycleError
 
+    # Wait until the selection itself has reached the worker before rebind.
+    monkeypatch.setattr(UsbAudioDriver, "_warm_usb_tree", lambda self: None)
     for cancel in (False, True):
         gate = threading.Event()
         entered = threading.Event()
         driver, backend = _make_driver(capture_open_timeout=0.5, monotonic=clock)
-        driver.set_serial_port("COM3")
 
         def slow_pnp(timeout_s):
             entered.set()
@@ -1053,6 +1056,7 @@ async def test_windows_cancelled_or_rebound_pnp_cannot_publish_selection(
             "rigplane.audio._usb_raw_windows.read_raw_windows", slow_pnp
         )
         before = bounded_portaudio_pool.inflight
+        driver.set_serial_port("COM3")
         task = asyncio.create_task(driver.start_rx(lambda _frame: None))
         try:
             await await_until(
@@ -1274,12 +1278,14 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
     test waits for the resolver to reach the gate, then advances the clock
     past the bound.
     """
-    from rigplane.audio.usb_driver import bounded_portaudio_pool
+    from rigplane.audio.usb_driver import _UsbTreeRead, bounded_portaudio_pool
     from test_usb_pairing_windows import _inject_windows, _synthetic_session
 
     total_budget = 0.25
     enum_budget_consumed = 0.07
     backend, sd = _inject_windows(monkeypatch, _synthetic_session())
+    # Exercise the cold selection path and measure its own topology wait.
+    monkeypatch.setattr(UsbAudioDriver, "_warm_usb_tree", lambda self: None)
     driver = UsbAudioDriver(
         backend=backend,
         serial_port="COM3",
@@ -1307,6 +1313,14 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
             timeout=timeout,
             warn_on_timeout=warn_on_timeout,
         )
+
+    wait = _UsbTreeRead.wait
+
+    async def record_topology_wait(read, timeout):
+        submissions.append(("optional USB topology", timeout))
+        return await wait(read, timeout)
+
+    monkeypatch.setattr(_UsbTreeRead, "wait", record_topology_wait)
 
     def delayed_list():
         clock.advance(enum_budget_consumed)

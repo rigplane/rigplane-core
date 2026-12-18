@@ -14,7 +14,9 @@ audio device and no radio is touched.
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import replace
+from threading import Event
 
 import pytest
 from test_icom7610_serial_radio import _FakeSerialCivLink
@@ -40,6 +42,7 @@ from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core.types import AudioCodec
 from rigplane.core.usb_identity import UsbAudioIdentity, UsbFunctionId
 from rigplane.profiles import get_radio_profile
+from rigplane.testing.timing import await_until, wait_until
 from rigplane.web.server import WebConfig, WebServer
 
 
@@ -140,22 +143,75 @@ async def test_driver_lists_topology_candidates_on_linux(tmp_path, monkeypatch):
     assert _near(result.candidates) == {(0, "capture"), (0, "render")}
 
 
+@pytest.mark.parametrize(
+    "system,model,indices",
+    [
+        ("Windows", "IC-7300", (1, 5)),
+        ("Darwin", "FTX-1", (3, 3)),
+        ("Linux", "IC-705", (0, 0)),
+    ],
+)
+async def test_warm_read_fills_cache_before_first_rx(
+    monkeypatch, tmp_path, system, model, indices
+):
+    from rigplane.audio import _usb_raw_linux, _usb_raw_macos, _usb_raw_windows
+
+    identity = get_radio_profile(model).usb_identity
+    if system == "Windows":
+        backend, _ = _inject_windows(monkeypatch, _w1_session())
+        port, module, name = "COM3", _usb_raw_windows, "read_raw_windows"
+    elif system == "Darwin":
+        backend, _ = _inject_macos(monkeypatch, _macos_session())
+        port, module, name = FTX_PORT, _usb_raw_macos, "read_raw_macos"
+    else:
+        backend, _, identity, _ = _inject_linux(tmp_path, monkeypatch, profile=model)
+        port, module, name = LINUX_PORT, _usb_raw_linux, "read_raw_linux"
+
+    read = getattr(module, name)
+    entered, release = Event(), Event()
+    calls = 0
+
+    def blocked(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        entered.set()
+        wait_until(release.is_set)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, blocked)
+    driver = _driver(backend, port, identity)
+    flight = driver._usb_tree_read
+    assert flight is not None
+    try:
+        await await_until(entered.is_set)
+        driver._warm_usb_tree()
+        assert driver._usb_tree_read is flight
+        assert not backend.rx_streams
+        release.set()
+        await await_until(flight.future.done)
+        assert driver._last_good_tree is not None
+        driver._warm_usb_tree()
+        await driver.start_rx(lambda _: None)
+        assert calls == 1
+        assert driver.rx_running
+        assert (
+            driver.selected_rx_device.index,
+            driver.selected_tx_device.index,
+        ) == indices
+    finally:
+        release.set()
+        await await_until(flight.future.done)
+        await driver.stop_rx()
+
+
 # --- driver: late or missing Windows topology --------------------------------
 
 
 def _timeout_topology(monkeypatch):
-    original_run = usb_driver.bounded_portaudio_pool.run_bounded
+    def timed_out(timeout_s):
+        raise subprocess.TimeoutExpired("topology", timeout_s)
 
-    async def timed_out(fn, *, what, direction, timeout, **kwargs):
-        if what == "optional USB topology":
-            # The on-demand read keeps the selection path's 5 s cap.
-            assert timeout == 5.0
-            raise usb_driver.AudioCaptureOpenTimeoutError("topology timed out")
-        return await original_run(
-            fn, what=what, direction=direction, timeout=timeout, **kwargs
-        )
-
-    monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "run_bounded", timed_out)
+    monkeypatch.setattr("rigplane.audio._usb_raw_windows.read_raw_windows", timed_out)
 
 
 async def test_driver_late_windows_topology_lists_name_fallback(monkeypatch):

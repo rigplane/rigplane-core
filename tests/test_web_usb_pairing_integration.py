@@ -153,17 +153,14 @@ async def test_generated_picker_candidates_reach_audio_start_api(monkeypatch, re
     backend, _ = _inject_windows(monkeypatch, session)
     monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
     if refusal == "timeout":
-        original_run = usb_driver.bounded_portaudio_pool.run_bounded
+        import subprocess
 
-        async def timed_out(fn, *, what, direction, timeout, **kwargs):
-            if what == "optional USB topology":
-                assert timeout == 5.0
-                raise usb_driver.AudioCaptureOpenTimeoutError("topology timed out")
-            return await original_run(
-                fn, what=what, direction=direction, timeout=timeout, **kwargs
-            )
+        def timed_out(timeout_s):
+            raise subprocess.TimeoutExpired("topology", timeout_s)
 
-        monkeypatch.setattr(usb_driver.bounded_portaudio_pool, "run_bounded", timed_out)
+        monkeypatch.setattr(
+            "rigplane.audio._usb_raw_windows.read_raw_windows", timed_out
+        )
     radio = Ic7300SerialRadio(
         device="COM3",
         profile=get_radio_profile("IC-7300"),
