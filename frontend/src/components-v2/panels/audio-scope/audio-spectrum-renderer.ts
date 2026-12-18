@@ -309,21 +309,28 @@ export function renderAudioSpectrum(
   let slopeExtra = slopeCap;
   let topHalfW: number;
   let cx: number;
-  if (axis && showFilterOverlay) {
-    const band = state.passband ?? { lowHz: 0, highHz: filterHz };
-    const left = axis.xOf(band.lowHz + centerOffsetHz);
-    const right = axis.xOf(band.highHz + centerOffsetHz);
+  // MOR-5865 (R6): on a scaled axis the outline is the observed passband
+  // (`audioScopeWindow`) at its own audio edges — never moved by an IF shift
+  // or PBT the server's crop did not apply — and without one no trapezoid is
+  // drawn: the frame is already the window, so the whole canvas is trace.
+  const drawOutline = showFilterOverlay && (!axis || state.passband != null);
+  if (axis && state.passband) {
+    const left = axis.xOf(state.passband.lowHz);
+    const right = axis.xOf(state.passband.highHz);
     const lo = Math.min(left, right);
     const hi = Math.max(left, right);
     cx = (lo + hi) / 2;
     slopeExtra = Math.min(slopeCap, Math.max(0, (hi - lo) / 2 - 2));
     topHalfW = (hi - lo) / 2 - slopeExtra;
+  } else if (axis) {
+    cx = width / 2;
+    slopeExtra = 0;
+    topHalfW = width / 2;
   } else {
     const filterRatio = Math.max(0.05, Math.min(1, rs.animFilterWidth / Math.max(1, filterWidthMax))) * 0.75;
     topHalfW = Math.max(trapH * 0.08, (totalHalfW - slopeCap) * filterRatio);
     cx = showFilterOverlay ? width / 2 + (centerOffsetHz / shiftRef) * totalHalfW * 0.6 : width / 2;
   }
-
   const tl = cx - topHalfW;
   const tr = cx + topHalfW;
   const bl = cx - topHalfW - slopeExtra;
@@ -400,11 +407,14 @@ export function renderAudioSpectrum(
   }
 
   // ── Draw trapezoid outline + whiskers ──
-  // Skipped entirely when non-finite — see `showFilterOverlay` above.
+  // Skipped entirely when non-finite — see `showFilterOverlay` above, and on
+  // a scaled axis without an observed passband — see `drawOutline`. The twin
+  // PBT trapezoids stay on the schematic path alone: their raws are the active
+  // receiver's controls, which the server's crop (R6) does not read.
   const pbtActive = pbtInner !== 128 || pbtOuter !== 128;
 
-  if (showFilterOverlay) {
-    if (pbtActive && pbtRange) {
+  if (drawOutline) {
+    if (pbtActive && pbtRange && !axis) {
       // Twin PBT: draw two separate trapezoids with distinct colors
       const innerHz = innerPbtHz ?? 0;
       const outerHz = outerPbtHz ?? 0;
@@ -480,8 +490,8 @@ export function renderAudioSpectrum(
 
   // ── Spectrum: gradient fill + line, clipped to trapezoid ──
   if (pixels && pixels.length > 0) {
-    const botLeft = showFilterOverlay ? Math.max(0, Math.floor(bl)) : 0;
-    const botRight = showFilterOverlay ? Math.min(width, Math.ceil(br)) : width;
+    const botLeft = drawOutline ? Math.max(0, Math.floor(bl)) : 0;
+    const botRight = drawOutline ? Math.min(width, Math.ceil(br)) : width;
     const numPoints = botRight - botLeft;
     if (numPoints <= 0) return;
 
@@ -512,7 +522,7 @@ export function renderAudioSpectrum(
       // Clip to trapezoid height at this x
       const distFromCenter = Math.abs(x - cx);
       let maxFrac: number;
-      if (!showFilterOverlay || distFromCenter <= topHalfW) {
+      if (!drawOutline || distFromCenter <= topHalfW) {
         maxFrac = 1;
       } else if (distFromCenter <= topHalfW + slopeExtra) {
         maxFrac = 1 - (distFromCenter - topHalfW) / slopeExtra;
@@ -526,7 +536,7 @@ export function renderAudioSpectrum(
 
     // Clip rendering to trapezoid shape
     ctx.save();
-    if (showFilterOverlay) {
+    if (drawOutline) {
       ctx.beginPath();
       ctx.moveTo(bl, trapBottom);
       ctx.lineTo(tl, trapTop);
@@ -575,7 +585,7 @@ export function renderAudioSpectrum(
   // ── Contour (inside trapezoid) ──
   // Skipped entirely when non-finite (positioned relative to the
   // trapezoid's tl/tr, both NaN-tainted) — see `showFilterOverlay` above.
-  if (showFilterOverlay && contour > 0) {
+  if (drawOutline && contour > 0) {
     const contourX = tl + (contourFreq / 255) * (tr - tl);
     const depth = (contour / 255) * trapH * 0.4;
     const cWidth = (tr - tl) * 0.25;
@@ -591,7 +601,7 @@ export function renderAudioSpectrum(
   // ── Manual notch (inside trapezoid) ──
   // Skipped entirely when non-finite (positioned relative to the
   // trapezoid's tl/tr, both NaN-tainted) — see `showFilterOverlay` above.
-  if (showFilterOverlay && manualNotch) {
+  if (drawOutline && manualNotch) {
     // With a published domain `notchFreq` is a display-units frequency
     // placed at its own audio frequency on a scaled axis (MOR-5865), else
     // over the drawn passband (0..filterHz across tl..tr); either way it is

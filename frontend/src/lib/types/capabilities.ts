@@ -357,7 +357,7 @@ export interface Capabilities {
    *  rig profile, the manual's default). The Audio Scope's mark/space markers
    *  and the centre of its RTTY passband follow them. Absent when the radio
    *  declares none and on older servers: no RTTY marker is drawn then. */
-  rttyTones?: Readonly<{ markHz: number; shiftHz: number }>;
+  rttyTones?: Readonly<{ markHz: number; shiftHz: number; dial: 'mark' | 'centre' }>;
   meterCalibrations?: Record<string, MeterCalPoint[]>;
   meterRedlines?: Record<string, number>;
 }
@@ -912,6 +912,7 @@ export function validateCapabilities(value: unknown): Capabilities {
     const tones = requireRecord(raw.rttyTones, '$.rttyTones');
     requireInteger(tones.markHz, '$.rttyTones.markHz', true);
     requireInteger(tones.shiftHz, '$.rttyTones.shiftHz', true);
+    if (tones.dial !== 'mark' && tones.dial !== 'centre') invalid('$.rttyTones.dial', '"mark" or "centre"');
   }
 
   if ('controls' in raw) {

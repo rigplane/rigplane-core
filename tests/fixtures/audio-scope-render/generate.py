@@ -99,7 +99,9 @@ async def generate(destination: Path) -> None:
                     timestamp_monotonic=1,
                 )
             )
-        mapping = WebScopePcmTap(server).facts
+        mapping = WebScopePcmTap(
+            server, sample_rate=inputs["sampleRateHz"]
+        ).facts
         facts = mapping()
         tap = PcmInput()
         source = AudioFftSource(
