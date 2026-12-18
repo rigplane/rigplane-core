@@ -1,9 +1,19 @@
 import { apiFetch, rawApiFetch } from '../api/api-fetch';
 import { getAuthHeaders } from '../auth';
 import { CONTROLLER_TOAST_CODES } from '../controller-toast-codes';
-import { decodeControllerStatus } from '../types/protocol';
+import { decodeControllerStatus, type ControllerStatus } from '../types/protocol';
 
 export { CONTROLLER_TOAST_CODES };
+
+// MOR-5837: a probe that never settles is no verdict either. Past this deadline
+// it counts as unanswered, so the caller's next attempt is still scheduled.
+const PROBE_DEADLINE_MS = 5_000;
+// MOR-5837: unanswered probes one recovery may spend on its channel's backoff
+// (1, 2, 4, 8, 16, 30 s) before it gives up: about half a minute of silence, a
+// minute when every probe runs to its deadline. Past it the owner tells the
+// operator once instead of retrying forever without a word.
+const UNANSWERED_PROBE_LIMIT = 6;
+const UNREADABLE = Symbol('unreadable');
 
 type Role = 'primary' | 'auxiliary';
 export type PttStyle = 'latch' | 'momentary';
@@ -38,13 +48,69 @@ export class ControllerClientError extends Error {
 }
 
 type RefusalReporter = (error: ControllerClientError | null) => void;
+/**
+ * Why recovery was given up (MOR-5837): `unauthorized` — the station answered
+ * the probe with 401, so the page's sign-in is refused and asking again sends
+ * the same credentials; `unanswered` — no verdict came before the retry window
+ * closed.
+ */
+export type RecoveryStop = 'unauthorized' | 'unanswered';
+/**
+ * What `recover()` settled on: `true` — the stored grant is confirmed or was
+ * re-claimed, send it; `false` — terminal, the refusal was reported or the
+ * owner's episode already ended; `'inconclusive'` — the station gave no
+ * verdict, so the grant is kept unsent and the caller asks again (MOR-5837);
+ * `{ stopped }` — terminal as well: recovery was given up, the grant stays
+ * unsent, and the owner tells the operator once.
+ */
+export type RecoveryOutcome = boolean | 'inconclusive' | { readonly stopped: RecoveryStop };
+
+/** The English-stable reason of a stop: the owners' notices and the log line. */
+export const RECOVERY_STOP_REASON: Readonly<Record<RecoveryStop, string>> = {
+  unauthorized: "the page's sign-in was refused (HTTP 401)",
+  unanswered: 'the station gave no verdict before the retry window closed',
+};
+
 type Recovery = {
-  phase: 'pending' | 'retry' | 'reported'; report: RefusalReporter;
-  pending: Promise<boolean>; failure?: ControllerClientError | null;
+  phase: 'pending' | 'retry' | 'reported' | 'unanswered'; report: RefusalReporter;
+  pending: Promise<RecoveryOutcome>; failure?: ControllerClientError | null;
+  /** The grant this episode is about, and its probes in a row without a verdict (MOR-5837). */
+  epoch: number; unanswered: number;
+};
+
+/** What one probe of the stored grant brought back; `body` is `UNREADABLE` when a 200's body could not be read. */
+type Probe = {
+  probe: Response; error: ControllerClientError | null;
+  body: ControllerStatus | null | typeof UNREADABLE;
 };
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * `work` under a deadline: `null` when it failed, was cancelled through
+ * `signal`, or did not settle within `ms`. The probe's own signal is aborted
+ * in both cases, so a station that stopped answering holds nothing open.
+ */
+async function withinDeadline(
+  work: (signal: AbortSignal) => Promise<Probe>, ms: number, signal?: AbortSignal,
+): Promise<Probe | null> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  if (signal?.aborted) cancel(); else signal?.addEventListener('abort', cancel, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work(controller.signal).catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => { controller.abort(); resolve(null); }, ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
 }
 
 export class ControllerClient {
@@ -127,9 +193,22 @@ export class ControllerClient {
 
   attached(owner: object): void { this.recoveries.delete(owner); }
 
+  /**
+   * MOR-5837: the owner reopened its channel — the operator reopened the
+   * panel. A refusal that was already reported must not outlive that: the
+   * episode ends here and the stored grant is probed again before the
+   * upgrade, so a grant the station dropped meanwhile is never sent. Nothing
+   * else is touched. A recovery still running, its one owed retry and the
+   * wait for the next probe are the station's to answer, and a resource
+   * restart reopens the channel the same way, in the middle of an episode.
+   */
+  reset(owner: object): void {
+    if (this.recoveries.get(owner)?.phase === 'reported') this.recoveries.delete(owner);
+  }
+
   /** The owner survives media-resource retirement; only attachment or an operator reset ends it. */
   recover(owner: object, epoch: number, report: RefusalReporter,
-    invalid = false, signal?: AbortSignal, waitForPrimary = true): Promise<boolean> {
+    invalid = false, signal?: AbortSignal, waitForPrimary = true): Promise<RecoveryOutcome> {
     const previous = this.recoveries.get(owner);
     if (previous) {
       if (previous.phase === 'pending') return previous.pending;
@@ -141,10 +220,16 @@ export class ControllerClient {
           this.children.clear();
         }
       }
-      return Promise.resolve(false);
+      // MOR-5837: `unanswered` is the one settled phase that asks again — the
+      // grant is still unconfirmed and the probes without a verdict are counted.
+      if (previous.phase !== 'unanswered') return Promise.resolve(false);
     }
     if (!this.session && !this.recoveryClaim) return Promise.resolve(false);
-    const recovery: Recovery = { phase: 'pending', report, pending: Promise.resolve(false) };
+    // Another grant is another episode: its count starts over.
+    const unanswered = previous?.phase === 'unanswered' && previous.epoch === epoch ? previous.unanswered : 0;
+    const recovery: Recovery = {
+      phase: 'pending', report, epoch, unanswered, pending: Promise.resolve(false),
+    };
     this.recoveries.set(owner, recovery);
     const current = () => this.recoveries.get(owner) === recovery;
     recovery.pending = (async () => {
@@ -152,12 +237,37 @@ export class ControllerClient {
         if (!invalid && epoch === this.epoch) {
           // A browser hides the upgrade response. A read-only HTTP gate distinguishes
           // an expired session from a transient media failure without dropping its grant.
-          const probe = await rawApiFetch(this.remote ? '/api/v1/controller' : '/api/v1/managed-transmit', {
-            headers: { ...getAuthHeaders(), ...this.headers() }, signal, redirect: 'error',
-          }).catch(() => null);
-          const error = probe === null ? null : await ControllerClientError.fromResponse(probe);
-          const status = this.remote && probe?.ok
-            ? decodeControllerStatus(await probe.clone().json().catch(() => null)) : null;
+          const probed = await withinDeadline((probeSignal) => rawApiFetch(
+            this.remote ? '/api/v1/controller' : '/api/v1/managed-transmit',
+            { headers: { ...getAuthHeaders(), ...this.headers() }, signal: probeSignal, redirect: 'error' },
+          ).then(async (probe): Promise<Probe> => {
+            const error = await ControllerClientError.fromResponse(probe);
+            // MOR-5837: the body of a 200 is read apart from its decoding. A reply
+            // cut off after its headers is not "another grant holds the session".
+            const body = this.remote && probe.ok
+              ? await probe.clone().json().then(decodeControllerStatus, (): typeof UNREADABLE => UNREADABLE) : null;
+            return { probe, error, body };
+          }), PROBE_DEADLINE_MS, signal);
+          const probe = probed?.probe ?? null;
+          const error = probed?.error ?? null;
+          const body = probed?.body ?? null;
+          // MOR-5837: the station's own 401 is terminal. The page's sign-in is
+          // refused; asking again sends the same credentials.
+          if (probe?.status === 401) return this.stop(recovery, 'unauthorized');
+          // MOR-5837: no reply, a gateway's error in the station's place, or a
+          // 200 that could not be read, is no verdict. The grant is neither
+          // confirmed nor refuted: it is kept, nothing is re-claimed, and the
+          // caller asks again on its backoff until the retry window closes.
+          // Only the station's own refusal of the key, or a status that names
+          // another grant, sends this session to a re-claim.
+          if (probe === null || body === UNREADABLE
+            || (!probe.ok && error?.code !== 'controller_invalid')) {
+            recovery.unanswered += 1;
+            if (recovery.unanswered >= UNANSWERED_PROBE_LIMIT) return this.stop(recovery, 'unanswered');
+            recovery.phase = 'unanswered';
+            return 'inconclusive';
+          }
+          const status = body;
           const unknownSession = this.remote && (status === null || status.mode !== 'remote'
             || status.state !== 'held' || status.generation !== this.#grant?.generation);
           if (error?.code !== 'controller_invalid' && !unknownSession
@@ -191,6 +301,18 @@ export class ControllerClient {
     return recovery.pending;
   }
 
+  /**
+   * MOR-5837: recovery is given up. The episode ends like a reported refusal
+   * — nothing more is asked until the owner is reopened — and the log line
+   * says why. The key itself is never written.
+   */
+  private stop(recovery: Recovery, stop: RecoveryStop): RecoveryOutcome {
+    recovery.phase = 'reported';
+    console.error(`[controller] recovery stopped: ${stop} — ${RECOVERY_STOP_REASON[stop]} `
+      + `(grant generation ${this.#grant?.generation ?? 'none'}, ${recovery.unanswered} probes without a verdict)`);
+    return { stopped: stop };
+  }
+
   async request(path: string, init?: RequestInit): Promise<Response> {
     if (!this.session) return rawApiFetch(path, init);
     const epoch = this.epoch;
@@ -212,7 +334,7 @@ export class ControllerClient {
       for (const callback of [...this.refusals]) { try { callback(failure); } catch { /* isolate subscribers */ } }
     };
     try {
-      if (!await this.recover(owner, epoch, report, true, init?.signal ?? undefined)) {
+      if ((await this.recover(owner, epoch, report, true, init?.signal ?? undefined)) !== true) {
         init?.signal?.throwIfAborted();
         throw this.recoveries.get(owner)?.failure ?? new ControllerClientError('controller_invalid');
       }

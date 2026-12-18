@@ -6340,6 +6340,16 @@ class WebServer:
                 if not peer or not ipaddress.ip_address(peer[0]).is_loopback:
                     raise ControllerError("controller_local_required")
             if method == "GET":
+                # MOR-5837: a read that presents a key answers for that key. The
+                # generation the status reports is no proof of it (the counter
+                # starts over after a restart), so a page asking whether the grant
+                # it stored is still held gets the refusal for an unknown or ended
+                # key here, before it sends that key on an upgrade. The check is
+                # the liveness check every channel runs; it changes nothing. A
+                # keyless read still reports the mode to a page holding no key.
+                key = (headers or {}).get("x-rigplane-controller")
+                if key is not None:
+                    self._controller.credential(key)
                 result = self._controller.status(momentary_only=momentary_only)
                 status = 200
             elif method == "DELETE":
