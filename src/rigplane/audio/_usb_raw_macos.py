@@ -188,7 +188,7 @@ def _registry(data: bytes, *, serial: bool) -> list[dict[str, Any]]:
     return rows
 
 
-def read_raw_macos(timeout_s: float) -> RawMacos:
+def read_raw_macos(timeout_s: float, *, on_tracked_worker: bool = False) -> RawMacos:
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         return RawMacos(unavailable=({"part": "macos", "reason": "invalid timeout"},))
     deadline = time.monotonic() + timeout_s
@@ -213,14 +213,19 @@ def read_raw_macos(timeout_s: float) -> RawMacos:
         except Exception as exc:
             unavailable.append({"part": f"macos:{part}", "reason": type(exc).__name__})
     try:
-        from .usb_driver import bounded_portaudio_pool
-
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("capture deadline expired")
-        devices, failures = bounded_portaudio_pool.run_bounded_sync(
-            _read_coreaudio, timeout=remaining
-        )
+        if on_tracked_worker:
+            # The driver bounds each caller's wait and tracks this worker
+            # until CoreAudio settles, so retries can join the same read.
+            devices, failures = _read_coreaudio()
+        else:
+            from .usb_driver import bounded_portaudio_pool
+
+            devices, failures = bounded_portaudio_pool.run_bounded_sync(
+                _read_coreaudio, timeout=remaining
+            )
         results["coreaudio"] = devices
         unavailable.extend(failures)
     except Exception as exc:

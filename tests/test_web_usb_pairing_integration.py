@@ -8,7 +8,11 @@ from unittest.mock import Mock
 
 import pytest
 from test_audio_device_in_use_mor4030 import no_windows_com as no_windows_com
-from test_icom7610_serial_radio import _FakeSerialCivLink
+from test_icom7610_serial_radio import (
+    _FakeSerialCivLink,
+    _connect_driven,
+    _disconnect_driven,
+)
 from test_usb_pairing_windows import (
     W3_ENDPOINT_RENAMES,
     _inject_windows,
@@ -44,9 +48,12 @@ from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.ic705 import Ic705SerialRadio
 from rigplane.backends.icom7610 import Icom7610SerialRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.core.radio_protocol import UsbAudioTreeWarmupCapable, radio_audio_ready
 from rigplane.core.types import AudioCodec
 from rigplane.core.usb_identity import UsbAudioIdentity, UsbFunctionId
 from rigplane.profiles import get_radio_profile
+from rigplane.runtime.radio import IcomRadio
+from rigplane.testing.timing import await_until, virtual_clock, wait_until
 from rigplane.web.protocol import (
     AUDIO_CODEC_PCM16,
     AUDIO_HEADER_SIZE,
@@ -1226,7 +1233,6 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
     from threading import Event
 
     from rigplane.audio import _usb_raw_windows
-    from rigplane.testing.timing import await_until
 
     backend, _ = _inject_windows(monkeypatch, _w1_session())
     monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
@@ -1318,3 +1324,144 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
                 await server.stop()
             finally:
                 await radio.disconnect()
+
+
+@pytest.mark.parametrize("provider", ["icom-serial", "yaesu-serial", "icom-lan"])
+async def test_web_warms_only_ready_providers_with_the_usb_tree_capability(
+    monkeypatch, provider
+):
+    from rigplane.audio.backend import FakeAudioBackend
+
+    driver = usb_driver.UsbAudioDriver(backend=FakeAudioBackend())
+    warm = Mock(spec=driver.warm_usb_tree)
+    monkeypatch.setattr(driver, "warm_usb_tree", warm)
+    if provider == "icom-serial":
+        radio = Ic7300SerialRadio(device="/dev/fake-icom", audio_driver=driver)
+    elif provider == "yaesu-serial":
+        radio = YaesuCatRadio(device="/dev/fake-yaesu", audio_driver=driver)
+    else:
+        radio = IcomRadio("192.0.2.1", model="IC-7610")
+
+    ready = False
+    monkeypatch.setattr(type(radio), "connected", property(lambda _: ready))
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    serial = provider != "icom-lan"
+    assert isinstance(radio, UsbAudioTreeWarmupCapable) is serial
+    server._warm_usb_audio_tree()
+    warm.assert_not_called()
+
+    ready = True
+    assert radio_audio_ready(radio)
+    server._warm_usb_audio_tree()
+    assert warm.call_count == int(serial)
+
+
+@virtual_clock
+async def test_cold_web_audio_start_recovers_from_the_original_late_read(
+    clock, monkeypatch
+):
+    from threading import Event
+
+    from rigplane.audio import _usb_raw_windows
+
+    backend, _ = _inject_windows(monkeypatch, _w3_padded_session())
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
+    original = _usb_raw_windows.read_raw_windows(5)
+    release = Event()
+    calls = []
+
+    def blocked_read(timeout):
+        calls.append(timeout)
+        wait_until(release.is_set)
+        return original
+
+    waiting = asyncio.Event()
+    wait = usb_driver._UsbTreeRead.wait
+
+    async def observed(flight, timeout):
+        waiting.set()
+        return await wait(flight, timeout)
+
+    monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", blocked_read)
+    monkeypatch.setattr(usb_driver._UsbTreeRead, "wait", observed)
+    radio = Ic7300SerialRadio(
+        device="COM3",
+        profile=get_radio_profile("IC-7300"),
+        audio_codec=AudioCodec.PCM_1CH_16BIT,
+        civ_link=_FakeSerialCivLink(model_id=0x94),
+        _enumerate_serial_ports_fn=lambda: [],
+    )
+    driver = radio._serial_audio_driver
+    driver._monotonic = clock
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    start = json.dumps(
+        {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
+    )
+
+    async def receive_start_outcome():
+        while True:
+            opcode, payload = await _ws_recv_frame(reader)
+            assert opcode == WS_OP_TEXT
+            message = json.loads(payload)
+            if message["type"] in {"error", "audio_format"}:
+                return message["type"]
+
+    async def audio_receive_status():
+        status, _, body = await _http_get("127.0.0.1", server.port, "/api/v1/info")
+        assert status == 200
+        return json.loads(body)["audioReceive"]
+
+    writer = None
+    flight = None
+    try:
+        await _connect_driven(radio, clock)
+        assert driver._last_good_tree is None
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer, _ = await _ws_connect("127.0.0.1", server.port, "/api/v1/audio")
+        await _ws_send_text(writer, start)
+        await await_until(waiting.is_set)
+        await await_until(lambda: len(calls) == 1)
+        flight = driver._usb_tree_read
+        assert flight is not None
+        await clock.elapse(5.0)
+        assert await receive_start_outcome() == "error"
+        assert not flight.future.done()
+        assert driver._last_good_tree is None
+        assert not backend.rx_streams
+        failure = (await audio_receive_status())["failure"]
+        assert failure["code"] == "core_rx_start_failed"
+        assert failure["reason"] == "usb_topology_unavailable"
+        assert failure["detail"]["pairingCheck"] == "device_tree_read_budget_exceeded"
+        assert failure["detail"]["treeReadCause"] == "native_pending"
+        assert failure["detail"]["treeReadDurationMs"] == pytest.approx(5000, abs=1)
+        assert "treeSource" not in failure["detail"]
+
+        release.set()
+        await await_until(flight.future.done)
+        assert driver._last_good_tree is not None
+        assert driver._last_good_tree[3] is original
+        await _ws_send_text(writer, start)
+        assert await receive_start_outcome() == "audio_format"
+        assert len(calls) == 1
+        assert driver.selected_rx_device.index == 2
+        pcm = b"\x01\x00" * 960
+        backend.rx_streams[-1].inject_frame(pcm)
+        opcode, frame = await _ws_recv_frame(reader)
+        assert opcode == WS_OP_BINARY
+        assert frame[:2] == bytes([MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16])
+        assert frame[AUDIO_HEADER_SIZE:] == pcm
+        assert await audio_receive_status() == {"schemaVersion": 1, "failure": None}
+    finally:
+        release.set()
+        try:
+            if flight is not None:
+                await await_until(flight.future.done)
+            if writer is not None:
+                await _close_ws(writer)
+        finally:
+            try:
+                await server.stop()
+            finally:
+                await _disconnect_driven(radio, clock)

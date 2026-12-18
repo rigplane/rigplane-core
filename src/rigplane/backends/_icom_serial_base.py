@@ -16,7 +16,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable
-from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, runtime_checkable
 
 from .._connection_state import RadioConnectionState
 from ..audio import AudioPacket
@@ -168,6 +168,13 @@ class _SerialAudioDriver(Protocol):
     def tx_running(self) -> bool: ...
 
     def set_serial_port(self, serial_port: str | None) -> None: ...
+
+
+@runtime_checkable
+class _SerialAudioTreeWarmup(Protocol):
+    """Optional topology prefetch for drivers injected into serial radios."""
+
+    def warm_usb_tree(self) -> None: ...
 
 
 class _IcomSerialRadioBase(CoreRadio):
@@ -459,10 +466,10 @@ class _IcomSerialRadioBase(CoreRadio):
         getter = getattr(self._serial_audio_driver, "audio_candidates", None)
         return getter() if callable(getter) else None
 
-    def _warm_usb_audio_tree(self) -> None:
-        warm = getattr(self._serial_audio_driver, "warm_usb_tree", None)
-        if callable(warm):
-            warm()
+    def warm_usb_audio_tree(self) -> None:
+        driver = self._serial_audio_driver
+        if isinstance(driver, _SerialAudioTreeWarmup):
+            driver.warm_usb_tree()
 
     @property
     def audio_tx_codec(self) -> AudioCodec:

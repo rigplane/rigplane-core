@@ -1635,6 +1635,7 @@ def resolve_usb_duplex_mode(
 
 
 _UsbTree = RawWindows | RawMacos | RawLinux
+_CachedUsbTree = tuple[tuple[str, str | None, int], AudioDeviceConfig, float, _UsbTree]
 
 
 @dataclass(slots=True)
@@ -1753,10 +1754,7 @@ class UsbAudioDriver:
         self._monotonic = monotonic
         self._usb_tree_lock = Lock()
         self._usb_tree_read: _UsbTreeRead | None = None
-        self._last_good_tree: (
-            tuple[tuple[str, str | None, int], AudioDeviceConfig, float, _UsbTree]
-            | None
-        ) = None
+        self._last_good_tree: _CachedUsbTree | None = None
         # MOR-2892: every bounded off-loop PortAudio operation submits to
         # the module-wide ``bounded_portaudio_pool`` (ONE executor, ONE
         # saturation counter — shared with ``AudioBridge``; see the pool
@@ -1987,7 +1985,9 @@ class UsbAudioDriver:
                     if not isinstance(records, RawLinux):
                         return None
                 elif system == "Darwin":
-                    records = read_raw_macos(_USB_TOPOLOGY_READER_TIMEOUT_S)
+                    records = read_raw_macos(
+                        _USB_TOPOLOGY_READER_TIMEOUT_S, on_tracked_worker=True
+                    )
                     if not isinstance(records, RawMacos):
                         return None
                 else:
@@ -2016,8 +2016,7 @@ class UsbAudioDriver:
                         self._last_good_tree = key, config, self._monotonic(), records
             return records
 
-        # Leave room for foreground work when warming. The macOS reader
-        # also uses the shared pool for its CoreAudio probe.
+        # Leave room for foreground work when warming.
         future = bounded_portaudio_pool.submit_tracked_sync(
             query, reserve_workers=2 if warm else 0
         )
@@ -2036,17 +2035,22 @@ class UsbAudioDriver:
             ):
                 return
             key = (system, self._serial_port, self._selection_generation)
-            if self._cached_usb_tree(key, self._config) is not None:
+            if (
+                self._usable_usb_tree(self._last_good_tree, key, self._config)
+                is not None
+            ):
                 return
             try:
                 self._start_usb_tree_read(key, self._config, warm=True)
             except AudioWorkerPoolSaturatedError:
                 pass
 
-    def _cached_usb_tree(
-        self, key: tuple[str, str | None, int], config: AudioDeviceConfig
+    def _usable_usb_tree(
+        self,
+        cached: _CachedUsbTree | None,
+        key: tuple[str, str | None, int],
+        config: AudioDeviceConfig,
     ) -> tuple[_UsbTree, int] | None:
-        cached = self._last_good_tree
         if cached is not None and cached[0] == key and cached[1] is config:
             age = self._monotonic() - cached[2]
             if 0 <= age <= _USB_TREE_MAX_AGE_S:
@@ -2069,7 +2073,7 @@ class UsbAudioDriver:
         with self._usb_tree_lock:
             # A result that arrives after this caller's deadline is for a
             # later attempt. This caller can fall back to an earlier tree.
-            cached = None if for_candidates else self._cached_usb_tree(key, config)
+            cached = None if for_candidates else self._last_good_tree
         read = None
         try:
             while True:
@@ -2087,7 +2091,9 @@ class UsbAudioDriver:
                     )
                     if read is not None and read.future.done():
                         if matches and read.future.exception() is None:
-                            current = self._cached_usb_tree(key, config)
+                            current = self._usable_usb_tree(
+                                self._last_good_tree, key, config
+                            )
                             result = read.future.result()
                             if current is not None and current[0] is result:
                                 # A warm or late read has yet to be used.
@@ -2159,11 +2165,10 @@ class UsbAudioDriver:
                     and read.future.exception() is not None
                 ):
                     self._usb_tree_read = None
-                if cached is not None:
-                    current = self._cached_usb_tree(key, config)
-                    if current is not None and current[0] is cached[0]:
-                        records, age_ms = current
-                        source = "last_good"
+                fallback = self._usable_usb_tree(cached, key, config)
+                if fallback is not None:
+                    records, age_ms = fallback
+                    source = "last_good"
             overrun = UsbTreeOverrun(
                 cause, int((self._monotonic() - started) * 1000), source, age_ms
             )

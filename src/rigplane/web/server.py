@@ -264,6 +264,7 @@ from ..radio_protocol import (
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
     StateStoreCapable,
+    UsbAudioTreeWarmupCapable,
     radio_audio_ready,
 )
 
@@ -4290,11 +4291,9 @@ class WebServer:
         return gate_open
 
     def _warm_usb_audio_tree(self) -> None:
-        if not radio_audio_ready(self._radio):
-            return
-        warm = getattr(self._radio, "_warm_usb_audio_tree", None)
-        if callable(warm):
-            warm()
+        radio = self._radio
+        if isinstance(radio, UsbAudioTreeWarmupCapable) and radio_audio_ready(radio):
+            radio.warm_usb_audio_tree()
 
     async def start_audio_bridge(
         self,

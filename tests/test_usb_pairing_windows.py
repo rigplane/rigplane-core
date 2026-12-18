@@ -666,6 +666,61 @@ async def test_cached_tree_does_not_select_missing_endpoint(monkeypatch, virtual
     assert driver.selected_tx_device is None
 
 
+@virtual_clock
+async def test_late_publish_preserves_the_attempts_captured_fallback(
+    clock, monkeypatch
+):
+    from dataclasses import replace
+
+    from test_web_usb_pairing_integration import _w3_padded_session
+    from rigplane.audio import _usb_raw_windows, usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w3_padded_session())
+    first = _usb_raw_windows.read_raw_windows(5)
+    # The later inventory is nonempty but cannot locate COM3.
+    late = replace(first, devnodes=first.devnodes[:1])
+    reads = iter([first, late])
+    release = Event()
+
+    def reader(_timeout):
+        tree = next(reads)
+        if tree is late:
+            wait_until(release.is_set)
+        return tree
+
+    monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", reader)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend,
+        serial_port="COM3",
+        monotonic=clock,
+        usb_identity=get_radio_profile("IC-7300").usb_identity,
+    )
+    rx, tx = await driver._select_devices_bounded(direction="rx")
+    assert (rx.index, tx.index) == (2, 6)
+
+    wait = usb_driver._UsbTreeRead.wait
+
+    async def publish_after_deadline(flight, timeout):
+        clock.advance(timeout + 0.125)
+        release.set()
+        assert await wait(flight, timeout) is late
+        assert driver._last_good_tree[3] is late
+        return late
+
+    monkeypatch.setattr(usb_driver._UsbTreeRead, "wait", publish_after_deadline)
+    try:
+        rx, tx = await driver._select_devices_bounded(direction="rx")
+    finally:
+        release.set()
+    assert (rx.index, tx.index) == (2, 6)
+    assert driver._last_good_tree[3] is late
+    next_tree, _, overrun = await driver._read_usb_tree_bounded(
+        ("Windows", "COM3", driver._selection_generation), driver._config, 5
+    )
+    assert next_tree is late
+    assert overrun is None
+
+
 @pytest.mark.parametrize("fallback", [False, True], ids=["native", "powershell"])
 @pytest.mark.parametrize("warm", [False, True], ids=["cold", "prefetched"])
 @virtual_clock

@@ -25,6 +25,7 @@ from rigplane.audio._usb_pairing import (
 from rigplane.audio._usb_raw_macos import RawMacos
 from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo, FakeAudioBackend
 from rigplane.profiles import get_radio_profile
+from rigplane.testing.timing import await_until, virtual_clock, wait_until
 
 
 MAC_RX_ID = (
@@ -93,7 +94,7 @@ def _inject_macos(monkeypatch, session, *, real_reader=False):
     else:
         monkeypatch.setattr(
             "rigplane.audio._usb_raw_macos.read_raw_macos",
-            lambda timeout_s: _raw_macos(session),
+            lambda timeout_s, **kwargs: _raw_macos(session),
         )
     return backend, sd
 
@@ -729,7 +730,7 @@ async def test_macos_raw_reader_is_off_loop_and_late_result_cannot_select(monkey
     entered, release = Event(), Event()
     caller_thread = get_ident()
 
-    def blocked(timeout_s):
+    def blocked(timeout_s, **kwargs):
         assert get_ident() != caller_thread
         entered.set()
         assert release.wait(5)
@@ -751,8 +752,73 @@ async def test_macos_raw_reader_is_off_loop_and_late_result_cannot_select(monkey
         await asyncio.gather(task, return_exceptions=True)
 
 
+@virtual_clock
+async def test_driver_keeps_one_coreaudio_probe_past_the_reader_deadline(
+    clock, monkeypatch
+):
+    from rigplane.audio import _usb_raw_macos, usb_driver
+    from rigplane.audio._usb_pairing import WindowsAudioTopologyError
+
+    backend, _ = _inject_macos(monkeypatch, _macos_session(), real_reader=True)
+    monkeypatch.setattr(_usb_raw_macos, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(usb_driver, "_USB_TOPOLOGY_READER_TIMEOUT_S", 1.0)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port=MAC_PORT, monotonic=clock
+    )
+    pool = usb_driver.bounded_portaudio_pool
+    entered, release = Event(), Event()
+    probes = []
+    probe = _usb_raw_macos._read_coreaudio
+
+    def blocked_probe():
+        probes.append(get_ident())
+        entered.set()
+        wait_until(release.is_set)
+        return probe()
+
+    waiting = []
+    wait = usb_driver._UsbTreeRead.wait
+
+    async def observed(flight, timeout):
+        waiting.append(flight)
+        return await wait(flight, timeout)
+
+    monkeypatch.setattr(_usb_raw_macos, "_read_coreaudio", blocked_probe)
+    monkeypatch.setattr(usb_driver._UsbTreeRead, "wait", observed)
+    tasks = []
+    try:
+        for attempt in range(2):
+            rx = asyncio.create_task(driver.start_rx(lambda _: None))
+            tx = asyncio.create_task(driver.start_tx())
+            listing = asyncio.create_task(driver.audio_candidates())
+            tasks.extend((rx, tx, listing))
+            await await_until(entered.is_set)
+            await await_until(lambda: len(waiting) == (attempt + 1) * 3)
+            await clock.elapse(5.0)
+            with pytest.raises(WindowsAudioTopologyError):
+                await rx
+            with pytest.raises(WindowsAudioTopologyError):
+                await tx
+            assert not any(
+                candidate.near_radio for candidate in (await listing).candidates
+            )
+        assert all(flight is waiting[0] for flight in waiting)
+        assert len(probes) == 1
+        assert not waiting[0].future.done()
+        assert pool.inflight == 1
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await driver.stop_tx()
+        await driver.stop_rx()
+        await await_until(lambda: pool.inflight == 0)
+    assert driver._last_good_tree is not None
+
+
 @pytest.mark.parametrize("saturated", [False, True])
-async def test_real_macos_reader_reports_nested_pool_saturation(monkeypatch, saturated):
+async def test_real_macos_reader_reports_coreaudio_overrun(monkeypatch, saturated):
     from rigplane.audio import _usb_raw_macos, usb_driver
     from rigplane.audio._usb_pairing import WindowsAudioTopologyError
     from rigplane.audio._usb_reader_failure import reader_overrun
@@ -761,16 +827,19 @@ async def test_real_macos_reader_reports_nested_pool_saturation(monkeypatch, sat
     backend, _ = _inject_macos(monkeypatch, session, real_reader=True)
     pool = usb_driver.bounded_portaudio_pool
 
-    def fail_coreaudio(_fn, *, timeout):
+    def fail_coreaudio():
         if saturated:
             raise usb_driver.AudioWorkerPoolSaturatedError("full")
         raise TimeoutError("deadline")
 
-    monkeypatch.setattr(pool, "run_bounded_sync", fail_coreaudio)
+    monkeypatch.setattr(
+        pool, "run_bounded_sync", lambda _fn, *, timeout: fail_coreaudio()
+    )
     result = _usb_raw_macos.read_raw_macos(5)
     assert reader_overrun(result.unavailable) == (
         "pool_saturated" if saturated else "timeout"
     )
+    monkeypatch.setattr(_usb_raw_macos, "_read_coreaudio", fail_coreaudio)
     driver = usb_driver.UsbAudioDriver(backend=backend, serial_port=MAC_PORT)
     with pytest.raises(WindowsAudioTopologyError) as raised:
         await driver.start_rx(lambda _frame: None)
