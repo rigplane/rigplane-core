@@ -45,13 +45,13 @@ function mounted(profile: Capture): void {
 
 /** The capture with exactly the declared tag added to its capability list. */
 function declared(profile: Capture): Capabilities {
-  const caps = fixtureCaps(profile);
+  const caps = fixtureCaps(PROFILES[profile]);
   return { ...caps, capabilities: [...caps.capabilities, TAG] };
 }
 
 /** The capture with the radio reporting `tuningSource`. */
 function reporting(profile: Capture, tuningSource: string | null): ServerState {
-  return { ...fixtureState(profile), tuningSource } as ServerState;
+  return { ...fixtureState(PROFILES[profile]), tuningSource } as ServerState;
 }
 
 describe('toggle_tuning_source over the captured profiles (MOR-5872)', () => {

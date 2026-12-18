@@ -8,7 +8,7 @@
   import { systemController } from '$lib/runtime/system-controller';
   import { acquireSwapBridge } from '$lib/runtime/swap-bridge';
   import { provideManagedAppTxHost } from '$lib/runtime/tx-controller/managed-app-host';
-  import { memoryTagLeave } from '$lib/runtime/commands/panel-commands';
+  import { memoryTagLeave } from '$lib/runtime/adapters/panel-adapters';
   import { provideMemoryTagLeave } from './primitives/memory-tag/memory-tag';
   import { managedTxAuthorityKey, ManagedTxAuthorityRefreshGate } from '$lib/runtime/tx-controller/authority-refresh-key';
   import { hasAnyScope } from './lib/stores/capabilities.svelte';
