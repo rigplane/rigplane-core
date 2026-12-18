@@ -33,8 +33,10 @@ class MemoryCapability(TypedDict):
     is ``channel`` (one numbered list), ``group_channel`` (a group and a
     channel) or ``band_channel`` (a band code and a channel).
     ``firstGroup``/``lastGroup`` and ``firstChannel``/``lastChannel`` are
-    inclusive. ``recall`` says ``set_memory_mode`` with a channel number
-    recalls that channel. Absent when no profile is resolved or the
+    inclusive. ``recall`` says ``set_memory_mode`` with ``{channel, group}``
+    (``group`` within ``firstGroup``..``lastGroup``, the first group on a
+    ``channel`` list) recalls that channel; ``{channel}`` alone is the
+    older form and is not a recall on every radio. Absent when no profile is resolved or the
     profile declares no ``[memory]`` section.
     """
 

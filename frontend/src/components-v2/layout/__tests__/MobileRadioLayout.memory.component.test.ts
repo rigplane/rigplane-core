@@ -120,6 +120,7 @@ import ic705MemoryPage from '../../../../../tests/fixtures/ic705-memory-page.jso
 import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.svelte';
 import { setRadioPowerOn } from '$lib/stores/connection.svelte';
 import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
+import { resetMemoryStepForTests } from '$lib/runtime/commands/panel-commands';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
 import { persistMemoryChannels } from '../../../semantic/memory-channels';
 import { mobileLayout } from '../../../presentation/layouts/declarations';
@@ -176,6 +177,7 @@ beforeEach(() => {
   txHost.current = tx.controller;
   resetRadioState();
   resetCommandLifecycle();
+  resetMemoryStepForTests();
   setCapabilities(capsWith());
   setRadioPowerOn(null);
   localStorage.clear();

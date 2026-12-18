@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -89,14 +88,23 @@ def _production_radio(rig: RigConfig) -> object:
     profile: RadioProfile = rig.to_profile()
     if rig.protocol_type == "civ":
         return IcomRadio("192.0.2.1", profile=profile)
-    return SimpleNamespace(
-        model=profile.model,
-        profile=profile,
-        capabilities=set(profile.capabilities),
-        connected=False,
-        control_connected=False,
-        radio_ready=False,
-    )
+    raise AssertionError(f"{rig.model}: served by its configured profile, not a radio")
+
+
+def _server_for(model: str) -> WebServer:
+    """The server production runs for *model*: its backend where one exists.
+
+    A model whose backend this suite never builds (the TX-500) is served
+    through the configured-profile path the server supports without a radio,
+    not through an attribute-only fake that merely happens to satisfy the
+    handlers.
+    """
+    rig = _RIGS[model]
+    if rig.protocol_type in ("yaesu_cat", "civ"):
+        return WebServer(
+            _production_radio(rig), WebConfig(host="127.0.0.1", port=0)
+        )
+    return WebServer(None, WebConfig(host="127.0.0.1", port=0, radio_model=model))
 
 
 async def _get(server: WebServer, path: str) -> dict:
@@ -112,10 +120,7 @@ async def _get(server: WebServer, path: str) -> dict:
 async def test_capability_endpoints_publish_the_profile_memory_section(
     model: str, expected: MemoryCapability | None
 ) -> None:
-    server = WebServer(
-        _production_radio(_RIGS[model]),
-        WebConfig(host="127.0.0.1", port=0),
-    )
+    server = _server_for(model)
     served = await _get(server, "/api/v1/capabilities")
     info_caps = (await _get(server, "/api/v1/info"))["capabilities"]
     for caps in (served, info_caps):

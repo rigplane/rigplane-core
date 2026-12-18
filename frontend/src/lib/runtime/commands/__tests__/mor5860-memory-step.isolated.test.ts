@@ -36,7 +36,7 @@ import { onMessage, sendCommand } from '$lib/transport/ws-client';
 import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.svelte';
 import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
-import { dispatchKeyboardRadioAction, makeVfoHandlers } from '../panel-commands';
+import { dispatchKeyboardRadioAction, makeVfoHandlers, resetMemoryStepForTests } from '../panel-commands';
 import { resetSharedTuningAccumulatorForTests } from '../tuning-accumulator';
 
 type GoldenModel = 'FTX-1' | 'IC-7610' | 'IC-705' | 'IC-9700' | 'TX-500';
@@ -65,6 +65,7 @@ function useRadio(
   resetRadioState();
   resetCommandLifecycle();
   resetSharedTuningAccumulatorForTests();
+  resetMemoryStepForTests();
   // Capabilities or a state the stores refuse would leave the previous
   // test's radio in place and make every expectation below vacuous.
   expect(setCapabilities(validateCapabilities(capabilities))).toBe(true);
@@ -87,6 +88,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   clearCapabilities();
   resetCommandLifecycle();
   resetSharedTuningAccumulatorForTests();
@@ -136,6 +138,46 @@ describe('MOR-5860 — in memory mode a relative gesture steps the memory channe
     run();
     expect(sent()).toEqual([['set_memory_mode', { channel: 8, group: 0 }]]);
     expect(notices).toEqual([]);
+  });
+
+  function stepDown(): void {
+    makeVfoHandlers().onFreqChange(FREQ - STEP, 0, 'step');
+  }
+  const recall = (channel: number): [string, Record<string, unknown>] =>
+    ['set_memory_mode', { channel, group: 0 }];
+
+  it('two taps before the radio reads the channel back step twice (7 → 8 → 9), not to 8 twice', () => {
+    useRadio('FTX-1', { memoryChannel: 7 });
+    stepUp();
+    stepUp();
+    expect(sent()).toEqual([recall(8), recall(9)]);
+  });
+
+  it('an up tap and a down tap before the readback end on the first channel (7 → 8 → 7)', () => {
+    useRadio('FTX-1', { memoryChannel: 7 });
+    stepUp();
+    stepDown();
+    expect(sent()).toEqual([recall(8), recall(7)]);
+  });
+
+  it('a readback that reached the target is the new start: 7 → 8, readback 8, then 9', () => {
+    useRadio('FTX-1', { memoryChannel: 7 });
+    stepUp();
+    // The poll answers: the state store takes a fresh observation (the pending target is not reset).
+    resetRadioState();
+    expect(setRadioState({ ...byModel['FTX-1'].allObserved.data, memoryChannel: 8 })).toBe(true);
+    stepUp();
+    expect(sent()).toEqual([recall(8), recall(9)]);
+  });
+
+  it('a target the radio never reached expires: a tap after the window starts from the read channel again', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-18T10:00:00Z'));
+    useRadio('FTX-1', { memoryChannel: 7 });
+    stepUp();
+    vi.setSystemTime(new Date('2026-12-18T10:00:03Z'));
+    stepUp();
+    expect(sent()).toEqual([recall(8), recall(8)]);
   });
 
   it('onSubFreqChange — the SUB frequency display digits — stays a SUB frequency step while MAIN is in memory mode', () => {

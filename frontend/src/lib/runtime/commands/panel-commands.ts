@@ -1451,6 +1451,23 @@ function relativeTune(receiver: Receiver, confirmedFreq: number, requestedFreq: 
   tuningAccumulator().step(receiver, confirmedFreq, requestedFreq, currentTuningMarker(receiver));
 }
 
+/**
+ * The channel the last memory gesture asked for, until the radio reads it
+ * back. The channel poll answers about once a second (`rigs/ftx1.toml`
+ * `memory_channel` cadence), so a second tap, a key repeat or a wheel burst
+ * arrives while `state.memoryChannel` still names the channel before the
+ * first one. Each gesture steps from the last target instead, or two taps
+ * would both ask for the same neighbour. The target is dropped once the
+ * readback reaches it, or after `PENDING_MEMORY_STEP_MS` (the radio never got
+ * there).
+ */
+let pendingMemoryStep: { channel: number; at: number } | null = null;
+const PENDING_MEMORY_STEP_MS = 2_500;
+
+export function resetMemoryStepForTests(): void {
+  pendingMemoryStep = null;
+}
+
 /** Handles the gesture when the radio is in memory mode; says whether it did. */
 function memoryChannelStep(steps: number): boolean {
   const context = currentA03cContext();
@@ -1471,9 +1488,21 @@ function memoryChannelStep(steps: number): boolean {
     refuse('memoryStepUnsupported');
     return true;
   }
+  const now = Date.now();
+  let from = channel;
+  const pending = pendingMemoryStep;
+  if (pending !== null) {
+    if (now - pending.at >= PENDING_MEMORY_STEP_MS || channel === pending.channel) {
+      pendingMemoryStep = null;
+    } else {
+      from = pending.channel;
+    }
+  }
+  const target = steppedMemoryChannel(memory, from, steps);
+  pendingMemoryStep = { channel: target, at: now };
   dispatchRadioIntent({
     name: 'set_memory_mode',
-    params: { channel: steppedMemoryChannel(memory, channel, steps), group: memory.firstGroup },
+    params: { channel: target, group: memory.firstGroup },
   });
   return true;
 }

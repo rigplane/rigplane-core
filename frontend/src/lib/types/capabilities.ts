@@ -213,8 +213,10 @@ export type MemoryAddressing = 'channel' | 'group_channel' | 'band_channel';
 /** The profile's `[memory]` section (MOR-5860): how the radio's stored
  *  memory channels are addressed. `channel` is one numbered list; the
  *  other two name a channel by a group or band code and a number. The
- *  bounds are inclusive. `recall` says `set_memory_mode` with a channel
- *  number recalls that channel. */
+ *  bounds are inclusive. `recall` says `set_memory_mode` with
+ *  `{ channel, group }` (`group` within `firstGroup`..`lastGroup`, the
+ *  first group on a `channel` list) recalls that channel; `{ channel }`
+ *  alone is the older form and is not a recall on every radio. */
 export interface MemoryCapability {
   addressing: MemoryAddressing;
   firstGroup: number;

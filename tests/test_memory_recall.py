@@ -312,6 +312,37 @@ async def test_ftx1_web_recall_selects_channel_then_switches_to_memory(
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("protocol", ["http", "ws"])
+async def test_ftx1_web_channel_and_group_recalls_the_channel_the_arrows_send(
+    protocol: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-5860: the arrows send ``{channel, group}`` with the profile's first group.
+
+    ``docs/api/web.md`` documents that form as the recall the capabilities'
+    ``memory.recall`` announces; the radio ends up on the channel the wire
+    asked for, and the channel that is read back next is the state the
+    arrows step from.
+    """
+    radio, wire = _ftx1_mode_readback(b"VM011;", monkeypatch)
+    async with _ftx1_web_peer(radio) as (web, entries, consumer):
+        request_task = asyncio.create_task(
+            _request(web, protocol, "set_memory_mode", {"channel": 25, "group": 0})
+        )
+        status, result = await _await_request(request_task, "the recall to complete")
+        await await_until(
+            lambda: consumer.done(), description="the recall consumer to finish"
+        )
+        await consumer
+
+    assert status == (200 if protocol == "http" else None)
+    assert result["ok"] is True
+    assert result["result"] == {"group": 0, "channel": 25}
+    assert [entry.command for entry in entries] == [SetMemoryMode(25, 0)]
+    assert wire.written == [b"MC000025;", b"VM0;"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
 @pytest.mark.parametrize(
     ("params", "written"),
     [
