@@ -95,10 +95,12 @@ describe('LCD leaves consume ScopeStream directly', () => {
         storePath: 'receiver.main.active.freq_mode.filter_width' };
       radio.current = usable; flushSync();
       expect(publish).toHaveBeenCalledTimes(2);
-      // MOR-4604: an observed filter width turns the request into the shared
-      // audio_fft passband view (2400 Hz plus a 300 Hz margin each side).
+      // MOR-4604/MOR-5865 (R2): the request is the shared audio_fft view. SSB
+      // carries no observed low/high cuts, so an observed 2400 Hz width crops
+      // nothing: the whole audio range of the sideband (Nyquist), never a
+      // guessed 0..2400 Hz window.
       expect(publish.mock.lastCall?.[0]).toMatchObject({ receiver: null,
-        view: { follow: 'vfo', spanHz: 3000 } });
+        view: { follow: 'vfo', spanHz: 24000 } });
       stream.handleMessage({ type: 'error', message: 'same facts rejected' }); flushSync();
       radio.current = { ...radio.current! }; flushSync();
       expect(publish).toHaveBeenCalledTimes(2);
@@ -177,7 +179,9 @@ describe('LCD leaves consume ScopeStream directly', () => {
   it('projects a producer USB tone embedded in a negotiated 48 kHz RF view', async () => {
     const { expected } = loadAudioScopeGolden('audio-usb-tone');
     const previous = radio.current; radio.current = audioState(expected.audioPassband.tunedHz);
-    const pixels = new Uint8Array(2041);
+    // MOR-5865 (R1): the USB golden is the whole 24 kHz sideband (1025 native
+    // columns); it is embedded after the 24 kHz below the dial of this view.
+    const pixels = new Uint8Array(2048);
     pixels.set(expected.frame.pixels!, 1020);
     const buffer = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
       viewStartHz: expected.audioPassband.tunedHz - 24_000,

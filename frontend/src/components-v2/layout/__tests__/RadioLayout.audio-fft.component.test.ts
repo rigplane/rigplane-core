@@ -604,7 +604,7 @@ describe('MOR-4604 Audio Scope beside the audio SpectrumPanel', { timeout: LAYOU
     return { ctx, strokes, texts };
   }
 
-  it('both panels request one passband view; the Audio Scope renders the native grant with the tone under its label', async () => {
+  it('both panels request one passband view; the Audio Scope renders the native grant with the tone at its own frequency', async () => {
     const { replay, frame: wire } = loadAudioPassbandReplay('usb-tone');
     select(true);
     const fieldStatus = { ...IC7300_STATE.fieldStatus! };
@@ -663,13 +663,15 @@ describe('MOR-4604 Audio Scope beside the audio SpectrumPanel', { timeout: LAYOU
     for (const [x] of trace!.points) bins.add(audioAxisTraceSample(x, 400, latest!.pixels!.length).index);
     // Ticket acceptance: distinct source bins across at least half the trapezoid.
     expect(bins.size).toBeGreaterThanOrEqual(columns / 2);
-    // The 1 kHz test tone peaks under the axis label '1k'. The tone saturates,
-    // so its peak is a plateau: compare the centre of that top.
+    // MOR-5865 (R1, R2): SSB has no observed low/high cuts, so the server
+    // crops nothing: the native columns span the whole 48 kHz audio range and
+    // the 1 kHz test tone peaks at its own place in the frame. (The adaptive
+    // level scale saturates on the synthetic tone, so its top is a plateau:
+    // compare the centre of that top, within one source column.)
     const top = Math.min(...trace!.points.map(([, y]) => y));
     const plateau = trace!.points.filter(([, y]) => y <= top + 1e-6).map(([x]) => x);
     const peakX = plateau.reduce((sum, x) => sum + x, 0) / plateau.length;
-    const label = audioDraw.texts.filter(entry => entry.text === '1k').at(-1);
-    expect(label).toBeDefined();
-    expect(Math.abs(label!.x - peakX)).toBeLessThanOrEqual(Math.ceil(400 / latest!.pixels!.length) + 1);
+    const toneX = 400 * (projection.zero + replay.case.toneHz * projection.perHz);
+    expect(Math.abs(toneX - peakX)).toBeLessThanOrEqual(Math.ceil(400 / latest!.pixels!.length) + 1);
   });
 });

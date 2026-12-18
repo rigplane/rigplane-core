@@ -1,14 +1,3 @@
-"""Audio RF geometry follows canonical Icom and Yaesu observations."""
-
-import pytest
-
-from rigplane.audio.scope_source import AudioFftSource
-from rigplane.scope.models import Coverage, FollowView
-from rigplane.web.scope_sources import WebScopePcmTap
-from rigplane.web.server import WebServer, WebConfig
-from test_audio_scope_dispatch import _seed_audio_facts
-
-
 """Audio RF geometry follows canonical Icom and Yaesu observations (MOR-5865)."""
 
 import pytest
@@ -116,9 +105,7 @@ def test_cw_and_rtty_without_their_tone_facts_keep_the_whole_range(model, mode):
     """No observed pitch (or documented tones): no crop, nothing guessed."""
     server = WebServer(None, WebConfig(radio_model=model))
     _seed_audio_facts(server, mode=mode)
-    assert _facts(server) == AudioPassband(
-        14_074_000, 0, NYQUIST, "upper", 0
-    )
+    assert _facts(server) == AudioPassband(14_074_000, 0, NYQUIST, "upper", 0)
 
 
 @pytest.mark.parametrize(
@@ -170,16 +157,21 @@ def test_explicit_cw_side_from_producer_profile_maps_observed_pitch(
         )
     )
     # The window is the passband plus an eighth of the width per side.
-    assert _facts(server) == AudioPassband(
-        14_074_000, -312.5, 312.5, sideband, offset
-    )
+    assert _facts(server) == AudioPassband(14_074_000, -312.5, 312.5, sideband, offset)
 
 
 @pytest.mark.parametrize("receiver", ["0", "main"])
-@pytest.mark.parametrize("model,mode", [
-    ("IC-705", "CW"), ("IC-7300", "CW"), ("IC-7610", "CW"), ("IC-7610", "CW-R"),
-    ("X6200", "CW"), ("X6200", "CW-R"),
-])
+@pytest.mark.parametrize(
+    "model,mode",
+    [
+        ("IC-705", "CW"),
+        ("IC-7300", "CW"),
+        ("IC-7610", "CW"),
+        ("IC-7610", "CW-R"),
+        ("X6200", "CW"),
+        ("X6200", "CW-R"),
+    ],
+)
 def test_plain_cw_with_observed_pitch_sits_at_the_pitch(receiver, model, mode):
     """MOR-5865: a 500 Hz CW filter at a 600 Hz pitch passes audio 350..850 Hz.
 

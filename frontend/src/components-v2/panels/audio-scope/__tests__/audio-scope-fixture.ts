@@ -11,7 +11,7 @@ import {
 } from '../audio-spectrum-renderer';
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
 import type { ScopeAudioProjection, ScopeGeometry } from '$lib/runtime/scope-frame';
-import { audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
+import { audioScopePassbandView, audioScopeProjection, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 
@@ -78,6 +78,17 @@ export function grantedFrame(
   return { spanHz, projection, pixels };
 }
 
+/**
+ * MOR-5865 (R6): the RF offset from the dial of the window's midpoint — the
+ * anchor `AudioFftSource.resolve_view` centres the follow view on, the twin of
+ * `audioScopeWindow`: the carrier plus the middle of the audio range, mirrored
+ * on a `lower` axis.
+ */
+export function windowMidRfHz(state: ServerState, caps: Capabilities | null): number {
+  const window = audioScopeWindow(state, caps)!;
+  return window.carrierOffsetHz + (window.lower ? -1 : 1) * (window.fromHz + window.toHz) / 2;
+}
+
 // ── canvas capture ──
 
 type Point = [number, number];
@@ -86,6 +97,11 @@ export type Text = { text: string; x: number; y: number };
 
 export const TRACE_STYLE = 'rgba(0, 220, 220, 0.9)';
 const TRAPEZOID_STYLE = 'rgba(240, 240, 240, 0.8)';
+
+/** Whether the renderer drew a filter outline (MOR-5865: only from observed audio edges). */
+export function hasOutline(strokes: Stroke[]): boolean {
+  return strokes.some((stroke) => stroke.style === TRAPEZOID_STYLE);
+}
 
 /** The default box: the 400×160 the notch and PBT placement tests pin. */
 export const AXIS_W = 400, AXIS_H = 160;

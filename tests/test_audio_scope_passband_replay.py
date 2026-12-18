@@ -6,7 +6,8 @@ This test sends that exact subscribe document through the real
 ``ScopeHandler`` and ``ScopeHub`` into the ``AudioFftSource`` the production
 ``WebServer`` builds for a PCM radio (its own FFT size, its own PCM tap), feeds
 one 1 kHz USB tone through the broadcaster's RX tap, and records every message
-the socket receives: the grant(s) and the binary frame.
+the socket receives: the grant(s) and the binary frame (the whole 24 kHz
+sideband, so every granted column is audio).
 
 ``tests/fixtures/audio-scope-passband/usb-tone.json`` (text messages, case)
 and ``usb-tone.bin`` (the binary frame) are what this test asserts byte for
@@ -59,17 +60,21 @@ TONE_HZ = 1000
 SAMPLE_RATE = 48_000
 # What the browser sends for SSB (MOR-5865 R2): the state carries no low/high
 # filter cuts, so nothing is cropped or outlined and the view is the whole
-# audio range, at the widest surface's backing width (an 800-px audio
-# SpectrumPanel beside a 400-px Audio Scope).
+# audio range of the sideband, at the widest surface's backing width (an 800-px
+# audio SpectrumPanel beside a 400-px Audio Scope). The span is the audio
+# range's own width (Nyquist): the server centres the view on it, so every
+# granted column is audio.
 SUBSCRIBE = {
     "type": "subscribe",
     "sourceId": "audio_fft",
     "receiver": None,
-    "view": {"follow": "vfo", "spanHz": 48000},
+    "view": {"follow": "vfo", "spanHz": 24000},
     "width": 800,
     "maxFps": 20,
 }
-FULL_RANGE = {"startHz": TUNED_HZ - 12000.0, "endHz": TUNED_HZ + 36000.0}
+FULL_RANGE = {"startHz": TUNED_HZ, "endHz": TUNED_HZ + 24000.0}
+# The double-sideband modes span both sides of the dial: twice Nyquist.
+SYMMETRIC_SUBSCRIBE = {**SUBSCRIBE, "view": {"follow": "vfo", "spanHz": 48000}}
 
 
 class _Socket:
@@ -145,8 +150,6 @@ async def _replay() -> tuple[list[dict], bytes]:
     assert server._audio_scope_source is not None
     _seed_audio_facts(server, mode="USB", frequency=TUNED_HZ, width=FILTER_HZ)
     return await _record(server, SUBSCRIBE, _tone_pcm(TONE_HZ))
-
-
 
 
 async def test_passband_replay_fixture_is_what_the_real_server_sends() -> None:
@@ -253,9 +256,10 @@ async def test_ssb_tone_above_the_filter_width_is_kept(mode: str, tone: int) -> 
     messages, wire = await _record(server, SUBSCRIBE, _tone_pcm(tone))
     grant = [message for message in messages if message["type"] == "granted"][-1]
     lower = mode == "LSB"
+    # The view is the audio range itself: no granted column outside the audio.
     assert grant["view"] == {
-        "startHz": TUNED_HZ + (-36000 if lower else -12000),
-        "endHz": TUNED_HZ + (12000 if lower else 36000),
+        "startHz": TUNED_HZ + (-24000 if lower else 0),
+        "endHz": TUNED_HZ + (0 if lower else 24000),
     }
     assert grant["coverage"] == {
         "startHz": TUNED_HZ + (-24000 if lower else 0),
@@ -267,9 +271,10 @@ async def test_ssb_tone_above_the_filter_width_is_kept(mode: str, tone: int) -> 
     peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
     # A column's place in the view is its RF offset from the dial; on LSB the
     # audio is that offset mirrored.
-    rf_offset = frame.view_start_hz - TUNED_HZ + (peak + 0.5) * 48000 / columns
+    span = frame.view_end_hz - frame.view_start_hz
+    rf_offset = frame.view_start_hz - TUNED_HZ + (peak + 0.5) * span / columns
     audio_peak = -rf_offset if lower else rf_offset
-    assert abs(audio_peak - tone) <= 2 * 48000 / columns
+    assert abs(audio_peak - tone) <= 2 * span / columns
 
 
 @pytest.mark.parametrize(
@@ -327,10 +332,9 @@ async def test_rtty_without_documented_tones_crops_and_marks_nothing(mode: str) 
     assert frame.pixels is not None
     columns = len(frame.pixels)
     peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
-    # At 60 Hz a column over the whole range the pair is one bump: it must
+    # At 30 Hz a column over the whole range the pair is one bump: it must
     # still be where the tones are, not in a crop around the dial.
-    # Audio 0 Hz sits 12000 Hz into the full-band view.
-    audio_peak = -12000 + (peak + 0.5) * 48000 / columns
+    audio_peak = (peak + 0.5) * 24000 / columns
     assert 2125 - 120 <= audio_peak <= 2295 + 120
 
 
@@ -341,7 +345,7 @@ async def test_double_sideband_modes_show_the_whole_audio_range(mode: str) -> No
         _RelayRadio(sample_rate=SAMPLE_RATE), WebConfig(radio_model="ic705")
     )
     _seed_audio_facts(server, mode=mode, frequency=TUNED_HZ, width=9000)
-    messages, wire = await _record(server, SUBSCRIBE, _tone_pcm(5000))
+    messages, wire = await _record(server, SYMMETRIC_SUBSCRIBE, _tone_pcm(5000))
     grant = [message for message in messages if message["type"] == "granted"][-1]
     assert grant["view"] == {"startHz": TUNED_HZ - 24000.0, "endHz": TUNED_HZ + 24000.0}
     assert grant["coverage"] == {
@@ -477,8 +481,8 @@ async def test_retune_moves_the_follow_window_without_a_new_subscription() -> No
             server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
             await await_until(lambda: len(socket.binary) == 2)
         first, second = (decode_scope_frame_v2(wire) for wire in socket.binary)
-        assert (first.view_start_hz, first.view_end_hz) == (14_088_000, 14_136_000)
-        assert (second.view_start_hz, second.view_end_hz) == (14_093_000, 14_141_000)
+        assert (first.view_start_hz, first.view_end_hz) == (14_100_000, 14_124_000)
+        assert (second.view_start_hz, second.view_end_hz) == (14_105_000, 14_129_000)
     finally:
         await socket.incoming.put(None)
         await task

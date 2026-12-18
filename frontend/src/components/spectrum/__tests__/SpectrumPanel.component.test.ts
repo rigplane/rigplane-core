@@ -1298,9 +1298,12 @@ describe('SpectrumPanel component', () => {
     runtimeHarness.state.currentCaps = { scopeSource: null, scopeDefaultSourceId: 'audio_fft',
       scopeSources: ['radio', 'iq_fft', 'audio_fft'], audio: true, audioFftAvailable: true };
     const observed = { observed: true, freshness: 'fresh', availability: 'available', lastObservedMonotonic: 1 };
+    // MOR-5865: the golden was recorded with this filter width observed; the
+    // CW window (the pitch ± half the width, plus margin) is derived from it.
+    const observedPaths = ['main.freqHz', 'main.mode', 'main.filterWidth', 'cwPitch'];
     runtimeHarness.state.currentState = { providerGeneration: 17, main: { freqHz: expected.audioPassband.tunedHz,
-      mode: expected.input.mode }, cwPitch: expected.input.cwPitchHz,
-      fieldStatus: Object.fromEntries(['main.freqHz', 'main.mode', 'cwPitch'].map(path => [path, { ...observed, storePath: path }])) };
+      mode: expected.input.mode, filterWidth: expected.input.filterWidthHz }, cwPitch: expected.input.cwPitchHz,
+      fieldStatus: Object.fromEntries(observedPaths.map(path => [path, { ...observed, storePath: path }])) };
     const target = mountPanel();
     const push = vi.spyOn(WaterfallRenderer.prototype, 'pushRow');
     harnessChannels.scope.fire(new Uint8Array(buffer)); flushSync(); await flushWaterfallPaint();
@@ -1314,7 +1317,11 @@ describe('SpectrumPanel component', () => {
       sampleWindow: { start: (carrier - expected.frame.view_start_hz) / span,
         end: (carrier - expected.frame.view_start_hz) / span + sign / span * afSpan } });
     const request = JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
-    expect(request.view).toEqual({ follow: 'vfo', spanHz: 48000 });
+    // MOR-5865 (R1): the view is the window the browser derives — the whole
+    // audio range of the sideband (Nyquist) for SSB, the CW filter plus an
+    // eighth of its width per side for CW — never wider than the audio.
+    const requestSpan = expected.input.cwPitchHz === null ? 24000 : expected.input.filterWidthHz * 1.25;
+    expect(request.view).toEqual({ follow: 'vfo', spanHz: requestSpan });
   });
 
   it.each([1, 3])('keeps IQ View following QSY independently of native radio scope mode %s', async (mode) => {

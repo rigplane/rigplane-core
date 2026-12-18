@@ -210,7 +210,7 @@ export function loadIqPassbandReplay(): { replay: IqPassbandReplay; buffer: Arra
 export type AudioScopeGolden = {
   frame: ScopeWireGolden;
   audioPassband: { tunedHz: number; carrierOffsetHz: number; sideband: 'upper' | 'lower' | 'both'; lowOffsetHz: number; highOffsetHz: number };
-  input: { mode: string; cwPitchHz: number | null; sampleRateHz: number; fftSize: number; toneHz: number };
+  input: { mode: string; cwPitchHz: number | null; sampleRateHz: number; fftSize: number; toneHz: number; filterWidthHz: number };
 };
 export const audioScopeGoldenNames = ['audio-usb-tone', 'audio-lsb-tone', 'audio-cwu-tone', 'audio-cwl-tone', 'audio-cw-tone'] as const;
 export function loadAudioScopeGolden(name: string): { buffer: ArrayBuffer; expected: AudioScopeGolden } {

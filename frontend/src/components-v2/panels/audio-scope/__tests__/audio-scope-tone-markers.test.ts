@@ -2,8 +2,9 @@
  * MOR-5865 — the Audio Scope marks the tones an operator tunes onto by eye:
  * the CW pitch on every CW side, RTTY mark and space on every RTTY side.
  * The facts come from one place each (the observed `cwPitch`, the profile's
- * documented `rttyTones`); a radio without them draws no marker, and the
- * trace's one temporal smoothing keeps a steady tone's peak still.
+ * documented `rttyTones` with its dial reference); a radio without them draws
+ * no marker and invents none, and the trace's one temporal smoothing keeps a
+ * steady tone's peak still.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -11,6 +12,7 @@ import {
   audioScopePassband,
   audioScopePassbandView,
   audioScopeToneMarkers,
+  audioScopeWindow,
 } from '$lib/runtime/adapters/scope-adapter';
 import type { Capabilities } from '$lib/types/capabilities';
 import {
@@ -24,11 +26,15 @@ import {
 import { G7250_CAPABILITIES, G7250_STATE } from '$lib/runtime/adapters/__tests__/fixtures/g7250-profile';
 import { AudioSpectrumRendererState, type SpectrumState } from '../audio-spectrum-renderer';
 import {
-  AXIS_H, AXIS_W, audioState, grantedFrame, renderOnce, TRACE_STYLE, type Stroke, type Text,
+  AXIS_H, AXIS_W, audioState, grantedFrame, renderOnce, TRACE_STYLE, windowMidRfHz, type Stroke, type Text,
 } from './audio-scope-fixture';
 
-/** What the server publishes for the profiles' `[rtty]` row (MOR-5865). */
-const DOCUMENTED_TONES = { markHz: 2125, shiftHz: 170 } as const;
+/** What the server publishes for the IC-7300's `[rtty]` row (MOR-5865): the
+ *  documented factory pair 2125 / 2295 Hz (space is the shift above mark) and
+ *  the dial showing the mark tone. */
+const DOCUMENTED_TONES = { markHz: 2125, shiftHz: 170, dial: 'mark' } as const;
+/** The same pair without its dial reference: an older server's shape — no marker. */
+const TONES_WITHOUT_DIAL = { markHz: 2125, shiftHz: 170 } as const;
 const IC7300_RTTY_CAPS: Capabilities = { ...IC7300_CAPABILITIES, rttyTones: DOCUMENTED_TONES };
 const FTX1_RTTY_CAPS: Capabilities = { ...FTX1_CAPABILITIES, rttyTones: DOCUMENTED_TONES };
 const MARKER_STYLE = 'rgba(255, 196, 60, 0.85)';
@@ -39,12 +45,12 @@ const markersOf = (strokes: Stroke[]) => strokes
   .filter((stroke) => stroke.style === MARKER_STYLE)
   .map((stroke) => stroke.points[0][0]);
 
-/** The dial is the passband's centre in RF on every side, so the view is centred on it. */
+/** The view is centred on the window the server crops to, wherever it sits from the dial. */
 function drawnState(
   state: ReturnType<typeof audioState>, caps: Capabilities,
   toneHz: number | readonly number[] | null,
 ): { spanHz: number; tonesHz: number[]; state: SpectrumState } {
-  const frame = grantedFrame(state, caps, 0, toneHz);
+  const frame = grantedFrame(state, caps, windowMidRfHz(state, caps), toneHz);
   const markers = audioScopeToneMarkers(state, caps)!;
   return {
     spanHz: frame.spanHz,
@@ -79,40 +85,56 @@ function converged(state: SpectrumState) {
 }
 
 describe('audioScopeToneMarkers (MOR-5865)', () => {
-  it('IC-7300 RTTY: the documented mark and space are the markers, and the passband holds them', () => {
-    const state = audioState(IC7300_STATE, { mode: 'RTTY', filterWidth: 500 });
+  it.each([250, 500])('IC-7300 RTTY, %i Hz filter: the documented mark and space are the markers, and the window holds them', (filterWidth) => {
+    const state = audioState(IC7300_STATE, { mode: 'RTTY', filterWidth });
     expect(audioScopeToneMarkers(state, IC7300_RTTY_CAPS)).toEqual([
       { id: 'rtty-mark', hz: 2125, label: 'M 2125' },
-      { id: 'rtty-space', hz: 1955, label: 'S 1955' },
+      { id: 'rtty-space', hz: 2295, label: 'S 2295' },
     ]);
-    // The dial sits mark − shift/2 below the two-tone passband.
-    expect(audioScopeCarrier(state, IC7300_RTTY_CAPS)).toEqual({ carrierHz: state.main!.freqHz! - 2040, lower: false });
-    expect(audioScopePassband(state, IC7300_RTTY_CAPS)).toEqual({ lowHz: 1790, highHz: 2290 });
-    expect(audioScopePassbandView(state, IC7300_RTTY_CAPS)).toEqual({ follow: 'vfo', spanHz: 625 });
-  });
-
-  it('FTX-1 RTTY-L and RTTY-U: the same markers on a normal and a mirrored axis', () => {
-    for (const [mode, lower] of [['RTTY-L', false], ['RTTY-U', true]] as const) {
-      const state = audioState(FTX1_STATE, { mode, filterWidth: 500 });
-      expect(audioScopeToneMarkers(state, FTX1_RTTY_CAPS)?.map((marker) => marker.hz), mode).toEqual([2125, 1955]);
-      expect(audioScopeCarrier(state, FTX1_RTTY_CAPS), mode).toEqual({
-        carrierHz: state.main!.freqHz! + (lower ? 2040 : -2040), lower,
-      });
-      expect(audioScopePassband(state, FTX1_RTTY_CAPS), mode).toEqual({ lowHz: 1790, highHz: 2290 });
+    // The dial shows the mark tone (`dial`), and no side is assumed for an
+    // RTTY name: nothing is mirrored.
+    expect(audioScopeCarrier(state, IC7300_RTTY_CAPS)).toEqual({ carrierHz: state.main!.freqHz! - 2125, lower: false });
+    // R1/R4: no outline is invented, and the window is both tones and the
+    // whole filter plus an eighth of the width — the 250 Hz filter keeps 2295.
+    expect(audioScopePassband(state, IC7300_RTTY_CAPS)).toBeNull();
+    const window = audioScopeWindow(state, IC7300_RTTY_CAPS)!;
+    const [lowHz, highHz] = filterWidth === 250 ? [2053.75, 2366.25] : [1897.5, 2522.5];
+    expect([window.fromHz, window.toHz]).toEqual([lowHz, highHz]);
+    expect(audioScopePassbandView(state, IC7300_RTTY_CAPS)).toEqual({ follow: 'vfo', spanHz: Math.ceil(highHz - lowHz) });
+    for (const marker of audioScopeToneMarkers(state, IC7300_RTTY_CAPS)!) {
+      expect(marker.hz - lowHz).toBeGreaterThan(60);
+      expect(highHz - marker.hz).toBeGreaterThan(60);
     }
   });
 
-  it('draws NO RTTY marker for a radio that declares no tones, and keeps its legacy crop', () => {
+  it('FTX-1 RTTY-L and RTTY-U: the same markers; no RTTY name mirrors or moves them', () => {
+    for (const mode of ['RTTY-L', 'RTTY-U', 'RTTY-R'] as const) {
+      const state = audioState(FTX1_STATE, { mode, filterWidth: 500 });
+      // Audio frequencies are audio frequencies (R4).
+      expect(audioScopeToneMarkers(state, FTX1_RTTY_CAPS)?.map((marker) => marker.hz), mode).toEqual([2125, 2295]);
+      expect(audioScopeCarrier(state, FTX1_RTTY_CAPS), mode).toEqual({
+        carrierHz: state.main!.freqHz! - 2125, lower: false,
+      });
+      expect(audioScopePassband(state, FTX1_RTTY_CAPS), mode).toBeNull();
+    }
+  });
+
+  it('draws NO RTTY marker for a radio that declares no tones, and crops nothing', () => {
     for (const [base, caps, mode] of [
       [IC7300_STATE, IC7300_CAPABILITIES, 'RTTY'],
       [FTX1_STATE, FTX1_CAPABILITIES, 'RTTY-L'],
       [FTX1_STATE, G7250_CAPABILITIES, 'RTTY'],
+      // Mark and shift without the dial reference do not place a tone (R4) —
+      // what an older server publishes.
+      [IC7300_STATE, { ...IC7300_CAPABILITIES, rttyTones: TONES_WITHOUT_DIAL as Capabilities['rttyTones'] }, 'RTTY'],
     ] as const) {
       const state = audioState(base, { mode, filterWidth: 500 });
       expect(audioScopeToneMarkers(state, caps), `${mode}`).toBeNull();
     }
     const legacy = audioState(IC7300_STATE, { mode: 'RTTY', filterWidth: 500 });
-    expect(audioScopePassband(legacy, IC7300_CAPABILITIES)).toEqual({ lowHz: -250, highHz: 250 });
+    // R1: no guessed dial-centred crop either — the whole audio range, no outline.
+    expect(audioScopePassband(legacy, IC7300_CAPABILITIES)).toBeNull();
+    expect(audioScopePassbandView(legacy, IC7300_CAPABILITIES)).toEqual({ follow: 'vfo', spanHz: 24000 });
     expect(audioScopeToneMarkers(legacy, null)).toBeNull();
   });
 
@@ -138,7 +160,7 @@ describe('the Audio Scope draws the tone markers (MOR-5865)', () => {
     ['IC-7300 RTTY', IC7300_STATE, IC7300_RTTY_CAPS, 'RTTY'],
     ['FTX-1 RTTY-U', FTX1_STATE, FTX1_RTTY_CAPS, 'RTTY-U'],
   ] as const)('%s: two tones at mark and space peak under their markers', (_name, base, caps, mode) => {
-    const { state, tonesHz } = drawnState(audioState(base, { mode, filterWidth: 500 }), caps, [2125, 1955]);
+    const { state, tonesHz } = drawnState(audioState(base, { mode, filterWidth: 500 }), caps, [2125, 2295]);
     const { strokes, texts, static: layer } = converged(state);
     const markerX = markersOf(layer.strokes);
     expect(markerX).toHaveLength(2);
@@ -149,12 +171,12 @@ describe('the Audio Scope draws the tone markers (MOR-5865)', () => {
     // Peaks are read left to right; the markers are listed mark, space.
     const leftToRight = [...markerX].sort((a, b) => a - b);
     peaks.forEach((peak, index) => expect(Math.abs(peak - leftToRight[index])).toBeLessThanOrEqual(1));
-    expect(layer.texts.map((entry) => entry.text)).toEqual(expect.arrayContaining(['M 2125', 'S 1955', 'RTTY tones: profile default']));
+    expect(layer.texts.map((entry) => entry.text)).toEqual(expect.arrayContaining(['M 2125', 'S 2295', 'RTTY tones: profile default']));
   });
 
   it.each([
     ['IC-7300 CW', IC7300_STATE, IC7300_CAPABILITIES, 'CW', 600],
-    ['IC-7300 CW-R (mirrored axis)', IC7300_STATE, IC7300_CAPABILITIES, 'CW-R', 600],
+    ['IC-7300 CW-R (a plain reverse name: not mirrored, the normal side is unobserved)', IC7300_STATE, IC7300_CAPABILITIES, 'CW-R', 600],
     ['FTX-1 CW-L', FTX1_STATE, FTX1_CAPABILITIES, 'CW-L', 700],
   ] as const)('%s: a tone on the pitch peaks on the pitch marker', (_name, base, caps, mode, pitch) => {
     const { state, tonesHz } = drawnState(audioState(base, { mode, filterWidth: 500, cwPitch: pitch }), caps, pitch);

@@ -10,7 +10,7 @@ from rigplane.audio.bus import STAGE_RX_POST_DSP
 from rigplane.dsp.tap_registry import TapHandle
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.core.state_store import StateSnapshot
-from rigplane.web.runtime_helpers import primary_receiver_snapshot_ids
+from .runtime_helpers import primary_receiver_snapshot_ids  # noqa: TID251
 
 
 if TYPE_CHECKING:

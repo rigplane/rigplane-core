@@ -157,7 +157,7 @@ const RTTY_MODES: ReadonlySet<string> = new Set(['RTTY', 'RTTY-R', 'RTTY-L', 'RT
 const DOUBLE_SIDEBAND_MODES: ReadonlySet<string> = new Set([
   'AM', 'FM', 'WFM', 'DV', 'AM-N', 'FM-N', 'DATA-FM', 'DATA-FM-N',
 ]);
-/** The full-band follow view: the whole PCM range, what the server emits un-cropped. */
+/** The widest follow view: the whole PCM range of a 48 kHz stream, both sides of the dial. */
 const FULL_BAND_SPAN_HZ = 48000;
 
 /** What the Audio Scope shows: one window of audio, built from observed facts. */
@@ -165,7 +165,11 @@ export interface AudioScopeWindow {
   /** Audio Hz at the left and the right end of the axis. */
   readonly fromHz: number;
   readonly toHz: number;
-  /** The follow span the browser asks for: the window's audio width, Nyquist-bounded. */
+  /**
+   * The follow span the browser asks for: the window's audio width. The server
+   * centres the view on the window, so a span wider than it would spend granted
+   * columns on RF that carries no audio.
+   */
   readonly spanHz: number;
   /** The receiver's audio edges while they are observed, else null — nothing is invented. */
   readonly outline: { readonly lowHz: number; readonly highHz: number } | null;
@@ -197,7 +201,11 @@ function observedRttyTones(caps: Capabilities | null): { readonly markHz: number
  *    on either side, and the audio band is the same on both;
  *  - RTTY: both documented tones and the whole filter, wherever it sits on
  *    them; markers only with mark, shift AND the dial reference;
- *  - AM/FM/WFM/DV: the whole PCM range.
+ *  - AM/FM/WFM/DV: the whole PCM range, both sides of the dial.
+ *
+ * The follow span is the window's audio width itself. The server centres the
+ * view on the window, so a one-sided range asks for Nyquist (24 kHz): a 48 kHz
+ * span there would put half the granted columns outside the audio.
  *
  * Null while the server itself refuses the frame (frequency or mode unseen,
  * or a sided CW name without its pitch).
@@ -212,14 +220,14 @@ export function audioScopeWindow(state: ServerState | null, caps: Capabilities |
   const sampleRate = positiveInteger(caps?.audioConfig?.sampleRate) ? caps.audioConfig.sampleRate : FULL_BAND_SPAN_HZ;
   const nyquist = sampleRate / 2;
   const full = (lower: boolean): AudioScopeWindow => ({
-    fromHz: lower ? nyquist : 0, toHz: lower ? 0 : nyquist, spanHz: sampleRate, outline: null, carrierOffsetHz: 0, lower,
+    fromHz: lower ? nyquist : 0, toHz: lower ? 0 : nyquist, spanHz: nyquist, outline: null, carrierOffsetHz: 0, lower,
   });
   if (DOUBLE_SIDEBAND_MODES.has(mode)) {
     return { fromHz: -nyquist, toHz: nyquist, spanHz: sampleRate, outline: null, carrierOffsetHz: 0, lower: false };
   }
   const width = read('main.filterWidth', state.main?.filterWidth);
   const hasWidth = finiteNumber(width) && width > 0;
-  const ifShift = caps?.capabilities.includes('if_shift') ? read('main.ifShift', state.main?.ifShift) : null;
+  const ifShift = caps?.capabilities?.includes('if_shift') ? read('main.ifShift', state.main?.ifShift) : null;
   const shift = finiteNumber(ifShift) ? ifShift : 0;
   if (CW_MODES.has(mode)) {
     const pitch = read('cwPitch', state.cwPitch);
@@ -279,14 +287,14 @@ export function audioScopeToneMarkers(state: ServerState | null, caps: Capabilit
   const window = audioScopeWindow(state, caps);
   if (state === null || window === null) return null;
   const rawMode = strictlySeen(state, 'main.mode') ? state.main?.mode?.toUpperCase().replace(/_/g, '-') : null;
-  const mode = rawMode === null ? null : AUDIO_MODE_ALIASES[rawMode] ?? rawMode;
+  const mode = typeof rawMode === 'string' ? AUDIO_MODE_ALIASES[rawMode] ?? rawMode : null;
   if (mode !== null && CW_MODES.has(mode) && window.outline !== null) {
     const centre = (window.outline.lowHz + window.outline.highHz) / 2;
     const pitch = strictlySeen(state, 'cwPitch') ? state.cwPitch : null;
     return finiteNumber(pitch) && pitch > 0
       ? [{ id: 'cw', hz: pitch, label: `CW ${pitch}` }] : null;
   }
-  if (mode !== null && RTTY_MODES.has(mode) && window.outline === null && window.spanHz < FULL_BAND_SPAN_HZ) {
+  if (mode !== null && RTTY_MODES.has(mode)) {
     const tones = observedRttyTones(caps);
     if (tones === null) return null;
     return [
@@ -320,7 +328,8 @@ export function audioScopeProjection(geometry: ScopeGeometry | null, state: Serv
  * observed window and anchors a follow view on it, so the request is only the
  * window's audio width: tuning, a mode or a pitch change moves the window on
  * the server and sends no new subscription. Without an observed window (SSB,
- * AM/FM, a missing pitch or tone table) the whole audio range is requested.
+ * AM/FM, a missing pitch or tone table) the whole audio range is requested:
+ * 24 kHz on one side of the dial, 48 kHz across both.
  */
 export function audioScopePassbandView(state: ServerState | null, caps: Capabilities | null): ScopeViewRequest {
   const spanHz = audioScopeWindow(state, caps)?.spanHz ?? FULL_BAND_SPAN_HZ;

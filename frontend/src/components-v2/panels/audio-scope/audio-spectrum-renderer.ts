@@ -418,12 +418,9 @@ export function renderAudioSpectrum(
       // Twin PBT: draw two separate trapezoids with distinct colors
       const innerHz = innerPbtHz ?? 0;
       const outerHz = outerPbtHz ?? 0;
-      // Each edge's own displacement from the shifted passband centre: the
-      // passband moved by that edge on a scaled axis (MOR-5865), the
-      // established schematic offset otherwise.
-      const centreAt = (hz: number): number => axis
-        ? cx + (hz - centerOffsetHz) * axis.pxPerHz
-        : width / 2 + (hz / shiftRef) * totalHalfW * 0.6;
+      // Each edge's own displacement from the shifted passband centre — the
+      // established schematic offset; a scaled axis never gets here.
+      const centreAt = (hz: number): number => width / 2 + (hz / shiftRef) * totalHalfW * 0.6;
 
       // Inner PBT trapezoid (cyan/blue)
       const innerCx = centreAt(innerHz);

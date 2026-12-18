@@ -1,7 +1,9 @@
 import { webglFixture } from '$lib/renderers/__tests__/webgl-fixture';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { audioScopeGoldenNames, loadAudioScopeGolden } from '$lib/runtime/__tests__/scope-wire-fixture';
-import { ingressScopeFrame } from '$lib/runtime/adapters/scope-adapter';
+import { audioScopePassband, audioScopeWindow, ingressScopeFrame } from '$lib/runtime/adapters/scope-adapter';
+import { IC7300_CAPABILITIES, IC7300_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
+import { audioState } from './audio-scope-fixture';
 import { renderAudioSpectrum as rawRenderAudioSpectrum, AudioSpectrumRendererState, type SpectrumState } from '../audio-spectrum-renderer';
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
 function renderAudioSpectrum(ctx: CanvasRenderingContext2D, width: number, height: number, state: SpectrumState, rs = new AudioSpectrumRendererState()) {
@@ -41,20 +43,28 @@ describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
   const rfSpan = geometry.view.endHz - geometry.view.startHz;
   const projection = { zero: (carrier - geometry.view.startHz) / rfSpan, perHz: sign / rfSpan,
     spanHz: sign === 1 ? geometry.view.endHz - carrier : carrier - geometry.view.startHz };
-  // MOR-5865: the passband as audio frequencies, from the server's recorded
-  // mapping facts — what `audioScopePassband` derives from the radio state.
+  // MOR-5865: the server's recorded mapping facts of this frame.
   const facts = expected.audioPassband;
-  const passbandHz = facts.highOffsetHz - facts.lowOffsetHz;
-  const afHz = (offsetHz: number) => sign * (offsetHz - facts.carrierOffsetHz);
-  // The passband as audio frequencies, from the server's recorded mapping facts.
-  const passband = {
-    lowHz: Math.max(0, Math.min(afHz(facts.lowOffsetHz), afHz(facts.highOffsetHz))),
-    highHz: Math.max(afHz(facts.lowOffsetHz), afHz(facts.highOffsetHz)),
-  };
+  // MOR-5865 (R6): the outline comes from the one shared window function, from
+  // the radio state the frame was recorded for — the twin of the server mapping.
+  const radio = audioState(IC7300_STATE, {
+    mode: expected.input.mode, filterWidth: expected.input.filterWidthHz, cwPitch: expected.input.cwPitchHz,
+  });
+  const window = audioScopeWindow(radio, IC7300_CAPABILITIES)!;
+  const passband = audioScopePassband(radio, IC7300_CAPABILITIES);
+  const rfOf = (hz: number) => facts.carrierOffsetHz + sign * hz;
   const rendererState: SpectrumState = {
-    pixels: frame.pixels, bandwidth: rfSpan, projection, filterWidth: passbandHz, filterWidthMax: passbandHz, ifShift: 0,
+    pixels: frame.pixels, bandwidth: rfSpan, projection, filterWidth: expected.input.filterWidthHz,
+    filterWidthMax: expected.input.filterWidthHz, ifShift: 0,
     pbtInner: 128, pbtOuter: 128, manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128, passband,
   };
+
+  it('is the window the shared function derives from the radio state (the server mapping is its twin)', () => {
+    // R1: the frame is the observed window — the passband plus its margin, or
+    // the whole audio range where no edge is observed — and nothing narrower.
+    expect([rfOf(window.fromHz), rfOf(window.toHz)].sort((a, b) => a - b))
+      .toEqual([facts.lowOffsetHz, facts.highOffsetHz].sort((a, b) => a - b));
+  });
   /** Columns one FFT bin is wide on the 480-px canvas. */
   const binPx = 480 / frame.pixels!.length;
   const TRACE_STYLE = 'rgba(0, 220, 220, 0.9)';
@@ -85,7 +95,11 @@ describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
       const envelope = polygon.slice(peakStart);
       expect(envelope.length).toBeGreaterThan(50);
       expect(envelope.every(([x], i) => i === 0 || x <= envelope[i - 1][0])).toBe(true);
-      expect(polygon[peakStart][0]).toBeGreaterThan(470);
+      // The return path starts at the right end of the canvas, where the
+      // retained trace first rises above the baseline. A whole-sideband frame
+      // (MOR-5865: nothing cropped) is silent in its top 2 kHz of audio, which
+      // may still sit on the baseline.
+      expect(polygon[peakStart][0]).toBeGreaterThan(480 * (1 - 2000 * Math.abs(projection.perHz)));
       const peak = envelope.reduce((best, point) => point[1] < best[1] ? point : best);
       expect(peak[0] / 480 * projection.spanHz).toBeCloseTo(expected.input.toneHz, -2);
       expect(frame.pixels?.buffer).toBe(buffer);
@@ -109,8 +123,8 @@ describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
       const pitchX = 480 * (projection.zero + pitchHz * projection.perHz);
       const outline = strokes.find(stroke => stroke.style === OUTLINE_STYLE)!.points;
       const centre = (outline[1][0] + outline[4][0]) / 2;
-      // This golden's filter is twice the pitch: the passband is centred on it.
-      expect((passband.lowHz + passband.highHz) / 2).toBe(pitchHz);
+      // This golden's filter is twice the pitch: the outline (the passband) is centred on it.
+      expect((passband!.lowHz + passband!.highHz) / 2).toBe(pitchHz);
       expect(Math.abs(centre - pitchX)).toBeLessThan(1);
       expect(Math.abs(peakX(strokes) - pitchX)).toBeLessThan(binPx + 1);
       expect(Math.abs(texts.find(entry => entry.text === '600')!.x - pitchX)).toBeLessThan(1);
