@@ -169,7 +169,7 @@ describe('the memory tag through the real state path (MOR-5759)', () => {
     session.deliver(frame);
     const seq = leafOf(frame, 'publicStateSeq');
     const revision = leafOf(frame, 'stateRevision');
-    expect(seq.found, `frame ${index} carries publicStateSeq`).toBe(true);
+    if (!seq.found) throw new Error(`frame ${index} carries no publicStateSeq`);
     expect(counters()).toEqual({
       publicStateSeq: seq.value,
       stateRevision: revision.found ? revision.value : revisionBefore,
