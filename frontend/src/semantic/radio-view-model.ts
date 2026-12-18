@@ -1963,7 +1963,8 @@ function validateMemoryChannelTag(value: unknown, path: string): MemoryChannelTa
   const name = nullableString(v.name, `${path}.name`);
   const text = str(v.text, `${path}.text`);
   if (!Array.isArray(v.forms) || v.forms.length === 0) invalid(`${path}.forms`, 'a non-empty array');
-  const forms = strArray(v.forms, `${path}.forms`) as MemoryChannelTag['forms'];
+  const [first, ...rest] = strArray(v.forms, `${path}.forms`);
+  const forms: MemoryChannelTag['forms'] = [first, ...rest];
   if (forms[0] !== text || forms.some((form, i) => i > 0 && form.length > forms[i - 1].length)) {
     invalid(`${path}.forms`, 'the longest form first, starting with text');
   }

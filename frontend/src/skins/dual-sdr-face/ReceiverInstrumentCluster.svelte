@@ -9,7 +9,7 @@
   import ReceiverScopeWaterfall from './ReceiverScopeWaterfall.svelte';
   interface Props { view: RadioViewModel; receiver: 0 | 1; scopeSource: ScopeFrameSource; }
   let { view, receiver, scopeSource }: Props = $props();
-  let receiverId = $derived(receiver === 0 ? 'MAIN' : 'SUB');
+  let receiverId = $derived<'MAIN' | 'SUB'>(receiver === 0 ? 'MAIN' : 'SUB');
   let vfo = $derived(view.vfos.find((item) => item.receiver === receiverId));
   let indicator = $derived(view.receiverIndicators?.find((item) => item.receiver === receiverId));
   // MOR-5853: the one show rule — the radio's memory tag on MAIN's selected

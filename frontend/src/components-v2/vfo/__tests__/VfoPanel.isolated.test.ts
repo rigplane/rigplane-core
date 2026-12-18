@@ -16,7 +16,7 @@ describe('memory tag in the tray (MOR-5759)', () => {
   // The tag always comes from the one derivation (MOR-5853: forms included);
   // owner-observed FTX-1 state (2026-12-17) is memory mode, channel 25
   // "Cape Coral" (`CAPE_CORAL`).
-  const withTag = (tuning: Parameters<typeof memoryTagFixture> = CAPE_CORAL): ComponentProps<typeof VfoPanel> => {
+  const withTag = (tuning: Parameters<typeof memoryTagFixture>[0] = CAPE_CORAL): ComponentProps<typeof VfoPanel> => {
     const mem: VfoPanelMemorySlot = { key: 'mem', lit: true, state: 'known', memoryTag: memoryTagFixture(tuning) };
     return { ...baseProps, sections: { ...bandSections, tray: { ...bandSections.tray, mem } } };
   };
