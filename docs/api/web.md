@@ -1632,6 +1632,22 @@ whether the panorama is hidden. When present, `radioHealth.scopeHiddenCause`
 is `scope_off`, `output_off`, `silent`, or `null` when there is no cause.
 These additive fields may be absent from state payloads.
 
+`radioHealth.reconnectAttempts` (MOR-5664) is what each reopen of a serial
+link observed, oldest first. It is absent until the link has reopened once
+(a LAN radio never has it). Both serial links (Yaesu CAT and Icom CI-V)
+record every port open after their first successful one, including opens
+made while the port is missing; the first connect and discovery or probe
+opens are not recorded. Each entry carries `attempt` (1-based over the
+link's lifetime), `atMs` (epoch milliseconds), `device` (the device path
+tried), `open` (`opened` or the closed class token of a failed open:
+`serial_not_found`, `serial_permission_denied`, `serial_busy`,
+`serial_timeout`, `serial_unknown`; receivers tolerate values a newer Core
+adds) and, on a failed open that raised an OS error, `osError` (`kind`,
+`code`, `name`). At most the last 32 attempts are kept. A new entry bumps
+`healthRevision` and reaches the control WebSocket with the next state
+update; it does not reset `radioHealth.sinceMs`, which changes only when
+the classified health facts change.
+
 `radioHealth.likelyCause` distinguishes these public states:
 
 | Value | Meaning |

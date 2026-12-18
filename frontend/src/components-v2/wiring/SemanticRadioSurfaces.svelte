@@ -3107,6 +3107,8 @@
       repeater: hostedRepeater,
       scopeDisplay: hostedScopeDisplay,
       scopeControls: hostedScopeControls,
+      scopeControlsHasAutoFloor: view?.scopeControls !== undefined && selectedFiniteAppearance === undefined
+        && (zoneOwning('scopeControls') !== null || allowBareSurfaces),
       txFaultRecovery,
       modInputTxWarning: txAdjacentAlerts,
       managedScope: managedScopeRegionValue,

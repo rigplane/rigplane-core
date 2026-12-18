@@ -21,6 +21,7 @@ from ...command_spec import CatCommandSpec
 from ...commands import hz_to_table_index, table_index_to_hz
 from ...core.command_dispatch import CommandUnsupportedError
 from ...core.priority_exchange import ExchangeTier
+from ...core.reconnect_attempts import ReconnectAttempt, ReconnectAttemptListener
 from ...core.radio_protocol import (
     RadioIdentity,
     RadioIdentityStatus,
@@ -47,7 +48,7 @@ from ...profiles.control_domain import (
     snap_control_domain,
     validate_control_raw_value,
 )
-from ...radio_state import RadioState
+from ...radio_state import RadioState, TuningSourceState
 from ...core.radio_owned_modes import ModeWriteEvidence
 from ...runtime.callable_support import supports_callable
 from ...runtime._connection_state import RadioConnectionState
@@ -211,6 +212,24 @@ class FilterWidthReading:
     radio_default: bool
 
 
+@dataclass(frozen=True, slots=True)
+class TuningStateReading:
+    """One polled VFO/memory tuning-state reading (MOR-5759 A2).
+
+    ``tuning_source`` is a ``TuningSourceState`` value or ``None`` when the
+    radio's status code has no known VFO/memory meaning (never guessed). In
+    VFO mode the channel fields are ``None``. In memory mode a ``None``
+    ``memory_channel`` means the selected channel is not a numbered memory
+    channel (e.g. a PMS range), and a ``None`` ``memory_channel_name``
+    means the tag read was rejected or the channel has no tag — the
+    channel number alone still stands.
+    """
+
+    tuning_source: str | None
+    memory_channel: int | None = None
+    memory_channel_name: str | None = None
+
+
 class CatReadParseError(CatParseError):
     """A parse error with the actual CAT command that got the bad reply."""
 
@@ -326,6 +345,13 @@ class YaesuCatRadio:
             device=device, baudrate=baudrate, reply_heads=frozenset(reply_heads)
         )
         self._state = RadioState()
+        # MOR-5759 A2: the memory-tag (MT) read rides the tuning-state poll
+        # only when the selected channel changes — this caches the channel
+        # string the tag was last read for and the tag itself (None = the
+        # read was rejected or the channel has no tag; do not retry every
+        # poll).
+        self._tuning_tag_channel: str | None = None
+        self._tuning_tag_name: str | None = None
         self._mode_write_evidence = ModeWriteEvidence(self.profile.radio_owned_modes)
         self._audio_bus: AudioBus | None = None
         self._audio_session: AudioSession | None = None
@@ -627,6 +653,16 @@ class YaesuCatRadio:
     def start_reconnect_recovery(self) -> None:
         """Let the existing CAT poller retry a failed startup port open."""
         self._waiting_for_serial_port = self.last_error is not None
+
+    def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
+        """What each reopen of the CAT port observed (MOR-5664)."""
+        return self._transport.reconnect_attempts()
+
+    def on_reconnect_attempt(
+        self, listener: ReconnectAttemptListener
+    ) -> Callable[[], None]:
+        """Told of each record of :meth:`reconnect_attempts` as it is kept."""
+        return self._transport.on_reconnect_attempt(listener)
 
     @property
     def serial_reconnects_total(self) -> int:
@@ -1732,6 +1768,55 @@ class YaesuCatRadio:
             "xit_on": xit_on,
             "vfo": vfo,
         }
+
+    async def read_tuning_state(self) -> TuningStateReading:
+        """Read the VFO/memory tuning state without mutating legacy state.
+
+        MOR-5759 A2. All facts come from profile-declared commands: the
+        ``IF;`` P7 VFO/memory flag (FTX-1 CAT OM 2508-C; bench 2026-12-15:
+        P7=1 in memory mode), the ``MC0;`` read for the selected memory
+        channel, and the ``MT`` read for the channel tag. The tag is read
+        only when the selected channel changes, never every poll; a
+        rejected tag read yields ``memory_channel_name=None`` (the number
+        alone stands) and is not retried until the channel changes again.
+        A P7 code with no known VFO/memory meaning yields
+        ``tuning_source=None`` — unknown, never guessed.
+        """
+        status = await self._query("get_if_status")
+        code = str(status["vfo"])
+        if code == "0":
+            self._tuning_tag_channel = None
+            self._tuning_tag_name = None
+            return TuningStateReading(tuning_source=TuningSourceState.VFO.value)
+        if code != "1":
+            return TuningStateReading(tuning_source=None)
+        chan = str((await self._query("select_memory_channel"))["chan"])
+        channel = int(chan) if chan.isdigit() else None
+        name: str | None = None
+        if channel is not None:
+            if chan != self._tuning_tag_channel:
+                name = None
+                try:
+                    tag = await self._query(
+                        "get_memory_tag", chan=chan, expect_rejection=True
+                    )
+                    name = str(tag["tag"]).strip() or None
+                except CatCommandRejected:
+                    pass
+                self._tuning_tag_channel = chan
+                self._tuning_tag_name = name
+            else:
+                name = self._tuning_tag_name
+        else:
+            # A non-numbered selection (PMS/EMG): drop the cached tag so a
+            # later numbered channel re-reads its tag.
+            self._tuning_tag_channel = None
+            self._tuning_tag_name = None
+        return TuningStateReading(
+            tuning_source=TuningSourceState.MEMORY.value,
+            memory_channel=channel,
+            memory_channel_name=name,
+        )
 
     # -- Frequency ----------------------------------------------------------
 

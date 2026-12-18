@@ -18,7 +18,7 @@ describe('MOR-4272 texture ring', () => {
     expect(uploads.map(call => call.args[3])).toEqual(Array.from({ length: 30 }, (_, i) => i % 3));
     for (const call of uploads) {
       expect(call.args.slice(4, 8)).toEqual([100, 1, f.gl.RED, f.gl.UNSIGNED_BYTE]);
-      // The uploaded row is the [1 2 1]-filtered scratch, constant 40 here.
+      // The uploaded row is the scratch row, constant 40 here.
       expect(Array.from((call.args[8] as Uint8Array).subarray(0, 100))).toEqual(Array(100).fill(40));
       expect(call.args[9]).toBe(0);
     }
@@ -54,13 +54,13 @@ describe('MOR-4272 texture ring', () => {
     r.updateOptions({ coverage: { startHz: 14_025_000, endHz: 14_075_000 } });
     r.pushRow(new Uint8Array(100).fill(80));
     const first = f.named('bufferSubData').at(-1)!;
-    expect(Array.from(first.args[2] as Float32Array)).toEqual([-50_000, 0, 100_000, 25_000, 75_000, 80, 100, 0, 100, 0, 1, 0]);
+    expect(Array.from(first.args[2] as Float32Array)).toEqual([-50_000, 0, 100_000, 25_000, 75_000, 80, 100, 0, 100, 0, 1, 0, 0, 0, 0, 0]);
     f.calls.length = 0;
     r.updateOptions({ centerHz: 14_060_000, panoramaShiftHz: 0 });
     r.pushRow(new Uint8Array(100).fill(80));
     // MOR-4383: the warm-up push filled ring rows 0-2; the next frame's
     // group starts at row 3.
-    expect(f.named('bufferSubData')[0].args[1]).toBe(144);
+    expect(f.named('bufferSubData')[0].args[1]).toBe(192);
     expect(f.named('texSubImage2D')).toHaveLength(3);
   });
   it('reports WebGL unavailability as a typed error and never requests a 2D context', () => {

@@ -83,6 +83,10 @@ export interface RefRange {
  *  button step. */
 export const REF_STEP_DB = 5;
 
+export function stepWaterfallRef(current: number, delta: number): number {
+  return delta === 0 ? 0 : clampBrt(current, delta);
+}
+
 /**
  * Next REF value on the {@link REF_STEP_DB} grid from ANY current value,
  * clamped to the declared range.

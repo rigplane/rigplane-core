@@ -9,7 +9,7 @@
   import { ScopeRenderScheduler } from '../../lib/canvas/scope-render-scheduler';
   import { getStageScale } from '../../primitives/stage/stage-scale';
   import type { ScopeRenderTrace, TraceToken } from '../../lib/runtime/scope-render-trace';
-  import type { ColorSchemeName } from '../../lib/renderers/waterfall-renderer';
+  import type { ColorSchemeName, WaterfallOptions } from '../../lib/renderers/waterfall-renderer';
   import StackedTraceCanvas from './StackedTraceCanvas.svelte';
   import type { PanoramaLayer } from '../../lib/canvas/panorama-snapshot';
   import {
@@ -33,11 +33,12 @@
      * flat trace (MOR-4463); without it the pane is always flat.
      */
     colorScheme?: ColorSchemeName;
+    waterfallOptions?: Pick<WaterfallOptions, 'autoFloor' | 'refLevel'>;
     /** Receives the panorama-snapshot reader of this pane (MOR-5011). */
     onRegisterSnapshot?: (fn: () => PanoramaLayer | null) => void;
   }
 
-  let { data, options = defaultSpectrumOptions, spanHz = 0, absoluteLabels = false, enableAvg = true, enablePeakHold = true, onRegisterPush, onSurfaceChange, onRegisterSnapshot, surface: sharedSurface, colorScheme, trace = null }: Props = $props();
+  let { data, options = defaultSpectrumOptions, spanHz = 0, absoluteLabels = false, enableAvg = true, enablePeakHold = true, onRegisterPush, onSurfaceChange, onRegisterSnapshot, surface: sharedSurface, colorScheme, waterfallOptions, trace = null }: Props = $props();
 
   const renderer = new SpectrumRenderer();
 
@@ -75,6 +76,7 @@
   // Latest scope pixels — updated directly from WS binary, not via Svelte props
   let latestPixels: Uint8Array | null = null;
   let latestToken: TraceToken | null = null;
+  let latestSweep = 0;
   let scheduledAt = 0;
 
   // The 2D canvas keeps its last paint, so the flat pane is read as it is;
@@ -110,7 +112,7 @@
     if (canvas && pixels && surface.sized) {
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        renderer.render(ctx, pixels, cssWidth, cssHeight, options);
+        renderer.render(ctx, pixels, cssWidth, cssHeight, options, pixels === latestPixels ? latestSweep : undefined);
         if (measuring) trace?.record('spectrum_render', token, performance.now() - drawAt);
       }
     }
@@ -154,6 +156,7 @@
         trace?.record('coalesced', latestToken, 0, true);
       }
       latestPixels = pixels;
+      latestSweep++;
       latestToken = token ?? null;
       if (measuring) trace?.record('spectrum_push', latestToken);
       if (stacked && stackedPush) stackedPush(pixels, latestToken);
@@ -169,7 +172,7 @@
 
 <div class="spectrum-container">
   {#if stacked && colorScheme !== undefined}
-    <StackedTraceCanvas {options} {colorScheme} {surface} {trace} onUnavailable={markStackedTraceUnavailable}
+    <StackedTraceCanvas {options} {colorScheme} {waterfallOptions} {surface} {trace} onUnavailable={markStackedTraceUnavailable}
       onRegisterSnapshot={(fn) => { stackedSnapshot = fn; }}
       onRegisterPush={(fn) => {
         stackedPush = fn;

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import socket
 import threading
 import time
@@ -14,7 +15,12 @@ from unittest.mock import Mock
 import pytest
 
 from rigplane_testkit.sim.engine import ManualClock
-from rigplane.testing.timing import VirtualClock, await_until, wait_until
+from rigplane.testing.timing import (
+    VirtualClock,
+    await_until,
+    await_until_released,
+    wait_until,
+)
 from rigplane.testing.timing import virtual_clock as clocked
 from rigplane.testing import timing
 
@@ -280,6 +286,93 @@ def test_scope_to_changes_only_the_named_module(
 async def test_elapse_outside_an_installed_loop_is_refused() -> None:
     with pytest.raises(RuntimeError, match="installed"):
         await VirtualClock().elapse(1.0)
+    with pytest.raises(RuntimeError, match="installed"):
+        await VirtualClock().elapse_until(lambda: True, limit=1.0)
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_until_stops_at_the_timer_that_made_the_condition_true(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+    seen: list[str] = []
+
+    async def ticker(name: str, period: float) -> None:
+        while True:
+            await asyncio.sleep(period)
+            seen.append(name)
+
+    def both() -> bool:
+        return "a" in seen and "b" in seen
+
+    tasks = [
+        asyncio.ensure_future(ticker("a", 1.0)),
+        asyncio.ensure_future(ticker("b", 1.7)),
+    ]
+    try:
+        assert await virtual_clock.elapse_until(both, limit=10.0) is True
+        # The 1.7 s tick made it true: the next one of "a" (2.0 s) has not fired.
+        assert seen == ["a", "b"]
+        assert virtual_clock() == pytest.approx(started + 1.7)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_until_moves_nothing_for_a_condition_already_true(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+    assert await virtual_clock.elapse_until(lambda: "here", limit=5.0) == "here"
+    assert virtual_clock() == started
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_until_stops_at_the_virtual_limit_and_names_the_wait(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+
+    async def ticks() -> None:
+        for _ in range(10):
+            await asyncio.sleep(1.0)
+
+    task = asyncio.ensure_future(ticks())
+    try:
+        with pytest.raises(
+            AssertionError, match="2.5s of virtual time waiting for the bell"
+        ):
+            await virtual_clock.elapse_until(
+                lambda: False, limit=2.5, description="the bell"
+            )
+        # The ticks at 1.0 s and 2.0 s fired; the one at 3.0 s is past the limit.
+        assert virtual_clock() == pytest.approx(started + 2.0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_until_without_a_timer_names_the_real_event_it_needs(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+    with pytest.raises(AssertionError, match="the reply.*real event"):
+        await virtual_clock.elapse_until(
+            lambda: False, limit=5.0, description="the reply"
+        )
+    assert virtual_clock() == started
+
+
+@pytest.mark.timeout(30)
+async def test_elapse_until_refuses_a_limit_that_is_not_a_non_negative_number(
+    virtual_clock: VirtualClock,
+) -> None:
+    for limit in (-1.0, math.inf, math.nan):
+        with pytest.raises(ValueError, match="limit"):
+            await virtual_clock.elapse_until(lambda: True, limit=limit)
 
 
 def test_wait_until_returns_the_value_once_a_real_thread_delivers_it() -> None:
@@ -469,6 +562,109 @@ async def test_await_until_timeout_observes_an_explicit_elapse(
     finally:
         waiter.cancel()
         await asyncio.gather(waiter, return_exceptions=True)
+
+
+# -- await_until_released: a real event waiting on the virtual clock ------------------
+
+
+@pytest.mark.timeout(30)
+async def test_await_until_released_fires_a_timer_the_loop_is_waiting_on(
+    virtual_clock: VirtualClock,
+) -> None:
+    """A delivery the code under test deferred to a loop timer (a throttled
+    broadcast) comes once the wait has moved the clock past that timer."""
+    started = virtual_clock()
+    delivered: list[int] = []
+    handle = asyncio.get_running_loop().call_later(0.25, delivered.append, 42)
+    try:
+        assert (
+            await await_until_released(
+                lambda: delivered and delivered[0], virtual_clock
+            )
+            == 42
+        )
+    finally:
+        handle.cancel()
+    # Released in steps up to the timer, and never beyond one step past it. The
+    # loop fires a timer that is due within its clock resolution, and a sum of
+    # steps added to a large clock value carries a rounding error: the lower
+    # bound is the timer's delay minus a microsecond, not the delay itself.
+    elapsed = virtual_clock() - started
+    assert 0.25 - 1e-6 <= elapsed < 0.31
+
+
+@pytest.mark.timeout(30)
+async def test_await_until_released_moves_no_time_for_an_event_already_there(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+    assert await await_until_released(lambda: 7, virtual_clock) == 7
+    assert virtual_clock() == started
+
+
+@pytest.mark.timeout(30)
+async def test_await_until_released_sees_what_a_released_timer_sends_over_a_socket(
+    virtual_clock: VirtualClock,
+) -> None:
+    """The release only fires the timer; what it then puts on the wire is
+    read the real way while the wait keeps polling."""
+    loop = asyncio.get_running_loop()
+    reader, writer = socket.socketpair()
+    reader.setblocking(False)
+    received: list[bytes] = []
+
+    async def collect() -> None:
+        received.append(await loop.sock_recv(reader, 4))
+
+    task = asyncio.create_task(collect())
+    handle = loop.call_later(0.1, writer.sendall, b"read")
+    try:
+        assert (
+            await await_until_released(lambda: received and received[0], virtual_clock)
+            == b"read"
+        )
+    finally:
+        handle.cancel()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        reader.close()
+        writer.close()
+
+
+async def test_await_until_released_names_the_released_time_when_it_gives_up(
+    virtual_clock: VirtualClock,
+) -> None:
+    started = virtual_clock()
+    with pytest.raises(
+        AssertionError,
+        match=r"timed out after 0\.1s and \d+(\.\d+)?s of released "
+        r"virtual time waiting for a missing event",
+    ) as failure:
+        await await_until_released(
+            lambda: False,
+            virtual_clock,
+            timeout=0.1,
+            step=0.5,
+            description="a missing event",
+        )
+    # The message reports exactly the virtual time the clock moved, whether a
+    # slow host let the wait release once or many times before the deadline.
+    match = re.search(r"(?P<released>\d+(\.\d+)?)s of released", str(failure.value))
+    assert match is not None
+    assert float(match.group("released")) == pytest.approx(virtual_clock() - started)
+
+
+@pytest.mark.parametrize("step", [0.0, -0.05, math.nan, math.inf])
+async def test_await_until_released_rejects_a_step_that_releases_nothing(
+    virtual_clock: VirtualClock,
+    step: float,
+) -> None:
+    started = virtual_clock()
+    with pytest.raises(
+        ValueError, match="virtual release step must be finite and positive"
+    ):
+        await await_until_released(lambda: False, virtual_clock, step=step)
+    assert virtual_clock() == started
 
 
 @pytest.mark.timeout(5)
