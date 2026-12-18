@@ -144,6 +144,31 @@ test('AUTO reseeds smoothing for all three rows on downward and upward floor jum
   expect(rows.upward).toEqual(expected);
 });
 
+test('adaptive mapping settles after a five-step input rise at an amplitude max of 160', async ({ page }) => {
+  await page.goto('/fixtures/spectrum-witness.html');
+  const backgrounds = await page.evaluate(async () => {
+    const url = '/src/lib/renderers/waterfall-renderer.ts';
+    const { WaterfallRenderer, defaultWaterfallOptions } = await import(url);
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 12;
+    const renderer = new WaterfallRenderer(canvas, {
+      ...defaultWaterfallOptions, centerHz: 14_100_000, spanHz: 16_000,
+      autoFloor: true, temporalSmoothing: false, sampleAmplitudeMax: 160,
+    });
+    const gl = canvas.getContext('webgl2')!;
+    const frame = (seq: number, sentAtMs: number, noise: number) => {
+      const pixels = new Uint8Array(475).fill(noise).fill(160, 235, 240);
+      renderer.pushRow(pixels, { slot: 'iq_fft:*', seq, epoch: 1, sentAtMs });
+      const pixel = new Uint8Array(4);
+      gl.readPixels(2, canvas.height - 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      return Array.from(pixel);
+    };
+    return [frame(1, 1_000, 60), frame(2, 1_000, 70), frame(3, 16_000, 70)];
+  });
+  expect(backgrounds).toEqual([PALETTE_START, [0, 87, 166, 255], PALETTE_START]);
+});
+
 test('with AUTO on the REF keys change the waterfall offset and pixels', async ({ page }) => {
   await openWitness(page);
   await deliver(page, 2, 10, 50);

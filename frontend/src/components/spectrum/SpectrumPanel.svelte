@@ -293,10 +293,14 @@
   let scopeLease: ReturnType<typeof runtime.acquireHardwareScope> | null = null;
   let brtLevel = $state(0);
   let autoFloorRef = $state(0);
-  let autoFloorEnabled = $derived(
-    autoFloor && !audioFft && !hideToolbar && hasCapability('scope')
-    && (!hideScopeControls || (scopeControls !== undefined && scopeControlsHasAutoFloor)),
-  );
+  let { autoFloorEnabled, adaptiveLevels } = $derived.by(() => {
+    const autoFloorReachable = !audioFft && !hideToolbar && hasCapability('scope')
+      && (!hideScopeControls || (scopeControls !== undefined && scopeControlsHasAutoFloor));
+    return {
+      autoFloorEnabled: autoFloorReachable && autoFloor,
+      adaptiveLevels: !autoFloorReachable || autoFloor,
+    };
+  });
 
   $effect(() => {
     if (!autoFloorEnabled) return;
@@ -1361,7 +1365,7 @@
   let waterfallOptions = $derived<WaterfallOptions>({
     ...defaultWaterfallOptions,
     temporalSmoothing: enableSmooth,
-    autoFloor: autoFloorEnabled,
+    autoFloor: adaptiveLevels,
     spanHz: viewportSpanHz,
     sampleSpanHz: spanHz,
     coverage: audioFft ? undefined : displayGeometry?.coverage,

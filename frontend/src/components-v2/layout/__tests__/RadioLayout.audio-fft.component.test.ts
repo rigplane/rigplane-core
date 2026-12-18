@@ -45,6 +45,7 @@ vi.mock('$lib/runtime/tx-controller/managed-app-host', async (importOriginal) =>
 }));
 import RadioLayout from './fixtures/HostedRadioLayoutFixture.svelte';
 import SpectrumPanel from '../../../components/spectrum/SpectrumPanel.svelte';
+import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
 import * as transport from '$lib/transport/ws-client';
 import { getVfoHandlers, getFilterHandlers } from '$lib/runtime/adapters/panel-adapters';
 
@@ -215,7 +216,7 @@ afterEach(async () => {
 // machine-speed ceiling, not a behaviour bound; a real hang still fails.
 const LAYOUT_MOUNT_TIMEOUT_MS = 30_000;
 
-it.each([false, true])('desktop REF and waterfall use the available controls (finite appearance: %s)', async (finite) => {
+it.each([false, true])('desktop waterfall adapts and REF uses the available controls (finite appearance: %s)', async (finite) => {
   const appearance: FiniteControlAppearance = {
     action: FiniteControlRendererFixture as FiniteControlAppearance['action'],
     toggle: FiniteControlRendererFixture as FiniteControlAppearance['toggle'],
@@ -231,10 +232,12 @@ it.each([false, true])('desktop REF and waterfall use the available controls (fi
   await vi.waitFor(() => expect(hardware.connect).toHaveBeenCalledWith('/api/v1/scope'));
   hardware.fire(frame(14100000, 14200000, undefined, 'radio').data);
   draw();
-  expect(options).toHaveBeenLastCalledWith(expect.objectContaining({ autoFloor: !finite, refLevel: 0 }));
+  expect(options).toHaveBeenLastCalledWith(expect.objectContaining({ autoFloor: true, refLevel: 0 }));
   const ref = target.querySelector('[data-testid="scope-ref"]')!;
   expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe(finite ? '5' : '0');
   if (finite) {
+    expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')).toBeNull();
+    expect(requestWaterfallRefStep(1)).toBe(false);
     ref.querySelector<HTMLButtonElement>('[data-testid="external-+"]')!.click();
   } else {
     target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')!.click();

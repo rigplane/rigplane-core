@@ -11,7 +11,6 @@ const PORT = journeyPort(18983);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const DARK = '0,16,32,255';
 const FIXED_FLOOR_AT_5DB = '15,255,0,255';
-const FIXED_FLOOR_AT_10DB = '75,255,0,255';
 const FIXED_FLOOR_AT_0DB = '0,241,41,255';
 // The simulator's five carrier bins leave P99 at the floor. White is
 // floor + 27 steps; the 5 dB nudge moves the background by 10/3 steps.
@@ -90,7 +89,7 @@ function watchRefWrites(page: Page): () => number[] {
 }
 
 for (const portrait of [false, true]) {
-  test(portrait ? 'portrait REF writes the radio and keeps the fixed waterfall'
+  test(portrait ? 'portrait REF writes the radio while the waterfall adapts'
     : 'AUTO defaults to dark pixels and routes toolbar and keyboard REF locally until switched off',
   async ({ page }, info) => {
     const server = await startJourneyServer(PORT, 14_250_000,
@@ -113,12 +112,15 @@ for (const portrait of [false, true]) {
         await expect(page.locator('.m-layout')).toBeVisible();
         await page.getByRole('tab', { name: 'SCOPE', exact: true }).click({ timeout: 10_000 });
         await expect(auto).toHaveCount(0);
-        await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
+        await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
+        await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
         await expect(ref).toHaveText('5');
         await increase.click({ timeout: 10_000 });
         await expect(ref).toHaveText('10');
         await expect.poll(() => radioRef(page)).toBe(10);
-        await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_10DB);
+        await expect(waterfall).not.toHaveAttribute('data-floor-pixel', DARK);
+        await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK, { timeout: 22_000 });
+        await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
         expect(writes()).toEqual([10]);
         return;
       }
@@ -161,12 +163,6 @@ for (const portrait of [false, true]) {
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       expect(writes()).toEqual([0, 5]);
 
-      await more.click({ timeout: 10_000 });
-      await auto.click({ timeout: 10_000 });
-      await expect(auto).toHaveAttribute('aria-pressed', 'true');
-      await page.keyboard.press('Escape');
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
-
       await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
       const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
       const workspace = settings.getByRole('button', { name: 'WORKSPACE', exact: true });
@@ -184,7 +180,7 @@ for (const portrait of [false, true]) {
       await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels)).toBe(true);
       await expect(more).toHaveCount(0);
       await expect(auto).toHaveCount(0);
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
+      await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK, { timeout: 22_000 });
       expect(writes()).toEqual([0, 5]);
     } finally {
       await server.kill();
