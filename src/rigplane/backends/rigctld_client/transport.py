@@ -81,6 +81,12 @@ class RigctldTransport:
         self._connection_retired = True
         self._fresh_read_provenance = fresh_read_provenance
         self.last_valid_frame_monotonic: float | None = None
+        # MOR-5718: reply lines read from rigctld over this transport's
+        # lifetime. Never reset: a reopened socket has answered nothing, and
+        # the radio is not ready again until this grows past the count a
+        # poll the link did not answer recorded
+        # (``RigctldClientRadio.radio_ready``).
+        self.replies_read = 0
 
     def bind_provider_generation(
         self, *, advance: Callable[[], int] | None = None
@@ -461,6 +467,7 @@ class RigctldTransport:
                 f"External rigctld at {self.host}:{self.port} closed the "
                 f"connection while handling {command!r}."
             )
+        self.replies_read += 1
         try:
             return raw.decode("ascii").rstrip("\r\n")
         except UnicodeDecodeError as exc:

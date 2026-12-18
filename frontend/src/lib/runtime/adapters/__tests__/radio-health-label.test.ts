@@ -95,6 +95,26 @@ describe('deriveRadioHealthLabel — default branches', () => {
   });
 });
 
+describe('deriveRadioHealthLabel — the server names the failure', () => {
+  it('reads the named failure while the link is up and nothing has answered (MOR-5718)', () => {
+    // The health `classify_radio_health` serves after the poller reopened
+    // the socket of a rigctld that closes it on every query — the verdict
+    // pinned by tests/test_startup_state_gate.py:
+    // `test_rigctld_reopened_socket_is_not_a_ready_radio`.
+    const sentence =
+      "No connection to rigctld at 127.0.0.1:4533: External rigctld at 127.0.0.1:4533 closed the connection while handling 'f'.";
+    const health = {
+      likelyCause: 'radio_not_responding',
+      readiness: 'delayed',
+      radioLink: 'connected',
+      lastError: sentence,
+    } as const;
+    expect(deriveRadioHealthLabel({
+      health, rigConnected: true, radioReady: false, radioState: 'degraded',
+    })).toBe(sentence);
+  });
+});
+
 describe('deriveRadioHealthLabel — locale', () => {
   it('follows the active locale', () => {
     setLocale('ja-JP');

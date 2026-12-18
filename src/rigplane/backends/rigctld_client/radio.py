@@ -223,6 +223,17 @@ class RigctldClientObservationPoller:
         self._radio.last_error = (
             f"No connection to rigctld at {transport.host}:{transport.port}: {exc}"
         )
+        # MOR-5718: a poll the link did not answer also takes the radio out
+        # of readiness until a reply is read after it (``radio_ready``).
+        # The reconnect below reopens the socket at once, so ``connected``
+        # is true again while nothing has answered: a rigctld that accepts
+        # the connection and closes it on the first query was ``ready``
+        # between two failures. A refused or malformed reply is an answer
+        # and leaves readiness standing.
+        if isinstance(
+            exc, (RadioConnectionError, RadioTimeoutError, asyncio.TimeoutError)
+        ):
+            self._radio._unanswered_poll_replies = transport.replies_read
 
     async def _reconnect_transport(self) -> None:
         """Reopen the transport a failed poll cycle left closed (MOR-2757).
@@ -859,6 +870,10 @@ class RigctldClientRadio:
         # any failed lane; cleared by a medium lane that reads frequency and
         # mode again.
         self.last_error: str | None = None
+        # MOR-5718: ``RigctldTransport.replies_read`` when the latest poll
+        # the link did not answer failed — ``None`` until one does. The
+        # radio is not ready until a reply is read after that count.
+        self._unanswered_poll_replies: int | None = None
         self._physical_write_result_callback: (
             Callable[[PhysicalWriteReadbackResult], None] | None
         ) = None
@@ -931,7 +946,18 @@ class RigctldClientRadio:
 
     @property
     def radio_ready(self) -> bool:
-        return self.connected
+        """The link is open and, since the poll it did not answer, rigctld replied.
+
+        MOR-5718: ``connected`` only says the TCP socket is open. A poll the
+        link does not answer closes it and the poller reopens it at once,
+        so an open socket alone called the radio ``ready`` while nothing
+        had answered — the page showed connected with empty readouts
+        behind a rigctld closing the connection on every query.
+        """
+        if not self.connected:
+            return False
+        unanswered_at = self._unanswered_poll_replies
+        return unanswered_at is None or self._transport.replies_read > unanswered_at
 
     @property
     def radio_state(self) -> RadioState:

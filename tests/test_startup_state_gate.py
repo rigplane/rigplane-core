@@ -2533,6 +2533,91 @@ async def test_rigctld_dropping_server_is_named_until_the_poll_answers_again() -
 
 
 @pytest.mark.asyncio
+async def test_rigctld_reopened_socket_is_not_a_ready_radio() -> None:
+    """MOR-5718: the page is not served ``ready`` on a socket nothing answered.
+
+    The production path: the real ``WebServer`` and its poller on a fake
+    rigctld that answers, then closes the connection on every query. Each
+    failing cycle reopens the socket, and ``connected`` is true again while
+    no query has succeeded on it: the page was served ``ready`` with the
+    failure named only in ``lastError`` — connected, empty readouts. What
+    the page is served stays not ready until a query answers again.
+
+    A refused reply is an answer: a cycle that reads frequency and mode
+    and is then refused (``v`` answers a nonzero ``RPRT``) fails as a
+    cycle, but rigctld answered on this connection, so readiness stands.
+    """
+    fake = _TcpRigctldServer()
+    await fake.start()
+    radio = _real_rigctld_radio(fake)
+    await radio.connect()
+    server = WebServer(radio, _gated_config())
+    prefix = f"No connection to rigctld at {fake.host}:{fake.port}: "
+    try:
+        await asyncio.wait_for(server.start(), timeout=60.0)
+        port = int(server._server.sockets[0].getsockname()[1])  # noqa: SLF001
+        await await_until(
+            lambda: server._build_radio_health()["readiness"] == "ready",
+            timeout=30.0,
+            description="the first answered cycle to make the radio ready",
+        )
+        answered_connections = fake.connections
+
+        fake.drop = True
+        await await_until(
+            lambda: fake.connections >= answered_connections + 2,
+            timeout=30.0,
+            description="two failing cycles to reopen the socket",
+        )
+        await await_until(
+            lambda: radio.connected,
+            timeout=30.0,
+            description="the poller to reopen the socket",
+        )
+        # The socket the last failing cycle reopened is open, and nothing
+        # has answered on it.
+        assert radio.radio_ready is False
+        assert server._radio_ready() is False
+        health = server._build_radio_health()
+        assert health["radioLink"] == "connected"
+        assert health["readiness"] != "ready"
+        assert health["likelyCause"] == "radio_not_responding"
+        assert health["lastError"].startswith(prefix)
+        # The same verdict where the browser reads it.
+        status, state = await _http_get_json(port, "/api/v1/state")
+        assert status == 200
+        assert state["connection"]["radioReady"] is False
+        assert state["radioHealth"]["readiness"] != "ready"
+        assert state["radioHealth"]["lastError"].startswith(prefix)
+
+        fake.drop = False
+        # An answered medium cycle clears the sentence; readiness returned
+        # with its first reply.
+        await await_until(
+            lambda: radio.last_error is None,
+            timeout=30.0,
+            description="an answered medium cycle to clear the sentence",
+        )
+        assert radio.radio_ready is True
+        assert server._build_radio_health()["readiness"] == "ready"
+
+        fake.refuse = "v"
+        await await_until(
+            lambda: radio.last_error is not None,
+            timeout=30.0,
+            description="a cycle that fails on the refused v",
+        )
+        assert fake.refused_requests >= 1
+        assert radio.radio_ready is True
+        assert server._build_radio_health()["readiness"] == "ready"
+    finally:
+        with suppress(Exception):
+            await server.stop()
+        await radio.disconnect()
+        await fake.stop()
+
+
+@pytest.mark.asyncio
 async def test_rigctld_operator_disconnect_is_not_undone_by_the_poller() -> None:
     """MOR-2757 review: an intentional disconnect stays disconnected.
 
