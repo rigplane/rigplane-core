@@ -552,13 +552,15 @@ export class SpectrumRenderer {
       });
       this.lastSampleAtMs = sampleAtMs;
     }
+    // The tracker snapped to a new range: the average and the held peak restart from this sweep, as the waterfall's smoothing does.
+    const reseed = fresh && options.adaptiveLevels === true && this.levels?.snapped === true;
     for (let i = 0; i < n; i++) {
       if (fresh) {
-        const sample = amplitudeMax === 80 ? data[offset + i] : Math.round(Math.min(data[offset + i], amplitudeMax) * 80 / amplitudeMax);
+        const sample = Math.round(Math.min(data[offset + i], amplitudeMax) * 80 / amplitudeMax);
         const previous = this.averaged[i];
-        this.averaged[i] = this.avgEnabled && this.hasPrevious ? previous + alpha * (sample - previous) : sample;
+        this.averaged[i] = this.avgEnabled && this.hasPrevious && !reseed ? previous + alpha * (sample - previous) : sample;
         this.previous[i] = sample;
-        if (this.peakHoldEnabled && (this.peakDirty || replaceSpectrumPeak(sample, this.peakValues[i], now - this.peakTimestamps[i]))) {
+        if (this.peakHoldEnabled && (this.peakDirty || reseed || replaceSpectrumPeak(sample, this.peakValues[i], now - this.peakTimestamps[i]))) {
           this.peakValues[i] = sample; this.peakTimestamps[i] = now;
         }
       } else {

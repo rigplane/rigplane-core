@@ -448,6 +448,34 @@ describe('adaptive 2D spectrum range', () => {
     expect(traceY(raw.log, 50)[24]).toBe(0);
   });
 
+  it('restarts the average from the current sweep when the adaptive range snaps down', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    const before = new Uint8Array(50).fill(60).fill(75, 23, 26);
+    const after = new Uint8Array(50).fill(10).fill(40, 23, 26);
+    const options = opts({ adaptiveLevels: true });
+    renderer.render(createMockCtx().ctx, before, 50, 100, options, 1, 0);
+    const { ctx, log } = createMockCtx();
+    renderer.render(ctx, after, 50, 100, options, 2, 100);
+    const y = traceY(log, 50);
+    // The background is near the bottom at once, not blended with the old level, and the carrier stays above it.
+    expect(y[0]).toBeGreaterThanOrEqual(100 * (1 - ADAPTIVE_LEVELS.traceFloorHeight) - 1);
+    expect(y[24]).toBeLessThan(y[0] - 20);
+  });
+
+  it('clamps samples above the declared scale before they enter the average', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    const loud = new Uint8Array(50).fill(20).fill(160, 24, 25);
+    const quiet = new Uint8Array(50).fill(20);
+    const options = opts({ adaptiveLevels: false, sampleAmplitudeMax: 80 });
+    renderer.render(createMockCtx().ctx, loud, 50, 100, options, 1, 0);
+    const { ctx, log } = createMockCtx();
+    renderer.render(ctx, quiet, 50, 100, options, 2, 100);
+    // An unclamped 160 would still average to about 129 after 100 ms and keep the bin at full height.
+    expect(traceY(log, 50)[24]).toBeGreaterThan(0);
+  });
+
   it('returns exactly to the fixed transfer with AUTO off and keeps AVG off raw', () => {
     const renderer = new SpectrumRenderer();
     renderer.setAvgEnabled(false);
@@ -501,7 +529,7 @@ it.each(captures.captures)('reduces displayed noise jitter on $name at REF $refD
     const steps = Uint8Array.from(raw, value => Math.round(value * 80 / sampleAmplitudeMax));
     const oldAverage = steps.map((value, bin) => previousRaw ? Math.round((4 * value + previousRaw[bin]) / 5) : value);
     renderSpectrum(legacy.ctx, oldAverage, width, 100, opts());
-    renderer.render(adaptive.ctx, raw, width, 100, opts({ adaptiveLevels: true, sampleAmplitudeMax }), i, i * 100);
+    renderer.render(adaptive.ctx, raw, width, 100, opts({ adaptiveLevels: true, sampleAmplitudeMax }), i, Math.round(frames[i].t * 1000));
     const beforeY = traceY(legacy.log, width), afterY = traceY(adaptive.log, width);
     if (i > 0) {
       for (const bin of noiseColumns) {
