@@ -24,6 +24,7 @@
   import RxAudioPanel from '../panels/RxAudioPanel.svelte';
   import TxPanel from '../panels/TxPanel.svelte';
   import TxMicProcessingControl from '../controls/TxMicProcessingControl.svelte';
+  import TxInputDeviceControl from '../controls/TxInputDeviceControl.svelte';
   import DspPanel from '../panels/DspPanel.svelte';
   import AgcPanel from '../panels/AgcPanel.svelte';
   import RfFrontEnd from '../panels/RfFrontEnd.svelte';
@@ -1067,6 +1068,8 @@
                is positioned from the panel's viewport box and opens below this
                bottom-anchored sheet; the phone gets the switch here instead. -->
           <TxMicProcessingControl />
+          <!-- MOR-5701: the TX input device picker, here for the same reason. -->
+          <TxInputDeviceControl />
   </BottomSheet>
     {/snippet}
   </SemanticRadioSurfaces>

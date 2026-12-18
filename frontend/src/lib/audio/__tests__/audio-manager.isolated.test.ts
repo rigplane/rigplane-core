@@ -1030,6 +1030,7 @@ describe('AudioManager TX failure notifications (MOR-1783)', () => {
     [txFailure('unsupported', 'capture-unsupported', 'microphone capture not supported'), 'txAudioCaptureUnsupported'],
     [txFailure('insecure-context', 'insecure-context', 'insecure context'), 'txAudioInsecureContext'],
     [txFailure('device-missing', 'NotFoundError', 'no microphone found'), 'txAudioMicMissing'],
+    [txFailure('device-substituted', 'OverconstrainedError', 'the browser opened another microphone than the TX input device chosen'), 'txAudioInputDeviceSubstituted'],
     [txFailure('capture', 'NotReadableError', 'capture failed (NotReadableError)'), 'txAudioStartFailed'],
     [txFailure('capture', 'OverconstrainedError', 'capture failed (OverconstrainedError)'), 'txAudioStartFailed'],
     [txFailure('capture', 'AbortError', 'capture failed (AbortError)'), 'txAudioStartFailed'],
