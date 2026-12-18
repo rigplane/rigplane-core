@@ -173,8 +173,8 @@ for (const portrait of [false, true]) {
   test(portrait ? 'portrait REF writes the radio while the waterfall adapts'
     : 'AUTO, REF and AVG move the painted trace from real scope sweeps',
   async ({ page }, info) => {
-    // Each trace read waits for real sweeps from the simulator; a loaded runner needs more than the 60 s default.
-    test.setTimeout(150_000);
+    // Each trace read waits for real sweeps from the simulator and the import waits for fresh rows; a loaded runner needs far more than the 60 s default.
+    test.setTimeout(240_000);
     const server = await startJourneyServer(PORT, 14_250_000,
       ['--model', 'IC-7610', '--evidence', info.outputPath('radio.jsonl')],
       'frontend/tests/e2e/journey/waterfall-auto-floor-server.py');
@@ -328,8 +328,22 @@ for (const portrait of [false, true]) {
       await expect(more).toHaveCount(0);
       await expect(auto).toHaveCount(0);
       // The user switched AUTO off before the toggle disappeared: that choice holds, the new rows stay on the fixed mapping.
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
+      // The import rebuilds the waterfall; on a loaded runner its first rows arrive late, so wait for them explicitly.
+      await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB, { timeout: 30_000 });
       expect(writes()).toEqual([0, 5]);
+      // Restoring the scope controls with a second import rebuilds the panel: the AUTO choice must survive it.
+      await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
+      const settings2 = page.getByRole('dialog', { name: 'Settings', exact: true });
+      const workspace2 = settings2.getByRole('button', { name: 'WORKSPACE', exact: true });
+      if (await workspace2.getAttribute('aria-expanded') === 'false') await workspace2.click({ timeout: 10_000 });
+      const input2 = settings2.getByTestId('workspace-import-textarea');
+      await input2.fill(JSON.stringify(DEFAULT_WORKSPACE));
+      await settings2.getByTestId('workspace-import-button').click({ timeout: 10_000 });
+      await expect(input2).toHaveValue('');
+      await page.keyboard.press('Escape');
+      await expect(settings2).toHaveCount(0);
+      await more.click({ timeout: 10_000 });
+      await expect(auto).toHaveAttribute('aria-pressed', 'false');
     } finally {
       await server.kill();
     }
