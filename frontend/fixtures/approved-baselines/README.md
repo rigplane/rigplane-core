@@ -2,7 +2,22 @@
 
 Tracked, reviewed screenshots compared by `npm run test:e2e:visual` (`playwright.visual.config.ts`, whose `testDir` runs every `*.spec.ts` under `tests/e2e/visual/`): `visual-baselines.spec.ts` for a representative slice of the MOR-1070/1085 fixture matrix, `gallery-baselines.spec.ts` (MOR-2219) for the `gallery-*` rows below, which preserve individual instrument looks rendered on the `?demo=control-buttons` page, and `spectrum-baselines.spec.ts` for the `spectrum-panel--managed-frame` row. Distinct from `frontend/fixtures-baselines/` (gitignored capture OUTPUT from `capture.mjs`/`capture-ptt.mjs`) — this directory is the APPROVED, committed comparison target.
 
-## Linux re-pin provenance — 2026-12-17 MOR-5859 adaptive waterfall levels (current)
+## Linux re-pin provenance — 2026-12-18 MOR-5868 adaptive 2D spectrum trace (current)
+
+Intentional re-pin of the spectrum witness for MOR-5868: the 2D trace uses the
+same black and white points as the waterfall while AUTO levels are on, so the
+`spectrum-panel--managed-frame` capture shows a flat noise floor with the
+carriers rising from it and no numeric dB scale.
+
+`spectrum-panel--managed-frame.png` and `manifest.json` come from the Linux
+regeneration run 50227574676 (`visual.yml` with `regenerate=true`) on branch
+`codex/MOR-5868-spectrum-trace` at
+`3c6db52d16bc16a590870a03f9609d69555d911a`. That run re-pins every capture
+(`--update-snapshots=all`); only this PNG and the manifest were copied, and the
+other captures' same-tree antialiasing noise was left out. No other approved
+PNG was regenerated.
+
+## Linux re-pin provenance — 2026-12-17 MOR-5859 adaptive waterfall levels (superseded)
 
 Intentional re-pin of the spectrum witness for MOR-5859 (core#5351): the AUTO
 waterfall floor is now a black point above the noise floor and spread, so the

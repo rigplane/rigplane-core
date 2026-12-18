@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -21,6 +22,8 @@ from rigplane.backends.rigctld_client.radio import (
     _level_255_to_float,
     _preamp_level_to_db,
 )
+from rigplane.core.capabilities import CAP_FILTER_WIDTH_READBACK
+from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.exceptions import CommandError
 from rigplane.exceptions import ConnectionError as RadioConnectionError
 from rigplane.exceptions import TimeoutError as RadioTimeoutError
@@ -1375,6 +1378,7 @@ async def test_radio_core_frequency_mode_ptt_and_vfo() -> None:
                 "attenuator",
                 "nb",
                 "nr",
+                "filter_width_readback",
             }
             assert radio.supports_command("set_freq")
             assert radio.supports_command("get_vfo_slot")
@@ -1423,6 +1427,95 @@ async def test_radio_core_frequency_mode_ptt_and_vfo() -> None:
         "V VFOB",
         "v",
     ]
+
+
+async def test_capabilities_report_the_filter_width_an_answering_daemon_reads() -> None:
+    """MOR-5718: the capability list is the provider's own claim, not a list.
+
+    The ``m`` read answers the mode AND the passband width, and the
+    provider's acquisition contract declares that width reading. So the
+    read-side tag the profile loader derives for every profile-backed radio
+    from "``get_filter_width`` is declared" (``filter_width_readback``,
+    MOR-5172) is reported here for the same reason: the tag exists exactly
+    when the reading can arrive. It used to be a hand-listed set without it,
+    so every read-side width surface stayed closed for an external rigctld
+    although the width was in the state.
+
+    Nothing is advertised that this backend does not back: the width WRITE
+    (``filter_width``) has no command here, and the TX-state readback stays
+    unadvertised on purpose -- whether ``t`` is answerable is a runtime fact
+    (MOR-4456), so the TX surface keeps rendering TX as unconfirmed.
+    """
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            # The daemon answers the frequency, the mode and the width.
+            assert await radio.get_freq() == 14_074_000
+            assert await radio.get_mode() == ("USB", 2400)
+
+            assert "filter_width_readback" in radio.capabilities
+            assert "filter_width" not in radio.capabilities
+            assert "tx_readback" not in radio.capabilities
+        finally:
+            await radio.disconnect()
+
+
+def test_read_side_tags_follow_the_declared_read() -> None:
+    """The tag is derived from the acquisition contract, so the two cannot
+    drift apart: retire the width reading from the contract and the tag is
+    gone; declare it again and the tag is back."""
+    from rigplane.backends.rigctld_client.radio import _declared_read_side_tags
+
+    contract = RigctldClientRadio(
+        host="127.0.0.1", port=4532
+    ).provider_acquisition_profile()
+    width = FieldPath.active("main", "freq_mode", "filter_width")
+
+    assert _declared_read_side_tags(contract) == frozenset({CAP_FILTER_WIDTH_READBACK})
+
+    without_width = replace(
+        contract,
+        capabilities=tuple(
+            capability
+            for capability in contract.capabilities
+            if capability.path != width
+        ),
+    )
+    assert _declared_read_side_tags(without_width) == frozenset()
+
+
+@pytest.mark.parametrize("model", ["FT-991A", "IC-7610"])
+async def test_ab_selection_reaches_a_vfo_daemon_whatever_model_is_configured(
+    model: str,
+) -> None:
+    """MOR-5718: ``set_vfo_slot`` follows the daemon's VFO support, not the
+    configured model. Both models resolve to a RigPlane profile, and the
+    server publishes their state as one unslotted readout; the daemon
+    answered its VFO, so the switch is admitted and sent as ``V``."""
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, model=model)
+        await radio.connect()
+        try:
+            assert "vfo" in radio.capabilities
+            assert radio.supports_command("set_vfo_slot")
+            await radio.set_vfo_slot("B")
+            assert await radio.get_vfo_slot() == "B"
+        finally:
+            await radio.disconnect()
+    assert "V VFOB" in server.commands_seen
+
+    # A daemon that refuses the VFO probe (the ``v`` query) publishes no tag
+    # and admits no switch, for the same configured model.
+    refusing = FakeRigctldBehavior(unsupported_commands={"v"})
+    async with FakeRigctldServer(behavior=refusing) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, model=model)
+        await radio.connect()
+        try:
+            assert "vfo" not in radio.capabilities
+            assert not radio.supports_command("set_vfo_slot")
+        finally:
+            await radio.disconnect()
 
 
 async def test_failed_core_setters_leave_radio_state_unchanged() -> None:

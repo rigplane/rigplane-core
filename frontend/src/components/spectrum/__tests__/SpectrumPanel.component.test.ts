@@ -550,12 +550,14 @@ const passbandHarness = vi.hoisted(() => ({
   getFilterWidthFromRightEdgePx: vi.fn<typeof import('../passband-geometry')['getFilterWidthFromRightEdgePx']>(() => 2_700),
 }));
 
+// The fake takes its signature from the production method, so a changed argument list fails to compile here.
+type SpectrumRenderArgs = Parameters<import('$lib/renderers/spectrum-renderer').SpectrumRenderer['render']>;
 const spectrumRendererHarness = vi.hoisted(() => ({
-  lastOptions: null as any,
+  lastOptions: null as unknown as SpectrumRenderArgs[4],
   constructed: 0,
   resolveColorRolesCalls: 0,
-  render: vi.fn((_ctx: unknown, _data: Uint8Array, _width: number, _height: number, options: any) => {
-    spectrumRendererHarness.lastOptions = options;
+  render: vi.fn((...args: SpectrumRenderArgs) => {
+    spectrumRendererHarness.lastOptions = args[4];
   }),
   setAvgEnabled: vi.fn(),
   setPeakHoldEnabled: vi.fn(),
@@ -838,6 +840,7 @@ type EmitOverrides = {
   outOfRange?: boolean;
   pixels?: Uint8Array | null;
   sequence?: number;
+  sentAtMs?: number;
   coverageStartHz?: number;
   coverageEndHz?: number;
 };
@@ -847,7 +850,7 @@ function encodeScopeWire(overrides: EmitOverrides): Uint8Array<ArrayBuffer> {
   const iq = (runtimeHarness.state.currentCaps as { scopeSource?: string })?.scopeSource === 'sdr';
   return new Uint8Array(scopeWire({ source: iq ? 'iq_fft' : 'radio', receiver: iq ? null : overrides.receiver ?? 0,
     sourceId: iq ? 'iq_fft' : 'radio', viewStartHz: overrides.startFreq ?? 14_000_000,
-    viewEndHz: overrides.endFreq ?? 14_100_000, seq: overrides.sequence ?? 1,
+    viewEndHz: overrides.endFreq ?? 14_100_000, seq: overrides.sequence ?? 1, sentAtMs: overrides.sentAtMs,
     coverageStartHz: overrides.coverageStartHz, coverageEndHz: overrides.coverageEndHz,
     outOfRange: overrides.outOfRange ?? false, pixels }));
 }
@@ -975,7 +978,7 @@ beforeEach(() => {
   resetSharedTuningAccumulatorForTests();
   passbandHarness.rawWidth = 2_700;
   passbandHarness.getFilterWidthFromRightEdgePx.mockImplementation(() => passbandHarness.rawWidth);
-  spectrumRendererHarness.lastOptions = null;
+  spectrumRendererHarness.lastOptions = null as unknown as SpectrumRenderArgs[4];
   vi.clearAllMocks();
 });
 
@@ -1225,22 +1228,27 @@ describe('SpectrumPanel component', () => {
       disconnect() {}
     } as typeof ResizeObserver;
     const original = spectrumRendererHarness.render.getMockImplementation()!;
-    spectrumRendererHarness.render.mockImplementation((_ctx, pixels, width, height, options) => {
+    spectrumRendererHarness.render.mockImplementation((_ctx, pixels, width, height, options, sweep, sentAtMs) => {
       spectrumRendererHarness.lastOptions = options;
       recordCanvasLayers(painted as unknown as CanvasRenderingContext2D);
-    actual.render(painted as unknown as CanvasRenderingContext2D, pixels, width, height, options);
+      actual.render(painted as unknown as CanvasRenderingContext2D, pixels, width, height, options, sweep, sentAtMs);
     });
     try {
-      mountPanel();
-      emitFrame({ pixels: new Uint8Array([80, 80]), sequence: 1 });
+      mountPanel({ autoFloor: false });
+      emitFrame({ pixels: new Uint8Array([80, 80]), sequence: 1, sentAtMs: 1_000 });
       await flushWaterfallPaint();
       expect(painted.lineTo.mock.calls.some(([x, y]) => x > 5 && x < 190 && y === 0)).toBe(true);
       painted.lineTo.mockClear(); painted.moveTo.mockClear();
-      emitFrame({ pixels: new Uint8Array([0, 0, 0, 0]), sequence: 2 });
+      emitFrame({ pixels: new Uint8Array([0, 0]), sequence: 2, sentAtMs: 1_100 });
+      await flushWaterfallPaint();
+      const fallingStepY = 100 * (1 - Math.sqrt(Math.exp(-100 / 400)));
+      expect(painted.lineTo.mock.calls.some(([x, y]) => x > 5 && x < 190 && Math.abs(y - fallingStepY) < 1e-5)).toBe(true);
+      painted.lineTo.mockClear(); painted.moveTo.mockClear();
+      emitFrame({ pixels: new Uint8Array([0, 0, 0, 0]), sequence: 3, sentAtMs: 1_200 });
       await flushWaterfallPaint();
       const last = spectrumRendererHarness.render.mock.calls.at(-1)!;
       recordCanvasLayers(fresh as unknown as CanvasRenderingContext2D);
-    expected.render(fresh as unknown as CanvasRenderingContext2D, last[1], last[2], last[3], last[4]);
+      expected.render(fresh as unknown as CanvasRenderingContext2D, last[1], last[2], last[3], last[4]);
       expect(painted.lineTo.mock.calls).toEqual(fresh.lineTo.mock.calls);
       expect(painted.moveTo.mock.calls).toEqual(fresh.moveTo.mock.calls);
     } finally {
@@ -1265,7 +1273,7 @@ describe('SpectrumPanel component', () => {
     expect(push.mock.calls.at(-1)![0]).toBe(pixels);
     expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0, sampleAmplitudeMax: 160 });
     update.mockRestore();
-    expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleOffset: 2, sampleAmplitudeMax: 160 });
+    expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleOffset: 2, sampleAmplitudeMax: 160, adaptiveLevels: false });
   });
 
   it('retains default audio follow intent after granted RF geometry and a QSY', () => {
@@ -2485,9 +2493,13 @@ describe('SpectrumPanel component', () => {
     expect(target.querySelector('.waterfall-content')).not.toBeNull();
   });
 
-  it('renders dB scale ticks', () => {
+  it('hides numeric dB labels with AUTO on and restores the fixed ticks with AUTO off', () => {
     const target = mountPanel();
-    const ticks = target.querySelectorAll('.db-scale .tick');
+    // The tick elements stay in the layout and are only hidden.
+    expect(target.querySelectorAll('.db-scale .tick:not(.hidden)')).toHaveLength(0);
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!.click();
+    flushSync();
+    const ticks = target.querySelectorAll('.db-scale .tick:not(.hidden)');
     expect(ticks.length).toBe(4);
     const labels = Array.from(ticks).map((t) => t.textContent?.trim());
     expect(labels).toEqual(['0', '-20', '-40', '-60']);
@@ -7077,6 +7089,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         emitFrame({ sequence: 1 });
         await flushWaterfallPaint();
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0 });
+        expect(spectrumRendererHarness.lastOptions).toMatchObject({ adaptiveLevels: true, refLevel: 0 });
         const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]');
         expect(auto).not.toBeNull();
         expect(auto!.getAttribute('aria-pressed')).toBe('true');
@@ -7086,6 +7099,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         await flushWaterfallPaint();
         expect(auto!.getAttribute('aria-pressed')).toBe('false');
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0 });
+        expect(spectrumRendererHarness.lastOptions).toMatchObject({ adaptiveLevels: false, refLevel: 0 });
       } finally {
         update.mockRestore();
       }
@@ -7132,6 +7146,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         emitFrame({ sequence: 2 });
         await flushWaterfallPaint();
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 5 });
+        expect(spectrumRendererHarness.lastOptions).toMatchObject({ adaptiveLevels: true, refLevel: 5 });
         // BRT keeps shifting the waterfall on top of the REF offset.
         const brtGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
           .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'BRT')!;
@@ -7147,6 +7162,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         emitFrame({ sequence: 4 });
         await flushWaterfallPaint();
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: -5 });
+        expect(spectrumRendererHarness.lastOptions).toMatchObject({ adaptiveLevels: false, refLevel: -5 });
       } finally {
         update.mockRestore();
       }

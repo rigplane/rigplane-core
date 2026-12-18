@@ -259,6 +259,7 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    provider_state_vfo_scheme,
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
     StateStoreCapable,
@@ -1005,6 +1006,71 @@ def _serialize_max_power(profile: "RadioProfile", radio: object) -> dict[str, ob
     if unit in ("raw_255", "watts"):
         payload["powerUnit"] = unit
     return payload
+
+
+def _provider_owned_capability_facts(
+    radio: object, caps: Collection[str]
+) -> dict[str, object]:
+    """The contract-required facts a provider-owned backend states itself.
+
+    MOR-5718. ``WebServer._get_profile_unless_provider_owned`` answered
+    ``None``, so every ``_serialize_*`` above is off the table: there is no
+    profile to serialize. What is served is still the published capabilities
+    contract, and the client enforces it on every document -- it rejected the
+    profile-less body outright (no ``vfoScheme``, no catalogs), and a client
+    that rejects the capabilities commits no radio state at all. An external
+    rigctld therefore showed no radio surface while ``/api/v1/state`` did
+    carry its frequency and mode.
+
+    Nothing here is fabricated from another radio's profile. The provider
+    states the VFO shape of the state it reports
+    (``ProviderOwnedStateCapable.provider_vfo_scheme``), and the catalogs are
+    EMPTY because the provider declares none: "no band table" and "no mode
+    list", never an invented one. A reading the state carries (the mode the
+    daemon answered) is shown regardless of the catalog; a catalog only says
+    what can be chosen.
+    """
+    return {
+        **_provider_owned_topology(radio, caps),
+        "freqRanges": [],
+        "modes": [],
+        "modeFamilies": {},
+        "filters": [],
+        "txBands": None,
+    }
+
+
+def _provider_owned_topology(radio: object, caps: Collection[str]) -> dict[str, object]:
+    """The receiver/VFO shape of the state a provider-owned backend reports.
+
+    MOR-5718. Whoever owns the STATE owns its SHAPE. A provider-owned backend
+    serves the readings it took itself whatever model the operator configured,
+    so ``receivers`` and ``vfoScheme`` describe THAT state and nothing else:
+    the receiver count follows the provider's own ``dual_rx`` admission and
+    the scheme is ``ProviderOwnedStateCapable.provider_vfo_scheme``. The two
+    are paired the way the client's contract pairs them (``single`` and ``ab``
+    take one receiver, the other schemes two).
+
+    This also holds when the configured model resolves to a RigPlane profile
+    (``--model FT-991A`` on an external rigctld). The profile then lends its
+    catalogs to the document, but its topology describes the state a RigPlane
+    backend would have read through the radio's own protocol -- per-slot A/B
+    leaves an external daemon never supplies -- and the client would look for
+    those leaves and blank the readings that ARE there. The same rule retires
+    the profile's ``vfoReadback``: it names the slot identity of a slotted
+    state, which this state does not have.
+    """
+    # A radio that states no scheme is not asked for one
+    # (:func:`provider_state_vfo_scheme`): nothing overrides the profile's
+    # topology, and a profile-less document carries no shape keys at all
+    # rather than an invented one.
+    scheme = provider_state_vfo_scheme(radio)
+    if scheme is None:
+        return {}
+    return {
+        "receivers": 2 if "dual_rx" in caps else 1,
+        "vfoScheme": scheme,
+    }
 
 
 def _startup_busy_session_payload(
@@ -4749,6 +4815,14 @@ class WebServer:
                     **_serialize_max_power(profile, self._radio),
                 }
             )
+            # MOR-5718: the sibling of the ``/api/v1/capabilities`` rule. A
+            # configured model that resolved to this profile lends its
+            # catalogs here too, never the shape of a provider-owned state.
+            topology = _provider_owned_topology(self._radio, caps)
+            if topology:
+                capabilities["maxReceivers"] = topology["receivers"]
+                capabilities["vfoScheme"] = topology["vfoScheme"]
+                capabilities.pop("vfoReadback", None)
         body = json.dumps(
             {
                 # Backward-compatible legacy fields
@@ -5504,9 +5578,11 @@ class WebServer:
             _raw_model if isinstance(_raw_model, str) else self._config.radio_model
         )
         # A provider-owned backend (external rigctld, MOR-2901) resolves to
-        # no profile: the payload keeps only what the backend itself
-        # reports, and every profile-derived key is absent — never
-        # fabricated and never borrowed from another rig's profile.
+        # no profile: the payload keeps what the backend itself reports, and
+        # every profile-derived key is absent — never fabricated and never
+        # borrowed from another rig's profile. The keys the published
+        # contract requires of every document are not profile-derived: the
+        # provider states them itself (MOR-5718).
         profile = self._get_profile_unless_provider_owned()
 
         payload: dict[str, Any] = {
@@ -5666,6 +5742,15 @@ class WebServer:
                 payload["controls"] = profile.controls
             payload["txBands"] = _serialize_tx_bands(profile)
             payload.update(_serialize_max_power(profile, self._radio))
+        else:
+            payload.update(_provider_owned_capability_facts(self._radio, caps))
+        topology = _provider_owned_topology(self._radio, caps)
+        if profile is not None and topology:
+            # MOR-5718: the model resolved to a profile, so its catalogs are
+            # served above -- but the provider owns the state, and the shape
+            # of the state is not a catalog. Its topology wins.
+            payload.update(topology)
+            payload.pop("vfoReadback", None)
         available = webrtc_available()
         payload["webrtc"] = WebRtcTransportStatus(
             available=available,
@@ -6353,6 +6438,16 @@ class WebServer:
                 if not peer or not ipaddress.ip_address(peer[0]).is_loopback:
                     raise ControllerError("controller_local_required")
             if method == "GET":
+                # MOR-5837: a read that presents a key answers for that key. The
+                # generation the status reports is no proof of it (the counter
+                # starts over after a restart), so a page asking whether the grant
+                # it stored is still held gets the refusal for an unknown or ended
+                # key here, before it sends that key on an upgrade. The check is
+                # the liveness check every channel runs; it changes nothing. A
+                # keyless read still reports the mode to a page holding no key.
+                key = (headers or {}).get("x-rigplane-controller")
+                if key is not None:
+                    self._controller.credential(key)
                 result = self._controller.status(momentary_only=momentary_only)
                 status = 200
             elif method == "DELETE":

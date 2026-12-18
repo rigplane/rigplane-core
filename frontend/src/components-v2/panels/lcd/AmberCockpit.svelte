@@ -443,6 +443,13 @@
     const glyphs = longestMode + 1 + filterDigits;
     return `calc(${glyphs}ch + ${glyphs}px)`;
   });
+  // MOR-5718: the mode is a READING, not a member of the mode catalog. A
+  // provider that declares no catalog (an external rigctld publishes
+  // `modes: []`) still reports the mode the radio is on, so the box is
+  // drawn whenever the capabilities are known and a mode is read — without
+  // a reservation, because there is no catalog to reserve from. Until the
+  // capabilities are known nothing is drawn (MOR-2673, above).
+  let modeCatalogKnown = $derived(caps !== null);
 
   // Active state per column: A active when main is the active receiver
   let vfoAActive = $derived(radioState?.active !== 'SUB');
@@ -500,8 +507,10 @@
                (App.svelte resolves the presentation without waiting for
                runtime.bootstrap), so the box is not drawn at all until the
                mode catalog is known — it appears once, with its reservation,
-               and then never changes width when a reading arrives. -->
-          {#if modeBoxMinWidth}
+               and then never changes width when a reading arrives.
+               MOR-5718: with no catalog to reserve from, it is drawn once
+               the capabilities are known and a mode is read. -->
+          {#if modeBoxMinWidth || (modeCatalogKnown && mainMode)}
             <span class="vfo-mode-box" style:min-width={modeBoxMinWidth}>{mainMode}{mainFilter ? ` ${mainFilter}` : ''}</span>
           {/if}
           {#if mainBand}
@@ -551,7 +560,7 @@
             <AmberFrequency freqHz={subVfoFreqHz} size="large" />
           </div>
           <div class="vfo-badges">
-            {#if subVfoMode && modeBoxMinWidth}
+            {#if subVfoMode && modeCatalogKnown}
               <span class="vfo-mode-box" style:min-width={modeBoxMinWidth}>{subVfoMode}{subVfoFilter ? ` ${subVfoFilter}` : ''}</span>
             {/if}
             {#if subVfoBand}
