@@ -1432,6 +1432,10 @@ async def test_cold_web_audio_start_recovers_from_the_original_late_read(
         assert not flight.future.done()
         assert driver._last_good_tree is None
         assert not backend.rx_streams
+        bus = radio.audio_bus
+        assert bus.subscriber_count == 0
+        assert not bus.rx_active
+        assert radio.audio_session.rx_demand == 0
         failure = (await audio_receive_status())["failure"]
         assert failure["code"] == "core_rx_start_failed"
         assert failure["reason"] == "usb_topology_unavailable"
@@ -1446,6 +1450,11 @@ async def test_cold_web_audio_start_recovers_from_the_original_late_read(
         assert driver._last_good_tree[3] is original
         await _ws_send_text(writer, start)
         assert await receive_start_outcome() == "audio_format"
+        await await_until(
+            lambda: bus.rx_active and bus.subscriber_count == 1,
+            description="the retry's live RX bus subscription",
+        )
+        assert radio.audio_session.rx_demand == 1
         selected_rx = driver.selected_rx_device
         assert selected_rx is not None
         assert selected_rx.index == 2
@@ -1453,7 +1462,14 @@ async def test_cold_web_audio_start_recovers_from_the_original_late_read(
         assert backend.rx_streams[0].running
         pcm = b"\x01\x00" * 960
         backend.rx_streams[0].inject_frame(pcm)
-        opcode, frame = await _ws_recv_frame(reader)
+        # Let the sender's 500 ms wait on the first start's queue expire.
+        await clock.elapse(0.5)
+        async with asyncio.TaskGroup() as tasks:
+            received = tasks.create_task(_ws_recv_frame(reader))
+            await await_until(
+                received.done, description="the retry's PCM WebSocket frame"
+            )
+            opcode, frame = received.result()
         assert opcode == WS_OP_BINARY
         assert frame[:2] == bytes([MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16])
         assert frame[AUDIO_HEADER_SIZE:] == pcm
