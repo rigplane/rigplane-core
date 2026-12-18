@@ -59,7 +59,7 @@
   import type { ManagedTxState } from '../../lib/runtime/tx-controller/managed-state';
   import SpectrumToolbar from './SpectrumToolbar.svelte';
   import { REF_STEP_DB, stepWaterfallRef, type ScopeRefOffset } from './spectrum-toolbar-logic';
-  import { subscribeWaterfallRefStep } from '../../lib/runtime/commands/waterfall-ref-step';
+  import { subscribeWaterfallRefStep } from './waterfall-ref-step';
   import StatusIndicator from '../../lib/Button/StatusIndicator.svelte';
   import { getBandPlanRegion, loadBandPlanConfig } from '$lib/stores/band-plan-region.svelte';
   import BandPlanOverlay from './BandPlanOverlay.svelte';

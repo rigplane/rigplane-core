@@ -39,7 +39,7 @@ import { adjustTuningStep, getTuningStep } from '$lib/stores/tuning.svelte';
 import { currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel } from './radio-intents';
 import { getCommandLifecycles } from '$lib/stores/commands.svelte';
 import { stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
-import { requestWaterfallRefStep } from './waterfall-ref-step';
+import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
 import {
   getSharedTuningAccumulator,
   type AcceptedTargetQuery,
