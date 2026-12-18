@@ -9,9 +9,10 @@
   } from '$lib/runtime/adapters/panel-adapters';
   import {
     toTxProps, toRitXitProps, toVfoOpsProps, toMeterProps,
-    toDspProps, toFilterProps, formatPreLabel,
+    toDspProps, toFilterProps, formatPreLabel, memoryChannelTag,
   } from '$lib/runtime/props/panel-props';
   import AmberFrequency from './AmberFrequency.svelte';
+  import MemoryTag from '../../../primitives/memory-tag/MemoryTag.svelte';
   import { activeTuneReceiver } from '../../wiring/dual-receiver-strips';
   import AmberSmeter from './AmberSmeter.svelte';
   import AmberAfScope from './AmberAfScope.svelte';
@@ -411,6 +412,8 @@
   let mainMode = $derived(radioState?.main?.mode ?? '');
   let mainFilter = $derived(radioState?.main?.filter ?? '');
   let mainBand = $derived(freqToBand(mainFreqHz));
+  // MOR-5759: the main VFO's memory tag, from the one shared derivation.
+  let memoryTag = $derived(memoryChannelTag(radioState));
   let mainSMeter = $derived(finiteValue(radioState?.main?.sMeter));
 
   let subVfoFreqHz = $derived(radioState?.sub?.freqHz ?? 0);
@@ -503,6 +506,11 @@
           {/if}
           {#if mainBand}
             <span class="vfo-band-box">{mainBand}</span>
+          {/if}
+          {#if memoryTag}
+            <!-- MOR-5853: the one derivation's tag, drawn by the shared
+                 `MemoryTag`, which takes what the badges line leaves. -->
+            <span class="vfo-band-box vfo-mem-box"><MemoryTag tag={memoryTag} /></span>
           {/if}
         </div>
       </div>
@@ -730,13 +738,19 @@
 
   .lcd-vfo-main {
     /* issue #860 pattern: 3-col grid so freq digits cannot overflow into badges.
-       Applied to BOTH cockpit columns (A and B) — subgrid + overflow:hidden. */
+       Applied to BOTH cockpit columns (A and B) — subgrid + overflow:hidden.
+       MOR-5853: the middle column is never narrower than the digits, so the
+       badges column takes what is left of the row and the row clips what
+       exceeds it. Inside the badges box the memory tag alone gives way (the
+       shared `MemoryTag` draws the longest of its forms that fits); the mode
+       and band boxes keep their reservation. Nothing wraps. */
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(max-content, 1fr) minmax(0, auto);
     gap: 10px;
     flex: 1;
     min-height: 0;
     align-items: center;
+    overflow: clip;
   }
 
   .vfo-badges {
@@ -744,6 +758,7 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+    min-width: 0;
   }
 
   .vfo-tag {
@@ -790,6 +805,15 @@
     border-radius: 4px;
     padding: 2px 8px;
     background: rgba(26, 16, 0, var(--lcd-alpha-ghost));
+  }
+
+  /* MOR-5853: the memory box keeps the mode and band boxes' look and is the
+     badge that gives way: it alone may shrink (`flex: 0 1 auto`) and may
+     shrink to nothing (`min-width: 0`); the shared `MemoryTag` inside draws
+     the longest of its forms that fits what is left of the badges column. */
+  .vfo-mem-box {
+    flex: 0 1 auto;
+    min-width: 0;
   }
 
   .vfo-mode-box {

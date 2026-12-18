@@ -1,15 +1,20 @@
 <script lang="ts">
   import type { RadioViewModel, DisplayObservation } from '../../semantic/radio-view-model';
+  import { slotMemoryTag } from '../../semantic/radio-display-model';
   import { observationValue, readingValue, valueText } from '../../primitives/reading-text';
   import type { ScopeFrameSource } from './DualSdrFace.svelte';
   import { formatBandwidth } from '../segmentline/lcd-display-helpers';
+  import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
   import ReceiverNeedleSMeter from './ReceiverNeedleSMeter.svelte';
   import ReceiverScopeWaterfall from './ReceiverScopeWaterfall.svelte';
   interface Props { view: RadioViewModel; receiver: 0 | 1; scopeSource: ScopeFrameSource; }
   let { view, receiver, scopeSource }: Props = $props();
-  let receiverId = $derived(receiver === 0 ? 'MAIN' : 'SUB');
+  let receiverId = $derived<'MAIN' | 'SUB'>(receiver === 0 ? 'MAIN' : 'SUB');
   let vfo = $derived(view.vfos.find((item) => item.receiver === receiverId));
   let indicator = $derived(view.receiverIndicators?.find((item) => item.receiver === receiverId));
+  // MOR-5853: the one show rule — the radio's memory tag on MAIN's selected
+  // slot, nothing anywhere else.
+  let memoryTag = $derived(slotMemoryTag(view, receiverId, vfo));
   // MOR-2688 S4a: `bwRaw` and `meterValue` are value-or-nothing through the
   // `{reading}` status entry point (`readingValue`). `bwRaw` stays ONE
   // derivation: it feeds both the bandwidth slot's reserved width below
@@ -78,6 +83,12 @@
 
 <section class="cluster" data-receiver-cluster={receiver} aria-label={`${receiverId} receiver`}>
   <header><b>{receiverId}</b><span>VFO</span>
+    {#if memoryTag}
+      <!-- MOR-5853: the channel this cluster's VFO is tuned to — MAIN's
+           selected slot only, by the one show rule — drawn by the shared
+           `MemoryTag`, which gives way to the reserved badges. -->
+      <span class="memory"><MemoryTag tag={memoryTag} /></span>
+    {/if}
     {#if modeBadge}
       <span data-badge="mode" data-state={obsState(vfo?.display?.mode, vfo?.mode)} style:min-width={`${modeBadge.ch}ch`}>{modeText}</span>
     {/if}
@@ -94,7 +105,14 @@
 
 <style>
   .cluster { min-width: 0; display: grid; grid-template-rows: auto auto auto auto 1fr; gap: 5px; padding: 9px; border: 1px solid #687479; background: #020606; color: #edf3f2; }
-  header { display: flex; gap: 8px; align-items: center; font: 13px ui-monospace, monospace; white-space: nowrap; } header b { color: #f4c35a; } header span { border: 1px solid #879397; padding: 2px 6px; }
+  header { display: flex; gap: 8px; align-items: center; font: 13px ui-monospace, monospace; white-space: nowrap; } header b { color: #f4c35a; } header > span { border: 1px solid #879397; padding: 2px 6px; }
+  /* MOR-5853: the memory chip is the header item that gives way to the
+     reserved badges; the `MemoryTag` inside picks the form that fits. The
+     header itself may be narrower than its content (`min-width: 0`): it is
+     the cluster grid's item, and a grid item that keeps its content as its
+     minimum would carry the tag's full width past the cluster's edge. */
+  header { min-width: 0; }
+  header .memory { min-width: 0; }
   .frequency { color: #f7f8f5; font: clamp(28px, 4vw, 70px)/.95 ui-monospace, monospace; letter-spacing: -.08em; text-align: center; }
   .secondary { text-align: center; color: #afbdbe; font: 12px ui-monospace, monospace; }
 </style>

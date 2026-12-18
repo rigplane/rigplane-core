@@ -11,7 +11,7 @@
  *  - Import types from `$lib/types/*`
  */
 
-import type { ServerState, ReceiverState } from '$lib/types/state';
+import type { MemoryChannelTag, ReceiverState, ServerState } from '$lib/types/state';
 import type { Capabilities, FilterModeConfig } from '$lib/types/capabilities';
 import type { BreakInChoice, ControlDomain } from '$lib/types/capabilities';
 import {
@@ -166,6 +166,34 @@ export function absoluteSlotFrequenciesObserved(
 
 /* ── VFO ─────────────────────────────────────────────────────── */
 
+// The tag's shape is declared in `$lib/types/state` — the semantic view-model
+// contract types it too and may import nothing from `$lib/runtime/` — and is
+// re-exported for the consumers of `VfoStateProps.memoryTag`.
+export type { MemoryChannelTag };
+
+/**
+ * MOR-5759: one derivation of the memory tag from the top-level
+ * `tuningSource`/`memoryChannel`/`memoryChannelName` state, shared by every
+ * layout that draws the main VFO. `null` in VFO mode, for an absent or
+ * unknown `tuningSource`, and without a channel number.
+ */
+export function memoryChannelTag(
+  state: Pick<ServerState, 'tuningSource' | 'memoryChannel' | 'memoryChannelName'> | null,
+): MemoryChannelTag | null {
+  if (state?.tuningSource !== 'memory') return null;
+  const channel = state.memoryChannel;
+  if (typeof channel !== 'number' || !Number.isFinite(channel)) return null;
+  const name = state.memoryChannelName?.trim() || null;
+  // MOR-5853: the forms are built here, in the one derivation — `MEM 25` and
+  // `M25` are what a narrower box falls back to, so no face shortens a tag
+  // its own way. Without a name the full form already is the medium one.
+  const medium = `MEM ${channel}`;
+  const forms: MemoryChannelTag['forms'] = name
+    ? [`MEM ${channel} · ${name}`, medium, `M${channel}`]
+    : [medium, `M${channel}`];
+  return { channel, name, text: forms[0], forms };
+}
+
 export interface VfoStateProps {
   receiver: 'main' | 'sub';
   freq: number;
@@ -175,6 +203,9 @@ export interface VfoStateProps {
   isActive: boolean;
   badges: Record<string, boolean | string>;
   rit?: { active: boolean; offset: number };
+  /** MOR-5759: present on the MAIN receiver only while the radio tunes a
+   *  memory; absent in VFO mode and on the sub receiver. */
+  memoryTag?: MemoryChannelTag | null;
 }
 
 export function toVfoProps(
@@ -251,6 +282,10 @@ export function toVfoProps(
   const fil = rx.filter;
   const filterLabel = fil == null ? '' : (filters[fil - 1] ?? `FIL${fil}`);
 
+  // MOR-5759: absent (not `null`) in VFO mode and on the sub receiver, so a
+  // radio that never reports the fields projects exactly as before.
+  const memoryTag = receiver === 'main' ? memoryChannelTag(state) : null;
+
   return {
     receiver,
     freq: rx.freqHz ?? Number.NaN,
@@ -262,6 +297,7 @@ export function toVfoProps(
     rit: state.ritOn
       ? { active: true, offset: state.ritFreq ?? 0 }
       : undefined,
+    ...(memoryTag !== null ? { memoryTag } : {}),
   };
 }
 

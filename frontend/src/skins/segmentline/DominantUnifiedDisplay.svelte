@@ -10,6 +10,7 @@
   import LcdLinearSMeter from './LcdLinearSMeter.svelte';
   import LcdOffsetRail from './LcdOffsetRail.svelte';
   import LcdTelemetryRail from './LcdTelemetryRail.svelte';
+  import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
   import type { ScopeStream } from '$lib/runtime/scope-stream';
   import { notchIndicators, stateText } from './lcd-display-helpers';
 
@@ -136,6 +137,11 @@
       >
         {stateText(main.band)}
       </span>
+      {#if main.memoryTag}
+        <!-- MOR-5853: the channel the hero frequency is tuned to, drawn by
+             the shared `MemoryTag`. -->
+        <span class="fact memory-fact"><MemoryTag tag={main.memoryTag} /></span>
+      {/if}
     </div>
   </section>
 
@@ -260,7 +266,10 @@
 
   .hero {
     display: grid;
-    grid-template-columns: 104px minmax(0, 1fr) auto;
+    /* MOR-5853: the frequency column is never narrower than its digits. The
+       memory fact rides the facts column, which takes what is left of the
+       row — the tag is what gives way, never the digits. */
+    grid-template-columns: 104px minmax(max-content, 1fr) auto;
     align-items: center;
     gap: 14px;
     min-width: 0;
@@ -302,6 +311,14 @@
   }
   .fact[data-state='unknown'] { color: var(--ink-soft); }
   .fact[data-state='unsupported'] { visibility: hidden; }
+  /* MOR-5853: the memory fact has no reserved slot — it is the fact that
+     gives way to the mode / filter / band facts, and the `MemoryTag` inside
+     draws the longest of its forms that fits what is left. The facts box may
+     be narrower than its content (`min-width: 0`): it is the hero grid's
+     item, and one that keeps its content as its minimum would carry the
+     tag's full width past the hero's edge. */
+  .hero-facts { min-width: 0; }
+  .memory-fact { min-width: 0; text-align: left; }
 
   .sub-strip {
     display: grid;
