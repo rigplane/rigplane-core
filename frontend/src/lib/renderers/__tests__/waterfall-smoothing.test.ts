@@ -4,7 +4,7 @@ import {
 } from '../waterfall-renderer';
 import { defaultStackedTraceSettings } from '../stacked-trace-geometry';
 import { StackedTraceRenderer } from '../stacked-trace-renderer';
-import { estimateNoiseFloor } from '../noise-floor';
+import { trackLevels } from '../noise-floor';
 import { countTypedArrays, webglFixture } from './webgl-fixture';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -46,10 +46,9 @@ function measure(row: Uint8Array, pulse: Uint8Array, shade: (sample: number) => 
 
 /** The rows the waterfall and the 3D stack actually upload; no filter is applied in this test. */
 function measurePanorama(waterSteady: Uint8Array, waterPulse: Uint8Array, stackedSteady: Uint8Array, stackedPulse: Uint8Array) {
-  const waterFloor = estimateNoiseFloor(noise);
+  const stackedFloor = trackLevels(null, noise, 0).floor - defaultStackedTraceSettings.floorDrop;
   const waterShade = (sample: number) => Math.floor(Math.sqrt(Math.min(1, Math.max(0, sample / 80))) * 255) / 255;
 
-  const stackedFloor = waterFloor - defaultStackedTraceSettings.floorDrop;
   const stackedShade = (sample: number) => Math.min(1, Math.max(0, (sample - stackedFloor) / 80)) ** 0.7;
 
   return {

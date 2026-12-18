@@ -21,6 +21,7 @@
   import { presentationResources, runtime } from '../../lib/runtime/frontend-runtime';
   import { type DxSpot } from '../../lib/types/protocol';
   import { getTuningStep } from '../../lib/stores/tuning.svelte';
+  import { hasCapability } from '../../lib/stores/capabilities.svelte';
   import {
     getFilterHandlers,
     getFilterWidthCommandLifecycle,
@@ -57,7 +58,8 @@
   import { getManagedAppTxController } from '../../lib/runtime/tx-controller/managed-app-host';
   import type { ManagedTxState } from '../../lib/runtime/tx-controller/managed-state';
   import SpectrumToolbar from './SpectrumToolbar.svelte';
-  import type { ScopeRefOffset } from './spectrum-toolbar-logic';
+  import { REF_STEP_DB, stepWaterfallRef, type ScopeRefOffset } from './spectrum-toolbar-logic';
+  import { subscribeWaterfallRefStep } from './waterfall-ref-step';
   import StatusIndicator from '../../lib/Button/StatusIndicator.svelte';
   import { getBandPlanRegion, loadBandPlanConfig } from '$lib/stores/band-plan-region.svelte';
   import BandPlanOverlay from './BandPlanOverlay.svelte';
@@ -117,20 +119,19 @@
   // phone layout can own them from its SCOPE chip tab. Callers that do not
   // bind them behave exactly as before. MOR-4383 adds `enableSmooth` (the
   // waterfall temporal-smoothing toggle, default ON) to the same mechanism.
-  // MOR-4605 adds `autoFloor` (the AUTO waterfall noise-floor toggle,
-  // default OFF until the owner's bench look) the same way.
-  //
   // `colorRoles` is resolved over the defaults once, and the one resolved
   // record feeds the canvas renderer options, the CSS custom properties the
   // DOM overlay below reads, and the `data-scope-color-roles` JSON on the
   // panel root — one resolution for all three, pinned by `resolves the roles
   // once per mount for both the root attribute and the renderer options`.
   let { hideSourceControls = false, hideScopeControls = false, hideAutoStepToggle = false, hideToolbar = false,
-    enableAvg = $bindable(true), enablePeakHold = $bindable(true), enableSmooth = $bindable(true), autoFloor = $bindable(false), showBandPlan = $bindable(true), scopeControls,
+    enableAvg = $bindable(true), enablePeakHold = $bindable(true), enableSmooth = $bindable(true), autoFloor = $bindable(true), showBandPlan = $bindable(true), scopeControls,
+    scopeControlsHasAutoFloor = false,
     scopeStatusIndicator, scopeRegion, scopeDemanded = true, onScopeDemandChange, colorRoles,
     captureTraceTimeline = false, onTraceComplete, defaultSplitRatio = 0.3 }: {
     hideSourceControls?: boolean; hideScopeControls?: boolean; hideAutoStepToggle?: boolean; hideToolbar?: boolean;
     enableAvg?: boolean; enablePeakHold?: boolean; enableSmooth?: boolean; autoFloor?: boolean; showBandPlan?: boolean;
+    scopeControlsHasAutoFloor?: boolean;
     scopeControls?: Snippet<[
       allowBare?: boolean, screenGroup?: Snippet, rowTail?: Snippet, moreAsSheet?: boolean,
       refOffset?: ScopeRefOffset,
@@ -291,9 +292,25 @@
   });
   let scopeLease: ReturnType<typeof runtime.acquireHardwareScope> | null = null;
   let brtLevel = $state(0);
-  // MOR-4605: while AUTO is on, the REF keys step this client-side offset
-  // from the tracked noise floor (bound to the toolbar like brtLevel).
   let autoFloorRef = $state(0);
+  let { autoFloorEnabled, adaptiveLevels } = $derived.by(() => {
+    const autoFloorReachable = !audioFft && !hideToolbar && hasCapability('scope')
+      && (!hideScopeControls || (scopeControls !== undefined && scopeControlsHasAutoFloor));
+    return {
+      autoFloorEnabled: autoFloorReachable && autoFloor,
+      // The user's AUTO choice holds wherever the toggle is hidden; the AF panorama stays fixed (its padding is not yet excluded from the estimate), and an SDR scope keeps the server's own level mapping.
+      adaptiveLevels: autoFloor && !audioFft && !sdrSource,
+    };
+  });
+
+  $effect(() => {
+    if (!autoFloorEnabled) return;
+    return subscribeWaterfallRefStep((direction) => {
+      if (!autoFloorEnabled) return false;
+      autoFloorRef = stepWaterfallRef(autoFloorRef, direction * REF_STEP_DB);
+      return true;
+    });
+  });
   let colorScheme = $state<ColorSchemeName>('classic');
   let spectrumPush: ((data: Uint8Array, token?: TraceToken | null) => void) | null = null;
   let waterfallPush: ((data: Uint8Array, options?: WaterfallOptions, token?: TraceToken | null, identity?: WaterfallFrameIdentity) => void) | null = null;
@@ -1303,12 +1320,7 @@
   // scope data that the IC-7610 sends over LAN, so applying refDb here
   // would double-shift. BRT is the frontend-only display adjustment.
   let refLevel = $derived(brtLevel);
-  // MOR-4605: while AUTO is on, REF is an offset from the tracked floor —
-  // the waterfall alone receives it (the spectrum trace keeps true levels,
-  // so its calibration stays BRT-only) and the toolbar never writes the
-  // radio REF then. With AUTO off the waterfall keeps the BRT scale,
-  // pixel-identical to before the toggle existed.
-  let waterfallRefLevel = $derived(autoFloor ? brtLevel + autoFloorRef : refLevel);
+  let waterfallRefLevel = $derived(autoFloorEnabled ? brtLevel + autoFloorRef : refLevel);
 
   // MOR-5509 S1 (design 3.10): a frame's levels TLV states its own scale —
   // `levelMax` is the byte value at the top of it — so the SDR's 0..160
@@ -1354,7 +1366,7 @@
   let waterfallOptions = $derived<WaterfallOptions>({
     ...defaultWaterfallOptions,
     temporalSmoothing: enableSmooth,
-    autoFloor,
+    autoFloor: adaptiveLevels,
     spanHz: viewportSpanHz,
     sampleSpanHz: spanHz,
     coverage: audioFft ? undefined : displayGeometry?.coverage,
@@ -1920,7 +1932,9 @@
         // MOR-4383: the delivery carries the frame identity so the renderer
         // paints one row group per NEW frame (registration replays dedupe).
         // Field names come straight from the ScopeFrame contract.
-        const identity: WaterfallFrameIdentity = { slot: slotKey, seq: frame.seq, epoch: frame.epoch };
+        const identity: WaterfallFrameIdentity = {
+          slot: slotKey, seq: frame.seq, epoch: frame.epoch, sentAtMs: frame.sentAtMs ?? Date.now(),
+        };
         if (!sdrTxFrozen) waterfallPush?.(pixels, waterfallOptions, token, identity);
         else trace?.record('waterfall_suppressed', token, 0, true);
         if (traceStart) trace?.record('fanout', token, performance.now() - traceStart);
@@ -2048,7 +2062,7 @@
        tab instead. An audio-FFT source keeps its original no-toolbar
        branch. -->
   {:else if !hideToolbar}
-    <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopeStatusIndicator={sdrSource || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
+    <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef {autoFloorEnabled} bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopeStatusIndicator={sdrSource || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
   {/if}
   {#if (audioFft || hideToolbar) && scopeError}{@render panelScopeStatus()}{/if}
   <div
@@ -2115,7 +2129,7 @@
           ? runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware')
             .latest(scopeSlotKey(geometry.sourceId, geometry.receiver)) : null;
         if (frame?.pixels) fn(frame.pixels);
-      }} onRegisterSnapshot={(fn) => { spectrumSnapshot = fn; }} {colorScheme} />
+      }} onRegisterSnapshot={(fn) => { spectrumSnapshot = fn; }} {colorScheme} {waterfallOptions} />
       {/key}
       {/if}
       {#if scopeTraceVisible && scopeContentState !== 'out-of-range'}
