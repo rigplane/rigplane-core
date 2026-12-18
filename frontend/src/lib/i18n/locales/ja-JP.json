@@ -265,6 +265,8 @@
   "core.toast.commandRefusedLinkDegraded": "コマンドは送信されませんでした — トランシーバーとの通信が低下しています",
   "core.toast.commandExecutionFailed": "コマンドを実行できませんでした: {reason}",
   "core.toast.commandLinkLost": "無線機への接続が中断されたため、コマンドはキャンセルされました。もう一度お試しください。",
+  "core.toast.memoryChannelUnknown": "無線機はメモリモードですが、選択中のチャンネルを報告していないため、矢印でチャンネルを送れません。メモリーの一覧でチャンネルを選んでください。",
+  "core.toast.memoryStepUnsupported": "この無線機では矢印でメモリチャンネルを送れません。メモリーの一覧でチャンネルを選んでください。",
   "core.toast.controllerBusy": "リモート制御は別のクライアントが使用中です。解放されてから接続してください。",
   "core.toast.controllerInvalid": "ステーションがリモート制御へのアクセスを拒否しました。",
   "core.toast.controllerLost": "リモート制御が失われました。再接続してください。",

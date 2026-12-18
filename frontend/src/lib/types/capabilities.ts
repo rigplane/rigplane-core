@@ -208,6 +208,24 @@ export interface CwTextCapability {
   memoryChannel: number | null;
 }
 
+export type MemoryAddressing = 'channel' | 'group_channel' | 'band_channel';
+
+/** The profile's `[memory]` section (MOR-5860): how the radio's stored
+ *  memory channels are addressed. `channel` is one numbered list; the
+ *  other two name a channel by a group or band code and a number. The
+ *  bounds are inclusive. `recall` says `set_memory_mode` with
+ *  `{ channel, group }` (`group` within `firstGroup`..`lastGroup`, the
+ *  first group on a `channel` list) recalls that channel; `{ channel }`
+ *  alone is the older form and is not a recall on every radio. */
+export interface MemoryCapability {
+  addressing: MemoryAddressing;
+  firstGroup: number;
+  lastGroup: number;
+  firstChannel: number;
+  lastChannel: number;
+  recall: boolean;
+}
+
 export interface WebRtcCapabilities {
   available: boolean;
   enabled: boolean;
@@ -271,6 +289,10 @@ export interface Capabilities {
   powerOnCommand?: boolean;
   /** Absent on older servers. */
   cwText?: CwTextCapability;
+  /** The profile's `[memory]` section. Present only when the active
+   *  profile declares it (and on newer servers); absent means memory
+   *  channels cannot be stepped from here — never a client-side range. */
+  memory?: MemoryCapability;
   receivers: number;
   vfoScheme: VfoScheme;
   /** Provider identity semantics; absent on older compatible servers. */
@@ -886,6 +908,25 @@ export function validateCapabilities(value: unknown): Capabilities {
     if (cwText.memoryChannel !== null) {
       requireInteger(cwText.memoryChannel, '$.cwText.memoryChannel', true);
     }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(raw, 'memory')) {
+    const memory = requireRecord(raw.memory, '$.memory');
+    const addressings: readonly MemoryAddressing[] = ['channel', 'group_channel', 'band_channel'];
+    if (!addressings.includes(memory.addressing as MemoryAddressing)) {
+      invalid('$.memory.addressing', addressings.join(' | '));
+    }
+    for (const field of ['firstGroup', 'lastGroup', 'firstChannel', 'lastChannel'] as const) {
+      requireInteger(memory[field], `$.memory.${field}`);
+      if ((memory[field] as number) < 0) invalid(`$.memory.${field}`, 'an integer >= 0');
+    }
+    if ((memory.firstGroup as number) > (memory.lastGroup as number)) {
+      invalid('$.memory.firstGroup', 'firstGroup <= lastGroup');
+    }
+    if ((memory.firstChannel as number) > (memory.lastChannel as number)) {
+      invalid('$.memory.firstChannel', 'firstChannel <= lastChannel');
+    }
+    requireBoolean(memory.recall, '$.memory.recall');
   }
 
   const webrtc = requireRecord(raw.webrtc, '$.webrtc');
