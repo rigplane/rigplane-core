@@ -51,6 +51,7 @@ _NEUTRAL: dict[str, Any] = {
     "string": "USB",
     "vfo": "A",
     "vfo-slot": "A",
+    "tuning-source": "vfo",
 }
 # Values tried against ``starts_transmission`` per kind.
 _PROBES: dict[str, tuple[Any, ...]] = {
@@ -62,6 +63,7 @@ _PROBES: dict[str, tuple[Any, ...]] = {
     "string": ("", "USB", "x"),
     "vfo": ("A", "B", "MAIN", "SUB"),
     "vfo-slot": ("A", "B"),
+    "tuning-source": ("vfo", "memory"),
 }
 # Values of the wrong JSON type a client may still send; the server coerces
 # many of them (``bool(...)``, ``int(...)``).
@@ -148,6 +150,20 @@ def test_fixture_publishes_metadata_for_every_command() -> None:
 
 def test_metadata_names_are_server_commands() -> None:
     assert set(COMMAND_METADATA) <= ControlHandler._COMMANDS
+
+
+def test_set_memory_mode_requires_no_parameter() -> None:
+    """MOR-5872: ``{"source": "vfo"}`` alone is a complete request, so no
+    parameter of ``set_memory_mode`` is published as required; ``source`` is
+    the two-value ``tuning-source`` kind."""
+    params = command_metadata("set_memory_mode").params
+    assert params is not None
+    assert [(param.name, param.kind, param.required) for param in params] == [
+        ("channel", "integer", False),
+        ("group", "integer", False),
+        ("recall", "boolean", False),
+        ("source", "tuning-source", False),
+    ]
 
 
 def test_unclassified_command_is_forbidden() -> None:

@@ -60,6 +60,7 @@ from rigplane.web._delta_encoder import apply_delta
 from rigplane.web.radio_poller import RadioPoller, SetMemoryMode
 from rigplane.web.runtime_helpers import (
     build_public_state_payload_from_snapshot,
+    projected_tuning_source_tag,
     snapshot_field_status_inputs,
 )
 from rigplane.web.server import WebConfig, WebServer
@@ -71,6 +72,7 @@ from rigplane.web.state_schema import (
 from rigplane_testkit.sim.model.yaesu_cat import YaesuCatModel, build_ftx1_engine
 from rigplane_testkit.sim.profiles import load_sim_profile
 from support.command_consumer import run_command_consumer
+from test_cw_text_capability import _Writer, _production_radio
 from test_ftx1_memory_read import _radio as _ftx1_answers_radio
 from test_ftx1_memory_read import _serial_radio
 from test_memory_commands import TestHandlerMemoryDispatch
@@ -788,6 +790,64 @@ async def test_web_tuning_source_switch_refuses_profile_without_data(
     assert result["error"] == "unsupported_command"
     assert entries == []
     assert transport.sent_packets == []
+
+
+# ── The capability tag behind the web V/M control (MOR-5872) ──────
+#
+# ``select_tuning_source`` in ``capabilities`` is the radio's own answer to
+# ``supports_command("select_tuning_source")`` — the admission
+# ``_enqueue_rc_memory`` makes for ``set_memory_mode`` with ``source`` — so
+# the web control is offered for exactly the radios whose switch reaches the
+# wire in the tests above, and for no other.
+
+_TUNING_SOURCE_TAG = "select_tuning_source"
+
+# Every profile family: the Yaesu CAT FTX-1 and the CI-V radios with the
+# 07/08 pair admit the switch; X6100, X6200 and G7250 declare no 08 row, and
+# Core has no TX-500 backend (its profile is served from a stand-in that
+# answers no command).
+_VFO_MEMORY_SWITCH = [
+    ("ftx1", True),
+    ("ic705", True),
+    ("ic7300", True),
+    ("ic7610", True),
+    ("x6100", False),
+    ("x6200", False),
+    ("g7250", False),
+    ("tx500", False),
+]
+
+
+@pytest.mark.parametrize(("rig", "admitted"), _VFO_MEMORY_SWITCH)
+def test_tuning_source_tag_is_the_radio_admission(rig: str, admitted: bool) -> None:
+    """The tag is projected for exactly the radios that admit the switch."""
+    radio = _production_radio(load_rig(_REPO / "rigs" / f"{rig}.toml"))
+    supports = getattr(radio, "supports_command", None)
+    assert (supports is not None and supports("select_tuning_source")) is admitted
+    expected = frozenset({_TUNING_SOURCE_TAG}) if admitted else frozenset()
+    assert projected_tuning_source_tag(radio) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("rig", "admitted"), _VFO_MEMORY_SWITCH)
+async def test_capability_endpoints_serve_the_tuning_source_tag_only_when_admitted(
+    rig: str, admitted: bool
+) -> None:
+    """/api/v1/info and /api/v1/capabilities agree with the projection."""
+    radio = _production_radio(load_rig(_REPO / "rigs" / f"{rig}.toml"))
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    for path in ("/api/v1/info", "/api/v1/capabilities"):
+        writer = _Writer()
+        await server._handle_http(writer, "GET", path, headers={})  # noqa: SLF001
+        text = writer.buffer.decode("ascii", errors="replace")
+        assert int(text.split(" ", 2)[1]) == 200, (rig, path)
+        payload = json.loads(text[text.index("\r\n\r\n") + 4 :])
+        served = (
+            payload["capabilities"]["tags"]
+            if path == "/api/v1/info"
+            else payload["capabilities"]
+        )
+        assert (_TUNING_SOURCE_TAG in served) is admitted, (rig, path)
 
 
 @pytest.mark.asyncio

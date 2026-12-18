@@ -3,7 +3,7 @@ import { makeCommandId } from '$lib/types/protocol';
 import * as controlTransport from '$lib/transport/ws-client';
 import { getControlSession, onCommandDelivery, onControlSessionTransition, sendCommand } from '$lib/transport/ws-client';
 
-type FieldKind = 'boolean' | 'integer' | 'normalized' | 'normalized-unit' | 'number' | 'receiver' | 'string' | 'vfo' | 'vfo-slot';
+type FieldKind = 'boolean' | 'integer' | 'normalized' | 'normalized-unit' | 'number' | 'receiver' | 'string' | 'tuning-source' | 'vfo' | 'vfo-slot';
 type FieldSpec = FieldKind | `${FieldKind}?`;
 type IntentSpec = { names: readonly string[]; params: Readonly<Record<string, FieldSpec>> };
 
@@ -11,7 +11,10 @@ const intentSpecs = [
   { names: ['cw_auto_tune', 'memory_write', 'scan_stop', 'vfo_equalize', 'vfo_swap'], params: {} },
   { names: ['memory_clear', 'memory_to_vfo'], params: { channel: 'integer' } },
   // MOR-3627: `group` selects a listed channel on radios whose profile declares recall.
-  { names: ['set_memory_mode'], params: { channel: 'integer', group: 'integer?' } },
+  // MOR-5872: `source` alone is the radio's V/M switch; the server refuses
+  // it together with `channel`, `group` or `recall`, which this flat table
+  // cannot say — so neither is required here.
+  { names: ['set_memory_mode'], params: { channel: 'integer?', group: 'integer?', source: 'tuning-source?' } },
   { names: [
     'set_antenna_1', 'set_antenna_2', 'set_compressor', 'set_dial_lock', 'set_dual_watch',
     'set_main_sub_tracking', 'set_monitor', 'set_powerstat', 'set_rit_status', 'set_rit_tx_status',
@@ -71,7 +74,7 @@ const intentSpecs = [
 
 type Spec = (typeof intentSpecs)[number];
 type KindValue<K extends FieldKind> = K extends 'boolean' ? boolean : K extends 'normalized-unit' ? 'normalized' : K extends 'receiver' ? 0 | 1
-  : K extends 'string' ? string : K extends 'vfo-slot' ? 'A' | 'B'
+  : K extends 'string' ? string : K extends 'tuning-source' ? 'vfo' | 'memory' : K extends 'vfo-slot' ? 'A' | 'B'
     : K extends 'vfo' ? 'A' | 'B' | 'MAIN' | 'SUB' : number;
 type RequiredKeys<S extends Readonly<Record<string, FieldSpec>>> = {
   [K in keyof S]-?: S[K] extends `${FieldKind}?` ? never : K
@@ -107,6 +110,7 @@ function matchesValue(kind: FieldKind, value: unknown): boolean {
   if (kind === 'receiver') return value === 0 || value === 1;
   if (kind === 'vfo-slot') return value === 'A' || value === 'B';
   if (kind === 'vfo') return value === 'A' || value === 'B' || value === 'MAIN' || value === 'SUB';
+  if (kind === 'tuning-source') return value === 'vfo' || value === 'memory';
   return typeof value === 'string' && value.length > 0;
 }
 

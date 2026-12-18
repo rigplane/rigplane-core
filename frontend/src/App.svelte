@@ -8,6 +8,8 @@
   import { systemController } from '$lib/runtime/system-controller';
   import { acquireSwapBridge } from '$lib/runtime/swap-bridge';
   import { provideManagedAppTxHost } from '$lib/runtime/tx-controller/managed-app-host';
+  import { memoryTagLeave } from '$lib/runtime/commands/panel-commands';
+  import { provideMemoryTagLeave } from './primitives/memory-tag/memory-tag';
   import { managedTxAuthorityKey, ManagedTxAuthorityRefreshGate } from '$lib/runtime/tx-controller/authority-refresh-key';
   import { hasAnyScope } from './lib/stores/capabilities.svelte';
   import { loadReceiveBandPlanSegments } from './lib/stores/band-plan-region.svelte';
@@ -156,6 +158,11 @@
     const manifest = getLayout(layoutId);
     return manifest === undefined ? null : resolveSurfacePlan(manifest, getWorkspace());
   });
+
+  // MOR-5872 — every skin's memory tag draws the radio's way back to the VFO
+  // from this one source. A getter, like the surface plan: it answers `null`
+  // (a plain label) while the connected radio cannot switch.
+  provideMemoryTagLeave(memoryTagLeave);
 
   // ── Lazy presentation loading (MOR-1060) ──
   //

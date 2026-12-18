@@ -300,6 +300,7 @@
   "core.toast.scopeEnableResultInvalid": "Invalid scope enable result",
   "core.toast.unknown": "Something went wrong. Try again later.",
   "core.memory.open": "Memory",
+  "core.memory.returnToVfo": "Return to VFO",
   "core.mobile.nav.label": "Radio navigation",
   "core.mobile.nav.tab.vfo": "VFO",
   "core.mobile.nav.tab.spectrum": "Spectrum",

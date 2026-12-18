@@ -327,6 +327,7 @@
   "core.toast.scopeEnableResultInvalid": "スコープの有効化結果が無効です",
   "core.toast.unknown": "問題が発生しました。しばらくしてから再試行してください。",
   "core.memory.open": "メモリー",
+  "core.memory.returnToVfo": "VFO に戻る",
   "core.mobile.nav.label": "トランシーバーのナビゲーション",
   "core.mobile.nav.tab.vfo": "VFO",
   "core.mobile.nav.tab.spectrum": "スペクトラム",
