@@ -42,33 +42,34 @@ async function watchTrace(page: Page) {
   await page.addInitScript(() => {
     const samples: TraceSample[] = [];
     window.waterfallTraceSamples = samples;
+    // The flat trace is one Path2D stroked with the line colour: record its vertices as the real renderer built them.
+    const vertices = new WeakMap<Path2D, Array<[number, number]>>();
+    const moveTo = Path2D.prototype.moveTo, lineTo = Path2D.prototype.lineTo;
+    Path2D.prototype.moveTo = function (this: Path2D, x: number, y: number) {
+      vertices.set(this, [[x, y]]);
+      moveTo.call(this, x, y);
+    };
+    Path2D.prototype.lineTo = function (this: Path2D, x: number, y: number) {
+      vertices.get(this)?.push([x, y]);
+      lineTo.call(this, x, y);
+    };
     const stroke = CanvasRenderingContext2D.prototype.stroke;
     CanvasRenderingContext2D.prototype.stroke = function (this: CanvasRenderingContext2D, ...args: [Path2D?]) {
       Reflect.apply(stroke, this, args);
-      if (!this.canvas.matches('.spectrum-container > canvas')
+      const path = args[0];
+      const points = path && vertices.get(path);
+      if (!points || points.length < 50 || !this.canvas.matches('.spectrum-container > canvas')
         || String(this.strokeStyle).replace(/\s/g, '') !== 'rgba(210,220,230,0.85)') return;
-      // Read the real trace stroke before the tune-line overlay covers its centre.
+      const { a, d } = this.getTransform();
       const { width, height } = this.canvas;
-      const columnMedian = (fraction: number, columns: number) => {
-        const pixels = this.getImageData(Math.floor(width * fraction) - (columns >> 1), 0, columns, height).data;
-        const rows: number[] = [];
-        for (let x = 0; x < columns; x++) {
-          let weight = 0, sum = 0;
-          for (let y = 0; y < height; y++) {
-            const i = (y * columns + x) * 4;
-            const distance = Math.abs(pixels[i]! - 210) + Math.abs(pixels[i + 1]! - 220) + Math.abs(pixels[i + 2]! - 230);
-            const alpha = pixels[i + 3]!;
-            if (alpha >= 85 && distance < 50) { weight += alpha; sum += (y + 0.5) * alpha; }
-          }
-          if (weight > 0) rows.push(sum / weight / height);
-        }
-        return rows.length > columns / 2 ? rows.sort((a, b) => a - b)[rows.length >> 1] : undefined;
-      };
-      const floor = columnMedian(0.32, 9);
-      const ripple = columnMedian(0.15, 9);
-      const carrier = columnMedian(0.5, 3);
-      if (floor === undefined || ripple === undefined || carrier === undefined) return;
-      samples.push({ floor, ripple, carrier, height });
+      // Normalised height from the top of the canvas, taken over the vertices within `spread` of a canvas column fraction.
+      const near = (fraction: number, spread: number) => points
+        .filter(([x]) => Math.abs(x * a / width - fraction) <= spread)
+        .map(([, y]) => y * d / height);
+      const median = (values: number[]) => values.sort((p, q) => p - q)[values.length >> 1]!;
+      const floor = near(0.32, 0.02), ripple = near(0.15, 0.02), carrier = near(0.5, 0.03);
+      if (!floor.length || !ripple.length || !carrier.length) return;
+      samples.push({ floor: median(floor), ripple: median(ripple), carrier: Math.min(...carrier), height });
       if (samples.length > 64) samples.shift();
     };
   });
@@ -251,10 +252,11 @@ for (const portrait of [false, true]) {
       await expect(avg).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
       const averaged = await readTrace(page, frames, 30);
-      // The simulator sends 30 at REF +5, an extra 8 in the ripple band, and 70 at the carrier.
-      const rawFloor = fixedY(30, 5);
-      const rawRipple = fixedY(38, 5);
-      const rawCarrier = fixedY(70, 5);
+      // The simulator already sends 30 at the radio's REF +5, an extra 8 in the ripple band, and 70 at the carrier.
+      // With AUTO off the REF goes to the radio and the page adds no nudge (refLevel 0).
+      const rawFloor = fixedY(30, 0);
+      const rawRipple = fixedY(38, 0);
+      const rawCarrier = fixedY(70, 0);
       expect(Math.abs(median(averaged.map(sample => sample.floor)) - rawFloor)).toBeLessThan(pixelTolerance);
 
       await more.click({ timeout: 10_000 });
