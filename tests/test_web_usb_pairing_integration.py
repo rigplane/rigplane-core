@@ -1427,6 +1427,8 @@ async def test_cold_web_audio_start_recovers_from_the_original_late_read(
         assert flight is not None
         await clock.elapse(5.0)
         assert await receive_start_outcome() == "error"
+        # The failed start still sends its advisory format reply after the error.
+        assert await receive_start_outcome() == "audio_format"
         assert not flight.future.done()
         assert driver._last_good_tree is None
         assert not backend.rx_streams
@@ -1444,15 +1446,21 @@ async def test_cold_web_audio_start_recovers_from_the_original_late_read(
         assert driver._last_good_tree[3] is original
         await _ws_send_text(writer, start)
         assert await receive_start_outcome() == "audio_format"
-        assert len(calls) == 1
-        assert driver.selected_rx_device.index == 2
+        selected_rx = driver.selected_rx_device
+        assert selected_rx is not None
+        assert selected_rx.index == 2
+        assert len(backend.rx_streams) == 1
+        assert backend.rx_streams[0].running
         pcm = b"\x01\x00" * 960
-        backend.rx_streams[-1].inject_frame(pcm)
+        backend.rx_streams[0].inject_frame(pcm)
         opcode, frame = await _ws_recv_frame(reader)
         assert opcode == WS_OP_BINARY
         assert frame[:2] == bytes([MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16])
         assert frame[AUDIO_HEADER_SIZE:] == pcm
         assert await audio_receive_status() == {"schemaVersion": 1, "failure": None}
+        assert len(calls) == 1
+        assert driver._last_good_tree is not None
+        assert driver._last_good_tree[3] is original
     finally:
         release.set()
         try:
