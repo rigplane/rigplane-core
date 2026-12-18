@@ -4,6 +4,7 @@
 
 import { getPassbandGeometry } from '../../components/spectrum/passband-geometry';
 import { isRadioOwnedWindowScope } from '../../components/spectrum/spectrum-logic';
+import { ADAPTIVE_LEVELS, trackLevels, type LevelState } from './noise-floor';
 
 /**
  * The colour vocabulary a host may restyle. `renderSpectrum` paints every
@@ -98,7 +99,8 @@ export interface SpectrumOptions {
   tuneLineColor: string;
   passbandFillColor: string;
   passbandEdgeColor: string;
-  refLevel: number;   // dB reference (reserved for future dB axis labels)
+  refLevel: number;
+  adaptiveLevels?: boolean;
   sampleSpanHz?: number;
   sampleOffset?: number;
   sampleWindow?: Readonly<{ start: number; end: number }>;
@@ -177,7 +179,7 @@ function binCentreColumn(
 // Columns whose translated position leaves [0, width-1] stay uncovered in
 // `covered`.
 function mapShiftedPoints(
-  data: Uint8Array,
+  data: Uint8Array | Float32Array,
   width: number,
   height: number,
   shiftPx: number,
@@ -189,6 +191,7 @@ function mapShiftedPoints(
   amplitudeMax = 80,
   sampleWindow?: Readonly<{ start: number; end: number }>,
   coverage?: SpectrumOptions['coverage'], centerHz = 0, spanHz = 0,
+  levels?: LevelState,
 ): void {
   const n = data.length - offset;
   const start = sampleWindow?.start ?? 0, range = (sampleWindow?.end ?? 1) - start;
@@ -208,12 +211,19 @@ function mapShiftedPoints(
       const a1 = amplitudeMax === 80 ? v1 : Math.round(Math.min(v1, amplitudeMax) * 80 / amplitudeMax);
       sample = fraction === 0 ? a0 : a0 * (1 - fraction) + a1 * fraction;
     }
-    yPoints[x] = height * (1 - spectrumDisplayAmplitude(sample, refLevel));
+    yPoints[x] = height * (1 - spectrumDisplayAmplitude(sample, refLevel, levels));
     covered[x] = 1;
   }
 }
 
-export function spectrumDisplayAmplitude(sample: number, refLevel: number): number {
+export function spectrumDisplayAmplitude(sample: number, refLevel: number, levels?: LevelState): number {
+  if (levels) {
+    // Sample, black and white are normalized 0..80 waterfall steps.
+    const { traceFloorHeight, refStepPerDb } = ADAPTIVE_LEVELS;
+    const fraction = (sample + refLevel * refStepPerDb - levels.black) / (levels.white - levels.black);
+    const scale = fraction < 0 ? traceFloorHeight : 1 - traceFloorHeight;
+    return clamp(traceFloorHeight + fraction * scale, 0, 1);
+  }
   const refAdjust = (refLevel / 60) * 40;
   const adjusted = clamp(sample + refAdjust, 0, SPECTRUM_AMPLITUDE_MAX);
   return Math.sqrt(adjusted / SPECTRUM_AMPLITUDE_MAX);
@@ -272,8 +282,8 @@ function layerContext(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, 
 }
 
 export function renderSpectrum(
-  ctx: CanvasRenderingContext2D, data: Uint8Array, width: number, height: number,
-  options: SpectrumOptions, gradCache?: { current: GradCache | null },
+  ctx: CanvasRenderingContext2D, data: Uint8Array | Float32Array, width: number, height: number,
+  options: SpectrumOptions, gradCache?: { current: GradCache | null }, levels?: LevelState,
 ): void {
   if (!data.length || width <= 0 || height <= 0) return;
   const state = paintState(ctx);
@@ -289,17 +299,13 @@ export function renderSpectrum(
   ctx.clearRect(0, 0, width, height);
   ctx.drawImage(state.background, 0, 0, width, height);
   const { lineColor, lineWidth, fillColor, fillColorBottom } = options;
-  // Map amplitude data to canvas y-coordinates
-  // Gain boost: map 0-80 → full height with sqrt curve for better contrast
-  // at low signal levels (IC-7610 scope data typically peaks at ~55)
-  // Ref level: -30..+30 dB → ±40 on 0-80 scale (same mapping as waterfall)
   const shiftPx = panoramaShiftPixels(options, width);
   if (state.y.length !== width) { state.y = new Float32Array(width); state.covered = new Uint8Array(width); }
   const yPoints = state.y, covered = state.covered;
   covered.fill(0);
   mapShiftedPoints(data, width, height, shiftPx, options.refLevel, yPoints, covered,
     options.spanHz > 0 && options.sampleSpanHz && options.sampleSpanHz > 0 ? options.spanHz / options.sampleSpanHz : 1,
-    options.sampleOffset ?? 0, options.sampleAmplitudeMax ?? 80, options.sampleWindow, options.coverage, options.centerHz, options.spanHz);
+    options.sampleOffset ?? 0, options.sampleAmplitudeMax ?? 80, options.sampleWindow, options.coverage, options.centerHz, options.spanHz, levels);
 
   // Filled area under spectrum (gradient cached per-instance; recreated only when height or either stop changes)
   const cache = gradCache ?? state.gradient;
@@ -469,10 +475,7 @@ function drawSpectrumOverlay(ctx: CanvasRenderingContext2D, width: number, heigh
 }
 
 const PEAK_DECAY_MS = 150;
-
-export function spectrumAverage(sample: number, previous: number): number {
-  return Math.round((4 * sample + previous) / 5);
-}
+const AVG_TAU_MS = 400;
 
 export function replaceSpectrumPeak(sample: number, peak: number, elapsedMs: number): boolean {
   return sample >= peak || elapsedMs > PEAK_DECAY_MS;
@@ -481,7 +484,7 @@ export function replaceSpectrumPeak(sample: number, peak: number, elapsedMs: num
 export class SpectrumRenderer {
   /** The last delivered sweep, calibrated to the 0..80 scale. */
   private previous = new Uint8Array(0);
-  private averaged = new Uint8Array(0);
+  private averaged = new Float32Array(0);
   private peakValues = new Uint8Array(0);
   private peakTimestamps = new Float64Array(0);
   private hasPrevious = false;
@@ -493,6 +496,8 @@ export class SpectrumRenderer {
   private peakDirty = false;
   private lastGeometryKey: string | null = null;
   private lastSweep: number | undefined;
+  private lastSampleAtMs: number | null = null;
+  private levels: LevelState | null = null;
   private readonly displayOptions = { ...defaultSpectrumOptions };
 
   setAvgEnabled(enabled: boolean): void {
@@ -503,9 +508,10 @@ export class SpectrumRenderer {
     if (enabled !== this.peakHoldEnabled) { this.peakValues.fill(0); this.peakTimestamps.fill(0); this.peakDirty = true; }
     this.peakHoldEnabled = enabled;
   }
-  /** Drops the averaging and peak history, keeping the AVG/PEAK choices: the next paint starts a new trace from the last sweep. */
   forget(): void {
     this.hasPrevious = false;
+    this.lastSampleAtMs = null;
+    this.levels = null;
     this.peakValues.fill(0); this.peakTimestamps.fill(0);
     this.avgDirty = true; this.peakDirty = true;
   }
@@ -515,7 +521,7 @@ export class SpectrumRenderer {
    * held peak is only observed by a new sweep. Omitted, every call counts as a
    * new sweep.
    */
-  render(ctx: CanvasRenderingContext2D, data: Uint8Array, width: number, height: number, options: SpectrumOptions, sweep?: number): void {
+  render(ctx: CanvasRenderingContext2D, data: Uint8Array, width: number, height: number, options: SpectrumOptions, sweep?: number, sentAtMs?: number): void {
     const offset = options.sampleOffset ?? 0, amplitudeMax = options.sampleAmplitudeMax ?? 80;
     const n = data.length - offset;
     if (n <= 0 || width <= 0 || height <= 0) return;
@@ -524,19 +530,39 @@ export class SpectrumRenderer {
     if (this.averaged.length !== n) {
       fresh = true;
       this.previous = new Uint8Array(n);
-      this.averaged = new Uint8Array(n); this.peakValues = new Uint8Array(n); this.peakTimestamps = new Float64Array(n);
-      this.hasPrevious = false;
+      this.averaged = new Float32Array(n); this.peakValues = new Uint8Array(n); this.peakTimestamps = new Float64Array(n);
+      this.forget();
     }
     if (options.geometryKey !== this.lastGeometryKey) {
       this.lastGeometryKey = options.geometryKey; this.forget(); fresh = true;
     }
     const now = performance.now();
+    const timestampMs = sentAtMs ?? now;
+    const previousAtMs = this.lastSampleAtMs ?? timestampMs;
+    const sampleAtMs = Math.max(timestampMs, previousAtMs);
+    const elapsedMs = sampleAtMs - previousAtMs;
+    const alpha = -Math.expm1(-elapsedMs / AVG_TAU_MS);
+    if (fresh || this.levels === null) {
+      const span = options.sampleSpanHz || options.spanHz || 1;
+      const start = options.sampleWindow?.start ?? 0, range = (options.sampleWindow?.end ?? 1) - start;
+      const centre = options.centerHz - options.panoramaShiftHz;
+      this.levels = trackLevels(this.levels, data, sampleAtMs, {
+        amplitudeMax, offset, sampleStartHz: centre - span / 2 - start * span / range,
+        sampleSpanHz: span / range, coverage: options.coverage,
+      });
+      this.lastSampleAtMs = sampleAtMs;
+    }
+    // The tracker snapped to a new range: the average and the held peak restart from this sweep, as the waterfall's smoothing does.
+    const reseed = fresh && options.adaptiveLevels === true && this.levels?.snapped === true;
     for (let i = 0; i < n; i++) {
       if (fresh) {
-        const sample = amplitudeMax === 80 ? data[offset + i] : Math.round(Math.min(data[offset + i], amplitudeMax) * 80 / amplitudeMax);
-        this.averaged[i] = this.avgEnabled && this.hasPrevious ? spectrumAverage(sample, this.previous[i]) : sample;
+        // Adaptive levels clamp to the declared scale (the tracker does the same); the fixed transfer keeps the bytes as they were.
+        const sample = options.adaptiveLevels || amplitudeMax !== 80
+          ? Math.round(Math.min(data[offset + i], amplitudeMax) * 80 / amplitudeMax) : data[offset + i];
+        const previous = this.averaged[i];
+        this.averaged[i] = this.avgEnabled && this.hasPrevious && !reseed ? previous + alpha * (sample - previous) : sample;
         this.previous[i] = sample;
-        if (this.peakHoldEnabled && (this.peakDirty || replaceSpectrumPeak(sample, this.peakValues[i], now - this.peakTimestamps[i]))) {
+        if (this.peakHoldEnabled && (this.peakDirty || reseed || replaceSpectrumPeak(sample, this.peakValues[i], now - this.peakTimestamps[i]))) {
           this.peakValues[i] = sample; this.peakTimestamps[i] = now;
         }
       } else {
@@ -550,10 +576,11 @@ export class SpectrumRenderer {
     this.avgDirty = false; this.peakDirty = false;
     Object.assign(this.displayOptions, options);
     this.displayOptions.sampleOffset = 0; this.displayOptions.sampleAmplitudeMax = 80;
-    renderSpectrum(ctx, this.averaged, width, height, this.displayOptions);
-    if (this.peakHoldEnabled) this.drawPeakHold(ctx, width, height, this.displayOptions);
+    const levels = options.adaptiveLevels ? this.levels : undefined;
+    renderSpectrum(ctx, this.averaged, width, height, this.displayOptions, undefined, levels);
+    if (this.peakHoldEnabled) this.drawPeakHold(ctx, width, height, this.displayOptions, levels);
   }
-  private drawPeakHold(ctx: CanvasRenderingContext2D, width: number, height: number, options: SpectrumOptions): void {
+  private drawPeakHold(ctx: CanvasRenderingContext2D, width: number, height: number, options: SpectrumOptions, levels?: LevelState): void {
     const { trace, covered } = paintState(ctx);
     const shiftPx = panoramaShiftPixels(options, width);
     const peaks = this.peakValues;
@@ -568,7 +595,7 @@ export class SpectrumRenderer {
       const x = binCentreColumn(i, peaks.length, width, scale, shiftPx,
         window?.start ?? 0, window ? window.end - window.start : 1);
       if (x < 0 || x >= width || !covered[Math.min(width - 1, Math.round(x))]) continue;
-      const y = height * (1 - spectrumDisplayAmplitude(peaks[i], options.refLevel));
+      const y = height * (1 - spectrumDisplayAmplitude(peaks[i], options.refLevel, levels));
       if (lineOpen) area.lineTo(x, y); else { area.moveTo(x, y); lineOpen = true; }
     }
     area.closePath(); ctx.fill(area);

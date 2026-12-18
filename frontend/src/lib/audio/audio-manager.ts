@@ -13,7 +13,7 @@ import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec, 
 import { SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
 import { setAudioConnected } from '../stores/connection.svelte';
 import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
-import { ControllerClientError } from '../transport/controller-client';
+import { ControllerClientError, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from '../transport/controller-client';
 import { authenticatedWsUrl } from '../transport/ws-url';
 import type { ControllerRole } from '../transport/message-transport';
 import type { MessageTransport } from '../transport/message-transport';
@@ -139,6 +139,11 @@ const SUPPORT_REPORT: RxFailureAdvice = {
   text: 'Radio audio could not start. If it repeats, send a support report from the station.',
   code: 'rxAudioStartFailedOther',
 };
+/** The generic advice for an audio attach that did not come back (MOR-5837: also a recovery given up for silence). */
+const ATTACH_FAILURE_ADVICE: RxFailureAdvice = {
+  text: "Couldn't connect to station audio. Try reconnecting; if it repeats, send a support report from the station.",
+  code: 'audioAttachFailed',
+};
 
 // The server names the holding program by its executable FILE name only. Show
 // it only when it still looks like one (no path, no control characters, short).
@@ -161,14 +166,19 @@ const TX_FAILURE_TOAST_CODES: Readonly<Record<TxCaptureFailureCode, string>> = {
   unsupported: 'txAudioCaptureUnsupported',
   capture: 'txAudioStartFailed',
   'device-missing': 'txAudioMicMissing',
+  'device-substituted': 'txAudioInputDeviceSubstituted',
   'device-lost': 'txAudioDeviceLost',
   encoder: 'txAudioEncoderFailed',
   'sample-rate': 'txAudioSampleRateUnsupported',
 };
 
-/** Sink for an operator-facing error banner: (level, message, code). */
+/**
+ * Sink for an operator-facing message: (level, message, code). `error` stays
+ * until dismissed; `warning` is a transmission that works on something other
+ * than the operator chose (MOR-5701).
+ */
 type OperatorNotifier = (
-  level: 'error',
+  level: 'warning' | 'error',
   message: string,
   code: string,
   params?: Record<string, string>,
@@ -183,7 +193,7 @@ export interface AudioControllerBinding {
   /** The controller session's role — the attach's `role` (an auxiliary
    *  client attaches as auxiliary; an attach without one is refused). */
   role(): ControllerRole;
-  recover?(owner: object, epoch: number, report: (error: ControllerClientError | null) => void): Promise<boolean>;
+  recover?(owner: object, epoch: number, report: (error: ControllerClientError | null) => void): Promise<RecoveryOutcome>;
   attached?(owner: object): void;
 }
 
@@ -333,7 +343,7 @@ class AudioManager {
           console.warn(`[audio-ws] TX frame dropped, transport state=${this.ws?.state}`);
         }
       }
-    }, (failure) => this._failTxAudio(failure));
+    }, (failure) => this._failTxAudio(failure), () => this._notifyTxInputFallback());
   }
 
   /** Inject (or clear, with null) the sink for audio-failure banners. */
@@ -682,9 +692,14 @@ class AudioManager {
   // ── WS lifecycle ──
 
   private async _reauthAndRetry(epoch: number): Promise<void> {
-    await this.controller?.recover?.(this, epoch, (error) => {
+    const outcome = await this.controller?.recover?.(this, epoch, (error) => {
       this._notifyKeyedRefusal(error instanceof ControllerClientError ? error.code : null);
     });
+    // MOR-5837: an inconclusive probe is no verdict. The retained key stays
+    // unsent: another probe is scheduled first, and only its verdict re-opens
+    // the audio upgrade. A stop is terminal — the operator is told once.
+    if (outcome === 'inconclusive') { this._scheduleRecoveryProbe(epoch); return; }
+    if (typeof outcome === 'object') { this._recoveryStopped(outcome.stopped); return; }
     if ((!this._rxEnabled && !this._txEnabled) || this.ws !== null || this.reconnectTimer !== null) return;
     const delay = this.backoff;
     this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
@@ -692,6 +707,23 @@ class AudioManager {
       this.reconnectTimer = null;
       this.connect();
     }, delay);
+  }
+
+  /** MOR-5837: ask the station again about the stored grant, on the same backoff, before any upgrade. */
+  private _scheduleRecoveryProbe(epoch: number): void {
+    if ((!this._rxEnabled && !this._txEnabled) || this.ws !== null || this.reconnectTimer !== null) return;
+    const delay = this.backoff;
+    this.backoff = Math.min(Math.floor(this.backoff * 1.7), BACKOFF_MAX);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this._reauthAndRetry(epoch);
+    }, delay);
+  }
+
+  /** MOR-5837: recovery was given up — one notice, then the audio stays down until demanded again. */
+  private _recoveryStopped(stop: RecoveryStop): void {
+    if (stop === 'unauthorized') this._notifyKeyedRefusal(RECOVERY_STOP_REASON.unauthorized);
+    else this._operatorNotifier?.('error', ATTACH_FAILURE_ADVICE.text, ATTACH_FAILURE_ADVICE.code);
   }
 
   /** MOR-5728: the one-shot final refusal message, once per episode. */
@@ -834,11 +866,7 @@ class AudioManager {
         && this._everOpened
         && (protocols.length === 0 || this.controller?.current(epoch) === true)) {
         this._attachFailureNotified = true;
-        this._operatorNotifier?.(
-          'error',
-          "Couldn't connect to station audio. Try reconnecting; if it repeats, send a support report from the station.",
-          'audioAttachFailed',
-        );
+        this._operatorNotifier?.('error', ATTACH_FAILURE_ADVICE.text, ATTACH_FAILURE_ADVICE.code);
       }
       // MOR-3535: session-attached TX audio is pinned to its session — a
       // socket that dies together with the session never resumes on its own.
@@ -1024,6 +1052,20 @@ class AudioManager {
       `TX audio failed to start: ${failure.reason}`,
       TX_FAILURE_TOAST_CODES[failure.code],
       { reason: failure.reason },
+    );
+  }
+
+  /**
+   * MOR-5701: the saved TX input device was not there, so this capture
+   * opened the default microphone. The transmission works, but it goes out
+   * with a source the operator did not pick, so that is said, not logged
+   * away. The saved choice is left alone.
+   */
+  private _notifyTxInputFallback(): void {
+    this._operatorNotifier?.(
+      'warning',
+      'TX input device not found, using the default microphone',
+      'txAudioInputDeviceMissing',
     );
   }
 

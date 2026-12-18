@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 from ...exceptions import CommandError
 from ...exceptions import ConnectionError as RadioConnectionError
 from ...exceptions import TimeoutError as RadioTimeoutError
+from ...core.capabilities import CAP_FILTER_WIDTH_READBACK
 from ...core.command_dispatch import ManagedWriteAdmission, execute_command_intent
 from ...core.radio_protocol import (
     PhysicalWriteReadbackResult,
@@ -774,6 +775,33 @@ def _is_external_rigctld_readback(source: SourceMetadata) -> bool:
     )
 
 
+def _declared_read_side_tags(profile: RadioAcquisitionProfile) -> frozenset[str]:
+    """Read-side capability tags that exist because a declared reading can arrive.
+
+    MOR-5718. The profile loader never hand-lists ``filter_width_readback``:
+    it derives the tag for every profile-backed radio from the facts
+    "``get_filter_width`` is declared and a width table exists", so the tag
+    and the readback cannot drift apart (MOR-5172). This backend has no
+    profile; its acquisition contract IS the declaration, and it declares
+    the ``freq_mode.filter_width`` reading (the ``m`` answer carries the
+    passband width beside the mode). The tag therefore exists here exactly
+    when that contract says the reading can arrive.
+
+    Frequency and mode need no tag: the vocabulary has none and no consumer
+    reads one. Both are basic readings every backend reports through the
+    state itself. The TX-state readback is deliberately NOT derived: whether
+    ``t`` is answerable is a runtime fact of this backend (MOR-4456), not a
+    static one, so advertising it here would be a claim the contract alone
+    does not make.
+    """
+    tags: set[str] = set()
+    if profile.capability_for(
+        FieldPath.active("main", "freq_mode", "filter_width")
+    ).can_poll:
+        tags.add(CAP_FILTER_WIDTH_READBACK)
+    return frozenset(tags)
+
+
 class RigctldClientRadio:
     """Minimal Radio implementation backed by external Hamlib ``rigctld``."""
 
@@ -929,6 +957,19 @@ class RigctldClientRadio:
         )
 
     @property
+    def provider_vfo_scheme(self) -> str:
+        """This backend reports ONE receiver-level, unslotted readout.
+
+        The ``f`` and ``m`` answers describe the radio's currently selected
+        VFO (``receiver.main.active.freq_mode.*``), never A and B as two
+        separate readings -- so the state this backend serves is ``single``.
+        The ``vfo`` capability tag says something else: that the A/B
+        SELECTION can be read and switched (``v`` / ``V``), which does not
+        change the shape of what is reported.
+        """
+        return "single"
+
+    @property
     def last_valid_frame_monotonic(self) -> float | None:
         """Physical freshness only with an optional trusted provenance provider."""
         return self._transport.last_valid_frame_monotonic
@@ -957,9 +998,16 @@ class RigctldClientRadio:
         # implement ``PowerControlCapable``. The acquisition profile
         # mirrors the gap by declaring ``power_on`` UNSUPPORTED rather
         # than synthesizing a default value (MOR-433).
+        #
+        # MOR-5718: the hand-listed tags are this backend's command surface.
+        # The read-side tags are not listed: they are derived from the
+        # acquisition contract (``_declared_read_side_tags``), the rule the
+        # profile loader applies to a profile-backed radio, so a reading and
+        # the tag that announces it cannot drift apart.
         caps = {"tx", "rf_gain", "af_level", "preamp", "attenuator", "nb", "nr"}
         if self._vfo_supported:
             caps.add("vfo")
+        caps |= _declared_read_side_tags(self.provider_acquisition_profile())
         return caps
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:

@@ -57,6 +57,7 @@ from .backend import (
     PortAudioBackend,
     RxStream,
     TxStream,
+    TxOutputHealth,
     _ACCESS_DENIED_CODES,
     _platform_uid_from_device_name,
     portaudio_native_access,
@@ -470,6 +471,11 @@ _DEFAULT_SAMPLE_RATE_CANDIDATES: tuple[int, ...] = (48_000, 24_000, 16_000, 8_00
 
 _CAPTURE_OPEN_TIMEOUT_S = 8.0
 """Default bound (seconds) on an RX/TX stream open, see ``_open_stream``."""
+
+TX_HEALTH_RETIRED = 4
+"""Torn-down TX-carrying streams whose last reading ``tx_write_health``
+keeps (MOR-5849). A reading is handed out with every read until this many
+newer streams have been torn down after it."""
 
 _USB_TOPOLOGY_TIMEOUT_S = 5.0
 _USB_SELECTION_RESERVE_S = 0.25
@@ -1626,6 +1632,15 @@ class UsbAudioDriver:
     """
 
     _BYTES_PER_SAMPLE = 2  # s16le
+    # MOR-5849: the stream ``tx_write_health`` last reported and the
+    # instance number it goes by; the number moves to the next one
+    # whenever another stream object carries TX. ``_tx_health_retired``
+    # keeps the last reading of each torn-down TX-carrying stream, oldest
+    # first, up to ``TX_HEALTH_RETIRED`` of them. Class-level so a driver
+    # built without ``__init__`` (test doubles) answers the property too.
+    _tx_health_stream: TxStream | DuplexStream | None = None
+    _tx_health_instance = 0
+    _tx_health_retired: tuple[TxOutputHealth, ...] = ()
 
     def __init__(
         self,
@@ -1809,6 +1824,60 @@ class UsbAudioDriver:
         if self._usb_audio_contract.rx is None and self._usb_audio_contract.tx is None:
             return None
         return self._usb_audio_contract
+
+    @property
+    def tx_write_health(self) -> tuple[TxOutputHealth, ...]:
+        """Readings of the streams that carry TX, oldest first (MOR-5849).
+
+        The TX leg is its own stream, or the single duplex stream where
+        the codec is opened duplex. The last reading is off the open
+        stream, when one exists (``live``); before it stand the final
+        readings of the last :data:`TX_HEALTH_RETIRED` streams the driver
+        tore down, in the order they closed. ``instance`` of a reading
+        names its stream: it moves to a new number whenever another stream
+        object takes over, so a caller measuring one transmission keeps a
+        baseline per instance and never subtracts across two. Empty while
+        no TX-carrying stream exists and none was torn down yet.
+        """
+        stream = (
+            self._duplex_stream if self._duplex_stream is not None else self._tx_stream
+        )
+        retired = self._tx_health_retired
+        if stream is None:
+            return retired
+        if stream is not self._tx_health_stream:
+            self._tx_health_stream = stream
+            self._tx_health_instance += 1
+        live = TxOutputHealth(self._tx_health_instance, stream.write_health, True)
+        return (*retired, live)
+
+    def _retire_tx_health(self, stream: TxStream | DuplexStream) -> None:
+        """Keep the last reading of a TX-carrying stream at its teardown
+        (MOR-5849).
+
+        Read before the stop, so the counters are the stream's own from
+        the time it ran. A reader that comes after the teardown — the
+        transmission's end, or a frame pushed onto the stream that
+        replaced this one — finds the reading here. Telemetry: a read
+        that fails is logged and the stream is stopped all the same.
+        """
+        try:
+            health = stream.write_health
+        except Exception:
+            logger.debug(
+                "usb-audio: TX stream health unreadable at close", exc_info=True
+            )
+            return
+        if stream is self._tx_health_stream:
+            instance = self._tx_health_instance
+        else:
+            # Never reported while open: it takes its number here.
+            self._tx_health_instance += 1
+            instance = self._tx_health_instance
+        reading = TxOutputHealth(instance, health, False)
+        self._tx_health_retired = (self._tx_health_retired + (reading,))[
+            -TX_HEALTH_RETIRED:
+        ]
 
     def _ensure_selected_devices(self) -> tuple[UsbAudioDevice, UsbAudioDevice]:
         devices = _devices_from_backend(self._backend)
@@ -2527,6 +2596,8 @@ class UsbAudioDriver:
         if stream is not None:
             if slot in {"_rx_stream", "_duplex_stream"}:
                 self._rx_generation += 1
+            if slot != "_rx_stream":
+                self._retire_tx_health(stream)
             # Keep ownership without advertising a close-pending handle as
             # available, even while its native stop is still blocked.
             self._stream_cleanup.add(slot)

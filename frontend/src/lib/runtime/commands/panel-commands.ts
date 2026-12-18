@@ -23,7 +23,7 @@ import { getFieldStatus, isFieldAvailable, isFieldFreshlyObserved } from '$lib/s
 import { runtime } from '../frontend-runtime';
 import { consumePendingFocus, setPendingFocus } from '$lib/radio/pending-focus';
 import { getModeFilter } from '$lib/radio/mode-filter-memory';
-import { relativeVfoIdentityUnknown, resolveFilterModeConfig } from '../props/panel-props';
+import { relativeVfoIdentityUnknown, resolveFilterModeConfig, singleReadoutAbSelection } from '../props/panel-props';
 import type {
   Capabilities, FilterModeConfig, FilterSegmentConfig, MemoryCapability,
 } from '$lib/types/capabilities';
@@ -1307,7 +1307,9 @@ function supportsVfoSlot(
 ): boolean {
   if (slot === null) return true;
   if (slot !== 'A' && slot !== 'B') return false;
-  return context.caps.vfoScheme === 'ab' || context.caps.vfoScheme === 'main_sub';
+  return context.caps.vfoScheme === 'ab' || context.caps.vfoScheme === 'main_sub'
+    // MOR-5718: one readout whose provider still switches A/B.
+    || singleReadoutAbSelection(context.caps);
 }
 
 function tuningReceiverPath(receiver: number): 'main' | 'sub' | null {

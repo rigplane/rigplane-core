@@ -1423,8 +1423,12 @@ class ProviderOwnedStateCapable(Protocol):
     A provider-owned backend (the external rigctld client) reports its
     capabilities and every observed value itself, with no RigPlane
     profile. The web layer may serve such a backend profile-less:
-    profile-derived fields become unavailable rather than a refusal
-    (MOR-2901, decision (b) of 2026-09-28).
+    profile-derived content becomes unavailable rather than a refusal
+    (MOR-2901, decision (b) of 2026-09-28) -- but not the fields the
+    published capabilities contract requires of every document. Those the
+    provider states itself (MOR-5718): the VFO shape of its state through
+    :attr:`provider_vfo_scheme`, and an empty catalog where it declares
+    none. The client rejects a document that lacks them.
 
     Backends WITHOUT this marker stay on the resolve-or-refuse path
     (MOR-2012): an unidentified radio on the Icom serial/LAN backends
@@ -1441,6 +1445,62 @@ class ProviderOwnedStateCapable(Protocol):
         """``True`` when this backend serves its own state contract and the
         web layer must not require a RigPlane profile for it."""
         ...
+
+    @property
+    def provider_vfo_scheme(self) -> str:
+        """The public ``vfoScheme`` of the state this backend reports.
+
+        One of ``single``, ``ab``, ``ab_shared``, ``main_sub`` -- the values
+        ``GET /api/v1/capabilities`` publishes. A profile-backed radio
+        publishes ``profile.vfo_scheme``; a provider-owned one states the
+        receiver/VFO shape of the state it serves itself, and the web layer
+        serves it verbatim -- also when a model the operator configured
+        resolves to a profile (MOR-5718): the profile may lend its catalogs,
+        never the shape of a state it did not read. It names the SHAPE OF
+        THE STATE, not what the radio can switch: a backend that reports one
+        receiver-level readout is ``single`` even when the radio has an A/B
+        switch it can operate. The client's contract requires the field on
+        every document and rejects a body without it (MOR-5718).
+        """
+        ...
+
+
+#: The ``vfoScheme`` values the published capabilities contract allows: the
+#: four :attr:`ProviderOwnedStateCapable.provider_vfo_scheme` promises, the
+#: same ones ``rigplane.profiles.rig_loader.VALID_VFO_SCHEMES`` accepts from a
+#: profile. Named here because ``core`` does not import ``profiles``;
+#: ``tests/test_mor2901_rigctld_profileless_state.py`` keeps the two equal.
+PROVIDER_VFO_SCHEMES: frozenset[str] = frozenset(
+    {"single", "ab", "ab_shared", "main_sub"}
+)
+
+
+def provider_state_vfo_scheme(radio: object) -> str | None:
+    """The ``vfoScheme`` a provider-owned backend states for its own state.
+
+    MOR-5718. One typed lookup that answers for every radio class: the scheme
+    the backend states through
+    :attr:`ProviderOwnedStateCapable.provider_vfo_scheme`, or ``None`` for a
+    radio that states none. ``None`` covers every profile-backed backend and
+    every test double; the web layer keeps the profile's own topology then.
+
+    ``isinstance(radio, ProviderOwnedStateCapable)`` cannot draw that line on
+    3.11: it probes each member with ``hasattr``, which an unconstrained test
+    double passes, and the ``Mock`` its ``provider_vfo_scheme`` then hands back
+    reached ``json.dumps`` and turned ``/api/v1/info`` and
+    ``/api/v1/capabilities`` into a 500 for a radio that was never
+    provider-owned. ``getattr_static`` settles absence without running the
+    accessor (:meth:`ManagedTxApi.bind`, MOR-1193); the one explicit read is
+    then held to the contract -- anything but a value of
+    :data:`PROVIDER_VFO_SCHEMES` is no statement, by ``isinstance``, never by
+    truthiness.
+    """
+    if getattr_static(radio, "provider_vfo_scheme", None) is None:
+        return None
+    stated: object = cast(ProviderOwnedStateCapable, radio).provider_vfo_scheme
+    if not isinstance(stated, str) or stated not in PROVIDER_VFO_SCHEMES:
+        return None
+    return stated
 
 
 @runtime_checkable
