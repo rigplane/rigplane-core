@@ -865,6 +865,15 @@
             ]
           },
           {
+            "action": "toggle_tuning_source",
+            "id": "toggle-vfo-memory",
+            "label": "Toggle VFO / memory",
+            "section": "VFO",
+            "sequence": [
+              "v"
+            ]
+          },
+          {
             "action": "set_active_vfo",
             "id": "activate-main",
             "label": "Activate MAIN receiver",
@@ -3782,6 +3791,15 @@
             "section": "VFO",
             "sequence": [
               "m"
+            ]
+          },
+          {
+            "action": "toggle_tuning_source",
+            "id": "toggle-vfo-memory",
+            "label": "Toggle VFO / memory",
+            "section": "VFO",
+            "sequence": [
+              "v"
             ]
           },
           {
