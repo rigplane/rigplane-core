@@ -46,6 +46,7 @@ const h = vi.hoisted(() => ({
   dataModeChange: vi.fn(),
   split: vi.fn(),
   dialLock: vi.fn(),
+  toggleTuningSource: vi.fn(),
   dualWatch: vi.fn(),
   mainReceiver: vi.fn(),
   subReceiver: vi.fn(),
@@ -178,6 +179,11 @@ vi.mock('$lib/runtime/commands/panel-commands', async (importOriginal) => {
       onSwap: h.swap,
     }),
     makeSystemHandlers: () => ({ onDialLock: h.dialLock }),
+    // MOR-5872: the bridge V/M key rides `getMemoryHandlers().onToggleTuningSource`
+    // (the `v` key's handler); every other memory handler stays real.
+    makeMemoryHandlers: () => ({
+      ...actual.makeMemoryHandlers(), onToggleTuningSource: h.toggleTuningSource,
+    }),
     makeVoxHandlers: () => ({
       onVoxToggle: h.voxToggle, onVoxGainChange: h.voxGain,
       onAntiVoxGainChange: h.antiVoxGain, onVoxDelayChange: h.voxDelay,
@@ -1822,5 +1828,47 @@ describe('MOR-2509 bridge radio-function keys share state with the TX panel', ()
     expect(h.atuToggle).toHaveBeenCalledOnce();
     expect(h.voxToggle).toHaveBeenCalledOnce();
     expect(h.dialLock).toHaveBeenCalledOnce();
+  });
+});
+
+describe('MOR-5872 — the bridge V/M key rides the memory handlers toggle', () => {
+  const KEY = '[data-vfo-memory]';
+
+  it('draws no key for a radio that does not publish select_tuning_source', () => {
+    h.caps = vfoCaps();
+    renderHostedDesktop();
+    pushRadioState({ ...liveState(true), tuningSource: 'memory' } as ServerState);
+    expect(q(KEY)).toBeNull();
+  });
+
+  it('follows the reported tuning source and routes the press to the memory toggle', () => {
+    h.caps = {
+      ...vfoCaps(), capabilities: [...vfoCaps().capabilities, 'select_tuning_source'],
+    };
+    renderHostedDesktop();
+
+    pushRadioState({ ...liveState(true), tuningSource: 'vfo' } as ServerState);
+    const vfo = q<HTMLButtonElement>(KEY)!;
+    expect(vfo).not.toBeNull();
+    expect(vfo.getAttribute('aria-checked')).toBe('false');
+    expect(vfo.getAttribute('data-active')).toBe('false');
+    expect(vfo.disabled).toBe(false);
+    vfo.click();
+    expect(h.toggleTuningSource).toHaveBeenCalledOnce();
+
+    pushRadioState({ ...liveState(true), tuningSource: 'memory' } as ServerState);
+    const memory = q<HTMLButtonElement>(KEY)!;
+    expect(memory.getAttribute('aria-checked')).toBe('true');
+    expect(memory.getAttribute('data-active')).toBe('true');
+    expect(memory.disabled).toBe(false);
+
+    pushRadioState({ ...liveState(true), tuningSource: null } as ServerState);
+    const unknown = q<HTMLButtonElement>(KEY)!;
+    expect(unknown).not.toBeNull();
+    expect(unknown.getAttribute('aria-checked')).toBeNull();
+    expect(unknown.getAttribute('data-active')).toBe('false');
+    expect(unknown.disabled).toBe(true);
+    unknown.click();
+    expect(h.toggleTuningSource).toHaveBeenCalledOnce();
   });
 });

@@ -400,6 +400,7 @@
   "core.vfo.dualWatch.label": "Dual watch",
   "core.vfo.state.on": "on",
   "core.vfo.state.off": "off",
+  "core.vfo.toggleVfoMemory": "VFO とメモリーを切り替える",
   "core.band.tx.defaultPermit.unread": "{frequency} での TX:",
   "core.band.tx.defaultPermit.status.allowed": "掲載範囲内",
   "core.band.tx.defaultPermit.status.denied": "掲載範囲外",

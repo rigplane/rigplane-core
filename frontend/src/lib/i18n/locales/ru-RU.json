@@ -390,6 +390,7 @@
   "core.vfo.dualWatch.label": "Dual watch",
   "core.vfo.state.on": "on",
   "core.vfo.state.off": "off",
+  "core.vfo.toggleVfoMemory": "Переключить между VFO и памятью",
   "core.vfo.ops.equalize": "Уравнять VFO",
   "core.vfo.ops.swap": "Поменять VFO местами",
   "core.vfo.splitDigest.rx": "RX {frequency}",

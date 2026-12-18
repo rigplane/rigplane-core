@@ -62,11 +62,15 @@
     functions.vox.availability,
     functions.dialLock.availability,
   ].some((operation) => operation.structural));
+  /** MOR-5872: the V/M key is a latching toggle with a lit state, so it
+   *  stands in the row of SPLIT and DW, above the divider. */
+  let hasVfoMemory = $derived(functions.vfoMemory.availability.structural);
   let hasStandardBridge = $derived(
     hasReceiverSelector
     || projection.equalize.availability.structural
     || projection.swap.availability.structural
     || hasLatching
+    || hasVfoMemory
     || hasFunctions,
   );
 
@@ -199,8 +203,14 @@
           </div>
         {/if}
 
-        {#if hasLatching}
-          <div class="ops-row">
+        {#if hasLatching || hasVfoMemory}
+          <!-- MOR-5872: with SPLIT, DW and V/M all present the latching row
+               holds three keys and takes the block's three-key rule
+               (`functions-row`: two of six columns each, the size of
+               TUNER/VOX/LOCK); with two keys each keeps its half. -->
+          {@const latchingIsThreeWide = projection.split.availability.structural
+            && projection.dualWatch.availability.structural && hasVfoMemory}
+          <div class="ops-row" class:functions-row={latchingIsThreeWide}>
             {#if projection.split.availability.structural}
               {@const splitReasonId = reasonId('split', projection.split.availability.reason)}
               <HardwareButton
@@ -235,6 +245,25 @@
                 onclick={() => emit({ kind: 'toggle-dual-watch' })}
               >DW</HardwareButton>
               {#if dualWatchReasonId}<span id={dualWatchReasonId} class="sr-only">{projection.dualWatch.availability.reason}</span>{/if}
+            {/if}
+
+            {#if hasVfoMemory}
+              {@const id = reasonId('vfo-memory', functionReason(functions.vfoMemory))}
+              {@const memory = boolFact(functions.vfoMemory)}
+              <HardwareButton
+                indicator="edge-left"
+                color="cyan"
+                role={switchRole(memory)}
+                ariaChecked={checkedState(memory)}
+                active={memory.status === 'known' && memory.value}
+                ariaLabel={switchLabel(t('core.vfo.toggleVfoMemory'), memory)}
+                describedBy={id}
+                title={functionReason(functions.vfoMemory) ?? t('core.vfo.toggleVfoMemory')}
+                disabled={!functions.vfoMemory.availability.operational}
+                data={{ 'vfo-memory': true }}
+                onclick={() => emit({ kind: 'toggle-vfo-memory' })}
+              >V/M</HardwareButton>
+              {#if id}<span {id} class="sr-only">{functionReason(functions.vfoMemory)}</span>{/if}
             {/if}
           </div>
         {/if}

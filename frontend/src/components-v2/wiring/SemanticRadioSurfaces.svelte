@@ -143,8 +143,9 @@
   import VfoOperationSeatHost, {
     type VfoOperationHandles,
   } from '../../semantic/VfoOperationSeatHost.svelte';
-  import type {
-    VfoOperationCallbacks, VfoOperationProjectionInput,
+  import {
+    vfoMemoryField,
+    type VfoOperationCallbacks, type VfoOperationProjectionInput,
   } from '../../semantic/vfo-operation-projection';
   import { faultMessage, isCompletedCutFault, isNotTransmittingNotice, isUnknownTxStateNotice, keyBlockedReasons } from '../../semantic/rx-tx-surface';
   import VfoSurface, { type VfoSelection } from '../../semantic/VfoSurface.svelte';
@@ -2009,6 +2010,12 @@
     onEqualizeVfos: vfo.onEqual,
     onSwapVfos: vfo.onSwap,
   }) satisfies VfoOperationCallbacks;
+  /** MOR-5872 — the capability tag of the radio's V/M switch, the one
+   *  `memoryTagLeave()` and the `v` key's handler gate on. It alone decides
+   *  whether the bridge draws the V/M key; the tuning source the radio
+   *  reports then decides the key's state. */
+  const TUNING_SOURCE_TAG = 'select_tuning_source';
+  let hasTuningSource = $derived(runtime.caps?.capabilities.includes(TUNING_SOURCE_TAG) ?? false);
   let vfoOperationInput: VfoOperationProjectionInput | null = $derived(view === null ? null : {
     hasVfoPair: view.vfos.length > 1,
     hasDualReceiver,
@@ -2023,9 +2030,11 @@
       tuner: view.radioWideIndicators?.atu,
       vox: view.txAux?.vox,
       dialLock: view.radioWideIndicators?.dialLock,
+      vfoMemory: hasTuningSource ? vfoMemoryField(runtime.state?.tuningSource) : undefined,
       onToggleTuner: txAuxIntents.onAtuToggle,
       onToggleVox: txAuxIntents.onVoxToggle,
       onToggleDialLock: toggleDialLock,
+      onToggleVfoMemory: memoryHandlers.onToggleTuningSource,
     },
     callbacks: vfoOperationCallbacks,
     reasons: {

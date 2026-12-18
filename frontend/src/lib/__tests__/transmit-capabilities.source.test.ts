@@ -196,6 +196,7 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
   "../../semantic/VfoOperationGroup.svelte": {
     "HardwareButton onclick={() => emit({ kind: 'toggle-dial-lock' })}": notTx("Locks the tuning dial; does not key TX."),
     "HardwareButton onclick={() => emit({ kind: 'toggle-dual-watch' })}": notTx("Receive dual-watch selection."),
+    "HardwareButton onclick={() => emit({ kind: 'toggle-vfo-memory' })}": notTx("Switches the radio between VFO and memory tuning; does not key TX."),
     "button class=\"fact-toggle\"": notTx("Selects the active receiver; does not swap/copy the transmit VFO."),
   },
   "../../semantic/VfoOperationSeatHost.svelte": {

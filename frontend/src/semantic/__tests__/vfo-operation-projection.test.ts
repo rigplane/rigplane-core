@@ -3,6 +3,7 @@ import type { AtuStatus, DualActionBlockViewModel, TxAuxField } from '../radio-v
 import {
   invokeVfoOperation,
   projectVfoOperations,
+  vfoMemoryField,
   type VfoOperationCallbacks,
   type VfoOperationIntent,
   type VfoOperationProjectionInput,
@@ -228,6 +229,7 @@ const structuralOnlyField = <T>(value: T): TxAuxField<T> => ({
 
 const functionSpies = () => ({
   onToggleTuner: vi.fn(), onToggleVox: vi.fn(), onToggleDialLock: vi.fn(),
+  onToggleVfoMemory: vi.fn(),
 });
 type FunctionSpies = ReturnType<typeof functionSpies>;
 
@@ -235,11 +237,12 @@ const functionsInput = (
   facts: Partial<VfoRadioFunctionsInput>,
   callbacks: FunctionSpies,
 ): VfoRadioFunctionsInput => ({
-  tuner: undefined, vox: undefined, dialLock: undefined,
+  tuner: undefined, vox: undefined, dialLock: undefined, vfoMemory: undefined,
   ...facts,
   onToggleTuner: callbacks.onToggleTuner,
   onToggleVox: callbacks.onToggleVox,
   onToggleDialLock: callbacks.onToggleDialLock,
+  onToggleVfoMemory: callbacks.onToggleVfoMemory,
 });
 
 describe('radioFunctions projection (MOR-2509 bridge)', () => {
@@ -248,6 +251,7 @@ describe('radioFunctions projection (MOR-2509 bridge)', () => {
     expect(projected.radioFunctions.tuner.availability).toMatchObject({ structural: false });
     expect(projected.radioFunctions.vox.availability).toMatchObject({ structural: false });
     expect(projected.radioFunctions.dialLock.availability).toMatchObject({ structural: false });
+    expect(projected.radioFunctions.vfoMemory.availability).toMatchObject({ structural: false });
   });
 
   it('a known reading with a callback is structural and operational', () => {
@@ -292,15 +296,18 @@ describe('radioFunctions projection (MOR-2509 bridge)', () => {
     ['tuner', 'onToggleTuner', { kind: 'toggle-tuner' }],
     ['vox', 'onToggleVox', { kind: 'toggle-vox' }],
     ['dialLock', 'onToggleDialLock', { kind: 'toggle-dial-lock' }],
+    ['vfoMemory', 'onToggleVfoMemory', { kind: 'toggle-vfo-memory' }],
   ] as const)('invoking toggle on a known %s fires exactly its callback', (field, callbackName, intent) => {
     const spies = functionSpies();
     const known: VfoRadioFunctionsInput = {
       tuner: knownField<AtuStatus>('off'),
       vox: knownField<boolean>(false),
       dialLock: knownField<boolean>(false),
+      vfoMemory: knownField<boolean>(false),
       onToggleTuner: spies.onToggleTuner,
       onToggleVox: spies.onToggleVox,
       onToggleDialLock: spies.onToggleDialLock,
+      onToggleVfoMemory: spies.onToggleVfoMemory,
     };
     const current = input({ radioFunctions: known });
     invokeVfoOperation(() => current, intent);
@@ -340,5 +347,78 @@ describe('radioFunctions projection (MOR-2509 bridge)', () => {
       radioFunctions: functionsInput({ vox: structuralOnlyField(true), tuner: undefined, dialLock: undefined }, spies),
     }), { kind: 'toggle-vox' });
     expect(spies.onToggleVox).not.toHaveBeenCalled();
+  });
+});
+
+/** MOR-5872 — the V/M key, one more bridge function of the MOR-2509 kind.
+ * Whether the radio has the switch at all is the caller's gate (the
+ * `select_tuning_source` tag decides whether a field is handed over at all);
+ * these tests pin the fact the key draws from and the gate the projection
+ * applies to it. */
+describe('the V/M key (MOR-5872)', () => {
+  it.each([
+    ['memory', { status: 'known', value: true }],
+    ['vfo', { status: 'known', value: false }],
+  ] as const)('reads a reported %s source as the lit memory state or the plain VFO state', (source, reading) => {
+    expect(vfoMemoryField(source)).toEqual({
+      reading, availability: { structural: true, operational: true },
+    });
+  });
+
+  it.each([
+    ['an unreported source', null],
+    ['an absent leaf', undefined],
+    ['a source this client does not know', 'satellite'],
+  ] as const)('reads %s as unknown and not operational', (_case, source) => {
+    expect(vfoMemoryField(source)).toEqual({
+      reading: { status: 'unknown' }, availability: { structural: true, operational: false },
+    });
+  });
+
+  it('draws no key when the caller hands over no fact, whatever the callback', () => {
+    const spies = functionSpies();
+    const current = () => input({ radioFunctions: functionsInput({}, spies) });
+    expect(projectVfoOperations(current()).radioFunctions.vfoMemory).toMatchObject({
+      availability: { structural: false, operational: false },
+      reading: { status: 'unknown' },
+    });
+    invokeVfoOperation(current, { kind: 'toggle-vfo-memory' });
+    expect(spies.onToggleVfoMemory).not.toHaveBeenCalled();
+  });
+
+  it('is lit in the memory mode and plain in the VFO mode', () => {
+    const project = (source: string) => projectVfoOperations(input({
+      radioFunctions: functionsInput({ vfoMemory: vfoMemoryField(source) }, functionSpies()),
+    })).radioFunctions.vfoMemory;
+    expect(project('memory')).toMatchObject({
+      availability: { structural: true, operational: true },
+      reading: { status: 'known', value: true },
+    });
+    expect(project('vfo')).toMatchObject({
+      availability: { structural: true, operational: true },
+      reading: { status: 'known', value: false },
+    });
+  });
+
+  it('stays present but not operational, and never dispatches, while the tuning source is unknown', () => {
+    const spies = functionSpies();
+    const current = () => input({
+      radioFunctions: functionsInput({ vfoMemory: vfoMemoryField(null) }, spies),
+    });
+    expect(projectVfoOperations(current()).radioFunctions.vfoMemory.availability).toMatchObject({
+      structural: true, operational: false,
+    });
+    invokeVfoOperation(current, { kind: 'toggle-vfo-memory' });
+    expect(spies.onToggleVfoMemory).not.toHaveBeenCalled();
+  });
+
+  it('stays present but not operational without a callback', () => {
+    const functions = functionsInput({ vfoMemory: vfoMemoryField('vfo') }, functionSpies());
+    const projected = projectVfoOperations(input({
+      radioFunctions: { ...functions, onToggleVfoMemory: undefined },
+    }));
+    expect(projected.radioFunctions.vfoMemory.availability).toMatchObject({
+      structural: true, operational: false,
+    });
   });
 });

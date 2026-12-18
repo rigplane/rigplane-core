@@ -364,9 +364,16 @@
         tuner: viewModel.radioWideIndicators?.atu,
         vox: viewModel.txAux?.vox,
         dialLock: viewModel.radioWideIndicators?.dialLock,
+        // MOR-5872: the V/M key's fact is built from the
+        // `select_tuning_source` capability and the reported tuning source.
+        // This surface is capability-blind and the source is no view-model
+        // field, so the fact arrives only through `operationInput`, from
+        // the caller that holds both.
+        vfoMemory: undefined,
         onToggleTuner,
         onToggleVox,
         onToggleDialLock,
+        onToggleVfoMemory: undefined,
       },
       callbacks: {
         onToggleSplit,
