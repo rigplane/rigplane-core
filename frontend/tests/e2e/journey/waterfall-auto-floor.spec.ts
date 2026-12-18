@@ -3,7 +3,7 @@ import type { ServerState } from '../../../src/lib/types/state';
 import type { WsCommand } from '../../../src/lib/types/protocol';
 import type { RadioIntent } from '../../../src/lib/runtime/commands/radio-intents';
 import { ADAPTIVE_LEVELS } from '../../../src/lib/renderers/noise-floor';
-import { parseCurrentScopeFrame } from '../../../src/lib/runtime/adapters/scope-adapter';
+import { parseCurrentScopeFrame } from '../../../src/lib/runtime/scope-frame';
 import { DEFAULT_WORKSPACE } from '../../../src/presentation/workspace/contract';
 import { openPanorama } from './panorama-ready';
 import { watchScopeFrames } from './panorama-passband-probe';
