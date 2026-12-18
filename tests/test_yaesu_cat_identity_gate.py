@@ -36,6 +36,11 @@ from rigplane.core.radio_protocol import (
     ReplyObservable,
     serial_identity_hold,
 )
+from rigplane.core.reconnect_attempts import (
+    ReconnectAttempt,
+    ReconnectAttemptListener,
+    ReconnectAttemptLog,
+)
 from rigplane.core.serial_health import (
     SerialLinkHealth,
     serial_poll_timeouts_count,
@@ -98,6 +103,9 @@ class FakeCatTransport:
         # like the real transport's, the radio clears it after reporting it.
         self.serial_open_os_error: SerialOpenOsError | None = None
         self.open_port = open_port
+        # The real transport's recorder (MOR-5664/MOR-5847): the radio forwards
+        # both reopen hooks to it, and the web server subscribes on start.
+        self._reconnect_attempts = ReconnectAttemptLog()
         self.connect_calls = 0
         self.close_calls = 0
         self.queries: list[str] = []
@@ -132,6 +140,14 @@ class FakeCatTransport:
         self._last_valid_frame_monotonic = stamp
         if stamp is None:
             self._link_health.last_reply_monotonic = None
+
+    def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
+        return self._reconnect_attempts.attempts
+
+    def on_reconnect_attempt(
+        self, listener: ReconnectAttemptListener
+    ) -> Callable[[], None]:
+        return self._reconnect_attempts.subscribe(listener)
 
     @property
     def last_reply_monotonic(self) -> float | None:

@@ -361,11 +361,27 @@ export interface RadioHealthPublic {
   osError?: SerialOpenOsError | null;
   scopeHidden?: boolean | null;
   scopeHiddenCause?: ("scope_off" | "output_off" | "silent") | null;
+  reconnectAttempts?: ReconnectAttemptPublic[] | null;
 }
 export interface SerialOpenOsError {
   kind: "posix" | "win32";
   code: number;
   name: string | null;
+}
+/**
+ * One recorded reopen of a serial link (MOR-5664).
+ *
+ * ``open`` is ``"opened"`` or the closed class token of a failed open
+ * (``serial_not_found`` and siblings from ``core.serial_open``); it stays
+ * a plain string so receivers tolerate classes a newer Core adds.
+ * ``osError`` is present only on a failed open that raised an OS error.
+ */
+export interface ReconnectAttemptPublic {
+  attempt: number;
+  atMs: number;
+  device: string | null;
+  open: string;
+  osError?: SerialOpenOsError | null;
 }
 /**
  * WebSocket client counts per channel.
