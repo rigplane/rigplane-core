@@ -25,7 +25,8 @@ test('flat by default; the 3D key switches the pane, survives a reload and switc
   await expect(key).toHaveText('3D');
   await expect(key).toHaveAttribute('aria-pressed', 'false');
   await expect(key).toHaveAttribute('title', en['core.scope.stackedTrace.title']);
-  await expect(page.locator('.db-scale .tick').first()).toBeVisible();
+  // AUTO levels are on by default: the numeric dB labels would lie on the adaptive scale, so they are hidden.
+  await expect(page.locator('.db-scale .tick')).toHaveCount(0);
   // AVG and PEAK shape the flat trace only: shown with it, hidden in 3D.
   const avg = page.getByRole('button', { name: 'AVG', exact: true }).first();
   const peak = page.getByRole('button', { name: 'PEAK', exact: true }).first();
@@ -41,8 +42,9 @@ test('flat by default; the 3D key switches the pane, survives a reload and switc
   await expect(page.locator('button', { hasText: /^BANDS$/ }).first()).toBeVisible();
   // The frame the panel already holds reaches the new view.
   await expect.poll(async () => Number(await stacked.getAttribute('data-history-rows'))).toBeGreaterThan(0);
-  // The level scale stays beside the pane in the 3D view.
-  await expect(page.locator('.db-scale .tick').first()).toBeVisible();
+  // The level scale column stays beside the pane in the 3D view (no numeric labels while AUTO levels are on).
+  await expect(page.locator('.db-scale')).toHaveCount(1);
+  await expect(page.locator('.db-scale .tick')).toHaveCount(0);
   // The pane keeps its place: same box as the flat canvas had, waterfall untouched.
   const pane = await page.locator('.spectrum-area').boundingBox();
   const view = await stacked.boundingBox();
