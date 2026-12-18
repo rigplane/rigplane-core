@@ -599,16 +599,22 @@ describe('DualSdrFace memory tag (MOR-5759)', () => {
     return { target, component };
   }
 
-  it('places the tag in the MAIN cluster header after the VFO label', async () => {
+  it('places the tag in the MAIN cluster header after the VFO label, drawn by the shared unit', async () => {
     const { target, component } = mountFace({ ...view(), memoryTag: TAG });
     try {
       const tags = [...target.querySelectorAll('[data-memory-tag]')];
       expect(tags).toHaveLength(1);
       expect(tags[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
+      // What proves it is the shared `MemoryTag`, not the face's own text
+      // (MOR-5853): the unit names the form it chose and carries the full
+      // text as its title.
+      expect(tags[0].getAttribute('data-memory-tag-form')).toBe('full');
+      expect(tags[0].getAttribute('title')).toBe('MEM 25 · Cape Coral');
       const header = tags[0].closest('header')!;
       expect(header.closest('[data-receiver-cluster="0"]')).not.toBeNull();
-      expect([...header.children].slice(0, 3).map((node) => node.textContent?.trim()))
-        .toEqual(['MAIN', 'VFO', 'MEM 25 · Cape Coral']);
+      expect([...header.children].slice(0, 2).map((node) => node.textContent?.trim()))
+        .toEqual(['MAIN', 'VFO']);
+      expect(tags[0].closest('header > span')).toBe(header.children[2]);
       expect(target.querySelector('[data-receiver-cluster="1"] [data-memory-tag]')).toBeNull();
     } finally {
       await unmount(component);
