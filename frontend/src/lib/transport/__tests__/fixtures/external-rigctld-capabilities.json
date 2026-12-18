@@ -1167,6 +1167,8 @@
       "healthRevision": 1,
       "idMeter": null,
       "keySpeed": null,
+      "lastCommandedSource": null,
+      "lastRecalledChannel": null,
       "main": {
         "activeSlot": "A",
         "afLevel": null,
@@ -1228,6 +1230,8 @@
         }
       },
       "mainSubTracking": null,
+      "memoryChannel": null,
+      "memoryChannelName": null,
       "micGain": null,
       "monitorGain": null,
       "monitorMute": {
@@ -1302,6 +1306,7 @@
       "stateRevision": 14,
       "swrMeter": null,
       "tunerStatus": null,
+      "tuningSource": null,
       "tuningStep": null,
       "txAntenna": null,
       "txBandEdges": null,
