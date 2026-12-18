@@ -3,7 +3,7 @@ import type {
   DisplayObservation, MeterRfState, RadioViewModel, ReceiverIndicatorViewModel, TxAuxField,
 } from '../radio-view-model';
 import { topologyFixtures } from '../fixtures/topologies';
-import { projectPeerSplitDisplay } from '../radio-display-model';
+import { projectPeerSplitDisplay, slotMemoryTag } from '../radio-display-model';
 import { projectTxMeterDisplay } from '../tx-meter-display';
 import { CAPE_CORAL, memoryTagFixture } from '$lib/runtime/props/__tests__/support/memory-tag-fixture';
 
@@ -216,6 +216,31 @@ describe('projectPeerSplitDisplay', () => {
     });
     expect(display.receivers[0].memoryTag).toBeUndefined();
   });
+});
+
+// MOR-5853: the one show rule every reader of the view model calls.
+describe('slotMemoryTag (MOR-5853)', () => {
+  const TAG = memoryTagFixture(CAPE_CORAL);
+  const inMemory = (): RadioViewModel => ({ ...view(), memoryTag: TAG });
+  const [main, sub] = view().vfos;
+
+  it('gives the tag to MAIN\'s selected slot', () => {
+    expect(slotMemoryTag(inMemory(), 'MAIN', main)).toBe(TAG);
+  });
+
+  it.each([
+    ['the sub receiver', inMemory(), 'SUB', sub],
+    ['a receiver with no VFO on screen', inMemory(), 'MAIN', undefined],
+    ['VFO mode', view(), 'MAIN', main],
+    ['MAIN\'s unselected slot', {
+      ...inMemory(),
+      vfos: [{ ...main, isActive: false, isActiveSlot: false }, { ...main, isActive: true, isActiveSlot: true }],
+    }, 'MAIN', { ...main, isActiveSlot: false }],
+  ] satisfies [string, RadioViewModel, 'MAIN' | 'SUB', typeof main | undefined][])(
+    'draws nothing for %s', (_name, model, receiver, vfo) => {
+      expect(slotMemoryTag(model, receiver, vfo)).toBeUndefined();
+    },
+  );
 });
 
 function singleAb(active: 'A' | 'B' | null, knownB = true): RadioViewModel {

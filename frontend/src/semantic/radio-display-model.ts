@@ -132,6 +132,20 @@ function receiverIndicator(
   return view.receiverIndicators?.find((indicator) => indicator.receiver === receiver);
 }
 
+/**
+ * MOR-5853: the ONE show rule for the memory tag. The tag is the radio's
+ * (`view.memoryTag`, absent in VFO mode) and belongs to the readout of
+ * MAIN's selected slot — the sub receiver and the unselected slot of an A/B
+ * pair draw nothing. Every face that reads the view model directly calls
+ * this; `projectPeerSplitDisplay` applies it for the faces that read the
+ * display projection.
+ */
+export function slotMemoryTag(
+  view: RadioViewModel, receiver: ReceiverId, vfo: VfoViewModel | undefined,
+): MemoryChannelTag | undefined {
+  return receiver === 'MAIN' && vfo?.isActiveSlot ? view.memoryTag : undefined;
+}
+
 function receiverDisplay(
   view: RadioViewModel, receiver: ReceiverId, vfoSlot?: VfoSlotId,
 ): PeerSplitReceiverDisplay {
@@ -154,6 +168,7 @@ function receiverDisplay(
   const spectrum = !scopeStructural ? 'unsupported'
     : activity === 'unknown' ? 'unknown'
       : isActive ? 'waiting' : 'inactive';
+  const memoryTag = slotMemoryTag(view, receiver, vfo);
 
   return {
     receiver,
@@ -173,9 +188,8 @@ function receiverDisplay(
     pbtInnerHz: isActive ? displayValue(view.filterPassband?.pbtInner) : { state: 'unsupported' },
     pbtOuterHz: isActive ? displayValue(view.filterPassband?.pbtOuter) : { state: 'unsupported' },
     spectrum,
-    // MOR-5759: the one view-model tag, on MAIN's selected slot readout only.
-    ...(receiver === 'MAIN' && vfo?.isActiveSlot && view.memoryTag
-      ? { memoryTag: view.memoryTag } : {}),
+    // MOR-5759: the one view-model tag, through the one show rule.
+    ...(memoryTag !== undefined ? { memoryTag } : {}),
     dsp: {
       agc: displayValue(indicator?.agcMode, observed),
       nb: displayIndicator(indicator?.nbActive, observed),
