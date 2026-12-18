@@ -476,6 +476,8 @@
   "core.txMic.inputDevice.namesUnavailable": "The browser did not allow microphone access, so device names stay hidden. Allow the microphone for this page in the browser settings and try again.",
   "core.txMic.inputDevice.notFound": "{label} — not found",
   "core.txMic.inputDevice.help": "The device this browser captures for transmission. For a digital-mode program such as JTDX or WSJT-X, choose the virtual audio cable the program sends to. Applies from the next transmission.",
+  "core.txMic.inputDevice.listFailed": "The browser did not give the list of audio devices, so the devices offered may be incomplete or out of date. Reload the page to read the list again.",
+  "core.txMic.inputDevice.saveFailed": "This choice could not be saved, so it applies only until the page is reloaded. After that the transmission uses the input that was saved before, or the system default microphone.",
   "core.error.transport.timeout.title": "Connection Timed Out",
   "core.error.transport.timeout.body": "No response from {host}. Check that the radio is powered on and reachable.",
   "core.error.literalBrace.example": "Use '{'name} to refer to a placeholder.",

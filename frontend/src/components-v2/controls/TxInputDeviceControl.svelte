@@ -7,7 +7,11 @@
   import { onMount } from 'svelte';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   import { t } from '$lib/i18n';
-  import { getTxInputDevice, setTxInputDevice } from '$lib/stores/tx-input-device.svelte';
+  import {
+    getTxInputDevice,
+    getTxInputDeviceSaveFailed,
+    setTxInputDevice,
+  } from '$lib/stores/tx-input-device.svelte';
 
   /** One audio input as the picker lists it. */
   interface InputDevice {
@@ -33,9 +37,13 @@
   let listed = $state(false);
   /** The request behind "Show device names" was refused. */
   let namesRefused = $state(false);
+  /** The browser did not give the device list: what is offered is the list it gave last. */
+  let listFailed = $state(false);
   /** Identity of the newest enumeration in flight. */
   let refreshRequest = 0;
   const choice = $derived(getTxInputDevice());
+  /** The browser's storage refused the choice: it applies to this page only. */
+  const saveFailed = $derived(getTxInputDeviceSaveFailed());
 
   /** The browser hides device names until it may use the microphone. */
   const namesHidden = $derived(devices.some((device) => device.label === ''));
@@ -61,12 +69,16 @@
         .map((device) => ({ deviceId: device.deviceId, label: device.label }));
     } catch {
       // The browser would not say: the list it gave last time stays, and a
-      // saved device is not declared missing on that account.
+      // saved device is not declared missing on that account. The operator
+      // is told: a picker that stays without devices, or without names after
+      // the microphone was allowed, would read as a browser without any.
+      if (request === refreshRequest) listFailed = true;
       return;
     }
     if (request !== refreshRequest) return;
     devices = inputs;
     listed = true;
+    listFailed = false;
   }
 
   /** Ask for the microphone so the browser shows device names, then list again. */
@@ -92,8 +104,15 @@
 
   function choose(event: Event): void {
     const deviceId = (event.currentTarget as HTMLSelectElement).value;
-    const device = devices.find((entry) => entry.deviceId === deviceId);
     // "System default microphone" is the empty value: back to no choice.
+    // That is answered before the device list is searched: until the browser
+    // may use the microphone it lists inputs with an empty id as well, and
+    // saved as a choice, that id would be asked for on every transmission.
+    if (deviceId === '') {
+      setTxInputDevice(null);
+      return;
+    }
+    const device = devices.find((entry) => entry.deviceId === deviceId);
     setTxInputDevice(device === undefined ? null : { deviceId: device.deviceId, label: device.label });
   }
 
@@ -129,6 +148,12 @@
         <option value={choice.deviceId} disabled>{savedNotFoundLabel}</option>
       {/if}
     </select>
+    {#if listFailed}
+      <p class="tx-input-device-help" role="alert">{t('core.txMic.inputDevice.listFailed')}</p>
+    {/if}
+    {#if saveFailed}
+      <p class="tx-input-device-help" role="alert">{t('core.txMic.inputDevice.saveFailed')}</p>
+    {/if}
     {#if namesHidden}
       <p class="tx-input-device-help">{t('core.txMic.inputDevice.namesHidden')}</p>
       {#if namesRefused}

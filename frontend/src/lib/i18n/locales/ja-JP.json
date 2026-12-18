@@ -454,6 +454,8 @@
   "core.txMic.inputDevice.namesUnavailable": "ブラウザがマイクへのアクセスを許可しなかったため、デバイス名は表示されません。ブラウザの設定でこのページにマイクを許可してから、もう一度お試しください。",
   "core.txMic.inputDevice.notFound": "{label} — 見つかりません",
   "core.txMic.inputDevice.help": "送信時にブラウザが取り込むデバイスです。JTDX や WSJT-X などのデジタルモードプログラムでは、そのプログラムが音声を出力する仮想オーディオケーブルを選んでください。次回の送信から有効になります。",
+  "core.txMic.inputDevice.listFailed": "ブラウザがオーディオデバイスの一覧を返さなかったため、表示されているデバイスは不完全だったり古い可能性があります。ページを再読み込みして一覧を取得し直してください。",
+  "core.txMic.inputDevice.saveFailed": "この選択を保存できなかったため、ページを再読み込みするまでの間だけ有効です。再読み込み後は、以前に保存した入力デバイス、保存がなければシステム既定のマイクから送信されます。",
   "core.error.transport.timeout.title": "接続がタイムアウトしました",
   "core.error.transport.timeout.body": "{host} から応答がありません。トランシーバーの電源が入っており、到達可能であることを確認してください。",
   "core.error.literalBrace.example": "プレースホルダーを参照するには '{'name} と書きます。",

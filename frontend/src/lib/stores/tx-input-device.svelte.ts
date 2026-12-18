@@ -49,9 +49,20 @@ function readStored(): TxInputDeviceChoice | null {
 }
 
 let choice = $state.raw<TxInputDeviceChoice | null>(readStored());
+/** True when the browser's storage refused the choice: it applies to this page only. */
+let saveFailed = $state(false);
 
 export function getTxInputDevice(): TxInputDeviceChoice | null {
   return choice;
+}
+
+/**
+ * True when the browser's storage refused the current choice, so the choice
+ * applies to this page only: after a reload the capture goes by what was
+ * stored before, or by no choice. The operator gets to know.
+ */
+export function getTxInputDeviceSaveFailed(): boolean {
+  return saveFailed;
 }
 
 /** Save the choice; `null` returns to the browser default microphone. */
@@ -61,12 +72,15 @@ export function setTxInputDevice(next: TxInputDeviceChoice | null): void {
   try {
     if (next === null) localStorage.removeItem(TX_INPUT_DEVICE_KEY);
     else localStorage.setItem(TX_INPUT_DEVICE_KEY, JSON.stringify(next));
+    saveFailed = false;
   } catch {
-    /* persistence is best-effort */
+    // The choice still applies on this page; it is said that it is not saved.
+    saveFailed = true;
   }
 }
 
 /** Re-read the stored value (a page reload, in tests). */
 export function reloadTxInputDeviceForTests(): void {
   choice = readStored();
+  saveFailed = false;
 }

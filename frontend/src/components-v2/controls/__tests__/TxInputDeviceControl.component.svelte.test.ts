@@ -155,6 +155,9 @@ afterEach(() => {
   if (mounted) svelte.unmount(mounted);
   mounted = null;
   target.remove();
+  // A storage spy a failing test left behind would refuse the writes of the
+  // next test file in this worker.
+  vi.restoreAllMocks();
   delete (globalThis as any).AudioEncoder;
   delete (globalThis as any).MediaStreamTrackProcessor;
   Object.defineProperty(globalThis, 'navigator', {
@@ -215,6 +218,26 @@ describe('TX input device: control -> AudioManager -> getUserMedia (MOR-5701)', 
     expect(localStorage.getItem(KEY)).toBeNull();
   });
 
+  it('choosing the system default stores no choice, even while the browser lists an input without an id', async () => {
+    // Until the browser may use the microphone it lists the inputs without ids.
+    listed = [{ ...CABLE, deviceId: '', label: '' }, SPEAKERS];
+    installMedia([LAPTOP]);
+    localStorage.setItem(KEY, JSON.stringify(SAVED_CABLE));
+    const { audioManager } = await loadPage();
+    expect(entries()).toEqual([
+      ['System default microphone', false],
+      ['Microphone 1 (name hidden)', true],
+      [`${CABLE.label} — not found`, true],
+    ]);
+
+    pick(target, '');
+    expect(localStorage.getItem(KEY)).toBeNull();
+    expect(select().value).toBe('');
+    // The transmission asks for the default microphone once, naming no device.
+    expect(await transmit(audioManager)).not.toHaveProperty('deviceId');
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps unnamed devices unselectable, asks for the microphone, and names them once allowed', async () => {
     listed = [CABLE, LAPTOP].map(unnamed);
     await loadPage();
@@ -255,6 +278,73 @@ describe('TX input device: control -> AudioManager -> getUserMedia (MOR-5701)', 
       .toContain('The browser did not allow microphone access, so device names stay hidden.');
     expect(entries()[1]![1]).toBe(true);
     expect(target.querySelector('[data-testid="tx-input-device-show-names"]')).not.toBeNull();
+  });
+
+  it('says so when the browser allows the microphone but does not give the device list', async () => {
+    listed = [CABLE, LAPTOP].map(unnamed);
+    await loadPage();
+    const probe = streamOf(LAPTOP);
+    getUserMedia.mockResolvedValueOnce(probe);
+    enumerateDevices.mockRejectedValueOnce(new DOMException('Permission denied', 'NotAllowedError'));
+
+    target.querySelector<HTMLButtonElement>('[data-testid="tx-input-device-show-names"]')!.click();
+    await settle();
+
+    // The microphone was allowed: only the list did not come.
+    expect(probe.getTracks()[0]!.stop).toHaveBeenCalledOnce();
+    expect(target.querySelector('[role="alert"]')?.textContent)
+      .toContain('The browser did not give the list of audio devices');
+    expect(entries()[1]![1]).toBe(true);
+    expect(target.querySelector('[data-testid="tx-input-device-show-names"]')).not.toBeNull();
+
+    // The next list that comes clears it.
+    getUserMedia.mockResolvedValueOnce(streamOf(LAPTOP));
+    listed = [CABLE, LAPTOP];
+    target.querySelector<HTMLButtonElement>('[data-testid="tx-input-device-show-names"]')!.click();
+    await settle();
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(entries()).toEqual([
+      ['System default microphone', false],
+      [CABLE.label, false],
+      [LAPTOP.label, false],
+    ]);
+  });
+
+  it('says so when the browser gives no device list at all', async () => {
+    enumerateDevices.mockRejectedValue(new DOMException('Permission denied', 'NotAllowedError'));
+    await loadPage();
+    expect(entries()).toEqual([['System default microphone', false]]);
+    expect(target.querySelector('[role="alert"]')?.textContent)
+      .toContain('The browser did not give the list of audio devices');
+  });
+
+  it('says so when the choice could not be saved: it applies to this page only', async () => {
+    const { Control, audioManager } = await loadPage();
+    const second = document.createElement('div');
+    document.body.append(second);
+    const secondMount = svelte.mount(Control, { target: second });
+    await settle();
+    // The browser's storage refuses the write: it is full, or blocked for the site.
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+
+    pick(target, CABLE.deviceId);
+    expect(localStorage.getItem(KEY)).toBeNull();
+    expect(target.querySelector('[role="alert"]')?.textContent)
+      .toContain('This choice could not be saved');
+    // Every mounted copy says so, and this page transmits from the device just picked.
+    expect(second.querySelector('[role="alert"]')?.textContent).toContain('This choice could not be saved');
+    expect(await transmit(audioManager)).toMatchObject({ deviceId: { exact: CABLE.deviceId } });
+
+    // A choice that is stored clears it.
+    setItem.mockRestore();
+    pick(target, LAPTOP.deviceId);
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(second.querySelector('[role="alert"]')).toBeNull();
+
+    svelte.unmount(secondMount);
+    second.remove();
   });
 
   it('keeps the choice across a reload, in the picker and in the capture', async () => {

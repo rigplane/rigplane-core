@@ -3,7 +3,7 @@
  * device, kept per browser, and read through a parser so that only the
  * store's own shape counts.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const KEY = 'rigplane:tx-input-device';
 const load = () => import('../tx-input-device.svelte');
@@ -11,6 +11,11 @@ const load = () => import('../tx-input-device.svelte');
 beforeEach(() => {
   vi.resetModules();
   localStorage.clear();
+});
+// A storage spy a failing test left behind would refuse the writes of the
+// next test file in this worker.
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe('TX input device choice', () => {
@@ -33,6 +38,34 @@ describe('TX input device choice', () => {
     second.setTxInputDevice(null);
     expect(second.getTxInputDevice()).toBeNull();
     expect(localStorage.getItem(KEY)).toBeNull();
+  });
+
+  it('says so when the browser could not store the choice: it then applies to this page only', async () => {
+    const first = await load();
+    const cable = { deviceId: 'cable-out', label: 'CABLE Output (VB-Audio Virtual Cable)' };
+    const laptop = { deviceId: 'laptop-mic', label: 'Laptop Microphone' };
+    first.setTxInputDevice(cable);
+    expect(first.getTxInputDeviceSaveFailed()).toBe(false);
+
+    // The browser's storage refuses the write: it is full, or blocked for the site.
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    first.setTxInputDevice(laptop);
+    setItem.mockRestore();
+    // This page goes by the device just picked; the stored choice is still the one before.
+    expect(first.getTxInputDevice()).toEqual(laptop);
+    expect(first.getTxInputDeviceSaveFailed()).toBe(true);
+    expect(JSON.parse(localStorage.getItem(KEY)!)).toEqual(cable);
+
+    // A reload goes by what is stored: the choice from before, and no failure.
+    first.reloadTxInputDeviceForTests();
+    expect(first.getTxInputDevice()).toEqual(cable);
+    expect(first.getTxInputDeviceSaveFailed()).toBe(false);
+
+    // A choice that is stored is saved.
+    first.setTxInputDevice(laptop);
+    expect(first.getTxInputDeviceSaveFailed()).toBe(false);
   });
 
   it('reads anything but its own shape as no choice', async () => {
