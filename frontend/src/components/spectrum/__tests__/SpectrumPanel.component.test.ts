@@ -937,6 +937,7 @@ function mountPanel(props: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
+  localStorage.removeItem('rigplane-auto-floor');
   HTMLCanvasElement.prototype.getContext = vi.fn(panelCanvasContext) as any;
   components = [];
   traceReceiptCreations = 0;
@@ -7078,6 +7079,30 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
     } finally {
       capture.restore();
     }
+  });
+
+  it('keeps the AUTO choice when the panel is rebuilt', async () => {
+    const capture = captureWaterfallFixtures();
+    try {
+      const first = mountPanel();
+      first.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!.click();
+      flushSync();
+      expect(first.querySelector('[data-testid="scope-auto-floor-toggle"]')!.getAttribute('aria-pressed')).toBe('false');
+      expect(localStorage.getItem('rigplane-auto-floor')).toBe('off');
+      // A workspace import rebuilds the panel: a fresh instance starts from the saved choice, not from the default.
+      const rebuilt = mountPanel();
+      emitFrame({ sequence: 1 });
+      await flushWaterfallPaint();
+      expect(rebuilt.querySelector('[data-testid="scope-auto-floor-toggle"]')!.getAttribute('aria-pressed')).toBe('false');
+      expect(spectrumRendererHarness.lastOptions).toMatchObject({ adaptiveLevels: false });
+    } finally {
+      capture.restore();
+    }
+  });
+
+  it('does not save anything until the user changes the AUTO choice', () => {
+    mountPanel();
+    expect(localStorage.getItem('rigplane-auto-floor')).toBeNull();
   });
 
   it('returns to fixed mapping when the visible AUTO toggle is switched off', async () => {

@@ -173,7 +173,7 @@ for (const portrait of [false, true]) {
   test(portrait ? 'portrait REF writes the radio while the waterfall adapts'
     : 'AUTO, REF and AVG move the painted trace from real scope sweeps',
   async ({ page }, info) => {
-    // Each trace read waits for real sweeps from the simulator and the import waits for fresh rows; a loaded runner needs far more than the 60 s default.
+    // Each trace read waits for real sweeps from the simulator; a loaded runner needs more than the 60 s default.
     test.setTimeout(240_000);
     const server = await startJourneyServer(PORT, 14_250_000,
       ['--model', 'IC-7610', '--evidence', info.outputPath('radio.jsonl')],
@@ -324,23 +324,28 @@ for (const portrait of [false, true]) {
       await expect(settings).toHaveCount(0);
 
       const importedAt = frames.length;
-      await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels), { timeout: 30_000 }).toBe(true);
+      await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels)).toBe(true);
       await expect(more).toHaveCount(0);
       await expect(auto).toHaveCount(0);
-      // The bottom-edge pixel of the waterfall is not asserted here: after this import it stayed on the adaptive colour for 30 s in 5 of 10 loaded runs
-      // (cause open, MOR-5862). What the user chose is read back from the toggle below.
+      // The user switched AUTO off before the toggle disappeared: that choice holds, the new rows stay on the fixed mapping.
+      await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       expect(writes()).toEqual([0, 5]);
-      // Restoring the scope controls with a second import remounts them: the AUTO choice lives in the panel and must still read off.
+
+      // A second import restores the scope controls and rebuilds the panel; the user's AUTO choice must survive that and a page reload.
       await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
-      const settings2 = page.getByRole('dialog', { name: 'Settings', exact: true });
-      const workspace2 = settings2.getByRole('button', { name: 'WORKSPACE', exact: true });
-      if (await workspace2.getAttribute('aria-expanded') === 'false') await workspace2.click({ timeout: 10_000 });
-      const input2 = settings2.getByTestId('workspace-import-textarea');
-      await input2.fill(JSON.stringify(DEFAULT_WORKSPACE));
-      await settings2.getByTestId('workspace-import-button').click({ timeout: 10_000 });
-      await expect(input2).toHaveValue('');
+      const restoring = page.getByRole('dialog', { name: 'Settings', exact: true });
+      const restoreWorkspace = restoring.getByRole('button', { name: 'WORKSPACE', exact: true });
+      if (await restoreWorkspace.getAttribute('aria-expanded') === 'false') await restoreWorkspace.click({ timeout: 10_000 });
+      const restoreInput = restoring.getByTestId('workspace-import-textarea');
+      await restoreInput.fill(JSON.stringify(DEFAULT_WORKSPACE));
+      await restoring.getByTestId('workspace-import-button').click({ timeout: 10_000 });
+      await expect(restoreInput).toHaveValue('');
       await page.keyboard.press('Escape');
-      await expect(settings2).toHaveCount(0);
+      await expect(restoring).toHaveCount(0);
+      await more.click({ timeout: 10_000 });
+      await expect(auto).toHaveAttribute('aria-pressed', 'false');
+      await page.keyboard.press('Escape');
+      await openPanorama(page, `${BASE_URL}/?ui=v2`);
       await more.click({ timeout: 10_000 });
       await expect(auto).toHaveAttribute('aria-pressed', 'false');
     } finally {
