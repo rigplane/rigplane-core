@@ -248,9 +248,14 @@ from .runtime_helpers import (  # noqa: TID251
     snapshot_field_status_inputs,
     store_has_radio_observation,
 )
+from .state_schema import ReconnectAttemptPublic  # noqa: TID251
 from .tx_safety_view import build_tx_safety_payload  # noqa: TID251
 from .protocol import ScopeSourceCapabilities, encode_scope_frame_v2  # noqa: TID251
 from ..ws import WS_KEEPALIVE_INTERVAL, WebSocketConnection  # noqa: TID251
+from ..core.reconnect_attempts import (  # noqa: TID251
+    ReconnectAttempt,
+    ReconnectAttemptsCapable,
+)
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
@@ -1604,6 +1609,21 @@ class WebServer:
         # reconnect (which clears the StateStore) does not drop the saved levels.
         self.monitor_mute: MonitorMuteState = MonitorMuteState()
         self._health_signature: tuple[object, ...] | None = None
+        # MOR-5664: the newest reopen attempt number already carried by a
+        # revision; a new one bumps the revision without touching the age.
+        self._health_attempt_seen = 0
+        # MOR-5847: a recorded reopen pushes the state itself, whichever
+        # backend recorded it; no poller tick is waited for. A radio without
+        # a reopen record (LAN, rigctld, a test double) offers nothing.
+        self._unsubscribe_reconnect_attempts: Callable[[], None] | None = (
+            radio.on_reconnect_attempt(self._on_reconnect_attempt)
+            if isinstance(radio, ReconnectAttemptsCapable)
+            else None
+        )
+        # The link keeps the record before it writes what the open returned,
+        # so the push waits for that synchronous section to end; records kept
+        # in one section share it.
+        self._reconnect_attempt_push_pending: bool = False
         self._health_since_monotonic: float = time.monotonic()
         # MOR-2841: set once the startup gate released for a completely
         # silent link; ``_build_radio_health`` combines it with the gate's
@@ -3246,8 +3266,50 @@ class WebServer:
             self._health_signature = signature
             self._health_revision += 1
             self._health_since_monotonic = now
+        # MOR-5664: a newly recorded reopen reaches stream consumers on the
+        # revision alone. It is not a classified health fact, so the age of
+        # the current verdict (``sinceMs``) keeps running across retries
+        # that changed nothing else.
+        attempts = self._reconnect_attempt_rows()
+        if attempts:
+            health["reconnectAttempts"] = [
+                row.model_dump(exclude_unset=True) for row in attempts
+            ]
+            newest = attempts[-1].attempt
+            if newest != self._health_attempt_seen:
+                self._health_attempt_seen = newest
+                self._health_revision += 1
         health["sinceMs"] = int(max(0.0, now - self._health_since_monotonic) * 1000)
         return health
+
+    def _reconnect_attempt_rows(self) -> list[ReconnectAttemptPublic]:
+        """The radio's serial reopen records as their typed wire rows."""
+        radio = self._radio
+        if radio is None or not isinstance(radio, ReconnectAttemptsCapable):
+            return []
+        return [
+            ReconnectAttemptPublic.from_record(record)
+            for record in radio.reconnect_attempts()
+        ]
+
+    def _on_reconnect_attempt(self, _attempt: ReconnectAttempt) -> None:
+        """A reopen was recorded: the state that carries it goes out now.
+
+        Both serial links keep the record inside the open, before their
+        handler writes what the open returned (``serial_open_error``,
+        ``serial_open_os_error``). Pushed from here, the first frame of a
+        failed open carried the attempt next to the health facts of the
+        previous one. The push is therefore made on the loop's next turn,
+        after that write; records kept in one synchronous section share it.
+        """
+        if self._reconnect_attempt_push_pending:
+            return
+        self._reconnect_attempt_push_pending = True
+        asyncio.get_running_loop().call_soon(self._push_reconnect_attempts)
+
+    def _push_reconnect_attempts(self) -> None:
+        self._reconnect_attempt_push_pending = False
+        self._broadcast_state_update()
 
     def broadcast_notification(
         self,
@@ -4320,6 +4382,10 @@ class WebServer:
         unsubscribe = self._managed_tx_change_unsubscribe
         self._managed_tx_change_unsubscribe = None
         self._managed_tx_hint_authority = None
+        if unsubscribe is not None:
+            unsubscribe()
+        unsubscribe = self._unsubscribe_reconnect_attempts
+        self._unsubscribe_reconnect_attempts = None
         if unsubscribe is not None:
             unsubscribe()
         self._unsubscribe_provider_generation()
