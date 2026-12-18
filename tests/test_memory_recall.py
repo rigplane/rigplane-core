@@ -851,6 +851,50 @@ async def test_capability_endpoints_serve_the_tuning_source_tag_only_when_admitt
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+async def test_ftx1_web_serves_the_tag_and_the_switch_reaches_the_wire(
+    protocol: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server that switches the FTX-1 to the VFO is the one that says so."""
+    radio, wire = _ftx1_mode_readback(b"VM000;", monkeypatch)
+    async with _ftx1_web_peer(radio) as (web, entries, consumer):
+        served = await _served_capabilities(web)
+        assert _TUNING_SOURCE_TAG in served["capabilities"]
+        request_task = asyncio.create_task(
+            _request(web, protocol, "set_memory_mode", {"source": "vfo"})
+        )
+        status, result = await _await_request(
+            request_task, "the tuning source switch to complete"
+        )
+        await await_until(
+            lambda: consumer.done(), description="the switch consumer to finish"
+        )
+        await consumer
+
+    assert status == (200 if protocol == "http" else None)
+    assert result["ok"] is True
+    assert [entry.command for entry in entries] == [SetMemoryMode(TuningSource.VFO)]
+    assert wire.written == [b"VM000;", b"VM0;"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("recall_model", "admitted"),
+    [("IC-705", True), ("IC-7610", True), ("X6100", False)],
+)
+async def test_icom_web_serves_the_tag_exactly_where_the_switch_is_admitted(
+    recall_web, admitted: bool
+) -> None:
+    """MOR-5872: a CI-V radio gets the tag with its 07/08 pair, not without."""
+    web, _transport, entries, _consumer = recall_web
+    served = await _served_capabilities(web)
+    assert (_TUNING_SOURCE_TAG in served["capabilities"]) is admitted
+    assert entries == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "params",
     [{"source": True}, {"source": "unknown"}, {"source": "vfo", "channel": 4}],

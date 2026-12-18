@@ -58,7 +58,9 @@ afterEach(() => {
 
 describe('MemoryTag, the way back to the VFO (MOR-5872)', () => {
   it('is a plain label when nothing provides the action', () => {
-    const tag = mountTag(null).querySelector('[data-memory-tag]');
+    const target = mountTag(null);
+    expect(target.querySelector('button')).toBeNull();
+    const tag = target.querySelector('[data-memory-tag]');
     expect(tag?.tagName).toBe('SPAN');
     expect(tag?.getAttribute('title')).toBe('MEM 25 · Cape Coral');
   });
@@ -71,17 +73,21 @@ describe('MemoryTag, the way back to the VFO (MOR-5872)', () => {
     expect(tag?.getAttribute('title')).toBe('MEM 25 · Cape Coral');
   });
 
-  it('is a button that names the action and runs it on a click', () => {
+  it('wraps the label in a button that names the action and runs it on a click', () => {
     const target = mountTag(() => LEAVE);
-    const button = target.querySelector<HTMLButtonElement>('button[data-memory-tag]');
+    const button = target.querySelector<HTMLButtonElement>('button.memory-tag-leave');
     expect(button).not.toBeNull();
     expect(button?.type).toBe('button');
     expect(button?.getAttribute('title')).toBe('Return to VFO');
     expect(button?.getAttribute('aria-label')).toBe('Return to VFO');
-    // The label itself is the radio's own data, exactly as the label drew it.
-    expect(button?.textContent?.trim()).toBe('MEM 25 · Cape Coral');
-    expect(button?.getAttribute('data-memory-tag-form')).toBe('full');
-    expect(target.querySelector('span[data-memory-tag]')).toBeNull();
+    // The label itself is the radio's own data, on the same hook every
+    // face and test reads, exactly as the plain label drew it.
+    const tag = button?.querySelector('[data-memory-tag]');
+    expect(tag?.tagName).toBe('SPAN');
+    expect(tag?.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    expect(tag?.getAttribute('data-memory-tag-form')).toBe('full');
+    expect(tag?.getAttribute('title')).toBeNull();
+    expect(target.querySelectorAll('[data-memory-tag]')).toHaveLength(1);
 
     button?.click();
     expect(LEAVE.run).toHaveBeenCalledTimes(1);
@@ -91,9 +97,10 @@ describe('MemoryTag, the way back to the VFO (MOR-5872)', () => {
     // 60px: room for `MEM 25` (6 glyphs), not the 19 of the full label.
     layout(60);
     const target = mountTag(() => LEAVE);
-    const button = target.querySelector<HTMLButtonElement>('button[data-memory-tag]');
-    expect(button?.textContent?.trim()).toBe('MEM 25');
-    expect(button?.getAttribute('data-memory-tag-form')).toBe('medium');
+    const button = target.querySelector<HTMLButtonElement>('button.memory-tag-leave');
+    const tag = button?.querySelector('[data-memory-tag]');
+    expect(tag?.textContent?.trim()).toBe('MEM 25');
+    expect(tag?.getAttribute('data-memory-tag-form')).toBe('medium');
     // The action is named whatever form fits.
     expect(button?.getAttribute('aria-label')).toBe('Return to VFO');
     // The hidden sizers still hold the box at the full form's width.

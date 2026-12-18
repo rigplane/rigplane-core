@@ -100,13 +100,13 @@
   {#if leave}
     <button
       type="button"
-      class="memory-tag-text memory-tag-leave"
-      data-memory-tag
-      data-memory-tag-form={form}
+      class="memory-tag-leave"
       title={leave.label}
       aria-label={leave.label}
       onclick={leave.run}
-    >{shown}</button>
+    >
+      <span class="memory-tag-text" data-memory-tag data-memory-tag-form={form}>{shown}</span>
+    </button>
   {:else}
     <span
       class="memory-tag-text"
@@ -140,11 +140,13 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  /* MOR-5872: the same text in the same cell, now a button — no chrome of
-     its own, so the tag looks as it did until it is pointed at. */
+  /* MOR-5872: the same text span in the same cell, wrapped in a button
+     that carries the click — no chrome of its own, so the tag looks as it
+     did until it is pointed at. */
   .memory-tag-leave {
+    grid-area: 1 / 1;
     display: block;
-    width: 100%;
+    min-width: 0;
     margin: 0;
     padding: 0;
     border: 0;
@@ -152,9 +154,13 @@
     color: inherit;
     font: inherit;
     text-align: inherit;
+    appearance: none;
     cursor: pointer;
   }
-  .memory-tag-leave:hover {
+  .memory-tag-leave .memory-tag-text {
+    display: block;
+  }
+  .memory-tag-leave:hover .memory-tag-text {
     text-decoration: underline;
   }
   .memory-tag-leave:focus-visible {
