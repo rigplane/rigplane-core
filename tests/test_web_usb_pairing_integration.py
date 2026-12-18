@@ -1487,7 +1487,7 @@ async def test_cached_tree_restart_over_web_audio(clock, monkeypatch, missing_en
                 await _disconnect_driven(radio, clock)
 
 
-@pytest.mark.parametrize("provider", ["icom-serial", "yaesu-serial", "icom-lan"])
+@pytest.mark.parametrize("provider", ["icom-serial", "yaesu-serial", "network-radio"])
 async def test_web_warms_only_ready_providers_with_the_usb_tree_capability(
     monkeypatch, provider
 ):
@@ -1506,7 +1506,7 @@ async def test_web_warms_only_ready_providers_with_the_usb_tree_capability(
     ready = False
     monkeypatch.setattr(type(radio), "connected", property(lambda _: ready))
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
-    serial = provider != "icom-lan"
+    serial = provider != "network-radio"
     assert isinstance(radio, UsbAudioTreeWarmupCapable) is serial
     server._warm_usb_audio_tree()
     warm.assert_not_called()
