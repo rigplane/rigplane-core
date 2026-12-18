@@ -226,5 +226,10 @@ class AudioContributor:
         # happened before the radio went away.
         if ctx.browser_tx_input is not None:
             payload["browser_tx_input"] = _browser_tx_input(ctx.browser_tx_input)
+        # MOR-5849: how the last transmission went — client sequence gaps
+        # and the station's TX output underruns. Counters only, no device
+        # or path, so they need no redaction.
+        if ctx.last_tx_stream is not None:
+            payload["last_tx_stream"] = dict(ctx.last_tx_stream)
         text = json.dumps(payload, indent=2, sort_keys=True)
         (output_dir / "audio.json").write_text(text + "\n", encoding="utf-8")

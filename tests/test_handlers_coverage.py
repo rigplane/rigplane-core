@@ -2728,6 +2728,7 @@ async def test_audio_handler_reader_control_tx_and_sender_paths(
         subscribe=AsyncMock(return_value=asyncio.Queue()),
         unsubscribe=AsyncMock(),
         negotiated_rx_format=lambda _q: {"codec": "pcm16"},
+        record_tx_stream=lambda _facts: None,
     )
     radio = _make_legacy_opus_tx_radio()
     ws = SimpleNamespace(
@@ -2809,6 +2810,7 @@ async def test_audio_handler_control_and_tx_guard_paths() -> None:
         subscribe=AsyncMock(return_value=asyncio.Queue()),
         unsubscribe=AsyncMock(),
         negotiated_rx_format=lambda _q: {"codec": "pcm16"},
+        record_tx_stream=lambda _facts: None,
     )
     handler = AudioHandler(ws, radio, broadcaster)
 

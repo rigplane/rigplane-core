@@ -282,6 +282,26 @@ class TxStreamHealth:
         }
 
 
+class TxOutputHealth(NamedTuple):
+    """Write health of one TX-carrying stream instance (MOR-5849).
+
+    A stream's counters are its own since it opened and start over when
+    the stream is replaced, so ``instance`` names the stream they belong
+    to: it changes whenever the driver opens or replaces the stream that
+    carries TX. A caller measuring one transmission keeps a baseline per
+    instance and never subtracts across two.
+
+    ``live`` is ``True`` for a reading taken off the open stream. ``False``
+    is the last reading of a stream the driver tore down: its counters
+    stopped there, and no reading of the stream that replaced it reaches
+    them.
+    """
+
+    instance: int
+    health: TxStreamHealth
+    live: bool
+
+
 @dataclass(frozen=True, slots=True)
 class RxStreamHealth:
     """Snapshot of capture callback delivery and input-side health."""
@@ -3035,5 +3055,6 @@ __all__ = [
     "RxStream",
     "TxPlayoutPolicy",
     "TxStream",
+    "TxOutputHealth",
     "TxStreamHealth",
 ]

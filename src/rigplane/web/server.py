@@ -8363,6 +8363,12 @@ class WebServer:
             if isinstance(broadcaster, AudioBroadcaster)
             else None
         )
+        # MOR-5849: how the last transmission went, read the same way.
+        last_tx_stream = (
+            broadcaster.last_tx_stream()
+            if isinstance(broadcaster, AudioBroadcaster)
+            else None
+        )
         try:
             result = await self._diagnostics.handle_preview(
                 body_dict,
@@ -8373,6 +8379,7 @@ class WebServer:
                 if self._iq_scope_source is not None
                 else None,
                 browser_tx_input=browser_tx_input,
+                last_tx_stream=last_tx_stream,
             )
         except _ClientError as exc:
             await _send_diag_error(writer, exc.status, exc.code, exc.message)
