@@ -1007,7 +1007,9 @@ def _serialize_max_power(profile: "RadioProfile", radio: object) -> dict[str, ob
     return payload
 
 
-def _provider_owned_capability_facts(radio: object) -> dict[str, object]:
+def _provider_owned_capability_facts(
+    radio: object, caps: Collection[str]
+) -> dict[str, object]:
     """The contract-required facts a provider-owned backend states itself.
 
     MOR-5718. ``WebServer._get_profile_unless_provider_owned`` answered
@@ -1027,14 +1029,40 @@ def _provider_owned_capability_facts(radio: object) -> dict[str, object]:
     daemon answered) is shown regardless of the catalog; a catalog only says
     what can be chosen.
     """
-    assert isinstance(radio, ProviderOwnedStateCapable)
     return {
-        "vfoScheme": radio.provider_vfo_scheme,
+        **_provider_owned_topology(radio, caps),
         "freqRanges": [],
         "modes": [],
         "modeFamilies": {},
         "filters": [],
         "txBands": None,
+    }
+
+
+def _provider_owned_topology(radio: object, caps: Collection[str]) -> dict[str, object]:
+    """The receiver/VFO shape of the state a provider-owned backend reports.
+
+    MOR-5718. Whoever owns the STATE owns its SHAPE. A provider-owned backend
+    serves the readings it took itself whatever model the operator configured,
+    so ``receivers`` and ``vfoScheme`` describe THAT state and nothing else:
+    the receiver count follows the provider's own ``dual_rx`` admission and
+    the scheme is ``ProviderOwnedStateCapable.provider_vfo_scheme``. The two
+    are paired the way the client's contract pairs them (``single`` and ``ab``
+    take one receiver, the other schemes two).
+
+    This also holds when the configured model resolves to a RigPlane profile
+    (``--model FT-991A`` on an external rigctld). The profile then lends its
+    catalogs to the document, but its topology describes the state a RigPlane
+    backend would have read through the radio's own protocol -- per-slot A/B
+    leaves an external daemon never supplies -- and the client would look for
+    those leaves and blank the readings that ARE there. The same rule retires
+    the profile's ``vfoReadback``: it names the slot identity of a slotted
+    state, which this state does not have.
+    """
+    assert isinstance(radio, ProviderOwnedStateCapable)
+    return {
+        "receivers": 2 if "dual_rx" in caps else 1,
+        "vfoScheme": radio.provider_vfo_scheme,
     }
 
 
@@ -4780,6 +4808,14 @@ class WebServer:
                     **_serialize_max_power(profile, self._radio),
                 }
             )
+            # MOR-5718: the sibling of the ``/api/v1/capabilities`` rule. A
+            # configured model that resolved to this profile lends its
+            # catalogs here too, never the shape of a provider-owned state.
+            if isinstance(self._radio, ProviderOwnedStateCapable):
+                topology = _provider_owned_topology(self._radio, caps)
+                capabilities["maxReceivers"] = topology["receivers"]
+                capabilities["vfoScheme"] = topology["vfoScheme"]
+                capabilities.pop("vfoReadback", None)
         body = json.dumps(
             {
                 # Backward-compatible legacy fields
@@ -5687,7 +5723,13 @@ class WebServer:
             payload["txBands"] = _serialize_tx_bands(profile)
             payload.update(_serialize_max_power(profile, self._radio))
         else:
-            payload.update(_provider_owned_capability_facts(self._radio))
+            payload.update(_provider_owned_capability_facts(self._radio, caps))
+        if profile is not None and isinstance(self._radio, ProviderOwnedStateCapable):
+            # MOR-5718: the model resolved to a profile, so its catalogs are
+            # served above -- but the provider owns the state, and the shape
+            # of the state is not a catalog. Its topology wins.
+            payload.update(_provider_owned_topology(self._radio, caps))
+            payload.pop("vfoReadback", None)
         available = webrtc_available()
         payload["webrtc"] = WebRtcTransportStatus(
             available=available,

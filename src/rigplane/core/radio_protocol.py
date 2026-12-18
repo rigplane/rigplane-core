@@ -1452,9 +1452,11 @@ class ProviderOwnedStateCapable(Protocol):
 
         One of ``single``, ``ab``, ``ab_shared``, ``main_sub`` -- the values
         ``GET /api/v1/capabilities`` publishes. A profile-backed radio
-        publishes ``profile.vfo_scheme``; a provider-owned one has no
-        profile, so it states the receiver/VFO shape of the state it serves
-        itself, and the web layer serves it verbatim. It names the SHAPE OF
+        publishes ``profile.vfo_scheme``; a provider-owned one states the
+        receiver/VFO shape of the state it serves itself, and the web layer
+        serves it verbatim -- also when a model the operator configured
+        resolves to a profile (MOR-5718): the profile may lend its catalogs,
+        never the shape of a state it did not read. It names the SHAPE OF
         THE STATE, not what the radio can switch: a backend that reports one
         receiver-level readout is ``single`` even when the radio has an A/B
         switch it can operate. The client's contract requires the field on

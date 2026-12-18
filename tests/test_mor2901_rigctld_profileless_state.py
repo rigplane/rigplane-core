@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 
-from fake_rigctld import FakeRigctldServer
+from fake_rigctld import FakeRigctldServer, FakeRigctldState
 from rigplane.backends.rigctld_client import RigctldClientRadio
 from rigplane.core import state_store as state_store_module
 from rigplane.core._bounded_queue import BoundedQueue
@@ -288,6 +288,143 @@ async def test_documents_match_the_frontend_fixture(
     assert envelope["data"]["main"]["freqHz"] == 145_000_000
     assert envelope["data"]["main"]["mode"] == "FM"
     assert envelope["data"]["fieldStatus"]["main.mode"]["observed"] is True
+
+
+#: MOR-5718: the same two documents for an external rigctld whose CONFIGURED
+#: model resolves to a RigPlane profile -- one model with a single receiver
+#: and absolute A/B slots (FT-991A: ``ab`` / ``absolute``), one with two
+#: receivers and no A/B (IC-7610: ``main_sub`` / ``none``). Replayed by
+#: ``mor5718-recognized-model-readouts.component.test.ts``.
+_RECOGNIZED_MODELS = ("FT-991A", "IC-7610")
+_RECOGNIZED_FIXTURE = _FRONTEND_FIXTURE.with_name(
+    "external-rigctld-recognized-model.json"
+)
+
+
+async def _capture_recognized_model_documents(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> tuple[dict, dict]:
+    """The server's two documents for one configured model, pinned like the
+    profile-less capture.
+
+    The readings take the real road: the fake daemon answers ``f`` / ``m``
+    (``7074000`` / ``PKTUSB``) and the rest, the backend's own decoder turns
+    the answers into observations, and the server's store binds them -- no
+    hand-written ``Observation`` stands in for the backend.
+    """
+    from rigplane.backends.rigctld_client.observations import (
+        RigctldClientObservationAdapter,
+    )
+    from tests.web.test_state_wire_goldens import _GENERATOR
+
+    for name in _GENERATOR._JITTER_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    clock = VirtualClock(start=_GENERATOR._PINNED_MONOTONIC)
+    clock.scope_to(monkeypatch, web_server_module)
+    monkeypatch.setattr(runtime_helpers, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(
+        state_store_module.FreshnessClock, "now", lambda self: clock.now
+    )
+
+    async with FakeRigctldServer(
+        state=FakeRigctldState(frequency_hz=7_074_000, mode="PKTUSB", passband_hz=2400)
+    ) as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port, model=model)
+        await radio.connect()
+        try:
+            server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+            store = server.command_state_store
+            adapter = RigctldClientObservationAdapter(radio, clock=lambda: clock.now)
+            answered = [
+                *await adapter.read_freq_mode_controls(),
+                await adapter.read_ptt(),
+                *await adapter.read_slow_controls(),
+            ]
+            active_vfo = await adapter.read_active_vfo()
+            assert active_vfo is not None, "the daemon answers its VFO"
+            for observation in (*answered, active_vfo):
+                store.apply_current(observation)
+            with _GENERATOR._pinned_liveness():
+                envelope = await _GENERATOR._capture_http_state_envelope(server)
+            writer = _MemoryWriter()
+            await server._handle_http(  # noqa: SLF001
+                writer, "GET", "/api/v1/capabilities", {"host": "localhost:8470"}
+            )
+            status, capabilities = _status_and_json(writer)
+            assert status == 200
+            capabilities["webrtc"]["available"] = False
+            return capabilities, envelope
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", _RECOGNIZED_MODELS)
+async def test_recognized_model_lends_its_catalogs_never_the_state_shape(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MOR-5718: a configured model that resolves to a profile changes the
+    catalogs the server serves, never the SHAPE of the state.
+
+    An external rigctld reads what the daemon answers -- one receiver-level
+    readout -- whatever ``--model`` says. With a recognized model the profile
+    resolved, and the documents advertised ITS topology (``ab`` /
+    ``absolute``), so the client looked for per-slot A/B readings that no
+    daemon supplies and blanked the frequency and the mode that were in the
+    state. The provider owns the state, so its topology wins: ``single``,
+    one receiver, no slot readback, in ``/api/v1/capabilities`` and in its
+    ``/api/v1/info`` sibling alike.
+    """
+    capabilities, envelope = await _capture_recognized_model_documents(
+        monkeypatch, model
+    )
+    # The profile resolved, so its catalogs are served...
+    assert capabilities["model"] == model
+    assert capabilities["modes"]
+    assert capabilities["freqRanges"]
+    # ...and never the shape of a state the provider read itself.
+    assert capabilities["vfoScheme"] == "single"
+    assert capabilities["receivers"] == 1
+    assert "vfoReadback" not in capabilities
+    assert envelope["data"]["main"]["freqHz"] == 7_074_000
+    assert envelope["data"]["main"]["mode"] == "PKTUSB"
+    assert envelope["data"]["fieldStatus"]["main.mode"]["observed"] is True
+    assert envelope["providerGeneration"] == capabilities["providerGeneration"]
+
+    # The frontend replays exactly these documents.
+    committed = json.loads(_RECOGNIZED_FIXTURE.read_text(encoding="utf-8"))
+    if committed.get(model) != {"capabilities": capabilities, "state": envelope}:
+        # The recapture a producer change needs: recapture, review the diff,
+        # commit the file.
+        print(
+            f"MOR5718-CAPTURE {model} "
+            + json.dumps(
+                {"capabilities": capabilities, "state": envelope}, sort_keys=True
+            )
+        )
+        raise AssertionError(
+            f"the committed documents for {model} differ from the server's output"
+        )
+
+
+@pytest.mark.asyncio
+async def test_recognized_model_info_lends_its_catalogs_never_the_state_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ``/api/v1/info`` sibling publishes the same provider topology."""
+    radio = RigctldClientRadio(host="127.0.0.1", port=0, model="FT-991A")
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writer = _MemoryWriter()
+    await server._handle_http(  # noqa: SLF001
+        writer, "GET", "/api/v1/info", {"host": "localhost:8470"}
+    )
+    status, info = _status_and_json(writer)
+    assert status == 200
+    facts = info["capabilities"]
+    assert facts["modes"]
+    assert facts["vfoScheme"] == "single"
+    assert facts["maxReceivers"] == 1
+    assert "vfoReadback" not in facts
 
 
 @pytest.mark.asyncio
