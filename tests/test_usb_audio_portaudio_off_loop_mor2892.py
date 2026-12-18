@@ -1256,9 +1256,10 @@ async def test_actual_windows_resolver_mapping_shares_selection_deadline_under_l
     virtual_clock: VirtualClock,
 ) -> None:
     for _ in range(50):
-        await _assert_windows_resolver_mapping_shares_selection_deadline(
-            monkeypatch, virtual_clock, mapping_submission_delay_s=0.02
-        )
+        with monkeypatch.context() as iteration:
+            await _assert_windows_resolver_mapping_shares_selection_deadline(
+                iteration, virtual_clock, mapping_submission_delay_s=0.02
+            )
 
 
 async def _assert_windows_resolver_mapping_shares_selection_deadline(
@@ -1297,8 +1298,18 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
     entered = threading.Event()
     sdk_threads: list[int] = []
     submissions: list[tuple[str, float]] = []
-    before = bounded_portaudio_pool.inflight
+    topology_reads: list[Future] = []
     run_bounded = bounded_portaudio_pool.run_bounded
+    submit_tracked_sync = bounded_portaudio_pool.submit_tracked_sync
+
+    def record_topology_submission(fn, *, reserve_workers):
+        future = submit_tracked_sync(fn, reserve_workers=reserve_workers)
+        topology_reads.append(future)
+        return future
+
+    monkeypatch.setattr(
+        bounded_portaudio_pool, "submit_tracked_sync", record_topology_submission
+    )
 
     async def record_submission(fn, *, what, direction, timeout, warn_on_timeout=True):
         if len(submissions) == 2 and mapping_submission_delay_s:
@@ -1337,8 +1348,8 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
     monkeypatch.setattr(bounded_portaudio_pool, "run_bounded", record_submission)
     monkeypatch.setattr(backend, "list_devices", delayed_list)
     sd.query_devices = query_devices
+    attempt = asyncio.create_task(driver.start_rx(lambda _frame: None))
     try:
-        attempt = asyncio.create_task(driver.start_rx(lambda _frame: None))
         # Real event: the resolver worker (a real thread) reached the gated
         # SDK call, so the mapping's bound is the one timer left on the loop.
         await await_until(
@@ -1369,18 +1380,25 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
         reserve = min(0.25, total_budget / 4)
         assert 0 < pnp_timeout <= 0.02
         assert enum_budget_consumed + pnp_timeout <= selection_deadline - reserve + 1e-6
-        assert bounded_portaudio_pool.inflight == before + 1
+        assert len(topology_reads) == 1
+        assert topology_reads[0].done()
+        # The SDK gate holds the mapping worker. The topology future can
+        # already be done while the pool's decrement callback is still pending.
+        assert bounded_portaudio_pool.inflight in (1, 2)
         assert not backend.rx_streams
         assert driver.selected_rx_device is None
         assert driver.selected_tx_device is None
     finally:
         gate.set()
+        if not attempt.done():
+            attempt.cancel()
+            await asyncio.gather(attempt, return_exceptions=True)
         # ``drain_pool`` parks on ``asyncio.sleep``, which a virtual loop
         # only leaves on ``elapse``: the same real-event wait bounds it here.
         await await_until(
             lambda: bounded_portaudio_pool.inflight == 0,
             timeout=10.0,
-            description="abandoned resolver worker to drain",
+            description="topology and mapping workers to drain",
         )
     assert driver.selected_rx_device is None
     assert driver.selected_tx_device is None
