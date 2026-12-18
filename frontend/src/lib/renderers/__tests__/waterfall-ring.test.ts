@@ -18,7 +18,7 @@ describe('MOR-4272 texture ring', () => {
     expect(uploads.map(call => call.args[3])).toEqual(Array.from({ length: 30 }, (_, i) => i % 3));
     for (const call of uploads) {
       expect(call.args.slice(4, 8)).toEqual([100, 1, f.gl.RED, f.gl.UNSIGNED_BYTE]);
-      // The uploaded row is the [1 2 1]-filtered scratch, constant 40 here.
+      // The uploaded row is the scratch row, constant 40 here.
       expect(Array.from((call.args[8] as Uint8Array).subarray(0, 100))).toEqual(Array(100).fill(40));
       expect(call.args[9]).toBe(0);
     }

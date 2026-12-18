@@ -32,9 +32,11 @@ from typing import (
 from ._portaudio_enum import _NATIVE_LOCK, WASAPI_HOST_API, portaudio_native_access
 from ._usb_holder import (
     HOLDER_LOOKUP_TIMEOUT_S,
+    UNKNOWN_HOLDER,
+    HolderInfo,
     HolderLookup,
-    find_holder_name,
-    holder_exe_name,
+    find_holder,
+    holder_info,
 )
 
 logger = logging.getLogger(__name__)
@@ -878,12 +880,45 @@ class _WindowsMtaLease:
         self._cookie, self._ole32 = None, None
 
 
+@dataclass(frozen=True, slots=True)
+class AudioOsError:
+    """The raw code and short text of an open refusal, as PortAudio gave it
+    (MOR-5628): a PaErrorCode, or the host API's own code (a WASAPI HRESULT)
+    with its text. ``text`` is PortAudio's fixed English message, never a
+    path or a user name."""
+
+    code: int
+    text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AudioBusyFacts:
+    """What an in-use refusal saw (MOR-5628).
+
+    The endpoint that was opened (its PortAudio name and index), the capture
+    mode that was requested and the mode of the open that was refused last
+    (``exclusive-preferred`` tries exclusive first, then shared), the raw
+    error of that refusal when it carried a code, and what is known about
+    the holder (:class:`HolderInfo`; ``unknown`` when nothing is).
+    """
+
+    endpoint_name: str
+    endpoint_index: int
+    requested_mode: CaptureMode
+    failed_mode: Literal["shared", "exclusive"]
+    os_error: AudioOsError | None
+    holder: HolderInfo
+
+
 class AudioDeviceBusyError(RuntimeError):
     """Another program holds the codec (MOR-4030).
 
     Windows refuses a shared open while an exclusive holder exists, so RX
     cannot start until the holder lets go. ``holder`` is the holding
     program's executable name when it could be found, never a path.
+    ``facts`` (:class:`AudioBusyFacts`, MOR-5628) says which endpoint, in
+    which mode, with which raw error and who holds it; ``None`` for a refusal
+    raised without them.
     """
 
     def __init__(
@@ -892,10 +927,12 @@ class AudioDeviceBusyError(RuntimeError):
         *,
         device_index: int | None = None,
         holder: str | None = None,
+        facts: AudioBusyFacts | None = None,
     ) -> None:
         super().__init__(message)
         self.device_index = device_index
         self.holder = holder
+        self.facts = facts
 
 
 # How PortAudio reports a codec another program holds exclusively. The real
@@ -947,6 +984,34 @@ def _is_in_use_refusal(error: BaseException) -> bool:
     )
 
 
+def _in_use_os_error(error: BaseException) -> AudioOsError | None:
+    """The raw code and short text by which *error* says the device is in use.
+
+    Read from the shape sounddevice gives a PortAudio error,
+    ``(message, PaErrorCode[, (host API, host error code, host error text)])``:
+    PortAudio's own code when that is an in-use code, else the host API's
+    code (a WASAPI HRESULT) when that one is. ``None`` when no code said it
+    (the verdict came from text, or the error has another shape): no code is
+    ever invented.
+    """
+    args = error.args
+    if len(args) < 2 or not isinstance(args[0], str) or type(args[1]) is not int:
+        return None
+    message, code = args[0], args[1]
+    if code in _IN_USE_CODES:
+        return AudioOsError(code, message)
+    host = args[2] if len(args) > 2 else None
+    if (
+        isinstance(host, tuple)
+        and len(host) == 3
+        and type(host[1]) is int
+        and host[1] in _IN_USE_CODES
+        and isinstance(host[2], str)
+    ):
+        return AudioOsError(host[1], host[2])
+    return None
+
+
 class _OpenAttempt(NamedTuple):
     """One way to open a stream: its PortAudio ``extra_settings`` and whether it
     is a WASAPI exclusive open."""
@@ -974,7 +1039,7 @@ class _CapturePolicy:
         self.mode: CaptureMode = mode  # type: ignore[assignment]
         self._logged: set[int] = set()
         self._logged_lock = threading.Lock()
-        self.holder_lookup: HolderLookup = find_holder_name
+        self.holder_lookup: HolderLookup = find_holder
         self.holder_timeout_s = HOLDER_LOOKUP_TIMEOUT_S
 
     def _is_wasapi(self, sd: Any, device_index: int) -> bool:
@@ -1039,11 +1104,13 @@ class _CapturePolicy:
         shared_error: BaseException,
         *,
         direction: str,
+        failed_exclusive: bool,
     ) -> AudioDeviceBusyError | None:
         """The in-use refusal when another program holds the device, else None.
 
         The shared failure must say the device is held and the device must
         still enumerate with channels for this direction.
+        ``failed_exclusive`` is the mode of the open that failed last.
         """
         shared_capture = (
             self.mode == "shared" and direction == "rx" and sys.platform == "win32"
@@ -1065,19 +1132,40 @@ class _CapturePolicy:
         # The holder is only looked up for capture: its sessions are those of the
         # capture endpoint, and the message that names it is about the audio input.
         holder = (
-            holder_exe_name(self.holder_lookup, device_name, self.holder_timeout_s)
+            holder_info(self.holder_lookup, device_name, self.holder_timeout_s)
             if direction == "rx"
-            else None
+            else UNKNOWN_HOLDER
         )
+        failed_mode: Literal["shared", "exclusive"] = (
+            "exclusive" if failed_exclusive else "shared"
+        )
+        os_error = _in_use_os_error(shared_error)
         logger.warning(
-            "portaudio: device [%d] is in use by %s; audio cannot start until it lets go",
+            "portaudio: device [%d] (%s) is in use by %s [holder class: %s]; "
+            "requested mode %s, %s open refused with %s; "
+            "audio cannot start until it lets go",
             device_index,
-            holder or "another program",
+            device_name,
+            holder.exe or "another program",
+            holder.holder_class,
+            self.mode,
+            failed_mode,
+            f"error {os_error.code}: {os_error.text}"
+            if os_error is not None
+            else "an error that carried no code",
         )
         return AudioDeviceBusyError(
             f"Audio device [{device_index}] is in use by another program.",
             device_index=device_index,
-            holder=holder,
+            holder=holder.exe,
+            facts=AudioBusyFacts(
+                endpoint_name=device_name,
+                endpoint_index=device_index,
+                requested_mode=self.mode,
+                failed_mode=failed_mode,
+                os_error=os_error,
+                holder=holder,
+            ),
         )
 
 
@@ -1210,6 +1298,7 @@ class _PortAudioRxStream:
                             exclusive_error,
                             exc,
                             direction="rx",
+                            failed_exclusive=attempt.exclusive,
                         )
                         if busy is not None:
                             raise busy from exc
@@ -1471,6 +1560,7 @@ class _PortAudioTxStream:
                             exclusive_error,
                             exc,
                             direction="tx",
+                            failed_exclusive=attempt.exclusive,
                         )
                         if busy is not None:
                             raise busy from exc

@@ -7007,7 +7007,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         emitFrame({ pixels: pixels(80), sequence: 2 });
         await flushWaterfallPaint();
         expect(capture.uploads()).toBeGreaterThan(0);
-        // IIR at alpha 0.5: state 40, spatial [1 2 1]/4 stays 40, blended
+        // IIR at alpha 0.5: state 40, blended
         // against the previous all-zero row as 1/3, 2/3, 1.
         const solid = (value: number): number[] => new Array(475).fill(value);
         expect(capture.lastGroupBytes()).toEqual([solid(13), solid(27), solid(40)]);

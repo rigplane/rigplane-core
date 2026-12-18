@@ -142,13 +142,9 @@ function expectCentralOutput(input: { pixels: Uint8Array }, options: Parameters<
   expect(positions(actual.moveTo.mock.calls)).toEqual(positions(expected.moveTo.mock.calls));
   const f = webglFixture(640, 240);
   paintWaterfall.call(new WaterfallRenderer(f.canvas, { ...defaultWaterfallOptions, ...options }), input.pixels);
-  // MOR-4383: the ring stores the [1 2 1]-filtered row in a reused upload
-  // buffer (fresh renderer: the IIR restarts from raw, no blend).
   const uploaded = f.named('texSubImage2D').at(-1)!;
   const bins = input.pixels;
-  const expectedRow = Array.from(bins, (_, i) => Math.round(
-    (bins[i > 0 ? i - 1 : 0] + 2 * bins[i] + bins[i + 1 < bins.length ? i + 1 : bins.length - 1]) / 4));
-  expect(Array.from((uploaded.args[8] as Uint8Array).subarray(0, bins.length))).toEqual(expectedRow);
+  expect((uploaded.args[8] as Uint8Array).subarray(0, bins.length)).toEqual(bins);
   expect(uploaded.args[4]).toBe(input.pixels.length);
   return converted;
 }

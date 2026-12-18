@@ -54,6 +54,7 @@ from typing import (
     Literal,
     Protocol,
     Sequence,
+    TypeGuard,
     cast,
     runtime_checkable,
 )
@@ -68,6 +69,8 @@ if TYPE_CHECKING:
     from .state_acquisition_policy import RadioAcquisitionProfile
     from .state_pipeline_contracts import CommandSource, FieldPath, Observation
     from .state_store import StateStore
+    from rigplane.audio.lan_stream import AudioPacket
+    from rigplane.audio.session import AudioSession
     from rigplane.audio_bus import AudioBus
     from rigplane.runtime._poller_types import CommandQueue
     from rigplane.scope import ScopeFrame
@@ -79,6 +82,7 @@ __all__ = [
     "ReplyObservable",
     "VfoSlotState",
     "AudioCapable",
+    "RxAudioCapable",
     "AudioRetryCapable",
     "AudioTransport",
     "CivCommandCapable",
@@ -1213,6 +1217,35 @@ class AudioCapable(Protocol):
 
 
 @runtime_checkable
+class RxAudioCapable(Protocol):
+    """Codec-neutral receive audio with a shared backend bus.
+
+    ``audio_session`` is the one session of the provider: the bridge and the
+    web relay register their RX demand on it.  ``start_rx`` delivers
+    :class:`~rigplane.audio.lan_stream.AudioPacket` objects (``None`` when the
+    stream ends), the same callback shape as the neutral transport.
+    """
+
+    @property
+    def audio_bus(self) -> "AudioBus": ...
+
+    @property
+    def audio_session(self) -> "AudioSession": ...
+
+    @property
+    def audio_codec(self) -> AudioCodec: ...
+
+    @property
+    def audio_sample_rate(self) -> int: ...
+
+    async def start_rx(
+        self, callback: Callable[["AudioPacket | None"], None]
+    ) -> None: ...
+
+    async def stop_rx(self) -> None: ...
+
+
+@runtime_checkable
 class AudioRetryCapable(Protocol):
     """Optional explicit retry command for session-managed audio."""
 
@@ -1369,6 +1402,18 @@ class UsbAudioCapable(Protocol):
         :attr:`PowerControlCapable.native_power_unit` pattern.
         """
         ...
+
+
+def is_rx_only_audio_provider(radio: object) -> TypeGuard[RxAudioCapable]:
+    """A receive provider with no method the bridge arms TX through.
+
+    ``AudioBridge`` arms TX with ``start_tx`` (neutral surface) or, without
+    it, ``start_audio_tx_pcm`` (legacy surface); a provider with neither can
+    only receive.
+    """
+    return isinstance(radio, RxAudioCapable) and not (
+        hasattr(radio, "start_tx") or hasattr(radio, "start_audio_tx_pcm")
+    )
 
 
 @runtime_checkable

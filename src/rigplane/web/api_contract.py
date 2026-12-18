@@ -206,6 +206,61 @@ class AudioCandidateSummaryRecord(TypedDict):
     nameClass: str
 
 
+class AudioBusyEndpointRecord(TypedDict):
+    """The PortAudio endpoint an in-use refusal opened (MOR-5628): its device
+    name and index, as PortAudio lists them."""
+
+    name: str
+    portAudioIndex: int
+
+
+class AudioBusyModeRecord(TypedDict):
+    """The capture mode an in-use refusal was asked for and the mode of the
+    open that was refused last: ``exclusive-preferred`` tries exclusive first,
+    then shared (MOR-5628)."""
+
+    requested: Literal["shared", "exclusive-preferred"]
+    failed: Literal["shared", "exclusive"]
+
+
+class AudioBusyOsErrorRecord(TypedDict):
+    """The raw error of the refused open, as PortAudio gave it (MOR-5628):
+    a PaErrorCode or the host API's own code (a WASAPI HRESULT) with its
+    fixed English text. Absent entirely when no code said "in use": Core
+    never invents one."""
+
+    code: int
+    text: NotRequired[str]
+
+
+class AudioBusyHolderRecord(TypedDict):
+    """Who holds the endpoint (MOR-5628).
+
+    ``holderClass`` is one of ``self`` (this Core process), ``rigplane``
+    (another RigPlane process: a stale Core or a second Pro), ``other``
+    (another program) and ``unknown`` (lookup failed, not Windows, or no
+    active session found — never guessed); receivers keep a value they do
+    not know. ``exe`` is the holder's executable file name and ``pid`` its
+    process id, present only when a session was resolved: never a path, never
+    a user name. ``pid`` is for local use only: Pro does not forward it to
+    Sentry (adviser decision on MOR-5628).
+    """
+
+    holderClass: Literal["self", "rigplane", "other", "unknown"]
+    exe: NotRequired[str]
+    pid: NotRequired[int]
+
+
+class AudioBusyFactsRecord(TypedDict):
+    """What a ``device_in_use`` detail carries about the refusal (MOR-5628);
+    these keys are merged into ``AudioStartFailureDetailRecord``."""
+
+    endpoint: AudioBusyEndpointRecord
+    mode: AudioBusyModeRecord
+    osError: NotRequired[AudioBusyOsErrorRecord]
+    holderInfo: AudioBusyHolderRecord
+
+
 class AudioStartFailureDetailRecord(TypedDict):
     """Why an RX-start failure happened behind its category (MOR-5389).
 
@@ -215,6 +270,22 @@ class AudioStartFailureDetailRecord(TypedDict):
     ``candidates`` is what the OS lists for the radio, or ``None`` when no
     list was taken. ``pairingCheck`` is an optional machine-readable cause
     for a pairing refusal.
+
+    On ``device_in_use`` only, the keys of :class:`AudioBusyFactsRecord` are
+    also present (MOR-5628): ``endpoint``, ``mode``, ``holderInfo`` and, when
+    the refusal carried a code, ``osError``. Unlike the rest of the detail,
+    this local API (Core to the Pro app) carries the endpoint's name and
+    index, and ``osError.text`` quotes PortAudio's error message: the Pro app
+    shows the endpoint name to the user, and support needs the raw refusal
+    and the holder's class to tell a foreign program from a stale RigPlane
+    process (Sentry RIGPLANE-PRO-A2/C1/8Q/AV). ``endpoint.name`` is the label
+    PortAudio supplies and can contain operator-entered text; ``osError.text``
+    is the error text as reported. Pro forwards the endpoint name, the mode,
+    the raw error code, the holder class and the holder's executable name to
+    Sentry (adviser decision on MOR-5628). ``holderInfo.pid`` is diagnostic:
+    Core exposes it through the status API and the public state stream under
+    the listener's existing access rules; Pro never forwards it to Sentry.
+    ``candidates`` stays name-free as before.
     """
 
     reason: str
@@ -226,6 +297,10 @@ class AudioStartFailureDetailRecord(TypedDict):
     treeReadDurationMs: NotRequired[int]
     treeSource: NotRequired[Literal["last_good"]]
     treeAgeMs: NotRequired[int]
+    endpoint: NotRequired[AudioBusyEndpointRecord]
+    mode: NotRequired[AudioBusyModeRecord]
+    osError: NotRequired[AudioBusyOsErrorRecord]
+    holderInfo: NotRequired[AudioBusyHolderRecord]
 
 
 class AudioReceiveFailureRecord(TypedDict):
