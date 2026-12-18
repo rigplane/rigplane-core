@@ -15,6 +15,9 @@ import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/suppor
 import { SpectrumRenderer, defaultSpectrumOptions } from '$lib/renderers/spectrum-renderer';
 import { WaterfallRenderer, defaultWaterfallOptions } from '$lib/renderers/waterfall-renderer';
 import type { WsChannel } from '$lib/transport/ws-client';
+import * as componentKitActivation from '../../../component-kits/activation';
+import FiniteControlRendererFixture from '../../../primitives/control-instruments/__tests__/support/FiniteControlRendererFixture.svelte';
+import type { FiniteControlAppearance } from '../../../primitives/control-instruments/control-instrument-renderer.svelte';
 import producerFixtures from './fixtures/audio-fft-producer-frames.json';
 
 const h = vi.hoisted(() => ({ scope: null as unknown, host: null as unknown }));
@@ -211,6 +214,39 @@ afterEach(async () => {
 // 5 s default left a starved runner no margin (MOR-4533). The budget is a
 // machine-speed ceiling, not a behaviour bound; a real hang still fails.
 const LAYOUT_MOUNT_TIMEOUT_MS = 30_000;
+
+it.each([false, true])('desktop REF and waterfall use the available controls (finite appearance: %s)', async (finite) => {
+  const appearance: FiniteControlAppearance = {
+    action: FiniteControlRendererFixture as FiniteControlAppearance['action'],
+    toggle: FiniteControlRendererFixture as FiniteControlAppearance['toggle'],
+    choice: FiniteControlRendererFixture as FiniteControlAppearance['choice'],
+  };
+  vi.spyOn(componentKitActivation, 'getSelectedFiniteControlAppearance').mockReturnValue(finite ? appearance : undefined);
+  vi.spyOn(transport, 'getControlSession').mockReturnValue({ state: 'connected', epoch: 1 });
+  const options = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+  const send = vi.spyOn(transport, 'sendCommand').mockReturnValue(true);
+  select(false);
+  instance = mount(RadioLayout, { target, props: { skinId: 'desktop-v2' } });
+  flushSync();
+  await vi.waitFor(() => expect(hardware.connect).toHaveBeenCalledWith('/api/v1/scope'));
+  hardware.fire(frame(14100000, 14200000, undefined, 'radio').data);
+  draw();
+  expect(options).toHaveBeenLastCalledWith(expect.objectContaining({ autoFloor: !finite, refLevel: finite ? 0 : -5 }));
+  const ref = target.querySelector('[data-testid="scope-ref"]')!;
+  expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe(finite ? '5' : '-5');
+  if (finite) {
+    ref.querySelector<HTMLButtonElement>('[data-testid="external-+"]')!.click();
+  } else {
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')!.click();
+    flushSync();
+    expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
+    ref.querySelector<HTMLButtonElement>('[aria-label="Increase scope reference"]')!.click();
+    draw();
+    expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe('0');
+  }
+  expect(send.mock.calls.filter(([name]) => name === 'set_scope_ref').map(([, params]) => params))
+    .toEqual(finite ? [{ ref: 10 }] : []);
+}, LAYOUT_MOUNT_TIMEOUT_MS);
 
 describe('MOR-2545 PR2 — the scope status renders exactly once on both desktop faces', { timeout: LAYOUT_MOUNT_TIMEOUT_MS }, () => {
   // Composed regression for the review finding: the head handed the status

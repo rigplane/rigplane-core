@@ -58,7 +58,8 @@
   import { getManagedAppTxController } from '../../lib/runtime/tx-controller/managed-app-host';
   import type { ManagedTxState } from '../../lib/runtime/tx-controller/managed-state';
   import SpectrumToolbar from './SpectrumToolbar.svelte';
-  import { clampBrt, type ScopeRefOffset } from './spectrum-toolbar-logic';
+  import { REF_STEP_DB, stepWaterfallRef, type ScopeRefOffset } from './spectrum-toolbar-logic';
+  import { subscribeWaterfallRefStep } from '../../lib/runtime/commands/waterfall-ref-step';
   import StatusIndicator from '../../lib/Button/StatusIndicator.svelte';
   import { getBandPlanRegion, loadBandPlanConfig } from '$lib/stores/band-plan-region.svelte';
   import BandPlanOverlay from './BandPlanOverlay.svelte';
@@ -125,10 +126,12 @@
   // once per mount for both the root attribute and the renderer options`.
   let { hideSourceControls = false, hideScopeControls = false, hideAutoStepToggle = false, hideToolbar = false,
     enableAvg = $bindable(true), enablePeakHold = $bindable(true), enableSmooth = $bindable(true), autoFloor = $bindable(true), showBandPlan = $bindable(true), scopeControls,
+    scopeControlsHasAutoFloor = false,
     scopeStatusIndicator, scopeRegion, scopeDemanded = true, onScopeDemandChange, colorRoles,
     captureTraceTimeline = false, onTraceComplete, defaultSplitRatio = 0.3 }: {
     hideSourceControls?: boolean; hideScopeControls?: boolean; hideAutoStepToggle?: boolean; hideToolbar?: boolean;
     enableAvg?: boolean; enablePeakHold?: boolean; enableSmooth?: boolean; autoFloor?: boolean; showBandPlan?: boolean;
+    scopeControlsHasAutoFloor?: boolean;
     scopeControls?: Snippet<[
       allowBare?: boolean, screenGroup?: Snippet, rowTail?: Snippet, moreAsSheet?: boolean,
       refOffset?: ScopeRefOffset,
@@ -289,22 +292,19 @@
   });
   let scopeLease: ReturnType<typeof runtime.acquireHardwareScope> | null = null;
   let brtLevel = $state(0);
-  let autoFloorRef = $state(-5);
+  let autoFloorRef = $state(-REF_STEP_DB);
   let autoFloorEnabled = $derived(
-    autoFloor && !audioFft && !hideToolbar && hasCapability('scope') && (!hideScopeControls || scopeControls !== undefined),
+    autoFloor && !audioFft && !hideToolbar && hasCapability('scope')
+    && (!hideScopeControls || (scopeControls !== undefined && scopeControlsHasAutoFloor)),
   );
 
   $effect(() => {
     if (!autoFloorEnabled) return;
-    const stepRef = (event: Event) => {
-      if (event.defaultPrevented || !autoFloorEnabled) return;
-      const delta = (event as CustomEvent<unknown>).detail;
-      if (delta !== -5 && delta !== 5) return;
-      event.preventDefault();
-      autoFloorRef = clampBrt(autoFloorRef, delta);
-    };
-    window.addEventListener('rigplane:step-waterfall-ref', stepRef);
-    return () => window.removeEventListener('rigplane:step-waterfall-ref', stepRef);
+    return subscribeWaterfallRefStep((direction) => {
+      if (!autoFloorEnabled) return false;
+      autoFloorRef = stepWaterfallRef(autoFloorRef, direction * REF_STEP_DB);
+      return true;
+    });
   });
   let colorScheme = $state<ColorSchemeName>('classic');
   let spectrumPush: ((data: Uint8Array, token?: TraceToken | null) => void) | null = null;
@@ -2055,7 +2055,7 @@
        tab instead. An audio-FFT source keeps its original no-toolbar
        branch. -->
   {:else if !hideToolbar}
-    <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopeStatusIndicator={sdrSource || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
+    <SpectrumToolbar bind:enableAvg bind:enablePeakHold bind:enableSmooth bind:autoFloor bind:autoFloorRef {autoFloorEnabled} bind:brtLevel bind:colorScheme bind:fullscreen bind:showBandPlan bind:hiddenLayers bind:showEiBi {scopeDemandOn} onScopeDemandChange={setScopeDemand} {hideSourceControls} {hideScopeControls} {hideAutoStepToggle} {scopeControls} scopeStatusIndicator={sdrSource || scopeStatusIndicator || scopeError ? panelScopeStatus : undefined} />
   {/if}
   {#if (audioFft || hideToolbar) && scopeError}{@render panelScopeStatus()}{/if}
   <div

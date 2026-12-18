@@ -1,5 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { ServerState } from '../../../src/lib/types/state';
+import type { WsCommand } from '../../../src/lib/types/protocol';
+import type { RadioIntent } from '../../../src/lib/runtime/commands/radio-intents';
+import { DEFAULT_WORKSPACE } from '../../../src/presentation/workspace/contract';
 import { openPanorama } from './panorama-ready';
 import { watchScopeFrames } from './panorama-passband-probe';
 import { journeyPort, startJourneyServer } from './server-process';
@@ -37,17 +40,46 @@ async function radioRef(page: Page) {
   return ((await response.json()) as ServerState).scopeControls?.refDb;
 }
 
-function watchRefWrites(page: Page): number[] {
+function decodeRefWrite(payload: string): Extract<RadioIntent, { name: 'set_scope_ref' }> | undefined {
+  const message: Partial<WsCommand> | null = JSON.parse(payload);
+  if (message?.name !== 'set_scope_ref') return;
+  const params = message.params;
+  const ref = params?.ref;
+  if (message.type !== 'cmd' || typeof message.id !== 'string' || !message.id
+    || !params || typeof params !== 'object' || Object.keys(params).length !== 1
+    || typeof ref !== 'number' || !Number.isSafeInteger(ref)) {
+    throw new Error(`Malformed REF frame: ${payload}`);
+  }
+  return { name: message.name, params: { ref }, id: message.id };
+}
+
+test('the REF probe rejects malformed command frames', () => {
+  const envelope = { type: 'cmd', name: 'set_scope_ref', id: 'ref-1', params: { ref: 5 } } satisfies WsCommand;
+  expect(decodeRefWrite(JSON.stringify(envelope))?.params).toEqual({ ref: 5 });
+  for (const malformed of [{ id: 1 }, { params: {} }, { params: { ref: '5' } }, { params: { ref: 5.5 } }]) {
+    expect(() => decodeRefWrite(JSON.stringify({ ...envelope, ...malformed }))).toThrow('Malformed REF frame');
+  }
+});
+
+function watchRefWrites(page: Page): () => number[] {
   const writes: number[] = [];
+  const errors: unknown[] = [];
   page.on('websocket', socket => {
     if (new URL(socket.url()).pathname !== '/api/v1/ws') return;
     socket.on('framesent', ({ payload }) => {
       if (typeof payload !== 'string') return;
-      const message = JSON.parse(payload);
-      if (message.type === 'cmd' && message.name === 'set_scope_ref') writes.push(message.params.ref);
+      try {
+        const intent = decodeRefWrite(payload);
+        if (intent) writes.push(intent.params.ref);
+      } catch (error) {
+        errors.push(error);
+      }
     });
   });
-  return writes;
+  return () => {
+    if (errors.length) throw errors[0];
+    return writes;
+  };
 }
 
 for (const portrait of [false, true]) {
@@ -80,7 +112,7 @@ for (const portrait of [false, true]) {
         await expect(ref).toHaveText('10');
         await expect.poll(() => radioRef(page)).toBe(10);
         await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_10DB);
-        expect(writes).toEqual([10]);
+        expect(writes()).toEqual([10]);
         return;
       }
 
@@ -96,13 +128,13 @@ for (const portrait of [false, true]) {
       await expect(ref).toHaveText('0');
       await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_ZERO_DB));
       expect(await radioRef(page)).toBe(5);
-      expect(writes).toEqual([]);
+      expect(writes()).toEqual([]);
 
       await page.keyboard.press('-');
       await expect(ref).toHaveText('-5');
       await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_MINUS_5DB));
       expect(await radioRef(page)).toBe(5);
-      expect(writes).toEqual([]);
+      expect(writes()).toEqual([]);
 
       await more.click({ timeout: 10_000 });
       await auto.click({ timeout: 10_000 });
@@ -114,12 +146,38 @@ for (const portrait of [false, true]) {
       await expect(ref).toHaveText('0');
       await expect.poll(() => radioRef(page)).toBe(0);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_0DB);
-      expect(writes).toEqual([0]);
+      expect(writes()).toEqual([0]);
       await increase.click({ timeout: 10_000 });
       await expect(ref).toHaveText('5');
       await expect.poll(() => radioRef(page)).toBe(5);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
-      expect(writes).toEqual([0, 5]);
+      expect(writes()).toEqual([0, 5]);
+
+      await more.click({ timeout: 10_000 });
+      await auto.click({ timeout: 10_000 });
+      await expect(auto).toHaveAttribute('aria-pressed', 'true');
+      await page.keyboard.press('Escape');
+      await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
+
+      await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
+      const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+      const workspace = settings.getByRole('button', { name: 'WORKSPACE', exact: true });
+      if (await workspace.getAttribute('aria-expanded') === 'false') {
+        await workspace.click({ timeout: 10_000 });
+      }
+      const input = settings.getByTestId('workspace-import-textarea');
+      await input.fill(JSON.stringify({ ...DEFAULT_WORKSPACE, visibleSurfaces: { 'scope-controls': [] } }));
+      await settings.getByTestId('workspace-import-button').click({ timeout: 10_000 });
+      await expect(input).toHaveValue('');
+      await page.keyboard.press('Escape');
+      await expect(settings).toHaveCount(0);
+
+      const importedAt = frames.length;
+      await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels)).toBe(true);
+      await expect(more).toHaveCount(0);
+      await expect(auto).toHaveCount(0);
+      await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
+      expect(writes()).toEqual([0, 5]);
     } finally {
       await server.kill();
     }

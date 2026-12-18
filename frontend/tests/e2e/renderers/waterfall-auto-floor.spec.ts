@@ -1,20 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
 
 /**
- * MOR-4605 — the AUTO waterfall noise floor through the PRODUCT seam: the
- * real SpectrumPanel (toolbar visible, REF live from the captured IC-7300
- * state/capabilities pair), frames delivered through the real scope ingress
- * (production v2 wire header from the Python handler's encoder, parsed and
- * streamed by the production ScopeStream), colours read from the actual
- * WebGL back buffer. `waterfall-auto-floor.test.ts` keeps the renderer-level
- * pins; this spec is the one that fails when the shader stops subtracting
- * the tracked floor.
- *
- * Expected colours are hardcoded goldens of the classic palette, never a
- * re-implementation of the shader's mapping: the background at the tracked
- * floor is the palette start #001020, the carrier (40 of 80 above the
- * floor, t = 0.5) is #87FF00, and REF +5 dB (t = 52/255) lands on
- * #0043A1 — see COLOR_SCHEMES in waterfall-renderer.ts.
+ * The offline witness delivers shaped scope frames through the scope ingress.
+ * These tests read pixels from the SpectrumPanel's WebGL waterfall.
  */
 
 /** The panel's waterfall canvas and renderer, retained from its own paints. */
@@ -107,10 +95,6 @@ test('AUTO normalizes the noise floor through the real panel, ingress and shader
   await refGroup.locator('button', { hasText: /^\+$/ }).click();
   await deliver(page, 3, 10, 50);
 
-  // Offset 0: rows pushed now carry the tracked floor (10); the background
-  // colour is exactly the palette start and the carrier, 40 of 80 above the
-  // noise, lands exactly on t = 0.5. Deleting `- uAutoFloor * grid.w` from
-  // the shader fails both assertions.
   const floored = await readRow(page);
   expect(floored.error).toBe(0);
   expect(backgroundPixel(floored)).toEqual(PALETTE_START);
@@ -135,44 +119,27 @@ test('AUTO normalizes the noise floor through the real panel, ingress and shader
   expect(backgroundPixel(unmapped).slice(0, 3).reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(300);
 });
 
-test('with AUTO on the real REF keys step the waterfall offset, never the radio REF', async ({ page }) => {
+test('with AUTO on the REF keys change the waterfall offset and pixels', async ({ page }) => {
   await openWitness(page);
   await deliver(page, 2, 10, 50);
 
-  const intents = () => page.evaluate(() => window.__spectrumWitness.scopeIntents());
   const refGroup = page.locator('div.toolbar-group:has(span.toolbar-label:text-is("REF"))');
   const refMinus = refGroup.locator('button', { hasText: '−' });
   const refPlus = refGroup.locator('button', { hasText: /^\+$/ });
 
-  // AUTO off: REF + steps the radio's own reference from the captured +5
-  // readback — the command the toolbar used to send in every mode, recorded
-  // at the WsChannel send seam (the offline witness ships nothing).
-  await page.getByTestId('scope-auto-floor-toggle').click();
-  await refPlus.click();
-  expect(await intents()).toEqual(['set_scope_ref({"ref":10})']);
-
-  // AUTO on again: the REF slot carries the client-side offset (still the
-  // default -5 dB), and stepping it never reaches the command bus.
-  await page.getByTestId('scope-auto-floor-toggle').click();
-  await deliver(page, 1, 10, 50);
   await expect(refGroup.locator('.toolbar-value')).toHaveText('-5');
   expect(backgroundPixel(await readRow(page))).toEqual(PALETTE_START);
 
   await refPlus.click();
   await deliver(page, 1, 10, 50);
   await expect(refGroup.locator('.toolbar-value')).toHaveText('0');
-  expect(await intents()).toEqual(['set_scope_ref({"ref":10})']);
   expect(carrierPixel(await readRow(page))).toEqual(CARRIER_ABOVE_FLOOR);
 
   await refPlus.click();
   await deliver(page, 1, 10, 50);
   await expect(refGroup.locator('.toolbar-value')).toHaveText('+5');
-  expect(await intents()).toEqual(['set_scope_ref({"ref":10})']);
   const offset = await readRow(page);
   expect(offset.error).toBe(0);
-  // REF +5 dB is 5 * 40/60 of the 80 scale above the tracked floor: both
-  // the background and the carrier shift by exactly the offset's palette
-  // parameter.
   expect(backgroundPixel(offset)).toEqual(BACKGROUND_PLUS_5DB);
   expect(carrierPixel(offset)).toEqual(CARRIER_PLUS_5DB);
 

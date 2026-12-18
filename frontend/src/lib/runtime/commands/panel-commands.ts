@@ -38,7 +38,8 @@ import { RX_AF_LEVEL_MAX } from '$lib/audio/rx-player';
 import { adjustTuningStep, getTuningStep } from '$lib/stores/tuning.svelte';
 import { currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel } from './radio-intents';
 import { getCommandLifecycles } from '$lib/stores/commands.svelte';
-import { REF_STEP_DB, stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
+import { stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
+import { requestWaterfallRefStep } from './waterfall-ref-step';
 import {
   getSharedTuningAccumulator,
   type AcceptedTargetQuery,
@@ -1785,12 +1786,7 @@ export function dispatchKeyboardRadioAction({ action, params }: KeyboardRadioAct
   if (safeParams === null) return true;
 
   const refDirection = action === 'scope_ref_step' ? keyboardDirection(safeParams.direction) : null;
-  if (refDirection && typeof window !== 'undefined' && !window.dispatchEvent(
-    new CustomEvent('rigplane:step-waterfall-ref', {
-      cancelable: true,
-      detail: refDirection === 'down' ? -REF_STEP_DB : REF_STEP_DB,
-    }),
-  )) return true;
+  if (refDirection && requestWaterfallRefStep(refDirection === 'down' ? -1 : 1)) return true;
 
   // These declared primitives are deliberately blind to receiver and VFO
   // readback. Their shared panel handlers own the generation/topology/tag
