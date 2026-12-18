@@ -69,6 +69,10 @@ export interface SpectrumState {
    *  the CW pitch, RTTY mark and space — or null when the mode has none.
    *  Drawn only on a scaled axis, at each tone's own audio frequency. */
   tones?: readonly AudioToneMarker[] | null;
+  /** MOR-5865 (R7): the audio the canvas shows (`audioScopeDisplayWindow`) —
+   *  audio Hz at the canvas's left and right edge, read only with a
+   *  projection. Absent or null, the canvas is the whole frame. */
+  display?: { readonly fromHz: number; readonly toHz: number } | null;
 }
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -140,6 +144,13 @@ function formatAudioHz(hz: number): string {
 export interface TraceSample {
   readonly index: number;
   readonly outOfFrame: boolean;
+  /**
+   * MOR-5865 (R7): every frame column the canvas column covers, inclusive.
+   * `index` alone where the column covers one bin; equal to `index` unless
+   * `coordinateOf` is given.
+   */
+  readonly first: number;
+  readonly last: number;
 }
 
 /**
@@ -169,6 +180,7 @@ export function audioSpectrumTraceSample(
   return {
     index: Math.max(0, Math.min(pixelCount - 1, index)),
     outOfFrame: coordinate !== null && (coordinate < 0 || coordinate > 1),
+    first: Math.max(0, Math.min(pixelCount - 1, index)), last: Math.max(0, Math.min(pixelCount - 1, index)),
   };
 }
 
@@ -176,13 +188,31 @@ export function audioSpectrumTraceSample(
  * MOR-5865: the source bin canvas column `x` reads on an axis drawn to
  * scale. The canvas is then exactly the granted view, so the column reads
  * the bin at its own position in the frame and no bin is skipped.
+ *
+ * MOR-5865 (R7): with `coordinateOf` — the frame coordinate (0..1 across
+ * the frame) of a canvas position — the canvas shows a display window
+ * inside the frame (`audioScopeDisplayWindow`), and a column may cover
+ * several frame columns: it then reports all of them (`first..last`) so the
+ * caller holds the maximum. A frame finer than the canvas never loses a
+ * tone between two columns that way.
  */
-export function audioAxisTraceSample(x: number, width: number, pixelCount: number): TraceSample {
-  const coordinate = (x + 0.5) / width;
-  return {
-    index: Math.max(0, Math.min(pixelCount - 1, Math.floor(coordinate * pixelCount))),
-    outOfFrame: coordinate < 0 || coordinate > 1,
-  };
+export function audioAxisTraceSample(
+  x: number, width: number, pixelCount: number,
+  coordinateOf?: (x: number) => number,
+): TraceSample {
+  if (coordinateOf === undefined) {
+    const coordinate = (x + 0.5) / width;
+    const column = Math.max(0, Math.min(pixelCount - 1, Math.floor(coordinate * pixelCount)));
+    return { index: column, outOfFrame: coordinate < 0 || coordinate > 1, first: column, last: column };
+  }
+  const from = coordinateOf(x), to = coordinateOf(x + 1);
+  const lo = Math.min(from, to), hi = Math.max(from, to);
+  if (hi <= 0 || lo >= 1) return { index: 0, outOfFrame: true, first: 0, last: -1 };
+  const clamp = (column: number) => Math.max(0, Math.min(pixelCount - 1, column));
+  const first = clamp(Math.floor(lo * pixelCount));
+  const last = clamp(Math.ceil(hi * pixelCount) - 1);
+  const index = clamp(Math.floor(((lo + hi) / 2) * pixelCount));
+  return { index, outOfFrame: false, first, last };
 }
 
 // ── Audio axis ticks ────────────────────────────────────────────────────────
@@ -300,11 +330,24 @@ export function renderAudioSpectrum(
   // the left on a mirrored, lower-sideband axis) and the outline sits at the
   // passband's real edges, `state.passband` moved by the shift above.
   const projection = state.projection ?? null;
+  // MOR-5865 (R7): with a display window the canvas shows that slice of
+  // audio (0..4 kHz by default) out of the whole-range frame: `xOf`/`hzAt`
+  // place a frequency on the canvas, and `frameAt` a canvas position in the
+  // frame. Without one the canvas is the frame itself.
+  const shown = state.display ?? null;
+  const shownSpan = shown === null ? 0 : shown.toHz - shown.fromHz;
+  const windowed = projection !== null && shown !== null && shownSpan !== 0;
   const axis = projection && projection.perHz !== 0 && Number.isFinite(projection.zero) ? {
-    xOf: (hz: number) => width * (projection.zero + hz * projection.perHz),
-    hzAt: (x: number) => (x / width - projection.zero) / projection.perHz,
-    pxPerHz: width * projection.perHz,
+    xOf: (hz: number) => windowed ? width * (hz - shown!.fromHz) / shownSpan
+      : width * (projection.zero + hz * projection.perHz),
+    hzAt: (x: number) => windowed ? shown!.fromHz + (x / width) * shownSpan
+      : (x / width - projection.zero) / projection.perHz,
+    pxPerHz: windowed ? width / Math.abs(shownSpan) : width * projection.perHz,
   } : null;
+  /** The frame coordinate (0..1) of a canvas position on a windowed axis. */
+  const frameAt = windowed
+    ? (x: number) => projection!.zero + (shown!.fromHz + (x / width) * shownSpan) * projection!.perHz
+    : undefined;
   const slopeCap = trapH * 0.35;
   let slopeExtra = slopeCap;
   let topHalfW: number;
@@ -508,11 +551,18 @@ export function renderAudioSpectrum(
       // Map x position to its audio frequency's bin: the column's own place
       // in the frame on a scaled axis (MOR-5865), the legacy mapping otherwise.
       const sample = axis
-        ? audioAxisTraceSample(x, width, pixels.length)
+        ? audioAxisTraceSample(x, width, pixels.length, frameAt)
         : audioSpectrumTraceSample(i, numPoints, pixels.length, filterHz, halfBw,
           state.projection, showFilterOverlay);
-      const rawAmp = sample.outOfFrame ? 0
-        : Math.min(pixels[sample.index], MAX_AMPLITUDE) / MAX_AMPLITUDE;
+      // MOR-5865 (R7): a canvas column that covers several frame columns
+      // shows the tallest of them, as the hub's own resampling does.
+      let raw = sample.outOfFrame ? 0 : Math.min(pixels[sample.index], MAX_AMPLITUDE);
+      if (!sample.outOfFrame && frameAt !== undefined) {
+        raw = 0;
+        for (let column = sample.first; column <= sample.last; column += 1) raw = Math.max(raw, pixels[column]);
+        raw = Math.min(raw, MAX_AMPLITUDE);
+      }
+      const rawAmp = raw / MAX_AMPLITUDE;
 
       // The one temporal smoothing (see TRACE_TEMPORAL_SMOOTHING).
       const prev = rs.smoothed[i];
@@ -667,5 +717,6 @@ function audioStaticChanged(rs: AudioSpectrumRendererState, ctx: CanvasRendering
   if (old.passband?.lowHz !== state.passband?.lowHz || old.passband?.highHz !== state.passband?.highHz) return true;
   return old.projection?.zero !== state.projection?.zero || old.projection?.perHz !== state.projection?.perHz
     || old.projection?.spanHz !== state.projection?.spanHz || old.pbtRange !== state.pbtRange || old.notchFreqDomain !== state.notchFreqDomain
-    || JSON.stringify(old.tones ?? null) !== JSON.stringify(state.tones ?? null);
+    || JSON.stringify(old.tones ?? null) !== JSON.stringify(state.tones ?? null)
+    || old.display?.fromHz !== state.display?.fromHz || old.display?.toHz !== state.display?.toHz;
 }

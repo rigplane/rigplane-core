@@ -194,6 +194,47 @@ async def test_passband_replay_fixture_is_what_the_real_server_sends() -> None:
     assert frame == FRAME.read_bytes()
 
 
+RTTY_CASE = FIXTURES / "rtty-pair.json"
+RTTY_FRAME = FIXTURES / "rtty-pair.bin"
+
+
+async def test_rtty_pair_replay_fixture_is_what_the_real_server_sends() -> None:
+    """MOR-5865 R7: the sidebar's RTTY frame — the documented pair, 800 columns.
+
+    The browser shows audio 0..4 kHz of this whole-range frame on a 184-px
+    canvas (``audioScopeDisplayWindow``); the frontend replay
+    (``audio-scope-display-window.test.ts``) asserts two peaks and a valley
+    between them. Regenerated with the same ``RIGPLANE_UPDATE_AUDIO_PASSBAND_REPLAY``.
+    """
+    server = WebServer(
+        _RelayRadio(sample_rate=SAMPLE_RATE), WebConfig(radio_model="ic7300")
+    )
+    _seed_audio_facts(server, mode="RTTY", frequency=TUNED_HZ, width=250)
+    subscribe = {**EXT_SUBSCRIBE, "width": SIDEBAR_COLUMNS}
+    messages, frame = await _record(server, subscribe, _tone_pcm(2125, 2295))
+    document = {
+        "case": {
+            "tunedHz": TUNED_HZ,
+            "mode": "RTTY",
+            "filterWidthHz": 250,
+            "tonesHz": [2125, 2295],
+            "sampleRateHz": SAMPLE_RATE,
+            "subscribe": subscribe,
+        },
+        "messages": messages,
+    }
+    if os.environ.get("RIGPLANE_UPDATE_AUDIO_PASSBAND_REPLAY") == "1":
+        RTTY_CASE.write_text(json.dumps(document, indent=2) + "\n")
+        RTTY_FRAME.write_bytes(frame)
+        return
+    assert document == json.loads(RTTY_CASE.read_text())
+    assert frame == RTTY_FRAME.read_bytes()
+    # The data is never cropped to what the canvas shows: the whole audio range.
+    decoded = decode_scope_frame_v2(frame)
+    assert decoded.pixels is not None and decoded.width == SIDEBAR_COLUMNS
+    assert decoded.view_end_hz - decoded.view_start_hz == 24000
+
+
 async def test_full_range_grant_keeps_every_audio_tone_in_place() -> None:
     """The acceptance the browser replay renders: the whole range, tone in place.
 

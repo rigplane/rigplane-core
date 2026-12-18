@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers } from '$lib/runtime/adapters/scope-adapter';
+  import { audioScopeDisplayWindow, audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { deriveAudioSpectrumProps } from '$lib/runtime/adapters/panel-adapters';
@@ -30,6 +30,9 @@
   let fftPassband = $derived(audioScopePassband(runtime.state, runtime.caps));
   // MOR-5865: the CW pitch, or RTTY mark/space, marked on the axis.
   let fftTones = $derived(audioScopeToneMarkers(runtime.state, runtime.caps));
+  // MOR-5865 (R7): the audio the canvas shows — 0..4 kHz by default on one
+  // side of the dial — read out of the whole-range frame; the data is not cropped.
+  let fftDisplay = $derived(audioScopeDisplayWindow(runtime.state, runtime.caps));
   // MOR-4271: the canvas surface (IntersectionObserver ∧ !document.hidden)
   // is the one visibility mechanism; the panel gates its demand lease and
   // its streaming attribute on the facts the canvas reports.
@@ -97,6 +100,7 @@
     contourFreq={p.contourFreq}
     passband={fftPassband}
     tones={fftTones}
+    display={fftDisplay}
   />
 </div>
 

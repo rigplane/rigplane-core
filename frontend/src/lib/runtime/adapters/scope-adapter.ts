@@ -261,6 +261,42 @@ export function audioScopeWindow(state: ServerState | null, caps: Capabilities |
   return full(mode === 'LSB');
 }
 
+/** MOR-5865 (R7): the audio the canvas shows by default on one side of the dial. */
+export const AUDIO_SCOPE_WINDOW_HZ = 4000;
+
+/**
+ * MOR-5865 (R7): the audio the canvas DISPLAYS — audio Hz at its left and
+ * right edge — inside the frame `audioScopeWindow` asks for. The data is
+ * never cropped to it: the server still sends the whole audio range, and
+ * the canvas reads its columns out of that frame.
+ *
+ * AM/FM keep the whole PCM range (null: the frame is the display). Every
+ * other mode shows audio 0..4 kHz, where the receiver's tones are: on a
+ * 184-px sidebar the documented RTTY pair (2125/2295 Hz) is 1.3 px apart
+ * over 24 kHz and 7.8 px here, so a valley can be drawn between the two.
+ * An observed passband that reaches above 4 kHz widens the window to its
+ * upper edge plus the crop's own margin (an eighth of the filter width),
+ * and nothing outside the frame is drawn: a window the server cropped
+ * narrower (CW at its pitch) is shown as it came.
+ */
+export function audioScopeDisplayWindow(
+  state: ServerState | null,
+  caps: Capabilities | null,
+): { readonly fromHz: number; readonly toHz: number } | null {
+  const window = audioScopeWindow(state, caps);
+  if (window === null) return null;
+  const low = Math.max(0, Math.min(window.fromHz, window.toHz));
+  const high = Math.max(window.fromHz, window.toHz);
+  // Both sides of the dial (AM/FM/WFM/DV): the whole range is the display.
+  if (Math.min(window.fromHz, window.toHz) < 0) return null;
+  const width = strictlySeen(state!, 'main.filterWidth') ? state!.main?.filterWidth : null;
+  const margin = finiteNumber(width) && width > 0 ? width / 8 : 0;
+  const outline = window.outline;
+  const top = Math.min(high, Math.max(AUDIO_SCOPE_WINDOW_HZ, outline === null ? 0 : outline.highHz + margin));
+  // A `lower` axis runs right to left, as the frame's own projection does.
+  return window.lower ? { fromHz: top, toHz: low } : { fromHz: low, toHz: top };
+}
+
 /** The observed RF carrier and sideband polarity of `audioScopeWindow`. */
 export function audioScopeCarrier(
   state: ServerState | null,

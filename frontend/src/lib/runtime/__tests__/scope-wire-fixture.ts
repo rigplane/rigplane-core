@@ -227,7 +227,9 @@ export function loadAudioScopeGolden(name: string): { buffer: ArrayBuffer; expec
  */
 export type AudioPassbandReplay = {
   case: {
-    tunedHz: number; mode: string; filterWidthHz: number; toneHz: number; sampleRateHz: number;
+    tunedHz: number; mode: string; filterWidthHz: number; toneHz: number; sampleRateHz?: number;
+    /** `rtty-pair` (MOR-5865 R7): the two tones of the frame, instead of `toneHz`. */
+    tonesHz?: readonly number[];
     subscribe: Record<string, unknown>;
   };
   messages: Record<string, unknown>[];
