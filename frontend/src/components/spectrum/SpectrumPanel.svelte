@@ -298,7 +298,8 @@
       && (!hideScopeControls || (scopeControls !== undefined && scopeControlsHasAutoFloor));
     return {
       autoFloorEnabled: autoFloorReachable && autoFloor,
-      adaptiveLevels: !autoFloorReachable || autoFloor,
+      // The user's AUTO choice holds wherever the toggle is hidden; the AF panorama stays fixed (its padding is not yet excluded from the estimate).
+      adaptiveLevels: autoFloor && !audioFft,
     };
   });
 

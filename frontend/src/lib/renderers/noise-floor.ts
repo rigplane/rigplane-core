@@ -78,10 +78,13 @@ export function trackLevels(
     for (let i = first; i < end; i++) rawMax = Math.max(rawMax, data[offset + i]);
     frameMax = Math.min(rawMax, amplitudeMax) * 80 / amplitudeMax;
   }
-  // One scale step leaves room for peak rounding in the waterfall shader.
-  const maxBlack = Math.max(0, Math.min(80 - minRange, frameMax - 1));
+  // One scale step leaves room for peak rounding in the waterfall shader; the
+  // black point never needs to go higher than that, however flat the background.
+  const maxBlack = Math.max(0, frameMax - 1);
+  // The range above black is `minRange` steps, or what is left of the 0..80 scale (at least one step).
+  const whiteAbove = (black: number): number => black + Math.max(1, Math.min(minRange, 80 - black));
   const estimatedBlack = Math.min(median + spreadMultiplier * lowerSpread, maxBlack);
-  const targetWhite = Math.max(percentile(samples, 0.99), estimatedBlack + minRange);
+  const targetWhite = Math.max(percentile(samples, 0.99), whiteAbove(estimatedBlack));
   timestampMs = Math.max(previous?.timestampMs ?? timestampMs, timestampMs);
   if (previous === null || Math.abs(previous.floor - median) > snap) {
     return { timestampMs, floor: median, spread: lowerSpread, black: estimatedBlack,
@@ -94,5 +97,5 @@ export function trackLevels(
   const whiteTauMs = targetWhite > previous.whiteEstimate ? attackTauMs : releaseTauMs;
   const whiteEstimate = follow(previous.whiteEstimate, targetWhite, elapsedMs, whiteTauMs);
   return { timestampMs, floor, spread, whiteEstimate, black,
-    white: Math.max(whiteEstimate, black + minRange), snapped: false };
+    white: Math.max(whiteEstimate, whiteAbove(black)), snapped: false };
 }

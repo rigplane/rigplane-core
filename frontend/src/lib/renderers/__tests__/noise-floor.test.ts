@@ -73,16 +73,24 @@ describe('adaptive waterfall levels', () => {
       const { black, white } = trackLevels(previous, frame, 3000);
       const shade = (value: number) => Math.min(1, Math.max(0,
         (value - black) / (white - black))) ** ADAPTIVE_LEVELS.gamma;
-      expect(black).toBe(53);
+      // The background is wide here (spread 25): black rises to one step under the carrier.
+      expect(black).toBe(79);
       expect(white).toBe(80);
       expect(shade(80)).toBe(1);
-      expect(shade(55)).toBeLessThan(0.12);
-      expect(shade(65)).toBeLessThan(0.51);
+      expect(shade(55)).toBe(0);
+      expect(shade(65)).toBe(0);
     }
   });
 
-  it('reserves scale headroom on a flat high floor', () => {
-    expect(trackLevels(null, flat(75, 75), 0)).toMatchObject({ floor: 75, black: 53, white: 80 });
+  it('keeps a high flat background dark and a distinct carrier visible, with the range narrowed to what is left of the scale', () => {
+    const frame = new Uint8Array(100).fill(75, 0, 95).fill(80, 95);
+    const { black, white, floor } = trackLevels(null, frame, 0);
+    expect({ floor, black, white }).toEqual({ floor: 75, black: 75, white: 80 });
+    const shade = (value: number) => Math.min(1, Math.max(0, (value - black) / (white - black))) ** ADAPTIVE_LEVELS.gamma;
+    expect(shade(75)).toBe(0);
+    expect(shade(80)).toBe(1);
+    const snapped = trackLevels(trackLevels(null, flat(10, 50), 0), frame, 0);
+    expect(snapped).toMatchObject({ black: 75, white: 80, snapped: true });
   });
 
   it('keeps black a step below the frame peak even during a smoothed transition', () => {
