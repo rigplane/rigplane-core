@@ -207,7 +207,7 @@ describe('the memory tag through the real state path (MOR-5759)', () => {
     // The VFO select: applied on a counter well past 1, it carries the tag away.
     expect(counters().publicStateSeq).toBe(5);
     expect(leafOf(replayed(session, 5), 'tuningSource')).toEqual({ found: true, value: 'vfo' });
-    expect(back.set).toEqual(expect.arrayContaining([['memoryChannel'], null]));
+    expect(back.set).toEqual(expect.arrayContaining([[['memoryChannel'], null]]));
     expect(everywhere()).toEqual([null, null, null]);
     expect(counters()).toEqual({ publicStateSeq: 6, stateRevision: 31 });
   });
