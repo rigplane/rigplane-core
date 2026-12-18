@@ -900,7 +900,9 @@ async def test_optional_pnp_timeout_falls_back_while_worker_stays_tracked(
 
 
 @pytest.mark.timeout(10)
+@virtual_clock
 async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
+    clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     windows_selection: None,
     caplog: pytest.LogCaptureFixture,
@@ -911,6 +913,7 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
     )
 
     gate = threading.Event()
+    entered = threading.Event()
     devices = _fake_devices() + [
         AudioDeviceInfo(
             id=AudioDeviceId(2),
@@ -920,21 +923,36 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
         )
     ]
     backend = FakeAudioBackend(devices)
+
+    def blocked_read(timeout_s: float) -> RawWindows:
+        entered.set()
+        gate.wait()
+        return RawWindows("cfgmgr32", ())
+
     monkeypatch.setattr(
         "rigplane.audio._usb_raw_windows.read_raw_windows",
-        lambda timeout_s: gate.wait(),
+        blocked_read,
     )
     driver = UsbAudioDriver(
         backend=backend,
         serial_port="COM3",
-        capture_open_timeout=0.5,
+        monotonic=clock,
     )
+
+    def waiting():
+        flight = driver._usb_tree_read
+        return flight if flight is not None and flight.waiter is not None else None
+
+    task = asyncio.create_task(driver.start_rx(lambda _frame: None))
     try:
+        await await_until(entered.is_set)
+        flight = await await_until(waiting)
         with (
             caplog.at_level(logging.WARNING, logger="rigplane.audio.usb_driver"),
             pytest.raises(AudioTopologyUnavailableError, match="ambiguous") as raised,
         ):
-            await driver.start_rx(lambda _frame: None)
+            await clock.elapse(5.01)
+            await task
         assert audio_start_failure_reason(raised.value) == "usb_topology_unavailable"
         warnings = [
             r
@@ -945,13 +963,16 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
         overrun = raised.value.tree_overrun
         assert overrun is not None
         assert overrun.cause == "native_pending"
+        assert overrun.duration_ms == pytest.approx(5000, abs=1)
+        assert not flight.future.done()
         assert f"cause={overrun.cause}" in warnings[0].getMessage()
         assert f"{overrun.duration_ms / 1000:.3f}s" in warnings[0].getMessage()
         assert not backend.rx_streams
         assert driver.selected_rx_device is None
     finally:
         gate.set()
-        await drain_pool()
+        await asyncio.gather(task, return_exceptions=True)
+        await await_until(lambda: bounded_portaudio_pool.inflight == 0)
 
 
 @pytest.mark.timeout(10)

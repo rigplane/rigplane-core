@@ -1228,8 +1228,138 @@ async def test_unknown_device_override_names_itself_and_lists_what_is_left(
     assert "USB Audio CODEC" not in published
 
 
+async def test_same_port_icom_reconnect_discards_inflight_usb_tree(monkeypatch):
+    from threading import Event
+
+    from rigplane.audio import _usb_raw_windows
+
+    backend, _ = _inject_windows(monkeypatch, _w3_padded_session())
+    current = _usb_raw_windows.read_raw_windows(5)
+    # The old inventory precedes COM3's return. Both codecs are already
+    # present, so name-based fallback cannot identify the radio's codec.
+    old = replace(
+        current,
+        devnodes=tuple(
+            node for node in current.devnodes if "(COM3)" not in node.friendly_name
+        ),
+    )
+    entered, release = Event(), Event()
+    calls = []
+
+    def read_tree(timeout):
+        calls.append(timeout)
+        if len(calls) == 1:
+            entered.set()
+            wait_until(release.is_set)
+            return old
+        return current
+
+    monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", read_tree)
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
+    link = _FakeSerialCivLink(model_id=0x94)
+    radio = Ic7300SerialRadio(
+        device="COM3",
+        profile=get_radio_profile("IC-7300"),
+        audio_codec=AudioCodec.PCM_1CH_16BIT,
+        civ_link=link,
+        _enumerate_serial_ports_fn=lambda: [],
+    )
+    driver = radio._serial_audio_driver
+    flight = None
+    try:
+        await radio.connect()
+        radio.warm_usb_audio_tree()
+        flight = driver._usb_tree_read
+        assert flight is not None
+        await await_until(entered.is_set)
+        link.ready = False
+        await radio.soft_reconnect()
+        assert radio.connected
+        assert link.connect_calls == 2
+        assert link.device_history == []
+        assert driver._usb_tree_read is flight
+        assert not flight.future.done()
+
+        release.set()
+        await await_until(flight.future.done)
+        assert driver._last_good_tree is None
+        sub = await radio.audio_session.subscribe_rx("after-reconnect")
+        try:
+            assert driver.rx_running
+            assert driver.selected_rx_device.index == 2
+            assert driver._last_good_tree[3] is current
+            assert len(calls) == 2
+        finally:
+            await sub.release()
+    finally:
+        release.set()
+        try:
+            if flight is not None:
+                await await_until(flight.future.done)
+        finally:
+            await radio.disconnect()
+
+
+@virtual_clock(start=10.0)
+async def test_yaesu_transport_reopen_discards_inflight_usb_tree(clock, monkeypatch):
+    from threading import Event
+
+    from test_yaesu_cat_transport import FakeStreamWriter
+
+    from rigplane.audio import _usb_raw_macos
+    from rigplane.backends.yaesu_cat import transport as cat_transport
+
+    backend, _ = _inject_macos(monkeypatch, _macos_session())
+    read = _usb_raw_macos.read_raw_macos
+    entered, release = Event(), Event()
+    writers = []
+
+    def blocked(timeout, **kwargs):
+        entered.set()
+        wait_until(release.is_set)
+        return read(timeout, **kwargs)
+
+    async def open_port(device, **kwargs):
+        assert device == FTX_PORT
+        writer = FakeStreamWriter()
+        writers.append(writer)
+        return asyncio.StreamReader(), writer
+
+    monkeypatch.setattr(_usb_raw_macos, "read_raw_macos", blocked)
+    monkeypatch.setattr(cat_transport, "_require_pyserial_asyncio", lambda: None)
+    monkeypatch.setattr(cat_transport, "open_serial_port", open_port)
+    clock.scope_to(monkeypatch, cat_transport)
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port=FTX_PORT, monotonic=clock
+    )
+    radio = YaesuCatRadio(device=FTX_PORT, audio_driver=driver)
+    transport = radio._transport
+    await transport.connect()
+    radio.warm_usb_audio_tree()
+    flight = driver._usb_tree_read
+    try:
+        assert flight is not None
+        await await_until(entered.is_set)
+        await transport.reconnect()
+        assert transport.connected
+        assert len(writers) == 2 and writers[0].closed
+        assert driver._usb_tree_read is flight
+        assert not flight.future.done()
+        release.set()
+        await await_until(flight.future.done)
+        assert driver._last_good_tree is None
+    finally:
+        release.set()
+        try:
+            if flight is not None:
+                await await_until(flight.future.done)
+        finally:
+            await transport.close()
+
+
 @pytest.mark.parametrize("missing_endpoint", [False, True])
-async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint):
+@virtual_clock
+async def test_cached_tree_restart_over_web_audio(clock, monkeypatch, missing_endpoint):
     from threading import Event
 
     from rigplane.audio import _usb_raw_windows
@@ -1255,12 +1385,18 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
         civ_link=_FakeSerialCivLink(model_id=0x94),
         _enumerate_serial_ports_fn=lambda: [],
     )
+    driver = radio._serial_audio_driver
+    driver._monotonic = clock
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     writer = None
     start = {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
+
+    def waiting():
+        flight = driver._usb_tree_read
+        return flight if flight is not None and flight.waiter is not None else None
+
     try:
-        await radio.connect()
-        driver = radio._serial_audio_driver
+        await _connect_driven(radio, clock)
         assert driver._usb_tree_read is None
         server._server = await asyncio.start_server(
             server._accept_client, "127.0.0.1", 0
@@ -1279,7 +1415,6 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
                 assert message["type"] != "error"
                 if message["type"] == "audio_format":
                     break
-        driver._capture_open_timeout = 0.8
         await _ws_send_text(
             writer, json.dumps({"type": "audio_stop", "direction": "rx"})
         )
@@ -1291,6 +1426,8 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
         pending = True
         await _ws_send_text(writer, json.dumps(start))
         await await_until(entered.is_set)
+        flight = await await_until(waiting)
+        await clock.elapse(5.01)
         async with asyncio.timeout(5):
             while True:
                 opcode, payload = await _ws_recv_frame(reader_ws)
@@ -1298,6 +1435,7 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
                 message = json.loads(payload)
                 if message["type"] in {"error", "audio_format"}:
                     break
+        assert not flight.future.done()
         if missing_endpoint:
             assert message["type"] == "error"
             status, _, body = await _http_get("127.0.0.1", server.port, "/api/v1/info")
@@ -1305,11 +1443,13 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
             detail = json.loads(body)["audioReceive"]["failure"]["detail"]
             assert detail["treeSource"] == "last_good"
             assert detail["treeReadCause"] == "native_pending"
+            assert detail["treeReadDurationMs"] == pytest.approx(5000, abs=1)
         else:
             assert message["type"] == "audio_format"
             assert not release.is_set()
             pcm = b"\x01\x00" * 960
             backend.rx_streams[-1].inject_frame(pcm)
+            await clock.elapse(0.5)  # release the sender's old queue wait
             opcode, frame = await _ws_recv_frame(reader_ws, timeout=5)
             assert opcode == WS_OP_BINARY
             assert frame[:2] == bytes([MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16])
@@ -1317,13 +1457,14 @@ async def test_cached_tree_restart_over_web_audio(monkeypatch, missing_endpoint)
     finally:
         release.set()
         try:
+            await await_until(lambda: usb_driver.bounded_portaudio_pool.inflight == 0)
             if writer is not None:
                 await _close_ws(writer)
         finally:
             try:
                 await server.stop()
             finally:
-                await radio.disconnect()
+                await _disconnect_driven(radio, clock)
 
 
 @pytest.mark.parametrize("provider", ["icom-serial", "yaesu-serial", "icom-lan"])

@@ -16,7 +16,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable
-from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
 
 from .._connection_state import RadioConnectionState
 from ..audio import AudioPacket
@@ -168,13 +168,6 @@ class _SerialAudioDriver(Protocol):
     def tx_running(self) -> bool: ...
 
     def set_serial_port(self, serial_port: str | None) -> None: ...
-
-
-@runtime_checkable
-class _SerialAudioTreeWarmup(Protocol):
-    """Optional topology prefetch for drivers injected into serial radios."""
-
-    def warm_usb_tree(self) -> None: ...
 
 
 class _IcomSerialRadioBase(CoreRadio):
@@ -467,9 +460,18 @@ class _IcomSerialRadioBase(CoreRadio):
         return getter() if callable(getter) else None
 
     def warm_usb_audio_tree(self) -> None:
+        from ..audio.usb_driver import UsbAudioTreeDriver
+
         driver = self._serial_audio_driver
-        if isinstance(driver, _SerialAudioTreeWarmup):
+        if isinstance(driver, UsbAudioTreeDriver):
             driver.warm_usb_tree()
+
+    def _invalidate_serial_audio_tree(self) -> None:
+        from ..audio.usb_driver import UsbAudioTreeDriver
+
+        driver = self._serial_audio_driver
+        if isinstance(driver, UsbAudioTreeDriver):
+            driver.invalidate_usb_tree()
 
     @property
     def audio_tx_codec(self) -> AudioCodec:
@@ -631,6 +633,7 @@ class _IcomSerialRadioBase(CoreRadio):
         self._civ_recovering = False
         self._last_status_error = 0
         self._advance_civ_generation("serial-connect")
+        self._invalidate_serial_audio_tree()
         attempt_epoch = self._civ_epoch
         # MOR-3436: per-attempt owner-stop epoch, captured before any
         # await — the audio tail below skips recovery when the owner tore
@@ -739,6 +742,7 @@ class _IcomSerialRadioBase(CoreRadio):
         async with release_managed_tx_before_retirement(
             self, self._civ_transport, eligible=self._serial_io_available()
         ):
+            self._invalidate_serial_audio_tree()
             if self._conn_state != RadioConnectionState.CONNECTED:
                 self._advance_civ_generation("serial-disconnect")
             self.serial_open_error = None
@@ -828,6 +832,7 @@ class _IcomSerialRadioBase(CoreRadio):
         self._serial_identity_hold_reconnect_origin = True
         self._serial_deferred_audio = None
         self._advance_civ_generation("serial-soft-reconnect")
+        self._invalidate_serial_audio_tree()
         # MOR-3064: the generation this attempt committed to. A gate or
         # open that comes back retired (a ``disconnect`` or teardown ran
         # underneath this attempt) owns no state to write — the tails
@@ -2402,6 +2407,7 @@ class _IcomSerialRadioBase(CoreRadio):
         # just died — the recovery soft_reconnect re-answers before
         # CONNECTED may latch again.
         self._serial_identity_answer_epoch = None
+        self._invalidate_serial_audio_tree()
         await self._park_managed_tx()
         await self._stop_serial_audio_driver()
         await self._serial_session.disconnect()

@@ -23,7 +23,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import count
 from threading import Event, Lock
-from typing import Any, Callable, Coroutine, Iterator, Literal
+from typing import (
+    Any,
+    Callable,
+    Coroutine,
+    Iterator,
+    Literal,
+    Protocol,
+    runtime_checkable,
+)
 
 from rigplane.core.usb_identity import UsbAudioIdentity
 
@@ -1638,12 +1646,22 @@ _UsbTree = RawWindows | RawMacos | RawLinux
 _CachedUsbTree = tuple[tuple[str, str | None, int], AudioDeviceConfig, float, _UsbTree]
 
 
+@runtime_checkable
+class UsbAudioTreeDriver(Protocol):
+    """Optional serial driver support for topology prefetch and invalidation."""
+
+    def warm_usb_tree(self) -> None: ...
+
+    def invalidate_usb_tree(self) -> None: ...
+
+
 @dataclass(slots=True)
 class _UsbTreeRead:
     key: tuple[str, str | None, int]
     config: AudioDeviceConfig
     future: Future[_UsbTree | None]
     fallback_started: Event
+    warm: bool
     waiter: asyncio.Future[_UsbTree | None] | None = None
 
     async def wait(self, timeout: float) -> _UsbTree | None:
@@ -1839,10 +1857,19 @@ class UsbAudioDriver:
         """
         with self._usb_tree_lock:
             self._serial_port = serial_port
-            self._selection_generation += 1
-            self._last_good_tree = None
-            self._selected_rx = None
-            self._selected_tx = None
+            self._invalidate_usb_tree_locked()
+
+    def invalidate_usb_tree(self) -> None:
+        """Retire selections for the old serial link, even at the same path."""
+        with self._usb_tree_lock:
+            self._invalidate_usb_tree_locked()
+
+    def _invalidate_usb_tree_locked(self) -> None:
+        # The retired read keeps its worker slot until it settles.
+        self._selection_generation += 1
+        self._last_good_tree = None
+        self._selected_rx = None
+        self._selected_tx = None
 
     @property
     def selected_rx_device(self) -> UsbAudioDevice | None:
@@ -2020,7 +2047,7 @@ class UsbAudioDriver:
         future = bounded_portaudio_pool.submit_tracked_sync(
             query, reserve_workers=2 if warm else 0
         )
-        self._usb_tree_read = _UsbTreeRead(key, config, future, fallback_started)
+        self._usb_tree_read = _UsbTreeRead(key, config, future, fallback_started, warm)
         return self._usb_tree_read
 
     def warm_usb_tree(self) -> None:
@@ -2090,7 +2117,11 @@ class UsbAudioDriver:
                         read is not None and read.key == key and read.config is config
                     )
                     if read is not None and read.future.done():
-                        if matches and read.future.exception() is None:
+                        if (
+                            matches
+                            and not read.future.cancelled()
+                            and read.future.exception() is None
+                        ):
                             current = self._usable_usb_tree(
                                 self._last_good_tree, key, config
                             )
@@ -2108,7 +2139,9 @@ class UsbAudioDriver:
                             if stored is not None and result is stored[3]:
                                 # The unread result is beyond the cache age.
                                 matches = False
-                        if not matches:
+                        if not matches or read.warm:
+                            # A completed prefetch is only reusable through
+                            # the cache above. Existing waiters still own read.
                             read = None
                     if read is None:
                         read = self._start_usb_tree_read(key, config)

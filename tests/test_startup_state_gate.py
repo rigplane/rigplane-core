@@ -6638,6 +6638,28 @@ async def test_no_port_start_runs_the_real_deferred_bridge_once_connected(
         # Hermetic on any host: no OS enumeration, so no real port is probed.
         _enumerate_serial_ports_fn=lambda: [],
     )
+    tail_entered, release_tail, tail_done = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    if topology_pairing:
+        scope_ready = radio._scope_session_ready
+        soft_reconnect = radio.soft_reconnect
+
+        async def gated_scope_ready() -> None:
+            assert radio.connected
+            tail_entered.set()
+            await release_tail.wait()
+            await scope_ready()
+
+        async def observed_reconnect() -> None:
+            await soft_reconnect()
+            if tail_entered.is_set():
+                tail_done.set()
+
+        monkeypatch.setattr(radio, "_scope_session_ready", gated_scope_ready)
+        monkeypatch.setattr(radio, "soft_reconnect", observed_reconnect)
     # Short retry spacing, so a port that appears is reopened within the
     # test's bounded waits instead of after the production backoff cap.
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
@@ -6680,22 +6702,34 @@ async def test_no_port_start_runs_the_real_deferred_bridge_once_connected(
             # identity read answers, and the deferred runner starts the
             # real bridge exactly once.
             link._fail_connect = None
-            assert await await_until(lambda: radio.connected, timeout=5.0)
-            if topology_pairing:
-                try:
+            duplex = None
+            try:
+                assert await await_until(lambda: radio.connected, timeout=5.0)
+                if topology_pairing:
+                    await await_until(tail_entered.is_set)
                     await await_until(cable_lookup_entered.is_set)
                     await await_until(lambda: driver._last_good_tree is not None)
                     assert radio.audio_session.rx_demand == 0
                     assert driver_backend.duplex_streams == []
-                finally:
                     release_cable_lookup.set()
-            assert await await_until(
-                lambda: (
-                    server._audio_bridge is not None  # noqa: SLF001
-                    and server._audio_bridge.running
-                ),
-                timeout=5.0,
-            )
+                assert await await_until(
+                    lambda: (
+                        server._audio_bridge is not None  # noqa: SLF001
+                        and server._audio_bridge.running
+                    ),
+                    timeout=5.0,
+                )
+                if topology_pairing:
+                    assert radio.audio_session.rx_demand == 1
+                    assert len(driver_backend.duplex_streams) == 1
+                    duplex = driver_backend.duplex_streams[0]
+                    assert duplex.running
+                    assert not tail_done.is_set()
+            finally:
+                release_cable_lookup.set()
+                release_tail.set()
+            if topology_pairing:
+                await await_until(tail_done.is_set)
             await asyncio.sleep(0.5)  # a duplicate start would land here
             bridge = server._audio_bridge  # noqa: SLF001
             assert bridge is not None and bridge.running
@@ -6711,8 +6745,8 @@ async def test_no_port_start_runs_the_real_deferred_bridge_once_connected(
                     == driver.selected_tx_device.index
                     == 3
                 )
-                assert len(driver_backend.duplex_streams) == 1
-                duplex = driver_backend.duplex_streams[0]
+                assert duplex is not None
+                assert driver_backend.duplex_streams == [duplex]
                 assert duplex.running
                 pcm = b"\x01\x00" * 960
                 duplex.inject_frame(pcm)

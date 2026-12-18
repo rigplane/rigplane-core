@@ -721,9 +721,12 @@ async def test_stable_uid_overrides_survive_reorder_and_bypass_pairing(
     pairing.assert_not_called()
 
 
-async def test_macos_raw_reader_is_off_loop_and_late_result_cannot_select(monkeypatch):
+@virtual_clock
+async def test_macos_raw_reader_is_off_loop_and_late_result_cannot_select(
+    clock, monkeypatch
+):
+    from rigplane.audio import usb_driver
     from rigplane.audio._usb_pairing import WindowsAudioTopologyError
-    from rigplane.audio.usb_driver import UsbAudioDriver
 
     session = _macos_session()
     backend, _ = _inject_macos(monkeypatch, session)
@@ -737,19 +740,32 @@ async def test_macos_raw_reader_is_off_loop_and_late_result_cannot_select(monkey
         return _raw_macos(session)
 
     monkeypatch.setattr("rigplane.audio._usb_raw_macos.read_raw_macos", blocked)
-    driver = UsbAudioDriver(
-        backend=backend, serial_port=MAC_PORT, capture_open_timeout=0.15
+    driver = usb_driver.UsbAudioDriver(
+        backend=backend, serial_port=MAC_PORT, monotonic=clock
     )
     task = asyncio.create_task(driver._select_devices_bounded(direction="rx"))
+
+    def waiting():
+        flight = driver._usb_tree_read
+        return flight if flight is not None and flight.waiter is not None else None
+
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
-        with pytest.raises(WindowsAudioTopologyError):
+        await await_until(entered.is_set)
+        flight = await await_until(waiting)
+        await clock.elapse(5.01)
+        with pytest.raises(WindowsAudioTopologyError) as raised:
             await task
+        overrun = raised.value.tree_overrun
+        assert overrun is not None
+        assert overrun.cause == "native_pending"
+        assert overrun.duration_ms == pytest.approx(5000, abs=1)
+        assert not flight.future.done()
         assert driver.selected_rx_device is None
         assert driver.selected_tx_device is None
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+        await await_until(lambda: usb_driver.bounded_portaudio_pool.inflight == 0)
 
 
 @virtual_clock

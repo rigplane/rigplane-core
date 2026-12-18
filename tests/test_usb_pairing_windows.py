@@ -856,6 +856,43 @@ async def test_warm_read_leaves_worker_capacity_for_foreground(monkeypatch):
         await driver.stop_rx()
 
 
+@pytest.mark.parametrize("failure", ["none", "empty", "exception"])
+async def test_first_rx_retries_completed_failed_warm_read(monkeypatch, failure):
+    from subprocess import TimeoutExpired
+
+    from rigplane.audio import _usb_raw_windows, usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    good = _usb_raw_windows.read_raw_windows(5)
+    calls = []
+
+    def read_tree(timeout):
+        calls.append(timeout)
+        if len(calls) > 1:
+            return good
+        if failure == "exception":
+            raise TimeoutExpired("USB tree", timeout)
+        if failure == "empty":
+            return _usb_raw_windows.RawWindows("cfgmgr32", ())
+        return None
+
+    monkeypatch.setattr(_usb_raw_windows, "read_raw_windows", read_tree)
+    driver = usb_driver.UsbAudioDriver(backend=backend, serial_port="COM3")
+    driver.warm_usb_tree()
+    flight = driver._usb_tree_read
+    assert flight is not None
+    await await_until(flight.future.done)
+    assert driver._last_good_tree is None
+
+    try:
+        await driver.start_rx(lambda _: None)
+        assert driver.rx_running
+        assert len(calls) == 2
+        assert driver._last_good_tree[3] is good
+    finally:
+        await driver.stop_rx()
+
+
 async def test_saturated_pool_reports_overrun_when_pairing_cannot_run(
     monkeypatch, virtual_clock
 ):

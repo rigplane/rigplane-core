@@ -342,7 +342,10 @@ class YaesuCatRadio:
         }
         reply_heads.discard("")
         self._transport = YaesuCatTransport(
-            device=device, baudrate=baudrate, reply_heads=frozenset(reply_heads)
+            device=device,
+            baudrate=baudrate,
+            reply_heads=frozenset(reply_heads),
+            on_link_retired=self._invalidate_usb_tree,
         )
         self._state = RadioState()
         # MOR-5759 A2: the memory-tag (MT) read rides the tuning-state poll
@@ -491,7 +494,7 @@ class YaesuCatRadio:
             return
         self._transport.last_valid_frame_monotonic = None
         self._cancel_identity_reread()
-        self._identity_generation += 1
+        self._advance_identity_generation()
         generation = self._identity_generation
         self._mode_write_evidence.reset()
         # MOR-4207: the first open and the first byte at the head of the
@@ -588,7 +591,7 @@ class YaesuCatRadio:
             self.last_error = None
             self._transport.last_valid_frame_monotonic = None
             self._cancel_identity_reread()
-            self._identity_generation += 1
+            self._advance_identity_generation()
             self._connection_identity = None
             self._mode_write_evidence.reset()
             self._audio_reestablish_generation = None
@@ -600,6 +603,16 @@ class YaesuCatRadio:
             health = getattr(self._transport, "_link_health", None)
             if health is not None:
                 health.end_session()
+
+    def _advance_identity_generation(self) -> None:
+        self._identity_generation += 1
+        self._invalidate_usb_tree()
+
+    def _invalidate_usb_tree(self) -> None:
+        from ...audio.usb_driver import UsbAudioTreeDriver
+
+        if isinstance(self._audio_driver, UsbAudioTreeDriver):
+            self._audio_driver.invalidate_usb_tree()
 
     async def __aenter__(self) -> "YaesuCatRadio":
         await self.connect()
