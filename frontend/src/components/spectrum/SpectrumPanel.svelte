@@ -298,8 +298,8 @@
       && (!hideScopeControls || (scopeControls !== undefined && scopeControlsHasAutoFloor));
     return {
       autoFloorEnabled: autoFloorReachable && autoFloor,
-      // The user's AUTO choice holds wherever the toggle is hidden; the AF panorama stays fixed (its padding is not yet excluded from the estimate).
-      adaptiveLevels: autoFloor && !audioFft,
+      // The user's AUTO choice holds wherever the toggle is hidden; the AF panorama stays fixed (its padding is not yet excluded from the estimate), and an SDR scope keeps the server's own level mapping.
+      adaptiveLevels: autoFloor && !audioFft && !sdrSource,
     };
   });
 
