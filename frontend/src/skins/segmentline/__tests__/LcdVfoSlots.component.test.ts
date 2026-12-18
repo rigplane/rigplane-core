@@ -114,11 +114,16 @@ describe('memory tag in every segmentline face (MOR-5759)', () => {
   const cases = names.flatMap((name, index) => (index === 2 ? ['MAIN'] : ['MAIN', 'SUB'])
     .map((active) => [name, index, active] as [string, number, 'MAIN' | 'SUB']));
 
-  it.each(cases)('%s: exactly one MAIN tag while %s is active', (_name, index, active) => {
+  it.each(cases)('%s: exactly one MAIN tag while %s is active, drawn by the shared unit', (_name, index, active) => {
     const root = render(index, inMemory(active));
     const tags = tagIn(root);
     expect(tags).toHaveLength(1);
     expect(tags[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    // What proves it is the shared `MemoryTag`, not a face's own text
+    // (MOR-5853): the unit names the form it chose and carries the full
+    // text as its title.
+    expect(tags[0].getAttribute('data-memory-tag-form')).toBe('full');
+    expect(tags[0].getAttribute('title')).toBe('MEM 25 · Cape Coral');
     expect(tags[0].closest(MAIN_BOX[index])).not.toBeNull();
     expect(tags[0].closest('[data-testid="lcd-dominant-sub"], [data-testid="centerstage-secondary"]')).toBeNull();
   });
@@ -126,6 +131,25 @@ describe('memory tag in every segmentline face (MOR-5759)', () => {
   it.each(names.map((name, index) => [name, index] as [string, number]))('%s: no tag in VFO mode', (_name, index) => {
     const root = render(index, topologyFixtures['2/ab_shared']);
     expect(root.querySelector('[data-testid^="lcd-frequency-"]')).not.toBeNull();
+    expect(tagIn(root)).toHaveLength(0);
+  });
+
+  it.each(names.map((name, index) => [name, index] as [string, number]))('%s: the sub receiver never carries a tag', (_name, index) => {
+    // Two receivers, the radio tuned to a memory: MAIN's readout alone.
+    const root = render(index, { ...topologyFixtures['2/main_sub'], memoryTag: TAG });
+    expect(tagIn(root)).toHaveLength(1);
+    expect(root.querySelector('[data-receiver="SUB"] [data-memory-tag]')).toBeNull();
+  });
+
+  it.each(names.map((name, index) => [name, index] as [string, number]))('%s: MAIN\'s unselected slot draws nothing', (_name, index) => {
+    // The one show rule: without MAIN's selected slot on screen there is no
+    // tag anywhere, however the faces would place it.
+    const base = topologyFixtures['2/ab_shared'];
+    const root = render(index, {
+      ...base,
+      vfos: base.vfos.map((vfo) => ({ ...vfo, isActiveSlot: vfo.receiver !== 'MAIN' })),
+      memoryTag: TAG,
+    });
     expect(tagIn(root)).toHaveLength(0);
   });
 });

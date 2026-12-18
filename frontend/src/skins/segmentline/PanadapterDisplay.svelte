@@ -5,6 +5,7 @@
   import LcdFilterScope from './LcdFilterScope.svelte';
   import LcdFrequencyReadout from './LcdFrequencyReadout.svelte';
   import LcdLinearSMeter from './LcdLinearSMeter.svelte';
+  import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
   import LcdRfPanadapter, {
     type LcdRfPanadapterPassband,
   } from './LcdRfPanadapter.svelte';
@@ -65,8 +66,9 @@
             <span data-state={receiver.filter.state}>{stateText(receiver.filter)}</span>
             <span data-state={receiver.band.state}>{stateText(receiver.band)}</span>
             {#if receiver.memoryTag}
-              <!-- MOR-5759: the channel this column's MAIN frequency is tuned to. -->
-              <span class="memory-fact" data-memory-tag title={receiver.memoryTag.text}>{receiver.memoryTag.text}</span>
+              <!-- MOR-5853: the channel this column's MAIN frequency is tuned
+                   to, drawn by the shared `MemoryTag`. -->
+              <span class="memory-fact"><MemoryTag tag={receiver.memoryTag} /></span>
             {/if}
           </div>
         </div>
@@ -153,7 +155,7 @@
   .frequency-column:first-child { border-right: 1px solid var(--ink-soft); }
   .frequency-column.active { opacity: 1; }
   .frequency-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .receiver-label, .receiver-facts span {
+  .receiver-label, .receiver-facts > span {
     display: inline-block;
     /* MOR-2650: the fact slot stays reserved at the widest text it can
        render (`DATA-FM-N`, 8 glyphs + letter-spacing → 10ch floor). Unread draws nothing; a first reading
@@ -171,9 +173,10 @@
   }
   .receiver-label { font-size: 14px; }
   .receiver-facts { display: flex; gap: 4px; min-width: 0; }
-  /* MOR-5759: the memory fact has no reserved slot — it gives way to the
-     mode / filter / band facts and a long name ends in an ellipsis. */
-  .receiver-facts .memory-fact { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  /* MOR-5853: the memory fact has no reserved slot — it is the fact that
+     gives way to the mode / filter / band facts, and the `MemoryTag` inside
+     draws the longest of its forms that fits what is left. */
+  .receiver-facts .memory-fact { min-width: 0; }
   .receiver-facts [data-state='unknown'] { opacity: 0.34; }
   .receiver-facts [data-state='unsupported'] { visibility: hidden; }
 
