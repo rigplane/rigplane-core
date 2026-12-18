@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Final, Literal, NotRequired, TypedDict
 
+from rigplane.core.types import MemoryAddressing
 from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
 from rigplane.scope.models import NativeViewMode
 
@@ -22,6 +23,29 @@ class UnappliedWritesCapability(TypedDict, total=False):
     """
 
     unappliedWrites: dict[str, str]
+
+
+class MemoryCapability(TypedDict):
+    """``memory`` in the capabilities body: the profile's ``[memory]`` section.
+
+    How the radio's stored memory channels are addressed and where the
+    numbered list ends, so a client never assumes a range. ``addressing``
+    is ``channel`` (one numbered list), ``group_channel`` (a group and a
+    channel) or ``band_channel`` (a band code and a channel).
+    ``firstGroup``/``lastGroup`` and ``firstChannel``/``lastChannel`` are
+    inclusive. ``recall`` says ``set_memory_mode`` with ``{channel, group}``
+    (``group`` within ``firstGroup``..``lastGroup``, the first group on a
+    ``channel`` list) recalls that channel; ``{channel}`` alone is the
+    older form and is not a recall on every radio. Absent when no profile is resolved or the
+    profile declares no ``[memory]`` section.
+    """
+
+    addressing: MemoryAddressing
+    firstGroup: int
+    lastGroup: int
+    firstChannel: int
+    lastChannel: int
+    recall: bool
 
 
 class AudioRetryResult(TypedDict):
@@ -636,7 +660,16 @@ RESPONSE_FIELD_CONTRACTS: Final[dict[str, ResponseFieldContract]] = {
         # MOR-3694: the profile's declared `[scope]` REF range, snake_case
         # as in the profile. Present only when the active profile declares
         # it; clients fail closed (disable REF stepping) without it.
-        "optional": ("ref_min_db", "ref_max_db", "ref_step_db", "unappliedWrites"),
+        # MOR-5860: the profile's `[memory]` section, present only when the
+        # profile declares it; clients fail closed (no channel stepping)
+        # without it.
+        "optional": (
+            "ref_min_db",
+            "ref_max_db",
+            "ref_step_db",
+            "unappliedWrites",
+            "memory",
+        ),
     },
     "/api/v1/managed-transmit": {
         "required": (

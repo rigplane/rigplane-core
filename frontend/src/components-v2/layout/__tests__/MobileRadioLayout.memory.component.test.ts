@@ -108,15 +108,19 @@ vi.mock('$lib/runtime/tx-controller/managed-app-host', () => ({
 }));
 
 import MobileRadioLayout from '../MobileRadioLayout.svelte';
-import type { Capabilities } from '$lib/types/capabilities';
+import { validateCapabilities, type Capabilities } from '$lib/types/capabilities';
+import type { ServerState } from '$lib/types/state';
 import type { MemoryPageDto } from '$lib/types/memory-list';
+import { sendCommand } from '$lib/transport/ws-client';
+import goldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import { FTX1_CAPABILITIES } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 import ic705MemoryPage from '../../../../../tests/fixtures/ic705-memory-page.json';
 // The REAL stores under test: capabilities drive SemanticRadioSurfaces'
 // `memoryReadable` gate.
 import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.svelte';
 import { setRadioPowerOn } from '$lib/stores/connection.svelte';
-import { resetRadioState } from '$lib/stores/radio.svelte';
+import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
+import { resetMemoryStepForTests } from '$lib/runtime/commands/panel-commands';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
 import { persistMemoryChannels } from '../../../semantic/memory-channels';
 import { mobileLayout } from '../../../presentation/layouts/declarations';
@@ -173,6 +177,7 @@ beforeEach(() => {
   txHost.current = tx.controller;
   resetRadioState();
   resetCommandLifecycle();
+  resetMemoryStepForTests();
   setCapabilities(capsWith());
   setRadioPowerOn(null);
   localStorage.clear();
@@ -249,5 +254,77 @@ describe('MOR-4299 item 3 — the memory surface is reachable in the phone layou
     const dialog = host.querySelector('[role="dialog"]');
     expect(dialog, 'the shared memory dialog').not.toBeNull();
     expect(dialog!.querySelector('[data-testid="radio-memory-4"]')).not.toBeNull();
+  });
+});
+
+// ── MOR-5860: in memory mode the tuning arrows step the memory channel ──
+// The owner's FTX-1 answers `?;` to the `FA` the arrows used to send in
+// memory mode. The channel bounds are the ones the real
+// `/api/v1/capabilities` handler serves for rigs/ftx1.toml (channels
+// 1-99), carried by the state-wire goldens and kept equal to the handler by
+// tests/test_memory_capability.py; the state is the golden's fully observed
+// FTX-1 with the memory-mode facts laid over it.
+const ftx1Golden = (goldens as unknown as Record<string, {
+  capabilities: Record<string, unknown>;
+  allObserved: { data: ServerState };
+}>)['FTX-1'];
+
+/** The FTX-1 on `channel`, in memory mode or (channel null) in VFO mode. */
+function useTuningSource(channel: number | null): void {
+  expect(setCapabilities({
+    ...capsWith(),
+    memory: validateCapabilities(ftx1Golden.capabilities).memory,
+  })).toBe(true);
+  resetRadioState();
+  expect(setRadioState({
+    ...ftx1Golden.allObserved.data,
+    tuningSource: channel === null ? 'vfo' : 'memory',
+    memoryChannel: channel,
+  })).toBe(true);
+}
+
+/** What left the page through `sendCommand` since `from`. */
+function sentSince(from: number): Array<[string, Record<string, unknown>]> {
+  return vi.mocked(sendCommand).mock.calls.slice(from).map(
+    ([name, params]): [string, Record<string, unknown>] => [name, params ?? {}],
+  );
+}
+
+// Tuning strip button order: [-10, -1, +1, +10]
+const ARROW_DOWN = 1;
+const ARROW_UP = 2;
+
+function pressArrow(arrow: number): Array<[string, Record<string, unknown>]> {
+  const host = mountMobileWithAppPlan();
+  const before = vi.mocked(sendCommand).mock.calls.length;
+  host.querySelectorAll<HTMLButtonElement>('.m-tune-btn')[arrow].click();
+  flushSync();
+  return sentSince(before);
+}
+
+describe('MOR-5860 — in memory mode the tuning arrows step the memory channel', () => {
+  it('a +1 arrow press recalls channel N+1 through set_memory_mode and sends no set_freq', () => {
+    useTuningSource(7);
+    expect(pressArrow(ARROW_UP)).toEqual([['set_memory_mode', { channel: 8, group: 0 }]]);
+  });
+
+  it('a −1 arrow press recalls channel N-1 through set_memory_mode and sends no set_freq', () => {
+    useTuningSource(7);
+    expect(pressArrow(ARROW_DOWN)).toEqual([['set_memory_mode', { channel: 6, group: 0 }]]);
+  });
+
+  it('the channel list is a ring: up from the last channel recalls the first', () => {
+    useTuningSource(99);
+    expect(pressArrow(ARROW_UP)).toEqual([['set_memory_mode', { channel: 1, group: 0 }]]);
+  });
+
+  it('the channel list is a ring: down from the first channel recalls the last', () => {
+    useTuningSource(1);
+    expect(pressArrow(ARROW_DOWN)).toEqual([['set_memory_mode', { channel: 99, group: 0 }]]);
+  });
+
+  it('in VFO mode the same arrow is the frequency step it always was', () => {
+    useTuningSource(null);
+    expect(pressArrow(ARROW_UP)).toEqual([['set_freq', { freq: 1_826_000, receiver: 0 }]]);
   });
 });
