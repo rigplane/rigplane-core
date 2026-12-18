@@ -78,7 +78,8 @@ describe('MemoryTag, the way back to the VFO (MOR-5872)', () => {
     const button = target.querySelector<HTMLButtonElement>('button.memory-tag-leave');
     expect(button).not.toBeNull();
     expect(button?.type).toBe('button');
-    expect(button?.getAttribute('title')).toBe('Return to VFO');
+    expect(button?.getAttribute('title')).toBe('MEM 25 · Cape Coral');
+    expect(button?.getAttribute('aria-description')).toBe('MEM 25 · Cape Coral');
     expect(button?.getAttribute('aria-label')).toBe('Return to VFO');
     // The label itself is the radio's own data, on the same hook every
     // face and test reads, exactly as the plain label drew it.

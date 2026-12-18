@@ -214,7 +214,7 @@
     if (pendingSequences.length) {
       const continuation = resolveSequenceContinuation(pendingSequences, event);
       clearLeaderState();
-      if (continuation) {
+      if (continuation && !(event.repeat && continuation.repeatable === false)) {
         event.preventDefault();
         dispatch(continuation);
       }
@@ -233,7 +233,7 @@
     }
 
     const action = resolveAction(event, keyboardConfig);
-    if (!action) return;
+    if (!action || (event.repeat && action.repeatable === false)) return;
     event.preventDefault();
     dispatch(action);
   }

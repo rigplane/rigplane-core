@@ -2288,7 +2288,7 @@
     or default plan reproduces today's element sequence exactly.
   -->
   {#snippet vfoSurface(
-    appearance: InstrumentVfoAppearance = vfoAppearance, operationControls?: Snippet,
+    appearance: InstrumentVfoAppearance = vfoAppearance, operationControls?: Snippet<[vfoMemory: Snippet | undefined]>,
   )}
     {#if view}
       {@const mountedView = view}
@@ -2910,7 +2910,7 @@
   {#snippet hostedVfo(
     appearance: InstrumentVfoAppearance,
     allowBare = allowBareSurfaces,
-    operationControls?: Snippet,
+    operationControls?: Snippet<[vfoMemory: Snippet | undefined]>,
   )}
     {#snippet body()}{@render vfoSurface(
       appearance,

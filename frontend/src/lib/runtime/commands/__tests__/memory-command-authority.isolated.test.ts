@@ -40,7 +40,7 @@ vi.mock('$lib/stores/tuning.svelte', () => ({ getTuningStep: () => 1_000 }));
 // the key itself is what this file pins.
 vi.mock('$lib/i18n', () => ({ t: (key: string) => key }));
 
-import { dispatchKeyboardRadioAction, makeMemoryHandlers, memoryTagLeave } from '../panel-commands';
+import { dispatchKeyboardRadioAction, makeMemoryHandlers, memoryTagLeave, resetTuningSourceToggleForTests } from '../panel-commands';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
 
 const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' } as const;
@@ -205,6 +205,34 @@ describe('MOR-1409 A05a memory command authority', () => {
   describe('the V/M switch (MOR-5872)', () => {
     const TAG = 'select_tuning_source';
     const frames = () => h.calls.map(({ name, params }) => ({ name, params }));
+
+    beforeEach(() => resetTuningSourceToggleForTests());
+    afterEach(() => vi.useRealTimers());
+
+    it('reverses the pending target on a second distinct press before readback', () => {
+      h.caps = { ...caps('main_sub'), capabilities: [TAG] };
+      h.state = { ...state(), tuningSource: 'vfo' };
+      expect(makeMemoryHandlers().onToggleTuningSource()).toBe(true);
+      expect(makeMemoryHandlers().onToggleTuningSource()).toBe(true);
+      expect(frames()).toEqual([
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+        { name: 'set_memory_mode', params: { source: 'vfo' } },
+      ]);
+    });
+
+    it('uses the readback again after the pending target expires', () => {
+      vi.useFakeTimers();
+      h.caps = { ...caps('main_sub'), capabilities: [TAG] };
+      h.state = { ...state(), tuningSource: 'vfo' };
+      const handlers = makeMemoryHandlers();
+      expect(handlers.onToggleTuningSource()).toBe(true);
+      vi.advanceTimersByTime(2_500);
+      expect(handlers.onToggleTuningSource()).toBe(true);
+      expect(frames()).toEqual([
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+      ]);
+    });
 
     it('sends the source, and nothing else, only for a radio that publishes the tag', () => {
       const handlers = makeMemoryHandlers();

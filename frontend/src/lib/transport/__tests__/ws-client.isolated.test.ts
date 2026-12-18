@@ -511,6 +511,9 @@ describe('WsChannel', () => {
       ch.connect('ws://test');
       instances[0].simulateOpen();
       ch.send({ type: 'cmd', name: 'set_memory_mode', id: 'vm-1', params: { source: 'vfo' } });
+      expect(instances[0].sent.map((frame) => JSON.parse(frame))).toContainEqual({
+        type: 'cmd', name: 'set_memory_mode', id: 'vm-1', params: { source: 'vfo' },
+      });
       instances[0].simulateMessage(JSON.stringify({
         type: 'response', id: 'vm-1', ok: false, error, message: 'the radio did not switch',
       }));

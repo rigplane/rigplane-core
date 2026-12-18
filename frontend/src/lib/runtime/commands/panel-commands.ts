@@ -279,11 +279,18 @@ function validMemoryChannel(channel: number): boolean {
  *  that accept `set_memory_mode` with `source`. */
 const TUNING_SOURCE_TAG = 'select_tuning_source';
 
+let pendingTuningSource: { last: 'vfo' | 'memory'; at: number } | null = null;
+
+export function resetTuningSourceToggleForTests(): void {
+  pendingTuningSource = null;
+}
+
 export function makeMemoryHandlers() {
   /** MOR-5872 — the radio's V/M switch: `set_memory_mode` with `source` alone. */
   const selectTuningSource = (source: 'vfo' | 'memory'): boolean => {
     if (!hasCapability(TUNING_SOURCE_TAG)) return false;
     dispatchRadioIntent({ name: 'set_memory_mode', params: { source } });
+    pendingTuningSource = { last: source, at: Date.now() };
     return true;
   };
   return {
@@ -305,14 +312,19 @@ export function makeMemoryHandlers() {
     onSelectTuningSource: selectTuningSource,
     /** MOR-5872: the memory tag's way back to the VFO. */
     onReturnToVfo: (): boolean => selectTuningSource('vfo'),
-    /** MOR-5872: the keyboard's V/M key — the source opposite to the one the
-     *  radio reports. `false` while that is unknown: a CI-V radio has no
-     *  readback of its VFO/memory state, and `lastCommandedSource` is our own
-     *  last command, which a front-panel change silently invalidates. */
     onToggleTuningSource: (): boolean => {
       const current = getRadioState()?.tuningSource;
       if (current !== 'memory' && current !== 'vfo') return false;
-      return selectTuningSource(current === 'memory' ? 'vfo' : 'memory');
+      const pending = pendingTuningSource;
+      let from = current;
+      if (pending !== null) {
+        if (Date.now() - pending.at >= PENDING_MEMORY_STEP_MS || current === pending.last) {
+          pendingTuningSource = null;
+        } else {
+          from = pending.last;
+        }
+      }
+      return selectTuningSource(from === 'memory' ? 'vfo' : 'memory');
     },
     onStore: (channel: number, frequencyHz: number, mode: string): boolean => {
       const snapshot = currentMemorySnapshot();

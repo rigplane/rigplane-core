@@ -10,11 +10,7 @@ type IntentSpec = { names: readonly string[]; params: Readonly<Record<string, Fi
 const intentSpecs = [
   { names: ['cw_auto_tune', 'memory_write', 'scan_stop', 'vfo_equalize', 'vfo_swap'], params: {} },
   { names: ['memory_clear', 'memory_to_vfo'], params: { channel: 'integer' } },
-  // MOR-3627: `group` selects a listed channel on radios whose profile declares recall.
-  // MOR-5872: `source` alone is the radio's V/M switch; the server refuses
-  // it together with `channel`, `group` or `recall`, which this flat table
-  // cannot say — so neither is required here.
-  { names: ['set_memory_mode'], params: { channel: 'integer?', group: 'integer?', source: 'tuning-source?' } },
+  { names: ['set_memory_mode'], params: { channel: 'integer?', group: 'integer?', recall: 'boolean?', source: 'tuning-source?' } },
   { names: [
     'set_antenna_1', 'set_antenna_2', 'set_compressor', 'set_dial_lock', 'set_dual_watch',
     'set_main_sub_tracking', 'set_monitor', 'set_powerstat', 'set_rit_status', 'set_rit_tx_status',
@@ -83,8 +79,11 @@ type OptionalKeys<S extends Readonly<Record<string, FieldSpec>>> = Exclude<keyof
 type ParamsFor<S extends Readonly<Record<string, FieldSpec>>> = keyof S extends never ? Record<string, never> :
   { [K in RequiredKeys<S>]: KindValue<Extract<S[K], FieldKind>> }
   & { [K in OptionalKeys<S>]?: S[K] extends `${infer V extends FieldKind}?` ? KindValue<V> : never };
+type MemoryModeParams =
+  | { channel: number; group?: number; recall?: boolean; source?: never }
+  | { source: 'vfo' | 'memory'; channel?: never; group?: never; recall?: never };
 type IntentFromSpec<S extends Spec> = S extends unknown ? {
-  [Name in S['names'][number]]: { name: Name; params: ParamsFor<S['params']>; id?: string }
+  [Name in S['names'][number]]: { name: Name; params: Name extends 'set_memory_mode' ? MemoryModeParams : ParamsFor<S['params']>; id?: string }
 }[S['names'][number]] : never;
 export type RadioIntent = IntentFromSpec<Spec>;
 export type RadioIntentName = RadioIntent['name'];
@@ -183,6 +182,9 @@ export function dispatchRadioIntentWithResult(intent: RadioIntent): RadioIntentD
   const paramsRecord = params as Record<PropertyKey, unknown>;
   if (typeof params !== 'object' || params === null || Array.isArray(params)
     || !matchesParams(specsByName.get(name)!, paramsRecord)
+    || (name === 'set_memory_mode' && (Object.hasOwn(paramsRecord, 'source')
+      ? Reflect.ownKeys(paramsRecord).length !== 1
+      : !Object.hasOwn(paramsRecord, 'channel')))
     || (name === 'set_rf_power' && paramsRecord.level_unit === 'normalized'
       && !isNormalizedLevel(paramsRecord.level))
     || (candidate.id !== undefined && (typeof candidate.id !== 'string' || candidate.id.length === 0))) {

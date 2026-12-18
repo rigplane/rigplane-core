@@ -20,6 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypeVar
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -861,10 +862,9 @@ def test_tuning_source_tag_is_the_radio_admission(rig: str, admitted: bool) -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("rig", "admitted"), _VFO_MEMORY_SWITCH)
-async def test_capability_endpoints_serve_the_tuning_source_tag_only_when_admitted(
+async def test_capability_endpoints_and_hello_serve_the_tuning_source_tag_only_when_admitted(
     rig: str, admitted: bool
 ) -> None:
-    """/api/v1/info and /api/v1/capabilities agree with the projection."""
     radio = _production_radio(load_rig(_REPO / "rigs" / f"{rig}.toml"))
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     for path in ("/api/v1/info", "/api/v1/capabilities"):
@@ -879,6 +879,23 @@ async def test_capability_endpoints_serve_the_tuning_source_tag_only_when_admitt
             else payload["capabilities"]
         )
         assert (_TUNING_SOURCE_TAG in served) is admitted, (rig, path)
+    server._server = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
+    try:
+        reader, writer, _ = await _ws_connect("127.0.0.1", server.port, "/api/v1/ws")
+        try:
+            _, frame = await _ws_recv_frame(reader)
+            hello = json.loads(frame)
+            assert hello["type"] == "hello"
+            assert (_TUNING_SOURCE_TAG in hello["capabilities"]) is admitted
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        server._server.close()
+        await server._server.wait_closed()
+        for task in tuple(server._client_tasks):
+            task.cancel()
+        await asyncio.gather(*tuple(server._client_tasks), return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -927,12 +944,20 @@ async def test_icom_web_serves_the_tag_exactly_where_the_switch_is_admitted(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "params",
-    [{"source": True}, {"source": "unknown"}, {"source": "vfo", "channel": 4}],
+    ("params", "field"),
+    [
+        ({"source": True}, "source"),
+        ({"source": "unknown"}, "source"),
+        ({"source": "vfo", "channel": 4}, "source"),
+        ({}, "channel"),
+        ({"group": 0}, "channel"),
+    ],
 )
-async def test_tuning_source_rejects_invalid_parameters(params: dict) -> None:
+async def test_tuning_source_rejects_invalid_parameters(
+    params: dict[str, object], field: str
+) -> None:
     handler, queue = TestHandlerMemoryDispatch()._make_handler()
-    with pytest.raises(ValueError, match="source"):
+    with pytest.raises(ValueError, match=field):
         await handler._enqueue_command("set_memory_mode", params, source="http")
     assert queue.drain() == []
 
@@ -2404,6 +2429,68 @@ async def ftx1_web_live(monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualC
             asyncio.create_task(web.stop()), virtual_clock, "the web shutdown"
         )
         radio._transport._connected = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_ftx1_vfo_switch_follows_paced_channel_steps(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
+    radio, wire = _serial_radio([])
+    cat = _Ftx1OnTheWire(radio)
+    monkeypatch.setattr(wire, "write", cat.answer)
+    async with _ftx1_web_stack(radio, count=3) as (web, entries, consumer, _):
+        handler = web._control_handler_for()
+        handler._clock = virtual_clock
+        send = AsyncMock()
+        monkeypatch.setattr(handler, "_send_direct", send)
+
+        async def command(id_: str, params: dict[str, object]) -> None:
+            await handler._handle_command(
+                {"id": id_, "name": "set_memory_mode", "params": params}
+            )
+
+        await command("step-1", {"channel": 26, "group": 0})
+        await await_until(lambda: cat.selects == ["00026"], description="first recall")
+        await command("step-2", {"channel": 27, "group": 0})
+        assert handler._cmd_pending
+        switch = asyncio.create_task(command("vfo", {"source": "vfo"}))
+        try:
+            await virtual_clock.elapse(0)
+            await virtual_clock.elapse(handler._CMD_MIN_INTERVAL)
+            await await_until(consumer.done, description="both recalls and VFO switch")
+            await consumer
+            await switch
+            await asyncio.gather(*handler._recall_response_tasks)
+        finally:
+            flushes = tuple(handler._cmd_flush_tasks.values())
+            responses = tuple(handler._recall_response_tasks)
+            handler._cancel_pending_command_flushes()
+            switch.cancel()
+            for response in responses:
+                response.cancel()
+            await asyncio.gather(switch, *flushes, *responses, return_exceptions=True)
+
+        assert len(entries) == 3
+        assert wire.written == [
+            b"MC000026;",
+            b"VM0;",
+            b"MC000027;",
+            b"VM0;",
+            b"VM000;",
+            b"VM0;",
+        ]
+        assert not cat.memory
+        responses_by_id = {
+            response["id"]: response
+            for call in send.await_args_list
+            if (response := json.loads(call.args[0]))["type"] == "response"
+        }
+        assert {id_: payload["result"] for id_, payload in responses_by_id.items()} == {
+            "step-1": {"channel": 26, "group": 0},
+            "step-2": {"channel": 27, "group": 0},
+            "vfo": {"source": "vfo"},
+        }
 
 
 @pytest.mark.asyncio

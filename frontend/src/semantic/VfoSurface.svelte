@@ -239,7 +239,7 @@
     onToggleVox?: () => void;
     onToggleDialLock?: () => void;
     operationInput?: VfoOperationProjectionInput;
-    operationControls?: Snippet;
+    operationControls?: Snippet<[vfoMemory: Snippet | undefined]>;
     /**
      * MOR-2662 (owner ruling 2026-09-26): the PHONE's one-tile presentation.
      * `'active'` renders only the ACTIVE VFO's tile — the active receiver's

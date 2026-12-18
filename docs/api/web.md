@@ -1846,7 +1846,10 @@ Error response:
 `group` or `recall` the request is refused. It is never coalesced, and its
 response frame carries the radio's outcome (`ok: false` with
 `radio_nak`, `command_timeout` or `unsupported_command`) instead of
-acknowledging an enqueue. See `docs/api/command-catalog.md`.
+acknowledging an enqueue. The control WebSocket flushes pending memory
+selections before enqueuing the switch. The channel selection form requires
+`channel` and accepts optional `group` and `recall`.
+See `docs/api/command-catalog.md`.
 
 High-frequency `set_*` commands (same command name and receiver — and, for
 `set_filter`, `set_vfo`, `select_vfo` and `set_band`, the same target — on one

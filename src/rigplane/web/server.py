@@ -234,18 +234,14 @@ from .radio_poller import (  # noqa: TID251
 )
 from .monitor_mute import MonitorMuteState  # noqa: TID251
 from .runtime_helpers import (  # noqa: TID251
-    VFO_CAPABILITY_TAGS,
     build_public_state_payload_from_snapshot,
     classify_radio_health,
     _conn_state_value,
     connection_liveness_payload,
     connection_reply_stamp,
     primary_receiver_snapshot_ids,
-    projected_af_level_sub_tag,
-    projected_receiver_control_tags,
-    projected_tuning_source_tag,
-    projected_vfo_capability_tags,
     radio_ready,
+    projected_runtime_capabilities,
     runtime_capabilities,
     snapshot_field_status_inputs,
     store_has_radio_observation,
@@ -1896,20 +1892,7 @@ class WebServer:
             raise
 
     def _projected_runtime_capabilities(self) -> set[str]:
-        """Return runtime tags with VFO primitives trusted only from a profile,
-        ``af_level_sub`` only from the radio's own admission (MOR-2579),
-        ``select_tuning_source`` only from the radio's own admission (MOR-5872),
-        and the per-receiver att/preamp/AGC-time tags only from the profile's
-        own field declarations (MOR-2588)."""
-        caps = _runtime_capabilities(self._radio) - VFO_CAPABILITY_TAGS
-        return cast(
-            set[str],
-            caps
-            | projected_vfo_capability_tags(self._radio, self._config.radio_model)
-            | projected_af_level_sub_tag(self._radio, caps)
-            | projected_tuning_source_tag(self._radio)
-            | projected_receiver_control_tags(self._radio),
-        )
+        return projected_runtime_capabilities(self._radio, self._config.radio_model)
 
     def _bootstrap_state_acquisition(self) -> None:
         """Attach shared StateStore-backed acquisition services when profiled."""
@@ -8954,7 +8937,11 @@ class WebServer:
         raw_model = (
             getattr(self._radio, "model", None) if self._radio is not None else None
         )
-        model = raw_model if isinstance(raw_model, str) else self._config.radio_model
+        model = (
+            raw_model
+            if isinstance(raw_model, str) and raw_model.strip()
+            else self._config.radio_model
+        )
 
         handler: Any
         if ticket is None:

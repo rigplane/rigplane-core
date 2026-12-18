@@ -680,10 +680,11 @@
   </div>{/if}
 {/snippet}
 
-{#snippet vfoOperationControls()}
+{#snippet vfoOperationControls(vfoMemory: Snippet | undefined)}
   <div class="vfo-operation-instrument-grid" data-testid="vfo-operation-instrument-grid">
     {#if instruments.vfoOperations.split}<div class="vfo-operation-instrument-seat" data-field="split">{@render instruments.vfoOperations.split()}</div>{/if}
     {#if instruments.vfoOperations.dualWatch}<div class="vfo-operation-instrument-seat" data-field="dualWatch">{@render instruments.vfoOperations.dualWatch()}</div>{/if}
+    {#if vfoMemory}<div class="vfo-operation-instrument-seat" data-field="vfoMemory">{@render vfoMemory()}</div>{/if}
     {#if instruments.vfoOperations.activeReceiver}<div class="vfo-operation-instrument-seat" data-field="activeReceiver">{@render instruments.vfoOperations.activeReceiver()}</div>{/if}
     {#if instruments.vfoOperations.equalize}<div class="vfo-operation-instrument-seat" data-field="equalize">{@render instruments.vfoOperations.equalize()}</div>{/if}
     {#if instruments.vfoOperations.swap}<div class="vfo-operation-instrument-seat" data-field="swap">{@render instruments.vfoOperations.swap()}</div>{/if}

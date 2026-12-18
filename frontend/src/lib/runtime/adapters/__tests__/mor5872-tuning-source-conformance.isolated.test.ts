@@ -29,7 +29,7 @@ import { expectFrames, expectRefusal, fixtureCaps, fixtureState, h } from './con
 import { PROFILES } from './conformance/profiles';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
-import { dispatchKeyboardRadioAction } from '../../commands/panel-commands';
+import { dispatchKeyboardRadioAction, resetTuningSourceToggleForTests } from '../../commands/panel-commands';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
 
 const TAG = 'select_tuning_source';
@@ -56,6 +56,7 @@ function reporting(profile: Capture, tuningSource: string | null): ServerState {
 
 describe('toggle_tuning_source over the captured profiles (MOR-5872)', () => {
   beforeEach(() => {
+    resetTuningSourceToggleForTests();
     mounted('ic7300');
     h.sendCommand.mockClear();
   });

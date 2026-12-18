@@ -35,6 +35,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from rigplane.core.radio_protocol import TuningSource
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
     Observation,
@@ -74,14 +75,22 @@ class MemoryJourneyRadio(JourneyRadio):
         super().__init__(model=model)
         self._channels: dict[tuple[int, int], tuple[int, str]] = {}
         self._selected_memory: tuple[int, int] = (0, 1)
+        self._tuning_source = TuningSource.VFO
+
+    def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
+        return command == "select_tuning_source"
 
     async def set_memory_mode(self, channel: int, group: int | None = None) -> None:
+        if isinstance(channel, TuningSource):
+            self._tuning_source = channel
+            return
         self._selected_memory = (0 if group is None else group, channel)
         if group is None:
-            return  # the select-only form (Store) leaves the VFO mode
+            return  # the select-only form selects a slot for Store
         # The recall form (MOR-4219): the radio goes to the Memory mode on
         # the channel, so its operating frequency and mode become the stored
         # channel's; an empty channel changes nothing here.
+        self._tuning_source = TuningSource.MEMORY
         stored = self._channels.get(self._selected_memory)
         if stored is not None:
             freq, mode = stored
@@ -144,6 +153,20 @@ class MemoryJourneyRadio(JourneyRadio):
             source="state_poller", provider="serial_mock", native_id="baseline"
         )
         observations: list[Observation] = list(super().baseline_observations())
+        facts = {
+            "tuning_source": self._tuning_source.name.lower(),
+            "memory_channel": self._selected_memory[1],
+        }
+        observations.extend(
+            Observation(
+                path=FieldPath.global_("vfo", field),
+                value=value,
+                source=meta,
+                timestamp_monotonic=now,
+                max_age=None,
+            )
+            for field, value in facts.items()
+        )
         for receiver in sorted(self._rx):
             rid = str(receiver)
             observations.append(

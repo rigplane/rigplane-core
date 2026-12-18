@@ -16,7 +16,7 @@
     projection: VfoOperationProjection;
     digest?: { rx: string; tx: string; splitState: 'true' | 'false' | 'mixed' };
     onIntent: (intent: VfoOperationIntent) => void;
-    controls?: Snippet;
+    controls?: Snippet<[vfoMemory: Snippet | undefined]>;
   }
 
   let sequence = 0;
@@ -144,8 +144,27 @@
   }
 </script>
 
+{#snippet vfoMemoryKey()}
+  {@const id = reasonId('vfo-memory', functionReason(functions.vfoMemory))}
+  {@const memory = boolFact(functions.vfoMemory)}
+  <HardwareButton
+    indicator="edge-left"
+    color="cyan"
+    role={switchRole(memory)}
+    ariaChecked={checkedState(memory)}
+    active={memory.status === 'known' && memory.value}
+    ariaLabel={switchLabel(t('core.vfo.toggleVfoMemory'), memory)}
+    describedBy={id}
+    title={functionReason(functions.vfoMemory) ?? t('core.vfo.toggleVfoMemory')}
+    disabled={!functions.vfoMemory.availability.operational}
+    data={{ 'vfo-memory': true }}
+    onclick={() => emit({ kind: 'toggle-vfo-memory' })}
+  >V/M</HardwareButton>
+  {#if id}<span {id} class="sr-only">{functionReason(functions.vfoMemory)}</span>{/if}
+{/snippet}
+
   {#if controls}
-    {@render controls()}
+    {@render controls(appearance === 'standard' && hasVfoMemory ? vfoMemoryKey : undefined)}
   {:else if appearance === 'standard'}
     {#if hasStandardBridge}
       <div
@@ -248,22 +267,7 @@
             {/if}
 
             {#if hasVfoMemory}
-              {@const id = reasonId('vfo-memory', functionReason(functions.vfoMemory))}
-              {@const memory = boolFact(functions.vfoMemory)}
-              <HardwareButton
-                indicator="edge-left"
-                color="cyan"
-                role={switchRole(memory)}
-                ariaChecked={checkedState(memory)}
-                active={memory.status === 'known' && memory.value}
-                ariaLabel={switchLabel(t('core.vfo.toggleVfoMemory'), memory)}
-                describedBy={id}
-                title={functionReason(functions.vfoMemory) ?? t('core.vfo.toggleVfoMemory')}
-                disabled={!functions.vfoMemory.availability.operational}
-                data={{ 'vfo-memory': true }}
-                onclick={() => emit({ kind: 'toggle-vfo-memory' })}
-              >V/M</HardwareButton>
-              {#if id}<span {id} class="sr-only">{functionReason(functions.vfoMemory)}</span>{/if}
+              {@render vfoMemoryKey()}
             {/if}
           </div>
         {/if}

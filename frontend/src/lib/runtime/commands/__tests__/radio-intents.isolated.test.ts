@@ -166,24 +166,27 @@ describe('typed non-PTT radio intents', () => {
     expect(harness.sendCommand).toHaveBeenCalledTimes(1);
   });
 
-  it('sends the tuning source alone and refuses every other source value before transport (MOR-5872)', () => {
-    // `source` alone is the radio's V/M switch; nothing else rides the frame.
-    // (`source` together with `channel` is left to the server to refuse —
-    // tests/test_memory_recall.py::test_tuning_source_rejects_invalid_parameters
-    // — since this flat table cannot say "one of the two shapes".)
-    for (const source of ['vfo', 'memory'] as const) {
-      intents.dispatchRadioIntent({ id: `vm-${source}`, name: 'set_memory_mode', params: { source } });
+  it('sends only a source selection or a channel selection for set_memory_mode', () => {
+    for (const [id, params] of [
+      ['vfo', { source: 'vfo' }],
+      ['memory', { source: 'memory' }],
+      ['channel', { channel: 4 }],
+      ['recall', { channel: 4, group: 0, recall: true }],
+    ] as const) {
+      intents.dispatchRadioIntent({ id, name: 'set_memory_mode', params });
+      expect(harness.sendCommand).toHaveBeenLastCalledWith('set_memory_mode', params, id);
     }
-    expect(harness.sendCommand).toHaveBeenNthCalledWith(1, 'set_memory_mode', { source: 'vfo' }, 'vm-vfo');
-    expect(harness.sendCommand).toHaveBeenNthCalledWith(2, 'set_memory_mode', { source: 'memory' }, 'vm-memory');
-    expect(harness.sendCommand.mock.calls.every((call) => call.length === 3)).toBe(true);
 
-    for (const source of ['VFO', 'satellite', '', 0, null, true]) {
+    for (const params of [
+      {}, { group: 0 }, { source: 'vfo', channel: 4 }, { source: 'memory', group: 0 },
+      { source: 'vfo', recall: true },
+      ...['VFO', 'satellite', '', 0, null, true].map((source) => ({ source })),
+    ]) {
       expect(() => intents.dispatchRadioIntent({
-        name: 'set_memory_mode', params: { source },
+        name: 'set_memory_mode', params,
       } as unknown as RadioIntent)).toThrow(/invalid radio intent/i);
     }
-    expect(harness.sendCommand).toHaveBeenCalledTimes(2);
+    expect(harness.sendCommand).toHaveBeenCalledTimes(4);
   });
 
   it('correlates delivery without turning acknowledgement into radio truth', () => {

@@ -193,9 +193,8 @@ from ..radio_poller import (  # noqa: TID251
     Speak,
 )
 from ..runtime_helpers import (  # noqa: TID251
-    VFO_CAPABILITY_TAGS,
     primary_receiver_snapshot_ids,
-    projected_vfo_capability_tags,
+    projected_runtime_capabilities,
     radio_ready,
     runtime_capabilities,
 )
@@ -1266,18 +1265,9 @@ class ControlHandler:
         await self._send_direct(encode_json(msg))
 
     def _capabilities(self) -> set[str]:
-        caps = set(runtime_capabilities(self._radio)) - VFO_CAPABILITY_TAGS
-        if self._radio is None:
-            return caps
-        # getattr, not self._radio_model: a few TestCommandGuards fixtures
-        # build ControlHandler via __new__ (bypassing __init__), setting
-        # only ._radio. Those radios always carry a resolved RadioProfile,
-        # so this argument is never actually read for them (the pre-fix
-        # code read self._radio_model just as eagerly, building its
-        # fallback tuple up front, and would have raised the same
-        # AttributeError had one of these radios ever lacked a profile).
-        configured_model = getattr(self, "_radio_model", None)
-        return caps | projected_vfo_capability_tags(self._radio, configured_model)
+        return projected_runtime_capabilities(
+            self._radio, getattr(self, "_radio_model", None)
+        )
 
     def _ensure_capability(self, capability: str, command_name: str) -> None:
         if self._radio is None:
@@ -1541,26 +1531,25 @@ class ControlHandler:
         # read-only commands pass through. MOR-1427: a command arriving
         # inside the pacing window is coalesced (last-value-wins) instead
         # of hard-dropped — see _coalesce_command / _flush_coalesced_command.
-        if (
-            name.startswith("set_")
-            and name != "set_vfo_freq"
-            and not (name == "set_memory_mode" and "source" in params)
-        ):
+        if name == "set_memory_mode" and "source" in params:
+            # Earlier memory selections must reach the queue before the
+            # source switch adds its ordered entry.
+            await asyncio.gather(
+                *(
+                    task
+                    for key, task in self._cmd_flush_tasks.items()
+                    if key.startswith("set_memory_mode:")
+                )
+            )
+        elif name.startswith("set_") and name != "set_vfo_freq":
             now = self._clock()
             key = self._coalesce_key(name, params)
             if name == "set_memory_mode" and params.get("recall") is True:
                 key = "set_memory_mode:recall"
             last = self._cmd_last.get(key, 0.0)
-            # MOR-1427 review B1: a pending frame for this key must always
-            # win the race, even if the deferred flush task is running late
-            # (event loop briefly busy past its deadline). Consulting only
-            # the elapsed time here lets a newer frame slip past the gate
-            # and dispatch immediately while an OLDER frame is still queued
-            # for flush — the flush then overwrites the newer value with the
-            # stale one. Checking `_cmd_pending` closes that window: as long
-            # as a frame is still waiting to flush, every new frame joins the
-            # coalesce path instead of racing it.
-            if now - last < self._CMD_MIN_INTERVAL or key in self._cmd_pending:
+            # Route frames through the active flush even past its deadline,
+            # so a running flush cannot enqueue an older value after them.
+            if now - last < self._CMD_MIN_INTERVAL or key in self._cmd_flush_tasks:
                 await self._coalesce_command(key, name, cmd_id, params, now, last)
                 return
             self._cmd_last[key] = now
@@ -1676,41 +1665,34 @@ class ControlHandler:
             )
 
     async def _flush_coalesced_command(self, key: str, delay: float) -> None:
-        """Deferred physical enqueue for a coalesced burst (MOR-1427).
-
-        Fires once, at the pacing boundary, and dispatches whichever frame
-        is the most recently pending one for *key* at that moment — never
-        necessarily the frame that originally triggered the delay.
-        """
+        """Dispatch the latest pending frame at each pacing boundary."""
         try:
-            if delay > 0.0:
-                await asyncio.sleep(delay)
+            while True:
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                pending = self._cmd_pending.pop(key, None)
+                if pending is None:
+                    return
+                cmd_id, name, params = pending
+                self._cmd_last[key] = self._clock()
+                self._cmd_coalesced[key] = 0
+                try:
+                    await self._dispatch_command(cmd_id, name, params)
+                except Exception:
+                    logger.warning(
+                        "control: deferred flush of %r (id=%r) failed",
+                        name,
+                        cmd_id,
+                        exc_info=True,
+                    )
+                if key not in self._cmd_pending:
+                    return
+                delay = max(
+                    self._CMD_MIN_INTERVAL - (self._clock() - self._cmd_last[key]),
+                    0.0,
+                )
         finally:
             self._cmd_flush_tasks.pop(key, None)
-        pending = self._cmd_pending.pop(key, None)
-        if pending is None:
-            return
-        cmd_id, name, params = pending
-        self._cmd_last[key] = self._clock()
-        self._cmd_coalesced[key] = 0
-        try:
-            await self._dispatch_command(cmd_id, name, params)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # MOR-1427 review N3: this task is fire-and-forget (nothing
-            # awaits it in production — only tests do, via
-            # _cmd_flush_tasks). _dispatch_command already catches command
-            # failures internally and replies with an error frame; this
-            # guards the outer edge case (e.g. the reply write itself
-            # failing on a dead socket) so it cannot escape as an
-            # unretrieved task exception.
-            logger.warning(
-                "control: deferred flush of %r (id=%r) failed",
-                name,
-                cmd_id,
-                exc_info=True,
-            )
 
     def _cancel_pending_command_flushes(self) -> None:
         """Cancel in-flight coalesced-flush tasks on session teardown (MOR-1427).
@@ -3729,6 +3711,8 @@ class ControlHandler:
                         SetMemoryMode(target), q, confirm=True
                     )
                     return {"source": source}
+                if "channel" not in params:
+                    raise ValueError("channel is required when source is absent")
                 recall = params.get("recall", False)
                 if not isinstance(recall, bool):
                     raise ValueError("recall must be a boolean")
