@@ -248,12 +248,12 @@ from .runtime_helpers import (  # noqa: TID251
     snapshot_field_status_inputs,
     store_has_radio_observation,
 )
-from .state_schema import ReconnectAttemptPublic  # noqa: TID251
 from .tx_safety_view import build_tx_safety_payload  # noqa: TID251
 from .protocol import ScopeSourceCapabilities, encode_scope_frame_v2  # noqa: TID251
 from ..ws import WS_KEEPALIVE_INTERVAL, WebSocketConnection  # noqa: TID251
 from ..core.reconnect_attempts import (  # noqa: TID251
     ReconnectAttempt,
+    ReconnectAttemptRow,
     ReconnectAttemptsCapable,
 )
 from ..radio_protocol import (
@@ -3272,25 +3272,20 @@ class WebServer:
         # that changed nothing else.
         attempts = self._reconnect_attempt_rows()
         if attempts:
-            health["reconnectAttempts"] = [
-                row.model_dump(exclude_unset=True) for row in attempts
-            ]
-            newest = attempts[-1].attempt
+            health["reconnectAttempts"] = attempts
+            newest = attempts[-1]["attempt"]
             if newest != self._health_attempt_seen:
                 self._health_attempt_seen = newest
                 self._health_revision += 1
         health["sinceMs"] = int(max(0.0, now - self._health_since_monotonic) * 1000)
         return health
 
-    def _reconnect_attempt_rows(self) -> list[ReconnectAttemptPublic]:
+    def _reconnect_attempt_rows(self) -> list[ReconnectAttemptRow]:
         """The radio's serial reopen records as their typed wire rows."""
         radio = self._radio
         if radio is None or not isinstance(radio, ReconnectAttemptsCapable):
             return []
-        return [
-            ReconnectAttemptPublic.from_record(record)
-            for record in radio.reconnect_attempts()
-        ]
+        return [record.wire_row() for record in radio.reconnect_attempts()]
 
     def _on_reconnect_attempt(self, _attempt: ReconnectAttempt) -> None:
         """A reopen was recorded: the state that carries it goes out now.
