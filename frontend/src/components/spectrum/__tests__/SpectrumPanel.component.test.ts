@@ -1249,9 +1249,9 @@ describe('SpectrumPanel component', () => {
     }
   });
 
-  it('delivers the central AF payload without a copy and uses adaptive levels without local REF', async () => {
+  it('delivers the central AF payload without a copy; the AF panorama keeps the fixed mapping and has no local REF', async () => {
     runtimeHarness.state.currentCaps = { scopeSource: 'audio_fft' };
-    const target = mountPanel({ autoFloor: false });
+    const target = mountPanel();
     expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')).toBeNull();
     expect(requestWaterfallRefStep(1)).toBe(false);
     const bytes = new Uint8Array(scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null, viewStartHz: 0, viewEndHz: 48_000, pixels: new Uint8Array([1, 2, 40, 160]) }));
@@ -1263,7 +1263,7 @@ describe('SpectrumPanel component', () => {
     expect(pixels.byteOffset).toBe(56 + 'audio_fft'.length);
     expect([...pixels]).toEqual([1, 2, 40, 160]);
     expect(push.mock.calls.at(-1)![0]).toBe(pixels);
-    expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0, sampleAmplitudeMax: 160 });
+    expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0, sampleAmplitudeMax: 160 });
     update.mockRestore();
     expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleOffset: 2, sampleAmplitudeMax: 160 });
   });
@@ -3885,7 +3885,7 @@ describe('SDR scope source routing (MOR-3158)', () => {
     const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
     try {
       capability.mockReturnValue(false);
-      const target = mountPanel({ autoFloor: false });
+      const target = mountPanel();
       harnessChannels.scope.fire(new Uint8Array(scopeWire({ source: 'iq_fft', sourceId: 'iq_fft', receiver: null,
         viewStartHz: 14_000_000, viewEndHz: 14_100_000, seq: 1, pixels: new Uint8Array([20, 20, 160]),
         extension: [{ type: 0x01, levels: { levelMax: 160, dbFloor: -120, dbPerStep: 0.5 } }] })));
@@ -7087,15 +7087,18 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
     }
   });
 
-  it.each([{ hideToolbar: true }, { hideScopeControls: true }])('uses adaptive mapping without AUTO controls (%j)', async props => {
+  it.each([
+    [{ hideToolbar: true }, true], [{ hideScopeControls: true }, true],
+    [{ hideToolbar: true, autoFloor: false }, false], [{ hideScopeControls: true, autoFloor: false }, false],
+  ])('without AUTO controls (%j) adaptive mapping is %s: the user\'s AUTO choice holds', async (props, adaptive) => {
     const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
     try {
-      const target = mountPanel({ ...props, autoFloor: false });
+      const target = mountPanel(props);
       emitFrame({ sequence: 1 });
       await flushWaterfallPaint();
       expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')).toBeNull();
       expect(requestWaterfallRefStep(1)).toBe(false);
-      expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0 });
+      expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: adaptive, refLevel: 0 });
     } finally {
       update.mockRestore();
     }
