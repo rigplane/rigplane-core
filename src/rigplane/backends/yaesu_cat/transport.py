@@ -42,6 +42,11 @@ from typing import Any
 
 from ...core._optional_deps import _require_pyserial_asyncio
 from ...core.priority_exchange import ExchangeTier, PriorityExchangeGate
+from ...core.reconnect_attempts import (
+    ReconnectAttempt,
+    ReconnectAttemptListener,
+    ReconnectAttemptLog,
+)
 from ...core.serial_health import SerialLinkHealth, serial_poll_timeouts_count
 from ...core.serial_open import (
     SerialOpenOsError,
@@ -213,6 +218,8 @@ class YaesuCatTransport:
         self._device = device
         self._baudrate = baudrate
         self._timeout = timeout
+        # MOR-5664: what each reopen of this port observed.
+        self._reconnect_attempts = ReconnectAttemptLog()
         self._echo_suppression = echo_suppression
         self._debug_logging = debug_logging
         # MOR-3677: the reply-line vocabulary the radio's profile declares
@@ -283,6 +290,16 @@ class YaesuCatTransport:
         """Read-only access to diagnostic counters."""
         return self._stats
 
+    def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
+        """Every open after this port's first successful one (MOR-5664)."""
+        return self._reconnect_attempts.attempts
+
+    def on_reconnect_attempt(
+        self, listener: ReconnectAttemptListener
+    ) -> Callable[[], None]:
+        """Told of each record of :meth:`reconnect_attempts` as it is kept."""
+        return self._reconnect_attempts.subscribe(listener)
+
     # ── Connection lifecycle ──────────────────────────────────────────
 
     async def connect(self) -> None:
@@ -304,12 +321,15 @@ class YaesuCatTransport:
         )
 
         try:
-            self._reader, self._writer = await open_serial_port(
+            self._reader, self._writer = await self._reconnect_attempts.open(
                 self._device,
-                baudrate=self._baudrate,
-                bytesize=8,
-                parity="N",
-                stopbits=1,
+                open_serial_port(
+                    self._device,
+                    baudrate=self._baudrate,
+                    bytesize=8,
+                    parity="N",
+                    stopbits=1,
+                ),
             )
             self.serial_open_os_error = None
             self._connected = True

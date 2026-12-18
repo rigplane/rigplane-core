@@ -17,6 +17,8 @@ layers =
     rigplane.ws
 ignore_imports =
     rigplane.core.radio_protocol -> rigplane.audio_bus
+    rigplane.core.radio_protocol -> rigplane.audio.lan_stream
+    rigplane.core.radio_protocol -> rigplane.audio.session
     rigplane.core.radio_protocol -> rigplane.scope
     rigplane.core.radio_protocol -> rigplane.runtime._poller_types
     rigplane.backends.yaesu_cat.radio -> rigplane.rigctld.routing

@@ -605,7 +605,7 @@ class StateStore:
         batch = tuple(observations)
         retention = self._relative_vfo_retention
         if retention is None:
-            return self._apply_observation_batch(batch)
+            return self.apply_batch(batch)
         if (
             not batch
             or generation != retention.generation
@@ -685,9 +685,7 @@ class StateStore:
             )
             changesets.append(self.discard(retention.paths))
             changesets.append(
-                self._apply_observation_batch(
-                    self._with_bound_relative_vfo_aliases(committed)
-                )
+                self.apply_batch(self._with_bound_relative_vfo_aliases(committed))
             )
         else:
             immediate = tuple(
@@ -698,9 +696,7 @@ class StateStore:
                 for item in relative
             )
             changesets.append(
-                self._apply_observation_batch(
-                    self._with_bound_relative_vfo_aliases(immediate)
-                )
+                self.apply_batch(self._with_bound_relative_vfo_aliases(immediate))
             )
             if not complete:
                 return self._merge_changesets(changesets)
@@ -805,10 +801,17 @@ class StateStore:
         }
         return tuple(retention.paths | aliases)
 
-    def _apply_observation_batch(
+    def apply_batch(
         self,
         observations: tuple[Observation, ...],
     ) -> ChangeSet:
+        """Apply observations of the current provider generation as one change.
+
+        Nothing is applied when any observation is not of the current
+        generation. Each one goes through ``_apply_one`` (no relative-VFO
+        staging) and the returned :class:`ChangeSet` merges them all, so a
+        caller that applies two leaves of one fact notifies once, after both.
+        """
         if any(not self._is_current_observation(item) for item in observations):
             return self._empty_changeset(
                 timestamp=max(

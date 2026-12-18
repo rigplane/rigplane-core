@@ -251,6 +251,11 @@ from .runtime_helpers import (  # noqa: TID251
 from .tx_safety_view import build_tx_safety_payload  # noqa: TID251
 from .protocol import ScopeSourceCapabilities, encode_scope_frame_v2  # noqa: TID251
 from ..ws import WS_KEEPALIVE_INTERVAL, WebSocketConnection  # noqa: TID251
+from ..core.reconnect_attempts import (  # noqa: TID251
+    ReconnectAttempt,
+    ReconnectAttemptRow,
+    ReconnectAttemptsCapable,
+)
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
@@ -261,7 +266,7 @@ from ..radio_protocol import (
 )
 
 if TYPE_CHECKING:
-    from rigplane.audio.bridge import AudioBridge
+    from rigplane.audio.bridge import AudioBridge, BridgeDirection
 
     from ..radio_protocol import Radio
     from ..runtime.managed_tx_composition import ManagedTxCompositionPort
@@ -359,6 +364,14 @@ LIVENESS_DELIVERY_INTERVAL_S = 1.0
 # After any command lifecycle event, liveness-only changes go out unthrottled
 # for this long so a same-value post-write read-back confirms the command at once.
 COMMAND_FOLLOWUP_WINDOW_S = 3.0
+# MOR-5847: the least gap between two state broadcasts to control clients.
+# A change inside the gap is held back for the rest of it.
+# ``time.monotonic`` is what ``asyncio.sleep`` waits on (a loop's ``time()``
+# is that same clock), and MOR-4244's liveness tests pin these windows on
+# this module's own ``time`` name.
+STATE_BROADCAST_MIN_INTERVAL_S = 0.05
+
+
 # SDR scope tick cadence (MOR-3157): within the issue's 50-100 ms
 # window, faster than the 150 ms retune debounce.
 _SDR_TICK_INTERVAL_S = 0.075
@@ -1596,6 +1609,21 @@ class WebServer:
         # reconnect (which clears the StateStore) does not drop the saved levels.
         self.monitor_mute: MonitorMuteState = MonitorMuteState()
         self._health_signature: tuple[object, ...] | None = None
+        # MOR-5664: the newest reopen attempt number already carried by a
+        # revision; a new one bumps the revision without touching the age.
+        self._health_attempt_seen = 0
+        # MOR-5847: a recorded reopen pushes the state itself, whichever
+        # backend recorded it; no poller tick is waited for. A radio without
+        # a reopen record (LAN, rigctld, a test double) offers nothing.
+        self._unsubscribe_reconnect_attempts: Callable[[], None] | None = (
+            radio.on_reconnect_attempt(self._on_reconnect_attempt)
+            if isinstance(radio, ReconnectAttemptsCapable)
+            else None
+        )
+        # The link keeps the record before it writes what the open returned,
+        # so the push waits for that synchronous section to end; records kept
+        # in one section share it.
+        self._reconnect_attempt_push_pending: bool = False
         self._health_since_monotonic: float = time.monotonic()
         # MOR-2841: set once the startup gate released for a completely
         # silent link; ``_build_radio_health`` combines it with the gate's
@@ -2457,24 +2485,38 @@ class WebServer:
             return
         self._update_iq_radio_state()
         now = time.monotonic()
-        if not force and now - self._last_state_broadcast < 0.05:
+        pending = self._pending_state_broadcast_task
+        me: asyncio.Task[Any] | None = None
+        if (
+            not force
+            and now - self._last_state_broadcast < STATE_BROADCAST_MIN_INTERVAL_S
+        ):
             try:
-                asyncio.get_running_loop()
+                me = asyncio.current_task()
             except RuntimeError:
                 return
-            if (
-                self._pending_state_broadcast_task is None
-                or self._pending_state_broadcast_task.done()
-            ):
-                delay = max(0.0, 0.05 - (now - self._last_state_broadcast))
-                self._pending_state_broadcast_task = self._spawn(
-                    self._delayed_state_broadcast(delay)
-                )
-            return
+            # MOR-5847: the held-back push itself has done its waiting; woken
+            # a rounding error short of its window it sends all the same (it
+            # used to find itself still pending, re-arm nothing and end with
+            # nothing sent). The bypass is that push's own: a caller that is
+            # no task at all (``loop.call_soon``, the SDR placement notifier)
+            # has ``me`` None, which must not read as "another push is
+            # pending" when nothing is.
+            if pending is None or pending is not me:
+                if pending is None or pending.done():
+                    delay = max(
+                        0.0,
+                        STATE_BROADCAST_MIN_INTERVAL_S
+                        - (now - self._last_state_broadcast),
+                    )
+                    self._pending_state_broadcast_task = self._spawn(
+                        self._delayed_state_broadcast(delay)
+                    )
+                return
         self._last_state_broadcast = now
-        if self._pending_state_broadcast_task is not None:
-            self._pending_state_broadcast_task.cancel()
-            self._pending_state_broadcast_task = None
+        if pending is not None and pending is not me:
+            pending.cancel()
+        self._pending_state_broadcast_task = None
 
         try:
             snapshot = self._snapshot_for_delivery()
@@ -3224,8 +3266,45 @@ class WebServer:
             self._health_signature = signature
             self._health_revision += 1
             self._health_since_monotonic = now
+        # MOR-5664: a newly recorded reopen reaches stream consumers on the
+        # revision alone. It is not a classified health fact, so the age of
+        # the current verdict (``sinceMs``) keeps running across retries
+        # that changed nothing else.
+        attempts = self._reconnect_attempt_rows()
+        if attempts:
+            health["reconnectAttempts"] = attempts
+            newest = attempts[-1]["attempt"]
+            if newest != self._health_attempt_seen:
+                self._health_attempt_seen = newest
+                self._health_revision += 1
         health["sinceMs"] = int(max(0.0, now - self._health_since_monotonic) * 1000)
         return health
+
+    def _reconnect_attempt_rows(self) -> list[ReconnectAttemptRow]:
+        """The radio's serial reopen records as their typed wire rows."""
+        radio = self._radio
+        if radio is None or not isinstance(radio, ReconnectAttemptsCapable):
+            return []
+        return [record.wire_row() for record in radio.reconnect_attempts()]
+
+    def _on_reconnect_attempt(self, _attempt: ReconnectAttempt) -> None:
+        """A reopen was recorded: the state that carries it goes out now.
+
+        Both serial links keep the record inside the open, before their
+        handler writes what the open returned (``serial_open_error``,
+        ``serial_open_os_error``). Pushed from here, the first frame of a
+        failed open carried the attempt next to the health facts of the
+        previous one. The push is therefore made on the loop's next turn,
+        after that write; records kept in one synchronous section share it.
+        """
+        if self._reconnect_attempt_push_pending:
+            return
+        self._reconnect_attempt_push_pending = True
+        asyncio.get_running_loop().call_soon(self._push_reconnect_attempts)
+
+    def _push_reconnect_attempts(self) -> None:
+        self._reconnect_attempt_push_pending = False
+        self._broadcast_state_update()
 
     def broadcast_notification(
         self,
@@ -4132,8 +4211,8 @@ class WebServer:
         *,
         input_gain_db: float = 0.0,
         output_gain_db: float = 0.0,
-    ) -> None:
-        """Start the audio bridge to a virtual audio device.
+    ) -> "BridgeDirection":
+        """Start the audio bridge to a virtual audio device and return its direction.
 
         Args:
             device_name: Device name for RX (e.g. "RigPlane Virtual Cable Output"). Auto-detects if None.
@@ -4148,7 +4227,7 @@ class WebServer:
 
         if self._audio_bridge is not None and self._audio_bridge.running:
             logger.warning("audio-bridge: already running")
-            return
+            return self._audio_bridge.direction
         if self._radio is None:
             raise RuntimeError("No radio connected")
         if not _supports_audio(self._radio):
@@ -4158,7 +4237,7 @@ class WebServer:
 
         label = derive_bridge_label(self._radio, label)
 
-        self._audio_bridge = AudioBridge(
+        bridge = AudioBridge(
             self._radio,  # type: ignore[arg-type]
             device_name=device_name,
             tx_device_name=tx_device_name,
@@ -4170,13 +4249,24 @@ class WebServer:
             retry_base_delay=retry_base_delay,
             tx_gate=self._bridge_tx_gate_open,
         )
-        await self._audio_bridge.start()
-        self.broadcast_notification(
-            "success",
-            "Audio bridge started",
-            "bridge",
-            code="audioBridgeStarted",
-        )
+        self._audio_bridge = bridge
+        if bridge.tx_refused:
+            logger.warning("%s: TX was not enabled for this RX-only provider", label)
+        await bridge.start()
+        if bridge.tx_refused:
+            self.broadcast_notification(
+                "warning",
+                "Audio bridge started (RX only). TX was not enabled.",
+                "bridge",
+            )
+        else:
+            self.broadcast_notification(
+                "success",
+                "Audio bridge started",
+                "bridge",
+                code="audioBridgeStarted",
+            )
+        return bridge.direction
 
     async def stop_audio_bridge(self) -> None:
         """Stop the audio bridge."""
@@ -4287,6 +4377,10 @@ class WebServer:
         unsubscribe = self._managed_tx_change_unsubscribe
         self._managed_tx_change_unsubscribe = None
         self._managed_tx_hint_authority = None
+        if unsubscribe is not None:
+            unsubscribe()
+        unsubscribe = self._unsubscribe_reconnect_attempts
+        self._unsubscribe_reconnect_attempts = None
         if unsubscribe is not None:
             unsubscribe()
         self._unsubscribe_provider_generation()
@@ -8176,6 +8270,14 @@ class WebServer:
             return  # response already sent
 
         config_dir, log_dir = self._resolve_diagnostic_dirs()
+        # MOR-5829: the browser input of the last no-frame transmission,
+        # read here on the event loop before the bundle builds on a thread.
+        broadcaster = getattr(self, "_audio_broadcaster", None)
+        browser_tx_input = (
+            broadcaster.tx_no_frames_input()
+            if isinstance(broadcaster, AudioBroadcaster)
+            else None
+        )
         try:
             result = await self._diagnostics.handle_preview(
                 body_dict,
@@ -8185,6 +8287,7 @@ class WebServer:
                 scope_pipeline=self._iq_scope_source.pipeline_stats()
                 if self._iq_scope_source is not None
                 else None,
+                browser_tx_input=browser_tx_input,
             )
         except _ClientError as exc:
             await _send_diag_error(writer, exc.status, exc.code, exc.message)
@@ -8398,6 +8501,7 @@ class WebServer:
                     "outputGainDb": (
                         bridge.output_gain_db if bridge is not None else 0.0
                     ),
+                    "direction": bridge.direction if bridge is not None else None,
                     **(stats or {}),
                 },
                 separators=(",", ":"),
@@ -8411,8 +8515,11 @@ class WebServer:
             )
         elif method == "POST":
             try:
-                await self.start_audio_bridge()
-                body = json.dumps({"status": "started"}, separators=(",", ":")).encode()
+                direction = await self.start_audio_bridge()
+                body = json.dumps(
+                    {"status": "started", "direction": direction},
+                    separators=(",", ":"),
+                ).encode()
                 await _send_response(
                     writer,
                     200,

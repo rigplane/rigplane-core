@@ -392,6 +392,19 @@ def test_snapshot_path_unobserved_null_leaves_conform() -> None:
     assert payload["powerOn"] is None
     assert payload["scopeControls"]["fixedEdge"] is None
     assert payload["txBandEdges"] is None
+    # MOR-5759 A2: the store-only VFO/memory leaves publish ``null`` between
+    # ``txBandEdges`` and ``scopeControls``, with no ``RadioState`` attribute
+    # behind them.
+    keys = list(payload)
+    vfo_leaves = keys[keys.index("txBandEdges") + 1 : keys.index("scopeControls")]
+    assert vfo_leaves == [
+        "tuningSource",
+        "memoryChannel",
+        "memoryChannelName",
+        "lastCommandedSource",
+        "lastRecalledChannel",
+    ]
+    assert all(payload[key] is None for key in vfo_leaves)
 
     ServerStatePublic.model_validate(payload)
 

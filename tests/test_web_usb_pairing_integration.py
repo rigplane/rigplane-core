@@ -39,6 +39,7 @@ from test_web_server import (
 from test_yaesu_cat_identity_gate import FakeCatTransport
 
 from rigplane.audio import usb_driver
+from rigplane.audio._usb_holder import UNKNOWN_HOLDER, HolderInfo
 from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.ic705 import Ic705SerialRadio
 from rigplane.backends.icom7610 import Icom7610SerialRadio
@@ -514,6 +515,29 @@ class _FakePortAudioError(Exception):
     """The shape sounddevice's PortAudioError has: (message, code[, host error])."""
 
 
+def _held(value):
+    """A holder lookup answer built from the producer's type: *value* is the
+    executable of pid 100 (a path or a file name), or ``None`` for nothing
+    found (MOR-5628)."""
+    if not value:
+        return UNKNOWN_HOLDER
+    return HolderInfo(exe=value, pid=100, holder_class="other")
+
+
+def _w1_in_use_facts(endpoint_name, holder):
+    """What the W1 in-use refusal saw, as ``detail`` carries it (MOR-5628)."""
+    return {
+        "endpoint": {"name": endpoint_name, "portAudioIndex": 19},
+        "mode": {"requested": "exclusive-preferred", "failed": "shared"},
+        "osError": {"code": -9996, "text": REAL_INVALID_DEVICE},
+        "holderInfo": (
+            {"holderClass": "other", "exe": holder, "pid": 100}
+            if holder
+            else {"holderClass": "unknown"}
+        ),
+    }
+
+
 def _fake_portaudio(session, *, exclusive_error, shared_error):
     """A fake ``sounddevice`` over the W1 enumeration whose WASAPI opens raise.
 
@@ -641,7 +665,7 @@ async def test_w1_exclusive_preferred_in_use_refusal_reaches_ws_client(
     def make_backend(**kwargs):
         made = real_backend(dependency_loader=lambda: (sd, object()), **kwargs)
         made._capture_policy.holder_lookup = lambda name: (
-            lookups.append(name) or lookup_result
+            lookups.append(name) or _held(lookup_result)
         )
         return made
 
@@ -707,7 +731,18 @@ async def test_w1_exclusive_preferred_in_use_refusal_reaches_ws_client(
             **({"holder": holder} if holder else {}),
             # MOR-5389: an open failure carries no offer, so the OS is asked
             # what it lists. The radio's codec is there — held, not gone.
-            "detail": {"reason": reason, "candidates": _W1_WASAPI_LISTED},
+            # MOR-5628: the in-use refusal also says what was opened (the
+            # WASAPI capture endpoint), how (exclusive, then shared), with
+            # which raw code and by whom.
+            "detail": {
+                "reason": reason,
+                "candidates": _W1_WASAPI_LISTED,
+                **(
+                    _w1_in_use_facts(lookups[0], holder)
+                    if reason == "device_in_use"
+                    else {}
+                ),
+            },
         }
         # That list is the on-demand listing of GET /api/v1/audio/candidates,
         # reduced: no stable id and no device name travels with it.
@@ -757,7 +792,7 @@ async def test_w1_shared_in_use_refusal_reaches_ws_client(
     def make_backend(**kwargs):
         made = real_backend(dependency_loader=lambda: (sd, object()), **kwargs)
         made._capture_policy.holder_lookup = lambda name: (
-            lookups.append(name) or lookup_result
+            lookups.append(name) or _held(lookup_result)
         )
         return made
 
@@ -814,6 +849,24 @@ async def test_w1_shared_in_use_refusal_reaches_ws_client(
         assert failure.get("holder") == holder
         assert ("holder" in failure) == (holder is not None)
         assert failure["detail"]["reason"] == "device_in_use"
+        # MOR-5628: the one plain open was a shared one; no exclusive attempt.
+        assert failure["detail"]["mode"] == {
+            "requested": "shared",
+            "failed": "shared",
+        }
+        assert failure["detail"]["endpoint"] == {
+            "name": "Microphone (USB Audio CODEC )",
+            # Shared mode opens the host API pairing picks first: MME.
+            "portAudioIndex": 1,
+        }
+        assert failure["detail"]["osError"] == {
+            "code": -9996,
+            "text": REAL_INVALID_DEVICE,
+        }
+        assert (
+            failure["detail"]["holderInfo"]
+            == _w1_in_use_facts("", holder)["holderInfo"]
+        )
         assert radio.audio_session.rx_demand == 0
     finally:
         try:

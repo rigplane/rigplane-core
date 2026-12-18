@@ -1605,6 +1605,30 @@ def _global_specs() -> tuple[FieldSpec, ...]:
         ),
         spec(FieldPath.global_("slow_state", "active"), "str"),
         spec(FieldPath.global_("slow_state", "cw_spot"), "bool"),
+        # Tuning source + selected memory channel (MOR-5759 A2): only what
+        # the radio itself reports — polled on profiles with a documented
+        # read (FTX-1: IF; P7, MC0;, MT); unknown (None) on radios whose
+        # protocol selects but never reads the state back (Icom CI-V 07/08
+        # are select-only). What WE last commanded is kept separately in
+        # ``last_commanded_source`` / ``last_recalled_channel`` below.
+        spec(FieldPath.global_("vfo", "tuning_source"), "str", writable=True),
+        spec(FieldPath.global_("vfo", "memory_channel"), "int", writable=True),
+        spec(FieldPath.global_("vfo", "memory_channel_name"), "str"),
+        # The last tuning source our own ACKed select/recall commanded, and
+        # the channel of the last ACKed recall (MOR-5759 A2). Never the
+        # radio's reported mode: a front-panel V/M press can invalidate them
+        # without us seeing it. A VFO or bare memory select clears
+        # ``last_recalled_channel``.
+        spec(
+            FieldPath.global_("vfo", "last_commanded_source"),
+            "str",
+            writable=True,
+        ),
+        spec(
+            FieldPath.global_("vfo", "last_recalled_channel"),
+            "int",
+            writable=True,
+        ),
         *(
             spec(FieldPath.global_("slow_state", name), value_type, writable=True)
             for name, value_type in (

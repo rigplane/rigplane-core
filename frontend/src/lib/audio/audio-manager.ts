@@ -9,7 +9,7 @@
  */
 
 import { RxPlayer, type RxAudioFocus, type RxPlaybackDiagnostics } from './rx-player';
-import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec } from './tx-mic';
+import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec, type TxInputFacts } from './tx-mic';
 import { SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
 import { setAudioConnected } from '../stores/connection.svelte';
 import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
@@ -40,6 +40,17 @@ export interface AudioStatsUplink {
   playback: RxPlaybackDiagnostics;
   microphoneCaptureError: string | null;
   rxSilentWhileFed: boolean;
+}
+
+/** The ``audio_tx_input`` uplink payload (MOR-5829): the facts of the input
+ *  the TX capture opened, sent once right after ``audio_start direction=tx``
+ *  and again after a reconnect, whose server channel starts knowing nothing.
+ *  Mirrored server-side by ``TxInputFacts``
+ *  (src/rigplane/diagnostics/contributor.py) and ``parse_tx_input_facts``
+ *  (src/rigplane/web/handlers/audio.py), which bounds every field and
+ *  ignores unknown ones. */
+export interface AudioTxInputUplink extends TxInputFacts {
+  type: 'audio_tx_input';
 }
 
 export interface AudioRoutingConfig {
@@ -583,10 +594,22 @@ class AudioManager {
     setTxError(false);
     this.connect();
     if (this.ws?.state === 'open') {
-      this.ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+      this._sendTxStart(this.ws);
     }
     this.notify();
     return admission;
+  }
+
+  /** ``audio_start direction=tx`` followed at once by the facts of the open
+   *  capture (MOR-5829). The two travel together because the server forgets
+   *  the previous transmission's facts at every start. */
+  private _sendTxStart(ws: MessageTransport): void {
+    ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+    const facts = this.txMic.inputFacts;
+    if (facts) {
+      const uplink: AudioTxInputUplink = { type: 'audio_tx_input', ...facts };
+      ws.send(JSON.stringify(uplink));
+    }
   }
 
   stopTx(options?: { automatic?: boolean }): void {
@@ -752,7 +775,7 @@ class AudioManager {
         }));
       }
       if (this._txEnabled) {
-        ws.send(JSON.stringify({ type: 'audio_start', direction: 'tx' }));
+        this._sendTxStart(ws);
       }
       // If setAudioConfig was called before the WS was open, push the
       // cached focus/split pair now so the backend can update CI-V
