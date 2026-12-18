@@ -2385,9 +2385,22 @@ describe('MOR-4298 real mobile split TX wire seam', () => {
       mounted = svelte.mount(HostedMobile, { target }); svelte.flushSync();
       const header = () => target.querySelector(landscape ? '.m-ls-vfo .freq' : '.m-vfo-freq .freq')
         ?.textContent?.replace(/\s/g, '');
+      // MOR-5853: the radio also tunes a memory channel (leaves the golden's
+      // deltas never touch). The tag names the RX readout, so it goes with the
+      // digits: shown on the RX frequency, gone while the header shows the
+      // observed transmit frequency (the other VFO's). The fields arrive the
+      // way the producer sends them, as leaf entries of the first delta.
+      const memoryLeaves = [
+        [['tuningSource'], 'memory'], [['memoryChannel'], 25], [['memoryChannelName'], 'Cape Coral'],
+      ];
+      let first = true;
       for (const step of golden.steps) {
         document = step.managedTransmit;
-        socket.simulateMessage(JSON.stringify({ type: 'state_update', data: step.envelope }));
+        const envelope = first
+          ? { ...step.envelope, set: [...step.envelope.set, ...memoryLeaves] }
+          : step.envelope;
+        first = false;
+        socket.simulateMessage(JSON.stringify({ type: 'state_update', data: envelope }));
         const previousRevision = managedStore.managedTransmitAppliedRevision();
         socket.simulateMessage(JSON.stringify({ type: 'event', name: 'managed_transmit_changed' }));
         await vi.waitFor(() => expect(managedStore.managedTransmitAppliedRevision()).toBeGreaterThan(previousRevision));
@@ -2395,6 +2408,12 @@ describe('MOR-4298 real mobile split TX wire seam', () => {
         expect(radioStore.getRadioState()?.main.freqHz, step.name).toBe(29_600_000);
         const expected = step.expectedHeaderHz === 29_100_000 ? '29.100.000' : '29.600.000';
         expect(header(), step.name).toBe(expected);
+        const tag = target.querySelector('[data-memory-tag]');
+        if (step.expectedHeaderHz === 29_100_000) {
+          expect(tag, `${step.name}: the RX memory tag must not sit beside the TX frequency`).toBeNull();
+        } else {
+          expect(tag?.getAttribute('title'), `${step.name}: the tag returns with the observed RX frequency`).toBe('MEM 25 · Cape Coral');
+        }
         if (step.expectedHeaderHz === 29_100_000) {
           const commands = await import('$lib/stores/commands.svelte');
           const id = `mor4298-${step.name}`;
