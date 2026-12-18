@@ -177,6 +177,7 @@ from .api_contract import (  # noqa: TID251
     ConnectionSessionRecord,
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
+    MemoryCapability,
     UnappliedWritesCapability,
 )
 from .handlers.scope_summary import (  # noqa: TID251
@@ -945,6 +946,28 @@ def _serialize_scope_ref_range(profile: "RadioProfile") -> dict[str, object]:
     if profile.scope_ref_step_db is not None:
         payload["ref_step_db"] = profile.scope_ref_step_db
     return payload
+
+
+def _serialize_memory(profile: "RadioProfile") -> dict[str, object]:
+    """``memory`` (MOR-5860): the profile's ``[memory]`` section for clients.
+
+    The channel bounds and the ``recall`` fact come from the profile, the
+    one place that knows them. ``{}`` when the profile declares no
+    ``[memory]`` section — clients must then refuse to step memory
+    channels, never fall back to a hard-coded range.
+    """
+    memory = profile.memory
+    if memory is None:
+        return {}
+    capability: MemoryCapability = {
+        "addressing": memory.addressing,
+        "firstGroup": memory.first_group,
+        "lastGroup": memory.last_group,
+        "firstChannel": memory.first_channel,
+        "lastChannel": memory.last_channel,
+        "recall": memory.recall,
+    }
+    return {"memory": capability}
 
 
 def _serialize_choices(
@@ -4765,6 +4788,7 @@ class WebServer:
             capabilities.update(
                 {
                     "cwText": _serialize_cw_text(profile, self._radio),
+                    **_serialize_memory(profile),
                     "modes": list(profile.modes),
                     "modeFamilies": {
                         name: list(members)
@@ -5677,6 +5701,7 @@ class WebServer:
                         "lan": profile.power_on_by_command.lan,
                     },
                     "cwText": _serialize_cw_text(profile, self._radio),
+                    **_serialize_memory(profile),
                     "vfoScheme": profile.vfo_scheme,
                     # MOR-5463: profile-level value, as above.
                     "vfoReadback": profile.vfo_readback,

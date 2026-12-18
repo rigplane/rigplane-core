@@ -149,6 +149,18 @@ export function currentControlSessionEpoch(): number {
   return getControlSession().epoch;
 }
 
+/**
+ * MOR-5860: an operator notice on the transport's notification bus, the one
+ * a server `{"type":"notification"}` frame arrives on. Exposed for the same
+ * reason as `currentControlSessionEpoch`: a command module that refuses a
+ * gesture must not import transport directly.
+ */
+export function notifyOperator(
+  level: 'info' | 'warning' | 'error', message: string, code: string,
+): void {
+  controlTransport.emitLocalNotification(level, message, code);
+}
+
 export function dispatchRadioIntent(intent: RadioIntent): CommandLifecycle {
   return dispatchRadioIntentWithResult(intent).lifecycle;
 }

@@ -4185,6 +4185,14 @@
         "leaderTimeoutMs": 1000
       },
       "maxPowerW": 100,
+      "memory": {
+        "addressing": "channel",
+        "firstChannel": 1,
+        "firstGroup": 0,
+        "lastChannel": 101,
+        "lastGroup": 0,
+        "recall": true
+      },
       "meterCalibrations": {
         "alc": [
           {
