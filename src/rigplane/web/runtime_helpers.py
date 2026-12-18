@@ -67,7 +67,38 @@ _SNAPSHOT_RECEIVER_IDS = {
     "main": "main",
     "sub": "sub",
 }
-_EMPTY_STATE_DICT = RadioState().to_dict()
+# VFO/memory tuning source + selected memory channel (MOR-5759 A2): the
+# ``global.vfo.*`` store paths projected to the top-level camelCase leaves, in
+# wire order with their unobserved value. ``tuning_source`` /
+# ``memory_channel`` / ``memory_channel_name`` are only what the radio itself
+# reported; ``last_commanded_source`` / ``last_recalled_channel`` are what we
+# last commanded (ACKed), never the radio's mode. The leaves live in the
+# StateStore only: no ``RadioState`` attribute backs them, so their null
+# defaults are pinned here rather than read off a default ``RadioState``.
+_GLOBAL_VFO_STATE_DEFAULTS: dict[str, object] = {
+    "tuning_source": None,
+    "memory_channel": None,
+    "memory_channel_name": None,
+    "last_commanded_source": None,
+    "last_recalled_channel": None,
+}
+_GLOBAL_VFO_FIELDS = frozenset(_GLOBAL_VFO_STATE_DEFAULTS)
+
+
+def _empty_state_dict() -> dict[str, object]:
+    """The wire's unobserved state: ``RadioState().to_dict()`` plus the
+    store-only VFO/memory leaves, placed before ``scope_controls`` where
+    MOR-5759 A2 first published them."""
+
+    empty: dict[str, object] = {}
+    for key, value in RadioState().to_dict().items():
+        if key == "scope_controls":
+            empty.update(_GLOBAL_VFO_STATE_DEFAULTS)
+        empty[key] = value
+    return empty
+
+
+_EMPTY_STATE_DICT = _empty_state_dict()
 _RECEIVER_FREQ_MODE_FIELDS = {
     "freq_hz": "freq",
     "mode": "mode",
@@ -354,6 +385,8 @@ def _snapshot_field_public_paths(path: FieldPath) -> tuple[str, ...]:
         ):
             if path.name == "active":
                 return ("active", "vfoSelect")
+            return (_to_camel(path.name),)
+        if path.family is FieldFamily.VFO and path.name in _GLOBAL_VFO_FIELDS:
             return (_to_camel(path.name),)
         return ()
 
@@ -1600,6 +1633,9 @@ def _apply_snapshot_field(
             state[path.name] = value
             if path.name == "active" and value in {"MAIN", "SUB"}:
                 state["vfo_select"] = 0 if value == "MAIN" else 1
+            return
+        if path.family is FieldFamily.VFO and path.name in _GLOBAL_VFO_FIELDS:
+            state[path.name] = value
             return
 
     if path.scope is FieldScope.CONNECTION and path.family is FieldFamily.CONNECTION:

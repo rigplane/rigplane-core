@@ -67,8 +67,22 @@ _UNPRIMABLE_COMMAND_RESPONSE_EXEMPTIONS: dict[str, frozenset[FieldPath]] = {
         {
             FieldPath.active("sub", "freq_mode", "freq_hz"),
             FieldPath.active("sub", "freq_mode", "mode"),
+            FieldPath.global_("vfo", "last_commanded_source"),
+            FieldPath.global_("vfo", "last_recalled_channel"),
         }
     ),
+    # MOR-5759 A2: CI-V 07/08 select the VFO/memory state but no documented
+    # read exists on these radios, so there is nothing prime_unobserved
+    # could ask for — the fields are populated by the command's own ACK.
+    **{
+        model: frozenset(
+            {
+                FieldPath.global_("vfo", "last_commanded_source"),
+                FieldPath.global_("vfo", "last_recalled_channel"),
+            }
+        )
+        for model in ("IC-7300", "IC-705", "IC-7610", "IC-7300MK2", "IC-905")
+    },
 }
 
 
@@ -1820,8 +1834,10 @@ def test_ftx1_acquisition_contract() -> None:
     # MOR-3677: +2 filter_width_radio_default (MAIN, SUB), each with a field
     # policy that mirrors the filter_width one.
     # MOR-4795: add MAIN's squelch-open observation and its fast RX policy.
-    assert len(acquisition.capabilities) == 78
-    assert len(acquisition.field_policies) == 73
+    # MOR-5759 A2: +3 global.vfo tuning-state fields (one slow-lane read),
+    # each with a 1.0s/2.0s field policy mirroring the drain-meter pair.
+    assert len(acquisition.capabilities) == 81
+    assert len(acquisition.field_policies) == 76
     assert acquisition.default_policy.cadence_seconds == 2.0
     assert acquisition.default_policy.freshness_ttl_seconds == 8.0
 
