@@ -19,7 +19,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, NotRequired, Protocol, TypedDict, runtime_checkable
 
 from .serial_open import SerialOpenOsError, serial_open_details
 
@@ -28,7 +28,9 @@ __all__ = [
     "ReconnectAttempt",
     "ReconnectAttemptListener",
     "ReconnectAttemptLog",
+    "ReconnectAttemptRow",
     "ReconnectAttemptsCapable",
+    "SerialOpenOsErrorRow",
 ]
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,32 @@ logger = logging.getLogger(__name__)
 MAX_RECONNECT_ATTEMPTS = 32
 
 _OPENED = "opened"
+
+
+class SerialOpenOsErrorRow(TypedDict):
+    """The OS error behind a failed open, as the wire carries it."""
+
+    kind: Literal["posix", "win32"]
+    code: int
+    name: str | None
+
+
+class ReconnectAttemptRow(TypedDict):
+    """One reopen of a serial link as the wire carries it.
+
+    A ``radioHealth.reconnectAttempts`` entry: plain data with no pydantic
+    in it, which the web server serves as it is. The public schema
+    ``rigplane.web.state_schema.ReconnectAttemptPublic`` is a dev-only
+    dependency and stays on the test bench, where
+    ``tests/test_reconnect_attempts.py`` checks it against this row.
+    ``osError`` is present only when the record has an OS error.
+    """
+
+    attempt: int
+    atMs: int
+    device: str
+    open: str
+    osError: NotRequired[SerialOpenOsErrorRow]
 
 
 @dataclass(frozen=True)
@@ -55,6 +83,23 @@ class ReconnectAttempt:
     device: str
     open_result: str
     os_error: SerialOpenOsError | None = None
+
+    def wire_row(self) -> ReconnectAttemptRow:
+        """The record as :class:`ReconnectAttemptRow`, its wire form."""
+        row: ReconnectAttemptRow = {
+            "attempt": self.attempt,
+            "atMs": self.at_epoch_ms,
+            "device": self.device,
+            "open": self.open_result,
+        }
+        os_error = self.os_error
+        if os_error is not None:
+            row["osError"] = {
+                "kind": os_error.kind,
+                "code": os_error.code,
+                "name": os_error.name,
+            }
+        return row
 
 
 #: Told of one record as soon as it is kept (MOR-5847).
