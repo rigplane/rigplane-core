@@ -651,6 +651,7 @@ Representative bindings from the shared default profile:
 | `1`-`9` | Select band (160m .. 6m) |
 | `F1`-`F10` | Select mode (LSB, USB, CW, CW-R, AM, FM, RTTY, RTTY-R, PSK, PSK-R) |
 | `m` / `Shift+M` / `Shift+S` | Toggle active receiver / activate MAIN / activate SUB |
+| `v` | Toggle VFO / memory — the source opposite to the one the radio reports; acts only for a radio that publishes the `select_tuning_source` capability and reports its tuning source (the FTX-1) |
 | `Escape` | Clear RIT/XIT offset |
 
 Editable value controls, the active-receiver toggle, and the spectrum

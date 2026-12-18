@@ -497,6 +497,31 @@ describe('WsChannel', () => {
     expect(received[0].type).toBe('ack');
   });
 
+  // MOR-5872: the V/M switch answers with the radio's real outcome, so a
+  // refusal or a radio that never answers must reach the operator — through
+  // the notification every failed response already becomes, not a new path.
+  it.each(['radio_nak', 'command_timeout'])(
+    'reports a tuning-source switch the server could not complete (%s) as an error notification',
+    async (error) => {
+      const { WsChannel } = await import('../ws-client');
+      const ch = new WsChannel();
+      const received: WsIncoming[] = [];
+      ch.onMessage((m) => received.push(m));
+
+      ch.connect('ws://test');
+      instances[0].simulateOpen();
+      ch.send({ type: 'cmd', name: 'set_memory_mode', id: 'vm-1', params: { source: 'vfo' } });
+      instances[0].simulateMessage(JSON.stringify({
+        type: 'response', id: 'vm-1', ok: false, error, message: 'the radio did not switch',
+      }));
+
+      expect(received.map((m) => m.type)).toEqual(['response', 'notification']);
+      expect(received[1]).toEqual({
+        type: 'notification', level: 'error', message: 'the radio did not switch', category: 'command',
+      });
+    },
+  );
+
   it('drops binary frames from a replaced socket while delivering the current socket', async () => {
     const { WsChannel } = await import('../ws-client');
     const ch = new WsChannel();

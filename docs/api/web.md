@@ -1686,6 +1686,7 @@ Notable fields:
 | `scopeConfig.defaultSpan` | `int` | Legacy UI hint, currently 500000 Hz; the subscription's granted `view` defines its negotiated geometry |
 | `audioConfig` | object | Web audio transport defaults |
 | `webrtc.available` | `bool` | Whether the optional `rigplane[webrtc]` backend is importable; this does not indicate that the default-off `WebConfig.webrtc_enabled` transport gate is enabled |
+| `capabilities` contains `select_tuning_source` | tag | Present exactly when the attached radio admits `select_tuning_source`, the command behind `set_memory_mode` with `source` (`src/rigplane/web/runtime_helpers.py: projected_tuning_source_tag`): the FTX-1 and every CI-V profile that declares the 07/08 pair (IC-705, IC-7300, IC-7300MK2, IC-7610, IC-905, IC-9700). Absent for the X6100, X6200, G7250, TX-500 and FT-991A, and for an external rigctld. A client offers its VFO/memory switch only with this tag. The same answer is in `/api/v1/info` `capabilities.tags` and in the `capabilities` list of the WebSocket hello |
 
 | `cwText` | object | Whether `send_cw_text` works on this radio; see below. Required whenever a profile is resolved |
 
@@ -1838,6 +1839,13 @@ Error response:
 ```json
 {"type":"response","id":"42","ok":false,"error":"command_failed","message":"..."}
 ```
+
+`set_memory_mode` with `source` is the radio's VFO/memory switch:
+`{"source":"vfo"}` or `{"source":"memory"}`, alone — together with `channel`,
+`group` or `recall` the request is refused. It is never coalesced, and its
+response frame carries the radio's outcome (`ok: false` with
+`radio_nak`, `command_timeout` or `unsupported_command`) instead of
+acknowledging an enqueue. See `docs/api/command-catalog.md`.
 
 High-frequency `set_*` commands (same command name and receiver — and, for
 `set_filter`, `set_vfo`, `select_vfo` and `set_band`, the same target — on one
