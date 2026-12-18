@@ -126,7 +126,6 @@ class WebScopePcmTap:
         # is the whole audio range.
         audio: tuple[float, float] | None
         carrier_offset = 0.0
-        follow: float | None = None
         if mode in _CW_MODES:
             pitch = self._cw_pitch(snapshot)
             if pitch is None and mode in _CW_SIDED_MODES:
@@ -143,23 +142,19 @@ class WebScopePcmTap:
                 audio = None
             lower = mode == "CW-L"
         elif mode in _RTTY_MODES:
-            # MOR-5865: nothing is cropped to the profile's RTTY tones. They
-            # are the manual's documented defaults, not observed settings: an
-            # operator may run another mark tone (1275 Hz on an IC-7300), and
-            # both of their tones must stay in the data. The documented pair
-            # only places the frame (the dial reference) and centres the
-            # browser's follow view on it.
+            # MOR-5865: nothing is cropped or zoomed to the profile's RTTY
+            # tones. They are the manual's documented defaults, not observed
+            # settings: an operator may run another mark tone (1275 Hz on an
+            # IC-7300), and both of their tones must stay in the data. The
+            # documented pair only places the frame (the dial reference).
             lower = False
             carrier_offset = 0.0
-            follow = None
             tones = self._rtty_tones()
             if tones is not None:
                 mark, tone_shift, dial = tones
-                centre = mark + tone_shift / 2
                 shift = self._if_shift(snapshot)
-                dial_tone = mark if dial == "mark" else centre
+                dial_tone = mark if dial == "mark" else mark + tone_shift / 2
                 carrier_offset = -(dial_tone + shift)
-                follow = carrier_offset + centre + shift
             audio = None
         elif mode in ("USB", "LSB"):
             lower = mode == "LSB"
@@ -174,7 +169,7 @@ class WebScopePcmTap:
         sign = -1 if lower else 1
         a, b = sorted((carrier_offset + sign * low, carrier_offset + sign * high))
         return AudioPassband(
-            frequency, a, b, "lower" if lower else "upper", carrier_offset, follow
+            frequency, a, b, "lower" if lower else "upper", carrier_offset
         )
 
     def uses_default_width(self, snapshot: StateSnapshot) -> bool:
@@ -190,8 +185,10 @@ class WebScopePcmTap:
     async def acquire(self, callback: Callable[[bytes], None]) -> None:
         self.facts()
         broadcaster = self._server._audio_broadcaster
+        # MOR-5865: the FFT reads mono and its view stays on the PRIMARY
+        # receiver, so it names MAIN's channel of the stereo stream.
         self._handle = broadcaster.taps(STAGE_RX_POST_DSP).register(
-            "scope-audio-fft", callback
+            "scope-audio-fft", callback, channel="left"
         )
         await broadcaster.ensure_relay()
 

@@ -17,11 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, TypedDict, cast
 
 from rigplane.audio._codecs import decode_ulaw_to_pcm16
-from rigplane.audio.backend import (
-    AudioBusyFacts,
-    AudioLibraryMissingError,
-    _downmix_stereo_to_mono_s16le,
-)
+from rigplane.audio.backend import AudioBusyFacts, AudioLibraryMissingError
 from rigplane.audio._transcoder import PcmOpusTranscoder, create_pcm_opus_transcoder
 from ...audio import route as audio_route
 from ...audio.bus import STAGE_RX_POST_DSP
@@ -2071,17 +2067,15 @@ class AudioBroadcaster:
                     AudioCodec.OPUS_1CH,
                     AudioCodec.OPUS_2CH,
                 ):
-                    # MOR-5865: every PCM tap (the FFT scope, the CW tuner,
-                    # the analyzer) reads mono and the primary receiver. On
-                    # a two-channel stream the left channel is MAIN (the LAN
-                    # contract above keeps Phones Mix OFF, L=MAIN / R=SUB),
-                    # so MAIN is selected before the FFT: interleaved samples
-                    # read as mono land every peak at half its frequency.
-                    self._tap_registry.feed(
-                        _downmix_stereo_to_mono_s16le(audio_data, channel="left")
-                        if self._channels == 2
-                        else audio_data
-                    )
+                    # MOR-5865: a PCM tap that reads the bytes as mono names
+                    # its channel. On a two-channel stream the left channel is
+                    # MAIN and the right one is SUB (the LAN contract above
+                    # keeps Phones Mix OFF, L=MAIN / R=SUB): the scope reads
+                    # MAIN, the CW tuner the receiver it corrects, and a tap
+                    # that names none gets the stream as it comes. Interleaved
+                    # samples read as mono land every peak at half its
+                    # frequency.
+                    self._tap_registry.feed(audio_data, self._channels)
 
                 if (
                     self._clients

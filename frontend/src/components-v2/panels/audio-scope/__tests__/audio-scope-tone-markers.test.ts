@@ -72,13 +72,26 @@ function localPeaks(strokes: Stroke[], radius = 12): number[] {
     .map(([x]) => x);
 }
 
+/** The centres of the separate runs where the trace sits at its highest (`style`). */
+function plateauCentres(strokes: Stroke[], style: string): number[] {
+  const trace = strokes.find((stroke) => stroke.style === style)!.points;
+  const top = Math.min(...trace.map(([, y]) => y));
+  const runs: [number, number][] = [];
+  for (const [x, y] of trace) {
+    if (y !== top) continue;
+    if (runs.length && x - runs[runs.length - 1][1] <= 1) runs[runs.length - 1][1] = x;
+    else runs.push([x, x]);
+  }
+  return runs.map(([first, last]) => (first + last) / 2);
+}
+
 /** The frame rendered to convergence (30 frames through one renderer state); `static` is the first frame's layer. */
-function converged(state: SpectrumState) {
+function converged(state: SpectrumState, width = AXIS_W) {
   const rs = new AudioSpectrumRendererState();
   let out = { strokes: [] as Stroke[], texts: [] as Text[] };
   let first = out;
   for (let frame = 0; frame < 30; frame += 1) {
-    out = renderOnce(AXIS_W, AXIS_H, state, rs);
+    out = renderOnce(width, AXIS_H, state, rs);
     if (frame === 0) first = out;
   }
   return { ...out, static: first };
@@ -88,22 +101,22 @@ describe('audioScopeToneMarkers (MOR-5865)', () => {
   it.each([250, 500])('IC-7300 RTTY, %i Hz filter: the documented mark and space are the markers, and the window holds them', (filterWidth) => {
     const state = audioState(IC7300_STATE, { mode: 'RTTY', filterWidth });
     expect(audioScopeToneMarkers(state, IC7300_RTTY_CAPS)).toEqual([
-      { id: 'rtty-mark', hz: 2125, label: 'M 2125' },
-      { id: 'rtty-space', hz: 2295, label: 'S 2295' },
+      { id: 'rtty-mark', hz: 2125, label: 'M 2125 (default)' },
+      { id: 'rtty-space', hz: 2295, label: 'S 2295 (default)' },
     ]);
     // The dial shows the mark tone (`dial`), and no side is assumed for an
     // RTTY name: nothing is mirrored.
     expect(audioScopeCarrier(state, IC7300_RTTY_CAPS)).toEqual({ carrierHz: state.main!.freqHz! - 2125, lower: false });
-    // R1/R4: no outline is invented, and the window is both tones and the
-    // whole filter plus an eighth of the width — the 250 Hz filter keeps 2295.
+    // R1/R4: no outline is invented, and the documented pair is a default,
+    // never a zoom: the window is the whole audio range whatever the filter
+    // width, so an operator's other mark tone stays in the data.
     expect(audioScopePassband(state, IC7300_RTTY_CAPS)).toBeNull();
     const window = audioScopeWindow(state, IC7300_RTTY_CAPS)!;
-    const [lowHz, highHz] = filterWidth === 250 ? [2053.75, 2366.25] : [1897.5, 2522.5];
-    expect([window.fromHz, window.toHz]).toEqual([lowHz, highHz]);
-    expect(audioScopePassbandView(state, IC7300_RTTY_CAPS)).toEqual({ follow: 'vfo', spanHz: Math.ceil(highHz - lowHz) });
+    expect([window.fromHz, window.toHz]).toEqual([0, 24000]);
+    expect(audioScopePassbandView(state, IC7300_RTTY_CAPS)).toEqual({ follow: 'vfo', spanHz: 24000 });
     for (const marker of audioScopeToneMarkers(state, IC7300_RTTY_CAPS)!) {
-      expect(marker.hz - lowHz).toBeGreaterThan(60);
-      expect(highHz - marker.hz).toBeGreaterThan(60);
+      expect(marker.hz).toBeGreaterThan(0);
+      expect(marker.hz).toBeLessThan(24000);
     }
   });
 
@@ -161,17 +174,22 @@ describe('the Audio Scope draws the tone markers (MOR-5865)', () => {
     ['FTX-1 RTTY-U', FTX1_STATE, FTX1_RTTY_CAPS, 'RTTY-U'],
   ] as const)('%s: two tones at mark and space peak under their markers', (_name, base, caps, mode) => {
     const { state, tonesHz } = drawnState(audioState(base, { mode, filterWidth: 500 }), caps, [2125, 2295]);
-    const { strokes, texts, static: layer } = converged(state);
+    // The documented pair is a default, never a zoom: the view is the whole
+    // audio range. This canvas is wide enough to tell 170 Hz apart (6 Hz a
+    // column); a narrower one shows the markers closer than their labels.
+    const width = 4000;
+    const { strokes, texts, static: layer } = converged(state, width);
     const markerX = markersOf(layer.strokes);
     expect(markerX).toHaveLength(2);
     const { zero, perHz } = state.projection!;
-    expect(markerX).toEqual(tonesHz.map((hz) => AXIS_W * (zero + hz * perHz)));
-    const peaks = localPeaks(strokes);
+    expect(markerX).toEqual(tonesHz.map((hz) => width * (zero + hz * perHz)));
+    const peaks = plateauCentres(strokes, TRACE_STYLE);
     expect(peaks).toHaveLength(2);
-    // Peaks are read left to right; the markers are listed mark, space.
+    // Peaks are read left to right; the markers are listed mark, space. One
+    // fixture bin (400 across the view) is `width / 400` columns wide.
     const leftToRight = [...markerX].sort((a, b) => a - b);
-    peaks.forEach((peak, index) => expect(Math.abs(peak - leftToRight[index])).toBeLessThanOrEqual(1));
-    expect(layer.texts.map((entry) => entry.text)).toEqual(expect.arrayContaining(['M 2125', 'S 2295', 'RTTY tones: profile default']));
+    peaks.forEach((peak, index) => expect(Math.abs(peak - leftToRight[index])).toBeLessThanOrEqual(width / 400));
+    expect(layer.texts.map((entry) => entry.text)).toEqual(expect.arrayContaining(['M 2125 (default)', 'S 2295 (default)', 'RTTY tones: profile default']));
   });
 
   it.each([

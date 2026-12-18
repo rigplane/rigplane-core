@@ -209,9 +209,21 @@ async def test_real_fft_source_levels_reach_only_ext_subscriptions(
             "db_per_step": pytest.approx(native[0].db_per_pixel),
         }
         assert new_frame["pixels"] is not None
-        assert old_frame == {k: v for k, v in new_frame.items() if k != "levels"}
+        # MOR-5865: an audio frame's extension area carries its own axis too.
+        axis = decode_scope_frame_v2(new_wire).audio_axis
+        if kind == "iq_fft":
+            assert axis is None and "audio_axis" not in new_frame
+        else:
+            assert axis is not None
+            assert new_frame["audio_axis"] == {
+                "carrier_hz": axis.carrier_hz,
+                "lower": axis.lower,
+            }
+            assert old_frame == {
+                k: v for k, v in new_frame.items() if k not in ("levels", "audio_axis")
+            }
         assert old_wire == encode_scope_frame_v2(
-            replace(decode_scope_frame_v2(new_wire), levels=None)
+            replace(decode_scope_frame_v2(new_wire), levels=None, audio_axis=None)
         )
     finally:
         if extended is not None:

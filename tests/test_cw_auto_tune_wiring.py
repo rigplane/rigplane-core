@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import struct
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -450,3 +452,81 @@ class TestCwAutoTuneWiring:
             await handler._cw_auto_tune()
 
         handler._server._audio_broadcaster.ensure_relay.assert_awaited_once()
+
+
+def _tone(period_samples: float, samples: int = 9600) -> list[int]:
+    return [
+        int(8000 * math.sin(2 * math.pi * index / period_samples))
+        for index in range(samples)
+    ]
+
+
+def _stereo(left: list[int], right: list[int]) -> bytes:
+    """Interleaved stereo s16le: L = MAIN, R = SUB (the stereo contract)."""
+    return struct.pack(
+        f"<{2 * len(left)}h", *(value for pair in zip(left, right) for value in pair)
+    )
+
+
+def _tone_hz(pcm: bytes) -> int:
+    """The single tone of mono s16le PCM at 48 kHz, from its zero crossings."""
+    values = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    crossings = sum(1 for a, b in zip(values, values[1:]) if (a < 0) != (b < 0))
+    return round(crossings / (2 * len(values)) * 48_000)
+
+
+class TestCwAutoTuneReadsItsReceiver:
+    """MOR-5865: the tuner reads the channel of the receiver it corrects."""
+
+    @pytest.mark.parametrize(
+        ("active", "detected", "applied_freq"),
+        [("SUB", 600, None), ("MAIN", 900, 14_074_300)],
+        ids=("sub-active", "main-active"),
+    )
+    async def test_the_tap_selects_the_channel_of_the_active_receiver(
+        self, active: str, detected: int, applied_freq: int | None
+    ) -> None:
+        """900 Hz on MAIN, 600 Hz on SUB, pitch 600.
+
+        With SUB active the tuner reads SUB: its station is on the pitch, so
+        nothing is written — MAIN's 900 Hz used to queue a +300 Hz write to
+        SUB. With MAIN active MAIN's tone is corrected as before.
+        """
+        handler = _make_handler(
+            radio_state=RadioState(
+                main=ReceiverState(freq=14_074_000),
+                sub=ReceiverState(freq=7_030_000),
+                active=active,
+                cw_pitch=600,
+            )
+        )
+        registry = handler._server._audio_broadcaster._tap_registry
+        callbacks: list = []
+        with patch("rigplane.cw_auto_tuner.CwAutoTuner") as MockTuner:
+            instance = MockTuner.return_value
+            instance.cancel = MagicMock()
+            # The tuner reports the tone of the bytes the registry hands it.
+            instance.feed_audio = MagicMock(
+                side_effect=lambda pcm: callbacks[0](_tone_hz(pcm))
+            )
+            instance.start_collection = MagicMock(
+                side_effect=lambda callback: callbacks.append(callback)
+            )
+            task = asyncio.create_task(handler._cw_auto_tune())
+            while not callbacks:
+                await asyncio.sleep(0)
+            registry.feed(_stereo(_tone(48_000 / 900), _tone(80)), channels=2)
+            # The callback has fired: the handler finishes without a timeout.
+            result = await task
+        # Zero crossings over 0.2 s count the tone to within a hertz or two.
+        assert result["detected"] == pytest.approx(detected, abs=2)
+        queue = handler._server.command_queue
+        if applied_freq is None:
+            assert result["applied"] is False
+            queue.put.assert_not_called()
+            return
+        assert result["applied"] is True
+        queue.put.assert_called_once()
+        command = queue.put.call_args[0][0]
+        assert command.receiver == 0
+        assert command.freq == pytest.approx(applied_freq, abs=3)

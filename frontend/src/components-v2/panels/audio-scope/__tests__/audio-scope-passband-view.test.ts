@@ -6,6 +6,7 @@
  * so only a window-sized view delivers native resolution.
  */
 import { describe, expect, it } from 'vitest';
+import { parseCurrentScopeFrame } from '$lib/runtime/scope-frame';
 import {
   audioScopeCarrier,
   audioScopePassband,
@@ -166,21 +167,21 @@ describe('audioScopePassband (MOR-5865)', () => {
     expect(edges[1]).toBeCloseTo(0.9, 9);
   });
 
-  it.each([250, 500])('IC-7300 RTTY: the window holds mark and space with a %i Hz filter, with no outline (R4)', (filterWidth) => {
+  it.each([250, 500])('IC-7300 RTTY with a %i Hz filter: the documented pair is a default, never a zoom (R4)', (filterWidth) => {
     const state = audioState(IC7300_STATE, { mode: 'RTTY', filterWidth });
+    // The profile's tones are the manual's defaults: an operator may run
+    // another mark tone (1275 Hz), so the window is the whole audio range and
+    // the request never narrows around the pair.
     const window = audioScopeWindow(state, IC7300_RTTY_CAPS)!;
-    const { projection } = grantedFrame(state, IC7300_RTTY_CAPS, 85, null);
-    const place = (hz: number) => projection.zero + hz * projection.perHz;
-    // 2125 and 2295 Hz both lie well inside the window, the narrower the filter
-    // the closer the window hugs the pair: an eighth of the width per side.
-    for (const tone of [2125, 2295]) {
-      expect(place(tone), `${tone} Hz`).toBeGreaterThan(0.15);
-      expect(place(tone), `${tone} Hz`).toBeLessThan(0.85);
-    }
-    expect(window.outline).toBeNull();
-    expect(window.lower).toBe(false);
-    // The dial shows the mark tone.
+    expect(window).toMatchObject({ fromHz: 0, toHz: 24000, spanHz: 24000, outline: null, lower: false });
+    expect(audioScopePassbandView(state, IC7300_RTTY_CAPS)).toEqual(SIDEBAND_RANGE);
+    // The pair only places the frame: the dial shows the mark tone.
     expect(audioScopeCarrier(state, IC7300_RTTY_CAPS)).toEqual({ carrierHz: 14188000 - 2125, lower: false });
+    // ...and draws its markers, each labelled as the default it is.
+    expect(audioScopeToneMarkers(state, IC7300_RTTY_CAPS)).toEqual([
+      { id: 'rtty-mark', hz: 2125, label: 'M 2125 (default)' },
+      { id: 'rtty-space', hz: 2295, label: 'S 2295 (default)' },
+    ]);
   });
 
   it.each(STATIONS)('%s: handed to the renderer, a tone on the pitch lands at the centre of the drawn outline', (_name, base, caps, cw) => {
@@ -227,5 +228,60 @@ describe('audioScopeWindow fallbacks and the outline gate (MOR-5865)', () => {
     const edge = passbandEdge(strokes);
     expect(edge.bl).toBeCloseTo(AXIS_W * 0.1, 1);
     expect(edge.br).toBeCloseTo(AXIS_W * 0.9, 1);
+  });
+});
+
+/** One audio_fft wire frame whose extension area carries only the axis TLV (0x02). */
+function axisFrame(view: { startHz: number; endHz: number }, carrierHz: number, lower: boolean, width = 8): ArrayBuffer {
+  const identity = 'audio-scope';
+  const bytes = new Uint8Array(56 + identity.length + 2 + 11 + width);
+  const wire = new DataView(bytes.buffer);
+  wire.setUint8(0, 2); // message type
+  wire.setUint8(1, 1); // source: audio_fft
+  wire.setUint8(2, 2 | 8); // pixels + extension area
+  wire.setUint8(3, identity.length);
+  wire.setUint16(6, width, true);
+  wire.setUint32(8, 1, true); // epoch
+  wire.setBigInt64(16, -1n, true);
+  wire.setFloat64(24, view.startHz, true); wire.setFloat64(32, view.endHz, true);
+  wire.setFloat64(40, view.startHz, true); wire.setFloat64(48, view.endHz, true);
+  bytes.set(new TextEncoder().encode(identity), 56);
+  let offset = 56 + identity.length;
+  wire.setUint16(offset, 11, true); offset += 2;
+  wire.setUint8(offset, 0x02); wire.setUint8(offset + 1, 9); offset += 2;
+  wire.setUint8(offset, lower ? 1 : 0); wire.setFloat64(offset + 1, carrierHz, true);
+  return bytes.buffer;
+}
+
+describe('the audio axis rides the frame (MOR-5865)', () => {
+  it('a pre-retune frame delivered after a +100 Hz control update keeps 600 Hz', () => {
+    const dial = 14_100_000;
+    // CW, 500 Hz filter, 600 Hz pitch: the server's view is dial ±312.5 and
+    // audio 0 Hz sits 600 Hz below the dial.
+    const view = { startHz: dial - 312.5, endHz: dial + 312.5 };
+    const parsed = parseCurrentScopeFrame(axisFrame(view, dial - 600, false), { source: 'audio_fft', sourceId: 'audio-scope', epoch: 1 });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(parsed.frame.audioAxis).toEqual({ carrierHz: dial - 600, lower: false });
+    // The +100 Hz control update lands before this frame is delivered.
+    const after = audioState(IC7300_STATE, { mode: 'CW', filterWidth: 500, cwPitch: 600, freqHz: dial + 100 });
+    const geometry = geometryOver(view);
+    const projection = audioScopeProjection(geometry, after, IC7300_CAPABILITIES, parsed.frame)!;
+    // The middle of the view is the station: 600 Hz above the carrier the
+    // frame was produced with, whatever the control state says now.
+    expect((0.5 - projection.zero) / projection.perHz).toBeCloseTo(600, 6);
+    // A frame that states no axis still reads the control state at arrival.
+    const stateOnly = audioScopeProjection(geometry, after, IC7300_CAPABILITIES)!;
+    expect((0.5 - stateOnly.zero) / stateOnly.perHz).toBeCloseTo(500, 6);
+  });
+
+  it('a lower-side frame keeps its descending axis', () => {
+    const dial = 14_100_000;
+    const view = { startHz: dial - 24000, endHz: dial };
+    const parsed = parseCurrentScopeFrame(axisFrame(view, dial, true), { source: 'audio_fft', sourceId: 'audio-scope', epoch: 1 });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    const projection = audioScopeProjection(geometryOver(view), null, null, parsed.frame)!;
+    expect(projection.zero).toBeCloseTo(1, 12);
+    expect(projection.perHz).toBeCloseTo(-1 / 24000, 18);
+    expect(projection.spanHz).toBeCloseTo(24000, 6);
   });
 });

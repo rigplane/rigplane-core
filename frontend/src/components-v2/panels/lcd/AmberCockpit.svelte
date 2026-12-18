@@ -369,7 +369,7 @@
     });
     const unsubscribe = stream.subscribe((frame) => {
       hasPixels = frame.pixels !== null; fftPush?.(frame.pixels);
-      fftProjection = audioScopeProjection(fftGeometry, runtime.state, runtime.caps);
+      fftProjection = audioScopeProjection(fftGeometry, runtime.state, runtime.caps, frame);
     });
     let released = false;
     return () => {

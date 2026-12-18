@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { audioScopeGoldenNames, loadAudioPassbandReplay, loadAudioScopeGolden, scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
+import { AUDIO_FFT_MIN_COLUMNS } from '$lib/runtime/scope-view';
 import { ScopeStream } from '../../../lib/runtime/scope-stream';
 import LcdAfFft from '../LcdAfFft.svelte';
 import LcdRfPanadapter from '../LcdRfPanadapter.svelte';
@@ -89,7 +90,9 @@ describe('LCD leaves consume ScopeStream directly', () => {
     try {
       flushSync();
       expect(publish).toHaveBeenCalledTimes(1);
-      expect(publish.mock.lastCall?.[0]).toMatchObject({ width: Math.round(500 * (window.devicePixelRatio || 1)), maxFps: 20 });
+      // MOR-5865: an audio surface asks for at least AUDIO_FFT_MIN_COLUMNS
+      // whatever its pixel width (500 px here).
+      expect(publish.mock.lastCall?.[0]).toMatchObject({ width: AUDIO_FFT_MIN_COLUMNS, maxFps: 20 });
       stream.handleMessage({ type: 'error', message: 'audio mapping unavailable' }); flushSync();
       expect(target.querySelector('[data-fft-mode]')?.getAttribute('data-fft-mode')).toBe('safe-empty');
       const usable = audioState(14_200_000);

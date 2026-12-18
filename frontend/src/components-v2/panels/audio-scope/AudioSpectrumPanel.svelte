@@ -59,7 +59,7 @@
       hasPixels = frame.pixels !== null; fftPush?.(frame.pixels);
       // The stream publishes a frame's geometry before its pixels, so the
       // geometry in hand is this frame's own view.
-      fftProjection = audioScopeProjection(fftGeometry, runtime.state, runtime.caps);
+      fftProjection = audioScopeProjection(fftGeometry, runtime.state, runtime.caps, frame);
     });
     let released = false;
     return () => {

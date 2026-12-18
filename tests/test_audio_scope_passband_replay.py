@@ -75,6 +75,9 @@ SUBSCRIBE = {
 FULL_RANGE = {"startHz": TUNED_HZ, "endHz": TUNED_HZ + 24000.0}
 # The double-sideband modes span both sides of the dial: twice Nyquist.
 SYMMETRIC_SUBSCRIBE = {**SUBSCRIBE, "view": {"follow": "vfo", "spanHz": 48000}}
+# What the browser sends when the server advertises `scopeFeatures`: the
+# extension area, which carries the frame's own audio axis (MOR-5865).
+EXT_SUBSCRIBE = {**SUBSCRIBE, "features": ["ext"]}
 
 
 class _Socket:
@@ -192,8 +195,16 @@ async def test_passband_replay_fixture_is_what_the_real_server_sends() -> None:
 
 
 async def test_full_range_grant_keeps_every_audio_tone_in_place() -> None:
-    """The acceptance the browser replay renders: the whole range, tone in place."""
-    messages, wire = await _replay()
+    """The acceptance the browser replay renders: the whole range, tone in place.
+
+    The browser negotiates the extension area (`features: ["ext"]`), so the
+    frame carries the axis it was produced with (MOR-5865).
+    """
+    server = WebServer(
+        _RelayRadio(sample_rate=SAMPLE_RATE), WebConfig(radio_model="ic7300")
+    )
+    _seed_audio_facts(server, mode="USB", frequency=TUNED_HZ, width=FILTER_HZ)
+    messages, wire = await _record(server, EXT_SUBSCRIBE, _tone_pcm(TONE_HZ))
     grants = [message for message in messages if message["type"] == "granted"]
     final = grants[-1]
     assert final["view"] == FULL_RANGE
@@ -205,6 +216,12 @@ async def test_full_range_grant_keeps_every_audio_tone_in_place() -> None:
     peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
     peak_hz = frame.view_start_hz + (peak + 0.5) * span / frame.width - TUNED_HZ
     assert abs(peak_hz - TONE_HZ) <= 2 * span / frame.width
+    # MOR-5865: the frame carries the axis it was produced with.
+    assert frame.audio_axis is not None
+    assert (frame.audio_axis.carrier_hz, frame.audio_axis.lower) == (
+        TUNED_HZ,
+        False,
+    )
 
 
 def _tone_peaks(pixels: bytes, low: float, high: float, count: int) -> list[float]:
@@ -294,17 +311,21 @@ async def test_ssb_tone_above_the_filter_width_is_kept(mode: str, tone: int) -> 
     assert abs(audio_peak - tone) <= 2 * span / columns
 
 
-@pytest.mark.parametrize(
-    "width,low,high", [(250, -71.25, 241.25), (500, -227.5, 397.5)]
-)
-async def test_rtty_keeps_mark_and_space_with_a_narrow_filter(
-    width: int, low: float, high: float
-) -> None:
-    """MOR-5865 R4: the IC-7300's 2125/2295 Hz pair centres the follow view.
+# MOR-5865: what a 184-px sidebar asks for. Over the whole 24 kHz audio range
+# two tones 170 Hz apart are 1.3 px apart on that canvas, so the browser never
+# requests fewer columns than `AUDIO_FFT_MIN_COLUMNS` (`scope-view.ts`); the
+# frame keeps a valley between the two and the canvas shows what it can.
+SIDEBAR_PX = 184
+SIDEBAR_COLUMNS = 800
 
-    The pair is the manual's documented default, not an observed setting, so
-    the server crops nothing to it: the frame carries the whole audio range
-    and the view the browser asks for is centred between the two tones.
+
+@pytest.mark.parametrize("width", [250, 500])
+async def test_rtty_keeps_mark_and_space_over_the_whole_range(width: int) -> None:
+    """MOR-5865 R4: the documented pair is a default, never a zoom.
+
+    The browser asks for the whole audio range at the sidebar's columns. The
+    IC-7300's 2125/2295 Hz pair is where its audio frequencies are, with a
+    valley between the two.
     """
     server = WebServer(
         _RelayRadio(sample_rate=SAMPLE_RATE), WebConfig(radio_model="ic7300")
@@ -312,25 +333,28 @@ async def test_rtty_keeps_mark_and_space_with_a_narrow_filter(
     _seed_audio_facts(server, mode="RTTY", frequency=TUNED_HZ, width=width)
     messages, wire = await _record(
         server,
-        {**SUBSCRIBE, "view": {"follow": "vfo", "spanHz": high - low}},
+        {**EXT_SUBSCRIBE, "width": SIDEBAR_COLUMNS},
         _tone_pcm(2125, 2295),
     )
     grant = [message for message in messages if message["type"] == "granted"][-1]
-    # Dial-relative RF: the dial shows the mark tone (2125 Hz).
-    assert grant["view"] == {
-        "startHz": TUNED_HZ + low,
-        "endHz": TUNED_HZ + high,
-    }
-    # The frame's own coverage is the whole audio range, placed by the dial
-    # reference: an operator's other mark tone is in it.
-    assert grant["coverage"] == {"startHz": TUNED_HZ - 2125, "endHz": TUNED_HZ + 21875}
+    # Dial-relative RF: the dial shows the mark tone (2125 Hz). The view is
+    # the whole audio range, never a window around the documented pair.
+    assert (
+        grant["view"]
+        == grant["coverage"]
+        == {
+            "startHz": TUNED_HZ - 2125,
+            "endHz": TUNED_HZ + 21875,
+        }
+    )
     frame = decode_scope_frame_v2(wire)
-    assert frame.pixels is not None
+    assert frame.pixels is not None and frame.width == SIDEBAR_COLUMNS
     columns = np.frombuffer(frame.pixels, dtype=np.uint8)
-    column_hz = (high - low) / len(columns)
-    # The whole-range frame holds about 26 bins across this view, so the hub
-    # max-hold resamples them to the requested columns: each tone is a run of
-    # columns at the ceiling, with a valley between the two.
+    # The view starts at audio 0 Hz (the dial less the mark tone).
+    column_hz = 24000 / len(columns)
+    # The hub max-hold resamples the whole-range bins to the requested
+    # columns: each tone is a run of columns at the ceiling, with a valley
+    # between the two.
     runs: list[list[int]] = []
     for index in np.flatnonzero(columns == columns.max()):
         if runs and index - runs[-1][1] <= 1:
@@ -338,8 +362,13 @@ async def test_rtty_keeps_mark_and_space_with_a_narrow_filter(
         else:
             runs.append([int(index), int(index)])
     assert len(runs) == 2, runs
+    # At least one column lies between the two tones, and between them the
+    # trace falls well below the ceiling: a valley, not one merged bump.
+    assert runs[1][0] - runs[0][1] >= 2, runs
+    valley = int(columns[runs[0][1] + 1 : runs[1][0]].min())
+    assert valley <= int(columns.max()) - 40, (valley, int(columns.max()))
     for (first, last), tone in zip(runs, (2125, 2295), strict=True):
-        centre = low + 2125 + (first + last + 1) / 2 * column_hz
+        centre = (first + last + 1) / 2 * column_hz
         assert abs(centre - tone) <= ((last - first) / 2 + 2) * column_hz
 
 
@@ -507,7 +536,6 @@ async def test_sided_cw_without_a_reported_width_keeps_its_side_and_pitch() -> N
     assert facts.sideband == "lower"
     assert (facts.low_offset_hz, facts.high_offset_hz) == (-24000, 0)
     assert facts.carrier_offset_hz == 0
-    assert facts.follow_offset_hz is None
     messages, wire = await _record(server, SUBSCRIBE, _tone_pcm(600))
     grant = [message for message in messages if message["type"] == "granted"][-1]
     assert grant["view"] == {"startHz": TUNED_HZ - 24000, "endHz": TUNED_HZ}

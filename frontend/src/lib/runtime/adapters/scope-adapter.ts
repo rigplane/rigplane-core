@@ -199,10 +199,10 @@ function observedRttyTones(caps: Capabilities | null): { readonly markHz: number
  *  - CW: the pitch (plus an observed IF shift) ± BW/2, never mirrored unless
  *    the mode name itself says the side (`CW-L`) — plain `CW`/`CW-R` may sit
  *    on either side, and the audio band is the same on both;
- *  - RTTY: the server crops nothing — the profile's tones are documented
- *    defaults, not observed settings — so the frame is the whole audio range;
- *    the browser zooms its view to the documented mark and space, and draws
- *    markers only with mark, shift AND the dial reference;
+ *  - RTTY: the profile's tones are documented defaults, not observed
+ *    settings, so nothing is cropped or zoomed to them: the window is the
+ *    whole audio range. The documented pair only places the frame (the dial
+ *    reference) and draws markers, labelled as defaults;
  *  - AM/FM/WFM/DV: the whole PCM range, both sides of the dial.
  *
  * The follow span is the window's audio width itself. The server centres the
@@ -249,11 +249,13 @@ export function audioScopeWindow(state: ServerState | null, caps: Capabilities |
   if (RTTY_MODES.has(mode)) {
     const tones = observedRttyTones(caps);
     if (tones === null) return full(false);
-    const centre = tones.markHz + tones.shiftHz / 2;
-    const half = Math.max(tones.shiftHz / 2, hasWidth ? width / 2 : 0) + (hasWidth ? width / 8 : tones.shiftHz / 4);
+    // MOR-5865: the documented pair is a default, never a zoom. An operator
+    // may run another mark tone (1275 Hz on an IC-7300): the window is the
+    // whole audio range, and the pair only says where audio 0 Hz sits.
+    const dialTone = tones.dial === 'mark' ? tones.markHz : tones.markHz + tones.shiftHz / 2;
     return {
-      fromHz: centre + shift - half, toHz: centre + shift + half, spanHz: 2 * half, outline: null,
-      carrierOffsetHz: -(tones.dial === 'mark' ? tones.markHz + shift : centre + shift), lower: false,
+      fromHz: 0, toHz: nyquist, spanHz: nyquist, outline: null,
+      carrierOffsetHz: -(dialTone + shift), lower: false,
     };
   }
   return full(mode === 'LSB');
@@ -286,7 +288,8 @@ export interface AudioToneMarker {
  * CW: the observed pitch. RTTY: the profile's documented mark and space
  * (space is the shift above mark) — only with mark, shift AND the dial
  * reference; a radio without them gets no marker, never an invented pair.
- * Audio frequencies are audio frequencies: no side mirrors a marker.
+ * They are the manual's defaults, so each label says so. Audio frequencies
+ * are audio frequencies: no side mirrors a marker.
  */
 export function audioScopeToneMarkers(state: ServerState | null, caps: Capabilities | null): AudioToneMarker[] | null {
   const window = audioScopeWindow(state, caps);
@@ -304,8 +307,8 @@ export function audioScopeToneMarkers(state: ServerState | null, caps: Capabilit
     const tones = observedRttyTones(caps);
     if (tones === null) return null;
     return [
-      { id: 'rtty-mark', hz: tones.markHz, label: `M ${tones.markHz}` },
-      { id: 'rtty-space', hz: tones.markHz + tones.shiftHz, label: `S ${tones.markHz + tones.shiftHz}` },
+      { id: 'rtty-mark', hz: tones.markHz, label: `M ${tones.markHz} (default)` },
+      { id: 'rtty-space', hz: tones.markHz + tones.shiftHz, label: `S ${tones.markHz + tones.shiftHz} (default)` },
     ];
   }
   return null;
@@ -314,18 +317,32 @@ export function audioScopeToneMarkers(state: ServerState | null, caps: Capabilit
 /** Map the observed window into the qualified RF frame without copying bins.
  *
  * MOR-5865: the result belongs to the frame that produced the bins. Call it
- * when a frame arrives and keep what it returned with that frame: derived
- * from the latest control state instead, a retune moves the carrier under
- * bins that were received before it and relabels a 600 Hz CW station as
- * 500 Hz. The next frame brings its own view and its own projection.
+ * when a frame arrives and keep what it returned with that frame. The frame
+ * carries its own axis (TLV 0x02: the carrier and its polarity as they were
+ * when its bins were made), so a frame produced before a retune and delivered
+ * after the control update keeps 600 Hz where 600 Hz was. Only a frame
+ * without the TLV (a sender that states no axis) falls back to the control
+ * state at arrival.
  */
-export function audioScopeProjection(geometry: ScopeGeometry | null, state: ServerState | null, caps: Capabilities | null): import('../scope-frame').ScopeAudioProjection | null {
+export function audioScopeProjection(
+  geometry: ScopeGeometry | null,
+  state: ServerState | null,
+  caps: Capabilities | null,
+  frame?: Pick<ScopeFrame, 'audioAxis'> | null,
+): import('../scope-frame').ScopeAudioProjection | null {
   if (geometry?.source !== 'audio_fft') return null;
+  const span = geometry.view.endHz - geometry.view.startHz;
+  const axis = frame?.audioAxis;
+  if (axis !== undefined && axis !== null) {
+    const spanHz = axis.lower ? axis.carrierHz - geometry.view.startHz : geometry.view.endHz - axis.carrierHz;
+    return span > 0 && spanHz > 0
+      ? { zero: (axis.carrierHz - geometry.view.startHz) / span, perHz: (axis.lower ? -1 : 1) / span, spanHz }
+      : null;
+  }
   const window = audioScopeWindow(state, caps);
   if (window === null) return null;
   const dial = state!.main!.freqHz!;
   const carrierHz = dial + window.carrierOffsetHz;
-  const span = geometry.view.endHz - geometry.view.startHz;
   const sign = window.lower ? -1 : 1;
   const spanHz = window.lower ? carrierHz - geometry.view.startHz : geometry.view.endHz - carrierHz;
   return span > 0 && spanHz > 0

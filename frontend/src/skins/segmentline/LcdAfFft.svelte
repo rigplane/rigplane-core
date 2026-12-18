@@ -42,7 +42,7 @@
     // The stream publishes a frame's geometry before its pixels, so the
     // geometry in hand is this frame's own view.
     projection = frame !== null && frame.pixels !== null
-      ? audioScopeProjection(geometry, runtime.state, runtime.caps) : null;
+      ? audioScopeProjection(geometry, runtime.state, runtime.caps, frame) : null;
   }
 
   const EMPTY_BINS = new Uint8Array(64);

@@ -233,6 +233,17 @@ export function scopeSubscription(input: {
   };
 }
 
+/**
+ * MOR-5865: the fewest columns an audio FFT surface requests, whatever its
+ * pixel width. Over the whole 24 kHz audio range two tones 170 Hz apart (the
+ * documented RTTY pair) are 1.3 px apart on a 184-px sidebar: a request of
+ * 184 columns merges them in the hub's max-hold resampling, and no valley
+ * can be drawn from it. 800 columns is 30 Hz each: both tones and the
+ * valley between them are in the data (`tests/test_audio_scope_passband_replay.py`
+ * replays this width).
+ */
+export const AUDIO_FFT_MIN_COLUMNS = 800;
+
 /** Publishes CanvasSurface facts through the shared v2 subscription owner. */
 export function scopeSubscriptionSurface(_node: Element, initial: {
   stream: import('./scope-stream').ScopeStream | null;
@@ -253,8 +264,13 @@ export function scopeSubscriptionSurface(_node: Element, initial: {
     if (disposed || parameters.stream === null) return;
     const facts = parameters.facts;
     if ((!facts || facts.backingW <= 0) && !attempted) return;
-    const width = Math.max(1, Math.min(65535, facts?.backingW ?? 0));
     const stream = parameters.stream;
+    // MOR-5865: an audio FFT surface asks for at least `AUDIO_FFT_MIN_COLUMNS`
+    // columns whatever its pixel width.
+    const width = Math.max(
+      stream.kind === 'audio_fft' ? AUDIO_FFT_MIN_COLUMNS : 1,
+      Math.min(65535, facts?.backingW ?? 0),
+    );
     const receiver = stream.kind === 'radio' ? parameters.receiver : null;
     // MOR-4534: an automatic radio follow surface (no requestSeq of its own)
     // is passive: requestSeq 0, the width of the newest follow request on its

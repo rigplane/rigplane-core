@@ -230,13 +230,13 @@ def test_rtty_is_never_cropped_to_the_documented_tones(model, mode, width):
     They are the manual's defaults, not observed settings: with a 250 Hz
     filter as with a 500 Hz one the frame is the whole audio range, so an
     operator's other mark tone (1275 Hz, space 1445 Hz) stays in it. The dial
-    shows the mark tone and the follow view centres between the two tones. The
-    side is not observed, so no RTTY name is mirrored.
+    shows the mark tone; no follow view is centred on the pair. The side is
+    not observed, so no RTTY name is mirrored.
     """
     server = WebServer(None, WebConfig(radio_model=model))
     _seed_audio_facts(server, mode=mode, width=width)
     facts = _facts(server)
-    assert facts == AudioPassband(14_074_000, -2125, NYQUIST - 2125, "upper", -2125, 85)
+    assert facts == AudioPassband(14_074_000, -2125, NYQUIST - 2125, "upper", -2125)
     assert facts.low_offset_hz <= 1275 - 2125 < 1445 - 2125 <= facts.high_offset_hz
 
 
