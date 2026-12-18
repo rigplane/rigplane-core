@@ -468,7 +468,7 @@ describe('MOR-2355 central default scope source', { timeout: LAYOUT_MOUNT_TIMEOU
         sampleWindow: { start: 0.5, end: 1 }, sampleAmplitudeMax: 160 });
       // MOR-4383: the delivery carries the frame identity (scopeWire
       // defaults seq 0, epoch 1); same-seq redeliveries dedupe by design.
-      expect(push).toHaveBeenLastCalledWith(projected, { slot: 'audio_fft:*', seq: 0, epoch: 1 });
+      expect(push).toHaveBeenLastCalledWith(projected, { slot: 'audio_fft:*', seq: 0, epoch: 1, sentAtMs: expect.any(Number) });
       expect(target.querySelector('.freq-axis')!.textContent).toContain(`${span / 1000} kHz`);
       const displayed = expectCentralOutput(input, renderOptions);
       expect(displayed).toHaveLength(count);
@@ -493,7 +493,7 @@ describe('MOR-2355 central default scope source', { timeout: LAYOUT_MOUNT_TIMEOU
     expect(renderOptions).toMatchObject({ sampleOffset: 0, sampleWindow: { start: 0.5, end: 1 }, sampleAmplitudeMax: 160 });
     expect(expectCentralOutput(input, renderOptions)).toEqual(new Uint8Array([0, 40, 60, 80]));
     // MOR-4383: the delivery carries the frame identity (scopeWire defaults).
-    expect(push).toHaveBeenLastCalledWith(projected, { slot: 'audio_fft:*', seq: 0, epoch: 1 });
+    expect(push).toHaveBeenLastCalledWith(projected, { slot: 'audio_fft:*', seq: 0, epoch: 1, sentAtMs: expect.any(Number) });
 
     const renderer = new SpectrumRenderer();
     renderer.setAvgEnabled(false);
@@ -521,7 +521,7 @@ describe('MOR-2355 central default scope source', { timeout: LAYOUT_MOUNT_TIMEOU
     const input = frame(14100000, 14200000, undefined, 'radio'); hardware.fire(input.data); draw();
     // MOR-4383: the raw pixels flow unfiltered; the delivery carries the
     // frame identity (scopeWire defaults seq 0, epoch 1).
-    expect(push).toHaveBeenCalledWith(input.pixels, { slot: 'radio:0', seq: 0, epoch: 1 });
+    expect(push).toHaveBeenCalledWith(input.pixels, { slot: 'radio:0', seq: 0, epoch: 1, sentAtMs: expect.any(Number) });
     expect(target.querySelector('.spectrum-toolbar')).not.toBeNull();
     target.querySelector<HTMLButtonElement>('[title="Expand spectrum"]')!.click(); flushSync();
     expect(target.querySelector('.spectrum-panel.fullscreen')).not.toBeNull();
