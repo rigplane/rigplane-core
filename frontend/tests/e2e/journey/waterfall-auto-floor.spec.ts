@@ -2,6 +2,8 @@ import { expect, test, type Page } from '@playwright/test';
 import type { ServerState } from '../../../src/lib/types/state';
 import type { WsCommand } from '../../../src/lib/types/protocol';
 import type { RadioIntent } from '../../../src/lib/runtime/commands/radio-intents';
+import { ADAPTIVE_LEVELS } from '../../../src/lib/renderers/noise-floor';
+import { parseCurrentScopeFrame } from '../../../src/lib/runtime/adapters/scope-adapter';
 import { DEFAULT_WORKSPACE } from '../../../src/presentation/workspace/contract';
 import { openPanorama } from './panorama-ready';
 import { watchScopeFrames } from './panorama-passband-probe';
@@ -16,6 +18,82 @@ const FIXED_FLOOR_AT_0DB = '0,241,41,255';
 // floor + 27 steps; the 5 dB nudge moves the background by 10/3 steps.
 const CARRIER_AT_WHITE = '255,0,0,255';
 const FLOOR_NUDGED_5DB = '0,56,140,255';
+
+interface TraceSample { floor: number; ripple: number; carrier: number; height: number }
+declare global { interface Window { waterfallTraceSamples: TraceSample[] } }
+
+function median(values: number[]): number {
+  return values.sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+}
+
+async function watchTrace(page: Page) {
+  const sweeps: Array<{ floor: number; ripple: number; carrier: number }> = [];
+  page.on('websocket', socket => {
+    if (new URL(socket.url()).pathname !== '/api/v1/scope') return;
+    socket.on('framereceived', ({ payload }) => {
+      if (typeof payload === 'string') return;
+      const parsed = parseCurrentScopeFrame(Uint8Array.from(payload).buffer, { source: 'radio', sourceId: 'radio', epoch: 0 });
+      if (!parsed.ok || parsed.frame.receiver !== 0 || !parsed.frame.pixels?.length) return;
+      const pixels = parsed.frame.pixels;
+      const at = (fraction: number) => pixels[Math.floor(pixels.length * fraction)]!;
+      sweeps.push({ floor: at(0.32), ripple: at(0.15), carrier: at(0.5) });
+    });
+  });
+  await page.addInitScript(() => {
+    const samples: TraceSample[] = [];
+    window.waterfallTraceSamples = samples;
+    const stroke = CanvasRenderingContext2D.prototype.stroke;
+    CanvasRenderingContext2D.prototype.stroke = function (this: CanvasRenderingContext2D, ...args: [Path2D?]) {
+      Reflect.apply(stroke, this, args);
+      if (!this.canvas.matches('.spectrum-container > canvas')
+        || String(this.strokeStyle).replace(/\s/g, '') !== 'rgba(210,220,230,0.85)') return;
+      // Read the real trace stroke before the tune-line overlay covers its centre.
+      const { width, height } = this.canvas;
+      const columnMedian = (fraction: number, columns: number) => {
+        const pixels = this.getImageData(Math.floor(width * fraction) - (columns >> 1), 0, columns, height).data;
+        const rows: number[] = [];
+        for (let x = 0; x < columns; x++) {
+          let weight = 0, sum = 0;
+          for (let y = 0; y < height; y++) {
+            const i = (y * columns + x) * 4;
+            const distance = Math.abs(pixels[i]! - 210) + Math.abs(pixels[i + 1]! - 220) + Math.abs(pixels[i + 2]! - 230);
+            const alpha = pixels[i + 3]!;
+            if (alpha >= 85 && distance < 50) { weight += alpha; sum += (y + 0.5) * alpha; }
+          }
+          if (weight > 0) rows.push(sum / weight / height);
+        }
+        return rows.length > columns / 2 ? rows.sort((a, b) => a - b)[rows.length >> 1] : undefined;
+      };
+      const floor = columnMedian(0.32, 9);
+      const ripple = columnMedian(0.15, 9);
+      const carrier = columnMedian(0.5, 3);
+      if (floor === undefined || ripple === undefined || carrier === undefined) return;
+      samples.push({ floor, ripple, carrier, height });
+      if (samples.length > 64) samples.shift();
+    };
+  });
+  return sweeps;
+}
+
+async function readTrace(page: Page, frames: ReturnType<typeof watchScopeFrames>, count = 5) {
+  const start = frames.length;
+  await page.evaluate(() => { window.waterfallTraceSamples.length = 0; });
+  await expect.poll(() => frames.slice(start).filter(frame => frame.pixels).length).toBeGreaterThanOrEqual(count);
+  await expect.poll(() => page.evaluate(() => window.waterfallTraceSamples.length)).toBeGreaterThanOrEqual(count);
+  return page.evaluate(size => window.waterfallTraceSamples.slice(-size), count);
+}
+
+// Independent expectation for spectrumDisplayAmplitude's fixed transfer.
+function fixedY(sample: number, refDb: number): number {
+  const adjusted = Math.max(0, Math.min(80, sample + refDb * ADAPTIVE_LEVELS.refStepPerDb));
+  return 1 - Math.sqrt(adjusted / 80);
+}
+
+function floorStep(samples: TraceSample[]): number {
+  // Use the median of the three largest sweep-to-sweep changes so a single outlier cannot set the verdict.
+  return samples.slice(1).map((sample, i) => Math.abs(sample.ripple - samples[i]!.ripple))
+    .sort((a, b) => b - a)[1]!;
+}
 
 async function watchWaterfall(page: Page) {
   await page.addInitScript(() => {
@@ -90,7 +168,7 @@ function watchRefWrites(page: Page): () => number[] {
 
 for (const portrait of [false, true]) {
   test(portrait ? 'portrait REF writes the radio while the waterfall adapts'
-    : 'AUTO defaults to dark pixels and routes toolbar and keyboard REF locally until switched off',
+    : 'AUTO, REF and AVG move the painted trace from real scope sweeps',
   async ({ page }, info) => {
     const server = await startJourneyServer(PORT, 14_250_000,
       ['--model', 'IC-7610', '--evidence', info.outputPath('radio.jsonl')],
@@ -100,6 +178,7 @@ for (const portrait of [false, true]) {
       const writes = watchRefWrites(page);
       const frames = watchScopeFrames(page);
       await watchWaterfall(page);
+      const sweeps = portrait ? [] : await watchTrace(page);
       await openPanorama(page, `${BASE_URL}/?ui=v2`);
       await expect.poll(() => frames.some(frame => frame.pixels)).toBe(true);
       await expect.poll(() => radioRef(page)).toBe(5);
@@ -132,26 +211,71 @@ for (const portrait of [false, true]) {
       await more.click({ timeout: 10_000 });
       await expect(auto).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
+      const ticks = page.locator('.db-scale .tick');
+      await expect(ticks).toHaveCount(0);
+      const baseline = await readTrace(page, frames);
+      // Two backing pixels cover rasterization and plot rounding. Allow one more percent for the level estimate.
+      const pixelTolerance = 2 / Math.min(...baseline.map(sample => sample.height));
+      const adaptiveTolerance = pixelTolerance + 0.01;
+      const baselineFloor = median(baseline.map(sample => sample.floor));
+      expect(Math.abs(baselineFloor - (1 - ADAPTIVE_LEVELS.traceFloorHeight))).toBeLessThan(adaptiveTolerance);
+      expect(median(baseline.map(sample => sample.carrier))).toBeLessThan(pixelTolerance);
 
       await increase.click({ timeout: 10_000 });
       await expect(ref).toHaveText('+5');
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FLOOR_NUDGED_5DB);
       await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
+      const nudged = await readTrace(page, frames);
+      const raisedBy = baselineFloor - median(nudged.map(sample => sample.floor));
+      const expectedRise = (1 - ADAPTIVE_LEVELS.traceFloorHeight) * 5 * ADAPTIVE_LEVELS.refStepPerDb / ADAPTIVE_LEVELS.minRange;
+      expect(raisedBy).toBeGreaterThan(0);
+      expect(Math.abs(raisedBy - expectedRise)).toBeLessThan(adaptiveTolerance);
       expect(await radioRef(page)).toBe(5);
       expect(writes()).toEqual([]);
 
       await page.keyboard.press('-');
       await expect(ref).toHaveText('0');
       await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
+      const reset = await readTrace(page, frames);
+      expect(Math.abs(median(reset.map(sample => sample.floor)) - baselineFloor)).toBeLessThan(adaptiveTolerance);
       expect(await radioRef(page)).toBe(5);
       expect(writes()).toEqual([]);
 
       await more.click({ timeout: 10_000 });
       await auto.click({ timeout: 10_000 });
       await expect(auto).toHaveAttribute('aria-pressed', 'false');
-      await page.keyboard.press('Escape');
       await expect(ref).toHaveText('5');
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
+      await expect(ticks).toHaveText(['0', '-20', '-40', '-60']);
+      const avg = page.getByRole('dialog', { name: 'More scope controls' }).getByRole('button', { name: 'AVG', exact: true });
+      await expect(avg).toHaveAttribute('aria-pressed', 'true');
+      await page.keyboard.press('Escape');
+      const averaged = await readTrace(page, frames, 30);
+      // The simulator sends 30 at REF +5, an extra 8 in the ripple band, and 70 at the carrier.
+      const rawFloor = fixedY(30, 5);
+      const rawRipple = fixedY(38, 5);
+      const rawCarrier = fixedY(70, 5);
+      expect(Math.abs(median(averaged.map(sample => sample.floor)) - rawFloor)).toBeLessThan(pixelTolerance);
+
+      await more.click({ timeout: 10_000 });
+      await avg.click({ timeout: 10_000 });
+      await expect(avg).toHaveAttribute('aria-pressed', 'false');
+      await page.keyboard.press('Escape');
+      await expect(ticks).toHaveText(['0', '-20', '-40', '-60']);
+      const rawStart = sweeps.length;
+      const raw = await readTrace(page, frames, 30);
+      const wire = sweeps.slice(rawStart);
+      expect([...new Set(wire.map(sweep => sweep.carrier))]).toEqual([70]);
+      expect([...new Set(wire.map(sweep => sweep.floor))]).toEqual([30]);
+      expect([...new Set(wire.map(sweep => sweep.ripple))].sort((a, b) => a - b)).toEqual([30, 38]);
+      for (const sample of raw) {
+        expect(Math.min(Math.abs(sample.ripple - rawFloor), Math.abs(sample.ripple - rawRipple))).toBeLessThan(pixelTolerance);
+      }
+      expect(Math.max(...raw.map(sample => Math.abs(sample.carrier - rawCarrier)))).toBeLessThan(pixelTolerance);
+      expect(Math.abs(Math.max(...raw.map(sample => sample.ripple)) - rawFloor)).toBeLessThan(pixelTolerance);
+      expect(Math.abs(Math.min(...raw.map(sample => sample.ripple)) - rawRipple)).toBeLessThan(pixelTolerance);
+      expect(floorStep(averaged)).toBeLessThan(floorStep(raw) * 0.75);
+
       await page.keyboard.press('-');
       await expect(ref).toHaveText('0');
       await expect.poll(() => radioRef(page)).toBe(0);
