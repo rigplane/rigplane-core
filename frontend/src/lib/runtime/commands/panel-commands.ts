@@ -1457,11 +1457,14 @@ function relativeTune(receiver: Receiver, confirmedFreq: number, requestedFreq: 
  * `memory_channel` cadence), so a second tap, a key repeat or a wheel burst
  * arrives while `state.memoryChannel` still names the channel before the
  * first one. Each gesture steps from the last target instead, or two taps
- * would both ask for the same neighbour. The target is dropped once the
- * readback reaches it, or after `PENDING_MEMORY_STEP_MS` (the radio never got
- * there).
+ * would both ask for the same neighbour. `seen` holds the channel the burst
+ * started on and every target it asked for: a readback on one of them is the
+ * radio catching up, any other channel was chosen by someone else (the
+ * Memory list, the front panel) and ends the burst. The target is also
+ * dropped once the readback reaches it, or after `PENDING_MEMORY_STEP_MS`
+ * (the radio never got there).
  */
-let pendingMemoryStep: { channel: number; at: number } | null = null;
+let pendingMemoryStep: { seen: Set<number>; last: number; at: number } | null = null;
 const PENDING_MEMORY_STEP_MS = 2_500;
 
 export function resetMemoryStepForTests(): void {
@@ -1490,16 +1493,19 @@ function memoryChannelStep(steps: number): boolean {
   }
   const now = Date.now();
   let from = channel;
-  const pending = pendingMemoryStep;
+  let pending = pendingMemoryStep;
   if (pending !== null) {
-    if (now - pending.at >= PENDING_MEMORY_STEP_MS || channel === pending.channel) {
-      pendingMemoryStep = null;
+    if (now - pending.at >= PENDING_MEMORY_STEP_MS || channel === pending.last
+      || !pending.seen.has(channel)) {
+      pending = null;
     } else {
-      from = pending.channel;
+      from = pending.last;
     }
   }
   const target = steppedMemoryChannel(memory, from, steps);
-  pendingMemoryStep = { channel: target, at: now };
+  const seen = pending?.seen ?? new Set<number>([channel]);
+  seen.add(target);
+  pendingMemoryStep = { seen, last: target, at: now };
   dispatchRadioIntent({
     name: 'set_memory_mode',
     params: { channel: target, group: memory.firstGroup },

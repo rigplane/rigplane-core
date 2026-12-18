@@ -170,6 +170,27 @@ describe('MOR-5860 — in memory mode a relative gesture steps the memory channe
     expect(sent()).toEqual([recall(8), recall(9)]);
   });
 
+  it('a channel chosen elsewhere ends the burst: 7 → 8, readback 8, Memory list recalls 12, then Up gives 13', () => {
+    useRadio('FTX-1', { memoryChannel: 7 });
+    stepUp();
+    resetRadioState();
+    expect(setRadioState({ ...byModel['FTX-1'].allObserved.data, memoryChannel: 8 })).toBe(true);
+    resetRadioState();
+    expect(setRadioState({ ...byModel['FTX-1'].allObserved.data, memoryChannel: 12 })).toBe(true);
+    stepUp();
+    expect(sent()).toEqual([recall(8), recall(13)]);
+  });
+
+  it('a burst of three taps tolerates a readback of an intermediate channel: 7 → 8 → 9, readback 8, then 10', () => {
+    useRadio('FTX-1', { memoryChannel: 7 });
+    stepUp();
+    stepUp();
+    resetRadioState();
+    expect(setRadioState({ ...byModel['FTX-1'].allObserved.data, memoryChannel: 8 })).toBe(true);
+    stepUp();
+    expect(sent()).toEqual([recall(8), recall(9), recall(10)]);
+  });
+
   it('a target the radio never reached expires: a tap after the window starts from the read channel again', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-12-18T10:00:00Z'));
