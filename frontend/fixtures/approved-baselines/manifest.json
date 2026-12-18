@@ -1,9 +1,9 @@
 {
   "ticket": "MOR-1090",
-  "generatedAt": "2026-12-18T01:40:19.745Z",
-  "commit": "6c541340d38f94cd4867620d15a352dc2e2a9704",
-  "commitShort": "6c541340",
-  "branch": "codex/MOR-5848-auto-floor",
+  "generatedAt": "2026-12-18T02:09:12.872Z",
+  "commit": "1e2f793ef2297cca3458b39931900a57d902a15c",
+  "commitShort": "1e2f793e",
+  "branch": "codex/MOR-5859-adaptive-levels",
   "platform": "linux-arm64",
   "node": "v20.20.2",
   "playwright": "1.58.2",
