@@ -52,7 +52,8 @@ import type { FilterWidthDisplay, ScopeControlsViewModel } from '../../../semant
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
 import { ScopeRenderTrace, type TraceReceipt } from '$lib/runtime/scope-render-trace';
 import { radio } from '$lib/stores/radio.svelte';
-import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.svelte';
+import { setCapabilities, clearCapabilities, hasCapability } from '$lib/stores/capabilities.svelte';
+import { requestWaterfallRefStep } from '../waterfall-ref-step';
 import enUS from '$lib/i18n/locales/en-US.json';
 import jaJP from '$lib/i18n/locales/ja-JP.json';
 import ruRU from '$lib/i18n/locales/ru-RU.json';
@@ -1248,17 +1249,22 @@ describe('SpectrumPanel component', () => {
     }
   });
 
-  it('delivers the central audio FFT payload to both renderer sinks without a copy', async () => {
+  it('delivers the central AF payload without a copy; the AF panorama keeps the fixed mapping and has no local REF', async () => {
     runtimeHarness.state.currentCaps = { scopeSource: 'audio_fft' };
-    mountPanel();
+    const target = mountPanel();
+    expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')).toBeNull();
+    expect(requestWaterfallRefStep(1)).toBe(false);
     const bytes = new Uint8Array(scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null, viewStartHz: 0, viewEndHz: 48_000, pixels: new Uint8Array([1, 2, 40, 160]) }));
     const push = vi.spyOn(WaterfallRenderer.prototype, 'pushRow');
+    const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
     harnessChannels.scope.fire(bytes); flushSync(); await flushWaterfallPaint();
     const pixels = spectrumRendererHarness.render.mock.calls.at(-1)![1];
     expect(pixels.buffer).toBe(bytes.buffer);
     expect(pixels.byteOffset).toBe(56 + 'audio_fft'.length);
     expect([...pixels]).toEqual([1, 2, 40, 160]);
     expect(push.mock.calls.at(-1)![0]).toBe(pixels);
+    expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0, sampleAmplitudeMax: 160 });
+    update.mockRestore();
     expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleOffset: 2, sampleAmplitudeMax: 160 });
   });
 
@@ -3871,6 +3877,27 @@ describe('SDR scope source routing (MOR-3158)', () => {
     expect(target.querySelector('.passband-overlay')).not.toBeNull();
   });
 
+  it('keeps the fixed level mapping on an SDR scope without native scope capability', async () => {
+    selectSdrSource();
+    runtimeHarness.state.currentCaps = { scopeSource: 'sdr', scope: false };
+    const capability = vi.mocked(hasCapability);
+    const original = capability.getMockImplementation()!;
+    const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+    try {
+      capability.mockReturnValue(false);
+      const target = mountPanel();
+      harnessChannels.scope.fire(new Uint8Array(scopeWire({ source: 'iq_fft', sourceId: 'iq_fft', receiver: null,
+        viewStartHz: 14_000_000, viewEndHz: 14_100_000, seq: 1, pixels: new Uint8Array([20, 20, 160]),
+        extension: [{ type: 0x01, levels: { levelMax: 160, dbFloor: -120, dbPerStep: 0.5 } }] })));
+      flushSync(); await flushWaterfallPaint();
+      expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')).toBeNull();
+      expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0, sampleAmplitudeMax: 160 });
+    } finally {
+      capability.mockImplementation(original);
+      update.mockRestore();
+    }
+  });
+
   it('renders an uncoloured badge and no TX hold while the sdr leaf is absent', () => {
     runtimeHarness.state.currentCaps = Object.freeze({ scopeSource: 'sdr' });
     runtimeHarness.state.currentState = Object.freeze({
@@ -4985,7 +5012,7 @@ describe('managed scope projection (MOR-2367)', () => {
       await flushWaterfallPaint();
       // MOR-4383: the raw pixels still flow unfiltered; the delivery now
       // carries the frame identity (wire defaults seq 1, epoch 1).
-      expect(push).toHaveBeenCalledWith(frame.pixels, { slot: 'radio:0', seq: 1, epoch: 1 });
+      expect(push).toHaveBeenCalledWith(frame.pixels, { slot: 'radio:0', seq: 1, epoch: 1, sentAtMs: expect.any(Number) });
     } finally { push.mockRestore(); }
   });
   it('consolidates backlog handling into the rAF pump: a burst before one animation frame paints only the latest delivery (MOR-4206)', async () => {
@@ -7004,27 +7031,28 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         const pixels = (value: number): Uint8Array => new Uint8Array(475).fill(value);
         emitFrame({ pixels: pixels(0), sequence: 1 });
         await flushWaterfallPaint();
-        emitFrame({ pixels: pixels(80), sequence: 2 });
+        emitFrame({ pixels: pixels(20), sequence: 2 });
         await flushWaterfallPaint();
         expect(capture.uploads()).toBeGreaterThan(0);
-        // IIR at alpha 0.5: state 40, blended
-        // against the previous all-zero row as 1/3, 2/3, 1.
+        // IIR at alpha 0.5: state 10, blended
+        // against the previous all-zero row as 1/3, 2/3, 1. The step of 20
+        // stays under the level snap (24 steps), which would reseed the smoothing.
         const solid = (value: number): number[] => new Array(475).fill(value);
-        expect(capture.lastGroupBytes()).toEqual([solid(13), solid(27), solid(40)]);
+        expect(capture.lastGroupBytes()).toEqual([solid(3), solid(7), solid(10)]);
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ temporalSmoothing: true });
         // The panel toolbar carries the SMTH key bound to enableSmooth.
         const smth = [...target.querySelectorAll('button')]
           .find((button) => button.textContent?.trim() === 'SMTH');
         expect(smth).toBeDefined();
         smth!.click(); flushSync();
-        emitFrame({ pixels: pixels(80), sequence: 3 });
+        emitFrame({ pixels: pixels(20), sequence: 3 });
         await flushWaterfallPaint();
         // Disabling smoothing reaches the renderer through the enableSmooth
-        // → temporalSmoothing binding: raw 80s, blended against the
-        // previous smoothed row (all 40) as 53, 67, 80 — never the
-        // smoothed 13, 27, 40 above.
+        // → temporalSmoothing binding: raw 20s, blended against the
+        // previous smoothed row (all 10) as 13, 17, 20 — never the
+        // smoothed 3, 7, 10 above.
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ temporalSmoothing: false });
-        expect(capture.lastGroupBytes()).toEqual([solid(53), solid(67), solid(80)]);
+        expect(capture.lastGroupBytes()).toEqual([solid(13), solid(17), solid(20)]);
       } finally {
         update.mockRestore();
       }
@@ -7033,7 +7061,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
     }
   });
 
-  it('AUTO beside REF reaches the renderer through the autoFloor binding (MOR-4605)', async () => {
+  it('returns to fixed mapping when the visible AUTO toggle is switched off', async () => {
     const capture = captureWaterfallFixtures();
     try {
       const target = mountPanel();
@@ -7041,23 +7069,38 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
       try {
         emitFrame({ sequence: 1 });
         await flushWaterfallPaint();
-        // Default OFF: the toolbar key beside REF renders unlit and the
-        // renderer gets autoFloor false.
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false });
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 0 });
         const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]');
         expect(auto).not.toBeNull();
-        expect(auto!.getAttribute('aria-pressed')).toBe('false');
+        expect(auto!.getAttribute('aria-pressed')).toBe('true');
         auto!.click();
         flushSync();
         emitFrame({ sequence: 2 });
         await flushWaterfallPaint();
-        expect(auto!.getAttribute('aria-pressed')).toBe('true');
-        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true });
+        expect(auto!.getAttribute('aria-pressed')).toBe('false');
+        expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0 });
       } finally {
         update.mockRestore();
       }
     } finally {
       capture.restore();
+    }
+  });
+
+  it.each([
+    [{ hideToolbar: true }, true], [{ hideScopeControls: true }, true],
+    [{ hideToolbar: true, autoFloor: false }, false], [{ hideScopeControls: true, autoFloor: false }, false],
+  ])('without AUTO controls (%j) adaptive mapping is %s: the user\'s AUTO choice holds', async (props, adaptive) => {
+    const update = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+    try {
+      const target = mountPanel(props);
+      emitFrame({ sequence: 1 });
+      await flushWaterfallPaint();
+      expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')).toBeNull();
+      expect(requestWaterfallRefStep(1)).toBe(false);
+      expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: adaptive, refLevel: 0 });
+    } finally {
+      update.mockRestore();
     }
   });
 
@@ -7070,8 +7113,6 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         emitFrame({ sequence: 1 });
         await flushWaterfallPaint();
         const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
-        auto.click();
-        flushSync();
         // The desktop REF cluster of the panel's own toolbar: [−, value, +].
         const refGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
           .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'REF')!;
@@ -7083,8 +7124,6 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         expect(refGroup.querySelector('.toolbar-value')!.textContent).toBe('+5');
         emitFrame({ sequence: 2 });
         await flushWaterfallPaint();
-        // The REF adjustment feeds the waterfall offset (BRT 0 + offset 5);
-        // with AUTO off this same click would have written the radio REF.
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: true, refLevel: 5 });
         // BRT keeps shifting the waterfall on top of the REF offset.
         const brtGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))

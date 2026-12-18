@@ -1,9 +1,9 @@
 {
   "ticket": "MOR-1090",
-  "generatedAt": "2026-11-21T00:03:39.551Z",
-  "commit": "69cc17529f27c31b05834d91f33696a9c0bc23bc",
-  "commitShort": "69cc1752",
-  "branch": "codex/mor-4386-zoom-overlay",
+  "generatedAt": "2026-12-18T02:09:12.872Z",
+  "commit": "1e2f793ef2297cca3458b39931900a57d902a15c",
+  "commitShort": "1e2f793e",
+  "branch": "codex/MOR-5859-adaptive-levels",
   "platform": "linux-arm64",
   "node": "v20.20.2",
   "playwright": "1.58.2",

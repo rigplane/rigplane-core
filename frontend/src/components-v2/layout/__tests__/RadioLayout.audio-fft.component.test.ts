@@ -15,6 +15,9 @@ import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/suppor
 import { SpectrumRenderer, defaultSpectrumOptions } from '$lib/renderers/spectrum-renderer';
 import { WaterfallRenderer, defaultWaterfallOptions } from '$lib/renderers/waterfall-renderer';
 import type { WsChannel } from '$lib/transport/ws-client';
+import * as componentKitActivation from '../../../component-kits/activation';
+import FiniteControlRendererFixture from '../../../primitives/control-instruments/__tests__/support/FiniteControlRendererFixture.svelte';
+import type { FiniteControlAppearance } from '../../../primitives/control-instruments/control-instrument-renderer.svelte';
 import producerFixtures from './fixtures/audio-fft-producer-frames.json';
 
 const h = vi.hoisted(() => ({ scope: null as unknown, host: null as unknown }));
@@ -42,6 +45,7 @@ vi.mock('$lib/runtime/tx-controller/managed-app-host', async (importOriginal) =>
 }));
 import RadioLayout from './fixtures/HostedRadioLayoutFixture.svelte';
 import SpectrumPanel from '../../../components/spectrum/SpectrumPanel.svelte';
+import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
 import * as transport from '$lib/transport/ws-client';
 import { getVfoHandlers, getFilterHandlers } from '$lib/runtime/adapters/panel-adapters';
 
@@ -211,6 +215,41 @@ afterEach(async () => {
 // 5 s default left a starved runner no margin (MOR-4533). The budget is a
 // machine-speed ceiling, not a behaviour bound; a real hang still fails.
 const LAYOUT_MOUNT_TIMEOUT_MS = 30_000;
+
+it.each([false, true])('desktop waterfall adapts and REF uses the available controls (finite appearance: %s)', async (finite) => {
+  const appearance: FiniteControlAppearance = {
+    action: FiniteControlRendererFixture as FiniteControlAppearance['action'],
+    toggle: FiniteControlRendererFixture as FiniteControlAppearance['toggle'],
+    choice: FiniteControlRendererFixture as FiniteControlAppearance['choice'],
+  };
+  vi.spyOn(componentKitActivation, 'getSelectedFiniteControlAppearance').mockReturnValue(finite ? appearance : undefined);
+  vi.spyOn(transport, 'getControlSession').mockReturnValue({ state: 'connected', epoch: 1 });
+  const options = vi.spyOn(WaterfallRenderer.prototype, 'updateOptions');
+  const send = vi.spyOn(transport, 'sendCommand').mockReturnValue(true);
+  select(false);
+  instance = mount(RadioLayout, { target, props: { skinId: 'desktop-v2' } });
+  flushSync();
+  await vi.waitFor(() => expect(hardware.connect).toHaveBeenCalledWith('/api/v1/scope'));
+  hardware.fire(frame(14100000, 14200000, undefined, 'radio').data);
+  draw();
+  expect(options).toHaveBeenLastCalledWith(expect.objectContaining({ autoFloor: true, refLevel: 0 }));
+  const ref = target.querySelector('[data-testid="scope-ref"]')!;
+  expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe(finite ? '5' : '0');
+  if (finite) {
+    expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')).toBeNull();
+    expect(requestWaterfallRefStep(1)).toBe(false);
+    ref.querySelector<HTMLButtonElement>('[data-testid="external-+"]')!.click();
+  } else {
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')!.click();
+    flushSync();
+    expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
+    ref.querySelector<HTMLButtonElement>('[aria-label="Increase scope reference"]')!.click();
+    draw();
+    expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe('+5');
+  }
+  expect(send.mock.calls.filter(([name]) => name === 'set_scope_ref').map(([, params]) => params))
+    .toEqual(finite ? [{ ref: 10 }] : []);
+}, LAYOUT_MOUNT_TIMEOUT_MS);
 
 describe('MOR-2545 PR2 — the scope status renders exactly once on both desktop faces', { timeout: LAYOUT_MOUNT_TIMEOUT_MS }, () => {
   // Composed regression for the review finding: the head handed the status
@@ -432,7 +471,7 @@ describe('MOR-2355 central default scope source', { timeout: LAYOUT_MOUNT_TIMEOU
         sampleWindow: { start: 0.5, end: 1 }, sampleAmplitudeMax: 160 });
       // MOR-4383: the delivery carries the frame identity (scopeWire
       // defaults seq 0, epoch 1); same-seq redeliveries dedupe by design.
-      expect(push).toHaveBeenLastCalledWith(projected, { slot: 'audio_fft:*', seq: 0, epoch: 1 });
+      expect(push).toHaveBeenLastCalledWith(projected, { slot: 'audio_fft:*', seq: 0, epoch: 1, sentAtMs: expect.any(Number) });
       expect(target.querySelector('.freq-axis')!.textContent).toContain(`${span / 1000} kHz`);
       const displayed = expectCentralOutput(input, renderOptions);
       expect(displayed).toHaveLength(count);
@@ -457,7 +496,7 @@ describe('MOR-2355 central default scope source', { timeout: LAYOUT_MOUNT_TIMEOU
     expect(renderOptions).toMatchObject({ sampleOffset: 0, sampleWindow: { start: 0.5, end: 1 }, sampleAmplitudeMax: 160 });
     expect(expectCentralOutput(input, renderOptions)).toEqual(new Uint8Array([0, 40, 60, 80]));
     // MOR-4383: the delivery carries the frame identity (scopeWire defaults).
-    expect(push).toHaveBeenLastCalledWith(projected, { slot: 'audio_fft:*', seq: 0, epoch: 1 });
+    expect(push).toHaveBeenLastCalledWith(projected, { slot: 'audio_fft:*', seq: 0, epoch: 1, sentAtMs: expect.any(Number) });
 
     const renderer = new SpectrumRenderer();
     renderer.setAvgEnabled(false);
@@ -485,7 +524,7 @@ describe('MOR-2355 central default scope source', { timeout: LAYOUT_MOUNT_TIMEOU
     const input = frame(14100000, 14200000, undefined, 'radio'); hardware.fire(input.data); draw();
     // MOR-4383: the raw pixels flow unfiltered; the delivery carries the
     // frame identity (scopeWire defaults seq 0, epoch 1).
-    expect(push).toHaveBeenCalledWith(input.pixels, { slot: 'radio:0', seq: 0, epoch: 1 });
+    expect(push).toHaveBeenCalledWith(input.pixels, { slot: 'radio:0', seq: 0, epoch: 1, sentAtMs: expect.any(Number) });
     expect(target.querySelector('.spectrum-toolbar')).not.toBeNull();
     target.querySelector<HTMLButtonElement>('[title="Expand spectrum"]')!.click(); flushSync();
     expect(target.querySelector('.spectrum-panel.fullscreen')).not.toBeNull();
