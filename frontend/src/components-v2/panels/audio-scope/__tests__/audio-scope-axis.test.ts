@@ -32,7 +32,7 @@ type Station = (typeof STATIONS)[number];
 /** One render of `station` in `patch` over the frame the server grants for it. */
 function draw(
   station: Station, patch: AudioStatePatch, passband: Passband, rfMidHz: number, toneHz: number | null,
-  size: [number, number] = [AXIS_W, AXIS_H],
+  size: readonly [number, number] = [AXIS_W, AXIS_H],
 ) {
   const radio = audioState(station.state, patch);
   const caps = station.caps as Capabilities;
