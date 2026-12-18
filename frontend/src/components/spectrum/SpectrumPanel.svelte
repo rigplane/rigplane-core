@@ -2074,8 +2074,8 @@
   >
   <div class="spectrum-with-scales">
     <div class="db-scale">
-      {#each audioFft || adaptiveLevels ? [] : DB_TICKS as tick}
-        <div class="tick" style="top: {tick.position}%">{tick.label}</div>
+      {#each audioFft ? [] : DB_TICKS as tick}
+        <div class="tick" class:hidden={adaptiveLevels} style="top: {tick.position}%">{tick.label}</div>
       {/each}
     </div>
     <div class="spectrum-area" class:panning={dragging} class:draggable={canPan} bind:this={spectrumArea} use:scopeSubscriptionSurface={{
@@ -2342,6 +2342,10 @@
     position: relative;
     background: var(--panel);
     border-right: 1px solid var(--panel-border);
+  }
+
+  .db-scale .tick.hidden {
+    visibility: hidden;
   }
 
   .db-scale .tick {

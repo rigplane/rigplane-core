@@ -217,7 +217,7 @@ for (const portrait of [false, true]) {
       await expect(auto).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
       const ticks = page.locator('.db-scale .tick');
-      await expect(ticks).toHaveCount(0);
+      await expect(page.locator('.db-scale .tick:visible')).toHaveCount(0);
       const baseline = await readTrace(page, frames);
       // Two backing pixels cover rasterization and plot rounding. Allow one more percent for the level estimate.
       const pixelTolerance = 2 / Math.min(...baseline.map(sample => sample.height));

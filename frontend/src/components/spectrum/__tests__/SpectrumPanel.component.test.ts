@@ -2488,10 +2488,11 @@ describe('SpectrumPanel component', () => {
 
   it('hides numeric dB labels with AUTO on and restores the fixed ticks with AUTO off', () => {
     const target = mountPanel();
-    expect(target.querySelectorAll('.db-scale .tick')).toHaveLength(0);
+    // The tick elements stay in the layout and are only hidden.
+    expect(target.querySelectorAll('.db-scale .tick:not(.hidden)')).toHaveLength(0);
     target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!.click();
     flushSync();
-    const ticks = target.querySelectorAll('.db-scale .tick');
+    const ticks = target.querySelectorAll('.db-scale .tick:not(.hidden)');
     expect(ticks.length).toBe(4);
     const labels = Array.from(ticks).map((t) => t.textContent?.trim());
     expect(labels).toEqual(['0', '-20', '-40', '-60']);
