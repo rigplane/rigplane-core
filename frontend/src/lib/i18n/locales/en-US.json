@@ -288,6 +288,7 @@
   "core.toast.txAudioNoFrames": "TX audio stopped — no audio frames were received from the browser",
   "core.toast.txAudioNoFramesInput": "TX audio stopped — no audio frames were received from the browser. Input: {label} ({rate} Hz, {channels} ch). Choose the audio source JTDX/WSJT-X sends to as the default recording device in Windows, or close the other program using it.",
   "core.toast.txAudioInputDeviceMissing": "The TX input device chosen in the TX audio settings was not found. This transmission uses the system default microphone.",
+  "core.toast.txAudioInputDeviceSubstituted": "The browser opened another microphone instead of the TX input device chosen in the TX audio settings, so TX audio did not start.",
   "core.toast.modInputNotUsb": "MOD input is {source}, not USB — your voice will not go out. Set the radio's MOD input to USB.",
   "core.toast.modInputUnreadable": "MOD input could not be read ({reason}) — your voice may not go out. Check the radio's MOD input.",
   "core.toast.audioAttachFailed": "Couldn't connect to station audio. Try reconnecting; if it repeats, send a support report from the station.",

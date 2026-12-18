@@ -201,6 +201,68 @@ describe('TxMic', () => {
       },
     );
 
+    it('a stream from another microphone than the chosen device is closed and refused: nothing is adopted, the default device is not asked for, and it is said', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      setTxInputDevice(chosen);
+      // Safari 26.3 with a USB interface: asked for the interface by its exact
+      // id, answered with the built-in microphone — and the call succeeds.
+      const other = Object.assign(new EventTarget(), {
+        stop: vi.fn(), kind: 'audio', label: 'MacBook Pro Microphone',
+        getSettings: vi.fn(() => ({ deviceId: 'laptop-mic', sampleRate: 48000, channelCount: 1 })),
+      });
+      const capture = vi.mocked(navigator.mediaDevices.getUserMedia);
+      capture.mockResolvedValueOnce(streamOf(other));
+      const died = vi.fn();
+      const fellBack = vi.fn();
+      const send = vi.fn();
+      const mic = new TxMic(send, died, fellBack);
+
+      await expect(mic.start()).resolves.toMatchObject({
+        code: 'device-substituted', category: 'OverconstrainedError',
+        reason: 'the browser opened another microphone than the TX input device chosen',
+      });
+
+      expect(other.stop).toHaveBeenCalledOnce();
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(mic.active).toBe(false);
+      expect(mic.inputFacts).toBeNull();
+      expect(mockEncoder.configure).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(died).not.toHaveBeenCalled();
+      expect(fellBack).not.toHaveBeenCalled();
+      // The support uplink keeps the category, and the console says what happened.
+      expect(mic.lastCaptureFailureCategory).toBe('OverconstrainedError');
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        '[TxMic] the browser opened another microphone than the TX input device chosen; capture not started',
+      );
+      // The saved choice outlives the refusal.
+      expect(getTxInputDevice()).toEqual(chosen);
+    });
+
+    it.each([
+      ['no getSettings', undefined],
+      ['no device id in the settings', vi.fn(() => ({ sampleRate: 48000 }))],
+      ['an empty device id', vi.fn(() => ({ deviceId: '' }))],
+      ['a throwing getSettings', vi.fn(() => { throw new DOMException('not allowed', 'InvalidStateError'); })],
+    ])('a track with %s cannot be checked and opens as before', async (_case, getSettings) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      setTxInputDevice(chosen);
+      const track = Object.assign(new EventTarget(), {
+        stop: vi.fn(), kind: 'audio',
+        ...(getSettings === undefined ? {} : { getSettings }),
+      });
+      vi.mocked(navigator.mediaDevices.getUserMedia).mockResolvedValueOnce(streamOf(track));
+      const mic = new TxMic(vi.fn());
+
+      expect(await mic.start()).toBeNull();
+
+      expect(mic.active).toBe(true);
+      expect(track.stop).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+      expect(mic.lastCaptureFailure).toBeNull();
+      mic.stop();
+    });
+
     it('a saved device missing and no default microphone either is the usual no-microphone failure', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       setTxInputDevice(chosen);

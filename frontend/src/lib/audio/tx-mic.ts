@@ -30,11 +30,13 @@ export type TxCodec = 'opus' | 'pcm16';
 /**
  * Stable classification of a TX microphone capture failure (MOR-4602).
  * Codes drive the operator toast; the English `reason` is display-only and
- * is never matched on.
+ * is never matched on. `device-substituted` (MOR-5701) is a stream the
+ * browser opened on another microphone than the chosen one.
  */
 export type TxCaptureFailureCode =
   | 'cancelled' | 'permission' | 'insecure-context' | 'unsupported'
-  | 'capture' | 'device-missing' | 'device-lost' | 'encoder' | 'sample-rate';
+  | 'capture' | 'device-missing' | 'device-substituted' | 'device-lost' | 'encoder'
+  | 'sample-rate';
 
 export interface TxCaptureFailure {
   /** Machine-readable classification; maps to the toast reason code. */
@@ -79,6 +81,25 @@ const CAPTURE_ERROR_NAMES = new Set([
  * permission or a busy device is something else and is reported as before.
  */
 const SAVED_DEVICE_NOT_FOUND = new Set(['OverconstrainedError', 'NotFoundError']);
+
+/** Said to the console when a stream is refused for coming from another microphone (MOR-5701). */
+const SUBSTITUTED_DEVICE_LOG =
+  '[TxMic] the browser opened another microphone than the TX input device chosen; capture not started';
+
+/**
+ * The device a stream's audio track says it captures (MOR-5701); null when
+ * the engine reports none, so there is nothing to compare.
+ */
+function reportedDeviceId(stream: MediaStream): string | null {
+  const track = stream.getAudioTracks()[0];
+  if (!track) return null;
+  try {
+    const deviceId = track.getSettings?.().deviceId;
+    return typeof deviceId === 'string' && deviceId !== '' ? deviceId : null;
+  } catch {
+    return null;
+  }
+}
 
 /** DOMException name of a getUserMedia refusal; `unknown` when it names none. */
 function refusalCategory(error: unknown): string {
@@ -398,6 +419,25 @@ export class TxMic {
     if (generation !== this.captureGeneration) {
       stream.getTracks().forEach(track => track.stop());
       return this.makeFailure('cancelled', 'cancelled', 'capture start cancelled');
+    }
+    // MOR-5701: `exact` asks for that device or a refusal, and Safari 26.3
+    // with a USB interface answers with the built-in microphone instead. A
+    // stream that is not the chosen device is closed here, before anything
+    // is adopted or TX is admitted: the operator chose what goes out, and is
+    // told rather than handed a substitution. The category names the
+    // constraint the browser violated — the refusal it owed — which is also
+    // what the server's capture diagnostics keep. An engine that reports no
+    // device id cannot be checked and opens as before. Only the stream opened
+    // for the chosen device is compared: the default microphone that stands in
+    // for a missing one was not asked for by id.
+    const openedId = chosen === null || onDefaultDevice ? null : reportedDeviceId(stream);
+    if (chosen !== null && openedId !== null && openedId !== chosen.deviceId) {
+      stream.getTracks().forEach(track => track.stop());
+      console.warn(SUBSTITUTED_DEVICE_LOG);
+      return this.failStart(
+        'device-substituted', 'OverconstrainedError',
+        'the browser opened another microphone than the TX input device chosen',
+      );
     }
     this.stream = stream;
     this._active = true;

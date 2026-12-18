@@ -161,6 +161,7 @@ const TX_FAILURE_TOAST_CODES: Readonly<Record<TxCaptureFailureCode, string>> = {
   unsupported: 'txAudioCaptureUnsupported',
   capture: 'txAudioStartFailed',
   'device-missing': 'txAudioMicMissing',
+  'device-substituted': 'txAudioInputDeviceSubstituted',
   'device-lost': 'txAudioDeviceLost',
   encoder: 'txAudioEncoderFailed',
   'sample-rate': 'txAudioSampleRateUnsupported',
