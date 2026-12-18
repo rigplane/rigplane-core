@@ -12,6 +12,7 @@
     toDspProps, toFilterProps, formatPreLabel, memoryChannelTag,
   } from '$lib/runtime/props/panel-props';
   import AmberFrequency from './AmberFrequency.svelte';
+  import MemoryTag from '../../../primitives/memory-tag/MemoryTag.svelte';
   import { activeTuneReceiver } from '../../wiring/dual-receiver-strips';
   import AmberSmeter from './AmberSmeter.svelte';
   import AmberAfScope from './AmberAfScope.svelte';
@@ -482,7 +483,7 @@
       style:grid-area="vfo-a"
     >
       <!-- VFO tag + freq + badges (subgrid row 1) -->
-      <div class="lcd-vfo-row lcd-vfo-main" class:has-memory-tag={!!memoryTag}>
+      <div class="lcd-vfo-row lcd-vfo-main">
         <span class="vfo-tag">
           [A]<span class="vfo-dot" class:active={vfoAActive}>●</span>
         </span>
@@ -503,7 +504,9 @@
             <span class="vfo-band-box">{mainBand}</span>
           {/if}
           {#if memoryTag}
-            <span class="vfo-band-box vfo-mem-box" data-memory-tag title={memoryTag.text}>{memoryTag.text}</span>
+            <!-- MOR-5853: the one derivation's tag, drawn by the shared
+                 `MemoryTag`, which takes what the badges line leaves. -->
+            <span class="vfo-band-box vfo-mem-box"><MemoryTag tag={memoryTag} /></span>
           {/if}
         </div>
       </div>
@@ -731,13 +734,19 @@
 
   .lcd-vfo-main {
     /* issue #860 pattern: 3-col grid so freq digits cannot overflow into badges.
-       Applied to BOTH cockpit columns (A and B) — subgrid + overflow:hidden. */
+       Applied to BOTH cockpit columns (A and B) — subgrid + overflow:hidden.
+       MOR-5853: the middle column is never narrower than the digits, so the
+       badges column takes what is left of the row and the row clips what
+       exceeds it. Inside the badges box the memory tag alone gives way (the
+       shared `MemoryTag` draws the longest of its forms that fits); the mode
+       and band boxes keep their reservation. Nothing wraps. */
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(max-content, 1fr) minmax(0, auto);
     gap: 10px;
     flex: 1;
     min-height: 0;
     align-items: center;
+    overflow: clip;
   }
 
   .vfo-badges {
@@ -745,6 +754,7 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+    min-width: 0;
   }
 
   .vfo-tag {
@@ -780,26 +790,6 @@
     overflow: hidden;
   }
 
-  /* MOR-5759: a row that carries the memory tag lays out as a wrapping flex
-     line instead of the fixed three-column grid. The badges box moves onto
-     its own line when it would crowd the digits — never the other way round
-     — and the tag wraps past the band and mode boxes. */
-  .lcd-vfo-main.has-memory-tag {
-    display: flex;
-    flex-wrap: wrap;
-  }
-
-  .lcd-vfo-main.has-memory-tag .vfo-freq {
-    flex-grow: 1;
-    flex-shrink: 0;
-  }
-
-  .lcd-vfo-main.has-memory-tag .vfo-badges {
-    flex-shrink: 1;
-    min-width: 0;
-    flex-wrap: wrap;
-  }
-
   .vfo-band-box {
     flex-shrink: 0;
     font-family: 'JetBrains Mono', 'Courier New', monospace;
@@ -813,17 +803,12 @@
     background: rgba(26, 16, 0, var(--lcd-alpha-ghost));
   }
 
-  /* MOR-5759: room for the whole label — `MEM 25 · Cape Coral` is 19 glyphs
-     plus their letter spacing, more than any ch cap below it could hold. Only
-     a really long name ends in an ellipsis, at the full width of the badges
-     line; the badge is the item that gives way, never the digits. */
+  /* MOR-5853: the memory box keeps the mode and band boxes' look and is the
+     badge that gives way; the shared `MemoryTag` inside draws the longest of
+     its forms that fits what is left of the badges column. */
   .vfo-mem-box {
     flex-shrink: 1;
     min-width: 0;
-    max-width: 100%;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 
   .vfo-mode-box {

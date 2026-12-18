@@ -9,6 +9,7 @@
     formatPreLabel, memoryChannelTag,
   } from '$lib/runtime/props/panel-props';
   import AmberFrequency from './AmberFrequency.svelte';
+  import MemoryTag from '../../../primitives/memory-tag/MemoryTag.svelte';
   import AmberAfScope from './AmberAfScope.svelte';
   import AmberFilterGhost from './AmberFilterGhost.svelte';
   import AmberIndStrip from './AmberIndStrip.svelte';
@@ -329,7 +330,7 @@
     <!-- ═══ Header: VFO A (always) + VFO B (dual-RX only) ═══ -->
     <div class="lcd-header" style:grid-area="header">
       <!-- VFO A row (main receiver — always shown) -->
-      <div class="vfo-row" class:inactive={!isAActive} class:has-memory-tag={!!memoryTag}>
+      <div class="vfo-row" class:inactive={!isAActive}>
         <span class="vfo-tag">►A</span>
         <div class="vfo-freq">
           <AmberFrequency freqHz={mainFreqHz} size="large" />
@@ -339,7 +340,9 @@
             <span class="vfo-band-box">{mainBand}</span>
           {/if}
           {#if memoryTag}
-            <span class="vfo-band-box vfo-mem-box" data-memory-tag title={memoryTag.text}>{memoryTag.text}</span>
+            <!-- MOR-5853: the one derivation's tag, drawn by the shared
+                 `MemoryTag`, which takes what the badges leave. -->
+            <span class="vfo-band-box vfo-mem-box"><MemoryTag tag={memoryTag} /></span>
           {/if}
           <!-- MOR-2673: inline min-width derived from the profile's mode
                catalog. The App mounts this skin before the capabilities
@@ -518,8 +521,13 @@
     font-size: 14px;
   }
 
+  /* MOR-5853: the digits are never squeezed for a badge and this row never
+     wraps. The badges box takes what is left of the row; inside it the
+     memory tag alone gives way (the shared `MemoryTag` draws the longest of
+     its forms that fits), while the band, mode and filter boxes keep their
+     width. */
   .vfo-freq {
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     min-width: 0;
@@ -530,25 +538,8 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    flex-shrink: 0;
-  }
-
-  /* MOR-5759: a row that carries the memory tag may wrap — the badges box
-     moves onto its own line (the way the narrow container query below already
-     lays it out) instead of taking width from the digits, and the tag wraps
-     past the band, mode and filter boxes. The digits never give way. */
-  .vfo-row.has-memory-tag {
-    flex-wrap: wrap;
-  }
-
-  .vfo-row.has-memory-tag .vfo-freq {
-    flex-shrink: 0;
-  }
-
-  .vfo-row.has-memory-tag .vfo-badges {
     flex-shrink: 1;
     min-width: 0;
-    flex-wrap: wrap;
   }
 
   @container (max-width: 600px) {
@@ -599,17 +590,12 @@
     background: rgba(26, 16, 0, var(--lcd-alpha-ghost));
   }
 
-  /* MOR-5759: room for the whole label — `MEM 25 · Cape Coral` is 19 glyphs
-     plus their letter spacing, more than any ch cap below it could hold. Only
-     a really long name ends in an ellipsis, at the full width of the badges
-     line; the badge is the item that gives way, never the digits. */
+  /* MOR-5853: the memory box keeps the other badge boxes' look and is the
+     badge that gives way; the shared `MemoryTag` inside draws the longest of
+     its forms that fits what is left of the badges. */
   .vfo-mem-box {
     flex-shrink: 1;
     min-width: 0;
-    max-width: 100%;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 
   /* Compact badges for sub-VFO B row */

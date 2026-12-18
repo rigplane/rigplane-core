@@ -23,8 +23,6 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
 import type { ServerState } from '$lib/types/state';
 import {
   ManagedAppTxHarness,
@@ -80,7 +78,6 @@ import AmberScope from '../AmberScope.svelte';
 
 let component: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
-let removeFaceStyle: (() => void) | undefined;
 
 // A TX-capable radio: the TX chip is gated on `hasTx` alone, so it stays
 // rendered in every scenario below.
@@ -131,13 +128,13 @@ const STALE_PTT_STATUS = {
   availability: 'stale',
 };
 
-function mountFace(face: Face, state: ServerState | null): HTMLDivElement {
+function mountFace(face: Face, state: ServerState | null, dual = false): HTMLDivElement {
   faceProps.value = {
     radioState: state,
     caps: TX_CAPS,
     hasCapability: () => false,
     hasAudioFft: false,
-    hasDualReceiver: false,
+    hasDualReceiver: dual,
   };
   target = document.createElement('div');
   document.body.appendChild(target);
@@ -170,37 +167,23 @@ afterEach(async () => {
   if (component) await unmount(component);
   component = undefined;
   target.remove();
-  removeFaceStyle?.();
-  removeFaceStyle = undefined;
   vi.unstubAllGlobals();
 });
 
-// MOR-5759 review: jsdom does not inject a mounted Svelte component's scoped
-// `<style>` (precedent: `ModePanel.isolated.test.ts`), but it does parse a
-// literal `<style>` placed in the document. The REAL face CSS is read off disk
-// and injected, and the declared layout contract is read back through
-// `getComputedStyle` on the mounted face. `:global(x)` is unwrapped the way
-// the Svelte compiler unwraps it.
-function injectFaceStyle(face: Face): () => void {
-  const file = face === 'cockpit' ? 'AmberCockpit' : 'AmberScope';
-  const source = readFileSync(
-    path.resolve(process.cwd(), `src/components-v2/panels/lcd/${file}.svelte`),
-    'utf8',
-  );
-  const css = source
-    .slice(source.indexOf('<style>') + '<style>'.length, source.lastIndexOf('</style>'))
-    .replace(/:global\(([^)]*)\)/g, '$1');
-  const style = document.createElement('style');
-  style.textContent = css;
-  document.head.appendChild(style);
-  return () => style.remove();
-}
-
 describe('Amber LCD main VFO shows the memory channel (MOR-5759)', () => {
-  it.each(FACES)('shows the number and the name on VFO A in memory mode (%s)', (face) => {
-    const root = mountFace(face, tuningState(MEMORY));
+  it.each(FACES)('shows the number and the name on VFO A in memory mode, drawn by the shared unit (%s)', (face) => {
+    const root = mountFace(face, tuningState(MEMORY), true);
     expect(tags(root)).toHaveLength(1);
-    expect(tags(root)[0].textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    const tag = tags(root)[0];
+    expect(tag.textContent?.trim()).toBe('MEM 25 · Cape Coral');
+    // What proves it is the shared `MemoryTag`, not the face's own text
+    // (MOR-5853): the unit names the form it chose and carries the full text
+    // as its title.
+    expect(tag.getAttribute('data-memory-tag-form')).toBe('full');
+    expect(tag.getAttribute('title')).toBe('MEM 25 · Cape Coral');
+    // VFO A is MAIN; the sub VFO's row (B) never carries it.
+    expect(tag.closest('.lcd-vfo-a, .vfo-row:not(.vfo-row-b)')).not.toBeNull();
+    expect(root.querySelector('.lcd-vfo-b [data-memory-tag], .vfo-row-b [data-memory-tag]')).toBeNull();
   });
 
   it.each(FACES)('shows only the number when the radio sent no name (%s)', (face) => {
@@ -209,44 +192,37 @@ describe('Amber LCD main VFO shows the memory channel (MOR-5759)', () => {
   });
 
   it.each(FACES)('draws no tag in VFO mode (%s)', (face) => {
-    const root = mountFace(face, tuningState({ tuningSource: 'vfo', memoryChannel: null, memoryChannelName: null }));
+    const root = mountFace(face, tuningState({ tuningSource: 'vfo', memoryChannel: null, memoryChannelName: null }), true);
     expect(tags(root)).toHaveLength(0);
     expect(lcdRoot(root).textContent).not.toContain('MEM');
   });
 });
 
-describe('Amber LCD memory tag layout contract (MOR-5759)', () => {
-  // Pins the DECLARED contract only: jsdom lays nothing out, so the real
-  // geometry (no truncation of `MEM 25 · Cape Coral`, the digits unclipped at
-  // narrow widths) was not measured here.
-  it.each(FACES)('gives the tag the whole badges line and never the digits (%s)', (face) => {
-    removeFaceStyle = injectFaceStyle(face);
+describe('Amber LCD memory tag placement (MOR-5853)', () => {
+  // What jsdom can see of the layout: the structure the face's CSS is
+  // written against. The geometry itself (which form fits which width) is
+  // the `MemoryTag` unit's own test; the declared CSS contract — the digits
+  // are never shrunk or wrapped for a badge, the tag box alone gives way —
+  // is stated beside the rules in each face's `<style>`.
+  const A_ROW = '.lcd-vfo-a, .vfo-row:not(.vfo-row-b)';
+
+  it.each(FACES)('the tag is a badge of the main VFO row, beside the mode and band boxes (%s)', (face) => {
     const root = mountFace(face, tuningState(MEMORY));
     const tag = tags(root)[0];
-    const row = tag.closest('.has-memory-tag');
-    const badges = tag.parentElement!;
-    const freq = root.querySelector('.vfo-freq')!;
-    const style = (el: Element) => getComputedStyle(el);
+    const box = tag!.closest('.vfo-mem-box')!;
+    const badges = box.parentElement!;
+    expect(badges.classList.contains('vfo-badges')).toBe(true);
+    expect(badges.closest(A_ROW)).not.toBeNull();
+    // It shares the other badges' box: the digits' box is a sibling of that
+    // box, never the tag's own container.
+    expect(tag!.closest('.vfo-freq')).toBeNull();
+    expect(badges.parentElement!.querySelector('.vfo-freq')).not.toBeNull();
+  });
 
-    // The row that carries the tag may wrap, and so may its badges box.
-    expect(row).not.toBeNull();
-    expect(style(row!).display).toBe('flex');
-    expect(style(row!).flexWrap).toBe('wrap');
-    expect(style(badges).flexWrap).toBe('wrap');
-    expect(style(badges).flexShrink).toBe('1');
-
-    // No fixed ch cap below the label: the badge takes the whole badges line
-    // and is the item that gives way; only a really long name ends in an
-    // ellipsis, at that width.
-    expect(style(tag).maxWidth).toBe('100%');
-    expect(style(tag).minWidth).toBe('0px');
-    expect(style(tag).flexShrink).toBe('1');
-    expect(style(tag).whiteSpace).toBe('nowrap');
-    expect(style(tag).overflow).toBe('hidden');
-    expect(style(tag).textOverflow).toBe('ellipsis');
-
-    // The frequency is never squeezed by the badge.
-    expect(style(freq).flexShrink).toBe('0');
+  it.each(FACES)('a row that carries the tag gets no layout class of its own: nothing wraps (%s)', (face) => {
+    const root = mountFace(face, tuningState(MEMORY), true);
+    // The round-1 `has-memory-tag` wrapping hack is gone.
+    expect(root.querySelector('.has-memory-tag')).toBeNull();
   });
 });
 
