@@ -37,6 +37,7 @@ from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from rigplane.core.reconnect_attempts import ReconnectAttempt
 from rigplane.core.serial_open import SerialOpenOsError
 from rigplane.sdr.types import IqFailureReason
 
@@ -54,6 +55,7 @@ __all__ = [
     "ConnectionSessionPublic",
     "ConnectionPublic",
     "RadioHealthPublic",
+    "ReconnectAttemptPublic",
     "RadioDetailPublic",
     "MonitorMuteSavedAfPublic",
     "MonitorMutePublic",
@@ -382,6 +384,33 @@ class ConnectionPublic(_Strict):
     session: ConnectionSessionPublic | None = None
 
 
+class ReconnectAttemptPublic(_Strict):
+    """One recorded reopen of a serial link (MOR-5664).
+
+    ``open`` is ``"opened"`` or the closed class token of a failed open
+    (``serial_not_found`` and siblings from ``core.serial_open``); it stays
+    a plain string so receivers tolerate classes a newer Core adds.
+    ``osError`` is present only on a failed open that raised an OS error.
+    """
+
+    attempt: int
+    atMs: int
+    device: str | None
+    open: str
+    osError: SerialOpenOsError | None = None
+
+    @classmethod
+    def from_record(cls, record: ReconnectAttempt) -> ReconnectAttemptPublic:
+        """Serialize one typed backend record for the wire."""
+        return cls(
+            attempt=record.attempt,
+            atMs=record.at_epoch_ms,
+            device=record.device,
+            open=record.open_result,
+            **({"osError": record.os_error} if record.os_error is not None else {}),
+        )
+
+
 class RadioHealthPublic(_Strict):
     """Classified server/radio health (``classify_radio_health``)."""
 
@@ -411,6 +440,9 @@ class RadioHealthPublic(_Strict):
     # 0x11), or both read ON while frames stop (``silent``, the MOR-3690
     # menu case). Absent until a hidden verdict carries one.
     scopeHiddenCause: Literal["scope_off", "output_off", "silent"] | None = None
+    # MOR-5664: bounded per-attempt serial reconnect bookkeeping. Absent on
+    # radios without a reconnect log (LAN, no poller yet).
+    reconnectAttempts: list[ReconnectAttemptPublic] | None = None
 
 
 class RadioDetailPublic(_Strict):

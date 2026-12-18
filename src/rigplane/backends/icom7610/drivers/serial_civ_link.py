@@ -11,6 +11,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from ....core.exceptions import CommandError
+from ....core.reconnect_attempts import (
+    ReconnectAttempt,
+    ReconnectAttemptListener,
+    ReconnectAttemptLog,
+)
 from ....core.serial_health import SerialLinkHealth, SerialResponse
 from ....core.serial_open import open_serial_port
 
@@ -194,6 +199,8 @@ class SerialCivLink:
         self._codec = codec or SerialFrameCodec()
         self._open_serial_connection = open_serial_connection
         self._require_optional_deps = require_optional_deps
+        # MOR-5664: what each reopen of this port observed.
+        self._reconnect_attempts = ReconnectAttemptLog()
 
         self._reader: Any | None = None
         self._writer: Any | None = None
@@ -230,6 +237,16 @@ class SerialCivLink:
         """Readiness signal suitable for higher-level radio_ready logic."""
         return self.connected and self.healthy
 
+    def reconnect_attempts(self) -> tuple[ReconnectAttempt, ...]:
+        """Every open after this port's first successful one (MOR-5664)."""
+        return self._reconnect_attempts.attempts
+
+    def on_reconnect_attempt(
+        self, listener: ReconnectAttemptListener
+    ) -> Callable[[], None]:
+        """Told of each record of :meth:`reconnect_attempts` as it is kept."""
+        return self._reconnect_attempts.subscribe(listener)
+
     def set_device(self, device: str) -> None:
         """Rebind this link to a different device node path (MOR-1453).
 
@@ -255,8 +272,9 @@ class SerialCivLink:
 
         self._reset_session_buffers()
         opener = self._resolve_opener()
-        reader, writer = await asyncio.wait_for(
-            opener(), timeout=self._connect_timeout_s
+        reader, writer = await self._reconnect_attempts.open(
+            self._device,
+            asyncio.wait_for(opener(), timeout=self._connect_timeout_s),
         )
         self._reader = reader
         self._writer = writer
