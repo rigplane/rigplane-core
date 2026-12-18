@@ -2,7 +2,9 @@
  * MOR-5728 channel policy probes. Production runtime + resource retirement replay:
  * audio-manager-reauth.isolated.test.ts; paired Python handler replay:
  * tests/test_web_controller.py::test_reauth_controller_and_media_documents.
- * MOR-5837: the same gate also runs BEFORE a reconnect re-sends a stored grant.
+ * MOR-5837: the same gate also runs BEFORE a reconnect re-sends a stored grant, an
+ * unanswered probe is no verdict, and the status read validates a presented key
+ * (paired: tests/test_web_controller.py::test_status_read_refuses_a_stale_key_at_the_same_generation).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import hostWire from '../../../../../tests/fixtures/host-api-v3-wire.json';
@@ -23,6 +25,14 @@ const token = (key: string) => `rigplane-controller-v1.${key}`;
 /** The grant every socket so far put on the wire, in opening order. */
 const carried = () => instances.map((socket) => (socket as ControllerSocket).protocols[0]);
 
+/** What the page gets while the station is away: no answer, or a gateway's error. */
+const OUTAGES = [
+  { flavour: 'nothing answers', answer: 'down' },
+  { flavour: 'a gateway answers 502', answer: 502 },
+  { flavour: 'a gateway answers 503', answer: 503 },
+] as const;
+type Outage = (typeof OUTAGES)[number]['answer'];
+
 describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
   let controllerClient: typeof import('../controller-client')['controllerClient'];
   let WsChannel: typeof import('../ws-client')['WsChannel'];
@@ -30,8 +40,7 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
   let posts: number;
   /** The key the station holds a session for; any other credential is refused. */
   let live: string | null;
-  /** Core is down (a restart in progress): nothing answers the page. */
-  let down: boolean;
+  let outage: Outage | null;
 
   beforeEach(async () => {
     vi.resetModules(); vi.useFakeTimers(); instances.length = 0;
@@ -40,16 +49,17 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
     issued = [KEY1, KEY2, KEY3];
     posts = 0;
     live = null;
-    down = false;
+    outage = null;
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
-      if (down) throw new TypeError('Failed to fetch');
+      if (init?.method === 'POST') posts += 1;
+      if (outage === 'down') throw new TypeError('Failed to fetch');
+      if (outage !== null) return new Response('{}', { status: outage });
       if (_url === '/api/v1/managed-transmit') {
         return new Headers(init?.headers).get('X-RigPlane-Controller') === live
           ? new Response('{}', { status: 200 })
           : new Response(JSON.stringify(hostWire.controllerInvalidRefusal), { status: 403 });
       }
       if (init?.method === 'POST') {
-        posts += 1;
         const key = issued[posts - 1] ?? issued[issued.length - 1];
         live = key;
         return new Response(JSON.stringify(
@@ -124,8 +134,8 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
     expect(refusal).toEqual([]);
   });
 
-  it('403 then 403: the failed retry is reported once (no reason given) and never re-claims again', async () => {
-    const { refusal } = await bringUp();
+  it('403 then 403: the failed retry is reported once (no reason given), re-claims no more and stops retrying', async () => {
+    const { scope, refusal } = await bringUp();
     instances.at(-1)!.simulateClose();
     await vi.advanceTimersByTimeAsync(1250);
     live = null;                                     // the session died after the reconnect's probe
@@ -139,15 +149,28 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
     scopeRetry.simulateClose();                      // the one retry also refused
     await vi.advanceTimersByTimeAsync(0);
     expect(refusal).toEqual([null]);
-    // The ordinary backoff keeps trying, quietly, without another re-claim
-    // and without another message. (Stay under the 6 s heartbeat-absence
-    // watchdog: no mock server answers the heartbeats here.)
-    await vi.advanceTimersByTimeAsync(2100);
-    const again = instances.at(-1)! as ControllerSocket;
-    expect(again).not.toBe(scopeRetry);
-    expect(again.url).toContain('/api/v1/scope');
-    again.simulateClose();
+    // MOR-5837: that report ends the episode. The channel does not send the
+    // refused upgrade again and again behind the message: it stops and stays
+    // stopped — no further socket, no further re-claim, no further message.
+    // (Every window here stays under the 6 s heartbeat-absence watchdog: no
+    // mock server answers the heartbeats.)
+    const sent = carried();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(carried()).toEqual(sent);
+    expect(scope.state).toBe('disconnected');
+    expect(posts).toBe(2);
+    expect(refusal).toEqual([null]);
+    // An explicit connect — the owner rebinding its channel after a resource
+    // restart — still gets its one upgrade. A refusal of that attempt belongs
+    // to the same episode: neither re-claimed nor reported again, then stopped.
+    scope.connect('wss://station.test/api/v1/scope');
     await vi.advanceTimersByTimeAsync(0);
+    const again = instances.at(-1)! as ControllerSocket;
+    expect(again.protocols).toEqual([token(KEY2)]);
+    again.simulateClose();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(carried()).toEqual([...sent, token(KEY2)]);
+    expect(scope.state).toBe('disconnected');
     expect(posts).toBe(2);
     expect(refusal).toEqual([null]);
   });
@@ -181,27 +204,61 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
     expect(refusal).toEqual([]);
   });
 
-  it('MOR-5837: after a station restart the first retry that reaches the new Core re-claims instead of presenting the forgotten key', async () => {
+  it.each(OUTAGES)('MOR-5837: after a station restart, while $flavour the stored grant is neither sent nor dropped', async ({ answer }) => {
     // The page holds KEY1 with its control socket still connecting when Core exits.
     await controllerClient.prepare();
     const control = new WsChannel();
+    const notices: unknown[] = [];
+    control.onMessage((m) => { if (m.type === 'notification') notices.push(m); });
     control.connect('wss://station.test/api/v1/ws');
     await vi.advanceTimersByTimeAsync(0);
-    down = true;
+    outage = answer;
     instances[0].simulateClose();                    // close before open: the grant is kept
     await vi.advanceTimersByTimeAsync(1250);
-    // Nothing answers the probes, and the retry itself never reaches Core.
-    expect(carried()).toEqual([token(KEY1), token(KEY1)]);
-    instances[1].simulateClose();
+    // The probes got no answer, so there is no verdict: the stored key never
+    // reached the wire again, nothing was re-claimed, nothing was reported, and
+    // the page keeps asking.
+    expect(carried()).toEqual([token(KEY1)]);
+    expect(posts).toBe(1);
+    expect(controllerClient.protocols()).toEqual([token(KEY1)]);
+    expect(control.state).toBe('disconnected');
+    expect(notices).toEqual([]);
     // Core is back within the 6 s heartbeat-absence watchdog; it holds no session.
-    down = false;
+    outage = null;
     live = null;
     await vi.advanceTimersByTimeAsync(2500);
+    // The next probe is answered — refused — and exactly one re-claim follows,
+    // with the fresh key.
     expect(posts).toBe(2);
-    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY2)]);
-    expect(instances[2].url).toContain('/api/v1/ws');
-    instances[2].simulateOpen();
+    expect(carried()).toEqual([token(KEY1), token(KEY2)]);
+    expect(instances[1].url).toContain('/api/v1/ws');
+    instances[1].simulateOpen();
     expect(control.state).toBe('connected');
+  });
+
+  it.each(OUTAGES)('MOR-5837: a reconnect probe that gets no answer ($flavour) holds the upgrade and keeps the grant until the station answers', async ({ answer }) => {
+    const { control, scope, refusal } = await bringUp();
+    outage = answer;
+    instances[1].simulateClose();                    // the spectrum channel drops mid-session
+    await vi.advanceTimersByTimeAsync(1250);
+    // No answer, no verdict: nothing was sent with the unprobed key and nothing
+    // was re-claimed.
+    expect(carried()).toEqual([token(KEY1), token(KEY1)]);
+    expect(posts).toBe(1);
+    expect(controllerClient.protocols()).toEqual([token(KEY1)]);
+    expect(scope.state).toBe('disconnected');
+    // The station answers again and confirms the stored key: the SAME grant is used.
+    outage = null;
+    await vi.advanceTimersByTimeAsync(2500);
+    const retried = instances.at(-1)! as ControllerSocket;
+    expect(retried.url).toContain('/api/v1/scope');
+    expect(retried.protocols).toEqual([token(KEY1)]);
+    retried.simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(scope.state).toBe('connected');
+    expect(control.state).toBe('connected');
+    expect(posts).toBe(1);
+    expect(refusal).toEqual([]);
   });
 
   it('the first connect before the key exists stays silent and claims nothing', async () => {
@@ -233,33 +290,62 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
   let controllerClient: typeof import('../controller-client')['controllerClient'];
   let WsChannel: typeof import('../ws-client')['WsChannel'];
   let posts: number;
+  /** Status reads that presented a key: the page's probes. */
+  let probes: number;
   let refuseClaim: string | null;
   /** The key the station issues on the Nth claim. */
   let issued: string[];
   /** False once the station let the session go: its status is no longer `held`. */
   let held: boolean;
+  /** The key the station holds the remote grant for, and at which generation. */
+  let heldKey: string | null;
+  let heldGeneration: number;
+  let outage: Outage | null;
 
   beforeEach(async () => {
     vi.resetModules(); vi.useFakeTimers(); instances.length = 0;
     vi.stubGlobal('WebSocket', ControllerSocket);
     vi.stubGlobal('location', { protocol: 'https:', host: 'station.test' });
     posts = 0;
+    probes = 0;
     refuseClaim = null;
     issued = [KEY1, KEY1];
     held = true;
+    heldKey = null;
+    heldGeneration = 0;
+    outage = null;
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const presented = new Headers(init?.headers).get('X-RigPlane-Controller');
+      if (init?.method === 'POST') posts += 1;
+      if (presented !== null && init?.method !== 'POST') probes += 1;
+      if (outage === 'down') throw new TypeError('Failed to fetch');
+      if (outage !== null) return new Response('{}', { status: outage });
       if (init?.method === 'POST') {
-        posts += 1;
         if (refuseClaim !== null) {
           return new Response(JSON.stringify({ error: refuseClaim }), { status: 409 });
         }
+        const key = issued[posts - 1] ?? KEY1;
+        held = true;
+        heldKey = key;
+        heldGeneration = posts;
         return new Response(JSON.stringify(
-          { controller_key: issued[posts - 1] ?? KEY1, generation: posts, ttl_ms: 6000, heartbeat_ms: 2000 },
+          { controller_key: key, generation: posts, ttl_ms: 6000, heartbeat_ms: 2000 },
         ), { status: 201 });
+      }
+      if (init?.method === 'DELETE') {
+        held = false;
+        heldKey = null;
+        return new Response('{}', { status: 200 });
+      }
+      // MOR-5837: the status read validates a presented key the read-only way.
+      // The generation it reports is no proof of the key (the station's counter
+      // starts over on a restart).
+      if (presented !== null && presented !== heldKey) {
+        return new Response(JSON.stringify(hostWire.controllerInvalidRefusal), { status: 403 });
       }
       return new Response(JSON.stringify({
         ...hostWire[held ? 'controllerStatusRemoteHeld' : 'controllerStatusRemoteIdle'],
-        generation: posts,
+        generation: heldGeneration,
       }), { status: 200 });
     }));
     ({ controllerClient } = await import('../controller-client'));
@@ -269,6 +355,21 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
     await controllerClient.release().catch(() => {});
     vi.useRealTimers(); vi.unstubAllGlobals(); vi.resetModules();
   });
+
+  /**
+   * Advance fake time while answering the primary's heartbeats the way the
+   * station does: without an answer the page drops the grant after 6 s.
+   */
+  async function stationTime(primary: ControllerSocket, generation: number, ms: number) {
+    let answered = 0;
+    for (let waited = 0; waited < ms; waited += 500) {
+      await vi.advanceTimersByTimeAsync(Math.min(500, ms - waited));
+      const beats = primary.sent.filter((raw) => raw.includes('"controller_heartbeat"')).length;
+      for (; answered < beats; answered += 1) {
+        primary.simulateMessage(JSON.stringify({ type: 'controller_heartbeat', generation }));
+      }
+    }
+  }
 
   it('does not re-claim a healthy remote grant on a transient media close, even if replacement would be busy', async () => {
     const control = new WsChannel();
@@ -329,4 +430,77 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
     control.disconnect(); scope.disconnect();
   });
 
+  it('MOR-5837: a stale grant the station re-issued at the same generation never passes the probe — it is re-claimed, never sent', async () => {
+    issued = [KEY1, KEY2];
+    const control = new WsChannel();
+    const scope = new WsChannel(false);
+    const refusal = vi.fn(); scope.onKeyedRefusal(refusal);
+    await controllerClient.prepare();
+    control.connect('wss://station.test/api/v1/ws'); await vi.advanceTimersByTimeAsync(0);
+    (instances.at(-1)! as ControllerSocket).simulateOpen();
+    scope.connect('wss://station.test/api/v1/scope'); await vi.advanceTimersByTimeAsync(0);
+    const first = instances.at(-1)! as ControllerSocket; first.simulateOpen(); first.simulateClose();
+    await vi.advanceTimersByTimeAsync(1250);
+    const retried = instances.at(-1)! as ControllerSocket;
+    retried.simulateOpen();
+    // Core restarted and another device already holds remote control again. The
+    // station's counter started over, so its status shows the generation this
+    // page remembers: only validating the key itself says the grant is gone.
+    heldKey = 'd'.repeat(64); heldGeneration = 1; held = true;
+    refuseClaim = 'controller_busy';
+    const sent = carried();
+    retried.simulateClose();                         // the station dropped the spectrum channel
+    await vi.advanceTimersByTimeAsync(1250);
+    // The probe is answered with the refusal for THIS key: one re-claim attempt,
+    // its own refusal reported — and the stale grant never reached the wire again.
+    expect(carried()).toEqual(sent);
+    expect(posts).toBe(2);
+    expect(refusal).toHaveBeenCalledWith('controller_busy');
+    control.disconnect(); scope.disconnect();
+  });
+
+  it.each(OUTAGES)('MOR-5837: while $flavour the remote grant is kept — no re-claim, no upgrade, no message — and used once the station answers', async ({ answer }) => {
+    const control = new WsChannel();
+    const scope = new WsChannel(false);
+    const refusal = vi.fn(); scope.onKeyedRefusal(refusal);
+    await controllerClient.prepare();
+    control.connect('wss://station.test/api/v1/ws'); await vi.advanceTimersByTimeAsync(0);
+    const primary = instances.at(-1)! as ControllerSocket; primary.simulateOpen();
+    scope.connect('wss://station.test/api/v1/scope'); await vi.advanceTimersByTimeAsync(0);
+    const first = instances.at(-1)! as ControllerSocket; first.simulateOpen(); first.simulateClose();
+    await vi.advanceTimersByTimeAsync(1250);
+    const retried = instances.at(-1)! as ControllerSocket;
+    expect(retried.protocols).toEqual([token(KEY1)]);
+    const epoch = controllerClient.epoch;
+    outage = answer;
+    retried.simulateClose();                         // refused before open while the station cannot answer
+    await vi.advanceTimersByTimeAsync(0);
+    // The probe got no answer. The exclusive grant is neither dropped for a
+    // re-claim nor declared lost, and no message is raised.
+    expect(posts).toBe(1);
+    expect(controllerClient.epoch).toBe(epoch);
+    expect(controllerClient.protocols()).toEqual([token(KEY1)]);
+    expect(refusal).not.toHaveBeenCalled();
+    expect(primary.readyState).toBe(MockWebSocket.OPEN);
+    // It keeps asking on the bounded backoff and sends nothing meanwhile.
+    const asked = probes;
+    await stationTime(primary, 1, 2500);
+    expect(probes).toBeGreaterThan(asked);
+    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY1)]);
+    expect(posts).toBe(1);
+    // The station answers and still holds the grant: the SAME key goes out.
+    outage = null;
+    await stationTime(primary, 1, 5000);
+    const resumed = instances.at(-1)! as ControllerSocket;
+    expect(resumed).not.toBe(retried);
+    expect(resumed.url).toContain('/api/v1/scope');
+    expect(resumed.protocols).toEqual([token(KEY1)]);
+    expect(posts).toBe(1);
+    resumed.simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(scope.state).toBe('connected');
+    expect(control.state).toBe('connected');
+    expect(refusal).not.toHaveBeenCalled();
+    control.disconnect(); scope.disconnect();
+  });
 });

@@ -13,7 +13,7 @@ import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec }
 import { SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
 import { setAudioConnected } from '../stores/connection.svelte';
 import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
-import { ControllerClientError } from '../transport/controller-client';
+import { ControllerClientError, type RecoveryOutcome } from '../transport/controller-client';
 import { authenticatedWsUrl } from '../transport/ws-url';
 import type { ControllerRole } from '../transport/message-transport';
 import type { MessageTransport } from '../transport/message-transport';
@@ -172,7 +172,7 @@ export interface AudioControllerBinding {
   /** The controller session's role — the attach's `role` (an auxiliary
    *  client attaches as auxiliary; an attach without one is refused). */
   role(): ControllerRole;
-  recover?(owner: object, epoch: number, report: (error: ControllerClientError | null) => void): Promise<boolean>;
+  recover?(owner: object, epoch: number, report: (error: ControllerClientError | null) => void): Promise<RecoveryOutcome>;
   attached?(owner: object): void;
 }
 

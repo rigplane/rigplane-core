@@ -38,9 +38,17 @@ export class ControllerClientError extends Error {
 }
 
 type RefusalReporter = (error: ControllerClientError | null) => void;
+/**
+ * What `recover()` settled on: `true` — the stored grant is confirmed or was
+ * re-claimed, send it; `false` — terminal, the refusal was reported or the
+ * owner's episode already ended; `'inconclusive'` — the station gave no
+ * verdict, so the grant is kept unsent and the caller asks again (MOR-5837).
+ */
+export type RecoveryOutcome = boolean | 'inconclusive';
+
 type Recovery = {
   phase: 'pending' | 'retry' | 'reported'; report: RefusalReporter;
-  pending: Promise<boolean>; failure?: ControllerClientError | null;
+  pending: Promise<RecoveryOutcome>; failure?: ControllerClientError | null;
 };
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -129,7 +137,7 @@ export class ControllerClient {
 
   /** The owner survives media-resource retirement; only attachment or an operator reset ends it. */
   recover(owner: object, epoch: number, report: RefusalReporter,
-    invalid = false, signal?: AbortSignal, waitForPrimary = true): Promise<boolean> {
+    invalid = false, signal?: AbortSignal, waitForPrimary = true): Promise<RecoveryOutcome> {
     const previous = this.recoveries.get(owner);
     if (previous) {
       if (previous.phase === 'pending') return previous.pending;
@@ -156,7 +164,16 @@ export class ControllerClient {
             headers: { ...getAuthHeaders(), ...this.headers() }, signal, redirect: 'error',
           }).catch(() => null);
           const error = probe === null ? null : await ControllerClientError.fromResponse(probe);
-          const status = this.remote && probe?.ok
+          // MOR-5837: no reply, or a gateway's error in the station's place, is no
+          // verdict. The grant is neither confirmed nor refuted: it is kept,
+          // nothing is re-claimed, and the caller asks again on its backoff. Only
+          // the station's own refusal of the key, or a status that names another
+          // grant, sends this session to a re-claim.
+          if (probe === null || (!probe.ok && error?.code !== 'controller_invalid')) {
+            if (current()) this.recoveries.delete(owner);
+            return 'inconclusive';
+          }
+          const status = this.remote && probe.ok
             ? decodeControllerStatus(await probe.clone().json().catch(() => null)) : null;
           const unknownSession = this.remote && (status === null || status.mode !== 'remote'
             || status.state !== 'held' || status.generation !== this.#grant?.generation);
@@ -212,7 +229,7 @@ export class ControllerClient {
       for (const callback of [...this.refusals]) { try { callback(failure); } catch { /* isolate subscribers */ } }
     };
     try {
-      if (!await this.recover(owner, epoch, report, true, init?.signal ?? undefined)) {
+      if ((await this.recover(owner, epoch, report, true, init?.signal ?? undefined)) !== true) {
         init?.signal?.throwIfAborted();
         throw this.recoveries.get(owner)?.failure ?? new ControllerClientError('controller_invalid');
       }

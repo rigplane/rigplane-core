@@ -10,7 +10,7 @@ import { isStateAdvance, type StateAdvanceBaseline } from '../stores/live-metada
 import { capabilitiesMatchGeneration, clearCapabilities, setCapabilities } from '../stores/capabilities.svelte';
 import { fetchCapabilities } from './http-client';
 import { authenticatedWsUrl, withoutWsAuthToken, withWsSearchParam } from './ws-url';
-import { controllerClient, ControllerClientError, CONTROLLER_TOAST_CODES } from './controller-client';
+import { controllerClient, ControllerClientError, CONTROLLER_TOAST_CODES, type RecoveryOutcome } from './controller-client';
 import { applyStateDelta, stateDeltaOps } from './state-delta';
 import type { MessageTransport } from './message-transport';
 import { canReconnectChannel, currentBundle } from './transport-bundle';
@@ -306,10 +306,15 @@ export class WsChannel {
     // A fresh explicit connect supersedes any stale "reconnect once visible"
     // debt from a previous, unrelated hidden episode.
     this.reconnectPendingVisibility = false;
-    this._open();
+    this._open(true);
   }
 
-  private _open() {
+  /**
+   * @param own The owner's own `connect()`, as opposed to a retry this channel
+   * scheduled for itself. Both probe a stored grant first; they differ only
+   * when the owner's refusal episode already ended (MOR-5837).
+   */
+  private _open(own = false) {
     const transportState = this.ws?.state;
     if (transportState === 'open' || transportState === 'connecting') return;
     if (!controllerClient.sessionMode) { this._openSocket(); return; }
@@ -324,12 +329,24 @@ export class WsChannel {
         // forgot (Core restart, missed heartbeats) is re-claimed there, and the
         // re-auth cascade re-opens this channel with the fresh key. Sent unprobed, the
         // station refuses the upgrade and the browser reports only an anonymous 1006.
-        const probe = canReconnectChannel() && this.controllerEpoch === epoch
+        const probe: Promise<RecoveryOutcome> = canReconnectChannel() && this.controllerEpoch === epoch
           ? controllerClient.recover(this, epoch, this._keyedRefusalReport(), false, undefined, !this.control)
           : Promise.resolve(true);
-        const ready = this.control ? probe : probe.then(() => controllerClient.waitForPrimary());
-        return ready.then(() => {
-          if (opening === this.opening && !this.intentionalClose && controllerClient.valid(epoch)) this._openSocket();
+        const ready = this.control ? probe : probe.then(async (outcome) => {
+          if (outcome === true) await controllerClient.waitForPrimary();
+          return outcome;
+        });
+        return ready.then((outcome) => {
+          if (opening !== this.opening || this.intentionalClose) return;
+          // MOR-5837: an unanswered probe is no verdict — the stored grant is
+          // neither sent nor replaced, and this channel asks again on the bounded
+          // backoff. `false` is terminal for a retry: the refusal was reported,
+          // or this owner's episode already ended, so no upgrade goes out behind
+          // the message. The owner's own connect still sends what the page holds
+          // now, once; a refusal of that attempt belongs to the ended episode.
+          if (outcome === 'inconclusive') this._scheduleMediaRetry();
+          else if ((outcome === true || own) && controllerClient.valid(epoch)) { this._openSocket(); return; }
+          this.setState('disconnected');
         });
       })
       .catch(() => {
@@ -490,8 +507,13 @@ export class WsChannel {
       this.setState('disconnected', !opened && !this.intentionalClose ? 'pre-open-close' : undefined);
       if (keyedRefusal) {
         void controllerClient.recover(this, epoch, this._keyedRefusalReport(), false, undefined, !this.control)
-          .then(() => {
-            if (!this.intentionalClose) this._scheduleMediaRetry();
+          .then((outcome) => {
+            // MOR-5837: `false` is terminal — the refusal was reported, or this
+            // owner's episode already ended. A retry would send the refused
+            // upgrade again behind the message. `true` (the grant confirmed or
+            // re-claimed) and `'inconclusive'` (no verdict yet) both ask once
+            // more on the backoff.
+            if (outcome !== false && !this.intentionalClose) this._scheduleMediaRetry();
           });
         return;
       }

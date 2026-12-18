@@ -256,13 +256,16 @@ async def test_reauth_controller_and_media_documents(station, monkeypatch, mode,
         },
     )
     assert (writer.status, writer.payload) == (403, wire["controllerInvalidRefusal"])
-    if mode == "local":
-        stale = await request(server, "GET", "/api/v1/managed-transmit", key=key)
-        assert (stale.status, stale.payload) == (403, wire["controllerInvalidRefusal"])
-    else:
-        status = await request(server, "GET", "/api/v1/controller", key=key)
-        assert status.payload["state"] == "idle"
-        assert status.payload["generation"] != document["generation"]
+    # MOR-5837: the read a page probes its stored grant with answers the same
+    # refusal for the forgotten key in both modes. The status read validates a
+    # presented key: the generation it reports is no proof of that key.
+    stale = await request(
+        server,
+        "GET",
+        "/api/v1/controller" if mode == "remote" else "/api/v1/managed-transmit",
+        key=key,
+    )
+    assert (stale.status, stale.payload) == (403, wire["controllerInvalidRefusal"])
     monkeypatch.setattr(
         "rigplane.runtime.controller_authority.secrets.token_hex",
         lambda size: "b" * (size * 2),
@@ -292,6 +295,59 @@ async def test_reauth_controller_and_media_documents(station, monkeypatch, mode,
             key=fresh.payload["controller_key"],
         )
         assert retried.status == 200
+    held = await request(
+        server, "GET", "/api/v1/controller", key=fresh.payload["controller_key"]
+    )
+    assert (held.status, held.payload["generation"]) == (
+        200,
+        fresh.payload["generation"],
+    )
+
+
+@pytest.mark.parametrize("mode", ["local", "remote"])
+async def test_status_read_refuses_a_stale_key_at_the_same_generation(
+    station, monkeypatch, mode
+):
+    """MOR-5837: before a page re-sends a stored grant on an upgrade it probes
+    the key through ``GET /api/v1/controller``. The generation that read reports
+    is no proof of the key: a local session's generation is the station-wide
+    counter, and after a restart the counter starts over, so a different key can
+    carry the number the page remembers. Only validating the presented key
+    refuses the stale one."""
+    wire = json.loads(
+        (Path(__file__).parent / "fixtures/host-api-v3-wire.json").read_text()
+    )
+    server, _ = station
+    if mode == "remote":
+        await server._controller.set_mode("remote")
+    first = await request(server, "POST", "/api/v1/controller", {"kind": "browser"})
+    assert first.status == 201
+    stale, generation = first.payload["controller_key"], first.payload["generation"]
+    held = await request(server, "GET", "/api/v1/controller", key=stale)
+    assert (held.status, held.payload["generation"]) == (200, generation)
+    # The station lets that session go and issues the same generation number to a
+    # different key: a restart starts the counter over. A remote claim advances
+    # the counter, so it is wound back by one; a local session is issued at the
+    # station's current number and needs no winding.
+    if mode == "remote":
+        server._controller.revoke()
+    else:
+        server._controller._end_session(server._controller.credential(stale).tx_owner)
+    await server._controller.settle()
+    if mode == "remote":
+        monkeypatch.setattr(server._controller, "generation", generation - 1)
+    fresh = await request(server, "POST", "/api/v1/controller", {"kind": "browser"})
+    assert (fresh.status, fresh.payload["generation"]) == (201, generation)
+    assert fresh.payload["controller_key"] != stale
+    refused = await request(server, "GET", "/api/v1/controller", key=stale)
+    assert (refused.status, refused.payload) == (403, wire["controllerInvalidRefusal"])
+    assert stale not in refused.buffer.decode()
+    live = await request(
+        server, "GET", "/api/v1/controller", key=fresh.payload["controller_key"]
+    )
+    assert (live.status, live.payload["generation"]) == (200, generation)
+    # A keyless read still reports the mode to a page that holds no key yet.
+    assert (await request(server, "GET", "/api/v1/controller")).status == 200
 
 
 @pytest.mark.parametrize("path", ["/api/v1/audio", "/api/v1/scope"])
