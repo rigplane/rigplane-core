@@ -190,7 +190,7 @@
   "core.scope.more.rbw": "分解能帯域幅", "core.scope.more.rbw.hint": "狭いほど細部が見え、掃引が遅くなる",
   "core.scope.more.speed": "掃引速度", "core.scope.more.speed.hint": "無線機がスコープを更新する速さ",
   "core.scope.more.vbwNarrow": "狭帯域ビデオフィルター", "core.scope.more.vbwNarrow.hint": "波形の揺れを抑え、短いピークを隠す",
-  "core.scope.more.duringTx": "送信中も掃引する", "core.scope.more.duringTx.hint": "オフにすると送信中はスコープが停止",
+  "core.scope.more.duringTx": "送信中も掃引する", "core.scope.more.duringTx.hint": "オフにするとTX中はスコープが停止",
   "core.scope.more.dual": "第2受信機のスコープ",
   "core.scope.more.reason.singleReceiver": "この無線機の受信機は1つです",
   "core.scope.more.dual.hint": "第2受信機のスコープも表示",

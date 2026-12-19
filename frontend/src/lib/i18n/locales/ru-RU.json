@@ -163,7 +163,7 @@
   "core.scope.more.rbw": "Полоса разрешения", "core.scope.more.rbw.hint": "Уже — мельче детали, медленнее развёртка",
   "core.scope.more.speed": "Скорость развёртки", "core.scope.more.speed.hint": "Как быстро радио перерисовывает скоп",
   "core.scope.more.vbwNarrow": "Узкий видеофильтр", "core.scope.more.vbwNarrow.hint": "Спокойнее трасса, короткие пики скрыты",
-  "core.scope.more.duringTx": "Развёртка во время передачи", "core.scope.more.duringTx.hint": "Иначе скоп замирает на передаче",
+  "core.scope.more.duringTx": "Развёртка во время передачи", "core.scope.more.duringTx.hint": "Иначе скоп замирает на TX",
   "core.scope.more.dual": "Скоп второго приёмника",
   "core.scope.more.reason.singleReceiver": "У этого радио один приёмник",
   "core.scope.more.dual.hint": "Показывает скоп второго приёмника",
