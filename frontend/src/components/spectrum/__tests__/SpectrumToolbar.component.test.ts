@@ -136,7 +136,7 @@ import SpectrumToolbar from '../SpectrumToolbar.svelte';
 import HostedToolbarWithScopeSurface from './support/HostedToolbarWithScopeSurface.svelte';
 import { topologyFixtures, withScopeControls } from '../../../semantic/fixtures/topologies';
 import * as stackedTraceStore from '$lib/stores/stacked-trace.svelte';
-import { getLocale, setLocale } from '$lib/i18n';
+import { getLocale, setLocale, t } from '$lib/i18n';
 import bandPlanGoldens from './fixtures/band-plan-responses.json';
 import ruRU from '$lib/i18n/locales/ru-RU.json' with { type: 'json' };
 
@@ -506,10 +506,11 @@ describe('scope-control intents', () => {
   // with the radio REF unread. The offset leaves through the bindable
   // autoFloorRef prop; the panel feeds it to the waterfall renderer only.
   describe('AUTO on: REF steps the client-side waterfall offset', () => {
-    /** The desktop REF cluster: [−, value, +, AUTO] buttons plus the value slot. */
-    function desktopRefCluster(root: HTMLElement) {
+    /** The desktop REF or waterfall offset cluster, including the AUTO key. */
+    function desktopRefCluster(root: HTMLElement, autoFloor: boolean) {
+      const label = autoFloor ? t('core.scope.more.waterfallOffset') : 'REF';
       const group = Array.from(root.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
-        .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'REF')!;
+        .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === label)!;
       return {
         minus: group.querySelectorAll<HTMLButtonElement>('button')[0]!,
         plus: group.querySelectorAll<HTMLButtonElement>('button')[1]!,
@@ -521,7 +522,7 @@ describe('scope-control intents', () => {
     it('steps minus/plus/reset on the bindable offset and never dispatches onRefChange', () => {
       authorityHarness.current = authority({ scopeControls: scopeFacts({ refDb: field(5) }) });
       const target = mountToolbar({ autoFloor: true, autoFloorRef: 0 });
-      const cluster = desktopRefCluster(target);
+      const cluster = desktopRefCluster(target, true);
       // The slot shows the OFFSET (0), not the radio readback (+5).
       expect(cluster.value.textContent).toBe('0');
       cluster.plus.click();
@@ -548,7 +549,7 @@ describe('scope-control intents', () => {
     it('clamps the offset to the ±30 dB display range BRT uses', () => {
       authorityHarness.current = authority({ scopeControls: scopeFacts({ refDb: field(5) }) });
       const target = mountToolbar({ autoFloor: true, autoFloorRef: 25 });
-      const cluster = desktopRefCluster(target);
+      const cluster = desktopRefCluster(target, true);
       cluster.plus.click();
       flushSync();
       expect(cluster.value.textContent).toBe('+30');
@@ -563,7 +564,7 @@ describe('scope-control intents', () => {
         scopeControls: scopeFacts({ refDb: field(0, { known: false }), refRange: null }),
       });
       const target = mountToolbar({ autoFloor: true, autoFloorRef: 0 });
-      const cluster = desktopRefCluster(target);
+      const cluster = desktopRefCluster(target, true);
       expect(cluster.minus.disabled).toBe(false);
       expect(cluster.plus.disabled).toBe(false);
       expect(cluster.value.textContent).toBe('0');
@@ -576,9 +577,9 @@ describe('scope-control intents', () => {
     it('turning AUTO off returns REF to the radio readback and the radio intent', () => {
       authorityHarness.current = authority({ scopeControls: scopeFacts({ refDb: field(5) }) });
       const target = mountToolbar({ autoFloor: true, autoFloorRef: 10 });
-      const cluster = desktopRefCluster(target);
-      cluster.auto.click();
+      desktopRefCluster(target, true).auto.click();
       flushSync();
+      const cluster = desktopRefCluster(target, false);
       expect(cluster.auto.getAttribute('aria-pressed')).toBe('false');
       expect(cluster.value.textContent).toBe('+5');
       cluster.plus.click();

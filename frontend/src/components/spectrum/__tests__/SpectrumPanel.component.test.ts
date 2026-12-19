@@ -7214,9 +7214,9 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         emitFrame({ sequence: 1 });
         await flushWaterfallPaint();
         const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
-        // The desktop REF cluster of the panel's own toolbar: [−, value, +].
+        // The desktop waterfall offset cluster of the panel's own toolbar.
         const refGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
-          .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'REF')!;
+          .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === enUS['core.scope.more.waterfallOffset'])!;
         const refButtons = Array.from(refGroup.querySelectorAll<HTMLButtonElement>('button'));
         // No radio REF intent was dispatched while stepping the offset
         // (SpectrumToolbar.component.test.ts pins the dispatch side).
@@ -7239,6 +7239,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         // offset stops applying.
         auto.click();
         flushSync();
+        expect(refGroup.querySelector('.toolbar-label')?.textContent?.trim()).toBe('REF');
         emitFrame({ sequence: 4 });
         await flushWaterfallPaint();
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: -5 });

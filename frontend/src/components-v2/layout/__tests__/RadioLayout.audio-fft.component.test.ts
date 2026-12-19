@@ -6,6 +6,7 @@ import { audioScopeDisplayWindow, audioScopeProjection } from '$lib/runtime/adap
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { get } from 'svelte/store';
+import { t } from '$lib/i18n';
 import { ScopeController } from '$lib/runtime/scope-controller.svelte';
 import { PresentationResourceHost } from '$lib/runtime/resource-host';
 import { setCapabilities, clearCapabilities, getCapabilities } from '$lib/stores/capabilities.svelte';
@@ -243,7 +244,8 @@ it.each([false, true])('desktop waterfall adapts and REF uses the available cont
     target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')!.click();
     flushSync();
     expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
-    ref.querySelector<HTMLButtonElement>('[aria-label="Increase scope reference"]')!.click();
+    const increaseOffset = t('core.scope.more.increase', { control: t('core.scope.more.waterfallOffset') });
+    ref.querySelector<HTMLButtonElement>(`[aria-label="${increaseOffset}"]`)!.click();
     draw();
     expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe('+5');
   }

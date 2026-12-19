@@ -554,16 +554,19 @@
             </ScopeMorePanel>
           {/if}
           {#snippet radioHeld()}
+            {@const subUnavailable = view.topologyId.startsWith('1/') || view.disabledReasons.some(
+              (reason) => reason.field === 'receiver.SUB' && reason.code === 'capability-unavailable')}
             <div data-testid="scope-more-radio-held">
               {#if !moreAsSheet}
                 {@const hold = toggleInstrument('hold')}
+                {@const holdValue = sc.hold.availability.structural ? hold.confirmed : false}
                 {@const holdReason = moreReason(sc.hold)}
                 <div class="scope-more-overflow" data-testid="scope-more-overflow">
                   {@render moreChoice('receiver', [0, 1], 'scope-overflow-receiver', 'receiver')}
                   <div class="scope-more-row" data-overflow="hold" data-testid="scope-overflow-hold">
                     {@render moreCopy('hold', holdReason)}
-                    <ScopeFlatKey label={toggleLabel(hold.confirmed)} title={holdReason ?? moreText('hold.hint')}
-                      ariaLabel={moreText('hold')} testid="scope-overflow-hold-key" lit={hold.confirmed ?? null}
+                    <ScopeFlatKey label={toggleLabel(holdValue)} title={holdReason ?? moreText('hold.hint')}
+                      ariaLabel={moreText('hold')} testid="scope-overflow-hold-key" lit={holdValue ?? null}
                       disabled={!hold.available} onclick={() => hold.invoke()} />
                   </div>
                   {#if !refOffset}
@@ -582,8 +585,10 @@
                 speedInstrument(-1), speedInstrument(1), moreReason(sc.speed))}
               {#each MORE_TOGGLES as field (field)}
                 {@const toggle = toggleInstrument(field)}
-                {@const reason = field === 'dual' && !sc.dual.availability.structural && view.topologyId.startsWith('1/')
-                  ? moreText('reason.singleReceiver') : moreReason(sc?.[field])}
+                {@const supported = sc[field].availability.structural}
+                {@const displayValue = supported ? toggle.confirmed : false}
+                {@const reason = field === 'dual' && !supported && subUnavailable
+                  ? moreText('reason.singleReceiver') : moreReason(sc[field])}
                 {@const title = reason ?? moreText(`${field}.hint`)}
                 <div class="scope-more-row" class:scope-sheet-row={moreAsSheet} data-testid={`scope-${field}-row`}>
                   {@render moreCopy(field, reason)}
@@ -591,17 +596,17 @@
                     <div class="scope-sheet-options" role="radiogroup" aria-label={moreText(field)}>
                       {#each [false, true] as next (next)}
                         {@const side = next ? 'on' : 'off'}
-                        <HardwareButton active={toggle.confirmed === next} {title} disabled={!toggle.available}
+                        <HardwareButton active={displayValue === next} {title} disabled={!toggle.available}
                           indicator="edge-left" color="cyan" role="radio"
-                          ariaChecked={toggle.confirmed === undefined ? undefined : toggle.confirmed === next}
+                          ariaChecked={displayValue === undefined ? undefined : displayValue === next}
                           data={{ testid: `scope-${field}-${side}` }}
                           onclick={() => { if (toggle.confirmed !== next) toggle.invoke(); }}
                         >{t(next ? 'core.spectrum.toggleOn' : 'core.spectrum.toggleOff')}</HardwareButton>
                       {/each}
                     </div>
                   {:else}
-                    <ScopeFlatKey label={toggleLabel(toggle.confirmed)}
-                      ariaLabel={moreText(field)} testid={`scope-${field}`} lit={toggle.confirmed ?? null}
+                    <ScopeFlatKey label={toggleLabel(displayValue)}
+                      ariaLabel={moreText(field)} testid={`scope-${field}`} lit={displayValue ?? null}
                       {title} disabled={!toggle.available} onclick={() => toggle.invoke()} />
                   {/if}
                 </div>

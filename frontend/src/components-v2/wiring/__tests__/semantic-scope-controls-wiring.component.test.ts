@@ -767,7 +767,10 @@ describe('SDR hosted semantic scope controls (MOR-2358)', () => {
     // (a More-hosted leaf that IS supported proves the panel rendered).
     openMore();
     expect(el('scope-rbw')).not.toBeNull();
-    expect((el('scope-dual') as HTMLButtonElement).disabled).toBe(true);
+    const dual = el('scope-dual') as HTMLButtonElement;
+    expect(dual.disabled).toBe(true);
+    expect(dual.textContent).toBe('Off');
+    expect(dual.getAttribute('aria-pressed')).toBe('false');
     expect(el('scope-dual-row')!.textContent).toContain('This radio has one receiver');
   });
 

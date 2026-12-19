@@ -522,6 +522,19 @@ describe('the More panel ([MORE ▾])', () => {
     r.dispose();
   });
 
+  it('shows unsupported More toggles as disabled Off', () => {
+    const r = render(withSc({ hold: unread(OFF), duringTx: unread(OFF) }));
+    r.openMore();
+    for (const id of ['scope-overflow-hold-key', 'scope-duringTx']) {
+      const key = r.el(id) as HTMLButtonElement;
+      expect(key.disabled).toBe(true);
+      expect(key.textContent).toBe('Off');
+      expect(key.getAttribute('aria-pressed')).toBe('false');
+      expect(key.title).toBe('Not supported by this radio');
+    }
+    r.dispose();
+  });
+
   const rbwStatus = {
     storePath: 'scope_controls.global.display.rbw', observed: false, freshness: 'unknown',
   } as const;
@@ -1329,6 +1342,9 @@ describe('phone More sheet (MOR-2987)', () => {
     const sheet = r.el('scope-more-sheet')!;
     expect(sheet.querySelector('[data-testid="scope-rbw"]')!.textContent).toContain('Not supported by this radio');
     expect(sheet.querySelector('[data-testid="scope-dual-row"]')!.textContent).toContain('This radio has one receiver');
+    const dualOff = r.el('scope-dual-off') as HTMLButtonElement;
+    expect(dualOff.disabled).toBe(true);
+    expect(dualOff.getAttribute('aria-checked')).toBe('true');
     expect(sheet.querySelector('[data-testid="scope-mode"]')).not.toBeNull();
     r.dispose();
   });
