@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { HardwareButton } from '$lib/Button';
+  import { t } from '$lib/i18n';
   import { getCapabilities } from '$lib/stores/capabilities.svelte';
   import { flattenBands, findActiveBand } from './band-utils';
   import { getShortcutHint } from '../layout/shortcut-hints';
@@ -9,25 +10,9 @@
   import { deriveBandSelectorProps, getBandHandlers, getPresetHandlers } from '$lib/runtime/adapters/panel-adapters';
 
   /**
-   * MOR-1367 (v3-rework S8) — the HAM/broadcast split, ruled by
-   * `docs/plans/2026-08-06-settings-modal-boundary.md` §4a (row 6 vs row 10).
-   *
-   * This component is TWO independently-ruled things under one roof. The HAM
-   * tab and its grid iterate `flattenBands(caps.freqRanges)` — the same source
-   * `deriveBand` uses for `BandSurface`'s `band-choices` — so they are a plain
-   * duplicate that retires under `band` zone ownership. The LW/MW and SWL tabs
-   * iterate the sixteen curated `broadcast-presets.ts` entries (6 LW/MW + 10
-   * SW; the S10 doc's "17" counted the interface's own `name:` field), which the
-   * vocabulary excludes BY NAME (`semantic/radio-view-model.ts:494-496`: "UI convenience,
-   * not radio facts, … deliberately absent") and which this component is the
-   * only production consumer of. Suppressing the whole component would delete
-   * that affordance with no remaining host.
-   *
-   * Hence props, not a mount gate: hosts keep mounting the component
-   * unconditionally. Standard supplies `semanticHamBands`, which restores the
-   * HAM tab through the retained semantic instrument authority; settings keeps
-   * only the two broadcast tabs. `hamBands` remains true by default, so every
-   * older caller (LCD, mobile, tests) renders the pre-split three-tab component.
+   * The Broadcast tab groups curated presets into LW/MW and SW.
+   * The optional HAM tab uses radio capability bands or the semantic HAM
+   * controls supplied by the host.
    */
   let {
     hamBands = true, semanticHamBands,
@@ -43,17 +28,11 @@
   let currentFreq = $derived(bp.currentFreq);
   const onBandSelect = bandH.onBandSelect;
   const onPresetSelect = presetH.onPresetSelect;
-  const onFreqPreset = presetH.onFreqPreset;
 
-  let bandMode = $state<'ham' | 'broadcast' | 'lwmw'>('ham');
+  let bandMode = $state<'ham' | 'broadcast'>('ham');
   let hasHamBands = $derived(hamBands || semanticHamBands !== undefined);
 
-  // S10 §4a explicitly gates the DEFAULT too, not just the tab: with the HAM
-  // tab gone there would be no control able to leave a `'ham'` selection, so
-  // the component would open on an empty grid and stay there. Derived rather
-  // than baked into `$state`'s initialiser so the fallback also holds if a host
-  // flips the prop after mount.
-  let shownMode = $derived(!hasHamBands && bandMode === 'ham' ? 'lwmw' : bandMode);
+  let shownMode = $derived(hasHamBands ? bandMode : 'broadcast');
 
   let bands = $derived(flattenBands(getCapabilities()?.freqRanges ?? []));
   let activeBand = $derived(findActiveBand(currentFreq, getCapabilities()?.freqRanges ?? []));
@@ -82,14 +61,9 @@
   {/if}
   <button
     class="band-tab"
-    class:active={shownMode === 'lwmw'}
-    onclick={(e: MouseEvent) => { bandMode = 'lwmw'; (e.currentTarget as HTMLElement)?.blur(); }}
-  >LW/MW</button>
-  <button
-    class="band-tab"
     class:active={shownMode === 'broadcast'}
     onclick={(e: MouseEvent) => { bandMode = 'broadcast'; (e.currentTarget as HTMLElement)?.blur(); }}
-  >SWL</button>
+  >{t('core.band.tab.broadcast')}</button>
 </div>
 
 {#if shownMode === 'ham'}
@@ -112,34 +86,27 @@
       {/each}
     {/if}
   </div>
-{:else if shownMode === 'lwmw'}
-  <div class="grid">
-    {#each BROADCAST_LW_MW_BANDS as preset (preset.name)}
-      {@const isActive = activeBroadcast === preset.name}
-      <HardwareButton
-        active={isActive}
-        indicator="edge-left"
-        color="amber"
-        onclick={() => onPresetSelect?.(preset.freq, preset.mode)}
-      >
-        {preset.name}
-      </HardwareButton>
-    {/each}
-  </div>
 {:else}
-  <div class="grid">
-    {#each BROADCAST_SW_BANDS as preset (preset.name)}
-      {@const isActive = activeBroadcast === preset.name}
-      <HardwareButton
-        active={isActive}
-        indicator="edge-left"
-        color="amber"
-        onclick={() => onPresetSelect?.(preset.freq, preset.mode)}
-      >
-        {preset.name}
-      </HardwareButton>
-    {/each}
-  </div>
+  {#each [
+    { heading: t('core.band.broadcast.lwmw'), presets: BROADCAST_LW_MW_BANDS },
+    { heading: t('core.band.broadcast.sw'), presets: BROADCAST_SW_BANDS },
+  ] as { heading, presets } (presets)}
+    <div class="broadcast-group">
+      <h3>{heading}</h3>
+      <div class="grid">
+        {#each presets as preset (preset.name)}
+          <HardwareButton
+            active={activeBroadcast === preset.name}
+            indicator="edge-left"
+            color="amber"
+            onclick={() => onPresetSelect?.(preset.freq, preset.mode)}
+          >
+            {preset.name}
+          </HardwareButton>
+        {/each}
+      </div>
+    </div>
+  {/each}
 {/if}
 
 <style>
@@ -175,6 +142,14 @@
     color: var(--v2-accent-cyan);
     border-color: var(--v2-accent-cyan);
     background: var(--v2-bg-input);
+  }
+
+  .broadcast-group h3 {
+    margin: 0;
+    padding: 6px 7px 0;
+    color: var(--v2-text-secondary);
+    font-size: 10px;
+    line-height: 1.2;
   }
 
   .grid {

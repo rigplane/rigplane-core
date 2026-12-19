@@ -62,7 +62,6 @@
   import CollapsiblePanel from '../controls/CollapsiblePanel.svelte';
   import TxMicProcessingControl from '../controls/TxMicProcessingControl.svelte';
   import TxInputDeviceControl from '../controls/TxInputDeviceControl.svelte';
-  import BandSelector from '../controls/BandSelector.svelte';
   import LanguageSelector from '../controls/LanguageSelector.svelte';
   import { readHostDeclaration } from '$lib/local-extensions/host-ui';
   const hostDeclaration = readHostDeclaration();
@@ -407,9 +406,8 @@
   // MOR-1409 A13b: `rfFrontEnd`/`agc`/`ritXit`/`band`/`dsp`/`cw` (and their
   // matching `make*Handlers()` constructions) are removed here rather than
   // re-pointed at the canonical modules — live inspection found none of
-  // them referenced anywhere in this file's template. `RfFrontEnd`,
-  // `AgcPanel`, `DspPanel`, `RitXitPanel`, `CwPanel`, and `BandSelector`
-  // (below) now self-source their state through the semantic surfaces;
+  // them referenced anywhere in this file's template. The controls now
+  // source their state through their own adapters;
   // these were dead prop/handler constructions left over from before that
   // migration.
 
@@ -958,17 +956,8 @@
           <WorkspaceImportExport />
         </CollapsiblePanel>
 
-        <CollapsiblePanel title="VFO / BAND" panelId="desktop-vfo-ops">
-          <!-- S10 §4, the NAMED EXCEPTION to this slice's inertness: unlike
-               every other predicate on this channel, `semanticDeck` is
-               ALREADY true on desktop-v2 (MOR-1313 declared `receiver-deck`),
-               so this row disappears the day S6-pre merges. Deliberate: the
-               semantic `VfoSurface` has owned equivalent — and translated —
-               split/swap/equalize controls since MOR-1321, and only the
-               modal's third copy was never gated. Gated on `semanticDeck`,
-               NOT on `semanticRxTx`: this is VFO-ops routing, not a
-               key/unkey affordance, so it is not an R9 site (S10 §6). -->
-          {#if !semanticDeck}
+        {#if !semanticDeck}
+          <CollapsiblePanel title="VFO / BAND" panelId="desktop-vfo-ops">
             <div class="settings-vfo-ops-row">
               <HardwareButton
                 active={vfoOps.splitActive}
@@ -996,18 +985,8 @@
                 A=B
               </HardwareButton>
             </div>
-          {/if}
-          <!-- MOR-1367 (S8) wires the BAND half, S10 §4a/§7: only the HAM tab
-               is duplicated by `BandSurface`, while the LW/MW + SWL tabs and
-               their 16 broadcast presets are deliberately not facts and have no
-               other production host. So the split is a PROP, never a mount
-               gate. This panel is the ONE section that must never be wrapped as
-               a whole: row 10 (the LW/MW + SWL tabs) is permanent, so the panel
-               can never be empty and an outer `{#if}` here would orphan the
-               presets — the exact operator-affordance loss §4a exists to
-               prevent. -->
-          <BandSelector hamBands={!declared.has('band')} />
-        </CollapsiblePanel>
+          </CollapsiblePanel>
+        {/if}
 
         {#if !declared.has('dsp')}
           <CollapsiblePanel title="DSP" panelId="desktop-dsp">

@@ -23,9 +23,11 @@ import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/suppor
 const txHarness = new ManagedAppTxHarness();
 import { createRawSnippet, flushSync, mount, tick, unmount, type Snippet } from 'svelte';
 import { readFileSync } from 'fs';
+import { t as translate } from '$lib/i18n';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
 import type { SkinId } from '../../../skins/registry';
+import { BROADCAST_LW_MW_BANDS, BROADCAST_SW_BANDS } from '../../controls/broadcast-presets';
 
 const h = vi.hoisted(() => {
   const box = { state: null as unknown, caps: null as unknown };
@@ -766,21 +768,14 @@ describe("the SDR face's five control families are zone-owned (MOR-2231, batch 2
     expect(renderAll('sdr-test').querySelector(selector), host).toBeNull();
   });
 
-  // THE BAND ASYMMETRY (S10 §4a) — the one family that is NOT unmounted, which
-  // is why it is not a `RETIRED` row. Both `BandSelector` mounts survive and
-  // keep the broadcast presets they alone host; only the HAM half goes.
-  it('drops the HAM half of both BandSelector mounts and keeps the BAND panel', () => {
+  it('keeps Broadcast in the SDR sidebar alongside the semantic HAM surface', () => {
     const t = renderAll('sdr-test');
-    for (const [host, root] of [
-      ['left sidebar', t.querySelector('.left-sidebar [data-panel-id="band"]')],
-      ['settings modal', t.querySelector('[data-panel-id="desktop-vfo-ops"]')],
-    ] as const) {
-      expect(root, `${host} still hosts BandSelector`).not.toBeNull();
-      expect(texts(root, '.band-tab'), `${host} tabs`).toEqual(['LW/MW', 'SWL']);
-    }
-    // Zero HAM tabs anywhere, and the semantic replacement is on screen.
-    expect([...t.querySelectorAll('.band-tab')].filter((b) => b.textContent?.trim() === 'HAM').length)
-      .toBe(0);
+    const sidebar = t.querySelector('.left-sidebar [data-panel-id="band"]');
+    const settings = t.querySelector('.settings-modal');
+    expect(settings).not.toBeNull();
+    expect(texts(sidebar, '.band-tab')).toEqual([translate('core.band.tab.broadcast')]);
+    expect(t.querySelectorAll('.band-tabs')).toHaveLength(1);
+    expect(settings!.querySelector('.band-tabs')).toBeNull();
     expect(t.querySelectorAll('[data-testid="band-choices"]').length).toBe(1);
   });
 });
@@ -1195,11 +1190,11 @@ describe("the SDR face's centre-top pair is zone-owned (MOR-2231, batch 4)", () 
 
   // THE ASYMMETRY, given a row that can fail — and given an explicit statement
   // of how far it can see, because the reach is much smaller than "everywhere
-  // `declared` goes". Under this fixture `hosts()` finds exactly the seven
+  // `declared` goes". Under this fixture `hosts()` finds exactly the six
   // entries below: batches 2 and 3 already retired most sidebar panels, and
   // the rest of each sidebar's DEFAULT order never mounts here. So the first
   // assertion pins the reachable set itself. A `declared.has('scopeControls')`
-  // mount gate placed on one of these seven reddens the delta; one placed
+  // mount gate placed on one of these six reddens the delta; one placed
   // anywhere else — the status bar's other indicators, `.bottom-dock`, the
   // legacy VFO header, or a sidebar panel this fixture never renders — is
   // INVISIBLE to this row. Both directions are measured, not argued.
@@ -1208,7 +1203,6 @@ describe("the SDR face's centre-top pair is zone-owned (MOR-2231, batch 4)", () 
     '.right-sidebar memory',
     '.settings-modal desktop-language',
     '.settings-modal desktop-tx-audio',
-    '.settings-modal desktop-vfo-ops',
     '.settings-modal desktop-workspace',
     'content-center spectrum-panel',
     'status-bar scope-indicator',
@@ -1755,20 +1749,6 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
     ['cwKeyer', 'settings modal CW', '[data-panel-id="desktop-cw"]'],
   ] as const;
 
-  /**
-   * The BAND twin is never MOUNT-gated, on any manifest, ever (S10 rows 6/10,
-   * §4a): `BandSelector` hosts the LW/MW + SWL broadcast tabs that are
-   * deliberately not facts and have no other production host, so unmounting the
-   * component would orphan them. MOR-1367 (S8) retires the HAM half by PROP
-   * instead — the hosts below keep rendering the component either way, which is
-   * exactly what these two rows say. See the split pins in the zone-ownership
-   * describe for the HAM-vs-broadcast half of the statement.
-   */
-  const BAND_TWINS = [
-    ['left sidebar BAND', '.left-sidebar [data-panel-id="band"]'],
-    ['settings modal BAND', '[data-panel-id="desktop-vfo-ops"] .band-tabs'],
-  ] as const;
-
   /** Opens the settings modal too — the third host, and the only one that is
    *  not on screen by default. */
   function renderAll(skinId: SkinId): HTMLElement {
@@ -1830,7 +1810,7 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
       .sort();
     expect(ids).toEqual([
       'band',
-      'desktop-language', 'desktop-tx-audio', 'desktop-vfo-ops', 'desktop-workspace',
+      'desktop-language', 'desktop-tx-audio', 'desktop-workspace',
     ]);
   });
 
@@ -1853,15 +1833,11 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
   // `memory` graduated the same way with MOR-2425 (Memory lane, phase B2):
   // its zone is real on `desktop-v2` now, so it too dropped out of this map.
   const SURVIVING_PANEL_REASONS: Record<string, string> = {
-    band: 'S10 row 10 (PERMANENT for the broadcast half): BandSelector hosts the LW/MW + SWL '
-      + 'tabs and 16 presets that are deliberately not facts and have no other production host. '
-      + 'S8 retires only the HAM half, by a `hamBands` prop, never by unmounting the section.',
+    band: 'MOR-5791 — The BANDS sidebar panel hosts the Broadcast tab and its 16 presets.',
     'desktop-language': 'S10 row 8 — PERMANENT. Locale is an app preference, not a radio fact.',
     'desktop-tx-audio': 'MOR-4596 — PERMANENT. The TX microphone processing switch is a per-browser '
       + 'app preference, not a radio fact, so it has no surface twin. It is mounted in the Settings '
       + 'modal only while TxPanel (its other home) is suppressed by the semantic deck.',
-    'desktop-vfo-ops': 'S10 row 7 (split row) is already gated on `semanticDeck`; the section '
-      + 'itself is PERMANENT because of the band tabs above (row 10).',
     'desktop-workspace': 'S10 row 9 — PERMANENT. Workspace preferences are not a radio fact.',
     // Not in the inventory above under the default fixture, but reachable and
     // decided, so recorded here rather than discovered later:
@@ -1921,18 +1897,9 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
     },
   );
 
-  // MOR-1367 (S8) flipped this from the S6-pre deferral pin ("declaring `band`
-  // suppresses nothing yet") to its split-aware successor. The band zone IS
-  // declared on `desktop-v2` now, and the statement that survives is the one
-  // that matters permanently: declaring it never UNMOUNTS either band host.
-  // Which half of the component goes is asserted in the zone-ownership
-  // describe below; here we only pin that neither host disappears, so a future
-  // slice that "simplifies" the prop into an `{#if}` dies on this row.
-  it('the band zone never unmounts a band host — the split is a prop, not a mount gate', () => {
+  it('keeps the sidebar BandSelector when the band zone is declared', () => {
     const t = renderAll('desktop-v2');
-    for (const [host, selector] of BAND_TWINS) {
-      expect(t.querySelector(selector), `${host} must survive`).not.toBeNull();
-    }
+    expect(t.querySelector('.left-sidebar [data-panel-id="band"] .band-tabs')).not.toBeNull();
     for (const [, host, selector] of TWINS) {
       expect(t.querySelector(selector), `${host} must survive`).not.toBeNull();
     }
@@ -2105,13 +2072,16 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
    */
   it('NAMED EXCEPTION: retires the settings-modal SPLIT/A↔B/A=B row where the semantic deck owns it', () => {
     const desktop = renderAll('desktop-v2');
-    expect(desktop.querySelector('.settings-vfo-ops-row')).toBeNull();
-    expect(renderAll(RX_TX_ONLY).querySelector('.settings-vfo-ops-row')).not.toBeNull();
-    expect(renderAll('no-such-layout' as SkinId).querySelector('.settings-vfo-ops-row')).not.toBeNull();
+    const selector = '[data-panel-id="desktop-vfo-ops"]';
+    expect(desktop.querySelector(selector)).toBeNull();
+    for (const skinId of [RX_TX_ONLY, 'no-such-layout' as SkinId]) {
+      const panel = renderAll(skinId).querySelector(selector);
+      expect([...panel!.querySelectorAll('.settings-vfo-ops-row button')]
+        .map((button) => button.textContent?.trim())).toEqual(['SPLIT', 'A↔B', 'A=B']);
+      expect(panel!.querySelector('.band-tabs')).toBeNull();
+    }
     // ...and the semantic replacement really is on screen where the row went.
     expect(desktop.querySelector('.receiver-deck [data-vfo-split]')).not.toBeNull();
-    // The BAND half of the same modal section is untouched by this exception.
-    expect(desktop.querySelector('[data-panel-id="desktop-vfo-ops"] .band-tabs')).not.toBeNull();
     expect(mounted).toHaveLength(3);
   });
 });
@@ -2314,8 +2284,6 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
       { name: '20m', start: 14_000_000, end: 14_350_000, default: 14_225_000, bsrCode: 5 },
     ],
   }];
-  const LW_MW_PRESETS = ['LW', 'MW', '120m', '90m', '75m', '60m'];
-  const SW_PRESETS = ['49m', '41m', '31m', '25m', '22m', '19m', '16m', '15m', '13m', '11m'];
 
   function renderAll(skinId: SkinId): HTMLElement {
     const target = render(skinId);
@@ -2473,12 +2441,9 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
   it('keeps HAM choices in BANDS and leaves typed entry to the VFO overlay', () => {
     const t = renderAll('desktop-v2');
     const upper = t.querySelector('.left-sidebar [data-panel-id="band"]');
-    const settings = t.querySelector('[data-panel-id="desktop-vfo-ops"]');
-    expect(texts(upper, '.band-tab')).toEqual(['HAM', 'LW/MW', 'SWL']);
+    expect(texts(upper, '.band-tab')).toEqual(['HAM', translate('core.band.tab.broadcast')]);
     expect(texts(upper, '.grid button')).toEqual(['40m', '20m']);
     expect(upper?.querySelector('[data-testid="band-choices-compact"]')).not.toBeNull();
-    expect(texts(settings, '.band-tab')).toEqual(['LW/MW', 'SWL']);
-    expect(texts(settings, '.grid button')).toEqual(LW_MW_PRESETS);
     expect(upper?.querySelector('[data-testid="band-entry"]')).toBeNull();
     expect(t.querySelector('[data-testid="band-surface"]')).toBeNull();
     expect(t.querySelector('[data-panel-id="semantic-band"]')).toBeNull();
@@ -2494,7 +2459,7 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
     const t = renderAll('desktop-v2');
 
     const upper = t.querySelector('.left-sidebar [data-panel-id="band"]');
-    expect(texts(upper, '.band-tab')).toEqual(['HAM', 'LW/MW', 'SWL']);
+    expect(texts(upper, '.band-tab')).toEqual(['HAM', translate('core.band.tab.broadcast')]);
     expect(upper?.querySelector('[data-testid="band-choices-compact"]')).not.toBeNull();
     expect(upper?.querySelector('[data-testid="band-entry"]')).toBeNull();
     expect(t.querySelectorAll('[data-testid="band-entry"]')).toHaveLength(0);
@@ -2509,30 +2474,24 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
     expect(stale.querySelector('.left-sidebar [data-panel-id="band"]')).not.toBeNull();
   });
 
-  // PRESET SURVIVAL. Both broadcast tabs remain reachable and every preset is
-  // still there. Note the count: `broadcast-presets.ts` ships SIXTEEN presets
-  // (6 LW/MW + 10 SW), not the seventeen the S10 doc states — the doc counted
-  // the `BroadcastPreset` interface's own `name:` field. Pinned as the measured
-  // number, with the discrepancy recorded rather than propagated.
-  it('keeps all 16 broadcast presets reachable after the split', () => {
+  it('hosts all 16 broadcast presets in one sidebar tab and keeps Settings clear', () => {
     const t = renderAll('desktop-v2');
     const panel = t.querySelector('.left-sidebar [data-panel-id="band"]')!;
-    (panel.querySelectorAll('.band-tab')[1] as HTMLElement).click();
+    const settings = t.querySelector('.settings-modal');
+    expect(settings).not.toBeNull();
+    expect(settings!.querySelector('.band-tabs')).toBeNull();
+    expect(t.querySelectorAll('.band-tabs')).toHaveLength(1);
+    panel.querySelectorAll<HTMLButtonElement>('.band-tab')[1]!.click();
     flushSync();
-    expect(texts(panel, '.grid button')).toEqual(LW_MW_PRESETS);
-    (panel.querySelectorAll('.band-tab')[2] as HTMLElement).click();
-    flushSync();
-    expect(texts(panel, '.grid button')).toEqual(SW_PRESETS);
-    expect(LW_MW_PRESETS.length + SW_PRESETS.length).toBe(16);
+    const names = texts(panel, '.grid button');
+    expect(names).toEqual([...BROADCAST_LW_MW_BANDS, ...BROADCAST_SW_BANDS].map(({ name }) => name));
+    expect(names).toHaveLength(16);
   });
 
-  // The un-split direction: a host that does NOT declare `band` renders the
-  // pre-split three-tab component, HAM grid and all. `hamBands` defaults to
-  // `true`, so mobile/LCD and every other caller are untouched by the split.
-  it('an undeclared layout still renders the full three-tab BandSelector', () => {
+  it('an undeclared layout renders both HAM and Broadcast in the sidebar', () => {
     const panel = renderAll('no-such-layout' as SkinId)
       .querySelector('.left-sidebar [data-panel-id="band"]')!;
-    expect(texts(panel, '.band-tab')).toEqual(['HAM', 'LW/MW', 'SWL']);
+    expect(texts(panel, '.band-tab')).toEqual(['HAM', translate('core.band.tab.broadcast')]);
     expect(texts(panel, '.grid button')).toEqual(['40m', '20m']);
   });
 
