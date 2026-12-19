@@ -925,6 +925,7 @@ class _TurnAllocation:
     on_failure: Callable[[TurnFailureReason], None] | None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     sends: set[asyncio.Task[Any]] = field(default_factory=set)
+    connection_lost: asyncio.Event = field(default_factory=asyncio.Event)
     close_task: asyncio.Task[None] | None = None
     deadline: float = 0.0
     pending: int = 0
@@ -1004,6 +1005,7 @@ def install_ice_gathering_policy() -> None:
     original_reflexive = aioice_ice.server_reflexive_candidate
     original_relayed = aioice_ice.relayed_candidate
     original_connect = aioice_turn.TurnClientMixin.connect
+    original_connection_lost = aioice_turn.TurnClientMixin.connection_lost
     original_delete = aioice_turn.TurnClientMixin.delete
     original_send_data = aioice_turn.TurnClientMixin.send_data
     original_turn_request = aioice_turn.TurnClientMixin.request_with_retry
@@ -1196,6 +1198,16 @@ def install_ice_gathering_policy() -> None:
         )
         return await original_connect(self)
 
+    def _turn_connection_lost(self: Any, exc: Exception | None) -> None:
+        try:
+            original_connection_lost(self, exc)
+        finally:
+            allocation: _TurnAllocation | None = getattr(
+                self, _TURN_ALLOCATION_ATTR, None
+            )
+            if allocation is not None:
+                allocation.connection_lost.set()
+
     async def _send_turn_data(self: Any, data: bytes, addr: tuple[str, int]) -> None:
         allocation: _TurnAllocation | None = getattr(self, _TURN_ALLOCATION_ATTR, None)
         if allocation is None:
@@ -1214,6 +1226,7 @@ def install_ice_gathering_policy() -> None:
     async def _finish_turn_close(
         client: Any, allocation: _TurnAllocation, deadline: float
     ) -> None:
+        transport = client.transport
         # aioice waits to cancel queued sends until delete() returns. Cancel
         # and drain them first so a bind cannot hold the allocation lock.
         pending = set(allocation.sends)
@@ -1228,12 +1241,19 @@ def install_ice_gathering_policy() -> None:
                 # At the deadline aioice can send the first deletion packet
                 # before suspending. Only wait for the remaining budget.
                 async with asyncio.timeout_at(deadline):
-                    await original_delete(client)
-        except OSError:
-            pass
+                    try:
+                        await original_delete(client)
+                    except OSError:
+                        pass
+                    # aioice starts the graceful close in delete() and peer
+                    # teardown waits for the socket's connection_lost callback.
+                    await allocation.connection_lost.wait()
+        except TimeoutError:
+            if not allocation.connection_lost.is_set():
+                transport.abort()
         finally:
-            if not client.transport.is_closing():
-                client.transport.close()
+            if not transport.is_closing():
+                transport.close()
 
     def _start_turn_close(
         client: Any, allocation: _TurnAllocation
@@ -1331,6 +1351,7 @@ def install_ice_gathering_policy() -> None:
     aioice_ice.server_reflexive_candidate = _reflexive_candidate
     aioice_ice.relayed_candidate = _relayed_candidate
     aioice_turn.TurnClientMixin.connect = _connect_turn
+    aioice_turn.TurnClientMixin.connection_lost = _turn_connection_lost
     aioice_turn.TurnClientMixin.delete = _delete_turn
     aioice_turn.TurnClientMixin.send_data = _send_turn_data
     aioice_turn.TurnClientMixin.request_with_retry = _turn_request_with_recovery

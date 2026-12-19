@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
@@ -23,7 +23,10 @@ from rigplane.web.transport.ice_gathering import (  # noqa: E402
     install_ice_gathering_policy,
 )
 
-from rigplane.web.transport.webrtc_contract import IceCandidateInit  # noqa: E402
+from rigplane.web.transport.webrtc_contract import (  # noqa: E402
+    IceCandidateInit,
+    WebRtcSessionEnded,
+)
 
 _REALM = "test-realm"
 _PEER: tuple[str, int] = ("192.0.2.1", 9999)  # TEST-NET-1: bound, never contacted
@@ -196,6 +199,47 @@ class _TurnDouble(asyncio.DatagramProtocol):
         errors.extend([code] if code == 437 else [438, code])
 
 
+class _StalledTurnStream(asyncio.Transport):
+    """Carry TURN over an in-memory stream whose graceful close never completes."""
+
+    def __init__(self, protocol: asyncio.Protocol, relay: _TurnDouble) -> None:
+        self.protocol = protocol
+        self.relay = relay
+        self.loop = asyncio.get_running_loop()
+        self.close_calls = 0
+        self.abort_calls = 0
+        self.disconnected = False
+
+    def write(self, data: bytes) -> None:
+        self.loop.call_soon(self.relay.datagram_received, data, ("127.0.0.1", 12345))
+
+    def sendto(self, data: bytes, addr: tuple[str, int]) -> None:
+        if self.relay.deletions:
+            self.loop.call_later(0.25, self.protocol.data_received, data)
+        else:
+            self.loop.call_soon(self.protocol.data_received, data)
+
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
+        if name == "peername":
+            return ("127.0.0.1", 3478)
+        return default
+
+    def is_closing(self) -> bool:
+        return self.close_calls > 0 or self.disconnected
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+    def abort(self) -> None:
+        self.abort_calls += 1
+        self.finish_close()
+
+    def finish_close(self) -> None:
+        if not self.disconnected:
+            self.disconnected = True
+            self.loop.call_soon(self.protocol.connection_lost, None)
+
+
 async def _double_with(bind_errors: list[int]) -> _TurnDouble:
     """A fresh double bound to an ephemeral loopback port."""
     loop = asyncio.get_running_loop()
@@ -260,27 +304,45 @@ async def test_channel_bind_recovers_after_one_nonce_refresh(code: int) -> None:
 @pytest.mark.timeout(15)
 async def test_silent_queued_binds_share_one_deadline(
     virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     install_ice_gathering_policy()
     double = await _double_with([])
-    async with _allocated(double) as client:
-        double.drop_binds = True
-        binding = asyncio.create_task(client.send_data(b"binding", _PEER))
-        await await_until(lambda: double.binds())
+    queued_peer = (_PEER[0], _PEER[1] + 1)
+    async with _allocated(double) as client, asyncio.TaskGroup() as group:
+        first_response = asyncio.Event()
+        release_response = asyncio.Event()
+        request = client.request
+
+        async def delay_first_response(message: Any) -> Any:
+            result = await request(message)
+            if message.attributes.get("XOR-PEER-ADDRESS") == _PEER:
+                first_response.set()
+                await release_response.wait()
+            return result
+
+        async def bind_queued_peer() -> None:
+            with pytest.raises(TurnAllocationError, match=TURN_ALLOCATION_LOST):
+                await client.channel_bind(0x4001, queued_peer)
+
+        monkeypatch.setattr(client, "request", delay_first_response)
+        binding = group.create_task(client.channel_bind(0x4000, _PEER))
+        await await_until(first_response.is_set)
         await virtual_clock.elapse(0.25)
-        queued = asyncio.create_task(
-            client.send_data(b"queued", (_PEER[0], _PEER[1] + 1))
-        )
-        # The second send starts later and shares the first send's deadline.
-        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S - 0.25)
-        await await_until(lambda: binding.done() and queued.done())
-        results = await asyncio.gather(binding, queued, return_exceptions=True)
-        assert isinstance(results[0], TurnAllocationError)
-        assert isinstance(
-            results[1], (asyncio.CancelledError, aioice_stun.TransactionError)
-        )
+        queued = group.create_task(bind_queued_peer())
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S - 0.5)
+        assert double.bound_peers == [_PEER]
+        double.drop_binds = True
+        release_response.set()
+        await await_until(lambda: queued_peer in double.bound_peers)
+        assert binding.done()
+        binding.result()
+        assert not queued.done()
+
+        await virtual_clock.elapse(0.25)
+        assert queued.done()
+        queued.result()
         await await_until(lambda: double.deletions == 1)
-        assert {peer for peer in double.bound_peers} == {_PEER}
         assert not client.transactions
         assert double.channel_data == []
 
@@ -311,6 +373,83 @@ async def test_turn_delete_drains_sends_before_deleting(
             await client.delete()
         assert double.deletions == 1
         assert double.channel_data == []
+
+
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize(
+    "url", ["turns:127.0.0.1:3478", "turn:127.0.0.1:3478?transport=tcp"]
+)
+async def test_stalled_turn_stream_aborts_at_recovery_deadline(
+    url: str, virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aiortc = pytest.importorskip("aiortc")
+    aioice_ice = pytest.importorskip("aioice.ice")
+    from rigplane.web.server import WebConfig, WebServer
+    from rigplane.web.transport.webrtc_session import WebRtcSessionManager
+
+    install_ice_gathering_policy()
+    monkeypatch.setattr(aioice_ice, "get_host_addresses", lambda **_: [])
+    relay = _TurnDouble([])
+    streams: list[_StalledTurnStream] = []
+
+    async def create_stream(
+        factory: Callable[[], asyncio.Protocol], **kwargs: Any
+    ) -> tuple[asyncio.Transport, asyncio.Protocol]:
+        assert bool(kwargs["ssl"]) == url.startswith("turns:")
+        protocol = factory()
+        stream = _StalledTurnStream(protocol, relay)
+        relay.connection_made(stream)
+        protocol.connection_made(stream)
+        streams.append(stream)
+        return stream, protocol
+
+    offerer = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=[]))
+    server = WebServer(None, WebConfig(webrtc_enabled=True))
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        server, "broadcast_event", lambda name, data: events.append((name, data))
+    )
+    manager = WebRtcSessionManager(None, server, "test")
+    try:
+        offerer.createDataChannel("control")
+        offer = await offerer.createOffer()
+        monkeypatch.setattr(
+            asyncio.get_running_loop(), "create_connection", create_stream
+        )
+        answer = await manager.negotiate(
+            offer.sdp,
+            "offer",
+            [IceServer(urls=[url], username="user", credential="pw")],
+            correlation_id="stalled-turn",
+        )
+        assert "typ relay" in answer["sdp"]
+        (stream,) = streams
+        relay.move_pop(437, refresh=True)
+        await virtual_clock.elapse(500)
+        assert relay.deletions == 1
+        assert stream.close_calls == 0
+
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S - 0.125)
+        assert stream.close_calls == 1
+        assert stream.abort_calls == 0
+        assert events == []
+
+        await virtual_clock.elapse(0.125)
+        assert stream.abort_calls == 1
+        [(name, payload)] = events
+        assert name == "webrtc_session_ended"
+        ended = WebRtcSessionEnded.from_json(payload)
+        assert ended.correlation_id == "stalled-turn"
+        assert ended.reason == TURN_ALLOCATION_LOST
+        assert not ended.ever_connected
+        assert await manager.close_all() == []
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
+        assert stream.abort_calls == len(events) == 1
+    finally:
+        for stream in streams:
+            stream.finish_close()
+        await manager.close_all()
+        await offerer.close()
 
 
 @pytest.mark.timeout(15)
