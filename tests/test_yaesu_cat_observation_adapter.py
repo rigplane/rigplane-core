@@ -950,7 +950,7 @@ async def test_ftx1_refused_ft_is_not_unsupported(monkeypatch) -> None:
 @pytest.mark.parametrize("boundary", ["ft", "generation", "missing-frequency"])
 async def test_tx_target_mid_cycle_change_or_missing_frequency(boundary: str) -> None:
     radio = _make_radio()
-    radio._transport = SimpleNamespace(stats=SimpleNamespace(reconnects=0))
+    radio._transport = YaesuCatTransport(device="/dev/unused")
     radio.get_tx_func.side_effect = [0, 1 if boundary == "ft" else 0]
     if boundary == "generation":
         radio.read_freq.side_effect = lambda _receiver: (

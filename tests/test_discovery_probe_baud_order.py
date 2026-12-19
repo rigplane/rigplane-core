@@ -27,6 +27,7 @@ from unittest.mock import patch
 import pytest
 
 from rigplane import discovery, profiles
+from rigplane.backends.yaesu_cat.transport import CatTimeoutError, YaesuCatTransport
 from rigplane.discovery import (
     RadioDiscoveryResult,
     discover_serial_radios,
@@ -196,23 +197,22 @@ def test_non_icom_radios_keep_their_own_profile_order() -> None:
     assert discovery.serial_probe_baud_rates("civ").index(19200) == 1
 
 
-class _YaesuAtBaud:
+class _YaesuAtBaud(YaesuCatTransport):
     """A Yaesu CAT transport fake for a radio fixed at one baud."""
 
     def __init__(self, answers_at: int, seen: list[int], **kw: Any) -> None:
-        self._baud = int(kw["baudrate"])
-        self._answers = self._baud == answers_at
-        seen.append(self._baud)
+        super().__init__(**kw)
+        self._answers = self.baudrate == answers_at
+        seen.append(self.baudrate)
 
     async def connect(self) -> None:
-        return None
+        self._connected = True
+        self._link_health.record_open()
 
     async def close(self) -> None:
-        return None
+        self._connected = False
 
-    async def query(self, command: str, *, timeout: float | None = None) -> str:
-        from rigplane.backends.yaesu_cat.transport import CatTimeoutError
-
+    async def query(self, command: str, **_: object) -> str:
         if not self._answers:
             raise CatTimeoutError("timeout")
         assert command == "ID;"

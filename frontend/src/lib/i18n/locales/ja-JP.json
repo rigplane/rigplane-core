@@ -325,6 +325,7 @@
   "core.toast.updateAvailable": "アップデートがあります: {version}。",
   "core.toast.readinessNoRadio": "トランシーバーが接続されていません。SETUP でトランシーバーを選択してください。",
   "core.toast.radioConnected": "トランシーバーを接続しました",
+  "core.toast.remoteLinkRenewed": "リモート接続が復旧しました",
   "core.toast.radioDisconnected": "トランシーバーを切断しました",
   "core.toast.audioBridgeStarted": "オーディオブリッジを開始しました",
   "core.toast.audioBridgeStopped": "オーディオブリッジを停止しました",

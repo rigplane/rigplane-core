@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 
 from civ_fake import CivRadioFake, CivSerialPort
+from rigplane.backends.yaesu_cat.transport import CatTimeoutError, YaesuCatTransport
 from rigplane.discovery import (
     CivProbeResult,
     RadioDiscoveryResult,
@@ -1149,29 +1150,29 @@ def test_setup_payload_preserves_usb_audio_metadata_without_credentials() -> Non
 # ---------------------------------------------------------------------------
 
 
-class _FakeCatTransport:
+class _FakeCatTransport(YaesuCatTransport):
     """Minimal fake of YaesuCatTransport for probe tests."""
 
     def __init__(self, response: str | None, *, fail_connect: bool = False) -> None:
+        super().__init__(device="/dev/unused")
         self._response = response
         self._fail_connect = fail_connect
-        self.connected = False
         self.closed = False
         self.queries: list[str] = []
 
     async def connect(self) -> None:
         if self._fail_connect:
             raise OSError("Resource busy")
-        self.connected = True
+        self._connected = True
+        self._link_health.record_open()
 
     async def close(self) -> None:
+        self._connected = False
         self.closed = True
 
-    async def query(self, command: str, *, timeout: float | None = None) -> str:
+    async def query(self, command: str, **_: object) -> str:
         self.queries.append(command)
         if self._response is None:
-            from rigplane.backends.yaesu_cat.transport import CatTimeoutError
-
             raise CatTimeoutError("timeout")
         return self._response
 
@@ -2284,18 +2285,18 @@ class TestDiscoverSerialRadiosConcurrent:
     ) -> None:
         ports, closing, release, state = self._slow_close_ports()
 
-        class _Transport:
+        class _Transport(YaesuCatTransport):
             async def connect(self) -> None:
-                pass
+                self._connected = True
+                self._link_health.record_open()
 
-            async def query(
-                self, _command: str, *, timeout: float | None = None
-            ) -> str:
+            async def query(self, command: str, **_: object) -> str:
                 raise TimeoutError("no answer")
 
             async def close(self) -> None:
                 closing.set()
                 await release.wait()
+                self._connected = False
                 state["closed"] = True
 
         async def _silent_open(*, url: str, baudrate: int, **_kw: object):
@@ -2311,7 +2312,7 @@ class TestDiscoverSerialRadiosConcurrent:
             scan = asyncio.ensure_future(
                 discover_serial_radios(
                     _open_serial=_silent_open,
-                    _yaesu_transport_factory=lambda **_kw: _Transport(),
+                    _yaesu_transport_factory=_Transport,
                 )
             )
             await asyncio.wait_for(closing.wait(), 5)

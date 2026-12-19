@@ -298,6 +298,7 @@
   "core.toast.updateAvailable": "Доступно обновление: {version}.",
   "core.toast.readinessNoRadio": "Радио не подключено. Выберите радио в разделе «SETUP».",
   "core.toast.radioConnected": "Радио подключено",
+  "core.toast.remoteLinkRenewed": "Удалённое соединение восстановлено",
   "core.toast.radioDisconnected": "Радио отключено",
   "core.toast.audioBridgeStarted": "Аудиомост запущен",
   "core.toast.audioBridgeStopped": "Аудиомост остановлен",
