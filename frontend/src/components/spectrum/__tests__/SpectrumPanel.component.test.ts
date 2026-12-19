@@ -38,6 +38,7 @@ import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter
 import { ScopeController, type ScopeSpanControl } from '$lib/runtime/scope-controller.svelte';
 import type { ScopeStream } from '$lib/runtime/scope-stream';
 import { validateCapabilities } from '$lib/types/capabilities';
+import type { MoreScreenSnippet } from '../spectrum-toolbar-logic';
 import spanCapabilities from '../../../../../tests/fixtures/scope-span-capabilities.json';
 import sdrPlacementDocuments from '../../../../../tests/fixtures/scope-iq-replay/placement-status.json';
 import { WsChannel } from '$lib/transport/ws-client';
@@ -6475,7 +6476,7 @@ describe('SpectrumPanel band-plan region wiring (MOR-3631)', () => {
 
     // FIX frames: the observed readback says FIX too.
     authorityHarness.state.current = authority({ scopeControls: testScopeControls(1) });
-    const scopeControls = createRawSnippet<[boolean | undefined, Snippet | undefined, Snippet | undefined]>(
+    const scopeControls = createRawSnippet<[boolean | undefined, MoreScreenSnippet | undefined, Snippet | undefined]>(
       (_allowBare, screenGroup, rowTail) => ({
         render: () => '<div></div>',
         setup(element) {

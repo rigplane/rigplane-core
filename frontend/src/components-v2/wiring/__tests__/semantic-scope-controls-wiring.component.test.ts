@@ -24,6 +24,7 @@ import type { ScopeSpanControl } from '$lib/runtime/scope-controller.svelte';
  *   (c) the default path (no `scope` capability) stays byte-identical.
  */
 import { runtime } from '$lib/runtime';
+import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
 import { runtime as commandRuntime } from '$lib/runtime/frontend-runtime';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet, flushSync, mount, unmount, type Snippet } from 'svelte';
@@ -758,20 +759,36 @@ describe('SDR hosted semantic scope controls (MOR-2358)', () => {
     else expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_scope_hold', { on: true });
   });
 
-  it('disables the second receiver from capabilities while keeping the surface hosted', () => {
-    useCaps(liveCaps(['scope'])); hosted();
+  it.each([
+    [1, 'This radio has one receiver'],
+    [2, 'The SUB receiver is unavailable'],
+  ] as const)('explains an unavailable second scope with %i physical receivers', (receivers, reason) => {
+    const caps: Capabilities = {
+      ...liveCaps(['scope']), receivers, vfoScheme: receivers === 1 ? 'ab' : 'main_sub',
+    };
+    const state = liveState();
+    if (receivers === 1) {
+      delete (state as Partial<ServerState>).sub;
+      for (const path of Object.keys(state.fieldStatus!)) {
+        if (path.startsWith('sub.')) delete state.fieldStatus![path];
+      }
+    }
+    const view = toRadioViewModel(state, caps)!;
+    expect(view.vfos.some((vfo) => vfo.receiver === 'SUB')).toBe(receivers === 2);
+    expect(view.disabledReasons.some((item) =>
+      item.field === 'receiver.SUB' && item.code === 'capability-unavailable')).toBe(receivers === 2);
+    useCaps(caps); useState(state); hosted();
     expect(target.querySelectorAll('[data-testid="scope-controls-surface"]')).toHaveLength(1);
     expect(el('scope-controls-surface')!.closest('[data-testid="scope-toolbar-host"]')).not.toBeNull();
     expect(el('scope-receiver')).toBeNull();
-    // MOR-2545: DUAL moved into More — open it so the absence is non-vacuous
-    // (a More-hosted leaf that IS supported proves the panel rendered).
+
     openMore();
     expect(el('scope-rbw')).not.toBeNull();
     const dual = el('scope-dual') as HTMLButtonElement;
     expect(dual.disabled).toBe(true);
-    expect(dual.textContent).toBe('Off');
-    expect(dual.getAttribute('aria-pressed')).toBe('false');
-    expect(el('scope-dual-row')!.textContent).toContain('This radio has one receiver');
+    expect(dual.textContent).toBe('—');
+    expect(dual.getAttribute('aria-pressed')).toBeNull();
+    expect(el('scope-dual-row')!.querySelector('.more-reason')?.textContent).toBe(reason);
   });
 
   it('honors regions plan subtraction without a bare fallback', () => {

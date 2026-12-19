@@ -166,6 +166,7 @@
   "core.scope.more.duringTx": "Keep sweeping while transmitting", "core.scope.more.duringTx.hint": "Otherwise the scope freezes on TX",
   "core.scope.more.dual": "Second receiver scope",
   "core.scope.more.reason.singleReceiver": "This radio has one receiver",
+  "core.scope.more.reason.subUnavailable": "The SUB receiver is unavailable",
   "core.scope.more.dual.hint": "Also show the scope for the second receiver",
   "core.scope.more.stacked": "3D view", "core.scope.more.stacked.hint": "Stacked trace history",
   "core.scope.more.average": "Average", "core.scope.more.average.hint": "Smooths the trace over time",

@@ -48,7 +48,7 @@
   import { readingText } from '../primitives/reading-text';
   import {
     MODE_BUTTONS, formatSpanHz, SPEED_LABELS,
-    isSpanApplicable, isEdgeApplicable, clampSpeed, stepRef, type ScopeRefOffset,
+    isSpanApplicable, isEdgeApplicable, clampSpeed, stepRef, type MoreScreenSnippet, type ScopeRefOffset,
   } from '../components/spectrum/spectrum-toolbar-logic';
 
   /** On/off leaves, `[field, label, reservedWidth]`. */
@@ -69,6 +69,7 @@
   export type ScopeChoiceField = 'mode' | (typeof CHOICES)[number][0];
 
   const MORE_TOGGLES = ['vbwNarrow', 'duringTx', 'dual'] as const;
+  const SHEET_TOGGLES = ['hold', ...MORE_TOGGLES] as const;
   const MORE_CHOICES = [
     ['mode', MODE_BUTTONS],
     ...CHOICES.filter(([field]) => field !== 'receiver').map(([field, , , options]) => [field, options] as const),
@@ -131,7 +132,7 @@
      * receives a close callback for EiBi and the optional steppers for the
      * local waterfall offset when Auto floor is active.
      */
-    moreScreen?: Snippet<[closeMore?: () => void, waterfallOffset?: Snippet]>;
+    moreScreen?: MoreScreenSnippet;
     /**
      * MOR-2545 PR3 — the host toolbar's row tail (STEP, BANDS, spacer,
      * AVG/PEAK quick keys), rendered between the receiver capsule and
@@ -557,12 +558,13 @@
             </ScopeMorePanel>
           {/if}
           {#snippet radioHeld()}
-            {@const subUnavailable = view.topologyId.startsWith('1/') || view.disabledReasons.some(
+            {@const hasSubReceiver = view.vfos.some((vfo) => vfo.receiver === 'SUB')}
+            {@const subUnavailable = view.disabledReasons.some(
               (reason) => reason.field === 'receiver.SUB' && reason.code === 'capability-unavailable')}
             <div data-testid="scope-more-radio-held">
               {#if !moreAsSheet}
                 {@const hold = toggleInstrument('hold')}
-                {@const holdValue = sc.hold.availability.structural ? hold.confirmed : false}
+                {@const holdValue = hold.confirmed}
                 {@const holdReason = moreReason(sc.hold)}
                 <div class="scope-more-overflow" data-testid="scope-more-overflow">
                   {@render moreChoice('receiver', [0, 1], 'scope-overflow-receiver', 'receiver')}
@@ -586,15 +588,16 @@
               {@render moreStepper('speed', 'scope-speed', readingText(sc.speed, (speed) =>
                 speed in SPEED_LABELS ? moreText(`speed.option.${speed}`) : ''),
                 speedInstrument(-1), speedInstrument(1), moreReason(sc.speed))}
-              {#each MORE_TOGGLES as field (field)}
+              {#each (moreAsSheet ? SHEET_TOGGLES : MORE_TOGGLES) as field (field)}
                 {@const toggle = toggleInstrument(field)}
                 {@const supported = sc[field].availability.structural}
-                {@const displayValue = supported ? toggle.confirmed : false}
-                {@const reason = field === 'dual' && !supported && subUnavailable
-                  ? moreText('reason.singleReceiver') : moreReason(sc[field])}
+                {@const displayValue = toggle.confirmed}
+                {@const reason = field === 'dual' && !supported && (!hasSubReceiver || subUnavailable)
+                  ? moreText(hasSubReceiver ? 'reason.subUnavailable' : 'reason.singleReceiver')
+                  : moreReason(sc[field])}
                 {@const title = reason ?? moreText(`${field}.hint`)}
                 <div class="scope-more-row" class:scope-sheet-row={moreAsSheet} data-testid={`scope-${field}-row`}>
-                  {@render moreCopy(field, reason)}
+                  {@render moreCopy(field, reason, moreAsSheet && displayValue === undefined ? toggleLabel(undefined) : undefined)}
                   {#if moreAsSheet}
                     <div class="scope-sheet-options" role="radiogroup" aria-label={moreText(field)}>
                       {#each [false, true] as next (next)}

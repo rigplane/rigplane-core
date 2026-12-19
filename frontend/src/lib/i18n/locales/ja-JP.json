@@ -193,6 +193,7 @@
   "core.scope.more.duringTx": "送信中も掃引する", "core.scope.more.duringTx.hint": "オフにするとTX中はスコープが停止",
   "core.scope.more.dual": "第2受信機のスコープ",
   "core.scope.more.reason.singleReceiver": "この無線機の受信機は1つです",
+  "core.scope.more.reason.subUnavailable": "SUB 受信機は使用できません",
   "core.scope.more.dual.hint": "第2受信機のスコープも表示",
   "core.scope.more.stacked": "3D表示", "core.scope.more.stacked.hint": "過去の波形を重ねて表示",
   "core.scope.more.average": "平均化", "core.scope.more.average.hint": "時間方向に波形を平滑化",

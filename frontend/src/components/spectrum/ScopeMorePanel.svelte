@@ -58,11 +58,11 @@
   </details>
 {/snippet}
 
-{#snippet moreCopy(id: string, reason?: string)}
+{#snippet moreCopy(id: string, reason?: string, value?: string)}
   <div class="more-copy">
     <strong class="scope-sheet-label">{moreText(id)}</strong>
     <small class="more-note">{moreText(`${id}.hint`)}</small>
-    {#if reason}<small class="more-reason">{reason}</small>{/if}
+    {#if reason}<small class="more-reason">{value === undefined ? reason : `${value} ${reason}`}</small>{/if}
   </div>
 {/snippet}
 

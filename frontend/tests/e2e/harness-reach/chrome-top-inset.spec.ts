@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Locator } from '@playwright/test';
+import bandPlanGoldens from '../../../src/components/spectrum/__tests__/fixtures/band-plan-responses.json' with { type: 'json' };
 
 test.use({ actionTimeout: 10_000 });
 
@@ -92,9 +93,8 @@ for (const inset of [0, 48]) {
     { title: 'Select visible layers', backdrop: '.layer-dropdown-backdrop', panel: '.layer-dropdown' },
   ]) {
     test(`${control.title} surfaces clear ${inset}px chrome`, async ({ page }) => {
-      await page.route('**/api/v1/band-plan/layers', (route) => route.fulfill({ json: {
-        layers: [{ layer: 'amateur', name: 'Amateur' }, { layer: 'broadcast', name: 'Broadcast' }],
-      } }));
+      await page.route('**/api/v1/band-plan/layers', (route) => route.fulfill({ json: bandPlanGoldens.layers }));
+      await page.route('**/api/v1/band-plan/config', (route) => route.fulfill({ json: bandPlanGoldens.config.US }));
       await open(page, '/fixtures/spectrum-witness.html', inset);
       await page.getByTitle(control.title, { exact: true }).click();
       await fits(page.locator(control.backdrop), inset, 800);

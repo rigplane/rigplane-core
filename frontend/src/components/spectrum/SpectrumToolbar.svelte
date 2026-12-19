@@ -21,7 +21,7 @@
     formatSpanHz, SPEED_LABELS, SPEED_STATIC_LABEL, MODE_BUTTONS,
     toggleLayer as toggleLayerFn, isLayerVisible,
     isSpanApplicable, isEdgeApplicable,
-    clampSpeed, clampBrt, stepRef, stepWaterfallRef, type ScopeRefOffset,
+    clampSpeed, clampBrt, stepRef, stepWaterfallRef, type MoreScreenSnippet, type ScopeRefOffset,
   } from './spectrum-toolbar-logic';
   import { acceptedBoolean, acceptedLevel, acceptedNumber } from '../../semantic/accepted-scope-values';
 
@@ -57,7 +57,7 @@
     hideScopeControls?: boolean;
     hideAutoStepToggle?: boolean;
     scopeControls?: Snippet<[
-      allowBare?: boolean, screenGroup?: Snippet, rowTail?: Snippet, moreAsSheet?: boolean,
+      allowBare?: boolean, screenGroup?: MoreScreenSnippet, rowTail?: Snippet, moreAsSheet?: boolean,
       refOffset?: ScopeRefOffset,
     ]>;
     /** MOR-2545 PR2 — the compact scope-display indicator, mounted at the
@@ -418,7 +418,7 @@
   </div>
 {/snippet}
 
-{#snippet screenGroup(closeMore?: () => void, waterfallOffset?: Snippet)}
+{#snippet screenGroup(closeMore?: Parameters<MoreScreenSnippet>[0], waterfallOffset?: Parameters<MoreScreenSnippet>[1])}
   {#snippet trace()}{@render avgPeakKeys(true)}{/snippet}
   {#snippet waterfall()}
     {@render displayKey('floor', '', autoFloor, () => (autoFloor = !autoFloor), true, 'scope-auto-floor-toggle')}
@@ -631,7 +631,7 @@
         <button class="toolbar-btn" class:active={scopeHold === true} disabled={scopeHold === null} onclick={toggleHold} title="Scope hold">HOLD</button>
       </div>
       <div class="toolbar-sub-separator hide-mobile"></div>
-      <div class="toolbar-group hide-mobile">
+      <div class="toolbar-group hide-mobile" data-testid="scope-toolbar-ref-offset">
         <span class="toolbar-label">{useAutoFloor ? moreText('waterfallOffset') : 'REF'}</span>
         <button class="toolbar-btn small" disabled={refDisabled} onclick={() => changeRef(-5)}>−</button>
         <!-- MOR-2658: an unread REF renders EMPTY in the reserved `.ref-value`

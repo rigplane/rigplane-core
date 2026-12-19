@@ -166,6 +166,7 @@
   "core.scope.more.duringTx": "Развёртка во время передачи", "core.scope.more.duringTx.hint": "Иначе скоп замирает на TX",
   "core.scope.more.dual": "Скоп второго приёмника",
   "core.scope.more.reason.singleReceiver": "У этого радио один приёмник",
+  "core.scope.more.reason.subUnavailable": "Приёмник SUB недоступен",
   "core.scope.more.dual.hint": "Показывает скоп второго приёмника",
   "core.scope.more.stacked": "3D-вид", "core.scope.more.stacked.hint": "Стопка прошлых трасс",
   "core.scope.more.average": "Усреднение", "core.scope.more.average.hint": "Сглаживает трассу во времени",

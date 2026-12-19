@@ -9,6 +9,7 @@ import { createRawSnippet, mount, unmount, flushSync, tick } from 'svelte';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ScopeSpanControl } from '$lib/runtime/scope-controller.svelte';
+import bandPlanGoldens from './fixtures/band-plan-responses.json';
 
 // ── Hoisted authority/intent harnesses ─────────────────────────────────────
 
@@ -909,16 +910,16 @@ describe('band-plan credential-free HTTP', () => {
       if (url.endsWith('/layers')) {
         return {
           ok: true,
-          json: async () => ({ layers: [{ layer: 'ham', name: 'Ham' }, { layer: 'eibi', name: 'EiBi' }] }),
+          json: async () => bandPlanGoldens.layers,
         } as Response;
       }
       if (url.endsWith('/config') && init?.method === 'POST') {
-        return { ok: true, json: async () => ({}) } as Response;
+        return { ok: true, json: async () => bandPlanGoldens.configPost['IARU-R1'] } as Response;
       }
       if (url.endsWith('/config')) {
         return {
           ok: true,
-          json: async () => ({ region: 'US', availableRegions: ['US', 'CA'] }),
+          json: async () => bandPlanGoldens.config.US,
         } as Response;
       }
       throw new Error(`unexpected fetch ${url}`);
@@ -941,10 +942,10 @@ describe('band-plan credential-free HTTP', () => {
     });
     target.querySelector<HTMLButtonElement>('.layer-toggle-btn')!.click();
     flushSync();
-    const caButton = Array.from(target.querySelectorAll<HTMLButtonElement>('.region-btn'))
-      .find((item) => item.textContent?.trim() === 'CA');
-    expect(caButton).toBeDefined();
-    caButton!.click();
+    const regionOneButton = Array.from(target.querySelectorAll<HTMLButtonElement>('.region-btn'))
+      .find((item) => item.textContent?.trim() === 'IARU-R1');
+    expect(regionOneButton).toBeDefined();
+    regionOneButton!.click();
 
     await vi.waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith('/api/v1/band-plan/config', {
@@ -952,7 +953,7 @@ describe('band-plan credential-free HTTP', () => {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ region: 'CA' }),
+        body: JSON.stringify({ region: 'IARU-R1' }),
       });
     });
   });
@@ -1217,7 +1218,7 @@ describe('hosted one row + More screen group (MOR-2545 PR2)', () => {
   // and enforcement boundary" block uses), because a raw stub cannot render
   // a real snippet. PR3's e2e spec opens the real panel end-to-end.
   it('builds the screen group and the row tail from the SAME handlers and state as the unhosted row', () => {
-    expect(TOOLBAR_SOURCE).toMatch(/\{#snippet screenGroup\(closeMore\?: \(\) => void, waterfallOffset\?: Snippet\)\}/);
+    expect(TOOLBAR_SOURCE).toMatch(/\{#snippet screenGroup\(closeMore\?: Parameters<MoreScreenSnippet>\[0\], waterfallOffset\?: Parameters<MoreScreenSnippet>\[1\]\)\}/);
     expect(TOOLBAR_SOURCE).toMatch(/\{#snippet rowTail\(\)\}/);
     // BRT and STEP share their handlers with the other toolbar presentations.
     for (const [expr, count] of [
@@ -1255,7 +1256,7 @@ describe('hosted one row + More screen group (MOR-2545 PR2)', () => {
   // raw stub cannot render the real snippet); the composed click-through
   // lives in RadioLayout.audio-fft.component.test.ts.
   it('hands the screen group a close callback and the EiBi entry calls it', () => {
-    expect(TOOLBAR_SOURCE).toMatch(/\{#snippet screenGroup\(closeMore\?: \(\) => void, waterfallOffset\?: Snippet\)\}/);
+    expect(TOOLBAR_SOURCE).toMatch(/\{#snippet screenGroup\(closeMore\?: Parameters<MoreScreenSnippet>\[0\], waterfallOffset\?: Parameters<MoreScreenSnippet>\[1\]\)\}/);
     expect(TOOLBAR_SOURCE).toMatch(/onclick=\{\(\) => \{ showEiBi = true; closeMore\?\.\(\); \}\}/);
   });
 

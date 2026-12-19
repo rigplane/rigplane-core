@@ -651,6 +651,7 @@ test('SCOPE ⋯ sheet: full-width modal with one setting per row and pressable k
       ['scope-centerType', 'Centre on'],
       ['scope-rbw', 'Resolution bandwidth'],
       ['scope-speed', 'Sweep speed'],
+      ['scope-hold-row', 'Freeze sweep'],
       ['scope-vbwNarrow-row', 'Narrow video filter'],
       ['scope-duringTx-row', 'Keep sweeping while transmitting'],
       ['scope-dual-row', 'Second receiver scope'],
@@ -752,6 +753,8 @@ test('portrait panorama keeps its box with no toolbar above it (MOR-2851)', asyn
   expect(writes).toEqual([]);
 });
 
+// Core replays these same replies in
+// tests/test_band_plan_response_goldens.py::test_committed_goldens_match_the_real_handlers.
 test('panorama and its landscape and station overlays render without blur (MOR-2551)', async ({ page }) => {
   const readEffects = (selector: string) => page.locator(selector).evaluateAll((elements) => elements.map((element) => {
     const style = getComputedStyle(element);

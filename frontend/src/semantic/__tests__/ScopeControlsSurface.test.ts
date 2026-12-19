@@ -63,6 +63,13 @@ const unread = <T>(availability: Availability = ON): ScopeControlsField<T> =>
 const known = <T>(value: T, availability: Availability = ON): ScopeControlsField<T> =>
   ({ reading: { status: 'known', value }, availability });
 
+const moreToggleStates = [
+  ['unsupported', unread<boolean>(OFF), undefined, '—', 'Not supported by this radio'],
+  ['unread', unread<boolean>(), undefined, '—', 'Not yet observed'],
+  ['confirmed Off', known(false), false, 'Off', undefined],
+  ['confirmed On', known(true), true, 'On', undefined],
+] as const;
+
 const base = (): RadioViewModel => withScopeControls(topologyFixtures['1/single']);
 const withSc = (over: Partial<ScopeControlsViewModel>): RadioViewModel => {
   const view = base();
@@ -502,10 +509,7 @@ describe('the More panel ([MORE ▾])', () => {
     r.dispose();
   });
 
-  it.each([
-    [undefined, '—'], [false, 'Off'], [true, 'On'],
-  ] as const)('shows the confirmed More toggle state %s without treating unknown as Off', (confirmed, label) => {
-    const field = confirmed === undefined ? unread<boolean>() : known(confirmed);
+  it.each(moreToggleStates)('shows %s HOLD and During TX accurately in the popover', (_state, field, confirmed, label, reason) => {
     const r = render(withSc({ hold: field, duringTx: field }));
     r.openMore();
     for (const id of ['scope-overflow-hold-key', 'scope-duringTx']) {
@@ -513,24 +517,8 @@ describe('the More panel ([MORE ▾])', () => {
       expect(key.textContent).toBe(label);
       expect(key.disabled).toBe(confirmed === undefined);
       expect(key.getAttribute('aria-pressed')).toBe(confirmed === undefined ? null : String(confirmed));
-      if (confirmed === undefined) {
-        expect(key.title).toBe('Not yet observed');
-        expect(key.closest('.scope-more-row')?.querySelector('.more-reason')?.textContent)
-          .toBe('Not yet observed');
-      }
-    }
-    r.dispose();
-  });
-
-  it('shows unsupported More toggles as disabled Off', () => {
-    const r = render(withSc({ hold: unread(OFF), duringTx: unread(OFF) }));
-    r.openMore();
-    for (const id of ['scope-overflow-hold-key', 'scope-duringTx']) {
-      const key = r.el(id) as HTMLButtonElement;
-      expect(key.disabled).toBe(true);
-      expect(key.textContent).toBe('Off');
-      expect(key.getAttribute('aria-pressed')).toBe('false');
-      expect(key.title).toBe('Not supported by this radio');
+      expect(key.closest('.scope-more-row')?.querySelector('.more-reason')?.textContent).toBe(reason);
+      if (reason) expect(key.title).toBe(reason);
     }
     r.dispose();
   });
@@ -1308,8 +1296,8 @@ describe('phone More sheet (MOR-2987)', () => {
     r.dispose();
   });
 
-  it('an unread value lights nothing, disables its keys, and omits aria-checked', () => {
-    const r = renderSheet(withSc({ centerType: unread(), duringTx: unread() }));
+  it('an unread choice lights nothing, disables its keys, and omits aria-checked', () => {
+    const r = renderSheet(withSc({ centerType: unread() }));
     r.openMore();
     for (const value of [0, 1, 2]) {
       const key = r.el(`scope-centerType-${value}`)!;
@@ -1318,12 +1306,24 @@ describe('phone More sheet (MOR-2987)', () => {
       expect(key.getAttribute('aria-checked')).toBeNull();
       expect(key.getAttribute('role')).toBe('radio');
     }
-    for (const side of ['off', 'on']) {
-      const key = r.el(`scope-duringTx-${side}`)!;
-      expect(key.hasAttribute('disabled')).toBe(true);
-      expect(key.getAttribute('data-active')).toBe('false');
-      expect(key.getAttribute('aria-checked')).toBeNull();
-      expect(key.getAttribute('role')).toBe('radio');
+    r.dispose();
+  });
+
+  it.each(moreToggleStates)('shows %s HOLD and During TX accurately in the phone sheet', (_state, field, confirmed, label, reason) => {
+    const r = renderSheet(withSc({ hold: field, duringTx: field }));
+    r.openMore();
+    for (const name of ['hold', 'duringTx']) {
+      const row = r.el(`scope-${name}-row`)!;
+      const reasonText = row.querySelector('.more-reason')?.textContent;
+      expect(reasonText).toBe(reason === undefined ? undefined : `${label} ${reason}`);
+      for (const side of ['off', 'on']) {
+        const key = r.el(`scope-${name}-${side}`)!;
+        const selected = confirmed === (side === 'on');
+        expect(key.hasAttribute('disabled')).toBe(confirmed === undefined);
+        expect(key.getAttribute('data-active')).toBe(String(selected));
+        expect(key.getAttribute('aria-checked')).toBe(confirmed === undefined ? null : String(selected));
+        expect(key.getAttribute('role')).toBe('radio');
+      }
     }
     r.dispose();
   });
@@ -1372,7 +1372,7 @@ describe('phone More sheet (MOR-2987)', () => {
     expect(sheet.querySelector('[data-testid="scope-dual-row"]')!.textContent).toContain('This radio has one receiver');
     const dualOff = r.el('scope-dual-off') as HTMLButtonElement;
     expect(dualOff.disabled).toBe(true);
-    expect(dualOff.getAttribute('aria-checked')).toBe('true');
+    expect(dualOff.getAttribute('aria-checked')).toBeNull();
     expect(sheet.querySelector('[data-testid="scope-mode"]')).not.toBeNull();
     r.dispose();
   });
