@@ -415,30 +415,39 @@ for (const portrait of [false, true]) {
       expect(writes()).toEqual([]);
 
       // AVG while AUTO stays on, the default operator workflow: the ripple band is smoothed with AVG and follows the sweeps without it.
-      const avgToggle = page.getByRole('dialog', { name: 'More scope controls' }).getByRole('button', { name: 'AVG', exact: true });
-      await more.click({ timeout: 10_000 });
+      // AVG and AUTO sit in collapsed MORE sections ("Spectrum trace", "Waterfall"); a section stays open once opened.
+      const openMoreSection = async (id: 'trace' | 'waterfall') => {
+        const section = page.getByTestId(`scope-more-section-${id}`);
+        await more.click({ timeout: 10_000 });
+        if (!(await section.evaluate(el => (el as HTMLDetailsElement).open))) {
+          await section.locator('summary').click({ timeout: 10_000 });
+        }
+      };
+      const openMoreTrace = () => openMoreSection('trace');
+      const avgToggle = page.getByRole('dialog', { name: 'More scope controls' }).getByRole('button', { name: 'Average', exact: true });
+      await openMoreTrace();
       await expect(avgToggle).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
       const adaptiveAveraged = await readTrace(page, frames, SMOOTHING_SWEEPS);
-      await more.click({ timeout: 10_000 });
+      await openMoreTrace();
       await avgToggle.click({ timeout: 10_000 });
       await expect(avgToggle).toHaveAttribute('aria-pressed', 'false');
       await page.keyboard.press('Escape');
       const adaptiveRaw = await readTrace(page, frames, SMOOTHING_SWEEPS);
       expect(floorStep(adaptiveAveraged)).toBeLessThan(floorStep(adaptiveRaw) * 0.75);
-      await more.click({ timeout: 10_000 });
+      await openMoreTrace();
       await avgToggle.click({ timeout: 10_000 });
       await expect(avgToggle).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
 
-      await more.click({ timeout: 10_000 });
+      await openMoreSection('waterfall');
       await auto.click({ timeout: 10_000 });
       await expect(auto).toHaveAttribute('aria-pressed', 'false');
       await expect(ref).toHaveText('5');
       await afterPaintedRows(page);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       await expect(ticks).toHaveText(['0', '-20', '-40', '-60']);
-      const avg = page.getByRole('dialog', { name: 'More scope controls' }).getByRole('button', { name: 'AVG', exact: true });
+      const avg = page.getByRole('dialog', { name: 'More scope controls' }).getByRole('button', { name: 'Average', exact: true });
       await expect(avg).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
       const averaged = await readTrace(page, frames, SMOOTHING_SWEEPS);
@@ -449,7 +458,7 @@ for (const portrait of [false, true]) {
       const rawCarrier = fixedY(70, 0);
       expect(Math.abs(median(averaged.map(sample => sample.floor)) - rawFloor)).toBeLessThan(pixelTolerance);
 
-      await more.click({ timeout: 10_000 });
+      await openMoreTrace();
       await avg.click({ timeout: 10_000 });
       await expect(avg).toHaveAttribute('aria-pressed', 'false');
       await page.keyboard.press('Escape');
@@ -514,11 +523,11 @@ for (const portrait of [false, true]) {
       await expect(restoreInput).toHaveValue('');
       await page.keyboard.press('Escape');
       await expect(restoring).toHaveCount(0);
-      await more.click({ timeout: 10_000 });
+      await openMoreTrace();
       await expect(auto).toHaveAttribute('aria-pressed', 'false');
       await page.keyboard.press('Escape');
       await openPanorama(page, `${BASE_URL}/?ui=v2`);
-      await more.click({ timeout: 10_000 });
+      await openMoreTrace();
       await expect(auto).toHaveAttribute('aria-pressed', 'false');
     } finally {
       await server.kill();
