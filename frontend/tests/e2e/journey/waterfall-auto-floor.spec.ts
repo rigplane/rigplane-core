@@ -351,7 +351,7 @@ for (const portrait of [false, true]) {
       await expect.poll(() => radioRef(page)).toBe(5);
       const waterfall = page.locator(WATERFALL_CANVAS);
       const ref = page.getByTestId('scope-ref-value');
-      const increase = page.getByTestId('scope-ref').getByRole('button', { name: 'Increase scope reference' });
+      const increase = page.getByTestId('scope-ref').getByRole('button', { name: /^Increase (scope reference|Waterfall offset)$/ });
       const auto = page.getByTestId('scope-auto-floor-toggle');
 
       if (portrait) {
