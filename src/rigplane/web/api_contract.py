@@ -162,6 +162,9 @@ class ConnectionIdentityRecord(TypedDict):
     RadioIdentity` record by ``WebServer._connection_identity_payload`` —
     the one producer both surfaces share. ``expectedModel`` /
     ``answeredModel`` / ``answeredId`` are ``None`` while unknown.
+    ``no_response`` also describes loss of replies after verification. In
+    that case the answer fields describe the last verified identity and
+    ``radioHealth.sinceMs`` in public state gives the age of the health verdict.
     """
 
     status: Literal[

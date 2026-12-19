@@ -260,6 +260,7 @@ from ..radio_protocol import (
     provider_state_vfo_scheme,
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
+    RadioIdentityStatus,
     StateStoreCapable,
     UsbAudioTreeWarmupCapable,
     radio_audio_ready,
@@ -2040,7 +2041,9 @@ class WebServer:
         ``connection``.
 
         The ONE producer of this record: ``GET /api/v1/info`` and the
-        control-WS state payload (MOR-4279) serialize it alike.
+        control-WS state payload (MOR-4279) serialize it alike. A verified
+        or pending identity is published as ``no_response`` during a known
+        serial outage, retaining any answer fields (MOR-5916).
 
         Only a real ``RadioIdentity`` is serialised. Anything else the
         attribute may hold (including the ``Mock`` a test double returns
@@ -2053,8 +2056,14 @@ class WebServer:
         )
         if not isinstance(identity, RadioIdentity):
             return None
+        status = identity.status
+        if (
+            status in (RadioIdentityStatus.VERIFIED, RadioIdentityStatus.CHECKING)
+            and getattr(self._radio, "serial_link_responding", None) is False
+        ):
+            status = RadioIdentityStatus.NO_RESPONSE
         return {
-            "status": identity.status.value,
+            "status": status.value,
             "expectedModel": identity.expected_model,
             "answeredModel": identity.answered_model,
             "answeredId": identity.answered_id,
