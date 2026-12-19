@@ -622,6 +622,8 @@ describe('timeout, microphone path and emergency power-off', () => {
       expect(link.closest(markerSelector)).toBeNull();
       link.click();
       await tick();
+      await tick();
+      await tick();
 
       expect(target.querySelector('.tx-modal')).toBeNull();
       const audio = target.querySelector('.settings-modal [data-panel-id="desktop-tx-audio"]')!;

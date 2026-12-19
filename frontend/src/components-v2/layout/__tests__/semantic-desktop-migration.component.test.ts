@@ -1048,7 +1048,13 @@ describe("the SDR face's right-column families are zone-owned (MOR-2231, batch 3
     const after = inventory(afterRoot);
     expect(before.length).toBeGreaterThan(RETIRED.length);
     expect(before.filter((p) => !after.includes(p)))
-      .toEqual(RETIRED.map(([, scope, panelId]) => `${scope} ${panelId}`).sort());
+      // The ten hosts, plus the "Radio controls not on this screen" wrapper: it
+      // exists only while some control is not hosted on the face, so it retires
+      // with its last member. It is not a control host itself.
+      .toEqual([
+        ...RETIRED.map(([, scope, panelId]) => `${scope} ${panelId}`),
+        '.settings-modal desktop-radio-controls',
+      ].sort());
     expect(after.filter((p) => !before.includes(p))).toEqual([]);
     // ...and the surface it DOES place is on screen exactly once, which is the
     // whole of what this declaration buys.

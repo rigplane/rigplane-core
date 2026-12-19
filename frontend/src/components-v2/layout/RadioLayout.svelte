@@ -428,10 +428,14 @@
   async function openSettings(section?: 'txAudio'): Promise<void> {
     settingsOpen = true;
     await tick();
-    const sectionHeader = section === 'txAudio'
+    const findHeader = () => section === 'txAudio'
       ? settingsContent?.querySelector<HTMLButtonElement>('[data-panel-id="desktop-tx-audio"] .panel-header')
       : null;
-    if (sectionHeader?.getAttribute('aria-expanded') === 'false') sectionHeader.click();
+    if (findHeader()?.getAttribute('aria-expanded') === 'false') {
+      findHeader()?.click();
+      await tick();
+    }
+    const sectionHeader = findHeader();
     sectionHeader?.focus({ preventScroll: true });
     sectionHeader?.scrollIntoView?.({ block: 'start' });
   }
@@ -1560,7 +1564,7 @@
     display: none;
   }
 
-  :global(.panel-content-inner:has(:disabled, [aria-disabled="true"])) > .radio-control-note {
+  :global(.panel-content-inner:has(:disabled, [aria-disabled="true"]) > .radio-control-note) {
     display: block;
   }
 

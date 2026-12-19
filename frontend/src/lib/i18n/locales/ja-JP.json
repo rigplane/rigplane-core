@@ -145,7 +145,7 @@
   "core.settings.txLevels.monitorLevel": "モニターレベル",
   "core.settings.txLevels.driveGain": "ドライブゲイン",
   "core.settings.txLevels.disabledReason": "無線機から調整可能な値が届くまで、このレベルは変更できません。",
-  "core.settings.language.label": "表示言語",
+  "core.settings.language.label": "言語",
   "core.settings.language.helpText": "RigPlane UI で使用する言語を選択します。{modeToken} のようなモードコードは言語にかかわらず英語のままです。",
   "core.settings.language.choose": "言語を選択",
   "core.settings.language.srHint": "言語を選択すると UI が即座に更新され、この端末に保存されます。",
