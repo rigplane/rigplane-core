@@ -23,35 +23,72 @@ interface CarrierRow {
   width: number;
 }
 
+interface WaterfallFrame {
+  view: [number, number];
+  hz?: number;
+}
+
+type CarrierFrame = WaterfallFrame & { hz: number };
+
 async function watchRetainedCarrier(page: Page) {
   function install(parseFrame: typeof parseCurrentScopeFrame) {
     const root = () => document.documentElement.dataset;
+    const scopeFrames = new WeakMap<ArrayBuffer, WaterfallFrame | undefined>();
+    let uploadFrame: WaterfallFrame | undefined;
+    window.Uint8Array = new Proxy(Uint8Array, {
+      construct(target, args: unknown[], newTarget): Uint8Array {
+        const bytes = Reflect.construct(target, args, newTarget) as Uint8Array;
+        const buffer = args[0];
+        if (buffer instanceof ArrayBuffer && scopeFrames.has(buffer)
+          && bytes.byteOffset + bytes.byteLength === buffer.byteLength) {
+          // WaterfallRenderer passes the source pixels' length directly to texSubImage2D.
+          Object.defineProperty(bytes, 'length', {
+            get() {
+              uploadFrame = scopeFrames.get(buffer);
+              return bytes.byteLength;
+            },
+          });
+        }
+        return bytes;
+      },
+    });
     window.WebSocket = class extends WebSocket {
       constructor(url: string | URL, protocols?: string | string[]) {
         super(url, protocols);
         if (new URL(this.url).pathname !== '/api/v1/scope') return;
         this.addEventListener('message', ({ data }) => {
           const carrier = root().zoomCarrier;
-          if (!carrier || !(data instanceof ArrayBuffer)) return;
+          if (!(data instanceof ArrayBuffer)) return;
+          scopeFrames.set(data, undefined);
+          if (!carrier) return;
           const parsed = parseFrame(data, { source: 'radio', sourceId: 'radio', epoch: 0 });
           if (!parsed.ok || !parsed.frame.pixels) return;
           const { pixels, levels, viewStartHz, viewEndHz } = parsed.frame;
+          const view: WaterfallFrame['view'] = [viewStartHz, viewEndHz];
+          scopeFrames.set(data, { view });
           pixels.fill(0);
           if (carrier === 'off' || viewEndHz - viewStartHz !== Number(carrier)) return;
           const bin = Math.floor(pixels.length / 4);
           pixels[bin] = levels?.levelMax ?? 80;
-          root().zoomCarrierHz = String(viewStartHz + (bin + 0.5) / pixels.length * (viewEndHz - viewStartHz));
+          const hz = viewStartHz + (bin + 0.5) / pixels.length * (viewEndHz - viewStartHz);
+          scopeFrames.set(data, { view, hz });
+          root().zoomCarrierHz = String(hz);
         });
       }
     };
 
     const gl = WebGL2RenderingContext.prototype;
     const uploads = new WeakMap<WebGL2RenderingContext, number>();
+    const pendingPaint = new WeakMap<WebGL2RenderingContext, WaterfallFrame>();
     const upload = gl.texSubImage2D;
     const draw = gl.drawArrays;
     gl.texSubImage2D = function (this: WebGL2RenderingContext, ...args: unknown[]) {
       Reflect.apply(upload, this, args);
-      if (args[5] === 1) uploads.set(this, (uploads.get(this) ?? 0) + 1);
+      if (args[5] !== 1) return;
+      uploads.set(this, (uploads.get(this) ?? 0) + 1);
+      if (uploadFrame) pendingPaint.set(this, uploadFrame);
+      else pendingPaint.delete(this);
+      uploadFrame = undefined;
     };
     gl.drawArrays = function (this: WebGL2RenderingContext, ...args: Parameters<typeof draw>) {
       draw.apply(this, args);
@@ -74,9 +111,30 @@ async function watchRetainedCarrier(page: Page) {
         if (first !== -1) rows.push({ row: newest - (height - 1 - y), column: (first + last) / 2, width });
       }
       canvas.dataset.carrierRows = JSON.stringify(rows);
+      // The waterfall coalesces incoming frames before uploading new rows. A
+      // view-only draw does not upload a row and cannot release the wait.
+      const frame = pendingPaint.get(this);
+      if (frame) {
+        pendingPaint.delete(this);
+        canvas.dataset.carrierView = JSON.stringify(frame.view);
+        if (frame.hz !== undefined && canvas === document.querySelector('.waterfall-history canvas')) {
+          canvas.dispatchEvent(new CustomEvent<CarrierFrame>('zoom-carrier-painted', {
+            detail: { view: frame.view, hz: frame.hz }, bubbles: true,
+          }));
+        }
+      }
     };
   }
   await page.addInitScript(`(${install.toString()})(${parseCurrentScopeFrame.toString()});`);
+}
+
+function waitForCarrierPaint(page: Page, span: number): Promise<CarrierFrame> {
+  return page.evaluate(zoomSpan => new Promise<CarrierFrame>(resolve => {
+    document.addEventListener('zoom-carrier-painted', event => {
+      resolve((event as CustomEvent<CarrierFrame>).detail);
+    }, { once: true });
+    document.documentElement.dataset.zoomCarrier = String(zoomSpan);
+  }), span);
 }
 
 async function boot(page: import('@playwright/test').Page, info: import('@playwright/test').TestInfo) {
@@ -119,33 +177,59 @@ test('IC-705 at 7.200 LSB: S, B and the zoom keys drive the view; the cluster ne
     await expect.poll(() => { const v = frames.at(-1)?.view; return v ? (v[0]! + v[1]!) / 2 : 0; }).toBe(7_200_000);
 
     // [+] halves and [-] doubles the visible width.
-    await expect.poll(() => width(frames)).toBeGreaterThan(0);
-    const before = width(frames);
+    let before = 0;
+    await expect.poll(() => {
+      before = width(frames);
+      return before;
+    }).toBeGreaterThan(0);
     await page.getByTestId('scope-zoom-in').first().click({ timeout: 10_000 });
-    await expect.poll(() => width(frames)).toBe(before / 2);
-    await page.evaluate(span => { document.documentElement.dataset.zoomCarrier = String(span); }, before / 2);
+    const { view: narrowView, hz } = await test.step('Receive and paint a narrow carrier frame',
+      () => waitForCarrierPaint(page, before / 2));
     const canvas = page.locator('.waterfall-history canvas').first();
     const carrierRows = async () => JSON.parse(await canvas.getAttribute('data-carrier-rows') ?? '[]') as CarrierRow[];
-    const carrierHz = async () => Number(await page.locator('html').getAttribute('data-zoom-carrier-hz'));
-    const projected = (row: CarrierRow, hz: number, [start, end]: number[]) =>
-      Math.floor((hz - start!) / (end! - start!) * row.width);
-    const narrowView = frames.at(-1)!.view;
+    const projected = (width: number, hz: number, [start, end]: number[]) =>
+      Math.floor((hz - start!) / (end! - start!) * width);
     const painted = async () => {
-      const hz = await carrierHz();
-      return (await carrierRows()).find(row => Math.abs(row.column - projected(row, hz, narrowView)) <= 1);
+      return (await carrierRows()).find(row => Math.abs(row.column - projected(row.width, hz, narrowView)) <= 1);
     };
-    await expect.poll(painted).toBeDefined();
+    let matched: CarrierRow | undefined;
+    try {
+      await expect.poll(async () => {
+        matched = await painted();
+        return matched;
+      }).toBeDefined();
+    } catch (cause) {
+      const { currentHz, canvasWidth, rows } = await page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>('.waterfall-history canvas');
+        return {
+          currentHz: document.documentElement.dataset.zoomCarrierHz ?? null,
+          canvasWidth: canvas?.width ?? 0,
+          rows: JSON.parse(canvas?.dataset.carrierRows ?? '[]') as CarrierRow[],
+        };
+      });
+      const nearest = rows.map(row => ({ column: row.column, projected: projected(row.width, hz, narrowView) }))
+        .sort((a, b) => Math.abs(a.column - a.projected) - Math.abs(b.column - b.projected))[0];
+      throw new Error(`No waterfall carrier row matched within 1 column. ${JSON.stringify({
+        narrowView, paintedFrameHz: hz, 'data-zoom-carrier-hz': currentHz, latestView: frames.at(-1)?.view ?? null,
+        carrierRows: rows.length, nearestRowColumn: nearest?.column ?? null,
+        projectedColumn: nearest?.projected ?? (canvasWidth ? projected(canvasWidth, hz, narrowView) : null),
+      })}`, { cause });
+    }
     await page.evaluate(() => { document.documentElement.dataset.zoomCarrier = 'off'; });
-    const original = (await painted())!;
-    const hz = await carrierHz();
+    const original = matched!;
     await page.getByTestId('scope-zoom-out').first().click({ timeout: 10_000 });
-    await expect.poll(() => width(frames)).toBe(before);
-    const widerView = frames.at(-1)!.view;
-    expect(Math.abs(original.column - projected(original, hz, widerView))).toBeGreaterThan(1);
+    let widerView: number[] | undefined;
     await expect.poll(async () => {
-      const retained = (await carrierRows()).find(row => row.row === original.row);
-      return retained ? Math.abs(retained.column - projected(retained, hz, widerView)) : Infinity;
+      const { rows, view } = await canvas.evaluate(element => ({
+        rows: JSON.parse(element.dataset.carrierRows ?? '[]') as CarrierRow[],
+        view: JSON.parse(element.dataset.carrierView ?? 'null') as WaterfallFrame['view'] | null,
+      }));
+      const retained = rows.find(row => row.row === original.row);
+      if (!retained || !view || view[1]! - view[0]! !== before) return Infinity;
+      widerView = view;
+      return Math.abs(retained.column - projected(retained.width, hz, view));
     }).toBeLessThanOrEqual(1);
+    expect(Math.abs(original.column - projected(original.width, hz, widerView!))).toBeGreaterThan(1);
     await page.evaluate(() => { delete document.documentElement.dataset.zoomCarrier; });
 
     // Drag-pan through the cluster's own gap still tunes (the gap is not a button).

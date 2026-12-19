@@ -12,7 +12,10 @@ import { journeyPort, startJourneyServer } from './server-process';
 const PORT = journeyPort(18983);
 // The simulator's ripple band flips every three sweeps: fourteen sweeps cover two full cycles and stay quick on a slow runner.
 const SMOOTHING_SWEEPS = 14;
+// MockIcomRadio defaults MAIN to mid speed (0x01), with a 0.120 s gap in _SCOPE_GAP_S.
+const SCOPE_SWEEP_PERIOD_MS = 120;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
+const WATERFALL_CANVAS = '.waterfall-history canvas';
 const DARK = '0,16,32,255';
 const FIXED_FLOOR_AT_5DB = '15,255,0,255';
 const FIXED_FLOOR_AT_0DB = '0,241,41,255';
@@ -21,8 +24,17 @@ const FIXED_FLOOR_AT_0DB = '0,241,41,255';
 const CARRIER_AT_WHITE = '255,0,0,255';
 const FLOOR_NUDGED_5DB = '0,56,140,255';
 
-interface TraceSample { floor: number; ripple: number; carrier: number; height: number }
-declare global { interface Window { waterfallTraceSamples: TraceSample[] } }
+interface TraceSample { sweepId: string; floor: number; ripple: number; carrier: number; height: number }
+declare global {
+  interface Window {
+    waterfallTraceSamples: TraceSample[];
+    waterfallSweepBuffer: {
+      start(): void;
+      releaseNext(): string | null;
+      stop(): void;
+    };
+  }
+}
 
 function median(values: number[]): number {
   return values.sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
@@ -41,27 +53,135 @@ async function watchTrace(page: Page) {
       sweeps.push({ floor: at(0.32), ripple: at(0.15), carrier: at(0.5) });
     });
   });
-  await page.addInitScript(() => {
+  const installTraceProbe = (parseScopeFrame: typeof parseCurrentScopeFrame, sweepPeriodMs: number) => {
     const samples: TraceSample[] = [];
     window.waterfallTraceSamples = samples;
+    const realNow = Date.now;
+    const virtual = { active: false, now: 0 };
+    Date.now = () => virtual.active ? virtual.now : realNow();
+
+    let pending: Array<{ sweepId: string | null; deliver: () => void }> | null = null;
+    let releasedSweepId: string | null = null;
+    window.waterfallSweepBuffer = {
+      start() {
+        pending = [];
+        virtual.now = realNow();
+        virtual.active = true;
+      },
+      releaseNext() {
+        const sweepIndex = pending?.findIndex(message => message.sweepId !== null) ?? -1;
+        if (pending === null || sweepIndex === -1) return null;
+        releasedSweepId = pending[sweepIndex]!.sweepId;
+        samples.length = 0;
+        virtual.now += sweepPeriodMs;
+        for (const message of pending.splice(0, sweepIndex + 1)) message.deliver();
+        return releasedSweepId;
+      },
+      stop() {
+        const remaining = pending;
+        pending = null;
+        releasedSweepId = null;
+        virtual.active = false;
+        for (const message of remaining ?? []) message.deliver();
+      },
+    };
+
+    const delivered = new WeakMap<ArrayBuffer, { sweepId: string; offset: number; length: number }>();
+    // Hold scope messages in wire order so the next sweep cannot replace the one awaiting paint.
+    const NativeWebSocket = window.WebSocket;
+    window.WebSocket = class extends NativeWebSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols);
+        if (new URL(String(url), window.location.href).pathname !== '/api/v1/scope') return;
+        this.addEventListener('message', (event: MessageEvent) => {
+          if (!event.isTrusted) return;
+          const data: unknown = event.data;
+          const parsed = data instanceof ArrayBuffer
+            ? parseScopeFrame(data, { source: 'radio', sourceId: 'radio', epoch: 0 })
+            : null;
+          const frame = parsed?.ok ? parsed.frame : null;
+          const pixels = frame?.pixels;
+          const sweepId = frame && pixels ? JSON.stringify([frame.sourceId, frame.epoch, frame.seq]) : null;
+          const markDelivered = () => {
+            if (data instanceof ArrayBuffer && pixels && sweepId !== null) {
+              delivered.set(data, { sweepId, offset: pixels.byteOffset, length: pixels.length });
+            }
+          };
+          if (pending === null) {
+            markDelivered();
+            return;
+          }
+          event.stopImmediatePropagation();
+          pending.push({
+            sweepId: frame?.source === 'radio' && frame.receiver === 0 ? sweepId : null,
+            deliver: () => {
+              markDelivered();
+              this.dispatchEvent(new MessageEvent('message', { data, origin: event.origin }));
+            },
+          });
+        });
+      }
+    };
+
+    // SpectrumCanvas gets the context immediately before calling SpectrumRenderer.render.
+    let paint: { ctx: CanvasRenderingContext2D; sweepId?: string } | null = null;
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (
+      this: HTMLCanvasElement, ...args: Parameters<typeof getContext>
+    ) {
+      const ctx = getContext.apply(this, args);
+      if (ctx instanceof CanvasRenderingContext2D && this.matches('.spectrum-container > canvas')) {
+        const activePaint = { ctx };
+        paint = activePaint;
+        queueMicrotask(() => { if (paint === activePaint) paint = null; });
+      }
+      return ctx;
+    } as typeof getContext;
+
+    // The app parses the same wire buffer into its own pixel view. SpectrumPanel and
+    // SpectrumCanvas pass that view through, and render reads its length before averaging.
+    window.Uint8Array = new Proxy(Uint8Array, {
+      construct(target, args, newTarget) {
+        const pixels = Reflect.construct(target, args, newTarget) as Uint8Array;
+        const [buffer, offset, length] = args;
+        const frame = buffer instanceof ArrayBuffer ? delivered.get(buffer) : undefined;
+        if (frame && offset === frame.offset && length === frame.length) {
+          Object.defineProperty(pixels, 'length', {
+            configurable: true,
+            get() {
+              if (paint) paint.sweepId = frame.sweepId;
+              return frame.length;
+            },
+          });
+        }
+        return pixels;
+      },
+    });
+
     // The flat trace is one Path2D stroked with the line colour: record its vertices as the real renderer built them.
-    const vertices = new WeakMap<Path2D, Array<[number, number]>>();
+    const paths = new WeakMap<Path2D, { points: Array<[number, number]>; sweepId: string; ctx: CanvasRenderingContext2D }>();
     const moveTo = Path2D.prototype.moveTo, lineTo = Path2D.prototype.lineTo;
     Path2D.prototype.moveTo = function (this: Path2D, x: number, y: number) {
-      vertices.set(this, [[x, y]]);
+      if (paint?.sweepId !== undefined) {
+        paths.set(this, { points: [[x, y]], sweepId: paint.sweepId, ctx: paint.ctx });
+      }
       moveTo.call(this, x, y);
     };
     Path2D.prototype.lineTo = function (this: Path2D, x: number, y: number) {
-      vertices.get(this)?.push([x, y]);
+      paths.get(this)?.points.push([x, y]);
       lineTo.call(this, x, y);
     };
     const stroke = CanvasRenderingContext2D.prototype.stroke;
     CanvasRenderingContext2D.prototype.stroke = function (this: CanvasRenderingContext2D, ...args: [Path2D?]) {
       Reflect.apply(stroke, this, args);
       const path = args[0];
-      const points = path && vertices.get(path);
-      if (!points || points.length < 50 || !this.canvas.matches('.spectrum-container > canvas')
+      const trace = path && paths.get(path);
+      if (!trace || trace.ctx !== this || trace.points.length < 50
         || String(this.strokeStyle).replace(/\s/g, '') !== 'rgba(210,220,230,0.85)') return;
+      if (paint?.ctx === this) paint = null;
+      const { points, sweepId } = trace;
+      // Cached repaints retain their own identity. Keep the first paint of the release.
+      if (pending !== null && (sweepId !== releasedSweepId || samples.length > 0)) return;
       const { a, d } = this.getTransform();
       const { width, height } = this.canvas;
       // Normalised height from the top of the canvas, taken over the vertices within `spread` of a canvas column fraction.
@@ -71,14 +191,38 @@ async function watchTrace(page: Page) {
       const median = (values: number[]) => values.sort((p, q) => p - q)[values.length >> 1]!;
       const floor = near(0.32, 0.02), ripple = near(0.15, 0.02), carrier = near(0.5, 0.03);
       if (!floor.length || !ripple.length || !carrier.length) return;
-      samples.push({ floor: median(floor), ripple: median(ripple), carrier: Math.min(...carrier), height });
+      samples.push({ sweepId, floor: median(floor), ripple: median(ripple), carrier: Math.min(...carrier), height });
       if (samples.length > 64) samples.shift();
     };
-  });
+  };
+  await page.addInitScript(`(${installTraceProbe.toString()})(${parseCurrentScopeFrame.toString()}, ${SCOPE_SWEEP_PERIOD_MS});`);
   return sweeps;
 }
 
 async function readTrace(page: Page, frames: ReturnType<typeof watchScopeFrames>, count = 5) {
+  if (count === SMOOTHING_SWEEPS) {
+    try {
+      await page.evaluate(() => window.waterfallSweepBuffer.start());
+      const samples: TraceSample[] = [];
+      for (let i = 0; i < count; i++) {
+        let sweepId: string | null = null;
+        await expect.poll(async () => {
+          sweepId = await page.evaluate(() => window.waterfallSweepBuffer.releaseNext());
+          return sweepId !== null;
+        }).toBe(true);
+        let sample: TraceSample | undefined;
+        await expect.poll(async () => {
+          sample = await page.evaluate(id => window.waterfallTraceSamples.find(trace => trace.sweepId === id), sweepId);
+          return sample !== undefined;
+        }, { message: `Painted scope sweep ${sweepId}` }).toBe(true);
+        samples.push(sample!);
+      }
+      return samples;
+    } finally {
+      await page.evaluate(() => window.waterfallSweepBuffer.stop());
+    }
+  }
+
   const start = frames.length;
   await page.evaluate(() => { window.waterfallTraceSamples.length = 0; });
   await expect.poll(() => frames.slice(start).filter(frame => frame.pixels).length).toBeGreaterThanOrEqual(count);
@@ -112,8 +256,26 @@ async function watchWaterfall(page: Page) {
       const colors = Array.from({ length: width }, (_, x) => row.subarray(x * 4, x * 4 + 4).join(','));
       canvas.dataset.floorPixel = colors[Math.floor(width / 4)];
       canvas.dataset.centerPixels = JSON.stringify([...new Set(colors.slice(Math.floor(width * 0.4), Math.ceil(width * 0.6)))]);
+      canvas.dataset.drawCount = String(Number(canvas.dataset.drawCount ?? 0) + 1);
     };
   });
+}
+
+async function afterPaintedRows(page: Page) {
+  const readNewRows = await page.evaluateHandle(selector => {
+    const initialCanvas = document.querySelector<HTMLCanvasElement>(selector);
+    const baseline = Number(initialCanvas?.dataset.drawCount ?? 0);
+    return () => {
+      const currentCanvas = document.querySelector<HTMLCanvasElement>(selector);
+      const drawn = Number(currentCanvas?.dataset.drawCount ?? 0);
+      return currentCanvas === initialCanvas ? drawn - baseline : drawn;
+    };
+  }, WATERFALL_CANVAS);
+  try {
+    await expect.poll(() => readNewRows.evaluate(read => read()), { timeout: 0 }).toBeGreaterThanOrEqual(3);
+  } finally {
+    await readNewRows.dispose();
+  }
 }
 
 async function radioRef(page: Page) {
@@ -187,7 +349,7 @@ for (const portrait of [false, true]) {
       await openPanorama(page, `${BASE_URL}/?ui=v2`);
       await expect.poll(() => frames.some(frame => frame.pixels)).toBe(true);
       await expect.poll(() => radioRef(page)).toBe(5);
-      const waterfall = page.locator('.waterfall-history canvas');
+      const waterfall = page.locator(WATERFALL_CANVAS);
       const ref = page.getByTestId('scope-ref-value');
       const increase = page.getByTestId('scope-ref').getByRole('button', { name: 'Increase scope reference' });
       const auto = page.getByTestId('scope-auto-floor-toggle');
@@ -196,19 +358,23 @@ for (const portrait of [false, true]) {
         await expect(page.locator('.m-layout')).toBeVisible();
         await page.getByRole('tab', { name: 'SCOPE', exact: true }).click({ timeout: 10_000 });
         await expect(auto).toHaveCount(0);
+        await afterPaintedRows(page);
         await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
         await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
         await expect(ref).toHaveText('5');
         await increase.click({ timeout: 10_000 });
         await expect(ref).toHaveText('10');
         await expect.poll(() => radioRef(page)).toBe(10);
+        await afterPaintedRows(page);
         await expect(waterfall).not.toHaveAttribute('data-floor-pixel', DARK);
+        await afterPaintedRows(page);
         await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK, { timeout: 22_000 });
         await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
         expect(writes()).toEqual([10]);
         return;
       }
 
+      await afterPaintedRows(page);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
       await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
       await expect(ref).toHaveText('0');
@@ -228,6 +394,7 @@ for (const portrait of [false, true]) {
 
       await increase.click({ timeout: 10_000 });
       await expect(ref).toHaveText('+5');
+      await afterPaintedRows(page);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FLOOR_NUDGED_5DB);
       await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
       const nudged = await readTrace(page, frames);
@@ -240,6 +407,7 @@ for (const portrait of [false, true]) {
 
       await page.keyboard.press('-');
       await expect(ref).toHaveText('0');
+      await afterPaintedRows(page);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
       const reset = await readTrace(page, frames);
       expect(Math.abs(median(reset.map(sample => sample.floor)) - baselineFloor)).toBeLessThan(adaptiveTolerance);
@@ -267,6 +435,7 @@ for (const portrait of [false, true]) {
       await auto.click({ timeout: 10_000 });
       await expect(auto).toHaveAttribute('aria-pressed', 'false');
       await expect(ref).toHaveText('5');
+      await afterPaintedRows(page);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       await expect(ticks).toHaveText(['0', '-20', '-40', '-60']);
       const avg = page.getByRole('dialog', { name: 'More scope controls' }).getByRole('button', { name: 'AVG', exact: true });
@@ -302,11 +471,13 @@ for (const portrait of [false, true]) {
       await page.keyboard.press('-');
       await expect(ref).toHaveText('0');
       await expect.poll(() => radioRef(page)).toBe(0);
+      await afterPaintedRows(page);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_0DB);
       expect(writes()).toEqual([0]);
       await increase.click({ timeout: 10_000 });
       await expect(ref).toHaveText('5');
       await expect.poll(() => radioRef(page)).toBe(5);
+      await afterPaintedRows(page);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       expect(writes()).toEqual([0, 5]);
 
@@ -328,6 +499,7 @@ for (const portrait of [false, true]) {
       await expect(more).toHaveCount(0);
       await expect(auto).toHaveCount(0);
       // The user switched AUTO off before the toggle disappeared: that choice holds, the new rows stay on the fixed mapping.
+      await afterPaintedRows(page);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       expect(writes()).toEqual([0, 5]);
 
