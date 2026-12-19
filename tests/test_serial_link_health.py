@@ -1301,25 +1301,38 @@ async def test_icom_deferred_response_cannot_clear_a_later_failure(
 
 
 @pytest.mark.asyncio
-async def test_identity_recovery_requires_reply_after_readiness_loss(
+async def test_identity_stays_no_response_until_reply_after_serial_reopen(
     serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, radio, _, server = _silent_radio("yaesu", monkeypatch)
+    cable, radio, link, server = _silent_radio("yaesu", monkeypatch)
     try:
         await _finish(serial_clock, radio.connect())
         verified = server._connection_identity_payload()
         assert verified is not None and verified["status"] == "verified"
 
-        # Model a link whose readiness returns before its next decoded reply.
-        with monkeypatch.context() as lost:
-            lost.setattr(server, "_radio_ready", lambda: False)
-            no_response = server._connection_identity_payload()
-        assert no_response == {**verified, "status": "no_response"}
-        assert radio.radio_ready
+        with monkeypatch.context() as startup:
+            startup.setattr(server, "_radio_ready", lambda: False)
+            assert radio.serial_no_reply is False
+            assert server._connection_identity_payload() == verified
+
+        cable.respond = False
+        for _ in range(SerialLinkHealth.TIMEOUT_THRESHOLD):
+            with pytest.raises(cat_transport.CatTimeoutError):
+                await _finish(serial_clock, _read_frequency_reply(radio))
+        assert cable.opens == 1
+        assert radio.serial_no_reply is True
+        no_response = {**verified, "status": "no_response"}
         assert server._connection_identity_payload() == no_response
 
-        await serial_clock.elapse(0.1)
+        responses = link._link_health.response_count
+        await _finish(serial_clock, YaesuCatPoller(radio)._try_reconnect())
+        assert cable.opens == 2 and link.io_available
+        assert link._link_health.response_count == responses
+        assert server._connection_identity_payload() == no_response
+
+        cable.respond = True
         assert await _finish(serial_clock, _read_frequency_reply(radio)) == 14_074_000
+        assert radio.serial_no_reply is False
         assert server._connection_identity_payload() == verified
     finally:
         await _finish(serial_clock, radio.disconnect())

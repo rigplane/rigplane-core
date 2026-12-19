@@ -1697,7 +1697,6 @@ class WebServer:
         # reconnect (which clears the StateStore) does not drop the saved levels.
         self.monitor_mute: MonitorMuteState = MonitorMuteState()
         self._health_signature: tuple[object, ...] | None = None
-        self._identity_link_loss: tuple[RadioIdentity, float | None] | None = None
         # MOR-5664: the newest reopen attempt number already carried by a
         # revision; a new one bumps the revision without touching the age.
         self._health_attempt_seen = 0
@@ -2056,29 +2055,13 @@ class WebServer:
             else None
         )
         if not isinstance(identity, RadioIdentity):
-            self._identity_link_loss = None
             return None
         status = identity.status
-        if status is RadioIdentityStatus.VERIFIED:
-            stamp = getattr(self._radio, "last_valid_frame_monotonic", None)
-            lost_identity, lost_stamp = self._identity_link_loss or (None, None)
-            if (
-                not self._radio_ready()
-                or getattr(self._radio, "control_connected", None) is False
-                or getattr(self._radio, "serial_no_reply", False) is True
-            ):
-                if lost_identity is not identity:
-                    self._identity_link_loss = (identity, stamp)
-                status = RadioIdentityStatus.NO_RESPONSE
-            elif lost_identity is identity and (
-                stamp is None or (lost_stamp is not None and stamp <= lost_stamp)
-            ):
-                # Reopening the transport can change readiness without a reply.
-                status = RadioIdentityStatus.NO_RESPONSE
-            else:
-                self._identity_link_loss = None
-        else:
-            self._identity_link_loss = None
+        if (
+            status is RadioIdentityStatus.VERIFIED
+            and getattr(self._radio, "serial_no_reply", False) is True
+        ):
+            status = RadioIdentityStatus.NO_RESPONSE
         return {
             "status": status.value,
             "expectedModel": identity.expected_model,
