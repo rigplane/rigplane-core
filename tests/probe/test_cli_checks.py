@@ -32,7 +32,6 @@ import rigplane.cli as cli_module
 from rigplane.backends.discovery import RadioDiscoveryResult
 from rigplane.cli import _probe, probe_main
 from rigplane.cli._probe import _TerminalLines, build_probe_parser, execute
-from rigplane.core import serial_open
 from rigplane.probe import checks as probe_checks
 from rigplane.probe import render, runner
 from rigplane.probe.journal import journal_path, leftover_journal_line
@@ -196,6 +195,7 @@ async def drive(
     is_tty: bool = True,
     lines=None,
     gap_s: float = 0.0,
+    exchange_factory=None,
 ) -> tuple[int, Path]:
     out = tmp_path / "probe.json"
 
@@ -213,7 +213,7 @@ async def drive(
         yes=yes,
         is_tty=is_tty,
         ask=person.ask,
-        exchange_factory=factory,
+        exchange_factory=exchange_factory or factory,
         gap_s=gap_s,
         timeout_s=0.2,
         emit=person.emit,
@@ -565,11 +565,11 @@ async def test_a_late_answer_to_a_timed_out_question_never_answers_the_next() ->
         term.close()
 
 
-@pytest.mark.timeout(30)
 async def test_two_checks_a_late_yes_does_not_authorize_the_second(
     tmp_path, monkeypatch, virtual_clock: VirtualClock
 ) -> None:
     ask_timeout = 0.3
+    probe_budget = 30.0
     monkeypatch.setattr(_probe, "ASK_TIMEOUT_S", ask_timeout)
     for module in (cat_fake, probe_checks, runner):
         virtual_clock.scope_to(monkeypatch, module)
@@ -589,20 +589,17 @@ async def test_two_checks_a_late_yes_does_not_authorize_the_second(
     probe_writer.write.side_effect = to_radio.feed_data
     probe_writer.close.side_effect = to_radio.feed_eof
 
-    async def open_serial(*args, **kwargs):
-        return from_radio, probe_writer
-
-    monkeypatch.setattr(serial_open, "open_serial_port", open_serial)
+    async def exchange_factory():
+        return await _probe._yaesu_exchange(from_radio, probe_writer)
 
     start_prompt, consent_prompt = render.checks_prompt(), render.check_prompt()
-    question = "Look at the radio."
+    question = render.check_question_prompt(QUESTION, ask_timeout)
     consents = iter(["y\n", "n\n"])
     release_late_yes = threading.Event()
 
-    def too_late() -> str | None:
-        if release_late_yes.wait(timeout=30):
-            return "yes\n"
-        return None
+    def too_late() -> str:
+        release_late_yes.wait()
+        return "yes\n"
 
     term = Terminal(
         {
@@ -611,12 +608,12 @@ async def test_two_checks_a_late_yes_does_not_authorize_the_second(
             question: too_late,
         }
     )
-    prompts: list[str] = []
+    written = Counter[str]()
     answered = Counter[str]()
 
     def show(prompt: str) -> None:
         term.write(prompt)
-        prompts.append(prompt)
+        written[prompt] += 1
 
     terminal_lines = _TerminalLines(term.slave, show)
 
@@ -626,52 +623,68 @@ async def test_two_checks_a_late_yes_does_not_authorize_the_second(
         return answer
 
     async def await_consent(prompt: str, occurrence: int) -> None:
-        await virtual_clock.elapse_until(
-            lambda: prompts.count(prompt) == occurrence, limit=30, description=prompt
-        )
+        await await_until(lambda: term.seen[prompt] >= occurrence, description=prompt)
         await await_until(
-            lambda: answered[prompt] == occurrence,
-            timeout=30,
+            lambda: answered[prompt] >= occurrence,
             description=f"the terminal answer to {prompt!r}",
         )
 
     server = asyncio.create_task(radio._handle_client(to_radio, radio_writer))
     task = asyncio.create_task(
-        drive(tmp_path, config, radio, Person(), lines=lines, gap_s=0.05)
+        drive(
+            tmp_path,
+            config,
+            radio,
+            Person(),
+            lines=lines,
+            gap_s=0.05,
+            exchange_factory=exchange_factory,
+        )
     )
+
+    async def advance_to_prompt_write(prompt: str, occurrence: int = 1) -> None:
+        # Drive CAT pacing and exchange timeouts up to the product's prompt write.
+        # A single step cannot expire the timed ask as it opens.
+        deadline = virtual_clock.now + probe_budget
+        while written[prompt] < occurrence and virtual_clock.now < deadline:
+            if task.done():
+                await task
+                break
+            await virtual_clock.elapse(ask_timeout / 2)
+        assert written[prompt] >= occurrence, f"probe did not write {prompt!r}"
+
     try:
+        await advance_to_prompt_write(start_prompt)
         await await_consent(start_prompt, 1)
+        await advance_to_prompt_write(consent_prompt)
         await await_consent(consent_prompt, 1)
-        await virtual_clock.elapse_until(
-            lambda: any(prompt.startswith(question) for prompt in prompts),
-            limit=30,
-            description="the first check's question",
-        )
-        await await_until(
-            lambda: question in term.screen, timeout=30, description=question
-        )
+        await advance_to_prompt_write(question)
+        await await_until(lambda: term.seen[question] == 1, description=question)
         await virtual_clock.elapse(ask_timeout + 0.01)
         release_late_yes.set()
         # The expired prompt has removed its reader. Leave the late line queued
         # until the next prompt is opened, so that prompt must discard it.
         await await_until(
             lambda: bool(select.select([term.slave], [], [], 0)[0]),
-            timeout=30,
             description="the late yes queued on the terminal",
         )
+        await advance_to_prompt_write(consent_prompt, 2)
         await await_consent(consent_prompt, 2)
-        await virtual_clock.elapse_until(task.done, limit=30, description="probe exit")
+        await virtual_clock.elapse(probe_budget)
+        await await_until(task.done, description="probe exit")
         code, out = await task
     finally:
         try:
             if not task.done():
                 task.cancel()
-                await virtual_clock.elapse_until(
-                    task.done, limit=30, description="probe cancellation and restore"
+                await virtual_clock.elapse(probe_budget)
+                await await_until(
+                    task.done, description="probe cancellation and restore"
                 )
             await asyncio.gather(task, return_exceptions=True)
         finally:
             to_radio.feed_eof()
+            release_late_yes.set()
             term.close()
             await server
     first, second = saved(out).checks
