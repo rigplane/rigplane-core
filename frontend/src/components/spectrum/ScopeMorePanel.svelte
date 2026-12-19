@@ -27,36 +27,30 @@
 <script module lang="ts">
   import { t } from '$lib/i18n';
 
-  type MoreSection = 'radio' | 'trace' | 'waterfall' | 'tuning' | 'bands' | 'data';
-  const SECTION_STORAGE_KEY = 'rigplane-scope-more-sections';
+  import { readPanelCollapsed, savePanelCollapsed } from '$lib/stores/panel-collapse';
+
+  const SECTION_DEFAULT_COLLAPSED = {
+    radio: false, trace: true, waterfall: true, tuning: true, bands: true, data: true,
+  } as const;
+  type MoreSection = keyof typeof SECTION_DEFAULT_COLLAPSED;
 
   export const moreText = (key: string, params?: Record<string, string | number>) =>
     t(`core.scope.more.${key}`, params);
 
-  function readSections(): Partial<Record<MoreSection, boolean>> {
-    try {
-      const saved = JSON.parse(localStorage.getItem(SECTION_STORAGE_KEY) ?? 'null');
-      if (saved && typeof saved === 'object' && !Array.isArray(saved)) return saved;
-    } catch { /* Storage is best-effort. */ }
-    return {};
-  }
-
-  function toggleSection(event: MouseEvent, id: MoreSection) {
+  function toggleSection(event: MouseEvent, panelId: string) {
     const details = (event.currentTarget as HTMLElement).closest('details')!;
     event.preventDefault();
     details.open = !details.open;
-    try {
-      localStorage.setItem(SECTION_STORAGE_KEY, JSON.stringify({ ...readSections(), [id]: details.open }));
-    } catch { /* The section still opens or closes without storage. */ }
+    savePanelCollapsed(panelId, !details.open);
   }
   export { moreSection, moreCopy };
 </script>
 
 {#snippet moreSection(id: MoreSection, rows: Snippet)}
-  {@const saved = readSections()[id]}
+  {@const panelId = `scope-more-${id}`}
   <details class="more-section" data-testid={`scope-more-section-${id}`}
-    open={typeof saved === 'boolean' ? saved : id === 'radio'}>
-    <summary onclick={(event) => toggleSection(event, id)}>
+    open={!readPanelCollapsed(panelId, SECTION_DEFAULT_COLLAPSED[id])}>
+    <summary onclick={(event) => toggleSection(event, panelId)}>
       <strong>{moreText(`section.${id}`)}</strong>
       <small class="more-note">{moreText(`section.${id}.note`)}</small>
     </summary>

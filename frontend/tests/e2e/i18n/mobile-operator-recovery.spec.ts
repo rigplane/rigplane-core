@@ -1,6 +1,7 @@
 import { test, expect, type Page, type TestInfo } from '@playwright/test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fulfillControllerRoute, mockCapabilities, mockControllerHeartbeatAck, mockInfo, mockLocalControllerStatus, mockState } from './fixtures';
+import bandPlanGoldens from '../../../src/components/spectrum/__tests__/fixtures/band-plan-responses.json';
 import type { Capabilities } from '../../../src/lib/types/capabilities';
 import type { ServerState } from '../../../src/lib/types/state';
 
@@ -590,6 +591,7 @@ test('SCOPE ⋯ sheet: full-width modal with one setting per row and pressable k
         throw new Error('no opaque background found for a sheet key');
       };
       const rows = [...sheetEl.querySelectorAll<HTMLElement>('.scope-sheet-row')].map((row) => {
+        row.scrollIntoView({ block: 'nearest' });
         const label = row.querySelector<HTMLElement>('.scope-sheet-label');
         const keys = [...row.querySelectorAll<HTMLElement>('button')].map((el) => {
           const rect = el.getBoundingClientRect();
@@ -643,10 +645,15 @@ test('SCOPE ⋯ sheet: full-width modal with one setting per row and pressable k
     expect(Number(audit.sheetZ), `${stage}: sheet layers above the tuning strip`)
       .toBeGreaterThan(Number(audit.stripZ));
     expect(audit.backdrop, `${stage}: visible backdrop, not transparent`).not.toBe('rgba(0, 0, 0, 0)');
-    // One setting per row; the mock radio has no dual_rx, so DUAL is honestly absent.
-    expect(audit.rows.map((r) => r.testid), `${stage}: one row per setting`).toEqual([
-      'scope-mode', 'scope-centerType', 'scope-rbw', 'scope-speed',
-      'scope-duringTx-row', 'scope-vbwNarrow-row',
+    expect(audit.rows.map((r) => [r.testid, r.label]), `${stage}: one labelled row per setting`).toEqual([
+      ['scope-mode', 'Sweep mode'],
+      ['scope-edge', 'Fixed edges'],
+      ['scope-centerType', 'Centre on'],
+      ['scope-rbw', 'Resolution bandwidth'],
+      ['scope-speed', 'Sweep speed'],
+      ['scope-vbwNarrow-row', 'Narrow video filter'],
+      ['scope-duringTx-row', 'Keep sweeping while transmitting'],
+      ['scope-dual-row', 'Second receiver scope'],
     ]);
     // Inactive controls are exempt from the contrast floor; every skipped
     // key must really be disabled (pinned by the single assertion below).
@@ -687,7 +694,22 @@ test('SCOPE ⋯ sheet: full-width modal with one setting per row and pressable k
     expect(byId('scope-mode-1').active, `${stage}: FIX unlit`).toBe('false');
     expect(byId('scope-duringTx-on').active, `${stage}: During TX on`).toBe('true');
     expect(byId('scope-duringTx-off').active, `${stage}: During TX off unlit`).toBe('false');
-    expect(audit.rows.find((r) => r.testid === 'scope-duringTx-row')!.label).toBe('During TX');
+    for (const testid of ['scope-edge', 'scope-dual-row']) {
+      const row = sheet.getByTestId(testid);
+      for (const key of await row.locator('button').all()) await expect(key).toBeDisabled();
+    }
+    for (const key of await sheet.locator('button:enabled').all()) {
+      await key.click({ trial: true });
+    }
+
+    // Exercise the scroll path at both widths with a shorter viewport.
+    await page.setViewportSize({ width, height: 550 });
+    const content = page.locator('.m-sheet-content').filter({ has: sheet });
+    const finalRow = sheet.getByTestId('scope-dual-row');
+    await content.evaluate((element) => { element.scrollTop = 0; });
+    await finalRow.scrollIntoViewIfNeeded();
+    await expect(finalRow).toBeInViewport({ ratio: 1 });
+    expect(await content.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
     // Dismiss through the backdrop; opening the menu writes nothing.
     await page.locator('.m-sheet-backdrop').click({ position: { x: 10, y: 10 } });
     await expect(sheet).toHaveCount(0);
@@ -741,9 +763,8 @@ test('panorama and its landscape and station overlays render without blur (MOR-2
     };
   }));
   const writes = await prepare(page, scopeReadState);
-  await page.route('**/api/v1/band-plan/layers', (route) => route.fulfill({ json: {
-    layers: [{ layer: 'amateur', name: 'Amateur' }, { layer: 'broadcast', name: 'Broadcast' }],
-  } }));
+  await page.route('**/api/v1/band-plan/layers', (route) => route.fulfill({ json: bandPlanGoldens.layers }));
+  await page.route('**/api/v1/band-plan/config', (route) => route.fulfill({ json: bandPlanGoldens.config.US }));
   await page.setViewportSize({ width: 812, height: 375 });
   await page.goto('/');
   await settled(page);
@@ -766,11 +787,15 @@ test('panorama and its landscape and station overlays render without blur (MOR-2
   await toolbar.getByTestId('scope-more').click();
   const more = toolbar.getByTestId('scope-more-panel');
   await expect(more).toBeVisible();
-  await expect(more.getByTestId('scope-more-layers')).toBeVisible();
-  const stations = more.getByRole('button', { name: 'EiBi Stations', exact: true });
+  const bands = more.getByTestId('scope-more-section-bands');
+  await bands.locator('summary').click();
+  await expect(bands.getByTestId('scope-more-layers')).toBeVisible();
+  const stations = bands.getByRole('button', { name: 'Shortwave broadcast schedule', exact: true });
   await expect(stations).toBeVisible();
   await expect(stations).toBeEnabled();
   await stations.click();
+  await expect(more).toHaveCount(0);
+  await expect(page.locator('.eibi-modal')).toBeVisible();
   const backdrop = page.locator('.eibi-backdrop');
   await expect(backdrop).toBeVisible();
   await expect(backdrop).toHaveCSS('position', 'fixed');

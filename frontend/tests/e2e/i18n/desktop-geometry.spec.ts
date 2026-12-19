@@ -1406,7 +1406,7 @@ test.describe('MOR-2545 PR3: the hosted scope row hides by band and never overla
 
   /** '500Hz' → 500, '1kHz' → 1000 — for step-direction assertions. */
   function stepHz(label: string): number {
-    const match = label.trim().match(/^(\d+(?:\.\d+)?)(Hz|kHz|MHz)$/);
+    const match = label.trim().match(/^(\d+(?:\.\d+)?)\s*(Hz|kHz|MHz)$/);
     if (!match) throw new Error(`unparsed step label: ${label}`);
     const unit = { Hz: 1, kHz: 1_000, MHz: 1_000_000 } as const;
     return Number(match[1]) * unit[match[2] as keyof typeof unit];
@@ -1431,6 +1431,9 @@ test.describe('MOR-2545 PR3: the hosted scope row hides by band and never overla
   test('the row STEP arrows move the step down and up', async ({ page }) => {
     await bootHosted(page, 'standard', 1920, 'en-US');
     await expectStepArrows(page.getByTestId('toolbar-row-step'));
+    await page.getByTestId('scope-more').click();
+    await page.getByTestId('scope-more-section-tuning').locator('summary').click();
+    await expect(page.getByTestId('scope-more-step')).toBeHidden();
   });
 
   test('the More STEP copy arrows move the step down and up', async ({ page }) => {
@@ -1441,6 +1444,7 @@ test.describe('MOR-2545 PR3: the hosted scope row hides by band and never overla
     // shows.
     await expect(page.getByTestId('toolbar-row-step')).toBeHidden();
     await page.getByTestId('scope-more').click();
+    await page.getByTestId('scope-more-section-tuning').locator('summary').click();
     const copy = page.getByTestId('scope-more-step');
     await expect(copy).toBeVisible();
     await expectStepArrows(copy);
@@ -1563,6 +1567,11 @@ test.describe('MOR-2545 PR3: the hosted scope row hides by band and never overla
       await page.getByTestId('scope-more').click();
       const panel = page.getByTestId('scope-more-panel');
       await expect(panel).toBeVisible();
+      await panel.getByTestId('scope-more-section-tuning').locator('summary').click();
+      const waterfall = panel.getByTestId('scope-more-section-waterfall');
+      if (await waterfall.getByTestId('scope-overflow-ref').count()) {
+        await waterfall.locator('summary').click();
+      }
       for (const [key] of BANDS) {
         const copySelector = MORE_COPY_SELECTOR[key];
         if (!copySelector) continue;

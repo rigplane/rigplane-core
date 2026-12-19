@@ -31,6 +31,10 @@
     file: string;
   }
 
+  interface BandPlanLayersResponse {
+    layers: LayerInfo[];
+  }
+
   interface Props {
     enableAvg?: boolean;
     enablePeakHold?: boolean;
@@ -181,6 +185,8 @@
     return `top: ${top}px; right: ${right}px;`;
   });
   let availableLayers = $state<LayerInfo[]>([]);
+  let bandPlanStatus = $state<'loading' | 'failed' | 'ready'>('loading');
+  let hasBandPlan = $derived(availableLayers.some(({ layer }) => layer !== 'broadcast-eibi'));
   // The effective region and the selectable regions are the shared
   // band-plan-region state (the panel loads it too, toolbar or not).
   let currentRegion = $derived(getBandPlanRegion());
@@ -188,16 +194,26 @@
 
   // Fetch available layers and the region config from the REST API
   async function fetchLayers() {
+    bandPlanStatus = 'loading';
     try {
       const [layerResp] = await Promise.all([
         apiFetch('/api/v1/band-plan/layers', { headers: getAuthHeaders() }),
         loadBandPlanConfig(),
       ]);
-      if (layerResp.ok) {
-        const data = await layerResp.json();
-        availableLayers = data.layers ?? [];
+      if (!layerResp.ok) {
+        bandPlanStatus = 'failed';
+        return;
       }
-    } catch { /* ignore */ }
+      const data: BandPlanLayersResponse = await layerResp.json();
+      if (!Array.isArray(data.layers)) {
+        bandPlanStatus = 'failed';
+        return;
+      }
+      availableLayers = data.layers;
+      bandPlanStatus = 'ready';
+    } catch {
+      bandPlanStatus = 'failed';
+    }
   }
 
   async function setRegion(region: string) {
@@ -357,9 +373,10 @@
 -->
 {#snippet displayKey(id: string, quick: string, pressed: boolean, toggle: (event: MouseEvent) => void,
   inMore: boolean, testid?: string, unavailable?: boolean)}
-  {@const title = id === 'stacked' && (!inMore || unavailable) ? stackedTraceTitle : undefined}
+  {@const reason = id === 'stacked' && unavailable ? stackedTraceTitle : undefined}
+  {@const title = reason ?? (inMore ? moreText(`${id}.hint`) : id === 'stacked' ? stackedTraceTitle : undefined)}
   <div class:more-screen-row={inMore} class:more-quick-key={!inMore}>
-    {#if inMore}{@render moreCopy(id, title)}{/if}
+    {#if inMore}{@render moreCopy(id, reason)}{/if}
     <button type="button" class="scope-flat-key" class:stacked-trace-key={id === 'stacked'} class:scope-demand-toggle={id === 'live'}
       data-testid={testid} data-lit={pressed} aria-pressed={pressed} disabled={unavailable}
       aria-label={inMore ? moreText(id) : undefined} {title}
@@ -370,8 +387,10 @@
 {#snippet avgPeakKeys(inMore = false)}
   {@render displayKey('stacked', '3D', stackedTrace, () => setStackedTraceEnabled(!stackedTrace),
     inMore, 'scope-3d-toggle', stackedTraceUnavailable)}
-  {@render displayKey('average', 'AVG', enableAvg, () => (enableAvg = !enableAvg), inMore)}
-  {@render displayKey('peak', 'PEAK', enablePeakHold, () => (enablePeakHold = !enablePeakHold), inMore)}
+  {#if !stackedTrace}
+    {@render displayKey('average', 'AVG', enableAvg, () => (enableAvg = !enableAvg), inMore)}
+    {@render displayKey('peak', 'PEAK', enablePeakHold, () => (enablePeakHold = !enablePeakHold), inMore)}
+  {/if}
 {/snippet}
 
 {#snippet rowTail()}
@@ -399,24 +418,25 @@
   </div>
 {/snippet}
 
-{#snippet screenGroup(closeMore?: () => void)}
+{#snippet screenGroup(closeMore?: () => void, waterfallOffset?: Snippet)}
   {#snippet trace()}{@render avgPeakKeys(true)}{/snippet}
   {#snippet waterfall()}
     {@render displayKey('floor', '', autoFloor, () => (autoFloor = !autoFloor), true, 'scope-auto-floor-toggle')}
+    {@render waterfallOffset?.()}
     <div class="more-screen-row" data-testid="scope-more-brt">
       {@render moreCopy('brightness')}
       <span class="scope-stepper scope-capsule">
         <button type="button" class="scope-step-key" onclick={() => (brtLevel = clampBrt(brtLevel, -5))}
-          aria-label={moreText('decrease', { control: moreText('brightness') })}>{moreText('glyph.minus')}</button>
+          title={moreText('brightness.hint')} aria-label={moreText('decrease', { control: moreText('brightness') })}>{moreText('glyph.minus')}</button>
         <span class="scope-step-value">{moreText('value', { value: brtLevel > 0 ? `+${brtLevel}` : brtLevel })}</span>
         <button type="button" class="scope-step-key" onclick={() => (brtLevel = clampBrt(brtLevel, 5))}
-          aria-label={moreText('increase', { control: moreText('brightness') })}>{moreText('glyph.plus')}</button>
+          title={moreText('brightness.hint')} aria-label={moreText('increase', { control: moreText('brightness') })}>{moreText('glyph.plus')}</button>
       </span>
     </div>
     {@render displayKey('smooth', '', enableSmooth, () => (enableSmooth = !enableSmooth), true)}
     <div class="more-screen-row">
       {@render moreCopy('colours')}
-      <select class="scope-capsule-select" bind:value={colorScheme} aria-label={moreText('colours')}>
+      <select class="scope-capsule-select" bind:value={colorScheme} aria-label={moreText('colours')} title={moreText('colours.hint')}>
         <option value="classic">{moreText('colours.option.classic')}</option>
         <option value="thermal">{moreText('colours.option.thermal')}</option>
         <option value="grayscale">{moreText('colours.option.grayscale')}</option>
@@ -428,13 +448,13 @@
       {@render moreCopy('step')}
       <span class="scope-stepper scope-capsule">
         <button type="button" class="scope-step-key" onclick={cycleStepDown}
-          aria-label={moreText('decrease', { control: moreText('step') })}>{moreText('glyph.previous')}</button>
+          title={moreText('step.hint')} aria-label={moreText('decrease', { control: moreText('step') })}>{moreText('glyph.previous')}</button>
         <button type="button" class="scope-step-key step-cycler" onclick={cycleStep}
-          oncontextmenu={cycleStepDown} title={moreText('step.cycle')}>
+          oncontextmenu={cycleStepDown} title={`${moreText('step.hint')} ${moreText('step.cycle')}`}>
           <span class="scope-step-value step-wide-value">{moreText(stepHz >= 1000 ? 'step.khz' : 'step.hz', { value: stepHz >= 1000 ? stepHz / 1000 : stepHz })}</span>
         </button>
         <button type="button" class="scope-step-key" onclick={cycleStep}
-          aria-label={moreText('increase', { control: moreText('step') })}>{moreText('glyph.next')}</button>
+          title={moreText('step.hint')} aria-label={moreText('increase', { control: moreText('step') })}>{moreText('glyph.next')}</button>
       </span>
     </div>
     {#if !hideAutoStepToggle}
@@ -442,15 +462,15 @@
     {/if}
   {/snippet}
   {#snippet bands()}
-    {#if availableLayers.length > 1}
+    {#if hasBandPlan}
       <div class="more-layers" data-testid="scope-more-layers">
         {#if availableRegions.length > 1}
           {@render moreCopy('region')}
           <div class="region-selector">
             {#each availableRegions as region}
               <button type="button" class="scope-flat-key region-key" data-lit={region === currentRegion}
-                aria-pressed={region === currentRegion} onclick={() => setRegion(region)}
-              >{['US', 'IARU-R1', 'IARU-R3'].includes(region) ? moreText(`region.option.${region}`) : moreText('value', { value: region })}</button>
+                aria-pressed={region === currentRegion} title={moreText('region.hint')} onclick={() => setRegion(region)}
+              >{['US', 'IARU-R1', 'IARU-R2', 'IARU-R3'].includes(region) ? moreText(`region.option.${region}`) : moreText('value', { value: region })}</button>
             {/each}
           </div>
         {/if}
@@ -458,18 +478,18 @@
         <div class="region-selector">
           {#each availableLayers as layer}
             <button type="button" class="scope-flat-key layer-key" data-lit={isLayerVisible(hiddenLayers, layer.layer)}
-              aria-pressed={isLayerVisible(hiddenLayers, layer.layer)} onclick={() => toggleLayer(layer.layer)}
+              aria-pressed={isLayerVisible(hiddenLayers, layer.layer)} title={moreText('layers.hint')} onclick={() => toggleLayer(layer.layer)}
             >{['ham', 'broadcast', 'utility', 'broadcast-eibi'].includes(layer.layer) ? moreText(`layers.option.${layer.layer}`) : moreText('value', { value: layer.name })}</button>
           {/each}
         </div>
         <div class="more-screen-row">
           {@render moreCopy('eibi')}
-          <button type="button" class="scope-flat-key eibi-key" aria-label={moreText('eibi')}
+          <button type="button" class="scope-flat-key eibi-key" aria-label={moreText('eibi')} title={moreText('eibi.hint')}
             onclick={() => { showEiBi = true; closeMore?.(); }}>{moreText('eibi.open')}</button>
         </div>
       </div>
     {:else}
-      <small>{moreText('bands.empty')}</small>
+      <small>{moreText(`bands.${bandPlanStatus === 'ready' ? 'empty' : bandPlanStatus}`)}</small>
     {/if}
   {/snippet}
   {#snippet data()}
@@ -612,7 +632,7 @@
       </div>
       <div class="toolbar-sub-separator hide-mobile"></div>
       <div class="toolbar-group hide-mobile">
-        <span class="toolbar-label">REF</span>
+        <span class="toolbar-label">{useAutoFloor ? moreText('waterfallOffset') : 'REF'}</span>
         <button class="toolbar-btn small" disabled={refDisabled} onclick={() => changeRef(-5)}>−</button>
         <!-- MOR-2658: an unread REF renders EMPTY in the reserved `.ref-value`
              slot — never a '—'. MOR-4605: while AUTO is on the slot carries
@@ -649,8 +669,10 @@
       <button class="toolbar-btn stacked-trace-key" class:active={stackedTrace} data-testid="scope-3d-toggle" aria-pressed={stackedTrace}
         disabled={stackedTraceUnavailable} title={stackedTraceTitle}
         onclick={() => setStackedTraceEnabled(!stackedTrace)}>3D</button>
-      <button class="toolbar-btn" class:active={enableAvg} onclick={() => (enableAvg = !enableAvg)}>AVG</button>
-      <button class="toolbar-btn" class:active={enablePeakHold} onclick={() => (enablePeakHold = !enablePeakHold)}>PEAK</button>
+      {#if !stackedTrace}
+        <button class="toolbar-btn" class:active={enableAvg} onclick={() => (enableAvg = !enableAvg)}>AVG</button>
+        <button class="toolbar-btn" class:active={enablePeakHold} onclick={() => (enablePeakHold = !enablePeakHold)}>PEAK</button>
+      {/if}
       <button class="toolbar-btn" class:active={enableSmooth} onclick={() => (enableSmooth = !enableSmooth)}>SMTH</button>
     </div>
     <div class="toolbar-sub-separator hide-mobile"></div>
@@ -683,7 +705,9 @@
           </div>
           {#if hasCapability('scope') && !hideScopeControls}
             <div class="gear-row">
-              <span class="gear-label">REF</span>
+              <span class="gear-label" title={useAutoFloor ? moreText('waterfallOffset') : undefined}>
+                {useAutoFloor ? moreText('waterfallOffset.short') : 'REF'}
+              </span>
               <button class="gear-btn" disabled={refDisabled} onclick={() => changeRef(-5)} aria-label="Decrease reference">−</button>
               <!-- MOR-2658: an unread REF renders EMPTY in the reserved
                    `.gear-value` slot — never a '—'. MOR-4605: while AUTO is
@@ -785,14 +809,6 @@
 </div>
 
 <style>
-  /* AVG and PEAK shape the flat trace only. In both toolbar variants they are
-     the two keys right after the 3D key, and they are hidden while it is lit
-     (pinned by tests/e2e/renderers/stacked-trace-toggle.spec.ts). */
-  .stacked-trace-key[aria-pressed='true'] + button,
-  .stacked-trace-key[aria-pressed='true'] + button + button {
-    display: none;
-  }
-
   .spectrum-toolbar {
     display: flex;
     align-items: center;
@@ -875,17 +891,6 @@
   .semantic-scope-controls-host :global(.scope-flat-key[data-lit='true']) { text-shadow: none; }
   .semantic-scope-controls-host :global(.scope-flat-key:hover:not(:disabled)) { filter: none; }
 
-  /* The More STEP copy shows only while the row's STEP is hidden by the
-      surface container's step band — the SAME literal scope-capsule.css
-      hides the row's STEP with (container queries resolve on DOM ancestry,
-      so the fixed-position panel still sees the container; the band value
-      is pinned together with the sheet's by the component tests). */
-  .toolbar-step-copy { display: none; }
-
-  @container scope-controls (max-width: 320px) {
-    .toolbar-step-copy { display: flex; }
-  }
-
   /* The row's STEP cycler: label + reserved-width value in the stepper's
      middle (click up / context-menu down). The capsule sheet sizes only
      the arrow keys (`:not(.step-cycler)`), so this natural width and the
@@ -921,6 +926,17 @@
   .more-quick-key { display: contents; }
   .more-layers .region-selector { padding: 0; }
   .more-screen-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; padding: 5px 0; }
+  /* The More STEP copy shows only while the row's STEP is hidden by the
+      surface container's step band — the SAME literal scope-capsule.css
+      hides the row's STEP with (container queries resolve on DOM ancestry,
+      so the fixed-position panel still sees the container; the band value
+      is pinned together with the sheet's by the component tests). */
+  .toolbar-step-copy { display: none; }
+
+  @container scope-controls (max-width: 320px) {
+    .toolbar-step-copy { display: flex; }
+  }
+
   .more-screen-row .scope-flat-key, .more-layers .scope-flat-key { white-space: normal; height: auto; min-height: 24px; text-transform: none; }
 
   .toolbar-separator {

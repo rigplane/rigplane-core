@@ -385,10 +385,15 @@ for (const inset of [0, 48]) {
         }
         mount(ScopeMorePanel, { target: document.body, props: {
           anchor, onClose: () => {},
-          radioHeld: createRawSnippet(() => ({ render: () => '<div style="height:500px">Tall controls</div>' })),
+          children: createRawSnippet(() => ({ render: () => '<div style="height:500px">Tall controls</div>' })),
         } });
       }, withBar);
-      await fits(page.getByTestId('scope-more-panel'), inset + 8, withBar ? 212 : 252);
+      const panel = page.getByTestId('scope-more-panel');
+      await expect(panel.getByText('Tall controls')).toBeAttached();
+      await fits(panel, inset + 8, withBar ? 212 : 252);
+      expect(await panel.evaluate((element) => element.scrollHeight)).toBeGreaterThan(
+        await panel.evaluate((element) => element.clientHeight),
+      );
       await fits(page.getByTestId('scope-more-backdrop'), inset, 260);
     });
   }

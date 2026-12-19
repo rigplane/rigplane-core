@@ -16,8 +16,8 @@
  *       not reach the callback.
  *   field identity — every choice/toggle control names ITS OWN field in the
  *       callback, not a neighbour's (the copy-paste-loop mutation class).
- *   MOR-2545 owner rules — one row; no `NAME: true/false` text; no `—`/`?`
- *       placeholders; unread = drawn unlit in place with its label; MAIN/SUB
+ *   MOR-2545 owner rules — one row; no `NAME: true/false` text;
+ *       unread toolbar keys stay unlit in place with their label; MAIN/SUB
  *       absent without the structural receiver fact; More opens on the
  *       [MORE ▾] key, closes on Esc and outside click, and returns focus.
  *   MOR-2545 PR3 — the hosted look (HOSTED mounts only, gated on the
@@ -40,6 +40,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { flushSync, mount, unmount, createRawSnippet } from 'svelte';
 import { getLocale, setLocale } from '$lib/i18n';
+import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
+import { IC7300_CAPABILITIES, IC7300_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
+import type { FieldStatus } from '$lib/types/state';
 import ScopeControlsSurface, {
   CHOICES, TOGGLES, type ScopeChoiceField, type ScopeToggleField,
 } from '../ScopeControlsSurface.svelte';
@@ -251,18 +254,16 @@ describe('unread leaves render honestly, never fabricated (MOR-2545 owner rules)
     r.dispose();
   });
 
-  it('never prints a placeholder or a NAME: true/false text anywhere in the surface', () => {
+  it('never prints a question-mark placeholder or NAME: true/false text', () => {
     const r = render(base());
     r.openMore();
     const text = r.root()!.textContent ?? '';
     expect(text).not.toMatch(/:\s*(true|false)/i);
-    expect(text).not.toContain('—');
     expect(text).not.toContain('?');
     r.dispose();
   });
 
-  // Same honesty bar in CTR with EVERY value unread: steppers EMPTY, toggles label-only.
-  it('in CTR with every value unread prints no placeholder and no true/false text', () => {
+  it('keeps unread stepper slots empty in CTR and avoids boolean text', () => {
     const r = render(withSc({
       mode: known(0), span: unread(), refDb: unread(), speed: unread(),
       hold: unread(), dual: unread(), duringTx: unread(), vbwNarrow: unread(),
@@ -270,7 +271,10 @@ describe('unread leaves render honestly, never fabricated (MOR-2545 owner rules)
     }));
     r.openMore();
     const text = r.root()!.textContent ?? '';
-    expect(text).not.toMatch(/[—?–]|UNKNOWN|:\s*(true|false)/i);
+    expect(text).not.toMatch(/[?]|:\s*(true|false)/i);
+    for (const id of ['scope-span-value', 'scope-ref-value', 'scope-speed-value']) {
+      expect(r.el(id)!.textContent).toBe('');
+    }
     r.dispose();
   });
 
@@ -495,6 +499,52 @@ describe('the More panel ([MORE ▾])', () => {
     expect(document.activeElement).toBe(r.el('scope-more-panel'));
     expect(r.el('scope-more-panel')!.hasAttribute('popover')).toBe(false); // no top-layer route (round 4)
     expect(r.el('scope-more-backdrop')!.hasAttribute('popover')).toBe(false);
+    r.dispose();
+  });
+
+  it.each([
+    [undefined, '—'], [false, 'Off'], [true, 'On'],
+  ] as const)('shows the confirmed More toggle state %s without treating unknown as Off', (confirmed, label) => {
+    const field = confirmed === undefined ? unread<boolean>() : known(confirmed);
+    const r = render(withSc({ hold: field, duringTx: field }));
+    r.openMore();
+    for (const id of ['scope-overflow-hold-key', 'scope-duringTx']) {
+      const key = r.el(id) as HTMLButtonElement;
+      expect(key.textContent).toBe(label);
+      expect(key.disabled).toBe(confirmed === undefined);
+      expect(key.getAttribute('aria-pressed')).toBe(confirmed === undefined ? null : String(confirmed));
+      if (confirmed === undefined) {
+        expect(key.title).toBe('Not yet observed');
+        expect(key.closest('.scope-more-row')?.querySelector('.more-reason')?.textContent)
+          .toBe('Not yet observed');
+      }
+    }
+    r.dispose();
+  });
+
+  const rbwStatus = {
+    storePath: 'scope_controls.global.display.rbw', observed: false, freshness: 'unknown',
+  } as const;
+
+  it.each([
+    [{ ...rbwStatus, availability: 'undeclared' }, 'Not supported by this radio'],
+    [{ ...rbwStatus, availability: 'missing' }, 'Not yet observed'],
+    [{ ...rbwStatus, availability: 'unavailable', message: 'Provider refused RBW during acquisition' },
+      'Provider refused RBW during acquisition'],
+    [{ ...rbwStatus, availability: 'unavailable', unavailableMode: 'CW', message: 'Raw provider fallback' },
+      'Not available in CW on this radio'],
+  ] satisfies [FieldStatus, string][])('shows the projected RBW reason for %o', (status, reason) => {
+    const view = toRadioViewModel({
+      ...IC7300_STATE,
+      fieldStatus: { ...IC7300_STATE.fieldStatus, 'scopeControls.rbw': status },
+    }, IC7300_CAPABILITIES)!;
+    const r = render(view);
+    r.openMore();
+    const row = r.el('scope-rbw')!;
+    const key = r.el('scope-rbw-0') as HTMLButtonElement;
+    expect(key.disabled).toBe(true);
+    expect(row.querySelector('.more-reason')?.textContent).toBe(reason);
+    expect(key.title).toBe(reason);
     r.dispose();
   });
 
@@ -1182,7 +1232,7 @@ describe('phone More sheet (MOR-2987)', () => {
       radio.querySelector('summary')!.click();
       expect(radio.open).toBe(false);
     } finally {
-      localStorage.removeItem('rigplane-scope-more-sections');
+      localStorage.removeItem('rigplane:panel-collapsed');
       r.dispose();
     }
   });

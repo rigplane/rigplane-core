@@ -128,11 +128,10 @@
      * (SpectrumToolbar, via SemanticRadioSurfaces) hands it over through the
      * `scopeControls` snippet's second parameter; the markup and handlers
      * stay the host's — this surface only places the group. The snippet
-     * receives a close callback so entries that open their own surface
-     * (EiBi) can close the More panel, as the old layer dropdown closed
-     * itself.
+     * receives a close callback for EiBi and the optional steppers for the
+     * local waterfall offset when Auto floor is active.
      */
-    moreScreen?: Snippet<[closeMore?: () => void]>;
+    moreScreen?: Snippet<[closeMore?: () => void, waterfallOffset?: Snippet]>;
     /**
      * MOR-2545 PR3 — the host toolbar's row tail (STEP, BANDS, spacer,
      * AVG/PEAK quick keys), rendered between the receiver capsule and
@@ -188,8 +187,12 @@
 
   function moreReason(field: ScopeControlsField<unknown> | undefined): string | undefined {
     if (!field?.availability.message) return disabledFieldReasonText(field);
-    return blockedReasonLabel(field.availability.message)
-      ?? disabledFieldReasonText({ ...field, availability: { ...field.availability, message: undefined } });
+    return blockedReasonLabel(field.availability.message) ?? disabledFieldReasonText(field);
+  }
+
+  function toggleLabel(confirmed: boolean | undefined): string {
+    return t(confirmed === undefined ? 'core.spectrum.toggleUnknown'
+      : confirmed ? 'core.spectrum.toggleOn' : 'core.spectrum.toggleOff');
   }
 
   function toggleInstrument(field: ScopeToggleField) {
@@ -319,23 +322,25 @@
   {@const choice = choiceInstrument(field, values)}
   {@const current = valueOf(sc?.[field])}
   {@const blocked = field === 'edge' && !edgeApplicable}
-  {@const reason = blocked
+  {@const fact = sc?.[field]}
+  {@const reason = blocked && fact?.availability.structural && !fact.availability.message
     ? modeKnown === undefined ? moreReason(sc?.mode) : moreText('reason.fixedEdges')
-    : moreReason(sc?.[field])}
+    : moreReason(fact)}
+  {@const title = reason ?? moreText(`${field}.hint`)}
   <div class="scope-more-row" class:scope-sheet-row={moreAsSheet} role="radiogroup" aria-label={moreText(field)} data-testid={testid} data-overflow={overflow}>
     {@render moreCopy(field, reason)}
     <div class="scope-sheet-options">
       {#each values as value (value)}
         {@const label = field === 'edge' ? moreText('value', { value }) : moreText(`${field}.option.${value}`)}
         {#if moreAsSheet}
-          <HardwareButton active={current === value} title={reason} disabled={blocked || !choice.available}
+          <HardwareButton active={current === value} {title} disabled={blocked || !choice.available}
             indicator="edge-left" color="cyan" role="radio"
             ariaChecked={current === undefined ? undefined : current === value}
             data={{ testid: `${testid}-${value}` }}
             onclick={() => { if (!blocked) choice.invoke(value); }}>{label}</HardwareButton>
         {:else}
           <ScopeFlatKey kind="choice" {label} testid={`${testid}-${value}`}
-            lit={current === undefined ? null : current === value} title={reason}
+            lit={current === undefined ? null : current === value} {title}
             disabled={blocked || !choice.available} onclick={() => { if (!blocked) choice.invoke(value); }} />
         {/if}
       {/each}
@@ -345,6 +350,7 @@
 
 {#snippet moreStepper(field: string, testid: string, text: string,
   down: ReturnType<typeof spanInstrument>, up: ReturnType<typeof spanInstrument>, reason?: string, overflow?: string)}
+  {@const title = reason ?? moreText(`${field}.hint`)}
   <div class="scope-more-row" class:scope-sheet-row={moreAsSheet} data-testid={testid} data-overflow={overflow} title={reason}>
     {@render moreCopy(field, reason)}
     <div class="scope-sheet-options">
@@ -355,10 +361,10 @@
           <output class="scope-step-value" data-testid={`${testid}-value`}>{field === 'speed' || !text ? text : moreText('value', { value: text })}</output>
         {/if}
         {#if moreAsSheet}
-          <HardwareButton title={reason} disabled={!action.available} indicator="edge-left" color="cyan"
+          <HardwareButton {title} disabled={!action.available} indicator="edge-left" color="cyan"
             ariaLabel={label} onclick={() => action.invoke()}>{glyph}</HardwareButton>
         {:else}
-          <button type="button" class="scope-step-key" aria-label={label} title={reason}
+          <button type="button" class="scope-step-key" aria-label={label} {title}
             disabled={!action.available} onclick={() => action.invoke()}>{glyph}</button>
         {/if}
       {/each}
@@ -423,9 +429,9 @@
         </div>
       {/if}
 
-      {#if sc.refDb.availability.structural}
+      {#if refOffset || sc.refDb.availability.structural}
         <div class="scope-stepper" data-testid="scope-ref">
-          <span class="scope-finite-name">REF</span>
+          <span class="scope-finite-name">{refOffset ? moreText('waterfallOffset') : 'REF'}</span>
           {#key rendererContext}{#key finiteAppearance.action}<ControlInstrumentRendererHost
             seat={actionSeat('refDb', -5, 'scope reference')} renderer={finiteAppearance.action}
           />{/key}{/key}
@@ -480,16 +486,18 @@
           {/if}
         {/if}
 
-        {#if sc.refDb.availability.structural}
+        {#if refOffset || sc.refDb.availability.structural}
           {@const refDown = refInstrument(-5)}
           {@const refUp = refInstrument(5)}
-          <span class="scope-stepper" class:scope-capsule={hosted} data-overflow="ref" data-testid="scope-ref">
-            <span class="scope-name">REF</span>
-            <button type="button" class="scope-step-key" aria-label="Decrease scope reference"
-              title={refOffset ? undefined : disabledFieldReasonText(sc.refDb)} disabled={!refDown.available} onclick={() => refDown.invoke()}>&#8249;</button>
+          <span class="scope-stepper" class:scope-capsule={hosted} class:scope-offset={!!refOffset} data-overflow="ref" data-testid="scope-ref">
+            <span class="scope-name" title={refOffset ? moreText('waterfallOffset') : undefined}>
+              {refOffset ? moreText('waterfallOffset.short') : 'REF'}
+            </span>
+            <button type="button" class="scope-step-key" aria-label={refOffset ? moreText('decrease', { control: moreText('waterfallOffset') }) : 'Decrease scope reference'}
+              title={refOffset ? moreText('waterfallOffset.hint') : disabledFieldReasonText(sc.refDb)} disabled={!refDown.available} onclick={() => refDown.invoke()}>&#8249;</button>
             <output class="scope-step-value" data-testid="scope-ref-value">{refText}</output>
-            <button type="button" class="scope-step-key" aria-label="Increase scope reference"
-              title={refOffset ? undefined : disabledFieldReasonText(sc.refDb)} disabled={!refUp.available} onclick={() => refUp.invoke()}>&#8250;</button>
+            <button type="button" class="scope-step-key" aria-label={refOffset ? moreText('increase', { control: moreText('waterfallOffset') }) : 'Increase scope reference'}
+              title={refOffset ? moreText('waterfallOffset.hint') : disabledFieldReasonText(sc.refDb)} disabled={!refUp.available} onclick={() => refUp.invoke()}>&#8250;</button>
           </span>
         {/if}
 
@@ -524,8 +532,17 @@
           {#snippet menu()}
             {@render moreSection('radio', radioHeld)}
             {#if moreScreen}
-              <div data-testid="scope-more-screen">{@render moreScreen(() => { moreOpen = false; })}</div>
+              <div data-testid="scope-more-screen">
+                {@render moreScreen(() => { moreOpen = false; }, refOffset && !moreAsSheet ? waterfallOffset : undefined)}
+              </div>
+            {:else if refOffset && !moreAsSheet}
+              {@render moreSection('waterfall', waterfallOffset)}
             {/if}
+          {/snippet}
+          {#snippet waterfallOffset()}
+            <div class="scope-more-overflow">
+              {@render moreStepper('waterfallOffset', 'scope-overflow-ref', refText, refInstrument(-5), refInstrument(5), undefined, 'ref')}
+            </div>
           {/snippet}
           {#if moreOpen && moreAsSheet}
             <BottomSheet bind:open={moreOpen} title={sheetTitle} onclose={() => moreKeyEl?.focus()}>
@@ -540,16 +557,19 @@
             <div data-testid="scope-more-radio-held">
               {#if !moreAsSheet}
                 {@const hold = toggleInstrument('hold')}
+                {@const holdReason = moreReason(sc.hold)}
                 <div class="scope-more-overflow" data-testid="scope-more-overflow">
                   {@render moreChoice('receiver', [0, 1], 'scope-overflow-receiver', 'receiver')}
                   <div class="scope-more-row" data-overflow="hold" data-testid="scope-overflow-hold">
-                    {@render moreCopy('hold', moreReason(sc?.hold))}
-                    <ScopeFlatKey label={t(hold.confirmed ? 'core.spectrum.toggleOn' : 'core.spectrum.toggleOff')}
+                    {@render moreCopy('hold', holdReason)}
+                    <ScopeFlatKey label={toggleLabel(hold.confirmed)} title={holdReason ?? moreText('hold.hint')}
                       ariaLabel={moreText('hold')} testid="scope-overflow-hold-key" lit={hold.confirmed ?? null}
                       disabled={!hold.available} onclick={() => hold.invoke()} />
                   </div>
-                  {@render moreStepper('ref', 'scope-overflow-ref', refText, refInstrument(-5), refInstrument(5),
-                    refOffset ? undefined : sc?.refRange == null ? moreText('reason.refRange') : moreReason(sc.refDb), 'ref')}
+                  {#if !refOffset}
+                    {@render moreStepper('ref', 'scope-overflow-ref', refText, refInstrument(-5), refInstrument(5),
+                      sc.refRange == null ? moreReason(sc.refDb) ?? moreText('reason.refRange') : moreReason(sc.refDb), 'ref')}
+                  {/if}
                   {@render moreStepper('span', 'scope-overflow-span', spanText, spanInstrument(-1), spanInstrument(1),
                     spanFixedBlocked ? moreText('reason.spanModes') : moreReason(modeKnown === undefined ? sc?.mode : spanField), 'span')}
                 </div>
@@ -562,15 +582,16 @@
                 speedInstrument(-1), speedInstrument(1), moreReason(sc.speed))}
               {#each MORE_TOGGLES as field (field)}
                 {@const toggle = toggleInstrument(field)}
-                {@const reason = field === 'dual' && !sc?.dual.availability.structural
+                {@const reason = field === 'dual' && !sc.dual.availability.structural && view.topologyId.startsWith('1/')
                   ? moreText('reason.singleReceiver') : moreReason(sc?.[field])}
+                {@const title = reason ?? moreText(`${field}.hint`)}
                 <div class="scope-more-row" class:scope-sheet-row={moreAsSheet} data-testid={`scope-${field}-row`}>
                   {@render moreCopy(field, reason)}
                   {#if moreAsSheet}
                     <div class="scope-sheet-options" role="radiogroup" aria-label={moreText(field)}>
                       {#each [false, true] as next (next)}
                         {@const side = next ? 'on' : 'off'}
-                        <HardwareButton active={toggle.confirmed === next} title={reason} disabled={!toggle.available}
+                        <HardwareButton active={toggle.confirmed === next} {title} disabled={!toggle.available}
                           indicator="edge-left" color="cyan" role="radio"
                           ariaChecked={toggle.confirmed === undefined ? undefined : toggle.confirmed === next}
                           data={{ testid: `scope-${field}-${side}` }}
@@ -579,9 +600,9 @@
                       {/each}
                     </div>
                   {:else}
-                    <ScopeFlatKey label={t(toggle.confirmed ? 'core.spectrum.toggleOn' : 'core.spectrum.toggleOff')}
+                    <ScopeFlatKey label={toggleLabel(toggle.confirmed)}
                       ariaLabel={moreText(field)} testid={`scope-${field}`} lit={toggle.confirmed ?? null}
-                      title={reason} disabled={!toggle.available} onclick={() => toggle.invoke()} />
+                      {title} disabled={!toggle.available} onclick={() => toggle.invoke()} />
                   {/if}
                 </div>
               {/each}
@@ -724,6 +745,10 @@
     font-variant-numeric: tabular-nums;
     color: var(--vfo-lamp-color, var(--dl-vfo-red-text, var(--dl-vfo-red, #e2362c)));
   }
+
+  /* The local offset reads −30…+30. Keep the wider radio readback slot
+     for REF while fitting the longer offset label in the same row bands. */
+  .scope-stepper.scope-offset .scope-step-value { min-width: 3ch; }
 
   /* The More key's anchor: the More panel positions itself against this. */
   .scope-more-anchor {
