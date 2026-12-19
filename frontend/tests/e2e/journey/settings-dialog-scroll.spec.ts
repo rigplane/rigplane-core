@@ -1,7 +1,8 @@
 /**
  * MOR-5908 verifies that desktop Settings panels stay unclipped and the dialog
- * body scrolls to the TX input help. The 600px case holds the desktop layout
- * across the app's mobile breakpoint while Chromium resizes the viewport.
+ * body scrolls to the TX input help. Viewports stay at or above 640 px in both
+ * dimensions: below that the app mounts the mobile skin, which has no desktop
+ * Settings dialog.
  */
 import { expect, test } from '@playwright/test';
 
@@ -21,15 +22,8 @@ test('desktop Settings fits the viewport and scrolls to TX input device help', a
   await expect(dialog).toBeVisible({ timeout: 5_000 });
   await expect(help).toBeVisible({ timeout: 5_000 });
 
-  for (const height of [720, 800, 600]) {
+  for (const height of [720, 800, 660]) {
     await test.step(`Settings at 1280×${height}`, async () => {
-      if (height === 600) {
-        await page.evaluate(() => {
-          window.addEventListener('resize', (event) => {
-            if (window.innerHeight === 600) event.stopImmediatePropagation();
-          }, { capture: true });
-        });
-      }
       await page.setViewportSize({ width: 1280, height });
 
       await expect.poll(
@@ -63,7 +57,7 @@ test('desktop Settings fits the viewport and scrolls to TX input device help', a
               (body.scrollHeight > body.clientHeight && body.scrollTop > 0 &&
                 ['auto', 'scroll'].includes(getComputedStyle(body).overflowY)),
           };
-        }, height === 600, { timeout: 5_000 }),
+        }, height === 660, { timeout: 5_000 }),
         { timeout: 5_000, message: 'Settings stays in the viewport and its body scrolls to the TX input help' },
       ).toEqual({
         viewport: { width: 1280, height },
