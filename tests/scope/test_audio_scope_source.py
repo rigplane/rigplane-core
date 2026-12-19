@@ -1,6 +1,9 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
+from rigplane.audio import fft_scope
 from rigplane.audio.scope_source import AudioFftSource, AudioPassband, PcmTap
 from rigplane.scope.models import Coverage, FollowView, View
 
@@ -16,6 +19,111 @@ class Tap(PcmTap):
     async def release(self):
         self.callback = None
         self.releases += 1
+
+
+async def test_narrow_cw_tone_contrast(virtual_clock, monkeypatch):
+    monkeypatch.setattr(fft_scope, "time", SimpleNamespace(monotonic=virtual_clock))
+    await virtual_clock.elapse(1)
+    sample_rate = 48000
+    fft_size = 4096
+    hop = sample_rate // 20
+    tuned = 14_100_000
+    facts = AudioPassband(tuned, -312.5, 312.5, "upper", -600)
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: facts)
+    frames = []
+    source.on_frame(frames.append)
+
+    default_scope = fft_scope.AudioFftScope(
+        fft_size=fft_size, sample_rate=sample_rate, hop_size=hop
+    )
+    default_scope.set_center_freq(tuned)
+    default_frames = []
+    default_scope.on_frame(default_frames.append)
+
+    count = fft_size + 39 * hop
+    rng = np.random.default_rng(5910)
+    spectrum = np.fft.rfft(rng.standard_normal(count))
+    frequencies = np.fft.rfftfreq(count, 1 / sample_rate)
+    spectrum[(frequencies < 350) | (frequencies > 850)] *= 10 ** (-45 / 20)
+    noise = np.fft.irfft(spectrum, n=count)
+    noise *= 400 / np.std(noise)
+    tone_peak = 400 * np.sqrt(2) * 10 ** (15 / 20)
+    tone = tone_peak * np.sin(2 * np.pi * 600 * np.arange(count) / sample_rate)
+    pcm = np.rint(noise + tone).astype("<i2")
+
+    await source.start()
+    try:
+        tap.callback(pcm[:fft_size].tobytes())
+        default_scope.feed_audio(pcm[:fft_size].tobytes())
+        for start in range(fft_size, count, hop):
+            await virtual_clock.elapse(0.06)
+            chunk = pcm[start : start + hop].tobytes()
+            tap.callback(chunk)
+            default_scope.feed_audio(chunk)
+    finally:
+        await source.stop()
+        default_scope.stop()
+
+    assert len(frames) == len(default_frames) == 40
+    step = sample_rate / fft_size
+    lo = int(np.ceil(287.5 / step))
+    hi = int(np.floor(912.5 / step)) + 1
+    tone_bin = round(600 / step) - lo
+    tail = 12
+    pixels = np.array([list(frame.pixels) for frame in frames[-tail:]])
+    default_pixels = np.array(
+        [
+            list(frame.pixels[fft_size // 2 + lo : fft_size // 2 + hi])
+            for frame in default_frames[-tail:]
+        ]
+    )
+    noise_bins = np.arange(hi - lo) != tone_bin
+    noise_px = np.median(pixels[:, noise_bins], axis=1)
+    default_noise_px = np.median(default_pixels[:, noise_bins], axis=1)
+    contrast = np.median(pixels[:, tone_bin] - noise_px)
+    default_contrast = np.median(default_pixels[:, tone_bin] - default_noise_px)
+    levels = (
+        f"CW contrast {contrast:g} px (default {default_contrast:g} px), "
+        f"noise {np.median(noise_px):g} px (default {np.median(default_noise_px):g} px)"
+    )
+    print(levels)
+    assert contrast >= 75, levels
+    assert contrast - default_contrast >= 25, levels
+    assert np.median(default_noise_px) - np.median(noise_px) >= 45, levels
+
+
+@pytest.mark.parametrize(
+    "sideband,low,high,carrier,expected",
+    [
+        ("upper", 0, 24000, 0, (4, 298)),
+        ("upper", -312.5, 312.5, -600, (25, 77)),
+        ("lower", -312.5, 312.5, 600, (25, 77)),
+        ("both", -600, 300, 0, (5, 51)),
+        ("both", -900, -300, 0, (26, 76)),
+        ("upper", 585, 610, 0, (4, 298)),
+        ("upper", 585, 622, 0, (50, 53)),
+        ("upper", 4000, 5000, 0, (4, 298)),
+    ],
+)
+async def test_mapper_range_tracks_passband(sideband, low, high, carrier, expected):
+    tuned = 14_100_000
+    facts = AudioPassband(tuned, 0, 1000, "upper")
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: facts)
+    pcm = np.zeros(4096, dtype="<i2").tobytes()
+    await source.start()
+    try:
+        tap.callback(pcm)
+        facts = AudioPassband(tuned, low, high, sideband, carrier)
+        tap.callback(pcm)
+        assert source.producer._mapper._inband_bins == expected
+        await source.stop()
+        await source.start()
+        tap.callback(pcm)
+        assert source.producer._mapper._inband_bins == expected
+    finally:
+        await source.stop()
 
 
 @pytest.mark.parametrize(
@@ -260,9 +368,6 @@ async def test_ruled_slice_places_tone_at_main_offset(virtual_clock, monkeypatch
         )
         assert new_frames[-1].coverage == Coverage(tuned - 1800, tuned + 1800)
         assert len(new_frames[-1].pixels) == len(main_frames[-1].pixels) == 307
-        # The same tone saturates adjacent bins under the two level windows
-        # (the new producer estimates over the full spectrum, main over the
-        # crop), so the peak indices agree to one bin.
         new_peak = int(np.argmax(np.frombuffer(new_frames[-1].pixels, dtype=np.uint8)))
         main_peak = int(
             np.argmax(np.frombuffer(main_frames[-1].pixels, dtype=np.uint8))
