@@ -23,6 +23,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import Mock
 
 import platformdirs
 import pytest
@@ -31,10 +32,14 @@ import rigplane.cli as cli_module
 from rigplane.backends.discovery import RadioDiscoveryResult
 from rigplane.cli import _probe, probe_main
 from rigplane.cli._probe import _TerminalLines, build_probe_parser, execute
-from rigplane.probe import render
+from rigplane.core import serial_open
+from rigplane.probe import checks as probe_checks
+from rigplane.probe import render, runner
 from rigplane.probe.journal import journal_path, leftover_journal_line
 from rigplane.probe.model import CheckRecord, CheckWitness, ProbeFile
 from rigplane.profiles.rig_loader import discover_rigs
+from rigplane.testing.timing import VirtualClock, await_until
+from rigplane_testkit.yaesu import cat_fake
 from tests.probe.test_checks_engine import (
     SPLIT,
     cat_exchange,
@@ -560,36 +565,115 @@ async def test_a_late_answer_to_a_timed_out_question_never_answers_the_next() ->
         term.close()
 
 
-@pytest.mark.realtime(
-    reason="a real pseudo-terminal, a real question time-out and a late answer"
-)
+@pytest.mark.timeout(30)
 async def test_two_checks_a_late_yes_does_not_authorize_the_second(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, virtual_clock: VirtualClock
 ) -> None:
-    monkeypatch.setattr(_probe, "ASK_TIMEOUT_S", 0.3)
-    config = load(tmp_path, "ft991a", SPLIT + SECOND_POWER)
-    radio = await cat_radio()
-    radio.hold("PC", "020")
-    consents = iter(["y\n", "n\n"])
+    ask_timeout = 0.3
+    monkeypatch.setattr(_probe, "ASK_TIMEOUT_S", ask_timeout)
+    for module in (cat_fake, probe_checks, runner):
+        virtual_clock.scope_to(monkeypatch, module)
+    # Keep the pacing sleeps on the virtual loop so elapse controls their order.
+    monkeypatch.setattr(runner, "asyncio", asyncio)
 
-    def too_late() -> str:
-        time.sleep(0.4)  # past the 0.3 s limit, while check 1 is restoring
-        return "yes\n"
+    config = load(tmp_path, "ft991a", SPLIT + SECOND_POWER)
+    radio = cat_fake.FakeCatRadio(profile="ft991a")
+    radio.hold("FB", "014250000")
+    radio.hold("FT", "0", {"2": "0", "3": "1"})
+    radio.hold("PC", "020")
+    # Keep the production CAT exchange, with the fake's replies on this loop.
+    to_radio, from_radio = asyncio.StreamReader(), asyncio.StreamReader()
+    radio_writer = Mock(spec=asyncio.StreamWriter)
+    radio_writer.write.side_effect = from_radio.feed_data
+    probe_writer = Mock(spec=asyncio.StreamWriter)
+    probe_writer.write.side_effect = to_radio.feed_data
+    probe_writer.close.side_effect = to_radio.feed_eof
+
+    async def open_serial(*args, **kwargs):
+        return from_radio, probe_writer
+
+    monkeypatch.setattr(serial_open, "open_serial_port", open_serial)
+
+    start_prompt, consent_prompt = render.checks_prompt(), render.check_prompt()
+    question = "Look at the radio."
+    consents = iter(["y\n", "n\n"])
+    release_late_yes = threading.Event()
+
+    def too_late() -> str | None:
+        if release_late_yes.wait(timeout=30):
+            return "yes\n"
+        return None
 
     term = Terminal(
         {
-            render.checks_prompt(): "y\n",
-            render.check_prompt(): lambda: next(consents),
-            "Look at the radio.": too_late,
+            start_prompt: "y\n",
+            consent_prompt: lambda: next(consents),
+            question: too_late,
         }
     )
-    try:
-        code, out = await drive(
-            tmp_path, config, radio, Person(), lines=term.lines(), gap_s=0.05
+    prompts: list[str] = []
+    answered = Counter[str]()
+
+    def show(prompt: str) -> None:
+        term.write(prompt)
+        prompts.append(prompt)
+
+    terminal_lines = _TerminalLines(term.slave, show)
+
+    async def lines(prompt: str) -> str | None:
+        answer = await terminal_lines(prompt)
+        answered[prompt] += 1
+        return answer
+
+    async def await_consent(prompt: str, occurrence: int) -> None:
+        await virtual_clock.elapse_until(
+            lambda: prompts.count(prompt) == occurrence, limit=30, description=prompt
         )
+        await await_until(
+            lambda: answered[prompt] == occurrence,
+            timeout=30,
+            description=f"the terminal answer to {prompt!r}",
+        )
+
+    server = asyncio.create_task(radio._handle_client(to_radio, radio_writer))
+    task = asyncio.create_task(
+        drive(tmp_path, config, radio, Person(), lines=lines, gap_s=0.05)
+    )
+    try:
+        await await_consent(start_prompt, 1)
+        await await_consent(consent_prompt, 1)
+        await virtual_clock.elapse_until(
+            lambda: any(prompt.startswith(question) for prompt in prompts),
+            limit=30,
+            description="the first check's question",
+        )
+        await await_until(
+            lambda: question in term.screen, timeout=30, description=question
+        )
+        await virtual_clock.elapse(ask_timeout + 0.01)
+        release_late_yes.set()
+        # The expired prompt has removed its reader. Leave the late line queued
+        # until the next prompt is opened, so that prompt must discard it.
+        await await_until(
+            lambda: bool(select.select([term.slave], [], [], 0)[0]),
+            timeout=30,
+            description="the late yes queued on the terminal",
+        )
+        await await_consent(consent_prompt, 2)
+        await virtual_clock.elapse_until(task.done, limit=30, description="probe exit")
+        code, out = await task
     finally:
-        term.close()
-        await radio.stop()
+        try:
+            if not task.done():
+                task.cancel()
+                await virtual_clock.elapse_until(
+                    task.done, limit=30, description="probe cancellation and restore"
+                )
+            await asyncio.gather(task, return_exceptions=True)
+        finally:
+            to_radio.feed_eof()
+            term.close()
+            await server
     first, second = saved(out).checks
     assert code == 0 and first.answers[0].skipped
     assert (first.restored, first.verified) == (True, True)
