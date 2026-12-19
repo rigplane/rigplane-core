@@ -256,6 +256,7 @@ async def test_release_and_abort_operations_use_profile_bytes_at_strict_priority
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     ("answer", "expected"),
     [
@@ -266,16 +267,25 @@ async def test_release_and_abort_operations_use_profile_bytes_at_strict_priority
     ids=["fb", "fa", "no-answer"],
 )
 async def test_force_receive_settles_on_the_radio_answer(
-    answer: int | None, expected: ActuationResult
+    answer: int | None,
+    expected: ActuationResult,
+    monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: VirtualClock,
 ) -> None:
+    _scope_civ_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(ptt_off_answer=answer)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.2
-    await radio.connect()
     try:
-        result = await radio.actuate(
-            _token(), ActuationOperation.FORCE_RECEIVE, is_current=lambda: True
-        )
+        await _connect_serial_on_clock(radio, virtual_clock)
+        release = asyncio.create_task(_force_receive(radio))
+        await virtual_clock.elapse(radio._civ_min_interval)
+        if answer is None:
+            # Both the unkey and its fallback read go unanswered.
+            await virtual_clock.elapse(
+                radio._civ_get_timeout + TX_READ_DEADLINE_SECONDS
+            )
+        result = await release
         sent = list(link.sent_frames)
     finally:
         await radio.disconnect()
@@ -295,6 +305,30 @@ async def _force_receive(radio: IcomRadio) -> ActuationResult:
     return await radio.actuate(
         _token(), ActuationOperation.FORCE_RECEIVE, is_current=lambda: True
     )
+
+
+def _scope_civ_clock(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
+    # The legacy shim can replace a parent package's module attribute.
+    for name in (
+        "rigplane.runtime.radio",
+        "rigplane.core.civ",
+        "rigplane.runtime._civ_rx",
+        "rigplane.backends._icom_serial_base",
+    ):
+        module = import_module(name)
+        virtual_clock.scope_to(monkeypatch, module)
+        # Keep sleeps on the loop clock, so only the test advances them.
+        monkeypatch.setattr(module, "asyncio", asyncio)
+
+
+async def _connect_serial_on_clock(
+    radio: Icom7610SerialRadio, virtual_clock: VirtualClock
+) -> None:
+    connecting = asyncio.create_task(radio.connect())
+    await virtual_clock.elapse(radio._civ_min_interval)
+    await connecting
 
 
 @pytest.mark.parametrize("error", [TimeoutError, StaleBeforeWireError])
@@ -400,19 +434,34 @@ async def test_a_late_answer_to_a_timed_out_unkey_does_not_settle_the_next(
 
 
 @pytest.mark.asyncio
-async def test_an_unkey_after_a_dropped_write_sink_stays_uncertain() -> None:
+@pytest.mark.timeout(10)
+async def test_an_unkey_after_a_dropped_write_sink_stays_uncertain(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
     """MOR-2860: a fire-and-forget write still unanswered when the unkey starts
     loses its sink, so an FB in the unkey's window may be that write's."""
+    _scope_civ_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink()
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.2
-    await radio.connect()
     try:
-        await radio._send_civ_raw(
-            build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x0F, data=b"\x01"),
-            wait_response=False,
+        await _connect_serial_on_clock(radio, virtual_clock)
+        write = asyncio.create_task(
+            radio._send_civ_raw(
+                build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x0F, data=b"\x01"),
+                wait_response=False,
+            )
         )
-        result = await _force_receive(radio)
+        await virtual_clock.elapse(radio._civ_min_interval)
+        await write
+        release = asyncio.create_task(_force_receive(radio))
+        # The fake returns FB for the unkey and nothing for the fallback read.
+        await virtual_clock.elapse(
+            2 * radio._civ_min_interval
+            + radio._civ_get_timeout
+            + TX_READ_DEADLINE_SECONDS
+        )
+        result = await release
         assert parse_civ_frame(link.sent_frames[-1]).data == b""
     finally:
         await radio.disconnect()
@@ -421,7 +470,10 @@ async def test_an_unkey_after_a_dropped_write_sink_stays_uncertain() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unkey_after_an_expired_read_sink_is_confirmed_by_its_fb() -> None:
+@pytest.mark.timeout(10)
+async def test_an_unkey_after_an_expired_read_sink_is_confirmed_by_its_fb(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
     """MOR-4384: an expired READ sink leaves the unkey's FB unambiguous.
 
     A read is never answered with FB, so a background read whose answer
@@ -431,16 +483,18 @@ async def test_an_unkey_after_an_expired_read_sink_is_confirmed_by_its_fb() -> N
     above). Under the TX fault matrix's silent drop, dozens of poll reads
     expire at once; flagging each one kept every release uncertain.
     """
+    _scope_civ_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink()
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.2
-    await radio.connect()
     try:
+        await _connect_serial_on_clock(radio, virtual_clock)
         tracker = radio._civ_request_tracker
         key = CivRequestKey(command=0x15, sub=0x02)
         sink = tracker.register_ack(wait=False, response_key=key, refused_read=key)
         assert isinstance(sink, int)
-        tracker.mark_sent(1.0, token=sink)  # its window closed long ago
+        tracker.mark_sent(virtual_clock(), token=sink)
+        await virtual_clock.elapse(radio._civ_get_timeout + 0.001)
         radio._civ_runtime._cleanup_stale_civ_waiters()
         assert tracker.ack_sink_count == 0
         result = await _force_receive(radio)
@@ -451,7 +505,10 @@ async def test_an_unkey_after_an_expired_read_sink_is_confirmed_by_its_fb() -> N
 
 
 @pytest.mark.asyncio
-async def test_a_refused_unkey_after_a_lost_write_fb_is_never_accepted_blind() -> None:
+@pytest.mark.timeout(10)
+async def test_a_refused_unkey_after_a_lost_write_fb_is_never_accepted_blind(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
     """MOR-4384 P0: a bare reply settling a sink while the unkey waits is ambiguous.
 
     1. Write A (fire-and-forget) loses its FB -- in the field the key-on.
@@ -462,26 +519,41 @@ async def test_a_refused_unkey_after_a_lost_write_fb_is_never_accepted_blind() -
     B "succeeded" on somebody else's answer. The release must not be
     ACCEPTED without the PTT readback.
     """
+    _scope_civ_clock(monkeypatch, virtual_clock)
     link = _FakeSerialCivLink(ptt_off_answer=0xFA)
     radio = Icom7610SerialRadio(device="/dev/ttyUSB0", civ_link=link)
     radio._civ_get_timeout = 0.5
-    await radio.connect()
     try:
+        await _connect_serial_on_clock(radio, virtual_clock)
         runtime, tracker = radio._civ_runtime, radio._civ_request_tracker
-        await radio._send_civ_raw(
-            build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x0F, data=b"\x01"),
-            wait_response=False,
-        )  # A: the fake never answers it
+        write = asyncio.create_task(
+            radio._send_civ_raw(
+                build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x0F, data=b"\x01"),
+                wait_response=False,
+            )
+        )
+        await virtual_clock.elapse(radio._civ_min_interval)
+        await write  # A: the fake never answers it
         sent_before = len(link.sent_frames)
         release = asyncio.ensure_future(_force_receive(radio))
-        while tracker.ack_sink_count:  # B's FA has taken A's sink
-            await asyncio.sleep(0)
+        await virtual_clock.elapse(radio._civ_min_interval)
+        await await_until(
+            lambda: not tracker.ack_sink_count, description="B's FA to take A's sink"
+        )
+        transaction_timeout = 0.5
         transaction = asyncio.ensure_future(
             runtime.execute_civ_transaction(
                 build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x17, data=b"\xff"),
                 expect="ack",
-                timeout=0.5,
+                timeout=transaction_timeout,
             )
+        )
+        await virtual_clock.elapse(radio._civ_min_interval)
+        # C's FB goes to B. C and any readback from B have no answers left.
+        await virtual_clock.elapse(
+            radio._civ_min_interval
+            + max(transaction_timeout, radio._civ_get_timeout)
+            + TX_READ_DEADLINE_SECONDS
         )
         result = await release
         await asyncio.gather(transaction, return_exceptions=True)
@@ -697,14 +769,62 @@ async def test_serial_writer_rechecks_managed_currency(
 
 
 @pytest.fixture(params=["lan", "7610-serial", "7300-serial"])
-async def release_radio(request, monkeypatch):
-    from _perf_helpers import fast_connect
+async def _connected_release_radio(request, monkeypatch):
     from rigplane.backends.ic7300 import Ic7300SerialRadio
     from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
     from rigplane_testkit.icom import MockIcomRadio
     from rigplane_testkit.serial import CivSerialFake
+
+    sim = None
+    fake = None
+    if request.param == "lan":
+        sim = MockIcomRadio(stateful_ptt=True, unsolicited_civ=False)
+        await sim.start()
+        radio = IcomRadio(
+            "127.0.0.1",
+            port=sim.control_port,
+            username="testuser",
+            password="testpass",
+            model="IC-7610",
+        )
+    else:
+        model = "IC-7610" if request.param == "7610-serial" else "IC-7300"
+        fake = CivSerialFake(model=model)
+        link = SerialCivLink(
+            device="/dev/fake", open_serial_connection=fake.open_serial_connection
+        )
+        cls = Icom7610SerialRadio if model == "IC-7610" else Ic7300SerialRadio
+        radio = cls(
+            device="/dev/fake", civ_link=link, _enumerate_serial_ports_fn=lambda: []
+        )
+
+    # Connect before installing virtual time so the UDP handshake can use its
+    # own pacing. Keep the same startup shortcuts without patching asyncio.
+    try:
+        if sim is not None:
+            with monkeypatch.context() as startup:
+                control_phase = import_module("rigplane.runtime._control_phase")
+                startup.setattr(
+                    control_phase, "wait_for_radio_startup_ready", AsyncMock()
+                )
+                startup.setattr(CoreRadio, "_fetch_initial_state", AsyncMock())
+                await radio.connect()
+        else:
+            await radio.connect()
+        yield radio, sim, fake
+    finally:
+        try:
+            await radio.disconnect()
+        finally:
+            if sim is not None:
+                await sim.stop()
+
+
+@pytest.fixture
+async def release_radio(_connected_release_radio, virtual_clock, monkeypatch):
     from tx_observation_fakes import civ_transmit_state_reply
 
+    radio, sim, fake = _connected_release_radio
     script = {"read": "rx", "off": "drop-ack", "reads": 0, "offs": 0}
     read_sent = asyncio.Event()
 
@@ -721,19 +841,7 @@ async def release_radio(request, monkeypatch):
                 return civ_transmit_state_reply(script["read"], radio._radio_addr)
         return original
 
-    sim = None
-    if request.param == "lan":
-        sim = MockIcomRadio(stateful_ptt=True, unsolicited_civ=False)
-        await sim.start()
-        radio = IcomRadio(
-            "127.0.0.1",
-            port=sim.control_port,
-            username="testuser",
-            password="testpass",
-            model="IC-7610",
-        )
-        with fast_connect():
-            await radio.connect()
+    if sim is not None:
         dispatch = sim._dispatch_civ
 
         def lan(cmd, payload, from_addr):
@@ -748,16 +856,6 @@ async def release_radio(request, monkeypatch):
 
         monkeypatch.setattr(sim, "_dispatch_civ", lan)
     else:
-        model = "IC-7610" if request.param == "7610-serial" else "IC-7300"
-        fake = CivSerialFake(model=model)
-        link = SerialCivLink(
-            device="/dev/fake", open_serial_connection=fake.open_serial_connection
-        )
-        cls = Icom7610SerialRadio if model == "IC-7610" else Ic7300SerialRadio
-        radio = cls(
-            device="/dev/fake", civ_link=link, _enumerate_serial_ports_fn=lambda: []
-        )
-        await radio.connect()
         dispatch = fake._answer
 
         def serial(frame, conn, raw):
@@ -790,28 +888,29 @@ async def release_radio(request, monkeypatch):
         pending = asyncio.create_task(
             runtime.execute_civ_raw(raw, wait_response=wait_response)
         )
-        await asyncio.wait_for(read_sent.wait(), 1)
+        await await_until(
+            read_sent.is_set, timeout=1, description="the fake's PTT read dispatch"
+        )
         return pending, runtime._ptt_reply_ledger._owed[-1]
 
     async def replay(packet):
-        radio._civ_transport._packet_queue.put_nowait(packet)
+        packet_queue = radio._civ_transport._packet_queue
+        packet_queue.put_nowait(packet)
         # A normal answer wakes a serial pump already awaiting its link reader.
         await runtime.execute_civ_raw(
             build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x03),
             wait_response=False,
         )
+        await await_until(packet_queue.empty, description="the RX pump to take replay")
 
-    try:
+    with monkeypatch.context() as clock_scope:
+        _scope_civ_clock(clock_scope, virtual_clock)
         yield radio, script, read_sent, replay, inject, start_read
-    finally:
-        with fast_connect():
-            await radio.disconnect()
-        if sim is not None:
-            await sim.stop()
 
 
+@pytest.mark.timeout(10)
 @pytest.mark.parametrize(
-    "release_radio,case,prior,answer,expected",
+    "_connected_release_radio,case,prior,answer,expected",
     [
         (transport, *row)
         for transport in ("lan", "7610-serial", "7300-serial")
@@ -847,10 +946,10 @@ async def release_radio(request, monkeypatch):
         ]
         if row[1] != "cached" or transport == "lan"
     ],
-    indirect=["release_radio"],
+    indirect=["_connected_release_radio"],
 )
 async def test_two_read_release_matrix(
-    release_radio, monkeypatch, case, prior, answer, expected
+    release_radio, monkeypatch, virtual_clock, case, prior, answer, expected
 ):
     from dataclasses import replace
     from _helpers import wrap_civ_in_udp
@@ -861,10 +960,8 @@ async def test_two_read_release_matrix(
 
     radio, script, read_sent, replay, inject, start_read = release_radio
     runtime = radio._civ_runtime
-    clock = [0.0]
-    runtime._ptt_ledger = ledger = PttReplyLedger(
-        clock=lambda: clock[0], answer_window=2
-    )
+    runtime._ptt_ledger = ledger = PttReplyLedger(clock=virtual_clock, answer_window=2)
+    answer_window = radio._civ_get_timeout + 0.001
 
     blocked = prior not in (None, "expired", "cached")
     script["read"] = "silence"
@@ -873,6 +970,8 @@ async def test_two_read_release_matrix(
         pending, a = await start_read(waiter)
         if prior in ("unmapped", "broadcast", "refusal"):
             await inject(prior)
+        if prior == "silence":
+            await virtual_clock.elapse(answer_window)
         if prior in ("refusal", "silence"):
             with pytest.raises(
                 CommandRejectedError if prior == "refusal" else TimeoutError
@@ -891,10 +990,21 @@ async def test_two_read_release_matrix(
         await inject()
     if prior == "expired":
         assert script["ptt"]() is False
-        clock[0] = ledger.lifetime + 0.001
+        # While the ledger ages, virtual time can outrun LAN watchdog keepalives.
+        if not isinstance(radio._civ_transport, SerialCivTransport):
+            await runtime.stop_data_watchdog()
+        await virtual_clock.elapse(ledger.lifetime + 0.001)
     if answer == "re-emitted" or case.startswith("A6-"):
         script["read"] = "rx"
-        assert (await radio.read_transmit_state()).value is False
+        before = script["reads"]
+        readback = asyncio.create_task(radio.read_transmit_state())
+        await await_until(
+            lambda: readback.done() or (script["reads"] > before and ledger.eligible()),
+            description="the preliminary RX reply to reach the ledger",
+        )
+        if not readback.done():
+            await virtual_clock.elapse(radio._PTT_READBACK_SETTLE_S)
+        assert (await readback).value is False
         assert ledger.eligible() and ledger.orphan_count == 0
     if answer in ("stale", "re-emitted"):
         radio._civ_request_tracker.expire_ack_sinks(answer_window=0.0)
@@ -933,11 +1043,17 @@ async def test_two_read_release_matrix(
             runtime._ptt_reply_packets[packet] -= 2.1
     read_sent.clear()
     before = script["reads"]
+    offs_before = script["offs"]
     note_dispatch = runtime._note_ptt_dispatch
+    read_context = None
 
     def observe(frame, is_current=None):
+        nonlocal read_context
         entry = note_dispatch(frame, is_current)
-        if answer == "settle" and isinstance(is_current, _PttReadContext):
+        if not isinstance(is_current, _PttReadContext):
+            return entry
+        read_context = is_current
+        if answer == "settle":
             current = is_current.is_current
 
             def settle_current():
@@ -962,12 +1078,22 @@ async def test_two_read_release_matrix(
         else _force_receive(radio)
     )
     try:
+        if not case.endswith("settle-read") and script["off"] in ("drop-ack", "lost"):
+            await await_until(
+                lambda: script["offs"] > offs_before,
+                description="the fake to receive the unanswered unkey",
+            )
+            await virtual_clock.elapse(answer_window)
         if held:
-            await asyncio.wait_for(read_sent.wait(), 1)
+            await await_until(
+                read_sent.is_set, timeout=1, description="the held release read"
+            )
             if answer == "concurrent":
                 pending, c = await start_read()
                 await pending
                 b = ledger._owed[0]
+                # Both fake reads are silent. Injection routes B's first answer
+                # before the settle timer can run, with C's entry still owed.
                 assert await inject() is b.answered_by and c.answered_by is None
             elif answer == "twin":
                 await replay(packet)
@@ -979,7 +1105,26 @@ async def test_two_read_release_matrix(
                 )
             else:
                 await inject(answer if answer in ("ack", "refusal") else "rx")
-        result = await asyncio.wait_for(task, 1)
+        if answer in ("twin", "ack"):
+            # A duplicate packet and a bare FB cannot settle the held read.
+            await virtual_clock.elapse(TX_READ_DEADLINE_SECONDS)
+        else:
+            await await_until(
+                lambda: (
+                    task.done()
+                    or (
+                        read_context is not None
+                        and read_context.entry is not None
+                        and read_context.entry.answered_by is not None
+                        and read_context.entry.answered_by.data == b"\x00"
+                    )
+                ),
+                timeout=1,
+                description="the release result or its RX reply to reach the ledger",
+            )
+            if not task.done():
+                await virtual_clock.elapse(radio._PTT_READBACK_SETTLE_S)
+        result = await task
         if case.endswith("settle-read"):
             assert result.value is None and result.failure == "unverifiable-provenance"
         else:
@@ -1007,8 +1152,9 @@ async def test_two_read_release_matrix(
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.timeout(30)
 async def test_normal_polling_confirms_on_first_eligible_retry(
-    release_radio, monkeypatch
+    release_radio, monkeypatch, virtual_clock
 ):
     from rigplane.runtime._civ_rx import _PttReadContext
 
@@ -1028,15 +1174,27 @@ async def test_normal_polling_confirms_on_first_eligible_retry(
     script["read"] = "silence"
     pending, a = await start_read()
     await pending
-    assert await _force_receive(radio) is ActuationResult.UNCERTAIN
+    offs_before = script["offs"]
+    initial_release = asyncio.create_task(_force_receive(radio))
+    await await_until(
+        lambda: script["offs"] > offs_before,
+        description="the fake to receive the first unanswered unkey",
+    )
+    await virtual_clock.elapse(radio._civ_get_timeout + 0.001)
+    assert await initial_release is ActuationResult.UNCERTAIN
     assert not confirmations
     assert await inject() is a.answered_by
     script["read"] = "rx"
+    ledger = runtime._ptt_reply_ledger
+    poll_period = 0.02
+    poll_at = next_poll_at = virtual_clock.now
 
     async def polling():
+        nonlocal next_poll_at
         while True:
             await runtime.execute_civ_raw(raw, wait_response=False)
-            await asyncio.sleep(0.02)
+            next_poll_at = virtual_clock.now + poll_period
+            await asyncio.sleep(poll_period)
 
     async def confirmed_release() -> None:
         while True:
@@ -1047,19 +1205,55 @@ async def test_normal_polling_confirms_on_first_eligible_retry(
                 return
             assert result is ActuationResult.UNCERTAIN
 
+    offs_before = script["offs"]
+    reads_before = script["reads"]
     poller = asyncio.create_task(polling())
     release = asyncio.create_task(confirmed_release())
     try:
-        # The loop ends on a real event (a poller answer confirming a retry's
-        # readback), so wait on that event with one generous stuck-run bound
-        # instead of a 1 s wall-clock deadline: every retry costs a real
-        # CI-V timeout, and on a loaded runner the deadline cancelled a
-        # healthy run (MOR-4214, full-matrix run 44853706307, job test (3.12)).
         await await_until(
-            release.done,
-            timeout=30.0,
-            description="the first eligible normal-polling retry to confirm the release",
+            lambda: script["offs"] > offs_before,
+            description="the fake to receive the retry's unanswered unkey",
         )
+        offs_before = script["offs"]
+        unkey_deadline = virtual_clock.now + radio._civ_get_timeout
+        max_steps = 8
+        for _ in range(max_steps):
+            # Stop at each poll wake or dropped ACK deadline. Let the pump
+            # route the resulting reply with virtual time held at that point.
+            if poll_at <= unkey_deadline:
+                await virtual_clock.elapse(poll_at - virtual_clock.now)
+                await await_until(
+                    lambda: (
+                        next_poll_at > poll_at
+                        and script["reads"] > reads_before
+                        and ledger.eligible()
+                    ),
+                    description="the poll reply to reach the ledger",
+                )
+                reads_before = script["reads"]
+                poll_at = next_poll_at
+                continue
+
+            await virtual_clock.elapse(unkey_deadline - virtual_clock.now)
+            await await_until(
+                lambda: (
+                    release.done()
+                    or (confirmations and confirmations[0].answered_by is not None)
+                    or script["offs"] > offs_before
+                ),
+                description="the confirmation reply or the next unanswered unkey",
+            )
+            if confirmations and not release.done():
+                await virtual_clock.elapse(radio._PTT_READBACK_SETTLE_S)
+                await await_until(release.done, description="the confirmed release")
+            if release.done():
+                break
+            offs_before = script["offs"]
+            unkey_deadline = virtual_clock.now + radio._civ_get_timeout
+        else:
+            pytest.fail(
+                f"No eligible polling retry confirmed the release in {max_steps} steps"
+            )
         await release
         assert script["reads"] >= 3
     finally:
