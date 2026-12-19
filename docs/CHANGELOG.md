@@ -11,9 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.6.7rc2] - 2026-12-18
+## [3.6.7] - 2026-12-18
 
-Release candidate 2 for beta.38. Version-only change on top of main fe45f1db; the code is rc1 plus the merged fixes listed in the Pro beta.38 changelog.
+Final release. Version-only change on top of 3.6.7rc2 (576fbdec); the code is identical to the candidate.
 
 ## [3.6.7rc1] - 2026-12-18
 
