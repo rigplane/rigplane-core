@@ -2058,10 +2058,16 @@ async def test_controller_route_ptt_style() -> None:
         await client.attach(None)
         api = await client.request(1, "GET", path)
         assert api.status == status == 200
-        assert (json.loads(body), json.loads(api.body)) == (
-            wire["controllerStatus"],
-            wire["controllerStatusApiChannel"],
-        )
+        for payload, expected in (
+            (body, wire["controllerStatus"]),
+            (api.body, wire["controllerStatusApiChannel"]),
+        ):
+            document = json.loads(payload)
+            assert document.pop("heartbeat_trace") == {
+                "active": None,
+                "recent_lapses": [],
+            }
+            assert document == expected
     finally:
         await _tear_down(server, client)
 

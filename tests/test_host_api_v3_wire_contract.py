@@ -36,10 +36,22 @@ async def test_controller_documents(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda size: "0" * (size * 2),
     )
     try:
-        assert authority.status() == WIRE["controllerStatus"]
+        idle = dict(authority.status())
+        assert idle.pop("heartbeat_trace") == {"active": None, "recent_lapses": []}
+        assert idle == WIRE["controllerStatus"]
         grant = authority.acquire("browser")
         assert grant == WIRE["controllerGrant"]
-        ticket = authority.attach(grant["controller_key"], "primary", "host-wire")
+        key = grant["controller_key"]
+        assert isinstance(key, str)
+        assert authority.status(key=key)["heartbeat_trace"] == {
+            "active": {
+                "generation": grant["generation"],
+                "handled_heartbeat_gaps_ms": [],
+                "last_heartbeat_age_ms": None,
+            },
+            "recent_lapses": [],
+        }
+        ticket = authority.attach(key, "primary", "host-wire")
         authority.register_control(ticket)
         assert authority.heartbeat(ticket) == WIRE["controllerHeartbeat"]
     finally:
@@ -57,9 +69,9 @@ async def test_controller_remote_loss_documents(
     all-``1f`` key is the monkeypatched token, generation 2 because arming
     remote mode and the grant each bump it once) through its mocked HTTP
     exchanges and drives loss by closing the control socket. This half
-    proves the real authority plus the real HTTP handler emit the exact
-    documents, and that a superseded holder's only wire event is the
-    registered channel close: ``heartbeat()`` re-validates the generation
+    checks the legacy fields and heartbeat trace in the real HTTP replies.
+    A superseded holder's only wire event is the registered channel close:
+    ``heartbeat()`` re-validates the generation
     before answering, so the server can never reply to a stale holder with
     a newer-generation ack — revocation aborts the channel instead.
     """
@@ -86,12 +98,16 @@ async def test_controller_remote_loss_documents(
         return _response_json(writer)
 
     try:
-        assert await http("GET") == (200, WIRE["controllerStatusRemoteIdle"])
+        status, idle = await http("GET")
+        assert idle.pop("heartbeat_trace") == {"active": None, "recent_lapses": []}
+        assert (status, idle) == (200, WIRE["controllerStatusRemoteIdle"])
         assert await http("POST", b'{"kind": "browser"}') == (
             201,
             WIRE["controllerGrantRemote"],
         )
-        assert await http("GET") == (200, WIRE["controllerStatusRemoteHeld"])
+        status, held = await http("GET")
+        assert held.pop("heartbeat_trace") == {"active": None, "recent_lapses": []}
+        assert (status, held) == (200, WIRE["controllerStatusRemoteHeld"])
         # A second client while the grant is held: the golden 409 refusal.
         assert await http("POST", b'{"kind": "browser"}') == (
             409,
