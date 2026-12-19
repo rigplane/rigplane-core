@@ -166,6 +166,29 @@ describe('typed non-PTT radio intents', () => {
     expect(harness.sendCommand).toHaveBeenCalledTimes(1);
   });
 
+  it('sends only a source selection or a channel selection for set_memory_mode', () => {
+    for (const [id, params] of [
+      ['vfo', { source: 'vfo' }],
+      ['memory', { source: 'memory' }],
+      ['channel', { channel: 4 }],
+      ['recall', { channel: 4, group: 0, recall: true }],
+    ] as const) {
+      intents.dispatchRadioIntent({ id, name: 'set_memory_mode', params });
+      expect(harness.sendCommand).toHaveBeenLastCalledWith('set_memory_mode', params, id);
+    }
+
+    for (const params of [
+      {}, { group: 0 }, { source: 'vfo', channel: 4 }, { source: 'memory', group: 0 },
+      { source: 'vfo', recall: true },
+      ...['VFO', 'satellite', '', 0, null, true].map((source) => ({ source })),
+    ]) {
+      expect(() => intents.dispatchRadioIntent({
+        name: 'set_memory_mode', params,
+      } as unknown as RadioIntent)).toThrow(/invalid radio intent/i);
+    }
+    expect(harness.sendCommand).toHaveBeenCalledTimes(4);
+  });
+
   it('correlates delivery without turning acknowledgement into radio truth', () => {
     intents.dispatchRadioIntent({ id: 'mode-1', name: 'set_mode', params: { mode: 'CW', receiver: 1 } });
     harness.delivery?.({

@@ -89,8 +89,10 @@ export const WAIVED_INTENTS_COUNT = 0;
  * otherwise fail on.
  *
  * ON THE PARENT TICKET'S "32 actions" FIGURE (still relevant context): it
- * is 29 radio-family cases in `dispatchKeyboardRadioAction` (all 29 now
- * claimed) PLUS 3 non-radio actions (`adjust_tuning_step`,
+ * counted the 29 radio-family cases `dispatchKeyboardRadioAction` had when
+ * that ticket was written (all 29 now claimed; MOR-5872 has since added a
+ * 30th, `toggle_tuning_source`) PLUS 3 non-radio actions
+ * (`adjust_tuning_step`,
  * `open_filter_settings`, `focus_target`) that live in a DIFFERENT switch
  * (`makeKeyboardHandlers().dispatch`, panel-commands.ts:1588) which
  * `dispatchKeyboardRadioAction` falls through to on `false`. This ledger

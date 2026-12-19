@@ -303,6 +303,16 @@ label = "Toggle active receiver"
 key = "m"
 action = "switch_active_vfo"
 
+# MOR-5872: the radio's V/M switch. It sends the source opposite to the one
+# the radio reports, so it acts only for a radio that publishes
+# `select_tuning_source` and reports its tuning source (FTX-1).
+[[keyboard.bindings]]
+id = "toggle-vfo-memory"
+section = "VFO"
+label = "Toggle VFO / memory"
+key = "v"
+action = "toggle_tuning_source"
+
 [[keyboard.bindings]]
 id = "activate-main"
 section = "VFO"

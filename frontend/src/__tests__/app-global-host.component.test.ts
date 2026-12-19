@@ -84,6 +84,7 @@ vi.mock('../lib/runtime/frontend-runtime', async () => {
 vi.mock('../lib/transport/ws-client', () => ({
   onMessage: h.onMessage,
   onCommandDelivery: () => () => {},
+  onControlSessionTransition: () => () => {},
 }));
 vi.mock('$lib/i18n', async () => {
   const catalogs = {

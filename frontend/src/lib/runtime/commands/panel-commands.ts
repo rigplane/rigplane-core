@@ -23,6 +23,8 @@ import { getFieldStatus, isFieldAvailable, isFieldFreshlyObserved } from '$lib/s
 import { runtime } from '../frontend-runtime';
 import { consumePendingFocus, setPendingFocus } from '$lib/radio/pending-focus';
 import { getModeFilter } from '$lib/radio/mode-filter-memory';
+import { t } from '$lib/i18n';
+import type { MemoryTagLeave } from '../../../primitives/memory-tag/memory-tag';
 import { relativeVfoIdentityUnknown, resolveFilterModeConfig, singleReadoutAbSelection } from '../props/panel-props';
 import type {
   Capabilities, FilterModeConfig, FilterSegmentConfig, MemoryCapability,
@@ -41,7 +43,7 @@ import { adjustTuningStep, getTuningStep } from '$lib/stores/tuning.svelte';
 import {
   currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel, notifyOperator,
 } from './radio-intents';
-import { getCommandLifecycles } from '$lib/stores/commands.svelte';
+import { getCommandLifecycle, getCommandLifecycles } from '$lib/stores/commands.svelte';
 import { messageFromReasonCode } from '$lib/i18n';
 import { stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
 import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
@@ -271,7 +273,30 @@ function validMemoryChannel(channel: number): boolean {
   return Number.isSafeInteger(channel) && channel >= 1 && channel <= 99;
 }
 
+/** MOR-5872 — the capability tag the server derives from the radio admitting
+ *  `select_tuning_source` (`web/runtime_helpers.py: projected_tuning_source_tag`):
+ *  the radio's V/M switch, which the server serves for exactly the radios
+ *  that accept `set_memory_mode` with `source`. */
+const TUNING_SOURCE_TAG = 'select_tuning_source';
+
+let pendingTuningSource: {
+  last: 'vfo' | 'memory'; at: number; id: string; originalEpoch: number;
+} | null = null;
+
+export function resetTuningSourceToggleForTests(): void {
+  pendingTuningSource = null;
+}
+
 export function makeMemoryHandlers() {
+  /** MOR-5872 — the radio's V/M switch: `set_memory_mode` with `source` alone. */
+  const selectTuningSource = (source: 'vfo' | 'memory'): boolean => {
+    if (!hasCapability(TUNING_SOURCE_TAG)) return false;
+    const lifecycle = dispatchRadioIntent({ name: 'set_memory_mode', params: { source } });
+    pendingTuningSource = {
+      last: source, at: Date.now(), id: lifecycle.id, originalEpoch: lifecycle.originalEpoch,
+    };
+    return true;
+  };
   return {
     fetchPage: (...args: Parameters<typeof runtime.fetchMemoryPage>) => runtime.fetchMemoryPage(...args),
     onRecall: (channel: number): boolean => {
@@ -286,6 +311,28 @@ export function makeMemoryHandlers() {
         || !Number.isSafeInteger(channel) || channel < 0) return false;
       dispatchRadioIntent({ name: 'set_memory_mode', params: { channel, group } });
       return true;
+    },
+    /** MOR-5872: `false` and no frame for a radio that does not publish `select_tuning_source`. */
+    onSelectTuningSource: selectTuningSource,
+    /** MOR-5872: the memory tag's way back to the VFO. */
+    onReturnToVfo: (): boolean => selectTuningSource('vfo'),
+    onToggleTuningSource: (): boolean => {
+      const current = getRadioState()?.tuningSource;
+      if (current !== 'memory' && current !== 'vfo') return false;
+      const pending = pendingTuningSource;
+      let from = current;
+      if (pending !== null) {
+        // A refused, cancelled or timed-out switch never happened: the next
+        // press starts from what the radio reports, not from its target.
+        const status = getCommandLifecycle(pending.id, pending.originalEpoch)?.status;
+        const refused = status === 'failed' || status === 'cancelled' || status === 'timed-out';
+        if (refused || Date.now() - pending.at >= PENDING_MEMORY_STEP_MS || current === pending.last) {
+          pendingTuningSource = null;
+        } else {
+          from = pending.last;
+        }
+      }
+      return selectTuningSource(from === 'memory' ? 'vfo' : 'memory');
     },
     onStore: (channel: number, frequencyHz: number, mode: string): boolean => {
       const snapshot = currentMemorySnapshot();
@@ -302,6 +349,17 @@ export function makeMemoryHandlers() {
       return true;
     },
   };
+}
+
+/**
+ * MOR-5872 — what the shared `MemoryTag` draws behind its label: the radio's
+ * way back to the VFO, or `null` (a plain label) for a radio that does not
+ * publish `select_tuning_source`. The label is resolved here because
+ * primitives are i18n-blind (`FrequencyDisplayInteractive.svelte`).
+ */
+export function memoryTagLeave(): MemoryTagLeave | null {
+  if (!hasCapability(TUNING_SOURCE_TAG)) return null;
+  return { label: t('core.memory.returnToVfo'), run: makeMemoryHandlers().onReturnToVfo };
 }
 
 /* ── AGC Handlers ────────────────────────────────────────────────── */
@@ -1795,7 +1853,7 @@ const KEYBOARD_RADIO_ACTIONS = new Set([
   'adjust_af_level', 'adjust_rf_gain', 'toggle_monitor',
   'toggle_split', 'vfo_swap', 'vfo_equalize', 'switch_active_vfo', 'set_active_vfo',
   'toggle_dial_lock', 'scope_span_step', 'scope_ref_step', 'scope_toggle_hold',
-  'scope_toggle_dual', 'scope_toggle_fst',
+  'scope_toggle_dual', 'scope_toggle_fst', 'toggle_tuning_source',
 ]);
 
 function currentKeyboardContext(): KeyboardContext | null {
@@ -1893,12 +1951,17 @@ export function dispatchKeyboardRadioAction({ action, params }: KeyboardRadioAct
   // readback. Their shared panel handlers own the generation/topology/tag
   // gate; do this after parameter validation, before keyboard active-RX
   // resolution so an unobserved active field cannot invent a refusal.
+  // MOR-5872: the V/M switch reads no receiver either — only the tuning
+  // source the radio itself reports.
   switch (action) {
     case 'vfo_swap':
       makeVfoHandlers().onSwap();
       return true;
     case 'vfo_equalize':
       makeVfoHandlers().onEqual();
+      return true;
+    case 'toggle_tuning_source':
+      makeMemoryHandlers().onToggleTuningSource();
       return true;
   }
 

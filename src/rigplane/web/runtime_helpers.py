@@ -27,6 +27,7 @@ from ..core.radio_owned_modes import ModeWriteEvidence, project_radio_owned_mode
 from ..radio_protocol import (
     AudioCapable,
     DualReceiverCapable,
+    MemoryCapable,
     RepeaterOffsetCapable,
     RepeaterShiftCapable,
     RxAudioCapable,
@@ -49,6 +50,8 @@ __all__ = [
     "primary_receiver_snapshot_ids",
     "VFO_CAPABILITY_TAGS",
     "projected_af_level_sub_tag",
+    "projected_runtime_capabilities",
+    "projected_tuning_source_tag",
     "projected_receiver_control_tags",
     "projected_vfo_capability_tags",
 ]
@@ -724,6 +727,21 @@ def runtime_capabilities(radio: "Radio | None") -> set[str]:
     return result
 
 
+def projected_runtime_capabilities(
+    radio: "Radio | None", configured_model: str | None
+) -> set[str]:
+    caps = runtime_capabilities(radio) - (
+        VFO_CAPABILITY_TAGS | {"select_tuning_source"}
+    )
+    return (
+        caps
+        | projected_vfo_capability_tags(radio, configured_model)
+        | projected_af_level_sub_tag(radio, caps)
+        | projected_tuning_source_tag(radio)
+        | projected_receiver_control_tags(radio)
+    )
+
+
 def projected_af_level_sub_tag(
     radio: "Radio | None", caps: Collection[str]
 ) -> frozenset[str]:
@@ -739,6 +757,26 @@ def projected_af_level_sub_tag(
         return frozenset()
     admitted = supports("set_af_level", receiver=1) is True
     return frozenset({"af_level_sub"}) if admitted else frozenset()
+
+
+def projected_tuning_source_tag(radio: "Radio | None") -> frozenset[str]:
+    """Return ``{"select_tuning_source"}`` when ``radio`` admits
+    ``select_tuning_source`` (MOR-5872): the radio's V/M switch, the one
+    command behind ``set_memory_mode`` with ``source``.
+
+    Admission is :meth:`~rigplane.core.radio_protocol.Radio.supports_command`
+    by name — the same check ``set_memory_mode`` with ``source`` makes before
+    it queues anything (``web/handlers/control.py: _enqueue_rc_memory``), so
+    the tag and the command cannot disagree. No observed reading enters the
+    answer.
+    """
+    if not isinstance(radio, MemoryCapable):
+        return frozenset()
+    supports = getattr(radio, "supports_command", None)
+    if not callable(supports):
+        return frozenset()
+    admitted = supports("select_tuning_source") is True
+    return frozenset({"select_tuning_source"}) if admitted else frozenset()
 
 
 # Per-receiver control tags (MOR-2588) and the declared field path each one

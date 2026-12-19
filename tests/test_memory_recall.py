@@ -20,6 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypeVar
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -60,6 +61,7 @@ from rigplane.web._delta_encoder import apply_delta
 from rigplane.web.radio_poller import RadioPoller, SetMemoryMode
 from rigplane.web.runtime_helpers import (
     build_public_state_payload_from_snapshot,
+    projected_tuning_source_tag,
     snapshot_field_status_inputs,
 )
 from rigplane.web.server import WebConfig, WebServer
@@ -71,6 +73,7 @@ from rigplane.web.state_schema import (
 from rigplane_testkit.sim.model.yaesu_cat import YaesuCatModel, build_ftx1_engine
 from rigplane_testkit.sim.profiles import load_sim_profile
 from support.command_consumer import run_command_consumer
+from test_cw_text_capability import _Writer, _production_radio
 from test_ftx1_memory_read import _radio as _ftx1_answers_radio
 from test_ftx1_memory_read import _serial_radio
 from test_memory_commands import TestHandlerMemoryDispatch
@@ -821,14 +824,140 @@ async def test_web_tuning_source_switch_refuses_profile_without_data(
     assert transport.sent_packets == []
 
 
+# ── The capability tag behind the web V/M control (MOR-5872) ──────
+#
+# ``select_tuning_source`` in ``capabilities`` is the radio's own answer to
+# ``supports_command("select_tuning_source")`` — the admission
+# ``_enqueue_rc_memory`` makes for ``set_memory_mode`` with ``source`` — so
+# the web control is offered for exactly the radios whose switch reaches the
+# wire in the tests above, and for no other.
+
+_TUNING_SOURCE_TAG = "select_tuning_source"
+
+# Every profile family: the Yaesu CAT FTX-1 and the CI-V radios with the
+# 07/08 pair admit the switch; X6100, X6200 and G7250 declare no 08 row, and
+# Core has no TX-500 backend (its profile is served from a stand-in that
+# answers no command).
+_VFO_MEMORY_SWITCH = [
+    ("ftx1", True),
+    ("ic705", True),
+    ("ic7300", True),
+    ("ic7610", True),
+    ("x6100", False),
+    ("x6200", False),
+    ("g7250", False),
+    ("tx500", False),
+]
+
+
+@pytest.mark.parametrize(("rig", "admitted"), _VFO_MEMORY_SWITCH)
+def test_tuning_source_tag_is_the_radio_admission(rig: str, admitted: bool) -> None:
+    """The tag is projected for exactly the radios that admit the switch."""
+    radio = _production_radio(load_rig(_REPO / "rigs" / f"{rig}.toml"))
+    supports = getattr(radio, "supports_command", None)
+    assert (supports is not None and supports("select_tuning_source")) is admitted
+    expected = frozenset({_TUNING_SOURCE_TAG}) if admitted else frozenset()
+    assert projected_tuning_source_tag(radio) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("rig", "admitted"), _VFO_MEMORY_SWITCH)
+async def test_capability_endpoints_and_hello_serve_the_tuning_source_tag_only_when_admitted(
+    rig: str, admitted: bool
+) -> None:
+    radio = _production_radio(load_rig(_REPO / "rigs" / f"{rig}.toml"))
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    for path in ("/api/v1/info", "/api/v1/capabilities"):
+        writer = _Writer()
+        await server._handle_http(writer, "GET", path, headers={})  # noqa: SLF001
+        text = writer.buffer.decode("ascii", errors="replace")
+        assert int(text.split(" ", 2)[1]) == 200, (rig, path)
+        payload = json.loads(text[text.index("\r\n\r\n") + 4 :])
+        served = (
+            payload["capabilities"]["tags"]
+            if path == "/api/v1/info"
+            else payload["capabilities"]
+        )
+        assert (_TUNING_SOURCE_TAG in served) is admitted, (rig, path)
+    server._server = await asyncio.start_server(server._accept_client, "127.0.0.1", 0)
+    try:
+        reader, writer, _ = await _ws_connect("127.0.0.1", server.port, "/api/v1/ws")
+        try:
+            _, frame = await _ws_recv_frame(reader)
+            hello = json.loads(frame)
+            assert hello["type"] == "hello"
+            assert (_TUNING_SOURCE_TAG in hello["capabilities"]) is admitted
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        server._server.close()
+        await server._server.wait_closed()
+        for task in tuple(server._client_tasks):
+            task.cancel()
+        await asyncio.gather(*tuple(server._client_tasks), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("protocol", ["http", "ws"])
+async def test_ftx1_web_serves_the_tag_and_the_switch_reaches_the_wire(
+    protocol: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server that switches the FTX-1 to the VFO is the one that says so."""
+    radio, wire = _ftx1_mode_readback(b"VM000;", monkeypatch)
+    async with _ftx1_web_peer(radio) as (web, entries, consumer):
+        served = await _served_capabilities(web)
+        assert _TUNING_SOURCE_TAG in served["capabilities"]
+        request_task = asyncio.create_task(
+            _request(web, protocol, "set_memory_mode", {"source": "vfo"})
+        )
+        status, result = await _await_request(
+            request_task, "the tuning source switch to complete"
+        )
+        await await_until(
+            lambda: consumer.done(), description="the switch consumer to finish"
+        )
+        await consumer
+
+    assert status == (200 if protocol == "http" else None)
+    assert result["ok"] is True
+    assert [entry.command for entry in entries] == [SetMemoryMode(TuningSource.VFO)]
+    assert wire.written == [b"VM000;", b"VM0;"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("recall_model", "admitted"),
+    [("IC-705", True), ("IC-7610", True), ("X6100", False)],
+)
+async def test_icom_web_serves_the_tag_exactly_where_the_switch_is_admitted(
+    recall_web, admitted: bool
+) -> None:
+    """MOR-5872: a CI-V radio gets the tag with its 07/08 pair, not without."""
+    web, _transport, entries, _consumer = recall_web
+    served = await _served_capabilities(web)
+    assert (_TUNING_SOURCE_TAG in served["capabilities"]) is admitted
+    assert entries == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "params",
-    [{"source": True}, {"source": "unknown"}, {"source": "vfo", "channel": 4}],
+    ("params", "field"),
+    [
+        ({"source": True}, "source"),
+        ({"source": "unknown"}, "source"),
+        ({"source": "vfo", "channel": 4}, "source"),
+        ({}, "channel"),
+        ({"group": 0}, "channel"),
+    ],
 )
-async def test_tuning_source_rejects_invalid_parameters(params: dict) -> None:
+async def test_tuning_source_rejects_invalid_parameters(
+    params: dict[str, object], field: str
+) -> None:
     handler, queue = TestHandlerMemoryDispatch()._make_handler()
-    with pytest.raises(ValueError, match="source"):
+    with pytest.raises(ValueError, match=field):
         await handler._enqueue_command("set_memory_mode", params, source="http")
     assert queue.drain() == []
 
@@ -2300,6 +2429,68 @@ async def ftx1_web_live(monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualC
             asyncio.create_task(web.stop()), virtual_clock, "the web shutdown"
         )
         radio._transport._connected = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_ftx1_vfo_switch_follows_paced_channel_steps(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
+    radio, wire = _serial_radio([])
+    cat = _Ftx1OnTheWire(radio)
+    monkeypatch.setattr(wire, "write", cat.answer)
+    async with _ftx1_web_stack(radio, count=3) as (web, entries, consumer, _):
+        handler = web._control_handler_for()
+        handler._clock = virtual_clock
+        send = AsyncMock()
+        monkeypatch.setattr(handler, "_send_direct", send)
+
+        async def command(id_: str, params: dict[str, object]) -> None:
+            await handler._handle_command(
+                {"id": id_, "name": "set_memory_mode", "params": params}
+            )
+
+        await command("step-1", {"channel": 26, "group": 0})
+        await await_until(lambda: cat.selects == ["00026"], description="first recall")
+        await command("step-2", {"channel": 27, "group": 0})
+        assert handler._cmd_pending
+        switch = asyncio.create_task(command("vfo", {"source": "vfo"}))
+        try:
+            await virtual_clock.elapse(0)
+            await virtual_clock.elapse(handler._CMD_MIN_INTERVAL)
+            await await_until(consumer.done, description="both recalls and VFO switch")
+            await consumer
+            await switch
+            await asyncio.gather(*handler._recall_response_tasks)
+        finally:
+            flushes = tuple(handler._cmd_flush_tasks.values())
+            responses = tuple(handler._recall_response_tasks)
+            handler._cancel_pending_command_flushes()
+            switch.cancel()
+            for response in responses:
+                response.cancel()
+            await asyncio.gather(switch, *flushes, *responses, return_exceptions=True)
+
+        assert len(entries) == 3
+        assert wire.written == [
+            b"MC000026;",
+            b"VM0;",
+            b"MC000027;",
+            b"VM0;",
+            b"VM000;",
+            b"VM0;",
+        ]
+        assert not cat.memory
+        responses_by_id = {
+            response["id"]: response
+            for call in send.await_args_list
+            if (response := json.loads(call.args[0]))["type"] == "response"
+        }
+        assert {id_: payload["result"] for id_, payload in responses_by_id.items()} == {
+            "step-1": {"channel": 26, "group": 0},
+            "step-2": {"channel": 27, "group": 0},
+            "vfo": {"source": "vfo"},
+        }
 
 
 @pytest.mark.asyncio

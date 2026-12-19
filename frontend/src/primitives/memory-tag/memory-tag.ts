@@ -1,4 +1,44 @@
+import { getContext, setContext } from 'svelte';
 import type { MemoryChannelTag } from '$lib/types/state';
+
+/**
+ * MOR-5872 — the memory tag's way back to the VFO. While the radio tunes a
+ * memory the tag is a button that returns it to the VFO; the action and its
+ * already-localized name (this primitive is i18n-blind) arrive from the one
+ * composition point that owns them (`lib/runtime/commands/panel-commands.ts:
+ * memoryTagLeave`), so no face wires the click its own way.
+ *
+ * A Svelte context rather than a prop for the same reason `stage-scale.ts`
+ * publishes the stage scale: every face hands the tag its box and nothing
+ * else. A GETTER, so the tag's `$derived` re-runs when the capability or the
+ * locale changes.
+ */
+export interface MemoryTagLeave {
+  /** Already-localized name of the action: the tooltip and the
+   *  screen-reader label of the button. */
+  readonly label: string;
+  readonly run: () => void;
+}
+
+/** Returns the action while the radio can leave the memory mode, else `null`
+ *  — and `null` keeps the tag a plain label. */
+export type MemoryTagLeaveSource = () => MemoryTagLeave | null;
+
+/** Exported so a test can supply the action through `mount`'s `context`
+ *  option, the way `SURFACE_PLAN_CONTEXT_KEY` carries a surface plan. */
+export const MEMORY_TAG_LEAVE_CONTEXT_KEY = Symbol('MemoryTagLeave');
+const NO_LEAVE: MemoryTagLeaveSource = () => null;
+
+/** The composition root hands the memory tag its way back to the VFO. */
+export function provideMemoryTagLeave(source: MemoryTagLeaveSource): void {
+  setContext(MEMORY_TAG_LEAVE_CONTEXT_KEY, source);
+}
+
+/** The provided action, or none: a tag mounted outside a composition root
+ *  (a standalone component mount) is always a plain label. */
+export function useMemoryTagLeave(): MemoryTagLeaveSource {
+  return getContext<MemoryTagLeaveSource | undefined>(MEMORY_TAG_LEAVE_CONTEXT_KEY) ?? NO_LEAVE;
+}
 
 /**
  * A form fits a box when its measured width is at most the box's layout

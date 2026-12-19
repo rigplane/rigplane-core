@@ -221,6 +221,9 @@ export function makeMemoryHandlers() {
     onStore: (...args: unknown[]): boolean => { record('memory.store', args); return false; },
     onClear: (...args: unknown[]): boolean => { record('memory.clear', args); return false; },
     onRecallListed: (...args: unknown[]): boolean => { record('memory.recallListed', args); return false; },
+    onReturnToVfo: (...args: unknown[]): boolean => { record('memory.returnToVfo', args); return false; },
+    onSelectTuningSource: (...args: unknown[]): boolean => { record('memory.selectTuningSource', args); return false; },
+    onToggleTuningSource: (...args: unknown[]): boolean => { record('memory.toggleTuningSource', args); return false; },
   };
 }
 

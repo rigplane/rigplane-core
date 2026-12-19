@@ -36,9 +36,12 @@ vi.mock('$lib/transport/ws-client', () => ({
 vi.mock('$lib/runtime/frontend-runtime', () => ({ runtime: {} }));
 vi.mock('$lib/audio/audio-manager', () => ({ audioManager: {} }));
 vi.mock('$lib/stores/tuning.svelte', () => ({ getTuningStep: () => 1_000 }));
+// MOR-5872: `memoryTagLeave()` resolves its label through the i18n runtime;
+// the key itself is what this file pins.
+vi.mock('$lib/i18n', () => ({ t: (key: string) => key }));
 
-import { makeMemoryHandlers } from '../panel-commands';
-import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
+import { dispatchKeyboardRadioAction, makeMemoryHandlers, memoryTagLeave, resetTuningSourceToggleForTests } from '../panel-commands';
+import { failCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 
 const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' } as const;
 
@@ -197,5 +200,102 @@ describe('MOR-1409 A05a memory command authority', () => {
     const source = readFileSync('src/lib/runtime/commands/panel-commands.ts', 'utf8');
     const memory = source.slice(source.indexOf('/* ── Memory Handlers'));
     expect(memory).not.toMatch(/\b(?:sendCommand|patchRadioState|patchReceiver|patchActiveReceiver|optimistic)\b/);
+  });
+
+  describe('the V/M switch (MOR-5872)', () => {
+    const TAG = 'select_tuning_source';
+    const frames = () => h.calls.map(({ name, params }) => ({ name, params }));
+
+    beforeEach(() => resetTuningSourceToggleForTests());
+    afterEach(() => vi.useRealTimers());
+
+    it('reverses the pending target on a second distinct press before readback', () => {
+      h.caps = { ...caps('main_sub'), capabilities: [TAG] };
+      h.state = { ...state(), tuningSource: 'vfo' };
+      expect(makeMemoryHandlers().onToggleTuningSource()).toBe(true);
+      expect(makeMemoryHandlers().onToggleTuningSource()).toBe(true);
+      expect(frames()).toEqual([
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+        { name: 'set_memory_mode', params: { source: 'vfo' } },
+      ]);
+    });
+
+    it('asks for memory again after the radio refused the first switch', () => {
+      h.caps = { ...caps('main_sub'), capabilities: [TAG] };
+      h.state = { ...state(), tuningSource: 'vfo' };
+      const handlers = makeMemoryHandlers();
+      expect(handlers.onToggleTuningSource()).toBe(true);
+      const first = getCommandLifecycles()[0];
+      failCommand(first.id, first.originalEpoch, 7, 'refused');
+      expect(handlers.onToggleTuningSource()).toBe(true);
+      expect(frames()).toEqual([
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+      ]);
+    });
+
+    it('uses the readback again after the pending target expires', () => {
+      vi.useFakeTimers();
+      h.caps = { ...caps('main_sub'), capabilities: [TAG] };
+      h.state = { ...state(), tuningSource: 'vfo' };
+      const handlers = makeMemoryHandlers();
+      expect(handlers.onToggleTuningSource()).toBe(true);
+      vi.advanceTimersByTime(2_500);
+      expect(handlers.onToggleTuningSource()).toBe(true);
+      expect(frames()).toEqual([
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+      ]);
+    });
+
+    it('sends the source, and nothing else, only for a radio that publishes the tag', () => {
+      const handlers = makeMemoryHandlers();
+      expect(handlers.onSelectTuningSource('vfo')).toBe(false);
+      expect(handlers.onReturnToVfo()).toBe(false);
+      expect(memoryTagLeave()).toBeNull();
+      expect(h.calls).toHaveLength(0);
+
+      h.caps = { ...caps('main_sub'), capabilities: ['dual_rx', TAG] } as Capabilities;
+      expect(handlers.onSelectTuningSource('memory')).toBe(true);
+      expect(handlers.onReturnToVfo()).toBe(true);
+      expect(frames()).toEqual([
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+        { name: 'set_memory_mode', params: { source: 'vfo' } },
+      ]);
+      expect(new Set(h.calls.map((call) => call.id)).size).toBe(2);
+      expect(h.calls.every((call) => call.extraArgs.length === 0)).toBe(true);
+    });
+
+    it('hands the memory tag the localized name of the action and the action itself', () => {
+      expect(memoryTagLeave()).toBeNull();
+      h.caps = { ...caps('main_sub'), capabilities: [TAG] } as Capabilities;
+      const leave = memoryTagLeave();
+      expect(leave).not.toBeNull();
+      expect(leave!.label).toBe('core.memory.returnToVfo');
+      h.calls.length = 0;
+      leave!.run();
+      expect(frames()).toEqual([{ name: 'set_memory_mode', params: { source: 'vfo' } }]);
+    });
+
+    it("toggles to the source opposite the one the radio reports, and sends nothing while it reports none", () => {
+      h.caps = { ...caps('main_sub'), capabilities: [TAG] } as Capabilities;
+      const handlers = makeMemoryHandlers();
+      // A CI-V radio never reports its mode; a value this client does not
+      // know has no known opposite.
+      for (const unknown of [undefined, null, 'satellite']) {
+        h.state = { ...state(), tuningSource: unknown } as unknown as ServerState;
+        expect(handlers.onToggleTuningSource()).toBe(false);
+      }
+      expect(h.calls).toHaveLength(0);
+
+      h.state = { ...state(), tuningSource: 'memory' } as ServerState;
+      expect(dispatchKeyboardRadioAction({ action: 'toggle_tuning_source' })).toBe(true);
+      h.state = { ...state(), tuningSource: 'vfo' } as ServerState;
+      expect(handlers.onToggleTuningSource()).toBe(true);
+      expect(frames()).toEqual([
+        { name: 'set_memory_mode', params: { source: 'vfo' } },
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+      ]);
+    });
   });
 });

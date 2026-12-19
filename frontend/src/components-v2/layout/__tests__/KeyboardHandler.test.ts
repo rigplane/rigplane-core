@@ -98,6 +98,25 @@ describe('KeyboardHandler', () => {
     );
   });
 
+  it('ignores held v repeats and keeps dispatching repeatable tuning', () => {
+    const onAction = vi.fn();
+    mountHandler({ config: { ...config, bindings: [
+      ...config.bindings,
+      { id: 'vm', section: 'VFO', label: 'Toggle V/M', sequence: ['v'],
+        action: 'toggle_tuning_source', repeatable: false },
+    ] }, onAction });
+
+    for (const key of ['v', 'ArrowUp']) {
+      for (const repeat of [false, true, true]) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key, repeat }));
+      }
+    }
+
+    expect(onAction.mock.calls.map(([action]) => action.action)).toEqual([
+      'toggle_tuning_source', 'tune', 'tune', 'tune',
+    ]);
+  });
+
   describe('retained inert frequency readouts (MOR-2364)', () => {
     const bindings: KeyboardConfig = { ...config, bindings: [
       ...config.bindings,

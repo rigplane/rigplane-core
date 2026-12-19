@@ -22,7 +22,7 @@
 
   const empty = createRawSnippet(() => ({ render: () => '' }));
   const vfo = createRawSnippet<[
-    appearance: FixtureVfoAppearance, allowBare?: boolean, operationControls?: FixtureSnippet,
+    appearance: FixtureVfoAppearance, allowBare?: boolean, operationControls?: FixtureSnippet<[vfoMemory: FixtureSnippet | undefined]>,
   ]>(
     () => ({ render: () => '' }),
   );

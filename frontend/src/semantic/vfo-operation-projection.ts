@@ -12,7 +12,8 @@ export type VfoOperationIntent =
   | Readonly<{ kind: 'select-receiver'; receiver: VfoOperationReceiver }>
   | Readonly<{ kind: 'toggle-split' | 'toggle-dual-watch' }>
   | Readonly<{ kind: 'equalize' | 'swap' }>
-  | Readonly<{ kind: 'toggle-tuner' | 'toggle-vox' | 'toggle-dial-lock' }>;
+  | Readonly<{ kind: 'toggle-tuner' | 'toggle-vox' | 'toggle-dial-lock' }>
+  | Readonly<{ kind: 'toggle-vfo-memory' }>;
 
 export type VfoOperationAvailability = Readonly<{
   structural: boolean;
@@ -36,15 +37,40 @@ export type VfoOperationReasonText = Readonly<{
  *  fields the TX panel reads (`radioWideIndicators.atu`/`dialLock`,
  *  `txAux.vox`), so two control points can never disagree. `undefined`
  *  means the profile does not carry the fact at all — the key is not
- *  drawn, never rendered disabled. */
+ *  drawn, never rendered disabled.
+ *
+ *  MOR-5872: `vfoMemory` is the V/M key, built by `vfoMemoryField` below
+ *  from the tuning source the radio reports and handed over only for a
+ *  radio that publishes `select_tuning_source`. A caller that knows neither
+ *  (the capability-blind `VfoSurface` input) passes `undefined`, which
+ *  draws no key. */
 export type VfoRadioFunctionsInput = Readonly<{
   tuner: TxAuxField<AtuStatus> | undefined;
   vox: TxAuxField<boolean> | undefined;
   dialLock: TxAuxField<boolean> | undefined;
+  vfoMemory: TxAuxField<boolean> | undefined;
   onToggleTuner: (() => void) | undefined;
   onToggleVox: (() => void) | undefined;
   onToggleDialLock: (() => void) | undefined;
+  onToggleVfoMemory: (() => void) | undefined;
 }>;
+
+/**
+ * MOR-5872 — the V/M key's fact from the tuning source the radio reports
+ * (`ServerState.tuningSource`): `true` in the memory mode, `false` in the
+ * VFO mode, and unknown for anything else — a radio that reports no source
+ * (CI-V has no readback of it) or a value this client does not know. An
+ * unknown source leaves the key present but not operational, the rule
+ * `makeMemoryHandlers().onToggleTuningSource` follows before it sends. The
+ * caller decides whether the radio has the switch at all: without the
+ * `select_tuning_source` tag it hands over no field.
+ */
+export function vfoMemoryField(source: string | null | undefined): TxAuxField<boolean> {
+  const known = source === 'vfo' || source === 'memory';
+  const reading: BooleanFact = known
+    ? { status: 'known', value: source === 'memory' } : { status: 'unknown' };
+  return { reading, availability: { structural: true, operational: known } };
+}
 
 export type VfoOperationProjectionInput = Readonly<{
   hasVfoPair: boolean; hasDualReceiver: boolean; relativeIdentityUnknown: boolean;
@@ -94,6 +120,7 @@ export type VfoRadioFunctionsProjection = Readonly<{
   tuner: VfoRadioFunctionOperation;
   vox: VfoRadioFunctionOperation;
   dialLock: VfoRadioFunctionOperation;
+  vfoMemory: VfoRadioFunctionOperation;
 }>;
 
 export type VfoOperationProjection = Readonly<{
@@ -198,6 +225,7 @@ export function projectVfoOperations(
       tuner: functionOperation(functions?.tuner, functions?.onToggleTuner),
       vox: functionOperation(functions?.vox, functions?.onToggleVox),
       dialLock: functionOperation(functions?.dialLock, functions?.onToggleDialLock),
+      vfoMemory: functionOperation(functions?.vfoMemory, functions?.onToggleVfoMemory),
     },
     groupReason: input.relativeIdentityUnknown ? input.reasons.identityUnknown : undefined,
   };
@@ -248,6 +276,10 @@ export function invokeVfoOperation(
     case 'toggle-dial-lock':
       current = projected.radioFunctions.dialLock.availability;
       callback = input.radioFunctions?.onToggleDialLock;
+      break;
+    case 'toggle-vfo-memory':
+      current = projected.radioFunctions.vfoMemory.availability;
+      callback = input.radioFunctions?.onToggleVfoMemory;
       break;
   }
 

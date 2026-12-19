@@ -195,6 +195,7 @@ from ..radio_poller import (  # noqa: TID251
 from ..runtime_helpers import (  # noqa: TID251
     VFO_CAPABILITY_TAGS,
     primary_receiver_snapshot_ids,
+    projected_tuning_source_tag,
     projected_vfo_capability_tags,
     radio_ready,
     runtime_capabilities,
@@ -1266,18 +1267,24 @@ class ControlHandler:
         await self._send_direct(encode_json(msg))
 
     def _capabilities(self) -> set[str]:
-        caps = set(runtime_capabilities(self._radio)) - VFO_CAPABILITY_TAGS
+        caps = set(runtime_capabilities(self._radio)) - (
+            VFO_CAPABILITY_TAGS | {"select_tuning_source"}
+        )
         if self._radio is None:
             return caps
         # getattr, not self._radio_model: a few TestCommandGuards fixtures
         # build ControlHandler via __new__ (bypassing __init__), setting
         # only ._radio. Those radios always carry a resolved RadioProfile,
-        # so this argument is never actually read for them (the pre-fix
-        # code read self._radio_model just as eagerly, building its
-        # fallback tuple up front, and would have raised the same
-        # AttributeError had one of these radios ever lacked a profile).
+        # so this argument is never actually read for them.
         configured_model = getattr(self, "_radio_model", None)
-        return caps | projected_vfo_capability_tags(self._radio, configured_model)
+        # The hello carries the VFO primitives and the tuning-source tag
+        # from the same admissions the HTTP endpoints use; the per-receiver
+        # tags of ``projected_runtime_capabilities`` stay on the HTTP side.
+        return (
+            caps
+            | projected_vfo_capability_tags(self._radio, configured_model)
+            | projected_tuning_source_tag(self._radio)
+        )
 
     def _ensure_capability(self, capability: str, command_name: str) -> None:
         if self._radio is None:
@@ -1541,11 +1548,22 @@ class ControlHandler:
         # read-only commands pass through. MOR-1427: a command arriving
         # inside the pacing window is coalesced (last-value-wins) instead
         # of hard-dropped — see _coalesce_command / _flush_coalesced_command.
-        if (
-            name.startswith("set_")
-            and name != "set_vfo_freq"
-            and not (name == "set_memory_mode" and "source" in params)
-        ):
+        if name == "set_memory_mode" and "source" in params:
+            # An older paced memory selection still waiting for its flush
+            # must reach the queue before this source switch adds its
+            # ordered entry, or the late flush would put the radio back in
+            # memory after a Return to VFO.
+            for key in [
+                k for k in self._cmd_pending if k.startswith("set_memory_mode:")
+            ]:
+                task = self._cmd_flush_tasks.pop(key, None)
+                if task is not None:
+                    task.cancel()
+                pending_id, pending_name, pending_params = self._cmd_pending.pop(key)
+                self._cmd_last[key] = self._clock()
+                self._cmd_coalesced[key] = 0
+                await self._dispatch_command(pending_id, pending_name, pending_params)
+        elif name.startswith("set_") and name != "set_vfo_freq":
             now = self._clock()
             key = self._coalesce_key(name, params)
             if name == "set_memory_mode" and params.get("recall") is True:
@@ -3729,6 +3747,8 @@ class ControlHandler:
                         SetMemoryMode(target), q, confirm=True
                     )
                     return {"source": source}
+                if "channel" not in params:
+                    raise ValueError("channel is required when source is absent")
                 recall = params.get("recall", False)
                 if not isinstance(recall, bool):
                     raise ValueError("recall must be a boolean")

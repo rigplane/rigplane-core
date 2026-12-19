@@ -1312,7 +1312,7 @@
         {
           "kind": "integer",
           "name": "channel",
-          "required": true
+          "required": false
         },
         {
           "kind": "integer",
@@ -1325,7 +1325,7 @@
           "required": false
         },
         {
-          "kind": "string",
+          "kind": "tuning-source",
           "name": "source",
           "required": false
         }

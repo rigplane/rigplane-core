@@ -24,10 +24,16 @@
   The full form is drawn until a real measurement (server rendering, a box
   that is not laid out yet); from then on `overflow: hidden` clips anything
   that does not fit.
+
+  MOR-5872 — the way out of the memory mode. The composition root provides
+  the radio's return to the VFO (`memory-tag.ts: useMemoryTagLeave`) for a
+  radio that can switch; then the label is a button that sends it. With no
+  action — a radio that cannot switch, or a mount outside a composition root
+  — the tag is the plain label it was.
 -->
 <script lang="ts">
   import type { MemoryChannelTag } from '$lib/types/state';
-  import { memoryTagFormFor } from './memory-tag';
+  import { memoryTagFormFor, useMemoryTagLeave } from './memory-tag';
 
   interface Props {
     tag: MemoryChannelTag;
@@ -56,6 +62,10 @@
   // The derivation builds every form from channel and name, so the full
   // text identifies the tag: a new object with the same text is no change.
   const fullText = $derived(tag.text);
+  /** MOR-5872: the action behind the label, or `null` — then a plain label.
+   *  Read through the provided getter, so the tag follows the capability. */
+  const leaveSource = useMemoryTagLeave();
+  const leave = $derived(leaveSource());
 
   function measure(): void {
     const width = box.clientWidth;
@@ -87,12 +97,24 @@
   {#each tag.forms as candidate, index}
     <span class="memory-tag-sizer" aria-hidden="true" bind:this={sizers[index]}>{candidate}</span>
   {/each}
-  <span
-    class="memory-tag-text"
-    data-memory-tag
-    data-memory-tag-form={form}
-    title={tag.text}
-  >{shown}</span>
+  {#if leave}
+    <button
+      type="button"
+      class="memory-tag-leave"
+      title={tag.text}
+      aria-label={leave.label}
+      onclick={leave.run}
+    >
+      <span class="memory-tag-text" data-memory-tag data-memory-tag-form={form}>{shown}</span>
+    </button>
+  {:else}
+    <span
+      class="memory-tag-text"
+      data-memory-tag
+      data-memory-tag-form={form}
+      title={tag.text}
+    >{shown}</span>
+  {/if}
 </span>
 
 <style>
@@ -117,5 +139,29 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  /* MOR-5872: the same text span in the same cell, wrapped in a button
+     that carries the click — no chrome of its own, so the tag looks as it
+     did until it is pointed at. */
+  .memory-tag-leave {
+    grid-area: 1 / 1;
+    display: block;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: inherit;
+    appearance: none;
+    cursor: pointer;
+  }
+  .memory-tag-leave .memory-tag-text {
+    display: block;
+  }
+  .memory-tag-leave:hover .memory-tag-text,
+  .memory-tag-leave:focus-visible .memory-tag-text {
+    text-decoration: underline;
   }
 </style>

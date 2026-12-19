@@ -46,6 +46,7 @@ const h = vi.hoisted(() => ({
   dataModeChange: vi.fn(),
   split: vi.fn(),
   dialLock: vi.fn(),
+  toggleTuningSource: vi.fn(),
   dualWatch: vi.fn(),
   mainReceiver: vi.fn(),
   subReceiver: vi.fn(),
@@ -178,6 +179,11 @@ vi.mock('$lib/runtime/commands/panel-commands', async (importOriginal) => {
       onSwap: h.swap,
     }),
     makeSystemHandlers: () => ({ onDialLock: h.dialLock }),
+    // MOR-5872: the bridge V/M key rides `getMemoryHandlers().onToggleTuningSource`
+    // (the `v` key's handler); every other memory handler stays real.
+    makeMemoryHandlers: () => ({
+      ...actual.makeMemoryHandlers(), onToggleTuningSource: h.toggleTuningSource,
+    }),
     makeVoxHandlers: () => ({
       onVoxToggle: h.voxToggle, onVoxGainChange: h.voxGain,
       onAntiVoxGainChange: h.antiVoxGain, onVoxDelayChange: h.voxDelay,
@@ -1822,5 +1828,64 @@ describe('MOR-2509 bridge radio-function keys share state with the TX panel', ()
     expect(h.atuToggle).toHaveBeenCalledOnce();
     expect(h.voxToggle).toHaveBeenCalledOnce();
     expect(h.dialLock).toHaveBeenCalledOnce();
+  });
+});
+
+describe('MOR-5872 — the bridge V/M key rides the memory handlers toggle', () => {
+  const KEY = '[data-vfo-memory]';
+
+  /** The hosted desktop over a radio reporting (or not reporting) `tuningSource`,
+   *  with or without the capability tag that lets the radio switch at all. */
+  function mountBridge(tuningSource: string | null, withTag: boolean): HTMLButtonElement | null {
+    const caps = vfoCaps();
+    h.caps = {
+      ...caps, capabilities: withTag ? [...caps.capabilities, 'select_tuning_source'] : caps.capabilities,
+    };
+    h.state = { ...liveState(true), tuningSource } as ServerState;
+    renderHostedDesktop();
+    return q<HTMLButtonElement>(KEY);
+  }
+
+  it('draws no key for a radio that does not publish select_tuning_source', () => {
+    expect(mountBridge('memory', false)).toBeNull();
+  });
+
+  it('is plain and live in the VFO mode, and the press reaches the memory toggle', () => {
+    const key = mountBridge('vfo', true)!;
+    expect(key).not.toBeNull();
+    expect(key.getAttribute('aria-checked')).toBe('false');
+    expect(key.getAttribute('data-active')).toBe('false');
+    expect(key.disabled).toBe(false);
+    key.click();
+    expect(h.toggleTuningSource).toHaveBeenCalledOnce();
+  });
+
+  it('is lit in the memory mode', () => {
+    const key = mountBridge('memory', true)!;
+    expect(key.getAttribute('aria-checked')).toBe('true');
+    expect(key.getAttribute('data-active')).toBe('true');
+    expect(key.disabled).toBe(false);
+  });
+
+  it('stays not operational and inert while the tuning source is unknown', () => {
+    const key = mountBridge(null, true)!;
+    expect(key).not.toBeNull();
+    expect(key.getAttribute('aria-checked')).toBeNull();
+    expect(key.getAttribute('data-active')).toBe('false');
+    expect(key.disabled).toBe(true);
+    key.click();
+    expect(h.toggleTuningSource).not.toHaveBeenCalled();
+  });
+
+  it('is lit by a later delivery that reports the memory mode', () => {
+    // This harness answers `runtime.state` from a plain getter, so a delivery
+    // that changes the `tuningSource` leaf alone re-derives nothing here; the
+    // one below also carries the ATU leaf, the way a poll delivery carries
+    // more than one leaf. In the app `runtime.state` is reactive and the key
+    // follows the leaf on its own.
+    const key = mountBridge('vfo', true)!;
+    expect(key.getAttribute('aria-checked')).toBe('false');
+    pushRadioState({ ...liveState(true), tunerStatus: 1, tuningSource: 'memory' } as ServerState);
+    expect(q<HTMLButtonElement>(KEY)!.getAttribute('aria-checked')).toBe('true');
   });
 });

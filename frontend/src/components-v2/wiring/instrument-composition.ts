@@ -49,7 +49,7 @@ export interface InstrumentComposition {
   readonly vfo: Snippet<[
     appearance: InstrumentVfoAppearance,
     allowBare?: boolean,
-    operationControls?: Snippet,
+    operationControls?: Snippet<[vfoMemory: Snippet | undefined]>,
   ]>;
   readonly vfoOperations: VfoOperationHandles;
   readonly rxTx: Snippet<[

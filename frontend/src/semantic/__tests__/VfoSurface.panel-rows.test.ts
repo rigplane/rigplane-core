@@ -13,7 +13,7 @@
  * those rows stable. Pixel behaviour at the ticket's viewport matrix is
  * measured separately by `tests/e2e/i18n/desktop-geometry.spec.ts`.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
 import { mount, flushSync } from 'svelte';
 import type { ComponentProps } from 'svelte';
@@ -23,6 +23,10 @@ import {
   type ReceiverIndicatorViewModel,
 } from '../radio-view-model';
 import VfoSurface from '../VfoSurface.svelte';
+import VfoOperationGroup from '../VfoOperationGroup.svelte';
+import {
+  projectVfoOperations, vfoMemoryField, type VfoOperationProjectionInput,
+} from '../vfo-operation-projection';
 import { topologyFixtures, withBand, withTxAux, type TopologyFixtureId } from '../fixtures/topologies';
 import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
 import { validateCapabilities } from '$lib/types/capabilities';
@@ -1827,6 +1831,7 @@ describe('bridge hardware keys (MOR-2509 package C)', () => {
     if (element.classList.contains('bridge-divider')) return 'divider';
     if (element.hasAttribute('data-vfo-tuner')) return 'tuner';
     if (element.hasAttribute('data-vfo-vox')) return 'vox';
+    if (element.hasAttribute('data-vfo-memory')) return 'vfo-memory';
     return 'lock';
   }
 
@@ -2064,5 +2069,165 @@ describe('bridge hardware keys (MOR-2509 package C)', () => {
       expect(source, path).toContain('<HardwareButton');
       expect(source, path).not.toContain('<ControlButton');
     }
+  });
+
+  /** MOR-5872 — the V/M key. `SemanticRadioSurfaces` builds the key's fact
+   * from the `select_tuning_source` capability and the reported tuning
+   * source and hands it over through `operationInput`; these mounts build
+   * the same input the same way. */
+  describe('the V/M key (MOR-5872)', () => {
+    const bridgeOf = (root: HTMLElement) => root.querySelector('[data-instrument-bridge]')!;
+    const keyOf = (root: HTMLElement) => bridgeOf(root).querySelector<HTMLButtonElement>('[data-vfo-memory]');
+
+    function vfoMemoryInput(source: string | null, onToggleVfoMemory: () => void = () => {}): VfoOperationProjectionInput {
+      const model = functionsFixture();
+      return {
+        hasVfoPair: model.vfos.length > 1,
+        hasDualReceiver: true,
+        hasSplit: true,
+        hasDualWatch: true,
+        relativeIdentityUnknown: model.vfos.some((candidate) => candidate.slot.kind === 'relative'),
+        activeReceiver: model.activeReceiver,
+        split: model.split,
+        dualWatch: model.dualWatch,
+        actions: model.radioWideIndicators?.actions,
+        radioFunctions: {
+          tuner: model.radioWideIndicators?.atu,
+          vox: model.txAux?.vox,
+          dialLock: model.radioWideIndicators?.dialLock,
+          vfoMemory: vfoMemoryField(source),
+          onToggleTuner: undefined, onToggleVox: undefined, onToggleDialLock: undefined,
+          onToggleVfoMemory,
+        },
+        callbacks: {
+          onToggleSplit: undefined, onToggleDualWatch: undefined,
+          onSelectMainReceiver: undefined, onSelectSubReceiver: undefined,
+          onEqualizeVfos: undefined, onSwapVfos: undefined,
+        },
+        reasons: {
+          receiverUnavailable: '', identityUnknown: '', splitUnknown: '', dualWatchUnknown: '',
+        },
+      };
+    }
+
+    it('draws no key without the fact the capability gate hands over', () => {
+      const root = mountSurface({ viewModel: functionsFixture(), appearance: 'standard' });
+      expect(keyOf(root)).toBeNull();
+    });
+
+    it('stands in the latching row after SPLIT and DW, above the divider, drawn like every bridge key', () => {
+      const root = mountSurface({
+        viewModel: functionsFixture(), appearance: 'standard', operationInput: vfoMemoryInput('vfo'),
+      });
+      const bridge = bridgeOf(root);
+      const key = keyOf(root)!;
+      expect(key).not.toBeNull();
+      expect(key.textContent?.trim()).toBe('V/M');
+      expect(key.classList).toContain('v2-control-button');
+      expect(key.getAttribute('data-surface')).toBe('hardware');
+      expect(key.getAttribute('data-indicator-style')).toBe('edge-left');
+      expect(key.getAttribute('data-indicator-color')).toBe('cyan');
+      expect(key.getAttribute('data-appearance')).toBeNull();
+      const row = key.closest('.ops-row');
+      expect(row).toBe(bridge.querySelector('[data-vfo-split]')!.closest('.ops-row'));
+      expect(row).toBe(bridge.querySelector('[data-vfo-dual-watch]')!.closest('.ops-row'));
+      expectBefore(bridge.querySelector('[data-vfo-dual-watch]')!, key, 'V/M follows DW');
+      expectBefore(key, bridge.querySelector('.bridge-divider')!, 'V/M sits above the divider');
+      expect(Array.from(bridge.querySelectorAll(
+        '[data-active-receiver-segment], [data-dual-action], [data-vfo-split], [data-vfo-dual-watch],'
+          + ' [data-vfo-memory], .bridge-divider, [data-vfo-tuner], [data-vfo-vox], [data-vfo-lock]',
+      )).map(keyName)).toEqual([
+        'main', 'sub', 'swap', 'equalize', 'split', 'dual-watch', 'vfo-memory',
+        'divider', 'tuner', 'vox', 'lock',
+      ]);
+    });
+
+    it('takes the three-key width only while SPLIT, DW and V/M share the row', () => {
+      const three = mountSurface({
+        viewModel: functionsFixture(), appearance: 'standard', operationInput: vfoMemoryInput('vfo'),
+      });
+      const threeRow = keyOf(three)!.closest('.ops-row')!;
+      expect(threeRow.classList.contains('functions-row')).toBe(true);
+      expect(threeRow.querySelectorAll('.v2-control-button')).toHaveLength(3);
+
+      const two = mountSurface({
+        viewModel: functionsFixture(), appearance: 'standard',
+        operationInput: { ...vfoMemoryInput('vfo'), hasDualWatch: false },
+      });
+      const twoRow = keyOf(two)!.closest('.ops-row')!;
+      expect(twoRow.classList.contains('functions-row')).toBe(false);
+      expect(twoRow.querySelectorAll('.v2-control-button')).toHaveLength(2);
+
+      const untouched = mountSurface({ viewModel: functionsFixture(), appearance: 'standard' });
+      expect(untouched.querySelector('[data-vfo-split]')!.closest('.ops-row')!.classList.contains('functions-row')).toBe(false);
+    });
+
+    it('is lit in the memory mode and plain in the VFO mode', () => {
+      const NAME = 'Switch between VFO and memory mode';
+      const lit = keyOf(mountSurface({
+        viewModel: functionsFixture(), appearance: 'standard', operationInput: vfoMemoryInput('memory'),
+      }))!;
+      expect(lit.getAttribute('role')).toBe('switch');
+      expect(lit.getAttribute('aria-checked')).toBe('true');
+      expect(lit.getAttribute('data-active')).toBe('true');
+      expect(lit.disabled).toBe(false);
+      expect(lit.getAttribute('aria-label')).toBe(`${NAME}: on`);
+      expect(lit.getAttribute('title')).toBe(NAME);
+
+      const plain = keyOf(mountSurface({
+        viewModel: functionsFixture(), appearance: 'standard', operationInput: vfoMemoryInput('vfo'),
+      }))!;
+      expect(plain.getAttribute('role')).toBe('switch');
+      expect(plain.getAttribute('aria-checked')).toBe('false');
+      expect(plain.getAttribute('data-active')).toBe('false');
+      expect(plain.disabled).toBe(false);
+      expect(plain.getAttribute('aria-label')).toBe(`${NAME}: off`);
+    });
+
+    it('is plain, disabled and named without a state word while the tuning source is unknown', () => {
+      const root = mountSurface({
+        viewModel: functionsFixture(), appearance: 'standard', operationInput: vfoMemoryInput(null),
+      });
+      const key = keyOf(root)!;
+      expect(key).not.toBeNull();
+      expect(key.getAttribute('data-active')).toBe('false');
+      expect(key.getAttribute('role')).not.toBe('switch');
+      expect(key.getAttribute('aria-checked')).toBeNull();
+      expect(key.getAttribute('aria-label')).toBe('Switch between VFO and memory mode');
+      expect(key.disabled).toBe(true);
+      const description = key.getAttribute('aria-describedby')!;
+      expect(description).toBeTruthy();
+      expect(root.querySelector(`#${description}`)?.textContent).toBe('Not yet observed');
+      expect(key.getAttribute('title')).toBe('Not yet observed');
+    });
+
+    it('emits the toggle-vfo-memory intent, and through the surface it reaches only its own callback', () => {
+      const onIntent = vi.fn();
+      const target = document.createElement('div');
+      document.body.appendChild(target);
+      mount(VfoOperationGroup, {
+        target,
+        props: {
+          appearance: 'standard', scheme: 'main_sub',
+          projection: projectVfoOperations(vfoMemoryInput('memory')), onIntent,
+        },
+      });
+      flushSync();
+      target.querySelector<HTMLButtonElement>('[data-vfo-memory]')!.click();
+      expect(onIntent).toHaveBeenCalledExactlyOnceWith({ kind: 'toggle-vfo-memory' });
+
+      const onToggleVfoMemory = vi.fn();
+      const root = mountSurface({
+        viewModel: functionsFixture(), appearance: 'standard',
+        operationInput: vfoMemoryInput('memory', onToggleVfoMemory),
+      });
+      keyOf(root)!.click();
+      expect(onToggleVfoMemory).toHaveBeenCalledOnce();
+      keyOf(mountSurface({
+        viewModel: functionsFixture(), appearance: 'standard',
+        operationInput: vfoMemoryInput(null, onToggleVfoMemory),
+      }))!.click();
+      expect(onToggleVfoMemory).toHaveBeenCalledOnce();
+    });
   });
 });

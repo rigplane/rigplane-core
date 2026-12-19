@@ -283,6 +283,32 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await server?.kill();
   });
 
+  test('switches tuning source from the keyboard, memory tag and V/M bridge', async ({ page }) => {
+    await installWebSocketInterceptor(page);
+    await page.goto('/?ui=v2', { waitUntil: 'domcontentloaded' });
+    const bridge = page.locator('[data-vfo-memory]');
+    const tag = page.getByRole('button', { name: 'Return to VFO' });
+    await expect(bridge).toBeEnabled();
+
+    await page.keyboard.down('v');
+    await page.keyboard.down('v'); // Browser key repeat.
+    await page.keyboard.up('v');
+    await expect(tag).toBeVisible();
+    await tag.click({ timeout: 5_000 });
+    await expect(tag).toHaveCount(0);
+
+    await bridge.click({ timeout: 5_000 });
+    await expect(tag).toBeVisible();
+
+    const commands = await sentCommands(page, ['set_memory_mode']);
+    expect(commands.map(({ params }) => params)).toEqual([
+      { source: 'memory' }, { source: 'vfo' }, { source: 'memory' },
+    ]);
+    await expect.poll(() => receivedAcks(page)).toEqual(expect.arrayContaining(
+      commands.map(({ id }) => id),
+    ));
+  });
+
   test('store writes the VFO to the channel, recall reads it back, clear empties it', async ({ page }) => {
     const surface = await openMemorySurface(page);
     const readout = page.locator('.receiver-instrument [data-vfo-freq]').first();

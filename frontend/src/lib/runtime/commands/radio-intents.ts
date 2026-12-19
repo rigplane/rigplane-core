@@ -3,15 +3,14 @@ import { makeCommandId } from '$lib/types/protocol';
 import * as controlTransport from '$lib/transport/ws-client';
 import { getControlSession, onCommandDelivery, onControlSessionTransition, sendCommand } from '$lib/transport/ws-client';
 
-type FieldKind = 'boolean' | 'integer' | 'normalized' | 'normalized-unit' | 'number' | 'receiver' | 'string' | 'vfo' | 'vfo-slot';
+type FieldKind = 'boolean' | 'integer' | 'normalized' | 'normalized-unit' | 'number' | 'receiver' | 'string' | 'tuning-source' | 'vfo' | 'vfo-slot';
 type FieldSpec = FieldKind | `${FieldKind}?`;
 type IntentSpec = { names: readonly string[]; params: Readonly<Record<string, FieldSpec>> };
 
 const intentSpecs = [
   { names: ['cw_auto_tune', 'memory_write', 'scan_stop', 'vfo_equalize', 'vfo_swap'], params: {} },
   { names: ['memory_clear', 'memory_to_vfo'], params: { channel: 'integer' } },
-  // MOR-3627: `group` selects a listed channel on radios whose profile declares recall.
-  { names: ['set_memory_mode'], params: { channel: 'integer', group: 'integer?' } },
+  { names: ['set_memory_mode'], params: { channel: 'integer?', group: 'integer?', recall: 'boolean?', source: 'tuning-source?' } },
   { names: [
     'set_antenna_1', 'set_antenna_2', 'set_compressor', 'set_dial_lock', 'set_dual_watch',
     'set_main_sub_tracking', 'set_monitor', 'set_powerstat', 'set_rit_status', 'set_rit_tx_status',
@@ -71,7 +70,7 @@ const intentSpecs = [
 
 type Spec = (typeof intentSpecs)[number];
 type KindValue<K extends FieldKind> = K extends 'boolean' ? boolean : K extends 'normalized-unit' ? 'normalized' : K extends 'receiver' ? 0 | 1
-  : K extends 'string' ? string : K extends 'vfo-slot' ? 'A' | 'B'
+  : K extends 'string' ? string : K extends 'tuning-source' ? 'vfo' | 'memory' : K extends 'vfo-slot' ? 'A' | 'B'
     : K extends 'vfo' ? 'A' | 'B' | 'MAIN' | 'SUB' : number;
 type RequiredKeys<S extends Readonly<Record<string, FieldSpec>>> = {
   [K in keyof S]-?: S[K] extends `${FieldKind}?` ? never : K
@@ -80,8 +79,11 @@ type OptionalKeys<S extends Readonly<Record<string, FieldSpec>>> = Exclude<keyof
 type ParamsFor<S extends Readonly<Record<string, FieldSpec>>> = keyof S extends never ? Record<string, never> :
   { [K in RequiredKeys<S>]: KindValue<Extract<S[K], FieldKind>> }
   & { [K in OptionalKeys<S>]?: S[K] extends `${infer V extends FieldKind}?` ? KindValue<V> : never };
+type MemoryModeParams =
+  | { channel: number; group?: number; recall?: boolean; source?: never }
+  | { source: 'vfo' | 'memory'; channel?: never; group?: never; recall?: never };
 type IntentFromSpec<S extends Spec> = S extends unknown ? {
-  [Name in S['names'][number]]: { name: Name; params: ParamsFor<S['params']>; id?: string }
+  [Name in S['names'][number]]: { name: Name; params: Name extends 'set_memory_mode' ? MemoryModeParams : ParamsFor<S['params']>; id?: string }
 }[S['names'][number]] : never;
 export type RadioIntent = IntentFromSpec<Spec>;
 export type RadioIntentName = RadioIntent['name'];
@@ -107,6 +109,7 @@ function matchesValue(kind: FieldKind, value: unknown): boolean {
   if (kind === 'receiver') return value === 0 || value === 1;
   if (kind === 'vfo-slot') return value === 'A' || value === 'B';
   if (kind === 'vfo') return value === 'A' || value === 'B' || value === 'MAIN' || value === 'SUB';
+  if (kind === 'tuning-source') return value === 'vfo' || value === 'memory';
   return typeof value === 'string' && value.length > 0;
 }
 
@@ -179,6 +182,9 @@ export function dispatchRadioIntentWithResult(intent: RadioIntent): RadioIntentD
   const paramsRecord = params as Record<PropertyKey, unknown>;
   if (typeof params !== 'object' || params === null || Array.isArray(params)
     || !matchesParams(specsByName.get(name)!, paramsRecord)
+    || (name === 'set_memory_mode' && (Object.hasOwn(paramsRecord, 'source')
+      ? Reflect.ownKeys(paramsRecord).length !== 1
+      : !Object.hasOwn(paramsRecord, 'channel')))
     || (name === 'set_rf_power' && paramsRecord.level_unit === 'normalized'
       && !isNormalizedLevel(paramsRecord.level))
     || (candidate.id !== undefined && (typeof candidate.id !== 'string' || candidate.id.length === 0))) {

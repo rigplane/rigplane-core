@@ -313,6 +313,11 @@ export const CLAIMED_INTENTS_COUNT = 92;
  * on adjust_af_level/adjust_rf_gain, and the MOR-1454/MOR-1578-related
  * notes elsewhere in the table). `WAIVED_KEYBOARD_ACTIONS` in `./waived.ts`
  * is now empty — this ledger's keyboard half is closed.
+ *
+ * MOR-5872 adds `toggle_tuning_source` (the `v` V/M binding), claimed in
+ * `../mor5872-tuning-source-conformance.isolated.test.ts`: both bare
+ * captures REFUSE (neither reports a `tuningSource`), and a capture plus the
+ * declared `select_tuning_source` tag DISPATCHES the opposite source.
  */
 export const CLAIMED_KEYBOARD_ACTIONS: ReadonlySet<string> = new Set([
   'toggle_split',
@@ -324,7 +329,9 @@ export const CLAIMED_KEYBOARD_ACTIONS: ReadonlySet<string> = new Set([
   'vfo_swap', 'vfo_equalize', 'switch_active_vfo', 'set_active_vfo',
   'toggle_dial_lock', 'scope_span_step', 'scope_ref_step',
   'scope_toggle_hold', 'scope_toggle_dual', 'scope_toggle_fst',
+  // MOR-5872 — the V/M switch
+  'toggle_tuning_source',
 ]);
 
 /** Pinned so a removal (or an undocumented addition) shows up in review. */
-export const CLAIMED_KEYBOARD_ACTIONS_COUNT = 29;
+export const CLAIMED_KEYBOARD_ACTIONS_COUNT = 30;

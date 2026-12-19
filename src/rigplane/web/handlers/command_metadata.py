@@ -75,6 +75,7 @@ ParamKind = Literal[
     "string",
     "vfo",
     "vfo-slot",
+    "tuning-source",
 ]
 PARAM_KINDS: tuple[ParamKind, ...] = get_args(ParamKind)
 
@@ -440,12 +441,16 @@ _TABLE: dict[str, CommandMetadata] = {
         state="tunerStatus",
     ),
     # Memory.
+    # ``set_memory_mode`` takes either ``source`` alone — the radio's V/M
+    # switch — or ``channel`` with ``group``/``recall``; ``source`` combined
+    # with any of the others is refused (``control.py:
+    # _enqueue_rc_memory``), which a flat parameter list cannot say.
     "set_memory_mode": _cmd(
         _SWITCH,
-        _p("channel", "integer"),
+        _p("channel", "integer", required=False),
         _p("group", "integer", required=False),
         _p("recall", "boolean", required=False),
-        _p("source", "string", required=False),
+        _p("source", "tuning-source", required=False),
     ),
     "memory_write": _cmd(_WRITE),
     "memory_to_vfo": _int("channel"),
