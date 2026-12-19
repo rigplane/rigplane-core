@@ -23,6 +23,7 @@
   import FilterPanel from '../panels/FilterPanel.svelte';
   import RxAudioPanel from '../panels/RxAudioPanel.svelte';
   import TxPanel from '../panels/TxPanel.svelte';
+  import { TX_AUDIO_SETTINGS_CONTEXT, type OpenTxAudioSettings } from '../../semantic/tx-aux-scalar';
   import TxMicProcessingControl from '../controls/TxMicProcessingControl.svelte';
   import TxInputDeviceControl from '../controls/TxInputDeviceControl.svelte';
   import DspPanel from '../panels/DspPanel.svelte';
@@ -85,7 +86,7 @@
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { createManagedTxGesture, createPttHold } from '../wiring/managed-tx-gesture';
   import { vibrate } from '$lib/utils/haptics';
-  import { onMount, onDestroy, tick } from 'svelte';
+  import { onMount, onDestroy, setContext, tick } from 'svelte';
   import { acquireSwapBridge } from '$lib/runtime/swap-bridge';
 
   // ── State — via runtime ──
@@ -221,6 +222,8 @@
   let modeModalOpen = $state(false);
   let filterModalOpen = $state(false);
   let txSettingsOpen = $state(false);
+  let txAudioSettings = $state<HTMLDivElement | null>(null);
+  setContext<OpenTxAudioSettings>(TX_AUDIO_SETTINGS_CONTEXT, () => txAudioSettings?.focus());
   let powerModalOpen = $state(false);
   let mobileMeterSource = $state<MeterSource>('POWER');
 
@@ -1064,12 +1067,10 @@
                stays the one banner: TxPanel's inline copy is suppressed. -->
           <TxPanel showManagedTotControl={true} suppressModInputTxWarning
             scalarHandles={instruments.txAuxScalars} finiteHandles={instruments.txAuxInstruments} />
-          <!-- MOR-4596: TxPanel's own copy sits in its nested levels dialog, which
-               is positioned from the panel's viewport box and opens below this
-               bottom-anchored sheet; the phone gets the switch here instead. -->
-          <TxMicProcessingControl />
-          <!-- MOR-5701: the TX input device picker, here for the same reason. -->
-          <TxInputDeviceControl />
+          <div id="settings-tx-audio" tabindex="-1" bind:this={txAudioSettings}>
+            <TxMicProcessingControl />
+            <TxInputDeviceControl />
+          </div>
   </BottomSheet>
     {/snippet}
   </SemanticRadioSurfaces>
@@ -1162,6 +1163,9 @@
               onclick={() => { if (radioPowerOn !== null) getHostUi()?.setRadioPower(!radioPowerOn); }}>
               {powerLabel}
             </button>
+            {#if radioPowerOn === null}
+              <p class="setup-disabled-reason">{t('core.settings.power.disabledReason')}</p>
+            {/if}
           {/if}
           <!-- VFO/BAND, DSP panels removed (#841) — BAND lives in the "band" chip,
                VFO ops (SPLIT/A↔B/A=B) live in ESSENTIALS, DSP levels+toggles live
@@ -1169,18 +1173,18 @@
 
           <!-- RF FRONT END panel removed (#841) — lives in the "rf" chip. -->
 
-          <CollapsiblePanel title="RIT / XIT" panelId="m-rit">
+          <CollapsiblePanel title={t('core.settings.section.ritXit')} panelId="m-rit">
             <RitXitPanel />
           </CollapsiblePanel>
 
           {#if antenna.antennaCount > 1}
-            <CollapsiblePanel title="ANTENNA" panelId="m-antenna">
+            <CollapsiblePanel title={t('core.settings.section.antenna')} panelId="m-antenna">
               <AntennaPanel />
             </CollapsiblePanel>
           {/if}
 
           <CollapsiblePanel
-            title="CW"
+            title={t('core.scope.segment.cw')}
             panelId="m-cw"
             autoCollapseWhen={mode.currentMode !== 'CW' && mode.currentMode !== 'CW-R'}
           >
@@ -1261,6 +1265,12 @@
 {/if}
 
 <style>
+  .setup-disabled-reason {
+    margin: 4px 8px;
+    color: var(--v2-text-dim, #888);
+    font-size: 10px;
+  }
+
   .m-radio-power {
     min-height: 44px;
     margin: 12px;

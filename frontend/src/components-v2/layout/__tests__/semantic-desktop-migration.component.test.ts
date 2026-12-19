@@ -26,6 +26,10 @@ import { readFileSync } from 'fs';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
 import type { SkinId } from '../../../skins/registry';
+import { getLocale, setLocale, t } from '$lib/i18n';
+import enUS from '$lib/i18n/locales/en-US.json';
+import ruRU from '$lib/i18n/locales/ru-RU.json';
+import jaJP from '$lib/i18n/locales/ja-JP.json';
 
 const h = vi.hoisted(() => {
   const box = { state: null as unknown, caps: null as unknown };
@@ -297,6 +301,60 @@ afterEach(() => {
   mounted.forEach((c) => unmount(c));
   expect(h.authoritySubscribers.size).toBe(0);
   document.body.innerHTML = '';
+});
+
+describe('desktop Settings groups (MOR-5791)', () => {
+  function openSettings(skinId: SkinId): HTMLElement {
+    const target = render(skinId);
+    target.querySelector<HTMLButtonElement>('.settings-btn')!.click();
+    flushSync();
+    return target.querySelector<HTMLElement>('.settings-modal')!;
+  }
+
+  function sectionTitles(dialog: HTMLElement) {
+    return [...dialog.querySelectorAll('.settings-content > .collapsible-panel > .panel-header-row .title')]
+      .map((title) => title.textContent);
+  }
+
+  it('renders the same section order with translated titles as the locale changes', () => {
+    const dialog = openSettings(VFO_ONLY);
+    const catalogs = [['en-US', enUS], ['ru-RU', ruRU], ['ja-JP', jaJP]] as const;
+    const keys = [
+      'core.settings.section.appearance', 'core.settings.section.txAudio',
+      'core.settings.section.broadcastBands', 'core.settings.section.backup',
+      'core.settings.section.radioControls',
+    ] as const;
+    const originalLocale = getLocale();
+    try {
+      for (const [locale, catalog] of catalogs) {
+        setLocale(locale);
+        flushSync();
+        expect(sectionTitles(dialog)).toEqual(keys.map((key) => catalog[key]));
+        expect(dialog.querySelector('.settings-close')?.getAttribute('aria-label')).toBe(t('common.action.close'));
+      }
+      setLocale('qps-ploc');
+      flushSync();
+      expect(sectionTitles(dialog)).toEqual(keys.map((key) => t(key)));
+    } finally {
+      setLocale(originalLocale);
+    }
+  });
+
+  it('groups only undeclared radio controls and leaves broadcast presets in their own section', () => {
+    expect(openSettings('desktop-v2').querySelector('[data-panel-id="desktop-radio-controls"]')).toBeNull();
+
+    const partial = openSettings(VFO_ONLY);
+    expect(sectionTitles(partial).at(-1)).toBe('Radio controls not on this screen');
+    const radioControls = partial.querySelector('[data-panel-id="desktop-radio-controls"]')!;
+    expect([...radioControls.querySelectorAll('[data-panel-id]')].map((panel) => panel.getAttribute('data-panel-id')))
+      .toEqual(['desktop-dsp', 'desktop-agc', 'desktop-rf', 'desktop-rit', 'desktop-cw']);
+    expect(radioControls.querySelector('.settings-vfo-ops-row')).toBeNull();
+    expect(radioControls.querySelector('.band-tabs')).toBeNull();
+    expect(partial.querySelector('[data-panel-id="desktop-vfo-ops"] .band-tabs')).not.toBeNull();
+
+    const fallback = openSettings('no-such-layout' as SkinId);
+    expect(fallback.querySelector('[data-panel-id="desktop-radio-controls"] .settings-vfo-ops-row')).not.toBeNull();
+  });
 });
 
 describe('the migrated desktop layout owns VFO/TX through the semantic surfaces', () => {
@@ -990,7 +1048,13 @@ describe("the SDR face's right-column families are zone-owned (MOR-2231, batch 3
     const after = inventory(afterRoot);
     expect(before.length).toBeGreaterThan(RETIRED.length);
     expect(before.filter((p) => !after.includes(p)))
-      .toEqual(RETIRED.map(([, scope, panelId]) => `${scope} ${panelId}`).sort());
+      // The ten hosts, plus the "Radio controls not on this screen" wrapper: it
+      // exists only while some control is not hosted on the face, so it retires
+      // with its last member. It is not a control host itself.
+      .toEqual([
+        ...RETIRED.map(([, scope, panelId]) => `${scope} ${panelId}`),
+        '.settings-modal desktop-radio-controls',
+      ].sort());
     expect(after.filter((p) => !before.includes(p))).toEqual([]);
     // ...and the surface it DOES place is on screen exactly once, which is the
     // whole of what this declaration buys.
@@ -1206,7 +1270,7 @@ describe("the SDR face's centre-top pair is zone-owned (MOR-2231, batch 4)", () 
   const BEFORE_HOSTS = [
     '.left-sidebar band',
     '.right-sidebar memory',
-    '.settings-modal desktop-language',
+    '.settings-modal desktop-backup',
     '.settings-modal desktop-tx-audio',
     '.settings-modal desktop-vfo-ops',
     '.settings-modal desktop-workspace',
@@ -1830,7 +1894,7 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
       .sort();
     expect(ids).toEqual([
       'band',
-      'desktop-language', 'desktop-tx-audio', 'desktop-vfo-ops', 'desktop-workspace',
+      'desktop-backup', 'desktop-tx-audio', 'desktop-vfo-ops', 'desktop-workspace',
     ]);
   });
 
@@ -1856,13 +1920,10 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
     band: 'S10 row 10 (PERMANENT for the broadcast half): BandSelector hosts the LW/MW + SWL '
       + 'tabs and 16 presets that are deliberately not facts and have no other production host. '
       + 'S8 retires only the HAM half, by a `hamBands` prop, never by unmounting the section.',
-    'desktop-language': 'S10 row 8 — PERMANENT. Locale is an app preference, not a radio fact.',
-    'desktop-tx-audio': 'MOR-4596 — PERMANENT. The TX microphone processing switch is a per-browser '
-      + 'app preference, not a radio fact, so it has no surface twin. It is mounted in the Settings '
-      + 'modal only while TxPanel (its other home) is suppressed by the semantic deck.',
-    'desktop-vfo-ops': 'S10 row 7 (split row) is already gated on `semanticDeck`; the section '
-      + 'itself is PERMANENT because of the band tabs above (row 10).',
-    'desktop-workspace': 'S10 row 9 — PERMANENT. Workspace preferences are not a radio fact.',
+    'desktop-backup': 'Workspace export and import are app preferences.',
+    'desktop-tx-audio': 'Microphone processing and input device are per-browser preferences.',
+    'desktop-vfo-ops': 'The broadcast presets have no semantic surface.',
+    'desktop-workspace': 'Locale and appearance are app preferences.',
     // Not in the inventory above under the default fixture, but reachable and
     // decided, so recorded here rather than discovered later:
     tx: 'R9 — the ONE key/unkey authority. It follows the semantic DECK via `hideTxPanel` '
@@ -2110,7 +2171,7 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
     expect(renderAll('no-such-layout' as SkinId).querySelector('.settings-vfo-ops-row')).not.toBeNull();
     // ...and the semantic replacement really is on screen where the row went.
     expect(desktop.querySelector('.receiver-deck [data-vfo-split]')).not.toBeNull();
-    // The BAND half of the same modal section is untouched by this exception.
+    // The separate broadcast section still hosts the presets.
     expect(desktop.querySelector('[data-panel-id="desktop-vfo-ops"] .band-tabs')).not.toBeNull();
     expect(mounted).toHaveLength(3);
   });

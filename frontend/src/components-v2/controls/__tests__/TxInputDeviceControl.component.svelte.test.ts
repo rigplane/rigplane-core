@@ -299,6 +299,25 @@ describe('TX input device: control -> AudioManager -> getUserMedia (MOR-5701)', 
     expect(target.querySelector('[data-testid="tx-input-device-show-names"]')).toBeNull();
   });
 
+  it('shows the localized reason next to a disabled unnamed input', async () => {
+    listed = [unnamed(CABLE)];
+    await loadPage();
+    const { getLocale, setLocale, t } = await import('$lib/i18n');
+    const originalLocale = getLocale();
+    try {
+      setLocale('qps-ploc');
+      await settle();
+      const control = target.querySelector('[data-testid="tx-input-device"]')!;
+      expect(control.querySelector('option:disabled')).not.toBeNull();
+      const explanation = [...control.querySelectorAll('p')]
+        .find((paragraph) => paragraph.textContent === t('core.txMic.inputDevice.namesHidden'));
+      expect(explanation).toBeDefined();
+      expect(explanation!.hidden).toBe(false);
+    } finally {
+      setLocale(originalLocale);
+    }
+  });
+
   it('says so when the browser refuses the microphone, and the names stay hidden', async () => {
     listed = [CABLE, LAPTOP].map(unnamed);
     await loadPage();

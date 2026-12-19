@@ -1,6 +1,6 @@
 <script lang="ts">
   import { CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
-  import { onDestroy, onMount, tick, untrack, type Snippet } from 'svelte';
+  import { onDestroy, onMount, setContext, tick, untrack, type Snippet } from 'svelte';
   import '../theme/index';
   import { setTheme, getTheme, setVfoTheme, getVfoTheme } from '../theme/theme-switcher';
   
@@ -38,7 +38,9 @@
   import type { DspFiniteHandles } from '../../semantic/dsp-instruments';
   import type { DspScalarHandles } from '../../semantic/dsp-scalars';
   import type { TxAuxFiniteHandles } from '../../semantic/tx-aux-finite';
-  import type { TxAuxScalarHandles } from '../../semantic/tx-aux-scalar';
+  import {
+    TX_AUDIO_SETTINGS_CONTEXT, type OpenTxAudioSettings, type TxAuxScalarHandles,
+  } from '../../semantic/tx-aux-scalar';
   import type { RfFrontEndFiniteHandles } from '../../semantic/rf-front-end-instruments';
   import type { RxAudioInstrumentHandles } from '../../semantic/rx-audio-instruments';
   import type { FilterInstrumentHandles } from '../../semantic/filter-instruments';
@@ -419,6 +421,26 @@
 
   // Settings modal state
   let settingsOpen = $state(false);
+  let settingsContent = $state<HTMLDivElement | null>(null);
+  let hasSettingsRadioControls = $derived(!semanticDeck || !declared.has('dsp')
+    || !declared.has('rfFrontEnd') || !declared.has('ritXitScan') || !declared.has('cwKeyer'));
+
+  async function openSettings(section?: 'txAudio'): Promise<void> {
+    settingsOpen = true;
+    await tick();
+    const findHeader = () => section === 'txAudio'
+      ? settingsContent?.querySelector<HTMLButtonElement>('[data-panel-id="desktop-tx-audio"] .panel-header')
+      : null;
+    if (findHeader()?.getAttribute('aria-expanded') === 'false') {
+      findHeader()?.click();
+      await tick();
+    }
+    const sectionHeader = findHeader();
+    sectionHeader?.focus({ preventScroll: true });
+    sectionHeader?.scrollIntoView?.({ block: 'start' });
+  }
+
+  setContext<OpenTxAudioSettings>(TX_AUDIO_SETTINGS_CONTEXT, () => void openSettings('txAudio'));
 
   $effect(() => {
     if (activeMode) {
@@ -591,6 +613,13 @@
           {#if available.driveGain}<div class="standard-tx-scalar-seat" data-field="driveGain">{@render scalars.driveGain({ form: 'hbar', compact: false, showLabel: true, showValue: true, variant: 'hardware-illuminated' })}</div>{/if}
         {:else if txSettingsOpen === 'micGain' && available.micGain}
           <div class="standard-tx-scalar-seat" data-field="micGain">{@render scalars.micGain({ form: 'hbar', compact: false, showLabel: true, showValue: true, variant: 'hardware-illuminated' })}</div>
+        {/if}
+        {#if txSettingsOpen === 'micGain'}
+          <a href="#settings-tx-audio" class="tx-audio-settings-link" onclick={(event) => {
+            event.preventDefault();
+            closeTxSettings();
+            void openSettings('txAudio');
+          }}>{t('core.settings.txAudio.openLink')}</a>
         {/if}
       </div>
     {/if}
@@ -795,7 +824,7 @@
   <div class="radio-layout desktop-control-face semantic-deck"
     class:standard-face={skinId === 'desktop-v2'} class:sdr-test={skinId === 'sdr-test'}
     data-link-fault={linkFaultAttribute}>
-    <StatusBar onSettings={() => (settingsOpen = true)} {declared} showManagedTotControl={true} />
+    <StatusBar onSettings={() => void openSettings()} {declared} showManagedTotControl={true} />
     <KeyboardHandler config={keyboardConfig} onAction={keyboardHandlers.dispatch} />
 
     <section class="receiver-deck" bind:this={receiverDeckElement} style={receiverDeckStyle}>
@@ -873,7 +902,7 @@
 {:else}
 <div class="radio-layout" class:sdr-test={skinId === 'sdr-test'} class:semantic-deck={semanticDeck}
   data-link-fault={linkFaultAttribute}>
-  <StatusBar onSettings={() => (settingsOpen = true)} {declared} showManagedTotControl={true} />
+  <StatusBar onSettings={() => void openSettings()} {declared} showManagedTotControl={true} />
   <KeyboardHandler config={keyboardConfig} onAction={keyboardHandlers.dispatch} />
 
   <section class="receiver-deck" bind:this={receiverDeckElement} style={receiverDeckStyle}>
@@ -944,114 +973,108 @@
     <div class="settings-modal" role="dialog" aria-modal="true" aria-label={t('core.settings.dialogLabel')} tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => { if (e.key === 'Escape') settingsOpen = false; }}>
       <div class="settings-header">
         <span class="settings-title">{t('core.settings.title')}</span>
-        <button class="settings-close" onclick={() => (settingsOpen = false)}>✕</button>
+        <button class="settings-close" aria-label={t('common.action.close')} onclick={() => (settingsOpen = false)}>✕</button>
       </div>
-      <div class="settings-content">
-        {#if !hostDeclaration.language}
-        <CollapsiblePanel title="LANGUAGE" panelId="desktop-language">
-          <LanguageSelector />
-        </CollapsiblePanel>
-        {/if}
-
-        <CollapsiblePanel title="WORKSPACE" panelId="desktop-workspace">
-          <WorkspaceSettingsPanel {skinId} />
-          <WorkspaceImportExport />
-        </CollapsiblePanel>
-
-        <CollapsiblePanel title="VFO / BAND" panelId="desktop-vfo-ops">
-          <!-- S10 §4, the NAMED EXCEPTION to this slice's inertness: unlike
-               every other predicate on this channel, `semanticDeck` is
-               ALREADY true on desktop-v2 (MOR-1313 declared `receiver-deck`),
-               so this row disappears the day S6-pre merges. Deliberate: the
-               semantic `VfoSurface` has owned equivalent — and translated —
-               split/swap/equalize controls since MOR-1321, and only the
-               modal's third copy was never gated. Gated on `semanticDeck`,
-               NOT on `semanticRxTx`: this is VFO-ops routing, not a
-               key/unkey affordance, so it is not an R9 site (S10 §6). -->
-          {#if !semanticDeck}
-            <div class="settings-vfo-ops-row">
-              <HardwareButton
-                active={vfoOps.splitActive}
-                indicator="edge-left"
-                color={vfoOps.splitActive ? 'yellow' : 'gray'}
-                onclick={vfoHandlers.onSplitToggle}
-                data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.split.id }}
-              >
-                SPLIT
-              </HardwareButton>
-              <HardwareButton
-                indicator="edge-left"
-                color="cyan"
-                onclick={vfoHandlers.onSwap}
-                data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
-              >
-                A↔B
-              </HardwareButton>
-              <HardwareButton
-                indicator="edge-left"
-                color="cyan"
-                onclick={vfoHandlers.onEqual}
-                data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
-              >
-                A=B
-              </HardwareButton>
-            </div>
+      <div class="settings-content" bind:this={settingsContent}>
+        <CollapsiblePanel title={t('core.settings.section.appearance')} panelId="desktop-workspace">
+          {#if !hostDeclaration.language}
+            <LanguageSelector />
           {/if}
-          <!-- MOR-1367 (S8) wires the BAND half, S10 §4a/§7: only the HAM tab
-               is duplicated by `BandSurface`, while the LW/MW + SWL tabs and
-               their 16 broadcast presets are deliberately not facts and have no
-               other production host. So the split is a PROP, never a mount
-               gate. This panel is the ONE section that must never be wrapped as
-               a whole: row 10 (the LW/MW + SWL tabs) is permanent, so the panel
-               can never be empty and an outer `{#if}` here would orphan the
-               presets — the exact operator-affordance loss §4a exists to
-               prevent. -->
-          <BandSelector hamBands={!declared.has('band')} />
+          <WorkspaceSettingsPanel {skinId} />
+          <p class="settings-hint">{t('core.settings.workspace.appearanceHint')}</p>
         </CollapsiblePanel>
 
-        {#if !declared.has('dsp')}
-          <CollapsiblePanel title="DSP" panelId="desktop-dsp">
-            <DspPanel />
-          </CollapsiblePanel>
-        {/if}
-
-        <!-- Same predicate as DSP above, on purpose (S10 row 2): AGC is a
-             leaf of `DspSurface`, not a surface of its own. -->
-        {#if !declared.has('dsp')}
-          <CollapsiblePanel title="AGC" panelId="desktop-agc">
-            <AgcPanel />
-          </CollapsiblePanel>
-        {/if}
-
-        {#if !declared.has('rfFrontEnd')}
-          <CollapsiblePanel title="RF FRONT END" panelId="desktop-rf">
-            <RfFrontEnd />
-          </CollapsiblePanel>
-        {/if}
-
-        {#if !declared.has('ritXitScan')}
-          <CollapsiblePanel title="RIT / XIT" panelId="desktop-rit">
-            <RitXitPanel />
-          </CollapsiblePanel>
-        {/if}
-
-        <!-- MOR-4596: TxPanel carries this switch in its levels dialog; with
-             TxPanel replaced by the semantic deck, Settings is its home.
-             MOR-5701: the TX input device picker sits beside it. -->
-        {#if semanticRxTx}
-          <CollapsiblePanel title="TX AUDIO" panelId="desktop-tx-audio">
+        <CollapsiblePanel title={t('core.settings.section.txAudio')} panelId="desktop-tx-audio">
+          <div id="settings-tx-audio">
             <TxMicProcessingControl />
             <TxInputDeviceControl />
-          </CollapsiblePanel>
-        {/if}
+          </div>
+          <p class="settings-hint">{t('core.settings.txAudio.levelsHint')}</p>
+        </CollapsiblePanel>
 
-        {#if !declared.has('cwKeyer')}
-          <CollapsiblePanel
-            title="CW"
-            panelId="desktop-cw"
-            autoCollapseWhen={activeMode !== 'CW' && activeMode !== 'CW-R'}
-          >
-            <CwPanel />
+        <CollapsiblePanel title={t('core.settings.section.broadcastBands')} panelId="desktop-vfo-ops">
+          <!-- The broadcast presets have no other host. Only the HAM tab
+               follows the layout's declaration of the band surface. -->
+          <BandSelector hamBands={!declared.has('band')} />
+          <p class="settings-hint">{t(declared.has('band') ? 'core.settings.bands.hint' : 'core.settings.bands.fallbackHint')}</p>
+        </CollapsiblePanel>
+
+        <CollapsiblePanel title={t('core.settings.section.backup')} panelId="desktop-backup">
+          <WorkspaceImportExport />
+          <p class="settings-hint">{t('core.settings.workspace.backupHint')}</p>
+        </CollapsiblePanel>
+
+        {#if hasSettingsRadioControls}
+          <CollapsiblePanel title={t('core.settings.section.radioControls')} panelId="desktop-radio-controls">
+            <p class="settings-hint">{t('core.settings.radioControls.hint')}</p>
+            {#if !semanticDeck}
+              <div class="settings-vfo-ops-row">
+                <HardwareButton
+                  active={vfoOps.splitActive}
+                  indicator="edge-left"
+                  color={vfoOps.splitActive ? 'yellow' : 'gray'}
+                  ariaLabel={t('core.vfo.split.label')}
+                  onclick={vfoHandlers.onSplitToggle}
+                  data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.split.id }}
+                >
+                  {t('core.settings.vfo.split')}
+                </HardwareButton>
+                <HardwareButton
+                  indicator="edge-left"
+                  color="cyan"
+                  ariaLabel={t('core.vfo.ops.swap')}
+                  onclick={vfoHandlers.onSwap}
+                  data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
+                >
+                  {t('core.settings.vfo.swap')}
+                </HardwareButton>
+                <HardwareButton
+                  indicator="edge-left"
+                  color="cyan"
+                  ariaLabel={t('core.vfo.ops.equalize')}
+                  onclick={vfoHandlers.onEqual}
+                  data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
+                >
+                  {t('core.settings.vfo.equalize')}
+                </HardwareButton>
+              </div>
+            {/if}
+            {#if !declared.has('dsp')}
+              <CollapsiblePanel title={t('core.mobile.chip.dsp')} panelId="desktop-dsp">
+                <DspPanel />
+                <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
+              </CollapsiblePanel>
+              <!-- AGC belongs to the DSP surface. -->
+              <CollapsiblePanel title={t('core.settings.section.agc')} panelId="desktop-agc">
+                <AgcPanel />
+                <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
+              </CollapsiblePanel>
+            {/if}
+
+            {#if !declared.has('rfFrontEnd')}
+              <CollapsiblePanel title={t('core.settings.section.rfFrontEnd')} panelId="desktop-rf">
+                <RfFrontEnd />
+                <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
+              </CollapsiblePanel>
+            {/if}
+
+            {#if !declared.has('ritXitScan')}
+              <CollapsiblePanel title={t('core.settings.section.ritXit')} panelId="desktop-rit">
+                <RitXitPanel />
+                <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
+              </CollapsiblePanel>
+            {/if}
+
+            {#if !declared.has('cwKeyer')}
+              <CollapsiblePanel
+                title={t('core.scope.segment.cw')}
+                panelId="desktop-cw"
+                autoCollapseWhen={activeMode !== 'CW' && activeMode !== 'CW-R'}
+              >
+                <CwPanel />
+                <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
+              </CollapsiblePanel>
+            {/if}
           </CollapsiblePanel>
         {/if}
       </div>
@@ -1529,6 +1552,30 @@
 
   .settings-content > :global(.collapsible-panel) {
     flex-shrink: 0;
+  }
+
+  .settings-hint {
+    margin: 6px 8px;
+    font-size: 10px;
+    color: var(--v2-text-dim, #888);
+  }
+
+  .radio-control-note {
+    display: none;
+  }
+
+  :global(.panel-content-inner:has(:disabled, [aria-disabled="true"]) > .radio-control-note) {
+    display: block;
+  }
+
+  .tx-audio-settings-link {
+    border: 0;
+    padding: 4px 0;
+    background: none;
+    color: var(--v2-accent-cyan);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
   }
 
   .settings-vfo-ops-row {

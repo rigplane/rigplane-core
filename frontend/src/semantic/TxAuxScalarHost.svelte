@@ -217,7 +217,8 @@
   {#if current?.availability.structural}
     {@const explicitPresentation = presentation !== undefined}
     {@const form = presentation?.form ?? 'hbar'}
-    {@const [, label, min, , step] = row(field)}
+    {@const [, defaultLabel, min, , step] = row(field)}
+    {@const label = presentation?.label ?? defaultLabel}
     {@const max = levelMax(field)}
     {@const currentStatus = status(field)}
     {@const currentFeedback = feedbackOf(field)}
@@ -248,7 +249,7 @@
       {#if field === 'rfPower'}
         <ValueControl
           {...feedbackIntegratedControl}
-          binding={bindings[field]} label="RF Power" renderer={form}
+          binding={bindings[field]} label={presentation?.label ?? 'RF Power'} renderer={form}
           displayFn={(value) => formatValue(field, value)}
           showLabel={explicitPresentation ? presentation?.showLabel ?? true : false}
           showValue={explicitPresentation ? presentation?.showValue ?? true : false}
@@ -276,6 +277,9 @@
             ? statusPresentations[field as TxAuxFeedbackLevelField]
             : undefined}
         />
+      {/if}
+      {#if presentation?.showDisabledReason && disabledReason}
+        <p class="tx-aux-disabled-reason">{disabledReason}</p>
       {/if}
       <output data-canonical-value class:sr-only={explicitPresentation}
         aria-hidden={explicitPresentation ? 'true' : undefined}
@@ -330,6 +334,12 @@
 {/each}
 
 <style>
+  .tx-aux-disabled-reason {
+    margin: 4px 0 0;
+    color: var(--v2-text-dim, #888);
+    font-size: 10px;
+  }
+
   .tx-aux-level { display: grid; grid-template-columns: 10ch 8rem auto; align-items: center; gap: 0.5rem; }
   .tx-aux-level--presented { display: flex; width: 100%; min-width: 0; max-width: 100%; }
   .tx-aux-name { white-space: nowrap; }

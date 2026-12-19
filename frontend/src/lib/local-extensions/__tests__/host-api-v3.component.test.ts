@@ -297,8 +297,9 @@ describe('installed host API v3 with production UI handlers', () => {
     expect(host().openRadioControls()).toBe(true); flushSync();
     const controls = document.querySelector('.settings-modal');
     expect(controls).not.toBeNull();
-    expect(controls!.querySelector('[data-panel-id="desktop-workspace"]')).not.toBeNull();
-    expect(controls!.querySelector('[data-panel-id="desktop-language"]') === null).toBe(language);
+    const appearance = controls!.querySelector('[data-panel-id="desktop-workspace"]')!;
+    expect(appearance.querySelector('.panel-header .title')?.textContent).toBe('Appearance');
+    expect(appearance.querySelector('[data-testid="language-select"]') === null).toBe(language);
   });
 
   it('shares confirmations with UI buttons and keeps actions through desktop, mobile and LCD', async () => {
