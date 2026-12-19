@@ -250,6 +250,21 @@ async def test_channel_bind_persistent_401_raises_after_single_refresh() -> None
     assert len(double.binds()) == 4
 
 
+async def test_channel_bind_reallocates_after_pop_move() -> None:
+    install_ice_gathering_policy()
+    double = await _double_with([401, 438, 401, 438])
+    async with _allocated(double) as client:
+        # The original allocation is absent at the new server location.
+        double._allocated = False
+        async with asyncio.timeout(_OP_TIMEOUT_S):
+            await client.channel_bind(0x4000, _PEER)
+        allocations = [
+            request for request in double.requests if request[0] == "ALLOCATE"
+        ]
+        assert len(allocations) >= 3
+        assert len(double.binds()) >= 5
+
+
 async def test_channel_bind_double_438_recovered_with_one_nonce_refresh() -> None:
     """MOR-4677, 438 variant: two consecutive stale-nonce answers are
     recovered inside the same attempt the same way."""
