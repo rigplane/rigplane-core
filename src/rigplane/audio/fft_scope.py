@@ -19,6 +19,7 @@ Usage::
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any, Callable
 
@@ -51,6 +52,7 @@ _SCOPE_MODE_CENTER = 0
 # quiet out-of-band tail that caused the regression.
 _INBAND_LO_HZ = 50.0
 _INBAND_FALLBACK_HI_HZ = 3500.0
+_MIN_INBAND_BINS = 4
 
 
 def _import_numpy() -> Any:
@@ -104,6 +106,7 @@ class AudioFftScope:
         self._sample_rate = sample_rate
         self._center_freq: int = 0
         self._crop_max_hz: int | None = None
+        self._inband_range_hz: tuple[float, float] | None = None
         self._callback: Callable[[ScopeFrame], None] | None = None
 
         # Pre-compute window function
@@ -175,6 +178,11 @@ class AudioFftScope:
             self._avg_buf.clear()
             self._last_frame_time = 0.0  # emit next frame immediately
             _log.info("AudioFftScope: mode bandwidth set to %s Hz", new_val)
+
+    def set_inband_range_hz(self, bounds: tuple[float, float] | None) -> None:
+        """Set displayed audio bounds for level estimation, or clear with None."""
+        self._inband_range_hz = bounds
+        self._refresh_inband_bins()
 
     def set_sample_rate(self, rate: int) -> None:
         """Update the audio sample rate.
@@ -313,29 +321,21 @@ class AudioFftScope:
             _log.exception("AudioFftScope: frame callback error")
 
     def _inband_bins(self) -> tuple[int, int]:
-        """Return the in-band (audio baseband) bin range ``(lo, hi)``.
-
-        ``avg_db`` is the rfft per-bin dB array, indexed DC..Nyquist; bin ``i``
-        sits at ``i * sample_rate / fft_size`` Hz of audio. The in-band region
-        is ``_INBAND_LO_HZ <= freq <= upper``. When the mode bandwidth is known
-        ``upper`` is the displayed passband (``_crop_max_hz / 2``) capped at
-        ``_INBAND_FALLBACK_HI_HZ`` (MOR-528): a wide-crop mode (AM) would
-        otherwise re-include the quiet out-of-band tail that MOR-512 excluded.
-        When it is unknown the fixed ``_INBAND_FALLBACK_HI_HZ`` is used. The
-        mapper falls back to the full array if the range would be degenerate
-        (degenerate fft_size / sample_rate or short input).
-
-        Radio RX audio is BIMODAL (MOR-512): the demodulated audio baseband
-        (~0-3.2 kHz) always carries receiver band-noise, while the out-of-band
-        region (>~4-5 kHz) sits far lower, near the true noise floor.
-        Estimating the floor over the FULL spectrum latches it onto the quiet
-        out-of-band majority, which drags the floor way down and pushes the
-        ever-present in-band band-noise up to ~68% of the screen with NO signal
-        present ("high noise floor regardless of signal"). Restricting the
-        estimate to this region keeps the band-noise mapped LOW so a real
-        signal stands out above it.
-        """
+        """Return inclusive rFFT bin indices for the level estimate."""
         bin_res = self._sample_rate / self._fft_size
+        if self._inband_range_hz is not None:
+            lo_hz, hi_hz = self._inband_range_hz
+            lo_hz = max(lo_hz, _INBAND_LO_HZ)
+            hi_hz = min(hi_hz, _INBAND_FALLBACK_HI_HZ)
+            if lo_hz <= hi_hz:
+                # Keep the legacy rounding for the full default range.
+                if lo_hz == _INBAND_LO_HZ and hi_hz == _INBAND_FALLBACK_HI_HZ:
+                    return int(lo_hz / bin_res), int(hi_hz / bin_res)
+                lo_bin = math.ceil(lo_hz / bin_res)
+                hi_bin = min(math.floor(hi_hz / bin_res), self._fft_size // 2)
+                if hi_bin - lo_bin + 1 >= _MIN_INBAND_BINS:
+                    return lo_bin, hi_bin
+
         if self._crop_max_hz:
             # Cap the upper edge even when a wider crop is known (MOR-528): a
             # wide-crop mode (IC-7610 AM, max_hz=10000 → 5000 Hz edge) would
