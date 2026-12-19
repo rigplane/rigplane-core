@@ -496,7 +496,7 @@ class WebRtcSessionManager:
         }
         for owner in owners:
             try:
-                server._controller._end_session(owner)  # noqa: SLF001
+                server._controller._end_session(owner, reason="peer_closed")  # noqa: SLF001
             except Exception:
                 logger.debug("webrtc: fence failed", exc_info=True)
         for conn in tuple(session.audio_conns):

@@ -14,7 +14,13 @@ from rigplane.runtime._poller_types import (
     SetFreq,
     validate_command_queue_entry_currency,
 )
-from rigplane.runtime.controller_authority import ControllerAuthority, ControllerError
+from rigplane.runtime.controller_authority import (
+    ControllerAuthority,
+    ControllerError,
+    ControllerHeartbeatTrace,
+    ControllerStatus,
+    decode_controller_heartbeat_trace,
+)
 from rigplane.runtime.managed_tx_state import ActuationOperation, ManagedTxOutcome
 from rigplane.testing.timing import VirtualClock
 
@@ -90,6 +96,157 @@ async def test_only_primary_renews_and_duplicate_primary_is_refused() -> None:
     safety.now += 4
     authority.validate(auxiliary)
     await authority.release(key)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("mode", ["local", "remote"])
+async def test_heartbeat_trace_records_only_handled_beats_and_survives_expiry(
+    virtual_clock: VirtualClock, mode: str
+) -> None:
+    safety = Safety()
+    authority = ControllerAuthority(
+        ready=lambda: safety.safe, cleanup=safety.cleanup, clock=virtual_clock
+    )
+    await authority.set_mode(mode)
+    grant = authority.acquire("pro")
+    key = grant["controller_key"]
+    assert isinstance(key, str)
+    primary = authority.attach(key, "primary", "native")
+    auxiliary = authority.attach(key, "auxiliary", "aux")
+    decoded = decode_controller_heartbeat_trace(authority.status(key=key))
+    assert decoded is not None and decoded["active"] == {
+        "generation": grant["generation"],
+        "handled_heartbeat_gaps_ms": [],
+        "last_heartbeat_age_ms": None,
+    }
+
+    authority.heartbeat(primary)
+    for gap_ms in (250, 500, 750, 1000, 1250, 1500, 1750):
+        virtual_clock.advance(0.125)
+        with pytest.raises(ControllerError, match="controller_primary_required"):
+            authority.heartbeat(auxiliary)
+        virtual_clock.advance(gap_ms / 1000 - 0.125)
+        authority.heartbeat(primary)
+
+    expected_gaps = [750, 1000, 1250, 1500, 1750]
+    expected: ControllerHeartbeatTrace = {
+        "active": {
+            "generation": primary.generation,
+            "handled_heartbeat_gaps_ms": expected_gaps,
+            "last_heartbeat_age_ms": 0,
+        },
+        "recent_lapses": [],
+    }
+    assert decode_controller_heartbeat_trace(authority.status(key=key)) == expected
+
+    virtual_clock.advance(6.25)
+    with pytest.raises(ControllerError, match="controller_invalid"):
+        authority.heartbeat(primary)
+    await authority.settle()
+    lapse = {
+        "generation": primary.generation,
+        "handled_heartbeat_gaps_ms": expected_gaps,
+        "last_heartbeat_age_ms": 6250,
+        "reason": "expired",
+    }
+    assert decode_controller_heartbeat_trace(authority.status()) == {
+        "active": None,
+        "recent_lapses": [lapse],
+    }
+
+    fresh = authority.acquire("pro")
+    fresh_key = fresh["controller_key"]
+    assert isinstance(fresh_key, str)
+    new_primary = authority.attach(fresh_key, "primary", "fresh")
+    with pytest.raises(ControllerError, match="controller_invalid"):
+        authority.heartbeat(primary)
+    authority.heartbeat(new_primary)
+    virtual_clock.advance(0.5)
+    authority.detach(new_primary)
+    await authority.settle()
+    assert decode_controller_heartbeat_trace(authority.status()) == {
+        "active": None,
+        "recent_lapses": [
+            lapse,
+            {
+                "generation": new_primary.generation,
+                "handled_heartbeat_gaps_ms": [],
+                "last_heartbeat_age_ms": 500,
+                "reason": "primary_detached",
+            },
+        ],
+    }
+
+
+@pytest.mark.timeout(5)
+async def test_recent_lapses_are_bounded_and_local_sessions_keep_separate_traces(
+    virtual_clock: VirtualClock,
+) -> None:
+    safety = Safety()
+    authority = ControllerAuthority(
+        ready=lambda: safety.safe, cleanup=safety.cleanup, clock=virtual_clock
+    )
+    grant = authority.acquire("pro")
+    key = grant["controller_key"]
+    assert isinstance(key, str)
+    primary = authority.attach(key, "primary", "native")
+    authority.heartbeat(primary)
+
+    for index in range(7):
+        other = authority.acquire("browser")
+        other_key = other["controller_key"]
+        assert isinstance(other_key, str)
+        if index:
+            other_primary = authority.attach(other_key, "primary", "browser")
+            authority.heartbeat(other_primary)
+            virtual_clock.advance(index / 8)
+        await authority.release(other_key)
+        trace = decode_controller_heartbeat_trace(authority.status(key=key))
+        assert trace is not None
+        assert trace["active"] is not None
+        assert trace["active"]["handled_heartbeat_gaps_ms"] == []
+        assert trace["recent_lapses"][-1]["last_heartbeat_age_ms"] == (
+            index * 125 if index else None
+        )
+
+    assert [lapse["last_heartbeat_age_ms"] for lapse in trace["recent_lapses"]] == [
+        250,
+        375,
+        500,
+        625,
+        750,
+    ]
+    await authority.release(key)
+
+
+def test_heartbeat_trace_reader_accepts_older_status_and_future_fields() -> None:
+    published: ControllerStatus = Safety().authority().status()
+    older = dict(published)
+    del older["heartbeat_trace"]
+    assert decode_controller_heartbeat_trace(older) is None
+    trace: ControllerHeartbeatTrace = {
+        "active": None,
+        "recent_lapses": [
+            {
+                "generation": 0,
+                "handled_heartbeat_gaps_ms": [],
+                "last_heartbeat_age_ms": None,
+                "reason": "future_reason",
+            },
+        ],
+    }
+    document = {
+        **published,
+        "future_status_field": 1,
+        "heartbeat_trace": {
+            **trace,
+            "future_trace_field": 2,
+            "recent_lapses": [
+                {**trace["recent_lapses"][0], "future_lapse_field": 3},
+            ],
+        },
+    }
+    assert decode_controller_heartbeat_trace(document) == trace
 
 
 async def test_expiry_fences_immediately_before_cleanup_and_takeback_waits() -> None:

@@ -26,8 +26,12 @@ from rigplane.core.state_store import FreshnessClock
 from rigplane.core.tx_observation import OBSERVED_PTT_PATH, ObservedPtt
 from rigplane.rigctld.contract import HamlibError, RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
-from rigplane.runtime.controller_authority import ControllerError
+from rigplane.runtime.controller_authority import (
+    ControllerError,
+    decode_controller_heartbeat_trace,
+)
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind, ManagedTxOutcome
+from rigplane.testing.timing import VirtualClock
 from rigplane.web import eibi as eibi_module
 from rigplane.web import server as server_module
 from rigplane.web.channel_attach import ClientChannelParams
@@ -151,9 +155,59 @@ async def test_http_acquisition_is_atomic_anonymous_and_mode_is_local_only(stati
         "ttl_ms",
         "heartbeat_ms",
         "remaining_ms",
+        "heartbeat_trace",
     }
     released = await request(server, "DELETE", "/api/v1/controller", key=key)
     assert released.payload["state"] == "idle"
+
+
+@pytest.mark.timeout(5)
+async def test_http_controller_status_reports_live_and_ended_heartbeat_trace(
+    station, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
+    server, _ = station
+    monkeypatch.setattr(server._controller, "_clock", virtual_clock)
+    path = "/api/v1/controller"
+    opened = await request(server, "POST", path, {"kind": "pro"})
+    key = opened.payload["controller_key"]
+    generation = opened.payload["generation"]
+    assert "heartbeat_trace" not in opened.payload
+    primary = server._controller.attach(key, "primary", "native")
+    server._controller.heartbeat(primary)
+    virtual_clock.advance(2)
+    server._controller.heartbeat(primary)
+
+    live = await request(server, "GET", path, key=key)
+    assert live.status == 200
+    assert decode_controller_heartbeat_trace(live.payload) == {
+        "active": {
+            "generation": generation,
+            "handled_heartbeat_gaps_ms": [2000],
+            "last_heartbeat_age_ms": 0,
+        },
+        "recent_lapses": [],
+    }
+    keyless = await request(server, "GET", path)
+    assert keyless.payload["heartbeat_trace"]["active"] is None
+
+    virtual_clock.advance(6)
+    refused = await request(server, "GET", path, key=key)
+    assert refused.status == 403
+    assert refused.payload == {"error": "controller_invalid"}
+    ended = await request(server, "GET", path)
+    assert ended.status == 200
+    assert decode_controller_heartbeat_trace(ended.payload) == {
+        "active": None,
+        "recent_lapses": [
+            {
+                "generation": generation,
+                "handled_heartbeat_gaps_ms": [2000],
+                "last_heartbeat_age_ms": 6000,
+                "reason": "expired",
+            },
+        ],
+    }
+    assert key not in repr(ended.payload)
 
 
 @pytest.mark.parametrize("path", ["/api/v1/ws", "/api/v1/audio", "/api/v1/scope"])
