@@ -42,7 +42,7 @@ import pytest
 from rigplane.audio import fft_scope
 from rigplane.audio.bus import STAGE_RX_POST_DSP
 from rigplane.core.state_pipeline_contracts import FieldPath
-from rigplane.testing.timing import ManualClock, await_until
+from rigplane.testing.timing import ManualClock, VirtualClock, await_until
 from rigplane.web.handlers.scope import ScopeHandler
 from rigplane.web.protocol import decode_scope_frame_v2
 from rigplane.web.server import WebConfig, WebServer
@@ -135,12 +135,12 @@ def _observe(server, path, value) -> None:
 
 
 async def _record(
-    server, subscribe: dict, pcm: bytes | None
+    server, subscribe: dict, pcm: bytes | tuple[bytes, ...] | None
 ) -> tuple[list[dict], bytes]:
-    """One real socket session: the grant(s) and the first binary frame.
+    """One real socket session: the grant(s) and the last binary frame.
 
-    ``pcm`` is fed at the broadcaster's RX tap; ``None`` feeds nothing, for
-    a packet the test delivers through the audio bus instead.
+    Feed one buffer or one frame-producing chunk at a time at the RX tap.
+    ``None`` leaves the feed to the audio bus.
     """
     socket = _Socket()
     handler = ScopeHandler(socket, server)
@@ -149,15 +149,25 @@ async def _record(
         await await_until(lambda: handler in server._scope_handlers)
         await socket.incoming.put(json.dumps(subscribe))
         await await_until(lambda: len(socket.text) == 1)
-        # The frozen clock lets exactly the first window through the
-        # producer's fps limit.
-        if pcm is not None:
-            with patch.object(
-                fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))
-            ):
-                server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
-        await await_until(lambda: len(socket.binary) == 1)
-        return [json.loads(text) for text in socket.text], socket.binary[0]
+        if isinstance(pcm, tuple):
+            tap = server._audio_broadcaster.taps(STAGE_RX_POST_DSP)
+            # The loop and FFT share a clock so both rate limits see each hop.
+            async with VirtualClock.on_running_loop() as clock:
+                with patch.object(fft_scope, "time", SimpleNamespace(monotonic=clock)):
+                    for chunk in pcm:
+                        tap.feed(chunk)
+                        await clock.elapse(0.06)
+            assert len(socket.binary) == len(pcm)
+        else:
+            # The frozen clock lets exactly the first window through the
+            # producer's fps limit.
+            if pcm is not None:
+                with patch.object(
+                    fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))
+                ):
+                    server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
+            await await_until(lambda: len(socket.binary) == 1)
+        return [json.loads(text) for text in socket.text], socket.binary[-1]
     finally:
         await socket.incoming.put(None)
         await task
@@ -314,6 +324,51 @@ async def test_cw_tone_at_the_pitch_is_kept_whatever_the_side(
     peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
     audio_peak = pitch - half + (peak + 0.5) * span / frame.width
     assert abs(audio_peak - tone) <= 2 * span / frame.width
+
+
+@pytest.mark.timeout(15)
+async def test_narrow_cw_tone_contrast_on_the_wire() -> None:
+    pitch = 600
+    server = WebServer(
+        _RelayRadio(sample_rate=SAMPLE_RATE), WebConfig(radio_model="ic705")
+    )
+    _seed_audio_facts(server, mode="CW", frequency=TUNED_HZ, width=500)
+    _observe(server, FieldPath.global_("operator_controls", "cw_pitch"), pitch)
+    subscribe = {**EXT_SUBSCRIBE, "view": {"follow": "vfo", "spanHz": 625}}
+
+    fft_size = 4096
+    hop = SAMPLE_RATE // 20
+    count = fft_size + 39 * hop
+    rng = np.random.default_rng(5910)
+    frequencies = np.fft.rfftfreq(count, 1 / SAMPLE_RATE)
+    spectrum = np.fft.rfft(rng.standard_normal(count))
+    spectrum[(frequencies < 350) | (frequencies > 850)] *= 10 ** (-45 / 20)
+    noise = np.fft.irfft(spectrum, n=count)
+    noise *= 400 / np.std(noise)
+    cycle = np.frombuffer(_tone_pcm(pitch), dtype="<i2")[: SAMPLE_RATE // pitch]
+    tone = np.resize(cycle, count) * (400 * 10 ** (15 / 20) / np.std(cycle))
+    pcm = np.rint(tone + noise).astype("<i2")
+    chunks = (pcm[:fft_size].tobytes(),) + tuple(
+        pcm[start : start + hop].tobytes() for start in range(fft_size, count, hop)
+    )
+
+    _, wire = await _record(server, subscribe, chunks)
+    frame = decode_scope_frame_v2(wire)
+    assert frame.pixels is not None and frame.seq == len(chunks)
+    assert (frame.view_start_hz, frame.view_end_hz) == (
+        TUNED_HZ - 312.5,
+        TUNED_HZ + 312.5,
+    )
+    columns = np.frombuffer(frame.pixels, dtype=np.uint8)
+    tone_column = frame.width // 2
+    noise_px = float(np.median(np.delete(columns, tone_column)))
+    contrast_px = int(columns[tone_column]) - noise_px
+    # The 30th percentile within 287.5..912.5 Hz samples the band noise.
+    # Over 50..3500 Hz it lands in the quiet skirt, lifting the median
+    # noise well up the 160-pixel scale and leaving little room for the tone.
+    assert contrast_px >= 80 and noise_px <= 75, (contrast_px, noise_px)
+    (peak,) = _tone_peaks(frame.pixels, 287.5, 912.5, 1)
+    assert abs(peak - pitch) <= 2 * SAMPLE_RATE / fft_size
 
 
 @pytest.mark.parametrize("mode", ["USB", "LSB"])

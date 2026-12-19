@@ -70,15 +70,24 @@ class AudioFftSource:
         self._native_width: int | None = None
         self.producer = self._make_producer()
 
-    def _make_producer(self) -> AudioFftScope:
+    def _make_producer(self, facts: AudioPassband | None = None) -> AudioFftScope:
         # Windows start one frame interval of audio apart, so a window longer
         # than that overlaps and the source keeps its frame rate (MOR-4604).
-        return AudioFftScope(
+        producer = AudioFftScope(
             fft_size=self._fft_size,
             sample_rate=self._sample_rate,
             fps=self._fps,
             hop_size=self._sample_rate // self._fps,
         )
+        if facts is not None:
+            lo = facts.low_offset_hz - facts.carrier_offset_hz
+            hi = facts.high_offset_hz - facts.carrier_offset_hz
+            if facts.sideband == "lower":
+                lo, hi = -hi, -lo
+            elif facts.sideband == "both":
+                lo, hi = max(0.0, lo, -hi), max(abs(lo), abs(hi))
+            producer.set_inband_range_hz((lo, hi))
+        return producer
 
     def capabilities(self) -> SourceCapabilities:
         return SourceCapabilities(
@@ -167,7 +176,7 @@ class AudioFftSource:
         if self._active:
             return
         self._native_width = None
-        self.producer = self._make_producer()
+        self.producer = self._make_producer(self._frame_facts)
         self.producer.on_frame(self._emit)
         self._active = True
         try:
@@ -209,7 +218,7 @@ class AudioFftSource:
             if facts != self._frame_facts:
                 self._native_width = None
                 self.producer.stop()
-                self.producer = self._make_producer()
+                self.producer = self._make_producer(facts)
                 self.producer.on_frame(self._emit)
             self._frame_facts = facts
             self.producer.set_center_freq(int(self._frame_facts.tuned_hz))
