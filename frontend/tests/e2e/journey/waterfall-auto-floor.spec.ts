@@ -278,6 +278,41 @@ async function afterPaintedRows(page: Page) {
   }
 }
 
+async function pageAnswers(page: Page) {
+  await page.evaluate(() => new Promise<void>(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+}
+
+async function importWorkspaceJson(page: Page, json: string) {
+  await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
+  const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+  const workspace = settings.getByRole('button', { name: 'WORKSPACE', exact: true });
+  if (await workspace.getAttribute('aria-expanded') === 'false') {
+    await workspace.click({ timeout: 10_000 });
+  }
+
+  const textarea = settings.getByTestId('workspace-import-textarea');
+  const importButton = settings.getByTestId('workspace-import-button');
+  const rejection = settings.getByTestId('workspace-import-rejected');
+  await textarea.fill(json);
+
+  let rejected = false;
+  await expect(async () => {
+    await pageAnswers(page);
+    if (!(await rejection.isVisible())) {
+      await importButton.click({ timeout: 10_000 });
+    }
+    rejected = await rejection.isVisible();
+    if (!rejected) await expect(textarea).toHaveValue('', { timeout: 10_000 });
+  }).toPass({ timeout: 0 });
+  // Fail outside toPass so a product rejection ends the retry loop.
+  if (rejected) throw new Error(`Workspace import rejected: ${await rejection.innerText()}`);
+
+  await page.keyboard.press('Escape');
+  await expect(settings).toHaveCount(0);
+}
+
 async function radioRef(page: Page) {
   const response = await page.request.get(`${BASE_URL}/api/v1/state`);
   expect(response.ok()).toBe(true);
@@ -481,18 +516,7 @@ for (const portrait of [false, true]) {
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
       expect(writes()).toEqual([0, 5]);
 
-      await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
-      const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
-      const workspace = settings.getByRole('button', { name: 'WORKSPACE', exact: true });
-      if (await workspace.getAttribute('aria-expanded') === 'false') {
-        await workspace.click({ timeout: 10_000 });
-      }
-      const input = settings.getByTestId('workspace-import-textarea');
-      await input.fill(JSON.stringify({ ...DEFAULT_WORKSPACE, visibleSurfaces: { 'scope-controls': [] } }));
-      await settings.getByTestId('workspace-import-button').click({ timeout: 10_000 });
-      await expect(input).toHaveValue('');
-      await page.keyboard.press('Escape');
-      await expect(settings).toHaveCount(0);
+      await importWorkspaceJson(page, JSON.stringify({ ...DEFAULT_WORKSPACE, visibleSurfaces: { 'scope-controls': [] } }));
 
       const importedAt = frames.length;
       await expect.poll(() => frames.slice(importedAt).some(frame => frame.pixels), { timeout: 30_000 }).toBe(true);
@@ -504,16 +528,7 @@ for (const portrait of [false, true]) {
       expect(writes()).toEqual([0, 5]);
 
       // A second import restores the scope controls and rebuilds the panel; the user's AUTO choice must survive that and a page reload.
-      await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
-      const restoring = page.getByRole('dialog', { name: 'Settings', exact: true });
-      const restoreWorkspace = restoring.getByRole('button', { name: 'WORKSPACE', exact: true });
-      if (await restoreWorkspace.getAttribute('aria-expanded') === 'false') await restoreWorkspace.click({ timeout: 10_000 });
-      const restoreInput = restoring.getByTestId('workspace-import-textarea');
-      await restoreInput.fill(JSON.stringify(DEFAULT_WORKSPACE));
-      await restoring.getByTestId('workspace-import-button').click({ timeout: 10_000 });
-      await expect(restoreInput).toHaveValue('');
-      await page.keyboard.press('Escape');
-      await expect(restoring).toHaveCount(0);
+      await importWorkspaceJson(page, JSON.stringify(DEFAULT_WORKSPACE));
       await more.click({ timeout: 10_000 });
       await expect(auto).toHaveAttribute('aria-pressed', 'false');
       await page.keyboard.press('Escape');
