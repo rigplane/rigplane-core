@@ -22,10 +22,11 @@ from rigplane.backends.yaesu_cat.observations import YaesuObservationAdapter
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core import civ
-from rigplane.commands import parse_civ_frame
+from rigplane.commands import build_civ_frame, parse_civ_frame
 from rigplane.core.exceptions import ConnectionError as RadioConnectionError
 from rigplane.core.exceptions import TimeoutError as RadioTimeoutError
 from rigplane.core.serial_health import SerialLinkHealth
+from rigplane.core.types import bcd_encode
 from rigplane.runtime import _civ_rx
 from rigplane.runtime import radio as radio_runtime
 from rigplane.runtime._connection_state import RadioConnectionState
@@ -1301,8 +1302,9 @@ async def test_icom_deferred_response_cannot_clear_a_later_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("loss", ["silence", "write_failure"])
 async def test_identity_stays_no_response_until_reply_after_serial_reopen(
-    serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+    loss: str, serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cable, radio, link, server = _silent_radio("yaesu", monkeypatch)
     try:
@@ -1316,24 +1318,37 @@ async def test_identity_stays_no_response_until_reply_after_serial_reopen(
             assert server._connection_identity_payload() == verified
 
         cable.respond = False
-        for _ in range(SerialLinkHealth.TIMEOUT_THRESHOLD):
-            with pytest.raises(cat_transport.CatTimeoutError):
+        health = link._link_health
+        if loss == "write_failure":
+            cable.present = False
+            with pytest.raises(cat_transport.CatTransportError, match="cable removed"):
                 await _finish(serial_clock, _read_frequency_reply(radio))
+            assert health.io_failed and not health.no_reply
+            assert health.consecutive_timeouts == 0
+        else:
+            for _ in range(SerialLinkHealth.TIMEOUT_THRESHOLD):
+                with pytest.raises(cat_transport.CatTimeoutError):
+                    await _finish(serial_clock, _read_frequency_reply(radio))
+            assert health.no_reply and not health.io_failed
         assert cable.opens == 1
-        assert radio.serial_no_reply is True
         no_response = {**verified, "status": "no_response"}
         assert server._connection_identity_payload() == no_response
+        _assert_public_serial_truth(
+            server, responding=False, identity_status="no_response"
+        )
 
-        responses = link._link_health.response_count
+        cable.present = True
+        responses = health.response_count
         await _finish(serial_clock, YaesuCatPoller(radio)._try_reconnect())
         assert cable.opens == 2 and link.io_available
-        assert link._link_health.response_count == responses
+        assert health.response_count == responses
         assert server._connection_identity_payload() == no_response
 
         cable.respond = True
         assert await _finish(serial_clock, _read_frequency_reply(radio)) == 14_074_000
-        assert radio.serial_no_reply is False
+        assert health.responding and health.response_count > responses
         assert server._connection_identity_payload() == verified
+        _assert_public_serial_truth(server, responding=True, identity_status="verified")
     finally:
         await _finish(serial_clock, radio.disconnect())
 
@@ -1377,6 +1392,28 @@ async def test_solicited_silence_projects_loss_and_first_reply_recovers(
         assert cable.writer is writer and not writer.closed
         assert not radio.connected and not radio.control_connected
         assert not radio.radio_ready
+
+        if personality == "icom":
+            responses = link._link_health.response_count
+            scope_payload = (
+                b"\x00\x01\x01\x01"
+                + bcd_encode(14_000_000)
+                + bcd_encode(14_350_000)
+                + b"\x00"
+                + bytes(range(10))
+            )
+            radio._scope_activity_event.clear()
+            cable.reader.feed_data(
+                build_civ_frame(
+                    0x00, radio._radio_addr, 0x27, sub=0, data=scope_payload
+                )
+            )
+            await _finish(serial_clock, radio._scope_activity_event.wait())
+            assert radio.last_valid_frame_monotonic > stamp
+            assert link._link_health.response_count == responses
+            _assert_public_serial_truth(
+                server, responding=False, identity_status="no_response"
+            )
 
         # A successful key write is still admitted, and is not a reply.
         before = len(writer.writes)
@@ -1436,21 +1473,21 @@ async def test_production_pollers_bound_open_stream_silence(
                 break
         assert clock() - started <= 6.21
         assert cable.present
-        _assert_public_serial_truth(server, responding=False)
+        _assert_public_serial_truth(
+            server, responding=False, identity_status="no_response"
+        )
         assert not radio.connected and not radio.radio_ready
         info_connection = (await _api_json(server))["connection"]
         assert info_connection["controlConnected"] is False
-        assert info_connection["identity"]["status"] in {"checking", "no_response"}
+        assert info_connection["identity"]["status"] == "no_response"
         state_connection = (await _api_json(server, "/api/v1/state"))["connection"]
         assert state_connection["rigConnected"] is False
-        assert state_connection["identity"]["status"] in {"checking", "no_response"}
+        assert state_connection["identity"]["status"] == "no_response"
         # Neither continued polling nor a successful local reopen is recovery.
         for _ in range(100):
             await clock.elapse(0.1)
             _assert_public_serial_truth(
-                server,
-                responding=False,
-                identity_status="no_response" if personality == "yaesu" else None,
+                server, responding=False, identity_status="no_response"
             )
         cable.respond = True
         for _ in range(150):
