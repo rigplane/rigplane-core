@@ -39,7 +39,7 @@ from rigplane.runtime.managed_tx_state import (
     EffectToken,
 )
 from rigplane.runtime.radio import CoreRadio, IcomRadio
-from rigplane.testing.timing import VirtualClock, await_until, await_until_released
+from rigplane.testing.timing import VirtualClock, await_until
 from test_icom7610_serial_radio import _FakeSerialCivLink
 from test_serial_civ_link import _FakeWriter, _cleanup_writes, _make_link
 from rigplane_testkit.leaked_radio_guard import fake_connected
@@ -1185,11 +1185,16 @@ async def test_normal_polling_confirms_on_first_eligible_retry(
     assert not confirmations
     assert await inject() is a.answered_by
     script["read"] = "rx"
+    ledger = runtime._ptt_reply_ledger
+    poll_period = 0.02
+    poll_at = next_poll_at = virtual_clock.now
 
     async def polling():
+        nonlocal next_poll_at
         while True:
             await runtime.execute_civ_raw(raw, wait_response=False)
-            await asyncio.sleep(0.02)
+            next_poll_at = virtual_clock.now + poll_period
+            await asyncio.sleep(poll_period)
 
     async def confirmed_release() -> None:
         while True:
@@ -1200,18 +1205,53 @@ async def test_normal_polling_confirms_on_first_eligible_retry(
                 return
             assert result is ActuationResult.UNCERTAIN
 
+    offs_before = script["offs"]
+    reads_before = script["reads"]
     poller = asyncio.create_task(polling())
     release = asyncio.create_task(confirmed_release())
     try:
-        # Poller sleeps and unanswered unkeys need virtual time to move while
-        # the fake still delivers each reply through the normal receive path.
-        await await_until_released(
-            release.done,
-            virtual_clock,
-            timeout=30.0,
-            step=0.01,
-            description="the first eligible polling retry to confirm the release",
+        await await_until(
+            lambda: script["offs"] > offs_before,
+            description="the fake to receive the retry's unanswered unkey",
         )
+        offs_before = script["offs"]
+        unkey_deadline = virtual_clock.now + radio._civ_get_timeout
+        max_steps = 8
+        for _ in range(max_steps):
+            # Stop at each poll wake or dropped ACK deadline. Let the pump
+            # route the resulting reply with virtual time held at that point.
+            if poll_at <= unkey_deadline:
+                await virtual_clock.elapse(poll_at - virtual_clock.now)
+                await await_until(
+                    lambda: (
+                        next_poll_at > poll_at
+                        and script["reads"] > reads_before
+                        and ledger.eligible()
+                    ),
+                    description="the poll reply to reach the ledger",
+                )
+                reads_before = script["reads"]
+                poll_at = next_poll_at
+                continue
+
+            await virtual_clock.elapse(unkey_deadline - virtual_clock.now)
+            await await_until(
+                lambda: release.done()
+                or (confirmations and confirmations[0].answered_by is not None)
+                or script["offs"] > offs_before,
+                description="the confirmation reply or the next unanswered unkey",
+            )
+            if confirmations and not release.done():
+                await virtual_clock.elapse(radio._PTT_READBACK_SETTLE_S)
+                await await_until(release.done, description="the confirmed release")
+            if release.done():
+                break
+            offs_before = script["offs"]
+            unkey_deadline = virtual_clock.now + radio._civ_get_timeout
+        else:
+            pytest.fail(
+                f"No eligible polling retry confirmed the release in {max_steps} steps"
+            )
         await release
         assert script["reads"] >= 3
     finally:
