@@ -93,7 +93,7 @@ import struct
 import subprocess
 import sys
 from collections.abc import Container, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
 __all__ = [
@@ -935,6 +935,7 @@ class _TurnSession:
 class _TurnAllocation:
     session: _TurnSession
     lock: asyncio.Lock
+    sends: set[asyncio.Task[Any]] = field(default_factory=set)
     failure: TurnFailureReason | None = None
     deadline: float = 0.0
     pending: int = 0
@@ -1026,8 +1027,8 @@ def install_ice_gathering_policy() -> None:
     original_relayed = aioice_ice.relayed_candidate
     original_connect = aioice_turn.TurnClientMixin.connect
     original_delete = aioice_turn.TurnClientMixin.delete
+    original_send_data = aioice_turn.TurnClientMixin.send_data
     original_turn_request = aioice_turn.TurnClientMixin.request_with_retry
-    original_turn_close = aioice_turn.TurnTransport._close
     server_tasks: contextvars.ContextVar[
         tuple[dict[asyncio.Task[Any], asyncio.Task[Any]], float] | None
     ] = contextvars.ContextVar("rigplane_ice_server_tasks", default=None)
@@ -1242,17 +1243,23 @@ def install_ice_gathering_policy() -> None:
         )
         return await original_connect(self)
 
-    async def _close_turn_transport(self: Any) -> None:
-        # aioice normally cancels these only after deleting the allocation.
-        # A queued send may own the lock needed for that deletion.
-        sends = tuple(self._TurnTransport__send_tasks)
-        for send in sends:
-            send.cancel()
-        await asyncio.gather(*sends, return_exceptions=True)
-        await original_turn_close(self)
+    async def _send_turn_data(self: Any, data: bytes, addr: tuple[str, int]) -> None:
+        allocation: _TurnAllocation | None = getattr(self, _TURN_ALLOCATION_ATTR, None)
+        if allocation is None:
+            await original_send_data(self, data, addr)
+            return
+        if allocation.closing:
+            return
+        task = asyncio.current_task()
+        assert task is not None
+        allocation.sends.add(task)
+        try:
+            await original_send_data(self, data, addr)
+        finally:
+            allocation.sends.discard(task)
 
     async def _delete_turn(self: Any) -> None:
-        allocation = getattr(self, _TURN_ALLOCATION_ATTR, None)
+        allocation: _TurnAllocation | None = getattr(self, _TURN_ALLOCATION_ATTR, None)
         if allocation is None:
             await original_delete(self)
             return
@@ -1261,10 +1268,20 @@ def install_ice_gathering_policy() -> None:
         # clears the refresh task while holding the lock.
         if self.refresh_task is not None:
             self.refresh_task.cancel()
-        async with allocation.lock:
-            with contextlib.suppress(OSError):
-                async with asyncio.timeout(TURN_REALLOCATION_TIMEOUT_S):
-                    await original_delete(self)
+        # Drain sends before waiting for the allocation lock a bind may hold.
+        sends = tuple(allocation.sends)
+        for send in sends:
+            send.cancel()
+        try:
+            if sends:
+                await asyncio.gather(*sends, return_exceptions=True)
+            async with allocation.lock:
+                with contextlib.suppress(OSError):
+                    async with asyncio.timeout(TURN_REALLOCATION_TIMEOUT_S):
+                        await original_delete(self)
+        except asyncio.CancelledError:
+            self.transport.close()
+            raise
 
     def _lose_allocation(
         client: Any, allocation: _TurnAllocation, reason: TurnFailureReason, method: str
@@ -1290,9 +1307,12 @@ def install_ice_gathering_policy() -> None:
                         pair.task.cancel()
                     connection.check_state(pair, aioice_ice.CandidatePair.State.FAILED)
                     connection.check_complete(pair)
-            connection._early_checks[:] = [
-                check for check in connection._early_checks if check[2] is not receiver
+            early_checks = connection._early_checks
+            remaining_checks = [
+                check for check in early_checks if check[2] is not receiver
             ]
+            early_checks.clear()
+            early_checks.extend(remaining_checks)
         logger.warning(
             "webrtc.turn.allocation_failed reason=%s method=%s reallocations=%d",
             reason,
@@ -1451,8 +1471,8 @@ def install_ice_gathering_policy() -> None:
     aioice_ice.relayed_candidate = _relayed_candidate
     aioice_turn.TurnClientMixin.connect = _connect_turn
     aioice_turn.TurnClientMixin.delete = _delete_turn
+    aioice_turn.TurnClientMixin.send_data = _send_turn_data
     aioice_turn.TurnClientMixin.request_with_retry = _turn_request_with_recovery
-    aioice_turn.TurnTransport._close = _close_turn_transport
     _installed = True
 
 

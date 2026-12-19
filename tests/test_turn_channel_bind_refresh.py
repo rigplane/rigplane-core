@@ -457,37 +457,78 @@ async def test_turn_retires_ice_candidate_when_allocate_cannot_restore_it(
 @pytest.mark.timeout(15)
 @pytest.mark.parametrize("close_while_binding", [False, True])
 async def test_silent_channel_bind_queue_has_one_deadline(
-    virtual_clock: VirtualClock, close_while_binding: bool
+    virtual_clock: VirtualClock,
+    close_while_binding: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with _relay_endpoint() as (double, transport, protocol):
         client = transport._TurnTransport__inner_protocol
         refresh = client.refresh_task
         transport.sendto(b"first packet", _PEER)
         await await_until(lambda: double.channel_data == [b"first packet"])
+        send_data = client.send_data
+        sends: list[asyncio.Task[Any]] = []
+
+        async def observe_send(data: bytes, addr: tuple[str, int]) -> None:
+            task = asyncio.current_task()
+            assert task is not None
+            sends.append(task)
+            await send_data(data, addr)
+
+        monkeypatch.setattr(client, "send_data", observe_send)
         client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
         double.drop_binds = True
         transport.sendto(b"expired channel", _PEER)
         for offset in (1, 2, 2, 3):
             transport.sendto(b"queued packet", (_PEER[0], _PEER[1] + offset))
-        await await_until(lambda: len(double.binds()) == 2)
+        await await_until(lambda: len(double.binds()) == 2 and len(sends) == 5)
         if close_while_binding:
             # No virtual time passes. Deletion has to bypass the lost bind.
             transport.close()
         else:
             await virtual_clock.elapse(TURN_REALLOCATION_TIMEOUT_S)
         await await_until(protocol.closed.is_set)
-        await await_until(lambda: not transport._TurnTransport__send_tasks)
+        await await_until(lambda: all(send.done() for send in sends))
         assert not client.transactions
         assert refresh.cancelled()
         assert double.channel_data == [b"first packet"]
         assert set(double.bound_peers) == {_PEER}
         if close_while_binding:
+            assert all(send.cancelled() for send in sends)
             assert len(double.binds()) == 2
             assert double.deletions == 1
             assert protocol.errors == []
         else:
             assert double.allocations == 1
             assert {error.reason for error in protocol.errors} == {TURN_ALLOCATION_LOST}
+
+
+@pytest.mark.timeout(15)
+async def test_turn_delete_drains_sends_before_deleting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_ice_gathering_policy()
+    double = await _double_with([])
+    async with _allocated(double) as client, asyncio.TaskGroup() as group:
+        double.drop_binds = True
+        binding = group.create_task(client.send_data(b"binding", _PEER))
+        await await_until(lambda: len(double.binds()) == 1)
+        queued = group.create_task(client.send_data(b"queued", _PEER))
+        await await_until(lambda: client.peer_connect_waiters.get(_PEER))
+
+        request_with_retry = client.request_with_retry
+
+        async def observe_delete(request: Any) -> Any:
+            if request.attributes.get("LIFETIME") == 0:
+                assert binding.cancelled() and queued.cancelled()
+                assert not client.transactions
+            return await request_with_retry(request)
+
+        monkeypatch.setattr(client, "request_with_retry", observe_delete)
+        async with asyncio.timeout(_OP_TIMEOUT_S):
+            await client.delete()
+        assert double.deletions == 1
+        assert double.channel_data == []
 
 
 @pytest.mark.timeout(15)
