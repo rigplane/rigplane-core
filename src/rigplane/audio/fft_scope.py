@@ -321,7 +321,23 @@ class AudioFftScope:
             _log.exception("AudioFftScope: frame callback error")
 
     def _inband_bins(self) -> tuple[int, int]:
-        """Return inclusive rFFT bin indices for the level estimate."""
+        """Return the inclusive rFFT bin range ``(lo, hi)`` of the level estimate.
+
+        ``avg_db`` is indexed DC..Nyquist; bin ``i`` sits at
+        ``i * sample_rate / fft_size`` Hz of audio. The range is the displayed
+        audio range set with :meth:`set_inband_range_hz`, intersected with
+        ``_INBAND_LO_HZ``..``_INBAND_FALLBACK_HI_HZ``. Without it, or when
+        fewer than ``_MIN_INBAND_BINS`` bins remain, the mode-bandwidth range
+        below applies.
+
+        Radio RX audio is bimodal (MOR-512): the passband carries receiver
+        band-noise, the region outside it sits far lower. An estimate over
+        mostly out-of-band bins latches the floor onto that quiet majority
+        and pushes the passband noise up the screen, which is why a narrow
+        CW passband needs its own range (MOR-5910). The upper edge stays
+        capped at ``_INBAND_FALLBACK_HI_HZ`` (MOR-528) so a wide-crop mode
+        (AM) does not re-include the out-of-band tail.
+        """
         bin_res = self._sample_rate / self._fft_size
         if self._inband_range_hz is not None:
             lo_hz, hi_hz = self._inband_range_hz
