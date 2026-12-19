@@ -41,7 +41,7 @@ vi.mock('$lib/stores/tuning.svelte', () => ({ getTuningStep: () => 1_000 }));
 vi.mock('$lib/i18n', () => ({ t: (key: string) => key }));
 
 import { dispatchKeyboardRadioAction, makeMemoryHandlers, memoryTagLeave, resetTuningSourceToggleForTests } from '../panel-commands';
-import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
+import { failCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 
 const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' } as const;
 
@@ -217,6 +217,20 @@ describe('MOR-1409 A05a memory command authority', () => {
       expect(frames()).toEqual([
         { name: 'set_memory_mode', params: { source: 'memory' } },
         { name: 'set_memory_mode', params: { source: 'vfo' } },
+      ]);
+    });
+
+    it('asks for memory again after the radio refused the first switch', () => {
+      h.caps = { ...caps('main_sub'), capabilities: [TAG] };
+      h.state = { ...state(), tuningSource: 'vfo' };
+      const handlers = makeMemoryHandlers();
+      expect(handlers.onToggleTuningSource()).toBe(true);
+      const first = getCommandLifecycles()[0];
+      failCommand(first.id, first.originalEpoch, 7, 'refused');
+      expect(handlers.onToggleTuningSource()).toBe(true);
+      expect(frames()).toEqual([
+        { name: 'set_memory_mode', params: { source: 'memory' } },
+        { name: 'set_memory_mode', params: { source: 'memory' } },
       ]);
     });
 

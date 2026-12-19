@@ -43,7 +43,7 @@ import { adjustTuningStep, getTuningStep } from '$lib/stores/tuning.svelte';
 import {
   currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel, notifyOperator,
 } from './radio-intents';
-import { getCommandLifecycles } from '$lib/stores/commands.svelte';
+import { getCommandLifecycle, getCommandLifecycles } from '$lib/stores/commands.svelte';
 import { messageFromReasonCode } from '$lib/i18n';
 import { stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
 import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
@@ -279,7 +279,9 @@ function validMemoryChannel(channel: number): boolean {
  *  that accept `set_memory_mode` with `source`. */
 const TUNING_SOURCE_TAG = 'select_tuning_source';
 
-let pendingTuningSource: { last: 'vfo' | 'memory'; at: number } | null = null;
+let pendingTuningSource: {
+  last: 'vfo' | 'memory'; at: number; id: string; originalEpoch: number;
+} | null = null;
 
 export function resetTuningSourceToggleForTests(): void {
   pendingTuningSource = null;
@@ -289,8 +291,10 @@ export function makeMemoryHandlers() {
   /** MOR-5872 — the radio's V/M switch: `set_memory_mode` with `source` alone. */
   const selectTuningSource = (source: 'vfo' | 'memory'): boolean => {
     if (!hasCapability(TUNING_SOURCE_TAG)) return false;
-    dispatchRadioIntent({ name: 'set_memory_mode', params: { source } });
-    pendingTuningSource = { last: source, at: Date.now() };
+    const lifecycle = dispatchRadioIntent({ name: 'set_memory_mode', params: { source } });
+    pendingTuningSource = {
+      last: source, at: Date.now(), id: lifecycle.id, originalEpoch: lifecycle.originalEpoch,
+    };
     return true;
   };
   return {
@@ -318,7 +322,11 @@ export function makeMemoryHandlers() {
       const pending = pendingTuningSource;
       let from = current;
       if (pending !== null) {
-        if (Date.now() - pending.at >= PENDING_MEMORY_STEP_MS || current === pending.last) {
+        // A refused, cancelled or timed-out switch never happened: the next
+        // press starts from what the radio reports, not from its target.
+        const status = getCommandLifecycle(pending.id, pending.originalEpoch)?.status;
+        const refused = status === 'failed' || status === 'cancelled' || status === 'timed-out';
+        if (refused || Date.now() - pending.at >= PENDING_MEMORY_STEP_MS || current === pending.last) {
           pendingTuningSource = null;
         } else {
           from = pending.last;
