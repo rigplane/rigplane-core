@@ -939,6 +939,7 @@ class _TurnAllocation:
     deadline: float = 0.0
     pending: int = 0
     closing: bool = False
+    deletion_started: bool = False
 
 
 _turn_session: contextvars.ContextVar[_TurnSession | None] = contextvars.ContextVar(
@@ -1382,7 +1383,7 @@ def install_ice_gathering_policy() -> None:
             # first await. Waiting for a reply uses only the remaining budget.
             with contextlib.suppress(aioice_stun.TransactionError, OSError):
                 async with asyncio.timeout_at(allocation.deadline):
-                    await original_turn_request(self, delete)
+                    await self.request_with_retry(delete)
         raise _lose_allocation(self, allocation, reason, method.name) from None
 
     async def _resume_turn(self: Any, request: Any, fresh: Any) -> Any:
@@ -1407,12 +1408,23 @@ def install_ice_gathering_policy() -> None:
         return result
 
     async def _turn_request_with_recovery(self: Any, request: Any) -> Any:
-        method = request.message_method
-        recoverable = method == aioice_stun.Method.CHANNEL_BIND or (
-            method == aioice_stun.Method.REFRESH and request.attributes.get("LIFETIME")
-        )
         allocation = getattr(self, _TURN_ALLOCATION_ATTR, None)
-        if allocation is None or not recoverable:
+        if allocation is None:
+            return await original_turn_request(self, request)
+
+        method = request.message_method
+        lifetime = request.attributes.get("LIFETIME")
+        if method == aioice_stun.Method.REFRESH and lifetime == 0:
+            # Recovery and aioice's delete() share one deletion attempt. Claim
+            # it before sending because a timeout can leave the result unknown.
+            if allocation.deletion_started:
+                raise aioice_stun.TransactionError()
+            allocation.deletion_started = True
+            return await original_turn_request(self, request)
+
+        if method != aioice_stun.Method.CHANNEL_BIND and not (
+            method == aioice_stun.Method.REFRESH and lifetime
+        ):
             return await original_turn_request(self, request)
 
         # Requests already in the queue share the deadline of the first

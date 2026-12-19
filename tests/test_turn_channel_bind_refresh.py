@@ -367,6 +367,24 @@ async def test_channel_bind_reallocates_after_pop_move() -> None:
         assert double.deletions == 1
 
 
+@pytest.mark.timeout(15)
+async def test_turn_close_does_not_repeat_an_allocation_deletion() -> None:
+    async with _relay_endpoint() as (double, transport, protocol):
+        client = transport._TurnTransport__inner_protocol
+        request = aioice_stun.Message(
+            message_method=aioice_stun.Method.REFRESH,
+            message_class=aioice_stun.Class.REQUEST,
+            attributes={"LIFETIME": 0},
+        )
+        async with asyncio.timeout(_OP_TIMEOUT_S):
+            await client.request_with_retry(request)
+        assert double.deletions == 1
+
+        transport.close()
+        await await_until(protocol.closed.is_set)
+        assert double.deletions == 1
+
+
 async def test_channel_bind_stops_after_reallocation_budget(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
