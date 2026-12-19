@@ -41,7 +41,11 @@ test('More changes the effective Core region and repaints the same frequency win
     }
     const [regionPost, refreshedSegments] = await Promise.all([
       page.waitForResponse((response) => response.url() === configUrl && response.request().method() === 'POST'),
-      page.waitForResponse(initialSegments.url()),
+      page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === '/api/v1/band-plan/segments' &&
+          Number(url.searchParams.get('start')) < 7_080_000 && Number(url.searchParams.get('end')) > 7_080_000;
+      }),
       clickPanorama(page, bands.getByRole('button', { name: 'Region 1 · Europe, Africa, Russia', exact: true })),
     ]);
     expect(regionPost.ok()).toBe(true);

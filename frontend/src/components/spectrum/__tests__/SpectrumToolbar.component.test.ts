@@ -138,7 +138,6 @@ import HostedToolbarWithScopeSurface from './support/HostedToolbarWithScopeSurfa
 import { topologyFixtures, withScopeControls } from '../../../semantic/fixtures/topologies';
 import * as stackedTraceStore from '$lib/stores/stacked-trace.svelte';
 import { getLocale, setLocale, t } from '$lib/i18n';
-import bandPlanGoldens from './fixtures/band-plan-responses.json';
 import ruRU from '$lib/i18n/locales/ru-RU.json' with { type: 'json' };
 
 // ── Fact and mount helpers ─────────────────────────────────────────────────
