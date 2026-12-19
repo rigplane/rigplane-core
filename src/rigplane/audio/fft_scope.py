@@ -42,6 +42,8 @@ _SCOPE_MODE_CENTER = 0
 # to follow them, so any radio/level stays visible.
 
 # In-band (audio baseband) region used for the mapper's floor/ceil estimate.
+# An explicit displayed range set with ``set_inband_range_hz`` is intersected
+# with the default range below.
 #
 # Lower edge: skip DC / sub-sonic bins (hum, DC leakage) that do not represent
 # band-noise. Upper edge: when the mode bandwidth is known the in-band region is
