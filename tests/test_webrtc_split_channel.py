@@ -349,9 +349,9 @@ async def test_failed_peer_fences_cat_owner_before_drop(
     end_session = controller._end_session  # noqa: SLF001
     fenced: list[tuple[str, int, list[str]]] = []
 
-    def record_fence(owner: str) -> None:
+    def record_fence(owner: str, *, reason: str = "revoked") -> None:
         fenced.append((owner, drop.await_count, manager.active_session_ids))
-        end_session(owner)
+        end_session(owner, reason=reason)
 
     monkeypatch.setattr(controller, "_end_session", record_fence)
     try:
