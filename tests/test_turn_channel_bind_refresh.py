@@ -32,6 +32,9 @@ from rigplane.web.transport.ice_gathering import (  # noqa: E402
     MAX_TURN_REALLOCATIONS,
     TURN_ALLOCATION_LOST,
     TURN_CREDENTIALS_EXPIRED,
+    TURN_REALLOCATION_TIMEOUT_S,
+    TURN_RELAY_ADDRESS_CHANGED,
+    IceServer,
     TurnAllocationError,
     apply_ice_gathering_policy,
     install_ice_gathering_policy,
@@ -76,12 +79,17 @@ class _TurnDouble(asyncio.DatagramProtocol):
         self._bind_error_no = 0
         self.allocations = 0
         self.refreshes = 0
+        self.deletions = 0
         self.refresh_errors: list[int] = []
         self.reject_credentials = False
+        self.drop_binds = False
+        self.drop_rebind = False
+        self.peer_password: str | None = None
         self.relay_port = 19999
         self.channel_data: list[bytes] = []
         self.drop_nonce_on_error: set[int] = set()
         self.requests: list[tuple[str, bool, bool, bytes | None]] = []
+        self.bound_peers: list[tuple[str, int]] = []
         self.bind_nonces: list[bytes] = []
         self.transport: asyncio.DatagramTransport | None = None
 
@@ -91,6 +99,21 @@ class _TurnDouble(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         if aioice_turn.is_channel_data(data):
             self.channel_data.append(data[4:])
+            if self.peer_password is not None:
+                request = aioice_stun.parse_message(data[4:])
+                assert "USE-CANDIDATE" not in request.attributes
+                response = aioice_stun.Message(
+                    message_method=aioice_stun.Method.BINDING,
+                    message_class=aioice_stun.Class.RESPONSE,
+                    transaction_id=request.transaction_id,
+                    attributes={"XOR-MAPPED-ADDRESS": ("127.0.0.1", self.relay_port)},
+                )
+                response.add_message_integrity(self.peer_password.encode())
+                payload = bytes(response)
+                assert self.transport is not None
+                self.transport.sendto(
+                    data[:2] + len(payload).to_bytes(2, "big") + payload, addr
+                )
             return
         request = aioice_stun.parse_message(data)
         attrs = request.attributes
@@ -134,6 +157,9 @@ class _TurnDouble(asyncio.DatagramProtocol):
                     },
                 )
         elif request.message_method == aioice_stun.Method.CHANNEL_BIND:
+            self.bound_peers.append(attrs["XOR-PEER-ADDRESS"])
+            if self.drop_binds or (self.drop_rebind and self.allocations > 1):
+                return
             if self._bind_errors:
                 self._bind_error_no += 1
                 code = self._bind_errors.pop(0)
@@ -174,6 +200,7 @@ class _TurnDouble(asyncio.DatagramProtocol):
                 self.refreshes += 1
             else:
                 self._allocated = False
+                self.deletions += 1
             response = aioice_stun.Message(
                 message_method=request.message_method,
                 message_class=aioice_stun.Class.RESPONSE,
@@ -322,6 +349,8 @@ async def _relay_endpoint() -> AsyncIterator[tuple[_TurnDouble, Any, _RelayRecei
 
 async def test_channel_bind_reallocates_after_pop_move() -> None:
     async with _relay_endpoint() as (double, transport, protocol):
+        client = transport._TurnTransport__inner_protocol
+        initial_refresh = client.refresh_task
         double.move_pop()
         transport.sendto(b"first packet", _PEER)
         await await_until(lambda: double.channel_data, description="relayed packet")
@@ -329,6 +358,13 @@ async def test_channel_bind_reallocates_after_pop_move() -> None:
         assert len(double.binds()) == 5
         assert double.channel_data == [b"first packet"]
         assert protocol.errors == []
+        refresh = client.refresh_task
+        assert refresh is not initial_refresh
+        transport.close()
+        await await_until(protocol.closed.is_set)
+        assert initial_refresh.cancelled()
+        assert refresh.cancelled()
+        assert double.deletions == 1
 
 
 async def test_channel_bind_stops_after_reallocation_budget(
@@ -356,7 +392,7 @@ async def test_channel_bind_stops_after_reallocation_budget(
 
 @pytest.mark.parametrize(
     ("expired", "reason"),
-    [(True, TURN_CREDENTIALS_EXPIRED), (False, TURN_ALLOCATION_LOST)],
+    [(True, TURN_CREDENTIALS_EXPIRED), (False, TURN_RELAY_ADDRESS_CHANGED)],
 )
 async def test_turn_retires_ice_candidate_when_allocate_cannot_restore_it(
     expired: bool, reason: str
@@ -391,12 +427,136 @@ async def test_turn_retires_ice_candidate_when_allocate_cannot_restore_it(
             assert session.failure == reason
             assert session.reallocations == 1
             assert double.allocations == (1 if expired else 2)
+            assert double.deletions == (0 if expired else 1)
             assert double.channel_data == []
         finally:
             if protocol is not None:
                 await protocol.close()
             await connection.close()
             double.transport.close()
+
+
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("close_while_binding", [False, True])
+async def test_silent_channel_bind_queue_has_one_deadline(
+    virtual_clock: VirtualClock, close_while_binding: bool
+) -> None:
+    async with _relay_endpoint() as (double, transport, protocol):
+        client = transport._TurnTransport__inner_protocol
+        refresh = client.refresh_task
+        transport.sendto(b"first packet", _PEER)
+        await await_until(lambda: double.channel_data == [b"first packet"])
+        client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
+        double.drop_binds = True
+        transport.sendto(b"expired channel", _PEER)
+        for offset in (1, 2, 2, 3):
+            transport.sendto(b"queued packet", (_PEER[0], _PEER[1] + offset))
+        await await_until(lambda: len(double.binds()) == 2)
+        if close_while_binding:
+            # No virtual time passes. Deletion has to bypass the lost bind.
+            transport.close()
+        else:
+            await virtual_clock.elapse(TURN_REALLOCATION_TIMEOUT_S)
+        await await_until(protocol.closed.is_set)
+        await await_until(lambda: not transport._TurnTransport__send_tasks)
+        assert not client.transactions
+        assert refresh.cancelled()
+        assert double.channel_data == [b"first packet"]
+        assert set(double.bound_peers) == {_PEER}
+        if close_while_binding:
+            assert len(double.binds()) == 2
+            assert double.deletions == 1
+            assert protocol.errors == []
+        else:
+            assert double.allocations == 1
+            assert {error.reason for error in protocol.errors} == {TURN_ALLOCATION_LOST}
+
+
+@pytest.mark.timeout(15)
+async def test_failed_rebind_releases_replacement_allocation(
+    virtual_clock: VirtualClock,
+) -> None:
+    async with _relay_endpoint() as (double, transport, protocol):
+        double.move_pop()
+        double.drop_rebind = True
+        transport.sendto(b"packet", _PEER)
+        await await_until(lambda: double.allocations == 2 and len(double.binds()) == 5)
+        await virtual_clock.elapse(TURN_REALLOCATION_TIMEOUT_S)
+        await await_until(lambda: double.deletions == 1 and protocol.closed.is_set())
+        assert [error.reason for error in protocol.errors] == [TURN_ALLOCATION_LOST]
+        assert double.channel_data == []
+
+
+@pytest.mark.timeout(15)
+async def test_retired_succeeded_relay_check_ends_correlated_session(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aiortc = pytest.importorskip("aiortc")
+    aioice_ice = pytest.importorskip("aioice.ice")
+    from rigplane.web.server import WebConfig, WebServer
+    from rigplane.web.transport.webrtc_session import WebRtcSessionManager
+
+    double = await _double_with([])
+    assert double.transport is not None
+    server = WebServer(None, WebConfig(webrtc_enabled=True))
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        server, "broadcast_event", lambda name, data: events.append((name, data))
+    )
+    manager = WebRtcSessionManager(None, server, "test")
+    monkeypatch.setattr(aioice_ice, "get_host_addresses", lambda **_: [])
+    offerer = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=[]))
+    try:
+        offerer.createDataChannel("control")
+        offer = await offerer.createOffer()
+        double.peer_password = (
+            offerer.sctp.transport.transport.iceGatherer.getLocalParameters().password
+        )
+        sdp = offer.sdp.replace(
+            "a=mid:0\r\n",
+            "a=mid:0\r\n"
+            f"a=candidate:remote 1 udp 2130706431 {_PEER[0]} {_PEER[1]} typ host\r\n"
+            "a=end-of-candidates\r\n",
+        )
+        port = double.transport.get_extra_info("sockname")[1]
+        ice = [
+            IceServer(urls=[f"turn:127.0.0.1:{port}"], username="user", credential="pw")
+        ]
+        answer = await manager.negotiate(sdp, "offer", ice, correlation_id="retired")
+        session = manager._sessions[answer["sessionId"]]
+        connection = session.pc.sctp.transport.transport._connection
+        await await_until(
+            lambda: (
+                connection._check_list
+                and connection._check_list[0].state
+                == aioice_ice.CandidatePair.State.SUCCEEDED
+            )
+        )
+        assert connection._remote_candidates_end
+        assert not connection._nominated
+        assert events == []
+        pair = connection._check_list[0]
+        assert pair.local_candidate.port == double.relay_port
+        double.move_pop(refresh=True)
+        double.relay_port += 1
+        await virtual_clock.elapse(500)
+        await await_until(lambda: events, description="terminal event after relay loss")
+        assert pair.state == aioice_ice.CandidatePair.State.FAILED
+        assert double.deletions == 1
+        assert manager.active_session_ids == []
+        assert [
+            (name, data["correlation_id"], data["reason"]) for name, data in events
+        ] == [("webrtc_session_ended", "retired", TURN_RELAY_ADDRESS_CHANGED)]
+        replacement = await manager.negotiate(sdp, "offer", ice)
+        assert replacement["sessionId"] != answer["sessionId"]
+        assert any(
+            f" {double.relay_port} typ relay" in line
+            for line in replacement["sdp"].splitlines()
+        )
+    finally:
+        await manager.close_all()
+        await offerer.close()
+        double.transport.close()
 
 
 @pytest.mark.timeout(15)

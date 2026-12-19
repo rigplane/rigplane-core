@@ -49,7 +49,8 @@ of kind, so the answer never loses the interface that reaches the peer.
 
 ChannelBind and allocation Refresh retry once with the latest nonce after
 aioice's own retry. A persistent 401/438 can trigger a fresh Allocate. A
-changed relay address retires the candidate that was already advertised.
+changed relay address retires the advertised candidate and requires a fresh
+offer if ICE has no usable alternative.
 
 The policy reaches aioice through :func:`install_ice_gathering_policy`,
 which installs the hooks ONCE per process (idempotent; a module-level
@@ -909,7 +910,10 @@ MAX_TURN_REALLOCATIONS: Final = 1
 TURN_REALLOCATION_TIMEOUT_S: Final = 2.0
 TURN_ALLOCATION_LOST: Final = "turn_allocation_lost"
 TURN_CREDENTIALS_EXPIRED: Final = "turn_credentials_expired"
-TurnFailureReason = Literal["turn_allocation_lost", "turn_credentials_expired"]
+TURN_RELAY_ADDRESS_CHANGED: Final = "turn_relay_address_changed"
+TurnFailureReason = Literal[
+    "turn_allocation_lost", "turn_credentials_expired", "turn_relay_address_changed"
+]
 _TURN_AUTH_ERRORS: Final = (401, 438)
 _TURN_ALLOCATION_ATTR: Final = "_rigplane_allocation"
 
@@ -932,6 +936,9 @@ class _TurnAllocation:
     session: _TurnSession
     lock: asyncio.Lock
     failure: TurnFailureReason | None = None
+    deadline: float = 0.0
+    pending: int = 0
+    closing: bool = False
 
 
 _turn_session: contextvars.ContextVar[_TurnSession | None] = contextvars.ContextVar(
@@ -1017,7 +1024,9 @@ def install_ice_gathering_policy() -> None:
     original_reflexive = aioice_ice.server_reflexive_candidate
     original_relayed = aioice_ice.relayed_candidate
     original_connect = aioice_turn.TurnClientMixin.connect
+    original_delete = aioice_turn.TurnClientMixin.delete
     original_turn_request = aioice_turn.TurnClientMixin.request_with_retry
+    original_turn_close = aioice_turn.TurnTransport._close
     server_tasks: contextvars.ContextVar[
         tuple[dict[asyncio.Task[Any], asyncio.Task[Any]], float] | None
     ] = contextvars.ContextVar("rigplane_ice_server_tasks", default=None)
@@ -1232,6 +1241,30 @@ def install_ice_gathering_policy() -> None:
         )
         return await original_connect(self)
 
+    async def _close_turn_transport(self: Any) -> None:
+        # aioice normally cancels these only after deleting the allocation.
+        # A queued send may own the lock needed for that deletion.
+        sends = tuple(self._TurnTransport__send_tasks)
+        for send in sends:
+            send.cancel()
+        await asyncio.gather(*sends, return_exceptions=True)
+        await original_turn_close(self)
+
+    async def _delete_turn(self: Any) -> None:
+        allocation = getattr(self, _TURN_ALLOCATION_ATTR, None)
+        if allocation is None:
+            await original_delete(self)
+            return
+        allocation.closing = True
+        # Interrupt a refresh that owns the lock. The original delete
+        # clears the refresh task while holding the lock.
+        if self.refresh_task is not None:
+            self.refresh_task.cancel()
+        async with allocation.lock:
+            with contextlib.suppress(OSError):
+                async with asyncio.timeout(TURN_REALLOCATION_TIMEOUT_S):
+                    await original_delete(self)
+
     def _lose_allocation(
         client: Any, allocation: _TurnAllocation, reason: TurnFailureReason, method: str
     ) -> TurnAllocationError:
@@ -1247,6 +1280,18 @@ def install_ice_gathering_policy() -> None:
             lost = getattr(receiver, "_rigplane_turn_lost", None)
             if lost is not None and not lost.done():
                 lost.set_result(None)
+            # Preserve the nominated mapping until protocol_lost() wakes any
+            # receiver on it. Retire all checklist pairs, including a
+            # controlled pair that already succeeded and awaits nomination.
+            for pair in connection._check_list:
+                if pair.protocol is receiver:
+                    if pair.task is not None:
+                        pair.task.cancel()
+                    connection.check_state(pair, aioice_ice.CandidatePair.State.FAILED)
+                    connection.check_complete(pair)
+            connection._early_checks[:] = [
+                check for check in connection._early_checks if check[2] is not receiver
+            ]
         logger.warning(
             "webrtc.turn.allocation_failed reason=%s method=%s reallocations=%d",
             reason,
@@ -1258,15 +1303,14 @@ def install_ice_gathering_policy() -> None:
                 "reallocations": session.reallocations,
             },
         )
-        if (
-            client.refresh_task is not None
-            and client.refresh_task is not asyncio.current_task()
-        ):
-            client.refresh_task.cancel()
+        refresh = client.refresh_task
+        client.refresh_task = None
+        if refresh is not None and refresh is not asyncio.current_task():
+            refresh.cancel()
         client.transport.close()
         return TurnAllocationError(reason)
 
-    async def _reallocate_turn(self: Any, method: Any) -> Any:
+    async def _reallocate_turn(self: Any) -> Any:
         # Start a fresh authentication exchange using the same credentials and socket.
         self.realm = self.nonce = self.integrity_key = None
         request = aioice_stun.Message(
@@ -1277,99 +1321,126 @@ def install_ice_gathering_policy() -> None:
                 "REQUESTED-TRANSPORT": aioice_turn.UDP_TRANSPORT,
             },
         )
-        response, addr = await original_turn_request(self, request)
-        attrs = response.attributes
-        if (
-            attrs.get("XOR-RELAYED-ADDRESS") != self.relayed_address
-            or "XOR-MAPPED-ADDRESS" not in attrs
-            or attrs.get("LIFETIME", 0) <= 0
-        ):
-            # Release the unusable allocation within the recovery deadline.
+        return await original_turn_request(self, request)
+
+    async def _locked_turn_request(
+        self: Any, request: Any, allocation: _TurnAllocation
+    ) -> Any:
+        method = request.message_method
+        reason: TurnFailureReason = TURN_ALLOCATION_LOST
+        retrying = False
+        fresh = None
+        try:
+            if asyncio.get_running_loop().time() >= allocation.deadline:
+                raise TimeoutError
+            async with asyncio.timeout_at(allocation.deadline):
+                try:
+                    return await original_turn_request(self, request)
+                except aioice_stun.TransactionFailed as exc:
+                    if not _refresh_turn_auth(self, aioice_turn, exc.response):
+                        raise
+                retrying = True
+                request.transaction_id = aioice_turn.random_transaction_id()
+                try:
+                    return await original_turn_request(self, request)
+                except aioice_stun.TransactionFailed as exc:
+                    if exc.response.error_code not in _TURN_AUTH_ERRORS:
+                        raise
+                if allocation.session.reallocations < MAX_TURN_REALLOCATIONS:
+                    allocation.session.reallocations += 1
+                    try:
+                        fresh = await _reallocate_turn(self)
+                    except aioice_stun.TransactionFailed as exc:
+                        if (
+                            exc.response.error_code == 401
+                            and self.integrity_key is not None
+                        ):
+                            reason = TURN_CREDENTIALS_EXPIRED
+                        raise
+                    attrs = fresh[0].attributes
+                    relay = attrs.get("XOR-RELAYED-ADDRESS")
+                    if (
+                        relay is not None
+                        and "XOR-MAPPED-ADDRESS" in attrs
+                        and attrs.get("LIFETIME", 0) > 0
+                    ):
+                        if relay == self.relayed_address:
+                            return await _resume_turn(self, request, fresh)
+                        reason = TURN_RELAY_ADDRESS_CHANGED
+        except aioice_stun.TransactionFailed:
+            if not retrying:
+                raise
+        except (aioice_stun.TransactionError, OSError):
+            pass
+        if fresh is not None:
             delete = aioice_stun.Message(
                 message_method=aioice_stun.Method.REFRESH,
                 message_class=aioice_stun.Class.REQUEST,
                 attributes={"LIFETIME": 0},
             )
+            # Even at the deadline aioice sends the initial packet before its
+            # first await. Waiting for a reply uses only the remaining budget.
             with contextlib.suppress(aioice_stun.TransactionError, OSError):
-                await original_turn_request(self, delete)
-            raise TurnAllocationError(TURN_ALLOCATION_LOST)
+                async with asyncio.timeout_at(allocation.deadline):
+                    await original_turn_request(self, delete)
+        raise _lose_allocation(self, allocation, reason, method.name) from None
+
+    async def _resume_turn(self: Any, request: Any, fresh: Any) -> Any:
+        attrs = fresh[0].attributes
         self.mapped_address = attrs["XOR-MAPPED-ADDRESS"]
-        # Keep each peer's channel number, but require a fresh binding before use.
+        # Keep each peer's channel number, requiring a fresh binding on next use.
         self.channel_refresh_at = dict.fromkeys(self.channel_refresh_at, 0.0)
+        method = request.message_method
+        result = fresh
         if method == aioice_stun.Method.CHANNEL_BIND:
+            request.transaction_id = aioice_turn.random_transaction_id()
+            result = await original_turn_request(self, request)
             if self.refresh_task is not None:
                 self.refresh_task.cancel()
             self.refresh_task = asyncio.create_task(self.refresh(attrs["LIFETIME"]))
-        return response, addr
+        logger.info(
+            "webrtc.turn.reallocated reason=%s method=%s",
+            TURN_ALLOCATION_LOST,
+            method.name,
+            extra={"reason": TURN_ALLOCATION_LOST, "method": method.name},
+        )
+        return result
 
     async def _turn_request_with_recovery(self: Any, request: Any) -> Any:
         method = request.message_method
-        if method not in (aioice_stun.Method.CHANNEL_BIND, aioice_stun.Method.REFRESH):
-            return await original_turn_request(self, request)
+        recoverable = method == aioice_stun.Method.CHANNEL_BIND or (
+            method == aioice_stun.Method.REFRESH and request.attributes.get("LIFETIME")
+        )
         allocation = getattr(self, _TURN_ALLOCATION_ATTR, None)
-        if allocation is None:
+        if allocation is None or not recoverable:
             return await original_turn_request(self, request)
 
-        async with allocation.lock:
-            if method == aioice_stun.Method.REFRESH and not request.attributes.get(
-                "LIFETIME"
-            ):
-                if self.transport.is_closing():
+        # Requests already in the queue share the deadline of the first
+        # transaction. Check the deadline and retire under the lock so a
+        # timeout cannot hand the lock to a fresh transaction on the dead relay.
+        if not allocation.pending:
+            allocation.deadline = (
+                asyncio.get_running_loop().time() + TURN_REALLOCATION_TIMEOUT_S
+            )
+        allocation.pending += 1
+        try:
+            async with allocation.lock:
+                if allocation.failure is not None:
+                    raise TurnAllocationError(allocation.failure)
+                if allocation.closing:
                     raise aioice_stun.TransactionError()
-                return await original_turn_request(self, request)
-            if allocation.failure is not None:
-                raise TurnAllocationError(allocation.failure)
-            try:
-                return await original_turn_request(self, request)
-            except aioice_stun.TransactionFailed as exc:
-                if not _refresh_turn_auth(self, aioice_turn, exc.response):
-                    raise
-
-            reason: TurnFailureReason = TURN_ALLOCATION_LOST
-            try:
-                async with asyncio.timeout(TURN_REALLOCATION_TIMEOUT_S):
-                    request.transaction_id = aioice_turn.random_transaction_id()
-                    try:
-                        return await original_turn_request(self, request)
-                    except aioice_stun.TransactionFailed as exc:
-                        if exc.response.error_code not in _TURN_AUTH_ERRORS:
-                            raise
-                    if allocation.session.reallocations < MAX_TURN_REALLOCATIONS:
-                        allocation.session.reallocations += 1
-                        try:
-                            fresh = await _reallocate_turn(self, method)
-                        except aioice_stun.TransactionFailed as exc:
-                            if (
-                                exc.response.error_code == 401
-                                and self.integrity_key is not None
-                            ):
-                                reason = TURN_CREDENTIALS_EXPIRED
-                            raise
-                        if method == aioice_stun.Method.REFRESH:
-                            result = fresh  # Refresh only consumes the new lifetime.
-                        else:
-                            request.transaction_id = aioice_turn.random_transaction_id()
-                            result = await original_turn_request(self, request)
-                        logger.info(
-                            "webrtc.turn.reallocated reason=%s method=%s",
-                            TURN_ALLOCATION_LOST,
-                            method.name,
-                            extra={
-                                "reason": TURN_ALLOCATION_LOST,
-                                "method": method.name,
-                            },
-                        )
-                        return result
-            except (aioice_stun.TransactionError, OSError):
-                pass
-            raise _lose_allocation(self, allocation, reason, method.name) from None
+                return await _locked_turn_request(self, request, allocation)
+        finally:
+            allocation.pending -= 1
 
     aioice_ice.get_host_addresses = _filtered_host_addresses
     aioice_ice.Connection.get_component_candidates = _bounded_component_candidates
     aioice_ice.server_reflexive_candidate = _reflexive_candidate
     aioice_ice.relayed_candidate = _relayed_candidate
     aioice_turn.TurnClientMixin.connect = _connect_turn
+    aioice_turn.TurnClientMixin.delete = _delete_turn
     aioice_turn.TurnClientMixin.request_with_retry = _turn_request_with_recovery
+    aioice_turn.TurnTransport._close = _close_turn_transport
     _installed = True
 
 

@@ -447,8 +447,9 @@ without a major version.
   `peer_failed` (peer failed), `peer_closed` (peer closed),
   `negotiation_failed` (SDP negotiation failed), `close_requested` (single-session
   close requested), `all_sessions_closed` (close-all requested),
-  `turn_allocation_lost` (relay recovery failed), and
-  `turn_credentials_expired` (fresh Allocate rejected the credentials). Receivers
+  `turn_allocation_lost` (relay recovery failed),
+  `turn_credentials_expired` (fresh Allocate rejected the credentials), and
+  `turn_relay_address_changed` (replacement relay requires a fresh offer). Receivers
   retain unknown future reason strings. See [the wire contract](web.md#optional-session-ended-observation)
   and `src/rigplane/web/transport/webrtc_contract.py: WebRtcSessionEnded`.
   Also provisional: TURN selection by transport (`select_turn_url`,

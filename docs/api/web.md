@@ -376,6 +376,7 @@ as strings and ignore unknown event fields:
 | `all_sessions_closed` | A caller requested `close_all`, including server shutdown. |
 | `turn_allocation_lost` | TURN recovery could not restore the relay candidate. |
 | `turn_credentials_expired` | A fresh Allocate rejected the current TURN credentials. |
+| `turn_relay_address_changed` | TURN returned a different relay address. To reconnect, submit a fresh offer through `POST /api/v1/transport/webrtc/offer`. |
 
 Delivery is best-effort: the event may be dropped when the events queue is full,
 is never retried, and never blocks teardown. There is no additional queue, replay,
