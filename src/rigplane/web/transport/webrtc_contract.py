@@ -18,7 +18,12 @@ from enum import StrEnum
 from typing import Any, Literal, Self, cast, get_args
 
 from ..channel_attach import RIGCTL_VERSIONS  # noqa: TID251
-from .ice_gathering import IceServer, parse_ice_servers  # noqa: TID251
+from .ice_gathering import (  # noqa: TID251
+    TURN_ALLOCATION_LOST,
+    TURN_CREDENTIALS_EXPIRED,
+    IceServer,
+    parse_ice_servers,
+)
 
 __all__ = [
     "IceCandidateInit",
@@ -142,6 +147,8 @@ class WebRtcSessionEndReason(StrEnum):
     NEGOTIATION_FAILED = "negotiation_failed"  #: SDP negotiation failed.
     CLOSE_REQUESTED = "close_requested"  #: A caller requested this session's close.
     ALL_SESSIONS_CLOSED = "all_sessions_closed"  #: A caller requested close_all.
+    TURN_ALLOCATION_LOST = TURN_ALLOCATION_LOST
+    TURN_CREDENTIALS_EXPIRED = TURN_CREDENTIALS_EXPIRED
 
 
 #: Producer vocabulary; received events retain unknown future path strings.
@@ -154,8 +161,8 @@ class WebRtcSessionEnded:
 
     ``ended_at`` is integer Unix seconds after completed peer teardown.
     Only offers with a non-null ``correlation_id`` emit; Core echoes it unchanged.
-    The producer currently reports ``path="unknown"`` without inspecting private
-    ICE state. Delivery on ``/api/v1/ws``'s ``events`` stream is best-effort: an
+    The producer currently reports ``path="unknown"``. Delivery on
+    ``/api/v1/ws``'s ``events`` stream is best-effort: an
     event may be dropped when the events queue is full, is never retried, and
     never blocks teardown. There is no replay or reliable-delivery guarantee.
     """
