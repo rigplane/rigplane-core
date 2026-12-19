@@ -232,6 +232,24 @@ Every client may read state, scope and audio, and any client may command the rad
 - The per-client WebSocket limit (9 per channel path) counts a session's channels against that session and sessionless channels against their IP, so clients behind one gateway IP do not evict each other. Channels of the TX holder's session, and the control channel of a sessionless socket that keyed PTT, are never evicted.
 - Clients without a session keep the earlier behaviour. Each sessionless control socket is its own TX owner, and the rule above applies to it. Their TX audio is not pinned to their own keying: while a sessionless socket holds TX, any sessionless audio channel may feed it. The bundled web frontend currently connects without a session in local mode. A sessionless `transmit_on` has no owner: a later sessionless `transmit_on` is accepted, a session's is rejected, and no disconnect releases it (`force_off` and the TOT do).
 
+The controller status includes an optional `heartbeat_trace` object
+(`src/rigplane/runtime/controller_authority.py: ControllerHeartbeatTrace`).
+`active` describes the session selected by a valid controller key on the GET.
+A keyless GET returns `active: null` and can read `recent_lapses` after a key
+has expired. `recent_lapses` keeps up to five ended sessions, oldest first,
+in memory for the lifetime of the station's controller authority.
+
+Each session trace includes the grant's `generation`, the latest five
+`handled_heartbeat_gaps_ms` in chronological order, and `last_heartbeat_age_ms`.
+The gaps measure consecutive heartbeats accepted from the primary on the
+station's monotonic clock. The age is `null` until the station has handled a
+heartbeat. Each lapse freezes the age and gaps at session end and adds
+`reason` (`expired`, `primary_detached`, `peer_closed`, `released`, `revoked`,
+or `mode_changed`). Local-mode sessions can share a generation. Readers should
+accept older responses without `heartbeat_trace` and tolerate additional keys
+and reason values. The shared reader is
+`src/rigplane/runtime/controller_authority.py: decode_controller_heartbeat_trace`.
+
 ### rigctl channel (`/api/v1/rigctl`)
 
 A remote CAT client (WSJT-X, a logger) can run the Hamlib rigctld protocol over a WebSocket that joins its session, so its keying and its TX audio belong to the same owner. The channel is served by the bundled rigctld server (`src/rigplane/rigctld/server.py: RigctldServer.open_channel`); only the transport is new (`src/rigplane/web/handlers/rigctl.py`).
