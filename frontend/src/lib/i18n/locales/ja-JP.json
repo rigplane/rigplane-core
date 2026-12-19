@@ -215,6 +215,7 @@
   "core.scope.more.glyph.minus": "−",
   "core.scope.more.glyph.plus": "+",
   "core.scope.more.mode.option.0": "センター", "core.scope.more.mode.option.1": "固定", "core.scope.more.mode.option.2": "スクロールC", "core.scope.more.mode.option.3": "スクロールF",
+  "core.scope.more.mode.sheet.option.0": "センター", "core.scope.more.mode.sheet.option.1": "固定", "core.scope.more.mode.sheet.option.2": "スクロC", "core.scope.more.mode.sheet.option.3": "スクロF",
   "core.scope.more.centerType.option.0": "フィルター", "core.scope.more.centerType.option.1": "搬送波", "core.scope.more.centerType.option.2": "絶対周波数",
   "core.scope.more.rbw.option.0": "広い", "core.scope.more.rbw.option.1": "中間", "core.scope.more.rbw.option.2": "狭い",
   "core.scope.more.speed.option.0": "速い", "core.scope.more.speed.option.1": "中間", "core.scope.more.speed.option.2": "遅い",

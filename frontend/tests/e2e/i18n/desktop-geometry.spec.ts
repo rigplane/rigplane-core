@@ -1390,6 +1390,8 @@ test.describe('MOR-2545 PR3: the hosted scope row hides by band and never overla
       for (const el of document.querySelectorAll(`${root} button, ${root} select`)) {
         const style = getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden') continue;
+        // A control inside a collapsed More section is not visible.
+        if (el.closest('details:not([open])')) continue;
         // The More panel can be taller than the viewport: bring the control
         // into view first (a no-op for the always-visible row controls).
         el.scrollIntoView({ block: 'nearest' });

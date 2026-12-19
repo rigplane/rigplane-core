@@ -331,13 +331,16 @@
     {@render moreCopy(field, reason)}
     <div class="scope-sheet-options">
       {#each values as value (value)}
-        {@const label = field === 'edge' ? moreText('value', { value }) : moreText(`${field}.option.${value}`)}
+        {@const label = field === 'edge' ? moreText('value', { value })
+          : moreText(`${moreAsSheet && field === 'mode' ? 'mode.sheet' : field}.option.${value}`)}
         {#if moreAsSheet}
           <HardwareButton active={current === value} {title} disabled={blocked || !choice.available}
             indicator="edge-left" color="cyan" role="radio"
             ariaChecked={current === undefined ? undefined : current === value}
             data={{ testid: `${testid}-${value}` }}
-            onclick={() => { if (!blocked) choice.invoke(value); }}>{label}</HardwareButton>
+            onclick={() => { if (!blocked) choice.invoke(value); }}>
+            <span class="scope-sheet-option-label">{label}</span>
+          </HardwareButton>
         {:else}
           <ScopeFlatKey kind="choice" {label} testid={`${testid}-${value}`}
             lit={current === undefined ? null : current === value} {title}
@@ -776,6 +779,8 @@
   :global(.m-sheet-content:has(> .scope-sheet)) { overflow-y: auto; touch-action: pan-y; }
   .scope-sheet { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px 12px; }
   .scope-sheet-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
     min-height: 52px;
   }
   .scope-sheet-options {
@@ -786,10 +791,24 @@
     flex-wrap: wrap;
     min-width: 0;
   }
-  .scope-sheet-options :global(.v2-control-button) {
-    min-width: 44px;
+  .scope-sheet-row > .scope-sheet-options {
+    flex-wrap: nowrap;
+  }
+  .scope-sheet-row > .scope-sheet-options > :global(.v2-control-button) {
+    flex: 1 1 0;
+    min-width: 0;
     min-height: 44px;
+    padding-inline: 4px;
+    font-family: var(--font-sans);
     font-size: 16px;
+    font-weight: 500;
+    letter-spacing: normal;
+    text-transform: none;
+  }
+  .scope-sheet-option-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .scope-more-row :global(.scope-flat-key) {
     width: auto;
