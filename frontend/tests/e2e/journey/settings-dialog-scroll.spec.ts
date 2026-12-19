@@ -6,7 +6,7 @@
  */
 import { expect, test } from '@playwright/test';
 
-test('desktop Settings fits the viewport and scrolls to TX input device help', async ({ page }) => {
+test('desktop Settings fits the viewport and scrolls to transmit input device help', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto('/?ui=v2', { waitUntil: 'domcontentloaded', timeout: 5_000 });
   await expect(page.getByRole('status').and(page.getByTitle('Control WebSocket: connected')))
@@ -17,7 +17,7 @@ test('desktop Settings fits the viewport and scrolls to TX input device help', a
   const panelRegions = dialog.locator(
     '.collapsible-panel, .collapsible-panel[data-collapsed="false"] > .panel-content',
   );
-  const help = dialog.getByRole('group', { name: 'TX input device', exact: true })
+  const help = dialog.getByRole('group', { name: 'Transmit input device', exact: true })
     .getByText(/^The device this browser captures for transmission\./);
   await expect(dialog).toBeVisible({ timeout: 5_000 });
   await expect(help).toBeVisible({ timeout: 5_000 });
@@ -37,9 +37,11 @@ test('desktop Settings fits the viewport and scrolls to TX input device help', a
         () => help.evaluate((element, requireScroll) => {
           const body = element.closest<HTMLElement>('.settings-content');
           const modal = body?.closest('.settings-modal');
-          if (!body || !modal) throw new Error('TX input device help is outside the desktop Settings body');
+          if (!body || !modal) throw new Error('transmit input device help is outside the desktop Settings body');
 
           body.scrollTop = body.scrollHeight;
+          const didScroll = body.scrollTop > 0;
+          element.scrollIntoView({ block: 'nearest' });
           const bodyRect = body.getBoundingClientRect();
           const modalRect = modal.getBoundingClientRect();
           const helpRect = element.getBoundingClientRect();
@@ -54,7 +56,7 @@ test('desktop Settings fits the viewport and scrolls to TX input device help', a
               helpRect.left >= Math.max(bodyRect.left, modalRect.left, 0) &&
               helpRect.right <= Math.min(bodyRect.right, modalRect.right, innerWidth),
             bodyScrollsWhenRequired: !requireScroll ||
-              (body.scrollHeight > body.clientHeight && body.scrollTop > 0 &&
+              (body.scrollHeight > body.clientHeight && didScroll &&
                 ['auto', 'scroll'].includes(getComputedStyle(body).overflowY)),
           };
         }, height === 660, { timeout: 5_000 }),

@@ -1,6 +1,10 @@
 import type { Snippet } from 'svelte';
 import type { CommandScalarFeedback } from '../primitives/scalar/continuous-scalar.svelte';
 
+// Lets the levels dialog open the microphone settings owned by its layout.
+export const TX_AUDIO_SETTINGS_CONTEXT = Symbol('tx-audio-settings');
+export type OpenTxAudioSettings = () => void;
+
 export const TX_AUX_LEVELS = [
   ['rfPower', 'RF power', 0, 1, 0.01, undefined],
   ['micGain', 'Mic gain', 0, 255, 1, undefined],
@@ -31,6 +35,8 @@ export interface TxAuxScalarPresentation {
   readonly form?: TxAuxContinuousForm;
   readonly compact?: boolean;
   readonly showLabel?: boolean;
+  readonly label?: string;
+  readonly showDisabledReason?: boolean;
   readonly showValue?: boolean;
   readonly variant?: 'modern' | 'hardware' | 'hardware-illuminated';
 }
