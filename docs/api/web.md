@@ -360,8 +360,7 @@ After completed peer teardown, a correlated offer emits one event:
 
 `ended_at` is Unix seconds as an integer, sampled after teardown. `ever_connected`
 records whether the peer ever entered `connected`, even if it later disconnected.
-`path` currently always reports `unknown`; Core does not inspect private ICE
-fields or infer a selected path from SDP or TURN configuration. The producer's
+`path` currently always reports `unknown`. The producer's
 `WebRtcPath` vocabulary reserves `direct` and `relay` alongside `unknown`.
 
 The initiating reason survives later peer-close callbacks. These reason strings
@@ -375,6 +374,12 @@ as strings and ignore unknown event fields:
 | `negotiation_failed` | SDP negotiation failed. |
 | `close_requested` | A caller requested this session's close. |
 | `all_sessions_closed` | A caller requested `close_all`, including server shutdown. |
+| `turn_allocation_lost` | TURN reported an allocation mismatch or the ChannelBind or Refresh could not recover within its retry budget. |
+| `turn_credentials_expired` | TURN rejected the authenticated ChannelBind or Refresh with 401 after a nonce refresh. |
+
+For either TURN reason, obtain fresh TURN credentials and submit a new SDP offer
+through `POST /api/v1/transport/webrtc/offer`. The old peer is already closed
+when the event is emitted.
 
 Delivery is best-effort: the event may be dropped when the events queue is full,
 is never retried, and never blocks teardown. There is no additional queue, replay,

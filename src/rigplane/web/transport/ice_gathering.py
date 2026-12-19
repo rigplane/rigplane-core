@@ -47,13 +47,9 @@ platform offers no source for it — the address is kept (treated like
 working host path. Addresses on the default route are always kept regardless
 of kind, so the answer never loses the interface that reaches the peer.
 
-ChannelBind recovery (MOR-4677) is the third hook in
-:func:`install_ice_gathering_policy`: when aioice's own single retry of a
-TURN ChannelBind still gets 401/438, the nonce (and the realm on 401) is
-refreshed from the LATEST error response and the normal bind cycle runs
-ONE more time inside the same attempt — never a loop. Unlike the gathering
-hooks it is not policy-gated: ChannelBind runs during connectivity checks,
-outside any single negotiation's context.
+ChannelBind and allocation Refresh can retry once with a fresh nonce.
+If TURN still reports lost allocation, the owning peer closes and a new
+offer can establish a fresh link.
 
 The policy reaches aioice through :func:`install_ice_gathering_policy`,
 which installs the hooks ONCE per process (idempotent; a module-level
@@ -95,9 +91,9 @@ import socket
 import struct
 import subprocess
 import sys
-from collections.abc import Container, Iterator, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any, Final
+from collections.abc import Callable, Container, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Final, Literal
 
 __all__ = [
     "GATHER_TIMEOUT_S",
@@ -909,24 +905,45 @@ _active_gather_scope: contextvars.ContextVar[set[asyncio.Task[Any]] | None] = (
 #: hooks are process-wide and stay installed for the process lifetime.
 _installed: bool = False
 
+TURN_RECOVERY_TIMEOUT_S: Final = 2.0
+TURN_ALLOCATION_LOST: Final = "turn_allocation_lost"
+TURN_CREDENTIALS_EXPIRED: Final = "turn_credentials_expired"
+TurnFailureReason = Literal["turn_allocation_lost", "turn_credentials_expired"]
+_TURN_AUTH_ERRORS: Final = (401, 438)
+_TURN_LOSS_ERRORS: Final = (401, 437, 438)
+_TURN_ALLOCATION_ATTR: Final = "_rigplane_allocation"
+
+
+class TurnAllocationError(ConnectionError):
+    def __init__(self, reason: TurnFailureReason) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass
+class _TurnAllocation:
+    on_failure: Callable[[TurnFailureReason], None] | None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    sends: set[asyncio.Task[Any]] = field(default_factory=set)
+    connection_lost: asyncio.Event = field(default_factory=asyncio.Event)
+    close_task: asyncio.Task[None] | None = None
+    deadline: float = 0.0
+    pending: int = 0
+
+
+_turn_failure_handler: contextvars.ContextVar[
+    Callable[[TurnFailureReason], None] | None
+] = contextvars.ContextVar("rigplane_turn_failure_handler", default=None)
+
 logger = logging.getLogger(__name__)
 
 
 def _refresh_turn_auth(client: Any, turn: Any, response: Any) -> bool:
-    """Refresh a TURN client's auth state from a 401/438 error response.
-
-    Returns True when the client now carries the response's (possibly
-    newer) nonce and a rebuilt integrity key, so ONE more ChannelBind may
-    be attempted; False when there is nothing fresh to retry with (another
-    error code, no NONCE, missing credentials, no realm on 438) and the
-    error must propagate. Only 401/438 are recoverable, mirroring aioice's
-    own retry rule in ``request_with_retry`` (401 also refreshes the realm,
-    438 keeps the client's).
-    """
+    """Apply a usable 401/438 challenge before retrying a TURN request once."""
     if response is None:
         return False
     error = response.attributes.get("ERROR-CODE", (0, ""))[0]
-    if error not in (401, 438):
+    if error not in _TURN_AUTH_ERRORS:
         return False
     nonce = response.attributes.get("NONCE")
     username = client.username
@@ -967,16 +984,8 @@ def install_ice_gathering_policy() -> None:
     falling back to all kept addresses when there is no default-route
     address. A successful relay ends the server wait early; pending tasks
     are cancelled and awaited before returning the completed candidates.
-    The ``TurnClientMixin.channel_bind`` hook (MOR-4677) refreshes
-    the nonce (and the realm on 401) from the LATEST error response when
-    aioice's own single retry of a ChannelBind still gets 401/438, and runs
-    the normal bind cycle ONE more time inside the same attempt — never a
-    loop. Unlike the
-    gathering hooks it is not policy-gated: ChannelBind runs during
-    connectivity checks, outside any single negotiation's context; anything
-    else (other errors, no fresh nonce, a failed re-bind) behaves exactly
-    like the original. A second call changes nothing (it never wraps
-    twice). The hooks are never uninstalled during normal operation:
+    ChannelBind and positive-lifetime Refresh share bounded TURN recovery.
+    A second call changes nothing. The hooks stay installed:
     uninstalling around an ``await`` is what let two concurrent
     negotiations interleave patch/restore and leak one negotiation's
     patches over the other's. A no-op when the ``[webrtc]`` extra is
@@ -995,7 +1004,11 @@ def install_ice_gathering_policy() -> None:
     original_component = aioice_ice.Connection.get_component_candidates
     original_reflexive = aioice_ice.server_reflexive_candidate
     original_relayed = aioice_ice.relayed_candidate
-    original_channel_bind = aioice_turn.TurnClientMixin.channel_bind
+    original_connect = aioice_turn.TurnClientMixin.connect
+    original_connection_lost = aioice_turn.TurnClientMixin.connection_lost
+    original_delete = aioice_turn.TurnClientMixin.delete
+    original_send_data = aioice_turn.TurnClientMixin.send_data
+    original_turn_request = aioice_turn.TurnClientMixin.request_with_retry
     server_tasks: contextvars.ContextVar[
         tuple[dict[asyncio.Task[Any], asyncio.Task[Any]], float] | None
     ] = contextvars.ContextVar("rigplane_ice_server_tasks", default=None)
@@ -1179,52 +1192,185 @@ def install_ice_gathering_policy() -> None:
                 server_tasks.reset(token)
         return candidates
 
-    async def _channel_bind_with_nonce_refresh(
-        self: Any, channel_number: int, addr: tuple[str, int]
-    ) -> None:
+    async def _connect_turn(self: Any) -> Any:
+        setattr(
+            self, _TURN_ALLOCATION_ATTR, _TurnAllocation(_turn_failure_handler.get())
+        )
+        return await original_connect(self)
+
+    def _turn_connection_lost(self: Any, exc: Exception | None) -> None:
         try:
-            await original_channel_bind(self, channel_number, addr)
-        except aioice_stun.TransactionFailed as exc:
-            # MOR-4677: aioice already retried this bind once with the nonce
-            # from the first 401/438; when the retry is rejected too, the
-            # latest response may carry a newer nonce (rotation between the
-            # two attempts). Refresh from THAT response and run the normal
-            # bind cycle ONE more time — never a loop: the re-bind calls
-            # the original (which retries at most once, like any bind), and
-            # its failure propagates to the caller. Reported once here, not
-            # once per transaction: Core has no Sentry hook (see MOR-4677
-            # note), so this warning is the single record of the recovery.
-            if not _refresh_turn_auth(self, aioice_turn, exc.response):
-                raise
-            logger.warning(
-                "TURN channel bind to %s rejected (%s) after aioice's retry; "
-                "refreshed the nonce and rebinding once",
-                addr,
-                exc,
+            original_connection_lost(self, exc)
+        finally:
+            allocation: _TurnAllocation | None = getattr(
+                self, _TURN_ALLOCATION_ATTR, None
             )
-            await original_channel_bind(self, channel_number, addr)
+            if allocation is not None:
+                allocation.connection_lost.set()
+
+    async def _send_turn_data(self: Any, data: bytes, addr: tuple[str, int]) -> None:
+        allocation: _TurnAllocation | None = getattr(self, _TURN_ALLOCATION_ATTR, None)
+        if allocation is None:
+            await original_send_data(self, data, addr)
+            return
+        if allocation.close_task is not None:
+            return
+        task = asyncio.current_task()
+        assert task is not None
+        allocation.sends.add(task)
+        try:
+            await original_send_data(self, data, addr)
+        finally:
+            allocation.sends.discard(task)
+
+    async def _finish_turn_close(
+        client: Any, allocation: _TurnAllocation, deadline: float
+    ) -> None:
+        transport = client.transport
+        # aioice waits to cancel queued sends until delete() returns. Cancel
+        # and drain them first so a bind cannot hold the allocation lock.
+        pending = set(allocation.sends)
+        if client.refresh_task is not None:
+            pending.add(client.refresh_task)
+        for task in pending:
+            task.cancel()
+        try:
+            await asyncio.gather(*pending, return_exceptions=True)
+            async with allocation.lock:
+                logger.info("webrtc.turn.allocation_delete")
+                # At the deadline aioice can send the first deletion packet
+                # before suspending. Only wait for the remaining budget.
+                async with asyncio.timeout_at(deadline):
+                    try:
+                        await original_delete(client)
+                    except OSError:
+                        pass
+                    # aioice starts the graceful close in delete() and peer
+                    # teardown waits for the socket's connection_lost callback.
+                    await allocation.connection_lost.wait()
+        except TimeoutError:
+            if not allocation.connection_lost.is_set():
+                transport.abort()
+        finally:
+            if not transport.is_closing():
+                transport.close()
+
+    def _start_turn_close(
+        client: Any, allocation: _TurnAllocation
+    ) -> asyncio.Task[None]:
+        if allocation.close_task is None:
+            deadline = (
+                allocation.deadline
+                if allocation.pending
+                else asyncio.get_running_loop().time() + TURN_RECOVERY_TIMEOUT_S
+            )
+            allocation.close_task = asyncio.create_task(
+                _finish_turn_close(client, allocation, deadline)
+            )
+        return allocation.close_task
+
+    async def _delete_turn(self: Any) -> None:
+        allocation: _TurnAllocation | None = getattr(self, _TURN_ALLOCATION_ATTR, None)
+        if allocation is None:
+            await original_delete(self)
+            return
+        await asyncio.shield(_start_turn_close(self, allocation))
+
+    async def _locked_turn_request(
+        client: Any, request: Any, allocation: _TurnAllocation
+    ) -> Any:
+        method = request.message_method.name
+        failure: TurnFailureReason = TURN_ALLOCATION_LOST
+        error_code = None
+        retrying = False
+        try:
+            if asyncio.get_running_loop().time() >= allocation.deadline:
+                raise TimeoutError
+            async with asyncio.timeout_at(allocation.deadline):
+                try:
+                    return await client.request(request)
+                except aioice_stun.TransactionFailed as exc:
+                    if not _refresh_turn_auth(client, aioice_turn, exc.response):
+                        raise
+                    logger.info(
+                        "webrtc.turn.nonce_retry",
+                        extra={"method": method, "error_code": exc.response.error_code},
+                    )
+                retrying = True
+                request.transaction_id = aioice_turn.random_transaction_id()
+                return await client.request(request)
+        except aioice_stun.TransactionFailed as exc:
+            error_code = exc.response.error_code
+            if error_code not in _TURN_LOSS_ERRORS:
+                raise
+            if retrying and error_code == 401:
+                failure = TURN_CREDENTIALS_EXPIRED
+        except (aioice_stun.TransactionError, OSError):
+            pass
+
+        logger.warning(
+            "webrtc.turn.allocation_lost",
+            extra={"reason": failure, "method": method, "error_code": error_code},
+        )
+        _start_turn_close(client, allocation)
+        if allocation.on_failure is not None:
+            allocation.on_failure(failure)
+        if request.message_method == aioice_stun.Method.REFRESH:
+            # Stock refresh() closes the socket on a transaction error.
+            # Leave it open for the single deletion owner.
+            raise asyncio.CancelledError
+        raise TurnAllocationError(failure)
+
+    async def _turn_request_with_recovery(self: Any, request: Any) -> Any:
+        allocation: _TurnAllocation | None = getattr(self, _TURN_ALLOCATION_ATTR, None)
+        method = request.message_method
+        if allocation is None or not (
+            method == aioice_stun.Method.CHANNEL_BIND
+            or (
+                method == aioice_stun.Method.REFRESH
+                and request.attributes.get("LIFETIME")
+            )
+        ):
+            return await original_turn_request(self, request)
+
+        if not allocation.pending:
+            allocation.deadline = (
+                asyncio.get_running_loop().time() + TURN_RECOVERY_TIMEOUT_S
+            )
+        allocation.pending += 1
+        try:
+            async with allocation.lock:
+                if allocation.close_task is not None:
+                    raise asyncio.CancelledError
+                return await _locked_turn_request(self, request, allocation)
+        finally:
+            allocation.pending -= 1
 
     aioice_ice.get_host_addresses = _filtered_host_addresses
     aioice_ice.Connection.get_component_candidates = _bounded_component_candidates
     aioice_ice.server_reflexive_candidate = _reflexive_candidate
     aioice_ice.relayed_candidate = _relayed_candidate
-    aioice_turn.TurnClientMixin.channel_bind = _channel_bind_with_nonce_refresh
+    aioice_turn.TurnClientMixin.connect = _connect_turn
+    aioice_turn.TurnClientMixin.connection_lost = _turn_connection_lost
+    aioice_turn.TurnClientMixin.delete = _delete_turn
+    aioice_turn.TurnClientMixin.send_data = _send_turn_data
+    aioice_turn.TurnClientMixin.request_with_retry = _turn_request_with_recovery
     _installed = True
 
 
 @contextlib.contextmanager
 def apply_ice_gathering_policy(
     policy: IceGatheringPolicy | None = None,
+    *,
+    on_turn_failure: Callable[[TurnFailureReason], None] | None = None,
 ) -> Iterator[None]:
-    """Set the gathering ``policy`` for the current context, then reset it.
-
-    ``None`` selects the default policy. Only the matching ``negotiate()``
-    task sees the value; concurrent negotiations keep their own.
-    """
+    """Set the gathering policy and optional TURN failure handler for this peer."""
     token = _active_policy.set(policy if policy is not None else IceGatheringPolicy())
+    turn_token = _turn_failure_handler.set(on_turn_failure)
     try:
         yield
     finally:
+        _turn_failure_handler.reset(turn_token)
         _active_policy.reset(token)
 
 
