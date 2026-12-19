@@ -214,6 +214,7 @@ class YaesuCatTransport:
         echo_suppression: bool = True,
         debug_logging: bool = False,
         reply_heads: Collection[str] | None = None,
+        on_link_retired: Callable[[], None] | None = None,
     ) -> None:
         self._device = device
         self._baudrate = baudrate
@@ -222,6 +223,7 @@ class YaesuCatTransport:
         self._reconnect_attempts = ReconnectAttemptLog()
         self._echo_suppression = echo_suppression
         self._debug_logging = debug_logging
+        self._on_link_retired = on_link_retired
         # MOR-3677: the reply-line vocabulary the radio's profile declares
         # (the literal heads of its parse templates). A head that is a
         # prefix of a request body widens that query's pairing — the one
@@ -392,6 +394,8 @@ class YaesuCatTransport:
 
         logger.info("Closing CAT serial port: %s", self._device)
         self._connected = False
+        if self._on_link_retired is not None:
+            self._on_link_retired()
 
         if self._writer:
             try:

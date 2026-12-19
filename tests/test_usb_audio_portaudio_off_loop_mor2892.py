@@ -846,7 +846,6 @@ async def test_optional_pnp_timeout_falls_back_while_worker_stays_tracked(
     gate = threading.Event()
     entered = threading.Event()
     driver, backend = _make_driver(capture_open_timeout=0.5, monotonic=clock)
-    driver.set_serial_port("COM3")
     before = bounded_portaudio_pool.inflight
     seen: list[list] = []
     select = driver._select_topology_devices
@@ -863,6 +862,7 @@ async def test_optional_pnp_timeout_falls_back_while_worker_stays_tracked(
         return RawWindows("cfgmgr32", ())
 
     monkeypatch.setattr("rigplane.audio._usb_raw_windows.read_raw_windows", slow_pnp)
+    driver.set_serial_port("COM3")
     started = clock()
     try:
         start_task = asyncio.create_task(driver.start_rx(lambda _frame: None))
@@ -900,7 +900,9 @@ async def test_optional_pnp_timeout_falls_back_while_worker_stays_tracked(
 
 
 @pytest.mark.timeout(10)
+@virtual_clock
 async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
+    clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     windows_selection: None,
     caplog: pytest.LogCaptureFixture,
@@ -911,6 +913,7 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
     )
 
     gate = threading.Event()
+    entered = threading.Event()
     devices = _fake_devices() + [
         AudioDeviceInfo(
             id=AudioDeviceId(2),
@@ -920,22 +923,38 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
         )
     ]
     backend = FakeAudioBackend(devices)
+
+    def blocked_read(timeout_s: float) -> RawWindows:
+        entered.set()
+        gate.wait()
+        return RawWindows("cfgmgr32", ())
+
+    monkeypatch.setattr(
+        "rigplane.audio._usb_raw_windows.read_raw_windows",
+        blocked_read,
+    )
     driver = UsbAudioDriver(
         backend=backend,
         serial_port="COM3",
-        capture_open_timeout=0.5,
+        monotonic=clock,
     )
-    monkeypatch.setattr(
-        "rigplane.audio._usb_raw_windows.read_raw_windows",
-        lambda timeout_s: gate.wait(),
-    )
+
+    def waiting():
+        flight = driver._usb_tree_read
+        return flight if flight is not None and flight.waiter is not None else None
+
+    task = asyncio.create_task(driver.start_rx(lambda _frame: None))
     try:
+        await await_until(entered.is_set)
+        flight = await await_until(waiting)
         with (
             caplog.at_level(logging.WARNING, logger="rigplane.audio.usb_driver"),
             pytest.raises(AudioTopologyUnavailableError, match="ambiguous") as raised,
         ):
-            await driver.start_rx(lambda _frame: None)
+            await clock.elapse(0.021)  # windows_selection gives topology 20 ms.
+            await task
         assert audio_start_failure_reason(raised.value) == "usb_topology_unavailable"
+        assert raised.value.pairing_check == "device_tree_read_budget_exceeded"
         warnings = [
             r
             for r in caplog.records
@@ -945,17 +964,20 @@ async def test_optional_pnp_timeout_refuses_indistinguishable_radios(
         overrun = raised.value.tree_overrun
         assert overrun is not None
         assert overrun.cause == "native_pending"
+        assert overrun.duration_ms == 20
+        assert not flight.future.done()
         assert f"cause={overrun.cause}" in warnings[0].getMessage()
         assert f"{overrun.duration_ms / 1000:.3f}s" in warnings[0].getMessage()
         assert not backend.rx_streams
         assert driver.selected_rx_device is None
     finally:
         gate.set()
-        await drain_pool()
+        await asyncio.gather(task, return_exceptions=True)
+        await await_until(lambda: bounded_portaudio_pool.inflight == 0)
 
 
 @pytest.mark.timeout(10)
-async def test_windows_selection_has_one_deadline_and_no_late_cache(
+async def test_windows_selection_has_one_deadline(
     monkeypatch: pytest.MonkeyPatch,
     windows_selection: None,
     virtual_clock: VirtualClock,
@@ -982,9 +1004,9 @@ async def test_windows_selection_has_one_deadline_and_no_late_cache(
         capture_open_timeout=0.08,
         monotonic=virtual_clock,
     )
+    before = bounded_portaudio_pool.inflight
     driver.set_serial_port("COM3")
     devices = _fake_devices()
-    before = bounded_portaudio_pool.inflight
 
     def delayed_list():
         virtual_clock.advance(0.055)
@@ -1042,7 +1064,6 @@ async def test_windows_cancelled_or_rebound_pnp_cannot_publish_selection(
         gate = threading.Event()
         entered = threading.Event()
         driver, backend = _make_driver(capture_open_timeout=0.5, monotonic=clock)
-        driver.set_serial_port("COM3")
 
         def slow_pnp(timeout_s):
             entered.set()
@@ -1053,6 +1074,7 @@ async def test_windows_cancelled_or_rebound_pnp_cannot_publish_selection(
             "rigplane.audio._usb_raw_windows.read_raw_windows", slow_pnp
         )
         before = bounded_portaudio_pool.inflight
+        driver.set_serial_port("COM3")
         task = asyncio.create_task(driver.start_rx(lambda _frame: None))
         try:
             await await_until(
@@ -1252,9 +1274,10 @@ async def test_actual_windows_resolver_mapping_shares_selection_deadline_under_l
     virtual_clock: VirtualClock,
 ) -> None:
     for _ in range(50):
-        await _assert_windows_resolver_mapping_shares_selection_deadline(
-            monkeypatch, virtual_clock, mapping_submission_delay_s=0.02
-        )
+        with monkeypatch.context() as iteration:
+            await _assert_windows_resolver_mapping_shares_selection_deadline(
+                iteration, virtual_clock, mapping_submission_delay_s=0.02
+            )
 
 
 async def _assert_windows_resolver_mapping_shares_selection_deadline(
@@ -1274,7 +1297,7 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
     test waits for the resolver to reach the gate, then advances the clock
     past the bound.
     """
-    from rigplane.audio.usb_driver import bounded_portaudio_pool
+    from rigplane.audio.usb_driver import _UsbTreeRead, bounded_portaudio_pool
     from test_usb_pairing_windows import _inject_windows, _synthetic_session
 
     total_budget = 0.25
@@ -1291,8 +1314,18 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
     entered = threading.Event()
     sdk_threads: list[int] = []
     submissions: list[tuple[str, float]] = []
-    before = bounded_portaudio_pool.inflight
+    topology_reads: list[Future] = []
     run_bounded = bounded_portaudio_pool.run_bounded
+    submit_tracked_sync = bounded_portaudio_pool.submit_tracked_sync
+
+    def record_topology_submission(fn, *, reserve_workers):
+        future = submit_tracked_sync(fn, reserve_workers=reserve_workers)
+        topology_reads.append(future)
+        return future
+
+    monkeypatch.setattr(
+        bounded_portaudio_pool, "submit_tracked_sync", record_topology_submission
+    )
 
     async def record_submission(fn, *, what, direction, timeout, warn_on_timeout=True):
         if len(submissions) == 2 and mapping_submission_delay_s:
@@ -1307,6 +1340,14 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
             timeout=timeout,
             warn_on_timeout=warn_on_timeout,
         )
+
+    wait = _UsbTreeRead.wait
+
+    async def record_topology_wait(read, timeout):
+        submissions.append(("optional USB topology", timeout))
+        return await wait(read, timeout)
+
+    monkeypatch.setattr(_UsbTreeRead, "wait", record_topology_wait)
 
     def delayed_list():
         clock.advance(enum_budget_consumed)
@@ -1323,8 +1364,8 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
     monkeypatch.setattr(bounded_portaudio_pool, "run_bounded", record_submission)
     monkeypatch.setattr(backend, "list_devices", delayed_list)
     sd.query_devices = query_devices
+    attempt = asyncio.create_task(driver.start_rx(lambda _frame: None))
     try:
-        attempt = asyncio.create_task(driver.start_rx(lambda _frame: None))
         # Real event: the resolver worker (a real thread) reached the gated
         # SDK call, so the mapping's bound is the one timer left on the loop.
         await await_until(
@@ -1355,18 +1396,30 @@ async def _assert_windows_resolver_mapping_shares_selection_deadline(
         reserve = min(0.25, total_budget / 4)
         assert 0 < pnp_timeout <= 0.02
         assert enum_budget_consumed + pnp_timeout <= selection_deadline - reserve + 1e-6
-        assert bounded_portaudio_pool.inflight == before + 1
+        assert len(topology_reads) == 1
+        assert topology_reads[0].done()
+        # The SDK gate holds the mapping worker. The topology future can
+        # already be done while the pool's decrement callback is still pending.
+        await await_until(
+            lambda: bounded_portaudio_pool.inflight == 1,
+            timeout=10.0,
+            description="topology worker to release its pool slot",
+        )
+        assert bounded_portaudio_pool.inflight == 1
         assert not backend.rx_streams
         assert driver.selected_rx_device is None
         assert driver.selected_tx_device is None
     finally:
         gate.set()
+        if not attempt.done():
+            attempt.cancel()
+            await asyncio.gather(attempt, return_exceptions=True)
         # ``drain_pool`` parks on ``asyncio.sleep``, which a virtual loop
         # only leaves on ``elapse``: the same real-event wait bounds it here.
         await await_until(
             lambda: bounded_portaudio_pool.inflight == 0,
             timeout=10.0,
-            description="abandoned resolver worker to drain",
+            description="topology and mapping workers to drain",
         )
     assert driver.selected_rx_device is None
     assert driver.selected_tx_device is None

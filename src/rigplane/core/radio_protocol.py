@@ -135,6 +135,7 @@ __all__ = [
     "RitXitCapable",
     "TransmitStateReadable",
     "UsbAudioCapable",
+    "UsbAudioTreeWarmupCapable",
     "ProviderOwnedStateCapable",
     "ProviderAcquisitionProfileCapable",
     "MemoryCapable",
@@ -1350,6 +1351,15 @@ class AudioTransport(Protocol):
 
     async def stop_tx(self) -> None:
         """Close the TX path."""
+        ...
+
+
+@runtime_checkable
+class UsbAudioTreeWarmupCapable(Protocol):
+    """A provider that can prefetch USB topology for an audio route."""
+
+    def warm_usb_audio_tree(self) -> None:
+        """Schedule topology warm-up without waiting for the read."""
         ...
 
 

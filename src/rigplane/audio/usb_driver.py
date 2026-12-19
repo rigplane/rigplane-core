@@ -18,12 +18,20 @@ import platform
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import count
-from threading import Lock
-from typing import Any, Callable, Coroutine, Iterator, Literal
+from threading import Event, Lock
+from typing import (
+    Any,
+    Callable,
+    Coroutine,
+    Iterator,
+    Literal,
+    Protocol,
+    runtime_checkable,
+)
 
 from rigplane.core.usb_identity import UsbAudioIdentity
 
@@ -478,6 +486,9 @@ keeps (MOR-5849). A reading is handed out with every read until this many
 newer streams have been torn down after it."""
 
 _USB_TOPOLOGY_TIMEOUT_S = 5.0
+# A caller can leave before a slow OS reader finishes. Bound the readers
+# that accept a timeout (including the Windows PowerShell subprocess).
+_USB_TOPOLOGY_READER_TIMEOUT_S = 30.0
 _USB_SELECTION_RESERVE_S = 0.25
 
 _CAPTURE_OPEN_MAX_WORKERS = 8
@@ -625,12 +636,13 @@ class _BoundedPortAudioPool:
         future.add_done_callback(_on_settled)
         return future
 
-    def run_bounded_sync(self, fn: Callable[[], Any], *, timeout: float) -> Any:
-        """Bound synchronous readers with the same executor and worker budget."""
-        deadline = time.monotonic() + timeout
+    def submit_tracked_sync(
+        self, fn: Callable[[], Any], *, reserve_workers: int = 0
+    ) -> Future[Any]:
+        """Submit work without an event loop, sharing the same worker budget."""
         counter_lock = self._inflight_lock
         with counter_lock:
-            if self.inflight >= _CAPTURE_OPEN_MAX_WORKERS:
+            if self.inflight >= _CAPTURE_OPEN_MAX_WORKERS - reserve_workers:
                 raise AudioWorkerPoolSaturatedError("PortAudio worker pool saturated.")
             self.inflight += 1
         try:
@@ -647,6 +659,12 @@ class _BoundedPortAudioPool:
                     self.inflight -= 1
 
         future.add_done_callback(settled)
+        return future
+
+    def run_bounded_sync(self, fn: Callable[[], Any], *, timeout: float) -> Any:
+        """Bound synchronous readers with the same executor and worker budget."""
+        deadline = time.monotonic() + timeout
+        future = self.submit_tracked_sync(fn)
         result = future.result(timeout=max(0.0, deadline - time.monotonic()))
         if time.monotonic() > deadline:
             raise TimeoutError("Audio reader deadline expired.")
@@ -1624,6 +1642,59 @@ def resolve_usb_duplex_mode(
     return "exclusive"
 
 
+_UsbTree = RawWindows | RawMacos | RawLinux
+_CachedUsbTree = tuple[tuple[str, str | None, int], AudioDeviceConfig, float, _UsbTree]
+
+
+@runtime_checkable
+class UsbAudioTreeDriver(Protocol):
+    """Optional serial driver support for topology prefetch and invalidation."""
+
+    def warm_usb_tree(self) -> None: ...
+
+    def invalidate_usb_tree(self) -> None: ...
+
+
+@dataclass(slots=True)
+class _UsbTreeRead:
+    key: tuple[str, str | None, int]
+    config: AudioDeviceConfig
+    future: Future[_UsbTree | None]
+    fallback_started: Event
+    warm: bool
+    waiter: asyncio.Future[_UsbTree | None] | None = None
+
+    async def wait(self, timeout: float) -> _UsbTree | None:
+        # Reuse one wrapper across retries so a stuck worker cannot collect
+        # an unbounded number of callbacks from timed-out callers.
+        if self.future.done():
+            return self.future.result()
+        loop = asyncio.get_running_loop()
+        waiter = self.waiter
+        if waiter is None or waiter.get_loop() is not loop:
+            waiter = asyncio.wrap_future(self.future)
+            waiter.add_done_callback(
+                lambda done: None if done.cancelled() else done.exception()
+            )
+            self.waiter = waiter
+        done, _ = await asyncio.wait({waiter}, timeout=timeout)
+        if waiter not in done:
+            raise AudioCaptureOpenTimeoutError("USB topology reader timed out")
+        return waiter.result()
+
+
+def _empty_usb_tree(system: str) -> _UsbTree:
+    if system == "Linux":
+        return RawLinux(
+            unavailable=({"part": "linux", "reason": "reader unavailable"},)
+        )
+    if system == "Darwin":
+        return RawMacos(
+            unavailable=({"part": "macos", "reason": "reader unavailable"},)
+        )
+    return RawWindows("cfgmgr32", ())
+
+
 class UsbAudioDriver:
     """Stateful USB audio driver with deterministic device selection.
 
@@ -1699,9 +1770,9 @@ class UsbAudioDriver:
         # a real multi-second wait.
         self._capture_open_timeout = capture_open_timeout
         self._monotonic = monotonic
-        self._last_good_tree: (
-            tuple[str, str, float, RawWindows | RawMacos | RawLinux] | None
-        ) = None
+        self._usb_tree_lock = Lock()
+        self._usb_tree_read: _UsbTreeRead | None = None
+        self._last_good_tree: _CachedUsbTree | None = None
         # MOR-2892: every bounded off-loop PortAudio operation submits to
         # the module-wide ``bounded_portaudio_pool`` (ONE executor, ONE
         # saturation counter — shared with ``AudioBridge``; see the pool
@@ -1784,7 +1855,17 @@ class UsbAudioDriver:
         reporting a stale device from the old port between rediscovery
         and the next start call.
         """
-        self._serial_port = serial_port
+        with self._usb_tree_lock:
+            self._serial_port = serial_port
+            self._invalidate_usb_tree_locked()
+
+    def invalidate_usb_tree(self) -> None:
+        """Retire selections for the old serial link, even at the same path."""
+        with self._usb_tree_lock:
+            self._invalidate_usb_tree_locked()
+
+    def _invalidate_usb_tree_locked(self) -> None:
+        # The retired read keeps its worker slot until it settles.
         self._selection_generation += 1
         self._last_good_tree = None
         self._selected_rx = None
@@ -1891,27 +1972,257 @@ class UsbAudioDriver:
         self._selected_tx = selected_tx
         return selected_rx, selected_tx
 
+    def _uses_usb_topology(self, system: str) -> bool:
+        rx, tx = self._config.rx_device, self._config.tx_device
+        return system in {"Windows", "Darwin", "Linux"} and (
+            (bool(self._serial_port) and rx is None and tx is None)
+            or any("|" in selector for selector in (rx, tx) if selector is not None)
+        )
+
+    def _usb_tree_context_matches(
+        self, key: tuple[str, str | None, int], config: AudioDeviceConfig
+    ) -> bool:
+        return (
+            key == (platform.system(), self._serial_port, self._selection_generation)
+            and config is self._config
+        )
+
+    def _start_usb_tree_read(
+        self,
+        key: tuple[str, str | None, int],
+        config: AudioDeviceConfig,
+        *,
+        warm: bool = False,
+    ) -> _UsbTreeRead:
+        """Submit a read while holding the driver tree lock."""
+        from ._usb_raw_linux import read_raw_linux
+        from ._usb_raw_macos import read_raw_macos
+        from ._usb_raw_windows import _fallback_started, read_raw_windows
+
+        system, serial_port, _ = key
+        fallback_started = Event()
+
+        def query() -> _UsbTree | None:
+            token = _fallback_started.set(fallback_started.set)
+            try:
+                if system == "Linux":
+                    records: _UsbTree = read_raw_linux(
+                        timeout_s=_USB_TOPOLOGY_READER_TIMEOUT_S
+                    )
+                    if not isinstance(records, RawLinux):
+                        return None
+                elif system == "Darwin":
+                    records = read_raw_macos(
+                        _USB_TOPOLOGY_READER_TIMEOUT_S, on_tracked_worker=True
+                    )
+                    if not isinstance(records, RawMacos):
+                        return None
+                else:
+                    records = read_raw_windows(_USB_TOPOLOGY_READER_TIMEOUT_S)
+                    if not isinstance(records, RawWindows):
+                        return None
+            except subprocess.TimeoutExpired as exc:
+                raise AudioCaptureOpenTimeoutError(
+                    "USB topology fallback timed out"
+                ) from exc
+            except Exception:  # noqa: BLE001 — optional metadata only
+                logger.warning(
+                    "usb-audio: optional USB topology unavailable", exc_info=True
+                )
+                return None
+            finally:
+                _fallback_started.reset(token)
+            good = (
+                bool(records.devnodes)
+                if isinstance(records, RawWindows)
+                else bool(records.usb_devices) and not records.unavailable
+            )
+            if good and serial_port:
+                with self._usb_tree_lock:
+                    if self._usb_tree_context_matches(key, config):
+                        self._last_good_tree = key, config, self._monotonic(), records
+            return records
+
+        # Leave room for foreground work when warming.
+        future = bounded_portaudio_pool.submit_tracked_sync(
+            query, reserve_workers=2 if warm else 0
+        )
+        self._usb_tree_read = _UsbTreeRead(key, config, future, fallback_started, warm)
+        return self._usb_tree_read
+
+    def warm_usb_tree(self) -> None:
+        """Prefetch topology when an audio route is preparing to start."""
+        with self._usb_tree_lock:
+            system = platform.system()
+            if not self._serial_port or not self._uses_usb_topology(system):
+                return
+            if (
+                self._usb_tree_read is not None
+                and not self._usb_tree_read.future.done()
+            ):
+                return
+            key = (system, self._serial_port, self._selection_generation)
+            if (
+                self._usable_usb_tree(self._last_good_tree, key, self._config)
+                is not None
+            ):
+                return
+            try:
+                self._start_usb_tree_read(key, self._config, warm=True)
+            except AudioWorkerPoolSaturatedError:
+                pass
+
+    def _usable_usb_tree(
+        self,
+        cached: _CachedUsbTree | None,
+        key: tuple[str, str | None, int],
+        config: AudioDeviceConfig,
+    ) -> tuple[_UsbTree, int] | None:
+        if cached is not None and cached[0] == key and cached[1] is config:
+            age = self._monotonic() - cached[2]
+            if 0 <= age <= _USB_TREE_MAX_AGE_S:
+                return cached[3], int(age * 1000)
+        return None
+
+    async def _read_usb_tree_bounded(
+        self,
+        key: tuple[str, str | None, int],
+        config: AudioDeviceConfig,
+        timeout: float,
+        *,
+        for_candidates: bool = False,
+    ) -> tuple[_UsbTree, PairingCheckFailure, UsbTreeOverrun | None]:
+        empty = _empty_usb_tree(key[0])
+        if timeout <= 0:
+            return empty, "device_tree_read_skipped", None
+
+        started = self._monotonic()
+        with self._usb_tree_lock:
+            # A result that arrives after this caller's deadline is for a
+            # later attempt. This caller can fall back to an earlier tree.
+            cached = None if for_candidates else self._last_good_tree
+        read = None
+        try:
+            while True:
+                remaining = timeout - (self._monotonic() - started)
+                if remaining <= 0:
+                    raise AudioCaptureOpenTimeoutError("USB topology reader timed out")
+                with self._usb_tree_lock:
+                    if not self._usb_tree_context_matches(key, config):
+                        raise AudioDriverLifecycleError(
+                            "USB audio selection context changed."
+                        )
+                    read = self._usb_tree_read
+                    matches = (
+                        read is not None and read.key == key and read.config is config
+                    )
+                    if read is not None and read.future.done():
+                        if (
+                            matches
+                            and not read.future.cancelled()
+                            and read.future.exception() is None
+                        ):
+                            current = self._usable_usb_tree(
+                                self._last_good_tree, key, config
+                            )
+                            result = read.future.result()
+                            if current is not None and current[0] is result:
+                                # A warm or late read has yet to be used.
+                                self._usb_tree_read = None
+                                records, age_ms = current
+                                logger.info(
+                                    "usb-audio: using USB topology source=last_good age_ms=%s",
+                                    age_ms,
+                                )
+                                return records, "device_tree_empty", None
+                            stored = self._last_good_tree
+                            if stored is not None and result is stored[3]:
+                                # The unread result is beyond the cache age.
+                                matches = False
+                        if not matches or read.warm:
+                            # A completed prefetch is only reusable through
+                            # the cache above. Existing waiters still own read.
+                            read = None
+                    if read is None:
+                        read = self._start_usb_tree_read(key, config)
+                        matches = True
+                if not matches:
+                    # A rebind cannot use the old result or start another
+                    # worker while the old one still owns its slot.
+                    try:
+                        await read.wait(remaining)
+                    except AudioCaptureOpenTimeoutError:
+                        if not read.future.done():
+                            raise
+                    continue
+                records = await read.wait(remaining)
+                if self._monotonic() - started >= timeout:
+                    raise AudioCaptureOpenTimeoutError("USB topology reader timed out")
+                with self._usb_tree_lock:
+                    if self._usb_tree_read is read:
+                        self._usb_tree_read = None
+                    if not self._usb_tree_context_matches(key, config):
+                        raise AudioDriverLifecycleError(
+                            "USB audio selection context changed."
+                        )
+                if not for_candidates and isinstance(records, (RawLinux, RawMacos)):
+                    failure = reader_overrun(records.unavailable)
+                    if failure == "pool_saturated":
+                        raise AudioWorkerPoolSaturatedError(
+                            "USB topology pool saturated"
+                        )
+                    if failure == "timeout":
+                        raise AudioCaptureOpenTimeoutError(
+                            "USB topology reader timed out"
+                        )
+                if records is None:
+                    return empty, "device_tree_read_failed", None
+                return records, "device_tree_empty", None
+        except AudioCaptureOpenTimeoutError as exc:
+            cause: TreeOverrunCause = "native_pending"
+            if isinstance(exc, AudioWorkerPoolSaturatedError):
+                cause = "pool_saturated"
+            elif read is not None and read.fallback_started.is_set():
+                cause = "powershell_fallback"
+            records, age_ms = empty, None
+            source: Literal["last_good"] | None = None
+            with self._usb_tree_lock:
+                if not self._usb_tree_context_matches(key, config):
+                    raise AudioDriverLifecycleError(
+                        "USB audio selection context changed."
+                    ) from exc
+                if (
+                    read is not None
+                    and self._usb_tree_read is read
+                    and read.future.done()
+                    and read.future.exception() is not None
+                ):
+                    self._usb_tree_read = None
+                fallback = self._usable_usb_tree(cached, key, config)
+                if fallback is not None:
+                    records, age_ms = fallback
+                    source = "last_good"
+            overrun = UsbTreeOverrun(
+                cause, int((self._monotonic() - started) * 1000), source, age_ms
+            )
+            logger.warning(
+                "usb-audio: optional USB topology did not settle after %.3fs; "
+                "cause=%s source=%s age_ms=%s",
+                overrun.duration_ms / 1000,
+                overrun.cause,
+                source or "none",
+                age_ms,
+            )
+            return records, "device_tree_read_budget_exceeded", overrun
+
     async def _select_devices_bounded(
         self, *, direction: str
     ) -> tuple[UsbAudioDevice, UsbAudioDevice]:
         from ._usb_pairing import WindowsAudioTopologyError
 
         serial_port = self._serial_port
-        if not (
-            platform.system() in {"Windows", "Darwin", "Linux"}
-            and (
-                (
-                    serial_port
-                    and self._config.rx_device is None
-                    and self._config.tx_device is None
-                )
-                or any(
-                    "|" in selector
-                    for selector in (self._config.rx_device, self._config.tx_device)
-                    if selector is not None
-                )
-            )
-        ):
+        system = platform.system()
+        if not self._uses_usb_topology(system):
             return await self._run_portaudio_bounded(
                 self._ensure_selected_devices,
                 what="device enumeration",
@@ -1939,134 +2250,11 @@ class UsbAudioDriver:
             direction=direction,
             timeout=remaining(),
         )
-        from ._usb_raw_linux import read_raw_linux
-        from ._usb_raw_macos import read_raw_macos
-        from ._usb_raw_windows import _fallback_started, read_raw_windows
-
-        system = platform.system()
-        empty: RawWindows | RawMacos | RawLinux
-        if system == "Linux":
-            empty = RawLinux(
-                unavailable=({"part": "linux", "reason": "reader unavailable"},)
-            )
-        elif system == "Darwin":
-            empty = RawMacos(
-                unavailable=({"part": "macos", "reason": "reader unavailable"},)
-            )
-        else:
-            empty = RawWindows("cfgmgr32", ())
-
-        fallback_started = [False]
-
-        def query() -> RawWindows | RawMacos | RawLinux:
-            token = _fallback_started.set(lambda: fallback_started.__setitem__(0, True))
-            try:
-                if system == "Linux":
-                    return read_raw_linux(timeout_s=topology_timeout)
-                if system == "Darwin":
-                    return read_raw_macos(topology_timeout)
-                return read_raw_windows(topology_timeout)
-            except subprocess.TimeoutExpired as exc:
-                raise AudioCaptureOpenTimeoutError(
-                    "USB topology fallback timed out"
-                ) from exc
-            except Exception:  # noqa: BLE001 — optional metadata only
-                logger.warning(
-                    "usb-audio: optional USB topology unavailable", exc_info=True
-                )
-                return empty
-            finally:
-                _fallback_started.reset(token)
-
-        records = empty
-        read_check: PairingCheckFailure = "device_tree_read_skipped"
         reserve = min(_USB_SELECTION_RESERVE_S, self._capture_open_timeout / 4)
         topology_timeout = min(_USB_TOPOLOGY_TIMEOUT_S, remaining() - reserve)
-        overrun: UsbTreeOverrun | None = None
-        if topology_timeout > 0:
-            started = self._monotonic()
-            try:
-                records = await bounded_portaudio_pool.run_bounded(
-                    query,
-                    what="optional USB topology",
-                    direction=direction,
-                    timeout=topology_timeout,
-                    warn_on_timeout=False,
-                )
-                if self._monotonic() - started >= topology_timeout:
-                    raise AudioCaptureOpenTimeoutError("USB topology reader timed out")
-                if isinstance(records, (RawLinux, RawMacos)):
-                    failure = reader_overrun(records.unavailable)
-                    if failure == "pool_saturated":
-                        raise AudioWorkerPoolSaturatedError(
-                            "USB topology pool saturated"
-                        )
-                    if failure == "timeout":
-                        raise AudioCaptureOpenTimeoutError(
-                            "USB topology reader timed out"
-                        )
-            except AudioCaptureOpenTimeoutError as exc:
-                read_check = "device_tree_read_budget_exceeded"
-                records = empty
-                now = self._monotonic()
-                cause: TreeOverrunCause = "native_pending"
-                if isinstance(exc, AudioWorkerPoolSaturatedError):
-                    cause = "pool_saturated"
-                elif fallback_started[0]:
-                    cause = "powershell_fallback"
-                age_ms = None
-                source: Literal["last_good"] | None = None
-                cached = self._last_good_tree
-                if (
-                    cached is not None
-                    and serial_port
-                    and cached[:2] == (system, serial_port)
-                    and generation == self._selection_generation
-                    and serial_port == self._serial_port
-                    and config is self._config
-                ):
-                    age = now - cached[2]
-                    if 0 <= age <= _USB_TREE_MAX_AGE_S:
-                        records = cached[3]
-                        source = "last_good"
-                        age_ms = int(age * 1000)
-                overrun = UsbTreeOverrun(
-                    cause, int((now - started) * 1000), source, age_ms
-                )
-                logger.warning(
-                    "usb-audio: optional USB topology did not settle after %.3fs; "
-                    "cause=%s source=%s age_ms=%s",
-                    overrun.duration_ms / 1000,
-                    overrun.cause,
-                    source or "none",
-                    age_ms,
-                )
-            else:
-                # Only the read-error handler returns this attempt's sentinel.
-                read_check = (
-                    "device_tree_read_failed"
-                    if records is empty
-                    else "device_tree_empty"
-                )
-                good = (
-                    bool(records.devnodes)
-                    if isinstance(records, RawWindows)
-                    else bool(records.usb_devices) and not records.unavailable
-                )
-                if (
-                    records is not empty
-                    and good
-                    and serial_port
-                    and generation == self._selection_generation
-                    and serial_port == self._serial_port
-                    and config is self._config
-                ):
-                    self._last_good_tree = (
-                        system,
-                        serial_port,
-                        self._monotonic(),
-                        records,
-                    )
+        records, read_check, overrun = await self._read_usb_tree_bounded(
+            (system, serial_port, generation), config, topology_timeout
+        )
         try:
             selected = await bounded_portaudio_pool.run_bounded(
                 lambda: self._select_topology_devices(
@@ -2081,8 +2269,8 @@ class UsbAudioDriver:
                 exc.pairing_check = read_check
             elif (
                 isinstance(exc, WindowsAudioTopologyError)
-                and records is empty
                 and overrun is not None
+                and overrun.tree_source is None
                 and exc.refusal.pairing_check == "device_tree_unavailable"
             ):
                 exc.refusal = replace(exc.refusal, pairing_check=read_check)
@@ -2191,55 +2379,20 @@ class UsbAudioDriver:
         system = platform.system()
         if system not in {"Windows", "Darwin", "Linux"}:
             return AudioCandidateList("name_heuristic", ())
-        from ._usb_raw_linux import read_raw_linux
-        from ._usb_raw_macos import read_raw_macos
-        from ._usb_raw_windows import read_raw_windows
-
-        if system == "Linux":
-            empty: RawWindows | RawMacos | RawLinux = RawLinux(
-                unavailable=({"part": "linux", "reason": "reader unavailable"},)
-            )
-        elif system == "Darwin":
-            empty = RawMacos(
-                unavailable=({"part": "macos", "reason": "reader unavailable"},)
-            )
-        else:
-            empty = RawWindows("cfgmgr32", ())
-
-        def query() -> RawWindows | RawMacos | RawLinux:
-            try:
-                if system == "Linux":
-                    return read_raw_linux(timeout_s=topology_timeout)
-                if system == "Darwin":
-                    return read_raw_macos(topology_timeout)
-                return read_raw_windows(topology_timeout)
-            except Exception:  # noqa: BLE001 — optional metadata only
-                logger.warning(
-                    "usb-audio: optional USB topology unavailable", exc_info=True
-                )
-                return empty
-
-        serial_port = self._serial_port or ""
+        serial_port = self._serial_port
+        generation = self._selection_generation
+        config = self._config
         deadline = self._monotonic() + self._capture_open_timeout
         reserve = min(_USB_SELECTION_RESERVE_S, self._capture_open_timeout / 4)
         topology_timeout = min(
             _USB_TOPOLOGY_TIMEOUT_S, deadline - self._monotonic() - reserve
         )
-        records = empty
-        if topology_timeout > 0:
-            try:
-                records = await bounded_portaudio_pool.run_bounded(
-                    query,
-                    what="optional USB topology",
-                    direction="rx",
-                    timeout=topology_timeout,
-                    warn_on_timeout=False,
-                )
-            except AudioCaptureOpenTimeoutError:
-                logger.warning(
-                    "usb-audio: optional USB topology did not settle; "
-                    "listing candidates without it"
-                )
+        records, _, _ = await self._read_usb_tree_bounded(
+            (system, serial_port, generation),
+            config,
+            topology_timeout,
+            for_candidates=True,
+        )
 
         def remaining() -> float:
             timeout = deadline - self._monotonic()
@@ -2250,7 +2403,7 @@ class UsbAudioDriver:
             return timeout
 
         return await bounded_portaudio_pool.run_bounded(
-            lambda: self._candidates_from_records(records, serial_port),
+            lambda: self._candidates_from_records(records, serial_port or ""),
             what="device enumeration",
             direction="rx",
             timeout=remaining(),

@@ -6545,10 +6545,14 @@ async def test_explicit_bridge_device_fails_hard_while_identity_held(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "topology_pairing", [False, True], ids=["plain", "shared-duplex"]
+)
 async def test_no_port_start_runs_the_real_deferred_bridge_once_connected(
     caplog: pytest.LogCaptureFixture,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    topology_pairing: bool,
 ) -> None:
     """MOR-2922: a missing-port start defers the auto bridge, then runs it.
 
@@ -6575,35 +6579,87 @@ async def test_no_port_start_runs_the_real_deferred_bridge_once_connected(
         FakeAudioBackend,
     )
     from rigplane.audio.usb_driver import UsbAudioDriver
+    from rigplane.backends._icom_serial_base import _DEFAULT_AUDIO_CODEC
     from rigplane.backends.icom7610 import Icom7610SerialRadio
+    from rigplane.core.types import AudioCodec
     from rigplane.web import server as server_module
     from test_audio_bridge import _bridge_backend
+    from test_usb_pairing_macos import (
+        FTX_PORT,
+        _inject_macos,
+        _macos_session,
+        _second_same_named_c_media,
+    )
 
     device = str(tmp_path / "cu.usbserial-1420")
-    link = _FakeSerialCivLink(fail_connect=_port_missing_error(device))
     bridge_backend = _bridge_backend()
-    driver_backend = FakeAudioBackend(
-        devices=[
-            AudioDeviceInfo(
-                id=AudioDeviceId(0),
-                name="USB Audio CODEC",
-                input_channels=2,
-                output_channels=2,
-            )
-        ]
-    )
-    driver = UsbAudioDriver(
-        rx_device="USB Audio CODEC",
-        tx_device="USB Audio CODEC",
-        backend=driver_backend,
-    )
+    cable_lookup_entered, release_cable_lookup = asyncio.Event(), asyncio.Event()
+    if topology_pairing:
+        device = FTX_PORT
+        session = _macos_session()
+        _second_same_named_c_media(session)
+        driver_backend, _ = _inject_macos(monkeypatch, session)
+        driver = UsbAudioDriver(backend=driver_backend, serial_port=device)
+
+        find_device = bridge_module._find_device_in_backend
+
+        async def gated_cable_lookup(*args, **kwargs):
+            cable_lookup_entered.set()
+            await release_cable_lookup.wait()
+            return await find_device(*args, **kwargs)
+
+        monkeypatch.setattr(
+            bridge_module, "_find_device_in_backend", gated_cable_lookup
+        )
+    else:
+        driver_backend = FakeAudioBackend(
+            devices=[
+                AudioDeviceInfo(
+                    id=AudioDeviceId(0),
+                    name="USB Audio CODEC",
+                    input_channels=2,
+                    output_channels=2,
+                )
+            ]
+        )
+        driver = UsbAudioDriver(
+            rx_device="USB Audio CODEC",
+            tx_device="USB Audio CODEC",
+            backend=driver_backend,
+        )
+    link = _FakeSerialCivLink(fail_connect=_port_missing_error(device))
     radio = Icom7610SerialRadio(
         device=device,
         civ_link=link,
         audio_driver=driver,
+        audio_codec=AudioCodec.PCM_1CH_16BIT
+        if topology_pairing
+        else _DEFAULT_AUDIO_CODEC,
         # Hermetic on any host: no OS enumeration, so no real port is probed.
         _enumerate_serial_ports_fn=lambda: [],
     )
+    tail_entered, release_tail, tail_done = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    if topology_pairing:
+        scope_ready = radio._scope_session_ready
+        soft_reconnect = radio.soft_reconnect
+
+        async def gated_scope_ready() -> None:
+            assert radio.connected
+            tail_entered.set()
+            await release_tail.wait()
+            await scope_ready()
+
+        async def observed_reconnect() -> None:
+            await soft_reconnect()
+            if tail_entered.is_set():
+                tail_done.set()
+
+        monkeypatch.setattr(radio, "_scope_session_ready", gated_scope_ready)
+        monkeypatch.setattr(radio, "soft_reconnect", observed_reconnect)
     # Short retry spacing, so a port that appears is reopened within the
     # test's bounded waits instead of after the production backoff cap.
     radio._SERIAL_WATCHDOG_INTERVAL_S = 0.005
@@ -6635,6 +6691,7 @@ async def test_no_port_start_runs_the_real_deferred_bridge_once_connected(
             assert driver_backend.rx_streams == []
             assert driver_backend.tx_streams == []
             assert driver_backend.duplex_streams == []
+            assert driver._last_good_tree is None
             assert any(
                 record.name == "rigplane.cli"
                 and "audio bridge auto-start deferred" in record.getMessage()
@@ -6645,14 +6702,34 @@ async def test_no_port_start_runs_the_real_deferred_bridge_once_connected(
             # identity read answers, and the deferred runner starts the
             # real bridge exactly once.
             link._fail_connect = None
-            assert await await_until(lambda: radio.connected, timeout=5.0)
-            assert await await_until(
-                lambda: (
-                    server._audio_bridge is not None  # noqa: SLF001
-                    and server._audio_bridge.running
-                ),
-                timeout=5.0,
-            )
+            duplex = None
+            try:
+                assert await await_until(lambda: radio.connected, timeout=5.0)
+                if topology_pairing:
+                    await await_until(tail_entered.is_set)
+                    await await_until(cable_lookup_entered.is_set)
+                    await await_until(lambda: driver._last_good_tree is not None)
+                    assert radio.audio_session.rx_demand == 0
+                    assert driver_backend.duplex_streams == []
+                    release_cable_lookup.set()
+                assert await await_until(
+                    lambda: (
+                        server._audio_bridge is not None  # noqa: SLF001
+                        and server._audio_bridge.running
+                    ),
+                    timeout=5.0,
+                )
+                if topology_pairing:
+                    assert radio.audio_session.rx_demand == 1
+                    assert len(driver_backend.duplex_streams) == 1
+                    duplex = driver_backend.duplex_streams[0]
+                    assert duplex.running
+                    assert not tail_done.is_set()
+            finally:
+                release_cable_lookup.set()
+                release_tail.set()
+            if topology_pairing:
+                await await_until(tail_done.is_set)
             await asyncio.sleep(0.5)  # a duplicate start would land here
             bridge = server._audio_bridge  # noqa: SLF001
             assert bridge is not None and bridge.running
@@ -6661,6 +6738,21 @@ async def test_no_port_start_runs_the_real_deferred_bridge_once_connected(
             assert len(bridge_backend.rx_streams) == 1
             assert bridge_backend.rx_streams[0].running
             assert driver.rx_running
+            if topology_pairing:
+                assert radio.audio_session.rx_demand == 1
+                assert (
+                    driver.selected_rx_device.index
+                    == driver.selected_tx_device.index
+                    == 3
+                )
+                assert duplex is not None
+                assert driver_backend.duplex_streams == [duplex]
+                assert duplex.running
+                pcm = b"\x01\x00" * 960
+                duplex.inject_frame(pcm)
+                await await_until(
+                    lambda: pcm in bridge_backend.tx_streams[0].written_frames
+                )
 
 
 async def test_managed_key_admitted_while_ptt_unobserved_after_start_without_ptt(
