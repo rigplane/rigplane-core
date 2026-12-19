@@ -1,7 +1,7 @@
 import { test, expect, type Page, type TestInfo } from '@playwright/test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fulfillControllerRoute, mockCapabilities, mockControllerHeartbeatAck, mockInfo, mockLocalControllerStatus, mockState } from './fixtures';
-import bandPlanGoldens from '../../../src/components/spectrum/__tests__/fixtures/band-plan-responses.json';
+import bandPlanGoldens from '../../../src/components/spectrum/__tests__/fixtures/band-plan-responses.json' with { type: 'json' };
 import type { Capabilities } from '../../../src/lib/types/capabilities';
 import type { ServerState } from '../../../src/lib/types/state';
 
