@@ -221,8 +221,12 @@ def _silent_radio(
     return cable, radio, link, server
 
 
-def _assert_public_serial_truth(server: WebServer, *, responding: bool) -> None:
+def _assert_public_serial_truth(
+    server: WebServer, *, responding: bool, identity_status: str | None = None
+) -> None:
     state = server._build_public_state_for_delivery()[1]
+    if identity_status is not None:
+        assert state["connection"]["identity"]["status"] == identity_status
     assert state["connection"]["rigConnected"] is responding
     assert state["connection"]["controlConnected"] is responding
     assert state["connection"]["radioReady"] is responding
@@ -1297,6 +1301,31 @@ async def test_icom_deferred_response_cannot_clear_a_later_failure(
 
 
 @pytest.mark.asyncio
+async def test_identity_recovery_requires_reply_after_readiness_loss(
+    serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, radio, _, server = _silent_radio("yaesu", monkeypatch)
+    try:
+        await _finish(serial_clock, radio.connect())
+        verified = server._connection_identity_payload()
+        assert verified is not None and verified["status"] == "verified"
+
+        # Model a link whose readiness returns before its next decoded reply.
+        with monkeypatch.context() as lost:
+            lost.setattr(server, "_radio_ready", lambda: False)
+            no_response = server._connection_identity_payload()
+        assert no_response == {**verified, "status": "no_response"}
+        assert radio.radio_ready
+        assert server._connection_identity_payload() == no_response
+
+        await serial_clock.elapse(0.1)
+        assert await _finish(serial_clock, _read_frequency_reply(radio)) == 14_074_000
+        assert server._connection_identity_payload() == verified
+    finally:
+        await _finish(serial_clock, radio.disconnect())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("personality", ["icom", "yaesu"])
 async def test_solicited_silence_projects_loss_and_first_reply_recovers(
     personality: str, serial_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
@@ -1309,13 +1338,13 @@ async def test_solicited_silence_projects_loss_and_first_reply_recovers(
         assert await _finish(serial_clock, _read_frequency_reply(radio)) == 14_074_000
         if personality == "icom":
             radio._civ_watchdog_rebaseline()
-        _assert_public_serial_truth(server, responding=True)
+        _assert_public_serial_truth(server, responding=True, identity_status="verified")
         cable.respond = False
         writer = cable.writer
         assert writer is not None
         stamp = radio.last_valid_frame_monotonic
         started = serial_clock()
-        for index in range(3):
+        for miss in range(1, SerialLinkHealth.TIMEOUT_THRESHOLD + 1):
             before = len(writer.writes)
             with pytest.raises((RadioTimeoutError, cat_transport.CatTimeoutError)):
                 await _finish(serial_clock, _read_frequency_reply(radio))
@@ -1323,7 +1352,12 @@ async def test_solicited_silence_projects_loss_and_first_reply_recovers(
             if personality == "icom":
                 radio._serial_civ_timeout_evidence_crossed_threshold()
             assert radio.last_valid_frame_monotonic == stamp
-            _assert_public_serial_truth(server, responding=index < 2)
+            responding = miss < SerialLinkHealth.TIMEOUT_THRESHOLD
+            _assert_public_serial_truth(
+                server,
+                responding=responding,
+                identity_status="verified" if responding else "no_response",
+            )
         assert serial_clock() - started <= 6.5
         assert link.io_available
         assert not link._link_health.io_failed
@@ -1341,15 +1375,19 @@ async def test_solicited_silence_projects_loss_and_first_reply_recovers(
         )
         assert writer.writes[before:] == [key]
         assert cable.transmitting
-        _assert_public_serial_truth(server, responding=False)
+        _assert_public_serial_truth(
+            server, responding=False, identity_status="no_response"
+        )
         await _finish(serial_clock, radio.set_ptt(False))
         assert not cable.transmitting
-        _assert_public_serial_truth(server, responding=False)
+        _assert_public_serial_truth(
+            server, responding=False, identity_status="no_response"
+        )
         cable.respond = True
         assert await _finish(serial_clock, _read_frequency_reply(radio)) == 14_074_000
         assert radio.last_valid_frame_monotonic > stamp
         assert radio.connected and radio.control_connected and radio.radio_ready
-        _assert_public_serial_truth(server, responding=True)
+        _assert_public_serial_truth(server, responding=True, identity_status="verified")
         assert cable.opens == 1 and cable.writer is writer
     finally:
         await _finish(serial_clock, radio.disconnect())
@@ -1373,7 +1411,9 @@ async def test_production_pollers_bound_open_stream_silence(
     try:
         await _finish(clock, radio.connect())
         await _finish(clock, server.start())
-        _assert_public_serial_truth(server, responding=True)
+        _assert_public_serial_truth(server, responding=True, identity_status="verified")
+        info_identity = (await _api_json(server))["connection"]["identity"]
+        assert info_identity["status"] == "verified"
         cable.respond = False
         cable.unanswered_ingress = unanswered_ingress
         started = clock()
@@ -1385,20 +1425,28 @@ async def test_production_pollers_bound_open_stream_silence(
         assert cable.present
         _assert_public_serial_truth(server, responding=False)
         assert not radio.connected and not radio.radio_ready
-        assert (await _api_json(server))["connection"]["controlConnected"] is False
-        assert (await _api_json(server, "/api/v1/state"))["connection"][
-            "rigConnected"
-        ] is False
+        info_connection = (await _api_json(server))["connection"]
+        assert info_connection["controlConnected"] is False
+        assert info_connection["identity"]["status"] in {"checking", "no_response"}
+        state_connection = (await _api_json(server, "/api/v1/state"))["connection"]
+        assert state_connection["rigConnected"] is False
+        assert state_connection["identity"]["status"] in {"checking", "no_response"}
         # Neither continued polling nor a successful local reopen is recovery.
         for _ in range(100):
             await clock.elapse(0.1)
-            _assert_public_serial_truth(server, responding=False)
+            _assert_public_serial_truth(
+                server,
+                responding=False,
+                identity_status="no_response" if personality == "yaesu" else None,
+            )
         cable.respond = True
         for _ in range(150):
             await clock.elapse(0.1)
             if radio.radio_ready:
                 break
-        _assert_public_serial_truth(server, responding=True)
+        _assert_public_serial_truth(server, responding=True, identity_status="verified")
+        info_identity = (await _api_json(server))["connection"]["identity"]
+        assert info_identity["status"] == "verified"
     finally:
         await _finish(clock, server.stop())
         await _finish(clock, radio.disconnect())

@@ -260,6 +260,7 @@ from ..radio_protocol import (
     provider_state_vfo_scheme,
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
+    RadioIdentityStatus,
     StateStoreCapable,
     UsbAudioTreeWarmupCapable,
     radio_audio_ready,
@@ -1696,6 +1697,7 @@ class WebServer:
         # reconnect (which clears the StateStore) does not drop the saved levels.
         self.monitor_mute: MonitorMuteState = MonitorMuteState()
         self._health_signature: tuple[object, ...] | None = None
+        self._identity_link_loss: tuple[RadioIdentity, float | None] | None = None
         # MOR-5664: the newest reopen attempt number already carried by a
         # revision; a new one bumps the revision without touching the age.
         self._health_attempt_seen = 0
@@ -2040,7 +2042,9 @@ class WebServer:
         ``connection``.
 
         The ONE producer of this record: ``GET /api/v1/info`` and the
-        control-WS state payload (MOR-4279) serialize it alike.
+        control-WS state payload (MOR-4279) serialize it alike. A verified
+        identity is published as ``no_response`` during link loss, with
+        its historical answer fields retained (MOR-5916).
 
         Only a real ``RadioIdentity`` is serialised. Anything else the
         attribute may hold (including the ``Mock`` a test double returns
@@ -2052,9 +2056,31 @@ class WebServer:
             else None
         )
         if not isinstance(identity, RadioIdentity):
+            self._identity_link_loss = None
             return None
+        status = identity.status
+        if status is RadioIdentityStatus.VERIFIED:
+            stamp = getattr(self._radio, "last_valid_frame_monotonic", None)
+            lost_identity, lost_stamp = self._identity_link_loss or (None, None)
+            if (
+                not self._radio_ready()
+                or getattr(self._radio, "control_connected", None) is False
+                or getattr(self._radio, "serial_no_reply", False) is True
+            ):
+                if lost_identity is not identity:
+                    self._identity_link_loss = (identity, stamp)
+                status = RadioIdentityStatus.NO_RESPONSE
+            elif lost_identity is identity and (
+                stamp is None or (lost_stamp is not None and stamp <= lost_stamp)
+            ):
+                # Reopening the transport can change readiness without a reply.
+                status = RadioIdentityStatus.NO_RESPONSE
+            else:
+                self._identity_link_loss = None
+        else:
+            self._identity_link_loss = None
         return {
-            "status": identity.status.value,
+            "status": status.value,
             "expectedModel": identity.expected_model,
             "answeredModel": identity.answered_model,
             "answeredId": identity.answered_id,
