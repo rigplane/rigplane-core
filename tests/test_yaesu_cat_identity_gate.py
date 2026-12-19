@@ -123,7 +123,11 @@ class FakeCatTransport:
     @property
     def connected(self) -> bool:
         """The real transport's rule: an open stream whose link still responds."""
-        return self.io_available and self._link_health.responding
+        return self.io_available and self.responding
+
+    @property
+    def responding(self) -> bool:
+        return self._link_health.responding
 
     @property
     def no_reply(self) -> bool:
@@ -320,7 +324,12 @@ def test_fake_cat_transport_exposes_the_real_transport_data_surface() -> None:
     """
     expected = _public_data_attributes(YaesuCatTransport(device="/dev/unused"))
     # The derivation must find the real surface; an empty set would pass for free.
-    assert {"connected", "last_reply_monotonic", "serial_open_os_error"} <= expected
+    assert {
+        "connected",
+        "last_reply_monotonic",
+        "responding",
+        "serial_open_os_error",
+    } <= expected
     fake = FakeCatTransport()
     missing = sorted(name for name in expected if not hasattr(fake, name))
     assert missing == [], f"FakeCatTransport lacks real-transport attributes: {missing}"
@@ -358,11 +367,14 @@ async def test_fake_cat_transport_reply_evidence_follows_the_real_transport() ->
 
 async def test_fake_cat_transport_silence_counts_to_no_reply() -> None:
     silent = FakeCatTransport()
+    assert silent.responding is True
+    assert silent.connected is False
     await silent.connect()
     for _ in range(SerialLinkHealth.TIMEOUT_THRESHOLD - 1):
         with pytest.raises(CatTimeoutError):
             await silent.query("FA;")
         assert silent.no_reply is False
+        assert silent.responding is True
         assert silent.connected is True
     assert silent.last_reply_monotonic is None
 
@@ -370,6 +382,7 @@ async def test_fake_cat_transport_silence_counts_to_no_reply() -> None:
         await silent.query("FA;")
     # The real transport's contract: the stream stays open, the link is silent.
     assert silent.no_reply is True
+    assert silent.responding is False
     assert silent.io_available is True
     assert silent.connected is False
 
@@ -381,9 +394,11 @@ async def test_fake_cat_transport_silence_counts_to_no_reply() -> None:
     assert isinstance(reply, CatQueryResponse)
     assert silent.last_reply_monotonic is not None
     assert silent.no_reply is True
+    assert silent.responding is False
     assert silent.connected is False
     reply.record_response()
     assert silent.no_reply is False
+    assert silent.responding is True
     assert silent.connected is True
 
     # A poll that contains its own timeouts does not report link silence
@@ -394,6 +409,16 @@ async def test_fake_cat_transport_silence_counts_to_no_reply() -> None:
                 await silent.query("RM1;")
     assert silent.no_reply is False
     assert silent.connected is True
+
+
+def test_radio_over_the_fake_reports_serial_io_failure() -> None:
+    radio, transport = make_radio()
+    assert radio.serial_link_responding is True
+
+    transport._link_health.record_failure()
+
+    assert transport.no_reply is False
+    assert radio.serial_link_responding is False
 
 
 async def test_radio_over_the_fake_is_a_reply_observable_on_every_python() -> None:
