@@ -135,6 +135,7 @@ const fetchMock = vi.mocked(globalThis.fetch);
 import SpectrumToolbar from '../SpectrumToolbar.svelte';
 import HostedToolbarWithScopeSurface from './support/HostedToolbarWithScopeSurface.svelte';
 import { topologyFixtures, withScopeControls } from '../../../semantic/fixtures/topologies';
+import * as stackedTraceStore from '$lib/stores/stacked-trace.svelte';
 import { getLocale, setLocale } from '$lib/i18n';
 import ruRU from '$lib/i18n/locales/ru-RU.json' with { type: 'json' };
 
@@ -1213,22 +1214,16 @@ describe('hosted one row + More screen group (MOR-2545 PR2)', () => {
   it('builds the screen group and the row tail from the SAME handlers and state as the unhosted row', () => {
     expect(TOOLBAR_SOURCE).toMatch(/\{#snippet screenGroup\(closeMore\?: \(\) => void\)\}/);
     expect(TOOLBAR_SOURCE).toMatch(/\{#snippet rowTail\(\)\}/);
-    // [binding, expected template occurrences]: AVG/PEAK have ONE capsule
-    // definition (the shared `avgPeakKeys` snippet) rendered at TWO sites
-    // (the row's quick keys + the More screen group) plus the UNHOSTED
-    // group-D copy — the shared snippet is what makes the row's quick keys
-    // and More's AVG/PEAK the same control, not a fork; the BRT steppers
-    // also serve the mobile display-gear popover (issue #812) and the
-    // unhosted row; STEP has three sites (unhosted, row tail, More copy).
+    // BRT and STEP share their handlers with the other toolbar presentations.
     for (const [expr, count] of [
-      ['onclick={() => (enableAvg = !enableAvg)}', 2],
-      ['onclick={() => (enablePeakHold = !enablePeakHold)}', 2],
-      ['onclick={() => (enableSmooth = !enableSmooth)}', 2],
-      ['{@render avgPeakKeys()}', 2],
-      ['onclick={() => onScopeDemandChange(!scopeDemandOn)}', 2],
+      ['() => (enableAvg = !enableAvg)', 2],
+      ['() => (enablePeakHold = !enablePeakHold)', 2],
+      ['() => (enableSmooth = !enableSmooth)', 3],
+      ['{@render avgPeakKeys()}', 1],
+      ['() => onScopeDemandChange(!scopeDemandOn)', 2],
       ['onclick={() => (brtLevel = clampBrt(brtLevel, -5))}', 3],
       ['onclick={() => (brtLevel = clampBrt(brtLevel, 5))}', 3],
-      ['onclick={toggleAutoStep}', 2],
+      ['onclick={toggleAutoStep}', 1],
       ['onclick={cycleStep}', 6],
       ['onclick={cycleStepDown}', 3],
       ['onchange={() => toggleLayer(layer.layer)}', 1],
@@ -1583,6 +1578,7 @@ describe('hosted toolbar: AUTO REF steps the local waterfall offset (MOR-4605)',
     // AUTO on (the key lives in the More screen group).
     target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')?.click();
     flushSync();
+    target.querySelector<HTMLElement>('[data-testid="scope-more-section-waterfall"] summary')!.click();
     target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!.click();
     flushSync();
     expect(last().autoFloor).toBe(true);
@@ -1599,5 +1595,138 @@ describe('hosted toolbar: AUTO REF steps the local waterfall offset (MOR-4605)',
     expect(last().autoFloorRef).toBe(5);
     expect(onRefChange).not.toHaveBeenCalled();
     expect(sendCommandAlarm).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('hosted scope More sections', () => {
+  const storageKey = 'rigplane-scope-more-sections';
+
+  function openMenu() {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(HostedToolbarWithScopeSurface, {
+      target,
+      props: { view: withScopeControls(topologyFixtures['1/single']), onRefChange: vi.fn(), onState: vi.fn() },
+    });
+    components.push(component);
+    flushSync();
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')!.click();
+    flushSync();
+    const panel = target.querySelector<HTMLElement>('[data-testid="scope-more-panel"]')!;
+    const sections = [...panel.querySelectorAll<HTMLDetailsElement>('details')];
+    const section = (id: string) => panel.querySelector<HTMLDetailsElement>(`[data-testid="scope-more-section-${id}"]`)!;
+    const toggle = (id: string) => { section(id).querySelector('summary')!.click(); flushSync(); };
+    return { panel, sections, section, toggle, component, target };
+  }
+
+  function serveBandPlan(layers: { name: string; layer: string }[]) {
+    fetchMock.mockImplementation(async (url) => ({
+      ok: true,
+      json: async () => String(url).includes('/layers')
+        ? { layers }
+        : { region: 'US', availableRegions: ['US', 'IARU-R1', 'IARU-R3'] },
+    }) as Response);
+  }
+
+  it.each([
+    ['en-US', ['Radio scope', 'Spectrum trace', 'Waterfall', 'Tuning', 'Band plan overlay', 'Scope data']],
+    ['ru-RU', ['Скоп радио', 'Спектр', 'Водопад', 'Перестройка частоты', 'План диапазонов', 'Данные скопа']],
+  ] as const)('orders and localizes all section headings in %s', (locale, headings) => {
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      const { sections } = openMenu();
+      expect(sections.map((section) => section.querySelector('summary strong')!.textContent)).toEqual(headings);
+      expect(sections.map((section) => section.open)).toEqual([true, false, false, false, false, false]);
+      expect(localStorage.getItem(storageKey)).toBeNull();
+    } finally {
+      setLocale(previous);
+    }
+  });
+
+  it('remembers both an opened and a closed section across fresh mounts', () => {
+    const first = openMenu();
+    first.toggle('radio');
+    first.toggle('waterfall');
+    expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual({ radio: false, waterfall: true });
+    components.splice(components.indexOf(first.component), 1);
+    unmount(first.component);
+    first.target.remove();
+
+    const fresh = openMenu();
+    expect(fresh.sections.map((section) => section.open)).toEqual([false, false, true, false, false, false]);
+  });
+
+  it('shows the no-band-plan note with just the live EiBi layer', async () => {
+    const layer = { name: 'EiBi (live)', layer: 'broadcast-eibi' };
+    serveBandPlan([layer]);
+    const menu = openMenu();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/layers'), expect.anything()));
+    menu.toggle('bands');
+    expect(menu.section('bands').textContent).toContain('No band plan loaded');
+    expect(menu.section('bands').querySelector('[data-testid="scope-more-layers"]')).toBeNull();
+  });
+
+  it('keeps 3D disabled with a visible WebGL2 reason', () => {
+    const unavailable = vi.spyOn(stackedTraceStore, 'isStackedTraceUnavailable').mockReturnValue(true);
+    try {
+      const menu = openMenu();
+      menu.toggle('trace');
+      const section = menu.section('trace');
+      const key = section.querySelector<HTMLButtonElement>('[data-testid="scope-3d-toggle"]')!;
+      expect(key.disabled).toBe(true);
+      expect(section.textContent).toContain('3D view is not available: this browser provides no WebGL2');
+    } finally {
+      unavailable.mockRestore();
+    }
+  });
+
+  it('renders labels and hints for choices, toggles, steppers, layers and actions', async () => {
+    serveBandPlan([{ layer: 'ham', name: 'ARRL Band Plan' }, { layer: 'broadcast', name: 'Broadcast Bands' }]);
+    const menu = openMenu();
+    await vi.waitFor(() => expect(menu.panel.querySelector('[data-testid="scope-more-layers"]')).not.toBeNull());
+    for (const [id, label, hint] of [
+      ['radio', 'Sweep mode', 'Around the VFO, or between fixed edges'],
+      ['trace', 'Average', 'Smooths the trace over time'],
+      ['waterfall', 'Brightness', 'Shifts the whole waterfall lighter or darker'],
+      ['waterfall', 'Colours', 'Choose the waterfall palette'],
+      ['tuning', 'Tuning step', 'Frequency change per click or key'],
+      ['bands', 'Show', 'Tap to show or hide a layer'],
+      ['bands', 'Shortwave broadcast schedule', 'Station list (EiBi) for the tuned time and band'],
+      ['data', 'Live scope data', 'Switch off to stop the data stream and save bandwidth'],
+    ]) {
+      const copy = [...menu.section(id).querySelectorAll('.more-copy')].find((node) => node.querySelector('strong')?.textContent === label);
+      expect(copy?.querySelector('small')?.textContent, label).toBe(hint);
+    }
+    expect(menu.section('bands').textContent).toContain('Amateur segments');
+    expect(menu.section('waterfall').querySelector('option[value="grayscale"]')?.textContent).toBe('Grey');
+  });
+
+  it('renders menu copy, options, and accessible labels through the pseudo-locale', async () => {
+    serveBandPlan([{ name: 'ARRL Band Plan', layer: 'ham' }, { name: 'Broadcast Bands', layer: 'broadcast' }]);
+    const previous = getLocale();
+    setLocale('qps-ploc');
+    try {
+      const menu = openMenu();
+      await vi.waitFor(() => expect(menu.panel.querySelector('[data-testid="scope-more-layers"]')).not.toBeNull());
+      for (const id of ['trace', 'waterfall', 'tuning', 'bands', 'data']) menu.toggle(id);
+      const walker = document.createTreeWalker(menu.panel, NodeFilter.SHOW_TEXT);
+      const strings: string[] = [];
+      while (walker.nextNode()) {
+        const value = walker.currentNode.textContent?.trim();
+        if (value) strings.push(value);
+      }
+      for (const node of [menu.panel, ...menu.panel.querySelectorAll('[aria-label], [title]')]) {
+        for (const attr of ['aria-label', 'title']) {
+          const value = node.getAttribute(attr);
+          if (value) strings.push(value);
+        }
+      }
+      expect(strings.length).toBeGreaterThan(50);
+      for (const value of strings) expect(value).toMatch(/^⟦.*⟧$/u);
+    } finally {
+      setLocale(previous);
+    }
   });
 });

@@ -740,7 +740,7 @@ describe('SDR hosted semantic scope controls (MOR-2358)', () => {
       const leaf = el(`scope-${name}`); expect(leaf).not.toBeNull();
       expect(leaf!.closest('[data-testid="scope-toolbar-host"]')).not.toBeNull();
     }
-    expect(el('scope-edge') !== null).toBe(mode === 1 || mode === 3);
+    expect((el('scope-edge-1') as HTMLButtonElement).disabled).toBe(mode !== 1 && mode !== 3);
     // A subscription grant keeps SPAN visible in every mode.
     expect(el('scope-span') !== null).toBe(true);
     if (mode === null) expect((el('scope-mode-0') as HTMLButtonElement).disabled).toBe(true);
@@ -758,7 +758,7 @@ describe('SDR hosted semantic scope controls (MOR-2358)', () => {
     else expect(sendCommand).toHaveBeenCalledExactlyOnceWith('set_scope_hold', { on: true });
   });
 
-  it('removes unsupported receiver leaves while keeping the supported surface hosted', () => {
+  it('disables the second receiver from capabilities while keeping the surface hosted', () => {
     useCaps(liveCaps(['scope'])); hosted();
     expect(target.querySelectorAll('[data-testid="scope-controls-surface"]')).toHaveLength(1);
     expect(el('scope-controls-surface')!.closest('[data-testid="scope-toolbar-host"]')).not.toBeNull();
@@ -767,7 +767,8 @@ describe('SDR hosted semantic scope controls (MOR-2358)', () => {
     // (a More-hosted leaf that IS supported proves the panel rendered).
     openMore();
     expect(el('scope-rbw')).not.toBeNull();
-    expect(el('scope-dual')).toBeNull();
+    expect((el('scope-dual') as HTMLButtonElement).disabled).toBe(true);
+    expect(el('scope-dual-row')!.textContent).toContain('This radio has one receiver');
   });
 
   it('honors regions plan subtraction without a bare fallback', () => {

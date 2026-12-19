@@ -15,8 +15,7 @@
   `rowTail` — the desktop-v2 Standard face and sdr-test. Every other
   native mount (the LCD skins, mobile, bare zone mounts) renders PR1's
   flat-key grammar — same keys, reserved widths and ⋯ More glyph as before
-  the restyle (the only markup difference: a display:contents segment
-  wrapper in the More panel, which lays out identically). HOSTED: the
+  the restyle (the only markup difference: a shared grouped More panel). HOSTED: the
   NATIVE presentation is ONE always-visible row of Standard-face raised
   keys — [CTR|FIX] (S-C/S-F stay in More; neither segment lights there and
   the full mode choice shows the mode), [SPAN ‹value›], [REF ‹value›],
@@ -26,20 +25,15 @@
   the [MORE ▾] key. Every control in the row AND in the More panel is the
   ONE family (control-button.css); lit = the cyan edge-left bar, never
   colour-only.
-  More carries the rest: the full mode choice CTR/FIX/S-C/S-F, the FIX edge
-  1–4 (only when applicable), centre type Filter/Carrier/Abs, RBW W/M/N and
-  VBW narrow, SPEED ‹ ›, DUAL, during TX. Unread stepper values are EMPTY
-  with reserved width — never `—`/`?` placeholders. When an external finite
-  appearance is selected (`finiteAppearance`), the surface delegates to the
-  renderer hosts (the stacked layout below) — the row/More split is the
-  NATIVE appearance; a kit's renderer owns its own layout.
+  More groups the radio-held and toolbar-provided settings into sections.
+  An external finite appearance still delegates to the renderer hosts.
 
   BINDING CARRY-FORWARDS (11A/11A′/11A″ verify reports):
   (1) Renders radio controls from `view.scopeControls` and the subscription
       span from `spanHz`, without reading raw state.
   (2) "receiver/source" is ONE field (`scopeControls.receiver`) — the
       MAIN/SUB keys below, never a second invented source control.
-  (3) EDGE uses `isEdgeApplicable` (FIX/S-F). SPAN displays the subscription
+  (3) EDGE actions use `isEdgeApplicable` (FIX/S-F). SPAN displays the subscription
       grant in every mode. Without a grant, legacy mode applicability retains
       the unlit slot for CTR/S-C or unread mode. An unread mode keeps its
       actions inert.
@@ -48,8 +42,7 @@
       `fixedEdge` stays excluded (no fact-layer home, MOR-1354).
 
   Two-level availability (MOR-977/1256): `structural: false` renders
-  NOTHING; a present-but-unusable control stays visible and disabled rather
-  than guessing a value. An unread toggle omits `aria-pressed`; unselected
+  nothing on the toolbar. More explains unavailable settings. An unread toggle omits `aria-pressed`; unselected
   radio choices expose `aria-checked="false"`.
 -->
 <script module lang="ts">
@@ -77,10 +70,11 @@
   ] as const;
   export type ScopeChoiceField = 'mode' | (typeof CHOICES)[number][0];
 
-  /** The More panel's choice leaves — `receiver` lives in the row. */
-  const MORE_CHOICES = CHOICES.filter(([field]) => field !== 'receiver');
-  /** The More panel's toggle leaves — `hold` lives in the row. */
-  const MORE_TOGGLES = TOGGLES.filter(([field]) => field !== 'hold');
+  const MORE_TOGGLES = ['vbwNarrow', 'duringTx', 'dual'] as const;
+  const MORE_CHOICES = [
+    ['mode', MODE_BUTTONS],
+    ...CHOICES.filter(([field]) => field !== 'receiver').map(([field, , , options]) => [field, options] as const),
+  ] as const;
   /** The row's two-key mode choice (CTR/FIX); S-C/S-F live in More only. */
   const QUICK_MODE = MODE_BUTTONS.slice(0, 2);
 
@@ -101,11 +95,12 @@
   import { onDestroy } from 'svelte';
   import type { Snippet } from 'svelte';
   import { t } from '$lib/i18n';
+  import { blockedReasonLabel } from '$lib/i18n/blocked-reasons';
   import { HardwareButton } from '$lib/Button';
   import BottomSheet from '../components-v2/controls/BottomSheet.svelte';
   import { disabledFieldReasonText } from './disabled-reason';
   import ScopeFlatKey from '../components/spectrum/ScopeFlatKey.svelte';
-  import ScopeMorePanel from '../components/spectrum/ScopeMorePanel.svelte';
+  import ScopeMorePanel, { moreCopy, moreSection, moreText } from '../components/spectrum/ScopeMorePanel.svelte';
   import {
     bindActionInstrument, bindChoiceInstrument, bindToggleInstrument,
   } from '../primitives/control-instruments/control-instrument-behavior';
@@ -174,7 +169,7 @@
     sc?.mode.reading.status === 'known' ? sc.mode.reading.value : undefined,
   );
   // A grant keeps SPAN visible in every mode; without one, retain the
-  // legacy slot rules. EDGE remains hidden until the mode is read.
+  // legacy toolbar slot rules.
   let spanApplicable = $derived(spanHz !== null || modeKnown === undefined || isSpanApplicable(modeKnown));
   let edgeApplicable = $derived(isEdgeApplicable(modeKnown));
   let spanField = $derived(sc?.span ? { ...sc.span,
@@ -188,14 +183,16 @@
   // ordinary mode choice — no new command path.
   let spanFixedBlocked = $derived(modeKnown !== undefined && !isSpanApplicable(modeKnown));
 
-  /** The [MORE ▾] More panel — UI-local open flag (never radio state).
-   *  MOR-2545 PR3: the label comes from the i18n system
-   *  (`core.spectrum.more`), uppercased + ▾ by the capsule family. */
   let moreOpen = $state(false);
   let moreKeyEl = $state<HTMLElement | null>(null);
-  let moreLabel = $derived(`${t('core.spectrum.more')} ▾`);
-  /** MOR-2987: the sheet title reuses the SCOPE chip label (faceplate-invariant). */
+  let moreLabel = $derived(moreText(hosted ? 'button' : 'glyph.more'));
   let sheetTitle = $derived(t('core.mobile.chip.scope'));
+
+  function moreReason(field: ScopeControlsField<unknown> | undefined): string | undefined {
+    if (!field?.availability.message) return disabledFieldReasonText(field);
+    return blockedReasonLabel(field.availability.message)
+      ?? disabledFieldReasonText({ ...field, availability: { ...field.availability, message: undefined } });
+  }
 
   function toggleInstrument(field: ScopeToggleField) {
     return bindToggleInstrument(() => ({
@@ -319,6 +316,61 @@
     for (const seat of [...toggleSeats.values(), ...choiceSeats.values(), ...actionSeats.values()]) seat.destroy();
   });
 </script>
+
+{#snippet moreChoice(field: ScopeChoiceField, values: readonly number[], testid: string, overflow?: string)}
+  {@const choice = choiceInstrument(field, values)}
+  {@const current = valueOf(sc?.[field])}
+  {@const blocked = field === 'edge' && !edgeApplicable}
+  {@const reason = blocked
+    ? modeKnown === undefined ? moreReason(sc?.mode) : moreText('reason.fixedEdges')
+    : moreReason(sc?.[field])}
+  <div class="scope-more-row" class:scope-sheet-row={moreAsSheet} role="radiogroup" aria-label={moreText(field)} data-testid={testid} data-overflow={overflow}>
+    {@render moreCopy(field, reason)}
+    <div class="scope-sheet-options">
+      {#each values as value (value)}
+        {@const label = field === 'edge' ? moreText('value', { value }) : moreText(`${field}.option.${value}`)}
+        {#if moreAsSheet}
+          <HardwareButton active={current === value} title={reason} disabled={blocked || !choice.available}
+            indicator="edge-left" color="cyan" role="radio"
+            ariaChecked={current === undefined ? undefined : current === value}
+            data={{ testid: `${testid}-${value}` }}
+            onclick={() => { if (!blocked) choice.invoke(value); }}>{label}</HardwareButton>
+        {:else}
+          <ScopeFlatKey kind="choice" {label} testid={`${testid}-${value}`}
+            lit={current === undefined ? null : current === value} title={reason}
+            disabled={blocked || !choice.available} onclick={() => { if (!blocked) choice.invoke(value); }} />
+        {/if}
+      {/each}
+    </div>
+  </div>
+{/snippet}
+
+{#snippet moreStepper(field: string, testid: string, text: string,
+  down: ReturnType<typeof spanInstrument>, up: ReturnType<typeof spanInstrument>, reason?: string, overflow?: string)}
+  <div class="scope-more-row" class:scope-sheet-row={moreAsSheet} data-testid={testid} data-overflow={overflow} title={reason}>
+    {@render moreCopy(field, reason)}
+    <div class="scope-sheet-options">
+      {#each [down, up] as action, index (index)}
+        {@const label = moreText(index === 0 ? 'decrease' : 'increase', { control: moreText(field) })}
+        {@const glyph = moreText(index === 0 ? 'glyph.previous' : 'glyph.next')}
+        {#if index === 1}
+          <output class="scope-step-value" data-testid={`${testid}-value`}>{field === 'speed' || !text ? text : moreText('value', { value: text })}</output>
+        {/if}
+        {#if moreAsSheet}
+          <HardwareButton title={reason} disabled={!action.available} indicator="edge-left" color="cyan"
+            ariaLabel={label} onclick={() => action.invoke()}>{glyph}</HardwareButton>
+        {:else}
+          <button type="button" class="scope-step-key" aria-label={label} title={reason}
+            disabled={!action.available} onclick={() => action.invoke()}>{glyph}</button>
+        {/if}
+      {/each}
+      {#if field === 'span' && spanFixedBlocked}
+        <button type="button" class="scope-flat-key" data-testid="scope-overflow-span-ctr"
+          aria-label={t('core.overlay.scopeSwitchToCtr')} onclick={() => onChoiceChange?.('mode', 0)}>{moreText('mode.option.0')}</button>
+      {/if}
+    </div>
+  </div>
+{/snippet}
 
 {#if sc}
   <section class="scope-controls-surface" data-testid="scope-controls-surface" aria-label="Scope controls">
@@ -467,241 +519,76 @@
         {@render rowTail?.()}
 
         <span class="scope-more-anchor">
-          <ScopeFlatKey kind="action" label={hosted ? moreLabel : '⋯'} ariaLabel="More scope controls"
+          <ScopeFlatKey kind="action" label={moreLabel} ariaLabel={moreText('title')}
             title={hosted ? moreLabel : undefined} ariaExpanded={moreOpen} lit={moreOpen ? true : null}
             testid="scope-more" width={hosted ? undefined : '30px'}
             bind:element={moreKeyEl} onclick={() => { moreOpen = !moreOpen; }} />
+          {#snippet menu()}
+            {@render moreSection('radio', radioHeld)}
+            {#if moreScreen}
+              <div data-testid="scope-more-screen">{@render moreScreen(() => { moreOpen = false; })}</div>
+            {/if}
+          {/snippet}
           {#if moreOpen && moreAsSheet}
-            <!-- MOR-2987 phone sheet: the same radio-held settings as the
-                 popover below, one labelled row per setting, All-modes
-                 HardwareButton grammar. No overflow copies: the phone row
-                 keeps every control visible. Same instruments (same intents)
-                 as the popover — presentation only. -->
             <BottomSheet bind:open={moreOpen} title={sheetTitle} onclose={() => moreKeyEl?.focus()}>
-              <div class="scope-sheet" data-testid="scope-more-sheet">
-                {#if sc.mode.availability.structural}
-                  {@const sheetMode = choiceInstrument('mode', MODE_BUTTONS.map(([v]) => v))}
-                  <div class="scope-sheet-row" role="radiogroup" aria-label="Scope mode" data-testid="scope-mode">
-                    <span class="scope-sheet-label">MODE</span>
-                    <div class="scope-sheet-options">
-                      {#each MODE_BUTTONS as [v, label] (v)}
-                        <HardwareButton
-                          active={modeKnown !== undefined && modeKnown === v}
-                          title={disabledFieldReasonText(sc.mode)} disabled={!sheetMode.available}
-                          indicator="edge-left" color="cyan"
-                          role="radio" ariaChecked={modeKnown === undefined ? undefined : modeKnown === v}
-                          data={{ testid: `scope-mode-${v}` }}
-                          onclick={() => sheetMode.invoke(v)}
-                        >{label}</HardwareButton>
-                      {/each}
-                    </div>
-                  </div>
-                {/if}
-
-                {#each MORE_CHOICES as [field, ariaLabel, shortName, options] (field)}
-                  {#if (field !== 'edge' || edgeApplicable) && sc[field].availability.structural}
-                    {@const sheetChoice = choiceInstrument(field, options.map(([v]) => v))}
-                    {@const sheetCurrent = valueOf(sc[field])}
-                    <div class="scope-sheet-row" role="radiogroup" aria-label={ariaLabel} data-testid={`scope-${field}`}>
-                      <span class="scope-sheet-label">{shortName}</span>
-                      <div class="scope-sheet-options">
-                        {#each options as [v, optLabel] (v)}
-                          <HardwareButton
-                            active={sheetCurrent !== undefined && sheetCurrent === v}
-                            title={disabledFieldReasonText(sc[field])} disabled={!sheetChoice.available}
-                            indicator="edge-left" color="cyan"
-                            role="radio" ariaChecked={sheetCurrent === undefined ? undefined : sheetCurrent === v}
-                            data={{ testid: `scope-${field}-${v}` }}
-                            onclick={() => sheetChoice.invoke(v)}
-                          >{optLabel}</HardwareButton>
-                        {/each}
-                      </div>
-                    </div>
-                  {/if}
-                {/each}
-
-                {#if sc.speed.availability.structural}
-                  {@const sheetSpeedDown = speedInstrument(-1)}
-                  {@const sheetSpeedUp = speedInstrument(1)}
-                  <div class="scope-sheet-row" data-testid="scope-speed">
-                    <span class="scope-sheet-label">SPEED</span>
-                    <div class="scope-sheet-options">
-                      <HardwareButton
-                        title={disabledFieldReasonText(sc.speed)} disabled={!sheetSpeedDown.available}
-                        indicator="edge-left" color="cyan"
-                        ariaLabel="Decrease scope speed"
-                        onclick={() => sheetSpeedDown.invoke()}
-                      >&#8249;</HardwareButton>
-                      <output class="scope-sheet-value" data-testid="scope-speed-value">{readingText(sc.speed, (speed) => SPEED_LABELS[speed] ?? '')}</output>
-                      <HardwareButton
-                        title={disabledFieldReasonText(sc.speed)} disabled={!sheetSpeedUp.available}
-                        indicator="edge-left" color="cyan"
-                        ariaLabel="Increase scope speed"
-                        onclick={() => sheetSpeedUp.invoke()}
-                      >&#8250;</HardwareButton>
-                    </div>
-                  </div>
-                {/if}
-
-                {#each MORE_TOGGLES as [field, label] (field)}
-                  {#if sc[field].availability.structural}
-                    {@const sheetToggle = toggleInstrument(field)}
-                    <!-- MOR-2987 round 2 (owner delegation 2026-09-03, option
-                         A): a toggle row is the same shape as MODE/CENTRE/RBW
-                         — the row label plus an Off/On pair, the confirmed
-                         option lit. Each key calls the toggle's own bare-flip
-                         `invoke()` only when it does NOT already match the
-                         confirmed value, so the already-selected option is a
-                         no-op like a physical two-position selector; no new
-                         command or state. -->
-                    <div class="scope-sheet-row" data-testid={`scope-${field}-row`}>
-                      <span class="scope-sheet-label">{label}</span>
-                      <div class="scope-sheet-options" role="radiogroup" aria-label={label}>
-                        <HardwareButton
-                          active={sheetToggle.confirmed === false}
-                          title={disabledFieldReasonText(sc[field])} disabled={!sheetToggle.available}
-                          indicator="edge-left" color="cyan" role="radio"
-                          ariaChecked={sheetToggle.confirmed === undefined ? undefined : sheetToggle.confirmed === false}
-                          data={{ testid: `scope-${field}-off` }}
-                          onclick={() => { if (sheetToggle.confirmed !== false) sheetToggle.invoke(); }}
-                        >{t('core.spectrum.toggleOff')}</HardwareButton>
-                        <HardwareButton
-                          active={sheetToggle.confirmed === true}
-                          title={disabledFieldReasonText(sc[field])} disabled={!sheetToggle.available}
-                          indicator="edge-left" color="cyan" role="radio"
-                          ariaChecked={sheetToggle.confirmed === undefined ? undefined : sheetToggle.confirmed === true}
-                          data={{ testid: `scope-${field}-on` }}
-                          onclick={() => { if (sheetToggle.confirmed !== true) sheetToggle.invoke(); }}
-                        >{t('core.spectrum.toggleOn')}</HardwareButton>
-                      </div>
-                    </div>
-                  {/if}
-                {/each}
-
-                {#if moreScreen}
-                  <div class="scope-more-screen" data-testid="scope-more-screen">
-                    {@render moreScreen(() => { moreOpen = false; })}
-                  </div>
-                {/if}
-              </div>
+              <div class="scope-sheet" data-testid="scope-more-sheet">{@render menu()}</div>
             </BottomSheet>
-          {/if}
-          {#if moreOpen && !moreAsSheet}
+          {:else if moreOpen}
             <ScopeMorePanel onClose={() => { moreOpen = false; }} anchor={moreKeyEl}>
-              {#snippet radioHeld()}
-                <!-- Narrow-width overflow copies, shown by the container queries below. -->
-                <div class="scope-more-overflow" data-testid="scope-more-overflow">
-                  {#if sc.receiver.availability.structural}
-                    {@const overflowReceiver = choiceInstrument('receiver', [0, 1])}{@const overflowReceiverValue = valueOf(sc.receiver)}
-                    <div class="scope-more-row" role="radiogroup" aria-label="Scope receiver" data-overflow="receiver" data-testid="scope-overflow-receiver">
-                      <span class="scope-name">MAIN/SUB</span>
-                      <span class={hosted ? 'scope-capsule' : 'scope-segment-group'}>
-                        {#each [[0, 'MAIN'], [1, 'SUB']] as const as [v, label] (v)}
-                          <ScopeFlatKey kind="choice" {label} testid={`scope-overflow-receiver-${v}`} width="48px"
-                            lit={overflowReceiverValue === undefined ? null : overflowReceiverValue === v}
-                            title={disabledFieldReasonText(sc.receiver)} disabled={!overflowReceiver.available} onclick={() => overflowReceiver.invoke(v)} />
-                        {/each}
-                      </span>
-                    </div>
-                  {/if}
-                  {#if sc.hold.availability.structural}
-                    {@const overflowHold = toggleInstrument('hold')}
-                    <div class="scope-more-row" data-overflow="hold" data-testid="scope-overflow-hold">
-                      <ScopeFlatKey label="HOLD" testid="scope-overflow-hold-key" width="52px"
-                        lit={overflowHold.confirmed ?? null} title={disabledFieldReasonText(sc.hold)} disabled={!overflowHold.available} onclick={() => overflowHold.invoke()} />
-                    </div>
-                  {/if}
-                  {#if sc.refDb.availability.structural}
-                    {@const overflowRefDown = refInstrument(-5)}{@const overflowRefUp = refInstrument(5)}
-                    <div class="scope-more-row scope-stepper" class:scope-capsule={hosted} data-overflow="ref" data-testid="scope-overflow-ref">
-                      <span class="scope-name">REF</span>
-                      <button type="button" class="scope-step-key" aria-label="Decrease scope reference" title={refOffset ? undefined : disabledFieldReasonText(sc.refDb)} disabled={!overflowRefDown.available} onclick={() => overflowRefDown.invoke()}>&#8249;</button>
-                      <output class="scope-step-value" data-testid="scope-overflow-ref-value">{refText}</output>
-                      <button type="button" class="scope-step-key" aria-label="Increase scope reference" title={refOffset ? undefined : disabledFieldReasonText(sc.refDb)} disabled={!overflowRefUp.available} onclick={() => overflowRefUp.invoke()}>&#8250;</button>
-                    </div>
-                  {/if}
-                  {#if spanApplicable && sc.span.availability.structural}
-                    {@const overflowSpanDown = spanInstrument(-1)}{@const overflowSpanUp = spanInstrument(1)}
-                    <div class="scope-more-row scope-stepper" class:scope-capsule={hosted} data-overflow="span" data-testid="scope-overflow-span"
-                      title={spanFixedBlocked ? t('core.scope.spanWorksInCtr') : undefined}>
-                      <span class="scope-name">SPAN</span>
-                      <button type="button" class="scope-step-key" aria-label="Decrease scope span" title={spanFixedBlocked ? t('core.scope.spanWorksInCtr') : disabledFieldReasonText(sc.span)} disabled={!overflowSpanDown.available} onclick={() => overflowSpanDown.invoke()}>&#8249;</button>
-                      <output class="scope-step-value" data-testid="scope-overflow-span-value">{spanText}</output>
-                      <button type="button" class="scope-step-key" aria-label="Increase scope span" title={spanFixedBlocked ? t('core.scope.spanWorksInCtr') : disabledFieldReasonText(sc.span)} disabled={!overflowSpanUp.available} onclick={() => overflowSpanUp.invoke()}>&#8250;</button>
-                      {#if spanFixedBlocked}
-                        <button type="button" class="scope-step-key" data-testid="scope-overflow-span-ctr"
-                          title={t('core.scope.spanWorksInCtr')}
-                          aria-label={t('core.overlay.scopeSwitchToCtr')}
-                          onclick={() => onChoiceChange?.('mode', 0)}>CTR</button>
-                      {/if}
-                    </div>
-                  {/if}
-                </div>
-
-                {#if sc.mode.availability.structural}
-                  {@const modeChoice = choiceInstrument('mode', MODE_BUTTONS.map(([v]) => v))}
-                  <div class="scope-more-row" role="radiogroup" aria-label="Scope mode" data-testid="scope-mode">
-                    <span class="scope-name">MODE</span>
-                    <span class={hosted ? 'scope-capsule' : 'scope-segment-group'}>
-                      {#each MODE_BUTTONS as [v, label] (v)}
-                        <ScopeFlatKey kind="choice" {label} testid="scope-mode-{v}" width={hosted ? undefined : '44px'}
-                          lit={modeKnown === undefined ? null : modeKnown === v}
-                          title={disabledFieldReasonText(sc.mode)} disabled={!modeChoice.available} onclick={() => modeChoice.invoke(v)} />
-                      {/each}
-                    </span>
-                  </div>
-                {/if}
-
-                {#each MORE_CHOICES as [field, ariaLabel, shortName, options] (field)}
-                  {#if (field !== 'edge' || edgeApplicable) && sc[field].availability.structural}
-                    {@const choice = choiceInstrument(field, options.map(([v]) => v))}
-                    {@const current = valueOf(sc[field])}
-                    <div class="scope-more-row" role="radiogroup" aria-label={ariaLabel} data-testid={`scope-${field}`}>
-                      <span class="scope-name">{shortName}</span>
-                      <span class={hosted ? 'scope-capsule' : 'scope-segment-group'}>
-                        {#each options as [v, optLabel] (v)}
-                          <ScopeFlatKey kind="choice" label={optLabel} testid={`scope-${field}-${v}`} width="52px"
-                            lit={current === undefined ? null : current === v}
-                            title={disabledFieldReasonText(sc[field])} disabled={!choice.available} onclick={() => choice.invoke(v)} />
-                        {/each}
-                      </span>
-                    </div>
-                  {/if}
-                {/each}
-
-                {#if sc.speed.availability.structural}
-                  {@const speedDown = speedInstrument(-1)}
-                  {@const speedUp = speedInstrument(1)}
-                  <div class="scope-more-row scope-stepper" class:scope-capsule={hosted} data-testid="scope-speed">
-                    <span class="scope-name">SPEED</span>
-                    <button type="button" class="scope-step-key" aria-label="Decrease scope speed"
-                      title={disabledFieldReasonText(sc.speed)} disabled={!speedDown.available} onclick={() => speedDown.invoke()}>&#8249;</button>
-                    <output class="scope-step-value" data-testid="scope-speed-value">{readingText(sc.speed, (speed) => SPEED_LABELS[speed] ?? '')}</output>
-                    <button type="button" class="scope-step-key" aria-label="Increase scope speed"
-                      title={disabledFieldReasonText(sc.speed)} disabled={!speedUp.available} onclick={() => speedUp.invoke()}>&#8250;</button>
-                  </div>
-                {/if}
-
-                {#each MORE_TOGGLES as [field, label, width] (field)}
-                  {#if sc[field].availability.structural}
-                    {@const toggle = toggleInstrument(field)}
-                    <div class="scope-more-row" data-testid={`scope-${field}-row`}>
-                      <ScopeFlatKey {label} testid={`scope-${field}`} {width}
-                        lit={toggle.confirmed ?? null} title={disabledFieldReasonText(sc[field])} disabled={!toggle.available} onclick={() => toggle.invoke()} />
-                    </div>
-                  {/if}
-                {/each}
-
-                <!-- MOR-2545 PR2: the host's screen-only group below the
-                     radio-held group — placed here, owned by the toolbar. -->
-                {#if moreScreen}
-                  <div class="scope-more-screen" data-testid="scope-more-screen">
-                    {@render moreScreen(() => { moreOpen = false; })}
-                  </div>
-                {/if}
-              {/snippet}
+              {@render menu()}
             </ScopeMorePanel>
           {/if}
+          {#snippet radioHeld()}
+            <div data-testid="scope-more-radio-held">
+              {#if !moreAsSheet}
+                {@const hold = toggleInstrument('hold')}
+                <div class="scope-more-overflow" data-testid="scope-more-overflow">
+                  {@render moreChoice('receiver', [0, 1], 'scope-overflow-receiver', 'receiver')}
+                  <div class="scope-more-row" data-overflow="hold" data-testid="scope-overflow-hold">
+                    {@render moreCopy('hold', moreReason(sc?.hold))}
+                    <ScopeFlatKey label={t(hold.confirmed ? 'core.spectrum.toggleOn' : 'core.spectrum.toggleOff')}
+                      ariaLabel={moreText('hold')} testid="scope-overflow-hold-key" lit={hold.confirmed ?? null}
+                      disabled={!hold.available} onclick={() => hold.invoke()} />
+                  </div>
+                  {@render moreStepper('ref', 'scope-overflow-ref', refText, refInstrument(-5), refInstrument(5),
+                    refOffset ? undefined : sc?.refRange == null ? moreText('reason.refRange') : moreReason(sc.refDb), 'ref')}
+                  {@render moreStepper('span', 'scope-overflow-span', spanText, spanInstrument(-1), spanInstrument(1),
+                    spanFixedBlocked ? moreText('reason.spanModes') : moreReason(modeKnown === undefined ? sc?.mode : spanField), 'span')}
+                </div>
+              {/if}
+              {#each MORE_CHOICES as [field, options] (field)}
+                {@render moreChoice(field, options.map(([value]) => value), `scope-${field}`)}
+              {/each}
+              {@render moreStepper('speed', 'scope-speed', readingText(sc.speed, (speed) =>
+                speed in SPEED_LABELS ? moreText(`speed.option.${speed}`) : ''),
+                speedInstrument(-1), speedInstrument(1), moreReason(sc.speed))}
+              {#each MORE_TOGGLES as field (field)}
+                {@const toggle = toggleInstrument(field)}
+                {@const reason = field === 'dual' && !sc?.dual.availability.structural
+                  ? moreText('reason.singleReceiver') : moreReason(sc?.[field])}
+                <div class="scope-more-row" class:scope-sheet-row={moreAsSheet} data-testid={`scope-${field}-row`}>
+                  {@render moreCopy(field, reason)}
+                  {#if moreAsSheet}
+                    <div class="scope-sheet-options" role="radiogroup" aria-label={moreText(field)}>
+                      {#each [false, true] as next (next)}
+                        {@const side = next ? 'on' : 'off'}
+                        <HardwareButton active={toggle.confirmed === next} title={reason} disabled={!toggle.available}
+                          indicator="edge-left" color="cyan" role="radio"
+                          ariaChecked={toggle.confirmed === undefined ? undefined : toggle.confirmed === next}
+                          data={{ testid: `scope-${field}-${side}` }}
+                          onclick={() => { if (toggle.confirmed !== next) toggle.invoke(); }}
+                        >{t(next ? 'core.spectrum.toggleOn' : 'core.spectrum.toggleOff')}</HardwareButton>
+                      {/each}
+                    </div>
+                  {:else}
+                    <ScopeFlatKey label={t(toggle.confirmed ? 'core.spectrum.toggleOn' : 'core.spectrum.toggleOff')}
+                      ariaLabel={moreText(field)} testid={`scope-${field}`} lit={toggle.confirmed ?? null}
+                      title={reason} disabled={!toggle.available} onclick={() => toggle.invoke()} />
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/snippet}
         </span>
       </div>
     {/if}
@@ -752,11 +639,6 @@
   @container scope-controls (max-width: 299px) { .scope-controls-row > [data-overflow='span'] { display: none; } .scope-more-overflow > [data-overflow='span'] { display: flex; } }
 
   .scope-key-group { display: inline-flex; flex: none; align-items: center; }
-
-  /* Unhosted More-panel segment wrapper: display:contents keeps the keys
-     direct flex items of `.scope-more-row`, as the pre-PR3 markup. Hosted
-     swaps this class for `scope-capsule`. */
-  .scope-segment-group { display: contents; }
 
   /* Finite (external renderer) hosts keep PR1's flat label look; the native
      row's labels are the capsule css (hosted) or the rules below (unhosted). */
@@ -855,72 +737,37 @@
   .scope-more-row {
     display: flex;
     align-items: center;
-    gap: 2px;
-    white-space: nowrap;
-  }
-
-  /* The host's screen-only group: visually a SECOND group below the
-     radio-held one (divider + its own rows), inside the same panel. */
-  .scope-more-screen {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    margin-top: 4px;
-    padding-top: 8px;
-    border-top: 1px solid var(--v2-border, #2a2a3e);
-  }
-
-  /* MOR-2987 phone sheet: one setting per row — the label on the left,
-     every option on the right in ONE nowrap box (no wrapping at 360 px).
-     Labels are smaller uppercase secondary text, never buttons; options
-     are the All-modes HardwareButton grammar with their own 16px/44px
-     floors, so the sheet never depends on the host's button rules. */
-  .scope-sheet { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px 12px; }
-  .scope-sheet-row {
-    display: flex;
-    align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    flex-wrap: nowrap;
-    min-height: 52px;
-    padding: 4px 0;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    padding: 5px 0;
   }
-  .scope-sheet-label {
-    flex: none;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    white-space: nowrap;
-    color: var(--v2-text-secondary, #aaa);
-  }
+
+  .scope-sheet { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px 12px; }
+  .scope-sheet-row { min-height: 52px; }
   .scope-sheet-options {
     display: flex;
-    flex: 1;
     justify-content: flex-end;
     align-items: center;
     gap: 4px;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     min-width: 0;
   }
-  .scope-sheet-options :global(.v2-control-button) {
-    flex: 1 1 0;
+  .scope-sheet-options :global(.scope-flat-key), .scope-more-row :global(.scope-flat-key) {
+    width: auto;
+    height: auto;
+    min-height: 24px;
+    max-width: 100%;
+    padding: 2px 6px;
+    white-space: normal;
+    text-transform: none;
+  }
+  :global(.scope-sheet) .scope-sheet-options :global(.v2-control-button) {
     min-width: 44px;
     min-height: 44px;
     font-size: 16px;
-    white-space: nowrap;
   }
-  .scope-sheet-value {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex: 1 1 0;
-    min-width: 5ch;
-    min-height: 44px;
-    font-size: 16px;
-    font-variant-numeric: tabular-nums;
-    color: var(--v2-text-bright, #fff);
-  }
+  :global(.scope-sheet) .scope-step-value { min-height: 44px; font-size: 16px; }
 
   /* External finite appearance (pre-MOR-2545 stacked groups). */
   .scope-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem; margin: 0; }

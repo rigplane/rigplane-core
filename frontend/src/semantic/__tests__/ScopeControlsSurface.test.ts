@@ -9,9 +9,8 @@
  *   (3) EDGE/SPAN visibility is a RENDERING decision (`isEdgeApplicable`/
  *       `isSpanApplicable`, reused from `spectrum-toolbar-logic.ts`) layered
  *       on facts that are always structurally available; a read FIX/S-F
- *       mode hides SPAN, a read CTR/S-C mode hides EDGE, and an unread
- *       mode hides only EDGE — SPAN keeps its slot unlit (MOR-2565, owner
- *       ruling 2026-09-21) instead of vanishing with the layout.
+ *       mode disables SPAN, a read CTR/S-C mode disables EDGE, and an unread
+ *       mode disables both. SPAN keeps its slot unlit (MOR-2565).
  *   handler guards — pinned independently of `disabled` (MOR-1304 F3
  *       recipe): a direct dispatched click/input on a disabled control must
  *       not reach the callback.
@@ -112,11 +111,11 @@ describe('structural presence: absent group / absent leaves render nothing extra
     r.dispose();
   });
 
-  it('hides a choice leaf whose structural availability is false — in the row AND in More', () => {
+  it('hides an unsupported choice from the toolbar and explains it in More', () => {
     const r = render(withSc({ mode: unread(OFF) }));
     expect(r.el('scope-mode-row')).toBeNull();
     r.openMore();
-    expect(r.el('scope-mode')).toBeNull();
+    expect(r.el('scope-mode-0')!.hasAttribute('disabled')).toBe(true);
     r.dispose();
   });
 
@@ -136,16 +135,17 @@ describe('carry-forward (3): EDGE/SPAN visibility is a rendering decision on top
     r.dispose();
   });
 
-  it('shows SPAN in the row and hides EDGE when mode is known CTR (0)', () => {
+  it('shows SPAN in the row and disables EDGE when mode is known CTR (0)', () => {
     const r = render(withSc({ mode: known(0) }));
     expect(r.el('scope-span')).not.toBeNull();
     r.openMore();
-    expect(r.el('scope-edge')).toBeNull();
+    expect(r.el('scope-edge-1')!.hasAttribute('disabled')).toBe(true);
+    expect(r.el('scope-edge')!.textContent).toContain('Available in Fixed and Scroll F modes');
     r.dispose();
   });
 
   // MOR-2565 (owner ruling 2026-09-21): an unread mode keeps SPAN in its
-  // slot, unlit and inert — only EDGE stays hidden until the mode is read.
+  // slot, unlit and inert. EDGE stays visible and inert in More.
   // The fixture's span is known(3): the unread MODE alone must unlight it.
   it('keeps SPAN in the row unlit and inert while the mode is unread (MOR-2565)', () => {
     const r = render(withSc({ mode: unread() }));
@@ -156,7 +156,7 @@ describe('carry-forward (3): EDGE/SPAN visibility is a rendering decision on top
       expect(key.hasAttribute('disabled'), 'span key is inert').toBe(true);
     }
     r.openMore();
-    expect(r.el('scope-edge')).toBeNull(); // EDGE keeps the old contract
+    expect(r.el('scope-edge-1')!.hasAttribute('disabled')).toBe(true);
     // The More overflow copy keeps its slot too, equally unlit.
     expect(r.el('scope-overflow-span')).not.toBeNull();
     expect(r.el('scope-overflow-span-value')!.textContent).toBe('');
@@ -178,7 +178,7 @@ describe('carry-forward (3): EDGE/SPAN visibility is a rendering decision on top
     const r = render(withSc({ mode: known(0), span: unread(OFF) }));
     expect(r.el('scope-span')).toBeNull();
     r.openMore();
-    expect(r.el('scope-overflow-span')).toBeNull();
+    expect(r.el('scope-overflow-span')!.textContent).toContain('Not supported by this radio');
     r.dispose();
   });
 
@@ -191,12 +191,13 @@ describe('carry-forward (3): EDGE/SPAN visibility is a rendering decision on top
     r.dispose();
   });
 
-  // F2 — mode S-C (2) shows SPAN and hides EDGE
-  it('shows SPAN in the row and hides EDGE when mode is known S-C (2)', () => {
+  // F2 — mode S-C (2) shows SPAN and disables EDGE.
+  it('shows SPAN in the row and disables EDGE when mode is known S-C (2)', () => {
     const r = render(withSc({ mode: known(2) }));
     expect(r.el('scope-span')).not.toBeNull();
     r.openMore();
-    expect(r.el('scope-edge')).toBeNull();
+    expect(r.el('scope-edge-1')!.hasAttribute('disabled')).toBe(true);
+    expect(r.el('scope-edge')!.textContent).toContain('Available in Fixed and Scroll F modes');
     r.dispose();
   });
 
@@ -227,6 +228,7 @@ describe('unread leaves render honestly, never fabricated (MOR-2545 owner rules)
   it('an unread choice leaf shows no aria-checked="true" option and stays disabled', () => {
     const r = render(withSc({ centerType: unread() }));
     r.openMore();
+    expect(r.el('scope-centerType')!.textContent).toContain('Not yet observed');
     expect(r.el('scope-centerType-0')!.getAttribute('aria-checked')).toBe('false');
     expect(r.el('scope-centerType-0')!.hasAttribute('disabled')).toBe(true);
     r.dispose();
@@ -357,7 +359,7 @@ describe('the hosted row look (MOR-2545 PR3 round 4, owner style B — HOSTED mo
   it('[MORE ▾] exists with the i18n label, a title, and opens the More panel', () => {
     const r = render(base(), {}, { rowTail: true });
     const more = r.el('scope-more')!;
-    expect(more.textContent).toBe('More ▾'); // en catalog: core.spectrum.more
+    expect(more.textContent).toBe('More ▾'); // en catalog: core.scope.more.button
     expect(more.getAttribute('title')).toBe('More ▾');
     expect(more.getAttribute('aria-label')).toBe('More scope controls');
     expect(r.el('scope-more-panel')).toBeNull();
@@ -623,6 +625,19 @@ describe('the More panel ([MORE ▾])', () => {
     }
   });
 
+  it('keeps the panel open when scrolling its own contents', () => {
+    const r = render(base());
+    r.openMore();
+    const panel = r.el('scope-more-panel')!;
+    panel.dispatchEvent(new Event('scroll'));
+    flushSync();
+    expect(r.el('scope-more-panel')).toBe(panel);
+    window.dispatchEvent(new Event('scroll'));
+    flushSync();
+    expect(r.el('scope-more-panel')).toBeNull();
+    r.dispose();
+  });
+
   it('registers its window keydown/resize/scroll listeners only while open (MOR-2514 keeps its Esc)', () => {
     const add = vi.spyOn(window, 'addEventListener');
     const remove = vi.spyOn(window, 'removeEventListener');
@@ -631,7 +646,7 @@ describe('the More panel ([MORE ▾])', () => {
     for (const type of ['keydown', 'resize', 'scroll']) expect(count(add, type), type).toBe(0); // closed: no listeners at all — Esc stays with MOR-2514
     r.openMore();
     for (const type of ['keydown', 'resize']) expect(count(add, type), type).toBe(1);
-    expect(add.mock.calls.filter(([t]) => t === 'scroll')[0]![2]).toBe(true); // capture: any scroll closes
+    expect(add.mock.calls.filter(([t]) => t === 'scroll')[0]![2]).toBe(true); // capture: scrolling outside closes
     pressEscape();
     expect(r.el('scope-more-panel')).toBeNull();
     for (const type of ['keydown', 'resize', 'scroll']) expect(count(remove, type), type).toBe(1);
@@ -714,7 +729,7 @@ describe('handler guards are pinned independently of `disabled` (MOR-1304 F3)', 
     expect(onChoiceChange).toHaveBeenCalledExactlyOnceWith('mode', 0);
     r.openMore();
     const overflow = r.el('scope-overflow-span')!;
-    expect(overflow.title).toBe('SPAN works in CTR');
+    expect(overflow.title).toBe('Available in Centred and Scroll C modes');
     r.el('scope-overflow-span-ctr')!.click();
     flushSync();
     expect(onChoiceChange).toHaveBeenCalledTimes(2);
@@ -1085,7 +1100,7 @@ describe('MOR-2704 T1: a read value stays visible while its control is unavailab
     const onSpeedChange = vi.fn();
     const r = render(withSc({ speed: known(1, READ_NOT_OPERATIONAL) }), { onSpeedChange });
     r.openMore();
-    expect(r.el('scope-speed-value')!.textContent).toBe('MID');
+    expect(r.el('scope-speed-value')!.textContent).toBe('Mid');
     for (const key of r.el('scope-speed')!.querySelectorAll('button')) {
       expect(key.hasAttribute('disabled')).toBe(true);
       bypassClick(key);
@@ -1155,28 +1170,20 @@ describe('phone More sheet (MOR-2987)', () => {
     r.dispose();
   });
 
-  it('one row per setting: label left, every option of the row in ONE nowrap container', () => {
+  it('shares a collapsible Radio scope section with the popover', () => {
     const r = renderSheet(withSc({ mode: known(0) }));
-    r.openMore();
-    const sheet = r.el('scope-more-sheet')!;
-    const rows = [...sheet.children].filter((c) => c.classList.contains('scope-sheet-row'));
-    // MODE + CENTRE + RBW + SPEED + DUAL + During TX + VBW narrow (EDGE hides in CTR).
-    expect(rows.map((row) => row.getAttribute('data-testid'))).toEqual([
-      'scope-mode', 'scope-centerType', 'scope-rbw', 'scope-speed',
-      'scope-dual-row', 'scope-duringTx-row', 'scope-vbwNarrow-row',
-    ]);
-    for (const row of rows) {
-      expect(row.querySelectorAll(':scope > .scope-sheet-label')).toHaveLength(1);
-      const options = row.querySelectorAll(':scope > .scope-sheet-options');
-      expect(options).toHaveLength(1);
-      const outside = [...row.querySelectorAll('button, output')]
-        .filter((node) => !options[0]!.contains(node));
-      expect(outside, 'every key of the row lives in the one options container').toEqual([]);
+    try {
+      r.openMore();
+      const radio = r.el('scope-more-section-radio') as HTMLDetailsElement;
+      expect(radio.open).toBe(true);
+      expect(radio.querySelector('summary')!.textContent).toContain('Radio scope');
+      expect(r.el('scope-mode')!.textContent).toContain('Around the VFO, or between fixed edges');
+      radio.querySelector('summary')!.click();
+      expect(radio.open).toBe(false);
+    } finally {
+      localStorage.removeItem('rigplane-scope-more-sections');
+      r.dispose();
     }
-    // The containers never wrap: the row and its options box are nowrap.
-    expect(SOURCE).toMatch(/\.scope-sheet-row\s*\{[^}]*flex-wrap:\s*nowrap/);
-    expect(SOURCE).toMatch(/\.scope-sheet-options\s*\{[^}]*flex-wrap:\s*nowrap/);
-    r.dispose();
   });
 
   it('choice keys are outlined HardwareButtons; the selected one is lit cyan', () => {
@@ -1196,18 +1203,16 @@ describe('phone More sheet (MOR-2987)', () => {
     // floors also reach them, but the sheet does not depend on the host).
     expect(SOURCE).toMatch(/\.scope-sheet-options[^{]*\.v2-control-button[^}]*min-height:\s*44px/);
     expect(SOURCE).toMatch(/\.scope-sheet-options[^{]*\.v2-control-button[^}]*font-size:\s*16px/);
-    expect(SOURCE).toMatch(/\.scope-sheet-value\s*\{[^}]*min-height:\s*44px/);
-    expect(SOURCE).toMatch(/\.scope-sheet-value\s*\{[^}]*font-size:\s*16px/);
+    expect(SOURCE).toMatch(/\.scope-sheet\) .scope-step-value\s*\{[^}]*min-height:\s*44px/);
+    expect(SOURCE).toMatch(/\.scope-sheet\) .scope-step-value\s*\{[^}]*font-size:\s*16px/);
     r.dispose();
   });
 
-  it('labels are visually distinct from options (smaller uppercase secondary, never button text)', () => {
+  it('shows a full-word label and a hint alongside the choice keys', () => {
     const r = renderSheet(withSc({ mode: known(0) }));
     r.openMore();
-    expect(r.el('scope-mode')!.querySelector('.scope-sheet-label')!.textContent).toBe('MODE');
-    expect(SOURCE).toMatch(/\.scope-sheet-label\s*\{[^}]*font-size:\s*12px/);
-    expect(SOURCE).toMatch(/\.scope-sheet-label\s*\{[^}]*text-transform:\s*uppercase/);
-    expect(SOURCE).toMatch(/\.scope-sheet-label\s*\{[^}]*color:\s*var\(--v2-text-secondary/);
+    expect(r.el('scope-mode')!.querySelector('.scope-sheet-label')!.textContent).toBe('Sweep mode');
+    expect(r.el('scope-mode')!.textContent).toContain('Around the VFO, or between fixed edges');
     r.dispose();
   });
 
@@ -1235,8 +1240,8 @@ describe('phone More sheet (MOR-2987)', () => {
     const r = renderSheet(withSc({ dual: known(true), duringTx: known(true), vbwNarrow: known(false) }));
     r.openMore();
     for (const [rowId, label, on] of [
-      ['scope-dual-row', 'DUAL', true], ['scope-duringTx-row', 'During TX', true],
-      ['scope-vbwNarrow-row', 'VBW narrow', false],
+      ['scope-dual-row', 'Second receiver scope', true], ['scope-duringTx-row', 'Keep sweeping while transmitting', true],
+      ['scope-vbwNarrow-row', 'Narrow video filter', false],
     ] as const) {
       const row = r.el(rowId)!;
       expect(row.querySelector('.scope-sheet-label')!.textContent).toBe(label);
@@ -1267,12 +1272,12 @@ describe('phone More sheet (MOR-2987)', () => {
     r.dispose();
   });
 
-  it('an unsupported setting has no row', () => {
+  it('leaves unsupported settings visible with reasons', () => {
     const r = renderSheet(withSc({ mode: known(0), rbw: unread(OFF), dual: unread(OFF) }));
     r.openMore();
     const sheet = r.el('scope-more-sheet')!;
-    expect(sheet.querySelector('[data-testid="scope-rbw"]')).toBeNull();
-    expect(sheet.querySelector('[data-testid="scope-dual-row"]')).toBeNull();
+    expect(sheet.querySelector('[data-testid="scope-rbw"]')!.textContent).toContain('Not supported by this radio');
+    expect(sheet.querySelector('[data-testid="scope-dual-row"]')!.textContent).toContain('This radio has one receiver');
     expect(sheet.querySelector('[data-testid="scope-mode"]')).not.toBeNull();
     r.dispose();
   });
