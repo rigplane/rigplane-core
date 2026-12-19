@@ -10,6 +10,7 @@ import pytest
 from rigplane.backends.icom7610 import Icom7610SerialRadio
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.core.serial_health import SerialLinkHealth
 from rigplane.core.state_store import StateStore
 from rigplane.core.types import CivFrame
 from rigplane.commands import parse_civ_frame
@@ -34,7 +35,11 @@ class Path:
         self._udp_transport = object() if available else None
         self.last_valid_frame_monotonic = None
         self.serial_open_os_error = None
-        self._link_health = None
+        self._link_health = SerialLinkHealth()
+
+    @property
+    def responding(self) -> bool:
+        return self._link_health.responding
 
     async def write_civ(self, frame, *, is_current=None):
         assert self.io_available
@@ -149,6 +154,7 @@ async def test_deliberate_disconnect_releases_before_yielding_close(
     # A silent serial path remains writable despite connected=False.
     if kind in ("serial", "yaesu"):
         path.connected = False
+        path._link_health.no_reply = True
     await radio.disconnect()
     assert "off" in events
     assert events.index("off") < events.index("close")

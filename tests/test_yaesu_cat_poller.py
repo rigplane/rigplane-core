@@ -42,6 +42,7 @@ from rigplane.backends.yaesu_cat.transport import (
     CatCommandRejected,
     CatTimeoutError,
     CatTransportError,
+    YaesuCatTransport,
 )
 import rigplane.backends.yaesu_cat.transport as yaesu_cat_transport_module
 from rigplane.profiles import get_radio_profile
@@ -236,7 +237,7 @@ async def test_managed_reconnect_does_not_publish_failed_or_stale_readiness(
         if boundary == "provider":
             store.begin_provider_generation()
         elif boundary == "transport":
-            radio._transport = SimpleNamespace(stats=SimpleNamespace(reconnects=0))
+            radio._transport = YaesuCatTransport(device="/dev/unused")
 
     transport.connect = AsyncMock(side_effect=connect)
     if boundary == "cooldown":
@@ -1531,11 +1532,8 @@ def _tx_target_radio() -> MagicMock:
             + (FieldCapability(path=target_path, polling=True),),
         )
     radio.profile.state_acquisition = profile
-    radio._transport = SimpleNamespace(
-        stats=SimpleNamespace(reconnects=0),
-        reconnect=AsyncMock(),
-        _maybe_reconnect_needed=lambda: False,
-    )
+    radio._transport = YaesuCatTransport(device="/dev/unused")
+    radio._transport.reconnect = AsyncMock()
     return radio
 
 
