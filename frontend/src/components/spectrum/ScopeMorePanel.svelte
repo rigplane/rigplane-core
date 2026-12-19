@@ -110,12 +110,13 @@
     // the strip — cap its height at the MEASURED gap before measuring, so
     // the fit arithmetic below works on the rendered box and the panel
     // scrolls inside instead of spilling under the bar.
+    const rect = anchor.getBoundingClientRect();
     if (barTops.length) {
       panel.style.maxHeight = `${Math.max(0, bottomLimit - topLimit)}px`;
     } else {
-      panel.style.maxHeight = '';
+      const roomBelow = Math.floor(bottomLimit - Math.max(topLimit, rect.bottom));
+      panel.style.maxHeight = roomBelow >= 160 ? `${roomBelow}px` : '';
     }
-    const rect = anchor.getBoundingClientRect();
     const { offsetWidth: w, offsetHeight: h } = panel;
     const left = Math.max(8, Math.min(rect.right - w, window.innerWidth - 8 - w));
     // MOR-2895 (owner, 2026-09-28 15:10 EDT): on the portrait phone the ⋯
@@ -203,9 +204,10 @@
     font-size: 12px;
   }
 
+  .scope-more-panel > :global(*) { flex: none; }
   .more-section { border-bottom: 1px solid var(--v2-border, #22304a); }
   .more-section summary { cursor: pointer; padding: 6px 0; }
-  .more-copy { flex: 1 1 10rem; min-width: 0; }
+  .more-copy { flex: 1 1 10rem; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
   .scope-sheet-label { font-size: 12px; color: var(--v2-text-secondary, #aaa); }
   .more-note, .more-reason { display: block; }
   .more-note { color: var(--v2-text-secondary, #8e9db4); }

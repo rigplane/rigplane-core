@@ -25,8 +25,6 @@
   the [MORE ▾] key. Every control in the row AND in the More panel is the
   ONE family (control-button.css); lit = the cyan edge-left bar, never
   colour-only.
-  More groups the radio-held and toolbar-provided settings into sections.
-  An external finite appearance still delegates to the renderer hosts.
 
   BINDING CARRY-FORWARDS (11A/11A′/11A″ verify reports):
   (1) Renders radio controls from `view.scopeControls` and the subscription
@@ -743,8 +741,13 @@
     padding: 5px 0;
   }
 
+  :global(.m-sheet:has(.scope-sheet)) { display: flex; flex-direction: column; }
+  :global(.m-sheet:has(.scope-sheet) > :not(.m-sheet-content)) { flex: none; }
+  :global(.m-sheet-content:has(> .scope-sheet)) { overflow-y: auto; touch-action: pan-y; }
   .scope-sheet { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px 12px; }
-  .scope-sheet-row { min-height: 52px; }
+  .scope-sheet-row {
+    min-height: 52px;
+  }
   .scope-sheet-options {
     display: flex;
     justify-content: flex-end;
@@ -753,7 +756,12 @@
     flex-wrap: wrap;
     min-width: 0;
   }
-  .scope-sheet-options :global(.scope-flat-key), .scope-more-row :global(.scope-flat-key) {
+  .scope-sheet-options :global(.v2-control-button) {
+    min-width: 44px;
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .scope-more-row :global(.scope-flat-key) {
     width: auto;
     height: auto;
     min-height: 24px;
@@ -762,12 +770,10 @@
     white-space: normal;
     text-transform: none;
   }
-  :global(.scope-sheet) .scope-sheet-options :global(.v2-control-button) {
-    min-width: 44px;
+  :global(.scope-sheet) .scope-step-value {
     min-height: 44px;
     font-size: 16px;
   }
-  :global(.scope-sheet) .scope-step-value { min-height: 44px; font-size: 16px; }
 
   /* External finite appearance (pre-MOR-2545 stacked groups). */
   .scope-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem; margin: 0; }

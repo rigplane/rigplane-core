@@ -527,6 +527,7 @@ describe('the More panel ([MORE ▾])', () => {
       r.openMore();
       expect(r.el('scope-more-panel')!.style.left).toBe('472px'); // 700 clamped to 480 − 8
       expect(r.el('scope-more-panel')!.style.top).toBe('40px'); // the key's bottom edge
+      expect(r.el('scope-more-panel')!.style.maxHeight).toBe(`${window.innerHeight - 48}px`);
     } finally {
       r.dispose(); // a failing assertion must not leave the panel mounted for the next test
       Object.defineProperty(window, 'innerWidth', { value: realWidth, configurable: true, writable: true });

@@ -917,9 +917,9 @@
 
   /* Band-plan layers block inside the More screen group (the unhosted row
      keeps its fixed-position layer dropdown above). */
-  .more-layers { display: flex; flex-direction: column; gap: 4px; }
+  .more-layers { display: grid; gap: 4px; }
   .more-quick-key { display: contents; }
-  .more-layers .region-selector { flex-wrap: wrap; }
+  .more-layers .region-selector { padding: 0; }
   .more-screen-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; padding: 5px 0; }
   .more-screen-row .scope-flat-key, .more-layers .scope-flat-key { white-space: normal; height: auto; min-height: 24px; text-transform: none; }
 
