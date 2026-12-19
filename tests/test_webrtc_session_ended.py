@@ -42,6 +42,7 @@ class _Peer:
         self.teardown_completed = False
         self.fail_negotiate = False
         self.fail_close = False
+        self.turn_session: ice_gathering._TurnSession | None = None
 
     def on(self, name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def register(handler: Callable[..., Any]) -> Callable[..., Any]:
@@ -70,6 +71,7 @@ class _Peer:
         return _Description("answer-sdp", "answer")
 
     async def setLocalDescription(self, description: _Description) -> None:
+        self.turn_session = ice_gathering._turn_session.get()
         self.localDescription = description
 
     async def close(self) -> None:
@@ -160,10 +162,20 @@ async def test_invalid_correlation_id_rejected_before_peer_creation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("correlation_id", ["", "Opaque_1:a.b-c"])
-@pytest.mark.parametrize("reason", ["peer_failed", "peer_closed", "close_requested"])
+@pytest.mark.parametrize(
+    ("reason", "state"),
+    [
+        ("peer_failed", "failed"),
+        ("peer_closed", "closed"),
+        ("close_requested", ""),
+        (ice_gathering.TURN_ALLOCATION_LOST, "failed"),
+        (ice_gathering.TURN_CREDENTIALS_EXPIRED, "closed"),
+    ],
+)
 async def test_terminal_reason_once_after_teardown(
     peers: list[_Peer],
     reason: str,
+    state: str,
     correlation_id: str,
     virtual_clock: VirtualClock,
 ) -> None:
@@ -174,11 +186,17 @@ async def test_terminal_reason_once_after_teardown(
     await peer.state("connected")
     await peer.state("disconnected")
     assert queue.empty()
+    if reason in (
+        ice_gathering.TURN_ALLOCATION_LOST,
+        ice_gathering.TURN_CREDENTIALS_EXPIRED,
+    ):
+        assert peer.turn_session is not None
+        peer.turn_session.failure = reason
     peer.close_release.clear()
     close = (
         manager.close_session(answer["sessionId"])
         if reason == "close_requested"
-        else peer.state(reason.removeprefix("peer_"))
+        else peer.state(state)
     )
     task = asyncio.create_task(close)
     await virtual_clock.elapse(0)

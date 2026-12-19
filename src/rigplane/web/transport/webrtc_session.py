@@ -307,6 +307,7 @@ class WebRtcSessionManager:
         # below cancels this task first (MOR-4671).
         session.negotiate_task = asyncio.current_task()
         self._sessions[session_id] = session
+        turn_session = None
 
         @pc.on("datachannel")  # type: ignore[misc, no-untyped-call, untyped-decorator]
         def _on_datachannel(channel: RTCDataChannel) -> None:
@@ -317,6 +318,9 @@ class WebRtcSessionManager:
             state = pc.connectionState
             if state == "connected":
                 session.ever_connected = True
+                if turn_session is not None:
+                    turn_session.connected = True
+                    turn_session.failure = None
             elif state == "disconnected":
                 self._fence_peer(session_id)
             elif state in ("failed", "closed") and session._close_reason is None:
@@ -325,6 +329,8 @@ class WebRtcSessionManager:
                     if state == "failed"
                     else WebRtcSessionEndReason.PEER_CLOSED
                 )
+                if turn_session is not None and turn_session.failure is not None:
+                    reason = WebRtcSessionEndReason(turn_session.failure)
                 session._close_reason = reason
                 task = asyncio.create_task(self._drop(session_id, reason))
                 session.tasks.add(task)
@@ -339,7 +345,7 @@ class WebRtcSessionManager:
                 else IceGatheringPolicy()
             )
             with (
-                apply_ice_gathering_policy(policy),
+                apply_ice_gathering_policy(policy) as turn_session,
                 apply_ice_gather_scope(session.gather_inflight),
             ):
                 offer = RTCSessionDescription(sdp=offer_sdp, type=offer_type)

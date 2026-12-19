@@ -23,10 +23,17 @@ from typing import Any
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock, await_until
+
 aioice_stun: Any = pytest.importorskip("aioice.stun", reason="aioice not installed")
 aioice_turn: Any = pytest.importorskip("aioice.turn", reason="aioice not installed")
 
 from rigplane.web.transport.ice_gathering import (  # noqa: E402
+    MAX_TURN_REALLOCATIONS,
+    TURN_ALLOCATION_LOST,
+    TURN_CREDENTIALS_EXPIRED,
+    TurnAllocationError,
+    apply_ice_gathering_policy,
     install_ice_gathering_policy,
 )
 
@@ -67,6 +74,12 @@ class _TurnDouble(asyncio.DatagramProtocol):
         self._nonce_seq = 0
         self._allocated = False
         self._bind_error_no = 0
+        self.allocations = 0
+        self.refreshes = 0
+        self.refresh_errors: list[int] = []
+        self.reject_credentials = False
+        self.relay_port = 19999
+        self.channel_data: list[bytes] = []
         self.drop_nonce_on_error: set[int] = set()
         self.requests: list[tuple[str, bool, bool, bytes | None]] = []
         self.bind_nonces: list[bytes] = []
@@ -76,6 +89,9 @@ class _TurnDouble(asyncio.DatagramProtocol):
         self.transport = transport  # type: ignore[assignment]
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        if aioice_turn.is_channel_data(data):
+            self.channel_data.append(data[4:])
+            return
         request = aioice_stun.parse_message(data)
         attrs = request.attributes
         self.requests.append(
@@ -88,7 +104,7 @@ class _TurnDouble(asyncio.DatagramProtocol):
         )
         assert self.transport is not None
         if request.message_method == aioice_stun.Method.ALLOCATE:
-            if "USERNAME" not in attrs or self._allocated:
+            if "USERNAME" not in attrs or self.reject_credentials:
                 response = _error(
                     request.message_method,
                     request.transaction_id,
@@ -96,15 +112,24 @@ class _TurnDouble(asyncio.DatagramProtocol):
                     "Unauthorized",
                     _fresh_nonce(self),
                 )
+            elif self._allocated:
+                response = _error(
+                    request.message_method,
+                    request.transaction_id,
+                    437,
+                    "Allocation Mismatch",
+                    None,
+                )
             else:
                 self._allocated = True
+                self.allocations += 1
                 response = aioice_stun.Message(
                     message_method=request.message_method,
                     message_class=aioice_stun.Class.RESPONSE,
                     transaction_id=request.transaction_id,
                     attributes={
                         "XOR-MAPPED-ADDRESS": addr,
-                        "XOR-RELAYED-ADDRESS": ("127.0.0.1", 19999),
+                        "XOR-RELAYED-ADDRESS": ("127.0.0.1", self.relay_port),
                         "LIFETIME": 600,
                     },
                 )
@@ -134,12 +159,26 @@ class _TurnDouble(asyncio.DatagramProtocol):
                     transaction_id=request.transaction_id,
                     attributes={},
                 )
-        else:  # REFRESH (allocation delete): always accept.
+        elif attrs["LIFETIME"] and self.refresh_errors:
+            code = self.refresh_errors.pop(0)
+            response = _error(
+                request.message_method,
+                request.transaction_id,
+                code,
+                "Auth",
+                _fresh_nonce(self),
+            )
+        else:
+            lifetime = attrs["LIFETIME"]
+            if lifetime:
+                self.refreshes += 1
+            else:
+                self._allocated = False
             response = aioice_stun.Message(
                 message_method=request.message_method,
                 message_class=aioice_stun.Class.RESPONSE,
                 transaction_id=request.transaction_id,
-                attributes={"LIFETIME": 0},
+                attributes={"LIFETIME": lifetime},
             )
         # aioice authenticates responses to authenticated TURN requests.
         if "MESSAGE-INTEGRITY" in attrs:
@@ -151,6 +190,11 @@ class _TurnDouble(asyncio.DatagramProtocol):
     def binds(self) -> list[tuple[str, bool, bool, bytes | None]]:
         """The recorded CHANNEL_BIND requests, in order."""
         return [rec for rec in self.requests if rec[0] == "CHANNEL_BIND"]
+
+    def move_pop(self, *, refresh: bool = False) -> None:
+        self._allocated = False
+        errors = self.refresh_errors if refresh else self._bind_errors
+        errors.extend([401, 438, 401, 438])
 
 
 async def _double_with(bind_errors: list[int]) -> _TurnDouble:
@@ -234,35 +278,148 @@ async def test_channel_bind_double_401_recovered_with_one_nonce_refresh() -> Non
     assert double.bind_nonces[0] != double.bind_nonces[1]
 
 
-async def test_channel_bind_persistent_401_raises_after_single_refresh() -> None:
-    """MOR-4677: when the server keeps 401ing, the failure still surfaces —
-    after exactly ONE extra bind (no second retry loop)."""
+class _RelayReceiver(asyncio.DatagramProtocol):
+    def __init__(self) -> None:
+        self.errors: list[Exception] = []
+        self.closed = asyncio.Event()
+
+    def error_received(self, exc: Exception) -> None:
+        self.errors.append(exc)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self.closed.set()
+
+
+@contextlib.asynccontextmanager
+async def _relay_endpoint() -> AsyncIterator[tuple[_TurnDouble, Any, _RelayReceiver]]:
     install_ice_gathering_policy()
-    double = await _double_with([401, 401, 401, 401, 401])
-    async with _allocated(double) as client:
-        with pytest.raises(aioice_stun.TransactionFailed) as excinfo:
-            async with asyncio.timeout(_OP_TIMEOUT_S):
-                await client.channel_bind(0x4000, _PEER)
-    assert excinfo.value.response.attributes["ERROR-CODE"][0] == 401
-    # Bounded: aioice's two attempts plus exactly one more normal bind cycle
-    # (two attempts) after the single Core refresh — five scripted 401s are
-    # available, only four are consumed, so there is no loop.
-    assert len(double.binds()) == 4
+    double = await _double_with([])
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    old_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: unhandled.append(context))
+    assert double.transport is not None
+    try:
+        async with asyncio.timeout(_OP_TIMEOUT_S):
+            transport, protocol = await aioice_turn.create_turn_endpoint(
+                _RelayReceiver,
+                double.transport.get_extra_info("sockname"),
+                "user",
+                "pw",
+            )
+        try:
+            yield double, transport, protocol
+        finally:
+            transport.close()
+            await await_until(
+                protocol.closed.is_set, description="TURN transport close"
+            )
+    finally:
+        double.transport.close()
+        loop.set_exception_handler(old_handler)
+        assert unhandled == []
 
 
 async def test_channel_bind_reallocates_after_pop_move() -> None:
+    async with _relay_endpoint() as (double, transport, protocol):
+        double.move_pop()
+        transport.sendto(b"first packet", _PEER)
+        await await_until(lambda: double.channel_data, description="relayed packet")
+        assert double.allocations == 2
+        assert len(double.binds()) == 5
+        assert double.channel_data == [b"first packet"]
+        assert protocol.errors == []
+
+
+async def test_channel_bind_stops_after_reallocation_budget(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with _relay_endpoint() as (double, transport, protocol):
+        for i in range(MAX_TURN_REALLOCATIONS):
+            double.move_pop()
+            transport.sendto(b"packet", ("192.0.2.1", _PEER[1] + i))
+            await await_until(lambda: len(double.channel_data) == i + 1)
+        double.move_pop()
+        transport.sendto(b"packet", ("192.0.2.1", _PEER[1] + MAX_TURN_REALLOCATIONS))
+        await await_until(lambda: protocol.errors, description="closed TURN reason")
+        assert len(protocol.errors) == 1
+        assert isinstance(protocol.errors[0], TurnAllocationError)
+        assert protocol.errors[0].reason == TURN_ALLOCATION_LOST
+        assert double.allocations == 1 + MAX_TURN_REALLOCATIONS
+        assert len(double.binds()) == 5 * MAX_TURN_REALLOCATIONS + 4
+        assert [
+            r.reason
+            for r in caplog.records
+            if r.msg.startswith("webrtc.turn.allocation_failed")
+        ] == [TURN_ALLOCATION_LOST]
+
+
+@pytest.mark.parametrize(
+    ("expired", "reason"),
+    [(True, TURN_CREDENTIALS_EXPIRED), (False, TURN_ALLOCATION_LOST)],
+)
+async def test_turn_retires_ice_candidate_when_allocate_cannot_restore_it(
+    expired: bool, reason: str
+) -> None:
+    aioice_ice = pytest.importorskip("aioice.ice")
     install_ice_gathering_policy()
-    double = await _double_with([401, 438, 401, 438])
+    double = await _double_with([])
+    assert double.transport is not None
+    connection = aioice_ice.Connection(ice_controlling=True)
+    protocol = None
+    with apply_ice_gathering_policy() as session:
+        try:
+            _, protocol = await aioice_ice.relayed_candidate(
+                component=1,
+                hide_related_address=False,
+                protocol_factory=lambda: aioice_ice.StunProtocol(connection),
+                turn_server=double.transport.get_extra_info("sockname"),
+                turn_username="user",
+                turn_password="pw",
+                turn_ssl=False,
+                turn_transport="udp",
+            )
+            double.move_pop()
+            double.reject_credentials = expired
+            double.relay_port += 1
+            request = aioice_stun.Message(
+                aioice_stun.Method.BINDING, aioice_stun.Class.REQUEST
+            )
+            with pytest.raises(aioice_stun.TransactionError):
+                async with asyncio.timeout(_OP_TIMEOUT_S):
+                    await protocol.request(request, _PEER)
+            assert session.failure == reason
+            assert session.reallocations == 1
+            assert double.allocations == (1 if expired else 2)
+            assert double.channel_data == []
+        finally:
+            if protocol is not None:
+                await protocol.close()
+            await connection.close()
+            double.transport.close()
+
+
+@pytest.mark.timeout(15)
+async def test_allocation_refresh_reallocates_after_pop_move(
+    virtual_clock: VirtualClock,
+) -> None:
+    install_ice_gathering_policy()
+    double = await _double_with([])
     async with _allocated(double) as client:
-        # The original allocation is absent at the new server location.
-        double._allocated = False
-        async with asyncio.timeout(_OP_TIMEOUT_S):
-            await client.channel_bind(0x4000, _PEER)
-        allocations = [
-            request for request in double.requests if request[0] == "ALLOCATE"
-        ]
-        assert len(allocations) >= 3
-        assert len(double.binds()) >= 5
+        double.move_pop(refresh=True)
+        await virtual_clock.elapse(500)
+        await await_until(
+            lambda: double.allocations == 2, description="replacement allocation"
+        )
+        await await_until(
+            lambda: not client.transactions, description="Allocate completion"
+        )
+        assert len([r for r in double.requests if r[0] == "REFRESH"]) == 4
+        assert not client.refresh_task.done()
+        await virtual_clock.elapse(500)
+        await await_until(
+            lambda: double.refreshes == 1, description="refresh after reallocation"
+        )
 
 
 async def test_channel_bind_double_438_recovered_with_one_nonce_refresh() -> None:
