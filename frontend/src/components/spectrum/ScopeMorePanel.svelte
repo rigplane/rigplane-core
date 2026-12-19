@@ -4,8 +4,8 @@
 
   Positioning (review rounds 3–4): plain `position: fixed` from the ⋯ key's
   rect, recomputed on window `resize` while open and clamped to the viewport
-  with an 8 px margin; scrolling outside closes it (one capture-phase
-  listener). Round 4, measured in Chromium: inside the container-type surface
+  with an 8 px margin. A capture-phase listener closes it on scrolls outside
+  the panel. Round 4, measured in Chromium: inside the container-type surface
   and the LCD column, `fixed` places in viewport coordinates — no top layer.
   MOR-2895 (owner, 2026-09-28): where a layout declares a fixed bottom bar
   (`data-bottom-bar` — the phone's tuning strip), the panel opens DOWN only
@@ -139,9 +139,12 @@
     place();
     panel?.focus();
     const onKeydown = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && panel?.contains(event.target)) return;
+      onClose();
+    };
     window.addEventListener('keydown', onKeydown);
     window.addEventListener('resize', place);
-    const onScroll = (event: Event) => { if (event.target !== panel) onClose(); };
     window.addEventListener('scroll', onScroll, true);
     const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(place);
     if (panel) observer?.observe(panel);

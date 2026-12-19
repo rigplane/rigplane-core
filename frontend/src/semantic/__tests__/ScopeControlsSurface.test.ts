@@ -580,6 +580,34 @@ describe('the More panel ([MORE ▾])', () => {
     r.dispose();
   });
 
+  it.each([
+    ['a descendant', 'scope-more-radio-held'],
+    ['the panel itself', 'scope-more-panel'],
+  ])('stays open when %s scrolls', (_scrollTarget, testId) => {
+    const r = render(base());
+    try {
+      r.openMore();
+      r.el(testId)!.dispatchEvent(new Event('scroll'));
+      flushSync();
+      expect(r.el('scope-more-panel')).not.toBeNull();
+    } finally {
+      r.dispose();
+    }
+  });
+
+  it('closes when the page outside the panel scrolls', () => {
+    const r = render(base());
+    try {
+      r.openMore();
+      expect(r.el('scope-more-panel')).not.toBeNull();
+      document.body.dispatchEvent(new Event('scroll'));
+      flushSync();
+      expect(r.el('scope-more-panel')).toBeNull();
+    } finally {
+      r.dispose();
+    }
+  });
+
   it("clamps the fixed panel's left 8 px inside the viewport; top is the key's bottom edge", () => {
     const realWidth = window.innerWidth;
     Object.defineProperty(window, 'innerWidth', { value: 480, configurable: true, writable: true });
