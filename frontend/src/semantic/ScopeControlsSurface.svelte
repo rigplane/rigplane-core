@@ -805,6 +805,13 @@
     letter-spacing: normal;
     text-transform: none;
   }
+  .scope-sheet-row > .scope-sheet-options > :global(.v2-control-button:not([data-active='true'])) {
+    color: var(--v2-text-white);
+    transition-property: background-color, border-color, box-shadow;
+  }
+  .scope-sheet-row > .scope-sheet-options > :global(.v2-control-button:not([data-active='true']):is(:disabled, [aria-disabled='true'])) {
+    opacity: 0.85;
+  }
   .scope-sheet-option-label {
     min-width: 0;
     overflow: hidden;
