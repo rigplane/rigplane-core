@@ -1236,9 +1236,11 @@ async def test_normal_polling_confirms_on_first_eligible_retry(
 
             await virtual_clock.elapse(unkey_deadline - virtual_clock.now)
             await await_until(
-                lambda: release.done()
-                or (confirmations and confirmations[0].answered_by is not None)
-                or script["offs"] > offs_before,
+                lambda: (
+                    release.done()
+                    or (confirmations and confirmations[0].answered_by is not None)
+                    or script["offs"] > offs_before
+                ),
                 description="the confirmation reply or the next unanswered unkey",
             )
             if confirmations and not release.done():
