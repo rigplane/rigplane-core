@@ -374,9 +374,12 @@ as strings and ignore unknown event fields:
 | `negotiation_failed` | SDP negotiation failed. |
 | `close_requested` | A caller requested this session's close. |
 | `all_sessions_closed` | A caller requested `close_all`, including server shutdown. |
-| `turn_allocation_lost` | TURN recovery could not restore the relay candidate. |
-| `turn_credentials_expired` | A fresh Allocate rejected the current TURN credentials. |
-| `turn_relay_address_changed` | TURN returned a different relay address. To reconnect, submit a fresh offer through `POST /api/v1/transport/webrtc/offer`. |
+| `turn_allocation_lost` | TURN reported an allocation mismatch or the ChannelBind or Refresh could not recover within its retry budget. |
+| `turn_credentials_expired` | TURN rejected the authenticated ChannelBind or Refresh with 401 after a nonce refresh. |
+
+For either TURN reason, obtain fresh TURN credentials and submit a new SDP offer
+through `POST /api/v1/transport/webrtc/offer`. The old peer is already closed
+when the event is emitted.
 
 Delivery is best-effort: the event may be dropped when the events queue is full,
 is never retried, and never blocks teardown. There is no additional queue, replay,

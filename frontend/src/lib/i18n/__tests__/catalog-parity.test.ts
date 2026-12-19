@@ -22,7 +22,7 @@ const CATALOGS: Record<string, Record<string, string>> = {
 // Faceplate-invariant keys may be OMITTED from a non-English catalog:
 // the en-US fallback renders the identical string, which is the
 // documented handling in faceplate-invariant.test.ts.
-const INVARIANT_KEYS = new Set(FACEPLATE_INVARIANT_KEYS);
+const INVARIANT_KEYS = new Set<string>(FACEPLATE_INVARIANT_KEYS);
 
 // Known untranslated gaps, listed per locale so each one is visible.
 // MOR-2717 translated the last of them, so every locale list is empty.
@@ -42,6 +42,16 @@ const STALE_GAPS = (locale: string): string[] =>
 describe('locale catalog parity (MOR-2715)', () => {
   it('the en-US source of truth is non-empty', () => {
     expect(Object.keys(enUSCatalog).length).toBeGreaterThan(0);
+  });
+
+  it('ships a localized remote-link renewal notice in every locale', () => {
+    const key = 'core.toast.remoteLinkRenewed';
+    expect(enUSCatalog[key]).toBe('Remote link renewed');
+    expect(INVARIANT_KEYS.has(key)).toBe(false);
+    for (const catalog of Object.values(CATALOGS)) {
+      expect(catalog[key]).toBeTruthy();
+      expect(catalog[key]).not.toBe(enUSCatalog[key]);
+    }
   });
 
   for (const [locale, catalog] of Object.entries(CATALOGS)) {

@@ -354,15 +354,33 @@ async def test_cancelled_caller_leaves_relay_owned_by_tracked_gather(
 
 
 def test_component_hook_does_not_access_private_connection_fields() -> None:
-    source = ast.parse(inspect.getsource(ice_gathering.install_ice_gathering_policy))
+    source = ast.parse(inspect.getsource(ice_gathering))
+    forbidden = {"_nominated", "_check_list", "_early_checks"}
     accesses = [
         node.attr
         for node in ast.walk(source)
         if isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "self"
-        and node.attr.startswith("_")
+        and (
+            node.attr in forbidden
+            or node.attr.startswith("_TurnTransport__")
+            or (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+                and node.attr.startswith("_")
+            )
+        )
     ]
+    for node in ast.walk(source):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"getattr", "setattr", "hasattr", "delattr"}
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(name := node.args[1].value, str)
+            and (name in forbidden or name.startswith("_TurnTransport__"))
+        ):
+            accesses.append(name)
     assert accesses == [], f"aioice must retain ownership of private fields: {accesses}"
 
 

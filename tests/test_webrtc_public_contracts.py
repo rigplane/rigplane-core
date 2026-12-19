@@ -217,7 +217,6 @@ def test_session_end_reason_names_are_stable() -> None:
         "all_sessions_closed",
         "turn_allocation_lost",
         "turn_credentials_expired",
-        "turn_relay_address_changed",
     }
 
 

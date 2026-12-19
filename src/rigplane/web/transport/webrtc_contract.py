@@ -21,7 +21,6 @@ from ..channel_attach import RIGCTL_VERSIONS  # noqa: TID251
 from .ice_gathering import (  # noqa: TID251
     TURN_ALLOCATION_LOST,
     TURN_CREDENTIALS_EXPIRED,
-    TURN_RELAY_ADDRESS_CHANGED,
     IceServer,
     parse_ice_servers,
 )
@@ -150,7 +149,6 @@ class WebRtcSessionEndReason(StrEnum):
     ALL_SESSIONS_CLOSED = "all_sessions_closed"  #: A caller requested close_all.
     TURN_ALLOCATION_LOST = TURN_ALLOCATION_LOST
     TURN_CREDENTIALS_EXPIRED = TURN_CREDENTIALS_EXPIRED
-    TURN_RELAY_ADDRESS_CHANGED = TURN_RELAY_ADDRESS_CHANGED
 
 
 #: Producer vocabulary; received events retain unknown future path strings.

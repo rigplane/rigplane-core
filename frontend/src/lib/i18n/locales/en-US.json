@@ -232,6 +232,7 @@
   "core.toast.updateAvailable": "An update is available: {version}.",
   "core.toast.readinessNoRadio": "No radio is connected. Choose a radio in Setup.",
   "core.toast.radioConnected": "Radio connected",
+  "core.toast.remoteLinkRenewed": "Remote link renewed",
   "core.toast.radioDisconnected": "Radio disconnected",
   "core.toast.audioBridgeStarted": "Audio bridge started",
   "core.toast.audioBridgeStopped": "Audio bridge stopped",
