@@ -1105,12 +1105,14 @@ async def test_two_read_release_matrix(
             await virtual_clock.elapse(answer_window)
         else:
             await await_until(
-                lambda: task.done()
-                or (
-                    read_context is not None
-                    and read_context.entry is not None
-                    and read_context.entry.answered_by is not None
-                    and read_context.entry.answered_by.data == b"\x00"
+                lambda: (
+                    task.done()
+                    or (
+                        read_context is not None
+                        and read_context.entry is not None
+                        and read_context.entry.answered_by is not None
+                        and read_context.entry.answered_by.data == b"\x00"
+                    )
                 ),
                 timeout=1,
                 description="the release result or its RX reply to reach the ledger",
