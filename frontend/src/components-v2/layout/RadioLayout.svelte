@@ -1527,6 +1527,10 @@
     gap: 12px;
   }
 
+  .settings-content > :global(.collapsible-panel) {
+    flex-shrink: 0;
+  }
+
   .settings-vfo-ops-row {
     display: flex;
     gap: 8px;
