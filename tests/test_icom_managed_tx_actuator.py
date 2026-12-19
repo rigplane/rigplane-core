@@ -282,7 +282,9 @@ async def test_force_receive_settles_on_the_radio_answer(
         await virtual_clock.elapse(radio._civ_min_interval)
         if answer is None:
             # Both the unkey and its fallback read go unanswered.
-            await virtual_clock.elapse(2 * radio._civ_get_timeout + 0.001)
+            await virtual_clock.elapse(
+                radio._civ_get_timeout + TX_READ_DEADLINE_SECONDS
+            )
         result = await release
         sent = list(link.sent_frames)
     finally:
@@ -453,9 +455,12 @@ async def test_an_unkey_after_a_dropped_write_sink_stays_uncertain(
         await virtual_clock.elapse(radio._civ_min_interval)
         await write
         release = asyncio.create_task(_force_receive(radio))
-        await virtual_clock.elapse(2 * radio._civ_min_interval)
         # The fake returns FB for the unkey and nothing for the fallback read.
-        await virtual_clock.elapse(radio._civ_get_timeout + 0.001)
+        await virtual_clock.elapse(
+            2 * radio._civ_min_interval
+            + radio._civ_get_timeout
+            + TX_READ_DEADLINE_SECONDS
+        )
         result = await release
         assert parse_civ_frame(link.sent_frames[-1]).data == b""
     finally:
@@ -548,7 +553,7 @@ async def test_a_refused_unkey_after_a_lost_write_fb_is_never_accepted_blind(
         await virtual_clock.elapse(
             radio._civ_min_interval
             + max(transaction_timeout, radio._civ_get_timeout)
-            + 0.001
+            + TX_READ_DEADLINE_SECONDS
         )
         result = await release
         await asyncio.gather(transaction, return_exceptions=True)
@@ -1102,7 +1107,7 @@ async def test_two_read_release_matrix(
                 await inject(answer if answer in ("ack", "refusal") else "rx")
         if answer in ("twin", "ack"):
             # A duplicate packet and a bare FB cannot settle the held read.
-            await virtual_clock.elapse(answer_window)
+            await virtual_clock.elapse(TX_READ_DEADLINE_SECONDS)
         else:
             await await_until(
                 lambda: (
