@@ -228,13 +228,13 @@ test('IC-7610: the real SPAN key in SCROLL-C writes the span only, no mode write
   try {
     await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
     await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(10);
-    // S-C lives in the More panel's mode choice.
+    // Scroll C lives in the More panel's mode choice.
     await clickPanorama(page, page.getByRole('button', { name: 'More scope controls' }).first());
-    await clickPanorama(page, page.getByRole('radio', { name: 'S-C' }).first());
+    await clickPanorama(page, page.getByRole('radio', { name: 'Scroll C' }).first());
     await expect.poll(async () => (await scopeWriteReceipts(evidence)).filter(
       (receipt) => receipt.sub === 0x14).at(-1)?.data[1]).toBe(2);
     // The press must meet the OBSERVED mode: wait for the radio read-back.
-    await expect(page.getByRole('radio', { name: 'S-C' }).first()).toBeChecked();
+    await expect(page.getByRole('radio', { name: 'Scroll C' }).first()).toBeChecked();
     await page.keyboard.press('Escape');
     const spanDown = page.getByRole('button', { name: 'Decrease scope span', exact: true }).first();
     await expect(spanDown).toBeEnabled();

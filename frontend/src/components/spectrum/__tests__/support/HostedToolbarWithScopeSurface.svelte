@@ -10,7 +10,7 @@
   import SpectrumToolbar from '../../SpectrumToolbar.svelte';
   import ScopeControlsSurface from '../../../../semantic/ScopeControlsSurface.svelte';
   import type { RadioViewModel } from '../../../../semantic/radio-view-model';
-  import type { ScopeRefOffset } from '../../spectrum-toolbar-logic';
+  import type { MoreScreenSnippet, ScopeRefOffset } from '../../spectrum-toolbar-logic';
 
   let { view, onRefChange, onState }: {
     view: RadioViewModel;
@@ -26,7 +26,7 @@
 </script>
 
 {#snippet controls(
-  _allowBare?: boolean, screenGroup?: Snippet, rowTail?: Snippet, _moreAsSheet?: boolean,
+  _allowBare?: boolean, screenGroup?: MoreScreenSnippet, rowTail?: Snippet, _moreAsSheet?: boolean,
   refOffset?: ScopeRefOffset,
 )}
   <ScopeControlsSurface {view} {onRefChange} {refOffset} moreScreen={screenGroup} {rowTail} />

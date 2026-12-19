@@ -25,7 +25,7 @@ import { RecordedPath, recordCanvasLayers } from '$lib/renderers/__tests__/canva
  * Malformed grants are parser-rejection cases in scope-wire-v2.test.ts.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
-import { createRawSnippet, mount, unmount, flushSync } from 'svelte';
+import { createRawSnippet, mount, unmount, flushSync, type Snippet } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { get } from 'svelte/store';
 import * as svelteClient from 'svelte/internal/client';
@@ -38,6 +38,7 @@ import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter
 import { ScopeController, type ScopeSpanControl } from '$lib/runtime/scope-controller.svelte';
 import type { ScopeStream } from '$lib/runtime/scope-stream';
 import { validateCapabilities } from '$lib/types/capabilities';
+import type { MoreScreenSnippet } from '../spectrum-toolbar-logic';
 import spanCapabilities from '../../../../../tests/fixtures/scope-span-capabilities.json';
 import sdrPlacementDocuments from '../../../../../tests/fixtures/scope-iq-replay/placement-status.json';
 import { WsChannel } from '$lib/transport/ws-client';
@@ -46,6 +47,8 @@ import PanadapterDisplay from '../../../skins/segmentline/PanadapterDisplay.svel
 import { projectPeerSplitDisplay } from '../../../semantic/radio-display-model';
 import AudioSpectrumPanel from '../../../components-v2/panels/audio-scope/AudioSpectrumPanel.svelte';
 import VfoSurface from '../../../semantic/VfoSurface.svelte';
+import ScopeControlsSurface from '../../../semantic/ScopeControlsSurface.svelte';
+import { topologyFixtures, withScopeControls } from '../../../semantic/fixtures/topologies';
 import {
   scopeSlotKey, type ScopeFrame, type SpectrumAuthority, type SpectrumFilterRule } from '$lib/runtime/adapters/scope-adapter';
 import type { FilterWidthDisplay, ScopeControlsViewModel } from '../../../semantic/radio-view-model';
@@ -6448,7 +6451,7 @@ describe('SpectrumPanel band-plan region wiring (MOR-3631)', () => {
     resetBandPlanRegionForTests();
   });
 
-  it('a toolbar region click refetches and re-renders the overlay for the new region', async () => {
+  it.each(['unhosted', 'hosted'] as const)('a %s toolbar region click refetches and re-renders the overlay', async (placement) => {
     let serverRegion = 'US';
     const segmentUrls: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -6473,7 +6476,22 @@ describe('SpectrumPanel band-plan region wiring (MOR-3631)', () => {
 
     // FIX frames: the observed readback says FIX too.
     authorityHarness.state.current = authority({ scopeControls: testScopeControls(1) });
-    const target = mountPanel();
+    const scopeControls = createRawSnippet<[boolean | undefined, MoreScreenSnippet | undefined, Snippet | undefined]>(
+      (_allowBare, screenGroup, rowTail) => ({
+        render: () => '<div></div>',
+        setup(element) {
+          const surface = mount(ScopeControlsSurface, {
+            target: element,
+            props: {
+              view: withScopeControls(topologyFixtures['1/single']),
+              moreScreen: screenGroup(), rowTail: rowTail(),
+            },
+          });
+          return () => { void unmount(surface); };
+        },
+      }),
+    );
+    const target = mountPanel(placement === 'hosted' ? { hideScopeControls: true, scopeControls } : {});
     emitFrame({ mode: 1, ...VIEW });
 
     // US baseline: the overlay shows the golden US segments for the viewport.
@@ -6484,14 +6502,26 @@ describe('SpectrumPanel band-plan region wiring (MOR-3631)', () => {
     const fetchesBefore = segmentUrls.length;
     const urlBefore = segmentUrls.at(-1);
 
-    // Real toolbar: open the layer menu and pick the region.
-    await vi.waitFor(() => {
-      expect(target.querySelector('.layer-toggle-btn')).not.toBeNull();
-    }, { timeout: 3000 });
-    target.querySelector<HTMLButtonElement>('.layer-toggle-btn')!.click();
-    flushSync();
-    const r1 = Array.from(target.querySelectorAll<HTMLButtonElement>('.region-btn'))
-      .find((btn) => btn.textContent?.trim() === 'IARU-R1');
+    let r1: HTMLButtonElement | undefined;
+    if (placement === 'hosted') {
+      target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')!.click();
+      flushSync();
+      const bands = target.querySelector<HTMLDetailsElement>('[data-testid="scope-more-section-bands"]')!;
+      bands.querySelector('summary')!.click();
+      await vi.waitFor(() => {
+        r1 = [...bands.querySelectorAll<HTMLButtonElement>('.region-key')]
+          .find((btn) => btn.textContent?.trim() === 'Region 1 · Europe, Africa, Russia');
+        expect(r1).toBeDefined();
+      });
+    } else {
+      await vi.waitFor(() => {
+        expect(target.querySelector('.layer-toggle-btn')).not.toBeNull();
+      }, { timeout: 3000 });
+      target.querySelector<HTMLButtonElement>('.layer-toggle-btn')!.click();
+      flushSync();
+      r1 = [...target.querySelectorAll<HTMLButtonElement>('.region-btn')]
+        .find((btn) => btn.textContent?.trim() === 'IARU-R1');
+    }
     expect(r1).toBeDefined();
     r1!.click();
 
@@ -7185,9 +7215,9 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         emitFrame({ sequence: 1 });
         await flushWaterfallPaint();
         const auto = target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
-        // The desktop REF cluster of the panel's own toolbar: [−, value, +].
+        // The desktop waterfall offset cluster of the panel's own toolbar.
         const refGroup = Array.from(target.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
-          .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'REF')!;
+          .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === enUS['core.scope.more.waterfallOffset'])!;
         const refButtons = Array.from(refGroup.querySelectorAll<HTMLButtonElement>('button'));
         // No radio REF intent was dispatched while stepping the offset
         // (SpectrumToolbar.component.test.ts pins the dispatch side).
@@ -7210,6 +7240,7 @@ describe('SpectrumPanel waterfall stream identity (MOR-4383)', () => {
         // offset stops applying.
         auto.click();
         flushSync();
+        expect(refGroup.querySelector('.toolbar-label')?.textContent?.trim()).toBe('REF');
         emitFrame({ sequence: 4 });
         await flushWaterfallPaint();
         expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: -5 });

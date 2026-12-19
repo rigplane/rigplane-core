@@ -3,7 +3,10 @@
  * All functions are side-effect-free and independently testable.
  */
 
+import type { Snippet } from 'svelte';
 import { isSpanDisabledScope } from './spectrum-logic';
+
+export type MoreScreenSnippet = Snippet<[closeMore?: () => void, waterfallOffset?: Snippet]>;
 
 /* ── Constants ── */
 

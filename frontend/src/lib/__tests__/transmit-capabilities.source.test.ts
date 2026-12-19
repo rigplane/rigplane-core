@@ -220,7 +220,7 @@ const NON_OPERATION_HOSTS: Record<string, { count: number; reason: string }> = {
   "../../components/spectrum/ScopeFlatKey.svelte": notTx("Receive spectrum display, source and view settings.", 1),
   "../../components/spectrum/ScopeSettingsPopover.svelte": notTx("Receive spectrum display, source and view settings.", 8),
   "../../components/spectrum/SpectrumPanel.svelte": notTx("Receive spectrum display, source and view settings.", 9),
-  "../../components/spectrum/SpectrumToolbar.svelte": notTx("Receive spectrum display, source and view settings.", 64),
+  "../../components/spectrum/SpectrumToolbar.svelte": notTx("Receive spectrum display, source and view settings.", 58),
   "../../components/spectrum/SpectrumZoomOverlay.svelte": notTx("Receive spectrum display, source and view settings.", 4),
   "../../components/spectrum/StackedTraceCanvas.svelte": notTx("Receive spectrum display, source and view settings.", 3),
   "../../components-v2/controls/AttenuatorControl.svelte": notTx("Receive DSP, filter, gain, audio or display settings; no TX operation.", 4),
@@ -278,7 +278,7 @@ const NON_OPERATION_HOSTS: Record<string, { count: number; reason: string }> = {
   "../../semantic/MemorySurface.svelte": notTx("Memory browser and ordinary frequency/mode recall.", 12),
   "../../semantic/RadioMemoryList.svelte": notTx("Memory browser and ordinary frequency/mode recall.", 4),
   "../../semantic/RfFrontEndInstrumentHost.svelte": notTx("Receive DSP, filter, gain, audio or display settings; no TX operation.", 7),
-  "../../semantic/ScopeControlsSurface.svelte": notTx("Receive spectrum display, source and view settings.", 27),
+  "../../semantic/ScopeControlsSurface.svelte": notTx("Receive spectrum display, source and view settings.", 19),
   "../../skins/dual-sdr-face/DualSdrFace.svelte": notTx("Read-only TX placeholders and receive preamp; production supplies no command callback.", 4),
 };
 

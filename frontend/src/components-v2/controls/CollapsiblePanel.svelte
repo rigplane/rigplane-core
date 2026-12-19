@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { readPanelCollapsed, savePanelCollapsed } from '$lib/stores/panel-collapse';
 
   interface Props {
     title: string;
@@ -36,23 +37,8 @@
 
   let effectiveCollapsed = $derived(collapsed || (autoCollapseWhen && !userExpanded));
 
-  const STORAGE_KEY = 'rigplane:panel-collapsed';
-
-  // Load collapsed state from localStorage
   onMount(() => {
-    if (!collapsible) {
-      return;
-    }
-
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY);
-      if (stored) {
-        const data = JSON.parse(stored);
-        collapsed = data[panelId] === true;
-      }
-    } catch (e) {
-      // Ignore parsing errors
-    }
+    if (collapsible) collapsed = readPanelCollapsed(panelId, false);
   });
 
   function toggle() {
@@ -82,15 +68,7 @@
       userExpanded = true;
     }
 
-    // Save to localStorage
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY);
-      const data = stored ? JSON.parse(stored) : {};
-      data[panelId] = collapsed;
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    } catch (e) {
-      // Ignore storage errors
-    }
+    savePanelCollapsed(panelId, collapsed);
   }
 
   // --- Swipe gesture tracking ---
