@@ -24,7 +24,6 @@ test_cli_trusted_origin.py
 test_connect_teardown_hygiene.py
 test_cw_auto_tune_wiring.py
 test_data_mode.py
-test_ftx1_audio.py
 test_ic705.py
 test_memory_commands.py
 test_mor1537_cmd29_gating.py
