@@ -32,6 +32,8 @@ declare global {
       start(): void;
       releaseNext(): string | null;
       stop(): void;
+      hold(): void;
+      discard(): void;
     };
   }
 }
@@ -83,6 +85,15 @@ async function watchTrace(page: Page) {
         releasedSweepId = null;
         virtual.active = false;
         for (const message of remaining ?? []) message.deliver();
+      },
+      hold() {
+        if (pending !== null) return;
+        pending = [];
+      },
+      discard() {
+        if (pending === null) return;
+        pending = null;
+        releasedSweepId = null;
       },
     };
 
@@ -285,32 +296,37 @@ async function pageAnswers(page: Page) {
 }
 
 async function importWorkspaceJson(page: Page, json: string) {
-  await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
-  const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
-  const workspace = settings.getByRole('button', { name: 'WORKSPACE', exact: true });
-  if (await workspace.getAttribute('aria-expanded') === 'false') {
-    await workspace.click({ timeout: 10_000 });
-  }
-
-  const textarea = settings.getByTestId('workspace-import-textarea');
-  const importButton = settings.getByTestId('workspace-import-button');
-  const rejection = settings.getByTestId('workspace-import-rejected');
-  await textarea.fill(json);
-
-  let rejected = false;
-  await expect(async () => {
-    await pageAnswers(page);
-    if (!(await rejection.isVisible())) {
-      await importButton.click({ timeout: 10_000 });
+  await page.evaluate(() => window.waterfallSweepBuffer.hold());
+  try {
+    await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
+    const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+    const workspace = settings.getByRole('button', { name: 'WORKSPACE', exact: true });
+    if (await workspace.getAttribute('aria-expanded') === 'false') {
+      await workspace.click({ timeout: 10_000 });
     }
-    rejected = await rejection.isVisible();
-    if (!rejected) await expect(textarea).toHaveValue('', { timeout: 10_000 });
-  }).toPass({ timeout: 0 });
-  // Fail outside toPass so a product rejection ends the retry loop.
-  if (rejected) throw new Error(`Workspace import rejected: ${await rejection.innerText()}`);
 
-  await page.keyboard.press('Escape');
-  await expect(settings).toHaveCount(0);
+    const textarea = settings.getByTestId('workspace-import-textarea');
+    const importButton = settings.getByTestId('workspace-import-button');
+    const rejection = settings.getByTestId('workspace-import-rejected');
+    await textarea.fill(json);
+
+    let rejected = false;
+    await expect(async () => {
+      await pageAnswers(page);
+      if (!(await rejection.isVisible())) {
+        await importButton.click({ timeout: 10_000 });
+      }
+      rejected = await rejection.isVisible();
+      if (!rejected) await expect(textarea).toHaveValue('', { timeout: 10_000 });
+    }).toPass({ timeout: 0 });
+    // Fail outside toPass so a product rejection ends the retry loop.
+    if (rejected) throw new Error(`Workspace import rejected: ${await rejection.innerText()}`);
+
+    await page.keyboard.press('Escape');
+    await expect(settings).toHaveCount(0);
+  } finally {
+    await page.evaluate(() => window.waterfallSweepBuffer.discard());
+  }
 }
 
 async function radioRef(page: Page) {
