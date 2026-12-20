@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import type { ServerState } from '../../../src/lib/types/state';
 import type { WsCommand } from '../../../src/lib/types/protocol';
 import type { RadioIntent } from '../../../src/lib/runtime/commands/radio-intents';
@@ -329,6 +329,27 @@ async function importWorkspaceJson(page: Page, json: string) {
   }
 }
 
+// A starved page can time a click out after it was delivered, so each attempt reads the state before clicking
+// and re-opens the dialog, which a stalled page can lose: a retry must never flip a toggle back.
+async function setPressed(toggle: Locator, pressed: boolean, open: () => Promise<void>) {
+  const want = String(pressed);
+  await expect(async () => {
+    await open();
+    if (await toggle.getAttribute('aria-pressed', { timeout: 10_000 }) !== want) {
+      await toggle.click({ timeout: 10_000 });
+    }
+    await expect(toggle).toHaveAttribute('aria-pressed', want, { timeout: 10_000 });
+  }).toPass({ timeout: 0 });
+}
+
+async function openMore(page: Page, more: Locator) {
+  const dialog = page.getByRole('dialog', { name: 'More scope controls' });
+  await expect(async () => {
+    if (!(await dialog.isVisible())) await more.click({ timeout: 10_000 });
+    await expect(dialog).toBeVisible({ timeout: 10_000 });
+  }).toPass({ timeout: 0 });
+}
+
 async function radioRef(page: Page) {
   const response = await page.request.get(`${BASE_URL}/api/v1/state`);
   expect(response.ok()).toBe(true);
@@ -430,7 +451,7 @@ for (const portrait of [false, true]) {
       await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
       await expect(ref).toHaveText('0');
       const more = page.getByRole('button', { name: 'More scope controls' });
-      await more.click({ timeout: 10_000 });
+      await openMore(page, more);
       await expect(auto).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
       const ticks = page.locator('.db-scale .tick');
@@ -469,7 +490,7 @@ for (const portrait of [false, true]) {
       // AVG and AUTO sit in collapsed MORE sections ("Spectrum trace", "Waterfall"); a section stays open once opened.
       const openMoreSection = async (id: 'trace' | 'waterfall') => {
         const section = page.getByTestId(`scope-more-section-${id}`);
-        await more.click({ timeout: 10_000 });
+        await openMore(page, more);
         if (!(await section.evaluate(el => (el as HTMLDetailsElement).open))) {
           await section.locator('summary').click({ timeout: 10_000 });
         }
@@ -480,20 +501,14 @@ for (const portrait of [false, true]) {
       await expect(avgToggle).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
       const adaptiveAveraged = await readTrace(page, frames, SMOOTHING_SWEEPS);
-      await openMoreTrace();
-      await avgToggle.click({ timeout: 10_000 });
-      await expect(avgToggle).toHaveAttribute('aria-pressed', 'false');
+      await setPressed(avgToggle, false, openMoreTrace);
       await page.keyboard.press('Escape');
       const adaptiveRaw = await readTrace(page, frames, SMOOTHING_SWEEPS);
       expect(floorStep(adaptiveAveraged)).toBeLessThan(floorStep(adaptiveRaw) * 0.75);
-      await openMoreTrace();
-      await avgToggle.click({ timeout: 10_000 });
-      await expect(avgToggle).toHaveAttribute('aria-pressed', 'true');
+      await setPressed(avgToggle, true, openMoreTrace);
       await page.keyboard.press('Escape');
 
-      await openMoreSection('waterfall');
-      await auto.click({ timeout: 10_000 });
-      await expect(auto).toHaveAttribute('aria-pressed', 'false');
+      await setPressed(auto, false, () => openMoreSection('waterfall'));
       await expect(ref).toHaveText('5');
       await afterPaintedRows(page);
       await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
@@ -509,9 +524,7 @@ for (const portrait of [false, true]) {
       const rawCarrier = fixedY(70, 0);
       expect(Math.abs(median(averaged.map(sample => sample.floor)) - rawFloor)).toBeLessThan(pixelTolerance);
 
-      await openMoreTrace();
-      await avg.click({ timeout: 10_000 });
-      await expect(avg).toHaveAttribute('aria-pressed', 'false');
+      await setPressed(avg, false, openMoreTrace);
       await page.keyboard.press('Escape');
       await expect(ticks).toHaveText(['0', '-20', '-40', '-60']);
       const rawStart = sweeps.length;
