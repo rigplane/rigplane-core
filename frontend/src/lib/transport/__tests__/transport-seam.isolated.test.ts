@@ -38,20 +38,23 @@ function isCommentLine(line: string): boolean {
   return trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*') || trimmed.startsWith('<!--');
 }
 
-function matchingLines(content: string, pattern: RegExp): string[] {
-  return content.split('\n').filter((line) => !isCommentLine(line) && pattern.test(line));
-}
-
 describe('transport seam guards', () => {
-  const files = collectSourceFiles(SRC_ROOT);
+  // Both guards use the same source snapshot. Read each file once during
+  // collection so filesystem work is outside the individual test budgets.
+  const sources = collectSourceFiles(SRC_ROOT).map((full) => {
+    const lines = readFileSync(full, 'utf8').split('\n').filter((line) => !isCommentLine(line));
+    return {
+      path: projectPath(full),
+      webSocket: lines.find((line) => /new WebSocket\(/.test(line)),
+      fetches: lines.filter((line) => /fetch\(/.test(line)),
+    };
+  });
 
   it('no `new WebSocket(` outside lib/transport/', () => {
     const offenders: string[] = [];
-    for (const full of files) {
-      const rel = projectPath(full);
+    for (const { path: rel, webSocket } of sources) {
       if (rel.startsWith('lib/transport/')) continue;
-      const hits = matchingLines(readFileSync(full, 'utf8'), /new WebSocket\(/);
-      if (hits.length > 0) offenders.push(`${rel}: ${hits[0].trim()}`);
+      if (webSocket !== undefined) offenders.push(`${rel}: ${webSocket.trim()}`);
     }
     expect(offenders).toEqual([]);
   });
@@ -62,11 +65,9 @@ describe('transport seam guards', () => {
     // the Pro supervisor companion surface (`/api/local/...`), which is not
     // part of the /api/v1 seam and keeps its own fetch.
     const offenders: string[] = [];
-    for (const full of files) {
-      const rel = projectPath(full);
+    for (const { path: rel, fetches } of sources) {
       if (rel === 'lib/api/api-fetch.ts') continue;
-      const content = readFileSync(full, 'utf8');
-      for (const line of matchingLines(content, /fetch\(/)) {
+      for (const line of fetches) {
         if (rel === 'lib/stores/tuning.svelte.ts' && line.includes('/api/local')) continue;
         offenders.push(`${rel}: ${line.trim()}`);
       }
