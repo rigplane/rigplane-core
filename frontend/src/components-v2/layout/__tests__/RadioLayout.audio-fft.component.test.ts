@@ -6,6 +6,7 @@ import { audioScopeDisplayWindow, audioScopeProjection } from '$lib/runtime/adap
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { get } from 'svelte/store';
+import { t } from '$lib/i18n';
 import { ScopeController } from '$lib/runtime/scope-controller.svelte';
 import { PresentationResourceHost } from '$lib/runtime/resource-host';
 import { setCapabilities, clearCapabilities, getCapabilities } from '$lib/stores/capabilities.svelte';
@@ -18,6 +19,7 @@ import type { WsChannel } from '$lib/transport/ws-client';
 import * as componentKitActivation from '../../../component-kits/activation';
 import FiniteControlRendererFixture from '../../../primitives/control-instruments/__tests__/support/FiniteControlRendererFixture.svelte';
 import type { FiniteControlAppearance } from '../../../primitives/control-instruments/control-instrument-renderer.svelte';
+import bandPlanGoldens from '../../../components/spectrum/__tests__/fixtures/band-plan-responses.json';
 import producerFixtures from './fixtures/audio-fft-producer-frames.json';
 
 const h = vi.hoisted(() => ({ scope: null as unknown, host: null as unknown }));
@@ -243,7 +245,8 @@ it.each([false, true])('desktop waterfall adapts and REF uses the available cont
     target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')!.click();
     flushSync();
     expect(target.querySelector('[data-testid="scope-auto-floor-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
-    ref.querySelector<HTMLButtonElement>('[aria-label="Increase scope reference"]')!.click();
+    const increaseOffset = t('core.scope.more.increase', { control: t('core.scope.more.waterfallOffset') });
+    ref.querySelector<HTMLButtonElement>(`[aria-label="${increaseOffset}"]`)!.click();
     draw();
     expect(ref.querySelector('[data-testid="scope-ref-value"]')?.textContent).toBe('+5');
   }
@@ -312,13 +315,12 @@ describe('MOR-2545 PR2 — the scope status renders exactly once on both desktop
   // panel, as the old layer dropdown closed itself. Composed end-to-end:
   // real SpectrumToolbar, real ScopeControlsSurface, real More panel.
   it('closes the More panel when EiBi opens from it', async () => {
-    const layers = [{ name: 'Region 1', layer: 'r1' }, { name: 'Region 2', layer: 'r2' }];
     const jsonOk = (body: unknown) =>
       ({ ok: true, json: () => Promise.resolve(body) }) as Response;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.includes('/api/v1/band-plan/layers')) return jsonOk({ layers });
-      if (url.includes('/api/v1/band-plan/config')) return jsonOk({ region: 'US', availableRegions: ['US'] });
+      if (url.includes('/api/v1/band-plan/layers')) return jsonOk(bandPlanGoldens.layers);
+      if (url.includes('/api/v1/band-plan/config')) return jsonOk(bandPlanGoldens.config.US);
       return jsonOk({});
     }));
     select(false);

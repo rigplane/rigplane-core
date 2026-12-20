@@ -488,6 +488,7 @@ async def run() -> None:
     parser.add_argument("--freq", type=int, default=14_250_000)
     parser.add_argument("--model", default="IC-705")
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--band-plans-dir", type=Path)
     parser.add_argument(
         "--ack-delay",
         type=float,
@@ -636,6 +637,7 @@ async def run() -> None:
                 host="127.0.0.1",
                 port=args.port,
                 static_dir=Path("frontend/dist"),
+                band_plans_dir=args.band_plans_dir,
                 radio_model=args.model,
                 discovery=False,
             ),

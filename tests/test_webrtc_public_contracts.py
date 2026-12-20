@@ -215,6 +215,8 @@ def test_session_end_reason_names_are_stable() -> None:
         "negotiation_failed",
         "close_requested",
         "all_sessions_closed",
+        "turn_allocation_lost",
+        "turn_credentials_expired",
     }
 
 

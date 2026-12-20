@@ -43,7 +43,7 @@ import type { TxAuthoritySnapshot } from '../../../semantic/rx-tx-surface';
 import { qualifyDisplayObservation, qualifyRadioDisplayObservation } from './display-observation';
 import { deriveFilterWidthDisplay } from './filter-width-display';
 import { refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
-import { getFieldAvailabilityMessage, isFieldAvailable, isFieldFreshlyObserved } from '$lib/state/field-status';
+import { getFieldAvailability, getFieldAvailabilityMessage, isFieldAvailable, isFieldFreshlyObserved } from '$lib/state/field-status';
 import { modInputStateKey } from '$lib/radio/mod-input';
 import { flattenBands, findActiveBand, receiverInRepeaterBand } from '$lib/radio/band-plan';
 import { shiftFromDirection } from '$lib/radio/repeater-transitions';
@@ -1805,13 +1805,8 @@ function deriveCwKeyerReasons(
  * scope-adjacent state that reports independently of the `scope` capability
  * the way TX telemetry does.
  *
- * `mode`/`edge`/`span`/`speed`/`hold`/`refDb`/`duringTx`/`centerType`/
- * `vbwNarrow`/`rbw` are structurally available whenever the group is (every
- * scope-bearing single-RX radio supports them — the backend spec declares
- * all ten as read-only ingress leaves with no additional capability
- * distinction); `dual`/`receiver` additionally require `hasCap(caps,
- * 'dual_rx')` — the only generic tag available to gate "does dual-scope /
- * receiver-select make sense here" without a radio-specific table.
+ * Field status carries per-leaf support within the scope family. Dual and
+ * receiver selection also require the dual_rx capability.
  */
 function deriveScopeControls(
   state: ServerState | null, caps: Capabilities | null,
@@ -1819,32 +1814,28 @@ function deriveScopeControls(
   if (!hasCap(caps, 'scope')) return undefined;
   const hasReceiverSelect = hasCap(caps, 'dual_rx');
   const sc = state?.scopeControls;
+  function field<T>(leaf: keyof NonNullable<ServerState['scopeControls']>, value: T | undefined, structural = true) {
+    const path = `scopeControls.${leaf}`;
+    const availability = getFieldAvailability(state, path);
+    return txAuxField(structural && availability !== 'undeclared', availability === 'available',
+      value, fieldMessage(state, path));
+  }
+
   return {
-    mode: txAuxField(true, topFieldAvailable(state, 'scopeControls.mode'), numOrUndef(sc?.mode), fieldMessage(state, 'scopeControls.mode')),
-    edge: txAuxField(true, topFieldAvailable(state, 'scopeControls.edge'), numOrUndef(sc?.edge), fieldMessage(state, 'scopeControls.edge')),
-    span: txAuxField(true, topFieldAvailable(state, 'scopeControls.span'), numOrUndef(sc?.span), fieldMessage(state, 'scopeControls.span')),
-    speed: txAuxField(true, topFieldAvailable(state, 'scopeControls.speed'), numOrUndef(sc?.speed), fieldMessage(state, 'scopeControls.speed')),
-    hold: txAuxField(true, topFieldAvailable(state, 'scopeControls.hold'), boolOrUndef(sc?.hold), fieldMessage(state, 'scopeControls.hold')),
-    refDb: txAuxField(true, topFieldAvailable(state, 'scopeControls.refDb'), numOrUndef(sc?.refDb), fieldMessage(state, 'scopeControls.refDb')),
-    // MOR-3694: the declared REF range from capabilities; `null` fails the
-    // REF steppers closed (no fallback range).
+    mode: field('mode', numOrUndef(sc?.mode)),
+    edge: field('edge', numOrUndef(sc?.edge)),
+    span: field('span', numOrUndef(sc?.span)),
+    speed: field('speed', numOrUndef(sc?.speed)),
+    hold: field('hold', boolOrUndef(sc?.hold)),
+    refDb: field('refDb', numOrUndef(sc?.refDb)),
+    // MOR-3694: no declared REF range leaves the steppers inert.
     refRange: refRangeFromCaps(caps),
-    dual: txAuxField(
-      hasReceiverSelect, topFieldAvailable(state, 'scopeControls.dual'), boolOrUndef(sc?.dual), fieldMessage(state, 'scopeControls.dual'),
-    ),
-    receiver: txAuxField(
-      hasReceiverSelect, topFieldAvailable(state, 'scopeControls.receiver'), numOrUndef(sc?.receiver), fieldMessage(state, 'scopeControls.receiver'),
-    ),
-    duringTx: txAuxField(
-      true, topFieldAvailable(state, 'scopeControls.duringTx'), boolOrUndef(sc?.duringTx), fieldMessage(state, 'scopeControls.duringTx'),
-    ),
-    centerType: txAuxField(
-      true, topFieldAvailable(state, 'scopeControls.centerType'), numOrUndef(sc?.centerType), fieldMessage(state, 'scopeControls.centerType'),
-    ),
-    vbwNarrow: txAuxField(
-      true, topFieldAvailable(state, 'scopeControls.vbwNarrow'), boolOrUndef(sc?.vbwNarrow), fieldMessage(state, 'scopeControls.vbwNarrow'),
-    ),
-    rbw: txAuxField(true, topFieldAvailable(state, 'scopeControls.rbw'), numOrUndef(sc?.rbw), fieldMessage(state, 'scopeControls.rbw')),
+    dual: field('dual', boolOrUndef(sc?.dual), hasReceiverSelect),
+    receiver: field('receiver', numOrUndef(sc?.receiver), hasReceiverSelect),
+    duringTx: field('duringTx', boolOrUndef(sc?.duringTx)),
+    centerType: field('centerType', numOrUndef(sc?.centerType)),
+    vbwNarrow: field('vbwNarrow', boolOrUndef(sc?.vbwNarrow)),
+    rbw: field('rbw', numOrUndef(sc?.rbw)),
   };
 }
 

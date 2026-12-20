@@ -467,6 +467,7 @@ interface PanoramaWitness {
   acknowledgments: string[];
   active: boolean;
   pinned: boolean;
+  subArmed: boolean;
   baselineSignal: number;
   pixelLosses: number;
   refusals: string[];
@@ -489,19 +490,38 @@ interface PanoramaWitness {
   samples: { at: number; main: number; mounted: boolean; width: number; height: number; signal: number }[];
 }
 
-async function installPanoramaWitness(page: Page): Promise<void> {
-  const observe = (parseScopeFrame: typeof parseCurrentScopeFrame, parseGrant: typeof parseScopeGranted) => {
+async function installPanoramaWitness(page: Page, options?: { deferAlienSub?: boolean }): Promise<void> {
+  const observe = (parseScopeFrame: typeof parseCurrentScopeFrame, parseGrant: typeof parseScopeGranted, deferAlienSub: boolean) => {
     // Exercise the production PCM fallback when optional WebCodecs is absent.
     Object.defineProperty(window, 'AudioDecoder', { configurable: true, value: undefined });
-    const win = window as Window & { __PANORAMA__?: PanoramaWitness };
+    const win = window as Window & { __PANORAMA__?: PanoramaWitness; __PANORAMA_ARM_SUB__?: () => void };
     const w: PanoramaWitness = {
       requests: [], grants: [],
-      acknowledgments: [], active: false, pinned: false, baselineSignal: 0, pixelLosses: 0, main: 0, sub: 0, audioWire: 0, pcmBuffers: 0,
+      acknowledgments: [], active: false, pinned: false, subArmed: !deferAlienSub, baselineSignal: 0, pixelLosses: 0, main: 0, sub: 0, audioWire: 0, pcmBuffers: 0,
       refusals: [], changingMain: 0, advancingSpectrum: 0,
       finiteSamples: 0, nonzeroSamples: 0, invalidSamples: 0, subChecks: 0, losses: 0,
       latestMain: -1, lastReceiver: -1, frames: [], samples: [], pcm: [],
     };
     win.__PANORAMA__ = w;
+    // Alien SUB stays off the wire until arming, so MAIN pins from genuine MAIN.
+    const latestMain = new Map<WebSocket, ScopeSubscription>();
+    const mirrorAlienSub = (socket: WebSocket, request: ScopeSubscription): void => {
+      if (request.receiver !== 0 || socket.readyState !== 1) return;
+      const spanHz = 'spanHz' in request.view ? request.view.spanHz : request.view.endHz - request.view.startHz;
+      try {
+        socket.send(JSON.stringify({ ...request, receiver: 1, view: { follow: 'vfo', spanHz } }));
+      } catch (error) {
+        // A closing race retries on the next negotiation; anything else must throw.
+        if (socket.readyState === 1) throw error;
+      }
+    };
+    win.__PANORAMA_ARM_SUB__ = () => {
+      w.subArmed = true;
+      for (const [socket, request] of latestMain) {
+        if (socket.readyState !== 1) { latestMain.delete(socket); continue; }
+        mirrorAlienSub(socket, request);
+      }
+    };
     let panel: HTMLElement | null = null;
     let canvas: HTMLCanvasElement | null = null;
     let width = 0;
@@ -569,11 +589,13 @@ async function installPanoramaWitness(page: Page): Promise<void> {
           const request = JSON.parse(data) as ScopeSubscription & { type: string };
           if (request.type === 'subscribe' && request.sourceId === 'radio' && request.receiver === 0) {
             w.requests.push(request);
-            // Demand alien SUB frames on this connection without replacing MAIN.
-            const spanHz = 'spanHz' in request.view ? request.view.spanHz : request.view.endHz - request.view.startHz;
-            send(JSON.stringify({ ...request, receiver: 1, view: { follow: 'vfo', spanHz } }));
+            latestMain.set(this, request);
+            if (w.subArmed) mirrorAlienSub(this, request);
           }
         };
+        if (path === '/api/v1/scope') {
+          this.addEventListener('close', () => { latestMain.delete(this); });
+        }
         this.addEventListener('message', (event: MessageEvent) => {
           if (typeof event.data === 'string') {
             try {
@@ -651,7 +673,14 @@ async function installPanoramaWitness(page: Page): Promise<void> {
     }
     window.WebSocket = ObservedSocket;
   };
-  await page.addInitScript(`(${observe.toString()})(${parseCurrentScopeFrame.toString()}, ${parseScopeGranted.toString()});`);
+  await page.addInitScript(`(${observe.toString()})(${parseCurrentScopeFrame.toString()}, ${parseScopeGranted.toString()}, ${options?.deferAlienSub === true});`);
+}
+
+/** Subscribe the deferred alien SUB on the live scope connection (and re-arm every later MAIN negotiation). */
+async function armAlienSub(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    (window as Window & { __PANORAMA_ARM_SUB__?: () => void }).__PANORAMA_ARM_SUB__?.();
+  });
 }
 
 async function panoramaWitness(page: Page): Promise<PanoramaWitness> {
@@ -720,23 +749,28 @@ panoramaTest.describe('simulated mixed receiver panorama with real PCM', () => {
     const server = await startJourneyServer(journeyPort(18770), 14_286_000, ['--panorama-audio']);
     try {
       await installWebSocketInterceptor(page);
-      await installPanoramaWitness(page);
+      // MOR-5734: keep alien SUB off the wire until genuine MAIN pins.
+      await installPanoramaWitness(page, { deferAlienSub: true });
       await page.goto('/?ui=v2', { waitUntil: 'domcontentloaded' });
       await expect(page.locator('[role="status"][title="Control WebSocket: connected"]')).toBeVisible();
       await expect.poll(async () => (await page.request.get('/api/v1/state')).json()).toMatchObject({ active: 'MAIN' });
       await page.getByTestId('rx-audio-monitor-live').click();
       await expect.poll(async () => (await panoramaWitness(page)).main).toBeGreaterThan(3);
-      await expect.poll(async () => (await panoramaWitness(page)).sub).toBeGreaterThan(3);
       await expect.poll(async () => (await panoramaWitness(page)).pcmBuffers).toBeGreaterThan(5);
       await expect.poll(async () => (await panoramaWitness(page)).audioWire).toBeGreaterThan(5);
       await page.evaluate(() => { (window as Window & { __PANORAMA__?: PanoramaWitness }).__PANORAMA__!.active = true; });
-      const before = await panoramaWitness(page);
-      expect(before.pcm.at(-1)?.state).toBe('running');
+      const ready = await panoramaWitness(page);
+      expect(ready.pcm.at(-1)?.state).toBe('running');
       await expectServerMain(page, { freqHz: 14_286_000 });
-      expect(before.nonzeroSamples).toBeGreaterThan(0);
-      expect(before.invalidSamples).toBe(0);
+      expect(ready.nonzeroSamples).toBeGreaterThan(0);
+      expect(ready.invalidSamples).toBe(0);
       const modeKey = page.getByTestId('standard-mode-LSB').getByRole('radio');
+      // Pinned implies baselineSignal >= 20; SUB is still off the wire here.
       await expect.poll(async () => (await panoramaWitness(page)).pinned).toBe(true);
+      expect((await panoramaWitness(page)).sub).toBe(0);
+      await armAlienSub(page);
+      await expect.poll(async () => (await panoramaWitness(page)).sub).toBeGreaterThan(3);
+      const before = await panoramaWitness(page);
       const requestsBefore = (await panoramaWitness(page)).requests.length;
       const refusalsBefore = (await panoramaWitness(page)).refusals.length;
       await modeKey.click();

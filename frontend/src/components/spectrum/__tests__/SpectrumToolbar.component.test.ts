@@ -9,6 +9,7 @@ import { createRawSnippet, mount, unmount, flushSync, tick } from 'svelte';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ScopeSpanControl } from '$lib/runtime/scope-controller.svelte';
+import bandPlanGoldens from './fixtures/band-plan-responses.json';
 
 // ── Hoisted authority/intent harnesses ─────────────────────────────────────
 
@@ -135,7 +136,8 @@ const fetchMock = vi.mocked(globalThis.fetch);
 import SpectrumToolbar from '../SpectrumToolbar.svelte';
 import HostedToolbarWithScopeSurface from './support/HostedToolbarWithScopeSurface.svelte';
 import { topologyFixtures, withScopeControls } from '../../../semantic/fixtures/topologies';
-import { getLocale, setLocale } from '$lib/i18n';
+import * as stackedTraceStore from '$lib/stores/stacked-trace.svelte';
+import { getLocale, setLocale, t } from '$lib/i18n';
 import ruRU from '$lib/i18n/locales/ru-RU.json' with { type: 'json' };
 
 // ── Fact and mount helpers ─────────────────────────────────────────────────
@@ -504,10 +506,11 @@ describe('scope-control intents', () => {
   // with the radio REF unread. The offset leaves through the bindable
   // autoFloorRef prop; the panel feeds it to the waterfall renderer only.
   describe('AUTO on: REF steps the client-side waterfall offset', () => {
-    /** The desktop REF cluster: [−, value, +, AUTO] buttons plus the value slot. */
-    function desktopRefCluster(root: HTMLElement) {
+    /** The desktop REF or waterfall offset cluster, including the AUTO key. */
+    function desktopRefCluster(root: HTMLElement, autoFloor: boolean) {
+      const label = autoFloor ? t('core.scope.more.waterfallOffset') : 'REF';
       const group = Array.from(root.querySelectorAll<HTMLElement>('.toolbar-group.hide-mobile'))
-        .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === 'REF')!;
+        .find((item) => item.querySelector('.toolbar-label')?.textContent?.trim() === label)!;
       return {
         minus: group.querySelectorAll<HTMLButtonElement>('button')[0]!,
         plus: group.querySelectorAll<HTMLButtonElement>('button')[1]!,
@@ -519,7 +522,7 @@ describe('scope-control intents', () => {
     it('steps minus/plus/reset on the bindable offset and never dispatches onRefChange', () => {
       authorityHarness.current = authority({ scopeControls: scopeFacts({ refDb: field(5) }) });
       const target = mountToolbar({ autoFloor: true, autoFloorRef: 0 });
-      const cluster = desktopRefCluster(target);
+      const cluster = desktopRefCluster(target, true);
       // The slot shows the OFFSET (0), not the radio readback (+5).
       expect(cluster.value.textContent).toBe('0');
       cluster.plus.click();
@@ -546,7 +549,7 @@ describe('scope-control intents', () => {
     it('clamps the offset to the ±30 dB display range BRT uses', () => {
       authorityHarness.current = authority({ scopeControls: scopeFacts({ refDb: field(5) }) });
       const target = mountToolbar({ autoFloor: true, autoFloorRef: 25 });
-      const cluster = desktopRefCluster(target);
+      const cluster = desktopRefCluster(target, true);
       cluster.plus.click();
       flushSync();
       expect(cluster.value.textContent).toBe('+30');
@@ -561,7 +564,7 @@ describe('scope-control intents', () => {
         scopeControls: scopeFacts({ refDb: field(0, { known: false }), refRange: null }),
       });
       const target = mountToolbar({ autoFloor: true, autoFloorRef: 0 });
-      const cluster = desktopRefCluster(target);
+      const cluster = desktopRefCluster(target, true);
       expect(cluster.minus.disabled).toBe(false);
       expect(cluster.plus.disabled).toBe(false);
       expect(cluster.value.textContent).toBe('0');
@@ -574,9 +577,9 @@ describe('scope-control intents', () => {
     it('turning AUTO off returns REF to the radio readback and the radio intent', () => {
       authorityHarness.current = authority({ scopeControls: scopeFacts({ refDb: field(5) }) });
       const target = mountToolbar({ autoFloor: true, autoFloorRef: 10 });
-      const cluster = desktopRefCluster(target);
-      cluster.auto.click();
+      desktopRefCluster(target, true).auto.click();
       flushSync();
+      const cluster = desktopRefCluster(target, false);
       expect(cluster.auto.getAttribute('aria-pressed')).toBe('false');
       expect(cluster.value.textContent).toBe('+5');
       cluster.plus.click();
@@ -875,15 +878,18 @@ describe('structural and browser-local behavior', () => {
     expect(auto).not.toBeNull();
     // It sits in the REF cluster, after the REF stepper.
     const refGroup = auto.closest('.toolbar-group')!;
-    expect(refGroup.querySelector('.toolbar-label')!.textContent!.trim()).toBe('REF');
+    const label = () => refGroup.querySelector('.toolbar-label')!.textContent?.trim();
+    expect(label()).toBe('REF');
     const lit = () => auto.getAttribute('aria-pressed') === 'true' || auto.classList.contains('active');
     expect(lit()).toBe(false);
     auto.click();
     flushSync();
     expect(lit()).toBe(true);
+    expect(label()).toBe('Waterfall offset');
     auto.click();
     flushSync();
     expect(lit()).toBe(false);
+    expect(label()).toBe('REF');
     for (const [, spy] of scopeSpies()) expect(spy).not.toHaveBeenCalled();
     expect(sendCommandAlarm).not.toHaveBeenCalled();
   });
@@ -903,16 +909,16 @@ describe('band-plan credential-free HTTP', () => {
       if (url.endsWith('/layers')) {
         return {
           ok: true,
-          json: async () => ({ layers: [{ layer: 'ham', name: 'Ham' }, { layer: 'eibi', name: 'EiBi' }] }),
+          json: async () => bandPlanGoldens.layers,
         } as Response;
       }
       if (url.endsWith('/config') && init?.method === 'POST') {
-        return { ok: true, json: async () => ({}) } as Response;
+        return { ok: true, json: async () => bandPlanGoldens.configPost['IARU-R1'] } as Response;
       }
       if (url.endsWith('/config')) {
         return {
           ok: true,
-          json: async () => ({ region: 'US', availableRegions: ['US', 'CA'] }),
+          json: async () => bandPlanGoldens.config.US,
         } as Response;
       }
       throw new Error(`unexpected fetch ${url}`);
@@ -935,10 +941,10 @@ describe('band-plan credential-free HTTP', () => {
     });
     target.querySelector<HTMLButtonElement>('.layer-toggle-btn')!.click();
     flushSync();
-    const caButton = Array.from(target.querySelectorAll<HTMLButtonElement>('.region-btn'))
-      .find((item) => item.textContent?.trim() === 'CA');
-    expect(caButton).toBeDefined();
-    caButton!.click();
+    const regionOneButton = Array.from(target.querySelectorAll<HTMLButtonElement>('.region-btn'))
+      .find((item) => item.textContent?.trim() === 'IARU-R1');
+    expect(regionOneButton).toBeDefined();
+    regionOneButton!.click();
 
     await vi.waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith('/api/v1/band-plan/config', {
@@ -946,7 +952,7 @@ describe('band-plan credential-free HTTP', () => {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ region: 'CA' }),
+        body: JSON.stringify({ region: 'IARU-R1' }),
       });
     });
   });
@@ -1211,24 +1217,18 @@ describe('hosted one row + More screen group (MOR-2545 PR2)', () => {
   // and enforcement boundary" block uses), because a raw stub cannot render
   // a real snippet. PR3's e2e spec opens the real panel end-to-end.
   it('builds the screen group and the row tail from the SAME handlers and state as the unhosted row', () => {
-    expect(TOOLBAR_SOURCE).toMatch(/\{#snippet screenGroup\(closeMore\?: \(\) => void\)\}/);
+    expect(TOOLBAR_SOURCE).toMatch(/\{#snippet screenGroup\(closeMore\?: Parameters<MoreScreenSnippet>\[0\], waterfallOffset\?: Parameters<MoreScreenSnippet>\[1\]\)\}/);
     expect(TOOLBAR_SOURCE).toMatch(/\{#snippet rowTail\(\)\}/);
-    // [binding, expected template occurrences]: AVG/PEAK have ONE capsule
-    // definition (the shared `avgPeakKeys` snippet) rendered at TWO sites
-    // (the row's quick keys + the More screen group) plus the UNHOSTED
-    // group-D copy — the shared snippet is what makes the row's quick keys
-    // and More's AVG/PEAK the same control, not a fork; the BRT steppers
-    // also serve the mobile display-gear popover (issue #812) and the
-    // unhosted row; STEP has three sites (unhosted, row tail, More copy).
+    // BRT and STEP share their handlers with the other toolbar presentations.
     for (const [expr, count] of [
-      ['onclick={() => (enableAvg = !enableAvg)}', 2],
-      ['onclick={() => (enablePeakHold = !enablePeakHold)}', 2],
-      ['onclick={() => (enableSmooth = !enableSmooth)}', 2],
-      ['{@render avgPeakKeys()}', 2],
-      ['onclick={() => onScopeDemandChange(!scopeDemandOn)}', 2],
+      ['() => (enableAvg = !enableAvg)', 2],
+      ['() => (enablePeakHold = !enablePeakHold)', 2],
+      ['() => (enableSmooth = !enableSmooth)', 3],
+      ['{@render avgPeakKeys()}', 1],
+      ['() => onScopeDemandChange(!scopeDemandOn)', 2],
       ['onclick={() => (brtLevel = clampBrt(brtLevel, -5))}', 3],
       ['onclick={() => (brtLevel = clampBrt(brtLevel, 5))}', 3],
-      ['onclick={toggleAutoStep}', 2],
+      ['onclick={toggleAutoStep}', 1],
       ['onclick={cycleStep}', 6],
       ['onclick={cycleStepDown}', 3],
       ['onchange={() => toggleLayer(layer.layer)}', 1],
@@ -1255,7 +1255,7 @@ describe('hosted one row + More screen group (MOR-2545 PR2)', () => {
   // raw stub cannot render the real snippet); the composed click-through
   // lives in RadioLayout.audio-fft.component.test.ts.
   it('hands the screen group a close callback and the EiBi entry calls it', () => {
-    expect(TOOLBAR_SOURCE).toMatch(/\{#snippet screenGroup\(closeMore\?: \(\) => void\)\}/);
+    expect(TOOLBAR_SOURCE).toMatch(/\{#snippet screenGroup\(closeMore\?: Parameters<MoreScreenSnippet>\[0\], waterfallOffset\?: Parameters<MoreScreenSnippet>\[1\]\)\}/);
     expect(TOOLBAR_SOURCE).toMatch(/onclick=\{\(\) => \{ showEiBi = true; closeMore\?\.\(\); \}\}/);
   });
 
@@ -1576,28 +1576,260 @@ describe('hosted toolbar: AUTO REF steps the local waterfall offset (MOR-4605)',
     // AUTO off: the semantic REF key reaches the radio callback.
     refKey('Increase scope reference').click();
     flushSync();
-    expect(onRefChange).toHaveBeenCalledTimes(1);
+    expect(onRefChange).toHaveBeenCalledExactlyOnceWith(0);
     expect(last()).toEqual({ autoFloor: false, autoFloorRef: 0 });
     onRefChange.mockClear();
 
-    // AUTO on (the key lives in the More screen group).
-    target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')?.click();
+    target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')!.click();
     flushSync();
-    target.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!.click();
+    const radio = target.querySelector('[data-testid="scope-more-section-radio"]')!;
+    const waterfall = target.querySelector('[data-testid="scope-more-section-waterfall"]')!;
+    const value = () => target.querySelector('[data-testid="scope-ref-value"]')!.textContent;
+    const offsetRow = () => waterfall.querySelector('[data-testid="scope-overflow-ref"]');
+    const radioRef = () => radio.querySelector('[data-testid="scope-overflow-ref"]');
+    const floorKey = waterfall.querySelector<HTMLButtonElement>('[data-testid="scope-auto-floor-toggle"]')!;
+    waterfall.querySelector('summary')!.click();
+    expect(value()).toBe('-5');
+    expect(radioRef()?.textContent).toContain('Reference level');
+
+    floorKey.click();
     flushSync();
     expect(last().autoFloor).toBe(true);
-
-    const value = () => target.querySelector('[data-testid="scope-ref-value"]')!.textContent;
     expect(value()).toBe('0');
-    refKey('Increase scope reference').click();
-    refKey('Increase scope reference').click();
+    expect(radioRef()).toBeNull();
+    expect(offsetRow()?.textContent).toContain('Waterfall offset');
+    const rowLabel = target.querySelector('[data-testid="scope-ref"] .scope-name')!;
+    expect(rowLabel.textContent?.trim()).toBe('Offset');
+    expect(rowLabel.getAttribute('title')).toBe('Waterfall offset');
+
+    refKey('Increase Waterfall offset').click();
+    offsetRow()!.querySelector<HTMLButtonElement>('[aria-label="Increase Waterfall offset"]')!.click();
     flushSync();
     expect(last()).toEqual({ autoFloor: true, autoFloorRef: 10 });
     expect(value()).toBe('+10');
-    refKey('Decrease scope reference').click();
-    flushSync();
-    expect(last().autoFloorRef).toBe(5);
+    expect(offsetRow()!.querySelector('output')!.textContent).toBe('+10');
     expect(onRefChange).not.toHaveBeenCalled();
+
+    floorKey.click();
+    flushSync();
+    expect(value()).toBe('-5');
+    expect(offsetRow()).toBeNull();
+    expect(radioRef()!.querySelector('output')!.textContent).toBe('-5');
+    radioRef()!.querySelector<HTMLButtonElement>('[aria-label="Increase Reference level"]')!.click();
+    expect(onRefChange).toHaveBeenCalledExactlyOnceWith(0);
+    expect(last()).toEqual({ autoFloor: false, autoFloorRef: 10 });
     expect(sendCommandAlarm).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('hosted scope More sections', () => {
+  const storageKey = 'rigplane:panel-collapsed';
+
+  function openMenu() {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(HostedToolbarWithScopeSurface, {
+      target,
+      props: { view: withScopeControls(topologyFixtures['1/single']), onRefChange: vi.fn(), onState: vi.fn() },
+    });
+    components.push(component);
+    flushSync();
+    const clickMore = () => {
+      target.querySelector<HTMLButtonElement>('[data-testid="scope-more"]')!.click();
+      flushSync();
+    };
+    clickMore();
+    const panel = target.querySelector<HTMLElement>('[data-testid="scope-more-panel"]')!;
+    const sections = [...panel.querySelectorAll<HTMLDetailsElement>('details')];
+    const section = (id: string) => panel.querySelector<HTMLDetailsElement>(`[data-testid="scope-more-section-${id}"]`)!;
+    const toggle = (id: string) => { section(id).querySelector('summary')!.click(); flushSync(); };
+    return { panel, sections, section, toggle, clickMore, target };
+  }
+
+  const ok = (body: unknown) => ({ ok: true, json: async () => body }) as Response;
+
+  function serveBandPlan(layersResponse: Response | Promise<Response> = ok(bandPlanGoldens.layers)) {
+    fetchMock.mockImplementation(async (url) => String(url).endsWith('/layers')
+      ? layersResponse
+      : ok(bandPlanGoldens.config.US));
+  }
+
+  it.each([
+    ['en-US', ['Radio scope', 'Spectrum trace', 'Waterfall', 'Tuning', 'Band plan overlay', 'Scope data']],
+    ['ru-RU', ['Скоп радио', 'Спектр', 'Водопад', 'Перестройка частоты', 'План диапазонов', 'Данные скопа']],
+  ] as const)('orders and localizes all section headings in %s', (locale, headings) => {
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      const { sections } = openMenu();
+      expect(sections.map((section) => section.querySelector('summary strong')!.textContent)).toEqual(headings);
+      expect(sections.map((section) => section.open)).toEqual([true, false, false, false, false, false]);
+      expect(localStorage.getItem(storageKey)).toBeNull();
+    } finally {
+      setLocale(previous);
+    }
+  });
+
+  it('remembers both an opened and a closed section when More is reopened', () => {
+    const menu = openMenu();
+    menu.toggle('radio');
+    menu.toggle('waterfall');
+    expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual({
+      'scope-more-radio': true, 'scope-more-waterfall': false,
+    });
+    menu.clickMore();
+    expect(menu.target.querySelector('[data-testid="scope-more-panel"]')).toBeNull();
+    menu.clickMore();
+    const details = [...menu.target.querySelectorAll<HTMLDetailsElement>('details')];
+    expect(details.map((section) => section.open)).toEqual([false, false, true, false, false, false]);
+  });
+
+  it('shows loading until the layer reply arrives, then empty when only EiBi is present', async () => {
+    let reply!: (response: Response) => void;
+    serveBandPlan(new Promise((resolve) => { reply = resolve; }));
+    const menu = openMenu();
+    menu.toggle('bands');
+    expect(menu.section('bands').textContent).toContain('Loading band plan…');
+    expect(menu.section('bands').textContent).not.toContain('No band plan loaded');
+    reply(ok({ layers: bandPlanGoldens.layers.layers.filter(({ layer }) => layer === 'broadcast-eibi') }));
+    await vi.waitFor(() => expect(menu.section('bands').textContent).toContain('No band plan loaded'));
+    expect(menu.section('bands').textContent).not.toContain('Loading band plan…');
+    expect(menu.section('bands').querySelector('[data-testid="scope-more-layers"]')).toBeNull();
+  });
+
+  it('shows a failure when the layer request fails', async () => {
+    serveBandPlan({ ok: false, status: 503 } as Response);
+    const menu = openMenu();
+    menu.toggle('bands');
+    await vi.waitFor(() => expect(menu.section('bands').textContent).toContain('Could not load the band plan'));
+    expect(menu.section('bands').textContent).not.toContain('No band plan loaded');
+  });
+
+  it.each([
+    ['en-US', ['US (ARRL)', 'Region 1 · Europe, Africa, Russia', 'Region 2 · The Americas', 'Region 3 · Asia-Pacific']],
+    ['ru-RU', ['США (ARRL)', 'Район 1 · Европа, Африка, Россия', 'Район 2 · Северная и Южная Америка', 'Район 3 · Азия и Океания']],
+    ['ja-JP', ['米国（ARRL）', '第1地域 · 欧州、アフリカ、ロシア', '第2地域 · 南北アメリカ', '第3地域 · アジア太平洋']],
+  ] as const)('labels the four producer regions in %s', async (locale, labels) => {
+    serveBandPlan();
+    const previous = getLocale();
+    setLocale(locale);
+    try {
+      const menu = openMenu();
+      menu.toggle('bands');
+      const regionLabels = () => [...menu.section('bands').querySelectorAll('.region-key')]
+        .map((option) => option.textContent?.trim());
+      await vi.waitFor(() => expect(regionLabels()).toEqual(labels));
+    } finally {
+      setLocale(previous);
+    }
+  });
+
+  it('hides the flat trace keys in both placements during 3D and restores their settings', () => {
+    const wasEnabled = stackedTraceStore.isStackedTraceEnabled();
+    const unavailable = vi.spyOn(stackedTraceStore, 'isStackedTraceUnavailable').mockReturnValue(false);
+    try {
+      stackedTraceStore.setStackedTraceEnabled(false);
+      const menu = openMenu();
+      menu.toggle('trace');
+      const trace = menu.section('trace');
+      const quick = menu.target.querySelector('[data-testid="toolbar-quick-keys"]')!;
+      const quickKey = (label: string) => [...quick.querySelectorAll('button')]
+        .find((key) => key.textContent?.trim() === label);
+      const traceKey = (label: string) => trace.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
+      const stacked = trace.querySelector<HTMLButtonElement>('[data-testid="scope-3d-toggle"]')!;
+      quickKey('AVG')!.click();
+      flushSync();
+      expect(traceKey('Average')!.getAttribute('aria-pressed')).toBe('false');
+      expect(traceKey('Peak hold')!.getAttribute('aria-pressed')).toBe('true');
+
+      stacked.click();
+      flushSync();
+      expect(stacked.getAttribute('aria-pressed')).toBe('true');
+      expect(quickKey('AVG')).toBeUndefined();
+      expect(quickKey('PEAK')).toBeUndefined();
+      expect(traceKey('Average')).toBeNull();
+      expect(traceKey('Peak hold')).toBeNull();
+
+      stacked.click();
+      flushSync();
+      expect(stacked.getAttribute('aria-pressed')).toBe('false');
+      expect(quickKey('AVG')!.getAttribute('aria-pressed')).toBe('false');
+      expect(quickKey('PEAK')!.getAttribute('aria-pressed')).toBe('true');
+      expect(traceKey('Average')!.getAttribute('aria-pressed')).toBe('false');
+      expect(traceKey('Peak hold')!.getAttribute('aria-pressed')).toBe('true');
+    } finally {
+      stackedTraceStore.setStackedTraceEnabled(wasEnabled);
+      unavailable.mockRestore();
+    }
+  });
+
+  it('keeps 3D disabled with a visible WebGL2 reason', () => {
+    const unavailable = vi.spyOn(stackedTraceStore, 'isStackedTraceUnavailable').mockReturnValue(true);
+    try {
+      const menu = openMenu();
+      menu.toggle('trace');
+      const section = menu.section('trace');
+      const key = section.querySelector<HTMLButtonElement>('[data-testid="scope-3d-toggle"]')!;
+      expect(key.disabled).toBe(true);
+      expect(section.textContent).toContain('3D view is not available: this browser provides no WebGL2');
+    } finally {
+      unavailable.mockRestore();
+    }
+  });
+
+  it('renders labels and hints for choices, toggles, steppers, layers and actions', async () => {
+    serveBandPlan();
+    const menu = openMenu();
+    await vi.waitFor(() => expect(menu.panel.querySelector('[data-testid="scope-more-layers"]')).not.toBeNull());
+    for (const [id, label, hint] of [
+      ['radio', 'Sweep mode', 'Around the VFO, or between fixed edges'],
+      ['trace', 'Average', 'Smooths the trace over time'],
+      ['waterfall', 'Brightness', 'Shifts the whole waterfall lighter or darker'],
+      ['waterfall', 'Colours', 'Choose the waterfall palette'],
+      ['tuning', 'Tuning step', 'Frequency change per click or key'],
+      ['bands', 'Show', 'Tap to show or hide a layer'],
+      ['bands', 'Shortwave broadcast schedule', 'Opens the EiBi station browser'],
+      ['data', 'Live scope data', 'Switch off to stop the data stream and save bandwidth'],
+    ]) {
+      const copy = [...menu.section(id).querySelectorAll('.more-copy')].find((node) => node.querySelector('strong')?.textContent === label);
+      expect(copy?.querySelector('small')?.textContent, label).toBe(hint);
+    }
+    const waterfall = menu.section('waterfall');
+    expect(waterfall.querySelector('[data-testid="scope-auto-floor-toggle"]')?.getAttribute('title'))
+      .toBe('Follows the noise level so noise stays dark');
+    expect(waterfall.textContent).toContain('Follows the noise level so noise stays dark');
+    expect(waterfall.querySelector('select')?.title).toBe('Choose the waterfall palette');
+    expect(menu.section('radio').querySelector('[data-testid="scope-mode-0"]')?.getAttribute('title'))
+      .toBe('Around the VFO, or between fixed edges');
+    expect(menu.section('bands').textContent).toContain('Amateur segments');
+    expect(menu.section('waterfall').querySelector('option[value="grayscale"]')?.textContent).toBe('Grey');
+  });
+
+  it('renders menu copy, options, and accessible labels through the pseudo-locale', async () => {
+    serveBandPlan();
+    const previous = getLocale();
+    setLocale('qps-ploc');
+    try {
+      const menu = openMenu();
+      await vi.waitFor(() => expect(menu.panel.querySelector('[data-testid="scope-more-layers"]')).not.toBeNull());
+      for (const id of ['trace', 'waterfall', 'tuning', 'bands', 'data']) menu.toggle(id);
+      const walker = document.createTreeWalker(menu.panel, NodeFilter.SHOW_TEXT);
+      const strings: string[] = [];
+      while (walker.nextNode()) {
+        const value = walker.currentNode.textContent?.trim();
+        if (value) strings.push(value);
+      }
+      for (const node of [menu.panel, ...menu.panel.querySelectorAll('[aria-label], [title]')]) {
+        for (const attr of ['aria-label', 'title']) {
+          const value = node.getAttribute(attr);
+          if (value) strings.push(value);
+        }
+      }
+      expect(strings.length).toBeGreaterThan(50);
+      for (const value of strings) expect(value).toMatch(/^⟦.*⟧$/u);
+    } finally {
+      setLocale(previous);
+    }
   });
 });

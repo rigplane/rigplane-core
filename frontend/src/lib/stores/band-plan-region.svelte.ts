@@ -11,6 +11,11 @@ import {
   localCopyServesRegion, parseSegmentsResponse, type RemoteSegment,
 } from '../../components/spectrum/band-plan-logic';
 
+interface BandPlanConfigResponse {
+  region: string;
+  availableRegions: string[];
+}
+
 const CONFIG_URL = '/api/v1/band-plan/config';
 
 /** `null` until the server has said which region is in effect. */
@@ -60,7 +65,7 @@ export function loadBandPlanConfig(): Promise<void> {
     try {
       const resp = await apiFetch(CONFIG_URL, { headers: getAuthHeaders() });
       if (!resp.ok) return;
-      const config = await resp.json();
+      const config: BandPlanConfigResponse = await resp.json();
       if (startedAt !== epoch) return;
       if (typeof config.region === 'string' && config.region !== '') {
         region = config.region;

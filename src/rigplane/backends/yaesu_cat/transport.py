@@ -252,7 +252,11 @@ class YaesuCatTransport:
 
     @property
     def connected(self) -> bool:
-        return self.io_available and self._link_health.responding
+        return self.io_available and self.responding
+
+    @property
+    def responding(self) -> bool:
+        return self._link_health.responding
 
     @property
     def no_reply(self) -> bool:

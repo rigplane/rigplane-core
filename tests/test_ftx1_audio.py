@@ -25,16 +25,10 @@ def mock_audio_driver():
 
 @pytest.fixture
 def radio(mock_audio_driver):
-    with patch("rigplane.backends.yaesu_cat.radio.YaesuCatTransport") as MockTransport:
-        transport = MagicMock()
-        transport.connected = True
-        transport.close = AsyncMock()
-        MockTransport.return_value = transport
-        r = YaesuCatRadio(
-            device="/dev/ttyUSB0",
-            audio_driver=mock_audio_driver,
-        )
-        return r
+    radio = YaesuCatRadio(device="/dev/ttyUSB0", audio_driver=mock_audio_driver)
+    radio._transport._connected = True
+    radio._transport.close = AsyncMock()
+    return radio
 
 
 # ---------------------------------------------------------------------------
@@ -66,10 +60,7 @@ def test_audio_driver_default_construction():
     """
     from rigplane.audio.usb_driver import AudioDeviceConfig
 
-    with (
-        patch("rigplane.backends.yaesu_cat.radio.YaesuCatTransport"),
-        patch("rigplane.audio.usb_driver.UsbAudioDriver") as MockDriver,
-    ):
+    with patch("rigplane.audio.usb_driver.UsbAudioDriver") as MockDriver:
         MockDriver.return_value = MagicMock()
         radio = YaesuCatRadio(
             device="/dev/ttyUSB0",

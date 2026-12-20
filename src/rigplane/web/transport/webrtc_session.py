@@ -78,7 +78,7 @@ if TYPE_CHECKING:
 
     from ...radio_protocol import Radio
     from ..server import WebServer  # noqa: TID251
-    from .ice_gathering import IceGatheringPolicy, IceServer  # noqa: TID251
+    from .ice_gathering import IceGatheringPolicy, IceServer, TurnFailureReason  # noqa: TID251
 
 __all__ = [
     "WebRtcSessionError",
@@ -312,6 +312,18 @@ class WebRtcSessionManager:
         def _on_datachannel(channel: RTCDataChannel) -> None:
             self._dispatch_channel(session_id, session, channel)
 
+        def _begin_close(reason: WebRtcSessionEndReason) -> asyncio.Task[None] | None:
+            if session._close_reason is not None:
+                return None
+            session._close_reason = reason
+            task = asyncio.create_task(self._drop(session_id, reason))
+            session.tasks.add(task)
+            task.add_done_callback(session.tasks.discard)
+            return task
+
+        def _on_turn_failure(reason: TurnFailureReason) -> None:
+            _begin_close(WebRtcSessionEndReason(reason))
+
         @pc.on("connectionstatechange")  # type: ignore[misc, no-untyped-call, untyped-decorator]
         def _on_state() -> asyncio.Task[None] | None:
             state = pc.connectionState
@@ -319,17 +331,10 @@ class WebRtcSessionManager:
                 session.ever_connected = True
             elif state == "disconnected":
                 self._fence_peer(session_id)
-            elif state in ("failed", "closed") and session._close_reason is None:
-                reason = (
-                    WebRtcSessionEndReason.PEER_FAILED
-                    if state == "failed"
-                    else WebRtcSessionEndReason.PEER_CLOSED
-                )
-                session._close_reason = reason
-                task = asyncio.create_task(self._drop(session_id, reason))
-                session.tasks.add(task)
-                task.add_done_callback(session.tasks.discard)
-                return task
+            elif state == "failed":
+                return _begin_close(WebRtcSessionEndReason.PEER_FAILED)
+            elif state == "closed":
+                return _begin_close(WebRtcSessionEndReason.PEER_CLOSED)
             return None
 
         try:
@@ -339,7 +344,7 @@ class WebRtcSessionManager:
                 else IceGatheringPolicy()
             )
             with (
-                apply_ice_gathering_policy(policy),
+                apply_ice_gathering_policy(policy, on_turn_failure=_on_turn_failure),
                 apply_ice_gather_scope(session.gather_inflight),
             ):
                 offer = RTCSessionDescription(sdp=offer_sdp, type=offer_type)
@@ -491,7 +496,7 @@ class WebRtcSessionManager:
         }
         for owner in owners:
             try:
-                server._controller._end_session(owner)  # noqa: SLF001
+                server._controller._end_session(owner, reason="peer_closed")  # noqa: SLF001
             except Exception:
                 logger.debug("webrtc: fence failed", exc_info=True)
         for conn in tuple(session.audio_conns):

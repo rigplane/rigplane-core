@@ -42,6 +42,9 @@ class _Peer:
         self.teardown_completed = False
         self.fail_negotiate = False
         self.fail_close = False
+        self.on_turn_failure: (
+            Callable[[ice_gathering.TurnFailureReason], None] | None
+        ) = None
 
     def on(self, name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def register(handler: Callable[..., Any]) -> Callable[..., Any]:
@@ -70,6 +73,7 @@ class _Peer:
         return _Description("answer-sdp", "answer")
 
     async def setLocalDescription(self, description: _Description) -> None:
+        self.on_turn_failure = ice_gathering._turn_failure_handler.get()
         self.localDescription = description
 
     async def close(self) -> None:
@@ -160,10 +164,20 @@ async def test_invalid_correlation_id_rejected_before_peer_creation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("correlation_id", ["", "Opaque_1:a.b-c"])
-@pytest.mark.parametrize("reason", ["peer_failed", "peer_closed", "close_requested"])
+@pytest.mark.parametrize(
+    ("reason", "state"),
+    [
+        ("peer_failed", "failed"),
+        ("peer_closed", "closed"),
+        ("close_requested", ""),
+        (ice_gathering.TURN_ALLOCATION_LOST, "failed"),
+        (ice_gathering.TURN_CREDENTIALS_EXPIRED, "closed"),
+    ],
+)
 async def test_terminal_reason_once_after_teardown(
     peers: list[_Peer],
     reason: str,
+    state: str,
     correlation_id: str,
     virtual_clock: VirtualClock,
 ) -> None:
@@ -175,19 +189,31 @@ async def test_terminal_reason_once_after_teardown(
     await peer.state("disconnected")
     assert queue.empty()
     peer.close_release.clear()
-    close = (
-        manager.close_session(answer["sessionId"])
-        if reason == "close_requested"
-        else peer.state(reason.removeprefix("peer_"))
-    )
-    task = asyncio.create_task(close)
+    if reason in (
+        ice_gathering.TURN_ALLOCATION_LOST,
+        ice_gathering.TURN_CREDENTIALS_EXPIRED,
+    ):
+        assert peer.on_turn_failure is not None
+        peer.on_turn_failure(reason)
+        # Peer state can lag behind the TURN failure. It must not be needed
+        # to start teardown or replace the typed reason once teardown starts.
+        assert peer.emit_state(state) is None
+        task = None
+    else:
+        close = (
+            manager.close_session(answer["sessionId"])
+            if reason == "close_requested"
+            else peer.state(state)
+        )
+        task = asyncio.create_task(close)
     await virtual_clock.elapse(0)
     assert peer.close_started.is_set()
     assert not peer.teardown_completed
     assert queue.empty()
     now.advance(2.5)
     peer.close_release.set()
-    await task
+    if task is not None:
+        await task
     await virtual_clock.elapse(0)
     assert peer.teardown_completed
     envelope = queue.get_nowait()

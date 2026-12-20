@@ -9,6 +9,7 @@ from _helpers import observe_selected_receiver
 from fake_rigctld import FakeRigctldServer
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.backends.yaesu_cat.transport import YaesuCatTransport
 from rigplane.commands.command_spec import CatCommandSpec, CivCommandSpec
 from rigplane.core.exceptions import CommandError
 from rigplane.profiles.rig_loader import load_rig
@@ -18,17 +19,13 @@ RIGS = Path(__file__).parents[1] / "rigs"
 LEVELS = ("set_af_level", "set_rf_gain", "set_squelch")
 
 
-class CatSink:
-    connected = True
+class CatSink(YaesuCatTransport):
+    def __init__(self) -> None:
+        super().__init__(device="/dev/null")
+        self._connected = True
+        self.writes: list[str] = []
 
-    @property
-    def io_available(self):
-        return self.connected
-
-    def __init__(self):
-        self.writes = []
-
-    async def write(self, command):
+    async def write(self, command: str, **_: object) -> None:
         self.writes.append(command)
 
 

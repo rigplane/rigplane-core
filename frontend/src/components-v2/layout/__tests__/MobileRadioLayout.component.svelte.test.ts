@@ -1316,7 +1316,7 @@ describe('MobileRadioLayout SCOPE tab desktop-toolbar controls (MOR-2895)', () =
       expect(scopeIntents.onRbwChange).toHaveBeenCalledExactlyOnceWith(2);
       // The sweep speed — both steppers and the value.
       more.querySelector<HTMLButtonElement>(
-        '[data-testid="scope-speed"] button[aria-label="Increase scope speed"]',
+        '[data-testid="scope-speed"] button[aria-label="Increase Sweep speed"]',
       )!.click();
       flushSync();
       expect(scopeIntents.onSpeedChange).toHaveBeenCalledExactlyOnceWith(clampSpeed(SCOPE_READS.speed, 1));
@@ -1419,7 +1419,7 @@ describe('MobileRadioLayout SCOPE tab desktop-toolbar controls (MOR-2895)', () =
     });
   });
 
-  it('a single-receiver radio draws no MAIN/SUB segment — unsupported is not drawn', () => {
+  it('a single-receiver radio keeps MAIN/SUB off the toolbar and explains the limit in More', () => {
     const restore = withHardwareScopeRadio({ dual: false });
     try {
       const t = mountMobileWithAppPlan();
@@ -1430,7 +1430,7 @@ describe('MobileRadioLayout SCOPE tab desktop-toolbar controls (MOR-2895)', () =
       expect(panel.querySelector('[data-testid="scope-span"]')).not.toBeNull();
       expect(panel.querySelector('[data-testid="scope-receiver"]')).toBeNull();
       const more = openMore(panel);
-      expect(more.querySelector('[data-testid="scope-dual-row"]')).toBeNull();
+      expect(more.querySelector('[data-testid="scope-dual-on"]')!.hasAttribute('disabled')).toBe(true);
     } finally {
       restore();
     }
@@ -1478,21 +1478,21 @@ describe('MobileRadioLayout SCOPE tab desktop-toolbar controls (MOR-2895)', () =
           expect(row!.querySelectorAll(':scope > .scope-sheet-options').length, `${rowId} one options box`).toBe(1);
         }
         expect(sheet.querySelector('[data-testid="scope-duringTx-row"] .scope-sheet-label')!.textContent)
-          .toBe('During TX');
+          .toBe('Keep sweeping while transmitting');
         expect(sheet.querySelector('[data-testid="scope-vbwNarrow-row"] .scope-sheet-label')!.textContent)
-          .toBe('VBW narrow');
+          .toBe('Narrow video filter');
       } finally {
         restore();
       }
     });
 
-    it('an unsupported setting has no row in the sheet', () => {
+    it('the sheet explains why a second receiver is unavailable', () => {
       const restore = withHardwareScopeRadio({ dual: false });
       try {
         const t = mountMobileWithAppPlan();
         const sheet = openSheet(openScopePanel(t));
         expect(sheet.querySelector('[data-testid="scope-mode"]')).not.toBeNull();
-        expect(sheet.querySelector('[data-testid="scope-dual-row"]')).toBeNull();
+        expect(sheet.querySelector('[data-testid="scope-dual-row"]')!.textContent).toContain('This radio has one receiver');
       } finally {
         restore();
       }

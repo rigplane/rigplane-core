@@ -6,13 +6,59 @@ import asyncio
 import logging
 import secrets
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 logger = logging.getLogger(__name__)
+
+_HEARTBEAT_GAP_LIMIT = 5
+_LEASE_LAPSE_LIMIT = 5
+
+
+class HandledHeartbeatTrace(TypedDict):
+    generation: int
+    handled_heartbeat_gaps_ms: list[int]
+    last_heartbeat_age_ms: int | None
+
+
+class ControllerLeaseLapse(HandledHeartbeatTrace):
+    reason: str
+
+
+class ControllerHeartbeatTrace(TypedDict):
+    active: HandledHeartbeatTrace | None
+    recent_lapses: list[ControllerLeaseLapse]
+
+
+@dataclass(slots=True)
+class _HeartbeatTrace:
+    generation: int
+    last_handled_at: float | None = None
+    gaps_ms: deque[int] = field(
+        default_factory=lambda: deque(maxlen=_HEARTBEAT_GAP_LIMIT)
+    )
+
+    def record(self, now: float) -> None:
+        age = self.age_ms(now)
+        if age is not None:
+            self.gaps_ms.append(age)
+        self.last_handled_at = now
+
+    def age_ms(self, now: float) -> int | None:
+        if self.last_handled_at is None:
+            return None
+        return round((now - self.last_handled_at) * 1000)
+
+    def snapshot(self, now: float) -> HandledHeartbeatTrace:
+        return {
+            "generation": self.generation,
+            "handled_heartbeat_gaps_ms": list(self.gaps_ms),
+            "last_heartbeat_age_ms": self.age_ms(now),
+        }
 
 
 class ControllerError(PermissionError):
@@ -40,6 +86,7 @@ class _Session:
 
     key: str
     deadline: float
+    heartbeat_trace: _HeartbeatTrace
     primary: ControllerTicket | None = None
     channels: dict[ControllerTicket, Callable[[], None]] = field(default_factory=dict)
     # Peer IP that opened the session (MOR-3557); ``None`` when unknown.
@@ -58,6 +105,51 @@ class ControllerStatus(TypedDict):
     ttl_ms: int
     heartbeat_ms: int
     remaining_ms: int
+    heartbeat_trace: NotRequired[ControllerHeartbeatTrace]
+
+
+def _decode_handled_heartbeat_trace(value: object) -> HandledHeartbeatTrace | None:
+    match value:
+        case {
+            "generation": int(generation),
+            "handled_heartbeat_gaps_ms": list(gaps),
+            "last_heartbeat_age_ms": age,
+        }:
+            if (
+                type(generation) is int
+                and generation >= 0
+                and all(type(gap) is int and gap >= 0 for gap in gaps)
+                and (age is None or (type(age) is int and age >= 0))
+            ):
+                return {
+                    "generation": generation,
+                    "handled_heartbeat_gaps_ms": list(gaps),
+                    "last_heartbeat_age_ms": age,
+                }
+    return None
+
+
+def decode_controller_heartbeat_trace(
+    document: object,
+) -> ControllerHeartbeatTrace | None:
+    """Read the optional status field, ignoring unknown keys and reason values."""
+    match document:
+        case {"heartbeat_trace": {"active": active, "recent_lapses": list(lapses)}}:
+            decoded_active = _decode_handled_heartbeat_trace(active)
+            if active is not None and decoded_active is None:
+                return None
+            decoded_lapses: list[ControllerLeaseLapse] = []
+            for lapse in lapses:
+                match lapse:
+                    case {"reason": str(reason)}:
+                        trace = _decode_handled_heartbeat_trace(lapse)
+                        if trace is None:
+                            return None
+                        decoded_lapses.append({**trace, "reason": reason})
+                    case _:
+                        return None
+            return {"active": decoded_active, "recent_lapses": decoded_lapses}
+    return None
 
 
 class ControllerAuthority:
@@ -105,6 +197,10 @@ class ControllerAuthority:
         self._state = "idle"
         self._key: str | None = None
         self._deadline = 0.0
+        self._exclusive_heartbeat_trace: _HeartbeatTrace | None = None
+        self._recent_lapses: deque[ControllerLeaseLapse] = deque(
+            maxlen=_LEASE_LAPSE_LIMIT
+        )
         self._primary: ControllerTicket | None = None
         self._channels: dict[ControllerTicket, Callable[[], None]] = {}
         self._revocation: asyncio.Task[None] | None = None
@@ -116,16 +212,20 @@ class ControllerAuthority:
 
     def _expire(self) -> None:
         if self._key is not None and self._clock() >= self._deadline:
-            self.revoke()
+            self.revoke(reason="expired")
         now = self._clock()
         for owner in [o for o, s in self._sessions.items() if now >= s.deadline]:
-            self._end_session(owner)
+            self._end_session(owner, reason="expired")
 
-    def _end_session(self, owner: str) -> None:
+    def _record_lapse(self, trace: _HeartbeatTrace, reason: str) -> None:
+        self._recent_lapses.append({**trace.snapshot(self._clock()), "reason": reason})
+
+    def _end_session(self, owner: str, *, reason: str = "revoked") -> None:
         """Fence one session synchronously, then release the TX it holds."""
         session = self._sessions.pop(owner, None)
         if session is None:
             return
+        self._record_lapse(session.heartbeat_trace, reason)
         watchdog = self._session_watchdog
         if (
             not self._sessions
@@ -151,10 +251,19 @@ class ControllerAuthority:
         except Exception:
             return False
 
-    def status(self, *, momentary_only: bool = False) -> ControllerStatus:
+    def status(
+        self, *, momentary_only: bool = False, key: str | None = None
+    ) -> ControllerStatus:
+        grant = self.credential(key) if key is not None else None
         self._expire()
         if self._state == "blocked" and self._is_ready():
             self._state = "idle"
+        active_trace = None
+        if grant is not None and grant.generation == self.generation:
+            if grant.tx_owner is None:
+                active_trace = self._exclusive_heartbeat_trace
+            elif (session := self._sessions.get(grant.tx_owner)) is not None:
+                active_trace = session.heartbeat_trace
         return {
             "protocol_version": 1,
             "mode": self.mode,
@@ -168,6 +277,20 @@ class ControllerAuthority:
             "remaining_ms": max(0, int((self._deadline - self._clock()) * 1000))
             if self._key is not None
             else 0,
+            "heartbeat_trace": {
+                "active": active_trace.snapshot(self._clock())
+                if active_trace
+                else None,
+                "recent_lapses": [
+                    {
+                        **lapse,
+                        "handled_heartbeat_gaps_ms": list(
+                            lapse["handled_heartbeat_gaps_ms"]
+                        ),
+                    }
+                    for lapse in self._recent_lapses
+                ],
+            },
         }
 
     async def set_mode(self, mode: str) -> None:
@@ -181,7 +304,7 @@ class ControllerAuthority:
             self._taking_back = True
             try:
                 if self._state != "blocked":
-                    self.revoke()
+                    self.revoke(reason="mode_changed")
                 await self.settle()
                 if not self._is_ready():
                     raise ControllerError("controller_not_ready", 503)
@@ -194,9 +317,9 @@ class ControllerAuthority:
         if not self._is_ready():
             raise ControllerError("controller_not_ready", 503)
         for owner in tuple(self._sessions):
-            self._end_session(owner)
+            self._end_session(owner, reason="mode_changed")
         self.generation += 1
-        self.mode = mode
+        self.mode = cast(Literal["local", "remote"], mode)
         self._state = "idle"
 
     def acquire(self, kind: str, client: str | None = None) -> dict[str, object]:
@@ -212,6 +335,7 @@ class ControllerAuthority:
         self.generation += 1
         self._key = secrets.token_hex(32)
         self._deadline = self._clock() + self.TTL_MS / 1000
+        self._exclusive_heartbeat_trace = _HeartbeatTrace(self.generation)
         self._state = "held"
         self._watchdog = asyncio.create_task(self._watch(self.generation))
         return {
@@ -234,7 +358,10 @@ class ControllerAuthority:
         owner = f"controller-session-{secrets.token_hex(8)}"
         key = secrets.token_hex(32)
         self._sessions[owner] = _Session(
-            key, self._clock() + self.TTL_MS / 1000, client=client
+            key,
+            self._clock() + self.TTL_MS / 1000,
+            _HeartbeatTrace(self.generation),
+            client=client,
         )
         if self._session_watchdog is None or self._session_watchdog.done():
             self._session_watchdog = asyncio.create_task(self._watch_sessions())
@@ -350,11 +477,16 @@ class ControllerAuthority:
         primary = self._primary if session is None else session.primary
         if not ticket.primary or ticket is not primary:
             raise ControllerError("controller_primary_required")
-        deadline = self._clock() + self.TTL_MS / 1000
+        now = self._clock()
+        deadline = now + self.TTL_MS / 1000
         if session is None:
             self._deadline = deadline
+            trace = self._exclusive_heartbeat_trace
         else:
             session.deadline = deadline
+            trace = session.heartbeat_trace
+        if trace is not None:
+            trace.record(now)
         return {"type": "controller_heartbeat", "generation": self.generation}
 
     def is_session_owner(self, owner: str | None) -> bool:
@@ -476,12 +608,13 @@ class ControllerAuthority:
             if session is not None:
                 session.channels.pop(ticket, None)
                 if ticket is session.primary:
-                    self._end_session(ticket.tx_owner)
+                    self._end_session(ticket.tx_owner, reason="primary_detached")
             return
-        if self._controls.get(ticket.session_id) is ticket:
-            self._controls.pop(ticket.session_id)
+        session_id = ticket.session_id
+        if session_id is not None and self._controls.get(session_id) is ticket:
+            self._controls.pop(session_id)
         if ticket is self._primary:
-            self.revoke()
+            self.revoke(reason="primary_detached")
 
     def disconnect_control(self, session_id: str) -> None:
         ticket = self._controls.get(session_id)
@@ -491,22 +624,25 @@ class ControllerAuthority:
     async def release(self, key: object) -> None:
         ticket = self.credential(key)
         if ticket.tx_owner is not None:
-            self._end_session(ticket.tx_owner)
+            self._end_session(ticket.tx_owner, reason="released")
         else:
-            self.revoke()
+            self.revoke(reason="released")
         await self.settle()
 
-    def revoke(self) -> None:
+    def revoke(self, *, reason: str = "revoked") -> None:
         """Fence synchronously; socket and TX cleanup stay owned until settled."""
         if self.mode == "local":
             self.generation += 1
             for owner in tuple(self._sessions):
-                self._end_session(owner)
+                self._end_session(owner, reason=reason)
             return
         if self._state == "revoking":
             return
         if self._state == "idle" and self._key is None:
             return
+        trace, self._exclusive_heartbeat_trace = self._exclusive_heartbeat_trace, None
+        if trace is not None:
+            self._record_lapse(trace, reason)
         self.generation += 1
         self._key = None
         self._primary = None

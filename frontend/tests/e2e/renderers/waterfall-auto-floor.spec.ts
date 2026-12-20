@@ -80,7 +80,7 @@ test('AUTO preserves the background and carrier colours across a floor jump', as
 
   const toggle = page.getByTestId('scope-auto-floor-toggle');
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
-  const refGroup = page.locator('div.toolbar-group:has(span.toolbar-label:text-is("REF"))');
+  const refGroup = page.getByTestId('scope-toolbar-ref-offset');
   await expect(refGroup.locator('.toolbar-value')).toHaveText('0');
   const initial = await readRow(page);
   expect(initial.error).toBe(0);
@@ -98,6 +98,14 @@ test('AUTO preserves the background and carrier colours across a floor jump', as
   const unmapped = await readRow(page);
   expect(unmapped.error).toBe(0);
   expect(backgroundPixel(unmapped)).toEqual([135, 255, 0, 255]);
+});
+
+test('turning AUTO off restores the radio REF label', async ({ page }) => {
+  await openWitness(page);
+  const label = page.getByTestId('scope-toolbar-ref-offset').locator('.toolbar-label');
+  await expect(label).toHaveText('Waterfall offset');
+  await page.getByTestId('scope-auto-floor-toggle').click();
+  await expect(label).toHaveText('REF');
 });
 
 test('AUTO reseeds smoothing for all three rows on downward and upward floor jumps', async ({ page }) => {
@@ -169,11 +177,11 @@ test('adaptive mapping settles after a five-step input rise at an amplitude max 
   expect(backgrounds).toEqual([PALETTE_START, [0, 87, 166, 255], PALETTE_START]);
 });
 
-test('with AUTO on the REF keys change the waterfall offset and pixels', async ({ page }) => {
+test('with AUTO on the offset keys change the waterfall offset and pixels', async ({ page }) => {
   await openWitness(page);
   await deliver(page, 2, 10, 50);
 
-  const refGroup = page.locator('div.toolbar-group:has(span.toolbar-label:text-is("REF"))');
+  const refGroup = page.getByTestId('scope-toolbar-ref-offset');
   const refMinus = refGroup.locator('button', { hasText: '−' });
   const refPlus = refGroup.locator('button', { hasText: /^\+$/ });
 

@@ -2291,8 +2291,6 @@ class CivRuntime:
             self._host._scope_activity_event.set()
             scope_frame = self._host._scope_assembler.feed(frame.data[1:], receiver)
             if scope_frame is not None:
-                if record_response is not None:
-                    record_response()
                 self._stamp_liveness()
                 self._publish_scope_mode_observation(
                     scope_frame, receiver=receiver, frame=frame

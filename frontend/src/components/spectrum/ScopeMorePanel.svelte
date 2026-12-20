@@ -22,9 +22,50 @@
   the panorama underneath; Escape is a WINDOW-level keydown handler that
   exists only while MOUNTED (idempotent — closed means no handler at all, so
   it never steals Esc from the MOR-2514 frequency-digit release); focus moves
-  INTO the panel on open and back to `anchor` (the ⋯ key) on close. PR1
-  mounts only the RADIO-HELD group.
+  INTO the panel on open and back to `anchor` (the ⋯ key) on close.
 -->
+<script module lang="ts">
+  import { t } from '$lib/i18n';
+
+  import { readPanelCollapsed, savePanelCollapsed } from '$lib/stores/panel-collapse';
+
+  const SECTION_DEFAULT_COLLAPSED = {
+    radio: false, trace: true, waterfall: true, tuning: true, bands: true, data: true,
+  } as const;
+  type MoreSection = keyof typeof SECTION_DEFAULT_COLLAPSED;
+
+  export const moreText = (key: string, params?: Record<string, string | number>) =>
+    t(`core.scope.more.${key}`, params);
+
+  function toggleSection(event: MouseEvent, panelId: string) {
+    const details = (event.currentTarget as HTMLElement).closest('details')!;
+    event.preventDefault();
+    details.open = !details.open;
+    savePanelCollapsed(panelId, !details.open);
+  }
+  export { moreSection, moreCopy };
+</script>
+
+{#snippet moreSection(id: MoreSection, rows: Snippet)}
+  {@const panelId = `scope-more-${id}`}
+  <details class="more-section" data-testid={`scope-more-section-${id}`}
+    open={!readPanelCollapsed(panelId, SECTION_DEFAULT_COLLAPSED[id])}>
+    <summary onclick={(event) => toggleSection(event, panelId)}>
+      <strong>{moreText(`section.${id}`)}</strong>
+      <small class="more-note">{moreText(`section.${id}.note`)}</small>
+    </summary>
+    {@render rows()}
+  </details>
+{/snippet}
+
+{#snippet moreCopy(id: string, reason?: string, value?: string)}
+  <div class="more-copy">
+    <strong class="scope-sheet-label">{moreText(id)}</strong>
+    <small class="more-note">{moreText(`${id}.hint`)}</small>
+    {#if reason}<small class="more-reason">{value === undefined ? reason : `${value} ${reason}`}</small>{/if}
+  </div>
+{/snippet}
+
 <script lang="ts">
   import { onMount, type Snippet } from 'svelte';
 
@@ -32,10 +73,9 @@
     onClose: () => void;
     /** The ⋯ key that opened the panel: position derives from its rect; focus returns to it on close. */
     anchor?: HTMLElement | null;
-    /** Radio-held controls group (PR1). */
-    radioHeld?: Snippet;
+    children: Snippet;
   }
-  let { onClose, anchor, radioHeld }: Props = $props();
+  let { onClose, anchor, children }: Props = $props();
 
   let panel: HTMLElement | undefined = $state();
   let backdrop: HTMLElement | undefined = $state();
@@ -64,12 +104,13 @@
     // the strip — cap its height at the MEASURED gap before measuring, so
     // the fit arithmetic below works on the rendered box and the panel
     // scrolls inside instead of spilling under the bar.
+    const rect = anchor.getBoundingClientRect();
     if (barTops.length) {
       panel.style.maxHeight = `${Math.max(0, bottomLimit - topLimit)}px`;
     } else {
-      panel.style.maxHeight = '';
+      const roomBelow = Math.floor(bottomLimit - Math.max(topLimit, rect.bottom));
+      panel.style.maxHeight = roomBelow >= 160 ? `${roomBelow}px` : '';
     }
-    const rect = anchor.getBoundingClientRect();
     const { offsetWidth: w, offsetHeight: h } = panel;
     const left = Math.max(8, Math.min(rect.right - w, window.innerWidth - 8 - w));
     // MOR-2895 (owner, 2026-09-28 15:10 EDT): on the portrait phone the ⋯
@@ -105,10 +146,13 @@
     window.addEventListener('keydown', onKeydown);
     window.addEventListener('resize', place);
     window.addEventListener('scroll', onScroll, true);
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(place);
+    if (panel) observer?.observe(panel);
     return () => {
       window.removeEventListener('keydown', onKeydown);
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', onScroll, true);
+      observer?.disconnect();
       anchor?.focus();
     };
   });
@@ -119,14 +163,12 @@
 <div
   class="scope-more-panel"
   role="dialog"
-  aria-label="More scope controls"
+  aria-label={moreText('title')}
   tabindex="-1"
   bind:this={panel}
   data-testid="scope-more-panel"
 >
-  <div class="scope-more-group" data-testid="scope-more-radio-held">
-    {@render radioHeld?.()}
-  </div>
+  {@render children()}
 </div>
 
 <style>
@@ -143,7 +185,8 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    min-width: 240px;
+    width: 440px;
+    box-sizing: border-box;
     max-width: calc(100vw - 16px);
     /* MOR-2895: a panel taller than the viewport (short desktop windows)
        scrolls instead of spilling past either margin. With a declared
@@ -158,9 +201,13 @@
     font-size: 12px;
   }
 
-  .scope-more-group {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
+  .scope-more-panel > :global(*) { flex: none; }
+  .more-section { border-bottom: 1px solid var(--v2-border, #22304a); }
+  .more-section summary { cursor: pointer; padding: 6px 0; }
+  .more-copy { flex: 1 1 10rem; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+  .scope-sheet-label { font-size: 12px; color: var(--v2-text-secondary, #aaa); }
+  .more-note, .more-reason { display: block; }
+  .more-note { color: var(--v2-text-secondary, #8e9db4); }
+  .more-section summary .more-note { padding-inline-start: 1em; }
+  .more-reason { color: var(--v2-accent-amber, #c9a14a); }
 </style>

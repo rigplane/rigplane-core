@@ -439,8 +439,6 @@ export const SOURCE_TEXT_PIN_BASELINE = Object.freeze([
   "src/semantic/__tests__/RxAudioSurface.test.ts::the RX-audio surface owns no audio lifetime (MOR-972 P0 / MOR-1058) > takes one state prop, the required instrument handles and an optional finiteLayout",
   "src/semantic/__tests__/ScopeControlsSurface.test.ts::external finite appearance > renders finite SPAN/SPEED as EMPTY when known but unlabelled or unread, never a dash (MOR-2653)",
   "src/semantic/__tests__/ScopeControlsSurface.test.ts::phone More sheet (MOR-2987) > choice keys are outlined HardwareButtons; the selected one is lit cyan",
-  "src/semantic/__tests__/ScopeControlsSurface.test.ts::phone More sheet (MOR-2987) > labels are visually distinct from options (smaller uppercase secondary, never button text)",
-  "src/semantic/__tests__/ScopeControlsSurface.test.ts::phone More sheet (MOR-2987) > one row per setting: label left, every option of the row in ONE nowrap container",
   "src/semantic/__tests__/ScopeControlsSurface.test.ts::the hosted row look (MOR-2545 PR3 round 4, owner style B — HOSTED mounts only) > the family reaches only hosted keys; unhosted mounts keep the flat look",
   "src/semantic/__tests__/ScopeDisplaySurface.test.ts::structural availability never renders as a guessed value > never encodes state by colour alone in its own stylesheet",
   "src/semantic/__tests__/ScopeDisplaySurface.test.ts::the scope-display surface is display-only and self-gates on group presence > takes no intent callback prop and has exactly one prop",
