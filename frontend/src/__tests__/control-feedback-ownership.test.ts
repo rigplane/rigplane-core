@@ -1,7 +1,7 @@
 import { ESLint } from 'eslint';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { resolveModuleForPath } from '../../scripts/control-feedback-ownership-eslint-plugin.mjs';
 
 const ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
@@ -22,6 +22,12 @@ async function messages(code: string, filePath: string): Promise<readonly string
   const [result] = await eslint.lintText(code, { filePath });
   return result.messages.map((message) => message.ruleId ?? '<parser>');
 }
+
+// Warm the shared flat-config/plugin graph once outside the measured cases so
+// the first scheduled unit does not pay config load plus parsing (MOR-5276).
+beforeAll(async () => {
+  await messages(`import type { ServerState } from '$lib/types/state';`, FILES[0]);
+});
 
 const FORBIDDEN = [
   [`import value from '$lib/runtime/tx-controller/managed-controller';`, 'static import'],
@@ -72,28 +78,38 @@ describe('normalized ControlFeedback ownership boundary (MOR-1712)', () => {
       .toBe(win.resolve(root, 'src/lib/types/state'));
   });
 
-  it.each(FILES)('rejects every runtime ownership form from %s', async (filePath) => {
-    for (const [code, label] of FORBIDDEN) expect(await messages(code, filePath), label).toContain(RULE);
+  const ALLOWED = [
+    `import type { ServerState } from '$lib/types/state';`,
+    `export type { ServerState } from '$lib/types/../types/state';`,
+    `import type { ServerState } from '$lib/runtime/../types/state';`,
+    `import type { ServerState } from '$lib//runtime/../types/state';`,
+    `import type { ServerState } from '$lib///types/state';`,
+    `import type { ServerState } from '/src/lib/runtime/../types/state';`,
+    `import type { ServerState } from '/src//lib/runtime/../types/state';`,
+    `import type { ServerState } from '/@fs/${path.resolve(ROOT, 'src/lib/types/state')}?raw#module';`,
+    `import type { ServerState } from '/@fs/${path.resolve(ROOT, 'src/lib/./runtime/../types/state').slice(1)}?raw#module';`,
+    `import type { ServerState } from '../../lib/runtime/../types/state';`,
+    `import type { Snippet } from 'svelte';`,
+    `import type { Presentation } from '../../primitives/control-feedback/control-feedback-presentation';`,
+    `void import('$lib/types/state');`,
+    'void import(`$lib/types/state`);',
+  ] as const;
+
+  // One scheduled unit per (file, form): bounds lint work to a single lintText
+  // call each instead of serially linting the whole matrix in one timed case.
+  const REJECTION_CASES = FILES.flatMap((filePath) =>
+    FORBIDDEN.map(([code, label]) => ({ filePath, code, label })),
+  );
+  const ACCEPTANCE_CASES = FILES.flatMap((filePath) =>
+    ALLOWED.map((code) => ({ filePath, code })),
+  );
+
+  it.each(REJECTION_CASES)('rejects $label from $filePath', async ({ filePath, code, label }) => {
+    expect(await messages(code, filePath), label).toContain(RULE);
   });
 
-  it.each(FILES)('preserves normalized pure/type imports from %s', async (filePath) => {
-    const allowed = [
-      `import type { ServerState } from '$lib/types/state';`,
-      `export type { ServerState } from '$lib/types/../types/state';`,
-      `import type { ServerState } from '$lib/runtime/../types/state';`,
-      `import type { ServerState } from '$lib//runtime/../types/state';`,
-      `import type { ServerState } from '$lib///types/state';`,
-      `import type { ServerState } from '/src/lib/runtime/../types/state';`,
-      `import type { ServerState } from '/src//lib/runtime/../types/state';`,
-      `import type { ServerState } from '/@fs/${path.resolve(ROOT, 'src/lib/types/state')}?raw#module';`,
-      `import type { ServerState } from '/@fs/${path.resolve(ROOT, 'src/lib/./runtime/../types/state').slice(1)}?raw#module';`,
-      `import type { ServerState } from '../../lib/runtime/../types/state';`,
-      `import type { Snippet } from 'svelte';`,
-      `import type { Presentation } from '../../primitives/control-feedback/control-feedback-presentation';`,
-      `void import('$lib/types/state');`,
-      'void import(`$lib/types/state`);',
-    ];
-    for (const code of allowed) expect(await messages(code, filePath)).not.toContain(RULE);
+  it.each(ACCEPTANCE_CASES)('preserves $code from $filePath', async ({ filePath, code }) => {
+    expect(await messages(code, filePath)).not.toContain(RULE);
   });
 
   it.each([
