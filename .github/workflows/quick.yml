@@ -445,10 +445,12 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
-          name: mor-5791-combined-production-visual-actuals
+          name: mor-5791-combined-production-visual-actuals-${{ matrix.group }}
           path: |
-            frontend/tests/e2e/i18n/.output/**/fieldline--light--production-root-actual.png
-            frontend/tests/e2e/i18n/.output/**/studioline--light--production-root-actual.png
+            frontend/tests/e2e/i18n/.output/**/fieldline--dark--production-root-actual.png
+            frontend/tests/e2e/i18n/.output/**/fieldline--dark--production-root-diff.png
+            frontend/tests/e2e/i18n/.output/**/studioline--dark--production-root-actual.png
+            frontend/tests/e2e/i18n/.output/**/studioline--dark--production-root-diff.png
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 1
