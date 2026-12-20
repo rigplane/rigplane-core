@@ -440,6 +440,19 @@ jobs:
         run: npm run test:e2e:i18n
         working-directory: frontend
 
+      - name: Temporary MOR-5791 combined-tree visual captures
+        if: always() && matrix.group == 'visual' && steps.i18n-visual.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: mor-5791-combined-production-visual-actuals
+          path: |
+            frontend/tests/e2e/i18n/.output/**/fieldline--light--production-root-actual.png
+            frontend/tests/e2e/i18n/.output/**/studioline--light--production-root-actual.png
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 1
+
       - name: Annotate production design-language visual result
         if: always() && matrix.group == 'visual' && steps.i18n-visual.outcome == 'failure'
         run: echo "::error::Production design-language pixel gate failed. See the Frontend i18n visual smoke step log."
