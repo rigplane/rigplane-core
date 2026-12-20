@@ -43,7 +43,9 @@ _SCOPE_MODE_CENTER = 0
 
 # In-band (audio baseband) region used for the mapper's floor/ceil estimate.
 # An explicit displayed range set with ``set_inband_range_hz`` is intersected
-# with the default range below.
+# with the default range below; a range that still reaches above the lower
+# edge but is shrunk below ``_MIN_INBAND_BINS`` by it keeps its own bins, DC
+# excluded (MOR-5911).
 #
 # Lower edge: skip DC / sub-sonic bins (hum, DC leakage) that do not represent
 # band-noise. Upper edge: when the mode bandwidth is known the in-band region is
@@ -330,7 +332,10 @@ class AudioFftScope:
         audio range set with :meth:`set_inband_range_hz`, intersected with
         ``_INBAND_LO_HZ``..``_INBAND_FALLBACK_HI_HZ``. Without it, or when
         fewer than ``_MIN_INBAND_BINS`` bins remain, the mode-bandwidth range
-        below applies.
+        below applies. A range that still reaches above the lower edge but is
+        shrunk below that by it keeps its own bins instead, never DC
+        (MOR-5911): a narrow CW window at 28.75..91.25 Hz keeps bins 3..7
+        where the clip left 5..7.
 
         Radio RX audio is bimodal (MOR-512): the passband carries receiver
         band-noise, the region outside it sits far lower. An estimate over
@@ -343,6 +348,7 @@ class AudioFftScope:
         bin_res = self._sample_rate / self._fft_size
         if self._inband_range_hz is not None:
             lo_hz, hi_hz = self._inband_range_hz
+            range_lo_hz = lo_hz
             lo_hz = max(lo_hz, _INBAND_LO_HZ)
             hi_hz = min(hi_hz, _INBAND_FALLBACK_HI_HZ)
             if lo_hz <= hi_hz:
@@ -351,6 +357,11 @@ class AudioFftScope:
                     return int(lo_hz / bin_res), int(hi_hz / bin_res)
                 lo_bin = math.ceil(lo_hz / bin_res)
                 hi_bin = min(math.floor(hi_hz / bin_res), self._fft_size // 2)
+                if hi_bin - lo_bin + 1 >= _MIN_INBAND_BINS:
+                    return lo_bin, hi_bin
+                # MOR-5911: the 50 Hz clip alone left too few bins of a
+                # range that has enough: its own bins are the band noise.
+                lo_bin = math.ceil(max(range_lo_hz, bin_res) / bin_res)
                 if hi_bin - lo_bin + 1 >= _MIN_INBAND_BINS:
                     return lo_bin, hi_bin
 

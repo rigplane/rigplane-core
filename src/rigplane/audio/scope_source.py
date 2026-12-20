@@ -111,13 +111,29 @@ class AudioFftSource:
             # MOR-5865: a follow view is centred on the passband itself.
             # Nothing centres it on the profile's RTTY tones: they are
             # documented defaults, not observed settings.
+            # MOR-5900: centred only while the passband fits the span. A
+            # one-sided passband wider than the span (a full-range USB/LSB
+            # sideband is 24 kHz) keeps the span on its audio-zero end: the
+            # start of an upper and the end of a lower sideband. Centred, a
+            # 5 kHz crop showed audio 9.5..14.5 kHz and none of the voice
+            # band. A passband that fits and two-sided audio keep the
+            # centre; without native coverage the view stays on the dial.
             facts = self._facts()
             passband = self._coverage(facts)
-            center = (
-                (passband.start_hz + passband.end_hz) / 2
-                if passband is not None
-                else facts.tuned_hz
-            )
+            if passband is None:
+                center = facts.tuned_hz
+            elif (
+                facts.sideband != "both"
+                and passband.end_hz - passband.start_hz > view.span_hz
+            ):
+                start = (
+                    passband.start_hz
+                    if facts.sideband == "upper"
+                    else passband.end_hz - view.span_hz
+                )
+                return View(start, start + view.span_hz)
+            else:
+                center = (passband.start_hz + passband.end_hz) / 2
             return View(center - view.span_hz / 2, center + view.span_hz / 2)
         return view
 
