@@ -14,7 +14,16 @@ import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, TypedDict, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Literal,
+    Protocol,
+    TypedDict,
+    cast,
+    runtime_checkable,
+)
 
 from rigplane.audio._codecs import decode_ulaw_to_pcm16
 from rigplane.audio.backend import (
@@ -188,10 +197,10 @@ def audio_tx_format_message(opus_decode: bool, sample_rate: int) -> AudioTxForma
     )
 
 
-# The closed set of ``rx_noise_suppression`` error values on the wire:
-# ``unavailable`` when no listening-pipeline provider is configured,
-# ``provider_error`` when the provider failed to build/reset a channel set.
-RxNoiseSuppressionError = Literal["unavailable", "provider_error"]
+# Additive wire values. Receivers should tolerate new reasons.
+RxNoiseSuppressionError = Literal[
+    "unavailable", "provider_error", "codec_unsupported", "sample_rate_unsupported"
+]
 
 
 class RxNoiseSuppressionRequest(TypedDict):
@@ -845,11 +854,20 @@ class _AudioBus(Protocol):
 
 
 class ListeningPipeline(Protocol):
+    """Per-channel PCM processor. Providers may declare a sample-rate limit."""
+
+    # One channel of normalized float PCM. Return one sample per input sample.
     def process(self, samples: np.ndarray, sample_rate: int) -> np.ndarray: ...
 
     def reset(self) -> None: ...
 
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class _ListeningSampleRate(Protocol):
+    @property
+    def required_sample_rate(self) -> int | None: ...
 
 
 ListeningPipelineFactory = Callable[[], ListeningPipeline]
@@ -922,6 +940,8 @@ class AudioBroadcaster:
         self._web_codec: int = AUDIO_CODEC_PCM16
         self._radio_codec: AudioCodec | None = None
         self._sample_rate: int = 48000
+        self._listening_source_known = False
+        self._listening_source_is_opus = False
         self._channels: int = 1
         # Per-client egress encoder pool (MOR-584, ADR §3.6): each Opus
         # WS client owns a dedicated transcoder (Opus encoders are
@@ -1086,7 +1106,9 @@ class AudioBroadcaster:
                         await self._notify_relay_start_failure(
                             AudioLibraryMissingError(), client=ws
                         )
-            self.configure_client_listening(queue, rx_noise_suppression)
+            self._configure_listening(
+                self._client_listening[client_id], rx_noise_suppression
+            )
         # Close any superseded sockets OUTSIDE the lock — the close awaits a
         # drain and must never block subscribe under the broadcaster lock.
         for old_ws in stale_ws:
@@ -1527,8 +1549,14 @@ class AudioBroadcaster:
                 "audio-broadcaster: no radio codec info, defaulting to PCM16"
             )
         _sr = getattr(self._radio, "audio_sample_rate", None)
-        if isinstance(_sr, int) and not isinstance(_sr, bool) and _sr > 0:
+        rate_known = isinstance(_sr, int) and not isinstance(_sr, bool) and _sr > 0
+        if rate_known:
             self._sample_rate = _sr
+        self._listening_source_known = isinstance(_codec, AudioCodec) and rate_known
+        self._listening_source_is_opus = isinstance(_codec, AudioCodec) and _codec in (
+            AudioCodec.OPUS_1CH,
+            AudioCodec.OPUS_2CH,
+        )
         logger.info(
             "audio-broadcaster: %s codec=0x%02x sr=%d ch=%d",
             "starting relay" if first else "codec state refreshed",
@@ -1540,9 +1568,12 @@ class AudioBroadcaster:
         # stale PCM concatenates across a codec/format switch (MOR-596).
         self._client_opus_pcm_buffers.clear()
         for client_id, listening in self._client_listening.items():
+            previous_error = listening.error
             self._configure_listening(listening, listening.requested)
             if listening.requested:
-                self._send_format_ack(client_id)
+                self._clear_listening_egress(client_id)
+            if listening.requested or (not first and previous_error != listening.error):
+                self._send_format_ack(client_id, requested_only=listening.requested)
         # Re-check DSP-on-Opus after the codec may have just flipped.
         # Issue #762.
         self._maybe_warn_dsp_opus_gate()
@@ -1641,26 +1672,86 @@ class AudioBroadcaster:
         state.requested = requested
         state.error = None
         factory = self._listening_pipeline_factory
-        if not requested or factory is None:
+        if factory is None:
+            state.error = "unavailable"
+        elif self._listening_source_is_opus:
+            state.error = "codec_unsupported"
+        elif not self._listening_source_known:
+            state.error = "unavailable"
+        if state.error is not None:
+            if requested:
+                logger.info("audio: listening noise reduction: %s", state.error)
+            return
+        if not requested:
             return
         try:
             for _ in range(self._channels):
                 pipeline = factory()
                 state.pipelines.append(pipeline)
+                required_rate = (
+                    pipeline.required_sample_rate
+                    if isinstance(pipeline, _ListeningSampleRate)
+                    else None
+                )
+                if required_rate is not None and required_rate != self._sample_rate:
+                    self._close_listening_pipelines(state)
+                    state.error = "sample_rate_unsupported"
+                    logger.info(
+                        "audio: listening noise reduction: %s (source=%d Hz, required=%d Hz)",
+                        state.error,
+                        self._sample_rate,
+                        required_rate,
+                    )
+                    return
                 pipeline.reset()
         except Exception:
             self._close_listening_pipelines(state)
             state.error = "provider_error"
+            logger.warning(
+                "audio: listening noise reduction: provider_error during initialization"
+            )
+
+    def _clear_listening_egress(self, client_id: int) -> None:
+        self._client_opus_pcm_buffers.pop(client_id, None)
+        self._client_opus_transcoders.pop(client_id, None)
+        queue = self._clients[client_id]
+        while not queue.empty():
+            queue.get_nowait()
 
     def configure_client_listening(
         self, queue: asyncio.Queue[bytes], requested: bool
     ) -> None:
         state = self._client_listening.get(id(queue))
-        if state is not None and (
-            state.requested != requested or state.error is not None
-        ):
+        if state is not None and state.requested != requested:
             self._configure_listening(state, requested)
-            self._client_opus_pcm_buffers.pop(id(queue), None)
+            self._clear_listening_egress(id(queue))
+
+    def _process_client_listening(self, client_id: int, pcm_data: bytes) -> bytes:
+        state = self._client_listening[client_id]
+        if not state.pipelines:
+            return pcm_data
+
+        import numpy as np
+
+        try:
+            source = np.frombuffer(pcm_data, dtype="<i2").reshape(-1, self._channels)
+            output = np.empty_like(source)
+            for channel, pipeline in enumerate(state.pipelines):
+                samples = source[:, channel].astype(np.float32) / 32768.0
+                processed = pipeline.process(samples, self._sample_rate)
+                if processed.shape != samples.shape or not np.isfinite(processed).all():
+                    raise ValueError("invalid listening PCM output")
+                output[:, channel] = np.clip(processed * 32768.0, -32768, 32767)
+            return output.tobytes()
+        except Exception:
+            self._close_listening_pipelines(state)
+            state.error = "provider_error"
+            self._clear_listening_egress(client_id)
+            self._send_format_ack(client_id, requested_only=True)
+            logger.warning(
+                "audio: listening noise reduction: provider_error during PCM processing"
+            )
+            return pcm_data
 
     def record_client_stats(
         self,
@@ -1891,7 +1982,7 @@ class AudioBroadcaster:
         )
         self._send_format_ack(client_id)
 
-    def _send_format_ack(self, client_id: int) -> None:
+    def _send_format_ack(self, client_id: int, *, requested_only: bool = False) -> None:
         """Send a fresh ``audio_format`` ack.
 
         Advisory and fire-and-forget, like the ``audio_start`` ack
@@ -1901,15 +1992,20 @@ class AudioBroadcaster:
         atomically, so a text send may interleave with the sender loop's
         binary frames but never corrupt them.
         """
-        ws = self._client_ws.get(client_id)
         queue = self._clients.get(client_id)
-        if ws is None or queue is None:
+        if queue is None or client_id not in self._client_ws:
             return
-        payload = encode_json(
-            {"type": "audio_format", **self.negotiated_rx_format(queue)}
-        )
 
         async def _send() -> None:
+            # A config or detach can run before this task gets its turn (MOR-5626).
+            ws = self._client_ws.get(client_id)
+            if ws is None or self._clients.get(client_id) is not queue:
+                return
+            if requested_only and not self._client_listening[client_id].requested:
+                return
+            payload = encode_json(
+                {"type": "audio_format", **self.negotiated_rx_format(queue)}
+            )
             try:
                 await ws.send_text(payload)
             except Exception:
@@ -1919,9 +2015,10 @@ class AudioBroadcaster:
                 )
 
         try:
-            task = asyncio.get_running_loop().create_task(_send())
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             return  # no running loop (sync test context) — ack is advisory
+        task = loop.create_task(_send())
         self._ack_tasks.add(task)
         task.add_done_callback(self._ack_tasks.discard)
 
@@ -2315,8 +2412,12 @@ class AudioBroadcaster:
                     # client opted into adaptation on a flag-on broadcaster.
                     if self._client_adaptive:
                         self._adaptive_evaluate(client_id)
+                    # Listening providers preserve sample count, so frame
+                    # duration still describes the processed PCM payload.
                     out_frames = self._encode_client_rx_frame(
-                        client_id, audio_data, _frame_ms
+                        client_id,
+                        self._process_client_listening(client_id, audio_data),
+                        _frame_ms,
                     )
                     for codec, hdr_frame_ms, payload in out_frames:
                         shared = payload is audio_data

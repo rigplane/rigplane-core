@@ -11,6 +11,10 @@
 import { RxPlayer, type RxAudioFocus, type RxPlaybackDiagnostics } from './rx-player';
 import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec, type TxInputFacts } from './tx-mic';
 import { SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
+import {
+  bindRxNoiseSuppression, RX_NOISE_SUPPRESSION_STORAGE_KEY,
+  type RxNoiseSuppressionAck, type RxNoiseSuppressionState,
+} from './rx-noise-suppression';
 import { setAudioConnected } from '../stores/connection.svelte';
 import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
 import { ControllerClientError, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from '../transport/controller-client';
@@ -307,6 +311,10 @@ class AudioManager {
   // for an unclassified refusal waits for one read; an attempt that is no
   // longer the current one says nothing — the new one reports itself.
   private rxStartGeneration = 0;
+  private rxSocketEpoch = 0;
+  private rxNoiseRequested = false;
+  private rxNoiseStorageFailed = false;
+  private rxNoiseAck: RxNoiseSuppressionAck | null = null;
   private txAdmission: {
     promise: Promise<string | null>;
     resolve: (error: string | null) => void;
@@ -319,6 +327,11 @@ class AudioManager {
   get txSupported(): boolean { return TxMic.supported(); }
 
   constructor() {
+    try {
+      this.rxNoiseRequested = localStorage.getItem(RX_NOISE_SUPPRESSION_STORAGE_KEY) === 'true';
+    } catch {
+      this.rxNoiseStorageFailed = true;
+    }
     let txFrames = 0;
     let droppedFrames = 0;
     this.txMic = new TxMic((data) => {
@@ -390,6 +403,54 @@ class AudioManager {
 
   // ── RX ──
 
+  getRxNoiseSuppression(): RxNoiseSuppressionState {
+    const active = this.ws?.state === 'open' && this.canConfigureRx();
+    const ack = active ? this.rxNoiseAck : null;
+    return {
+      requested: this.rxNoiseRequested,
+      pending: active && this.rxNoiseRequested && ack === null,
+      active,
+      applied: this.rxNoiseRequested && ack?.applied === true,
+      supported: ack?.supported ?? null,
+      error: ack?.error ?? null,
+      sampleRate: ack?.sampleRate ?? null,
+      storageFailed: this.rxNoiseStorageFailed,
+    };
+  }
+
+  setRxNoiseSuppression(requested: boolean): void {
+    if (requested === this.rxNoiseRequested) return;
+    this.rxNoiseRequested = requested;
+    try {
+      localStorage.setItem(RX_NOISE_SUPPRESSION_STORAGE_KEY, String(requested));
+      this.rxNoiseStorageFailed = false;
+    } catch {
+      this.rxNoiseStorageFailed = true;
+    }
+    this.rxNoiseAck = null;
+    if (this.ws?.state === 'open' && this.canConfigureRx()) {
+      this.ws.send(JSON.stringify({ type: 'audio_config', rx_noise_suppression: requested }));
+    }
+    this.notify();
+  }
+
+  private canConfigureRx(): boolean {
+    return this._rxEnabled && (!this.controller?.remote()
+      || (this.controller.ready() && this.controller.current(this.rxSocketEpoch)));
+  }
+
+  private sendRxStart(ws: MessageTransport): void {
+    if (!this.canConfigureRx()) return;
+    this.rxNoiseAck = null;
+    ws.send(JSON.stringify({
+      type: 'audio_start',
+      direction: 'rx',
+      preferred_rx_codec: preferredRxCodec(),
+      client_id: this.clientId,
+      rx_noise_suppression: this.rxNoiseRequested,
+    }));
+  }
+
   startRx(): void {
     this.ensureCapabilitiesSubscription();
     if (this.controller?.remote() && !this.controller.ready()) return;
@@ -408,12 +469,7 @@ class AudioManager {
     this._startRxDiagnosticOverlay();
     this.connect();
     if (this.ws?.state === 'open') {
-      this.ws.send(JSON.stringify({
-        type: 'audio_start',
-        direction: 'rx',
-        preferred_rx_codec: preferredRxCodec(),
-        client_id: this.clientId,
-      }));
+      this.sendRxStart(this.ws);
     }
     this.notify();
   }
@@ -434,6 +490,7 @@ class AudioManager {
     }
     if (!this._rxEnabled) return;
     this._rxEnabled = false;
+    this.rxNoiseAck = null;
     setRxEnabled(false);
     if (this.ws?.state === 'open') {
       this.ws.send(JSON.stringify({ type: 'audio_stop', direction: 'rx' }));
@@ -509,6 +566,7 @@ class AudioManager {
       type: 'audio_config',
       focus: this.rxPlayer.focus,
       split_stereo: this.rxPlayer.splitStereo,
+      rx_noise_suppression: this.rxNoiseRequested,
     }));
     this._audioConfigPending = false;
   }
@@ -771,6 +829,7 @@ class AudioManager {
     const controller = this.controller;
     const protocols = controller?.protocols() ?? [];
     const epoch = controller?.epoch() ?? 0;
+    this.rxSocketEpoch = epoch;
     const ws = currentBundle().openChannel('audio');
     this.ws = ws;
     ws.open(authenticatedWsUrl(url), controller !== null && protocols.length > 0
@@ -799,12 +858,7 @@ class AudioManager {
         // 'suspended' while the WS was down (WKWebView backgrounding), wake
         // it as we resubscribe so streamed frames are not dropped.
         this.rxPlayer.start();
-        ws.send(JSON.stringify({
-          type: 'audio_start',
-          direction: 'rx',
-          preferred_rx_codec: preferredRxCodec(),
-          client_id: this.clientId,
-        }));
+        this.sendRxStart(ws);
       }
       if (this._txEnabled) {
         this._sendTxStart(ws);
@@ -828,7 +882,7 @@ class AudioManager {
     });
 
     ws.onText((text) => {
-      if (protocols.length > 0 && (this.ws !== ws || this.controller?.current(epoch) !== true)) return;
+      if (this.ws !== ws || (protocols.length > 0 && this.controller?.current(epoch) !== true)) return;
       this._handleServerMessage(text);
     });
 
@@ -848,6 +902,7 @@ class AudioManager {
       this._latchSocketFault(ws);
       this._clearStatsTimer();
       this.ws = null;
+      this.rxNoiseAck = null;
       setAudioConnected(false);
       // MOR-5728: a keyed attach refused before open (the station's HTTP 403
       // reaches page script only as an anonymous 1006) re-claims the session
@@ -923,6 +978,7 @@ class AudioManager {
     let msg: {
       type?: unknown; codec?: unknown; opus_decode?: unknown;
       sample_rate?: unknown; message?: unknown; reason?: unknown;
+      rx_noise_suppression?: { supported?: unknown; applied?: unknown; error?: unknown } | null;
     };
     try {
       msg = JSON.parse(raw) as typeof msg;
@@ -983,6 +1039,24 @@ class AudioManager {
           }
         }
       }
+      return;
+    }
+    if (msg?.type === 'audio_format' && this.canConfigureRx()) {
+      const status = msg.rx_noise_suppression;
+      const applied = status?.applied === true;
+      const error = typeof status?.error === 'string' ? status.error : null;
+      const supported = typeof status?.supported === 'boolean' ? status.supported : null;
+      // An off-ack from a preceding request cannot confirm a newly enabled filter.
+      if (supported === true && !applied && error === null && this.rxNoiseRequested) return;
+      if (applied && !this.rxNoiseRequested) return;
+      this.rxNoiseAck = {
+        supported,
+        applied: supported === true && applied && error === null,
+        error: error ?? (supported === null ? 'unavailable' : null),
+        sampleRate: typeof msg.sample_rate === 'number' && Number.isFinite(msg.sample_rate)
+          && msg.sample_rate > 0 ? msg.sample_rate : null,
+      };
+      this.notify();
       return;
     }
     if (msg?.type !== 'audio_tx_format') return;
@@ -1251,6 +1325,7 @@ class AudioManager {
     }
     const ws = this.ws;
     this.ws = null;
+    this.rxNoiseAck = null;
     if (ws) {
       this.closeUnsub?.();
       this.closeUnsub = null;
@@ -1279,3 +1354,9 @@ class AudioManager {
 }
 
 export const audioManager = new AudioManager();
+
+const publishRxNoiseSuppression = bindRxNoiseSuppression((requested) => {
+  audioManager.setRxNoiseSuppression(requested);
+});
+publishRxNoiseSuppression(audioManager.getRxNoiseSuppression());
+audioManager.onChange(() => publishRxNoiseSuppression(audioManager.getRxNoiseSuppression()));

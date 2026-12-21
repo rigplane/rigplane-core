@@ -1,3 +1,28 @@
+<script module lang="ts">
+  import { getLocale, t } from '$lib/i18n';
+  import { rxNoiseSuppression, type RxNoiseSuppressionState } from '$lib/audio/rx-noise-suppression';
+
+  function listeningStatus(state: RxNoiseSuppressionState): string {
+    if (state.supported === false) return t('listening.noise.notIncluded');
+    switch (state.error) {
+      case 'codec_unsupported': return t('listening.noise.codecUnsupported');
+      case 'sample_rate_unsupported': return state.sampleRate === null
+        ? t('listening.noise.rateUnknown')
+        : t('listening.noise.rateUnsupported', {
+          rate: new Intl.NumberFormat(getLocale()).format(state.sampleRate / 1000),
+        });
+      case 'provider_error': return t('listening.noise.providerError');
+      case 'unavailable': return t('listening.noise.unavailable');
+    }
+    if (state.error !== null) return t('listening.noise.unknown');
+    if (!state.active) return t('listening.noise.inactive');
+    if (state.pending) return t('listening.noise.pending');
+    return t(state.applied ? 'listening.noise.on' : 'listening.noise.off');
+  }
+
+  export { listeningSwitch };
+</script>
+
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { HardwareButton } from '$lib/Button';
@@ -14,8 +39,8 @@
   import { buildMonitorOptions, formatMonitorStatus } from './audio-utils';
   import { getShortcutHint } from '../layout/shortcut-hints';
   import AudioRoutingControl from './AudioRoutingControl.svelte';
-  import { t } from '$lib/i18n';
 
+  const listeningId = $props.id();
   const handlers = getRxAudioHandlers();
   let props = $derived(deriveRxAudioProps());
 
@@ -83,6 +108,25 @@
   });
 </script>
 
+{#snippet listeningSwitch(state: RxNoiseSuppressionState, id: string)}
+  <div class="listening-noise">
+    <label>
+      <input
+        type="checkbox"
+        role="switch"
+        checked={state.requested}
+        disabled={!state.requested && (state.supported === false || state.error !== null)}
+        aria-describedby={`${id}-hint ${id}-status`}
+        onchange={(event) => rxNoiseSuppression.setRequested(event.currentTarget.checked)}
+      />
+      {t('listening.noise.label')}
+    </label>
+    <span id={`${id}-hint`}>{t('listening.noise.hint')}</span>
+    <span id={`${id}-status`} role="status">{listeningStatus(state)}</span>
+    {#if state.storageFailed}<span role="status">{t('listening.noise.storageFailed')}</span>{/if}
+  </div>
+{/snippet}
+
 {#if props.hasAfLevel || props.hasLiveAudio}
     <div class="panel-body">
       <div class="button-group">
@@ -112,6 +156,9 @@
       <div class="output-indicator" class:audio-disconnected={showDisconnected}>
         {#if showDisconnected}{t('core.overlay.audioLinkLost')}{:else}{statusText}{/if}
       </div>
+      {#if props.hasLiveAudio}
+        {@render listeningSwitch($rxNoiseSuppression, listeningId)}
+      {/if}
       {#if props.hasAudioRouting}
         <AudioRoutingControl />
       {/if}
@@ -119,6 +166,20 @@
 {/if}
 
 <style>
+  .listening-noise {
+    display: grid;
+    gap: 4px;
+    color: var(--v2-text-muted);
+    font-size: 0.75rem;
+  }
+
+  .listening-noise label {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--v2-text);
+  }
+
   .panel-body {
     display: flex;
     flex-direction: column;
