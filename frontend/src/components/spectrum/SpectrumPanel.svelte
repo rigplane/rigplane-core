@@ -728,6 +728,15 @@
     && displayGeometry.source !== 'radio');
   let proportionalIndicator = $derived(isRadioOwnedWindow || requestedView !== null || useProducerView);
   let displayFrequencyHz = $derived(managed ? displayTuple?.frequencyHz : spectrumAuthority?.frequencyHz);
+  // FIX and SCROLL-F have an independent carrier observation even when the
+  // filter facts cannot form a passband tuple. Use it on the live radio frame
+  // for that receiver so a missing filter observation cannot hide the line.
+  let tuneFrequencyHz = $derived(displayFrequencyHz ?? (
+    scopeConnected && isSpanDisabledScope(scopeMode)
+      && displayGeometry?.source === 'radio' && displayGeometry.hasPixels
+      && displayGeometry.receiver === spectrumAuthority?.receiver
+      ? spectrumAuthority.frequencyHz : null
+  ));
   // MOR-4256/MOR-4270: the preview survives only while the captured gesture
   // context still matches — a receiver/provider switch, a retune from
   // another client or a new frame window retires it immediately instead of
@@ -750,10 +759,9 @@
     return gestureCandidateHz;
   });
   let tuneVisible = $derived(
-    displayFrequencyHz !== null
-      && displayFrequencyHz !== undefined
+    tuneFrequencyHz !== null
       && (!proportionalIndicator || (
-        frequencyInView(displayFrequencyHz)
+        frequencyInView(tuneFrequencyHz)
         // MOR-4256: a FIX drag pulling the candidate INTO the window shows
         // its marker/passband preview even while the confirmed frequency
         // still sits outside the window.
@@ -765,7 +773,7 @@
   // moves the tune marker and the passband through this shared input
   // instead (in CENTER the renderer anchors the marker at 50% and ignores
   // it — the preview reaches that mode through `panoramaTargetHz`).
-  let tuneHz = $derived(tuneVisible ? (activeDragPreviewHz ?? displayFrequencyHz!) : 0);
+  let tuneHz = $derived(tuneVisible ? (activeDragPreviewHz ?? tuneFrequencyHz ?? 0) : 0);
   let confirmedPassband = $derived(
     tuneVisible
       && spectrumAuthority?.mode !== null
@@ -1484,12 +1492,11 @@
   let passbandGatesJson = $derived(JSON.stringify({
     tuneVisible,
     confirmed: confirmedPassband,
-    freqHz: displayFrequencyHz ?? null,
+    freqHz: tuneFrequencyHz,
     viewStartHz: viewportStartFreq,
     viewEndHz: viewportEndFreq,
     inView: !proportionalIndicator
-      || (displayFrequencyHz !== null && displayFrequencyHz !== undefined
-        && frequencyInView(displayFrequencyHz)),
+      || (tuneFrequencyHz !== null && frequencyInView(tuneFrequencyHz)),
     proportional: proportionalIndicator,
     mode: spectrumAuthority?.mode ?? null,
     widthHz: spectrumAuthority?.filterWidthHz ?? null,
