@@ -47,7 +47,7 @@ from rigplane.scope.levels import (
 from rigplane.scope.models import RenderRequest, View
 from rigplane.scope.stats import EnginePlan, EngineStats
 
-from .decimator import (
+from rigplane.dsp.decimator import (
     DecimatorPlan,
     DecimatorStagePlan,
     TranslatingDecimator,
@@ -58,7 +58,7 @@ from .decimator import (
 from .types import IqBlock, IqSourceFacts
 
 if TYPE_CHECKING:
-    from .decimator import IqSamples
+    from rigplane.dsp.decimator import IqSamples
 
 __all__ = ["EngineLine", "IqFftScope", "RenderPlan", "effective_dc_blank_hz"]
 
@@ -241,7 +241,7 @@ class _ZoomChain:
     low-pass filtering + decimating by an integer ``D`` (one or two
     stages, whichever the modelled cost picks). Execution — the
     tap-folded mix, the polyphase stages and the per-output de-rotation —
-    is the shared :class:`~rigplane.sdr.decimator.TranslatingDecimator`;
+    is the shared :class:`~rigplane.dsp.decimator.TranslatingDecimator`;
     this class owns the zoom plan (decimation, stage split, pass/stop
     bands).
     """

@@ -2,6 +2,7 @@
 // Data: Uint8Array of amplitude values (0–160), mapped to canvas width.
 // SpectrumRenderer class adds stateful averaging and peak hold on top.
 
+import { TRACE_ATTACK, TRACE_DECAY } from '../../components-v2/panels/audio-scope/audio-spectrum-renderer';
 import { getPassbandGeometry } from '../../components/spectrum/passband-geometry';
 import { isRadioOwnedWindowScope } from '../../components/spectrum/spectrum-logic';
 import { ADAPTIVE_LEVELS, trackLevels, type LevelState } from './noise-floor';
@@ -88,6 +89,7 @@ export interface SpectrumOptions {
    * stay blank) — it never decides the fill.
    */
   hatchRanges?: readonly SpectrumHatchRange[] | null;
+  audioTrace?: boolean;
   showRfOverlays?: boolean;
   showTuneIndicator?: boolean;
   bgColor: string;
@@ -560,7 +562,7 @@ export class SpectrumRenderer {
         const sample = options.adaptiveLevels || amplitudeMax !== 80
           ? Math.round(Math.min(data[offset + i], amplitudeMax) * 80 / amplitudeMax) : data[offset + i];
         const previous = this.averaged[i];
-        this.averaged[i] = this.avgEnabled && this.hasPrevious && !reseed ? previous + alpha * (sample - previous) : sample;
+        this.averaged[i] = this.avgEnabled && this.hasPrevious && !reseed ? previous + (options.audioTrace ? (sample > previous ? TRACE_ATTACK : TRACE_DECAY) : alpha) * (sample - previous) : sample;
         this.previous[i] = sample;
         if (this.peakHoldEnabled && (this.peakDirty || reseed || replaceSpectrumPeak(sample, this.peakValues[i], now - this.peakTimestamps[i]))) {
           this.peakValues[i] = sample; this.peakTimestamps[i] = now;

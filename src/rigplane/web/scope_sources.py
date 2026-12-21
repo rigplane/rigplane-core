@@ -126,6 +126,7 @@ class WebScopePcmTap:
         # is the whole audio range.
         audio: tuple[float, float] | None
         carrier_offset = 0.0
+        usable: tuple[float, float] | None = None
         if mode in _CW_MODES:
             pitch = self._cw_pitch(snapshot)
             if pitch is None and mode in _CW_SIDED_MODES:
@@ -138,6 +139,7 @@ class WebScopePcmTap:
                 centre = pitch + shift
                 carrier_offset = centre if mode == "CW-L" else -centre
                 audio = (centre - width * 0.625, centre + width * 0.625)
+                usable = (centre - width / 2, centre + width / 2)
             else:
                 audio = None
             lower = mode == "CW-L"
@@ -169,7 +171,7 @@ class WebScopePcmTap:
         sign = -1 if lower else 1
         a, b = sorted((carrier_offset + sign * low, carrier_offset + sign * high))
         return AudioPassband(
-            frequency, a, b, "lower" if lower else "upper", carrier_offset
+            frequency, a, b, "lower" if lower else "upper", carrier_offset, usable
         )
 
     def uses_default_width(self, snapshot: StateSnapshot) -> bool:

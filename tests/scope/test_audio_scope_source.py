@@ -1,4 +1,4 @@
-from types import SimpleNamespace
+import asyncio
 
 import numpy as np
 import pytest
@@ -21,12 +21,195 @@ class Tap(PcmTap):
         self.releases += 1
 
 
+async def test_zoom_render_width_peak_and_follow_intersection():
+    from rigplane.scope.hub import ScopeHub
+    from rigplane.scope.models import Subscription
+
+    facts = AudioPassband(14_100_000, -31.25, 31.25, "upper", -600, (575, 625))
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: facts)
+    encoded = []
+    hub = ScopeHub(encoder=lambda frame: encoded.append(frame) or b"frame")
+    hub.register("audio", source)
+    sub = await hub.subscribe(
+        Subscription("audio", None, FollowView("vfo", 40), 800, 20)
+    )
+    passive = await hub.subscribe(
+        Subscription("audio", None, FollowView("vfo", 40), 800, 0)
+    )
+    try:
+        samples = np.arange(14400)
+        tap.callback(
+            (12000 * np.sin(2 * np.pi * 610 * samples / 48000)).astype("<i2").tobytes()
+        )
+        await asyncio.sleep(0)
+        assert encoded[-1].width == sub.granted.width == 800
+        # A span narrower than the passband stays on its audio-zero end
+        # (MOR-5900); the render's coverage is that view inside the band.
+        assert sub.granted.coverage == Coverage(14_099_968.75, 14_100_008.75)
+        assert passive.granted.coverage == Coverage(14_099_968.75, 14_100_031.25)
+        # At 85 ms (window 16 at 187.5 Hz, true bin 11.72 Hz) the Hann main lobe (4 bins = 46.9 Hz) fills the usable 50 Hz, so the mapper floor sits in the lobe and the 45 dB minimum span gives peak pixel 82.
+        assert max(encoded[-1].pixels) == 82
+    finally:
+        await passive.close()
+        await sub.close()
+
+
+@pytest.mark.parametrize("width", [500, 100, 50])
+async def test_zoom_cadence_with_production_20ms_chunks(width):
+    """Two seconds of 20 ms chunks yield the full 30 fps zoom cadence."""
+    margin = width / 8
+    facts = AudioPassband(
+        14_100_000,
+        -width / 2 - margin,
+        width / 2 + margin,
+        "upper",
+        -600,
+        (600 - width / 2, 600 + width / 2),
+    )
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: facts)
+    frames = []
+    source.on_frame(frames.append)
+    await source.start()
+    try:
+        rate = 48000
+        chunk = rate // 50  # 20 ms
+        samples = np.arange(rate * 3)
+        pcm = np.rint(12000 * np.sin(2 * np.pi * 600 * samples / rate)).astype("<i2")
+        # One warm-up second fills the FIR/window history; the counted two
+        # seconds then measure the steady cadence, not the start-up delay.
+        for start in range(0, rate, chunk):
+            tap.callback(pcm[start : start + chunk].tobytes())
+        frames.clear()
+        for start in range(rate, len(pcm), chunk):
+            tap.callback(pcm[start : start + chunk].tobytes())
+    finally:
+        await source.stop()
+    # Counted 2 s = 96000 samples; the 30 fps schedule is due every 48000/30 = 1600 input samples at any decimation, so exactly 96000/1600 = 60 frames.
+    assert len(frames) == 60, (width, len(frames))
+
+
+def test_audio_render_keeps_peak_when_column_contains_multiple_samples():
+    from rigplane.scope.models import NativeFrame, RenderRequest
+
+    source = AudioFftSource(Tap(), lambda: AudioPassband(1000, 0, 8, "upper"))
+    request = RenderRequest(View(1000, 1008), 2)
+    rendered = []
+    source.set_renders((request,))
+    source.on_render(rendered.append)
+    native = NativeFrame(
+        None, Coverage(1000, 1008), bytes(8), db_per_pixel=1, db_floor=-160
+    )
+    source._render_spectrum(
+        native, np.arange(1000, 1008), [-160, -160, -160, 0, -160, -160, -160, -160]
+    )
+    assert rendered[0].frame.pixels == bytes([160, 0])
+
+
+@pytest.mark.parametrize(
+    "width,sideband,carrier,tone,offset",
+    [
+        (50, "upper", -600, 610, 10),
+        (100, "upper", -600, 620, 20),
+        (500, "upper", -600, 700, 100),
+        (2700, "upper", 0, 1000, 1000),
+        (2700, "lower", 0, 1000, -1000),
+        (500, "lower", 600, 700, -100),
+    ],
+)
+async def test_follow_passband_has_dense_bins_and_correct_tone_position(
+    virtual_clock, monkeypatch, width, sideband, carrier, tone, offset
+):
+    await virtual_clock.elapse(1)
+    tuned = 14_100_000
+    if width == 2700:
+        low, high = (0, width) if sideband == "upper" else (-width, 0)
+    else:
+        low, high = -width / 2, width / 2
+    tap = Tap()
+    usable = None if width == 2700 else (600 - width / 2, 600 + width / 2)
+    margin = width / 8 if usable else 0
+    if usable:
+        low, high = -width / 2 - margin, width / 2 + margin
+    source = AudioFftSource(
+        tap, lambda: AudioPassband(tuned, low, high, sideband, carrier, usable)
+    )
+    frames = []
+    source.on_frame(frames.append)
+    rate = 48000
+    samples = np.arange(int(rate * 0.3))
+    pcm = np.rint(12000 * np.sin(2 * np.pi * tone * samples / rate)).astype("<i2")
+    await source.start()
+    try:
+        for start in range(0, len(pcm), rate // 20):
+            tap.callback(pcm[start : start + rate // 20].tobytes())
+            await virtual_clock.elapse(0.05)
+    finally:
+        await source.stop()
+
+    assert frames, "a frame must be available within the 0.3 second window"
+    frame = frames[-1]
+    assert len(frame.pixels) >= 200
+    peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
+    actual = frame.coverage.start_hz + peak * (
+        frame.coverage.end_hz - frame.coverage.start_hz
+    ) / (len(frame.pixels) - 1)
+    # Unknown-edge modes keep the legacy 11.72 Hz bins, so their peak can
+    # only be placed within one bin; the zoom grid places it within 5 Hz.
+    tolerance = 5 if usable else rate / 4096
+    assert abs(actual - (tuned + offset)) <= tolerance
+
+
+@pytest.mark.parametrize("sideband", ["upper", "lower"])
+async def test_unknown_edges_keep_whole_audio(sideband):
+    sign = 1 if sideband == "upper" else -1
+    low, high = sorted((0, sign * 24000))
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: AudioPassband(14_100_000, low, high, sideband))
+    frames = []
+    source.on_frame(frames.append)
+    await source.start()
+    try:
+        tap.callback(np.zeros(4096, dtype="<i2").tobytes())
+        assert source._zoom is None
+        assert frames[-1].coverage == Coverage(14_100_000 + low, 14_100_000 + high)
+    finally:
+        await source.stop()
+
+
+@pytest.mark.parametrize("change", ["retune", "width"])
+async def test_zoom_fact_change_discards_history(change):
+    facts = AudioPassband(14_100_000, -312.5, 312.5, "upper", -600, (350, 850))
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: facts)
+    frames = []
+    source.on_frame(frames.append)
+    await source.start()
+    try:
+        tone = (12000 * np.sin(2 * np.pi * 600 * np.arange(14400) / 48000)).astype(
+            "<i2"
+        )
+        tap.callback(tone.tobytes())
+        assert frames
+        frames.clear()
+        facts = (
+            AudioPassband(7_100_000, -312.5, 312.5, "upper", -600, (350, 850))
+            if change == "retune"
+            else AudioPassband(14_100_000, -62.5, 62.5, "upper", -600, (550, 650))
+        )
+        silence = np.zeros(14400, dtype="<i2")
+        tap.callback(silence.tobytes())
+        assert frames and not any(frames[-1].pixels)
+    finally:
+        await source.stop()
+
+
 async def test_narrow_cw_tone_contrast(virtual_clock, monkeypatch):
-    monkeypatch.setattr(fft_scope, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     sample_rate = 48000
     fft_size = 4096
-    hop = sample_rate // 20
+    hop = sample_rate // 30
     tuned = 14_100_000
     facts = AudioPassband(tuned, -312.5, 312.5, "upper", -600)
     tap = Tap()
@@ -104,6 +287,13 @@ async def test_narrow_cw_tone_contrast(virtual_clock, monkeypatch):
         ("upper", 585, 610, 0, (4, 298)),
         ("upper", 585, 622, 0, (50, 53)),
         ("upper", 4000, 5000, 0, (4, 298)),
+        # MOR-5911: a narrow shifted CW window (audio 28.75..91.25 Hz) has
+        # bins 3..7; the 50 Hz clip alone left 5..7, three bins. Its own
+        # bins are used, DC never; a range too narrow on its own still
+        # falls back to the wide estimate.
+        ("upper", -31.25, 31.25, -60, (3, 7)),
+        ("upper", 0, 60, 0, (1, 5)),
+        ("upper", 40, 70, 0, (4, 298)),
     ],
 )
 async def test_mapper_range_tracks_passband(sideband, low, high, carrier, expected):
@@ -124,6 +314,34 @@ async def test_mapper_range_tracks_passband(sideband, low, high, carrier, expect
         assert source.producer._mapper._inband_bins == expected
     finally:
         await source.stop()
+
+
+@pytest.mark.parametrize(
+    "bounds,expected",
+    [
+        # MOR-5911 at 48 kHz / 4096 (11.72 Hz bins): the 50 Hz clip leaves
+        # three bins of a range that has five, then one of a range with five.
+        ((28.75, 91.25), (3, 7)),
+        ((0, 60), (1, 5)),
+        # Controls: a clipped range with enough bins is unchanged.
+        ((585, 622), (50, 53)),
+        ((100, 1000), (9, 85)),
+        # The range is too narrow on its own: the wide estimate, as before.
+        ((585, 610), (4, 298)),
+        ((40, 70), (4, 298)),
+        # The full default range keeps its legacy rounding, and the upper
+        # edge stays capped at the voice band.
+        ((0, 24000), (4, 298)),
+        ((4000, 5000), (4, 298)),
+    ],
+)
+def test_inband_bins_count_the_range_when_only_the_low_clip_shrinks_it(
+    bounds, expected
+):
+    scope = fft_scope.AudioFftScope(fft_size=4096, sample_rate=48000)
+    scope.set_inband_range_hz(bounds)
+    assert scope._inband_bins() == expected
+    assert scope._mapper._inband_bins == expected
 
 
 @pytest.mark.parametrize(
@@ -179,6 +397,186 @@ async def test_follow_live_and_release_on_cleanup_failure(monkeypatch):
     assert tap.releases == 1
 
 
+@pytest.mark.parametrize(
+    "facts,span,expected",
+    [
+        # MOR-5900: a one-sided passband wider than the span keeps the span
+        # on its audio-zero end, where the voice audio is: the start of an
+        # upper sideband, the end of a lower one.
+        (
+            AudioPassband(14_100_000, 0, 24000, "upper"),
+            5000,
+            View(14_100_000, 14_105_000),
+        ),
+        (
+            AudioPassband(14_100_000, 0, 24000, "upper"),
+            10000,
+            View(14_100_000, 14_110_000),
+        ),
+        (
+            AudioPassband(14_100_000, -24000, 0, "lower"),
+            5000,
+            View(14_095_000, 14_100_000),
+        ),
+        (
+            AudioPassband(14_100_000, -24000, 0, "lower"),
+            10000,
+            View(14_090_000, 14_100_000),
+        ),
+        # RTTY: the dial is the mark tone, so audio zero is 2125 Hz below it.
+        (
+            AudioPassband(14_100_000, -2125, 21875, "upper", -2125),
+            5000,
+            View(14_097_875, 14_102_875),
+        ),
+        # A passband that fits the span stays centred.
+        (
+            AudioPassband(14_100_000, 0, 24000, "upper"),
+            24000,
+            View(14_100_000, 14_124_000),
+        ),
+        (
+            AudioPassband(14_100_000, 0, 2400, "upper"),
+            5000,
+            View(14_098_700, 14_103_700),
+        ),
+        # Narrow CW (pitch 600 Hz, 500 Hz filter): the browser asks for the
+        # passband's own width, which stays centred on the pitch.
+        (
+            AudioPassband(14_100_000, -312.5, 312.5, "upper", -600),
+            625,
+            View(14_099_687.5, 14_100_312.5),
+        ),
+        (
+            AudioPassband(14_100_000, -312.5, 312.5, "lower", 600),
+            625,
+            View(14_099_687.5, 14_100_312.5),
+        ),
+        # Two-sided audio keeps its centre, the dial.
+        (
+            AudioPassband(14_100_000, -24000, 24000, "both"),
+            5000,
+            View(14_097_500, 14_102_500),
+        ),
+    ],
+)
+def test_follow_view_keeps_the_audio_zero_end_of_a_wider_one_sided_passband(
+    facts, span, expected
+):
+    source = AudioFftSource(Tap(), lambda: facts)
+    assert source.resolve_view(FollowView("vfo", span)) == expected
+    # The grant keeps reporting the whole native passband.
+    assert source.coverage_for(FollowView("vfo", span)) == Coverage(
+        facts.tuned_hz + facts.low_offset_hz, facts.tuned_hz + facts.high_offset_hz
+    )
+
+
+def test_follow_view_without_coverage_and_pinned_views_are_unchanged():
+    """MOR-5900 moves only a follow span narrower than a one-sided passband."""
+    facts = AudioPassband(14_100_000, 0, 24000, "upper")
+    source = AudioFftSource(Tap(), lambda: facts)
+    assert source.resolve_view(View(14_113_000, 14_118_000)) == View(
+        14_113_000, 14_118_000
+    )
+    assert source.coverage_for(View(14_113_000, 14_118_000)) == Coverage(
+        14_100_000, 14_124_000
+    )
+    # A passband outside the PCM range has no coverage: the view stays on
+    # the dial.
+    outside = AudioFftSource(
+        Tap(), lambda: AudioPassband(14_100_000, 30000, 31000, "upper")
+    )
+    assert outside.coverage_for(FollowView("vfo", 5000)) is None
+    assert outside.resolve_view(FollowView("vfo", 5000)) == View(14_097_500, 14_102_500)
+
+
+@pytest.mark.parametrize(
+    "facts,span,tone,expected",
+    [
+        # MOR-5900: a 5..10 kHz follow crop of a 24 kHz sideband keeps the
+        # 1 kHz tone, on both sidebands.
+        (
+            AudioPassband(14_100_000, 0, 24000, "upper"),
+            5000,
+            1000,
+            View(14_100_000, 14_105_000),
+        ),
+        (
+            AudioPassband(14_100_000, 0, 24000, "upper"),
+            10000,
+            1000,
+            View(14_100_000, 14_110_000),
+        ),
+        (
+            AudioPassband(14_100_000, -24000, 0, "lower"),
+            5000,
+            1000,
+            View(14_095_000, 14_100_000),
+        ),
+        (
+            AudioPassband(14_100_000, -24000, 0, "lower"),
+            10000,
+            1000,
+            View(14_090_000, 14_100_000),
+        ),
+        # Narrow CW (pitch 600 Hz, 500 Hz filter) is unchanged: the span is
+        # the passband, and the station on the pitch sits in its middle.
+        (
+            AudioPassband(14_100_000, -312.5, 312.5, "upper", -600),
+            625,
+            600,
+            View(14_099_687.5, 14_100_312.5),
+        ),
+    ],
+)
+async def test_narrow_follow_view_keeps_the_tone_through_the_hub(
+    facts, span, tone, expected
+):
+    from rigplane.scope.hub import ScopeHub
+    from rigplane.scope.models import Subscription
+
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: facts)
+    grant = await source.set_view(FollowView("vfo", span))
+    assert grant.view == expected
+    # The grant reports the whole native passband, not the crop.
+    assert grant.coverage == Coverage(
+        facts.tuned_hz + facts.low_offset_hz, facts.tuned_hz + facts.high_offset_hz
+    )
+    encoded = []
+    hub = ScopeHub(encoder=lambda frame: encoded.append(frame) or b"frame")
+    hub.register("audio", source)
+    sub = await hub.subscribe(
+        Subscription("audio", None, FollowView("vfo", span), 1024, 20)
+    )
+    try:
+        samples = np.sin(2 * np.pi * tone * np.arange(4096) / 48000)
+        tap.callback((samples * 16000).astype("<i2").tobytes())
+        assert await sub.receive() == b"frame"
+        frame = encoded[-1]
+        assert sub.granted.view == expected
+        assert (frame.view_start_hz, frame.view_end_hz) == (
+            expected.start_hz,
+            expected.end_hz,
+        )
+        columns = np.frombuffer(frame.pixels, dtype=np.uint8)
+        assert len(columns) == frame.width == sub.granted.width
+        # A column's audio is its RF offset from the frame's audio zero (the
+        # carrier), mirrored on a lower sideband.
+        column_hz = span / len(columns)
+        rf = frame.view_start_hz + (np.arange(len(columns)) + 0.5) * column_hz
+        audio = (1 if facts.sideband == "upper" else -1) * (
+            rf - facts.tuned_hz - facts.carrier_offset_hz
+        )
+        at_tone = np.abs(audio - tone) <= 3 * 48000 / 4096
+        # The frame's maximum is the tone, well above the rest of the crop.
+        assert columns[at_tone].max() == columns.max() >= 100
+        assert int(columns.max()) - int(np.median(columns)) >= 60
+    finally:
+        await sub.close()
+    assert tap.releases == 1
+
+
 async def test_pcm_frame_routes_through_real_hub_and_releases_on_last_close():
     from rigplane.scope.hub import ScopeHub
     from rigplane.scope.models import ScopeSourcePlugin, Subscription
@@ -223,11 +621,7 @@ async def test_constructor_does_not_require_observed_passband():
 async def test_geometry_change_discards_pcm_and_fft_history(
     old_count, virtual_clock, monkeypatch
 ):
-    import rigplane.audio.fft_scope as fft_module
 
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(fft_module, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     facts = AudioPassband(14_100_000, 300, 2700, "upper")
     tap = Tap()
@@ -292,12 +686,9 @@ async def test_symmetric_passband_emits_main_crop_slice():
 async def test_full_spectrum_slice_matches_main_producer_pixels(
     virtual_clock, monkeypatch
 ):
-    import rigplane.audio.fft_scope as fft_module
-    from types import SimpleNamespace
 
     from rigplane.audio.fft_scope import AudioFftScope
 
-    monkeypatch.setattr(fft_module, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     tuned = 14_100_000
     main = AudioFftScope(fft_size=2048, sample_rate=48000)
@@ -333,12 +724,9 @@ async def test_full_spectrum_slice_matches_main_producer_pixels(
 
 
 async def test_ruled_slice_places_tone_at_main_offset(virtual_clock, monkeypatch):
-    import rigplane.audio.fft_scope as fft_module
-    from types import SimpleNamespace
 
     from rigplane.audio.fft_scope import AudioFftScope
 
-    monkeypatch.setattr(fft_module, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     tuned = 14_100_000
     main = AudioFftScope(fft_size=4096, sample_rate=48000)
@@ -381,14 +769,11 @@ async def test_ruled_slice_places_tone_at_main_offset(virtual_clock, monkeypatch
 async def test_unavailable_facts_drop_pcm_and_recovery_cannot_mix_history(
     old_count, virtual_clock, monkeypatch, caplog
 ):
-    from types import SimpleNamespace
     from unittest.mock import Mock
     import logging
-    import rigplane.audio.fft_scope as fft_module
 
     caplog.set_level(logging.WARNING)
 
-    monkeypatch.setattr(fft_module, "time", SimpleNamespace(monotonic=virtual_clock))
     valid = AudioPassband(14_100_000, 300, 2700, "upper")
     available = True
 
@@ -466,6 +851,7 @@ async def test_real_pcm_hub_grants_only_emitted_crop_bins(sideband, lo, hi, widt
         )
         tap.callback(pcm)
         assert len(native[-1].pixels) == width
+        await asyncio.sleep(0)
         assert encoded[-1].width == sub.granted.width == width
         assert len(encoded[-1].pixels) == width
         assert native[-1].native_width == source.capabilities().native_width == width
@@ -476,13 +862,9 @@ async def test_real_pcm_hub_grants_only_emitted_crop_bins(sideband, lo, hi, widt
 async def test_real_pcm_crop_width_changes_update_existing_hub_client(
     virtual_clock, monkeypatch
 ):
-    import rigplane.audio.fft_scope as fft_module
     from rigplane.scope.hub import ScopeHub
     from rigplane.scope.models import Subscription
 
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(fft_module, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     facts = AudioPassband(14_100_000, 0, 2400, "upper")
     tap = Tap()
@@ -507,6 +889,7 @@ async def test_real_pcm_crop_width_changes_update_existing_hub_client(
             facts = AudioPassband(14_100_000, lo, hi, sideband)
             await virtual_clock.elapse(0.1)
             tap.callback(pcm)
+            await asyncio.sleep(0)
             assert encoded[-1].width == sub.granted.width == width
             assert source.capabilities().native_width == width
             assert encoded[-1].pixels is not None and max(encoded[-1].pixels) >= 100
@@ -544,6 +927,7 @@ async def test_symmetric_web_mode_real_pcm_reaches_both_rf_halves(model, mode):
             .tobytes()
         )
         tap.callback(pcm)
+        await asyncio.sleep(0)
         frame = encoded[-1]
         assert facts().sideband == "both"
         assert (frame.coverage_start_hz, frame.coverage_end_hz) == (
@@ -599,6 +983,7 @@ async def test_symmetric_mode_wider_than_pcm_nyquist_reports_only_available_rf()
             .tobytes()
         )
         tap.callback(pcm)
+        await asyncio.sleep(0)
         frame = encoded[-1]
         assert frame.width == 2049
         assert (frame.coverage_start_hz, frame.coverage_end_hz) == (
@@ -616,15 +1001,8 @@ async def test_symmetric_mode_wider_than_pcm_nyquist_reports_only_available_rf()
         await sub.close()
 
 
-async def test_long_fft_window_keeps_twenty_frames_a_second(monkeypatch):
-    """MOR-4604: the 4096-point production window overlaps to keep 20 fps."""
-    from types import SimpleNamespace
-
-    from rigplane.audio import fft_scope
-    from rigplane.testing.timing import ManualClock
-
-    clock = ManualClock(1)
-    monkeypatch.setattr(fft_scope, "time", SimpleNamespace(monotonic=clock))
+async def test_long_fft_window_keeps_thirty_frames_a_second():
+    """MOR-4604: the 4096-point production window overlaps to keep 30 fps."""
     tap = Tap()
     source = AudioFftSource(
         tap,
@@ -639,6 +1017,6 @@ async def test_long_fft_window_keeps_twenty_frames_a_second(monkeypatch):
     pcm = (rng.uniform(-1, 1, 48000 + 4096) * 3000).astype("<i2").tobytes()
     for start in range(0, len(pcm), 4800):  # one 50 ms frame interval per delivery
         tap.callback(pcm[start : start + 4800])
-        clock.advance(0.05)
     await source.stop()
-    assert len(frames) >= 20
+    # 52096 samples: first frame at 4096, then one per 1600 -> (52096-4096)//1600 + 1 = 31
+    assert len(frames) == 31

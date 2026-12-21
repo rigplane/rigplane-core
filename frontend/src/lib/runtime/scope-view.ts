@@ -55,16 +55,20 @@ export function scopeSubscribeMessage(subscription: ScopeSubscription, features:
 /** The frame rate asked from a server that publishes no per-source scope caps; the display rate of track 1. */
 export const LEGACY_SCOPE_MAX_FPS = 20;
 
+// MOR-5985: audio needs 30 fps to show short CW dits promptly.
+export const AUDIO_SCOPE_MAX_FPS = 30;
+
 /**
- * MOR-5509 S1 (design 3.10, Revision 5): the rate asked of a source is
- * `min(20, maxFps)`. The source's `maxFps` is a ceiling, not a target: the
+ * MOR-5509 S1: radio and other sources request `min(20, maxFps)`;
+ * MOR-5985: audio_fft requests `min(30, maxFps)`. The source's `maxFps` is a ceiling, not a target: the
  * radio's is 30, and asking for it would scroll its waterfall 1.5 times
  * faster — a radio panorama change inside an SDR stage. A source that
  * delivers less than 20 is asked for what it delivers; a server that
  * publishes no caps is asked for 20, as before.
  */
 export function scopeRequestedMaxFps(caps: Pick<Capabilities, 'scopeSourceCaps'> | null, sourceId: string): number {
-  return Math.min(LEGACY_SCOPE_MAX_FPS, caps?.scopeSourceCaps?.[sourceId]?.maxFps ?? LEGACY_SCOPE_MAX_FPS);
+  const limit = sourceId === 'audio_fft' ? AUDIO_SCOPE_MAX_FPS : LEGACY_SCOPE_MAX_FPS;
+  return Math.min(limit, caps?.scopeSourceCaps?.[sourceId]?.maxFps ?? LEGACY_SCOPE_MAX_FPS);
 }
 
 /** MOR-5509 S1: how far a follow span may zoom, in Hz; null = no limit is stated. */

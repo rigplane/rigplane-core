@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import numpy as np
 
-from rigplane.sdr.decimator import DecimStage, kaiser_lowpass, translate_taps
+from rigplane.dsp.decimator import DecimStage, kaiser_lowpass, translate_taps
 from rigplane.sdr.demod_core import DemodCore
 from rigplane.sdr.types import IqBlock
 
 if TYPE_CHECKING:
-    from rigplane.sdr.decimator import Taps
+    from rigplane.dsp.decimator import Taps
 
 Mode = Literal["USB", "LSB", "CW", "AM", "NFM", "WFM"]
 AUDIO_RATE = 48_000

@@ -157,7 +157,9 @@ def test_explicit_cw_side_from_producer_profile_maps_observed_pitch(
         )
     )
     # The window is the passband plus an eighth of the width per side.
-    assert _facts(server) == AudioPassband(14_074_000, -312.5, 312.5, sideband, offset)
+    assert _facts(server) == AudioPassband(
+        14_074_000, -312.5, 312.5, sideband, offset, (400, 900)
+    )
 
 
 @pytest.mark.parametrize("receiver", ["0", "main"])
@@ -197,7 +199,9 @@ def test_plain_cw_with_observed_pitch_sits_at_the_pitch(receiver, model, mode):
             timestamp_monotonic=0,
         )
     )
-    assert _facts(server) == AudioPassband(14_074_000, -312.5, 312.5, "upper", -600)
+    assert _facts(server) == AudioPassband(
+        14_074_000, -312.5, 312.5, "upper", -600, (350, 850)
+    )
 
 
 def test_unreadable_cw_pitch_keeps_the_whole_range():
@@ -267,7 +271,9 @@ def test_observed_if_shift_moves_the_cw_window_with_the_passband():
         )
     )
     # Audio 800 +- 312.5 Hz; the station on the dial is still its centre.
-    assert _facts(server) == AudioPassband(14_074_000, -312.5, 312.5, "upper", -800)
+    assert _facts(server) == AudioPassband(
+        14_074_000, -312.5, 312.5, "upper", -800, (550, 1050)
+    )
 
 
 def test_profile_rtty_tones_are_declared_data_or_absent():

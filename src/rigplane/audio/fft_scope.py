@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import logging
 import math
-import time
 from typing import Any, Callable
 
 from rigplane.scope import ScopeFrame
@@ -43,7 +42,9 @@ _SCOPE_MODE_CENTER = 0
 
 # In-band (audio baseband) region used for the mapper's floor/ceil estimate.
 # An explicit displayed range set with ``set_inband_range_hz`` is intersected
-# with the default range below.
+# with the default range below; a range that still reaches above the lower
+# edge but is shrunk below ``_MIN_INBAND_BINS`` by it keeps its own bins, DC
+# excluded (MOR-5911).
 #
 # Lower edge: skip DC / sub-sonic bins (hum, DC leakage) that do not represent
 # band-noise. Upper edge: when the mode bandwidth is known the in-band region is
@@ -77,7 +78,8 @@ class AudioFftScope:
         fft_size: FFT window size in samples. Power of 2 recommended.
             Larger = better frequency resolution, more latency.
             1024 → ~47 Hz/bin, 2048 → ~23 Hz/bin, 4096 → ~12 Hz/bin.
-        fps: Target scope frames per second (default 20).
+        fps: Reported target frames per second (default 20); frame cadence is
+            set by hop_size (sample_rate / hop_size), not limited by fps.
         window: Window function name ('hann', 'blackman', 'hamming').
         avg_count: Number of FFT frames to average for smoothing (1 = no averaging).
         sample_rate: Audio sample rate in Hz (default 48000).
@@ -125,10 +127,6 @@ class AudioFftScope:
         # estimation region is applied via ``_refresh_inband_bins``.
         self._mapper = AdaptiveLevelMapper()
         self._refresh_inband_bins()
-
-        # Frame rate limiting
-        self._min_interval = 1.0 / self._fps
-        self._last_frame_time: float = 0.0
 
         # Sequence counter
         self._seq: int = 0
@@ -178,7 +176,6 @@ class AudioFftScope:
             self._crop_max_hz = new_val
             self._refresh_inband_bins()
             self._avg_buf.clear()
-            self._last_frame_time = 0.0  # emit next frame immediately
             _log.info("AudioFftScope: mode bandwidth set to %s Hz", new_val)
 
     def set_inband_range_hz(self, bounds: tuple[float, float] | None) -> None:
@@ -229,15 +226,27 @@ class AudioFftScope:
         self._buf = np.concatenate([self._buf, samples])
 
         # Process as many complete FFT windows as available, one hop apart.
+        # Cadence is counted in audio samples only: the hop sets the frame
+        # rate, and delivery pacing toward clients belongs to the hub.
         hop = self._hop_size
         while len(self._buf) >= self._fft_size:
-            now = time.monotonic()
-            if now - self._last_frame_time >= self._min_interval:
-                self._process_chunk(self._buf[: self._fft_size], now)
-            # Frame rate limit: a window inside the interval is skipped.
+            self._process_chunk(self._buf[: self._fft_size])
             self._buf = self._buf[hop:]
 
-    def _process_chunk(self, chunk: Any, now: float) -> None:
+    def emit_zoom(self, db: Any, inband_db: Any) -> Any:
+        """Map a zoom spectrum; AudioZoomFft is the sole cadence authority."""
+        if self._callback is None:
+            return None
+        # Zoom has its own frequency grid; its estimator already contains only
+        # true in-band bins and must not use the legacy rFFT index slice.
+        self._mapper.set_inband_bins(0, len(inband_db) - 1)
+        if self._mapper.is_silent(inband_db):
+            self._avg_buf.clear()
+        mapped = self._mapper.map_with_scale(db, estimation_db=inband_db)
+        self._seq += 1
+        return mapped
+
+    def _process_chunk(self, chunk: Any) -> None:
         """Perform FFT on one window and emit a ScopeFrame."""
         np = self._np
         callback = self._callback
@@ -314,7 +323,6 @@ class AudioFftScope:
             db_floor=mapped.db_floor,
         )
 
-        self._last_frame_time = now
         self._seq += 1
 
         try:
@@ -330,7 +338,10 @@ class AudioFftScope:
         audio range set with :meth:`set_inband_range_hz`, intersected with
         ``_INBAND_LO_HZ``..``_INBAND_FALLBACK_HI_HZ``. Without it, or when
         fewer than ``_MIN_INBAND_BINS`` bins remain, the mode-bandwidth range
-        below applies.
+        below applies. A range that still reaches above the lower edge but is
+        shrunk below that by it keeps its own bins instead, never DC
+        (MOR-5911): a narrow CW window at 28.75..91.25 Hz keeps bins 3..7
+        where the clip left 5..7.
 
         Radio RX audio is bimodal (MOR-512): the passband carries receiver
         band-noise, the region outside it sits far lower. An estimate over
@@ -343,6 +354,7 @@ class AudioFftScope:
         bin_res = self._sample_rate / self._fft_size
         if self._inband_range_hz is not None:
             lo_hz, hi_hz = self._inband_range_hz
+            range_lo_hz = lo_hz
             lo_hz = max(lo_hz, _INBAND_LO_HZ)
             hi_hz = min(hi_hz, _INBAND_FALLBACK_HI_HZ)
             if lo_hz <= hi_hz:
@@ -351,6 +363,11 @@ class AudioFftScope:
                     return int(lo_hz / bin_res), int(hi_hz / bin_res)
                 lo_bin = math.ceil(lo_hz / bin_res)
                 hi_bin = min(math.floor(hi_hz / bin_res), self._fft_size // 2)
+                if hi_bin - lo_bin + 1 >= _MIN_INBAND_BINS:
+                    return lo_bin, hi_bin
+                # MOR-5911: the 50 Hz clip alone left too few bins of a
+                # range that has enough: its own bins are the band noise.
+                lo_bin = math.ceil(max(range_lo_hz, bin_res) / bin_res)
                 if hi_bin - lo_bin + 1 >= _MIN_INBAND_BINS:
                     return lo_bin, hi_bin
 

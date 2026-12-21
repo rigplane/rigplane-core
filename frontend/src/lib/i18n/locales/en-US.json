@@ -2,6 +2,7 @@
   "$schema": {
     "_comment": "Source catalog for RigPlane Core. See CONTRIBUTING.md for the contributor flow. Keys follow scope.subscope.verbOrNoun (lowerCamelCase, ASCII, [a-zA-Z0-9.], <=80 chars). Interpolation uses {name}. A literal opening brace is written as '{'. Plurals use CLDR suffixes (.zero/.one/.two/.few/.many/.other). Glossary tokens (VFO/CW/MHz/brand names like RigPlane, Tower, rigctld, Hamlib) must never be translated — see frontend/src/lib/i18n/CONTRIBUTING.md sections 'Non-translatable tokens' and 'Glossary tokens'."
   },
+  "core.scope.filterEdgesNotReported": "Radio does not report filter edges",
   "core.scope.sourceBadge.source": "Scope source: {source}",
   "core.scope.sourceBadge.starting": "SDR starting",
   "core.scope.sourceBadge.reconnecting": "SDR reconnecting device",
