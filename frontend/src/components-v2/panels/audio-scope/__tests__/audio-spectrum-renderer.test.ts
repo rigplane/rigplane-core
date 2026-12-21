@@ -1,4 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
+import { scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
+import { parseCurrentScopeFrame } from '$lib/runtime/scope-frame';
 import {
   renderAudioSpectrum as rawRenderAudioSpectrum,
   AudioSpectrumRendererState,
@@ -24,6 +26,17 @@ import {
 const IC7610_PBT_RANGE: PbtRange = { rawCenter: 128, displayMin: -1200, displayMax: 1200 };
 
 describe('sampleAudioAxis', () => {
+  it('interpolates an 800-column 100 Hz wire frame monotonically when enlarged', () => {
+    const pixels = Uint8Array.from({ length: 800 }, (_, i) => Math.floor(i / 5));
+    const wire = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
+      viewStartHz: 7_100_000, viewEndHz: 7_100_100, pixels });
+    const parsed = parseCurrentScopeFrame(wire, { source: 'audio_fft', sourceId: 'audio_fft', epoch: 1 });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok || !parsed.frame.pixels) throw new Error('audio fixture was not parsed');
+    const samples = Array.from({ length: 1600 }, (_, x) => sampleAudioAxis(parsed.frame.pixels!, x / 1600, (x + 1) / 1600));
+    expect(samples.every((value, i) => i === 0 || value >= samples[i - 1])).toBe(true);
+    expect(samples.some(value => !Number.isInteger(value))).toBe(true);
+  });
   it('interpolates monotonically when enlarging and respects reversed axes', () => {
     const pixels = Uint8Array.from([0, 40, 80, 120]);
     const values = Array.from({ length: 16 }, (_, x) => sampleAudioAxis(pixels, x / 16, (x + 1) / 16));
@@ -82,6 +95,11 @@ describe('renderAudioSpectrum', () => {
   };
 
   it('draws both scaled PBT outlines and clips the trace to their intersection while retaining notch and contour', () => {
+    const wire = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
+      viewStartHz: 7_100_000, viewEndHz: 7_104_000, pixels: new Uint8Array(100).fill(40) });
+    const parsed = parseCurrentScopeFrame(wire, { source: 'audio_fft', sourceId: 'audio_fft', epoch: 1 });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) throw new Error('audio fixture was not parsed');
     const ctx = mockCtx();
     let style = '';
     const strokes: string[] = [];
@@ -98,7 +116,7 @@ describe('renderAudioSpectrum', () => {
     Object.defineProperty(ctx, 'clip', { value: () => { clips(); clippedPaths.push([...path]); } });
     Object.defineProperty(ctx, 'quadraticCurveTo', { value: contour });
     Object.defineProperty(ctx, 'fillStyle', { set: (value: string) => fills.push(value) });
-    renderAudioSpectrum(ctx, 400, 160, { ...baseState, projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+    renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels: parsed.frame.pixels, projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
       passband: { lowHz: 500, highHz: 2900 }, pbtRange: IC7610_PBT_RANGE, pbtStepHz: 50,
       pbtInner: 200, pbtOuter: 56, manualNotch: true, contour: 128 });
     expect(strokes).toContain('rgba(80, 180, 255, 0.7)');
@@ -108,6 +126,20 @@ describe('renderAudioSpectrum', () => {
     expect(clippedPaths.every((polygon) => polygon.length === 4)).toBe(true);
     expect(contour).toHaveBeenCalled();
     expect(fills).toContain('rgba(255, 80, 40, 0.5)');
+  });
+
+  it('does not crop an unknown-edge scaled wire frame even when a filter width is reported', () => {
+    const wire = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
+      viewStartHz: 7_100_000, viewEndHz: 7_124_000, pixels: new Uint8Array(800).fill(80) });
+    const parsed = parseCurrentScopeFrame(wire, { source: 'audio_fft', sourceId: 'audio_fft', epoch: 1 });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) throw new Error('audio fixture was not parsed');
+    const ctx = mockCtx();
+    const clip = vi.fn();
+    Object.defineProperty(ctx, 'clip', { value: clip });
+    renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels: parsed.frame.pixels,
+      filterWidth: 2700, passband: null, projection: { zero: 0, perHz: 1 / 24000, spanHz: 24000 } });
+    expect(clip).not.toHaveBeenCalled();
   });
 
   it('exports shifted polygons with mirrored axis polarity', () => {
