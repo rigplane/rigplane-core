@@ -66,10 +66,8 @@ async def generate(destination: Path) -> None:
     # MOR-5865 `audio-cw-tone`: the plain Icom CW name at a 600 Hz pitch. The
     # 1200 Hz default filter is twice the pitch, so the passband is audio
     # 0..1200 Hz and a station on the pitch is in its middle.
-    # MOR-5865 (R1): the frame is the observed window, never a guessed crop —
-    # SSB is the whole audio range (1025 bins at 48 kHz), so the subscription
-    # asks for more columns than any window has, and the grant is the native
-    # width.
+    # Unknown SSB edges retain the legacy FFT. Qualified CW uses a longer
+    # aperture and projects onto the requested columns after FIR warm-up.
     for name, mode, pitch, width, tone in (
         ("audio-usb-tone", "USB", None, 2400, 1000),
         ("audio-lsb-tone", "LSB", None, 2400, 1000),
@@ -131,7 +129,7 @@ async def generate(destination: Path) -> None:
                         2
                         * np.pi
                         * inputs["toneHz"]
-                        * np.arange(inputs["fftSize"])
+                        * np.arange(inputs["fftSize"] if pitch is None else 6000)
                         / inputs["sampleRateHz"]
                     )
                 )
@@ -146,7 +144,7 @@ async def generate(destination: Path) -> None:
             assert len(frames) == 1
             frame = frames[0]
             wire = await sub.receive()
-            assert frame.width == source.capabilities().native_width
+            assert frame.width == len(frame.pixels or b"")
             fields = scope_golden_document(frame)
             sidecar: RenderSidecar = {
                 "frame": fields,

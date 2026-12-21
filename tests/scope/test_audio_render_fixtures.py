@@ -37,13 +37,11 @@ async def test_audio_render_generator_is_reproducible_and_reference_decodes(tmp_
         frame = decode_scope_frame_v2(wire)
         facts, inputs = metadata["audioPassband"], metadata["input"]
         assert frame.source == frame.source_id == "audio_fft" and frame.receiver is None
-        assert frame.seq == 1 and frame.epoch == 0 and frame.sent_at_ms is None
+        assert frame.seq == 2 and frame.epoch == 0 and frame.sent_at_ms is None
         assert frame.pixels is not None
-        # One native column per FFT bin of the window, no upsampling: for SSB
-        # the whole positive rfft half, because nothing is cropped (MOR-5865 R1).
-        assert frame.width == len(frame.pixels) <= inputs["fftSize"] // 2 + 1
-        if inputs["mode"] in ("USB", "LSB"):
-            assert frame.width == inputs["fftSize"] // 2 + 1
+        # The view renderer projects both zoom and legacy spectra onto the
+        # requested display columns, independently of native FFT width.
+        assert frame.width == len(frame.pixels) == 2048
         peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
         rf_peak = (
             frame.view_start_hz
