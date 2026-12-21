@@ -220,6 +220,19 @@ def parse_args() -> argparse.Namespace:
         help="use the loopback IC-7610 simulator with mixed scope and synthetic PCM",
     )
     parser.add_argument(
+        "--front-panel-file",
+        default=None,
+        type=Path,
+        help=(
+            "front-panel seam: a JSON file the spec rewrites with "
+            '{"filter_width": Hz, "cw_pitch": Hz}; each change is applied '
+            "directly on the fake radio (no web command, as if the operator "
+            "turned the front-panel knob) and the baseline observations are "
+            "re-published exactly the way the observation poller publishes "
+            "them after a command drain."
+        ),
+    )
+    parser.add_argument(
         "--rig-drop-file",
         default=None,
         type=Path,
@@ -233,6 +246,50 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     return parser.parse_args()
+
+
+def _republish_observations(server: WebServer) -> bool:
+    """Re-publish the fake's baseline observations through the poller callback.
+
+    This is the exact call the mock's observation poller makes after a
+    command drain mutates state, so a front-panel change reaches the
+    StateStore the same way a polled one does. Returns False while the
+    server has not created its state poller yet.
+    """
+    poller = getattr(server, "_state_poller", None)
+    if poller is None:
+        return False
+    poller._callback(poller._observations(poller._capture_provider_generation()))
+    return True
+
+
+async def _front_panel_seam(
+    radio: JourneyRadio, server: WebServer, panel_file: Path
+) -> None:
+    """Watch ``panel_file``; apply each new JSON state on the fake itself."""
+    applied: str | None = None
+    while True:
+        try:
+            text: str | None = panel_file.read_text()
+        except FileNotFoundError:
+            text = None
+        if text is not None and text != applied:
+            try:
+                change = json.loads(text)
+            except json.JSONDecodeError:
+                change = None  # partial write; retry on the next tick
+            if isinstance(change, dict) and _republish_ready(server):
+                if type(change.get("filter_width")) is int:
+                    await radio.set_filter_width(change["filter_width"])
+                if type(change.get("cw_pitch")) is int:
+                    await radio.set_cw_pitch(change["cw_pitch"])
+                _republish_observations(server)
+                applied = text
+        await asyncio.sleep(0.1)
+
+
+def _republish_ready(server: WebServer) -> bool:
+    return getattr(server, "_state_poller", None) is not None
 
 
 async def _rig_link_seam(
@@ -337,6 +394,13 @@ async def run() -> None:
             if args.rig_drop_file is not None
             else None
         )
+        panel_seam = (
+            asyncio.get_running_loop().create_task(
+                _front_panel_seam(radio, server, args.front_panel_file)
+            )
+            if args.front_panel_file is not None
+            else None
+        )
         try:
             await server.serve_forever(
                 on_started=lambda: print(
@@ -345,6 +409,10 @@ async def run() -> None:
                 )
             )
         finally:
+            if panel_seam is not None:
+                panel_seam.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await panel_seam
             if link_seam is not None:
                 link_seam.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

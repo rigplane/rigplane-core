@@ -9,26 +9,50 @@
  *     RP_CAPTURE_EXPECT_ZOOM=1 npx playwright test -c ./playwright.journey.config.ts audio-centre-captures
  *
  * Skipped unless RP_CAPTURE_DIR and RP_CAPTURE_PCM_DIR are set. Same PCM for
- * both revisions. Mode, filter width and CW pitch are set the way a user
- * does — mode key, filter slider, CW-pitch slider — through the web command
- * channel after the control link connects, then the spec waits until
- * /api/v1/state reports them observed and asserts from the decoded
- * audio_fft frames that the server window sits on the pitch before it
- * screenshots the `.spectrum-panel` element and writes a JSON receipt.
+ * both revisions. The server's audio_fft window is built from OBSERVED state
+ * (filter width, CW pitch), so each CW case proves the window follows BOTH
+ * state paths a real radio has:
+ *   (a) the web command channel — mode key, filter slider, CW-pitch command
+ *       sent after connect, waited on until /api/v1/state reports them
+ *       observed and the decoded audio_fft frames centre on the pitch;
+ *   (b) the fake radio's own front panel — the spec rewrites the
+ *       --front-panel-file seam (no command is sent), the fake changes its
+ *       own width/pitch and re-publishes the observation the way a poll
+ *       would, and the spec fails (no screenshot) unless the decoded frames
+ *       follow within 3 s.
+ * Only then does it screenshot the `.spectrum-panel` element and write a
+ * JSON receipt with both follow timings.
  */
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { parseCurrentScopeFrame, type ScopeFrame } from '../../../src/lib/runtime/scope-frame';
 import { journeyPort, startJourneyServer } from './server-process';
 
-const CASES = [
-  { name: 'cw-500', mode: 'CW', width: 500, pitch: 600 },
-  { name: 'cw-50', mode: 'CW', width: 50, pitch: 600 },
+interface PanelStep { filterWidth: number; cwPitch: number }
+interface CaseDef {
+  name: string; mode: 'CW' | 'USB'; width: number; pitch: number;
+  /** Front-panel steps after the command path lands (CW cases only). */
+  panel?: PanelStep[];
+  /** Twin-PBT shifted case: set inner/outer through the command channel. */
+  pbt?: { inner: number; outer: number };
+}
+
+const CASES: CaseDef[] = [
+  { name: 'cw-500', mode: 'CW', width: 500, pitch: 600, panel: [{ filterWidth: 400, cwPitch: 650 }, { filterWidth: 500, cwPitch: 600 }] },
+  { name: 'cw-100', mode: 'CW', width: 100, pitch: 600, panel: [{ filterWidth: 200, cwPitch: 650 }, { filterWidth: 100, cwPitch: 600 }] },
+  { name: 'cw-50', mode: 'CW', width: 50, pitch: 600, panel: [{ filterWidth: 100, cwPitch: 650 }, { filterWidth: 50, cwPitch: 600 }] },
+  // Legal shifted twin-PBT position (range -900..900 Hz, step 50): the whole
+  // passband shifted up 200 Hz. The journey fake's SerialMockRadio holds no
+  // PBT state, so the case records that and skips when the commanded values
+  // never become observed; only this case may skip.
+  { name: 'cw-500-pbt-shifted', mode: 'CW', width: 500, pitch: 600, pbt: { inner: 200, outer: 200 } },
   { name: 'usb-2700', mode: 'USB', width: 2700, pitch: 600 },
-] as const;
+];
 
 const DIAL_HZ = 14_100_000;
+const PANEL_FOLLOW_TIMEOUT_MS = 3_000;
 
 async function installWsLog(page: Page): Promise<void> {
   await page.addInitScript(() => {
@@ -92,7 +116,10 @@ async function sentCommands(page: Page): Promise<Array<{ name: string; params: R
 
 interface PublicState {
   cwPitch?: number | null;
-  main?: { mode?: string | null; filterWidth?: number | null; freqHz?: number | null };
+  main?: {
+    mode?: string | null; filterWidth?: number | null; freqHz?: number | null;
+    pbtInner?: number | null; pbtOuter?: number | null;
+  };
   fieldStatus?: Record<string, { observed?: boolean } | undefined>;
 }
 
@@ -106,15 +133,15 @@ function pitchRfHz(frame: ScopeFrame, pitch: number): number | null {
   return frame.audioAxis.lower ? frame.audioAxis.carrierHz - pitch : frame.audioAxis.carrierHz + pitch;
 }
 
-function frameProblem(frame: ScopeFrame, item: (typeof CASES)[number]): string | null {
-  if (item.mode === 'CW') {
-    const pitchRf = pitchRfHz(frame, item.pitch);
+function frameProblem(frame: ScopeFrame, mode: string, width: number, pitch: number): string | null {
+  if (mode === 'CW') {
+    const pitchRf = pitchRfHz(frame, pitch);
     if (pitchRf === null) return 'frame carries no audio axis';
     const centre = (frame.coverageStartHz + frame.coverageEndHz) / 2;
     if (Math.abs(centre - pitchRf) > 5) return `coverage centre ${centre} is not the pitch RF ${pitchRf}`;
     const span = frame.coverageEndHz - frame.coverageStartHz;
     // Coverage edges are FFT-bin quantised (48000/4096 ≈ 11.7 Hz steps).
-    if (Math.abs(span - item.width * 1.25) > 25) return `coverage span ${span} is not the ${item.width} Hz passband with margin`;
+    if (Math.abs(span - width * 1.25) > 25) return `coverage span ${span} is not the ${width} Hz passband with margin`;
     return null;
   }
   if (!frame.audioAxis) return 'frame carries no audio axis';
@@ -140,8 +167,11 @@ for (const [index, item] of CASES.entries()) {
     const pcmDir = path.resolve(process.env.RP_CAPTURE_PCM_DIR!);
     await mkdir(output, { recursive: true });
     const port = journeyPort(18830 + index);
+    const panelDir = await mkdtemp(path.join(tmpdir(), 'front-panel-'));
+    const panelFile = path.join(panelDir, 'panel.json');
     const server = await startJourneyServer(port, DIAL_HZ, [
       '--audio', '--rx-pcm-file', path.join(pcmDir, `${item.name}.pcm`),
+      '--front-panel-file', panelFile,
     ]);
     const logs: string[] = [];
     page.on('console', (m) => logs.push(`console:${m.type()}:${m.text()}`));
@@ -172,11 +202,21 @@ for (const [index, item] of CASES.entries()) {
         logs.join('\n')).toBeVisible({ timeout: 30_000 });
       await expect(page.locator('.control-link-lost')).toHaveCount(0);
 
-      // Set mode, filter width and (for CW) pitch the way a user does: the
-      // mode key, the filter slider and the CW-pitch slider, all through
-      // the web command channel. The pitch starts at the fake's 600 Hz, so
-      // step it away and back: both steps send set_cw_pitch and the second
-      // lands on the case pitch.
+      const targets = { width: item.width, pitch: item.pitch };
+      /** Wait until the latest decoded frame matches; returns elapsed ms. */
+      const waitFollowed = async (timeoutMs: number): Promise<number> => {
+        const started = Date.now();
+        await expect.poll(() => {
+          const frame = frames.at(-1);
+          return frame ? frameProblem(frame, item.mode, targets.width, targets.pitch) : 'no audio_fft frame yet';
+        }, { timeout: timeoutMs }).toBeNull();
+        return Date.now() - started;
+      };
+
+      // (a) Set mode, filter width and (for CW) pitch the way a user does:
+      // the mode key, the filter slider and the CW-pitch slider, all through
+      // the web command channel.
+      const commandStarted = Date.now();
       await page.locator(`[data-testid="standard-mode-${item.mode}"]`).getByRole('radio').click();
       await page.locator('[data-testid="filter-width"] input[type=range]').fill(String(item.width));
       if (item.mode === 'CW') {
@@ -204,13 +244,43 @@ for (const [index, item] of CASES.entries()) {
       expect(commands.map((c) => c.name)).toContain('set_filter_width');
       if (item.mode === 'CW') expect(commands.map((c) => c.name)).toContain('set_cw_pitch');
 
+      // PBT case: shift twin PBT through the command channel. If the fake
+      // cannot hold PBT the commanded values never become observed — record
+      // that in the receipt and skip only this case.
+      let pbtStatus: Record<string, unknown> | null = null;
+      if (item.pbt) {
+        await sendControlCommand(page, 'set_pbt_inner', { value: item.pbt.inner });
+        await sendControlCommand(page, 'set_pbt_outer', { value: item.pbt.outer });
+        const deadline = Date.now() + 5_000;
+        let observed: PublicState | null = null;
+        while (Date.now() < deadline) {
+          const s = await fetchState(page, port);
+          if (s.main?.pbtInner === item.pbt.inner && s.main?.pbtOuter === item.pbt.outer) { observed = s; break; }
+          await page.waitForTimeout(200);
+        }
+        if (!observed) {
+          const s = await fetchState(page, port);
+          pbtStatus = {
+            status: 'skipped', reason: 'journey fake (SerialMockRadio) holds no PBT state: '
+              + 'commanded set_pbt_inner/set_pbt_outer never became observed',
+            commanded: item.pbt,
+            statePbtInner: s.main?.pbtInner ?? null, statePbtOuter: s.main?.pbtOuter ?? null,
+          };
+          await writeFile(path.join(output, `${item.name}.json`), JSON.stringify({
+            case: item.name, pbt: pbtStatus, pageLogs: logs.slice(-20),
+          }, null, 2) + '\n');
+          test.skip(true, pbtStatus.reason as string);
+        }
+        pbtStatus = { status: 'observed', commanded: item.pbt };
+      }
+
       const centre = page.locator('.spectrum-panel.audio-fft').first();
       await expect(centre, logs.join('\n')).toBeVisible({ timeout: 30_000 });
+      // Time from the first command to the first centred frame.
+      let commandFollowMs: number;
       try {
-        await expect.poll(() => {
-          const frame = frames.at(-1);
-          return frame ? frameProblem(frame, item) : 'no audio_fft frame yet';
-        }, { timeout: 30_000 }).toBeNull();
+        await waitFollowed(30_000);
+        commandFollowMs = Date.now() - commandStarted;
       } catch (error) {
         const ws = await page.evaluate(() => {
           const win = window as Window & { __WS_OPENED__?: string[]; __WS_CLOSED__?: string[] };
@@ -228,13 +298,36 @@ for (const [index, item] of CASES.entries()) {
         }, null, 2) + '\n');
         throw error;
       }
+      // (b) Front-panel path (CW cases): rewrite the seam file; the fake
+      // changes its own width/pitch with no command sent. The decoded frames
+      // must follow each step within 3 s or the test fails (no screenshot).
+      const panelSteps: Array<PanelStep & { followMs: number }> = [];
+      if (item.panel) {
+        const commandsBefore = (await sentCommands(page)).length;
+        for (const step of item.panel) {
+          targets.width = step.filterWidth;
+          targets.pitch = step.cwPitch;
+          const stepStarted = Date.now();
+          await writeFile(panelFile, JSON.stringify({ filter_width: step.filterWidth, cw_pitch: step.cwPitch }));
+          // Observed state must move too, within the same 3 s budget.
+          await expect.poll(async () => {
+            const s = await fetchState(page, port);
+            return { filterWidth: s.main?.filterWidth ?? null, cwPitch: s.cwPitch ?? null };
+          }, { timeout: PANEL_FOLLOW_TIMEOUT_MS }).toEqual({ filterWidth: step.filterWidth, cwPitch: step.cwPitch });
+          const followMs = await waitFollowed(PANEL_FOLLOW_TIMEOUT_MS - (Date.now() - stepStarted));
+          panelSteps.push({ ...step, followMs: Math.max(followMs, Date.now() - stepStarted) });
+        }
+        // The panel path sent no web command at all.
+        expect((await sentCommands(page)).length).toBe(commandsBefore);
+      }
+
       if (process.env.RP_CAPTURE_EXPECT_ZOOM && item.mode === 'CW') {
         await expect.poll(() => distinctNonZero(frames.at(-1)!), { timeout: 30_000 })
           .toBeGreaterThanOrEqual(100);
       }
       await page.waitForTimeout(5000);
       const frame = frames.at(-1)!;
-      expect(frameProblem(frame, item)).toBeNull();
+      expect(frameProblem(frame, item.mode, targets.width, targets.pitch)).toBeNull();
       const state = await fetchState(page, port);
       await centre.scrollIntoViewIfNeeded();
       await centre.screenshot({ path: path.join(output, `${item.name}.png`) });
@@ -246,6 +339,9 @@ for (const [index, item] of CASES.entries()) {
         audioAxis: frame.audioAxis ?? null,
         distinctNonZeroValues: distinctNonZero(frame),
         decodedAudioFftFrames: frames.length,
+        commandPath: { followMs: commandFollowMs, width: item.width, pitch: item.pitch },
+        panelPath: item.panel ? { steps: panelSteps, seamFile: 'front-panel (no command sent)' } : null,
+        pbt: pbtStatus,
         observed: {
           mode: state.main?.mode ?? null, filterWidth: state.main?.filterWidth ?? null,
           cwPitch: state.cwPitch ?? null, freqHz: state.main?.freqHz ?? null,
