@@ -112,6 +112,7 @@ class AudioFftScope:
         self._crop_max_hz: int | None = None
         self._inband_range_hz: tuple[float, float] | None = None
         self._callback: Callable[[ScopeFrame], None] | None = None
+        self._latest_db: Any = None
 
         # Pre-compute window function
         self._window = self._make_window(window, fft_size)
@@ -278,6 +279,7 @@ class AudioFftScope:
         # Map dB to pixel values (0-160) through the ADAPTIVE level mapper
         # (linear mapping: db_floor → 0, db_ceil → pixel max, clipped).
         mapped = self._mapper.map_with_scale(avg_db)
+        self._latest_db = avg_db
         pixels_uint8 = np.frombuffer(mapped.pixels, dtype=np.uint8)
 
         # rfft produces fft_size//2 + 1 bins from DC to Nyquist.

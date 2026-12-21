@@ -641,6 +641,14 @@ class ScopeHub:
                 continue
             if client.granted.receiver != frame.receiver:
                 continue
+            # Audio renders are produced with the same analysis frame. Wait
+            # for that render so a byte-resampled fallback cannot precede it.
+            if (
+                source.plugin.kind == "audio_fft"
+                and source.renderer is not None
+                and client._max_fps > 0
+            ):
+                continue
             if not client._view_resolution:
                 client.granted = replace(
                     client.granted,

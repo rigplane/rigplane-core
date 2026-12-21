@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import asyncio
 
 import numpy as np
 import pytest
@@ -21,6 +22,54 @@ class Tap(PcmTap):
         self.releases += 1
 
 
+async def test_zoom_render_width_peak_and_follow_intersection():
+    from rigplane.scope.hub import ScopeHub
+    from rigplane.scope.models import Subscription
+
+    facts = AudioPassband(14_100_000, -31.25, 31.25, "upper", -600, (575, 625))
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: facts)
+    encoded = []
+    hub = ScopeHub(encoder=lambda frame: encoded.append(frame) or b"frame")
+    hub.register("audio", source)
+    sub = await hub.subscribe(
+        Subscription("audio", None, FollowView("vfo", 40), 800, 20)
+    )
+    passive = await hub.subscribe(
+        Subscription("audio", None, FollowView("vfo", 40), 800, 0)
+    )
+    try:
+        samples = np.arange(14400)
+        tap.callback(
+            (12000 * np.sin(2 * np.pi * 610 * samples / 48000)).astype("<i2").tobytes()
+        )
+        await asyncio.sleep(0)
+        assert encoded[-1].width == sub.granted.width == 800
+        assert sub.granted.coverage == Coverage(14_099_980, 14_100_020)
+        assert passive.granted.coverage == Coverage(14_099_968.75, 14_100_031.25)
+        assert max(encoded[-1].pixels) > 100
+    finally:
+        await passive.close()
+        await sub.close()
+
+
+def test_audio_render_keeps_peak_when_column_contains_multiple_samples():
+    from rigplane.scope.models import NativeFrame, RenderRequest
+
+    source = AudioFftSource(Tap(), lambda: AudioPassband(1000, 0, 8, "upper"))
+    request = RenderRequest(View(1000, 1008), 2)
+    rendered = []
+    source.set_renders((request,))
+    source.on_render(rendered.append)
+    native = NativeFrame(
+        None, Coverage(1000, 1008), bytes(8), db_per_pixel=1, db_floor=-160
+    )
+    source._render_spectrum(
+        native, np.arange(1000, 1008), [-160, -160, -160, 0, -160, -160, -160, -160]
+    )
+    assert rendered[0].frame.pixels == bytes([160, 0])
+
+
 @pytest.mark.parametrize(
     "width,sideband,carrier,tone,offset",
     [
@@ -39,7 +88,7 @@ async def test_follow_passband_has_dense_bins_and_correct_tone_position(
     await virtual_clock.elapse(1)
     tuned = 14_100_000
     if width == 2700:
-        low, high = ((0, width) if sideband == "upper" else (-width, 0))
+        low, high = (0, width) if sideband == "upper" else (-width, 0)
     else:
         low, high = -width / 2, width / 2
     tap = Tap()
@@ -99,13 +148,17 @@ async def test_zoom_fact_change_discards_history(change):
     source.on_frame(frames.append)
     await source.start()
     try:
-        tone = (12000 * np.sin(2 * np.pi * 600 * np.arange(14400) / 48000)).astype("<i2")
+        tone = (12000 * np.sin(2 * np.pi * 600 * np.arange(14400) / 48000)).astype(
+            "<i2"
+        )
         tap.callback(tone.tobytes())
         assert frames
         frames.clear()
-        facts = (AudioPassband(7_100_000, -312.5, 312.5, "upper", -600, (350, 850))
-                 if change == "retune" else
-                 AudioPassband(14_100_000, -62.5, 62.5, "upper", -600, (550, 650)))
+        facts = (
+            AudioPassband(7_100_000, -312.5, 312.5, "upper", -600, (350, 850))
+            if change == "retune"
+            else AudioPassband(14_100_000, -62.5, 62.5, "upper", -600, (550, 650))
+        )
         silence = np.zeros(14400, dtype="<i2")
         tap.callback(silence.tobytes())
         assert frames and not any(frames[-1].pixels)
@@ -773,8 +826,9 @@ async def test_real_pcm_hub_grants_only_emitted_crop_bins(sideband, lo, hi, widt
         )
         tap.callback(pcm)
         assert len(native[-1].pixels) == width
-        assert encoded[-1].width == sub.granted.width == width
-        assert len(encoded[-1].pixels) == width
+        await asyncio.sleep(0)
+        assert encoded[-1].width == sub.granted.width == 1024
+        assert len(encoded[-1].pixels) == 1024
         assert native[-1].native_width == source.capabilities().native_width == width
     finally:
         await sub.close()
@@ -814,7 +868,8 @@ async def test_real_pcm_crop_width_changes_update_existing_hub_client(
             facts = AudioPassband(14_100_000, lo, hi, sideband)
             await virtual_clock.elapse(0.1)
             tap.callback(pcm)
-            assert encoded[-1].width == sub.granted.width == width
+            await asyncio.sleep(0)
+            assert encoded[-1].width == sub.granted.width == 2800
             assert source.capabilities().native_width == width
             assert encoded[-1].pixels is not None and max(encoded[-1].pixels) >= 100
     finally:
@@ -851,6 +906,7 @@ async def test_symmetric_web_mode_real_pcm_reaches_both_rf_halves(model, mode):
             .tobytes()
         )
         tap.callback(pcm)
+        await asyncio.sleep(0)
         frame = encoded[-1]
         assert facts().sideband == "both"
         assert (frame.coverage_start_hz, frame.coverage_end_hz) == (
@@ -906,8 +962,9 @@ async def test_symmetric_mode_wider_than_pcm_nyquist_reports_only_available_rf()
             .tobytes()
         )
         tap.callback(pcm)
+        await asyncio.sleep(0)
         frame = encoded[-1]
-        assert frame.width == 2049
+        assert frame.width == 4096
         assert (frame.coverage_start_hz, frame.coverage_end_hz) == (
             view.start_hz,
             view.end_hz,

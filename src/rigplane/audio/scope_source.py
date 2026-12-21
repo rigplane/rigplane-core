@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 import numpy as np
@@ -18,10 +18,13 @@ from rigplane.scope.models import (
     FollowView,
     GrantedView,
     NativeFrame,
+    RenderRequest,
+    RenderedFrame,
     ScopeAudioAxis,
     SourceCapabilities,
     View,
     ViewRequest,
+    intersect_coverage,
 )
 
 
@@ -70,6 +73,8 @@ class AudioFftSource:
         self._sample_rate = sample_rate
         self._fps = fps
         self._callbacks: list[Callable[[NativeFrame], None]] = []
+        self._render_callbacks: list[Callable[[RenderedFrame], None]] = []
+        self._renders: tuple[RenderRequest, ...] = ()
         self._active = False
         self._frame_facts: AudioPassband | None = None
         self._native_width: int | None = None
@@ -104,6 +109,7 @@ class AudioFftSource:
             self._native_width,
             self._fps,
             "tuned frequency + receiver passband",
+            resolution="view",
         )
 
     def resolve_view(self, view: ViewRequest, receiver: int | None = None) -> View:
@@ -231,6 +237,64 @@ class AudioFftSource:
 
         return unsubscribe
 
+    def set_renders(self, requests: tuple[RenderRequest, ...]) -> None:
+        self._renders = requests
+
+    def on_render(self, cb: Callable[[RenderedFrame], None]) -> Callable[[], None]:
+        self._render_callbacks.append(cb)
+
+        def unsubscribe() -> None:
+            if cb in self._render_callbacks:
+                self._render_callbacks.remove(cb)
+
+        return unsubscribe
+
+    def _render_spectrum(
+        self, native: NativeFrame, frequencies: object, db: object
+    ) -> None:
+        """Interpolate centres, retaining measured peaks in each column."""
+        assert native.db_per_pixel is not None
+        x = np.asarray(frequencies, dtype=np.float64)
+        y = np.maximum(np.asarray(db, dtype=np.float64), -280.0)
+        for request in self._renders:
+            view = (
+                self.resolve_follow(request.view, native.coverage)
+                if isinstance(request.view, FollowView)
+                else request.view
+            )
+            coverage = intersect_coverage(view, native.coverage)
+            if coverage is None:
+                frame = replace(native, pixels=None)
+            else:
+                edges = np.linspace(view.start_hz, view.end_hz, request.width + 1)
+                centers = (edges[:-1] + edges[1:]) / 2
+                values = np.interp(centers, x, y)
+                # Include each measured point in its column, including a peak
+                # that falls between the centre interpolation samples.
+                indices = np.searchsorted(edges, x, side="right") - 1
+                valid = (
+                    (indices >= 0)
+                    & (indices < request.width)
+                    & (x >= coverage.start_hz)
+                    & (x <= coverage.end_hz)
+                )
+                counts = np.bincount(indices[valid], minlength=request.width)
+                peaks = np.full(request.width, -np.inf)
+                np.maximum.at(peaks, indices[valid], y[valid])
+                values = np.where(counts > 1, np.maximum(values, peaks), values)
+                pixels = np.clip(
+                    (values - native.db_floor) / native.db_per_pixel,
+                    0,
+                    DEFAULT_PIXEL_MAX,
+                ).astype(np.uint8)
+                pixels[
+                    (edges[1:] <= coverage.start_hz) | (edges[:-1] >= coverage.end_hz)
+                ] = 0
+                frame = replace(native, coverage=coverage, pixels=pixels.tobytes())
+            rendered = RenderedFrame(request, view, frame)
+            for callback in tuple(self._render_callbacks):
+                callback(rendered)
+
     def _feed(self, pcm: bytes) -> None:
         if self._active:
             try:
@@ -254,28 +318,53 @@ class AudioFftSource:
                     lo, hi = max(0.0, lo), min(self._sample_rate / 2, hi)
                     if lo < hi:
                         self._zoom = AudioZoomFft(
-                            self._sample_rate, max(0.0, lo - margin),
-                            min(self._sample_rate / 2, hi + margin), lo, hi,
+                            self._sample_rate,
+                            max(0.0, lo - margin),
+                            min(self._sample_rate / 2, hi + margin),
+                            lo,
+                            hi,
                         )
             self._frame_facts = facts
             if self._zoom is not None:
-                for spectrum in self._zoom.feed(np.frombuffer(pcm, dtype='<i2')):
+                for spectrum in self._zoom.feed(np.frombuffer(pcm, dtype="<i2")):
                     floor, ceiling = self._zoom_mapper.window(spectrum.inband_db)
                     db = np.maximum(spectrum.db, -280.0)
-                    pixels = np.clip((db - floor) * DEFAULT_PIXEL_MAX / (ceiling - floor), 0, DEFAULT_PIXEL_MAX).astype(np.uint8)
+                    pixels = np.clip(
+                        (db - floor) * DEFAULT_PIXEL_MAX / (ceiling - floor),
+                        0,
+                        DEFAULT_PIXEL_MAX,
+                    ).astype(np.uint8)
                     frequencies = spectrum.frequencies_hz
                     if len(frequencies) < 2:
                         continue
-                    sign = -1 if facts.sideband == 'lower' else 1
+                    sign = -1 if facts.sideband == "lower" else 1
                     if sign < 0:
                         pixels = pixels[::-1]
                         frequencies = frequencies[::-1]
-                    start = facts.tuned_hz + facts.carrier_offset_hz + sign * frequencies[0]
-                    end = facts.tuned_hz + facts.carrier_offset_hz + sign * frequencies[-1]
+                    coverage = self._coverage(facts)
+                    if coverage is None:
+                        continue
                     self._native_width = len(pixels)
-                    native = NativeFrame(None, Coverage(start, end), pixels.tobytes(), native_width=len(pixels), mode='free', db_per_pixel=(ceiling-floor)/DEFAULT_PIXEL_MAX, db_floor=floor, level_max=DEFAULT_PIXEL_MAX, audio_axis=ScopeAudioAxis(facts.tuned_hz + facts.carrier_offset_hz, sign < 0))
+                    native = NativeFrame(
+                        None,
+                        coverage,
+                        pixels.tobytes(),
+                        native_width=len(pixels),
+                        mode="free",
+                        db_per_pixel=(ceiling - floor) / DEFAULT_PIXEL_MAX,
+                        db_floor=floor,
+                        level_max=DEFAULT_PIXEL_MAX,
+                        audio_axis=ScopeAudioAxis(
+                            facts.tuned_hz + facts.carrier_offset_hz, sign < 0
+                        ),
+                    )
                     for callback in tuple(self._callbacks):
                         callback(native)
+                    self._render_spectrum(
+                        native,
+                        facts.tuned_hz + facts.carrier_offset_hz + sign * frequencies,
+                        db[::-1] if sign < 0 else db,
+                    )
                 return
             self.producer.set_center_freq(int(self._frame_facts.tuned_hz))
             self.producer.feed_audio(pcm)
@@ -304,13 +393,14 @@ class AudioFftSource:
             return
         if sign < 0:
             selected.reverse()
-        start = facts.tuned_hz + facts.carrier_offset_hz + sign * selected[0] * step
-        end = facts.tuned_hz + facts.carrier_offset_hz + sign * selected[-1] * step
+        coverage = self._coverage(facts)
+        if coverage is None:
+            return
         native_width = len(selected)
         self._native_width = native_width
         native = NativeFrame(
             None,
-            Coverage(start, end),
+            coverage,
             bytes(positive[i] for i in selected),
             native_width=native_width,
             mode="free",
@@ -324,6 +414,14 @@ class AudioFftSource:
         )
         for callback in tuple(self._callbacks):
             callback(native)
+        frequencies = (
+            facts.tuned_hz
+            + facts.carrier_offset_hz
+            + sign * np.asarray(selected) * step
+        )
+        self._render_spectrum(
+            native, frequencies, np.asarray(self.producer._latest_db)[selected]
+        )
 
     def _emit_symmetric(self, frame: ScopeFrame, facts: AudioPassband) -> None:
         """Emit the observed passband crop within the PCM Nyquist range.
@@ -361,3 +459,9 @@ class AudioFftSource:
         )
         for callback in tuple(self._callbacks):
             callback(native)
+        indices = np.arange(lo, hi) - center
+        self._render_spectrum(
+            native,
+            facts.tuned_hz + indices * step,
+            np.asarray(self.producer._latest_db)[np.abs(indices)],
+        )
