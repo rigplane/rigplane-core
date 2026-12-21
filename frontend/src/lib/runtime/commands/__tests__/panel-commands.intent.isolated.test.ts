@@ -12,6 +12,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isFieldAvailable } from '$lib/state/field-status';
+import { setCommandNotSentSink } from '$lib/stores/command-not-sent';
 import type { Capabilities, FilterModeConfig } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { ScopeSpanControl } from '$lib/runtime/scope-controller.svelte';
@@ -1008,6 +1009,18 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
 
     expect(exactCalls()).toEqual([['set_rit_status', { on: true }]]);
     expectIntentTransport();
+  });
+
+  it('MOR-5983: tells the transport when a recognised key finds no radio state to act on', () => {
+    const notSent = vi.fn();
+    setCommandNotSentSink(notSent);
+    h.state = null;
+
+    expect(dispatchKeyboardRadioAction({ action: 'toggle_rit' })).toBe(true);
+
+    expect(notSent).toHaveBeenCalledTimes(1);
+    expect(h.sendCommand).not.toHaveBeenCalled();
+    setCommandNotSentSink(null);
   });
 
   it('still requires observed active on dual-receiver radios for keyboard-delegated radio actions (no regression, MOR-1423)', () => {

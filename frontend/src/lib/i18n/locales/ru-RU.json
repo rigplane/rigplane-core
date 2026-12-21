@@ -312,6 +312,7 @@
   "core.toast.audioBridgeStarted": "Аудиомост запущен",
   "core.toast.audioBridgeStopped": "Аудиомост остановлен",
   "core.toast.commandRefusedLinkDegraded": "Команда не отправлена — связь с радио деградировала",
+  "core.toast.commandNotSentReconnecting": "Команда не отправлена — восстанавливается связь",
   "core.toast.commandExecutionFailed": "Команда не выполнена: {reason}",
   "core.toast.commandLinkLost": "Связь с радио прервалась, команда отменена. Повторите.",
   "core.toast.memoryChannelUnknown": "Радио в режиме памяти, но не сообщило, какой канал выбран, поэтому стрелки не могут листать каналы. Выберите канал в списке памяти.",

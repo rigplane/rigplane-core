@@ -1,5 +1,6 @@
 <script lang="ts">
   import { resolveScopeSourceId, audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
+  import { heldScopeFacts } from '$lib/stores/scope-hold.svelte';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { ScopeRenderTrace, type TraceToken, type TraceSource, type TraceStatus } from '../../lib/runtime/scope-render-trace';
   import SpectrumCanvas from './SpectrumCanvas.svelte';
@@ -160,7 +161,9 @@
   // lifecycle is busy, then returns to the confirmed radio observation.
   let filterWidthLifecycle = $derived(getFilterWidthCommandLifecycle());
   // --- Component state ---
-  let selectedScopeId = $derived(resolveScopeSourceId(runtime.caps));
+  // MOR-5983: through a socket drop the held source keeps the panel's identity;
+  // stream authority stays with the live capabilities.
+  let selectedScopeId = $derived(resolveScopeSourceId(runtime.caps ?? heldScopeFacts()));
   let audioFft = $derived(selectedScopeId === 'audio_fft');
   // MOR-3158: the SDR source rides the same hardware rendering path —
   // RF-center geometry, the existing set-frequency click-to-tune, the

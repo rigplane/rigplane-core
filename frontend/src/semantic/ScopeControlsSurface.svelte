@@ -92,6 +92,7 @@
 
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { keepMoreOpenThroughHold, takeHeldMoreOpen } from '../lib/stores/scope-hold.svelte';
   import type { Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import { blockedReasonLabel } from '$lib/i18n/blocked-reasons';
@@ -181,7 +182,8 @@
   // ordinary mode choice — no new command path.
   let spanFixedBlocked = $derived(modeKnown !== undefined && !isSpanApplicable(modeKnown));
 
-  let moreOpen = $state(false);
+  // MOR-5983: a socket drop unmounts this surface for a moment (no state); the MORE panel comes back open.
+  let moreOpen = $state(takeHeldMoreOpen());
   let moreKeyEl = $state<HTMLElement | null>(null);
   let moreLabel = $derived(moreText(hosted ? 'button' : 'glyph.more'));
   let sheetTitle = $derived(t('core.mobile.chip.scope'));
@@ -315,6 +317,7 @@
     return seat;
   }
   onDestroy(() => {
+    if (moreOpen) keepMoreOpenThroughHold();
     for (const seat of [...toggleSeats.values(), ...choiceSeats.values(), ...actionSeats.values()]) seat.destroy();
   });
 </script>
