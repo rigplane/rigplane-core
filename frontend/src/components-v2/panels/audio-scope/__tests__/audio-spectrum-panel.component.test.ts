@@ -187,6 +187,18 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
     expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 24000 });
   });
 
+  it.each(['USB', 'LSB', 'RTTY', 'DSB'])('shows the unknown-edge notice for %s', async (mode) => {
+    patchAudioState({ mode, filterWidth: 2400 });
+    await mountAndSubscribe();
+    expect(target.textContent).toContain('filter edges not reported');
+  });
+
+  it('does not show the unknown-edge notice for a known CW passband', async () => {
+    patchAudioState({ mode: 'CW', filterWidth: 500, cwPitch: 600 });
+    await mountAndSubscribe();
+    expect(target.textContent).not.toContain('filter edges not reported');
+  });
+
   it('requests the whole audio range while the filter width is unobserved', async () => {
     await mountAndSubscribe();
     expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 24000 });

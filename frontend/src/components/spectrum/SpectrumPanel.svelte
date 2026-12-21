@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { resolveScopeSourceId, audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
+  import { resolveScopeSourceId, audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { ScopeRenderTrace, type TraceToken, type TraceSource, type TraceStatus } from '../../lib/runtime/scope-render-trace';
   import SpectrumCanvas from './SpectrumCanvas.svelte';
@@ -431,8 +431,12 @@
   let audioProjection = $state.raw<import('$lib/runtime/scope-frame').ScopeAudioProjection | null>(null);
   // MOR-5865: the window belongs to the audio frame, and to audio mode only —
   // an RF source never renders a mirrored audio sample window.
-  let audioSampleWindow = $derived(audioFft && audioProjection ? { start: audioProjection.zero,
-    end: audioProjection.zero + audioProjection.perHz * audioProjection.spanHz } : undefined);
+  let audioWindow = $derived(audioFft ? audioScopeWindow(runtime.state, runtime.caps) : null);
+  let audioEdgesUnknown = $derived(audioWindow !== null && audioWindow.outline === null);
+  let audioSampleWindow = $derived(audioFft && audioEdgesUnknown
+    ? (audioWindow?.lower ? { start: 1, end: 0 } : undefined)
+    : audioFft && audioProjection ? { start: audioProjection.zero,
+      end: audioProjection.zero + audioProjection.perHz * audioProjection.spanHz } : undefined);
   let startFreq = $derived(audioFft ? 0 : displayGeometry?.view.startHz ?? 0);
   let endFreq = $derived(audioFft
     ? audioProjection?.spanHz ?? ((displayGeometry?.view.endHz ?? 0) - (displayGeometry?.view.startHz ?? 0)) / 2
@@ -1369,7 +1373,7 @@
     hatchRanges: coverageHatched.length > 0
       ? coverageHatched.map(({ start, end }) => ({ start, end }))
       : null,
-    sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
+    sampleOffset: audioFft && !audioProjection && !audioEdgesUnknown ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
     sampleAmplitudeMax,
     showRfOverlays: !audioFft,
@@ -1393,7 +1397,7 @@
     spanHz: viewportSpanHz,
     sampleSpanHz: spanHz,
     coverage: audioFft ? undefined : displayGeometry?.coverage,
-    sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
+    sampleOffset: audioFft && !audioProjection && !audioEdgesUnknown ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
     sampleAmplitudeMax,
     centerHz: panoramaViewportHz,
@@ -2082,6 +2086,7 @@
   {#if audioFft}
     <div class="audio-source-label">
       <span>Audio FFT · AF</span>
+      {#if audioEdgesUnknown}<span>{t('core.scope.filterEdgesNotReported')}</span>{/if}
       <button type="button" aria-label="Scope viewer" aria-pressed={scopeDemandOn} onclick={() => setScopeDemand(!scopeDemandOn)}>
         Viewer {scopeDemandOn ? 'ON' : 'OFF'}
       </button>

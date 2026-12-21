@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { audioScopeDisplayWindow, audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers } from '$lib/runtime/adapters/scope-adapter';
+  import { audioScopeDisplayWindow, audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { deriveAudioSpectrumProps } from '$lib/runtime/adapters/panel-adapters';
   import type { CanvasSurfaceFacts } from '$lib/canvas/canvas-surface.svelte';
+  import { t } from '$lib/i18n';
   import AudioSpectrumCanvas from './AudioSpectrumCanvas.svelte';
 
   // ── Radio state extraction (via runtime adapter) ──
@@ -28,6 +29,7 @@
   // MOR-5865: the passband the receiver passes, as audio frequencies — the
   // outline of the spectrum the frame carries (CW pitch ± BW/2, SSB 0..BW).
   let fftPassband = $derived(audioScopePassband(runtime.state, runtime.caps));
+  let edgesUnknown = $derived(audioScopeWindow(runtime.state, runtime.caps)?.outline === null);
   // MOR-5865: the CW pitch, or RTTY mark/space, marked on the axis.
   let fftTones = $derived(audioScopeToneMarkers(runtime.state, runtime.caps));
   // MOR-5865 (R7): the audio the canvas shows — 0..4 kHz by default on one
@@ -80,6 +82,9 @@
   stream: runtime.scope.stream('audio_fft'), receiver: null, facts: surfaceFacts,
   view: audioView, revision: audioScopeFactsRevision(runtime.state, runtime.caps),
 }}>
+  {#if edgesUnknown}
+    <span class="edges-not-reported">{t('core.scope.filterEdgesNotReported')}</span>
+  {/if}
   <AudioSpectrumCanvas
     projection={fftProjection}
     data={null}
@@ -106,6 +111,7 @@
 
 <style>
   .audio-spectrum-panel {
+    position: relative;
     width: 100%;
     aspect-ratio: 2 / 1;
     height: auto;
@@ -115,5 +121,14 @@
     border: 1px solid var(--panel-border, #1e293b);
     border-radius: var(--radius, 8px);
     overflow: hidden;
+  }
+  .edges-not-reported {
+    position: absolute;
+    right: 6px;
+    top: 4px;
+    z-index: 1;
+    font-size: 10px;
+    color: var(--text-muted, #94a3b8);
+    pointer-events: none;
   }
 </style>

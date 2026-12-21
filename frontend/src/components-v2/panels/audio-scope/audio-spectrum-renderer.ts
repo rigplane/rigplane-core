@@ -603,7 +603,7 @@ export function renderAudioSpectrum(
       const sample = axis
         ? audioAxisTraceSample(x, width, pixels.length, frameAt)
         : audioSpectrumTraceSample(i, numPoints, pixels.length, filterHz, halfBw,
-          state.projection, showFilterOverlay);
+          state.projection, drawOutline);
       // MOR-5865 (R7): a canvas column that covers several frame columns
       // shows the tallest of them, as the hub's own resampling does.
       const raw = axis

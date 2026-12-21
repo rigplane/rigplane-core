@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { parseCurrentScopeFrame } from '$lib/runtime/scope-frame';
 import {
   audioScopeCarrier,
+  audioScopeDisplayWindow,
   audioScopePassband,
   audioScopePassbandView,
   audioScopeProjection,
@@ -120,6 +121,7 @@ describe('audioScopePassband (MOR-5865)', () => {
     ['DATA-U', 1800, [0, 24000], false, 24000],
     ['LSB', 2400, [24000, 0], true, 24000],
     ['DATA-L', 1800, [24000, 0], true, 24000],
+    ['DSB', 6000, [0, 24000], false, 24000],
     ['AM', 6000, [-24000, 24000], false, 48000],
     ['FM', 12000, [-24000, 24000], false, 48000],
   ] as const)('%s has no observed audio edges: no outline, the whole audio range', (mode, filterWidth, [fromHz, toHz], lower, spanHz) => {
@@ -127,6 +129,7 @@ describe('audioScopePassband (MOR-5865)', () => {
     // R2: without observed low/high cuts "0..BW" is not invented; R5: an IF
     // width is not an audio range. The carrier stays on the dial.
     expect(audioScopePassband(state, IC7300_CAPABILITIES)).toBeNull();
+    expect(audioScopeDisplayWindow(state, IC7300_CAPABILITIES)).toBeNull();
     expect(audioScopeWindow(state, IC7300_CAPABILITIES)).toEqual({ fromHz, toHz, spanHz, outline: null, carrierOffsetHz: 0, lower });
     // The span is the audio width itself, so no granted column falls outside the audio.
     expect(audioScopePassbandView(state, IC7300_CAPABILITIES)).toEqual({ follow: 'vfo', spanHz: spanHz });
@@ -198,6 +201,28 @@ describe('audioScopePassband (MOR-5865)', () => {
 });
 
 describe('audioScopeWindow fallbacks and the outline gate (MOR-5865)', () => {
+  it.each(['USB', 'LSB', 'RTTY', 'DSB'])('draws no scaled outline for %s', (mode) => {
+    const state = audioState(IC7300_STATE, { mode, filterWidth: 2400 });
+    const lower = mode === 'LSB';
+    const { spanHz, projection, pixels } = grantedFrame(state, IC7300_CAPABILITIES, lower ? -12000 : 12000, 12000);
+    const { strokes } = renderOnce(AXIS_W, AXIS_H, {
+      ...toAudioSpectrumProps(state, IC7300_CAPABILITIES), pixels, bandwidth: spanHz, projection, passband: null,
+    });
+    expect(hasOutline(strokes)).toBe(false);
+    expect(tracePeakX(strokes)).toBeCloseTo(AXIS_W / 2, -1);
+  });
+
+  it('does not crop the unqualified trace to the assumed filter width', () => {
+    const state = audioState(IC7300_STATE, { mode: 'USB', filterWidth: 2400 });
+    const pixels = new Uint8Array(400);
+    pixels[320] = 160;
+    const { strokes } = renderOnce(AXIS_W, AXIS_H, {
+      ...toAudioSpectrumProps(state, IC7300_CAPABILITIES), pixels, bandwidth: 48000, passband: null,
+    });
+    expect(hasOutline(strokes)).toBe(false);
+    expect(tracePeakX(strokes)).toBeGreaterThan(AXIS_W * 0.7);
+  });
+
   it('CW-L with an unread filter width keeps its side and its pitch over the whole audio range (MOR-5865)', () => {
     const state = audioState(IC7300_STATE, { mode: 'CW-L', filterWidth: null, cwPitch: 600 });
     // The server's own fallback: a lower-sideband frame of the whole range, the carrier on the dial.
