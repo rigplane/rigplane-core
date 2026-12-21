@@ -13,7 +13,7 @@ const legacy: Record<string, number> = {
   "tests/e2e/journey/memory-store-clear.spec.ts": 24,
   "tests/e2e/journey/operator-journey.spec.ts": 7,
   "tests/e2e/journey/panorama-follow-request.spec.ts": 5,
-  "tests/e2e/journey/panorama-passband-hold.spec.ts": 6,
+  "tests/e2e/journey/panorama-passband-hold.spec.ts": 5,
   "tests/e2e/journey/panorama-scroll-c-geometry.spec.ts": 7,
   "tests/e2e/journey/ptt-refusal-audio-abort.spec.ts": 3,
   "tests/e2e/journey/rx-makeup-gain.spec.ts": 2
