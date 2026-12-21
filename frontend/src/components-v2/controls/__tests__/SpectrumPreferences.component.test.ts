@@ -42,7 +42,7 @@ let svelte: typeof import('svelte');
 let target: HTMLDivElement;
 /** Stands in for the Settings dialog, which closes on any Escape that reaches it. */
 let host: HTMLDivElement;
-let hostEscape: ReturnType<typeof vi.fn>;
+let hostEscape: ReturnType<typeof vi.fn<(event: KeyboardEvent) => void>>;
 let mounted: Record<string, unknown> | undefined;
 let fetchMock: ReturnType<typeof vi.fn>;
 
@@ -105,7 +105,7 @@ async function askToReset(): Promise<HTMLButtonElement> {
 beforeEach(() => {
   localStorage.clear();
   host = document.createElement('div');
-  hostEscape = vi.fn();
+  hostEscape = vi.fn<(event: KeyboardEvent) => void>();
   host.addEventListener('keydown', hostEscape);
   target = document.createElement('div');
   host.append(target);
