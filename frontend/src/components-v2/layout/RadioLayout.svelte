@@ -1,6 +1,6 @@
 <script lang="ts">
   import { CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
-  import { onDestroy, onMount, setContext, tick, untrack, type Snippet } from 'svelte';
+  import { flushSync, onDestroy, onMount, setContext, tick, untrack, type Snippet } from 'svelte';
   import '../theme/index';
   import { setTheme, getTheme, setVfoTheme, getVfoTheme } from '../theme/theme-switcher';
   
@@ -450,12 +450,18 @@
     if (runtime.remoteController) return false;
     settingsOpener = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     settingsOpen = true;
-    await tick();
+    // Focus synchronously with the render, not after `await tick()`: the
+    // tick continuation costs extra microtask hops, so a caller that renders
+    // with its own flushSync/tick observes the pre-focus activeElement and a
+    // focus assertion on the dialog (or the transmit header) loses the race
+    // while every DOM assertion passes. flushSync is safe here: event
+    // handlers never run inside a flush.
+    flushSync();
     if (intent === 'tx-audio') {
       const header = settingsContent?.querySelector<HTMLButtonElement>('[data-panel-id="desktop-tx-audio"] .panel-header');
       if (header?.getAttribute('aria-expanded') === 'false') {
         header.click();
-        await tick();
+        flushSync();
       }
       header?.focus({ preventScroll: true });
       header?.scrollIntoView?.({ block: 'start' });
