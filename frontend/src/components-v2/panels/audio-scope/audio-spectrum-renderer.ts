@@ -454,11 +454,28 @@ export function renderAudioSpectrum(
 
   if (state.edgesLabel) {
     ctx.font = '11px system-ui, sans-serif';
-    const overlaps = filterLabel !== null &&
-      width - 6 - ctx.measureText(state.edgesLabel).width <= width / 2 + ctx.measureText(filterLabel).width / 2;
+    const labelWidth = ctx.measureText(state.edgesLabel).width;
+    const overlaps = labelWidth > width - 12 || (filterLabel !== null &&
+      width - 6 - labelWidth <= width / 2 + ctx.measureText(filterLabel).width / 2);
     ctx.textAlign = overlaps ? 'center' : 'right';
     ctx.fillStyle = FILTER_LABEL_COLOR;
-    ctx.fillText(state.edgesLabel, overlaps ? width / 2 : width - 6, TOP_LABEL_H - 5 + (overlaps ? 12 : 0));
+    if (overlaps && labelWidth > width - 12) {
+      ctx.font = '9px system-ui, sans-serif';
+    }
+    if (overlaps && ctx.measureText(state.edgesLabel).width > width - 12) {
+      const spaces = Array.from(state.edgesLabel.matchAll(/ /g), match => match.index!);
+      const split = spaces.reduce<number | null>((best, index) =>
+        best === null || Math.abs(index - state.edgesLabel!.length / 2) < Math.abs(best - state.edgesLabel!.length / 2)
+          ? index : best, null);
+      if (split !== null) {
+        ctx.fillText(state.edgesLabel.slice(0, split), width / 2, TOP_LABEL_H + 7);
+        ctx.fillText(state.edgesLabel.slice(split + 1), width / 2, TOP_LABEL_H + 19);
+      } else {
+        ctx.fillText(state.edgesLabel, width / 2, TOP_LABEL_H + 7);
+      }
+    } else {
+      ctx.fillText(state.edgesLabel, overlaps ? width / 2 : width - 6, TOP_LABEL_H - 5 + (overlaps ? 12 : 0));
+    }
   }
 
   // ── Frequency grid labels (bottom) ──

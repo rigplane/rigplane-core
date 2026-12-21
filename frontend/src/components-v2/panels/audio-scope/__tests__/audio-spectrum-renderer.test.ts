@@ -97,17 +97,30 @@ describe('renderAudioSpectrum', () => {
   it('places the translated unknown-edge label below a colliding filter label', () => {
     const label = 'Радио не сообщает границы фильтра';
     const ctx = mockCtx();
-    const calls: Array<{ text: string; x: number; y: number; align: string }> = [];
+    const calls: Array<{ text: string; x: number; y: number; align: string; font: string }> = [];
     let align = '';
+    let font = '';
     Object.defineProperty(ctx, 'textAlign', { set: (value: string) => { align = value; } });
-    Object.defineProperty(ctx, 'measureText', { value: (text: string) => ({ width: text.length * 6 }) });
-    Object.defineProperty(ctx, 'fillText', { value: (text: string, x: number, y: number) => calls.push({ text, x, y, align }) });
+    Object.defineProperty(ctx, 'font', { set: (value: string) => { font = value; } });
+    Object.defineProperty(ctx, 'measureText', { value: (text: string) => ({ width: text.length * (font.startsWith('9px') ? (/[А-Яа-я]/.test(text) ? 6 : 5) : 7) }) });
+    Object.defineProperty(ctx, 'fillText', { value: (text: string, x: number, y: number) => calls.push({ text, x, y, align, font }) });
     renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: label });
-    expect(calls).toContainEqual({ text: 'Filter: 2400 Hz', x: 100, y: 13, align: 'center' });
-    expect(calls).toContainEqual({ text: label, x: 100, y: 25, align: 'center' });
+    expect(calls).toContainEqual({ text: 'Filter: 2400 Hz', x: 100, y: 13, align: 'center', font: '11px system-ui, sans-serif' });
+    const lines = calls.filter(call => call.y === 25 || call.y === 37);
+    expect(lines.map(call => call.text).join(' ')).toBe(label);
+    expect(lines).toHaveLength(2);
+    expect(lines.every(call => call.x === 100 && call.align === 'center' &&
+      call.font.startsWith('9px') && call.text.length * 6 <= 188)).toBe(true);
     calls.length = 0;
     renderAudioSpectrum(ctx, 1400, 100, { ...baseState, edgesLabel: label });
-    expect(calls).toContainEqual({ text: label, x: 1394, y: 13, align: 'right' });
+    expect(calls).toContainEqual({ text: label, x: 1394, y: 13, align: 'right', font: '11px system-ui, sans-serif' });
+    calls.length = 0;
+    const english = 'Radio does not report filter edges';
+    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: english });
+    const englishLines = calls.filter(call => call.text === english);
+    expect(englishLines).toHaveLength(1);
+    expect(englishLines[0]).toMatchObject({ x: 100, y: 25, align: 'center', font: '9px system-ui, sans-serif' });
+    expect(english.length * 5).toBeLessThanOrEqual(188);
     calls.length = 0;
     renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: null, passband: { lowHz: 350, highHz: 850 } });
     expect(calls.some(call => call.text === label)).toBe(false);
