@@ -75,9 +75,9 @@ async function boot(page: Page, info: TestInfo, basePort: number): Promise<Harne
 }
 
 /** Frames strictly newer than now, so a snapshot is never the pre-change shape. */
-async function settleOnFrames(h: Harness, count: number): Promise<void> {
+async function settleOnFrames(h: Harness, count: number, timeout = 15_000): Promise<void> {
   const mark = h.frames.length;
-  await expect.poll(() => h.frames.length, { timeout: 15_000 }).toBeGreaterThan(mark + count);
+  await expect.poll(() => h.frames.length, { timeout }).toBeGreaterThan(mark + count);
 }
 
 async function switchToScrollC(page: Page, h: Harness): Promise<void> {
@@ -226,19 +226,20 @@ for (const change of ['resize', 'reload'] as const) {
       const sentBefore = h.subscribes.length;
       const socketBefore = h.sockets();
       if (change === 'resize') await page.setViewportSize({ width: 1200, height: 1200 });
-      else await page.reload();
+      // Waits on page progress after a reload are bounded by the test timeout, not a fixed budget (a loaded host can stall the page for seconds).
+      else await page.reload({ timeout: 0 });
       // A resize re-sends on the same socket; a reload subscribes on a new one.
       const after = () => h.subscribes.slice(sentBefore).filter(message => change === 'resize' || message.socket > socketBefore);
-      await expect.poll(() => after().length, { timeout: 15_000 }).toBeGreaterThan(0);
+      await expect.poll(() => after().length, { timeout: 0 }).toBeGreaterThan(0);
       if (change === 'reload') expect(after().every(message => message.requestSeq === 0)).toBe(true);
-      await settleOnFrames(h, 30);
+      await settleOnFrames(h, 30, 0);
       expect((await h.writes()).slice(receiptsBefore).filter(r => r.sub === 0x15)).toEqual([]);
       expect(h.coverageWidth()).toBe(50_000);
       await expect.poll(async () => {
         const axis = await page.locator('.freq-axis .tick').allInnerTexts();
         return Math.round((Number(axis.at(-1)) - Number(axis[0])) * 1e6);
-      }).toBe(50_000);
-      await expect(page.getByTestId('scope-span-value').first()).toHaveText('±25k');
+      }, { timeout: 0 }).toBe(50_000);
+      await expect(page.getByTestId('scope-span-value').first()).toHaveText('±25k', { timeout: 0 });
       expectPanoramaSettled(watch);
     } finally {
       await h.server.kill();
