@@ -7,9 +7,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+import numpy as np
+
 from rigplane.audio.fft_scope import AudioFftScope
+from rigplane.audio.zoom_fft import AudioZoomFft
 from rigplane.scope import ScopeFrame
-from rigplane.scope.levels import DEFAULT_PIXEL_MAX
+from rigplane.scope.levels import AdaptiveLevelMapper, DEFAULT_PIXEL_MAX
 from rigplane.scope.models import (
     Coverage,
     FollowView,
@@ -29,6 +32,8 @@ class AudioPassband:
     high_offset_hz: float
     sideband: Literal["upper", "lower", "both"]
     carrier_offset_hz: float = 0
+    # PCM Hz; None explicitly means that usable filter edges are unknown.
+    usable_audio_hz: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         Coverage(
@@ -68,6 +73,8 @@ class AudioFftSource:
         self._active = False
         self._frame_facts: AudioPassband | None = None
         self._native_width: int | None = None
+        self._zoom: AudioZoomFft | None = None
+        self._zoom_mapper = AdaptiveLevelMapper()
         self.producer = self._make_producer()
 
     def _make_producer(self, facts: AudioPassband | None = None) -> AudioFftScope:
@@ -205,6 +212,8 @@ class AudioFftSource:
         if not self._active:
             return
         self._active = False
+        self._zoom = None
+        self._frame_facts = None
         try:
             self.producer.on_frame(None)
         finally:
@@ -230,13 +239,44 @@ class AudioFftSource:
                 if self._frame_facts is not None:
                     self.producer.stop()
                     self._frame_facts = None
+                    self._zoom = None
                 return
             if facts != self._frame_facts:
                 self._native_width = None
                 self.producer.stop()
                 self.producer = self._make_producer(facts)
                 self.producer.on_frame(self._emit)
+                self._zoom = None
+                self._zoom_mapper = AdaptiveLevelMapper()
+                if facts.usable_audio_hz is not None:
+                    lo, hi = facts.usable_audio_hz
+                    margin = (hi - lo) / 8
+                    lo, hi = max(0.0, lo), min(self._sample_rate / 2, hi)
+                    if lo < hi:
+                        self._zoom = AudioZoomFft(
+                            self._sample_rate, max(0.0, lo - margin),
+                            min(self._sample_rate / 2, hi + margin), lo, hi,
+                        )
             self._frame_facts = facts
+            if self._zoom is not None:
+                for spectrum in self._zoom.feed(np.frombuffer(pcm, dtype='<i2')):
+                    floor, ceiling = self._zoom_mapper.window(spectrum.inband_db)
+                    db = np.maximum(spectrum.db, -280.0)
+                    pixels = np.clip((db - floor) * DEFAULT_PIXEL_MAX / (ceiling - floor), 0, DEFAULT_PIXEL_MAX).astype(np.uint8)
+                    frequencies = spectrum.frequencies_hz
+                    if len(frequencies) < 2:
+                        continue
+                    sign = -1 if facts.sideband == 'lower' else 1
+                    if sign < 0:
+                        pixels = pixels[::-1]
+                        frequencies = frequencies[::-1]
+                    start = facts.tuned_hz + facts.carrier_offset_hz + sign * frequencies[0]
+                    end = facts.tuned_hz + facts.carrier_offset_hz + sign * frequencies[-1]
+                    self._native_width = len(pixels)
+                    native = NativeFrame(None, Coverage(start, end), pixels.tobytes(), native_width=len(pixels), mode='free', db_per_pixel=(ceiling-floor)/DEFAULT_PIXEL_MAX, db_floor=floor, level_max=DEFAULT_PIXEL_MAX, audio_axis=ScopeAudioAxis(facts.tuned_hz + facts.carrier_offset_hz, sign < 0))
+                    for callback in tuple(self._callbacks):
+                        callback(native)
+                return
             self.producer.set_center_freq(int(self._frame_facts.tuned_hz))
             self.producer.feed_audio(pcm)
 

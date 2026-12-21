@@ -21,6 +21,7 @@ class ZoomSpectrum:
     true_bin_count: int
     time_s: float
     first_valid_time_s: float
+    inband_db: npt.NDArray[np.float64]
 
 
 class AudioZoomFft:
@@ -65,8 +66,8 @@ class AudioZoomFft:
         )
         self.window_samples = max(2, round(rate * aperture))
         self._window = np.hanning(self.window_samples)
-        # Fourfold padding smooths the display, not the independent resolution.
-        self._fft_size = 1 << (4 * self.window_samples - 1).bit_length()
+        # Padding smooths the display, not the independent resolution.
+        self._fft_size = 1 << (16 * self.window_samples - 1).bit_length()
         if self.decimation > 1:
             # Kaiser ~60 dB; stop edge protects the retained band from aliases.
             transition = rate - width
@@ -97,6 +98,7 @@ class AudioZoomFft:
                 (true_freq >= usable_low_hz) & (true_freq <= usable_high_hz)
             )
         )
+        self._true_mask = (true_freq >= usable_low_hz) & (true_freq <= usable_high_hz)
         self.reset()
 
     def reset(self) -> None:
@@ -159,6 +161,10 @@ class AudioZoomFft:
             magnitude = np.abs(spectrum[self._mask]) / self._window.sum()
             with np.errstate(divide="ignore"):
                 db = 20 * np.log10(magnitude)
+                true_magnitude = np.abs(
+                    np.fft.fftshift(np.fft.fft(segment * self._window))[self._true_mask]
+                ) / self._window.sum()
+                inband_db = 20 * np.log10(np.maximum(true_magnitude, 1e-14))
             results.append(
                 ZoomSpectrum(
                     self._frequencies.copy(),
@@ -166,6 +172,7 @@ class AudioZoomFft:
                     self.true_bin_count,
                     (self._next_end * self.decimation + 1) / self.sample_rate,
                     self.first_valid_time_s,
+                    inband_db,
                 )
             )
             self._frame_number += 1

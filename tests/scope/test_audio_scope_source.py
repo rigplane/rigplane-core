@@ -43,8 +43,12 @@ async def test_follow_passband_has_dense_bins_and_correct_tone_position(
     else:
         low, high = -width / 2, width / 2
     tap = Tap()
+    usable = None if width == 2700 else (600 - width / 2, 600 + width / 2)
+    margin = width / 8 if usable else 0
+    if usable:
+        low, high = -width / 2 - margin, width / 2 + margin
     source = AudioFftSource(
-        tap, lambda: AudioPassband(tuned, low, high, sideband, carrier)
+        tap, lambda: AudioPassband(tuned, low, high, sideband, carrier, usable)
     )
     frames = []
     source.on_frame(frames.append)
@@ -67,6 +71,46 @@ async def test_follow_passband_has_dense_bins_and_correct_tone_position(
         frame.coverage.end_hz - frame.coverage.start_hz
     ) / (len(frame.pixels) - 1)
     assert abs(actual - (tuned + offset)) <= 5
+
+
+@pytest.mark.parametrize("sideband", ["upper", "lower"])
+async def test_unknown_edges_keep_whole_audio(sideband):
+    sign = 1 if sideband == "upper" else -1
+    low, high = sorted((0, sign * 24000))
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: AudioPassband(14_100_000, low, high, sideband))
+    frames = []
+    source.on_frame(frames.append)
+    await source.start()
+    try:
+        tap.callback(np.zeros(4096, dtype="<i2").tobytes())
+        assert source._zoom is None
+        assert frames[-1].coverage == Coverage(14_100_000 + low, 14_100_000 + high)
+    finally:
+        await source.stop()
+
+
+@pytest.mark.parametrize("change", ["retune", "width"])
+async def test_zoom_fact_change_discards_history(change):
+    facts = AudioPassband(14_100_000, -312.5, 312.5, "upper", -600, (350, 850))
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: facts)
+    frames = []
+    source.on_frame(frames.append)
+    await source.start()
+    try:
+        tone = (12000 * np.sin(2 * np.pi * 600 * np.arange(14400) / 48000)).astype("<i2")
+        tap.callback(tone.tobytes())
+        assert frames
+        frames.clear()
+        facts = (AudioPassband(7_100_000, -312.5, 312.5, "upper", -600, (350, 850))
+                 if change == "retune" else
+                 AudioPassband(14_100_000, -62.5, 62.5, "upper", -600, (550, 650)))
+        silence = np.zeros(14400, dtype="<i2")
+        tap.callback(silence.tobytes())
+        assert frames and not any(frames[-1].pixels)
+    finally:
+        await source.stop()
 
 
 async def test_narrow_cw_tone_contrast(virtual_clock, monkeypatch):
