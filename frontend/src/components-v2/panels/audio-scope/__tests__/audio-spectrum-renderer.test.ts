@@ -1,7 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
+import { scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
+import { parseCurrentScopeFrame } from '$lib/runtime/scope-frame';
 import {
   renderAudioSpectrum as rawRenderAudioSpectrum,
   AudioSpectrumRendererState,
+  sampleAudioAxis,
+  audioTrapezoidGeometry,
   type SpectrumState,
 } from '../audio-spectrum-renderer';
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
@@ -20,6 +24,33 @@ import {
  *  the gate that a usable range is published; the Hz conversion itself is
  *  the measured lattice (MOR-2497), pinned in `filter-controls.test.ts`. */
 const IC7610_PBT_RANGE: PbtRange = { rawCenter: 128, displayMin: -1200, displayMax: 1200 };
+
+describe('sampleAudioAxis', () => {
+  it('interpolates an 800-column 100 Hz wire frame monotonically when enlarged', () => {
+    const pixels = Uint8Array.from({ length: 800 }, (_, i) => Math.floor(i / 5));
+    const wire = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
+      viewStartHz: 7_100_000, viewEndHz: 7_100_100, pixels });
+    const parsed = parseCurrentScopeFrame(wire, { source: 'audio_fft', sourceId: 'audio_fft', epoch: 1 });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok || !parsed.frame.pixels) throw new Error('audio fixture was not parsed');
+    const samples = Array.from({ length: 1600 }, (_, x) => sampleAudioAxis(parsed.frame.pixels!, x / 1600, (x + 1) / 1600));
+    expect(samples.every((value, i) => i === 0 || value >= samples[i - 1])).toBe(true);
+    expect(samples.some(value => !Number.isInteger(value))).toBe(true);
+  });
+  it('interpolates monotonically when enlarging and respects reversed axes', () => {
+    const pixels = Uint8Array.from([0, 40, 80, 120]);
+    const values = Array.from({ length: 16 }, (_, x) => sampleAudioAxis(pixels, x / 16, (x + 1) / 16));
+    expect(values.every((value, i) => i === 0 || value >= values[i - 1])).toBe(true);
+    expect(values[5]).toBeGreaterThan(values[4]);
+    expect(sampleAudioAxis(pixels, 6 / 16, 5 / 16)).toBe(values[5]);
+  });
+
+  it('retains a narrow peak when shrinking a dense frame', () => {
+    const pixels = new Uint8Array(800);
+    pixels[401] = 160;
+    expect(sampleAudioAxis(pixels, 0.5, 0.51)).toBe(160);
+  });
+});
 
 // ── renderAudioSpectrum ──────────────────────────────────────────────────────
 
@@ -63,6 +94,122 @@ describe('renderAudioSpectrum', () => {
     contourFreq: 128,
   };
 
+  it('places the translated unknown-edge label below a colliding filter label', () => {
+    const label = 'Радио не сообщает границы фильтра';
+    const ctx = mockCtx();
+    const calls: Array<{ text: string; x: number; y: number; align: string; font: string }> = [];
+    let align = '';
+    let font = '';
+    Object.defineProperty(ctx, 'textAlign', { set: (value: string) => { align = value; } });
+    Object.defineProperty(ctx, 'font', { set: (value: string) => { font = value; } });
+    Object.defineProperty(ctx, 'measureText', { value: (text: string) => ({ width: text.length * (font.startsWith('9px') ? (/[А-Яа-я]/.test(text) ? 6 : 5) : 7) }) });
+    Object.defineProperty(ctx, 'fillText', { value: (text: string, x: number, y: number) => calls.push({ text, x, y, align, font }) });
+    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: label });
+    expect(calls).toContainEqual({ text: 'Filter: 2400 Hz', x: 100, y: 13, align: 'center', font: '11px system-ui, sans-serif' });
+    const lines = calls.filter(call => call.y === 25 || call.y === 37);
+    expect(lines.map(call => call.text).join(' ')).toBe(label);
+    expect(lines).toHaveLength(2);
+    expect(lines.every(call => call.x === 100 && call.align === 'center' &&
+      call.font.startsWith('9px') && call.text.length * 6 <= 188)).toBe(true);
+    calls.length = 0;
+    renderAudioSpectrum(ctx, 1400, 100, { ...baseState, edgesLabel: label });
+    expect(calls).toContainEqual({ text: label, x: 1394, y: 13, align: 'right', font: '11px system-ui, sans-serif' });
+    calls.length = 0;
+    const english = 'Radio does not report filter edges';
+    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: english });
+    const englishLines = calls.filter(call => call.text === english);
+    expect(englishLines).toHaveLength(1);
+    expect(englishLines[0]).toMatchObject({ x: 100, y: 25, align: 'center', font: '9px system-ui, sans-serif' });
+    expect(english.length * 5).toBeLessThanOrEqual(188);
+    calls.length = 0;
+    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: null, passband: { lowHz: 350, highHz: 850 } });
+    expect(calls.some(call => call.text === label)).toBe(false);
+  });
+
+  it.each([
+    ['無線機はフィルターの境界を報告しません', 200],
+    ['無線機はフィルターの境界を報告しません', 120],
+    ['AReallyLongUnbrokenWordThatNeedsMoreThanTwoLinesAtThisWidth', 120],
+  ])('wraps unbroken label %s within width %i', (label, width) => {
+    const ctx = mockCtx();
+    const calls: Array<{ text: string; y: number; font: string }> = [];
+    let font = '';
+    Object.defineProperty(ctx, 'font', { set: (value: string) => { font = value; } });
+    Object.defineProperty(ctx, 'measureText', { value: (text: string) => ({ width: Array.from(text).length * (font.startsWith('9px') ? 9 : 11) }) });
+    Object.defineProperty(ctx, 'fillText', { value: (text: string, _x: number, y: number) => calls.push({ text, y, font }) });
+    renderAudioSpectrum(ctx, width, 100, { ...baseState, edgesLabel: label });
+    const lines = calls.filter(call => call.font.startsWith('9px') && call.y >= 25 && call.y < 97);
+    expect(lines.map(call => call.text).join('')).toBe(label);
+    expect(lines.every(call => Array.from(call.text).length * 9 <= width - 12)).toBe(true);
+  });
+
+  it('draws both scaled PBT outlines and clips the trace to their intersection while retaining notch and contour', () => {
+    const wire = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
+      viewStartHz: 7_100_000, viewEndHz: 7_104_000, pixels: new Uint8Array(100).fill(40) });
+    const parsed = parseCurrentScopeFrame(wire, { source: 'audio_fft', sourceId: 'audio_fft', epoch: 1 });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) throw new Error('audio fixture was not parsed');
+    const ctx = mockCtx();
+    let style = '';
+    const strokes: string[] = [];
+    const clips = vi.fn();
+    let path: [number, number][] = [];
+    const clippedPaths: [number, number][][] = [];
+    const contour = vi.fn();
+    const fills: string[] = [];
+    Object.defineProperty(ctx, 'strokeStyle', { set: (value: string) => { style = value; } });
+    Object.defineProperty(ctx, 'stroke', { value: () => strokes.push(style) });
+    Object.defineProperty(ctx, 'beginPath', { value: () => { path = []; } });
+    Object.defineProperty(ctx, 'moveTo', { value: (x: number, y: number) => path.push([x, y]) });
+    Object.defineProperty(ctx, 'lineTo', { value: (x: number, y: number) => path.push([x, y]) });
+    Object.defineProperty(ctx, 'clip', { value: () => { clips(); clippedPaths.push([...path]); } });
+    Object.defineProperty(ctx, 'quadraticCurveTo', { value: contour });
+    Object.defineProperty(ctx, 'fillStyle', { set: (value: string) => fills.push(value) });
+    renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels: parsed.frame.pixels, projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+      passband: { lowHz: 500, highHz: 2900 }, pbtRange: IC7610_PBT_RANGE, pbtStepHz: 50,
+      pbtInner: 200, pbtOuter: 56, manualNotch: true, contour: 128 });
+    expect(strokes).toContain('rgba(80, 180, 255, 0.7)');
+    expect(strokes).toContain('rgba(255, 160, 60, 0.7)');
+    expect(clips).toHaveBeenCalledTimes(2);
+    expect(clippedPaths[0]).not.toEqual(clippedPaths[1]);
+    expect(clippedPaths.every((polygon) => polygon.length === 4)).toBe(true);
+    expect(contour).toHaveBeenCalled();
+    expect(fills).toContain('rgba(255, 80, 40, 0.5)');
+  });
+
+  it('keeps the contour at its filter frequency when PBT is shifted', () => {
+    const ctx = mockCtx();
+    const curve = vi.fn();
+    Object.defineProperty(ctx, 'quadraticCurveTo', { value: curve });
+    renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels: null,
+      projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+      passband: { lowHz: 500, highHz: 2900 }, pbtRange: IC7610_PBT_RANGE,
+      pbtStepHz: 50, pbtInner: 200, pbtOuter: 56, contour: 128, contourFreq: 0 });
+    // The unshifted filter top starts at 500 Hz plus the 44.1 px slope.
+    const frequencyHz = 500 + (160 - 18 - 16) * 0.35 * 10;
+    expect(curve).toHaveBeenCalledTimes(1);
+    expect(curve.mock.calls[0][0]).toBeCloseTo(400 * frequencyHz / 4000, 9);
+  });
+
+  it('does not crop an unknown-edge scaled wire frame even when a filter width is reported', () => {
+    const wire = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
+      viewStartHz: 7_100_000, viewEndHz: 7_124_000, pixels: new Uint8Array(800).fill(80) });
+    const parsed = parseCurrentScopeFrame(wire, { source: 'audio_fft', sourceId: 'audio_fft', epoch: 1 });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) throw new Error('audio fixture was not parsed');
+    const ctx = mockCtx();
+    const clip = vi.fn();
+    Object.defineProperty(ctx, 'clip', { value: clip });
+    renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels: parsed.frame.pixels,
+      filterWidth: 2700, passband: null, projection: { zero: 0, perHz: 1 / 24000, spanHz: 24000 } });
+    expect(clip).not.toHaveBeenCalled();
+  });
+
+  it('exports shifted polygons with mirrored axis polarity', () => {
+    const polygons = audioTrapezoidGeometry((hz) => 400 - hz / 10, { lowHz: 500, highHz: 1500 }, 20, [-100, 100]);
+    expect(polygons).toEqual([[260, 280, 340, 360], [240, 260, 320, 340]]);
+  });
+
   it('draws every frame while filter width is unknown and after it becomes known', () => {
     const ctx = mockCtx();
     let style = '';
@@ -99,10 +246,23 @@ describe('renderAudioSpectrum', () => {
     pixels[75] = 160;
     renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels, filterWidth: NaN }, rs);
     expect(labels.mock.calls.some(([label]) => String(label).startsWith('Filter:'))).toBe(false);
-    // A column's first frame is half its bin (TRACE_TEMPORAL_SMOOTHING = 0.5,
-    // MOR-5865): y = 144 − 0.5 × 126 = 81.
-    expect(points.some(([x, y]) => x === 100 && y < 82)).toBe(true);
-    expect(points.some(([x, y]) => x === 300 && y < 82)).toBe(true);
+    // A rising column reaches its full bin on the first frame (MOR-5985).
+    expect(points.some(([x, y]) => x === 100 && y < 19)).toBe(true);
+    expect(points.some(([x, y]) => x === 300 && y < 19)).toBe(true);
+  });
+
+  it('attacks in one frame and halves the remaining distance on decay', () => {
+    const rs = new AudioSpectrumRendererState();
+    const ctx = mockCtx();
+    const paint = (value: number) => renderAudioSpectrum(ctx, 400, 160,
+      { ...baseState, pixels: new Uint8Array(100).fill(value), filterWidth: NaN }, rs);
+    paint(0);
+    paint(160);
+    expect(rs.smoothed![100]).toBe(1);
+    paint(0);
+    expect(rs.smoothed![100]).toBe(0.5);
+    paint(0);
+    expect(rs.smoothed![100]).toBe(0.25);
   });
 
   it('does not poison smoothing when bandwidth is unknown', () => {
@@ -306,6 +466,31 @@ describe('renderAudioSpectrum', () => {
       return notch![1][0];
     }
 
+    const unknownEdges = {
+      ...baseState, pixels: null, passband: null,
+      projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+    };
+
+    it('draws a frequency-domain notch on the scaled axis when USB edges are unknown', () => {
+      const x = notchApexX({ ...unknownEdges, manualNotch: true,
+        notchFreq: 1200, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN });
+      expect(x).toBeCloseTo(120, 9);
+    });
+
+    it('does not draw a raw notch when scaled filter edges are unknown', () => {
+      const { ctx, paths } = mockCtxWithPaths();
+      renderAudioSpectrum(ctx, 400, 160, { ...unknownEdges, manualNotch: true, notchFreq: 100 });
+      expect(paths.some((p) => p.some(([, y]) => Math.abs(y - APEX_Y) < 1e-9))).toBe(false);
+    });
+
+    it('does not draw contour when scaled filter edges are unknown', () => {
+      const ctx = mockCtx();
+      const curve = vi.fn();
+      Object.defineProperty(ctx, 'quadraticCurveTo', { value: curve });
+      renderAudioSpectrum(ctx, 400, 160, { ...unknownEdges, contour: 128 });
+      expect(curve).not.toHaveBeenCalled();
+    });
+
     it('places a domain-published notch by decoded frequency over the drawn passband', () => {
       const x = notchApexX({
         ...baseState, pixels: null, manualNotch: true,
@@ -327,6 +512,15 @@ describe('renderAudioSpectrum', () => {
         notchFreq: 3200, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN,
       });
       expect(x).toBeCloseTo(TR, 9);
+    });
+
+    it('places a domain notch inside one shifted PBT outline at its frequency', () => {
+      const x = notchApexX({ ...baseState, pixels: null, manualNotch: true,
+        notchFreq: 1000, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN,
+        projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+        passband: { lowHz: 500, highHz: 2900 }, pbtRange: IC7610_PBT_RANGE,
+        pbtStepHz: 50, pbtInner: 200, pbtOuter: 56 });
+      expect(x).toBeCloseTo(400 * 1000 / 4000, 9);
     });
   });
 

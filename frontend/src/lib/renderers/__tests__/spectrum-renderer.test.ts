@@ -304,6 +304,21 @@ describe('SpectrumRenderer AVG and PEAK through render (MOR-5844)', () => {
   };
   const stepLevel = (elapsedMs: number) => 60 - 50 * Math.exp(-elapsedMs / 400);
 
+  it('uses fast attack and half-distance decay for the centre audio trace', () => {
+    const renderer = new SpectrumRenderer();
+    renderer.setPeakHoldEnabled(false);
+    const audioPaint = (level: number, sweep: number) => {
+      const { ctx, log } = createMockCtx();
+      renderer.render(ctx, new Uint8Array(10).fill(level), 10, 100,
+        { ...opts(), audioTrace: true }, sweep, sweep * 33);
+      return log;
+    };
+    audioPaint(0, 1);
+    expect(reaches(audioPaint(80, 2), 80)).toBe(true);
+    expect(reaches(audioPaint(0, 3), 40)).toBe(true);
+    expect(reaches(audioPaint(0, 4), 20)).toBe(true);
+  });
+
   it('follows the same step at 10 and 30 fps and reaches 63% at 400 ms', () => {
     const trajectory = (fps: number) => {
       const renderer = new SpectrumRenderer();

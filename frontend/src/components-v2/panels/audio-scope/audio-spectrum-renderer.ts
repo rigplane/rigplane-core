@@ -24,6 +24,7 @@ import type { AudioToneMarker } from '$lib/runtime/adapters/scope-adapter';
 
 export interface SpectrumState {
   projection?: ScopeAudioProjection | null;
+  edgesLabel?: string | null;
   /** FFT bin amplitudes (0-160 range) */
   pixels: Uint8Array | null;
   /** Effective bandwidth of the FFT data in Hz */
@@ -75,6 +76,31 @@ export interface SpectrumState {
   display?: { readonly fromHz: number; readonly toHz: number } | null;
 }
 
+export type AudioTrapezoid = readonly [number, number, number, number];
+
+/** Bottom-left, top-left, top-right and bottom-right x coordinates. */
+export function audioTrapezoidGeometry(
+  xOf: (hz: number) => number, passband: { readonly lowHz: number; readonly highHz: number },
+  slopeCap: number, shifts: readonly number[] = [0],
+): AudioTrapezoid[] {
+  return shifts.map((shift) => {
+    const a = xOf(passband.lowHz + shift), b = xOf(passband.highHz + shift);
+    const left = Math.min(a, b), right = Math.max(a, b);
+    const slope = Math.min(slopeCap, Math.max(0, (right - left) / 2 - 2));
+    return [left, left + slope, right - slope, right];
+  });
+}
+
+/** Append a trapezoid path; sequential clips intersect multiple PBT outlines. */
+export function audioTrapezoidPath(ctx: CanvasRenderingContext2D, polygon: AudioTrapezoid, top: number, bottom: number): void {
+  ctx.beginPath();
+  ctx.moveTo(polygon[0], bottom);
+  ctx.lineTo(polygon[1], top);
+  ctx.lineTo(polygon[2], top);
+  ctx.lineTo(polygon[3], bottom);
+  ctx.closePath();
+}
+
 // ── Constants ────────────────────────────────────────────────────────────────
 
 const MAX_AMPLITUDE = 160;
@@ -91,15 +117,10 @@ const GRID_LABEL_COLOR = 'rgba(255, 255, 255, 0.35)';
 const FILTER_LABEL_COLOR = 'rgba(180, 220, 255, 0.7)';
 const TONE_MARKER_COLOR = 'rgba(255, 196, 60, 0.85)';
 
-// MOR-5865: the trace's ONLY smoothing — a per-column exponential average
-// over frames, in this one place. Light on purpose: 0.5 blends half of the
-// new frame into the running mean (a ~2-frame, ~100 ms time constant at the
-// source's 20 fps), so a steady tone's peak holds still while modulation
-// detail (a syllable, a keying edge) still shows. Nothing is averaged
-// across columns: each column reads its own bin alone. It replaces the
-// asymmetric attack 0.55 / decay 0.25, whose ~550 ms release tail kept
-// peaks on screen long after the audio had moved off them.
-const TRACE_TEMPORAL_SMOOTHING = 0.5;
+// MOR-5985: the first 60 ms dit is within 1 dB of a continuous tone;
+// decay has a time constant of about 50 ms at 30 fps.
+export const TRACE_ATTACK = 1.0;
+export const TRACE_DECAY = 0.5;
 
 /** Per-instance renderer state (avoids module-level singleton sharing). */
 export class AudioSpectrumRendererState {
@@ -213,6 +234,31 @@ export function audioAxisTraceSample(
   const last = clamp(Math.ceil(hi * pixelCount) - 1);
   const index = clamp(Math.floor(((lo + hi) / 2) * pixelCount));
   return { index, outOfFrame: false, first, last };
+}
+
+/** Sample a screen column from uniform frame columns, interpolating on
+ * enlargement and preserving peaks when multiple columns fit in a pixel. */
+export function sampleAudioAxis(pixels: Uint8Array, from: number, to: number): number {
+  if (!pixels.length || Math.max(from, to) <= 0 || Math.min(from, to) >= 1) return 0;
+  const lo = Math.max(0, Math.min(from, to));
+  const hi = Math.min(1, Math.max(from, to));
+  if ((hi - lo) * pixels.length > 1) {
+    let peak = 0;
+    for (let i = Math.floor(lo * pixels.length); i < Math.min(pixels.length, Math.ceil(hi * pixels.length)); i++) {
+      peak = Math.max(peak, pixels[i]);
+    }
+    return peak;
+  }
+  const position = Math.max(0, Math.min(pixels.length - 1, (from + to) * 0.5 * pixels.length - 0.5));
+  const first = Math.floor(position);
+  const fraction = position - first;
+  let value = pixels[first] * (1 - fraction) + pixels[Math.min(first + 1, pixels.length - 1)] * fraction;
+  // Preserve a real local peak in every screen column intersecting its bin.
+  for (let i = Math.floor(lo * pixels.length); i < Math.min(pixels.length, Math.ceil(hi * pixels.length)); i++) {
+    const left = pixels[Math.max(0, i - 1)], right = pixels[Math.min(pixels.length - 1, i + 1)];
+    if (pixels[i] >= left && pixels[i] >= right && (pixels[i] > left || pixels[i] > right)) value = Math.max(value, pixels[i]);
+  }
+  return value;
 }
 
 // ── Audio axis ticks ────────────────────────────────────────────────────────
@@ -354,19 +400,21 @@ export function renderAudioSpectrum(
   let cx: number;
   // MOR-5865 (R6): on a scaled axis the outline is the observed passband
   // (`audioScopeWindow`) at its own audio edges — never moved by an IF shift
-  // or PBT the server's crop did not apply — and without one no trapezoid is
+  // when no PBT displacement is available — and without one no trapezoid is
   // drawn: the frame is already the window, so the whole canvas is trace.
   // It is the framed receiver's (MAIN's) own fact: it is drawn whether or
   // not the ACTIVE receiver reports a width (SUB selected with none).
-  const drawOutline = axis && state.passband != null ? true : showFilterOverlay && !axis;
+  const drawOutline = axis && state.passband != null ? true : showFilterOverlay && !axis && state.passband !== null;
+  const scaledPbt = !!(axis && state.passband && pbtRange && innerPbtHz !== null && outerPbtHz !== null
+    && (pbtInner !== 128 || pbtOuter !== 128));
+  const scaledPolygons = axis && state.passband
+    ? audioTrapezoidGeometry(axis.xOf, state.passband, slopeCap, scaledPbt ? [innerPbtHz!, outerPbtHz!] : [0]) : [];
   if (axis && state.passband) {
-    const left = axis.xOf(state.passband.lowHz);
-    const right = axis.xOf(state.passband.highHz);
-    const lo = Math.min(left, right);
-    const hi = Math.max(left, right);
+    const lo = Math.max(...scaledPolygons.map((p) => p[0]));
+    const hi = Math.min(...scaledPolygons.map((p) => p[3]));
     cx = (lo + hi) / 2;
     slopeExtra = Math.min(slopeCap, Math.max(0, (hi - lo) / 2 - 2));
-    topHalfW = (hi - lo) / 2 - slopeExtra;
+    topHalfW = Math.max(0, (hi - lo) / 2 - slopeExtra);
   } else if (axis) {
     cx = width / 2;
     slopeExtra = 0;
@@ -391,11 +439,61 @@ export function renderAudioSpectrum(
     ctx.fillStyle = 'rgba(8, 12, 18, 0.95)'; ctx.fillRect(0, 0, width, height);
   // ── Filter label (top) ──
   // Skipped entirely when non-finite — see `showFilterOverlay` above.
-  if (showFilterOverlay) {
+  const filterLabel = showFilterOverlay ? `Filter: ${Math.round(rs.animFilterWidth)} Hz` : null;
+  if (filterLabel) {
     ctx.font = '11px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillStyle = FILTER_LABEL_COLOR;
-    ctx.fillText(`Filter: ${Math.round(rs.animFilterWidth)} Hz`, width / 2, TOP_LABEL_H - 5);
+    ctx.fillText(filterLabel, width / 2, TOP_LABEL_H - 5);
+  }
+
+  if (state.edgesLabel) {
+    ctx.font = '11px system-ui, sans-serif';
+    const labelWidth = ctx.measureText(state.edgesLabel).width;
+    const overlaps = labelWidth > width - 12 || (filterLabel !== null &&
+      width - 6 - labelWidth <= width / 2 + ctx.measureText(filterLabel).width / 2);
+    ctx.textAlign = overlaps ? 'center' : 'right';
+    ctx.fillStyle = FILTER_LABEL_COLOR;
+    if (overlaps && labelWidth > width - 12) {
+      ctx.font = '9px system-ui, sans-serif';
+    }
+    if (overlaps && ctx.measureText(state.edgesLabel).width > width - 12) {
+      const maxWidth = width - 12;
+      let remaining = state.edgesLabel;
+      let line = 0;
+      while (remaining) {
+        if (ctx.measureText(remaining).width <= maxWidth) {
+          ctx.fillText(remaining, width / 2, TOP_LABEL_H + 7 + line * 12);
+          break;
+        }
+        // Prefer the most balanced word split when both halves fit.
+        let split = -1;
+        let bestWidth = Infinity;
+        for (const match of remaining.matchAll(/ /g)) {
+          const index = match.index!;
+          if (index === 0 || index === remaining.length - 1) continue;
+          const wider = Math.max(ctx.measureText(remaining.slice(0, index)).width,
+            ctx.measureText(remaining.slice(index + 1)).width);
+          if (wider <= maxWidth && wider < bestWidth) { split = index; bestWidth = wider; }
+        }
+        if (split >= 0) {
+          ctx.fillText(remaining.slice(0, split), width / 2, TOP_LABEL_H + 7 + line++ * 12);
+          remaining = remaining.slice(split + 1);
+          continue;
+        }
+        // No two word-boundary lines fit: break at a measured character boundary.
+        let end = 0;
+        for (const char of remaining) {
+          const next = end + char.length;
+          if (ctx.measureText(remaining.slice(0, next)).width <= maxWidth) end = next;
+        }
+        if (end === 0) break; // A single glyph cannot fit in the available width.
+        ctx.fillText(remaining.slice(0, end), width / 2, TOP_LABEL_H + 7 + line++ * 12);
+        remaining = remaining.slice(end);
+      }
+    } else {
+      ctx.fillText(state.edgesLabel, overlaps ? width / 2 : width - 6, TOP_LABEL_H - 5 + (overlaps ? 12 : 0));
+    }
   }
 
   // ── Frequency grid labels (bottom) ──
@@ -453,13 +551,18 @@ export function renderAudioSpectrum(
 
   // ── Draw trapezoid outline + whiskers ──
   // Skipped entirely when non-finite — see `showFilterOverlay` above, and on
-  // a scaled axis without an observed passband — see `drawOutline`. The twin
-  // PBT trapezoids stay on the schematic path alone: their raws are the active
-  // receiver's controls, which the server's crop (R6) does not read.
+  // a scaled axis without an observed passband — see `drawOutline`.
   const pbtActive = pbtInner !== 128 || pbtOuter !== 128;
 
   if (drawOutline) {
-    if (pbtActive && pbtRange && !axis) {
+    if (scaledPbt) {
+      scaledPolygons.forEach((polygon, index) => {
+        ctx.strokeStyle = index === 0 ? 'rgba(80, 180, 255, 0.7)' : 'rgba(255, 160, 60, 0.7)';
+        ctx.lineWidth = 1.5;
+        audioTrapezoidPath(ctx, polygon, trapTop, trapBottom);
+        ctx.stroke();
+      });
+    } else if (pbtActive && pbtRange && !axis) {
       // Twin PBT: draw two separate trapezoids with distinct colors
       const innerHz = innerPbtHz ?? 0;
       const outerHz = outerPbtHz ?? 0;
@@ -532,11 +635,10 @@ export function renderAudioSpectrum(
 
   // ── Spectrum: gradient fill + line, clipped to trapezoid ──
   if (pixels && pixels.length > 0) {
-    const botLeft = drawOutline ? Math.max(0, Math.floor(bl)) : 0;
-    const botRight = drawOutline ? Math.min(width, Math.ceil(br)) : width;
+    const botLeft = drawOutline ? Math.max(0, Math.floor(axis ? Math.max(...scaledPolygons.map((p) => p[0])) : bl)) : 0;
+    const botRight = drawOutline ? Math.min(width, Math.ceil(axis ? Math.min(...scaledPolygons.map((p) => p[3])) : br)) : width;
     const numPoints = botRight - botLeft;
-    if (numPoints <= 0) return;
-
+    if (numPoints > 0) {
     if (!rs.smoothed || rs.smoothed.length < width) {
       const smoothed = new Float32Array(width);
       if (rs.smoothed) smoothed.set(rs.smoothed);
@@ -553,25 +655,23 @@ export function renderAudioSpectrum(
       const sample = axis
         ? audioAxisTraceSample(x, width, pixels.length, frameAt)
         : audioSpectrumTraceSample(i, numPoints, pixels.length, filterHz, halfBw,
-          state.projection, showFilterOverlay);
+          state.projection, drawOutline);
       // MOR-5865 (R7): a canvas column that covers several frame columns
       // shows the tallest of them, as the hub's own resampling does.
-      let raw = sample.outOfFrame ? 0 : Math.min(pixels[sample.index], MAX_AMPLITUDE);
-      if (!sample.outOfFrame && frameAt !== undefined) {
-        raw = 0;
-        for (let column = sample.first; column <= sample.last; column += 1) raw = Math.max(raw, pixels[column]);
-        raw = Math.min(raw, MAX_AMPLITUDE);
-      }
+      const raw = axis
+        ? Math.min(MAX_AMPLITUDE, sampleAudioAxis(pixels, frameAt ? frameAt(x) : x / width,
+          frameAt ? frameAt(x + 1) : (x + 1) / width))
+        : sample.outOfFrame ? 0 : Math.min(pixels[sample.index], MAX_AMPLITUDE);
       const rawAmp = raw / MAX_AMPLITUDE;
 
-      // The one temporal smoothing (see TRACE_TEMPORAL_SMOOTHING).
+      // The one temporal smoothing, per column.
       const prev = rs.smoothed[i];
-      rs.smoothed[i] = prev + (rawAmp - prev) * TRACE_TEMPORAL_SMOOTHING;
+      rs.smoothed[i] = prev + (rawAmp - prev) * (rawAmp > prev ? TRACE_ATTACK : TRACE_DECAY);
 
       // Clip to trapezoid height at this x
       const distFromCenter = Math.abs(x - cx);
       let maxFrac: number;
-      if (!drawOutline || distFromCenter <= topHalfW) {
+      if (axis || !drawOutline || distFromCenter <= topHalfW) {
         maxFrac = 1;
       } else if (distFromCenter <= topHalfW + slopeExtra) {
         maxFrac = 1 - (distFromCenter - topHalfW) / slopeExtra;
@@ -586,13 +686,11 @@ export function renderAudioSpectrum(
     // Clip rendering to trapezoid shape
     ctx.save();
     if (drawOutline) {
-      ctx.beginPath();
-      ctx.moveTo(bl, trapBottom);
-      ctx.lineTo(tl, trapTop);
-      ctx.lineTo(tr, trapTop);
-      ctx.lineTo(br, trapBottom);
-      ctx.closePath();
-      ctx.clip();
+      const polygons: AudioTrapezoid[] = axis ? scaledPolygons : [[bl, tl, tr, br]];
+      for (const polygon of polygons) {
+        audioTrapezoidPath(ctx, polygon, trapTop, trapBottom);
+        ctx.clip();
+      }
     }
 
     // Gradient fill under spectrum line
@@ -625,17 +723,22 @@ export function renderAudioSpectrum(
     ctx.stroke();
 
     ctx.restore(); // remove clip
-
+    }
   }
 
   if (redraw) {
     ctx = rs.overlay.getContext('2d')!;
     ctx.setTransform(rs.overlay.width / width, 0, 0, rs.overlay.height / height, 0, 0);
   // ── Contour (inside trapezoid) ──
+  // Without an outline its frequency is only a placeholder, so do not draw it.
   // Skipped entirely when non-finite (positioned relative to the
   // trapezoid's tl/tr, both NaN-tainted) — see `showFilterOverlay` above.
   if (drawOutline && contour > 0) {
-    const contourX = tl + (contourFreq / 255) * (tr - tl);
+    const contourEdges = scaledPbt && axis && state.passband
+      ? audioTrapezoidGeometry(axis.xOf, state.passband, slopeCap)[0] : null;
+    const contourLeft = contourEdges ? contourEdges[1] : tl;
+    const contourRight = contourEdges ? contourEdges[2] : tr;
+    const contourX = contourLeft + (contourFreq / 255) * (contourRight - contourLeft);
     const depth = (contour / 255) * trapH * 0.4;
     const cWidth = (tr - tl) * 0.25;
 
@@ -659,8 +762,10 @@ export function renderAudioSpectrum(
     const notchFrac = notchFreqDomain
       ? Math.max(0, Math.min(1, filterHz > 0 ? notchFreq / filterHz : 0))
       : notchFreq / 255;
+    const notchLeft = scaledPbt ? Math.min(...scaledPolygons.map((p) => p[1])) : tl;
+    const notchRight = scaledPbt ? Math.max(...scaledPolygons.map((p) => p[2])) : tr;
     const notchX = notchFreqDomain && axis
-      ? Math.max(tl, Math.min(tr, axis.xOf(notchFreq)))
+      ? Math.max(notchLeft, Math.min(notchRight, axis.xOf(notchFreq)))
       : tl + notchFrac * (tr - tl);
     const depth = trapH * 0.55;
     const nHalfW = (tr - tl) * 0.06;
@@ -672,6 +777,19 @@ export function renderAudioSpectrum(
     ctx.lineTo(notchX + nHalfW, trapTop);
     ctx.closePath();
     ctx.fill();
+  } else if (!drawOutline && axis && manualNotch && notchFreqDomain) {
+    const notchX = axis.xOf(notchFreq);
+    if (Number.isFinite(notchX) && notchX >= 0 && notchX <= width) {
+      const depth = trapH * 0.55;
+      const nHalfW = width * 0.06;
+      ctx.fillStyle = NOTCH_COLOR;
+      ctx.beginPath();
+      ctx.moveTo(notchX - nHalfW, trapTop);
+      ctx.lineTo(notchX, trapTop + depth);
+      ctx.lineTo(notchX + nHalfW, trapTop);
+      ctx.closePath();
+      ctx.fill();
+    }
   }
 
   // ── Tone markers: the CW pitch, RTTY mark and space (MOR-5865) ──
@@ -707,7 +825,7 @@ export function renderAudioSpectrum(
 }
 
 const STATIC_AUDIO_KEYS: readonly (keyof SpectrumState)[] = ['bandwidth', 'filterWidth', 'filterWidthMax', 'ifShift',
-  'pbtInner', 'pbtOuter', 'pbtStepHz', 'manualNotch', 'notchFreq', 'contour', 'contourFreq'];
+  'edgesLabel', 'pbtInner', 'pbtOuter', 'pbtStepHz', 'manualNotch', 'notchFreq', 'contour', 'contourFreq'];
 function audioStaticChanged(rs: AudioSpectrumRendererState, ctx: CanvasRenderingContext2D, width: number, height: number, state: SpectrumState): boolean {
   const old = rs.cached;
   if (!old || width !== rs.width || height !== rs.height || ctx.canvas.width !== rs.backingW || ctx.canvas.height !== rs.backingH

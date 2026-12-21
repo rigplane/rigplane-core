@@ -45,6 +45,12 @@ describe('audioScopeDisplayWindow (MOR-5865 R7)', () => {
     expect(audioScopePassbandView(state, caps)).toEqual({ follow: 'vfo', spanHz: 24000 });
   });
 
+  it.each(['USB', 'LSB', 'RTTY', 'DATA-U'] as const)('%s keeps the whole audio frame when edges are unknown', (mode) => {
+    const state = audioState(IC7300_STATE, { mode, filterWidth: 2400 });
+    expect(audioScopeWindow(state, IC7300_CAPABILITIES)?.outline).toBeNull();
+    expect(audioScopeDisplayWindow(state, IC7300_CAPABILITIES)).toEqual(mode === 'LSB' ? { fromHz: 4000, toHz: 0 } : { fromHz: 0, toHz: 4000 });
+  });
+
   it.each(['AM', 'FM', 'WFM', 'DV'] as const)('%s keeps the whole PCM range: no display window', (mode) => {
     expect(audioScopeDisplayWindow(audioState(FTX1_STATE, { mode, filterWidth: 6000 }), FTX1_CAPABILITIES)).toBeNull();
   });
@@ -265,5 +271,18 @@ describe('the window follows the observed filter width (MOR-5865)', () => {
     const narrow = audioScopeDisplayWindow(audioState(FTX1_STATE, { mode: 'USB', filterWidth: null }), FTX1_CAPABILITIES)!;
     expect([narrow.fromHz, narrow.toHz]).toEqual([0, 4000]);
     expect(Math.max(...traceAt(pixels, projection, narrow))).toBeLessThan(0.1);
+  });
+});
+
+describe('unknown edges do not crop by width', () => {
+  it.each(['USB', 'LSB', 'RTTY', 'AM'] as const)('%s keeps the full frame at any width', (mode) => {
+    for (const filterWidth of [null, 2400, 4000]) {
+      const state = audioState(FTX1_STATE, { mode, filterWidth });
+      expect(audioScopeWindow(state, FTX1_CAPABILITIES)?.outline).toBeNull();
+      const top = Math.max(4000, (filterWidth ?? 0) * 1.5);
+      expect(audioScopeDisplayWindow(state, FTX1_CAPABILITIES)).toEqual(
+        mode === 'AM' ? null : mode === 'LSB' ? { fromHz: top, toHz: 0 } : { fromHz: 0, toHz: top },
+      );
+    }
   });
 });

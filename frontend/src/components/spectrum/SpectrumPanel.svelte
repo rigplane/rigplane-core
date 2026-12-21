@@ -1,8 +1,11 @@
 <script lang="ts">
-  import { resolveScopeSourceId, audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection } from '$lib/runtime/adapters/scope-adapter';
+  import { resolveScopeSourceId, audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { ScopeRenderTrace, type TraceToken, type TraceSource, type TraceStatus } from '../../lib/runtime/scope-render-trace';
   import SpectrumCanvas from './SpectrumCanvas.svelte';
+  import { audioTrapezoidGeometry, type AudioTrapezoid } from '../../components-v2/panels/audio-scope/audio-spectrum-renderer';
+  import { toAudioSpectrumProps } from '$lib/runtime/props/panel-props';
+  import { measuredPbtRawToHz } from '$lib/radio/filter-controls';
   import WaterfallCanvas from './WaterfallCanvas.svelte';
   import DxOverlay from './DxOverlay.svelte';
   import {
@@ -431,11 +434,50 @@
   let audioProjection = $state.raw<import('$lib/runtime/scope-frame').ScopeAudioProjection | null>(null);
   // MOR-5865: the window belongs to the audio frame, and to audio mode only —
   // an RF source never renders a mirrored audio sample window.
-  let audioSampleWindow = $derived(audioFft && audioProjection ? { start: audioProjection.zero,
-    end: audioProjection.zero + audioProjection.perHz * audioProjection.spanHz } : undefined);
-  let startFreq = $derived(audioFft ? 0 : displayGeometry?.view.startHz ?? 0);
+  let audioWindow = $derived(audioFft ? audioScopeWindow(runtime.state, runtime.caps) : null);
+  let audioEdgesUnknown = $derived(audioFft && audioWindow?.outline == null);
+  // MOR-5985 changes MOR-5865: known edges show the full frame, in audio-axis direction.
+  let audioSampleWindow = $derived(audioFft && audioProjection ? audioWindow?.outline
+    ? { start: audioProjection.perHz < 0 ? 1 : 0, end: audioProjection.perHz < 0 ? 0 : 1 }
+    : { start: audioProjection.zero, end: audioProjection.zero + audioProjection.perHz * audioProjection.spanHz } : undefined);
+  let audioSpectrumWidth = $state(0);
+  let audioSpectrumHeight = $state(0);
+  let audioWaterfallWidth = $state(0);
+  let audioWaterfallHeight = $state(0);
+  let audioProps = $derived(toAudioSpectrumProps(runtime.state ? { ...runtime.state, active: 'MAIN' } : null, runtime.caps));
+  function centreAudioPolygons(width: number, height: number): AudioTrapezoid[] {
+    const passband = audioWindow?.outline;
+    const sample = audioSampleWindow;
+    if (!audioFft || !passband || !audioProjection || !sample || !width || !height || sample.start === sample.end) return [];
+    const p = audioProps;
+    const inner = p.pbtRange && p.pbtStepHz !== undefined ? measuredPbtRawToHz(p.pbtInner, p.filterWidth, p.pbtStepHz) : null;
+    const outer = p.pbtRange && p.pbtStepHz !== undefined ? measuredPbtRawToHz(p.pbtOuter, p.filterWidth, p.pbtStepHz) : null;
+    const shifts = inner !== null && outer !== null && (p.pbtInner !== 128 || p.pbtOuter !== 128) ? [inner, outer] : [0];
+    return audioTrapezoidGeometry((hz) => width * (audioProjection!.zero + hz * audioProjection!.perHz - sample.start) / (sample.end - sample.start), passband, height * 0.35, shifts);
+  }
+  function centreAudioClip(polygons: AudioTrapezoid[], width: number): string | undefined {
+    if (!polygons.length || !width) return undefined;
+    const bl = Math.max(...polygons.map(p => p[0]));
+    const tl = Math.max(...polygons.map(p => p[1]));
+    const tr = Math.min(...polygons.map(p => p[2]));
+    const br = Math.min(...polygons.map(p => p[3]));
+    if (bl >= br) return 'polygon(0 0, 0 0, 0 0)';
+    if (tl > tr) {
+      const y = (tl - tr) / ((tl - tr) + (br - bl));
+      const x = tl + (bl - tl) * y;
+      return `polygon(${bl / width * 100}% 100%, ${x / width * 100}% ${y * 100}%, ${br / width * 100}% 100%)`;
+    }
+    return `polygon(${bl / width * 100}% 100%, ${tl / width * 100}% 0%, ${tr / width * 100}% 0%, ${br / width * 100}% 100%)`;
+  }
+  let centreSpectrumPolygons = $derived(centreAudioPolygons(audioSpectrumWidth, audioSpectrumHeight));
+  let centreWaterfallPolygons = $derived(centreAudioPolygons(audioWaterfallWidth, audioWaterfallHeight));
+  let startFreq = $derived(audioFft ? audioWindow?.outline && audioProjection && audioSampleWindow
+    ? (audioSampleWindow.start - audioProjection.zero) / audioProjection.perHz : 0
+    : displayGeometry?.view.startHz ?? 0);
   let endFreq = $derived(audioFft
-    ? audioProjection?.spanHz ?? ((displayGeometry?.view.endHz ?? 0) - (displayGeometry?.view.startHz ?? 0)) / 2
+    ? audioWindow?.outline && audioProjection && audioSampleWindow
+      ? (audioSampleWindow.end - audioProjection.zero) / audioProjection.perHz
+      : audioProjection?.spanHz ?? ((displayGeometry?.view.endHz ?? 0) - (displayGeometry?.view.startHz ?? 0)) / 2
     : displayGeometry?.view.endHz ?? 0);
   // The runtime qualifies observed control mode into geometry; zero is a presentation fallback.
   let frameScopeMode = $derived(displayGeometry?.mode ?? 0);
@@ -1372,6 +1414,7 @@
     sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
     sampleAmplitudeMax,
+    audioTrace: audioFft,
     showRfOverlays: !audioFft,
     showTuneIndicator: !audioFft && tuneVisible,
     centerHz: panoramaViewportHz,
@@ -2082,6 +2125,7 @@
   {#if audioFft}
     <div class="audio-source-label">
       <span>Audio FFT · AF</span>
+      {#if audioEdgesUnknown}<span class="edges-not-reported">{t('core.scope.filterEdgesNotReported')}</span>{/if}
       <button type="button" aria-label="Scope viewer" aria-pressed={scopeDemandOn} onclick={() => setScopeDemand(!scopeDemandOn)}>
         Viewer {scopeDemandOn ? 'ON' : 'OFF'}
       </button>
@@ -2106,7 +2150,7 @@
         <div class="tick" class:hidden={adaptiveLevels} style="top: {tick.position}%">{tick.label}</div>
       {/each}
     </div>
-    <div class="spectrum-area" class:panning={dragging} class:draggable={canPan} bind:this={spectrumArea} use:scopeSubscriptionSurface={{
+    <div class="spectrum-area" class:panning={dragging} class:draggable={canPan} bind:this={spectrumArea} bind:clientWidth={audioSpectrumWidth} bind:clientHeight={audioSpectrumHeight} use:scopeSubscriptionSurface={{
       stream: runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware'),
       receiver: scopeSubscriptionValue.receiver, view: scopeSubscriptionValue.view, facts: spectrumFacts,
       requestSeq: scopeSubscriptionValue.requestSeq,
@@ -2151,6 +2195,7 @@
       {#if !audioFft}<BandPlanOverlay startFreq={viewportStartFreq} endFreq={viewportEndFreq} visible={showBandPlan} {hiddenLayers} region={bandPlanRegion} />{/if}
       {#if scopeTraceVisible && scopeContentState !== 'out-of-range' && displayGeometry?.hasPixels !== false}
       {#key sampleIdentity}
+      <div class="audio-clip-layer" data-testid="centre-audio-trace-clip" style:clip-path={centreAudioClip(centreSpectrumPolygons, audioSpectrumWidth)}>
       <SpectrumCanvas data={null} options={spectrumOptions} spanHz={viewportSpanHz} absoluteLabels={explicitView !== null || isRadioOwnedWindow} {enableAvg} {enablePeakHold} trace={traceStatus === 'recording' ? trace : null} surface={spectrumSurface} onRegisterPush={(fn) => {
         spectrumPush = fn;
         const geometry = displayGeometry;
@@ -2159,6 +2204,14 @@
             .latest(scopeSlotKey(geometry.sourceId, geometry.receiver)) : null;
         if (frame?.pixels) fn(frame.pixels, null, frame.sentAtMs ?? Date.now());
       }} onRegisterSnapshot={(fn) => { spectrumSnapshot = fn; }} {colorScheme} {waterfallOptions} />
+      </div>
+      {#if centreSpectrumPolygons.length}
+        <svg class="audio-outlines" viewBox="0 0 {audioSpectrumWidth} {audioSpectrumHeight}" preserveAspectRatio="none" aria-hidden="true">
+          {#each centreSpectrumPolygons as polygon}
+            <polygon points="{polygon[0]},{audioSpectrumHeight} {polygon[1]},0 {polygon[2]},0 {polygon[3]},{audioSpectrumHeight}" />
+          {/each}
+        </svg>
+      {/if}
       {/key}
       {/if}
       {#if scopeTraceVisible && scopeContentState !== 'out-of-range'}
@@ -2221,9 +2274,9 @@
   ></div>
   <div class="waterfall-area">
     <div class="waterfall-scale"></div>
-    <div class="waterfall-content" class:panning={dragging} class:draggable={canPan} bind:this={waterfallContent} onpointerdown={handleDragStart} onlostpointercapture={handleDragLostCapture} role="presentation">
+    <div class="waterfall-content" class:panning={dragging} class:draggable={canPan} bind:this={waterfallContent} bind:clientWidth={audioWaterfallWidth} bind:clientHeight={audioWaterfallHeight} onpointerdown={handleDragStart} onlostpointercapture={handleDragLostCapture} role="presentation">
       {#key runtime.state?.providerGeneration}
-      <div class="waterfall-history" style:visibility={waterfallHidden ? 'hidden' : 'visible'} aria-hidden={waterfallHidden}>
+      <div class="waterfall-history" data-testid="centre-audio-waterfall-clip" style:clip-path={centreAudioClip(centreWaterfallPolygons, audioWaterfallWidth)} style:visibility={waterfallHidden ? 'hidden' : 'visible'} aria-hidden={waterfallHidden}>
         <WaterfallCanvas
           options={waterfallOptions}
           trace={traceStatus === 'recording' ? trace : null}
@@ -2328,6 +2381,7 @@
     border-inline: 1px dashed rgba(255, 255, 255, 0.25);
   }
   .audio-source-label { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; color: var(--text-muted); font-size: 12px; }
+  .edges-not-reported { font: 11px system-ui, sans-serif; }
   .audio-fft :global(canvas) { cursor: default; }
   .spectrum-panel {
     position: relative;
@@ -2385,6 +2439,9 @@
     line-height: 1;
     white-space: nowrap;
   }
+
+  .audio-clip-layer { position: absolute; inset: 0; }
+  .audio-outlines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; fill: none; stroke: var(--accent, #5eb8ff); stroke-width: 1; }
 
   .spectrum-area {
     flex: 1;

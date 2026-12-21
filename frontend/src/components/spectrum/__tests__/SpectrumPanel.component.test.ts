@@ -1325,15 +1325,99 @@ describe('SpectrumPanel component', () => {
     const afSpan = sign === 1 ? expected.frame.view_end_hz - carrier : carrier - expected.frame.view_start_hz;
     const pixels = spectrumRendererHarness.render.mock.calls.at(-1)![1];
     expect(pixels.buffer).toBe(buffer); expect(push.mock.lastCall?.[0]).toBe(pixels);
-    expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: afSpan, sampleOffset: 0,
-      sampleWindow: { start: (carrier - expected.frame.view_start_hz) / span,
-        end: (carrier - expected.frame.view_start_hz) / span + sign / span * afSpan } });
+    if (expected.input.mode.startsWith('CW')) {
+      // MOR-5985: known edges -> passband window (contract change)
+      expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleOffset: 0,
+        sampleWindow: { start: sign === 1 ? 0 : 1, end: sign === 1 ? 1 : 0 } });
+      expect(spectrumRendererHarness.lastOptions!.spanHz).toBeCloseTo(span);
+    } else {
+      expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: afSpan, sampleOffset: 0,
+        sampleWindow: { start: (carrier - expected.frame.view_start_hz) / span,
+          end: (carrier - expected.frame.view_start_hz) / span + sign / span * afSpan } });
+    }
     const request = JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
     // MOR-5865 (R1): the view is the window the browser derives — the whole
     // audio range of the sideband (Nyquist) for SSB, the CW filter plus an
     // eighth of its width per side for CW — never wider than the audio.
     const requestSpan = expected.input.cwPitchHz === null ? 24000 : expected.input.filterWidthHz * 1.25;
     expect(request.view).toEqual({ follow: 'vfo', spanHz: requestSpan });
+  });
+
+  it.each(['CW-U', 'CW-L'])('fills the centre canvas with the 50 Hz %s passband frame', async (mode) => {
+    // MOR-5985: known edges -> passband window (contract change)
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400);
+    const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
+    try {
+      runtimeHarness.state.currentCaps = { scopeSource: 'audio_fft', audioFftAvailable: true };
+      const observed = { observed: true, freshness: 'fresh', availability: 'available', lastObservedMonotonic: 1 };
+      const paths = ['main.freqHz', 'main.mode', 'main.filterWidth', 'cwPitch'];
+      runtimeHarness.state.currentState = { providerGeneration: 17, active: 'MAIN',
+        main: { freqHz: 14_000_000, mode, filterWidth: 50 }, cwPitch: 700,
+        fieldStatus: Object.fromEntries(paths.map(path => [path, { ...observed, storePath: path }])) };
+      const target = mountPanel();
+      harnessChannels.scope.fire(new Uint8Array(scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
+        viewStartHz: 13_999_969, viewEndHz: 14_000_031, pixels: new Uint8Array([0, 80, 160, 0]) })));
+      flushSync(); await flushWaterfallPaint();
+      const points = target.querySelector('.audio-outlines polygon')!.getAttribute('points')!.split(' ')
+        .map(point => Number(point.split(',')[0]));
+      expect(points[0]).toBeCloseTo(400 * 0.1, -1);
+      expect(points[3]).toBeCloseTo(400 * 0.9, -1);
+      expect(target.textContent).toContain('0.67 kHz');
+      expect(target.textContent).toContain('0.73 kHz');
+      const clip = target.querySelector<HTMLElement>('[data-testid="centre-audio-trace-clip"]')!.style.clipPath;
+      expect(clip).toContain('polygon(');
+      const percentages = [...clip.matchAll(/([\d.]+)%/g)].map(match => Number(match[1]));
+      expect(percentages[0]).toBeCloseTo(points[0] / 4, 3);
+      expect(percentages[6]).toBeCloseTo(points[3] / 4, 3);
+      expect(percentages[2]).toBeGreaterThanOrEqual(percentages[0]);
+      expect(percentages[4]).toBeLessThanOrEqual(percentages[6]);
+    } finally { width.mockRestore(); height.mockRestore(); }
+  });
+
+  it.each(['audio-cwu-tone', 'audio-cwl-tone', 'audio-usb-tone', 'audio-lsb-tone'] as const)(
+    'clips centre audio canvases only for reported edges: %s', async (name) => {
+      const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400);
+      const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
+      try {
+        const { buffer, expected } = loadAudioScopeGolden(name);
+        runtimeHarness.state.currentCaps = { scopeSource: 'audio_fft', audioFftAvailable: true };
+        const observed = { observed: true, freshness: 'fresh', availability: 'available', lastObservedMonotonic: 1 };
+        const paths = ['main.freqHz', 'main.mode', 'main.filterWidth', 'cwPitch'];
+        runtimeHarness.state.currentState = { providerGeneration: 17, active: 'MAIN',
+          main: { freqHz: expected.audioPassband.tunedHz, mode: expected.input.mode, filterWidth: expected.input.filterWidthHz },
+          cwPitch: expected.input.cwPitchHz,
+          fieldStatus: Object.fromEntries(paths.map(path => [path, { ...observed, storePath: path }])) };
+        const target = mountPanel();
+        harnessChannels.scope.fire(new Uint8Array(buffer)); flushSync(); await flushWaterfallPaint();
+        const trace = target.querySelector<HTMLElement>('[data-testid="centre-audio-trace-clip"]')!;
+        const waterfall = target.querySelector<HTMLElement>('[data-testid="centre-audio-waterfall-clip"]')!;
+        const known = name.includes('cw');
+        expect(trace.style.clipPath.startsWith('polygon(')).toBe(known);
+        expect(waterfall.style.clipPath.startsWith('polygon(')).toBe(known);
+        expect(target.querySelectorAll('.audio-outlines polygon').length).toBe(known ? 1 : 0);
+        expect(target.textContent?.includes('Radio does not report filter edges')).toBe(!known);
+      } finally { width.mockRestore(); height.mockRestore(); }
+    },
+  );
+
+  it('keeps both shifted PBT outlines while clipping both centre canvases to their overlap', async () => {
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400);
+    const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
+    try {
+      const { buffer, expected } = loadAudioScopeGolden('audio-cwu-tone');
+      runtimeHarness.state.currentCaps = { ...IC7300_STEPPED_CAPABILITIES, scopeSource: 'audio_fft', scopeDefaultSourceId: 'audio_fft', audioFftAvailable: true };
+      const observed = { observed: true, freshness: 'fresh', availability: 'available', lastObservedMonotonic: 1 };
+      const paths = ['main.freqHz', 'main.mode', 'main.filterWidth', 'main.pbtInner', 'main.pbtOuter', 'cwPitch'];
+      runtimeHarness.state.currentState = { providerGeneration: 17, active: 'MAIN',
+        main: { freqHz: expected.audioPassband.tunedHz, mode: 'CW', filterWidth: expected.input.filterWidthHz, pbtInner: 200, pbtOuter: 56 },
+        cwPitch: expected.input.cwPitchHz,
+        fieldStatus: Object.fromEntries(paths.map(path => [path, { ...observed, storePath: path }])) };
+      const target = mountPanel();
+      harnessChannels.scope.fire(new Uint8Array(buffer)); flushSync(); await flushWaterfallPaint();
+      expect(target.querySelectorAll('.audio-outlines polygon')).toHaveLength(2);
+      expect(target.querySelector<HTMLElement>('[data-testid="centre-audio-trace-clip"]')!.style.clipPath).toContain('polygon(');
+      expect(target.querySelector<HTMLElement>('[data-testid="centre-audio-waterfall-clip"]')!.style.clipPath).toContain('polygon(');
+    } finally { width.mockRestore(); height.mockRestore(); }
   });
 
   it.each([1, 3])('keeps IQ View following QSY independently of native radio scope mode %s', async (mode) => {

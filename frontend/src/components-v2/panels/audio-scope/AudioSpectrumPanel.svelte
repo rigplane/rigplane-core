@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { audioScopeDisplayWindow, audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers } from '$lib/runtime/adapters/scope-adapter';
+  import { audioScopeDisplayWindow, audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { deriveAudioSpectrumProps } from '$lib/runtime/adapters/panel-adapters';
   import type { CanvasSurfaceFacts } from '$lib/canvas/canvas-surface.svelte';
+  import { t } from '$lib/i18n';
   import AudioSpectrumCanvas from './AudioSpectrumCanvas.svelte';
 
   // ── Radio state extraction (via runtime adapter) ──
@@ -28,6 +29,7 @@
   // MOR-5865: the passband the receiver passes, as audio frequencies — the
   // outline of the spectrum the frame carries (CW pitch ± BW/2, SSB 0..BW).
   let fftPassband = $derived(audioScopePassband(runtime.state, runtime.caps));
+  let edgesUnknown = $derived(audioScopeWindow(runtime.state, runtime.caps)?.outline === null);
   // MOR-5865: the CW pitch, or RTTY mark/space, marked on the axis.
   let fftTones = $derived(audioScopeToneMarkers(runtime.state, runtime.caps));
   // MOR-5865 (R7): the audio the canvas shows — 0..4 kHz by default on one
@@ -81,6 +83,7 @@
   view: audioView, revision: audioScopeFactsRevision(runtime.state, runtime.caps),
 }}>
   <AudioSpectrumCanvas
+    edgesLabel={edgesUnknown ? t('core.scope.filterEdgesNotReported') : null}
     projection={fftProjection}
     data={null}
     onRegisterPush={(fn) => { fftPush = fn; }}
@@ -106,6 +109,7 @@
 
 <style>
   .audio-spectrum-panel {
+    position: relative;
     width: 100%;
     aspect-ratio: 2 / 1;
     height: auto;
@@ -116,4 +120,5 @@
     border-radius: var(--radius, 8px);
     overflow: hidden;
   }
+
 </style>
