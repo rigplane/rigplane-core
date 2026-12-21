@@ -128,6 +128,20 @@ describe('renderAudioSpectrum', () => {
     expect(fills).toContain('rgba(255, 80, 40, 0.5)');
   });
 
+  it('keeps the contour at its filter frequency when PBT is shifted', () => {
+    const ctx = mockCtx();
+    const curve = vi.fn();
+    Object.defineProperty(ctx, 'quadraticCurveTo', { value: curve });
+    renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels: null,
+      projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+      passband: { lowHz: 500, highHz: 2900 }, pbtRange: IC7610_PBT_RANGE,
+      pbtStepHz: 50, pbtInner: 200, pbtOuter: 56, contour: 128, contourFreq: 0 });
+    // The unshifted filter top starts at 500 Hz plus the 44.1 px slope.
+    const frequencyHz = 500 + (160 - 18 - 16) * 0.35 * 10;
+    expect(curve).toHaveBeenCalledTimes(1);
+    expect(curve.mock.calls[0][0]).toBeCloseTo(400 * frequencyHz / 4000, 9);
+  });
+
   it('does not crop an unknown-edge scaled wire frame even when a filter width is reported', () => {
     const wire = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
       viewStartHz: 7_100_000, viewEndHz: 7_124_000, pixels: new Uint8Array(800).fill(80) });
@@ -411,6 +425,15 @@ describe('renderAudioSpectrum', () => {
         notchFreq: 3200, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN,
       });
       expect(x).toBeCloseTo(TR, 9);
+    });
+
+    it('places a domain notch inside one shifted PBT outline at its frequency', () => {
+      const x = notchApexX({ ...baseState, pixels: null, manualNotch: true,
+        notchFreq: 1000, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN,
+        projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+        passband: { lowHz: 500, highHz: 2900 }, pbtRange: IC7610_PBT_RANGE,
+        pbtStepHz: 50, pbtInner: 200, pbtOuter: 56 });
+      expect(x).toBeCloseTo(400 * 1000 / 4000, 9);
     });
   });
 

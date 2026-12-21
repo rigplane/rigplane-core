@@ -687,7 +687,11 @@ export function renderAudioSpectrum(
   // Skipped entirely when non-finite (positioned relative to the
   // trapezoid's tl/tr, both NaN-tainted) — see `showFilterOverlay` above.
   if (drawOutline && contour > 0) {
-    const contourX = tl + (contourFreq / 255) * (tr - tl);
+    const contourEdges = scaledPbt && axis && state.passband
+      ? audioTrapezoidGeometry(axis.xOf, state.passband, slopeCap)[0] : null;
+    const contourLeft = contourEdges ? contourEdges[1] : tl;
+    const contourRight = contourEdges ? contourEdges[2] : tr;
+    const contourX = contourLeft + (contourFreq / 255) * (contourRight - contourLeft);
     const depth = (contour / 255) * trapH * 0.4;
     const cWidth = (tr - tl) * 0.25;
 
@@ -711,8 +715,10 @@ export function renderAudioSpectrum(
     const notchFrac = notchFreqDomain
       ? Math.max(0, Math.min(1, filterHz > 0 ? notchFreq / filterHz : 0))
       : notchFreq / 255;
+    const notchLeft = scaledPbt ? Math.min(...scaledPolygons.map((p) => p[1])) : tl;
+    const notchRight = scaledPbt ? Math.max(...scaledPolygons.map((p) => p[2])) : tr;
     const notchX = notchFreqDomain && axis
-      ? Math.max(tl, Math.min(tr, axis.xOf(notchFreq)))
+      ? Math.max(notchLeft, Math.min(notchRight, axis.xOf(notchFreq)))
       : tl + notchFrac * (tr - tl);
     const depth = trapH * 0.55;
     const nHalfW = (tr - tl) * 0.06;
