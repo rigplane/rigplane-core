@@ -4080,15 +4080,18 @@ class WebServer:
         session = self._radio_scope_session
         if self._scope_hidden_published is not True or session is None:
             return
-        now = asyncio.get_running_loop().time()
-        fact = session.health(
-            civ_flowing=self._civ_link_flowing(now),
-            silence_seconds=self._scope_health_interval,
-            link_ready=self._radio_ready(),
-            defer_silent_guard=True,
-        )
-        if fact.hidden is False:
-            self._publish_scope_hidden(False, now=now)
+        try:
+            now = asyncio.get_running_loop().time()
+            fact = session.health(
+                civ_flowing=self._civ_link_flowing(now),
+                silence_seconds=self._scope_health_interval,
+                link_ready=self._radio_ready(),
+                defer_silent_guard=True,
+            )
+            if fact.hidden is False:
+                self._publish_scope_hidden(False, now=now)
+        except Exception:
+            logger.warning("scope clear check failed", exc_info=True)
 
     async def _scope_health_monitor(self) -> None:
         """Publish typed session visibility facts."""

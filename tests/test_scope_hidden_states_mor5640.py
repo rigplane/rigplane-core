@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import runpy
 from dataclasses import replace
@@ -46,7 +47,7 @@ from rigplane.runtime.scope_session import (
     ScopeState,
 )
 from rigplane.scope import ScopeFrame
-from rigplane.scope.models import ScopeDemand, Subscription, View
+from rigplane.scope.models import ScopeDemand, ScopeTarget, Subscription, View
 from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.scope import ScopeHandler
 from rigplane.web.protocol import (
@@ -965,6 +966,37 @@ async def test_first_frame_clears_paused_scope_before_next_poll(
         radio.get_scope_session_state.assert_not_awaited()
 
     await _run_monitor(srv, scenario())
+
+
+async def test_failing_scope_clear_check_still_delivers_the_frame(
+    virtual_clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+    session = radio.scope_session()
+    subscription = await srv.scope_hub.subscribe(ScopeTarget("radio", 0))
+    try:
+        srv._publish_scope_hidden(  # noqa: SLF001
+            True, now=virtual_clock(), cause="scope_paused"
+        )
+        health = Mock(side_effect=RuntimeError("scope health unavailable"))
+        monkeypatch.setattr(session, "health", health)
+        with caplog.at_level("WARNING", logger="rigplane.web.server"):
+            frame = _live_scope_frame()
+            session.on_frame(frame)
+            _scope_frame_sink(radio)(frame)
+
+        delivered = await asyncio.wait_for(subscription.receive(), timeout=2)
+        assert delivered.frame.pixels == frame.pixels
+        health.assert_called_once()
+        assert ("rigplane.web.server", logging.WARNING, "scope clear check failed") in (
+            caplog.record_tuples
+        )
+        assert _scope_hidden_verdict(srv) is True
+        assert _scope_hidden_cause(srv) == "scope_paused"
+    finally:
+        await subscription.close()
 
 
 async def test_visible_scope_frames_skip_the_clear_health_check(
