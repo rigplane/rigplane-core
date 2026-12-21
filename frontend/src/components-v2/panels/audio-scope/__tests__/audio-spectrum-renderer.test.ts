@@ -126,6 +126,23 @@ describe('renderAudioSpectrum', () => {
     expect(calls.some(call => call.text === label)).toBe(false);
   });
 
+  it.each([
+    ['無線機はフィルターの境界を報告しません', 200],
+    ['無線機はフィルターの境界を報告しません', 120],
+    ['AReallyLongUnbrokenWordThatNeedsMoreThanTwoLinesAtThisWidth', 120],
+  ])('wraps unbroken label %s within width %i', (label, width) => {
+    const ctx = mockCtx();
+    const calls: Array<{ text: string; y: number; font: string }> = [];
+    let font = '';
+    Object.defineProperty(ctx, 'font', { set: (value: string) => { font = value; } });
+    Object.defineProperty(ctx, 'measureText', { value: (text: string) => ({ width: Array.from(text).length * (font.startsWith('9px') ? 9 : 11) }) });
+    Object.defineProperty(ctx, 'fillText', { value: (text: string, _x: number, y: number) => calls.push({ text, y, font }) });
+    renderAudioSpectrum(ctx, width, 100, { ...baseState, edgesLabel: label });
+    const lines = calls.filter(call => call.font.startsWith('9px') && call.y >= 25 && call.y < 97);
+    expect(lines.map(call => call.text).join('')).toBe(label);
+    expect(lines.every(call => Array.from(call.text).length * 9 <= width - 12)).toBe(true);
+  });
+
   it('draws both scaled PBT outlines and clips the trace to their intersection while retaining notch and contour', () => {
     const wire = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
       viewStartHz: 7_100_000, viewEndHz: 7_104_000, pixels: new Uint8Array(100).fill(40) });

@@ -463,15 +463,38 @@ export function renderAudioSpectrum(
       ctx.font = '9px system-ui, sans-serif';
     }
     if (overlaps && ctx.measureText(state.edgesLabel).width > width - 12) {
-      const spaces = Array.from(state.edgesLabel.matchAll(/ /g), match => match.index!);
-      const split = spaces.reduce<number | null>((best, index) =>
-        best === null || Math.abs(index - state.edgesLabel!.length / 2) < Math.abs(best - state.edgesLabel!.length / 2)
-          ? index : best, null);
-      if (split !== null) {
-        ctx.fillText(state.edgesLabel.slice(0, split), width / 2, TOP_LABEL_H + 7);
-        ctx.fillText(state.edgesLabel.slice(split + 1), width / 2, TOP_LABEL_H + 19);
-      } else {
-        ctx.fillText(state.edgesLabel, width / 2, TOP_LABEL_H + 7);
+      const maxWidth = width - 12;
+      let remaining = state.edgesLabel;
+      let line = 0;
+      while (remaining) {
+        if (ctx.measureText(remaining).width <= maxWidth) {
+          ctx.fillText(remaining, width / 2, TOP_LABEL_H + 7 + line * 12);
+          break;
+        }
+        // Prefer the most balanced word split when both halves fit.
+        let split = -1;
+        let bestWidth = Infinity;
+        for (const match of remaining.matchAll(/ /g)) {
+          const index = match.index!;
+          if (index === 0 || index === remaining.length - 1) continue;
+          const wider = Math.max(ctx.measureText(remaining.slice(0, index)).width,
+            ctx.measureText(remaining.slice(index + 1)).width);
+          if (wider <= maxWidth && wider < bestWidth) { split = index; bestWidth = wider; }
+        }
+        if (split >= 0) {
+          ctx.fillText(remaining.slice(0, split), width / 2, TOP_LABEL_H + 7 + line++ * 12);
+          remaining = remaining.slice(split + 1);
+          continue;
+        }
+        // No two word-boundary lines fit: break at a measured character boundary.
+        let end = 0;
+        for (const char of remaining) {
+          const next = end + char.length;
+          if (ctx.measureText(remaining.slice(0, next)).width <= maxWidth) end = next;
+        }
+        if (end === 0) break; // A single glyph cannot fit in the available width.
+        ctx.fillText(remaining.slice(0, end), width / 2, TOP_LABEL_H + 7 + line++ * 12);
+        remaining = remaining.slice(end);
       }
     } else {
       ctx.fillText(state.edgesLabel, overlaps ? width / 2 : width - 6, TOP_LABEL_H - 5 + (overlaps ? 12 : 0));
