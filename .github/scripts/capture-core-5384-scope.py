@@ -276,6 +276,7 @@ def _load_project(source: Path) -> SimpleNamespace:
     if spec is None or spec.loader is None:
         _fail(f"cannot load {protocol_path}")
     protocol = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = protocol
     spec.loader.exec_module(protocol)
     modules = {
         "rigplane": rigplane,
