@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import sys
@@ -482,6 +483,29 @@ class PanoramaSimulator(MockIcomRadio):
         return super().pump_scope_stream()
 
 
+async def _keep_link_fresh_until_started(
+    radio: IcomRadio, started: asyncio.Event
+) -> None:
+    """Ask the simulator one read a second until the web server has started.
+
+    The server's startup gate (``wait_for_radio_startup_ready``) wants CI-V
+    data newer than the radio's idle window, and the poller whose traffic
+    would provide it starts only after that gate. A silent simulator turns
+    any boot slower than the idle window (a starved CI runner) into "radio is
+    not fully ready after 5.0s" and the server exits. A real radio is not
+    silent in that stretch, so the simulator link must not be either. A boot
+    that finishes within the first second asks nothing, so a seeded jitter
+    stream sees the same draws as before.
+    """
+    while True:
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+            await radio.get_freq()
+        else:
+            return
+
+
 async def run() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
@@ -642,7 +666,14 @@ async def run() -> None:
                 discovery=False,
             ),
         )
-        await server.serve_forever()
+        started = asyncio.Event()
+        fresh = asyncio.create_task(_keep_link_fresh_until_started(radio, started))
+        try:
+            await server.serve_forever(on_started=started.set)
+        finally:
+            fresh.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await fresh
     finally:
         try:
             await radio.disconnect()
