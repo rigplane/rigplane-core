@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   renderAudioSpectrum as rawRenderAudioSpectrum,
   AudioSpectrumRendererState,
+  sampleAudioAxis,
   type SpectrumState,
 } from '../audio-spectrum-renderer';
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
@@ -20,6 +21,22 @@ import {
  *  the gate that a usable range is published; the Hz conversion itself is
  *  the measured lattice (MOR-2497), pinned in `filter-controls.test.ts`. */
 const IC7610_PBT_RANGE: PbtRange = { rawCenter: 128, displayMin: -1200, displayMax: 1200 };
+
+describe('sampleAudioAxis', () => {
+  it('interpolates monotonically when enlarging and respects reversed axes', () => {
+    const pixels = Uint8Array.from([0, 40, 80, 120]);
+    const values = Array.from({ length: 16 }, (_, x) => sampleAudioAxis(pixels, x / 16, (x + 1) / 16));
+    expect(values.every((value, i) => i === 0 || value >= values[i - 1])).toBe(true);
+    expect(values[5]).toBeGreaterThan(values[4]);
+    expect(sampleAudioAxis(pixels, 6 / 16, 5 / 16)).toBe(values[5]);
+  });
+
+  it('retains a narrow peak when shrinking a dense frame', () => {
+    const pixels = new Uint8Array(800);
+    pixels[401] = 160;
+    expect(sampleAudioAxis(pixels, 0.5, 0.51)).toBe(160);
+  });
+});
 
 // ── renderAudioSpectrum ──────────────────────────────────────────────────────
 

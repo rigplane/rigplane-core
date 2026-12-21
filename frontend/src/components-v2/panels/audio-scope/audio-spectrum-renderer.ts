@@ -215,6 +215,25 @@ export function audioAxisTraceSample(
   return { index, outOfFrame: false, first, last };
 }
 
+/** Sample a screen column from uniform frame columns, interpolating on
+ * enlargement and preserving peaks when multiple columns fit in a pixel. */
+export function sampleAudioAxis(pixels: Uint8Array, from: number, to: number): number {
+  if (!pixels.length || Math.max(from, to) <= 0 || Math.min(from, to) >= 1) return 0;
+  const lo = Math.max(0, Math.min(from, to));
+  const hi = Math.min(1, Math.max(from, to));
+  if ((hi - lo) * pixels.length > 1) {
+    let peak = 0;
+    for (let i = Math.floor(lo * pixels.length); i < Math.min(pixels.length, Math.ceil(hi * pixels.length)); i++) {
+      peak = Math.max(peak, pixels[i]);
+    }
+    return peak;
+  }
+  const position = Math.max(0, Math.min(pixels.length - 1, (from + to) * 0.5 * pixels.length - 0.5));
+  const first = Math.floor(position);
+  const fraction = position - first;
+  return pixels[first] * (1 - fraction) + pixels[Math.min(first + 1, pixels.length - 1)] * fraction;
+}
+
 // ── Audio axis ticks ────────────────────────────────────────────────────────
 
 /** Widest estimate of a 9 px system-ui tick label: 6 px per glyph. */
@@ -556,12 +575,10 @@ export function renderAudioSpectrum(
           state.projection, showFilterOverlay);
       // MOR-5865 (R7): a canvas column that covers several frame columns
       // shows the tallest of them, as the hub's own resampling does.
-      let raw = sample.outOfFrame ? 0 : Math.min(pixels[sample.index], MAX_AMPLITUDE);
-      if (!sample.outOfFrame && frameAt !== undefined) {
-        raw = 0;
-        for (let column = sample.first; column <= sample.last; column += 1) raw = Math.max(raw, pixels[column]);
-        raw = Math.min(raw, MAX_AMPLITUDE);
-      }
+      const raw = axis
+        ? Math.min(MAX_AMPLITUDE, sampleAudioAxis(pixels, frameAt ? frameAt(x) : x / width,
+          frameAt ? frameAt(x + 1) : (x + 1) / width))
+        : sample.outOfFrame ? 0 : Math.min(pixels[sample.index], MAX_AMPLITUDE);
       const rawAmp = raw / MAX_AMPLITUDE;
 
       // The one temporal smoothing (see TRACE_TEMPORAL_SMOOTHING).
