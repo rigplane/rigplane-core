@@ -11,6 +11,7 @@
  * See issue #999, parent #959 (M-4).
  */
 
+import { noteActionNotSent } from '$lib/stores/command-not-sent';
 import {
   getActiveReceiver,
   getRadioState,
@@ -1966,7 +1967,10 @@ export function dispatchKeyboardRadioAction({ action, params }: KeyboardRadioAct
   }
 
   const context = currentKeyboardContext();
-  if (!context) return true;
+  if (!context) {
+    noteActionNotSent();
+    return true;
+  }
   const receiver = context.receiver;
   const rx = receiver === 0 ? context.state.main : context.state.sub;
   const has = (name: string) => context.caps.capabilities.includes(name);

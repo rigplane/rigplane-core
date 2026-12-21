@@ -10,6 +10,7 @@ import { isValidServerState, matchesCurrentCapabilityTopology, resetRadioState, 
 import { isStateAdvance, type StateAdvanceBaseline } from '../stores/live-metadata';
 import { capabilitiesMatchGeneration, clearCapabilities, setCapabilities } from '../stores/capabilities.svelte';
 import { holdScope, isScopeHeld, releaseHeldScope } from '../stores/scope-hold.svelte';
+import { setCommandNotSentSink } from '../stores/command-not-sent';
 import { fetchCapabilities } from './http-client';
 import { authenticatedWsUrl, withoutWsAuthToken, withWsSearchParam } from './ws-url';
 import { controllerClient, ControllerClientError, CONTROLLER_TOAST_CODES, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from './controller-client';
@@ -507,11 +508,14 @@ export class WsChannel {
       if (this.ws !== ws) return;
       this._clearHeartbeat();
       this._stopKeepalive();
+      const lostCommand = this.trackedNonPttCommands.size > 0 || this.sendQueue.length > 0;
       this.trackedNonPttCommands.clear();
       this.trackedLifecycleCommands.clear();
       this.ws = null;
       if (this.control && opened && !this.intentionalClose
         && controllerClient.session && controllerClient.valid(epoch)) {
+        // MOR-5983: the loss callback below finds nothing left to count.
+        if (lostCommand) this._warnCommandNotSent();
         controllerClient.lose();
         return;
       }
@@ -644,6 +648,8 @@ export class WsChannel {
    */
   private _recoveryStopped(stop: RecoveryStop): void {
     this.setState('disconnected');
+    // MOR-5983: no state will follow, so nothing is held for it.
+    if (this.control) releaseHeldScope();
     if (this.control) {
       // The station denied the page (its 401), or never became ready to answer.
       const code = stop === 'unauthorized' ? 'controller_invalid' : 'controller_not_ready';
@@ -956,11 +962,17 @@ export class WsChannel {
    * because this control channel is down (a reconnect after a lease loss).
    */
   private _warnCommandNotSent(): void {
-    if (!this.control) return;
+    // Only for a channel that was up and dropped, never for the first open.
+    if (!this.control || !this._everOpened) return;
     const now = Date.now();
     if (now - lastNotSentNoticeAt < REFUSAL_NOTICE_DEBOUNCE_MS) return;
     lastNotSentNoticeAt = now;
     this.emitLocalNotification('warning', 'Command not sent — reconnecting', 'commandNotSentReconnecting');
+  }
+
+  /** A recognised action was refused while the control channel is down. */
+  warnActionNotSentWhileDown(): void {
+    if (this.ws?.state !== 'open') this._warnCommandNotSent();
   }
 
   private _rejectNonPtt(
@@ -1058,6 +1070,7 @@ export class WsChannel {
 // ─── Control channel singleton (backward-compat API) ───────────────────────
 
 const _ctrl = new WsChannel();
+setCommandNotSentSink(() => _ctrl.warnActionNotSentWhileDown());
 _ctrl.onStateChange((s) => {
   setWsConnected(s === 'connected');
   setReconnecting(s === 'connecting' || s === 'reconnecting');
