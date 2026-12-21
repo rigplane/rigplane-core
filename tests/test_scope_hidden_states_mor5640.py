@@ -29,6 +29,7 @@ import runpy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import aiohttp
 import pytest
@@ -917,6 +918,80 @@ async def test_recovery_clears_the_published_cause(
     health = srv.build_public_state()["radioHealth"]
     assert health["scopeHidden"] is False
     assert health["scopeHiddenCause"] is None
+
+
+@pytest.mark.timeout(30)
+async def test_first_frame_clears_paused_scope_before_next_poll(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+    session = radio.scope_session()
+    interval = srv._scope_health_interval  # noqa: SLF001
+    sink = _scope_frame_sink(radio)
+    frame = _live_scope_frame()
+
+    async def scenario() -> None:
+        session.on_frame(frame)
+        sink(frame)
+        await virtual_clock.elapse(interval)
+        assert _scope_hidden_verdict(srv) is False
+
+        radio.get_scope_session_state.return_value = (False, True)
+        await virtual_clock.elapse(interval / 2)
+        _fresh_civ(radio, virtual_clock)
+        await virtual_clock.elapse(interval / 2)
+        before = srv.build_public_state()["radioHealth"]
+        assert before["scopeHidden"] is True
+        assert before["scopeHiddenCause"] == "scope_paused"
+        assert before["scopeFlagReadback"] == {"scopeOn": False, "outputOn": True}
+
+        radio.get_scope_session_state.reset_mock()
+        radio.scope_writes.clear()
+        await virtual_clock.elapse(0.1)
+        session.on_frame(frame)
+        sink(frame)
+        await virtual_clock.elapse(0)
+
+        after = srv.build_public_state()["radioHealth"]
+        assert after["scopeHidden"] is False
+        assert after["scopeHiddenCause"] is None
+        assert "scopeFlagReadback" not in after
+        assert radio.scope_writes == []
+        radio.get_scope_session_state.assert_not_awaited()
+
+    await _run_monitor(srv, scenario())
+
+
+@pytest.mark.timeout(30)
+async def test_streaming_scope_frames_do_not_wake_health_monitor(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+    session = radio.scope_session()
+    health = Mock(wraps=session.health)
+    monkeypatch.setattr(session, "health", health)
+    interval = srv._scope_health_interval  # noqa: SLF001
+    sink = _scope_frame_sink(radio)
+    frame = _live_scope_frame()
+
+    async def scenario() -> None:
+        session.on_frame(frame)
+        sink(frame)
+        await virtual_clock.elapse(interval)
+        assert _scope_hidden_verdict(srv) is False
+        assert health.call_count > 0
+        health.reset_mock()
+
+        for _ in range(3):
+            await virtual_clock.elapse(0.1)
+            session.on_frame(frame)
+            sink(frame)
+            await virtual_clock.elapse(0)
+        health.assert_not_called()
+        await virtual_clock.elapse(interval)
+        assert health.called
+
+    await _run_monitor(srv, scenario())
 
 
 # ---------------------------------------------------------------------------

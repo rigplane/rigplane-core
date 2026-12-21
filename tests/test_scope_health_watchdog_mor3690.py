@@ -266,6 +266,7 @@ async def test_continuing_menu_evidence_stays_fresh_past_the_grace_window(
             # Model a monitor delayed beyond the grace period, then let the
             # continuing CI-V producer supply evidence for its next window.
             virtual_clock.advance(srv._radio_scope_session.hidden_grace_seconds + 1.0)
+            _fresh_civ(radio, virtual_clock)
         # MOR-5263: the reconnect below reads the guard's freshness clock
         # (ScopeSession.menu_guard_active), not the published verdict — a
         # verdict can still read True while the last refresh handling lags
@@ -278,17 +279,7 @@ async def test_continuing_menu_evidence_stays_fresh_past_the_grace_window(
             description="menu guard evidence refresh",
         )
 
-    async def live_civ_producer() -> None:
-        while True:
-            _fresh_civ(radio, virtual_clock)
-            await asyncio.sleep(0)
-
-    producer = asyncio.create_task(live_civ_producer())
-    try:
-        await _run_monitor(srv, scenario())
-    finally:
-        producer.cancel()
-        await asyncio.gather(producer, return_exceptions=True)
+    await _run_monitor(srv, scenario())
     assert _scope_hidden_verdict(srv) is True
 
     await srv._refetch_and_reenable()  # noqa: SLF001

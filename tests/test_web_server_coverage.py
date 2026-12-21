@@ -3943,10 +3943,9 @@ async def _virtual_scope_server(
 ) -> tuple[WebServer, Any, list[EnableScope]]:
     """A scope WebServer whose monitor/reconnect paths run on a VirtualClock.
 
-    MOR-3690 (reopened): ``clock.scope_to`` points the server module's own
-    ``time`` / ``asyncio`` names at the clock, so one monitor window is one
-    clock jump, never a real wait. ``on_enable`` fires inside the queue hook
-    when an EnableScope lands — the beta.13 race seam (a frame stamped
+    The server reads the virtual monotonic clock, and the monitor waits on
+    timers attached to the virtual loop. ``on_enable`` fires inside the queue
+    hook when an EnableScope lands — the beta.13 race seam (a frame stamped
     newer than the window's ``now`` while the write is in flight).
     ``radio`` lets a test supply a producer with a specific liveness
     surface (e.g. one that honors only the public Radio contract stamp).
@@ -3976,6 +3975,7 @@ async def _virtual_scope_server(
 
     radio.enable_scope.side_effect = record_enable
     clock.scope_to(monkeypatch, server_module)
+    monkeypatch.setattr(server_module, "asyncio", asyncio)
     return srv, radio, queued
 
 
@@ -3986,26 +3986,14 @@ async def _elapse_scope_windows(
     interval: float = 10.0,
     between: Callable[[], None] | None = None,
 ) -> None:
-    """Let the scope-health monitor run ``windows`` windows on the clock.
-
-    The monitor's scoped ``asyncio.sleep`` jumps the clock by one interval
-    and yields once, so each bare loop turn here is one window; ``between``
-    runs before each turn (feed frames, refresh the CI-V stamp).
-    """
-    target = clock() + windows * interval
-    for _ in range(windows * 20 + 100):
-        if clock() >= target:
-            break
+    """Advance and settle each monitor window on the virtual loop."""
+    for _ in range(windows):
         if between is not None:
+            await clock.elapse(interval / 2)
             between()
-        await asyncio.sleep(0)
-    else:
-        raise AssertionError("scope-health monitor stopped advancing the clock")
-    # The scoped sleep advances the clock BEFORE the window body runs, so
-    # the last window's body is still parked in its yield: settle it (and
-    # one more turn) now that the target is reached.
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
+            await clock.elapse(interval / 2)
+        else:
+            await clock.elapse(interval)
 
 
 @pytest.mark.timeout(30)
