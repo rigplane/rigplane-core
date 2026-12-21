@@ -20,9 +20,9 @@ test('MOR-5917 saves the listening preference and reports Core refusal on LIVE',
     await noise.check();
     expect(audioRequests).toEqual([]);
 
-    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 10_000 });
     await expect(noise).toBeChecked();
-    await page.getByTestId('rx-audio-monitor-live').click();
+    await page.getByTestId('rx-audio-monitor-live').click({ timeout: 10_000 });
     await expect.poll(() => audioRequests).toContainEqual(expect.objectContaining({
       type: 'audio_start', direction: 'rx', rx_noise_suppression: true,
     }));

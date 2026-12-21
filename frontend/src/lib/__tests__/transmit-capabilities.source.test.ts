@@ -254,7 +254,7 @@ const NON_OPERATION_HOSTS: Record<string, { count: number; reason: string }> = {
   "../../components-v2/panels/FilterPanel.svelte": notTx("Receive DSP, filter, gain, audio or display settings; no TX operation.", 15),
   "../../components-v2/panels/MemoryPanel.svelte": notTx("Memory browser and ordinary frequency/mode recall.", 12),
   "../../components-v2/panels/RfFrontEnd.svelte": notTx("Receive DSP, filter, gain, audio or display settings; no TX operation.", 5),
-  "../../components-v2/panels/RxAudioPanel.svelte": notTx("Receive DSP, filter, gain, audio or display settings; no TX operation.", 2),
+  "../../components-v2/panels/RxAudioPanel.svelte": notTx("Receive monitor, AF volume and listening noise reduction settings.", 3),
   "../../components-v2/panels/ScanPanel.svelte": notTx("Receive DSP, filter, gain, audio or display settings; no TX operation.", 4),
   "../../components-v2/panels/lcd/AmberCockpit.svelte": notTx("Selects the receive meter source.", 1),
   "../../components-v2/panels/lcd/AmberMemoryStrip.svelte": notTx("Memory browser and ordinary frequency/mode recall.", 1),
