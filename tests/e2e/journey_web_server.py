@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import math
 import struct
 import sys
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from rigplane.audio.bus import AudioBus
+from rigplane.core.types import AudioCodec
 from rigplane.audio.lan_stream import SYNTHETIC_RX_IDENT, AudioPacket
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -84,9 +86,17 @@ class JourneyAudioRadio(JourneyRadio):
     has_usb_audio = True
     _audio_bus: AudioBus | None = None
 
-    def __init__(self, *, model: str, tone_level_file: Path | None = None) -> None:
+    def __init__(self, *, model: str, tone_level_file: Path | None = None, pcm_file: Path | None = None) -> None:
         super().__init__(model=model)
         self._tone_level_file = tone_level_file
+        self._pcm = pcm_file.read_bytes() if pcm_file is not None else None
+        if self._pcm is not None and (not self._pcm or len(self._pcm) % 2):
+            raise ValueError('PCM must contain complete s16le samples')
+        if self._pcm is not None:
+            # The web PCM tap (AudioFftSource) only exists for a radio that
+            # names a PCM codec and rate; the PCM seam names both.
+            self.audio_codec = AudioCodec.PCM_1CH_16BIT
+            self.audio_sample_rate = _TONE_RATE_HZ
         self._tone_task: asyncio.Task[None] | None = None
 
     @property
@@ -98,7 +108,9 @@ class JourneyAudioRadio(JourneyRadio):
     async def start_audio_rx_opus(
         self, callback: Any, *, jitter_depth: int = 5
     ) -> None:
-        if self._tone_level_file is not None and self._tone_task is None:
+        if self._pcm is not None and self._tone_task is None:
+            self._tone_task = asyncio.get_running_loop().create_task(self._emit_pcm(callback))
+        elif self._tone_level_file is not None and self._tone_task is None:
             self._tone_task = asyncio.get_running_loop().create_task(
                 self._emit_tone(callback, self._tone_level_file)
             )
@@ -109,6 +121,23 @@ class JourneyAudioRadio(JourneyRadio):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+
+    async def _emit_pcm(self, callback: Any) -> None:
+        assert self._pcm is not None
+        loop = asyncio.get_running_loop()
+        due = loop.time()
+        pos = seq = 0
+        size = _TONE_FRAME_SAMPLES * 2
+        while True:
+            data = bytearray()
+            while len(data) < size:
+                part = self._pcm[pos : pos + size - len(data)]
+                data.extend(part)
+                pos = (pos + len(part)) % len(self._pcm)
+            callback(AudioPacket(ident=SYNTHETIC_RX_IDENT, send_seq=seq, data=bytes(data)))
+            seq = (seq + 1) & 0xFFFF
+            due += _TONE_FRAME_SAMPLES / _TONE_RATE_HZ
+            await asyncio.sleep(max(0.0, due - loop.time()))
 
     async def _emit_tone(self, callback: Any, level_file: Path) -> None:
         loop = asyncio.get_running_loop()
@@ -134,6 +163,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=18766, type=int)
+    parser.add_argument("--rx-pcm-file", type=Path)
+    parser.add_argument("--initial-state-json", type=Path)
     parser.add_argument("--static-dir", default=ROOT / "frontend" / "dist", type=Path)
     parser.add_argument(
         "--read-only",
@@ -249,7 +280,7 @@ async def run() -> None:
         )
     else:
         radio = (
-            JourneyAudioRadio(model=args.model, tone_level_file=args.rx_tone_level_file)
+            JourneyAudioRadio(model=args.model, tone_level_file=args.rx_tone_level_file, pcm_file=args.rx_pcm_file)
             if args.audio
             else JourneyRadio(model=args.model)
         )
@@ -257,6 +288,15 @@ async def run() -> None:
         await radio.connect()
         if args.freq is not None:
             await radio.set_freq(args.freq)
+        if args.initial_state_json is not None:
+            state = json.loads(args.initial_state_json.read_text())
+            setters = {"mode": radio.set_mode, "filter_width": radio.set_filter_width,
+                       "cw_pitch": radio.set_cw_pitch, "manual_notch": radio.set_manual_notch}
+            unknown = state.keys() - setters.keys()
+            if unknown:
+                raise ValueError(f"unsupported initial state: {sorted(unknown)}")
+            for key, value in state.items():
+                await setters[key](value)
         server = WebServer(
             radio,
             WebConfig(
@@ -266,6 +306,7 @@ async def run() -> None:
                 radio_model=radio.model,
                 discovery=False,
                 read_only=args.read_only,
+                scope_source="audio_fft" if args.rx_pcm_file is not None else "auto",
             ),
         )
         link_seam = (
