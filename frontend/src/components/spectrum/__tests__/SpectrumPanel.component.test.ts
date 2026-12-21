@@ -4358,7 +4358,7 @@ describe('managed scope projection (MOR-2367)', () => {
       // receiver-level Selected/Unselected VFO observations without a slot ID.
       const state = structuredClone(model === 'IC-9700'
         ? stateWireGoldens['IC-9700'].allObserved.data as unknown as ServerState : IC7300_STATE);
-      state.providerGeneration = caps.providerGeneration;
+      state.providerGeneration = caps.providerGeneration as number;
       Object.assign(state.main, { freqHz: tuneHz, mode: 'FM', filter: 2, dataMode: 0 });
       Object.assign(state.scopeControls!, { mode, receiver: 0, dual: false, hold: false });
       const status = state.fieldStatus!;
