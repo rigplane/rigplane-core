@@ -19,6 +19,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationResult,
     ManagedTxIntentKind,
 )
+from rigplane.testing.timing import await_until
 from rigplane.web.api_contract import RESPONSE_FIELD_CONTRACTS
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import attach_managed_tx_composition
@@ -114,16 +115,25 @@ async def _sequence(web, composition, ptt, off_count, gate, gap_ms):
     authority = composition.authority
     try:
         await _command(web, "transmit_on")
-        assert await _until(ptt, 1), "first ON did not key"
+        await await_until(ptt, description="the first ON to key")
         await _command(web, "force_off")
-        assert await _until(lambda: _clean(authority) and not ptt(), 1)
+        await await_until(
+            lambda: _clean(authority) and not ptt(),
+            description="the first force_off to settle",
+        )
         await _command(web, "transmit_on")
         if gate.prewire:
-            await asyncio.wait_for(gate.before_wire.wait(), 1)
+            await await_until(
+                gate.before_wire.is_set, description="the second ON before the wire"
+            )
             assert not gate.entered.is_set() and not gate.submitted.is_set()
         else:
-            await asyncio.wait_for(gate.entered.wait(), 1)
-            await asyncio.wait_for(gate.submitted.wait(), 1)
+            await await_until(
+                gate.entered.is_set, description="the second ON on the wire"
+            )
+            await await_until(
+                gate.submitted.is_set, description="the second ON submitted"
+            )
         await asyncio.sleep(0 if gate.prewire else gap_ms / 1000)
         assert gate.claim is not None and gate.claim.started and gate.running_at_entry
         assert not gate.release.is_set()
@@ -132,8 +142,14 @@ async def _sequence(web, composition, ptt, off_count, gate, gap_ms):
         pending = authority.snapshot_nowait().state.pending_effect
         gate.release.set()
         if not gate.prewire:
-            await asyncio.wait_for(gate.delivered.wait(), 1)
-        assert await _until(lambda: not ptt() and _clean(authority), 8)
+            await await_until(
+                gate.delivered.is_set, description="the second ON delivery"
+            )
+        await await_until(
+            lambda: not ptt() and _clean(authority),
+            timeout=8,
+            description="the superseded ON to be forced off",
+        )
         _assert_wire_order(gate.frames, never_wire=gate.prewire)
         assert not gate.prewire or not (
             gate.submitted.is_set() or gate.entered.is_set()
@@ -141,8 +157,9 @@ async def _sequence(web, composition, ptt, off_count, gate, gap_ms):
         assert gate.transport is gate.radio._civ_transport
         before = off_count()
         await _command(web, "force_off")
-        assert await _until(
-            lambda: off_count() > before and not ptt() and _clean(authority), 3
+        await await_until(
+            lambda: off_count() > before and not ptt() and _clean(authority),
+            description="the last force_off to reach the radio",
         )
         assert generation == authority.snapshot_nowait().provider_generation
         assert pending is None or pending.operation is ActuationOperation.FORCE_RECEIVE
