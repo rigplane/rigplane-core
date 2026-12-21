@@ -745,6 +745,24 @@ preferences, not edits made only to the new workspace. The
 workspace verification runbook (`docs/validation/workspace-v1-verification.md` in the repository)
 records a historical storage probe, not final installed-release acceptance.
 
+### Spectrum and 3D preferences
+
+In the standard layout, the Appearance and tuning section of Settings also
+carries the spectrum preferences that are kept for the browser: the tuning
+step and whether it follows the mode, the band-plan region, the 3D view
+switch, and the ten adjustments of the 3D view with a confirmed **Reset 3D
+view**. Each row is bound to the same store as the panorama's More menu
+(`frontend/src/lib/stores/tuning.svelte.ts`,
+`frontend/src/lib/stores/band-plan-region.svelte.ts`,
+`frontend/src/lib/stores/stacked-trace.svelte.ts`), so a change made in either
+place shows in both. The browser keeps the step and the 3D view under
+`rigplane.tuning-step-hz`, `rigplane.tuning-step-auto`,
+`rigplane-spectrum-stacked-trace` and
+`rigplane-spectrum-stacked-trace-settings`. The region is the server's band
+plan config: changing it changes the plan for everyone using that server.
+Average, peak, smoothing, brightness and the waterfall colours have no stored
+preference and stay in the More menu.
+
 ### Bottom sheet gestures
 
 Bottom sheets support swipe-to-dismiss:
