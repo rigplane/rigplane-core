@@ -1,4 +1,4 @@
-"""Tests for rigplane.sdr.decimator — shared translate-decimate-rotate (MOR-5787)."""
+"""Tests for rigplane.dsp.decimator — shared translate-decimate-rotate (MOR-5787)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from rigplane.sdr.decimator import (
+from rigplane.dsp.decimator import (
     DecimStage,
     DecimatorPlan,
     DecimatorStagePlan,

@@ -1353,8 +1353,10 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame(
     nothing to a radio).
 
     MOR-5865: the grant's coverage is the window the frame's bins come
-    from (``offsets`` relative to the dial, see the parametrization), and
-    the follow view is centred on that window itself."""
+    from (``offsets`` relative to the dial, see the parametrization).
+    MOR-5900: a follow span narrower than a one-sided window is kept on its
+    audio-zero end, the start of the upper sideband, where the voice audio
+    is; a window mirrored around the dial keeps its centre."""
     import aiohttp
     import numpy as np
     from rigplane.audio.bus import STAGE_RX_POST_DSP
@@ -1365,10 +1367,10 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame(
     from test_audio_scope_dispatch import _seed_audio_facts
     from test_web_server import _addr
 
-    # The follow view is centred on the granted window, so the tone is put
-    # at its centre: 700 Hz of audio for a window mirrored around the dial,
-    # the middle of the audio range for one that runs 0..24 kHz above it.
-    tone_hz = 700 if offsets[0] < 0 else (offsets[0] + offsets[1]) // 2
+    # 700 Hz of audio is inside the view on every row: the middle of the
+    # window mirrored around the dial, near the audio-zero end of one that
+    # runs 0..24 kHz above it.
+    tone_hz = 700
     radio = _RelayRadio()
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, radio_model=model))
     # The relay fixture provides PCM only. Keep its production audio tap
@@ -1399,11 +1401,13 @@ async def test_tagged_audio_fft_grant_is_settled_before_any_frame(
                 assert grant.coverage == Coverage(
                     frequency + offsets[0], frequency + offsets[1]
                 )
-                centre = frequency + (offsets[0] + offsets[1]) / 2
-                assert (grant.view.start_hz, grant.view.end_hz) == (
-                    centre - 750,
-                    centre + 750,
-                )
+                if offsets[0] < 0:
+                    # A window mirrored around the dial: centred on it.
+                    view = (frequency - 750, frequency + 750)
+                else:
+                    # A one-sided window wider than the span: its audio-zero end.
+                    view = (frequency + offsets[0], frequency + offsets[0] + 1500)
+                assert (grant.view.start_hz, grant.view.end_hz) == view
                 radio._start_rx.assert_awaited_once()
                 if observed is None:
                     async with client.get(f"http://{host}:{port}/api/v1/state") as resp:

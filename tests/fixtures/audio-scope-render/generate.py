@@ -6,13 +6,10 @@ import asyncio
 import json
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Literal, TypedDict
-from unittest.mock import patch
 
 import numpy as np
 
-from rigplane.audio import fft_scope
 from rigplane.audio.scope_source import AudioFftSource
 from rigplane.core.state_pipeline_contracts import (
     FieldPath,
@@ -21,7 +18,6 @@ from rigplane.core.state_pipeline_contracts import (
 )
 from rigplane.scope.hub import ScopeHub
 from rigplane.scope.models import ScopeWireFrame, Subscription, View
-from rigplane.testing.timing import ManualClock
 from rigplane.web.protocol import encode_scope_frame_v2
 from rigplane.web.scope_sources import WebScopePcmTap
 from rigplane.web.server import WebConfig, WebServer
@@ -66,16 +62,14 @@ async def generate(destination: Path) -> None:
     # MOR-5865 `audio-cw-tone`: the plain Icom CW name at a 600 Hz pitch. The
     # 1200 Hz default filter is twice the pitch, so the passband is audio
     # 0..1200 Hz and a station on the pitch is in its middle.
-    # MOR-5865 (R1): the frame is the observed window, never a guessed crop —
-    # SSB is the whole audio range (1025 bins at 48 kHz), so the subscription
-    # asks for more columns than any window has, and the grant is the native
-    # width.
-    for name, mode, pitch, width, tone in (
-        ("audio-usb-tone", "USB", None, 2400, 1000),
-        ("audio-lsb-tone", "LSB", None, 2400, 1000),
-        ("audio-cwu-tone", "CW-U", 700, 2400, 1000),
-        ("audio-cwl-tone", "CW-L", 700, 2400, 1000),
-        ("audio-cw-tone", "CW", 600, 1200, 600),
+    # Unknown SSB edges retain the legacy FFT. Qualified CW uses a longer
+    # aperture and projects onto the requested columns after FIR warm-up.
+    for name, mode, pitch, width, tone, windows in (
+        ("audio-usb-tone", "USB", None, 2400, 1000, 1),
+        ("audio-lsb-tone", "LSB", None, 2400, 1000, 1),
+        ("audio-cwu-tone", "CW-U", 700, 2400, 1000, 8),
+        ("audio-cwl-tone", "CW-L", 700, 2400, 1000, 8),
+        ("audio-cw-tone", "CW", 600, 1200, 600, 8),
     ):
         server = WebServer(None, WebConfig(radio_model="ic7300"))
         inputs: InputJson = {
@@ -131,7 +125,7 @@ async def generate(destination: Path) -> None:
                         2
                         * np.pi
                         * inputs["toneHz"]
-                        * np.arange(inputs["fftSize"])
+                        * np.arange(inputs["fftSize"] if pitch is None else 16384)
                         / inputs["sampleRateHz"]
                     )
                 )
@@ -139,14 +133,15 @@ async def generate(destination: Path) -> None:
                 .tobytes()
             )
             assert tap.callback is not None
-            with patch.object(
-                fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))
-            ):
-                tap.callback(pcm)
-            assert len(frames) == 1
+            tap.callback(pcm)
+            # A qualified CW frame reaches the socket as its render, which
+            # the hub schedules on the loop; legacy modes encode directly.
+            await asyncio.sleep(0)
+            # First chunk (16384 samples) at 85 ms / 30 fps: CW-U/L decimation 7, window round(6857 * 0.085) = 583, first_end 587, period 229 outputs -> due 587..2187 of 2336 = 8 windows; CW decimation 11, window round(4364 * 0.085) = 371, first_end 375, period 146 -> due 375..1394 of 1488 = 8; natives take seq 1..N, so the first render (kept) is seq N+1.
+            assert len(frames) == windows
             frame = frames[0]
             wire = await sub.receive()
-            assert frame.width == source.capabilities().native_width
+            assert frame.width == len(frame.pixels or b"")
             fields = scope_golden_document(frame)
             sidecar: RenderSidecar = {
                 "frame": fields,

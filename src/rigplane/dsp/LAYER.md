@@ -18,6 +18,9 @@ Audio-specific stages (NoiseGate / Limiter / RmsNormalizer) live in
 - `DSPBackendUnavailable`, `DSPConfigError` — error hierarchy
   (`dsp/exceptions.py`).
 
+`dsp/decimator.py` provides the shared Kaiser FIR and translating decimator
+for audio and SDR consumers.
+
 `dsp/nodes/` ships the built-in node implementations (`PassthroughNode`,
 `GainNode`, `NRScipyNode`, …); `dsp/resample.py` exposes the
 inter-node resampler used to bridge nodes that disagree on sample rate.

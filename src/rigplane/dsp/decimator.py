@@ -1,7 +1,6 @@
-"""Shared translate–decimate–rotate execution for IQ streams (MOR-5787).
+"""Shared translate–decimate–rotate execution in rigplane.dsp (MOR-5787).
 
-Both the panorama zoom (``iq_scope._ZoomChain``) and the offline
-demodulator (``demod_core.DemodCore``) translate IQ by a complex NCO,
+The SDR panorama and demodulator and the audio zoom FFT translate IQ by a complex NCO,
 FIR-filter and decimate it, and rotate the decimated outputs back. The
 mix is folded into the FIR taps — each stage's taps are pre-multiplied
 by the NCO phasor at the tap's sample offset — and the inverse phasor is

@@ -7,7 +7,7 @@ import math
 import numpy as np
 import numpy.typing as npt
 
-from rigplane.sdr.decimator import (
+from rigplane.dsp.decimator import (
     DecimatorPlan,
     DecimatorStagePlan,
     TranslatingDecimator,
