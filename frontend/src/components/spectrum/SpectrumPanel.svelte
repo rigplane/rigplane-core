@@ -2118,7 +2118,7 @@
   {#if audioFft}
     <div class="audio-source-label">
       <span>Audio FFT · AF</span>
-      {#if audioEdgesUnknown}<span>{t('core.scope.filterEdgesNotReported')}</span>{/if}
+      {#if audioEdgesUnknown}<span class="edges-not-reported">{t('core.scope.filterEdgesNotReported')}</span>{/if}
       <button type="button" aria-label="Scope viewer" aria-pressed={scopeDemandOn} onclick={() => setScopeDemand(!scopeDemandOn)}>
         Viewer {scopeDemandOn ? 'ON' : 'OFF'}
       </button>
@@ -2374,6 +2374,7 @@
     border-inline: 1px dashed rgba(255, 255, 255, 0.25);
   }
   .audio-source-label { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; color: var(--text-muted); font-size: 12px; }
+  .edges-not-reported { font: 11px system-ui, sans-serif; }
   .audio-fft :global(canvas) { cursor: default; }
   .spectrum-panel {
     position: relative;

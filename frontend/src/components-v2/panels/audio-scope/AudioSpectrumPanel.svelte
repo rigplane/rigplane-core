@@ -127,7 +127,7 @@
     right: 6px;
     top: 4px;
     z-index: 1;
-    font-size: 10px;
+    font: 11px system-ui, sans-serif;
     color: var(--text-muted, #94a3b8);
     pointer-events: none;
   }
