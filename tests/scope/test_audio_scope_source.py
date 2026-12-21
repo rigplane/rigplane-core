@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 import asyncio
 
 import numpy as np
@@ -49,7 +48,8 @@ async def test_zoom_render_width_peak_and_follow_intersection():
         # (MOR-5900); the render's coverage is that view inside the band.
         assert sub.granted.coverage == Coverage(14_099_968.75, 14_100_008.75)
         assert passive.granted.coverage == Coverage(14_099_968.75, 14_100_031.25)
-        assert max(encoded[-1].pixels) > 100
+        # At 85 ms (window 16 at 187.5 Hz, true bin 11.72 Hz) the Hann main lobe (4 bins = 46.9 Hz) fills the usable 50 Hz, so the mapper floor sits in the lobe and the 45 dB minimum span gives peak pixel 82.
+        assert max(encoded[-1].pixels) == 82
     finally:
         await passive.close()
         await sub.close()
@@ -57,7 +57,7 @@ async def test_zoom_render_width_peak_and_follow_intersection():
 
 @pytest.mark.parametrize("width", [500, 100, 50])
 async def test_zoom_cadence_with_production_20ms_chunks(width):
-    """Two seconds of 20 ms chunks yield the full ~20 fps zoom cadence."""
+    """Two seconds of 20 ms chunks yield the full 30 fps zoom cadence."""
     margin = width / 8
     facts = AudioPassband(
         14_100_000,
@@ -86,8 +86,8 @@ async def test_zoom_cadence_with_production_20ms_chunks(width):
             tap.callback(pcm[start : start + chunk].tobytes())
     finally:
         await source.stop()
-    # Counted 2 s = 96000 samples; the 20 fps schedule is due every 48000/20 = 2400 input samples at any decimation, so exactly 96000/2400 = 40 frames.
-    assert len(frames) == 40, (width, len(frames))
+    # Counted 2 s = 96000 samples; the 30 fps schedule is due every 48000/30 = 1600 input samples at any decimation, so exactly 96000/1600 = 60 frames.
+    assert len(frames) == 60, (width, len(frames))
 
 
 def test_audio_render_keeps_peak_when_column_contains_multiple_samples():
@@ -121,7 +121,6 @@ def test_audio_render_keeps_peak_when_column_contains_multiple_samples():
 async def test_follow_passband_has_dense_bins_and_correct_tone_position(
     virtual_clock, monkeypatch, width, sideband, carrier, tone, offset
 ):
-    monkeypatch.setattr(fft_scope, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     tuned = 14_100_000
     if width == 2700:
@@ -207,11 +206,10 @@ async def test_zoom_fact_change_discards_history(change):
 
 
 async def test_narrow_cw_tone_contrast(virtual_clock, monkeypatch):
-    monkeypatch.setattr(fft_scope, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     sample_rate = 48000
     fft_size = 4096
-    hop = sample_rate // 20
+    hop = sample_rate // 30
     tuned = 14_100_000
     facts = AudioPassband(tuned, -312.5, 312.5, "upper", -600)
     tap = Tap()
@@ -623,11 +621,8 @@ async def test_constructor_does_not_require_observed_passband():
 async def test_geometry_change_discards_pcm_and_fft_history(
     old_count, virtual_clock, monkeypatch
 ):
-    import rigplane.audio.fft_scope as fft_module
 
-    from types import SimpleNamespace
 
-    monkeypatch.setattr(fft_module, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     facts = AudioPassband(14_100_000, 300, 2700, "upper")
     tap = Tap()
@@ -692,12 +687,9 @@ async def test_symmetric_passband_emits_main_crop_slice():
 async def test_full_spectrum_slice_matches_main_producer_pixels(
     virtual_clock, monkeypatch
 ):
-    import rigplane.audio.fft_scope as fft_module
-    from types import SimpleNamespace
 
     from rigplane.audio.fft_scope import AudioFftScope
 
-    monkeypatch.setattr(fft_module, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     tuned = 14_100_000
     main = AudioFftScope(fft_size=2048, sample_rate=48000)
@@ -733,12 +725,9 @@ async def test_full_spectrum_slice_matches_main_producer_pixels(
 
 
 async def test_ruled_slice_places_tone_at_main_offset(virtual_clock, monkeypatch):
-    import rigplane.audio.fft_scope as fft_module
-    from types import SimpleNamespace
 
     from rigplane.audio.fft_scope import AudioFftScope
 
-    monkeypatch.setattr(fft_module, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     tuned = 14_100_000
     main = AudioFftScope(fft_size=4096, sample_rate=48000)
@@ -781,14 +770,11 @@ async def test_ruled_slice_places_tone_at_main_offset(virtual_clock, monkeypatch
 async def test_unavailable_facts_drop_pcm_and_recovery_cannot_mix_history(
     old_count, virtual_clock, monkeypatch, caplog
 ):
-    from types import SimpleNamespace
     from unittest.mock import Mock
     import logging
-    import rigplane.audio.fft_scope as fft_module
 
     caplog.set_level(logging.WARNING)
 
-    monkeypatch.setattr(fft_module, "time", SimpleNamespace(monotonic=virtual_clock))
     valid = AudioPassband(14_100_000, 300, 2700, "upper")
     available = True
 
@@ -877,13 +863,10 @@ async def test_real_pcm_hub_grants_only_emitted_crop_bins(sideband, lo, hi, widt
 async def test_real_pcm_crop_width_changes_update_existing_hub_client(
     virtual_clock, monkeypatch
 ):
-    import rigplane.audio.fft_scope as fft_module
     from rigplane.scope.hub import ScopeHub
     from rigplane.scope.models import Subscription
 
-    from types import SimpleNamespace
 
-    monkeypatch.setattr(fft_module, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     facts = AudioPassband(14_100_000, 0, 2400, "upper")
     tap = Tap()
@@ -1020,15 +1003,11 @@ async def test_symmetric_mode_wider_than_pcm_nyquist_reports_only_available_rf()
         await sub.close()
 
 
-async def test_long_fft_window_keeps_twenty_frames_a_second(monkeypatch):
-    """MOR-4604: the 4096-point production window overlaps to keep 20 fps."""
-    from types import SimpleNamespace
-
-    from rigplane.audio import fft_scope
+async def test_long_fft_window_keeps_thirty_frames_a_second(monkeypatch):
+    """MOR-4604: the 4096-point production window overlaps to keep 30 fps."""
     from rigplane.testing.timing import ManualClock
 
     clock = ManualClock(1)
-    monkeypatch.setattr(fft_scope, "time", SimpleNamespace(monotonic=clock))
     tap = Tap()
     source = AudioFftSource(
         tap,
@@ -1045,4 +1024,5 @@ async def test_long_fft_window_keeps_twenty_frames_a_second(monkeypatch):
         tap.callback(pcm[start : start + 4800])
         clock.advance(0.05)
     await source.stop()
-    assert len(frames) >= 20
+    # 52096 samples: first frame at 4096, then one per 1600 -> (52096-4096)//1600 + 1 = 31
+    assert len(frames) == 31

@@ -32,6 +32,12 @@ class ZoomSpectrum:
     inband_db: npt.NDArray[np.float64]
 
 
+# Fast CW attack (MOR-5985): a 265 ms aperture left the first 60 ms dit
+# 6.5 dB low; at 85 ms it is within 1 dB of steady, reached 54-75 ms after
+# onset for CW 500/100/50 at 30 fps.
+_MAX_APERTURE_S = 0.085
+
+
 class AudioZoomFft:
     """Analyse a bounded audio band; input is contiguous mono PCM16 samples.
 
@@ -71,10 +77,11 @@ class AudioZoomFft:
         width = self._high - self._low
         self.decimation = max(1, math.floor(sample_rate / (3 * width)))
         rate = sample_rate / self.decimation
-        # 85 ms minimum and 256 in-band intervals for wide bands; cap at
-        # 265 ms so narrow CW settles in about 300 ms including FIR history.
+        # The aperture is a constant 85 ms at every width: the 0.08533 s
+        # lower bound already exceeds _MAX_APERTURE_S, so min() picks the cap.
         aperture = min(
-            0.265, max(0.0853333333333, 256 / (usable_high_hz - usable_low_hz))
+            _MAX_APERTURE_S,
+            max(0.0853333333333, 256 / (usable_high_hz - usable_low_hz)),
         )
         self.window_samples = max(2, round(rate * aperture))
         self._window: npt.NDArray[np.float32] = np.hanning(self.window_samples).astype(

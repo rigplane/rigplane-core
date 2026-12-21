@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import logging
 import math
-import time
 from typing import Any, Callable
 
 from rigplane.scope import ScopeFrame
@@ -128,10 +127,6 @@ class AudioFftScope:
         self._mapper = AdaptiveLevelMapper()
         self._refresh_inband_bins()
 
-        # Frame rate limiting
-        self._min_interval = 1.0 / self._fps
-        self._last_frame_time: float = 0.0
-
         # Sequence counter
         self._seq: int = 0
 
@@ -180,7 +175,6 @@ class AudioFftScope:
             self._crop_max_hz = new_val
             self._refresh_inband_bins()
             self._avg_buf.clear()
-            self._last_frame_time = 0.0  # emit next frame immediately
             _log.info("AudioFftScope: mode bandwidth set to %s Hz", new_val)
 
     def set_inband_range_hz(self, bounds: tuple[float, float] | None) -> None:
@@ -231,15 +225,14 @@ class AudioFftScope:
         self._buf = np.concatenate([self._buf, samples])
 
         # Process as many complete FFT windows as available, one hop apart.
+        # Cadence is counted in audio samples only: the hop sets the frame
+        # rate, and delivery pacing toward clients belongs to the hub.
         hop = self._hop_size
         while len(self._buf) >= self._fft_size:
-            now = time.monotonic()
-            if now - self._last_frame_time >= self._min_interval:
-                self._process_chunk(self._buf[: self._fft_size], now)
-            # Frame rate limit: a window inside the interval is skipped.
+            self._process_chunk(self._buf[: self._fft_size])
             self._buf = self._buf[hop:]
 
-    def emit_zoom(self, db: Any, inband_db: Any, now: float) -> Any:
+    def emit_zoom(self, db: Any, inband_db: Any) -> Any:
         """Map a zoom spectrum; AudioZoomFft is the sole cadence authority."""
         if self._callback is None:
             return None
@@ -249,11 +242,10 @@ class AudioFftScope:
         if self._mapper.is_silent(inband_db):
             self._avg_buf.clear()
         mapped = self._mapper.map_with_scale(db, estimation_db=inband_db)
-        self._last_frame_time = now
         self._seq += 1
         return mapped
 
-    def _process_chunk(self, chunk: Any, now: float) -> None:
+    def _process_chunk(self, chunk: Any) -> None:
         """Perform FFT on one window and emit a ScopeFrame."""
         np = self._np
         callback = self._callback
@@ -330,7 +322,6 @@ class AudioFftScope:
             db_floor=mapped.db_floor,
         )
 
-        self._last_frame_time = now
         self._seq += 1
 
         try:

@@ -33,13 +33,10 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-from rigplane.audio import fft_scope
 from rigplane.audio.bus import STAGE_RX_POST_DSP
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.testing.timing import ManualClock, VirtualClock, await_until
@@ -151,22 +148,15 @@ async def _record(
         await await_until(lambda: len(socket.text) == 1)
         if isinstance(pcm, tuple):
             tap = server._audio_broadcaster.taps(STAGE_RX_POST_DSP)
-            # The loop and FFT share a clock so both rate limits see each hop.
             async with VirtualClock.on_running_loop() as clock:
-                with patch.object(fft_scope, "time", SimpleNamespace(monotonic=clock)):
-                    for chunk in pcm:
-                        tap.feed(chunk)
-                        await clock.elapse(0.06)
-            # First 16384 chunk at decimation 25 (first_end 513, period 96, 648 outputs) completes 2 windows (due 513, 609); each later 2400-sample hop completes 1, so frames = len(chunks) + 1.
+                for chunk in pcm:
+                    tap.feed(chunk)
+                    await clock.elapse(0.06)
+            # First 16384 chunk at decimation 25 (window 163, first_end 167, period 64, 648 outputs) completes 8 windows (due 167..615); each later 1600-sample hop is 64 outputs = 1 window, and the hub pacer delivers the first chunk's immediate + paced latest (2) plus 1 per later chunk, so binary = len(chunks) + 1.
             assert len(socket.binary) == len(pcm) + 1
         else:
-            # The frozen clock lets exactly the first window through the
-            # producer's fps limit.
             if pcm is not None:
-                with patch.object(
-                    fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))
-                ):
-                    server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
+                server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
             await await_until(lambda: len(socket.binary) == 1)
         return [json.loads(text) for text in socket.text], socket.binary[-1]
     finally:
@@ -324,7 +314,8 @@ async def test_cw_tone_at_the_pitch_is_kept_whatever_the_side(
     span = frame.view_end_hz - frame.view_start_hz
     peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
     audio_peak = pitch - half + (peak + 0.5) * span / frame.width
-    assert abs(audio_peak - tone) <= 2 * span / frame.width
+    # True bin at 85 ms: decimation 25, window round(1920 * 0.085) = 163 at 1920 Hz, so 1920/163 = 11.78 Hz; the peak can sit half a true bin off the tone.
+    assert abs(audio_peak - tone) <= 1920 / 163 / 2
 
 
 @pytest.mark.timeout(15)
@@ -337,10 +328,10 @@ async def test_narrow_cw_tone_contrast_on_the_wire() -> None:
     _observe(server, FieldPath.global_("operator_controls", "cw_pitch"), pitch)
     subscribe = {**EXT_SUBSCRIBE, "view": {"follow": "vfo", "spanHz": 625}}
 
-    # The qualified CW analyzer needs its FIR history and a longer aperture
-    # before the first frame; subsequent chunks advance at the 20 Hz cadence.
+    # The qualified CW analyzer needs its FIR history before the first
+    # frame; subsequent chunks advance at the 30 fps cadence (hop 1600).
     fft_size = 16384
-    hop = SAMPLE_RATE // 20
+    hop = SAMPLE_RATE // 30
     count = fft_size + 39 * hop
     rng = np.random.default_rng(5910)
     frequencies = np.fft.rfftfreq(count, 1 / SAMPLE_RATE)
@@ -357,8 +348,8 @@ async def test_narrow_cw_tone_contrast_on_the_wire() -> None:
 
     _, wire = await _record(server, subscribe, chunks)
     frame = decode_scope_frame_v2(wire)
-    # 41 spectra (2 from the first chunk + 1 per hop, see _record) each count twice in hub seq: native + render, so the last render is seq 2 * 41.
-    assert frame.pixels is not None and frame.seq == 2 * (len(chunks) + 1)
+    # 47 spectra (8 from the first chunk + 1 per 1600-sample hop, see _record) each count twice in hub seq: native + render, so the last render is seq 2 * 47.
+    assert frame.pixels is not None and frame.seq == 2 * 47
     assert (frame.view_start_hz, frame.view_end_hz) == (
         TUNED_HZ - 312.5,
         TUNED_HZ + 312.5,
@@ -521,11 +512,10 @@ async def test_stereo_pcm_selects_main_before_the_fft() -> None:
         await await_until(lambda: len(socket.text) == 1)
         broadcaster = server._audio_broadcaster
         assert broadcaster._channels == 2
-        with patch.object(fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))):
-            broadcaster._radio.audio_bus._on_opus_packet(
-                AudioPacket(ident=0x80, send_seq=1, data=_stereo_pcm((2125, 2295)))
-            )
-            await await_until(lambda: len(socket.binary) == 1)
+        broadcaster._radio.audio_bus._on_opus_packet(
+            AudioPacket(ident=0x80, send_seq=1, data=_stereo_pcm((2125, 2295)))
+        )
+        await await_until(lambda: len(socket.binary) == 1)
     finally:
         await socket.incoming.put(None)
         await task
@@ -690,9 +680,8 @@ async def test_cw_tone_at_the_pitch_is_centred_in_the_follow_window() -> None:
         subscribe = {**SUBSCRIBE, "view": {"follow": "vfo", "spanHz": 625}}
         await socket.incoming.put(json.dumps(subscribe))
         await await_until(lambda: len(socket.text) == 1)
-        with patch.object(fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))):
-            server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
-            await await_until(lambda: len(socket.binary) == 1)
+        server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
+        await await_until(lambda: len(socket.binary) == 1)
     finally:
         await socket.incoming.put(None)
         await task
@@ -704,7 +693,8 @@ async def test_cw_tone_at_the_pitch_is_centred_in_the_follow_window() -> None:
     peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
     # The window is the passband plus a 78 Hz margin per side: audio 287.5..912.5.
     audio_peak = 287.5 + (peak + 0.5) * 625 / frame.width
-    assert abs(audio_peak - pitch_hz) <= 2 * 625 / frame.width
+    # True bin at 85 ms: decimation 25, window round(1920 * 0.085) = 163 at 1920 Hz, so 1920/163 = 11.78 Hz; the peak can sit half a true bin off the tone.
+    assert abs(audio_peak - pitch_hz) <= 1920 / 163 / 2
 
 
 async def test_retune_moves_the_follow_window_without_a_new_subscription() -> None:
@@ -726,15 +716,13 @@ async def test_retune_moves_the_follow_window_without_a_new_subscription() -> No
         await await_until(lambda: handler in server._scope_handlers)
         await socket.incoming.put(json.dumps(SUBSCRIBE))
         await await_until(lambda: len(socket.text) == 1)
-        with patch.object(fft_scope, "time", SimpleNamespace(monotonic=clock)):
-            server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
-            await await_until(lambda: len(socket.binary) == 1)
-            _seed_audio_facts(
-                server, mode="USB", frequency=TUNED_HZ + 5000, width=FILTER_HZ
-            )
-            clock.advance(1)
-            server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
-            await await_until(lambda: len(socket.binary) == 2)
+        server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
+        await await_until(lambda: len(socket.binary) == 1)
+        _seed_audio_facts(
+            server, mode="USB", frequency=TUNED_HZ + 5000, width=FILTER_HZ
+        )
+        server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
+        await await_until(lambda: len(socket.binary) == 2)
         first, second = (decode_scope_frame_v2(wire) for wire in socket.binary)
         assert (first.view_start_hz, first.view_end_hz) == (14_100_000, 14_124_000)
         assert (second.view_start_hz, second.view_end_hz) == (14_105_000, 14_129_000)

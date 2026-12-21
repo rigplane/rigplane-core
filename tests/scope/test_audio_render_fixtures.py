@@ -37,8 +37,8 @@ async def test_audio_render_generator_is_reproducible_and_reference_decodes(tmp_
         frame = decode_scope_frame_v2(wire)
         facts, inputs = metadata["audioPassband"], metadata["input"]
         assert frame.source == frame.source_id == "audio_fft" and frame.receiver is None
-        # Legacy = seq 1; CW first chunk completes 3 (CW, decimation 11) or 5 (CW-U/L, decimation 7) windows whose natives take seq 1..N, so its first render is seq N+1 = 4 or 6.
-        expected_seq = {"USB": 1, "LSB": 1, "CW": 4, "CW-U": 6, "CW-L": 6}[
+        # Legacy = seq 1; CW first chunk completes 8 windows at 85 ms / 30 fps (CW decimation 11, CW-U/L decimation 7; see generate.py) whose natives take seq 1..8, so its first render is seq 9.
+        expected_seq = {"USB": 1, "LSB": 1, "CW": 9, "CW-U": 9, "CW-L": 9}[
             inputs["mode"]
         ]
         assert frame.seq == expected_seq and frame.epoch == 0

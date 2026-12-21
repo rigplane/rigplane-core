@@ -2,13 +2,11 @@ import asyncio
 import runpy
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import aiohttp
 import numpy as np
 import pytest
 
-from rigplane.audio import fft_scope
 from rigplane.audio.scope_source import AudioFftSource, AudioPassband
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime.radio_scope_source import RadioScopeSource
@@ -160,7 +158,6 @@ async def test_scope_websocket_negotiates_levels_per_client(virtual_clock):
 async def test_real_fft_source_levels_reach_only_ext_subscriptions(
     kind, virtual_clock, monkeypatch
 ):
-    monkeypatch.setattr(fft_scope, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
     view = View(14_098_000, 14_102_000)
     if kind == "iq_fft":

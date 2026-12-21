@@ -351,26 +351,8 @@ class TestAudioFftScopeSignalDetection:
 
 
 class TestAudioFftScopeFrameRate:
-    """Test frame rate limiting."""
-
-    def test_fps_limiting(self):
-        """With very high data rate, should not exceed target FPS."""
-        scope = AudioFftScope(fft_size=256, fps=10, avg_count=1)
-        scope.set_center_freq(7_000_000)
-
-        frames: list[ScopeFrame] = []
-        scope.on_frame(frames.append)
-
-        # Feed much more data than needed (256 * 100 samples = 100 windows)
-        pcm = _make_pcm_noise(256 * 100)
-        scope.feed_audio(pcm)
-
-        # At 10 fps, processing ~0.5s of audio should yield few frames
-        # (actual count depends on monotonic clock, but should be limited)
-        # Main check: it doesn't produce 100 frames
-        assert len(frames) < 50, (
-            f"Too many frames: {len(frames)} (expected <50 at 10fps)"
-        )
+    """Test frame rate cadence (wall-clock limiting is removed; cadence is
+    covered exactly by tests/audio/test_fft_scope_cadence.py)."""
 
     def test_long_window_keeps_the_frame_rate(self, monkeypatch):
         """MOR-4604: a 4096-point window (85 ms) still yields 20 frames a second.
@@ -379,13 +361,9 @@ class TestAudioFftScopeFrameRate:
         consuming a whole window (which capped the rate at 11.7 fps). The
         production AudioFftSource passes exactly this hop.
         """
-        from types import SimpleNamespace
-
-        from rigplane.audio import fft_scope
         from rigplane.testing.timing import ManualClock
 
         clock = ManualClock(1)
-        monkeypatch.setattr(fft_scope, "time", SimpleNamespace(monotonic=clock))
         scope = AudioFftScope(
             fft_size=4096, fps=20, avg_count=1, sample_rate=48000, hop_size=2400
         )
@@ -397,7 +375,8 @@ class TestAudioFftScopeFrameRate:
         for start in range(0, len(pcm), chunk):
             scope.feed_audio(pcm[start : start + chunk])
             clock.advance(0.05)
-        assert len(frames) >= 20
+        # 52096 samples at hop 2400: first frame at 4096, then one per 2400 -> (52096-4096)//2400 + 1 = 21
+        assert len(frames) == 21
 
 
 # ── Averaging ───────────────────────────────────────────────────────────────
@@ -1015,10 +994,8 @@ class TestAudioFftScopeAdaptiveAutoRange:
     def test_adaptive_window_converges_and_is_stable(self):
         """Under steady input the auto-range converges (no runaway/pumping).
 
-        Frames are driven through the scope's internal chunk processor with
-        monotonically increasing timestamps so the count is deterministic and
-        independent of the wall-clock frame-rate limiter (which would otherwise
-        drop windows fed back-to-back). This isolates the convergence property
+        Frames are driven through the scope's internal chunk processor so
+        the count is deterministic. This isolates the convergence property
         of the adaptive dB window.
         """
         fft_size = 2048
@@ -1032,15 +1009,14 @@ class TestAudioFftScopeAdaptiveAutoRange:
         scope.on_frame(frames.append)
 
         # Many identical-statistics windows of the weak band, each emitted as
-        # its own frame with a fresh timestamp past the frame-rate interval.
+        # its own frame.
         pcm = _make_pcm_weak_band(
             num_windows=20, fft_size=fft_size, sample_rate=sample_rate
         )
         chunks = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
         for i in range(20):
             chunk = chunks[i * fft_size : (i + 1) * fft_size]
-            # Timestamps spaced by > 1/fps so every chunk emits a frame.
-            scope._process_chunk(chunk, now=float(i))
+            scope._process_chunk(chunk)
 
         assert len(frames) == 20, f"expected 20 frames, got {len(frames)}"
 

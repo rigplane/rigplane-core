@@ -65,7 +65,7 @@ class AudioFftSource:
         *,
         fft_size: int = 4096,
         sample_rate: int = 48000,
-        fps: int = 20,
+        fps: int = 30,
     ) -> None:
         self._tap = tap
         self._facts = facts
@@ -79,7 +79,6 @@ class AudioFftSource:
         self._frame_facts: AudioPassband | None = None
         self._native_width: int | None = None
         self._zoom: AudioZoomFft | None = None
-        self._zoom_input_samples = 0
         self.producer = self._make_producer()
 
     def _make_producer(self, facts: AudioPassband | None = None) -> AudioFftScope:
@@ -89,6 +88,7 @@ class AudioFftSource:
             fft_size=self._fft_size,
             sample_rate=self._sample_rate,
             fps=self._fps,
+            avg_count=1,
             hop_size=self._sample_rate // self._fps,
         )
         if facts is not None:
@@ -346,7 +346,6 @@ class AudioFftSource:
                     margin = (hi - lo) / 8
                     lo, hi = max(0.0, lo), min(self._sample_rate / 2, hi)
                     if lo < hi:
-                        self._zoom_input_samples = 0
                         self._zoom = AudioZoomFft(
                             self._sample_rate,
                             max(0.0, lo - margin),
@@ -358,13 +357,9 @@ class AudioFftSource:
             self._frame_facts = facts
             if self._zoom is not None:
                 samples = np.frombuffer(pcm, dtype="<i2")
-                self._zoom_input_samples += samples.size
-                # All spectra from one chunk share its end time in input
-                # sample time, as windows in one legacy feed share one clock.
-                chunk_time = self._zoom_input_samples / self._sample_rate
                 for spectrum in self._zoom.feed(samples):
                     db = np.maximum(spectrum.db, -280.0)
-                    mapped = self.producer.emit_zoom(db, spectrum.inband_db, chunk_time)
+                    mapped = self.producer.emit_zoom(db, spectrum.inband_db)
                     if mapped is None:
                         continue
                     pixels = np.frombuffer(mapped.pixels, dtype=np.uint8)

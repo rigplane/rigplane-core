@@ -21,16 +21,54 @@ def tone(frequency: float, seconds: float = 0.7) -> np.ndarray:
     return np.clip(np.round(samples), -32768, 32767).astype(np.int16)
 
 
-@pytest.mark.parametrize(("width", "expected"), [(50, 13), (100, 27), (500, 133)])
+@pytest.mark.parametrize(("width", "expected"), [(50, 5), (100, 9), (500, 43)])
 def test_cw_bins_peak_and_first_window(width: int, expected: int) -> None:
     frames = analyser(width).feed(tone(610.3))
     assert frames
     frame = frames[0]
-    assert abs(frame.true_bin_count - expected) <= 1
+    # True bins = usable width / (decimated rate / window_samples) + 1 at 85 ms: 50/11.72+1 = 5, 100/11.72+1 = 9, 500/11.78+1 = 43.
+    assert frame.true_bin_count == expected
     assert abs(frame.frequencies_hz[np.argmax(frame.db)] - 610.3) < 2
     if width == 50:
         assert frame.first_valid_time_s <= 0.290
     assert frame.time_s == frame.first_valid_time_s
+
+
+@pytest.mark.parametrize(("width", "expected"), [(50, 16), (100, 32), (500, 163)])
+def test_zoom_window_samples_at_85_ms(width: int, expected: int) -> None:
+    # window = round(decimated rate * 0.085): 187.5*0.085 = 16, 375*0.085 = 32, 1920*0.085 = 163.
+    assert analyser(width).window_samples == expected
+
+
+def test_60ms_burst_reaches_continuous_level_at_30_fps() -> None:
+    def at_tone(frames: list) -> float:
+        # Display peak at the tone: max over the padded grid within +-6 Hz (half the 11.72 Hz true bin at decimation 128, window 32).
+        return max(
+            float(np.max(frame.db[np.abs(frame.frequencies_hz - 600) <= 6]))
+            for frame in frames
+        )
+
+    continuous = AudioZoomFft(RATE, 537.5, 662.5, 550, 650, fps=30)
+    steady = at_tone(continuous.feed(tone(600, seconds=1.0)))
+    burst_analyser = AudioZoomFft(RATE, 537.5, 662.5, 550, 650, fps=30)
+    signal = np.zeros(2 * RATE, dtype=np.int16)
+    burst_start, burst_end = 1.0, 1.0 + round(0.060 * RATE) / RATE
+    signal[RATE : RATE + round(0.060 * RATE)] = tone(600, seconds=0.2)[
+        : round(0.060 * RATE)
+    ]
+    frames = []
+    for start in range(0, signal.size, 480):  # 10 ms chunks
+        frames.extend(burst_analyser.feed(signal[start : start + 480]))
+    # Window is 32 decimated samples * 128 / 48000 = 85.3 ms ending at time_s; keep only windows overlapping the burst.
+    window_s = burst_analyser.window_samples * burst_analyser.decimation / RATE
+    burst_frames = [
+        frame
+        for frame in frames
+        if frame.time_s > burst_start and frame.time_s - window_s < burst_end
+    ]
+    assert burst_frames
+    # A single 60 ms dit in an 85 ms window reaches within 1 dB of steady.
+    assert at_tone(burst_frames) >= steady - 1.0
 
 
 def test_alias_rejection() -> None:
