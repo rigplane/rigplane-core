@@ -436,8 +436,10 @@
   // an RF source never renders a mirrored audio sample window.
   let audioWindow = $derived(audioFft ? audioScopeWindow(runtime.state, runtime.caps) : null);
   let audioEdgesUnknown = $derived(audioFft && audioWindow?.outline == null);
-  let audioSampleWindow = $derived(audioFft && audioProjection ? { start: audioProjection.zero,
-    end: audioProjection.zero + audioProjection.perHz * audioProjection.spanHz } : undefined);
+  // MOR-5985 changes MOR-5865: known edges show the full frame, in audio-axis direction.
+  let audioSampleWindow = $derived(audioFft && audioProjection ? audioWindow?.outline
+    ? { start: audioProjection.perHz < 0 ? 1 : 0, end: audioProjection.perHz < 0 ? 0 : 1 }
+    : { start: audioProjection.zero, end: audioProjection.zero + audioProjection.perHz * audioProjection.spanHz } : undefined);
   let audioSpectrumWidth = $state(0);
   let audioSpectrumHeight = $state(0);
   let audioWaterfallWidth = $state(0);
@@ -469,9 +471,13 @@
   }
   let centreSpectrumPolygons = $derived(centreAudioPolygons(audioSpectrumWidth, audioSpectrumHeight));
   let centreWaterfallPolygons = $derived(centreAudioPolygons(audioWaterfallWidth, audioWaterfallHeight));
-  let startFreq = $derived(audioFft ? 0 : displayGeometry?.view.startHz ?? 0);
+  let startFreq = $derived(audioFft ? audioWindow?.outline && audioProjection && audioSampleWindow
+    ? (audioSampleWindow.start - audioProjection.zero) / audioProjection.perHz : 0
+    : displayGeometry?.view.startHz ?? 0);
   let endFreq = $derived(audioFft
-    ? audioProjection?.spanHz ?? ((displayGeometry?.view.endHz ?? 0) - (displayGeometry?.view.startHz ?? 0)) / 2
+    ? audioWindow?.outline && audioProjection && audioSampleWindow
+      ? (audioSampleWindow.end - audioProjection.zero) / audioProjection.perHz
+      : audioProjection?.spanHz ?? ((displayGeometry?.view.endHz ?? 0) - (displayGeometry?.view.startHz ?? 0)) / 2
     : displayGeometry?.view.endHz ?? 0);
   // The runtime qualifies observed control mode into geometry; zero is a presentation fallback.
   let frameScopeMode = $derived(displayGeometry?.mode ?? 0);
