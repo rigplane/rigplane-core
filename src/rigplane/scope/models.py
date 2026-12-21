@@ -133,6 +133,7 @@ class SourceCapabilities:
     resolution: Resolution = "fixed"
     min_span_hz: float | None = None
     max_span_hz: float | None = None
+    native_fallback: bool = True
 
     def native_width_for(self, receiver: int | None) -> int | None:
         return dict(self.receiver_native_widths).get(receiver, self.native_width)

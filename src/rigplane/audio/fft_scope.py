@@ -240,10 +240,8 @@ class AudioFftScope:
             self._buf = self._buf[hop:]
 
     def emit_zoom(self, db: Any, inband_db: Any, now: float) -> Any:
-        """Map a zoom spectrum using the same cadence and silence policy."""
-        if self._callback is None or (
-            now - self._last_frame_time < self._min_interval - 1e-9
-        ):
+        """Map a zoom spectrum; AudioZoomFft is the sole cadence authority."""
+        if self._callback is None:
             return None
         # Zoom has its own frequency grid; its estimator already contains only
         # true in-band bins and must not use the legacy rFFT index slice.

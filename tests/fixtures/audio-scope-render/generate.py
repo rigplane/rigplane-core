@@ -144,7 +144,9 @@ async def generate(destination: Path) -> None:
             # A qualified CW frame reaches the socket as its render, which
             # the hub schedules on the loop; legacy modes encode directly.
             await asyncio.sleep(0)
-            assert len(frames) == 1
+            # Zoom emits every due frame from the first chunk; the fixture
+            # keeps the first (its render is seq 2, as before the cadence fix).
+            assert frames
             frame = frames[0]
             wire = await sub.receive()
             assert frame.width == len(frame.pixels or b"")

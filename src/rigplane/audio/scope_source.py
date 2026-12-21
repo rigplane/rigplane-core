@@ -117,6 +117,7 @@ class AudioFftSource:
             self._fps,
             "tuned frequency + receiver passband",
             resolution="view" if zoom else "fixed",
+            native_fallback=not zoom,
         )
 
     def resolve_view(self, view: ViewRequest, receiver: int | None = None) -> View:
@@ -256,6 +257,26 @@ class AudioFftSource:
 
         return unsubscribe
 
+    @staticmethod
+    def _native_frame(
+        coverage: Coverage,
+        pixels: bytes,
+        db_per_pixel: float | None,
+        db_floor: float,
+        audio_axis: ScopeAudioAxis,
+    ) -> NativeFrame:
+        return NativeFrame(
+            None,
+            coverage,
+            pixels,
+            native_width=len(pixels),
+            mode="free",
+            db_per_pixel=db_per_pixel,
+            db_floor=db_floor,
+            level_max=DEFAULT_PIXEL_MAX,
+            audio_axis=audio_axis,
+        )
+
     def _render_spectrum(
         self, native: NativeFrame, frequencies: object, db: object
     ) -> None:
@@ -332,6 +353,7 @@ class AudioFftSource:
                             min(self._sample_rate / 2, hi + margin),
                             lo,
                             hi,
+                            fps=self._fps,
                         )
             self._frame_facts = facts
             if self._zoom is not None:
@@ -357,16 +379,12 @@ class AudioFftSource:
                     if coverage is None:
                         continue
                     self._native_width = len(pixels)
-                    native = NativeFrame(
-                        None,
+                    native = self._native_frame(
                         coverage,
                         pixels.tobytes(),
-                        native_width=len(pixels),
-                        mode="free",
-                        db_per_pixel=mapped.db_per_pixel,
-                        db_floor=mapped.db_floor,
-                        level_max=DEFAULT_PIXEL_MAX,
-                        audio_axis=ScopeAudioAxis(
+                        mapped.db_per_pixel,
+                        mapped.db_floor,
+                        ScopeAudioAxis(
                             facts.tuned_hz + facts.carrier_offset_hz, sign < 0
                         ),
                     )
@@ -411,17 +429,13 @@ class AudioFftSource:
         )
         native_width = len(selected)
         self._native_width = native_width
-        native = NativeFrame(
-            None,
+        # MOR-5865: the axis these bins were produced with rides the frame.
+        native = self._native_frame(
             coverage,
             bytes(positive[i] for i in selected),
-            native_width=native_width,
-            mode="free",
-            db_per_pixel=frame.db_per_pixel,
-            db_floor=frame.db_floor,
-            level_max=DEFAULT_PIXEL_MAX,
-            # MOR-5865: the axis these bins were produced with rides the frame.
-            audio_axis=ScopeAudioAxis(
+            frame.db_per_pixel,
+            frame.db_floor,
+            ScopeAudioAxis(
                 facts.tuned_hz + facts.carrier_offset_hz, facts.sideband == "lower"
             ),
         )
@@ -448,19 +462,12 @@ class AudioFftSource:
             return
         native_width = len(selected)
         self._native_width = native_width
-        native = NativeFrame(
-            None,
-            Coverage(
-                facts.tuned_hz + low,
-                facts.tuned_hz + high,
-            ),
+        native = self._native_frame(
+            Coverage(facts.tuned_hz + low, facts.tuned_hz + high),
             bytes(selected),
-            native_width=native_width,
-            mode="free",
-            db_per_pixel=frame.db_per_pixel,
-            db_floor=frame.db_floor,
-            level_max=DEFAULT_PIXEL_MAX,
-            audio_axis=ScopeAudioAxis(facts.tuned_hz, False),
+            frame.db_per_pixel,
+            frame.db_floor,
+            ScopeAudioAxis(facts.tuned_hz, False),
         )
         for callback in tuple(self._callbacks):
             callback(native)

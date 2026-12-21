@@ -157,7 +157,9 @@ async def _record(
                     for chunk in pcm:
                         tap.feed(chunk)
                         await clock.elapse(0.06)
-            assert len(socket.binary) == len(pcm)
+            # The first (large) chunk completes several zoom windows at
+            # once; later hop-sized chunks complete one each.
+            assert len(socket.binary) >= len(pcm)
         else:
             # The frozen clock lets exactly the first window through the
             # producer's fps limit.
@@ -356,7 +358,8 @@ async def test_narrow_cw_tone_contrast_on_the_wire() -> None:
 
     _, wire = await _record(server, subscribe, chunks)
     frame = decode_scope_frame_v2(wire)
-    assert frame.pixels is not None and frame.seq >= len(chunks)
+    # Each zoom frame counts twice in hub seq: its native frame plus its render.
+    assert frame.pixels is not None and frame.seq == 2 * len(chunks)
     assert (frame.view_start_hz, frame.view_end_hz) == (
         TUNED_HZ - 312.5,
         TUNED_HZ + 312.5,

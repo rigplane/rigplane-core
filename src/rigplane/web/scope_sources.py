@@ -126,7 +126,7 @@ class WebScopePcmTap:
         # is the whole audio range.
         audio: tuple[float, float] | None
         carrier_offset = 0.0
-        usable = None
+        usable: tuple[float, float] | None = None
         if mode in _CW_MODES:
             pitch = self._cw_pitch(snapshot)
             if pitch is None and mode in _CW_SIDED_MODES:

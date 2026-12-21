@@ -27,7 +27,7 @@ from rigplane.scope.models import FollowView, Subscription
 from rigplane.scope.render import render_scope_image
 
 RATE = 48000
-HOP = 480
+HOP = 960  # 20 ms chunks, the production PCM delivery size
 DIAL = 14_100_000
 CASES = ("usb-2700", "lsb-2700", "cw-500", "cw-100", "cw-50", "usb-shift")
 
@@ -87,11 +87,13 @@ async def capture(name: str, output: Path) -> None:
     old_time = fft_scope.time
     fft_scope.time = SimpleNamespace(monotonic=lambda: clock.now)
     first_ms = None
+    elapsed_s = 0.0
     try:
         for start in range(0, count, HOP):
             clock.now = 1 + (start + HOP) / RATE
             tap.callback(pcm[start : start + HOP].tobytes())
             await asyncio.sleep(0)
+            elapsed_s = (start + HOP) / RATE
             if first_ms is None and any(frame.pixels for frame in wire):
                 first_ms = (start + HOP) * 1000 / RATE
             if sum(frame.pixels is not None for frame in wire) >= 60:
@@ -112,6 +114,8 @@ async def capture(name: str, output: Path) -> None:
             "pcm_seed": 5985,
             "sample_rate_hz": RATE,
             "frames": len(frames),
+            "frames_per_s": len(frames) / elapsed_s if elapsed_s else 0.0,
+            "chunk_ms": HOP * 1000 / RATE,
             "initial_grant": initial_grant,
             "final_grant": asdict(sub.granted),
             "view": [last.view_start_hz, last.view_end_hz],

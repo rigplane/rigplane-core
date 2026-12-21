@@ -55,6 +55,40 @@ async def test_zoom_render_width_peak_and_follow_intersection():
         await sub.close()
 
 
+@pytest.mark.parametrize("width", [500, 100, 50])
+async def test_zoom_cadence_with_production_20ms_chunks(width):
+    """Two seconds of 20 ms chunks yield the full ~20 fps zoom cadence."""
+    margin = width / 8
+    facts = AudioPassband(
+        14_100_000,
+        -width / 2 - margin,
+        width / 2 + margin,
+        "upper",
+        -600,
+        (600 - width / 2, 600 + width / 2),
+    )
+    tap = Tap()
+    source = AudioFftSource(tap, lambda: facts)
+    frames = []
+    source.on_frame(frames.append)
+    await source.start()
+    try:
+        rate = 48000
+        chunk = rate // 50  # 20 ms
+        samples = np.arange(rate * 3)
+        pcm = np.rint(12000 * np.sin(2 * np.pi * 600 * samples / rate)).astype("<i2")
+        # One warm-up second fills the FIR/window history; the counted two
+        # seconds then measure the steady cadence, not the start-up delay.
+        for start in range(0, rate, chunk):
+            tap.callback(pcm[start : start + chunk].tobytes())
+        frames.clear()
+        for start in range(rate, len(pcm), chunk):
+            tap.callback(pcm[start : start + chunk].tobytes())
+    finally:
+        await source.stop()
+    assert 38 <= len(frames) <= 42, (width, len(frames))
+
+
 def test_audio_render_keeps_peak_when_column_contains_multiple_samples():
     from rigplane.scope.models import NativeFrame, RenderRequest
 

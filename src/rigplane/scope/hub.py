@@ -634,10 +634,11 @@ class ScopeHub:
             else source.plugin.capabilities().native_width_for(frame.receiver)
         )
         renders_changed = False
+        capabilities = source.plugin.capabilities()
         audio_zoom = (
-            source.plugin.kind == "audio_fft"
+            not capabilities.native_fallback
             and source.renderer is not None
-            and source.plugin.capabilities().resolution == "view"
+            and capabilities.resolution == "view"
         )
         for client in tuple(source.clients):
             if isinstance(client, NativeScopeSubscription):

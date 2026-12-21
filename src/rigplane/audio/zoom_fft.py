@@ -47,6 +47,7 @@ class AudioZoomFft:
         analysis_high_hz: float,
         usable_low_hz: float,
         usable_high_hz: float,
+        fps: float = 20,
     ) -> None:
         values = (analysis_low_hz, analysis_high_hz, usable_low_hz, usable_high_hz)
         if (
@@ -60,6 +61,9 @@ class AudioZoomFft:
             <= sample_rate / 2
         ):
             raise ValueError("invalid audio analysis or usable bounds")
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError("invalid audio analysis or usable bounds")
+        self._fps = fps
         self.sample_rate = sample_rate
         self._low, self._high = analysis_low_hz, analysis_high_hz
         self._usable_low, self._usable_high = usable_low_hz, usable_high_hz
@@ -73,7 +77,9 @@ class AudioZoomFft:
             0.265, max(0.0853333333333, 256 / (usable_high_hz - usable_low_hz))
         )
         self.window_samples = max(2, round(rate * aperture))
-        self._window = np.hanning(self.window_samples).astype(np.float32)
+        self._window: npt.NDArray[np.float32] = np.hanning(self.window_samples).astype(
+            np.float32
+        )
         # Padding smooths the display, not the independent resolution: at
         # least 4x the window and at least 1024 points, so a narrow band
         # still carries a few hundred padded samples across its width.
@@ -173,9 +179,9 @@ class AudioZoomFft:
                 )
             )
             self._frame_number += 1
-            # Schedule at 20 Hz in input time, avoiding cumulative rounding drift.
+            # Schedule at the configured rate in input time, avoiding drift.
             self._next_end = self._first_end + math.ceil(
-                self._frame_number * self.sample_rate / (20 * self.decimation)
+                self._frame_number * self.sample_rate / (self._fps * self.decimation)
             )
         keep_from = max(self._buffer_start, self._next_end - self.window_samples + 1)
         self._buffer = self._buffer[keep_from - self._buffer_start :]
