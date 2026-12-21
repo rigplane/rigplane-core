@@ -458,8 +458,9 @@ class TestListeningContract:
         sub.process = MagicMock(side_effect=lambda samples, rate: samples / 2)
         factory = MagicMock(side_effect=[main, sub])
         broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
-        opus, raw = AudioHandler(_make_ws(), radio, broadcaster), AudioHandler(
-            _make_ws(), radio, broadcaster
+        opus, raw = (
+            AudioHandler(_make_ws(), radio, broadcaster),
+            AudioHandler(_make_ws(), radio, broadcaster),
         )
         encoder = _FakeTranscoder()
         await opus._start_rx(
@@ -468,7 +469,8 @@ class TestListeningContract:
         await raw._start_rx(preferred_rx_codec=AUDIO_CODEC_PCM16)
         packet = struct.pack("<hh", 1024, 2048) * 320
         with patch(
-            "rigplane.web.handlers.audio.create_pcm_opus_transcoder", return_value=encoder
+            "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+            return_value=encoder,
         ):
             for index in range(3):
                 await _inject(bus, raw._frame_queue, payload=packet)
@@ -483,24 +485,34 @@ class TestListeningContract:
 
     async def test_real_opus_decodes_to_filtered_pcm(self) -> None:
         try:
-            decoder = create_pcm_opus_transcoder(sample_rate=48000, channels=1, frame_ms=20)
+            decoder = create_pcm_opus_transcoder(
+                sample_rate=48000, channels=1, frame_ms=20
+            )
         except AudioCodecBackendError:
             pytest.skip("native libopus unavailable")
 
         pipeline = _ListeningPipeline()
-        pipeline.process = MagicMock(side_effect=lambda samples, rate: np.zeros_like(samples))
+        pipeline.process = MagicMock(
+            side_effect=lambda samples, rate: np.zeros_like(samples)
+        )
         radio, bus = _make_radio()
-        broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=lambda: pipeline)
+        broadcaster = AudioBroadcaster(
+            radio, listening_pipeline_factory=lambda: pipeline
+        )
         handler = AudioHandler(_make_ws(), radio, broadcaster)
         await handler._start_rx(
             preferred_rx_codec=AUDIO_CODEC_OPUS, rx_noise_suppression=True
         )
-        tone = (10000 * np.sin(np.arange(960) * (2 * np.pi * 1000 / 48000))).astype("<i2")
+        tone = (10000 * np.sin(np.arange(960) * (2 * np.pi * 1000 / 48000))).astype(
+            "<i2"
+        )
         try:
             await _inject(bus, handler._frame_queue, payload=tone.tobytes())
             frame = handler._frame_queue.get_nowait()
             assert frame[1] == AUDIO_CODEC_OPUS
-            pcm = np.frombuffer(decoder.opus_to_pcm(frame[AUDIO_HEADER_SIZE:]), dtype="<i2")
+            pcm = np.frombuffer(
+                decoder.opus_to_pcm(frame[AUDIO_HEADER_SIZE:]), dtype="<i2"
+            )
             assert pcm.size == tone.size
             assert np.max(np.abs(pcm.astype(np.int32))) < 64
         finally:
@@ -537,7 +549,11 @@ class TestListeningContract:
         await handler._start_rx(
             preferred_rx_codec=AUDIO_CODEC_PCM16, rx_noise_suppression=True
         )
-        assert _suppression_ack(ws) == {"supported": True, "applied": False, "error": reason}
+        assert _suppression_ack(ws) == {
+            "supported": True,
+            "applied": False,
+            "error": reason,
+        }
         await _inject(bus, handler._frame_queue)
         frame = handler._frame_queue.get_nowait()
         expected_codec = (
@@ -556,8 +572,12 @@ class TestListeningContract:
         if failure == "length":
             pipeline.process = MagicMock(side_effect=lambda samples, rate: samples[:-1])
         else:
-            pipeline.process = MagicMock(side_effect=RuntimeError("private provider detail"))
-        broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=lambda: pipeline)
+            pipeline.process = MagicMock(
+                side_effect=RuntimeError("private provider detail")
+            )
+        broadcaster = AudioBroadcaster(
+            radio, listening_pipeline_factory=lambda: pipeline
+        )
         ws = _make_ws()
         handler = AudioHandler(ws, radio, broadcaster)
         await handler._start_rx(rx_noise_suppression=True)
@@ -565,7 +585,9 @@ class TestListeningContract:
         for _ in range(2):
             await _inject(bus, handler._frame_queue)
             assert handler._frame_queue.get_nowait()[AUDIO_HEADER_SIZE:] == PCM_PAYLOAD
-        assert await await_until(lambda: _suppression_ack(ws)["error"] == "provider_error")
+        assert await await_until(
+            lambda: _suppression_ack(ws)["error"] == "provider_error"
+        )
         assert _suppression_ack(ws)["applied"] is False
         assert pipeline.closes == 1
         pipeline.process.assert_called_once()
@@ -576,7 +598,9 @@ class TestListeningContract:
         self, detach: bool
     ) -> None:
         radio, _ = _make_radio()
-        broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=_ListeningPipeline)
+        broadcaster = AudioBroadcaster(
+            radio, listening_pipeline_factory=_ListeningPipeline
+        )
         ws = _make_ws()
         handler = AudioHandler(ws, radio, broadcaster)
         await handler._start_rx(rx_noise_suppression=True)
@@ -589,7 +613,9 @@ class TestListeningContract:
             await asyncio.gather(*pending)
             ws.send_text.assert_not_awaited()
         else:
-            await handler._handle_control({"type": "audio_config", "rx_noise_suppression": False})
+            await handler._handle_control(
+                {"type": "audio_config", "rx_noise_suppression": False}
+            )
             await asyncio.gather(*pending)
             ws.send_text.assert_awaited_once()
             assert _suppression_ack(ws)["applied"] is False
