@@ -48,6 +48,14 @@ exact-head quick run must confirm these four comparisons pass.
 
 ## Re-pin procedure: per-scene disposition
 
+Where the images come from today: a failed comparison in the quick run's
+`visual` leg uploads the Linux ARM64 renders as the artifact
+`i18n-visual-actual-visual` (kept 3 days; the `*-actual.png` files). Compare
+each with the committed image before copying it over the baseline. The
+`mor-1400-production-visual-diagnostics` artifact named in the entries below
+was produced by an earlier run and no longer exists; those entries record
+history.
+
 When recording the outcome of a re-pin run, report each scene with one of
 these three dispositions — never collapse the distinction into "clean":
 

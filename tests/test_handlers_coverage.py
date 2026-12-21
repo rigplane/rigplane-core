@@ -2809,6 +2809,7 @@ async def test_audio_handler_control_and_tx_guard_paths() -> None:
     broadcaster = SimpleNamespace(
         subscribe=AsyncMock(return_value=asyncio.Queue()),
         unsubscribe=AsyncMock(),
+        configure_client_listening=MagicMock(),
         negotiated_rx_format=lambda _q: {"codec": "pcm16"},
         record_tx_stream=lambda _facts: None,
     )
@@ -3567,15 +3568,20 @@ async def test_audio_handler_run_calls_stop_rx_on_exit() -> None:
     broadcaster = SimpleNamespace(
         subscribe=AsyncMock(return_value=asyncio.Queue()),
         unsubscribe=AsyncMock(),
+        configure_client_listening=MagicMock(),
     )
     handler = AudioHandler(
         ws, SimpleNamespace(push_audio_tx_opus=AsyncMock()), broadcaster
     )
     handler._rx_active = True
-    handler._frame_queue = asyncio.Queue()
+    queue: asyncio.Queue[bytes] = asyncio.Queue()
+    handler._frame_queue = queue
     await handler.run()
     assert handler._done.is_set()
-    broadcaster.unsubscribe.assert_awaited_once()
+    broadcaster.configure_client_listening.assert_called_once_with(
+        queue, requested=False
+    )
+    broadcaster.unsubscribe.assert_awaited_once_with(queue)
 
 
 def test_audio_handler_constants_are_expected() -> None:

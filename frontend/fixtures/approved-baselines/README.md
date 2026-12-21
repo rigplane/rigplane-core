@@ -2,6 +2,20 @@
 
 Tracked, reviewed screenshots compared by `npm run test:e2e:visual` (`playwright.visual.config.ts`, whose `testDir` runs every `*.spec.ts` under `tests/e2e/visual/`): `visual-baselines.spec.ts` for a representative slice of the MOR-1070/1085 fixture matrix, `gallery-baselines.spec.ts` (MOR-2219) for the `gallery-*` rows below, which preserve individual instrument looks rendered on the `?demo=control-buttons` page, and `spectrum-baselines.spec.ts` for the `spectrum-panel--managed-frame` row. Distinct from `frontend/fixtures-baselines/` (gitignored capture OUTPUT from `capture.mjs`/`capture-ptt.mjs`) — this directory is the APPROVED, committed comparison target.
 
+## Linux re-pin provenance — 2026-12-21 MOR-5917 RX noise reduction
+
+Commit `d68a43ee5` copied the `unified-instrument` and `panadapter-first` PNGs
+at both desktop and 1100×800 sizes from Linux run
+[50778025638](https://github.com/rigplane/rigplane-core/actions/runs/50778025638)
+(`visual.yml` with `regenerate=true`) on branch `codex/MOR-5917-core-listening`.
+The four captures show the new **Noise reduction (RNNoise)** switch in **RX
+AUDIO** and pick up two existing `main` changes. The Bands panel shows **HAM**
+and **BROADCAST** tabs (MOR-5791, #5379). The speaker dot beneath **CONTROL LINK
+LOST** is now dim (`inactive`) because the fixture has no browser audio demand
+or latched audio failure. The September PNGs from `48bf52d988` showed a red
+`disconnected` dot whenever the audio socket was absent. MOR-3753 (#4338,
+`15ff2da1a0`) changed that idle state to dim on `main` before MOR-5917.
+
 ## Linux re-pin provenance — 2026-12-18 MOR-5868 adaptive 2D spectrum trace (current)
 
 Intentional re-pin of the spectrum witness for MOR-5868: the 2D trace uses the

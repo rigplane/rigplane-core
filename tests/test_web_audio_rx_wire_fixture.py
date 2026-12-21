@@ -113,6 +113,7 @@ async def test_audio_start_rx_and_first_frame_match_shared_wire_fixture() -> Non
                 message = json.loads(payload)
                 assert message.get("type") != "error", message
                 if message.get("type") == "audio_format":
+                    assert message["rx_noise_suppression"]["applied"] is False
                     break
         assert radio.audio_session.rx_demand == 1
 

@@ -1152,6 +1152,9 @@ class _StreamClosingBroadcaster:
     async def unsubscribe(self, queue: object) -> None:
         self._radio.close_stream()
 
+    def configure_client_listening(self, _queue: object, requested: bool) -> None:
+        assert requested is False
+
     def record_tx_stream(self, facts: TxStreamFacts) -> None:
         self.recorded.append(facts)
 
