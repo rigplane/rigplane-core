@@ -33,6 +33,67 @@ const OUTAGES = [
 ] as const;
 type Outage = (typeof OUTAGES)[number]['answer'];
 
+const scopeSubscription = {
+  type: 'subscribe', sourceId: 'radio', receiver: 0,
+  view: { startHz: 14_000_000, endHz: 14_100_000 }, width: 1024, maxFps: 15,
+};
+
+afterEach(() => { vi.restoreAllMocks(); });
+
+async function refuseInFlightScopeUpgrade(revoke: () => void) {
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+  instances[1].simulateClose();
+  // First reconnect: 1,000 ms base × 0.8 jitter (ws-client.ts:73,93–95).
+  await vi.advanceTimersByTimeAsync(800);
+  // One controller status read, one claim and one successful keyed probe.
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY1)]);
+  const retried = instances[2];
+  expect(retried.url).toContain('/api/v1/scope');
+  expect(retried.readyState).toBe(MockWebSocket.CONNECTING);
+  revoke();
+  // The primary's close is still queued. The scope's HTTP 403 surfaces as a
+  // pre-open 1006 with no reason, while the browser still sees primary A open.
+  expect(instances[0].readyState).toBe(MockWebSocket.OPEN);
+  retried.simulateClose(1006, '', false);
+}
+
+async function openReplacementPrimary() {
+  // Allow the next scope backoff slot: 2,000 ms × 0.8 = 1,600 ms.
+  await vi.advanceTimersByTimeAsync(1600);
+  // Two original sockets, the refused scope upgrade and only the new primary.
+  expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY1), token(KEY2)]);
+  expect(instances[3].url).toContain('/api/v1/ws');
+  instances[3].simulateOpen();
+  // Acknowledge the opening heartbeat so the 6 s watchdog can't end the
+  // replacement session during the terminal check's 5,600 ms observation.
+  instances[3].simulateMessage(JSON.stringify({ type: 'controller_heartbeat', generation: 2 }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY1), token(KEY2), token(KEY2)]);
+  expect(instances[4].url).toContain('/api/v1/scope');
+  return instances[4];
+}
+
+async function holdScopeProbe() {
+  vi.spyOn(Math, 'random').mockReturnValue(0);
+  const fetcher = vi.mocked(fetch);
+  const station = fetcher.getMockImplementation()!;
+  let finish!: () => void;
+  const delayed = new Promise<void>((resolve) => { finish = resolve; });
+  fetcher.mockImplementationOnce(async (url, init) => {
+    const response = await station(url, init);     // station validates KEY1 now
+    await delayed;                                // browser gets that verdict later
+    return response;
+  });
+  instances[1].simulateClose();
+  // First reconnect: 1,000 ms base × 0.8. The third fetch is the pending probe.
+  await vi.advanceTimersByTimeAsync(800);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(new Headers(fetcher.mock.calls[2][1]?.headers).get('X-RigPlane-Controller')).toBe(KEY1);
+  expect(carried()).toEqual([token(KEY1), token(KEY1)]);
+  return finish;
+}
+
 describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
   let controllerClient: typeof import('../controller-client')['controllerClient'];
   let WsChannel: typeof import('../ws-client')['WsChannel'];
@@ -202,6 +263,56 @@ describe('media channel keyed-refusal re-auth (MOR-5728), local mode', () => {
     expect(control.state).toBe('connected');
     expect(scope.state).toBe('connected');
     expect(refusal).toEqual([]);
+  });
+
+  it('MOR-5837: a grant that was valid at probe time and is revoked before the scope upgrade recovers', async () => {
+    const { control, scope, refusal } = await bringUp();
+    scope.setSubscribeMessage(scopeSubscription);
+    scope.sendRaw(scopeSubscription);
+    expect(instances[1].sent).toEqual([JSON.stringify(scopeSubscription)]);
+    await refuseInFlightScopeUpgrade(() => { live = null; });
+    const retry = await openReplacementPrimary();
+    retry.simulateOpen();
+    expect(control.state).toBe('connected');
+    expect(scope.state).toBe('connected');
+    expect(retry.sent).toEqual([JSON.stringify(scopeSubscription)]);
+    expect(posts).toBe(2);                           // initial claim + one re-claim
+    expect(refusal).toEqual([]);
+  });
+
+  it('MOR-5837: a refused in-flight upgrade does not leave the channel permanently down without a notice', async () => {
+    const { scope, refusal } = await bringUp();
+    await refuseInFlightScopeUpgrade(() => { live = null; });
+    const retry = await openReplacementPrimary();
+    retry.simulateClose(1006, '', false);            // the station also refuses the retry on KEY2
+    // Three backoff slots at minimum jitter: (1,000 + 2,000 + 4,000) × 0.8.
+    await vi.advanceTimersByTimeAsync(5600);
+    // After the one retry fails, the contract is terminal (ws-client.ts:604–609).
+    // The null refusal produces the reconnect notice (scope-controller.svelte.ts:403–410).
+    expect(scope.state).toBe('disconnected');
+    expect(refusal).toEqual([null]);
+    expect(posts).toBe(2);                           // initial claim + the only re-claim
+    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY1), token(KEY2), token(KEY2)]);
+  });
+
+  it('MOR-5837: a primary loss already observed while the probe is pending wins', async () => {
+    const { control, scope } = await bringUp();
+    const finish = await holdScopeProbe();
+    live = null;
+    instances[0].simulateClose();
+    finish();
+    // Let the late verdict settle through the next backoff slot (2,000 ms × 0.8).
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(posts).toBe(2);                           // initial claim + local loss re-claim
+    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY2)]);
+    expect(instances[2].url).toContain('/api/v1/ws');
+    instances[2].simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY2), token(KEY2)]);
+    expect(instances[3].url).toContain('/api/v1/scope');
+    instances[3].simulateOpen();
+    expect(control.state).toBe('connected');
+    expect(scope.state).toBe('connected');
   });
 
   it.each(OUTAGES)('MOR-5837: after a station restart, while $flavour the stored grant is neither sent nor dropped', async ({ answer }) => {
@@ -378,6 +489,21 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
     }
   }
 
+  async function bringUp() {
+    issued = [KEY1, KEY2];
+    const control = new WsChannel();
+    const scope = new WsChannel(false);
+    const refusal = vi.fn(); scope.onKeyedRefusal(refusal);
+    await controllerClient.prepare();
+    control.connect('wss://station.test/api/v1/ws'); await vi.advanceTimersByTimeAsync(0);
+    instances[0].simulateOpen();
+    scope.connect('wss://station.test/api/v1/scope'); await vi.advanceTimersByTimeAsync(0);
+    expect(carried()).toEqual([token(KEY1), token(KEY1)]);
+    instances[1].simulateOpen();
+    expect(scope.state).toBe('connected');
+    return { control, scope, refusal };
+  }
+
   it('does not re-claim a healthy remote grant on a transient media close, even if replacement would be busy', async () => {
     const control = new WsChannel();
     const scope = new WsChannel(false);
@@ -434,6 +560,69 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
     expect(control.state).toBe('connected');
     expect(scope.state).toBe('connected');
     expect(refusal).not.toHaveBeenCalled();
+    control.disconnect(); scope.disconnect();
+  });
+
+  it('MOR-5837: a grant that was valid at probe time and is revoked before the scope upgrade recovers', async () => {
+    const { control, scope, refusal } = await bringUp();
+    scope.setSubscribeMessage(scopeSubscription);
+    scope.sendRaw(scopeSubscription);
+    expect(instances[1].sent).toEqual([JSON.stringify(scopeSubscription)]);
+    await refuseInFlightScopeUpgrade(() => { held = false; heldKey = null; });
+    const retry = await openReplacementPrimary();
+    retry.simulateOpen();
+    expect(control.state).toBe('connected');
+    expect(scope.state).toBe('connected');
+    expect(retry.sent).toEqual([JSON.stringify(scopeSubscription)]);
+    expect(posts).toBe(2);                           // initial claim + one re-claim
+    expect(probes).toBe(2);                          // one before dialing A, one after its refusal
+    expect(refusal).not.toHaveBeenCalled();
+    control.disconnect(); scope.disconnect();
+  });
+
+  it('MOR-5837: a refused in-flight upgrade does not leave the channel permanently down without a notice', async () => {
+    const { control, scope, refusal } = await bringUp();
+    await refuseInFlightScopeUpgrade(() => { held = false; heldKey = null; });
+    const retry = await openReplacementPrimary();
+    retry.simulateClose(1006, '', false);            // the station also refuses the retry on KEY2
+    // Three backoff slots at minimum jitter: (1,000 + 2,000 + 4,000) × 0.8.
+    await vi.advanceTimersByTimeAsync(5600);
+    // After the one retry fails, the contract is terminal (ws-client.ts:604–609).
+    // The null refusal produces the reconnect notice (scope-controller.svelte.ts:403–410).
+    expect(scope.state).toBe('disconnected');
+    expect(refusal.mock.calls).toEqual([[null]]);
+    expect(posts).toBe(2);                           // initial claim + the only re-claim
+    expect(probes).toBe(2);                          // confirmation of A and refusal of A
+    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY1), token(KEY2), token(KEY2)]);
+    control.disconnect(); scope.disconnect();
+  });
+
+  it('MOR-5837: a primary loss already observed while the probe is pending wins', async () => {
+    const { control, scope } = await bringUp();
+    const finish = await holdScopeProbe();
+    held = false; heldKey = null;
+    instances[0].simulateClose();
+    finish();
+    // Let the late verdict settle through the next backoff slot (2,000 ms × 0.8).
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(probes).toBe(1);                          // only the now-superseded probe
+    expect(posts).toBe(1);                           // only the initial claim
+    expect(carried()).toEqual([token(KEY1), token(KEY1)]);
+    expect(scope.state).toBe('disconnected');
+
+    // A confirmed exclusive loss waits for an explicit reconnect (ws-client.ts:211–214).
+    await controllerClient.prepare();
+    control.reconnect(); scope.reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(posts).toBe(2);                           // initial claim + explicit reconnect
+    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY2)]);
+    expect(instances[2].url).toContain('/api/v1/ws');
+    instances[2].simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(carried()).toEqual([token(KEY1), token(KEY1), token(KEY2), token(KEY2)]);
+    expect(instances[3].url).toContain('/api/v1/scope');
+    instances[3].simulateOpen();
+    expect(scope.state).toBe('connected');
     control.disconnect(); scope.disconnect();
   });
 
