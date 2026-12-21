@@ -65,7 +65,7 @@ async function main(): Promise<void> {
   const labelKey = 'core.scope.filterEdgesNotReported';
   const labelText = t(labelKey);
   label.textContent = labelText;
-  label.hidden = audioScopeWindow(radioState, caps)?.outline !== null || labelText === labelKey;
+  label.hidden = audioScopeWindow(radioState, caps)?.outline !== null || labelText === labelKey || labelText.includes(`missing:${labelKey}`);
   const axis = frame.audioAxis;
   const span = frame.viewEndHz - frame.viewStartHz;
   const projection = axis && span > 0 ? {
