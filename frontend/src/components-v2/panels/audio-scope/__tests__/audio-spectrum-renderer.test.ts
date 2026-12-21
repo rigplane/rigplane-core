@@ -3,6 +3,7 @@ import {
   renderAudioSpectrum as rawRenderAudioSpectrum,
   AudioSpectrumRendererState,
   sampleAudioAxis,
+  audioTrapezoidGeometry,
   type SpectrumState,
 } from '../audio-spectrum-renderer';
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
@@ -79,6 +80,40 @@ describe('renderAudioSpectrum', () => {
     contour: 0,
     contourFreq: 128,
   };
+
+  it('draws both scaled PBT outlines and clips the trace to their intersection while retaining notch and contour', () => {
+    const ctx = mockCtx();
+    let style = '';
+    const strokes: string[] = [];
+    const clips = vi.fn();
+    let path: [number, number][] = [];
+    const clippedPaths: [number, number][][] = [];
+    const contour = vi.fn();
+    const fills: string[] = [];
+    Object.defineProperty(ctx, 'strokeStyle', { set: (value: string) => { style = value; } });
+    Object.defineProperty(ctx, 'stroke', { value: () => strokes.push(style) });
+    Object.defineProperty(ctx, 'beginPath', { value: () => { path = []; } });
+    Object.defineProperty(ctx, 'moveTo', { value: (x: number, y: number) => path.push([x, y]) });
+    Object.defineProperty(ctx, 'lineTo', { value: (x: number, y: number) => path.push([x, y]) });
+    Object.defineProperty(ctx, 'clip', { value: () => { clips(); clippedPaths.push([...path]); } });
+    Object.defineProperty(ctx, 'quadraticCurveTo', { value: contour });
+    Object.defineProperty(ctx, 'fillStyle', { set: (value: string) => fills.push(value) });
+    renderAudioSpectrum(ctx, 400, 160, { ...baseState, projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+      passband: { lowHz: 500, highHz: 2900 }, pbtRange: IC7610_PBT_RANGE, pbtStepHz: 50,
+      pbtInner: 200, pbtOuter: 56, manualNotch: true, contour: 128 });
+    expect(strokes).toContain('rgba(80, 180, 255, 0.7)');
+    expect(strokes).toContain('rgba(255, 160, 60, 0.7)');
+    expect(clips).toHaveBeenCalledTimes(2);
+    expect(clippedPaths[0]).not.toEqual(clippedPaths[1]);
+    expect(clippedPaths.every((polygon) => polygon.length === 4)).toBe(true);
+    expect(contour).toHaveBeenCalled();
+    expect(fills).toContain('rgba(255, 80, 40, 0.5)');
+  });
+
+  it('exports shifted polygons with mirrored axis polarity', () => {
+    const polygons = audioTrapezoidGeometry((hz) => 400 - hz / 10, { lowHz: 500, highHz: 1500 }, 20, [-100, 100]);
+    expect(polygons).toEqual([[260, 280, 340, 360], [240, 260, 320, 340]]);
+  });
 
   it('draws every frame while filter width is unknown and after it becomes known', () => {
     const ctx = mockCtx();

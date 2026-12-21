@@ -293,6 +293,8 @@ export function audioScopeDisplayWindow(
 ): { readonly fromHz: number; readonly toHz: number } | null {
   const window = audioScopeWindow(state, caps);
   if (window === null) return null;
+  // Width alone does not locate an edge: retain the complete reported band.
+  if (window.outline === null) return null;
   const low = Math.max(0, Math.min(window.fromHz, window.toHz));
   const high = Math.max(window.fromHz, window.toHz);
   // Both sides of the dial (AM/FM/WFM/DV): the whole range is the display.

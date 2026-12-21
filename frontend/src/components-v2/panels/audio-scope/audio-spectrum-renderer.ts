@@ -75,6 +75,31 @@ export interface SpectrumState {
   display?: { readonly fromHz: number; readonly toHz: number } | null;
 }
 
+export type AudioTrapezoid = readonly [number, number, number, number];
+
+/** Bottom-left, top-left, top-right and bottom-right x coordinates. */
+export function audioTrapezoidGeometry(
+  xOf: (hz: number) => number, passband: { readonly lowHz: number; readonly highHz: number },
+  slopeCap: number, shifts: readonly number[] = [0],
+): AudioTrapezoid[] {
+  return shifts.map((shift) => {
+    const a = xOf(passband.lowHz + shift), b = xOf(passband.highHz + shift);
+    const left = Math.min(a, b), right = Math.max(a, b);
+    const slope = Math.min(slopeCap, Math.max(0, (right - left) / 2 - 2));
+    return [left, left + slope, right - slope, right];
+  });
+}
+
+/** Append a trapezoid path; sequential clips intersect multiple PBT outlines. */
+export function audioTrapezoidPath(ctx: CanvasRenderingContext2D, polygon: AudioTrapezoid, top: number, bottom: number): void {
+  ctx.beginPath();
+  ctx.moveTo(polygon[0], bottom);
+  ctx.lineTo(polygon[1], top);
+  ctx.lineTo(polygon[2], top);
+  ctx.lineTo(polygon[3], bottom);
+  ctx.closePath();
+}
+
 // ── Constants ────────────────────────────────────────────────────────────────
 
 const MAX_AMPLITUDE = 160;
@@ -373,19 +398,21 @@ export function renderAudioSpectrum(
   let cx: number;
   // MOR-5865 (R6): on a scaled axis the outline is the observed passband
   // (`audioScopeWindow`) at its own audio edges — never moved by an IF shift
-  // or PBT the server's crop did not apply — and without one no trapezoid is
+  // when no PBT displacement is available — and without one no trapezoid is
   // drawn: the frame is already the window, so the whole canvas is trace.
   // It is the framed receiver's (MAIN's) own fact: it is drawn whether or
   // not the ACTIVE receiver reports a width (SUB selected with none).
-  const drawOutline = axis && state.passband != null ? true : showFilterOverlay && !axis;
+  const drawOutline = axis && state.passband != null ? true : showFilterOverlay && !axis && state.passband !== null;
+  const scaledPbt = !!(axis && state.passband && pbtRange && innerPbtHz !== null && outerPbtHz !== null
+    && (pbtInner !== 128 || pbtOuter !== 128));
+  const scaledPolygons = axis && state.passband
+    ? audioTrapezoidGeometry(axis.xOf, state.passband, slopeCap, scaledPbt ? [innerPbtHz!, outerPbtHz!] : [0]) : [];
   if (axis && state.passband) {
-    const left = axis.xOf(state.passband.lowHz);
-    const right = axis.xOf(state.passband.highHz);
-    const lo = Math.min(left, right);
-    const hi = Math.max(left, right);
+    const lo = Math.max(...scaledPolygons.map((p) => p[0]));
+    const hi = Math.min(...scaledPolygons.map((p) => p[3]));
     cx = (lo + hi) / 2;
     slopeExtra = Math.min(slopeCap, Math.max(0, (hi - lo) / 2 - 2));
-    topHalfW = (hi - lo) / 2 - slopeExtra;
+    topHalfW = Math.max(0, (hi - lo) / 2 - slopeExtra);
   } else if (axis) {
     cx = width / 2;
     slopeExtra = 0;
@@ -472,13 +499,18 @@ export function renderAudioSpectrum(
 
   // ── Draw trapezoid outline + whiskers ──
   // Skipped entirely when non-finite — see `showFilterOverlay` above, and on
-  // a scaled axis without an observed passband — see `drawOutline`. The twin
-  // PBT trapezoids stay on the schematic path alone: their raws are the active
-  // receiver's controls, which the server's crop (R6) does not read.
+  // a scaled axis without an observed passband — see `drawOutline`.
   const pbtActive = pbtInner !== 128 || pbtOuter !== 128;
 
   if (drawOutline) {
-    if (pbtActive && pbtRange && !axis) {
+    if (scaledPbt) {
+      scaledPolygons.forEach((polygon, index) => {
+        ctx.strokeStyle = index === 0 ? 'rgba(80, 180, 255, 0.7)' : 'rgba(255, 160, 60, 0.7)';
+        ctx.lineWidth = 1.5;
+        audioTrapezoidPath(ctx, polygon, trapTop, trapBottom);
+        ctx.stroke();
+      });
+    } else if (pbtActive && pbtRange && !axis) {
       // Twin PBT: draw two separate trapezoids with distinct colors
       const innerHz = innerPbtHz ?? 0;
       const outerHz = outerPbtHz ?? 0;
@@ -551,11 +583,10 @@ export function renderAudioSpectrum(
 
   // ── Spectrum: gradient fill + line, clipped to trapezoid ──
   if (pixels && pixels.length > 0) {
-    const botLeft = drawOutline ? Math.max(0, Math.floor(bl)) : 0;
-    const botRight = drawOutline ? Math.min(width, Math.ceil(br)) : width;
+    const botLeft = drawOutline ? Math.max(0, Math.floor(axis ? Math.max(...scaledPolygons.map((p) => p[0])) : bl)) : 0;
+    const botRight = drawOutline ? Math.min(width, Math.ceil(axis ? Math.min(...scaledPolygons.map((p) => p[3])) : br)) : width;
     const numPoints = botRight - botLeft;
-    if (numPoints <= 0) return;
-
+    if (numPoints > 0) {
     if (!rs.smoothed || rs.smoothed.length < width) {
       const smoothed = new Float32Array(width);
       if (rs.smoothed) smoothed.set(rs.smoothed);
@@ -588,7 +619,7 @@ export function renderAudioSpectrum(
       // Clip to trapezoid height at this x
       const distFromCenter = Math.abs(x - cx);
       let maxFrac: number;
-      if (!drawOutline || distFromCenter <= topHalfW) {
+      if (axis || !drawOutline || distFromCenter <= topHalfW) {
         maxFrac = 1;
       } else if (distFromCenter <= topHalfW + slopeExtra) {
         maxFrac = 1 - (distFromCenter - topHalfW) / slopeExtra;
@@ -603,13 +634,11 @@ export function renderAudioSpectrum(
     // Clip rendering to trapezoid shape
     ctx.save();
     if (drawOutline) {
-      ctx.beginPath();
-      ctx.moveTo(bl, trapBottom);
-      ctx.lineTo(tl, trapTop);
-      ctx.lineTo(tr, trapTop);
-      ctx.lineTo(br, trapBottom);
-      ctx.closePath();
-      ctx.clip();
+      const polygons: AudioTrapezoid[] = axis ? scaledPolygons : [[bl, tl, tr, br]];
+      for (const polygon of polygons) {
+        audioTrapezoidPath(ctx, polygon, trapTop, trapBottom);
+        ctx.clip();
+      }
     }
 
     // Gradient fill under spectrum line
@@ -642,7 +671,7 @@ export function renderAudioSpectrum(
     ctx.stroke();
 
     ctx.restore(); // remove clip
-
+    }
   }
 
   if (redraw) {
