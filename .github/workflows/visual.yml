@@ -249,8 +249,9 @@ jobs:
           test "$(git -C after rev-parse HEAD)" = "$after"
           python="$GITHUB_WORKSPACE/after/.venv/bin/python"
           harness="$GITHUB_WORKSPACE/capture/.github/scripts/capture-core-5384-scope.py"
-          "$python" -IB "$harness" capture --source before --label before --sha "$before" --verify-repo before --out "$RUNNER_TEMP/core5384/before"
-          "$python" -IB "$harness" capture --source after --label after --sha "$after" --verify-repo after --out "$RUNNER_TEMP/core5384/after"
+          scenarios=(--scenario usb-flat-noise --scenario usb-silence --scenario cw-flat-noise)
+          "$python" -IB "$harness" capture --source before --label before --sha "$before" --verify-repo before "${scenarios[@]}" --out "$RUNNER_TEMP/core5384/before"
+          "$python" -IB "$harness" capture --source after --label after --sha "$after" --verify-repo after "${scenarios[@]}" --out "$RUNNER_TEMP/core5384/after"
           "$python" -IB "$harness" compose --before "$RUNNER_TEMP/core5384/before" --after "$RUNNER_TEMP/core5384/after" --out capture/evidence
           cp "$RUNNER_TEMP/core5384/before/receipt.json" capture/evidence/before.json
           cp "$RUNNER_TEMP/core5384/after/receipt.json" capture/evidence/after.json
@@ -258,7 +259,7 @@ jobs:
       - name: Upload bounded panorama evidence
         uses: actions/upload-artifact@v4
         with:
-          name: core-5384-panorama-evidence
+          name: core-5384-flat-input
           path: |
             capture/evidence/*.png
             capture/evidence/*.json

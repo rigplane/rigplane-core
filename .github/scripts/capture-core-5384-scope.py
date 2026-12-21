@@ -63,7 +63,7 @@ import platform
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -124,11 +124,14 @@ class Signal:
     name: str
     seed: int
     band_hz: tuple[float, float]
-    tone_hz: float
+    tone_hz: float | None
     qsb: bool
+    silence: bool = False
 
     def synth(self, count: int) -> np.ndarray:
-        """Deterministic PCM16: band-limited noise, quiet elsewhere, one tone."""
+        """Return deterministic silence or noise with an optional tone."""
+        if self.silence:
+            return np.zeros(count, dtype="<i2")
         rng = np.random.default_rng(self.seed)
         spectrum = np.fft.rfft(rng.standard_normal(count))
         frequencies = np.fft.rfftfreq(count, 1 / SAMPLE_RATE)
@@ -138,6 +141,8 @@ class Signal:
         noise = np.fft.irfft(spectrum, n=count)
         band_rms = NOISE_DENSITY * (self.band_hz[1] - self.band_hz[0]) ** 0.5
         noise *= band_rms / np.std(noise)
+        if self.tone_hz is None:
+            return np.rint(noise).astype("<i2")
         seconds = np.arange(count) / SAMPLE_RATE
         envelope = 0.5 + 0.5 * np.cos(2 * np.pi * seconds / (count / SAMPLE_RATE))
         if not self.qsb:
@@ -155,11 +160,12 @@ class Signal:
             "samples": count,
             "sample_rate_hz": SAMPLE_RATE,
             "format": "PCM16 signed little-endian mono",
+            "silence": self.silence,
             "band_noise_hz": list(self.band_hz),
-            "band_noise_rms_lsb": round(self.band_rms(), 3),
+            "band_noise_rms_lsb": 0 if self.silence else round(self.band_rms(), 3),
             "outside_band_db": QUIET_DB,
             "tone_hz": self.tone_hz,
-            "tone_db_over_band_noise_rms": TONE_DB,
+            "tone_db_over_band_noise_rms": None if self.tone_hz is None else TONE_DB,
             "qsb": "amplitude 0.5 + 0.5 cos(2 pi t / record): full at both ends, gone in the middle"
             if self.qsb
             else "none",
@@ -222,6 +228,29 @@ SCENARIOS = (
         "LSB keeps the whole audio range, mirrored: offsets (-24000, 0), carrier offset 0",
         SSB_SIGNAL,
         control=True,
+    ),
+)
+
+
+USB, CW, _LSB = SCENARIOS
+SCENARIOS += (
+    replace(
+        USB,
+        id="usb-flat-noise",
+        title="USB, full-band flat noise, no tone, follow span 5 kHz",
+        signal=Signal("usb-flat-noise", 5384, (0.0, 24000.0), None, qsb=False),
+    ),
+    replace(
+        USB,
+        id="usb-silence",
+        title="USB, exact digital silence, follow span 5 kHz",
+        signal=Signal("usb-silence", 5384, (0.0, 24000.0), None, qsb=False, silence=True),
+    ),
+    replace(
+        CW,
+        id="cw-flat-noise",
+        title="CW, flat noise over the shifted receiver passband, no tone",
+        signal=replace(CW_SIGNAL, name="cw-flat-noise", tone_hz=None, qsb=False),
     ),
 )
 
@@ -427,7 +456,7 @@ def _check_round_trip(project: SimpleNamespace, frame, data: bytes) -> None:
             _fail(f"the v2 round trip changed the audio axis on frame seq {frame.seq}")
 
 
-def _frame_metrics(frame, tone_hz: float) -> dict:
+def _frame_metrics(frame, tone_hz: float | None) -> dict:
     if frame.pixels is None:
         _fail(f"frame seq {frame.seq} carries no pixels (the view misses the coverage)")
     columns = np.frombuffer(frame.pixels, dtype=np.uint8)
@@ -462,11 +491,12 @@ def _frame_metrics(frame, tone_hz: float) -> dict:
             float(sign * (frame.view_start_hz + (peak_column + 0.5) * column_hz - axis.carrier_hz)),
             3,
         )
-        tone_rf_hz = axis.carrier_hz + sign * tone_hz
-        column = int(np.floor((tone_rf_hz - frame.view_start_hz) / column_hz))
-        if 0 <= column < width:
-            metrics["tone_column"] = column
-            metrics["tone_px"] = int(columns[column])
+        if tone_hz is not None:
+            tone_rf_hz = axis.carrier_hz + sign * tone_hz
+            column = int(np.floor((tone_rf_hz - frame.view_start_hz) / column_hz))
+            if 0 <= column < width:
+                metrics["tone_column"] = column
+                metrics["tone_px"] = int(columns[column])
     if frame.levels is not None:
         metrics["db_floor"] = round(float(frame.levels.db_floor), 4)
         metrics["db_ceil"] = round(
@@ -694,6 +724,16 @@ def _caption(receipt: dict, label: str, sha: str) -> list[str]:
         if receipt["tone_in_view"]
         else f"{_fmt(tone, 0)} Hz tone: OUTSIDE this view"
     )
+    if generator["silence"]:
+        signal_text = "exact digital silence"
+        tone_text = "no reference tone"
+    else:
+        signal_text = f"band noise {band[0]:g}..{band[1]:g} Hz"
+        if tone is None:
+            signal_text += ", no tone"
+            tone_text = "no reference tone"
+        else:
+            signal_text += f", tone {tone:g} Hz"
     return [
         f"Core #5384 diagnostic capture | {label.upper()} | source SHA {sha}",
         f"{receipt['id']}: {receipt['title']}" + (" [CONTROL]" if receipt["control"] else ""),
@@ -708,8 +748,7 @@ def _caption(receipt: dict, label: str, sha: str) -> list[str]:
         f"audio shown {_fmt(shown['left'])}..{_fmt(shown['right'])} Hz ({shown['runs']}) | "
         f"estimator bins {lo_hi(est)} = {_fmt(est['method_hz'][0])}..{_fmt(est['method_hz'][1])} Hz "
         f"(bin {_fmt(est['bin_hz'])} Hz)",
-        f"input: synthetic PCM16 48 kHz sha256 {receipt['pcm']['sha256'][:12]}, band noise {band[0]:g}..{band[1]:g} Hz "
-        f"({QUIET_DB:g} dB outside), tone {tone:g} Hz +{generator['tone_db_over_band_noise_rms']:g} dB, slow QSB",
+        f"input: synthetic PCM16 48 kHz sha256 {receipt['pcm']['sha256'][:12]}, {signal_text}",
         f"last frame: peak {last['px_peak']} px @ {_fmt(last['peak_audio_hz'], 0)} Hz audio | noise median "
         f"{_fmt(last['px_noise_median'], 1)} px | contrast {_fmt(last['contrast_px'], 1)} px",
         f"last frame: dB window {_fmt(last['db_floor'], 1)}..{_fmt(last['db_ceil'], 1)} | {tone_text}",
@@ -903,6 +942,14 @@ def _load_receipt(directory: Path) -> dict:
     return document
 
 
+def _tone_result(case: dict) -> str:
+    if case["tone_audio_hz"] is None:
+        return "no tone in input"
+    if not case["tone_in_view"]:
+        return "outside the view"
+    return f"{case['last_frame']['tone_px']} px"
+
+
 def _row(name: str, before: str, after: str) -> str:
     return f"| {name} | {before} | {after} |"
 
@@ -1016,13 +1063,9 @@ def cmd_compose(args: argparse.Namespace) -> int:
         "",
         "## What was fed",
         "",
-        f"Synthetic PCM16 mono 48 kHz, byte-identical on both sides (sha256 compared): band-limited noise at "
-        f"{_fmt(SSB_SIGNAL.band_rms(), 0)} LSB RMS per 3 kHz of band, the audio outside the band {QUIET_DB:g} dB "
-        f"quieter (the bimodal RX audio of MOR-512), and one tone {TONE_DB:g} dB above the in-band noise RMS with a "
-        f"slow QSB (full at both ends of the record, gone in the middle). {FRAMES} frames, one per 50 ms hop "
-        f"({FFT_SIZE}-point FFT at {FPS} fps, as `WebServer` builds the source). The subscription is the browser's "
-        f"for an `audio_fft` surface: follow view, {COLUMNS} columns, {FPS} fps, feature `ext`. Frames are encoded "
-        f"by the production `encode_scope_frame_v2` and decoded back (round trip verified per frame).",
+        f"Each scenario feeds byte-identical deterministic PCM16 mono at 48 kHz to both sources (sha256 compared). "
+        f"Each pair captures {FRAMES} frames, one per 50 ms hop, through the production ScopeHub and v2 encoder. "
+        "The per-side receipt identifies the generator, including whether a reference tone or silence was used.",
         "",
     ]
     for left, right, name in pairs:
@@ -1063,9 +1106,9 @@ def cmd_compose(args: argparse.Namespace) -> int:
                 f"{_fmt(right['last_frame']['px_noise_median'], 1)} px / {_fmt(right['last_frame']['contrast_px'], 1)} px",
             ),
             _row(
-                f"{_fmt(left['tone_audio_hz'], 0)} Hz tone column",
-                "outside the view" if not left["tone_in_view"] else f"{left['last_frame']['tone_px']} px",
-                "outside the view" if not right["tone_in_view"] else f"{right['last_frame']['tone_px']} px",
+                "reference tone",
+                _tone_result(left),
+                _tone_result(right),
             ),
             _row(
                 "last frame: dB window, floor ... ceiling",
