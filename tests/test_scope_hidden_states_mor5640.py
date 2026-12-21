@@ -34,8 +34,10 @@ import aiohttp
 import pytest
 
 from _scope_session_fake import attach_scope_session
+from rigplane.core.exceptions import ConnectionError
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.diagnostics import breadcrumbs
+from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime.scope_session import (
     ScopeHiddenDiagnostics,
     ScopeSession,
@@ -57,6 +59,7 @@ from rigplane.web.protocol import (
     encode_scope_subscription,
 )
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.state_schema import RadioHealthPublic
 from test_scope_health_watchdog_mor3690 import (
     _e2e_scope_radio,
     _producer_live_frame,
@@ -308,6 +311,42 @@ async def test_cause_clears_when_the_radio_reports_on_again(virtual_clock) -> No
     assert fact.cause is None
 
 
+async def test_hidden_flag_probe_backs_off_after_read_failure(
+    virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    session.on_frame(_live_scope_frame())
+    virtual_clock.advance(2)
+    calls = 0
+
+    async def read() -> ScopeState:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionError("CI-V response lost")
+        return ScopeState(False, True)
+
+    monkeypatch.setattr(session, "_read", read)
+
+    def link_flowing() -> bool:
+        return True
+
+    await session.refresh_hidden_flags(link_flowing=link_flowing, silence_seconds=1)
+    assert session.health(civ_flowing=True).flag_readback is None
+    assert session.hidden_diagnostics().scope_on is None
+    await session.refresh_hidden_flags(link_flowing=link_flowing, silence_seconds=1)
+    assert calls == 1
+
+    virtual_clock.advance(1)
+    await session.refresh_hidden_flags(link_flowing=link_flowing, silence_seconds=1)
+    fact = session.health(civ_flowing=True)
+    assert calls == 2
+    assert fact.flag_readback == (False, True)
+    assert fact.cause == "scope_paused"
+    assert writer.writes == []
+
+
 # ---------------------------------------------------------------------------
 # Session-level: diagnostics evidence (readbacks, frame age, all-zero)
 # ---------------------------------------------------------------------------
@@ -466,6 +505,94 @@ async def test_user_enable_supersedes_sdk_scope_off_intent(virtual_clock) -> Non
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("model", "menu_scope_on", "cause"),
+    [("IC-705", False, "scope_paused"), ("IC-7610", True, "silent")],
+)
+async def test_menu_probes_live_flags_and_waits_for_operator_resume(
+    virtual_clock: VirtualClock,
+    caplog: pytest.LogCaptureFixture,
+    model: str,
+    menu_scope_on: bool,
+    cause: str,
+) -> None:
+    caplog.set_level("INFO", logger="rigplane.web.server")
+    radio = _scope_radio()
+    radio.profile = resolve_radio_profile(model=model)
+    radio.model = radio.profile.model
+    radio.get_scope_session_state.return_value = (True, True)
+    session = attach_scope_session(radio, clock=virtual_clock)
+    srv = WebServer(radio, WebConfig(radio_model=model))
+    srv.scope_hub
+    interval = srv._scope_health_interval  # noqa: SLF001
+    await session.set_demand(ScopeDemand(1, 1))
+    _feed_scope_health(srv, _live_scope_frame())
+    radio.get_scope_session_state.reset_mock()
+
+    async def menu_readback() -> tuple[bool, bool]:
+        session.observe("scope_on", menu_scope_on)
+        session.observe("output_on", True)
+        return menu_scope_on, True
+
+    radio.get_scope_session_state.side_effect = menu_readback
+
+    async def tick(*, civ_flowing: bool = True) -> None:
+        await virtual_clock.elapse(interval / 2)
+        if civ_flowing:
+            _fresh_civ(radio, virtual_clock)
+        await virtual_clock.elapse(interval / 2)
+
+    async def scenario() -> None:
+        await tick(civ_flowing=False)
+        await tick(civ_flowing=False)
+        radio.get_scope_session_state.assert_not_awaited()
+        assert session.hidden_diagnostics().scope_on is True
+
+        await tick()
+        health = srv.build_public_state()["radioHealth"]
+        RadioHealthPublic.model_validate(health)
+        assert health["scopeHidden"] is True
+        assert health["scopeHiddenCause"] == cause
+        assert health["scopeFlagReadback"] == {
+            "scopeOn": menu_scope_on,
+            "outputOn": True,
+        }
+        assert f"0x27 0x10={menu_scope_on} 0x27 0x11=True" in caplog.text
+        assert session.menu_guard_active()
+        radio.get_scope_session_state.assert_awaited_once()
+        assert session.observed == ScopeState(True, True, 0, 0, 1)
+
+        session.observe("output_on", False)
+        if not menu_scope_on:
+            now = virtual_clock()
+            session.on_civ_activity(now - 6, now)
+        for _ in range(12):
+            await tick()
+            assert session.menu_guard_active()
+        assert radio.get_scope_session_state.await_count == 3
+        assert radio.scope_writes == []
+
+        session.observe("output_on", True)
+        ws = _FakeScopeSocket()
+        handler = ScopeHandler(ws, srv)  # type: ignore[arg-type]
+        await handler._handle_control(json.dumps({"type": "enable"}))  # noqa: SLF001
+        expected_writes = [] if menu_scope_on else [("scope_on", True, 0)]
+        assert radio.scope_writes == expected_writes
+        radio.get_scope_session_state.side_effect = None
+        radio.get_scope_session_state.return_value = (True, True)
+        _feed_scope_health(srv, _live_scope_frame())
+        await tick()
+        health = srv.build_public_state()["radioHealth"]
+        assert health["scopeHidden"] is False
+        assert health["scopeHiddenCause"] is None
+        assert health.get("scopeFlagReadback") is None
+        assert not session.menu_guard_active()
+        assert radio.scope_writes == expected_writes
+
+    await _run_monitor(srv, scenario())
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("model", ["IC-705", "IC-7610", "IC-9700"])
 async def test_menu_silence_publishes_the_silent_cause(
     virtual_clock: VirtualClock,
@@ -539,6 +666,7 @@ async def test_panel_scope_off_publishes_the_scope_off_cause(
     radio.model = model
     srv, _, _ = await _virtual_scope_server(monkeypatch, virtual_clock, radio=radio)
     session = srv._radio_scope_session  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (False, True)
     session.observe("scope_on", False)
     _refuse_scope_flag_writes(session, "scope_on")
     try:
@@ -584,6 +712,7 @@ async def test_waveform_output_off_publishes_the_output_off_cause(
     radio.model = model
     srv, _, _ = await _virtual_scope_server(monkeypatch, virtual_clock, radio=radio)
     session = srv._radio_scope_session  # noqa: SLF001
+    radio.get_scope_session_state.return_value = (True, False)
     session.observe("output_on", False)
     _refuse_scope_flag_writes(session, "output_on")
 

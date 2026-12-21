@@ -1758,6 +1758,7 @@ class WebServer:
         # MOR-5640: the published cause behind the hidden verdict (None =
         # never published or published-clear, both reading "no cause leaf").
         self._scope_hidden_cause_published: str | None = None
+        self._scope_flag_readback: tuple[bool, bool] | None = None
         from .band_plan import DEFAULT_BAND_PLANS_DIR, BandPlanRegistry  # noqa: TID251
 
         self._band_plan = BandPlanRegistry(
@@ -3317,6 +3318,7 @@ class WebServer:
         # instead of being deduplicated against a cleared store (MOR-4014).
         self._scope_hidden_published = None
         self._scope_hidden_cause_published = None
+        self._scope_flag_readback = None
 
     def _build_radio_health(self) -> dict[str, Any]:
         """Build radio health and advance the health revision on transitions."""
@@ -3362,6 +3364,9 @@ class WebServer:
             if newest != self._health_attempt_seen:
                 self._health_attempt_seen = newest
                 self._health_revision += 1
+        if self._scope_flag_readback is not None:
+            scope_on, output_on = self._scope_flag_readback
+            health["scopeFlagReadback"] = {"scopeOn": scope_on, "outputOn": output_on}
         health["sinceMs"] = int(max(0.0, now - self._health_since_monotonic) * 1000)
         return health
 
@@ -3974,21 +3979,21 @@ class WebServer:
         now: float,
         cause: ScopeHiddenCause | None = None,
         diagnostics: ScopeHiddenDiagnostics | None = None,
+        flag_readback: tuple[bool, bool] | None = None,
         detail: str = "",
     ) -> None:
         """Publish a change in the typed scope visibility facts.
 
         MOR-5640: alongside the MOR-4014 bool the CAUSE is a fact of its
-        own (``radioHealth.scopeHiddenCause``): the panel scope reading
-        OFF, the waveform output reading OFF, or the radio silent with
-        both ON. A flip to hidden is logged at info and leaves a
-        breadcrumb carrying the last 0x27 0x10 / 0x27 0x11 readbacks, the
-        age of the newest frame and whether the newest pixel-bearing
-        frames were all-zero.
+        own (``radioHealth.scopeHiddenCause``). A flip to hidden logs the
+        flag readbacks, frame age and blank-frame verdict and leaves a breadcrumb.
         """
         cause = cause if hidden else None
         flipped_to_hidden = hidden and self._scope_hidden_published is not True
-        changed = False
+        changed = flag_readback != self._scope_flag_readback
+        if changed:
+            self._scope_flag_readback = flag_readback
+            self._health_revision += 1
         if self._scope_hidden_published is not hidden:
             self._scope_hidden_published = hidden
             self.command_state_store.apply_current(
@@ -4028,6 +4033,8 @@ class WebServer:
             detail = f"{detail}, {evidence}" if detail else evidence
         if not hidden:
             message = "scope frames present"
+        elif cause == "scope_paused":
+            message = "paused on the radio"
         elif cause == "scope_off":
             message = "off on the radio (0x27 0x10 reads off)"
         elif cause == "output_off":
@@ -4067,30 +4074,51 @@ class WebServer:
 
     async def _scope_health_monitor(self) -> None:
         """Publish typed session visibility facts."""
+        clock = asyncio.get_running_loop().time
+
+        def link_flowing() -> bool:
+            return self._radio_ready() and self._civ_link_flowing(clock())
+
         try:
             while True:
                 await asyncio.sleep(self._scope_health_interval)
                 session = self._radio_scope_session
                 if session is None or self._radio is None:
                     continue
-                try:
-                    await session.reconcile()
-                except Exception:
-                    logger.warning(
-                        "scope reconciliation remains pending", exc_info=True
-                    )
-                now = asyncio.get_running_loop().time()
+                await session.refresh_hidden_flags(
+                    link_flowing=link_flowing,
+                    silence_seconds=self._scope_health_interval,
+                )
+                if session is not self._radio_scope_session:
+                    continue
+                now = clock()
                 fact = session.health(
                     civ_flowing=self._civ_link_flowing(now),
                     silence_seconds=self._scope_health_interval,
                     link_ready=self._radio_ready(),
                 )
+                if fact.flag_readback is None and not session.menu_guard_active():
+                    try:
+                        await session.reconcile()
+                    except Exception:
+                        logger.warning(
+                            "scope reconciliation remains pending", exc_info=True
+                        )
+                    now = clock()
+                    fact = session.health(
+                        civ_flowing=self._civ_link_flowing(now),
+                        silence_seconds=self._scope_health_interval,
+                        link_ready=self._radio_ready(),
+                    )
+                if session is not self._radio_scope_session:
+                    continue
                 if fact.hidden is not None:
                     self._publish_scope_hidden(
                         fact.hidden,
                         now=now,
                         cause=fact.cause,
                         diagnostics=session.hidden_diagnostics(now=now),
+                        flag_readback=fact.flag_readback,
                     )
         except asyncio.CancelledError:
             pass

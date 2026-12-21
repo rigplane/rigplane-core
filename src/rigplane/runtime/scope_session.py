@@ -10,7 +10,12 @@ from dataclasses import dataclass, replace
 from typing import Literal, Protocol, TypeAlias, cast
 
 from rigplane.core.types import ScopeFixedEdge
-from rigplane.core.exceptions import CommandError, CommandRejectedError, TimeoutError
+from rigplane.core.exceptions import (
+    CommandError,
+    CommandRejectedError,
+    ConnectionError,
+    TimeoutError,
+)
 from rigplane.scope import ScopeFrame
 from rigplane.scope.models import ScopeDemand
 
@@ -18,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 SCOPE_RECOVERY_SILENCE_SECONDS = 5.0
 SCOPE_RECOVERY_FRAME_WAIT_SECONDS = 30.0
+_HIDDEN_FLAG_READ_LIMIT = 3
 
 ScopeSetting: TypeAlias = Literal[
     "scope_on", "output_on", "mode", "span", "edge", "fixed_edge", "dual"
@@ -26,9 +32,12 @@ ScopeValue: TypeAlias = bool | int | ScopeFixedEdge
 
 # MOR-5640: why the panorama is hidden though it is demanded. ``scope_off``
 # is the radio's panel scope (0x27 0x10) reading OFF, ``output_off`` the
-# waveform output (0x27 0x11) reading OFF. ``silent`` covers stopped frames
+# waveform output (0x27 0x11) reading OFF, and ``scope_paused`` a live panel
+# OFF after streaming with the panel ON. ``silent`` covers stopped frames
 # (MOR-3690) or recovery without a frame before its deadline.
-ScopeHiddenCause: TypeAlias = Literal["scope_off", "output_off", "silent"]
+ScopeHiddenCause: TypeAlias = Literal[
+    "scope_off", "output_off", "silent", "scope_paused"
+]
 
 
 @dataclass(frozen=True)
@@ -48,6 +57,7 @@ class ScopeSessionHealth:
     out_of_range: bool
     # The state behind a True ``hidden``; None when hidden is None or False.
     cause: ScopeHiddenCause | None = None
+    flag_readback: tuple[bool, bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +123,11 @@ class ScopeSession:
         self._last_frames_all_zero: bool | None = None
         self._scope_on_readback: bool | None = None
         self._output_on_readback: bool | None = None
+        self._scope_on_with_frame = False
+        self._hidden_flags: tuple[bool, bool] | None = None
+        self._hidden_flag_reads = 0
+        self._next_hidden_flag_read = 0.0
+        self._reading_hidden_flags = False
         self._paused = False
         self.generation = 0
         self.observed: ScopeState | None = None
@@ -292,6 +307,8 @@ class ScopeSession:
         self._connection_epoch = connection_epoch
         self.generation += 1
         if not self.menu_guard_active():
+            if not self._scope_paused_on_radio():
+                self._reset_hidden_flag_reads()
             self.observed = None
             self._reread_pending = True
             self._proven = None
@@ -357,6 +374,9 @@ class ScopeSession:
             self._desired[key] = value
 
     def observe(self, name: ScopeSetting, value: ScopeValue, receiver: int = 0) -> None:
+        # The CI-V dispatcher also delivers the probe's replies here.
+        if self._reading_hidden_flags and name in ("scope_on", "output_on"):
+            return
         if name == "dual":
             # Radio-global setting: the same single key configure() builds.
             receiver = 0
@@ -459,6 +479,9 @@ class ScopeSession:
             if demand != previous:
                 self.generation += 1
             self._paused = not any(d.active for d in self._demands.values())
+            if self._paused:
+                self._scope_on_with_frame = False
+                self._reset_hidden_flag_reads()
             if any(d.subscribers for d in self._demands.values()):
                 self._restore_pending = False
                 self._release_at = None
@@ -525,6 +548,10 @@ class ScopeSession:
         # observation that settles the request (MOR-4532, Change C).
         self._settling.discard((frame.receiver, "span"))
         self._last_frame_at = self._clock()
+        if self._scope_paused_on_radio():
+            self._hidden_at = None
+        self._scope_on_with_frame |= self._scope_on_readback is True
+        self._reset_hidden_flag_reads()
         if self._recovery_at is not None and self._last_frame_at > self._recovery_at:
             self._recovery_at = self._recovery_deadline = None
         self._out_of_range = frame.out_of_range
@@ -536,6 +563,8 @@ class ScopeSession:
         if (
             previous is None
             or now - previous <= SCOPE_RECOVERY_SILENCE_SECONDS
+            or self._reading_hidden_flags
+            or self._scope_paused_on_radio()
             or not any(d.active for d in self._demands.values())
             or not self._target_flags()[0]
         ):
@@ -543,6 +572,7 @@ class ScopeSession:
         self._recovery_at = now
         self._recovery_deadline = None
         self._hidden_at = None
+        self._reset_hidden_flag_reads()
         self._reread_pending = True
         self._proven = None
         self._unverified_writes = 0
@@ -563,6 +593,71 @@ class ScopeSession:
             and key not in self._settling
             and self._desired.get(key, applied) == applied
         )
+
+    def _reset_hidden_flag_reads(self) -> None:
+        self._hidden_flags = None
+        self._hidden_flag_reads = 0
+        self._next_hidden_flag_read = 0.0
+
+    def _scope_paused_on_radio(self) -> bool:
+        return (
+            self._scope_on_with_frame
+            and self._hidden_flags is not None
+            and not self._hidden_flags[0]
+        )
+
+    async def refresh_hidden_flags(
+        self, *, link_flowing: Callable[[], bool], silence_seconds: float
+    ) -> None:
+        async with self._lock:
+            now = self._clock()
+            last = max(
+                (t for t in (self._last_frame_at, self._enabled_at) if t is not None),
+                default=now,
+            )
+            if (
+                not self._ready
+                or self._tx
+                or (self.tx_probe is not None and self.tx_probe())
+                or self._reread_pending
+                or (
+                    self._recovery_at is not None
+                    and (
+                        self._recovery_deadline is None or now < self._recovery_deadline
+                    )
+                )
+                or not any(d.active for d in self._demands.values())
+                or now - last <= silence_seconds
+                or self._hidden_flag_reads >= _HIDDEN_FLAG_READ_LIMIT
+                or now < self._next_hidden_flag_read
+                or not link_flowing()
+            ):
+                return
+            self._next_hidden_flag_read = now + max(1.0, silence_seconds) * (
+                2**self._hidden_flag_reads
+            )
+            self._hidden_flag_reads += 1
+            generation = self.generation
+            self._reading_hidden_flags = True
+            try:
+                state = await self._read()
+            except (
+                CommandError,
+                ConnectionError,
+                TimeoutError,
+                asyncio.TimeoutError,
+                ValueError,
+            ):
+                logger.debug("scope health flag read failed", exc_info=True)
+            else:
+                if (
+                    self._hidden_flag_reads  # zero if a frame arrived during the read
+                    and self._ready
+                    and self.generation == generation
+                ):
+                    self._hidden_flags = (state.scope_on, state.output_on)
+            finally:
+                self._reading_hidden_flags = False
 
     def health(
         self,
@@ -590,32 +685,50 @@ class ScopeSession:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         if self._unverified_writes == 1:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
-        scope_on, output_on = self._health_flags()
-        if demanded:
-            if scope_on is False:
-                return ScopeSessionHealth(
-                    True, self._last_frame_at, self._out_of_range, "scope_off"
-                )
-            if output_on is False:
-                return ScopeSessionHealth(
-                    True, self._last_frame_at, self._out_of_range, "output_off"
-                )
-        if not self.enabled or not demanded:
-            return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         recovery_expired = self._recovery_deadline is not None
         fresh = (
             self._last_frame_at is not None
             and now - self._last_frame_at <= silence
             and not recovery_expired
         )
+        if demanded and fresh and not self._reread_pending:
+            self._hidden_at = None
+            return ScopeSessionHealth(False, self._last_frame_at, self._out_of_range)
+        scope_on, output_on = self._hidden_flags or self._health_flags()
+        if demanded:
+            if scope_on is False:
+                paused = self._scope_paused_on_radio()
+                if paused and civ_flowing:
+                    self._hidden_at = now
+                return ScopeSessionHealth(
+                    True,
+                    self._last_frame_at,
+                    self._out_of_range,
+                    "scope_paused" if paused else "scope_off",
+                    self._hidden_flags,
+                )
+            if output_on is False:
+                return ScopeSessionHealth(
+                    True,
+                    self._last_frame_at,
+                    self._out_of_range,
+                    "output_off",
+                    self._hidden_flags,
+                )
+        if not demanded or (self._hidden_flags is None and not self.enabled):
+            return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         if fresh:
             self._hidden_at = None
             return ScopeSessionHealth(False, self._last_frame_at, self._out_of_range)
-        last = max(t for t in (self._last_frame_at, self._enabled_at) if t is not None)
+        last = max(
+            (t for t in (self._last_frame_at, self._enabled_at) if t is not None),
+            default=now,
+        )
         if not civ_flowing:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         hidden = recovery_expired or now - last > silence
         if hidden and not self.menu_guard_active():
+            scope_on, output_on = self._diagnostic_flags()
             panel, output = self._target_flags()
             logger.info(
                 "event=scope_guard_refused at=%.6f cause=silent "
@@ -635,12 +748,18 @@ class ScopeSession:
             self._last_frame_at,
             self._out_of_range,
             "silent" if hidden else None,
+            self._hidden_flags if hidden else None,
         )
 
     def _health_flags(self) -> tuple[bool | None, bool | None]:
         if self._reread_pending:
             return self._proven if self._proven is not None else (None, None)
         return self._scope_on_readback, self._output_on_readback
+
+    def _diagnostic_flags(self) -> tuple[bool | None, bool | None]:
+        if self._hidden_flag_reads:
+            return self._hidden_flags or (None, None)
+        return self._health_flags()
 
     def hidden_diagnostics(self, *, now: float | None = None) -> ScopeHiddenDiagnostics:
         """The MOR-5640 evidence bundle for a hidden flip."""
@@ -649,7 +768,7 @@ class ScopeSession:
         elapsed = (
             None if self._last_frame_at is None else max(0.0, now - self._last_frame_at)
         )
-        scope_on, output_on = self._health_flags()
+        scope_on, output_on = self._diagnostic_flags()
         return ScopeHiddenDiagnostics(
             scope_on,
             output_on,
@@ -851,6 +970,9 @@ class ScopeSession:
                 ):
                     del self._applied[key]
         self._applied[receiver, name] = value
+        if name == "scope_on" and not value:
+            self._scope_on_with_frame = False
+            self._reset_hidden_flag_reads()
         if name == "output_on" and value:
             self._enabled_at = self._clock()
             self._last_frame_at = None
@@ -923,6 +1045,8 @@ class ScopeSession:
             self._settling.clear()
             self._restore_pending = self._paused = False
             self._connection_epoch = None
+            return
+        if self._scope_paused_on_radio() and self._target_flags()[0]:
             return
         state: ScopeState | None = None
         if (
