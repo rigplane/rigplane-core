@@ -623,49 +623,63 @@ describe('timeout, microphone path and emergency power-off', () => {
   });
 
   it('links from the phone TX LEVELS dialog to the one inline microphone home', async () => {
-    await render('mobile');
-    target.querySelector<HTMLButtonElement>('[aria-controls="m-chip-panel-tx"]')!.click();
-    flushSync();
-    target.querySelector<HTMLButtonElement>('.m-tx-settings-btn')!.click();
-    flushSync();
-    target.querySelector<HTMLButtonElement>('.tx-button-grid > button:last-child')!.click();
-    flushSync();
-    const dialog = target.querySelector('.tx-modal')!;
-    expect(dialog.querySelectorAll('[data-testid="tx-mic-processing"], [data-testid="tx-input-device"]'))
-      .toHaveLength(0);
-    const link = dialog.querySelector<HTMLAnchorElement>('a.tx-audio-settings-link')!;
-    expect(link.textContent).toBe(t('core.settings.txAudio.openLink'));
-    expect(link.closest(markerSelector)).toBeNull();
-    link.click();
-    flushSync();
-    expect(target.querySelector('.tx-modal')).toBeNull();
-    expect(document.activeElement).toBe(target.querySelector('#settings-tx-audio'));
-    for (const testId of ['tx-mic-processing', 'tx-input-device']) {
-      expect(target.querySelectorAll(`[data-testid="${testId}"]`)).toHaveLength(1);
+    // The input-device picker renders only where the browser offers a device
+    // list (jsdom has none): stub it before mount, like the picker tests do.
+    const undo = offerInputDevices();
+    try {
+      await render('mobile');
+      target.querySelector<HTMLButtonElement>('[aria-controls="m-chip-panel-tx"]')!.click();
+      flushSync();
+      target.querySelector<HTMLButtonElement>('.m-tx-settings-btn')!.click();
+      flushSync();
+      target.querySelector<HTMLButtonElement>('.tx-button-grid > button:last-child')!.click();
+      flushSync();
+      const dialog = target.querySelector('.tx-modal')!;
+      expect(dialog.querySelectorAll('[data-testid="tx-mic-processing"], [data-testid="tx-input-device"]'))
+        .toHaveLength(0);
+      const link = dialog.querySelector<HTMLAnchorElement>('a.tx-audio-settings-link')!;
+      expect(link.textContent).toBe(t('core.settings.txAudio.openLink'));
+      expect(link.closest(markerSelector)).toBeNull();
+      link.click();
+      flushSync();
+      expect(target.querySelector('.tx-modal')).toBeNull();
+      expect(document.activeElement).toBe(target.querySelector('#settings-tx-audio'));
+      for (const testId of ['tx-mic-processing', 'tx-input-device']) {
+        expect(target.querySelectorAll(`[data-testid="${testId}"]`)).toHaveLength(1);
+      }
+    } finally {
+      undo();
     }
   });
 
   it('groups the desktop Settings into locale-keyed sections with one transmit home and returns focus', async () => {
-    await render('desktop-v2');
-    const gear = target.querySelector<HTMLButtonElement>('.settings-btn')!;
-    gear.focus();
-    gear.click();
-    flushSync();
-    await tick();
-    const modal = target.querySelector<HTMLElement>('.settings-modal')!;
-    expect([...modal.querySelectorAll('.settings-content > .collapsible-panel > .panel-header-row .title')]
-      .map((title) => title.textContent))
-      .toEqual([t('core.settings.section.appearance'), t('core.settings.section.transmit')]);
-    for (const testId of ['tx-mic-processing', 'tx-input-device']) {
-      const controls = target.querySelectorAll(`[data-testid="${testId}"]`);
-      expect(controls).toHaveLength(1);
-      expect(modal.querySelector('[data-panel-id="desktop-tx-audio"]')!.contains(controls[0]!)).toBe(true);
+    // The input-device picker renders only where the browser offers a device
+    // list (jsdom has none): stub it before mount, like the picker tests do.
+    const undo = offerInputDevices();
+    try {
+      await render('desktop-v2');
+      const gear = target.querySelector<HTMLButtonElement>('.settings-btn')!;
+      gear.focus();
+      gear.click();
+      flushSync();
+      await tick();
+      const modal = target.querySelector<HTMLElement>('.settings-modal')!;
+      expect([...modal.querySelectorAll('.settings-content > .collapsible-panel > .panel-header-row .title')]
+        .map((title) => title.textContent))
+        .toEqual([t('core.settings.section.appearance'), t('core.settings.section.transmit')]);
+      for (const testId of ['tx-mic-processing', 'tx-input-device']) {
+        const controls = target.querySelectorAll(`[data-testid="${testId}"]`);
+        expect(controls).toHaveLength(1);
+        expect(modal.querySelector('[data-panel-id="desktop-tx-audio"]')!.contains(controls[0]!)).toBe(true);
+      }
+      expect(document.activeElement).toBe(modal);
+      target.querySelector<HTMLButtonElement>('.settings-close')!.click();
+      flushSync();
+      expect(target.querySelector('.settings-modal')).toBeNull();
+      expect(document.activeElement).toBe(gear);
+    } finally {
+      undo();
     }
-    expect(document.activeElement).toBe(modal);
-    target.querySelector<HTMLButtonElement>('.settings-close')!.click();
-    flushSync();
-    expect(target.querySelector('.settings-modal')).toBeNull();
-    expect(document.activeElement).toBe(gear);
   });
 
   it('shows the dialog label override and the visible disabled reason the TX LEVELS presentation asks for', () => {
