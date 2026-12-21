@@ -862,10 +862,13 @@ async def test_menu_probes_live_flags_and_waits_for_operator_resume(
 
             # CI-V resumes after the t=25 tick, so the first read is at t=26.
             # Both silences allow three reads with 10 s and 20 s gaps. The
-            # 40 s retry is outside the budget. Only the stray frame and the
-            # first read after it change visibility during the next 60 s.
+            # 40 s retry is outside the budget.
             assert menu_reads == [start + t for t in (26, 36, 56, 154, 164, 184)]
+            # At the first full health check (t=10), the frame from t=0 is
+            # still fresh because its age equals the 10 s window. The next
+            # three entries record the pause, the stray frame, and the next pause.
             assert visibility == [
+                (start + 10, False),
                 (start + 26, True),
                 (start + 150, False),
                 (start + 154, True),
