@@ -1639,6 +1639,7 @@ class AudioBroadcaster:
         codec = self._client_egress_codec(id(queue))
         listening = self._client_listening.get(id(queue))
         supported = self._listening_pipeline_factory is not None
+        source_active = self._subscription is not None
         return AudioRxFormat(
             codec="opus" if codec == AUDIO_CODEC_OPUS else "pcm16",
             sample_rate=self._sample_rate,
@@ -1646,10 +1647,10 @@ class AudioBroadcaster:
             frame_ms=20,
             rx_noise_suppression=rx_noise_suppression_status(
                 supported=supported,
-                applied=bool(listening and listening.pipelines),
+                applied=bool(source_active and listening and listening.pipelines),
                 error=(
                     "unavailable"
-                    if not supported
+                    if not supported or not source_active
                     else listening.error
                     if listening
                     else None
@@ -2142,7 +2143,6 @@ class AudioBroadcaster:
             ):
                 return
             await self._apply_phones_mix_off()
-            self._refresh_codec_state(first=True)
             if route_kind == "session":
                 # Session-routed RX demand (MOR-608, ADR §3.2 option a):
                 # subscribing through the radio-owned AudioSession registers
@@ -2163,6 +2163,10 @@ class AudioBroadcaster:
                     subscription.stop()
                 return
             self._subscription = subscription
+            # Starting RX can settle the native format. Read it from the active
+            # route before acknowledging or building any listening pipelines.
+            self._refresh_codec_state(first=True)
+            self._codec_stale = False
             self._refresh_listening_clients(first=True)
             if self._rx_start_failure is not None:
                 # A retry succeeded where the previous attempt failed
@@ -2179,7 +2183,7 @@ class AudioBroadcaster:
                 return
             if audio_start_failure_reason(exc) != "audio_library_missing":
                 logger.exception("audio-broadcaster: failed to start relay")
-            self._subscription = None
+            await self._release_subscription()
             if source is not None:
                 detail = classify_audio_start_failure(exc)
                 if detail.reason == "device_access_denied":

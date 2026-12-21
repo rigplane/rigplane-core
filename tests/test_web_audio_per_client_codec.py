@@ -401,14 +401,18 @@ class TestListeningContract:
         await handler._stop_rx()
 
     async def test_mono_live_toggle_filters_only_the_opted_in_listener(self) -> None:
-        radio, bus = _make_radio()
+        radio, bus = _make_radio(sample_rate=None)
         created: list[_ListeningPipeline] = []
+
+        async def start_rx(*_args: Any, **_kwargs: Any) -> None:
+            radio.audio_sample_rate = 48000
 
         def factory() -> _ListeningPipeline:
             pipeline = _ListeningPipeline()
             created.append(pipeline)
             return pipeline
 
+        radio.start_audio_rx_opus.side_effect = start_rx
         broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
         ws = _make_ws()
         handler = AudioHandler(ws, radio, broadcaster)
@@ -516,7 +520,14 @@ class TestListeningContract:
     async def test_refuses_unsupported_source_with_reason(
         self, codec: AudioCodec | None, rate: int | None, reason: str
     ) -> None:
-        radio, bus = _make_radio(codec=codec, sample_rate=rate)
+        radio, bus = _make_radio()
+
+        async def start_rx(*_args: Any, **_kwargs: Any) -> None:
+            # The requested format can differ from the format after RX opens.
+            radio.audio_codec = codec
+            radio.audio_sample_rate = rate
+
+        radio.start_audio_rx_opus.side_effect = start_rx
         pipeline = _ListeningPipeline()
         pipeline.required_sample_rate = 48000
         factory = MagicMock(return_value=pipeline)
