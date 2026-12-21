@@ -292,7 +292,8 @@ test('IC-705 CENTER: ZOOM after an external narrowing zooms from the shown windo
     await settleOnFrames(h, 20);
     await expect(page.getByTestId('scope-span-value').first()).toHaveText('±25k');
     const sentBefore = h.subscribes.length;
-    await page.getByRole('button', { name: 'More scope controls' }).first().click();
+    // The zoom keys live in the always visible spectrum-corner cluster; opening MORE first puts its
+    // backdrop over them, and the click only landed when it won the race against the panel opening.
     await page.getByTestId('scope-zoom-in').first().click();
     await expect.poll(() => h.subscribes.slice(sentBefore).at(-1)?.spanHz, { timeout: 10_000 }).toBe(25_000);
     await expect.poll(() => h.width(), { timeout: 10_000 }).toBe(25_000);
