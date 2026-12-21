@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createRawSnippet, mount, unmount, flushSync, type Snippet } from 'svelte';
 import { flattenBands, findActiveBand } from '../band-utils';
+import { BROADCAST_LW_MW_BANDS, BROADCAST_SW_BANDS } from '../broadcast-presets';
+import { getLocale, setLocale } from '$lib/i18n';
+import ruRU from '$lib/i18n/locales/ru-RU.json' with { type: 'json' };
 import { validateCapabilities } from '$lib/types/capabilities';
 import type { FreqRange } from '$lib/types/capabilities';
 import goldenFile from '../../../lib/transport/__tests__/fixtures/state-wire-goldens.json';
@@ -240,40 +243,23 @@ describe('BandSelector component', () => {
   });
 });
 
-/**
- * MOR-1367 (v3-rework S8) — the HAM/broadcast split, at the component level.
- *
- * `docs/plans/2026-08-06-settings-modal-boundary.md` §4a: this component is two
- * independently-ruled halves. The HAM tab and grid duplicate `BandSurface` and
- * retire under `band` zone ownership; the LW/MW + SWL broadcast presets are
- * excluded from the vocabulary BY NAME (`semantic/radio-view-model.ts:494-496`)
- * and this component is their only production consumer, so they are permanent
- * on every manifest. Hence a prop, and hosts that never unmount the component.
- *
- * MOR-2445 adds a semantic snippet that can restore HAM without reviving the
- * legacy command path. The composed-tree contract lives in
- * `components-v2/layout/__tests__/semantic-desktop-migration.component.test.ts`.
- */
-describe('BandSelector HAM/broadcast split (hamBands prop)', () => {
+describe('BandSelector HAM and Broadcast tabs', () => {
   const tabs = (t: HTMLElement) =>
     [...t.querySelectorAll('.band-tab')].map((el) => el.textContent?.trim());
-  const grid = (t: HTMLElement) =>
-    [...t.querySelectorAll('.grid button')].map((el) => el.textContent?.trim());
+  const grid = (t: Element) =>
+    [...t.querySelectorAll<HTMLButtonElement>('.grid button')].map((el) => el.textContent?.trim());
 
-  // Kills: making the prop default to `false`, or removing the default. Every
-  // caller that predates the split (mobile, LCD, ControlButtonDemo) passes
-  // nothing and must keep the pre-split three-tab component.
-  it('defaults to the full three-tab component when the prop is omitted', () => {
+  it('shows HAM and Broadcast and opens on HAM by default', () => {
     const t = mountPanel();
-    expect(tabs(t)).toEqual(['HAM', 'LW/MW', 'SWL']);
+    expect(tabs(t)).toEqual(['HAM', 'Broadcast']);
     expect(grid(t)).toEqual(['160m', '80m', '40m', '20m', '15m', '10m', '6m']);
   });
 
-  // Kills: gating only the grid and leaving a dead HAM tab, or vice versa.
-  it('drops the HAM tab AND the HAM grid when hamBands is false', () => {
+  it('opens on Broadcast when hamBands is false and there is no semantic HAM snippet', () => {
     const t = mountPanel(undefined, { hamBands: false });
-    expect(tabs(t)).toEqual(['LW/MW', 'SWL']);
-    expect(grid(t)).not.toContain('20m');
+    expect(tabs(t)).toEqual(['Broadcast']);
+    expect(t.querySelector('.band-tab.active')?.textContent?.trim()).toBe('Broadcast');
+    expect(grid(t)).toEqual([...BROADCAST_LW_MW_BANDS, ...BROADCAST_SW_BANDS].map(({ name }) => name));
   });
 
   it('hosts semantic HAM controls in the compact grid without reviving the legacy path', () => {
@@ -283,47 +269,47 @@ describe('BandSelector HAM/broadcast split (hamBands prop)', () => {
       return { render: () => '<button data-testid="semantic-ham">20m</button>' };
     });
     const t = mountPanel(undefined, { hamBands: false, semanticHamBands });
-    expect(tabs(t)).toEqual(['HAM', 'LW/MW', 'SWL']);
+    expect(tabs(t)).toEqual(['HAM', 'Broadcast']);
     expect(grid(t)).toEqual(['20m']);
     expect(compact).toBe(true);
     (t.querySelector('[data-testid="semantic-ham"]') as HTMLElement).click();
     expect(mockBandHandlers.onBandSelect).not.toHaveBeenCalled();
   });
 
-  // Kills: gating the tab/grid but leaving `bandMode`'s `'ham'` initial value
-  // (S10 §4a explicitly requires the DEFAULT to be gated too). Without this the
-  // suppressed component opens on an empty grid with no control able to leave
-  // that state.
-  it('defaults bandMode to LW/MW — never to an unreachable empty HAM grid', () => {
-    const t = mountPanel(undefined, { hamBands: false });
-    expect(grid(t)).toEqual(['LW', 'MW', '120m', '90m', '75m', '60m']);
-    expect(t.querySelector('.band-tab.active')?.textContent?.trim()).toBe('LW/MW');
+  it('shows all 16 presets in order, highlights the current band, and forwards a preset click', () => {
+    const activePreset = BROADCAST_LW_MW_BANDS[1]!;
+    const selectedPreset = BROADCAST_SW_BANDS[0]!;
+    const t = mountPanel({ currentFreq: activePreset.freq });
+    t.querySelectorAll<HTMLButtonElement>('.band-tab')[1]!.click();
+    flushSync();
+    const groups = [...t.querySelectorAll('.broadcast-group')];
+    expect(groups.map((group) => group.querySelector('h3')?.textContent?.trim())).toEqual(['LW / MW', 'SW']);
+    expect(groups.map(grid)).toEqual([
+      BROADCAST_LW_MW_BANDS.map(({ name }) => name),
+      BROADCAST_SW_BANDS.map(({ name }) => name),
+    ]);
+    expect(grid(t)).toHaveLength(16);
+
+    expect([...t.querySelectorAll('.grid button[data-active="true"]')]
+      .map((button) => button.textContent?.trim())).toEqual([activePreset.name]);
+    const button = [...t.querySelectorAll<HTMLButtonElement>('.grid button')]
+      .find((el) => el.textContent?.trim() === selectedPreset.name);
+    button!.click();
+    expect(mockPresetHandlers.onPresetSelect).toHaveBeenCalledExactlyOnceWith(selectedPreset.freq, selectedPreset.mode);
   });
 
-  // Kills: taking the broadcast half with the HAM half — the operator-affordance
-  // loss §4a exists to prevent. Sixteen presets, counted: `broadcast-presets.ts`
-  // ships 6 LW/MW + 10 SW. (The S10 doc says "17"; it counted the
-  // `BroadcastPreset` interface's own `name:` field. Measured, not copied.)
-  it('keeps every broadcast preset reachable with the HAM half suppressed', () => {
+  it('updates the tab and group labels when the locale switches to Russian', () => {
+    const previousLocale = getLocale();
     const t = mountPanel(undefined, { hamBands: false });
-    const lwmw = grid(t);
-    (t.querySelectorAll('.band-tab')[1] as HTMLElement).click();
-    flushSync();
-    const swl = grid(t);
-    expect(lwmw).toEqual(['LW', 'MW', '120m', '90m', '75m', '60m']);
-    expect(swl).toEqual(['49m', '41m', '31m', '25m', '22m', '19m', '16m', '15m', '13m', '11m']);
-    expect(lwmw.length + swl.length).toBe(16);
-  });
-
-  // Kills: suppressing the preset intent along with the tab. The presets fire
-  // `onPresetSelect(freq, mode)` — a frequency+mode intent, NOT a band
-  // selection — and that path must survive the split untouched.
-  it('still forwards a broadcast preset intent with the HAM half suppressed', () => {
-    const t = mountPanel(undefined, { hamBands: false });
-    ([...t.querySelectorAll('.grid button')]
-      .find((el) => el.textContent?.trim() === 'MW') as HTMLElement).click();
-    flushSync();
-    expect(mockPresetHandlers.onPresetSelect).toHaveBeenCalledWith(1_000_000, 'AM');
+    try {
+      setLocale('ru-RU');
+      flushSync();
+      expect(tabs(t)).toEqual([ruRU['core.band.tab.broadcast']]);
+      expect([...t.querySelectorAll('.broadcast-group h3')].map((el) => el.textContent?.trim()))
+        .toEqual([ruRU['core.band.broadcast.lwmw'], ruRU['core.band.broadcast.sw']]);
+    } finally {
+      setLocale(previousLocale);
+    }
   });
 });
 

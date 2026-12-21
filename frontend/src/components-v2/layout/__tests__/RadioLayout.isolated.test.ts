@@ -491,7 +491,7 @@ describe('Band instrument placement', () => {
     const upper = t.querySelector('.left-sidebar [data-panel-id="band"]');
     expect(upper).not.toBeNull();
     expect([...upper!.querySelectorAll('.band-tab')].map((tab) => tab.textContent?.trim()))
-      .toEqual(['HAM', 'LW/MW', 'SWL']);
+      .toEqual(['HAM', 'Broadcast']);
     expect(upper!.querySelector('[data-testid="band-choices-compact"]')).not.toBeNull();
     expect(upper!.querySelector('[data-testid="band-entry"]')).toBeNull();
     expect(t.querySelector('[data-testid="band-surface"]')).toBeNull();

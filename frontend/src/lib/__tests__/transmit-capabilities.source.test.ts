@@ -224,7 +224,7 @@ const NON_OPERATION_HOSTS: Record<string, { count: number; reason: string }> = {
   "../../components/spectrum/SpectrumZoomOverlay.svelte": notTx("Receive spectrum display, source and view settings.", 4),
   "../../components/spectrum/StackedTraceCanvas.svelte": notTx("Receive spectrum display, source and view settings.", 3),
   "../../components-v2/controls/AttenuatorControl.svelte": notTx("Receive DSP, filter, gain, audio or display settings; no TX operation.", 4),
-  "../../components-v2/controls/BandSelector.svelte": notTx("Ordinary receive frequency/band selection.", 6),
+  "../../components-v2/controls/BandSelector.svelte": notTx("Ordinary receive frequency/band selection.", 4),
   "../../components-v2/controls/CollapsiblePanel.svelte": notTx("Discloses local UI.", 2),
   "../../components-v2/controls/ControlButtonDemo.svelte": notTx("Local control demonstration; no live radio command.", 82),
   "../../components-v2/controls/InstallPrompt.svelte": notTx("Installs/dismisses the local app prompt.", 2),
