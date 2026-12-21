@@ -57,6 +57,10 @@ on:
         description: "Re-pin baselines on the Linux runner, upload as artifact"
         type: boolean
         default: false
+      scope_evidence:
+        description: "Render the isolated Core #5384 before/after capture"
+        type: boolean
+        default: false
 
 concurrency:
   group: visual-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
@@ -68,6 +72,7 @@ permissions:
 
 jobs:
   changes:
+    if: github.event_name != 'workflow_dispatch' || !inputs.scope_evidence
     runs-on: [self-hosted, Linux, light]
     timeout-minutes: 5
     outputs:
@@ -192,4 +197,72 @@ jobs:
         with:
           name: regenerated-baselines
           path: frontend/fixtures/approved-baselines/
+          retention-days: 3
+
+  scope-evidence:
+    if: github.event_name == 'workflow_dispatch' && inputs.scope_evidence
+    runs-on: [self-hosted, Linux, build]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out capture harness
+        uses: actions/checkout@v6
+        with:
+          path: capture
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Check out before
+        uses: actions/checkout@v6
+        with:
+          ref: 2dc8702a568bdbc64b7944c2d61a2d33d294c1a6
+          path: before
+          persist-credentials: false
+
+      - name: Check out after
+        uses: actions/checkout@v6
+        with:
+          ref: 857aa548dfb4609c950ca724e55c877fc9d4cf0c
+          path: after
+          persist-credentials: false
+
+      - name: Set up the standard Core Python toolchain
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: after/uv.lock
+
+      - name: Prepare locked scope dependencies
+        working-directory: after
+        env:
+          UV_PYTHON: "3.11"
+        run: uv sync --locked --extra scope --extra dsp
+
+      - name: Render the same synthetic PCM on the exact source pair
+        env:
+          RIGPLANE_DISABLE_DIAGNOSTIC_LOGGING: "1"
+        run: |
+          set -euo pipefail
+          before=2dc8702a568bdbc64b7944c2d61a2d33d294c1a6
+          after=857aa548dfb4609c950ca724e55c877fc9d4cf0c
+          test "$(git -C before rev-parse HEAD)" = "$before"
+          test "$(git -C after rev-parse HEAD)" = "$after"
+          python="$GITHUB_WORKSPACE/after/.venv/bin/python"
+          harness="$GITHUB_WORKSPACE/capture/.github/scripts/capture-core-5384-scope.py"
+          "$python" -IB "$harness" capture --source before --label before --sha "$before" --verify-repo capture --out "$RUNNER_TEMP/core5384/before"
+          "$python" -IB "$harness" capture --source after --label after --sha "$after" --verify-repo capture --out "$RUNNER_TEMP/core5384/after"
+          "$python" -IB "$harness" compose --before "$RUNNER_TEMP/core5384/before" --after "$RUNNER_TEMP/core5384/after" --out capture/evidence
+          cp "$RUNNER_TEMP/core5384/before/receipt.json" capture/evidence/before.json
+          cp "$RUNNER_TEMP/core5384/after/receipt.json" capture/evidence/after.json
+
+      - name: Upload bounded panorama evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-5384-panorama-evidence
+          path: |
+            capture/evidence/*.png
+            capture/evidence/*.json
+            capture/evidence/RECEIPT.md
+          if-no-files-found: error
           retention-days: 3
