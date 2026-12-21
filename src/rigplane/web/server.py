@@ -271,7 +271,6 @@ if TYPE_CHECKING:
 
     from ..radio_protocol import Radio
     from ..runtime.managed_tx_composition import ManagedTxCompositionPort
-    from ..scope import ScopeFrame
     from .transport.connection import Connection  # noqa: TID251
     from .transport.webrtc_session import WebRtcSessionManager  # noqa: TID251
 
@@ -1746,7 +1745,6 @@ class WebServer:
         self._reconnects_total: int = 0
         # Scope health monitor
         self._scope_health_task: asyncio.Task[None] | None = None
-        self._scope_health_frame = asyncio.Event()
         self._scope_health_interval: float = (
             10.0  # seconds of missing/blank frames before the hidden verdict
         )
@@ -2085,13 +2083,6 @@ class WebServer:
         if self._radio is not None and self._hardware_scope_available:
             self._radio.on_scope_data(callback)  # type: ignore[attr-defined]
 
-    def _on_radio_scope_frame(self, frame: ScopeFrame) -> None:
-        # The radio has already recorded this frame in ScopeSession.
-        if self._scope_hidden_published is True:
-            self._scope_health_frame.set()
-        assert self._radio_scope_source is not None
-        self._radio_scope_source.feed_frame(frame)
-
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -2119,8 +2110,9 @@ class WebServer:
                     profile,
                     self._radio_scope_session,
                     on_mode_change=self._on_scope_mode_change,
+                    on_fresh_frame=self._scope_clear_check,
                 )
-                self._set_scope_data_callback(self._on_radio_scope_frame)
+                self._set_scope_data_callback(self._radio_scope_source.feed_frame)
                 hub.register(
                     "radio",
                     self._radio_scope_source,
@@ -4083,6 +4075,21 @@ class WebServer:
                 },
             )
 
+    def _scope_clear_check(self) -> None:
+        # The radio records the frame in the session before calling feed_frame.
+        session = self._radio_scope_session
+        if self._scope_hidden_published is not True or session is None:
+            return
+        now = asyncio.get_running_loop().time()
+        fact = session.health(
+            civ_flowing=self._civ_link_flowing(now),
+            silence_seconds=self._scope_health_interval,
+            link_ready=self._radio_ready(),
+            defer_silent_guard=True,
+        )
+        if fact.hidden is False:
+            self._publish_scope_hidden(False, now=now)
+
     async def _scope_health_monitor(self) -> None:
         """Publish typed session visibility facts."""
         clock = asyncio.get_running_loop().time
@@ -4090,29 +4097,17 @@ class WebServer:
         def link_flowing() -> bool:
             return self._radio_ready() and self._civ_link_flowing(clock())
 
-        deadline = None
         try:
             while True:
-                if deadline is None:
-                    deadline = clock() + self._scope_health_interval
-                try:
-                    async with asyncio.timeout_at(deadline):
-                        await self._scope_health_frame.wait()
-                except TimeoutError:
-                    deadline = None
-                self._scope_health_frame.clear()
-                polling = deadline is None
+                await asyncio.sleep(self._scope_health_interval)
                 session = self._radio_scope_session
                 if session is None or self._radio is None:
                     continue
-                if not polling and self._scope_hidden_published is not True:
-                    continue
                 try:
-                    if polling:
-                        await session.refresh_hidden_flags(
-                            link_flowing=link_flowing,
-                            silence_seconds=self._scope_health_interval,
-                        )
+                    await session.refresh_hidden_flags(
+                        link_flowing=link_flowing,
+                        silence_seconds=self._scope_health_interval,
+                    )
                 except Exception:
                     logger.warning("scope health flag probe failed", exc_info=True)
                 if session is not self._radio_scope_session:
@@ -4124,11 +4119,7 @@ class WebServer:
                     link_ready=self._radio_ready(),
                     defer_silent_guard=True,
                 )
-                if (
-                    polling
-                    and fact.cause != "scope_paused"
-                    and not session.menu_guard_active()
-                ):
+                if fact.cause != "scope_paused" and not session.menu_guard_active():
                     try:
                         await session.reconcile()
                     except Exception:
@@ -4144,7 +4135,7 @@ class WebServer:
                     )
                 if session is not self._radio_scope_session:
                     continue
-                if fact.hidden is False or (polling and fact.hidden is True):
+                if fact.hidden is not None:
                     self._publish_scope_hidden(
                         fact.hidden,
                         now=now,

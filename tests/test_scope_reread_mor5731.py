@@ -382,7 +382,6 @@ async def test_monitor_publishes_enabling_before_verifying_flags(
     cause: str,
 ) -> None:
     srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
-    interval = srv._scope_health_interval
     session = srv._radio_scope_session
     assert isinstance(session, ScopeSession)
     flags = _Flags()
@@ -404,12 +403,10 @@ async def test_monitor_publishes_enabling_before_verifying_flags(
     monkeypatch.setattr(session, "reconcile", gated_reconcile)
 
     async def tick() -> None:
-        await virtual_clock.elapse(interval / 2)
         _fresh_civ(radio, virtual_clock)
         _feed_scope_health(srv, _live_scope_frame())
         ticks.put_nowait(None)
-        await virtual_clock.elapse(interval / 2)
-        completed.get_nowait()
+        await completed.get()
 
     async def scenario() -> None:
         await tick()

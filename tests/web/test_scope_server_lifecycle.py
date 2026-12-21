@@ -107,7 +107,7 @@ async def test_scope_capabilities_match_sources_registered_later(model):
     assert before["scopeSourceCaps"] == scope_source_caps(hub)
     assert server._scope_source_capabilities(server._get_profile()) == before
     radio.scope_session.assert_called_once_with()
-    radio.on_scope_data.assert_called_once_with(server._on_radio_scope_frame)
+    radio.on_scope_data.assert_called_once_with(server._radio_scope_source.feed_frame)
     factory.assert_called_once_with(server._config.sdr_config)
 
     hub.register("extra_audio", AudioFftSource(tap, tap.facts, fps=7))
