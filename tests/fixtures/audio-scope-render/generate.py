@@ -68,12 +68,12 @@ async def generate(destination: Path) -> None:
     # 0..1200 Hz and a station on the pitch is in its middle.
     # Unknown SSB edges retain the legacy FFT. Qualified CW uses a longer
     # aperture and projects onto the requested columns after FIR warm-up.
-    for name, mode, pitch, width, tone in (
-        ("audio-usb-tone", "USB", None, 2400, 1000),
-        ("audio-lsb-tone", "LSB", None, 2400, 1000),
-        ("audio-cwu-tone", "CW-U", 700, 2400, 1000),
-        ("audio-cwl-tone", "CW-L", 700, 2400, 1000),
-        ("audio-cw-tone", "CW", 600, 1200, 600),
+    for name, mode, pitch, width, tone, windows in (
+        ("audio-usb-tone", "USB", None, 2400, 1000, 1),
+        ("audio-lsb-tone", "LSB", None, 2400, 1000, 1),
+        ("audio-cwu-tone", "CW-U", 700, 2400, 1000, 5),
+        ("audio-cwl-tone", "CW-L", 700, 2400, 1000, 5),
+        ("audio-cw-tone", "CW", 600, 1200, 600, 3),
     ):
         server = WebServer(None, WebConfig(radio_model="ic7300"))
         inputs: InputJson = {
@@ -144,9 +144,8 @@ async def generate(destination: Path) -> None:
             # A qualified CW frame reaches the socket as its render, which
             # the hub schedules on the loop; legacy modes encode directly.
             await asyncio.sleep(0)
-            # Zoom emits every due frame from the first chunk; the fixture
-            # keeps the first (its render is seq 2, as before the cadence fix).
-            assert frames
+            # First chunk (16384 samples): CW-U/L decimation 7, first_end 928, period 343 outputs -> due 928/1271/1614/1957/2300 of 2336 = 5 windows; CW decimation 11, first_end 935, period ~219 -> due 935/1154/1372 of 1488 = 3; natives take seq 1..N, so the first render (kept) is seq N+1.
+            assert len(frames) == windows
             frame = frames[0]
             wire = await sub.receive()
             assert frame.width == len(frame.pixels or b"")

@@ -86,7 +86,8 @@ async def test_zoom_cadence_with_production_20ms_chunks(width):
             tap.callback(pcm[start : start + chunk].tobytes())
     finally:
         await source.stop()
-    assert 38 <= len(frames) <= 42, (width, len(frames))
+    # Counted 2 s = 96000 samples; the 20 fps schedule is due every 48000/20 = 2400 input samples at any decimation, so exactly 96000/2400 = 40 frames.
+    assert len(frames) == 40, (width, len(frames))
 
 
 def test_audio_render_keeps_peak_when_column_contains_multiple_samples():
