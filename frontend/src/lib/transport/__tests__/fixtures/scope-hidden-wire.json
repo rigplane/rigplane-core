@@ -9,19 +9,19 @@
    [
     [
      "radioHealth",
+     "sinceMs"
+    ],
+    0
+   ],
+   [
+    [
+     "radioHealth",
      "scopeFlagReadback"
     ],
     {
      "outputOn": true,
      "scopeOn": true
     }
-   ],
-   [
-    [
-     "radioHealth",
-     "sinceMs"
-    ],
-    0
    ],
    [
     [
