@@ -67,6 +67,8 @@
   const hostDeclaration = readHostDeclaration();
   import WorkspaceSettingsPanel from '../controls/WorkspaceSettingsPanel.svelte';
   import WorkspaceImportExport from '../controls/WorkspaceImportExport.svelte';
+  // MOR-5791 C2: the stored spectrum and 3D preferences, mounted in the Appearance and tuning section below.
+  import SpectrumPreferences from '../controls/SpectrumPreferences.svelte';
   import DspPanel from '../panels/DspPanel.svelte';
   import AgcPanel from '../panels/AgcPanel.svelte';
   import RfFrontEnd from '../panels/RfFrontEnd.svelte';
@@ -953,6 +955,8 @@
 
         <CollapsiblePanel title="WORKSPACE" panelId="desktop-workspace">
           <WorkspaceSettingsPanel {skinId} />
+          <!-- MOR-5791 C2: spectrum and 3D preferences, bound to the same stores as the panorama's More menu. -->
+          <SpectrumPreferences />
           <WorkspaceImportExport />
         </CollapsiblePanel>
 
