@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import type { ServerState } from '../../../src/lib/types/state';
 import type { WsCommand } from '../../../src/lib/types/protocol';
 import type { RadioIntent } from '../../../src/lib/runtime/commands/radio-intents';
@@ -28,10 +28,14 @@ interface TraceSample { sweepId: string; floor: number; ripple: number; carrier:
 declare global {
   interface Window {
     waterfallTraceSamples: TraceSample[];
+    waterfallCaptureRequest: number;
+    waterfallCaptureSerial: number;
     waterfallSweepBuffer: {
       start(): void;
       releaseNext(): string | null;
       stop(): void;
+      hold(): void;
+      discard(): void;
     };
   }
 }
@@ -83,6 +87,15 @@ async function watchTrace(page: Page) {
         releasedSweepId = null;
         virtual.active = false;
         for (const message of remaining ?? []) message.deliver();
+      },
+      hold() {
+        if (pending !== null) return;
+        pending = [];
+      },
+      discard() {
+        if (pending === null) return;
+        pending = null;
+        releasedSweepId = null;
       },
     };
 
@@ -244,21 +257,50 @@ function floorStep(samples: TraceSample[]): number {
 
 async function watchWaterfall(page: Page) {
   await page.addInitScript(() => {
+    window.waterfallCaptureRequest = 0;
+    window.waterfallCaptureSerial = 0;
     const gl = WebGL2RenderingContext.prototype;
     const draw = gl.drawArrays;
     gl.drawArrays = function (this: WebGL2RenderingContext, ...args: Parameters<typeof draw>) {
       draw.apply(this, args);
       const canvas = this.canvas;
       if (!(canvas instanceof HTMLCanvasElement) || !canvas.closest('.waterfall-history')) return;
+      canvas.dataset.drawCount = String(Number(canvas.dataset.drawCount ?? 0) + 1);
+      const request = window.waterfallCaptureRequest;
+      if (!request) return;
       const width = this.drawingBufferWidth;
       const row = new Uint8Array(width * 4);
       this.readPixels(0, this.drawingBufferHeight - 1, width, 1, this.RGBA, this.UNSIGNED_BYTE, row);
       const colors = Array.from({ length: width }, (_, x) => row.subarray(x * 4, x * 4 + 4).join(','));
       canvas.dataset.floorPixel = colors[Math.floor(width / 4)];
       canvas.dataset.centerPixels = JSON.stringify([...new Set(colors.slice(Math.floor(width * 0.4), Math.ceil(width * 0.6)))]);
-      canvas.dataset.drawCount = String(Number(canvas.dataset.drawCount ?? 0) + 1);
+      canvas.dataset.captureRequest = String(request);
     };
   });
+}
+
+// Capture only while checking pixels; a request is fulfilled by a subsequent real draw.
+async function expectWaterfallPixel(page: Page, kind: 'floor' | 'center', expected: string, options?: { not?: boolean; timeout?: number }) {
+  const request = await page.evaluate(() => {
+    const id = ++window.waterfallCaptureSerial;
+    window.waterfallCaptureRequest = id;
+    return id;
+  });
+  try {
+    await expect.poll(() => page.evaluate(({ selector, request, kind, expected, negate }) => {
+      const canvas = document.querySelector<HTMLCanvasElement>(selector);
+      if (canvas?.dataset.captureRequest !== String(request)) return false;
+      const value = kind === 'floor' ? canvas.dataset.floorPixel : canvas.dataset.centerPixels;
+      if (value === undefined) return false;
+      const matches = kind === 'floor' ? value === expected : value.includes(expected);
+      return negate ? !matches : matches;
+    }, { selector: WATERFALL_CANVAS, request, kind, expected, negate: !!options?.not }),
+    { timeout: options?.timeout }).toBe(true);
+  } finally {
+    await page.evaluate(id => {
+      if (window.waterfallCaptureRequest === id) window.waterfallCaptureRequest = 0;
+    }, request);
+  }
 }
 
 async function afterPaintedRows(page: Page) {
@@ -285,32 +327,49 @@ async function pageAnswers(page: Page) {
 }
 
 async function importWorkspaceJson(page: Page, json: string) {
-  await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
-  const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
-  const workspace = settings.getByRole('button', { name: 'WORKSPACE', exact: true });
-  if (await workspace.getAttribute('aria-expanded') === 'false') {
-    await workspace.click({ timeout: 10_000 });
-  }
-
-  const textarea = settings.getByTestId('workspace-import-textarea');
-  const importButton = settings.getByTestId('workspace-import-button');
-  const rejection = settings.getByTestId('workspace-import-rejected');
-  await textarea.fill(json);
-
-  let rejected = false;
-  await expect(async () => {
-    await pageAnswers(page);
-    if (!(await rejection.isVisible())) {
-      await importButton.click({ timeout: 10_000 });
+  await page.evaluate(() => window.waterfallSweepBuffer.hold());
+  try {
+    await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
+    const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+    const workspace = settings.getByRole('button', { name: 'WORKSPACE', exact: true });
+    if (await workspace.getAttribute('aria-expanded') === 'false') {
+      await workspace.click({ timeout: 10_000 });
     }
-    rejected = await rejection.isVisible();
-    if (!rejected) await expect(textarea).toHaveValue('', { timeout: 10_000 });
-  }).toPass({ timeout: 0 });
-  // Fail outside toPass so a product rejection ends the retry loop.
-  if (rejected) throw new Error(`Workspace import rejected: ${await rejection.innerText()}`);
 
-  await page.keyboard.press('Escape');
-  await expect(settings).toHaveCount(0);
+    const textarea = settings.getByTestId('workspace-import-textarea');
+    const importButton = settings.getByTestId('workspace-import-button');
+    const rejection = settings.getByTestId('workspace-import-rejected');
+    await textarea.fill(json);
+
+    await pageAnswers(page);
+    await importButton.click({ timeout: 10_000 });
+    await expect.poll(async () => {
+      if (await rejection.isVisible()) return 'rejected';
+      return (await textarea.inputValue()) === '' ? 'imported' : 'pending';
+    }, { timeout: 10_000 }).not.toBe('pending');
+    if (await rejection.isVisible()) throw new Error(`Workspace import rejected: ${await rejection.innerText()}`);
+
+    await page.keyboard.press('Escape');
+    await expect(settings).toHaveCount(0);
+  } finally {
+    await page.evaluate(() => window.waterfallSweepBuffer.discard());
+  }
+}
+
+// Mutate each control at most once; a failed action remains visible as a failure.
+async function setPressed(toggle: Locator, pressed: boolean, open: () => Promise<void>) {
+  const want = String(pressed);
+  await open();
+  if (await toggle.getAttribute('aria-pressed', { timeout: 10_000 }) !== want) {
+    await toggle.click({ timeout: 10_000 });
+  }
+  await expect(toggle).toHaveAttribute('aria-pressed', want, { timeout: 10_000 });
+}
+
+async function openMore(page: Page, more: Locator) {
+  const dialog = page.getByRole('dialog', { name: 'More scope controls' });
+  if (!(await dialog.isVisible())) await more.click({ timeout: 10_000 });
+  await expect(dialog).toBeVisible({ timeout: 10_000 });
 }
 
 async function radioRef(page: Page) {
@@ -384,7 +443,6 @@ for (const portrait of [false, true]) {
       await openPanorama(page, `${BASE_URL}/?ui=v2`);
       await expect.poll(() => frames.some(frame => frame.pixels)).toBe(true);
       await expect.poll(() => radioRef(page)).toBe(5);
-      const waterfall = page.locator(WATERFALL_CANVAS);
       const ref = page.getByTestId('scope-ref-value');
       const increase = page.getByTestId('scope-ref').getByRole('button', { name: /^Increase (scope reference|Waterfall offset)$/ });
       const auto = page.getByTestId('scope-auto-floor-toggle');
@@ -394,27 +452,27 @@ for (const portrait of [false, true]) {
         await page.getByRole('tab', { name: 'SCOPE', exact: true }).click({ timeout: 10_000 });
         await expect(auto).toHaveCount(0);
         await afterPaintedRows(page);
-        await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
-        await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
+        await expectWaterfallPixel(page, 'floor', DARK);
+        await expectWaterfallPixel(page, 'center', CARRIER_AT_WHITE);
         await expect(ref).toHaveText('5');
         await increase.click({ timeout: 10_000 });
         await expect(ref).toHaveText('10');
         await expect.poll(() => radioRef(page)).toBe(10);
         await afterPaintedRows(page);
-        await expect(waterfall).not.toHaveAttribute('data-floor-pixel', DARK);
+        await expectWaterfallPixel(page, 'floor', DARK, { not: true });
         await afterPaintedRows(page);
-        await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK, { timeout: 22_000 });
-        await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
+        await expectWaterfallPixel(page, 'floor', DARK, { timeout: 22_000 });
+        await expectWaterfallPixel(page, 'center', CARRIER_AT_WHITE);
         expect(writes()).toEqual([10]);
         return;
       }
 
       await afterPaintedRows(page);
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
-      await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
+      await expectWaterfallPixel(page, 'floor', DARK);
+      await expectWaterfallPixel(page, 'center', CARRIER_AT_WHITE);
       await expect(ref).toHaveText('0');
       const more = page.getByRole('button', { name: 'More scope controls' });
-      await more.click({ timeout: 10_000 });
+      await openMore(page, more);
       await expect(auto).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
       const ticks = page.locator('.db-scale .tick');
@@ -430,8 +488,8 @@ for (const portrait of [false, true]) {
       await increase.click({ timeout: 10_000 });
       await expect(ref).toHaveText('+5');
       await afterPaintedRows(page);
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', FLOOR_NUDGED_5DB);
-      await expect(waterfall).toHaveAttribute('data-center-pixels', new RegExp(CARRIER_AT_WHITE));
+      await expectWaterfallPixel(page, 'floor', FLOOR_NUDGED_5DB);
+      await expectWaterfallPixel(page, 'center', CARRIER_AT_WHITE);
       const nudged = await readTrace(page, frames);
       const raisedBy = baselineFloor - median(nudged.map(sample => sample.floor));
       const expectedRise = (1 - ADAPTIVE_LEVELS.traceFloorHeight) * 5 * ADAPTIVE_LEVELS.refStepPerDb / ADAPTIVE_LEVELS.minRange;
@@ -443,7 +501,7 @@ for (const portrait of [false, true]) {
       await page.keyboard.press('-');
       await expect(ref).toHaveText('0');
       await afterPaintedRows(page);
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', DARK);
+      await expectWaterfallPixel(page, 'floor', DARK);
       const reset = await readTrace(page, frames);
       expect(Math.abs(median(reset.map(sample => sample.floor)) - baselineFloor)).toBeLessThan(adaptiveTolerance);
       expect(await radioRef(page)).toBe(5);
@@ -453,7 +511,7 @@ for (const portrait of [false, true]) {
       // AVG and AUTO sit in collapsed MORE sections ("Spectrum trace", "Waterfall"); a section stays open once opened.
       const openMoreSection = async (id: 'trace' | 'waterfall') => {
         const section = page.getByTestId(`scope-more-section-${id}`);
-        await more.click({ timeout: 10_000 });
+        await openMore(page, more);
         if (!(await section.evaluate(el => (el as HTMLDetailsElement).open))) {
           await section.locator('summary').click({ timeout: 10_000 });
         }
@@ -464,23 +522,17 @@ for (const portrait of [false, true]) {
       await expect(avgToggle).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
       const adaptiveAveraged = await readTrace(page, frames, SMOOTHING_SWEEPS);
-      await openMoreTrace();
-      await avgToggle.click({ timeout: 10_000 });
-      await expect(avgToggle).toHaveAttribute('aria-pressed', 'false');
+      await setPressed(avgToggle, false, openMoreTrace);
       await page.keyboard.press('Escape');
       const adaptiveRaw = await readTrace(page, frames, SMOOTHING_SWEEPS);
       expect(floorStep(adaptiveAveraged)).toBeLessThan(floorStep(adaptiveRaw) * 0.75);
-      await openMoreTrace();
-      await avgToggle.click({ timeout: 10_000 });
-      await expect(avgToggle).toHaveAttribute('aria-pressed', 'true');
+      await setPressed(avgToggle, true, openMoreTrace);
       await page.keyboard.press('Escape');
 
-      await openMoreSection('waterfall');
-      await auto.click({ timeout: 10_000 });
-      await expect(auto).toHaveAttribute('aria-pressed', 'false');
+      await setPressed(auto, false, () => openMoreSection('waterfall'));
       await expect(ref).toHaveText('5');
       await afterPaintedRows(page);
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
+      await expectWaterfallPixel(page, 'floor', FIXED_FLOOR_AT_5DB);
       await expect(ticks).toHaveText(['0', '-20', '-40', '-60']);
       const avg = page.getByRole('dialog', { name: 'More scope controls' }).getByRole('button', { name: 'Average', exact: true });
       await expect(avg).toHaveAttribute('aria-pressed', 'true');
@@ -493,9 +545,7 @@ for (const portrait of [false, true]) {
       const rawCarrier = fixedY(70, 0);
       expect(Math.abs(median(averaged.map(sample => sample.floor)) - rawFloor)).toBeLessThan(pixelTolerance);
 
-      await openMoreTrace();
-      await avg.click({ timeout: 10_000 });
-      await expect(avg).toHaveAttribute('aria-pressed', 'false');
+      await setPressed(avg, false, openMoreTrace);
       await page.keyboard.press('Escape');
       await expect(ticks).toHaveText(['0', '-20', '-40', '-60']);
       const rawStart = sweeps.length;
@@ -516,13 +566,13 @@ for (const portrait of [false, true]) {
       await expect(ref).toHaveText('0');
       await expect.poll(() => radioRef(page)).toBe(0);
       await afterPaintedRows(page);
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_0DB);
+      await expectWaterfallPixel(page, 'floor', FIXED_FLOOR_AT_0DB);
       expect(writes()).toEqual([0]);
       await increase.click({ timeout: 10_000 });
       await expect(ref).toHaveText('5');
       await expect.poll(() => radioRef(page)).toBe(5);
       await afterPaintedRows(page);
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
+      await expectWaterfallPixel(page, 'floor', FIXED_FLOOR_AT_5DB);
       expect(writes()).toEqual([0, 5]);
 
       await importWorkspaceJson(page, JSON.stringify({ ...DEFAULT_WORKSPACE, visibleSurfaces: { 'scope-controls': [] } }));
@@ -533,7 +583,7 @@ for (const portrait of [false, true]) {
       await expect(auto).toHaveCount(0);
       // The user switched AUTO off before the toggle disappeared: that choice holds, the new rows stay on the fixed mapping.
       await afterPaintedRows(page);
-      await expect(waterfall).toHaveAttribute('data-floor-pixel', FIXED_FLOOR_AT_5DB);
+      await expectWaterfallPixel(page, 'floor', FIXED_FLOOR_AT_5DB);
       expect(writes()).toEqual([0, 5]);
 
       // A second import restores the scope controls and rebuilds the panel; the user's AUTO choice must survive that and a page reload.
