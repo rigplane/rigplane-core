@@ -358,6 +358,8 @@ _MAX_POST_BODY = 256 * 1024  # 256 KiB — hard ceiling for all POST body reads
 _MAX_COMMAND_BATCH_STEPS = 128
 _COMMAND_BATCH_STEP_TIMEOUT = 10.0
 _DELIVERY_EPOCH_ATTEMPTS = 2
+_SCOPE_HEALTH_TICK = 1.0
+_SCOPE_PAUSE_SILENCE = 3.0
 # MOR-4244 (docs/architecture/state-delivery-liveness.md): a state change whose
 # delivery key differs only in ``PublicStateDeliveryKey.liveness`` goes out at
 # most once per this interval; a content change goes out at once.
@@ -4096,24 +4098,49 @@ class WebServer:
     async def _scope_health_monitor(self) -> None:
         """Publish typed session visibility facts."""
         clock = asyncio.get_running_loop().time
+        interval = self._scope_health_interval
+        tick = min(_SCOPE_HEALTH_TICK, interval)
+        pause_silence = min(_SCOPE_PAUSE_SILENCE, interval)
+        next_heavy = clock() + interval
 
         def link_flowing() -> bool:
             return self._radio_ready() and self._civ_link_flowing(clock())
 
         try:
             while True:
-                await asyncio.sleep(self._scope_health_interval)
+                await asyncio.sleep(min(tick, max(0.0, next_heavy - clock())))
+                heavy = clock() >= next_heavy
+                if heavy:
+                    next_heavy = clock() + interval
                 session = self._radio_scope_session
                 if session is None or self._radio is None:
                     continue
                 try:
-                    await session.refresh_hidden_flags(
+                    readback_received = await session.refresh_hidden_flags(
                         link_flowing=link_flowing,
-                        silence_seconds=self._scope_health_interval,
+                        silence_seconds=pause_silence,
+                        # Bring the first probe forward and keep the retry spacing.
+                        backoff_seconds=interval,
                     )
+                    if (
+                        not heavy
+                        and readback_received
+                        and session is self._radio_scope_session
+                        and link_flowing()
+                        and (paused := session.paused_fact(civ_flowing=True))
+                        is not None
+                    ):
+                        now = clock()
+                        self._publish_scope_hidden(
+                            True,
+                            now=now,
+                            cause="scope_paused",
+                            diagnostics=session.hidden_diagnostics(now=now),
+                            flag_readback=paused.flag_readback,
+                        )
                 except Exception:
                     logger.warning("scope health flag probe failed", exc_info=True)
-                if session is not self._radio_scope_session:
+                if not heavy or session is not self._radio_scope_session:
                     continue
                 now = clock()
                 fact = session.health(

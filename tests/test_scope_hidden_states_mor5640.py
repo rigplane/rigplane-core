@@ -556,6 +556,104 @@ async def test_user_enable_supersedes_sdk_scope_off_intent(virtual_clock) -> Non
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+async def streaming_scope(virtual_clock: VirtualClock):
+    radio = _scope_radio()
+    radio.get_scope_session_state.return_value = (True, True)
+    session = attach_scope_session(radio, clock=virtual_clock)
+    srv = WebServer(radio, WebConfig())
+    srv.scope_hub
+    await session.set_demand(ScopeDemand(1, 1))
+    _feed_scope_health(srv, _live_scope_frame())
+    radio.get_scope_session_state.reset_mock()
+    radio.scope_writes.clear()
+    radio.enable_scope.reset_mock()
+    return srv, radio
+
+
+@pytest.mark.timeout(30)
+async def test_monitor_publishes_scope_paused_at_four_seconds(
+    virtual_clock: VirtualClock, streaming_scope
+) -> None:
+    srv, radio = streaming_scope
+    radio.get_scope_session_state.return_value = (False, True)
+
+    async def scenario() -> None:
+        last_frame = virtual_clock()
+        for _ in range(3):
+            _fresh_civ(radio, virtual_clock)
+            await virtual_clock.elapse(1)
+            assert _scope_hidden_verdict(srv) is None
+            radio.get_scope_session_state.assert_not_awaited()
+
+        _fresh_civ(radio, virtual_clock)
+        await virtual_clock.elapse(1)
+        # The one-second tick at t=4 is the first strictly beyond 3 s of silence.
+        assert virtual_clock() == last_frame + 4
+        health = srv.build_public_state()["radioHealth"]
+        assert health["scopeHidden"] is True
+        assert health["scopeHiddenCause"] == "scope_paused"
+        assert health["scopeFlagReadback"] == {"scopeOn": False, "outputOn": True}
+        radio.get_scope_session_state.assert_awaited_once()
+
+        # The full health tick at t=10 must keep the confirmed pause visible.
+        _fresh_civ(radio, virtual_clock)
+        await virtual_clock.elapse(7)
+        assert _scope_hidden_verdict(srv) is True
+        assert _scope_hidden_cause(srv) == "scope_paused"
+        assert radio.scope_writes == []
+        radio.enable_scope.assert_not_awaited()
+
+    await _run_monitor(srv, scenario())
+
+
+@pytest.mark.timeout(30)
+async def test_monitor_fast_probe_leaves_both_on_unpublished(
+    virtual_clock: VirtualClock, streaming_scope
+) -> None:
+    srv, radio = streaming_scope
+
+    async def scenario() -> None:
+        for _ in range(9):
+            _fresh_civ(radio, virtual_clock)
+            await virtual_clock.elapse(1)
+            assert _scope_hidden_verdict(srv) is None
+            assert _scope_hidden_cause(srv) is None
+        radio.get_scope_session_state.assert_awaited_once()
+        assert "scopeFlagReadback" not in srv.build_public_state()["radioHealth"]
+
+        for _ in range(51):
+            _fresh_civ(radio, virtual_clock)
+            await virtual_clock.elapse(1)
+        assert radio.get_scope_session_state.await_count == 3
+
+    await _run_monitor(srv, scenario())
+
+
+@pytest.mark.timeout(30)
+async def test_monitor_discards_pause_readback_when_a_frame_arrives(
+    virtual_clock: VirtualClock, streaming_scope
+) -> None:
+    srv, radio = streaming_scope
+
+    async def readback_interrupted_by_frame() -> tuple[bool, bool]:
+        _feed_scope_health(srv, _live_scope_frame())
+        return False, True
+
+    radio.get_scope_session_state.side_effect = readback_interrupted_by_frame
+
+    async def scenario() -> None:
+        for _ in range(4):
+            _fresh_civ(radio, virtual_clock)
+            await virtual_clock.elapse(1)
+        radio.get_scope_session_state.assert_awaited_once()
+        assert _scope_hidden_verdict(srv) is None
+        assert _scope_hidden_cause(srv) is None
+        assert radio.scope_writes == []
+
+    await _run_monitor(srv, scenario())
+
+
 @pytest.mark.timeout(30)
 async def test_monitor_publishes_after_unexpected_probe_failure(
     virtual_clock: VirtualClock, caplog: pytest.LogCaptureFixture

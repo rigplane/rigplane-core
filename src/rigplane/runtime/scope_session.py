@@ -610,8 +610,13 @@ class ScopeSession:
         )
 
     async def refresh_hidden_flags(
-        self, *, link_flowing: Callable[[], bool], silence_seconds: float
-    ) -> None:
+        self,
+        *,
+        link_flowing: Callable[[], bool],
+        silence_seconds: float,
+        backoff_seconds: float | None = None,
+    ) -> bool:
+        """Probe if due and report whether a fresh readback was accepted."""
         async with self._lock:
             now = self._clock()
             last = max(
@@ -635,8 +640,9 @@ class ScopeSession:
                 or now < self._next_hidden_flag_read
                 or not link_flowing()
             ):
-                return
-            self._next_hidden_flag_read = now + max(1.0, silence_seconds) * (
+                return False
+            backoff = silence_seconds if backoff_seconds is None else backoff_seconds
+            self._next_hidden_flag_read = now + max(1.0, backoff) * (
                 2**self._hidden_flag_reads
             )
             self._hidden_flag_reads += 1
@@ -657,10 +663,28 @@ class ScopeSession:
                     self._hidden_flag_reads  # zero if a frame arrived during the read
                     and self._ready
                     and self.generation == generation
+                    and not self._tx
+                    and not (self.tx_probe is not None and self.tx_probe())
                 ):
                     self._hidden_flags = (state.scope_on, state.output_on)
+                    return True
             finally:
                 self._reading_hidden_flags = False
+            return False
+
+    def paused_fact(self, *, civ_flowing: bool) -> ScopeSessionHealth | None:
+        """Return the live pause verdict and arm its menu guard while CI-V flows."""
+        if not self._scope_paused_on_radio():
+            return None
+        if civ_flowing:
+            self._hidden_at = self._clock()
+        return ScopeSessionHealth(
+            True,
+            self._last_frame_at,
+            self._out_of_range,
+            "scope_paused",
+            self._hidden_flags,
+        )
 
     def health(
         self,
@@ -691,6 +715,12 @@ class ScopeSession:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         if self._unverified_writes == 1:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
+        if demanded:
+            # A live pause readback can precede the full silence window.
+            paused = self.paused_fact(civ_flowing=civ_flowing)
+            if paused is not None:
+                self._silent_guard_deferred = False
+                return paused
         recovery_expired = self._recovery_deadline is not None
         fresh = (
             self._last_frame_at is not None
@@ -706,30 +736,20 @@ class ScopeSession:
         if demanded:
             if scope_on is False or output_on is False:
                 self._silent_guard_deferred = False
-                paused = self._scope_paused_on_radio()
                 # An OFF reply during live CI-V silence can be the menu
                 # itself. Keep the guard when the session was enabled or
                 # already guarded, independently of the published cause.
                 if (
                     self._hidden_flags is not None
                     and civ_flowing
-                    and (
-                        paused
-                        or known_flags == (True, True)
-                        or self.menu_guard_active()
-                    )
+                    and (known_flags == (True, True) or self.menu_guard_active())
                 ):
                     self._hidden_at = now
-                cause: ScopeHiddenCause
-                if scope_on is False:
-                    cause = "scope_paused" if paused else "scope_off"
-                else:
-                    cause = "output_off"
                 return ScopeSessionHealth(
                     True,
                     self._last_frame_at,
                     self._out_of_range,
-                    cause,
+                    "scope_off" if scope_on is False else "output_off",
                     self._hidden_flags,
                 )
         if not demanded or (self._hidden_flags is None and not self.enabled):
