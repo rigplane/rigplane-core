@@ -752,6 +752,7 @@ async def test_scope_ws_menu_preserved_through_reconnect() -> None:
             assert decode_scope_frame_v2(payload).width == 475
 
             await _establish_menu_silence(srv, radio)
+            assert srv._radio_scope_session.menu_guard_active()  # noqa: SLF001
 
             # A soft reconnect while the menu is open must stay quiet: the
             # radio's registered post-reconnect callback fires the real

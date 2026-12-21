@@ -435,6 +435,7 @@ class RadioHealthPublic(_Strict):
     scopeHiddenCause: (
         Literal["scope_off", "output_off", "silent", "scope_paused"] | None
     ) = None
+    # Live CI-V flags sampled during silence, cleared when frames return.
     scopeFlagReadback: ScopeFlagReadbackPublic | None = None
     # MOR-5664: bounded per-attempt serial reconnect bookkeeping. Absent on
     # radios without a reconnect log (LAN, no poller yet).

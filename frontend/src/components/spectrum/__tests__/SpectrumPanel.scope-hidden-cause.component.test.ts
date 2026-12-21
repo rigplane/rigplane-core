@@ -31,6 +31,7 @@ import { IC7300_CAPABILITIES } from '$lib/runtime/adapters/__tests__/fixtures/ic
 import { validateCapabilities } from '$lib/types/capabilities';
 import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.svelte';
 import { radio } from '$lib/stores/radio.svelte';
+import { getRadioHealth } from '$lib/stores/connection.svelte';
 import { scopeController } from '$lib/runtime/scope-controller.svelte';
 import { loadScopeEnableGolden, loadScopeHiddenCauseGolden } from '$lib/runtime/__tests__/scope-wire-fixture';
 import * as wsClient from '$lib/transport/ws-client';
@@ -139,6 +140,7 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
   it('names the silent (menu) state when both settings read ON', () => {
     deliver(scopeHiddenWire.shown);
     deliver(scopeHiddenWire.hidden);
+    expect(getRadioHealth()?.scopeFlagReadback).toEqual({ scopeOn: true, outputOn: true });
     expect(note()?.textContent).toContain(SILENT);
     expect(note()?.textContent).not.toContain(GENERIC);
     expect(button()?.textContent).toBe(TURN_ON);

@@ -347,6 +347,34 @@ async def test_hidden_flag_probe_backs_off_after_read_failure(
     assert writer.writes == []
 
 
+@pytest.mark.parametrize("seen_frame", [False, True], ids=["unseen-frame", "paused"])
+async def test_live_scope_off_keeps_menu_guard_through_reconnect(
+    virtual_clock: VirtualClock, seen_frame: bool
+) -> None:
+    writer = _Writer()
+    session = await _demanded_session(virtual_clock, writer)
+    if seen_frame:
+        session.on_frame(_live_scope_frame())
+    virtual_clock.advance(2)
+    writer.state = ScopeState(False, False)
+
+    await session.refresh_hidden_flags(link_flowing=lambda: True, silence_seconds=1)
+    fact = session.health(civ_flowing=True)
+    assert fact.flag_readback == (False, False)
+    assert fact.cause == ("scope_paused" if seen_frame else "scope_off")
+
+    await session.invalidate(connection_epoch=1)
+    # A flag observation during reconnect must not turn into an enable write.
+    session.observe("output_on", False)
+    await session.set_ready(True)
+    await session.reconcile()
+
+    assert writer.writes == []
+    assert session.menu_guard_active()
+    await session.user_enable()
+    assert writer.writes == [("scope_on", True, 0), ("output_on", True, 0)]
+
+
 # ---------------------------------------------------------------------------
 # Session-level: diagnostics evidence (readbacks, frame age, all-zero)
 # ---------------------------------------------------------------------------

@@ -506,7 +506,7 @@ class ScopeSession:
                     )
             elif self._original is None:
                 self._desired.clear()
-            await self._reconcile()
+            await self._reconcile(automatic=False)
 
     async def flush_pending_restore(self) -> None:
         """Run a pending grace restore at once.
@@ -564,6 +564,7 @@ class ScopeSession:
             previous is None
             or now - previous <= SCOPE_RECOVERY_SILENCE_SECONDS
             or self._reading_hidden_flags
+            or self.menu_guard_active()
             or self._scope_paused_on_radio()
             or not any(d.active for d in self._demands.values())
             or not self._target_flags()[0]
@@ -694,25 +695,34 @@ class ScopeSession:
         if demanded and fresh and not self._reread_pending:
             self._hidden_at = None
             return ScopeSessionHealth(False, self._last_frame_at, self._out_of_range)
-        scope_on, output_on = self._hidden_flags or self._health_flags()
+        known_flags = self._health_flags()
+        scope_on, output_on = self._hidden_flags or known_flags
         if demanded:
-            if scope_on is False:
+            if scope_on is False or output_on is False:
                 paused = self._scope_paused_on_radio()
-                if paused and civ_flowing:
+                # An OFF reply during live CI-V silence can be the menu
+                # itself. Keep the guard when the session was enabled or
+                # already guarded, independently of the published cause.
+                if (
+                    self._hidden_flags is not None
+                    and civ_flowing
+                    and (
+                        paused
+                        or known_flags == (True, True)
+                        or self.menu_guard_active()
+                    )
+                ):
                     self._hidden_at = now
+                cause: ScopeHiddenCause
+                if scope_on is False:
+                    cause = "scope_paused" if paused else "scope_off"
+                else:
+                    cause = "output_off"
                 return ScopeSessionHealth(
                     True,
                     self._last_frame_at,
                     self._out_of_range,
-                    "scope_paused" if paused else "scope_off",
-                    self._hidden_flags,
-                )
-            if output_on is False:
-                return ScopeSessionHealth(
-                    True,
-                    self._last_frame_at,
-                    self._out_of_range,
-                    "output_off",
+                    cause,
                     self._hidden_flags,
                 )
         if not demanded or (self._hidden_flags is None and not self.enabled):
@@ -880,7 +890,7 @@ class ScopeSession:
             previous_desired = dict(self._desired)
             self._set_desired(receiver=receiver, **settings)
             try:
-                await self._reconcile()
+                await self._reconcile(automatic=False)
             except ValueError:
                 self._desired = previous_desired
                 raise
@@ -979,7 +989,7 @@ class ScopeSession:
             self._out_of_range = False
         self.observe(name, value, receiver)
 
-    async def _reconcile(self) -> None:
+    async def _reconcile(self, *, automatic: bool = True) -> None:
         if (
             not self._ready
             or self._tx
@@ -1045,6 +1055,10 @@ class ScopeSession:
             self._settling.clear()
             self._restore_pending = self._paused = False
             self._connection_epoch = None
+            return
+        # Restoration and explicit demand changes still use their own
+        # write paths. A readiness transition must not replay active scope.
+        if automatic and not self._paused and self.menu_guard_active():
             return
         if self._scope_paused_on_radio() and self._target_flags()[0]:
             return
