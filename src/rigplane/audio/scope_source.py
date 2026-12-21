@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Literal, Protocol
@@ -80,6 +79,7 @@ class AudioFftSource:
         self._frame_facts: AudioPassband | None = None
         self._native_width: int | None = None
         self._zoom: AudioZoomFft | None = None
+        self._zoom_input_samples = 0
         self.producer = self._make_producer()
 
     def _make_producer(self, facts: AudioPassband | None = None) -> AudioFftScope:
@@ -102,6 +102,13 @@ class AudioFftSource:
         return producer
 
     def capabilities(self) -> SourceCapabilities:
+        facts = self._frame_facts
+        if facts is None:
+            try:
+                facts = self._facts()
+            except ValueError:
+                facts = None
+        zoom = facts is not None and facts.usable_audio_hz is not None
         return SourceCapabilities(
             (None,),
             ("free",),
@@ -109,7 +116,7 @@ class AudioFftSource:
             self._native_width,
             self._fps,
             "tuned frequency + receiver passband",
-            resolution="view" if self._facts().usable_audio_hz is not None else "fixed",
+            resolution="view" if zoom else "fixed",
         )
 
     def resolve_view(self, view: ViewRequest, receiver: int | None = None) -> View:
@@ -271,7 +278,9 @@ class AudioFftSource:
                 values = np.interp(centers, x, y)
                 # Include each measured point in its column, including a peak
                 # that falls between the centre interpolation samples.
-                indices: np.ndarray = np.asarray(np.searchsorted(edges, x, side="right")) - 1
+                indices: np.ndarray = (
+                    np.asarray(np.searchsorted(edges, x, side="right")) - 1
+                )
                 valid = (
                     (indices >= 0)
                     & (indices < request.width)
@@ -316,6 +325,7 @@ class AudioFftSource:
                     margin = (hi - lo) / 8
                     lo, hi = max(0.0, lo), min(self._sample_rate / 2, hi)
                     if lo < hi:
+                        self._zoom_input_samples = 0
                         self._zoom = AudioZoomFft(
                             self._sample_rate,
                             max(0.0, lo - margin),
@@ -325,9 +335,14 @@ class AudioFftSource:
                         )
             self._frame_facts = facts
             if self._zoom is not None:
-                for spectrum in self._zoom.feed(np.frombuffer(pcm, dtype="<i2")):
+                samples = np.frombuffer(pcm, dtype="<i2")
+                self._zoom_input_samples += samples.size
+                # All spectra from one chunk share its end time in input
+                # sample time, as windows in one legacy feed share one clock.
+                chunk_time = self._zoom_input_samples / self._sample_rate
+                for spectrum in self._zoom.feed(samples):
                     db = np.maximum(spectrum.db, -280.0)
-                    mapped = self.producer.emit_zoom(db, spectrum.inband_db, time.monotonic())
+                    mapped = self.producer.emit_zoom(db, spectrum.inband_db, chunk_time)
                     if mapped is None:
                         continue
                     pixels = np.frombuffer(mapped.pixels, dtype=np.uint8)

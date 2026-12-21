@@ -91,6 +91,7 @@ async def capture(name: str, output: Path) -> None:
         for start in range(0, count, HOP):
             clock.now = 1 + (start + HOP) / RATE
             tap.callback(pcm[start : start + HOP].tobytes())
+            await asyncio.sleep(0)
             if first_ms is None and any(frame.pixels for frame in wire):
                 first_ms = (start + HOP) * 1000 / RATE
             if sum(frame.pixels is not None for frame in wire) >= 60:

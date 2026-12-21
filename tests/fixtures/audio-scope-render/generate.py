@@ -129,7 +129,7 @@ async def generate(destination: Path) -> None:
                         2
                         * np.pi
                         * inputs["toneHz"]
-                        * np.arange(inputs["fftSize"] if pitch is None else 6000)
+                        * np.arange(inputs["fftSize"] if pitch is None else 16384)
                         / inputs["sampleRateHz"]
                     )
                 )
@@ -141,6 +141,9 @@ async def generate(destination: Path) -> None:
                 fft_scope, "time", SimpleNamespace(monotonic=ManualClock(1))
             ):
                 tap.callback(pcm)
+            # A qualified CW frame reaches the socket as its render, which
+            # the hub schedules on the loop; legacy modes encode directly.
+            await asyncio.sleep(0)
             assert len(frames) == 1
             frame = frames[0]
             wire = await sub.receive()

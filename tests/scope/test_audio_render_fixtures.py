@@ -37,11 +37,18 @@ async def test_audio_render_generator_is_reproducible_and_reference_decodes(tmp_
         frame = decode_scope_frame_v2(wire)
         facts, inputs = metadata["audioPassband"], metadata["input"]
         assert frame.source == frame.source_id == "audio_fft" and frame.receiver is None
-        assert frame.seq == 2 and frame.epoch == 0 and frame.sent_at_ms is None
+        # Legacy modes keep the base single delivery (seq 1); a qualified CW
+        # frame's native delivery is superseded by its render (seq 2).
+        expected_seq = 1 if inputs["mode"] in ("USB", "LSB") else 2
+        assert frame.seq == expected_seq and frame.epoch == 0
+        assert frame.sent_at_ms is None
         assert frame.pixels is not None
-        # The view renderer projects both zoom and legacy spectra onto the
-        # requested display columns, independently of native FFT width.
-        assert frame.width == len(frame.pixels) == 2048
+        # Legacy modes keep the native FFT width; qualified CW is rendered
+        # onto the requested columns.
+        expected_width = (
+            inputs["fftSize"] // 2 + 1 if inputs["mode"] in ("USB", "LSB") else 2048
+        )
+        assert frame.width == len(frame.pixels) == expected_width
         peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
         rf_peak = (
             frame.view_start_hz

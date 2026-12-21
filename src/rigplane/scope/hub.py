@@ -634,6 +634,11 @@ class ScopeHub:
             else source.plugin.capabilities().native_width_for(frame.receiver)
         )
         renders_changed = False
+        audio_zoom = (
+            source.plugin.kind == "audio_fft"
+            and source.renderer is not None
+            and source.plugin.capabilities().resolution == "view"
+        )
         for client in tuple(source.clients):
             if isinstance(client, NativeScopeSubscription):
                 if client._target.receiver == frame.receiver:
@@ -641,13 +646,11 @@ class ScopeHub:
                 continue
             if client.granted.receiver != frame.receiver:
                 continue
-            # Audio renders are produced with the same analysis frame. Wait
-            # for that render so a byte-resampled fallback cannot precede it.
-            if (
-                source.plugin.kind == "audio_fft"
-                and source.renderer is not None
-                and client._max_fps > 0
-            ):
+            # A zoom analysis frame is rendered from the same spectrum.
+            # Wait for that render so a byte-resampled fallback cannot
+            # precede it. Legacy audio (edges unknown, fixed resolution)
+            # has no render and keeps its canonical frame.
+            if audio_zoom and client._max_fps > 0:
                 continue
             if not client._view_resolution:
                 client.granted = replace(

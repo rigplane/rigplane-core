@@ -45,7 +45,9 @@ async def test_zoom_render_width_peak_and_follow_intersection():
         )
         await asyncio.sleep(0)
         assert encoded[-1].width == sub.granted.width == 800
-        assert sub.granted.coverage == Coverage(14_099_980, 14_100_020)
+        # A span narrower than the passband stays on its audio-zero end
+        # (MOR-5900); the render's coverage is that view inside the band.
+        assert sub.granted.coverage == Coverage(14_099_968.75, 14_100_008.75)
         assert passive.granted.coverage == Coverage(14_099_968.75, 14_100_031.25)
         assert max(encoded[-1].pixels) > 100
     finally:
@@ -119,7 +121,10 @@ async def test_follow_passband_has_dense_bins_and_correct_tone_position(
     actual = frame.coverage.start_hz + peak * (
         frame.coverage.end_hz - frame.coverage.start_hz
     ) / (len(frame.pixels) - 1)
-    assert abs(actual - (tuned + offset)) <= 5
+    # Unknown-edge modes keep the legacy 11.72 Hz bins, so their peak can
+    # only be placed within one bin; the zoom grid places it within 5 Hz.
+    tolerance = 5 if usable else rate / 4096
+    assert abs(actual - (tuned + offset)) <= tolerance
 
 
 @pytest.mark.parametrize("sideband", ["upper", "lower"])
@@ -827,8 +832,8 @@ async def test_real_pcm_hub_grants_only_emitted_crop_bins(sideband, lo, hi, widt
         tap.callback(pcm)
         assert len(native[-1].pixels) == width
         await asyncio.sleep(0)
-        assert encoded[-1].width == sub.granted.width == 1024
-        assert len(encoded[-1].pixels) == 1024
+        assert encoded[-1].width == sub.granted.width == width
+        assert len(encoded[-1].pixels) == width
         assert native[-1].native_width == source.capabilities().native_width == width
     finally:
         await sub.close()
@@ -869,7 +874,7 @@ async def test_real_pcm_crop_width_changes_update_existing_hub_client(
             await virtual_clock.elapse(0.1)
             tap.callback(pcm)
             await asyncio.sleep(0)
-            assert encoded[-1].width == sub.granted.width == 2800
+            assert encoded[-1].width == sub.granted.width == width
             assert source.capabilities().native_width == width
             assert encoded[-1].pixels is not None and max(encoded[-1].pixels) >= 100
     finally:
@@ -964,7 +969,7 @@ async def test_symmetric_mode_wider_than_pcm_nyquist_reports_only_available_rf()
         tap.callback(pcm)
         await asyncio.sleep(0)
         frame = encoded[-1]
-        assert frame.width == 4096
+        assert frame.width == 2049
         assert (frame.coverage_start_hz, frame.coverage_end_hz) == (
             view.start_hz,
             view.end_hz,

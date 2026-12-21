@@ -73,9 +73,12 @@ class AudioZoomFft:
             0.265, max(0.0853333333333, 256 / (usable_high_hz - usable_low_hz))
         )
         self.window_samples = max(2, round(rate * aperture))
-        self._window = np.hanning(self.window_samples)
-        # Padding smooths the display, not the independent resolution.
-        self._fft_size = 1 << (4 * self.window_samples - 1).bit_length()
+        self._window = np.hanning(self.window_samples).astype(np.float32)
+        # Padding smooths the display, not the independent resolution: at
+        # least 4x the window and at least 1024 points, so a narrow band
+        # still carries a few hundred padded samples across its width.
+        target = max(4 * self.window_samples, 1024)
+        self._fft_size = 1 << (target - 1).bit_length()
         if self.decimation > 1:
             taps = kaiser_lowpass(np, sample_rate, width / 2, rate - width / 2)
         else:
@@ -84,7 +87,11 @@ class AudioZoomFft:
         self._decimator = TranslatingDecimator(
             np,
             DecimatorPlan(
-                (DecimatorStagePlan(translate_taps(np, taps, radians), self.decimation),),
+                (
+                    DecimatorStagePlan(
+                        translate_taps(np, taps, radians), self.decimation
+                    ),
+                ),
                 rotate_after=0,
                 rotation_step_rad=-radians * self.decimation,
             ),
@@ -105,12 +112,19 @@ class AudioZoomFft:
                 (true_freq >= usable_low_hz) & (true_freq <= usable_high_hz)
             )
         )
-        self._true_mask = (true_freq >= usable_low_hz) & (true_freq <= usable_high_hz)
+        self._usable_mask = (self._frequencies >= usable_low_hz) & (
+            self._frequencies <= usable_high_hz
+        )
+        # Fixed-size decimator blocks (eight outputs each) make the FIR
+        # arithmetic independent of how the caller chunked the PCM.
+        self._block_samples = self.decimation * 8
+        self._pending: npt.NDArray[np.complex64] = np.empty(0, dtype=np.complex64)
         self.reset()
 
     def reset(self) -> None:
         """Discard mixer, filter, window and cadence history."""
         self._decimator.reset()
+        self._pending = np.empty(0, dtype=np.complex64)
         self._output_count = 0
         self._buffer: npt.NDArray[np.complex64] = np.empty(0, dtype=np.complex64)
         self._buffer_start = 0
@@ -121,7 +135,15 @@ class AudioZoomFft:
         """Consume a PCM chunk and return every due analysis in sample order."""
         if pcm.ndim != 1 or pcm.dtype != np.int16:
             raise ValueError("expected a one-dimensional PCM16 array")
-        data = self._decimator.process((pcm.astype(np.float32) / 32768).astype(np.complex64))
+        converted = (pcm.astype(np.float32) / 32768).astype(np.complex64)
+        combined = np.concatenate((self._pending, converted))
+        usable = combined.size // self._block_samples * self._block_samples
+        self._pending = combined[usable:].copy()
+        parts = [
+            self._decimator.process(combined[start : start + self._block_samples])
+            for start in range(0, usable, self._block_samples)
+        ]
+        data = np.concatenate(parts) if parts else np.empty(0, dtype=np.complex64)
         if data.size:
             if not self._buffer.size:
                 self._buffer_start = self._output_count
@@ -131,17 +153,15 @@ class AudioZoomFft:
         last = self._buffer_start + self._buffer.size - 1
         while self._next_end <= last:
             start = self._next_end - self.window_samples + 1 - self._buffer_start
-            segment = self._buffer[start : start + self.window_samples]
-            spectrum = np.fft.fftshift(
-                np.fft.fft(segment * self._window, n=self._fft_size)
-            )
+            windowed = self._buffer[start : start + self.window_samples] * self._window
+            spectrum = np.fft.fftshift(np.fft.fft(windowed, n=self._fft_size))
             magnitude = np.abs(spectrum[self._mask]) / self._window.sum()
             with np.errstate(divide="ignore"):
                 db = 20 * np.log10(magnitude)
-                true_magnitude = np.abs(
-                    np.fft.fftshift(np.fft.fft(segment * self._window))[self._true_mask]
-                ) / self._window.sum()
-                inband_db = 20 * np.log10(np.maximum(true_magnitude, 1e-14))
+            # Level percentiles come from the padded samples inside the
+            # usable band, never from the analysis skirts around it. The
+            # estimation copy is floored so digital silence stays finite.
+            inband_db = np.maximum(db[self._usable_mask], -280.0)
             results.append(
                 ZoomSpectrum(
                     self._frequencies.copy(),
