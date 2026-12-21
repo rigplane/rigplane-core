@@ -940,8 +940,7 @@ class AudioBroadcaster:
         self._web_codec: int = AUDIO_CODEC_PCM16
         self._radio_codec: AudioCodec | None = None
         self._sample_rate: int = 48000
-        self._listening_source_known = False
-        self._listening_source_is_opus = False
+        self._listening_source_codec: AudioCodec | None = None
         self._channels: int = 1
         # Per-client egress encoder pool (MOR-584, ADR §3.6): each Opus
         # WS client owns a dedicated transcoder (Opus encoders are
@@ -1552,10 +1551,8 @@ class AudioBroadcaster:
         rate_known = isinstance(_sr, int) and not isinstance(_sr, bool) and _sr > 0
         if rate_known:
             self._sample_rate = _sr
-        self._listening_source_known = isinstance(_codec, AudioCodec) and rate_known
-        self._listening_source_is_opus = isinstance(_codec, AudioCodec) and _codec in (
-            AudioCodec.OPUS_1CH,
-            AudioCodec.OPUS_2CH,
+        self._listening_source_codec = (
+            _codec if isinstance(_codec, AudioCodec) and rate_known else None
         )
         logger.info(
             "audio-broadcaster: %s codec=0x%02x sr=%d ch=%d",
@@ -1567,6 +1564,13 @@ class AudioBroadcaster:
         # Format may have changed — drop partial reframing buffers so no
         # stale PCM concatenates across a codec/format switch (MOR-596).
         self._client_opus_pcm_buffers.clear()
+        if not first:
+            self._refresh_listening_clients()
+        # Re-check DSP-on-Opus after the codec may have just flipped.
+        # Issue #762.
+        self._maybe_warn_dsp_opus_gate()
+
+    def _refresh_listening_clients(self, *, first: bool = False) -> None:
         for client_id, listening in self._client_listening.items():
             previous_error = listening.error
             self._configure_listening(listening, listening.requested)
@@ -1574,9 +1578,6 @@ class AudioBroadcaster:
                 self._clear_listening_egress(client_id)
             if listening.requested or (not first and previous_error != listening.error):
                 self._send_format_ack(client_id, requested_only=listening.requested)
-        # Re-check DSP-on-Opus after the codec may have just flipped.
-        # Issue #762.
-        self._maybe_warn_dsp_opus_gate()
 
     def _resolve_web_rx_codec(self, radio_codec: AudioCodec) -> int:
         """Resolve the DEFAULT browser RX transport from profile policy.
@@ -1672,11 +1673,13 @@ class AudioBroadcaster:
         state.requested = requested
         state.error = None
         factory = self._listening_pipeline_factory
-        if factory is None:
+        if factory is None or self._subscription is None:
             state.error = "unavailable"
-        elif self._listening_source_is_opus:
+            return
+        codec = self._listening_source_codec
+        if codec in (AudioCodec.OPUS_1CH, AudioCodec.OPUS_2CH):
             state.error = "codec_unsupported"
-        elif not self._listening_source_known:
+        elif codec not in _PCM_TAP_CODECS:
             state.error = "unavailable"
         if state.error is not None:
             if requested:
@@ -2160,6 +2163,7 @@ class AudioBroadcaster:
                     subscription.stop()
                 return
             self._subscription = subscription
+            self._refresh_listening_clients(first=True)
             if self._rx_start_failure is not None:
                 # A retry succeeded where the previous attempt failed
                 # (MOR-4279): the retained failure is dropped and control
@@ -3382,6 +3386,8 @@ class AudioHandler:
             self._tx_output_underruns.observe(self._tx_output_readings())
         self._rx_active = False
         queue, self._frame_queue = self._frame_queue, asyncio.Queue()
+        # Suppress pending listening acks before the shielded unsubscribe runs.
+        self._broadcaster.configure_client_listening(queue, requested=False)
         await asyncio.shield(self._broadcaster.unsubscribe(queue))
         logger.info("audio: unsubscribed from RX broadcast")
 

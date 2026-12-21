@@ -1,6 +1,6 @@
 <script module lang="ts">
   import { getLocale, t } from '$lib/i18n';
-  import { rxNoiseSuppression, type RxNoiseSuppressionState } from '$lib/audio/rx-noise-suppression';
+  import type { RxNoiseSuppressionState } from '$lib/audio/rx-noise-suppression';
 
   function listeningStatus(state: RxNoiseSuppressionState): string {
     if (state.supported === false) return t('listening.noise.notIncluded');
@@ -19,12 +19,11 @@
     if (state.pending) return t('listening.noise.pending');
     return t(state.applied ? 'listening.noise.on' : 'listening.noise.off');
   }
-
-  export { listeningSwitch };
 </script>
 
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { rxNoiseSuppression } from '$lib/audio/rx-noise-suppression';
   import { HardwareButton } from '$lib/Button';
   import { ValueControl } from '../controls/value-control';
   import { normalizedPercentDisplay } from '../../primitives/scalar/value-control-core';
@@ -40,23 +39,24 @@
   import { getShortcutHint } from '../layout/shortcut-hints';
   import AudioRoutingControl from './AudioRoutingControl.svelte';
 
+  let { listeningOnly = false }: { listeningOnly?: boolean } = $props();
   const listeningId = $props.id();
   const handlers = getRxAudioHandlers();
-  let props = $derived(deriveRxAudioProps());
+  let rxProps = $derived(deriveRxAudioProps());
 
-  let options = $derived(buildMonitorOptions(props.hasLiveAudio));
-  let statusText = $derived(formatMonitorStatus(props.monitorMode));
+  let options = $derived(buildMonitorOptions(rxProps.hasLiveAudio));
+  let statusText = $derived(formatMonitorStatus(rxProps.monitorMode));
   const monitorShortcut = getShortcutHint('toggle_monitor');
   const afShortcut = getShortcutHint('adjust_af_level');
-  let isMuted = $derived(props.monitorMode === 'mute');
+  let isMuted = $derived(rxProps.monitorMode === 'mute');
   let showDisconnected = $derived(
-    props.hasLiveAudio && props.monitorMode === 'live' && !props.isAudioConnected,
+    rxProps.hasLiveAudio && rxProps.monitorMode === 'live' && !rxProps.isAudioConnected,
   );
 
   // MOR-1409 A12 (coordinator adjudication, Core #2317, comment 5246487510):
   // `hasAfLevel`/`hasLiveAudio` gate on capability presence only — a
   // connected receiver that has never reported `afLevel` (optional field,
-  // local-monitor path) still passes the gate with `props.afLevel === NaN`
+  // local-monitor path) still passes the gate with `rxProps.afLevel === NaN`
   // (panel-props.ts no longer fabricates `?? 0.5`). `normalizedPercentDisplay`
   // (primitives/scalar/value-control-core.ts, not an A12 owner) has no NaN guard —
   // `Math.round(Math.max(0, Math.min(1, NaN)) * 100)` is `NaN`, rendering
@@ -69,10 +69,10 @@
     return valueText(finiteValue(v), afPercent);
   }
 
-  // MOR-4210: in LIVE the slider is the browser volume (`props.afLevel`),
+  // MOR-4210: in LIVE the slider is the browser volume (`rxProps.afLevel`),
   // which runs past 1 into makeup gain, so its range and percent readout go
   // to RX_AF_LEVEL_MAX. Outside LIVE it stays the radio's 0..1 AF level.
-  let live = $derived(props.monitorMode === 'live');
+  let live = $derived(rxProps.monitorMode === 'live');
   const RADIO_AF_DOMAIN = { min: 0, max: 1, step: 0.01, defaultValue: null, fineStepDivisor: 10 } as const;
   const BROWSER_AF_DOMAIN = { ...RADIO_AF_DOMAIN, max: RX_AF_LEVEL_MAX } as const;
   function afPercent(v: number): string {
@@ -86,10 +86,10 @@
   const afLevelBinding = createContinuousScalar(
     () => live ? {
       evidence: 'reading', ownerKey: 'rx-audio-panel-af:browser-volume',
-      reading: Number.isFinite(props.afLevel)
-        ? { status: 'known', value: props.afLevel } : { status: 'unknown' },
+      reading: Number.isFinite(rxProps.afLevel)
+        ? { status: 'known', value: rxProps.afLevel } : { status: 'unknown' },
       domain: BROWSER_AF_DOMAIN,
-      enabled: Number.isFinite(props.afLevel),
+      enabled: Number.isFinite(rxProps.afLevel),
       request: handlers.onAfLevelChange,
     } : {
       evidence: 'command-feedback', feedback: afLevelFeedback, command: 'set_af_level',
@@ -127,12 +127,14 @@
   </div>
 {/snippet}
 
-{#if props.hasAfLevel || props.hasLiveAudio}
+{#if listeningOnly}
+  {@render listeningSwitch($rxNoiseSuppression, listeningId)}
+{:else if rxProps.hasAfLevel || rxProps.hasLiveAudio}
     <div class="panel-body">
       <div class="button-group">
         {#each options as option}
           <HardwareButton
-            active={props.monitorMode === option.value}
+            active={rxProps.monitorMode === option.value}
             indicator="edge-left"
             color="cyan"
             title={monitorShortcut}
@@ -156,10 +158,10 @@
       <div class="output-indicator" class:audio-disconnected={showDisconnected}>
         {#if showDisconnected}{t('core.overlay.audioLinkLost')}{:else}{statusText}{/if}
       </div>
-      {#if props.hasLiveAudio}
+      {#if rxProps.hasLiveAudio}
         {@render listeningSwitch($rxNoiseSuppression, listeningId)}
       {/if}
-      {#if props.hasAudioRouting}
+      {#if rxProps.hasAudioRouting}
         <AudioRoutingControl />
       {/if}
     </div>

@@ -506,9 +506,11 @@ class TestListeningContract:
         ("codec", "rate", "reason"),
         [
             (AudioCodec.OPUS_1CH, 48000, "codec_unsupported"),
+            (AudioCodec.OPUS_1CH, None, "unavailable"),
             (AudioCodec.PCM_1CH_16BIT, 44100, "sample_rate_unsupported"),
             (None, 48000, "unavailable"),
             (AudioCodec.PCM_1CH_16BIT, None, "unavailable"),
+            (AudioCodec.PCM_1CH_8BIT, 48000, "unavailable"),
         ],
     )
     async def test_refuses_unsupported_source_with_reason(
@@ -871,14 +873,15 @@ class TestListeningOverRealAudioWebSocket:
             assert len(created) == 2  # one mono pipeline per opt-in arm
             assert created[0].closes == 1  # torn down by the live toggle off
 
-            # RX frames pass through unchanged for both clients.
+            # Only the opted-in listener receives the inverted PCM.
             assert radio.rx_callback is not None
             radio.rx_callback(AudioPacket(ident=0x0080, send_seq=1, data=pcm))
-            for reader in (reader_a, reader_b):
+            inverted = struct.pack("<h", -42) * 960
+            for reader, expected in ((reader_a, inverted), (reader_b, pcm)):
                 opcode, frame = await _ws_recv_frame(reader, timeout=5)
                 assert opcode == WS_OP_BINARY
                 assert frame[0] == MSG_TYPE_AUDIO_RX
-                assert frame[AUDIO_HEADER_SIZE:] == pcm
+                assert frame[AUDIO_HEADER_SIZE:] == expected
         finally:
             for writer in writers:
                 await _close_ws(writer)
