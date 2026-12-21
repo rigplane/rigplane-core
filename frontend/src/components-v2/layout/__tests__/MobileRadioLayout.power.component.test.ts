@@ -385,6 +385,23 @@ describe('MOR-4299 mobile radio power', () => {
     expect(getHostUi()?.setRadioPower(false)).toBe(false);
   });
 
+  it('opens Setup with CW and antenna panels for a remote controller, still without power', async () => {
+    // MOR-5791 C1 P1-2: on origin/main the Setup entry was unconditional and
+    // only the power control hid itself from remotes. The guarded requestOpen
+    // must restore exactly that: the sheet opens, the CW/antenna sections are
+    // reachable, the power toggle stays unavailable.
+    setCapabilities({ ...capsWith(['power_control']), antennas: 2 });
+    setRadioPowerOn(true);
+    vi.spyOn(runtime, 'remoteController', 'get').mockReturnValue(true);
+    const phone = mountMobileWithAppPlan(); mountHosts();
+    tap(button('.m-settings-btn'));
+    await tick();
+    expect(phone.querySelector('[data-panel-id="m-cw"]')).not.toBeNull();
+    expect(phone.querySelector('[data-panel-id="m-antenna"]')).not.toBeNull();
+    expect(phone.querySelector('.power-toggle-btn')).toBeNull();
+    expect(getHostUi()?.setRadioPower(false)).toBe(false);
+  });
+
   it('captures only an actual downward drag, including one starting at viewport y=0, and dismisses', async () => {
     vi.useFakeTimers();
     try {

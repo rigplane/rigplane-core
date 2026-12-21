@@ -10,7 +10,8 @@ import { harness, IDLE_TX } from '../../../fixtures/harness-state';
 import { setCapabilities, clearCapabilities } from '../stores/capabilities.svelte';
 import { setRadioState, resetRadioState } from '../stores/radio.svelte';
 import { setRadioPowerOn } from '../stores/connection.svelte';
-import { getLayout } from '../../presentation/layouts/contract';
+import { getLayout, registerLayout, type LayoutManifest } from '../../presentation/layouts/contract';
+import { desktopV2Layout } from '../../presentation/layouts/declarations';
 import { readWorkspace } from '../../presentation/workspace/contract';
 import { resolveSurfacePlan, SURFACE_PLAN_CONTEXT_KEY } from '../../presentation/workspace/resolution';
 import { loadSkin, resolveSkinId, type SkinId } from '../../skins/registry';
@@ -677,6 +678,57 @@ describe('timeout, microphone path and emergency power-off', () => {
       flushSync();
       expect(target.querySelector('.settings-modal')).toBeNull();
       expect(document.activeElement).toBe(gear);
+    } finally {
+      undo();
+    }
+  });
+
+  it('opens the one transmit home from the fallback TX LEVELS link', async () => {
+    // MOR-5791 C1 P1-1: without a semantic deck the sidebar keeps TxPanel and
+    // its LEVELS dialog links to Settings — the dialog must then mount exactly
+    // one Transmit section holding both microphone controls. Derived from the
+    // real desktop-v2 manifest, overriding ONLY the zone declarations, so the
+    // probe differs from the shipped layout in exactly the dimension under
+    // test (the semantic-desktop-migration probes use the same shape).
+    const undo = offerInputDevices();
+    try {
+      const probe = 'tx-fallback-probe' as SkinId;
+      if (!getLayout(probe)) {
+        const manifest: LayoutManifest = {
+          ...desktopV2Layout, id: probe, displayName: probe,
+          zones: [{ id: 'rx-tx', surfaces: ['rxTx'] }],
+          requiredSemanticSurfaces: ['rxTx'],
+        };
+        registerLayout(manifest);
+      }
+      const manifest = getLayout(probe)!;
+      const plan = resolveSurfacePlan(manifest, readWorkspace({ version: 1 }).workspace);
+      component = mount(HostedRadioLayoutFixture, { target,
+        context: new Map([[SURFACE_PLAN_CONTEXT_KEY, () => plan]]), props: { skinId: probe } });
+      flushSync();
+      // Fallback proof: no semantic deck, the sidebar TX twin on screen.
+      expect(target.querySelector('[data-testid="rx-tx-surface"]')).toBeNull();
+      expect(target.querySelector('.tx-panel')).not.toBeNull();
+      expect(target.querySelector('[data-panel-id="desktop-tx-audio"]')).toBeNull();
+      target.querySelector<HTMLButtonElement>('.tx-panel .tx-button-grid > button:last-child')!.click();
+      flushSync();
+      const dialog = target.querySelector('.tx-modal')!;
+      const link = dialog.querySelector<HTMLAnchorElement>('a.tx-audio-settings-link')!;
+      expect(link.textContent).toBe(t('core.settings.txAudio.openLink'));
+      link.click();
+      flushSync();
+      await tick();
+      expect(target.querySelector('.tx-modal')).toBeNull();
+      const sections = target.querySelectorAll('[data-panel-id="desktop-tx-audio"]');
+      expect(sections).toHaveLength(1);
+      for (const testId of ['tx-mic-processing', 'tx-input-device']) {
+        const controls = target.querySelectorAll(`[data-testid="${testId}"]`);
+        expect(controls).toHaveLength(1);
+        expect(sections[0].contains(controls[0])).toBe(true);
+      }
+      // Reachable: the tx-audio intent moves focus into the Transmit section.
+      expect(document.activeElement).not.toBeNull();
+      expect(document.activeElement!.closest('[data-panel-id="desktop-tx-audio"]')).not.toBeNull();
     } finally {
       undo();
     }

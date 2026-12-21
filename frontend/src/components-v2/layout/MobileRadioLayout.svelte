@@ -228,19 +228,21 @@
   let setupOpener: HTMLElement | null = null;
 
   /**
-   * MOR-5791 C1 — the single guarded entry point for the phone settings
-   * surfaces. The Setup entry and the TX levels link both come through here.
-   * Refuses remote-controller sessions (the entry points stay hidden there;
-   * this re-checks the live session at call time). Opening Setup first
-   * unmounts the TX sheet, so only one settings surface is ever mounted;
-   * closing Setup returns focus to the entry that opened it.
+   * MOR-5791 C1 — the single entry point for the phone settings surfaces.
+   * The Setup entry and the TX levels link both come through here. Opening
+   * Setup first unmounts the TX sheet, so only one settings surface is ever
+   * mounted; closing Setup returns focus to the entry that opened it.
+   *
+   * MOR-5791 C1 fix: this refuses NOTHING for remote controllers. On
+   * origin/main both entries were unconditional — only the power control hid
+   * itself from remotes (still gated in the sheet below), while the extension
+   * host still refuses radio-controls/power for them. Restoring exactly that.
    */
   async function requestOpen(
     target: 'setup-entry' | 'tx-sheet',
     intent: 'root' | 'tx-audio' = 'root',
     opener?: HTMLElement | null,
   ): Promise<boolean> {
-    if (runtime.remoteController) return false;
     if (target === 'setup-entry') {
       if (txSettingsOpen) {
         txSettingsOpen = false;

@@ -1033,16 +1033,20 @@
         <!-- MOR-4596: TxPanel carries this switch in its levels dialog; with
              TxPanel replaced by the semantic deck, Settings is its home.
              MOR-5701: the TX input device picker sits beside it, in this one
-             place — the levels dialog links here instead of duplicating. -->
-        {#if semanticRxTx}
-          <CollapsiblePanel title={t('core.settings.section.transmit')} panelId="desktop-tx-audio">
-            <div id="settings-tx-audio">
-              <TxMicProcessingControl />
-              <TxInputDeviceControl />
-            </div>
-            <p class="settings-hint">{t('core.settings.transmit.levelsHint')}</p>
-          </CollapsiblePanel>
-        {/if}
+             place — the levels dialog links here instead of duplicating.
+             MOR-5791 C1 fix: this section renders on EVERY desktop layout,
+             not only under the semantic deck. The fallback layout still mounts
+             TxPanel in the sidebar, and its levels dialog links here — gating
+             on `semanticRxTx` left that link opening a dialog with no Transmit
+             section and both microphone controls unreachable. This block is the
+             one Transmit home, so exactly one section is ever mounted. -->
+        <CollapsiblePanel title={t('core.settings.section.transmit')} panelId="desktop-tx-audio">
+          <div id="settings-tx-audio">
+            <TxMicProcessingControl />
+            <TxInputDeviceControl />
+          </div>
+          <p class="settings-hint">{t('core.settings.transmit.levelsHint')}</p>
+        </CollapsiblePanel>
 
         {#if hasSettingsRadioControls}
           <CollapsiblePanel title={t('core.settings.section.radioControls')} panelId="desktop-radio-controls">
