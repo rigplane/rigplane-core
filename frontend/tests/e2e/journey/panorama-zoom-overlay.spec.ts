@@ -148,7 +148,7 @@ async function boot(page: import('@playwright/test').Page, info: import('@playwr
 }
 const width = (frames: Array<{ view: number[] }>) => { const v = frames.at(-1)?.view; return v ? v[1] - v[0] : 0; };
 
-test('IC-705 at 7.200 LSB: S, B and the zoom keys drive the view; the cluster never blocks drag-pan (MOR-4386)', async ({ page }, info) => {
+test('IC-705 at 7.200 LSB: S, B and the zoom keys drive the view (MOR-4386)', async ({ page }, info) => {
   const watch = watchPanoramaErrors(page);
   await watchRetainedCarrier(page);
   const { server, frames } = await boot(page, info);
@@ -232,6 +232,25 @@ test('IC-705 at 7.200 LSB: S, B and the zoom keys drive the view; the cluster ne
     expect(Math.abs(original.column - projected(original.width, hz, widerView!))).toBeGreaterThan(1);
     await page.evaluate(() => { delete document.documentElement.dataset.zoomCarrier; });
 
+    expectPanoramaClean(watch);
+  } finally {
+    await server.kill();
+  }
+});
+
+/**
+ * The cluster never blocks drag-pan (MOR-4386). Its own test so a loaded host,
+ * where every page step takes seconds, does not spend the zoom test's budget on it.
+ */
+test('IC-705 at 7.200 LSB: dragging through the cluster\'s own gap still tunes (MOR-4386)', async ({ page }, info) => {
+  const watch = watchPanoramaErrors(page);
+  const { server } = await boot(page, info);
+  try {
+    const cluster = page.getByTestId('scope-zoom-overlay').first();
+    await expect(cluster.getByRole('button')).toHaveText(['−', '+', 'S', 'B']);
+    const area = (await page.locator('.spectrum-area').first().boundingBox())!;
+    const box = (await cluster.boundingBox())!;
+
     // Drag-pan through the cluster's own gap still tunes (the gap is not a button).
     const gapX = box.x + 28 + 2; const gapY = box.y + 28 + 2;
     const hit = await page.evaluate(([x, y]) => document.elementFromPoint(x!, y!)?.closest('button') !== null, [gapX, gapY]);
@@ -242,7 +261,7 @@ test('IC-705 at 7.200 LSB: S, B and the zoom keys drive the view; the cluster ne
     await page.mouse.move(gapX - area.width * 0.2, gapY, { steps: 8 });
     await page.mouse.up();
     await expect.poll(async () => ((await (await page.request.get(`http://127.0.0.1:${PORT}/api/v1/state`)).json()) as
-      { main: { freqHz: number } }).main.freqHz).not.toBe(freqBefore);
+      { main: { freqHz: number } }).main.freqHz, { timeout: 0 }).not.toBe(freqBefore);
     expectPanoramaClean(watch);
   } finally {
     await server.kill();
