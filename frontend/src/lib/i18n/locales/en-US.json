@@ -149,6 +149,8 @@
   "core.overlay.scopeOutOfRange": "Frequency outside the fixed scope edges ({start}–{end} MHz)",
   "core.overlay.scopeSwitchToCtr": "Switch to CTR",
   "core.overlay.scopeTurnOn": "Turn panorama on",
+  "core.overlay.scopePausedOnRadio": "Scope paused on the radio",
+  "core.overlay.scopeResume": "Resume",
   "core.scope.webglRequired": "WebGL required for the waterfall",
   "core.scope.more.section.radio": "Radio scope", "core.scope.more.section.radio.note": "the radio's own sweep, saved in the radio",
   "core.scope.more.section.trace": "Spectrum trace", "core.scope.more.section.trace.note": "this screen only",

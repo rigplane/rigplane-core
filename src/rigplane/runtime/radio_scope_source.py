@@ -142,6 +142,7 @@ class RadioScopeSource:
         *,
         max_fps: float = _DEFAULT_MAX_FPS,
         on_mode_change: Callable[[int, int], None] | None = None,
+        on_fresh_frame: Callable[[], None] | None = None,
     ) -> None:
         self._writer = writer
         # (receiver, new mode): called by feed_frame when a streamed frame
@@ -149,6 +150,7 @@ class RadioScopeSource:
         # receiver (a switch between CENTER, FIX and the SCROLL modes, from
         # the UI or the radio's front panel).
         self._on_mode_change = on_mode_change
+        self._on_fresh_frame = on_fresh_frame
         self._fixed_ranges = profile.scope_fixed_edge_ranges
         self._fixed_step = profile.scope_fixed_edge_step_hz
         self._presets = profile.scope_span_presets_hz
@@ -438,6 +440,8 @@ class RadioScopeSource:
         return start, end
 
     def feed_frame(self, frame: ScopeFrame) -> None:
+        if self._on_fresh_frame is not None:
+            self._on_fresh_frame()
         if not self._active:
             return
         receiver = self._receiver(frame.receiver)

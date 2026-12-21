@@ -31,6 +31,7 @@ import { IC7300_CAPABILITIES } from '$lib/runtime/adapters/__tests__/fixtures/ic
 import { validateCapabilities } from '$lib/types/capabilities';
 import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.svelte';
 import { radio } from '$lib/stores/radio.svelte';
+import { getRadioHealth } from '$lib/stores/connection.svelte';
 import { scopeController } from '$lib/runtime/scope-controller.svelte';
 import { loadScopeEnableGolden, loadScopeHiddenCauseGolden } from '$lib/runtime/__tests__/scope-wire-fixture';
 import * as wsClient from '$lib/transport/ws-client';
@@ -139,6 +140,7 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
   it('names the silent (menu) state when both settings read ON', () => {
     deliver(scopeHiddenWire.shown);
     deliver(scopeHiddenWire.hidden);
+    expect(getRadioHealth()?.scopeFlagReadback).toEqual({ scopeOn: true, outputOn: true });
     expect(note()?.textContent).toContain(SILENT);
     expect(note()?.textContent).not.toContain(GENERIC);
     expect(button()?.textContent).toBe(TURN_ON);
@@ -173,6 +175,37 @@ describe('SpectrumPanel hidden-cause messages and the turn-on button (MOR-5640)'
     expect(note()?.textContent).toContain(OUTPUT_OFF);
     expect(note()?.textContent).not.toContain('silent');
     expect(note()?.textContent).not.toContain(GENERIC);
+  });
+
+  it('offers Resume for a scope paused on the radio and clears when frames return', async () => {
+    deliver({
+      ...offWire.scope_off.hidden,
+      set: [
+        [['radioHealth', 'scopeHidden'], true],
+        [['radioHealth', 'scopeHiddenCause'], 'scope_paused'],
+        [['radioHealth', 'scopeFlagReadback'], { scopeOn: false, outputOn: true }],
+      ],
+    });
+    expect(note()?.textContent).toContain('Scope paused on the radio');
+    expect(button()?.textContent).toBe('Resume');
+
+    const handle = scopeController.hardwareScopeDriver.start();
+    try {
+      const scopeSocket = instances.find((candidate) => candidate.url.includes('/api/v1/scope'));
+      if (!scopeSocket) throw new Error('no scope socket opened');
+      scopeSocket.simulateOpen();
+      flushSync();
+      (button() as HTMLButtonElement).click();
+      expect(scopeSocket.sent).toContain(JSON.stringify(enableGolden.request));
+
+      deliver({
+        ...offWire.scope_off.recovered,
+        unset: [['radioHealth', 'scopeFlagReadback']],
+      });
+      expect(note()).toBeNull();
+    } finally {
+      await scopeController.hardwareScopeDriver.stop(handle);
+    }
   });
 
   it.each([

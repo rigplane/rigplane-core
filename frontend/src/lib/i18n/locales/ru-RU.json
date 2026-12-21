@@ -149,6 +149,8 @@
   "core.overlay.scopeOutOfRange": "Частота за пределами фиксированных границ панорамы ({start}–{end} МГц)",
   "core.overlay.scopeSwitchToCtr": "Переключить в CTR",
   "core.overlay.scopeTurnOn": "Включить панораму",
+  "core.overlay.scopePausedOnRadio": "Панорама приостановлена на радио",
+  "core.overlay.scopeResume": "Возобновить",
   "core.scope.webglRequired": "Для водопада требуется WebGL",
   "core.scope.more.section.radio": "Скоп радио", "core.scope.more.section.radio.note": "развёртка самого радио, хранится в радио",
   "core.scope.more.section.trace": "Спектр", "core.scope.more.section.trace.note": "только на этом экране",

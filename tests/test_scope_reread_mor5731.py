@@ -6,6 +6,7 @@ import asyncio
 
 import pytest
 
+import rigplane.web.server as server_module
 from rigplane.core.exceptions import CommandError, TimeoutError as RadioTimeoutError
 from rigplane.runtime.scope_session import ScopeSession, ScopeState
 from rigplane.scope.models import ScopeDemand
@@ -382,6 +383,9 @@ async def test_monitor_publishes_enabling_before_verifying_flags(
     cause: str,
 ) -> None:
     srv, radio, _ = await _virtual_scope_server(monkeypatch, virtual_clock)
+    # Let the virtual event loop control the monitor's wakeups so frames can
+    # arrive between them.
+    monkeypatch.setattr(server_module, "asyncio", asyncio)
     session = srv._radio_scope_session
     assert isinstance(session, ScopeSession)
     flags = _Flags()
@@ -402,11 +406,19 @@ async def test_monitor_publishes_enabling_before_verifying_flags(
 
     monkeypatch.setattr(session, "reconcile", gated_reconcile)
 
+    frame = _live_scope_frame()
+
     async def tick() -> None:
-        _fresh_civ(radio, virtual_clock)
-        _feed_scope_health(srv, _live_scope_frame())
+        # Each 10 s reconcile window contains ten 1 s monitor wakes. Feed
+        # before each step so the frame is 1 s old at each wake, within the
+        # 3 s silence threshold.
+        for _ in range(10):
+            _fresh_civ(radio, virtual_clock)
+            _feed_scope_health(srv, frame)
+            await virtual_clock.elapse(1)
         ticks.put_nowait(None)
-        await completed.get()
+        await virtual_clock.elapse(0)
+        completed.get_nowait()
 
     async def scenario() -> None:
         await tick()

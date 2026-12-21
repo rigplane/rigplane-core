@@ -1652,8 +1652,16 @@ Bandwidth and levels may be absent when no measurement is available, and
 
 When the scope-health monitor has a verdict, `radioHealth.scopeHidden` reports
 whether the panorama is hidden. When present, `radioHealth.scopeHiddenCause`
-is `scope_off`, `output_off`, `silent`, or `null` when there is no cause.
-These additive fields may be absent from state payloads.
+is `scope_off` (panel scope off), `output_off` (waveform output off), `silent`
+(scope frames stopped), `scope_paused` (the panel scope went off after streaming
+with it on), or `null` when there is no cause.
+
+`radioHealth.scopeFlagReadback` carries the latest successful live read during
+scope silence, with boolean `scopeOn` and `outputOn` from CI-V 0x27 0x10 and
+0x27 0x11 respectively. It is absent until a read succeeds and removed when
+frames resume. Adding, changing, or removing it advances `healthRevision`
+while preserving the age of the classified health state. Receivers tolerate
+absent fields and unrecognized cause values.
 
 `radioHealth.reconnectAttempts` (MOR-5664) is what each reopen of a serial
 link observed, oldest first. It is absent until the link has reopened once

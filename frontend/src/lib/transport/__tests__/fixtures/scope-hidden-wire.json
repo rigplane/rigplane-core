@@ -16,6 +16,16 @@
    [
     [
      "radioHealth",
+     "scopeFlagReadback"
+    ],
+    {
+     "outputOn": true,
+     "scopeOn": true
+    }
+   ],
+   [
+    [
+     "radioHealth",
      "scopeHidden"
     ],
     true
@@ -84,6 +94,12 @@
      "observationSeq"
     ],
     14
+   ],
+   [
+    [
+     "healthRevision"
+    ],
+    2
    ],
    [
     [
@@ -1887,6 +1903,12 @@
    ],
    [
     [
+     "healthRevision"
+    ],
+    3
+   ],
+   [
+    [
      "updatedAt"
     ],
     "2026-01-01T00:00:00Z"
@@ -1909,7 +1931,13 @@
   "stateContractVersion": 1,
   "stateRevision": 16,
   "transportSeq": 4,
-  "type": "delta"
+  "type": "delta",
+  "unset": [
+   [
+    "radioHealth",
+    "scopeFlagReadback"
+   ]
+  ]
  },
  "shown": {
   "deltaVersion": 2,

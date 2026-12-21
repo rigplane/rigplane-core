@@ -265,7 +265,8 @@
   let scopeHiddenOnRadio = $derived(!audioFft && !sdrSource && runtime.radioHealth?.scopeHidden === true);
   let scopeHiddenCause = $derived(runtime.radioHealth?.scopeHiddenCause ?? null);
   let scopeHiddenMessage = $derived(
-    scopeHiddenCause === 'scope_off' ? t('core.overlay.scopeOffOnRadio')
+    scopeHiddenCause === 'scope_paused' ? t('core.overlay.scopePausedOnRadio')
+      : scopeHiddenCause === 'scope_off' ? t('core.overlay.scopeOffOnRadio')
       : scopeHiddenCause === 'output_off' ? t('core.overlay.scopeOutputOffOnRadio')
       : scopeHiddenCause === 'silent' ? t('core.overlay.scopeSilentOnRadio')
       : t('core.overlay.scopeHiddenOnRadio'),
@@ -2167,7 +2168,9 @@
         <div class="scope-disconnected-overlay scope-hidden" data-testid="scope-hidden-overlay">
           <span>{scopeHiddenMessage}</span>
           <button type="button" data-testid="scope-turn-on" onpointerdown={(event) => event.stopPropagation()}
-            onclick={() => runtime.scope.requestPanoramaEnable()}>{t('core.overlay.scopeTurnOn')}</button>
+            onclick={() => runtime.scope.requestPanoramaEnable()}>{t(
+              scopeHiddenCause === 'scope_paused' ? 'core.overlay.scopeResume' : 'core.overlay.scopeTurnOn',
+            )}</button>
         </div>
       {:else if scopeStatusOverlay === 'no-source'}
         <div class="scope-disconnected-overlay" data-testid="scope-no-source-overlay">{t('core.overlay.scopeNoSource')}</div>

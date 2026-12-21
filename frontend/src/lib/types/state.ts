@@ -360,13 +360,18 @@ export interface RadioHealthPublic {
   lastError: string | null;
   osError?: SerialOpenOsError | null;
   scopeHidden?: boolean | null;
-  scopeHiddenCause?: ("scope_off" | "output_off" | "silent") | null;
+  scopeHiddenCause?: ("scope_off" | "output_off" | "silent" | "scope_paused") | null;
+  scopeFlagReadback?: ScopeFlagReadbackPublic | null;
   reconnectAttempts?: ReconnectAttemptPublic[] | null;
 }
 export interface SerialOpenOsError {
   kind: "posix" | "win32";
   code: number;
   name: string | null;
+}
+export interface ScopeFlagReadbackPublic {
+  scopeOn: boolean;
+  outputOn: boolean;
 }
 /**
  * One recorded reopen of a serial link (MOR-5664).

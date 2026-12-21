@@ -54,6 +54,7 @@ __all__ = [
     "ConnectionSessionPublic",
     "ConnectionPublic",
     "RadioHealthPublic",
+    "ScopeFlagReadbackPublic",
     "ReconnectAttemptPublic",
     "RadioDetailPublic",
     "MonitorMuteSavedAfPublic",
@@ -399,6 +400,11 @@ class ReconnectAttemptPublic(_Strict):
     osError: SerialOpenOsError | None = None
 
 
+class ScopeFlagReadbackPublic(_Strict):
+    scopeOn: bool
+    outputOn: bool
+
+
 class RadioHealthPublic(_Strict):
     """Classified server/radio health (``classify_radio_health``)."""
 
@@ -425,9 +431,12 @@ class RadioHealthPublic(_Strict):
     scopeHidden: bool | None = None
     # MOR-5640: the state behind a True ``scopeHidden`` — the radio's panel
     # scope reads OFF (0x27 0x10), its waveform output reads OFF (0x27
-    # 0x11), or both read ON while frames stop (``silent``, the MOR-3690
-    # menu case). Absent until a hidden verdict carries one.
-    scopeHiddenCause: Literal["scope_off", "output_off", "silent"] | None = None
+    # 0x11), frames stop, or the panel scope goes OFF after sending frames.
+    scopeHiddenCause: (
+        Literal["scope_off", "output_off", "silent", "scope_paused"] | None
+    ) = None
+    # Live CI-V flags sampled during silence, cleared when frames return.
+    scopeFlagReadback: ScopeFlagReadbackPublic | None = None
     # MOR-5664: bounded per-attempt serial reconnect bookkeeping. Absent on
     # radios without a reconnect log (LAN, no poller yet).
     reconnectAttempts: list[ReconnectAttemptPublic] | None = None
