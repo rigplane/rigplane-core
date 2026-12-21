@@ -210,7 +210,6 @@ jobs:
         uses: actions/checkout@v6
         with:
           path: capture
-          fetch-depth: 3
           persist-credentials: false
 
       - name: Check out before
@@ -250,8 +249,8 @@ jobs:
           test "$(git -C after rev-parse HEAD)" = "$after"
           python="$GITHUB_WORKSPACE/after/.venv/bin/python"
           harness="$GITHUB_WORKSPACE/capture/.github/scripts/capture-core-5384-scope.py"
-          "$python" -IB "$harness" capture --source before --label before --sha "$before" --verify-repo capture --out "$RUNNER_TEMP/core5384/before"
-          "$python" -IB "$harness" capture --source after --label after --sha "$after" --verify-repo capture --out "$RUNNER_TEMP/core5384/after"
+          "$python" -IB "$harness" capture --source before --label before --sha "$before" --verify-repo before --out "$RUNNER_TEMP/core5384/before"
+          "$python" -IB "$harness" capture --source after --label after --sha "$after" --verify-repo after --out "$RUNNER_TEMP/core5384/after"
           "$python" -IB "$harness" compose --before "$RUNNER_TEMP/core5384/before" --after "$RUNNER_TEMP/core5384/after" --out capture/evidence
           cp "$RUNNER_TEMP/core5384/before/receipt.json" capture/evidence/before.json
           cp "$RUNNER_TEMP/core5384/after/receipt.json" capture/evidence/after.json
