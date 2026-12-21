@@ -32,20 +32,41 @@ from serial_stub import SerialMockRadio  # noqa: E402
 
 
 class JourneyRadio(SerialMockRadio):
-    """SerialMockRadio plus the active-receiver observation the frequency entry needs."""
+    """SerialMockRadio plus the observations the web state consumers need.
 
-    # Production counterpart: CivRuntime._observations_from_frame in src/rigplane/runtime/_civ_rx.py (CI-V 0x07 0xD2 reply -> slow_state.active).
+    The active-receiver observation is what the frequency entry needs
+    (production counterpart: CivRuntime._observations_from_frame in
+    src/rigplane/runtime/_civ_rx.py, CI-V 0x07 0xD2 reply ->
+    slow_state.active). Real backends also publish the filter width in Hz
+    under ``freq_mode.filter_width`` (yaesu_cat/rigctld observations), which
+    ``WebScopePcmTap.facts`` reads; the serial mock's baseline only carries
+    it under ``operator_controls``, so the journey fake adds the freq_mode
+    leaf or the audio FFT window never sees the width.
+    """
+
     def baseline_observations(self) -> tuple[Observation, ...]:
+        meta = SourceMetadata(
+            source="state_poller", provider="serial_mock", native_id="baseline"
+        )
+        now = time.monotonic()
         active_receiver = Observation(
             path=FieldPath.global_("slow_state", "active"),
             value="MAIN",
-            source=SourceMetadata(
-                source="state_poller", provider="serial_mock", native_id="baseline"
-            ),
-            timestamp_monotonic=time.monotonic(),
+            source=meta,
+            timestamp_monotonic=now,
             max_age=None,
         )
-        return (*super().baseline_observations(), active_receiver)
+        widths = tuple(
+            Observation(
+                path=FieldPath.active(str(receiver), "freq_mode", "filter_width"),
+                value=self._rx[receiver].filter_width_hz,
+                source=meta,
+                timestamp_monotonic=now,
+                max_age=None,
+            )
+            for receiver in sorted(self._rx)
+        )
+        return (*super().baseline_observations(), active_receiver, *widths)
 
 
 # RX tone of JourneyAudioRadio: 20 ms PCM16 mono frames at 48 kHz, the
