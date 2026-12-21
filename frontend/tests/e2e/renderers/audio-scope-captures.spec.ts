@@ -26,7 +26,7 @@ const CASES = [
   { name: 'cw-500', frame: 'cw-500', params: { mode: 'CW', filterWidth: 500, cwPitch: 600 } },
   { name: 'cw-100', frame: 'cw-100', params: { mode: 'CW', filterWidth: 100, cwPitch: 600 } },
   { name: 'cw-50', frame: 'cw-50', params: { mode: 'CW', filterWidth: 50, cwPitch: 600 } },
-  { name: 'cw-500-pbt-shifted', frame: 'cw-500', params: { mode: 'CW', filterWidth: 500, cwPitch: 600, pbtInner: 160, pbtOuter: 160 } },
+  { name: 'cw-500-pbt-shifted', frame: 'cw-500', params: { mode: 'CW', filterWidth: 500, cwPitch: 600, pbtInner: 150, pbtOuter: 106 } },
   { name: 'usb-2700-notch', frame: 'usb-2700', params: { mode: 'USB', filterWidth: 2700, notch: 'on', notchHz: 1200 } },
   { name: 'usb-2700-contour', frame: 'usb-2700', params: { mode: 'USB', filterWidth: 2700, contour: 160, contourFreq: 113 } },
 ] as const;
@@ -63,7 +63,7 @@ test.describe('audio scope captures', () => {
           return distinct > 8 || seen.size > 8;
         });
         expect(nonBlank).toBe(true);
-        await page.locator('#scope').screenshot({ path: path.join(outDir, `${item.name}-${size.name}.png`) });
+        await page.locator('#scope-wrapper').screenshot({ path: path.join(outDir, `${item.name}-${size.name}.png`) });
       }
       await writeFile(path.join(outDir, `${item.name}-render.json`), JSON.stringify({
         description: 'server frame from the real audio_fft source (seeded PCM); radio state injected; renderer capture',

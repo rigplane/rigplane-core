@@ -8,6 +8,10 @@
  * on/freq, contour level/freq, plus canvas `w`/`h` (DPR 1).
  */
 import { parseCurrentScopeFrame } from '../src/lib/runtime/scope-frame';
+import { audioScopeDisplayWindow, audioScopePassband, audioScopeToneMarkers, audioScopeWindow } from '../src/lib/runtime/adapters/scope-adapter';
+import { t } from '../src/lib/i18n';
+import type { ServerState } from '../src/lib/types/state';
+import type { Capabilities } from '../src/lib/types/capabilities';
 import {
   AudioSpectrumRendererState,
   renderAudioSpectrum,
@@ -47,7 +51,21 @@ async function main(): Promise<void> {
   const filterWidth = num('filterWidth', 2700);
   const pitch = num('cwPitch', 600);
   const ifShift = num('ifShift', 0);
-  const centre = pitch + ifShift;
+  const observed = { observed: true, freshness: 'fresh', availability: 'available' };
+  const radioState = {
+    main: { freqHz: num('freqHz', 7100000), mode, filterWidth, ifShift },
+    cwPitch: pitch,
+    fieldStatus: Object.fromEntries(
+      ['main.freqHz', 'main.mode', 'main.filterWidth', 'main.ifShift', 'cwPitch']
+        .map((path) => [path, observed]),
+    ),
+  } as unknown as ServerState;
+  const caps = { audioConfig: { sampleRate: 48000 }, capabilities: ['if_shift'] } as Capabilities;
+  const label = document.getElementById('edges-not-reported')!;
+  const labelKey = 'core.scope.filterEdgesNotReported';
+  const labelText = t(labelKey);
+  label.textContent = labelText;
+  label.hidden = audioScopeWindow(radioState, caps)?.outline !== null || labelText === labelKey;
   const axis = frame.audioAxis;
   const span = frame.viewEndHz - frame.viewStartHz;
   const projection = axis && span > 0 ? {
@@ -55,7 +73,6 @@ async function main(): Promise<void> {
     perHz: (axis.lower ? -1 : 1) / span,
     spanHz: axis.lower ? axis.carrierHz - frame.viewStartHz : frame.viewEndHz - axis.carrierHz,
   } : null;
-  const isCw = mode.startsWith('CW');
   const state: SpectrumState = {
     projection,
     pixels: frame.pixels,
@@ -75,11 +92,9 @@ async function main(): Promise<void> {
       : {}),
     contour: num('contour', 0),
     contourFreq: num('contourFreq', 128),
-    passband: isCw
-      ? { lowHz: Math.max(0, centre - filterWidth / 2), highHz: centre + filterWidth / 2 }
-      : { lowHz: 0, highHz: filterWidth },
-    tones: isCw ? [{ id: 'cw' as const, hz: pitch, label: `CW ${pitch}` }] : null,
-    display: isCw ? null : (mode === 'LSB' ? { fromHz: 4000, toHz: 0 } : { fromHz: 0, toHz: 4000 }),
+    passband: audioScopePassband(radioState, caps),
+    tones: audioScopeToneMarkers(radioState, caps),
+    display: audioScopeDisplayWindow(radioState, caps),
   };
   const ctx = canvas.getContext('2d');
   if (!ctx) { window.__audioWitness = { ok: false, reason: 'no 2d context' }; return; }
