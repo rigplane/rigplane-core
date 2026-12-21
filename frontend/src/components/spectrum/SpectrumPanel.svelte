@@ -436,10 +436,8 @@
   // an RF source never renders a mirrored audio sample window.
   let audioWindow = $derived(audioFft ? audioScopeWindow(runtime.state, runtime.caps) : null);
   let audioEdgesUnknown = $derived(audioFft && audioWindow?.outline == null);
-  let audioSampleWindow = $derived(audioFft && audioEdgesUnknown
-    ? (audioWindow?.lower ? { start: 1, end: 0 } : undefined)
-    : audioFft && audioProjection ? { start: audioProjection.zero,
-      end: audioProjection.zero + audioProjection.perHz * audioProjection.spanHz } : undefined);
+  let audioSampleWindow = $derived(audioFft && audioProjection ? { start: audioProjection.zero,
+    end: audioProjection.zero + audioProjection.perHz * audioProjection.spanHz } : undefined);
   let audioSpectrumWidth = $state(0);
   let audioSpectrumHeight = $state(0);
   let audioWaterfallWidth = $state(0);
@@ -1407,7 +1405,7 @@
     hatchRanges: coverageHatched.length > 0
       ? coverageHatched.map(({ start, end }) => ({ start, end }))
       : null,
-    sampleOffset: audioFft && !audioProjection && !audioEdgesUnknown ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
+    sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
     sampleAmplitudeMax,
     showRfOverlays: !audioFft,
@@ -1431,7 +1429,7 @@
     spanHz: viewportSpanHz,
     sampleSpanHz: spanHz,
     coverage: audioFft ? undefined : displayGeometry?.coverage,
-    sampleOffset: audioFft && !audioProjection && !audioEdgesUnknown ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
+    sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
     sampleAmplitudeMax,
     centerHz: panoramaViewportHz,

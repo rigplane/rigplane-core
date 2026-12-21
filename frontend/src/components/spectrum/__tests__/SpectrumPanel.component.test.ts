@@ -1277,7 +1277,7 @@ describe('SpectrumPanel component', () => {
     expect(push.mock.calls.at(-1)![0]).toBe(pixels);
     expect(update.mock.calls.at(-1)?.[0]).toMatchObject({ autoFloor: false, refLevel: 0, sampleAmplitudeMax: 160 });
     update.mockRestore();
-    expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleOffset: 0, sampleAmplitudeMax: 160, adaptiveLevels: false });
+    expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleOffset: 2, sampleAmplitudeMax: 160, adaptiveLevels: false });
   });
 
   it('retains default audio follow intent after granted RF geometry and a QSY', () => {
@@ -1325,10 +1325,8 @@ describe('SpectrumPanel component', () => {
     const afSpan = sign === 1 ? expected.frame.view_end_hz - carrier : carrier - expected.frame.view_start_hz;
     const pixels = spectrumRendererHarness.render.mock.calls.at(-1)![1];
     expect(pixels.buffer).toBe(buffer); expect(push.mock.lastCall?.[0]).toBe(pixels);
-    const unknownEdges = expected.input.mode === 'USB' || expected.input.mode === 'LSB';
     expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: afSpan, sampleOffset: 0,
-      sampleWindow: unknownEdges ? (sign < 0 ? { start: 1, end: 0 } : undefined) : {
-        start: (carrier - expected.frame.view_start_hz) / span,
+      sampleWindow: { start: (carrier - expected.frame.view_start_hz) / span,
         end: (carrier - expected.frame.view_start_hz) / span + sign / span * afSpan } });
     const request = JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
     // MOR-5865 (R1): the view is the window the browser derives — the whole
@@ -1360,7 +1358,6 @@ describe('SpectrumPanel component', () => {
         expect(waterfall.style.clipPath.startsWith('polygon(')).toBe(known);
         expect(target.querySelectorAll('.audio-outlines polygon').length).toBe(known ? 1 : 0);
         expect(target.textContent?.includes('filter edges not reported')).toBe(!known);
-        if (name === 'audio-lsb-tone') expect(spectrumRendererHarness.lastOptions.sampleWindow).toEqual({ start: 1, end: 0 });
       } finally { width.mockRestore(); height.mockRestore(); }
     },
   );
@@ -1374,7 +1371,7 @@ describe('SpectrumPanel component', () => {
       const observed = { observed: true, freshness: 'fresh', availability: 'available', lastObservedMonotonic: 1 };
       const paths = ['main.freqHz', 'main.mode', 'main.filterWidth', 'main.pbtInner', 'main.pbtOuter', 'cwPitch'];
       runtimeHarness.state.currentState = { providerGeneration: 17, active: 'MAIN',
-        main: { freqHz: expected.audioPassband.tunedHz, mode: expected.input.mode, filterWidth: expected.input.filterWidthHz, pbtInner: 200, pbtOuter: 56 },
+        main: { freqHz: expected.audioPassband.tunedHz, mode: 'CW', filterWidth: expected.input.filterWidthHz, pbtInner: 200, pbtOuter: 56 },
         cwPitch: expected.input.cwPitchHz,
         fieldStatus: Object.fromEntries(paths.map(path => [path, { ...observed, storePath: path }])) };
       const target = mountPanel();

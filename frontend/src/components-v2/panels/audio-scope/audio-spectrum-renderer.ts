@@ -256,7 +256,13 @@ export function sampleAudioAxis(pixels: Uint8Array, from: number, to: number): n
   const position = Math.max(0, Math.min(pixels.length - 1, (from + to) * 0.5 * pixels.length - 0.5));
   const first = Math.floor(position);
   const fraction = position - first;
-  return pixels[first] * (1 - fraction) + pixels[Math.min(first + 1, pixels.length - 1)] * fraction;
+  let value = pixels[first] * (1 - fraction) + pixels[Math.min(first + 1, pixels.length - 1)] * fraction;
+  // Preserve a real local peak in every screen column intersecting its bin.
+  for (let i = Math.floor(lo * pixels.length); i < Math.min(pixels.length, Math.ceil(hi * pixels.length)); i++) {
+    const left = pixels[Math.max(0, i - 1)], right = pixels[Math.min(pixels.length - 1, i + 1)];
+    if (pixels[i] >= left && pixels[i] >= right && (pixels[i] > left || pixels[i] > right)) value = Math.max(value, pixels[i]);
+  }
+  return value;
 }
 
 // ── Audio axis ticks ────────────────────────────────────────────────────────
