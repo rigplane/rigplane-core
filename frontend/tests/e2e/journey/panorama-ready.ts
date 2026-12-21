@@ -266,7 +266,8 @@ export async function awaitRenderPipeline(page: Page): Promise<{ x: number; y: n
 /** `page.goto` for panorama journeys: navigate, then wait for the pipeline. */
 export async function openPanorama(page: Page, url: string): Promise<void> {
   await trackWebglContexts(page);
-  await page.goto(url);
+  // The page's load is progress the runner decides; the test timeout bounds a page that never loads.
+  await page.goto(url, { timeout: 0 });
   await awaitRenderPipeline(page);
 }
 

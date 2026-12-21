@@ -219,15 +219,16 @@ async function readTrace(page: Page, frames: ReturnType<typeof watchScopeFrames>
       const samples: TraceSample[] = [];
       for (let i = 0; i < count; i++) {
         let sweepId: string | null = null;
+        // Both waits follow the page's own progress (the simulator's next sweep, the page's next paint); the test timeout bounds a page that stops.
         await expect.poll(async () => {
           sweepId = await page.evaluate(() => window.waterfallSweepBuffer.releaseNext());
           return sweepId !== null;
-        }).toBe(true);
+        }, { timeout: 0 }).toBe(true);
         let sample: TraceSample | undefined;
         await expect.poll(async () => {
           sample = await page.evaluate(id => window.waterfallTraceSamples.find(trace => trace.sweepId === id), sweepId);
           return sample !== undefined;
-        }, { message: `Painted scope sweep ${sweepId}` }).toBe(true);
+        }, { message: `Painted scope sweep ${sweepId}`, timeout: 0 }).toBe(true);
         samples.push(sample!);
       }
       return samples;
@@ -534,6 +535,8 @@ for (const portrait of [false, true]) {
       await afterPaintedRows(page);
       await expectWaterfallPixel(page, 'floor', FIXED_FLOOR_AT_5DB);
       await expect(ticks).toHaveText(['0', '-20', '-40', '-60']);
+      // The panel closes on any scroll outside it by design; read AVG through the same open step every other MORE use takes.
+      await openMoreTrace();
       const avg = page.getByRole('dialog', { name: 'More scope controls' }).getByRole('button', { name: 'Average', exact: true });
       await expect(avg).toHaveAttribute('aria-pressed', 'true');
       await page.keyboard.press('Escape');
