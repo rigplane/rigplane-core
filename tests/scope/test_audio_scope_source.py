@@ -1003,11 +1003,8 @@ async def test_symmetric_mode_wider_than_pcm_nyquist_reports_only_available_rf()
         await sub.close()
 
 
-async def test_long_fft_window_keeps_thirty_frames_a_second(monkeypatch):
+async def test_long_fft_window_keeps_thirty_frames_a_second():
     """MOR-4604: the 4096-point production window overlaps to keep 30 fps."""
-    from rigplane.testing.timing import ManualClock
-
-    clock = ManualClock(1)
     tap = Tap()
     source = AudioFftSource(
         tap,
@@ -1022,7 +1019,6 @@ async def test_long_fft_window_keeps_thirty_frames_a_second(monkeypatch):
     pcm = (rng.uniform(-1, 1, 48000 + 4096) * 3000).astype("<i2").tobytes()
     for start in range(0, len(pcm), 4800):  # one 50 ms frame interval per delivery
         tap.callback(pcm[start : start + 4800])
-        clock.advance(0.05)
     await source.stop()
     # 52096 samples: first frame at 4096, then one per 1600 -> (52096-4096)//1600 + 1 = 31
     assert len(frames) == 31

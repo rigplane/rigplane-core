@@ -39,7 +39,7 @@ import pytest
 
 from rigplane.audio.bus import STAGE_RX_POST_DSP
 from rigplane.core.state_pipeline_contracts import FieldPath
-from rigplane.testing.timing import ManualClock, VirtualClock, await_until
+from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web.handlers.scope import ScopeHandler
 from rigplane.web.protocol import decode_scope_frame_v2
 from rigplane.web.server import WebConfig, WebServer
@@ -711,7 +711,6 @@ async def test_retune_moves_the_follow_window_without_a_new_subscription() -> No
         .astype("<i2")
         .tobytes()
     )
-    clock = ManualClock(1)
     try:
         await await_until(lambda: handler in server._scope_handlers)
         await socket.incoming.put(json.dumps(SUBSCRIBE))

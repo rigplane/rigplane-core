@@ -354,16 +354,13 @@ class TestAudioFftScopeFrameRate:
     """Test frame rate cadence (wall-clock limiting is removed; cadence is
     covered exactly by tests/audio/test_fft_scope_cadence.py)."""
 
-    def test_long_window_keeps_the_frame_rate(self, monkeypatch):
+    def test_long_window_keeps_the_frame_rate(self):
         """MOR-4604: a 4096-point window (85 ms) still yields 20 frames a second.
 
         With a one-frame-interval hop the windows overlap, instead of each
         consuming a whole window (which capped the rate at 11.7 fps). The
-        production AudioFftSource passes exactly this hop.
+        production AudioFftSource now uses hop 1600 for 30 fps.
         """
-        from rigplane.testing.timing import ManualClock
-
-        clock = ManualClock(1)
         scope = AudioFftScope(
             fft_size=4096, fps=20, avg_count=1, sample_rate=48000, hop_size=2400
         )
@@ -374,7 +371,6 @@ class TestAudioFftScopeFrameRate:
         chunk = 2400 * 2  # one frame interval of PCM16 per delivery
         for start in range(0, len(pcm), chunk):
             scope.feed_audio(pcm[start : start + chunk])
-            clock.advance(0.05)
         # 52096 samples at hop 2400: first frame at 4096, then one per 2400 -> (52096-4096)//2400 + 1 = 21
         assert len(frames) == 21
 

@@ -4,8 +4,8 @@ Run from each checkout (copy this script to the old checkout if needed)::
 
     uv run --extra scope python scripts/bench/audio_zoom_captures.py --output /tmp/audio-captures
 
-Use --case cw-50 to capture only one case. PCM and the simulated input clock
-are identical across cases and revisions; first-frame time includes chunk delivery.
+Use --case cw-50 to capture only one case. PCM is identical across cases
+and revisions; first-frame time includes chunk delivery.
 """
 
 from __future__ import annotations
@@ -15,11 +15,9 @@ import asyncio
 import json
 from dataclasses import asdict
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 
-from rigplane.audio import fft_scope
 from rigplane.audio.scope_source import AudioFftSource, AudioPassband
 from rigplane.scope import ScopeFrame
 from rigplane.scope.hub import ScopeHub
@@ -83,14 +81,10 @@ async def capture(name: str, output: Path) -> None:
     pcm = np.clip(
         3500 * np.sin(2 * np.pi * 610 * t) + rng.normal(0, 450, count), -32768, 32767
     ).astype("<i2")
-    clock = SimpleNamespace(now=1.0)
-    old_time = fft_scope.time
-    fft_scope.time = SimpleNamespace(monotonic=lambda: clock.now)
     first_ms = None
     elapsed_s = 0.0
     try:
         for start in range(0, count, HOP):
-            clock.now = 1 + (start + HOP) / RATE
             tap.callback(pcm[start : start + HOP].tobytes())
             await asyncio.sleep(0)
             elapsed_s = (start + HOP) / RATE
@@ -136,7 +130,6 @@ async def capture(name: str, output: Path) -> None:
         render_scope_image(images, output=output / f"{name}.png")
         (output / f"{name}.json").write_text(json.dumps(receipt, indent=2) + "\n")
     finally:
-        fft_scope.time = old_time
         await sub.close()
 
 

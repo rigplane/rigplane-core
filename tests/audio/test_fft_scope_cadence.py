@@ -36,10 +36,7 @@ def test_every_hop_emits_even_when_audio_runs_ahead_of_the_host_clock(
     assert len(frames) == 298
 
 
-@pytest.mark.parametrize("step_ms", [9.98, 10.00])
-def test_zoom_every_hop_emits_at_30_fps(step_ms):
-    # step_ms documents the host-clock arrival spacing; the zoom cadence
-    # counts input samples only, so both spacings give the same count.
+def test_zoom_every_hop_emits_at_30_fps():
     zoom = AudioZoomFft(48000, 537.5, 662.5, 550, 650, fps=30)
     frames = []
     tone = (8000 * np.sin(2 * np.pi * 600 * np.arange(480) / 48000)).astype("<i2")

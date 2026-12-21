@@ -78,7 +78,8 @@ class AudioFftScope:
         fft_size: FFT window size in samples. Power of 2 recommended.
             Larger = better frequency resolution, more latency.
             1024 → ~47 Hz/bin, 2048 → ~23 Hz/bin, 4096 → ~12 Hz/bin.
-        fps: Target scope frames per second (default 20).
+        fps: Reported target frames per second (default 20); frame cadence is
+            set by hop_size (sample_rate / hop_size), not limited by fps.
         window: Window function name ('hann', 'blackman', 'hamming').
         avg_count: Number of FFT frames to average for smoothing (1 = no averaging).
         sample_rate: Audio sample rate in Hz (default 48000).

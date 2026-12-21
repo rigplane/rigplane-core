@@ -33,8 +33,9 @@ class ZoomSpectrum:
 
 
 # Fast CW attack (MOR-5985): a 265 ms aperture left the first 60 ms dit
-# 6.5 dB low; at 85 ms it is within 1 dB of steady, reached 54-75 ms after
-# onset for CW 500/100/50 at 30 fps.
+# about 6.5 dB below steady. With an 85 ms aperture over 34 phases at 30 fps,
+# CW 50/100/500 measured 0.57-0.78 dB below steady at the median phase and
+# 1.67-1.98 dB below at worst.
 _MAX_APERTURE_S = 0.085
 
 
