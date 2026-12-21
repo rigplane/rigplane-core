@@ -78,6 +78,9 @@ mockups/
 # release-validation runner below can be un-ignored — git never descends
 # into a directory excluded by a trailing-slash pattern.
 scripts/*
+!scripts/bench/
+scripts/bench/*
+!scripts/bench/audio_capture_pcm.py
 # But the release-validation runner is tracked (MOR-648).
 !scripts/validate-release.sh
 # And the public-state TypeScript codegen generator is tracked (MOR-881).
