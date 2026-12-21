@@ -24,6 +24,7 @@ import type { AudioToneMarker } from '$lib/runtime/adapters/scope-adapter';
 
 export interface SpectrumState {
   projection?: ScopeAudioProjection | null;
+  edgesLabel?: string | null;
   /** FFT bin amplitudes (0-160 range) */
   pixels: Uint8Array | null;
   /** Effective bandwidth of the FFT data in Hz */
@@ -443,11 +444,21 @@ export function renderAudioSpectrum(
     ctx.fillStyle = 'rgba(8, 12, 18, 0.95)'; ctx.fillRect(0, 0, width, height);
   // ── Filter label (top) ──
   // Skipped entirely when non-finite — see `showFilterOverlay` above.
-  if (showFilterOverlay) {
+  const filterLabel = showFilterOverlay ? `Filter: ${Math.round(rs.animFilterWidth)} Hz` : null;
+  if (filterLabel) {
     ctx.font = '11px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillStyle = FILTER_LABEL_COLOR;
-    ctx.fillText(`Filter: ${Math.round(rs.animFilterWidth)} Hz`, width / 2, TOP_LABEL_H - 5);
+    ctx.fillText(filterLabel, width / 2, TOP_LABEL_H - 5);
+  }
+
+  if (state.edgesLabel) {
+    ctx.font = '11px system-ui, sans-serif';
+    const overlaps = filterLabel !== null &&
+      width - 6 - ctx.measureText(state.edgesLabel).width <= width / 2 + ctx.measureText(filterLabel).width / 2;
+    ctx.textAlign = overlaps ? 'center' : 'right';
+    ctx.fillStyle = FILTER_LABEL_COLOR;
+    ctx.fillText(state.edgesLabel, overlaps ? width / 2 : width - 6, TOP_LABEL_H - 5 + (overlaps ? 12 : 0));
   }
 
   // ── Frequency grid labels (bottom) ──
@@ -779,7 +790,7 @@ export function renderAudioSpectrum(
 }
 
 const STATIC_AUDIO_KEYS: readonly (keyof SpectrumState)[] = ['bandwidth', 'filterWidth', 'filterWidthMax', 'ifShift',
-  'pbtInner', 'pbtOuter', 'pbtStepHz', 'manualNotch', 'notchFreq', 'contour', 'contourFreq'];
+  'edgesLabel', 'pbtInner', 'pbtOuter', 'pbtStepHz', 'manualNotch', 'notchFreq', 'contour', 'contourFreq'];
 function audioStaticChanged(rs: AudioSpectrumRendererState, ctx: CanvasRenderingContext2D, width: number, height: number, state: SpectrumState): boolean {
   const old = rs.cached;
   if (!old || width !== rs.width || height !== rs.height || ctx.canvas.width !== rs.backingW || ctx.canvas.height !== rs.backingH

@@ -82,10 +82,8 @@
   stream: runtime.scope.stream('audio_fft'), receiver: null, facts: surfaceFacts,
   view: audioView, revision: audioScopeFactsRevision(runtime.state, runtime.caps),
 }}>
-  {#if edgesUnknown}
-    <span class="edges-not-reported">{t('core.scope.filterEdgesNotReported')}</span>
-  {/if}
   <AudioSpectrumCanvas
+    edgesLabel={edgesUnknown ? t('core.scope.filterEdgesNotReported') : null}
     projection={fftProjection}
     data={null}
     onRegisterPush={(fn) => { fftPush = fn; }}
@@ -122,13 +120,5 @@
     border-radius: var(--radius, 8px);
     overflow: hidden;
   }
-  .edges-not-reported {
-    position: absolute;
-    right: 6px;
-    top: 4px;
-    z-index: 1;
-    font: 11px system-ui, sans-serif;
-    color: var(--text-muted, #94a3b8);
-    pointer-events: none;
-  }
+
 </style>

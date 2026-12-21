@@ -94,6 +94,25 @@ describe('renderAudioSpectrum', () => {
     contourFreq: 128,
   };
 
+  it('places the translated unknown-edge label below a colliding filter label', () => {
+    const label = 'Радио не сообщает границы фильтра';
+    const ctx = mockCtx();
+    const calls: Array<{ text: string; x: number; y: number; align: string }> = [];
+    let align = '';
+    Object.defineProperty(ctx, 'textAlign', { set: (value: string) => { align = value; } });
+    Object.defineProperty(ctx, 'measureText', { value: (text: string) => ({ width: text.length * 6 }) });
+    Object.defineProperty(ctx, 'fillText', { value: (text: string, x: number, y: number) => calls.push({ text, x, y, align }) });
+    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: label });
+    expect(calls).toContainEqual({ text: 'Filter: 2400 Hz', x: 100, y: 13, align: 'center' });
+    expect(calls).toContainEqual({ text: label, x: 100, y: 25, align: 'center' });
+    calls.length = 0;
+    renderAudioSpectrum(ctx, 1400, 100, { ...baseState, edgesLabel: label });
+    expect(calls).toContainEqual({ text: label, x: 1394, y: 13, align: 'right' });
+    calls.length = 0;
+    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: null, passband: { lowHz: 350, highHz: 850 } });
+    expect(calls.some(call => call.text === label)).toBe(false);
+  });
+
   it('draws both scaled PBT outlines and clips the trace to their intersection while retaining notch and contour', () => {
     const wire = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
       viewStartHz: 7_100_000, viewEndHz: 7_104_000, pixels: new Uint8Array(100).fill(40) });
