@@ -9,11 +9,8 @@
   // copy of the state: a change made here shows in the panorama at once, and
   // the other way round. The More menu keeps the controls that only inspect or
   // adjust the current reception (average, peak, smoothing, brightness, the
-  // overlay and the rest); none of them is repeated here.
-  //
-  // The waterfall colours are listed but read-only: that choice has no stored
-  // preference yet, so the row says so instead of offering a selection that
-  // would be forgotten on reload.
+  // waterfall colours, the overlay and the rest); none of them is repeated
+  // here.
   import { onMount } from 'svelte';
   import { t } from '$lib/i18n';
   import { readPanelCollapsed, savePanelCollapsed } from '$lib/stores/panel-collapse';
@@ -174,13 +171,6 @@
       <span class="pref-group-title">{t('core.scope.preferences.group.scope')}</span>
     </summary>
     <div class="pref-rows">
-      <div class="pref-row" data-testid="spectrum-pref-colours">
-        <div class="pref-copy">
-          <span class="pref-label">{t('core.scope.more.colours')}</span>
-          <p class="pref-hint">{t('core.scope.more.colours.hint')}</p>
-        </div>
-        <p class="pref-reason" data-testid="spectrum-pref-colours-reason">{t('core.scope.preferences.colours.notSaved')}</p>
-      </div>
       <div class="pref-row">
         <div class="pref-copy">
           <label class="pref-label" for={`${uid}-region`}>{t('core.scope.more.region')}</label>

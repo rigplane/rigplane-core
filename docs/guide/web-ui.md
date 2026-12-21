@@ -760,9 +760,8 @@ place shows in both. The browser keeps the step and the 3D view under
 `rigplane-spectrum-stacked-trace` and
 `rigplane-spectrum-stacked-trace-settings`. The region is the server's band
 plan config: changing it changes the plan for everyone using that server.
-Average, peak, smoothing and brightness have no stored preference and stay in
-the More menu; the waterfall colours are listed read-only until that choice
-is stored.
+Average, peak, smoothing, brightness and the waterfall colours have no stored
+preference and stay in the More menu.
 
 ### Bottom sheet gestures
 

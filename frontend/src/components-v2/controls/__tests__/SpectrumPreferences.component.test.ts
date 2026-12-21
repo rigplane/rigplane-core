@@ -127,7 +127,7 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
   it('lists the stored preferences and none of the controls that only adjust the current reception', async () => {
     await open();
     const { stackedTraceTunables } = await import('$lib/renderers/stacked-trace-geometry');
-    for (const testid of ['spectrum-pref-auto-step', 'spectrum-pref-step', 'spectrum-pref-colours',
+    for (const testid of ['spectrum-pref-auto-step', 'spectrum-pref-step',
       'spectrum-pref-region', 'spectrum-pref-stacked', 'spectrum-pref-reset']) {
       expect(byId(testid), testid).toBeTruthy();
     }
@@ -225,14 +225,14 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
     expect(localStorage.getItem(STORAGE.stacked)).toBe('1');
   });
 
-  it('keeps the waterfall colours read-only and says why, instead of offering a choice that is forgotten', async () => {
+  it('lists no row without a control: the waterfall colours have no stored preference, so they stay in the More menu', async () => {
     await open();
 
-    const colours = byId('spectrum-pref-colours');
-    expect(colours.textContent).toContain('Colours');
-    expect(colours.querySelector('select, input')).toBeNull();
-    expect(byId('spectrum-pref-colours-reason').textContent)
-      .toBe('Not saved yet. Choose the colours in the More menu of the panorama.');
+    expect(target.querySelector('[data-testid="spectrum-pref-colours"]')).toBeNull();
+    // The rows left are the two step rows, the region, the 3D view and one per adjustment, each with its own control.
+    const rows = [...target.querySelectorAll<HTMLElement>('.pref-row')];
+    expect(rows).toHaveLength(4 + TUNE_KEYS.length);
+    for (const row of rows) expect(row.querySelector('input, select'), row.textContent ?? '').not.toBeNull();
   });
 
   it('keeps the 3D view row disabled with its reason when the browser has no WebGL2', async () => {
@@ -459,11 +459,11 @@ describe('SpectrumPreferences (MOR-5791 C2)', () => {
     const own = [
       'core.scope.preferences.group.step', 'core.scope.preferences.group.scope', 'core.scope.preferences.group.depth',
       'core.scope.preferences.depth.reset', 'core.scope.preferences.depth.resetConfirm',
-      'core.scope.preferences.colours.notSaved', 'core.scope.preferences.regionChangeFailed',
+      'core.scope.preferences.regionChangeFailed',
     ];
     const reused = [
       'core.scope.more.autoStep', 'core.scope.more.autoStep.hint', 'core.scope.more.step', 'core.scope.more.step.hint',
-      'core.scope.more.step.hz', 'core.scope.more.step.khz', 'core.scope.more.colours', 'core.scope.more.colours.hint',
+      'core.scope.more.step.hz', 'core.scope.more.step.khz',
       'core.scope.more.region', 'core.scope.more.region.hint', 'core.scope.more.region.option.US',
       'core.scope.more.region.option.IARU-R1', 'core.scope.more.region.option.IARU-R2',
       'core.scope.more.region.option.IARU-R3', 'core.scope.more.value', 'core.scope.more.bands.loading',

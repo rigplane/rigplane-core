@@ -249,7 +249,6 @@
   "core.scope.preferences.group.depth": "Параметры 3D-спектра",
   "core.scope.preferences.depth.reset": "Сбросить вид 3D",
   "core.scope.preferences.depth.resetConfirm": "Вернуть исходные значения десяти параметров выше.",
-  "core.scope.preferences.colours.notSaved": "Пока не сохраняется. Выберите цвета в меню «Ещё» панорамы.",
   "core.scope.preferences.regionChangeFailed": "Регион плана диапазонов не изменился. Попробуйте ещё раз.",
   "core.overlay.scopeTransmitting": "Идёт передача — радио не присылает панораму во время передачи",
   "core.overlay.audioLinkLost": "Аудиоканал потерян — переподключение…",

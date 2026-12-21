@@ -276,7 +276,6 @@
   "core.scope.preferences.group.depth": "3Dスペクトラムの調整",
   "core.scope.preferences.depth.reset": "3D表示をリセット",
   "core.scope.preferences.depth.resetConfirm": "上の10項目の表示調整だけを初期値に戻します。",
-  "core.scope.preferences.colours.notSaved": "まだ保存されません。パノラマの「その他」メニューで配色を選択してください。",
   "core.scope.preferences.regionChangeFailed": "バンドプランの地域を変更できませんでした。もう一度お試しください。",
   "core.overlay.scopeTransmitting": "送信中 — 送信中は無線機からパノラマが送られません",
   "core.overlay.audioLinkLost": "音声リンクが切断されました — 再接続中…",

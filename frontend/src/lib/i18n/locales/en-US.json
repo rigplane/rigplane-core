@@ -249,7 +249,6 @@
   "core.scope.preferences.group.depth": "3D spectrum detail",
   "core.scope.preferences.depth.reset": "Reset 3D view",
   "core.scope.preferences.depth.resetConfirm": "Restore only the ten display adjustments above.",
-  "core.scope.preferences.colours.notSaved": "Not saved yet. Choose the colours in the More menu of the panorama.",
   "core.scope.preferences.regionChangeFailed": "The band plan region did not change. Try again.",
   "core.overlay.scopeTransmitting": "Transmitting — the radio sends no panorama during transmit",
   "core.overlay.audioLinkLost": "Audio link lost — reconnecting…",
