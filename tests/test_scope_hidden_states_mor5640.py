@@ -37,7 +37,7 @@ import pytest
 
 from _scope_session_fake import attach_scope_session
 from rigplane.core.exceptions import ConnectionError
-from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.core.state_pipeline_contracts import FieldPath, Observation
 from rigplane.diagnostics import breadcrumbs
 from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime.scope_session import (
@@ -70,6 +70,7 @@ from test_scope_health_watchdog_mor3690 import (
 )
 from test_web_server import _addr
 from test_web_server_coverage import (
+    SCOPE_HIDDEN_PATH,
     _elapse_scope_windows,
     _feed_scope_health,
     _live_scope_frame,
@@ -608,6 +609,49 @@ async def test_monitor_publishes_scope_paused_at_four_seconds(
 
 
 @pytest.mark.timeout(30)
+async def test_monitor_does_not_read_flags_while_frames_flow(
+    virtual_clock: VirtualClock, streaming_scope
+) -> None:
+    srv, radio = streaming_scope
+    frame = _live_scope_frame()
+
+    async def scenario() -> None:
+        start = virtual_clock()
+        frames_per_second = 14
+        stream_seconds = 60
+        _fresh_civ(radio, virtual_clock)
+        # 14 frames per second (about 71 ms apart) through all six 10 s health ticks.
+        for frame_number in range(1, frames_per_second * stream_seconds + 1):
+            frame_at = start + frame_number / frames_per_second
+            await virtual_clock.elapse(frame_at - virtual_clock())
+            _feed_scope_health(srv, frame)
+            _fresh_civ(radio, virtual_clock)
+            assert _scope_hidden_verdict(srv) is not True
+
+        last_frame = start + stream_seconds
+        assert virtual_clock() == last_frame
+        radio.get_scope_session_state.assert_not_awaited()
+        assert _scope_hidden_verdict(srv) is False
+        assert _scope_hidden_cause(srv) is None
+        assert radio.scope_writes == []
+
+        await virtual_clock.elapse(3)
+        radio.get_scope_session_state.assert_not_awaited()
+        await virtual_clock.elapse_until(
+            lambda: radio.get_scope_session_state.await_count,
+            limit=1,
+            description="first flag read after scope frames stop",
+        )
+        # With the last frame on t=60, t=64 is the first tick strictly past 3 s.
+        assert virtual_clock() == last_frame + 4
+        radio.get_scope_session_state.assert_awaited_once()
+        assert _scope_hidden_verdict(srv) is False
+        assert radio.scope_writes == []
+
+    await _run_monitor(srv, scenario())
+
+
+@pytest.mark.timeout(30)
 async def test_monitor_fast_probe_leaves_both_on_unpublished(
     virtual_clock: VirtualClock, streaming_scope
 ) -> None:
@@ -717,12 +761,20 @@ async def test_menu_probes_live_flags_and_waits_for_operator_resume(
     await session.set_demand(ScopeDemand(1, 1))
     _feed_scope_health(srv, _live_scope_frame())
     radio.get_scope_session_state.reset_mock()
+    menu_reads: list[float] = []
+    visibility: list[tuple[float, object]] = []
 
     async def menu_readback() -> tuple[bool, bool]:
+        menu_reads.append(virtual_clock())
         session.observe("scope_on", menu_scope_on)
         session.observe("output_on", True)
         return menu_scope_on, True
 
+    def record_visibility(observation: Observation) -> None:
+        if observation.path == SCOPE_HIDDEN_PATH:
+            visibility.append((observation.timestamp_monotonic, observation.value))
+
+    srv.command_state_store.subscribe_observations(record_visibility)
     radio.get_scope_session_state.side_effect = menu_readback
     reconcile = session.reconcile
     guards_at_reconcile: list[bool] = []
@@ -740,6 +792,7 @@ async def test_menu_probes_live_flags_and_waits_for_operator_resume(
         await virtual_clock.elapse(interval / 2)
 
     async def scenario() -> None:
+        start = virtual_clock()
         await tick(civ_flowing=False)
         await tick(civ_flowing=False)
         radio.get_scope_session_state.assert_not_awaited()
@@ -784,17 +837,42 @@ async def test_menu_probes_live_flags_and_waits_for_operator_resume(
 
         session.observe("output_on", True)
         if not menu_scope_on:
-            _feed_scope_health(srv, _live_scope_frame())
+            frame = _live_scope_frame()
+            session.on_frame(frame)
+            _scope_frame_sink(radio)(frame)
             assert session.health(civ_flowing=True).hidden is False
-            await tick()
             health = srv.build_public_state()["radioHealth"]
             assert health["scopeHidden"] is False
             assert health.get("scopeFlagReadback") is None
 
-            # A later silence gets a new probe despite the exhausted budget.
-            await tick()
+            # The frame at t=150 clears the notice and resets the read budget.
+            # t=154 is the first tick strictly past 3 s of silence.
+            _fresh_civ(radio, virtual_clock)
+            await virtual_clock.elapse(3)
+            assert radio.get_scope_session_state.await_count == 3
+            assert _scope_hidden_verdict(srv) is False
+            await virtual_clock.elapse(1)
             assert radio.get_scope_session_state.await_count == 4
             assert _scope_hidden_cause(srv) == "scope_paused"
+
+            for _ in range(60 - 4):
+                _fresh_civ(radio, virtual_clock)
+                await virtual_clock.elapse(1)
+                assert session.menu_guard_active()
+
+            # CI-V resumes after the t=25 tick, so the first read is at t=26.
+            # Both silences allow three reads with 10 s and 20 s gaps. The
+            # 40 s retry is outside the budget. Only the stray frame and the
+            # first read after it change visibility during the next 60 s.
+            assert menu_reads == [start + t for t in (26, 36, 56, 154, 164, 184)]
+            assert visibility == [
+                (start + 26, True),
+                (start + 150, False),
+                (start + 154, True),
+            ]
+            assert virtual_clock() == start + 210
+            assert _scope_hidden_cause(srv) == "scope_paused"
+            assert radio.scope_writes == []
 
         ws = _FakeScopeSocket()
         handler = ScopeHandler(ws, srv)  # type: ignore[arg-type]
