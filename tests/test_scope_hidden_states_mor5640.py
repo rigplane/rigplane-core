@@ -533,6 +533,44 @@ async def test_user_enable_supersedes_sdk_scope_off_intent(virtual_clock) -> Non
 
 
 @pytest.mark.timeout(30)
+async def test_monitor_publishes_after_unexpected_probe_failure(
+    virtual_clock: VirtualClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    radio = _scope_radio()
+    radio.get_scope_session_state.return_value = (True, True)
+    session = attach_scope_session(radio, clock=virtual_clock)
+    srv = WebServer(radio, WebConfig())
+    srv.scope_hub
+    interval = srv._scope_health_interval  # noqa: SLF001
+    await session.set_demand(ScopeDemand(1, 1))
+    _feed_scope_health(srv, _live_scope_frame())
+    radio.get_scope_session_state.reset_mock()
+    radio.get_scope_session_state.side_effect = [
+        RuntimeError("bad probe"),
+        (False, True),
+    ]
+
+    async def scenario() -> None:
+        await virtual_clock.elapse(1.5 * interval)
+        _fresh_civ(radio, virtual_clock)
+        await virtual_clock.elapse(interval / 2)
+        radio.get_scope_session_state.assert_awaited_once()
+        warning = next(
+            record for record in caplog.records if "probe failed" in record.message
+        )
+        assert warning.exc_info is not None and warning.exc_info[0] is RuntimeError
+
+        _fresh_civ(radio, virtual_clock)
+        await virtual_clock.elapse(interval)
+        assert radio.get_scope_session_state.await_count == 2
+        health = srv.build_public_state()["radioHealth"]
+        assert health["scopeHiddenCause"] == "scope_paused"
+        assert health["scopeFlagReadback"] == {"scopeOn": False, "outputOn": True}
+
+    await _run_monitor(srv, scenario())
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     ("model", "menu_scope_on", "cause"),
     [("IC-705", False, "scope_paused"), ("IC-7610", True, "silent")],
@@ -540,6 +578,7 @@ async def test_user_enable_supersedes_sdk_scope_off_intent(virtual_clock) -> Non
 async def test_menu_probes_live_flags_and_waits_for_operator_resume(
     virtual_clock: VirtualClock,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     model: str,
     menu_scope_on: bool,
     cause: str,
@@ -563,6 +602,14 @@ async def test_menu_probes_live_flags_and_waits_for_operator_resume(
         return menu_scope_on, True
 
     radio.get_scope_session_state.side_effect = menu_readback
+    reconcile = session.reconcile
+    guards_at_reconcile: list[bool] = []
+
+    async def record_reconcile() -> None:
+        guards_at_reconcile.append(session.menu_guard_active())
+        await reconcile()
+
+    monkeypatch.setattr(session, "reconcile", record_reconcile)
 
     async def tick(*, civ_flowing: bool = True) -> None:
         await virtual_clock.elapse(interval / 2)
@@ -576,7 +623,10 @@ async def test_menu_probes_live_flags_and_waits_for_operator_resume(
         radio.get_scope_session_state.assert_not_awaited()
         assert session.hidden_diagnostics().scope_on is True
 
+        assert not session.menu_guard_active()
+        guards_at_reconcile.clear()
         await tick()
+        assert guards_at_reconcile == ([False] if menu_scope_on else [])
         health = srv.build_public_state()["radioHealth"]
         RadioHealthPublic.model_validate(health)
         assert health["scopeHidden"] is True
@@ -601,6 +651,19 @@ async def test_menu_probes_live_flags_and_waits_for_operator_resume(
         assert radio.scope_writes == []
 
         session.observe("output_on", True)
+        if not menu_scope_on:
+            _feed_scope_health(srv, _live_scope_frame())
+            assert session.health(civ_flowing=True).hidden is False
+            await tick()
+            health = srv.build_public_state()["radioHealth"]
+            assert health["scopeHidden"] is False
+            assert health.get("scopeFlagReadback") is None
+
+            # A later silence gets a new probe despite the exhausted budget.
+            await tick()
+            assert radio.get_scope_session_state.await_count == 4
+            assert _scope_hidden_cause(srv) == "scope_paused"
+
         ws = _FakeScopeSocket()
         handler = ScopeHandler(ws, srv)  # type: ignore[arg-type]
         await handler._handle_control(json.dumps({"type": "enable"}))  # noqa: SLF001

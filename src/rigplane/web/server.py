@@ -3990,10 +3990,11 @@ class WebServer:
         """
         cause = cause if hidden else None
         flipped_to_hidden = hidden and self._scope_hidden_published is not True
-        changed = flag_readback != self._scope_flag_readback
-        if changed:
+        readback_changed = flag_readback != self._scope_flag_readback
+        if readback_changed:
             self._scope_flag_readback = flag_readback
             self._health_revision += 1
+        changed = False
         if self._scope_hidden_published is not hidden:
             self._scope_hidden_published = hidden
             self.command_state_store.apply_current(
@@ -4016,11 +4017,12 @@ class WebServer:
                 )
             )
             changed = True
-        if not changed:
-            return
         # Announce the fact to connected clients now: nothing else would, on a
         # radio whose polled values are not changing (MOR-4014).
-        self._broadcast_state_update()
+        if changed or readback_changed:
+            self._broadcast_state_update()
+        if not changed:
+            return
         if hidden and diagnostics is not None:
             elapsed = diagnostics.seconds_since_frame
             evidence = (
@@ -4085,10 +4087,13 @@ class WebServer:
                 session = self._radio_scope_session
                 if session is None or self._radio is None:
                     continue
-                await session.refresh_hidden_flags(
-                    link_flowing=link_flowing,
-                    silence_seconds=self._scope_health_interval,
-                )
+                try:
+                    await session.refresh_hidden_flags(
+                        link_flowing=link_flowing,
+                        silence_seconds=self._scope_health_interval,
+                    )
+                except Exception:
+                    logger.warning("scope health flag probe failed", exc_info=True)
                 if session is not self._radio_scope_session:
                     continue
                 now = clock()
@@ -4096,8 +4101,9 @@ class WebServer:
                     civ_flowing=self._civ_link_flowing(now),
                     silence_seconds=self._scope_health_interval,
                     link_ready=self._radio_ready(),
+                    defer_silent_guard=True,
                 )
-                if fact.flag_readback is None and not session.menu_guard_active():
+                if fact.cause != "scope_paused" and not session.menu_guard_active():
                     try:
                         await session.reconcile()
                     except Exception:

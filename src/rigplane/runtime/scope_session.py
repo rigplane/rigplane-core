@@ -666,6 +666,7 @@ class ScopeSession:
         civ_flowing: bool,
         silence_seconds: float | None = None,
         link_ready: bool = True,
+        defer_silent_guard: bool = False,
     ) -> ScopeSessionHealth:
         now = self._clock()
         silence = self._silence if silence_seconds is None else silence_seconds
@@ -737,7 +738,13 @@ class ScopeSession:
         if not civ_flowing:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         hidden = recovery_expired or now - last > silence
-        if hidden and not self.menu_guard_active():
+        guarded = self.menu_guard_active()
+        # Let the watchdog reconcile before arming a new guard when both
+        # flags read ON. An existing guard or live OFF evidence still wins.
+        defer_guard = (
+            defer_silent_guard and self._hidden_flags == (True, True) and not guarded
+        )
+        if hidden and not guarded and not defer_guard:
             scope_on, output_on = self._diagnostic_flags()
             panel, output = self._target_flags()
             logger.info(
@@ -752,7 +759,8 @@ class ScopeSession:
                 self._last_frames_all_zero,
                 self._recovery_deadline,
             )
-        self._hidden_at = now if hidden else None
+        if not hidden or not defer_guard:
+            self._hidden_at = now if hidden else None
         return ScopeSessionHealth(
             hidden,
             self._last_frame_at,
