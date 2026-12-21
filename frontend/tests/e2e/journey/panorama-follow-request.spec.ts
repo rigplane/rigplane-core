@@ -437,17 +437,30 @@ test('IC-705: closing the page after a user-chosen span restores the radio span 
   }
 });
 
+/**
+ * A page whose main thread stalls for the 6 s controller lease (a loaded host)
+ * has its session expired by the server: both sockets close (1006) and the page
+ * reconnects. A key pressed before that finished is ignored, so wait for the
+ * control link and fresh scope frames, then press once.
+ */
+async function waitUntilPageIsLive(page: Page, h: Harness): Promise<void> {
+  await expect(page.getByRole('status').and(page.getByTitle('Control WebSocket: connected')))
+    .toBeVisible({ timeout: 0 });
+  await settleOnFrames(h, 3, 0);
+}
+
 /** Presses SPAN until the radio streams `target`, then waits for its 27 15 receipt. */
 async function chooseSpan(page: Page, h: Harness, target: number): Promise<void> {
   await expect.poll(() => h.width(), { timeout: 15_000 }).toBe(100_000);
   for (let step = 0; step < 6 && h.coverageWidth() !== target; step++) {
     const before = h.coverageWidth();
+    await waitUntilPageIsLive(page, h);
     await page.keyboard.press(target > before ? ']' : '[');
-    await expect.poll(() => h.coverageWidth(), { timeout: 10_000 }).not.toBe(before);
+    await expect.poll(() => h.coverageWidth(), { timeout: 0 }).not.toBe(before);
     await settleOnFrames(h, 8);
   }
   expect(h.coverageWidth()).toBe(target);
-  await expect.poll(async () => (await h.writes()).filter(r => r.sub === 0x15).at(-1)?.span).toBe(target / 2);
+  await expect.poll(async () => (await h.writes()).filter(r => r.sub === 0x15).at(-1)?.span, { timeout: 0 }).toBe(target / 2);
 }
 
 async function expectFollowWindow(page: Page, width: number): Promise<void> {
