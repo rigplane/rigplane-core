@@ -23,7 +23,7 @@ import { ManagedAppTxHarness } from '$lib/runtime/tx-controller/__tests__/suppor
 const txHarness = new ManagedAppTxHarness();
 import { createRawSnippet, flushSync, mount, tick, unmount, type Snippet } from 'svelte';
 import { readFileSync } from 'fs';
-import { t as translate } from '$lib/i18n';
+import { getLocale, setLocale, t as translate } from '$lib/i18n';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
 import type { SkinId } from '../../../skins/registry';
@@ -792,7 +792,8 @@ describe("the SDR face's five control families are zone-owned (MOR-2231, batch 2
  *      `allowBare`), so the declaration moves each inside a `[data-zone-id]`
  *      element. Read against a resolved plan — `zoneOwning()` reads the PLAN.
  *   2. SUPPRESSION, for THREE of the four. `declared.has(<surface>)` retires
- *      ten legacy hosts, which reads the MANIFEST and so needs no plan.
+ *      eleven legacy hosts — the ten twins plus the operating-group wrapper —
+ *      which reads the MANIFEST and so needs no plan.
  *
  * `txAux` IS THE ODD ONE OUT, and more sharply than `band` was in batch 2:
  * `band` at least flips a prop, while no `declared.has('txAux')` predicate
@@ -856,6 +857,10 @@ describe("the SDR face's right-column families are zone-owned (MOR-2231, batch 3
     ['settings modal DSP', '.settings-modal', 'desktop-dsp'],
     ['settings modal AGC', '.settings-modal', 'desktop-agc'],
     ['settings modal CW', '.settings-modal', 'desktop-cw'],
+    // MOR-5791: the operating-group wrapper retires with its last member — it
+    // exists only while some control lacks a main-screen home, so it is the
+    // delta's eleventh entry, not a control host itself.
+    ['settings modal operating group', '.settings-modal', 'desktop-radio-controls'],
   ] as const;
 
   const sel = (scope: string, panelId: string) => `${scope} [data-panel-id="${panelId}"]`;
@@ -928,10 +933,10 @@ describe("the SDR face's right-column families are zone-owned (MOR-2231, batch 3
   });
 
   // NON-VACUITY, half one: under this fixture the "before" face really does
-  // render all four surfaces AND all ten legacy hosts. Presence is asserted
+  // render all four surfaces AND all eleven legacy hosts. Presence is asserted
   // FIRST, so a dead evidence gate fails here rather than passing silently
   // through every suppression row below.
-  it('the pre-batch manifest renders all four surfaces and all ten legacy hosts', () => {
+  it('the pre-batch manifest renders all four surfaces and all eleven legacy hosts', () => {
     const t = renderAll(PRE_BATCH_3);
     for (const [, testid] of FOUR) {
       expect(t.querySelector(`[data-testid="${testid}"]`), testid).not.toBeNull();
@@ -976,10 +981,10 @@ describe("the SDR face's right-column families are zone-owned (MOR-2231, batch 3
   });
 
   // THE TX-AUX ASYMMETRY — the family that retires NOTHING, given a row that
-  // can fail. The panel inventory loses exactly the ten hosts above and gains
+  // can fail. The panel inventory loses exactly the eleven hosts above and gains
   // none, so a `declared.has('txAux')` guard added to either sidebar or to the
   // settings modal would redden this even though every row above stays green.
-  it('declaring tx-aux retires nothing: the inventory delta is exactly the ten', () => {
+  it('declaring tx-aux retires nothing: the inventory delta is exactly the eleven', () => {
     const before = inventory(renderAll(PRE_BATCH_3));
     const afterRoot = renderAll('sdr-test');
     const after = inventory(afterRoot);
@@ -1201,7 +1206,6 @@ describe("the SDR face's centre-top pair is zone-owned (MOR-2231, batch 4)", () 
   const BEFORE_HOSTS = [
     '.left-sidebar band',
     '.right-sidebar memory',
-    '.settings-modal desktop-language',
     '.settings-modal desktop-tx-audio',
     '.settings-modal desktop-workspace',
     'content-center spectrum-panel',
@@ -1810,7 +1814,7 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
       .sort();
     expect(ids).toEqual([
       'band',
-      'desktop-language', 'desktop-tx-audio', 'desktop-workspace',
+      'desktop-tx-audio', 'desktop-workspace',
     ]);
   });
 
@@ -1834,11 +1838,11 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
   // its zone is real on `desktop-v2` now, so it too dropped out of this map.
   const SURVIVING_PANEL_REASONS: Record<string, string> = {
     band: 'MOR-5791 — The BANDS sidebar panel hosts the Broadcast tab and its 16 presets.',
-    'desktop-language': 'S10 row 8 — PERMANENT. Locale is an app preference, not a radio fact.',
-    'desktop-tx-audio': 'MOR-4596 — PERMANENT. The TX microphone processing switch is a per-browser '
-      + 'app preference, not a radio fact, so it has no surface twin. It is mounted in the Settings '
-      + 'modal only while TxPanel (its other home) is suppressed by the semantic deck.',
-    'desktop-workspace': 'S10 row 9 — PERMANENT. Workspace preferences are not a radio fact.',
+    'desktop-tx-audio': 'MOR-5791 — the one microphone-processing + TX input device home: '
+      + 'per-browser app preferences with no surface twin, shown while TxPanel (its other home) '
+      + 'is suppressed by the semantic deck.',
+    'desktop-workspace': 'MOR-5791 — language, layout, style, theme and layout backup in one '
+      + 'appearance section: app preferences, never a radio fact.',
     // Not in the inventory above under the default fixture, but reachable and
     // decided, so recorded here rather than discovered later:
     tx: 'R9 — the ONE key/unkey authority. It follows the semantic DECK via `hideTxPanel` '
@@ -2072,17 +2076,86 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
    */
   it('NAMED EXCEPTION: retires the settings-modal SPLIT/A↔B/A=B row where the semantic deck owns it', () => {
     const desktop = renderAll('desktop-v2');
-    const selector = '[data-panel-id="desktop-vfo-ops"]';
-    expect(desktop.querySelector(selector)).toBeNull();
+    expect(desktop.querySelector('[data-panel-id="desktop-radio-controls"]')).toBeNull();
     for (const skinId of [RX_TX_ONLY, 'no-such-layout' as SkinId]) {
-      const panel = renderAll(skinId).querySelector(selector);
-      expect([...panel!.querySelectorAll('.settings-vfo-ops-row button')]
+      const group = renderAll(skinId).querySelector('[data-panel-id="desktop-radio-controls"]');
+      expect([...group!.querySelectorAll('.settings-vfo-ops-row button')]
         .map((button) => button.textContent?.trim())).toEqual(['SPLIT', 'A↔B', 'A=B']);
-      expect(panel!.querySelector('.band-tabs')).toBeNull();
+      // Broadcast lives in the operating band selector (MOR-5791 #5379),
+      // never in the Settings dialog.
+      expect(group!.querySelector('.band-tabs')).toBeNull();
     }
     // ...and the semantic replacement really is on screen where the row went.
     expect(desktop.querySelector('.receiver-deck [data-vfo-split]')).not.toBeNull();
     expect(mounted).toHaveLength(3);
+  });
+});
+
+/**
+ * MOR-5791 C1 — the desktop Settings dialog regroups into locale-keyed
+ * sections: Appearance and tuning, Transmit, and one Operating group holding
+ * the controls that lack a main-screen home on the current layout. The
+ * Listening slot belongs to PR C3 and is only reserved here.
+ */
+describe('desktop Settings groups (MOR-5791)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.mocked(hasCapability).mockReturnValue(false);
+    h.caps = capsFor('2/main_sub');
+    h.state = liveState();
+  });
+
+  /** Opens the real Settings modal through the status bar gear. */
+  function openSettings(skinId: SkinId): HTMLElement {
+    const target = render(skinId);
+    (target.querySelector('.settings-btn') as HTMLElement | null)?.click();
+    flushSync();
+    return target.querySelector<HTMLElement>('.settings-modal')!;
+  }
+
+  function sectionTitles(dialog: HTMLElement): (string | null)[] {
+    return [...dialog.querySelectorAll('.settings-content > .collapsible-panel > .panel-header-row .title')]
+      .map((title) => title.textContent);
+  }
+
+  it('renders the same section order with translated titles as the locale changes', () => {
+    const dialog = openSettings('desktop-v2');
+    const keys = ['core.settings.section.appearance', 'core.settings.section.transmit'] as const;
+    const originalLocale = getLocale();
+    try {
+      for (const locale of ['en-US', 'ru-RU', 'ja-JP', 'qps-ploc'] as const) {
+        setLocale(locale);
+        flushSync();
+        expect(sectionTitles(dialog)).toEqual(keys.map((key) => translate(key)));
+      }
+    } finally {
+      setLocale(originalLocale);
+    }
+  });
+
+  it('groups only undeclared radio controls and keeps broadcast in the band selector', () => {
+    // desktop-v2 declares every operating surface and mounts the semantic
+    // deck: no group at all.
+    expect(openSettings('desktop-v2').querySelector('[data-panel-id="desktop-radio-controls"]')).toBeNull();
+
+    // VFO_ONLY mounts the semantic deck, so the VFO row stays out, while DSP
+    // (+AGC), RF front end, RIT/XIT and CW have no main-screen home.
+    const partial = openSettings(VFO_ONLY);
+    const group = partial.querySelector('[data-panel-id="desktop-radio-controls"]')!;
+    expect(group.querySelector('.panel-header-row .title')?.textContent)
+      .toBe(translate('core.settings.section.radioControls'));
+    expect([...group.querySelectorAll('[data-panel-id]')]
+      .map((panel) => panel.getAttribute('data-panel-id')))
+      .toEqual(['desktop-dsp', 'desktop-agc', 'desktop-rf', 'desktop-rit', 'desktop-cw']);
+    expect(group.querySelector('.settings-vfo-ops-row')).toBeNull();
+    expect(group.querySelector('.band-tabs')).toBeNull();
+  });
+
+  it('still hosts the VFO row in the group where no semantic deck owns it', () => {
+    const group = openSettings('no-such-layout' as SkinId)
+      .querySelector('[data-panel-id="desktop-radio-controls"]')!;
+    expect([...group.querySelectorAll('.settings-vfo-ops-row button')]
+      .map((button) => button.textContent?.trim())).toEqual(['SPLIT', 'A↔B', 'A=B']);
   });
 });
 

@@ -1,6 +1,13 @@
 import type { Snippet } from 'svelte';
 import type { CommandScalarFeedback } from '../primitives/scalar/continuous-scalar.svelte';
 
+// Lets a TX levels surface open the one microphone settings section owned by
+// its layout, instead of mounting a second copy of the controls. Layouts that
+// host the controls inline (the phone TX sheet) provide a focus move; layouts
+// with a Settings dialog (desktop) open it at the transmit section.
+export const TX_AUDIO_SETTINGS_CONTEXT = Symbol('tx-audio-settings');
+export type OpenTxAudioSettings = () => void;
+
 export const TX_AUX_LEVELS = [
   ['rfPower', 'RF power', 0, 1, 0.01, undefined],
   ['micGain', 'Mic gain', 0, 255, 1, undefined],
@@ -33,6 +40,10 @@ export interface TxAuxScalarPresentation {
   readonly showLabel?: boolean;
   readonly showValue?: boolean;
   readonly variant?: 'modern' | 'hardware' | 'hardware-illuminated';
+  /** Localized row label override (the TX LEVELS dialog); defaults to the row's own label. */
+  readonly label?: string;
+  /** Show the localized disabled reason as visible text under the row, not only as a tooltip. */
+  readonly showDisabledReason?: boolean;
 }
 
 export type TxAuxScalarHandle = Snippet<[

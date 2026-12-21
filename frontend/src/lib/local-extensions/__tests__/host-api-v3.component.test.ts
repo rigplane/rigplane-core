@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import hostWire from '../../../../../tests/fixtures/host-api-v3-wire.json';
 import hostApiV3Documents from './fixtures/host-api-v3-documents.json';
 import { flushSync, mount, unmount } from 'svelte';
+import { t } from '$lib/i18n';
 import App from '../../../App.svelte';
 import { MockWebSocket, instances } from '$lib/transport/__tests__/support/fake-ws-backend';
 import { disconnectAll } from '$lib/transport/ws-client';
@@ -297,8 +298,12 @@ describe('installed host API v3 with production UI handlers', () => {
     expect(host().openRadioControls()).toBe(true); flushSync();
     const controls = document.querySelector('.settings-modal');
     expect(controls).not.toBeNull();
-    expect(controls!.querySelector('[data-panel-id="desktop-workspace"]')).not.toBeNull();
-    expect(controls!.querySelector('[data-panel-id="desktop-language"]') === null).toBe(language);
+    // MOR-5791: language lives inside the appearance section now, not in its
+    // own panel.
+    const appearance = controls!.querySelector('[data-panel-id="desktop-workspace"]')!;
+    expect(appearance.querySelector('.panel-header-row .title')?.textContent)
+      .toBe(t('core.settings.section.appearance'));
+    expect(appearance.querySelector('[data-testid="language-select"]') === null).toBe(language);
   });
 
   it('shares confirmations with UI buttons and keeps actions through desktop, mobile and LCD', async () => {

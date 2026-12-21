@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import { TRANSMIT_CAPABILITIES, NEVER_GUARDED, CAPABILITY_ATTRIBUTE } from '../transmit-capabilities';
-import { setLocale } from '../i18n';
+import { setLocale, t } from '../i18n';
 import { fixtureById } from '../../../fixtures/catalog';
 import { harness, IDLE_TX } from '../../../fixtures/harness-state';
 import { setCapabilities, clearCapabilities } from '../stores/capabilities.svelte';
@@ -535,20 +535,14 @@ describe('timeout, microphone path and emergency power-off', () => {
     assertIdentifiers();
   });
 
-  it.each(['desktop', 'phone', 'nested'] as const)('marks the microphone path in its %s host', async (host) => {
-    if (host === 'nested') {
-      component = mount(TxPanel, { target });
+  it.each(['desktop', 'phone'] as const)('marks the microphone path in its %s host', async (host) => {
+    await render(host === 'phone' ? 'mobile' : 'desktop-v2');
+    if (host === 'phone') {
+      target.querySelector<HTMLButtonElement>('[aria-controls="m-chip-panel-tx"]')!.click();
       flushSync();
-      target.querySelector<HTMLButtonElement>('.tx-button-grid > button:last-child')!.click();
+      target.querySelector<HTMLButtonElement>('.m-tx-settings-btn')!.click();
     } else {
-      await render(host === 'phone' ? 'mobile' : 'desktop-v2');
-      if (host === 'phone') {
-        target.querySelector<HTMLButtonElement>('[aria-controls="m-chip-panel-tx"]')!.click();
-        flushSync();
-        target.querySelector<HTMLButtonElement>('.m-tx-settings-btn')!.click();
-      } else {
-        target.querySelector<HTMLButtonElement>('.settings-btn')!.click();
-      }
+      target.querySelector<HTMLButtonElement>('.settings-btn')!.click();
     }
     flushSync();
     const choices = target.querySelectorAll('[data-testid="tx-mic-processing"] input');
@@ -557,7 +551,9 @@ describe('timeout, microphone path and emergency power-off', () => {
   });
 
   // MOR-5701: the TX input device picker is the same operation ("which
-  // microphone the next capture opens") and sits in the same three hosts.
+  // microphone the next capture opens"). MOR-5791: a bare TxPanel hosts
+  // neither anymore — the desktop Settings transmit section and the phone TX
+  // sheet each host the one copy.
   it('marks the TX input device picker at the shared definition', () => {
     const undo = offerInputDevices();
     try {
@@ -572,33 +568,124 @@ describe('timeout, microphone path and emergency power-off', () => {
     }
   });
 
-  it.each(['desktop', 'phone', 'nested'] as const)('hosts the TX input device picker in its %s host', async (host) => {
+  it.each(['desktop', 'phone'] as const)('hosts the TX input device picker in its %s host', async (host) => {
     const undo = offerInputDevices();
     try {
-      if (host === 'nested') {
-        component = mount(TxPanel, { target });
+      await render(host === 'phone' ? 'mobile' : 'desktop-v2');
+      if (host === 'phone') {
+        target.querySelector<HTMLButtonElement>('[aria-controls="m-chip-panel-tx"]')!.click();
         flushSync();
-        target.querySelector<HTMLButtonElement>('.tx-button-grid > button:last-child')!.click();
+        target.querySelector<HTMLButtonElement>('.m-tx-settings-btn')!.click();
       } else {
-        await render(host === 'phone' ? 'mobile' : 'desktop-v2');
-        if (host === 'phone') {
-          target.querySelector<HTMLButtonElement>('[aria-controls="m-chip-panel-tx"]')!.click();
-          flushSync();
-          target.querySelector<HTMLButtonElement>('.m-tx-settings-btn')!.click();
-        } else {
-          target.querySelector<HTMLButtonElement>('.settings-btn')!.click();
-        }
+        target.querySelector<HTMLButtonElement>('.settings-btn')!.click();
       }
       flushSync();
       assertCapability(
         target.querySelector('[data-testid="tx-input-device-select"]'), TRANSMIT_CAPABILITIES.txMicPath,
       );
-      // Right after the processing switch, never somewhere else in the dialog.
+      // Right after the processing switch, never somewhere else in the section.
       const processing = target.querySelector('[data-testid="tx-mic-processing"]')!;
       expect(processing.nextElementSibling?.querySelector('[data-testid="tx-input-device-select"]')).not.toBeNull();
     } finally {
       undo();
     }
+  });
+
+  it('opens a TX LEVELS dialog with localized chrome and no microphone controls when unhosted', () => {
+    component = mount(TxPanel, { target });
+    flushSync();
+    const trigger = target.querySelector<HTMLButtonElement>('.tx-button-grid > button:last-child')!;
+    expect(trigger.textContent).toContain(t('core.settings.txLevels.trigger'));
+    trigger.click();
+    flushSync();
+    const dialog = target.querySelector('.tx-modal')!;
+    expect(dialog.getAttribute('aria-label')).toBe(t('core.settings.txLevels.dialogLabel'));
+    expect(dialog.querySelector('.modal-title')?.textContent).toBe(t('core.settings.txLevels.title'));
+    expect(dialog.querySelector('.modal-close')?.getAttribute('aria-label')).toBe(t('common.action.close'));
+    expect(target.querySelector('.modal-backdrop')?.getAttribute('aria-label'))
+      .toBe(t('core.settings.txLevels.close'));
+    expect(dialog.querySelectorAll('[data-testid="tx-mic-processing"], [data-testid="tx-input-device"]'))
+      .toHaveLength(0);
+    // No layout provides the transmit section here, so no link either.
+    expect(dialog.querySelector('a.tx-audio-settings-link')).toBeNull();
+  });
+
+  it('shows a localized reason for a level the radio has not reported', () => {
+    harness.state = { ...harness.state!, micGain: null };
+    setRadioState(harness.state);
+    component = mount(TxPanel, { target });
+    flushSync();
+    target.querySelector<HTMLButtonElement>('.tx-button-grid > button:last-child')!.click();
+    flushSync();
+    const reasons = [...target.querySelectorAll('.tx-modal .tx-level-reason')]
+      .map((paragraph) => paragraph.textContent);
+    expect(reasons).toContain(t('core.settings.txLevels.disabledReason'));
+  });
+
+  it('links from the phone TX LEVELS dialog to the one inline microphone home', async () => {
+    await render('mobile');
+    target.querySelector<HTMLButtonElement>('[aria-controls="m-chip-panel-tx"]')!.click();
+    flushSync();
+    target.querySelector<HTMLButtonElement>('.m-tx-settings-btn')!.click();
+    flushSync();
+    target.querySelector<HTMLButtonElement>('.tx-button-grid > button:last-child')!.click();
+    flushSync();
+    const dialog = target.querySelector('.tx-modal')!;
+    expect(dialog.querySelectorAll('[data-testid="tx-mic-processing"], [data-testid="tx-input-device"]'))
+      .toHaveLength(0);
+    const link = dialog.querySelector<HTMLAnchorElement>('a.tx-audio-settings-link')!;
+    expect(link.textContent).toBe(t('core.settings.txAudio.openLink'));
+    expect(link.closest(markerSelector)).toBeNull();
+    link.click();
+    flushSync();
+    expect(target.querySelector('.tx-modal')).toBeNull();
+    expect(document.activeElement).toBe(target.querySelector('#settings-tx-audio'));
+    for (const testId of ['tx-mic-processing', 'tx-input-device']) {
+      expect(target.querySelectorAll(`[data-testid="${testId}"]`)).toHaveLength(1);
+    }
+  });
+
+  it('groups the desktop Settings into locale-keyed sections with one transmit home and returns focus', async () => {
+    await render('desktop-v2');
+    const gear = target.querySelector<HTMLButtonElement>('.settings-btn')!;
+    gear.focus();
+    gear.click();
+    flushSync();
+    await tick();
+    const modal = target.querySelector<HTMLElement>('.settings-modal')!;
+    expect([...modal.querySelectorAll('.settings-content > .collapsible-panel > .panel-header-row .title')]
+      .map((title) => title.textContent))
+      .toEqual([t('core.settings.section.appearance'), t('core.settings.section.transmit')]);
+    for (const testId of ['tx-mic-processing', 'tx-input-device']) {
+      const controls = target.querySelectorAll(`[data-testid="${testId}"]`);
+      expect(controls).toHaveLength(1);
+      expect(modal.querySelector('[data-panel-id="desktop-tx-audio"]')!.contains(controls[0]!)).toBe(true);
+    }
+    expect(document.activeElement).toBe(modal);
+    target.querySelector<HTMLButtonElement>('.settings-close')!.click();
+    flushSync();
+    expect(target.querySelector('.settings-modal')).toBeNull();
+    expect(document.activeElement).toBe(gear);
+  });
+
+  it('shows the dialog label override and the visible disabled reason the TX LEVELS presentation asks for', () => {
+    const base = withTxAux(topologyFixtures['1/single']);
+    const micGain: TxAuxField<number> = {
+      ...base.txAux!.micGain, reading: { status: 'unknown' as const },
+    };
+    component = mount(TxAuxScalarHostFixture, { target, props: {
+      view: { ...base, txAux: { ...base.txAux!, micGain } },
+      tx: idleTx, presentation: 'independent',
+      scalarPresentation: {
+        form: 'hbar', showLabel: true, showValue: true, variant: 'hardware-illuminated',
+        label: 'Mic Gain', showDisabledReason: true,
+      },
+    } });
+    flushSync();
+    const slot = target.querySelector('[data-slot="microphone"]')!;
+    expect(slot.querySelector('.vc-label')?.textContent).toBe('Mic Gain');
+    expect(slot.querySelector('.tx-aux-disabled-reason')?.textContent)
+      .toBe(t('core.disabledReason.unobserved'));
   });
 
   it.each(['status', 'phone'] as const)('marks timeout Save from the %s entry point', async (host) => {
