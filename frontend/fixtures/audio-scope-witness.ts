@@ -1,0 +1,99 @@
+/**
+ * Renderer witness for real server audio scope frames (MOR-5985).
+ *
+ * Loads a `.bin` v2 scope frame (URL param `frame`), parses it with the
+ * production `parseCurrentScopeFrame` and draws it with the product
+ * renderer `renderAudioSpectrum`. Radio state comes from URL params:
+ * mode, filter width, CW pitch, IF shift, PBT inner/outer raw, notch
+ * on/freq, contour level/freq, plus canvas `w`/`h` (DPR 1).
+ */
+import { parseCurrentScopeFrame } from '../src/lib/runtime/scope-frame';
+import {
+  AudioSpectrumRendererState,
+  renderAudioSpectrum,
+  type SpectrumState,
+} from '../src/components-v2/panels/audio-scope/audio-spectrum-renderer';
+
+declare global {
+  interface Window {
+    __audioWitness?: { ok: boolean; reason?: string; peak?: number; view?: number[] };
+  }
+}
+
+const params = new URLSearchParams(location.search);
+const num = (key: string, fallback: number) => {
+  const value = Number(params.get(key));
+  return Number.isFinite(value) && params.has(key) ? value : fallback;
+};
+
+async function main(): Promise<void> {
+  const canvas = document.getElementById('scope') as HTMLCanvasElement;
+  const width = num('w', 520);
+  const height = num('h', 240);
+  canvas.width = width;
+  canvas.height = height;
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+
+  const frameUrl = params.get('frame');
+  if (!frameUrl) { window.__audioWitness = { ok: false, reason: 'no frame param' }; return; }
+  const buffer = await (await fetch(frameUrl)).arrayBuffer();
+  const parsed = parseCurrentScopeFrame(buffer, { source: 'audio_fft', sourceId: 'audio_fft', epoch: 0 });
+  if (!parsed.ok) { window.__audioWitness = { ok: false, reason: parsed.reason }; return; }
+  const frame = parsed.frame;
+  if (!frame.pixels) { window.__audioWitness = { ok: false, reason: 'no pixels' }; return; }
+
+  const mode = (params.get('mode') ?? 'USB').toUpperCase();
+  const filterWidth = num('filterWidth', 2700);
+  const pitch = num('cwPitch', 600);
+  const ifShift = num('ifShift', 0);
+  const centre = pitch + ifShift;
+  const axis = frame.audioAxis;
+  const span = frame.viewEndHz - frame.viewStartHz;
+  const projection = axis && span > 0 ? {
+    zero: (axis.carrierHz - frame.viewStartHz) / span,
+    perHz: (axis.lower ? -1 : 1) / span,
+    spanHz: axis.lower ? axis.carrierHz - frame.viewStartHz : frame.viewEndHz - axis.carrierHz,
+  } : null;
+  const isCw = mode.startsWith('CW');
+  const state: SpectrumState = {
+    projection,
+    pixels: frame.pixels,
+    bandwidth: span,
+    filterWidth,
+    filterWidthMax: 4000,
+    ifShift,
+    pbtInner: num('pbtInner', 128),
+    pbtOuter: num('pbtOuter', 128),
+    ...(params.has('pbtInner') || params.has('pbtOuter')
+      ? { pbtRange: { rawCenter: 128, displayMin: -2000, displayMax: 2000 }, pbtStepHz: 50 }
+      : {}),
+    manualNotch: params.get('notch') === 'on',
+    notchFreq: num('notchHz', 1200),
+    ...(params.get('notch') === 'on'
+      ? { notchFreqDomain: { min: 0, max: filterWidth, step: 1, origin: 0 } }
+      : {}),
+    contour: num('contour', 0),
+    contourFreq: num('contourFreq', 128),
+    passband: isCw
+      ? { lowHz: Math.max(0, centre - filterWidth / 2), highHz: centre + filterWidth / 2 }
+      : { lowHz: 0, highHz: filterWidth },
+    tones: isCw ? [{ id: 'cw' as const, hz: pitch, label: `CW ${pitch}` }] : null,
+    display: isCw ? null : (mode === 'LSB' ? { fromHz: 4000, toHz: 0 } : { fromHz: 0, toHz: 4000 }),
+  };
+  const ctx = canvas.getContext('2d');
+  if (!ctx) { window.__audioWitness = { ok: false, reason: 'no 2d context' }; return; }
+  const rendererState = new AudioSpectrumRendererState();
+  // The live panel converges the temporal smoothing over successive frames;
+  // draw the one captured frame repeatedly so the trace settles the same way.
+  for (let i = 0; i < 8; i += 1) renderAudioSpectrum(ctx, width, height, state, rendererState);
+  window.__audioWitness = {
+    ok: true,
+    peak: Math.max(...frame.pixels),
+    view: [frame.viewStartHz, frame.viewEndHz],
+  };
+}
+
+main().catch((error) => {
+  window.__audioWitness = { ok: false, reason: String(error) };
+});
