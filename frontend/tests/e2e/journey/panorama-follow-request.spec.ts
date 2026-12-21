@@ -75,9 +75,9 @@ async function boot(page: Page, info: TestInfo, basePort: number): Promise<Harne
 }
 
 /** Frames strictly newer than now, so a snapshot is never the pre-change shape. */
-async function settleOnFrames(h: Harness, count: number): Promise<void> {
+async function settleOnFrames(h: Harness, count: number, timeout = 15_000): Promise<void> {
   const mark = h.frames.length;
-  await expect.poll(() => h.frames.length, { timeout: 15_000 }).toBeGreaterThan(mark + count);
+  await expect.poll(() => h.frames.length, { timeout }).toBeGreaterThan(mark + count);
 }
 
 async function switchToScrollC(page: Page, h: Harness): Promise<void> {
@@ -226,19 +226,20 @@ for (const change of ['resize', 'reload'] as const) {
       const sentBefore = h.subscribes.length;
       const socketBefore = h.sockets();
       if (change === 'resize') await page.setViewportSize({ width: 1200, height: 1200 });
-      else await page.reload();
+      // Waits on page progress after a reload are bounded by the test timeout, not a fixed budget (a loaded host can stall the page for seconds).
+      else await page.reload({ timeout: 0 });
       // A resize re-sends on the same socket; a reload subscribes on a new one.
       const after = () => h.subscribes.slice(sentBefore).filter(message => change === 'resize' || message.socket > socketBefore);
-      await expect.poll(() => after().length, { timeout: 15_000 }).toBeGreaterThan(0);
+      await expect.poll(() => after().length, { timeout: 0 }).toBeGreaterThan(0);
       if (change === 'reload') expect(after().every(message => message.requestSeq === 0)).toBe(true);
-      await settleOnFrames(h, 30);
+      await settleOnFrames(h, 30, 0);
       expect((await h.writes()).slice(receiptsBefore).filter(r => r.sub === 0x15)).toEqual([]);
       expect(h.coverageWidth()).toBe(50_000);
       await expect.poll(async () => {
         const axis = await page.locator('.freq-axis .tick').allInnerTexts();
         return Math.round((Number(axis.at(-1)) - Number(axis[0])) * 1e6);
-      }).toBe(50_000);
-      await expect(page.getByTestId('scope-span-value').first()).toHaveText('±25k');
+      }, { timeout: 0 }).toBe(50_000);
+      await expect(page.getByTestId('scope-span-value').first()).toHaveText('±25k', { timeout: 0 });
       expectPanoramaSettled(watch);
     } finally {
       await h.server.kill();
@@ -291,7 +292,8 @@ test('IC-705 CENTER: ZOOM after an external narrowing zooms from the shown windo
     await settleOnFrames(h, 20);
     await expect(page.getByTestId('scope-span-value').first()).toHaveText('±25k');
     const sentBefore = h.subscribes.length;
-    await page.getByRole('button', { name: 'More scope controls' }).first().click();
+    // The zoom keys live in the always visible spectrum-corner cluster; opening MORE first puts its
+    // backdrop over them, and the click only landed when it won the race against the panel opening.
     await page.getByTestId('scope-zoom-in').first().click();
     await expect.poll(() => h.subscribes.slice(sentBefore).at(-1)?.spanHz, { timeout: 10_000 }).toBe(25_000);
     await expect.poll(() => h.width(), { timeout: 10_000 }).toBe(25_000);
@@ -436,17 +438,30 @@ test('IC-705: closing the page after a user-chosen span restores the radio span 
   }
 });
 
+/**
+ * A page whose main thread stalls for the 6 s controller lease (a loaded host)
+ * has its session expired by the server: both sockets close (1006) and the page
+ * reconnects. A key pressed before that finished is ignored, so wait for the
+ * control link and fresh scope frames, then press once.
+ */
+async function waitUntilPageIsLive(page: Page, h: Harness): Promise<void> {
+  await expect(page.getByRole('status').and(page.getByTitle('Control WebSocket: connected')))
+    .toBeVisible({ timeout: 0 });
+  await settleOnFrames(h, 3, 0);
+}
+
 /** Presses SPAN until the radio streams `target`, then waits for its 27 15 receipt. */
 async function chooseSpan(page: Page, h: Harness, target: number): Promise<void> {
   await expect.poll(() => h.width(), { timeout: 15_000 }).toBe(100_000);
   for (let step = 0; step < 6 && h.coverageWidth() !== target; step++) {
     const before = h.coverageWidth();
+    await waitUntilPageIsLive(page, h);
     await page.keyboard.press(target > before ? ']' : '[');
-    await expect.poll(() => h.coverageWidth(), { timeout: 10_000 }).not.toBe(before);
+    await expect.poll(() => h.coverageWidth(), { timeout: 0 }).not.toBe(before);
     await settleOnFrames(h, 8);
   }
   expect(h.coverageWidth()).toBe(target);
-  await expect.poll(async () => (await h.writes()).filter(r => r.sub === 0x15).at(-1)?.span).toBe(target / 2);
+  await expect.poll(async () => (await h.writes()).filter(r => r.sub === 0x15).at(-1)?.span, { timeout: 0 }).toBe(target / 2);
 }
 
 async function expectFollowWindow(page: Page, width: number): Promise<void> {
