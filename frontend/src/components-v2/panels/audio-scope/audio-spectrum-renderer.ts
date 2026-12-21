@@ -117,15 +117,10 @@ const GRID_LABEL_COLOR = 'rgba(255, 255, 255, 0.35)';
 const FILTER_LABEL_COLOR = 'rgba(180, 220, 255, 0.7)';
 const TONE_MARKER_COLOR = 'rgba(255, 196, 60, 0.85)';
 
-// MOR-5865: the trace's ONLY smoothing — a per-column exponential average
-// over frames, in this one place. Light on purpose: 0.5 blends half of the
-// new frame into the running mean (a ~2-frame, ~100 ms time constant at the
-// source's 20 fps), so a steady tone's peak holds still while modulation
-// detail (a syllable, a keying edge) still shows. Nothing is averaged
-// across columns: each column reads its own bin alone. It replaces the
-// asymmetric attack 0.55 / decay 0.25, whose ~550 ms release tail kept
-// peaks on screen long after the audio had moved off them.
-const TRACE_TEMPORAL_SMOOTHING = 0.5;
+// MOR-5985: the first 60 ms dit is within 1 dB of a continuous tone;
+// decay has a time constant of about 50 ms at 30 fps.
+export const TRACE_ATTACK = 1.0;
+export const TRACE_DECAY = 0.5;
 
 /** Per-instance renderer state (avoids module-level singleton sharing). */
 export class AudioSpectrumRendererState {
@@ -669,9 +664,9 @@ export function renderAudioSpectrum(
         : sample.outOfFrame ? 0 : Math.min(pixels[sample.index], MAX_AMPLITUDE);
       const rawAmp = raw / MAX_AMPLITUDE;
 
-      // The one temporal smoothing (see TRACE_TEMPORAL_SMOOTHING).
+      // The one temporal smoothing, per column.
       const prev = rs.smoothed[i];
-      rs.smoothed[i] = prev + (rawAmp - prev) * TRACE_TEMPORAL_SMOOTHING;
+      rs.smoothed[i] = prev + (rawAmp - prev) * (rawAmp > prev ? TRACE_ATTACK : TRACE_DECAY);
 
       // Clip to trapezoid height at this x
       const distFromCenter = Math.abs(x - cx);

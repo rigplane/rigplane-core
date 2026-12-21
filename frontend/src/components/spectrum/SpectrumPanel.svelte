@@ -1414,6 +1414,7 @@
     sampleOffset: audioFft && !audioProjection ? Math.floor((displayGeometry?.width ?? 0) / 2) : 0,
     sampleWindow: audioSampleWindow,
     sampleAmplitudeMax,
+    audioTrace: audioFft,
     showRfOverlays: !audioFft,
     showTuneIndicator: !audioFft && tuneVisible,
     centerHz: panoramaViewportHz,

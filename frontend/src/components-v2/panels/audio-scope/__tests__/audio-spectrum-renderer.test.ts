@@ -246,10 +246,23 @@ describe('renderAudioSpectrum', () => {
     pixels[75] = 160;
     renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels, filterWidth: NaN }, rs);
     expect(labels.mock.calls.some(([label]) => String(label).startsWith('Filter:'))).toBe(false);
-    // A column's first frame is half its bin (TRACE_TEMPORAL_SMOOTHING = 0.5,
-    // MOR-5865): y = 144 − 0.5 × 126 = 81.
-    expect(points.some(([x, y]) => x === 100 && y < 82)).toBe(true);
-    expect(points.some(([x, y]) => x === 300 && y < 82)).toBe(true);
+    // A rising column reaches its full bin on the first frame (MOR-5985).
+    expect(points.some(([x, y]) => x === 100 && y < 19)).toBe(true);
+    expect(points.some(([x, y]) => x === 300 && y < 19)).toBe(true);
+  });
+
+  it('attacks in one frame and halves the remaining distance on decay', () => {
+    const rs = new AudioSpectrumRendererState();
+    const ctx = mockCtx();
+    const paint = (value: number) => renderAudioSpectrum(ctx, 400, 160,
+      { ...baseState, pixels: new Uint8Array(100).fill(value), filterWidth: NaN }, rs);
+    paint(0);
+    paint(160);
+    expect(rs.smoothed![100]).toBe(1);
+    paint(0);
+    expect(rs.smoothed![100]).toBe(0.5);
+    paint(0);
+    expect(rs.smoothed![100]).toBe(0.25);
   });
 
   it('does not poison smoothing when bandwidth is unknown', () => {

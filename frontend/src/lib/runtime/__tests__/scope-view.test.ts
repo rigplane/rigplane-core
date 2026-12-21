@@ -92,16 +92,20 @@ describe('scope view', () => {
     expect(scopeSubscribeMessage({ ...subscription, requestSeq: 4 }, ['ext']))
       .toEqual({ type: 'subscribe', ...subscription, requestSeq: 4, features: ['ext'] });
   });
-  it('asks for min(20, the source ceiling), and the legacy rate where none is published (MOR-5509 S1, Revision 5)', () => {
+  it('asks for the source-specific ceiling, and the legacy rate where none is published (MOR-5509 S1, Revision 5)', () => {
     const caps = { scopeSourceCaps: {
       radio: { spanChoicesHz: [], minSpanHz: null, maxSpanHz: null, maxFps: 30 },
       iq_fft: { spanChoicesHz: [], minSpanHz: 1000, maxSpanHz: 2000000, maxFps: 10 },
+      audio_fft: { spanChoicesHz: [], minSpanHz: null, maxSpanHz: null, maxFps: 30 },
     } };
     // The radio's 30 is a ceiling, not a target: track 1 keeps the radio panorama at 20.
     expect(scopeRequestedMaxFps(caps, 'radio')).toBe(20);
     // A source that delivers less than 20 is asked for what it delivers.
     expect(scopeRequestedMaxFps(caps, 'iq_fft')).toBe(10);
-    expect(scopeRequestedMaxFps(caps, 'audio_fft')).toBe(LEGACY_SCOPE_MAX_FPS);
+    expect(scopeRequestedMaxFps(caps, 'audio_fft')).toBe(30);
+    expect(scopeRequestedMaxFps(null, 'audio_fft')).toBe(LEGACY_SCOPE_MAX_FPS);
+    expect(scopeRequestedMaxFps({ scopeSourceCaps: {} }, 'audio_fft')).toBe(20);
+    expect(scopeRequestedMaxFps({ scopeSourceCaps: { audio_fft: { ...caps.scopeSourceCaps.audio_fft, maxFps: 45 } } }, 'audio_fft')).toBe(30);
     expect(scopeRequestedMaxFps(null, 'radio')).toBe(20);
   });
   it('takes the zoom floor and ceiling from the source caps, else from its presets (MOR-5509 S1)', () => {
