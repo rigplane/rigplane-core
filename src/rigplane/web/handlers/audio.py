@@ -1549,7 +1549,7 @@ class AudioBroadcaster:
             )
         _sr = getattr(self._radio, "audio_sample_rate", None)
         rate_known = isinstance(_sr, int) and not isinstance(_sr, bool) and _sr > 0
-        if rate_known:
+        if rate_known and isinstance(_sr, int):
             self._sample_rate = _sr
         self._listening_source_codec = (
             _codec if isinstance(_codec, AudioCodec) and rate_known else None
@@ -1738,7 +1738,9 @@ class AudioBroadcaster:
         import numpy as np
 
         try:
-            source = np.frombuffer(pcm_data, dtype="<i2").reshape(-1, self._channels)
+            source: np.ndarray[Any, np.dtype[np.int16]] = np.frombuffer(
+                pcm_data, dtype="<i2"
+            ).reshape(-1, self._channels)
             output = np.empty_like(source)
             for channel, pipeline in enumerate(state.pipelines):
                 samples = source[:, channel].astype(np.float32) / 32768.0
@@ -1746,7 +1748,7 @@ class AudioBroadcaster:
                 if processed.shape != samples.shape or not np.isfinite(processed).all():
                     raise ValueError("invalid listening PCM output")
                 output[:, channel] = np.clip(processed * 32768.0, -32768, 32767)
-            return output.tobytes()
+            return bytes(output.tobytes())
         except Exception:
             self._close_listening_pipelines(state)
             state.error = "provider_error"
