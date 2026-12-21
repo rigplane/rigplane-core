@@ -129,7 +129,10 @@ describe('audioScopePassband (MOR-5865)', () => {
     // R2: without observed low/high cuts "0..BW" is not invented; R5: an IF
     // width is not an audio range. The carrier stays on the dial.
     expect(audioScopePassband(state, IC7300_CAPABILITIES)).toBeNull();
-    expect(audioScopeDisplayWindow(state, IC7300_CAPABILITIES)).toBeNull();
+    const top = Math.max(4000, filterWidth * 1.5);
+    expect(audioScopeDisplayWindow(state, IC7300_CAPABILITIES)).toEqual(
+      fromHz < 0 ? null : lower ? { fromHz: top, toHz: 0 } : { fromHz: 0, toHz: top },
+    );
     expect(audioScopeWindow(state, IC7300_CAPABILITIES)).toEqual({ fromHz, toHz, spanHz, outline: null, carrierOffsetHz: 0, lower });
     // The span is the audio width itself, so no granted column falls outside the audio.
     expect(audioScopePassbandView(state, IC7300_CAPABILITIES)).toEqual({ follow: 'vfo', spanHz: spanHz });
