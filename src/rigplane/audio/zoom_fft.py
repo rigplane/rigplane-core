@@ -13,6 +13,14 @@ from dataclasses import dataclass
 import numpy as np
 import numpy.typing as npt
 
+from rigplane.dsp.decimator import (
+    DecimatorPlan,
+    DecimatorStagePlan,
+    TranslatingDecimator,
+    kaiser_lowpass,
+    translate_taps,
+)
+
 
 @dataclass(frozen=True)
 class ZoomSpectrum:
@@ -67,21 +75,20 @@ class AudioZoomFft:
         self.window_samples = max(2, round(rate * aperture))
         self._window = np.hanning(self.window_samples)
         # Padding smooths the display, not the independent resolution.
-        self._fft_size = 1 << (16 * self.window_samples - 1).bit_length()
+        self._fft_size = 1 << (4 * self.window_samples - 1).bit_length()
         if self.decimation > 1:
-            # Kaiser ~60 dB; stop edge protects the retained band from aliases.
-            transition = rate - width
-            count = max(
-                7, math.ceil(20.2 * sample_rate / (2 * math.pi * transition)) + 1
-            )
-            count += 1 - count % 2
-            positions = np.arange(count) - (count - 1) / 2
-            cutoff = rate / (2 * sample_rate)
-            taps = 2 * cutoff * np.sinc(2 * cutoff * positions) * np.kaiser(count, 5.0)
-            taps /= taps.sum()
+            taps = kaiser_lowpass(np, sample_rate, width / 2, rate - width / 2)
         else:
-            taps = np.ones(1)
-        self._taps = np.asarray(taps[::-1], dtype=np.complex64)
+            taps = np.ones(1, dtype=np.float64)
+        radians = 2 * math.pi * self._center / sample_rate
+        self._decimator = TranslatingDecimator(
+            np,
+            DecimatorPlan(
+                (DecimatorStagePlan(translate_taps(np, taps, radians), self.decimation),),
+                rotate_after=0,
+                rotation_step_rad=-radians * self.decimation,
+            ),
+        )
         self._first_supported = math.ceil((len(taps) - 1) / self.decimation)
         self._first_end = self._first_supported + self.window_samples - 1
         self.first_valid_time_s = (self._first_end * self.decimation + 1) / sample_rate
@@ -103,10 +110,9 @@ class AudioZoomFft:
 
     def reset(self) -> None:
         """Discard mixer, filter, window and cadence history."""
-        self._tail = np.zeros(self._taps.size - 1, dtype=np.complex64)
-        self._next_output = 0
-        self._input_count = 0
-        self._buffer = np.empty(0, dtype=np.complex64)
+        self._decimator.reset()
+        self._output_count = 0
+        self._buffer: npt.NDArray[np.complex64] = np.empty(0, dtype=np.complex64)
         self._buffer_start = 0
         self._next_end = self._first_end
         self._frame_number = 0
@@ -115,41 +121,12 @@ class AudioZoomFft:
         """Consume a PCM chunk and return every due analysis in sample order."""
         if pcm.ndim != 1 or pcm.dtype != np.int16:
             raise ValueError("expected a one-dimensional PCM16 array")
-        indices = np.arange(
-            self._input_count, self._input_count + pcm.size, dtype=np.float64
-        )
-        mixed = (
-            pcm.astype(np.float64)
-            / 32768
-            * np.exp(-2j * np.pi * self._center / self.sample_rate * indices)
-        ).astype(np.complex64)
-        start_input = self._input_count
-        self._input_count += pcm.size
-        extended = np.concatenate((self._tail, mixed))
-        if self._taps.size > 1:
-            self._tail = extended[-(self._taps.size - 1) :]
-        first = self._next_output
-        last_output = (self._input_count - 1) // self.decimation
-        if last_output >= first:
-            windows = np.lib.stride_tricks.sliding_window_view(
-                extended, self._taps.size
-            )
-            data = (
-                windows[
-                    first * self.decimation - start_input : last_output
-                    * self.decimation
-                    - start_input
-                    + 1 : self.decimation
-                ]
-                @ self._taps
-            )
-            self._next_output = last_output + 1
-        else:
-            data = np.empty(0, dtype=np.complex64)
+        data = self._decimator.process((pcm.astype(np.float32) / 32768).astype(np.complex64))
         if data.size:
             if not self._buffer.size:
-                self._buffer_start = first
+                self._buffer_start = self._output_count
             self._buffer = np.concatenate((self._buffer, data))
+            self._output_count += data.size
         results: list[ZoomSpectrum] = []
         last = self._buffer_start + self._buffer.size - 1
         while self._next_end <= last:

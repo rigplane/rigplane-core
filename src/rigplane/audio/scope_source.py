@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Literal, Protocol
@@ -12,7 +13,7 @@ import numpy as np
 from rigplane.audio.fft_scope import AudioFftScope
 from rigplane.audio.zoom_fft import AudioZoomFft
 from rigplane.scope import ScopeFrame
-from rigplane.scope.levels import AdaptiveLevelMapper, DEFAULT_PIXEL_MAX
+from rigplane.scope.levels import DEFAULT_PIXEL_MAX
 from rigplane.scope.models import (
     Coverage,
     FollowView,
@@ -79,7 +80,6 @@ class AudioFftSource:
         self._frame_facts: AudioPassband | None = None
         self._native_width: int | None = None
         self._zoom: AudioZoomFft | None = None
-        self._zoom_mapper = AdaptiveLevelMapper()
         self.producer = self._make_producer()
 
     def _make_producer(self, facts: AudioPassband | None = None) -> AudioFftScope:
@@ -109,7 +109,7 @@ class AudioFftSource:
             self._native_width,
             self._fps,
             "tuned frequency + receiver passband",
-            resolution="view",
+            resolution="view" if self._facts().usable_audio_hz is not None else "fixed",
         )
 
     def resolve_view(self, view: ViewRequest, receiver: int | None = None) -> View:
@@ -271,7 +271,7 @@ class AudioFftSource:
                 values = np.interp(centers, x, y)
                 # Include each measured point in its column, including a peak
                 # that falls between the centre interpolation samples.
-                indices = np.searchsorted(edges, x, side="right") - 1
+                indices: np.ndarray = np.asarray(np.searchsorted(edges, x, side="right")) - 1
                 valid = (
                     (indices >= 0)
                     & (indices < request.width)
@@ -311,7 +311,6 @@ class AudioFftSource:
                 self.producer = self._make_producer(facts)
                 self.producer.on_frame(self._emit)
                 self._zoom = None
-                self._zoom_mapper = AdaptiveLevelMapper()
                 if facts.usable_audio_hz is not None:
                     lo, hi = facts.usable_audio_hz
                     margin = (hi - lo) / 8
@@ -327,13 +326,11 @@ class AudioFftSource:
             self._frame_facts = facts
             if self._zoom is not None:
                 for spectrum in self._zoom.feed(np.frombuffer(pcm, dtype="<i2")):
-                    floor, ceiling = self._zoom_mapper.window(spectrum.inband_db)
                     db = np.maximum(spectrum.db, -280.0)
-                    pixels = np.clip(
-                        (db - floor) * DEFAULT_PIXEL_MAX / (ceiling - floor),
-                        0,
-                        DEFAULT_PIXEL_MAX,
-                    ).astype(np.uint8)
+                    mapped = self.producer.emit_zoom(db, spectrum.inband_db, time.monotonic())
+                    if mapped is None:
+                        continue
+                    pixels = np.frombuffer(mapped.pixels, dtype=np.uint8)
                     frequencies = spectrum.frequencies_hz
                     if len(frequencies) < 2:
                         continue
@@ -351,8 +348,8 @@ class AudioFftSource:
                         pixels.tobytes(),
                         native_width=len(pixels),
                         mode="free",
-                        db_per_pixel=(ceiling - floor) / DEFAULT_PIXEL_MAX,
-                        db_floor=floor,
+                        db_per_pixel=mapped.db_per_pixel,
+                        db_floor=mapped.db_floor,
                         level_max=DEFAULT_PIXEL_MAX,
                         audio_axis=ScopeAudioAxis(
                             facts.tuned_hz + facts.carrier_offset_hz, sign < 0
@@ -393,9 +390,10 @@ class AudioFftSource:
             return
         if sign < 0:
             selected.reverse()
-        coverage = self._coverage(facts)
-        if coverage is None:
-            return
+        coverage = Coverage(
+            facts.tuned_hz + facts.carrier_offset_hz + sign * selected[0] * step,
+            facts.tuned_hz + facts.carrier_offset_hz + sign * selected[-1] * step,
+        )
         native_width = len(selected)
         self._native_width = native_width
         native = NativeFrame(
@@ -414,14 +412,6 @@ class AudioFftSource:
         )
         for callback in tuple(self._callbacks):
             callback(native)
-        frequencies = (
-            facts.tuned_hz
-            + facts.carrier_offset_hz
-            + sign * np.asarray(selected) * step
-        )
-        self._render_spectrum(
-            native, frequencies, np.asarray(self.producer._latest_db)[selected]
-        )
 
     def _emit_symmetric(self, frame: ScopeFrame, facts: AudioPassband) -> None:
         """Emit the observed passband crop within the PCM Nyquist range.
@@ -459,9 +449,3 @@ class AudioFftSource:
         )
         for callback in tuple(self._callbacks):
             callback(native)
-        indices = np.arange(lo, hi) - center
-        self._render_spectrum(
-            native,
-            facts.tuned_hz + indices * step,
-            np.asarray(self.producer._latest_db)[np.abs(indices)],
-        )

@@ -232,11 +232,13 @@ class AdaptiveLevelMapper:
         """
         return self.map_with_scale(db).pixels
 
-    def map_with_scale(self, db: "np.ndarray") -> MappedScopeLevels:
+    def map_with_scale(
+        self, db: "np.ndarray", *, estimation_db: "np.ndarray | None" = None
+    ) -> MappedScopeLevels:
         """Return the pixels, dB at pixel zero, and dB per pixel for this frame."""
         np = self._np
 
-        db_floor, db_ceil = self.window(db)
+        db_floor, db_ceil = self.window(db if estimation_db is None else estimation_db)
         db_range = db_ceil - db_floor
         pixels_float = (db - db_floor) / db_range * self._pixel_max
         pixels_uint8 = np.clip(pixels_float, 0, self._pixel_max).astype(np.uint8)

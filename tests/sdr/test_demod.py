@@ -13,7 +13,7 @@ from typing import Protocol
 import numpy as np
 import pytest
 
-from rigplane.sdr.decimator import kaiser_lowpass
+from rigplane.dsp.decimator import kaiser_lowpass
 from rigplane.sdr.demod import AUDIO_RATE, MODES, Demodulator, StageSeconds
 from rigplane.sdr.demod_core import DemodCore
 from rigplane.sdr.demod_tool import DemodMetrics, StageTiming

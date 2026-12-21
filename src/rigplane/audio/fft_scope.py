@@ -240,6 +240,20 @@ class AudioFftScope:
             # Frame rate limit: a window inside the interval is skipped.
             self._buf = self._buf[hop:]
 
+    def emit_zoom(self, db: Any, inband_db: Any, now: float) -> Any:
+        """Map a zoom spectrum using the same cadence and silence policy."""
+        if self._callback is None or now - self._last_frame_time < self._min_interval:
+            return None
+        # Zoom has its own frequency grid; its estimator already contains only
+        # true in-band bins and must not use the legacy rFFT index slice.
+        self._mapper.set_inband_bins(0, len(inband_db) - 1)
+        if self._mapper.is_silent(inband_db):
+            self._avg_buf.clear()
+        mapped = self._mapper.map_with_scale(db, estimation_db=inband_db)
+        self._last_frame_time = now
+        self._seq += 1
+        return mapped
+
     def _process_chunk(self, chunk: Any, now: float) -> None:
         """Perform FFT on one window and emit a ScopeFrame."""
         np = self._np
