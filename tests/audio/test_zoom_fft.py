@@ -67,8 +67,12 @@ def test_60ms_burst_reaches_continuous_level_at_30_fps() -> None:
         if frame.time_s > burst_start and frame.time_s - window_s < burst_end
     ]
     assert burst_frames
-    # A single 60 ms dit in an 85 ms window reaches within 1 dB of steady.
-    assert at_tone(burst_frames) >= steady - 1.0
+    # A 34-phase sweep (1 ms steps over the 1600-sample hop at 30 fps),
+    # using a 60 ms dit, 85 ms window, 612 Hz tone and the padded-grid peak
+    # within +-6 Hz, measured worst/median losses of 1.98/0.78 dB (CW 500),
+    # 1.80/0.74 dB (CW 100), and 1.67/0.57 dB (CW 50). A dit between frame
+    # centres can lose up to 2 dB; round the worst measured loss up to 2.0 dB.
+    assert at_tone(burst_frames) >= steady - 2.0
 
 
 def test_alias_rejection() -> None:
