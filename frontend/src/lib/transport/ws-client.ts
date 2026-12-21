@@ -1,3 +1,4 @@
+import { tick } from 'svelte';
 import type { WsCommand, WsIncoming } from '../types/protocol';
 import { makeCommandId } from '../types/protocol';
 import { managedTxRefusalToastCode } from '../types/managed-transmit';
@@ -8,6 +9,7 @@ import { setRxSilent } from '../stores/rx-silence.svelte';
 import { isValidServerState, matchesCurrentCapabilityTopology, resetRadioState, setRadioState } from '../stores/radio.svelte';
 import { isStateAdvance, type StateAdvanceBaseline } from '../stores/live-metadata';
 import { capabilitiesMatchGeneration, clearCapabilities, setCapabilities } from '../stores/capabilities.svelte';
+import { holdScope, isScopeHeld, releaseHeldScope } from '../stores/scope-hold.svelte';
 import { fetchCapabilities } from './http-client';
 import { authenticatedWsUrl, withoutWsAuthToken, withWsSearchParam } from './ws-url';
 import { controllerClient, ControllerClientError, CONTROLLER_TOAST_CODES, type RecoveryOutcome, type RecoveryStop, RECOVERY_STOP_REASON } from './controller-client';
@@ -204,10 +206,14 @@ export class WsChannel {
       this.emitLocalNotification('error', error?.message ?? 'The station denied access to remote control.', CONTROLLER_TOAST_CODES[code]);
     });
     controllerClient.onLoss(() => {
+      // MOR-5983: a key pressed just before the lease expired is cancelled
+      // below; the user is told instead of watching the control revert.
+      const lostCommand = this.trackedNonPttCommands.size > 0 || this.sendQueue.length > 0;
       this.sendQueue = [];
       this.pendingPttRelease = null;
       this.trackedPttCommands.clear();
       this.cancelNonPtt('controller_lost');
+      if (lostCommand) this._warnCommandNotSent();
       if (controllerClient.remote) {
         this.disconnect();
         if (this.control) this.emitLocalNotification('error', new ControllerClientError('controller_lost').message, CONTROLLER_TOAST_CODES.controller_lost);
@@ -684,6 +690,7 @@ export class WsChannel {
     }
     if (!IDEMPOTENT_TYPES.has(cmd.name)) {
       this._rejectNonPtt(cmd.id, this.transportEpoch, 'offline non-idempotent command rejected');
+      this._warnCommandNotSent();
       return false;
     }
     // Deduplicate idempotent commands — keep only the latest value
@@ -944,6 +951,18 @@ export class WsChannel {
     if (kind !== 'held') this.trackedLifecycleCommands.delete(id);
   }
 
+  /**
+   * MOR-5983: one warning per burst when a command is refused or cancelled
+   * because this control channel is down (a reconnect after a lease loss).
+   */
+  private _warnCommandNotSent(): void {
+    if (!this.control) return;
+    const now = Date.now();
+    if (now - lastNotSentNoticeAt < REFUSAL_NOTICE_DEBOUNCE_MS) return;
+    lastNotSentNoticeAt = now;
+    this.emitLocalNotification('warning', 'Command not sent — reconnecting', 'commandNotSentReconnecting');
+  }
+
   private _rejectNonPtt(
     commandId: string, originalEpoch: number, error: string,
     eventEpoch = this.transportEpoch, cancelled = false,
@@ -1048,6 +1067,8 @@ _ctrl.onStateChange((s) => {
     _acceptedProviderGeneration = null;
     _expectedProviderGeneration = null;
     cancelCapabilitiesRefresh();
+    // MOR-5983: first, before the state teardown unmounts the scope surfaces.
+    holdScope();
     resetRadioState();
     clearCapabilities();
     // MOR-1526 (F1 verifier finding): a WS drop that never gets a terminal
@@ -1134,7 +1155,11 @@ function commitCurrentState(): boolean {
     || _acceptedProviderGeneration === null
     || !capabilitiesMatchGeneration(_acceptedProviderGeneration)
   ) return false;
-  return setRadioState(_fullState as any);
+  const committed = setRadioState(_fullState as any);
+  // The surfaces that mount on this state have run by the next tick; only then
+  // can the scope facts held since the socket drop be let go.
+  if (committed && isScopeHeld()) void tick().then(releaseHeldScope);
+  return committed;
 }
 
 function refreshCapabilities(generation: number): void {
@@ -1378,6 +1403,7 @@ export function getControlSession(): ControlSessionTransition {
  */
 const REFUSAL_NOTICE_DEBOUNCE_MS = 3_000;
 let lastRefusalNoticeAt = -Infinity;
+let lastNotSentNoticeAt = -Infinity;
 
 export function sendCommand(
   name: string,
@@ -1460,6 +1486,8 @@ export function getChannel(name: string): WsChannel {
 /** Disconnect the control channel and all named channels (scope, etc.). */
 export function disconnectAll(): void {
   _ctrl.disconnect();
+  // On purpose, so nothing is held for a reconnect that will not come.
+  releaseHeldScope();
   for (const ch of _channels.values()) {
     ch.disconnect();
   }

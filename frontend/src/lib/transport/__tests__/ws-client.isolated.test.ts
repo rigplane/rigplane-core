@@ -1817,6 +1817,18 @@ describe('control channel singleton', () => {
     unsubscribe();
   });
 
+  it('MOR-5983: tells the user once when a command is refused while the control channel is down', async () => {
+    const { onMessage, sendCommand } = await import('../ws-client');
+    const notices: Array<Record<string, unknown>> = [];
+    const unsubscribe = onMessage((m) => { if (m.type === 'notification') notices.push(m as unknown as Record<string, unknown>); });
+
+    expect(sendCommand('vfo_swap', {}, 'down-1')).toBe(false);
+    expect(sendCommand('vfo_swap', {}, 'down-2')).toBe(false);
+
+    expect(notices).toMatchObject([{ level: 'warning', code: 'commandNotSentReconnecting' }]);
+    unsubscribe();
+  });
+
   it('never mutates radio truth on dispatch; only a contradictory Observation changes it', async () => {
     const { connect, sendCommand } = await import('../ws-client');
     connect('ws://test/api/v1/ws');

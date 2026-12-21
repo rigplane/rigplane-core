@@ -18,6 +18,7 @@
   import { deriveLinkFault } from '$lib/runtime/adapters/link-fault';
   import { applyModeDefault } from '$lib/stores/tuning.svelte';
   import { getKeyboardConfig, getScopeSource, hasAnyScope, hasSpectrum } from '$lib/stores/capabilities.svelte';
+  import { getScopeViewEpoch } from '$lib/stores/scope-hold.svelte';
   import type { SkinId } from '../../skins/registry';
   import { declaredSurfaces, getLayout } from '../../presentation/layouts/contract';
   // Side-effect import: populates the LAYOUT registry `getLayout` resolves
@@ -494,9 +495,11 @@
       {#if hasAnyScope()}
         <div class="spectrum-slot">
           <div class="spectrum-frame">
+            {#key getScopeViewEpoch()}
             <SpectrumPanel hideSourceControls={true} hideScopeControls={declared.has('scopeControls')} {scopeControls} {scopeControlsHasAutoFloor} {scopeStatusIndicator}
               scopeRegion={managedScope} scopeDemanded={managedScope?.demanded}
               onScopeDemandChange={managedScope?.setDemand} />
+            {/key}
           </div>
         </div>
       {/if}
@@ -900,7 +903,9 @@
                  than a second derivation. Landed INERT, then activated by
                  S6b-2 (MOR-1370): the desktop-v2 manifest now declares a
                  `scopeControls` zone, so this predicate is live too. -->
+            {#key getScopeViewEpoch()}
             <SpectrumPanel hideSourceControls={true} hideScopeControls={declared.has('scopeControls')} />
+            {/key}
           </div>
         </div>
       {/if}
