@@ -622,7 +622,6 @@ async def test_geometry_change_discards_pcm_and_fft_history(
     old_count, virtual_clock, monkeypatch
 ):
 
-
     await virtual_clock.elapse(1)
     facts = AudioPassband(14_100_000, 300, 2700, "upper")
     tap = Tap()
@@ -865,7 +864,6 @@ async def test_real_pcm_crop_width_changes_update_existing_hub_client(
 ):
     from rigplane.scope.hub import ScopeHub
     from rigplane.scope.models import Subscription
-
 
     await virtual_clock.elapse(1)
     facts = AudioPassband(14_100_000, 0, 2400, "upper")
