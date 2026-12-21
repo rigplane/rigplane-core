@@ -249,6 +249,25 @@ describe('AudioManager controller currency', () => {
     };
   }
 
+  it('keeps the listener preference local when the audio socket loses controller currency', async () => {
+    const { audioManager } = await import('../audio-manager');
+    const { RX_NOISE_SUPPRESSION_STORAGE_KEY } = await import('../rx-noise-suppression');
+    let current = true;
+    audioManager.setControllerBinding(binding(() => current));
+    audioManager.startRx();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.open();
+    ws.sent = [];
+    current = false;
+    try {
+      audioManager.setRxNoiseSuppression(true);
+      expect(audioManager.getRxNoiseSuppression()).toMatchObject({ requested: true, active: false });
+      expect(ws.sent).toEqual([]);
+    } finally {
+      localStorage.removeItem(RX_NOISE_SUPPRESSION_STORAGE_KEY);
+    }
+  });
+
   it('attaches RX/audio to the lease and never re-arms TX after audio loss', async () => {
     const { audioManager } = await import('../audio-manager');
     let current = true;
@@ -689,7 +708,9 @@ describe('AudioManager websocket subscriptions', () => {
     audioManager.setAudioConfig({ focus: 'main', split_stereo: true });
     const ws = FakeWebSocket.instances[0];
     ws.open();
-    expect(ws.sent).toContain(JSON.stringify({ type: 'audio_config', focus: 'main', split_stereo: true }));
+    expect(ws.sent).toContain(JSON.stringify({
+      type: 'audio_config', focus: 'main', split_stereo: true, rx_noise_suppression: false,
+    }));
     ws.sent = [];
 
     audioManager.startRx();
@@ -699,6 +720,7 @@ describe('AudioManager websocket subscriptions', () => {
         type: 'audio_start',
         direction: 'rx',
         preferred_rx_codec: 'pcm16',
+        rx_noise_suppression: false,
       }),
     );
   });
@@ -714,6 +736,51 @@ describe('AudioManager websocket subscriptions', () => {
     audioManager.stopRx();
 
     expect(ws.sent).toContain(JSON.stringify({ type: 'audio_stop', direction: 'rx' }));
+  });
+
+  it('restores listener opt-in, sends suppression-only config and drops stale confirmation on reconnect', async () => {
+    const { RX_NOISE_SUPPRESSION_STORAGE_KEY } = await import('../rx-noise-suppression');
+    localStorage.setItem(RX_NOISE_SUPPRESSION_STORAGE_KEY, 'true');
+    vi.useFakeTimers();
+    const { audioManager } = await import('../audio-manager');
+    try {
+      expect(audioManager.getRxNoiseSuppression()).toMatchObject({ requested: true, applied: false });
+      audioManager.startRx();
+      const ws = FakeWebSocket.instances[0]!;
+      ws.open();
+      expect(rxStartMessages(ws)[0]).toMatchObject({ rx_noise_suppression: true });
+      expect(audioManager.getRxNoiseSuppression()).toMatchObject({ pending: true });
+
+      const ack = (applied: boolean, error: string | null) => ({
+        data: JSON.stringify({
+          type: 'audio_format', codec: 'opus', sample_rate: 48000,
+          rx_noise_suppression: { supported: true, applied, error },
+        }),
+      });
+      ws.onmessage?.(ack(false, 'future_error'));
+      expect(audioManager.getRxNoiseSuppression()).toMatchObject({
+        applied: false, pending: false, error: 'future_error',
+      });
+      ws.onmessage?.(ack(true, null));
+      expect(audioManager.getRxNoiseSuppression()).toMatchObject({ applied: true });
+      ws.serverClose();
+      expect(audioManager.getRxNoiseSuppression()).toMatchObject({ applied: false, requested: true });
+      await vi.advanceTimersByTimeAsync(500);
+      const replacement = FakeWebSocket.instances[1]!;
+      replacement.open();
+      expect(rxStartMessages(replacement)[0]).toMatchObject({ rx_noise_suppression: true });
+      ws.onmessage?.(ack(true, null));
+      expect(audioManager.getRxNoiseSuppression()).toMatchObject({ pending: true, applied: false });
+      audioManager.setRxNoiseSuppression(false);
+      expect(JSON.parse(String(replacement.sent.at(-1)))).toEqual({
+        type: 'audio_config', rx_noise_suppression: false,
+      });
+      expect(localStorage.getItem(RX_NOISE_SUPPRESSION_STORAGE_KEY)).toBe('false');
+    } finally {
+      audioManager.destroy();
+      localStorage.removeItem(RX_NOISE_SUPPRESSION_STORAGE_KEY);
+      vi.useRealTimers();
+    }
   });
 
   it('requests opus when AudioDecoder is available', async () => {

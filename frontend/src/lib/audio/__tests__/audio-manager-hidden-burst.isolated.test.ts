@@ -157,6 +157,7 @@ function expectRxSubscription(sent: unknown[]): void {
     .find((m) => Object.keys(stable).every((k) => m[k] === stable[k]));
   expect(match).toBeDefined();
   expect(Object.keys(match as Record<string, unknown>).sort()).toEqual(expectedKeys);
+  expect(match).toHaveProperty('rx_noise_suppression', rxRequestWire.exampleVariables.rx_noise_suppression);
 }
 
 function setHidden(hidden: boolean): void {

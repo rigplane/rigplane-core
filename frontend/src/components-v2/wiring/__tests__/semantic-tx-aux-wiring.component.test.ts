@@ -1019,7 +1019,7 @@ describe('the txAux surface mounts only when the view model carries the group', 
    * button (MAIN is the active receiver and carries the TX target). The
    * fixture is already receiver-level `main/sub` state, so only this literal
    * moves; the tail (per-receiver indicator rows, radio-wide row, rx/tx and
-   * rxAudio surfaces) is untouched.
+   * rxAudio surfaces) was untouched by MOR-2467.
    */
   // MOR-2467: tile region contracted to TWO unslotted receiver-level tiles —
   // MAIN (active, TX target: digit control, no select button) then SUB
@@ -1036,8 +1036,11 @@ describe('the txAux surface mounts only when the view model carries the group', 
     // MOR-1347: zone-less direct mount keeps rx-tx last, after rx-audio.
     // MOR-2438: the idle READY session span is absent; the hidden status row
     // retains only its RF mark/label contract and occupies no layout space.
+    // MOR-5917: this fixture offers LIVE audio, so the monitor choices are
+    // followed by the listening switch, its hint and its status.
+    + 'section div button button button div label input span span '
     // MOR-4829: AF's unavailable explanation adds one sr-only span after its slider.
-    + 'section div button button button label span div div div div div div span output div button button button output div button button output section p span span p div button button ul';
+    + 'label span div div div div div div span output div button button button output div button button output section p span span p div button button ul';
 
   it.each(['single', 'dual'] as const)('renders no txAux surface at all without the group (%s)', (strips) => {
     h.state = liveState(false);

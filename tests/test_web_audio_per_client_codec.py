@@ -10,12 +10,13 @@ get per-client codecs.
 
 from __future__ import annotations
 
-import json
 import asyncio
+import json
 import struct
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 from test_web_audio_session_rx import _SessionLanRadio
 from test_web_server import (
@@ -26,7 +27,9 @@ from test_web_server import (
 )
 
 from rigplane.audio import AudioPacket
+from rigplane.audio._transcoder import create_pcm_opus_transcoder
 from rigplane.audio_bus import AudioBus
+from rigplane.core.exceptions import AudioCodecBackendError
 from rigplane.radio_protocol import AudioCapable
 from rigplane.testing.timing import await_until
 from rigplane.types import AudioCodec
@@ -52,7 +55,8 @@ PCM_PAYLOAD = b"\x01\x02" * 960
 
 
 def _make_radio(
-    codec: AudioCodec = AudioCodec.PCM_1CH_16BIT, sample_rate: int = 48000
+    codec: AudioCodec | None = AudioCodec.PCM_1CH_16BIT,
+    sample_rate: int | None = 48000,
 ) -> tuple[Any, AudioBus]:
     radio = MagicMock(spec=AudioCapable)
     radio.capabilities = {"audio"}
@@ -299,12 +303,14 @@ def _suppression_ack(ws: MagicMock) -> dict[str, Any]:
 
 
 class _ListeningPipeline:
+    required_sample_rate: int | None = None
+
     def __init__(self) -> None:
         self.resets = 0
         self.closes = 0
 
-    def process(self, samples: Any, sample_rate: int) -> Any:
-        pytest.fail("slice 1 must leave RX frames unprocessed")
+    def process(self, samples: np.ndarray, sample_rate: int) -> np.ndarray:
+        return -samples
 
     def reset(self) -> None:
         self.resets += 1
@@ -337,16 +343,18 @@ class TestListeningContract:
         ):
             assert await _cmd_web(radio, args, listening_pipeline_factory=factory) == 0
         ws = _make_ws()
-        handler = AudioHandler(ws, None, servers[0]._audio_broadcaster)
+        broadcaster = servers[0]._audio_broadcaster
+        assert broadcaster._listening_pipeline_factory is factory
+        handler = AudioHandler(ws, None, broadcaster)
         await handler._handle_control(
             {"type": "audio_start", "rx_noise_suppression": True}
         )
         assert _suppression_ack(ws) == {
             "supported": True,
-            "applied": True,
-            "error": None,
+            "applied": False,
+            "error": "unavailable",
         }
-        factory.assert_called_once_with()
+        factory.assert_not_called()
         await handler._stop_rx()
 
     @pytest.mark.parametrize("with_provider", [False, True])
@@ -392,15 +400,19 @@ class TestListeningContract:
         assert broadcaster._client_listening[id(queue)].requested is True
         await handler._stop_rx()
 
-    async def test_mono_live_toggle_is_independent_and_frames_stay_raw(self) -> None:
-        radio, bus = _make_radio()
+    async def test_mono_live_toggle_filters_only_the_opted_in_listener(self) -> None:
+        radio, bus = _make_radio(sample_rate=None)
         created: list[_ListeningPipeline] = []
+
+        async def start_rx(*_args: Any, **_kwargs: Any) -> None:
+            radio.audio_sample_rate = 48000
 
         def factory() -> _ListeningPipeline:
             pipeline = _ListeningPipeline()
             created.append(pipeline)
             return pipeline
 
+        radio.start_audio_rx_opus.side_effect = start_rx
         broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
         ws = _make_ws()
         handler = AudioHandler(ws, radio, broadcaster)
@@ -423,9 +435,14 @@ class TestListeningContract:
         assert state.requested and state.pipelines == created
         assert len(created) == 1 and created[0].resets == 1
         assert not broadcaster._client_listening[id(other._frame_queue)].requested
+        tap_frames: list[bytes] = []
+        broadcaster.set_pcm_tap(tap_frames.append)
         await _inject(bus, handler._frame_queue, other._frame_queue)
-        for client in (handler, other):
-            assert client._frame_queue.get_nowait()[AUDIO_HEADER_SIZE:] == PCM_PAYLOAD
+        processed = struct.pack("<h", -513) * 960
+        assert handler._frame_queue.get_nowait()[AUDIO_HEADER_SIZE:] == processed
+        assert other._frame_queue.get_nowait()[AUDIO_HEADER_SIZE:] == PCM_PAYLOAD
+        assert tap_frames == [PCM_PAYLOAD]
+        broadcaster.set_pcm_tap(None)
         await handler._handle_control(
             {"type": "audio_config", "rx_noise_suppression": False}
         )
@@ -434,6 +451,175 @@ class TestListeningContract:
         assert created[0].closes == 1
         await handler._stop_rx()
         await other._stop_rx()
+
+    async def test_stereo_filters_channels_before_opus_reframing(self) -> None:
+        radio, bus = _make_radio(codec=AudioCodec.PCM_2CH_16BIT)
+        main, sub = _ListeningPipeline(), _ListeningPipeline()
+        sub.process = MagicMock(side_effect=lambda samples, rate: samples / 2)
+        factory = MagicMock(side_effect=[main, sub])
+        broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
+        opus, raw = (
+            AudioHandler(_make_ws(), radio, broadcaster),
+            AudioHandler(_make_ws(), radio, broadcaster),
+        )
+        encoder = _FakeTranscoder()
+        await opus._start_rx(
+            preferred_rx_codec=AUDIO_CODEC_OPUS, rx_noise_suppression=True
+        )
+        await raw._start_rx(preferred_rx_codec=AUDIO_CODEC_PCM16)
+        packet = struct.pack("<hh", 1024, 2048) * 320
+        with patch(
+            "rigplane.web.handlers.audio.create_pcm_opus_transcoder",
+            return_value=encoder,
+        ):
+            for index in range(3):
+                await _inject(bus, raw._frame_queue, payload=packet)
+                assert raw._frame_queue.get_nowait()[AUDIO_HEADER_SIZE:] == packet
+                assert opus._frame_queue.empty() is (index < 2)
+        frame = opus._frame_queue.get_nowait()
+        assert frame[1] == AUDIO_CODEC_OPUS
+        assert frame[7] == 20
+        assert encoder.frames == [struct.pack("<hh", -1024, 1024) * 960]
+        await opus._stop_rx()
+        await raw._stop_rx()
+
+    async def test_real_opus_decodes_to_filtered_pcm(self) -> None:
+        try:
+            decoder = create_pcm_opus_transcoder(
+                sample_rate=48000, channels=1, frame_ms=20
+            )
+        except AudioCodecBackendError:
+            pytest.skip("native libopus unavailable")
+
+        pipeline = _ListeningPipeline()
+        pipeline.process = MagicMock(
+            side_effect=lambda samples, rate: np.zeros_like(samples)
+        )
+        radio, bus = _make_radio()
+        broadcaster = AudioBroadcaster(
+            radio, listening_pipeline_factory=lambda: pipeline
+        )
+        handler = AudioHandler(_make_ws(), radio, broadcaster)
+        await handler._start_rx(
+            preferred_rx_codec=AUDIO_CODEC_OPUS, rx_noise_suppression=True
+        )
+        tone = (10000 * np.sin(np.arange(960) * (2 * np.pi * 1000 / 48000))).astype(
+            "<i2"
+        )
+        try:
+            await _inject(bus, handler._frame_queue, payload=tone.tobytes())
+            frame = handler._frame_queue.get_nowait()
+            assert frame[1] == AUDIO_CODEC_OPUS
+            pcm = np.frombuffer(
+                decoder.opus_to_pcm(frame[AUDIO_HEADER_SIZE:]), dtype="<i2"
+            )
+            assert pcm.size == tone.size
+            assert np.max(np.abs(pcm.astype(np.int32))) < 64
+        finally:
+            await handler._stop_rx()
+
+    @pytest.mark.parametrize(
+        ("codec", "rate", "reason"),
+        [
+            (AudioCodec.OPUS_1CH, 48000, "codec_unsupported"),
+            (AudioCodec.OPUS_1CH, None, "unavailable"),
+            (AudioCodec.PCM_1CH_16BIT, 44100, "sample_rate_unsupported"),
+            (None, 48000, "unavailable"),
+            (AudioCodec.PCM_1CH_16BIT, None, "unavailable"),
+            (AudioCodec.PCM_1CH_8BIT, 48000, "unavailable"),
+        ],
+    )
+    async def test_refuses_unsupported_source_with_reason(
+        self, codec: AudioCodec | None, rate: int | None, reason: str
+    ) -> None:
+        radio, bus = _make_radio()
+
+        async def start_rx(*_args: Any, **_kwargs: Any) -> None:
+            # The requested format can differ from the format after RX opens.
+            radio.audio_codec = codec
+            radio.audio_sample_rate = rate
+
+        radio.start_audio_rx_opus.side_effect = start_rx
+        pipeline = _ListeningPipeline()
+        pipeline.required_sample_rate = 48000
+        factory = MagicMock(return_value=pipeline)
+        broadcaster = AudioBroadcaster(radio, listening_pipeline_factory=factory)
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        await handler._start_rx(
+            preferred_rx_codec=AUDIO_CODEC_PCM16, rx_noise_suppression=True
+        )
+        assert _suppression_ack(ws) == {
+            "supported": True,
+            "applied": False,
+            "error": reason,
+        }
+        await _inject(bus, handler._frame_queue)
+        frame = handler._frame_queue.get_nowait()
+        expected_codec = (
+            AUDIO_CODEC_OPUS if codec == AudioCodec.OPUS_1CH else AUDIO_CODEC_PCM16
+        )
+        assert frame[1] == expected_codec
+        assert frame[AUDIO_HEADER_SIZE:] == PCM_PAYLOAD
+        expected_instances = 1 if reason == "sample_rate_unsupported" else 0
+        assert factory.call_count == pipeline.closes == expected_instances
+        await handler._stop_rx()
+
+    @pytest.mark.parametrize("failure", ["length", "exception"])
+    async def test_process_failure_acks_and_continues_raw(self, failure: str) -> None:
+        radio, bus = _make_radio()
+        pipeline = _ListeningPipeline()
+        if failure == "length":
+            pipeline.process = MagicMock(side_effect=lambda samples, rate: samples[:-1])
+        else:
+            pipeline.process = MagicMock(
+                side_effect=RuntimeError("private provider detail")
+            )
+        broadcaster = AudioBroadcaster(
+            radio, listening_pipeline_factory=lambda: pipeline
+        )
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        await handler._start_rx(rx_noise_suppression=True)
+        assert _suppression_ack(ws)["applied"] is True
+        for _ in range(2):
+            await _inject(bus, handler._frame_queue)
+            assert handler._frame_queue.get_nowait()[AUDIO_HEADER_SIZE:] == PCM_PAYLOAD
+        assert await await_until(
+            lambda: _suppression_ack(ws)["error"] == "provider_error"
+        )
+        assert _suppression_ack(ws)["applied"] is False
+        assert pipeline.closes == 1
+        pipeline.process.assert_called_once()
+        await handler._stop_rx()
+
+    @pytest.mark.parametrize("detach", [False, True])
+    async def test_deferred_refresh_ack_skips_disabled_and_detached_listener(
+        self, detach: bool
+    ) -> None:
+        radio, _ = _make_radio()
+        broadcaster = AudioBroadcaster(
+            radio, listening_pipeline_factory=_ListeningPipeline
+        )
+        ws = _make_ws()
+        handler = AudioHandler(ws, radio, broadcaster)
+        await handler._start_rx(rx_noise_suppression=True)
+        ws.send_text.reset_mock()
+        broadcaster._refresh_codec_state()
+        pending = tuple(broadcaster._ack_tasks)
+        assert pending
+        if detach:
+            await handler._stop_rx()
+            await asyncio.gather(*pending)
+            ws.send_text.assert_not_awaited()
+        else:
+            await handler._handle_control(
+                {"type": "audio_config", "rx_noise_suppression": False}
+            )
+            await asyncio.gather(*pending)
+            ws.send_text.assert_awaited_once()
+            assert _suppression_ack(ws)["applied"] is False
+            await handler._stop_rx()
 
     async def test_missing_provider_never_applies_request(self) -> None:
         radio, _ = _make_radio()
@@ -724,14 +910,15 @@ class TestListeningOverRealAudioWebSocket:
             assert len(created) == 2  # one mono pipeline per opt-in arm
             assert created[0].closes == 1  # torn down by the live toggle off
 
-            # RX frames pass through unchanged for both clients.
+            # Only the opted-in listener receives the inverted PCM.
             assert radio.rx_callback is not None
             radio.rx_callback(AudioPacket(ident=0x0080, send_seq=1, data=pcm))
-            for reader in (reader_a, reader_b):
+            inverted = struct.pack("<h", -42) * 960
+            for reader, expected in ((reader_a, inverted), (reader_b, pcm)):
                 opcode, frame = await _ws_recv_frame(reader, timeout=5)
                 assert opcode == WS_OP_BINARY
                 assert frame[0] == MSG_TYPE_AUDIO_RX
-                assert frame[AUDIO_HEADER_SIZE:] == pcm
+                assert frame[AUDIO_HEADER_SIZE:] == expected
         finally:
             for writer in writers:
                 await _close_ws(writer)

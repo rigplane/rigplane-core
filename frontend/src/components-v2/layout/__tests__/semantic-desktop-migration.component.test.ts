@@ -87,7 +87,12 @@ vi.mock('$lib/stores/layout.svelte', () => ({
   cycleLayoutMode: vi.fn(),
   setLayoutMode: vi.fn(),
 }));
-vi.mock('$lib/stores/tuning.svelte', () => ({ applyModeDefault: vi.fn() }));
+// MOR-5791 C2: only the mode-change driver is replaced. The Settings dialog's
+// spectrum preferences (mounted by every `renderAll` below) read the real step store.
+vi.mock('$lib/stores/tuning.svelte', async (importOriginal) => ({
+  ...await importOriginal<typeof import('$lib/stores/tuning.svelte')>(),
+  applyModeDefault: vi.fn(),
+}));
 vi.mock('$lib/stores/connection.svelte', () => ({
   getConnectionStatus: vi.fn(() => ({ connected: false })),
   getWsConnected: vi.fn(() => false),
