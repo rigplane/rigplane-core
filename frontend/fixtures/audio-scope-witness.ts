@@ -64,8 +64,11 @@ async function main(): Promise<void> {
   const label = document.getElementById('edges-not-reported')!;
   const labelKey = 'core.scope.filterEdgesNotReported';
   const labelText = t(labelKey);
-  label.textContent = labelText;
-  label.hidden = audioScopeWindow(radioState, caps)?.outline !== null || labelText === labelKey || labelText.includes(`missing:${labelKey}`);
+  const edgesUnknown = audioScopeWindow(radioState, caps)?.outline === null
+    && labelText !== labelKey && !labelText.includes(`missing:${labelKey}`);
+  // The product renderer draws the label itself now (MOR-5985 step 11); an
+  // older renderer ignores the field, and the old code has no such label.
+  label.hidden = true;
   const axis = frame.audioAxis;
   const span = frame.viewEndHz - frame.viewStartHz;
   const projection = axis && span > 0 ? {
@@ -73,7 +76,8 @@ async function main(): Promise<void> {
     perHz: (axis.lower ? -1 : 1) / span,
     spanHz: axis.lower ? axis.carrierHz - frame.viewStartHz : frame.viewEndHz - axis.carrierHz,
   } : null;
-  const state: SpectrumState = {
+  const state: SpectrumState & { edgesLabel?: string | null } = {
+    edgesLabel: edgesUnknown ? labelText : null,
     projection,
     pixels: frame.pixels,
     bandwidth: span,

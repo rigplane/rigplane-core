@@ -29,6 +29,8 @@ const CASES = [
   { name: 'cw-500-pbt-shifted', frame: 'cw-500', params: { mode: 'CW', filterWidth: 500, cwPitch: 600, pbtInner: 150, pbtOuter: 106 } },
   { name: 'usb-2700-notch', frame: 'usb-2700', params: { mode: 'USB', filterWidth: 2700, notch: 'on', notchHz: 1200 } },
   { name: 'usb-2700-contour', frame: 'usb-2700', params: { mode: 'USB', filterWidth: 2700, contour: 160, contourFreq: 113 } },
+  { name: 'usb-2700-ru', frame: 'usb-2700', params: { mode: 'USB', filterWidth: 2700, locale: 'ru-RU' },
+    sizes: [{ name: 'sidebar', w: 520, h: 240 }, { name: 'narrow', w: 200, h: 180 }] },
 ] as const;
 
 test.describe('audio scope captures', () => {
@@ -45,7 +47,7 @@ test.describe('audio scope captures', () => {
       await page.route('**/capture-frames/*.bin', async (route) => {
         await route.fulfill({ contentType: 'application/octet-stream', body: bin });
       });
-      for (const size of SIZES) {
+      for (const size of ('sizes' in item ? item.sizes : SIZES)) {
         const query = new URLSearchParams({
           frame: `/capture-frames/${item.frame}.bin`,
           w: String(size.w), h: String(size.h),
@@ -68,7 +70,7 @@ test.describe('audio scope captures', () => {
       await writeFile(path.join(outDir, `${item.name}-render.json`), JSON.stringify({
         description: 'server frame from the real audio_fft source (seeded PCM); radio state injected; renderer capture',
         case: item.name, frame: item.frame, params: item.params,
-        sizes: SIZES.map((s) => `${s.w}x${s.h}`),
+        sizes: ('sizes' in item ? item.sizes : SIZES).map((s) => `${s.w}x${s.h}`),
       }, null, 2) + '\n');
     });
   }
