@@ -99,7 +99,6 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       await installSampler(page);
       await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
       await settlePassband(page, port);
-      await page.getByRole('button', { name: 'More scope controls' }).first().click();
       const liveFrameWidth = () => {
         const frame = frames.at(-1);
         return frame?.pixels ? frame.view[1]! - frame.view[0]! : null;
@@ -109,10 +108,11 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       // ZOOM+ twice: each halves the requested width; on the simulator's
       // preset ladder (±50k → ±25k → …) each press switches the granted
       // coverage preset — the regrant that blinked the passband on b4.
+      // The zoom keys live in the always visible spectrum-corner cluster; opening MORE first
+      // puts its backdrop over them.
       await page.getByTestId('scope-zoom-in').first().click();
       await expect.poll(liveFrameWidth).toBe(50_000);
       await page.getByTestId('scope-zoom-in').first().click();
-      await page.keyboard.press('Escape');
       await expect.poll(liveFrameWidth).toBe(25_000);
       await expectPassbandHeld(page, info, fromT, {
         viewStartHz: 14_237_500, viewEndHz: 14_262_500,
