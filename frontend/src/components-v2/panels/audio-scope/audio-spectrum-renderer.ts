@@ -684,6 +684,7 @@ export function renderAudioSpectrum(
     ctx = rs.overlay.getContext('2d')!;
     ctx.setTransform(rs.overlay.width / width, 0, 0, rs.overlay.height / height, 0, 0);
   // ── Contour (inside trapezoid) ──
+  // Without an outline its frequency is only a placeholder, so do not draw it.
   // Skipped entirely when non-finite (positioned relative to the
   // trapezoid's tl/tr, both NaN-tainted) — see `showFilterOverlay` above.
   if (drawOutline && contour > 0) {
@@ -730,6 +731,19 @@ export function renderAudioSpectrum(
     ctx.lineTo(notchX + nHalfW, trapTop);
     ctx.closePath();
     ctx.fill();
+  } else if (!drawOutline && axis && manualNotch && notchFreqDomain) {
+    const notchX = axis.xOf(notchFreq);
+    if (Number.isFinite(notchX) && notchX >= 0 && notchX <= width) {
+      const depth = trapH * 0.55;
+      const nHalfW = width * 0.06;
+      ctx.fillStyle = NOTCH_COLOR;
+      ctx.beginPath();
+      ctx.moveTo(notchX - nHalfW, trapTop);
+      ctx.lineTo(notchX, trapTop + depth);
+      ctx.lineTo(notchX + nHalfW, trapTop);
+      ctx.closePath();
+      ctx.fill();
+    }
   }
 
   // ── Tone markers: the CW pitch, RTTY mark and space (MOR-5865) ──

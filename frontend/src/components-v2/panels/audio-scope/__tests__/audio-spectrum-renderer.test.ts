@@ -404,6 +404,31 @@ describe('renderAudioSpectrum', () => {
       return notch![1][0];
     }
 
+    const unknownEdges = {
+      ...baseState, pixels: null, passband: null,
+      projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+    };
+
+    it('draws a frequency-domain notch on the scaled axis when USB edges are unknown', () => {
+      const x = notchApexX({ ...unknownEdges, manualNotch: true,
+        notchFreq: 1200, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN });
+      expect(x).toBeCloseTo(120, 9);
+    });
+
+    it('does not draw a raw notch when scaled filter edges are unknown', () => {
+      const { ctx, paths } = mockCtxWithPaths();
+      renderAudioSpectrum(ctx, 400, 160, { ...unknownEdges, manualNotch: true, notchFreq: 100 });
+      expect(paths.some((p) => p.some(([, y]) => Math.abs(y - APEX_Y) < 1e-9))).toBe(false);
+    });
+
+    it('does not draw contour when scaled filter edges are unknown', () => {
+      const ctx = mockCtx();
+      const curve = vi.fn();
+      Object.defineProperty(ctx, 'quadraticCurveTo', { value: curve });
+      renderAudioSpectrum(ctx, 400, 160, { ...unknownEdges, contour: 128 });
+      expect(curve).not.toHaveBeenCalled();
+    });
+
     it('places a domain-published notch by decoded frequency over the drawn passband', () => {
       const x = notchApexX({
         ...baseState, pixels: null, manualNotch: true,
