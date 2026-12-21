@@ -4115,6 +4115,7 @@ class WebServer:
                         civ_flowing=self._civ_link_flowing(now),
                         silence_seconds=self._scope_health_interval,
                         link_ready=self._radio_ready(),
+                        after_reconcile=True,
                     )
                 if session is not self._radio_scope_session:
                     continue

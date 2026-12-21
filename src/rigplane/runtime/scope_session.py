@@ -112,6 +112,7 @@ class ScopeSession:
         self._silence = silence_seconds
         self.hidden_grace_seconds = hidden_grace_seconds
         self._hidden_at: float | None = None
+        self._silent_guard_deferred = False
         self._connection_epoch: int | None = None
         self._release_at: float | None = None
         self._release_task: asyncio.Task[None] | None = None
@@ -599,6 +600,7 @@ class ScopeSession:
         self._hidden_flags = None
         self._hidden_flag_reads = 0
         self._next_hidden_flag_read = 0.0
+        self._silent_guard_deferred = False
 
     def _scope_paused_on_radio(self) -> bool:
         return (
@@ -667,6 +669,7 @@ class ScopeSession:
         silence_seconds: float | None = None,
         link_ready: bool = True,
         defer_silent_guard: bool = False,
+        after_reconcile: bool = False,
     ) -> ScopeSessionHealth:
         now = self._clock()
         silence = self._silence if silence_seconds is None else silence_seconds
@@ -677,6 +680,7 @@ class ScopeSession:
             or (self.tx_probe is not None and self.tx_probe())
         ):
             self._enabled_at = now
+            self._silent_guard_deferred = False
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         demanded = any(d.active for d in self._demands.values())
         if (
@@ -695,11 +699,13 @@ class ScopeSession:
         )
         if demanded and fresh and not self._reread_pending:
             self._hidden_at = None
+            self._silent_guard_deferred = False
             return ScopeSessionHealth(False, self._last_frame_at, self._out_of_range)
         known_flags = self._health_flags()
         scope_on, output_on = self._hidden_flags or known_flags
         if demanded:
             if scope_on is False or output_on is False:
+                self._silent_guard_deferred = False
                 paused = self._scope_paused_on_radio()
                 # An OFF reply during live CI-V silence can be the menu
                 # itself. Keep the guard when the session was enabled or
@@ -727,9 +733,11 @@ class ScopeSession:
                     self._hidden_flags,
                 )
         if not demanded or (self._hidden_flags is None and not self.enabled):
+            self._silent_guard_deferred = False
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         if fresh:
             self._hidden_at = None
+            self._silent_guard_deferred = False
             return ScopeSessionHealth(False, self._last_frame_at, self._out_of_range)
         last = max(
             (t for t in (self._last_frame_at, self._enabled_at) if t is not None),
@@ -738,13 +746,20 @@ class ScopeSession:
         if not civ_flowing:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         hidden = recovery_expired or now - last > silence
-        guarded = self.menu_guard_active()
-        # Let the watchdog reconcile before arming a new guard when both
-        # flags read ON. An existing guard or live OFF evidence still wins.
-        defer_guard = (
-            defer_silent_guard and self._hidden_flags == (True, True) and not guarded
-        )
-        if hidden and not guarded and not defer_guard:
+        # Both health checks on the first silent tick leave the guard and
+        # verdict pending. The next tick arms the guard before reconciling.
+        if (
+            hidden
+            and self._hidden_at is None
+            and self._hidden_flags == (True, True)
+            and (
+                (defer_silent_guard and not self._silent_guard_deferred)
+                or (after_reconcile and self._silent_guard_deferred)
+            )
+        ):
+            self._silent_guard_deferred = True
+            return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
+        if hidden and not self.menu_guard_active():
             scope_on, output_on = self._diagnostic_flags()
             panel, output = self._target_flags()
             logger.info(
@@ -759,8 +774,8 @@ class ScopeSession:
                 self._last_frames_all_zero,
                 self._recovery_deadline,
             )
-        if not hidden or not defer_guard:
-            self._hidden_at = now if hidden else None
+        self._silent_guard_deferred = False
+        self._hidden_at = now if hidden else None
         return ScopeSessionHealth(
             hidden,
             self._last_frame_at,
@@ -993,6 +1008,7 @@ class ScopeSession:
             self._reset_hidden_flag_reads()
         if name == "output_on" and value:
             self._enabled_at = self._clock()
+            self._silent_guard_deferred = False
             self._last_frame_at = None
             self._out_of_range = False
         self.observe(name, value, receiver)

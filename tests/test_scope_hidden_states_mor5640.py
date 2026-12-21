@@ -41,6 +41,7 @@ from rigplane.profiles import resolve_radio_profile
 from rigplane.runtime.scope_session import (
     ScopeHiddenDiagnostics,
     ScopeSession,
+    ScopeSessionHealth,
     ScopeState,
 )
 from rigplane.scope import ScopeFrame
@@ -280,6 +281,27 @@ async def test_both_on_without_frames_is_silent(virtual_clock) -> None:
     assert fact.hidden is True
     assert fact.cause == "silent"
     assert session.menu_guard_active()  # unchanged: the guard stays this branch
+
+
+async def test_new_frame_restores_silent_guard_deferral(
+    virtual_clock: VirtualClock,
+) -> None:
+    session = await _demanded_session(virtual_clock, _Writer())
+
+    async def silent_tick() -> ScopeSessionHealth:
+        virtual_clock.advance(2)
+        await session.refresh_hidden_flags(link_flowing=lambda: True, silence_seconds=1)
+        return session.health(civ_flowing=True, defer_silent_guard=True)
+
+    assert (await silent_tick()).hidden is None
+    assert not session.menu_guard_active()
+
+    session.on_frame(_live_scope_frame())
+    assert (await silent_tick()).hidden is None
+    assert not session.menu_guard_active()
+
+    assert (await silent_tick()).cause == "silent"
+    assert session.menu_guard_active()
 
 
 async def test_no_active_demand_is_never_judged(virtual_clock) -> None:
@@ -627,6 +649,17 @@ async def test_menu_probes_live_flags_and_waits_for_operator_resume(
         guards_at_reconcile.clear()
         await tick()
         assert guards_at_reconcile == ([False] if menu_scope_on else [])
+        radio.get_scope_session_state.assert_awaited_once()
+        if menu_scope_on:
+            assert not session.menu_guard_active()
+            assert _scope_hidden_verdict(srv) is not True
+            writes_before = list(radio.scope_writes)
+            enables_before = radio.enable_scope.await_count
+            await tick()
+            assert guards_at_reconcile == [False]
+            assert radio.scope_writes == writes_before
+            assert radio.enable_scope.await_count == enables_before
+
         health = srv.build_public_state()["radioHealth"]
         RadioHealthPublic.model_validate(health)
         assert health["scopeHidden"] is True
@@ -637,7 +670,6 @@ async def test_menu_probes_live_flags_and_waits_for_operator_resume(
         }
         assert f"0x27 0x10={menu_scope_on} 0x27 0x11=True" in caplog.text
         assert session.menu_guard_active()
-        radio.get_scope_session_state.assert_awaited_once()
         assert session.observed == ScopeState(True, True, 0, 0, 1)
 
         session.observe("output_on", False)
