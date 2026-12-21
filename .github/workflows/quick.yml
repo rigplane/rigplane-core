@@ -444,6 +444,20 @@ jobs:
         if: always() && matrix.group == 'visual' && steps.i18n-visual.outcome == 'failure'
         run: echo "::error::Production design-language pixel gate failed. See the Frontend i18n visual smoke step log."
 
+      # The ARM64 runner is the only place the production-root baselines can
+      # be rendered, and a failed comparison used to leave its actual images
+      # on the runner. Failure-only, three days, small PNGs.
+      - name: Upload i18n visual actual images on failure
+        if: always() && matrix.group == 'visual' && steps.i18n-visual.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: i18n-visual-actual-${{ matrix.group }}
+          path: frontend/tests/e2e/i18n/.output
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 3
+
       # MOR-1382 — wires the MOR-1070/1085/1087/1088 browser fixture-harness
       # capture (`frontend/fixtures/capture.mjs`) into this leg. Gated by the
       # SAME `needs.classify.outputs.frontend` path filter as the rest of the
