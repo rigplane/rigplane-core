@@ -21,6 +21,54 @@ class Tap(PcmTap):
         self.releases += 1
 
 
+@pytest.mark.parametrize(
+    "width,sideband,carrier,tone,offset",
+    [
+        (50, "upper", -600, 610, 10),
+        (100, "upper", -600, 620, 20),
+        (500, "upper", -600, 700, 100),
+        (2700, "upper", 0, 1000, 1000),
+        (2700, "lower", 0, 1000, -1000),
+        (500, "lower", 600, 700, -100),
+    ],
+)
+async def test_follow_passband_has_dense_bins_and_correct_tone_position(
+    virtual_clock, monkeypatch, width, sideband, carrier, tone, offset
+):
+    monkeypatch.setattr(fft_scope, "time", SimpleNamespace(monotonic=virtual_clock))
+    await virtual_clock.elapse(1)
+    tuned = 14_100_000
+    if width == 2700:
+        low, high = ((0, width) if sideband == "upper" else (-width, 0))
+    else:
+        low, high = -width / 2, width / 2
+    tap = Tap()
+    source = AudioFftSource(
+        tap, lambda: AudioPassband(tuned, low, high, sideband, carrier)
+    )
+    frames = []
+    source.on_frame(frames.append)
+    rate = 48000
+    samples = np.arange(int(rate * 0.3))
+    pcm = np.rint(12000 * np.sin(2 * np.pi * tone * samples / rate)).astype("<i2")
+    await source.start()
+    try:
+        for start in range(0, len(pcm), rate // 20):
+            tap.callback(pcm[start : start + rate // 20].tobytes())
+            await virtual_clock.elapse(0.05)
+    finally:
+        await source.stop()
+
+    assert frames, "a frame must be available within the 0.3 second window"
+    frame = frames[-1]
+    assert len(frame.pixels) >= 200
+    peak = int(np.argmax(np.frombuffer(frame.pixels, dtype=np.uint8)))
+    actual = frame.coverage.start_hz + peak * (
+        frame.coverage.end_hz - frame.coverage.start_hz
+    ) / (len(frame.pixels) - 1)
+    assert abs(actual - (tuned + offset)) <= 5
+
+
 async def test_narrow_cw_tone_contrast(virtual_clock, monkeypatch):
     monkeypatch.setattr(fft_scope, "time", SimpleNamespace(monotonic=virtual_clock))
     await virtual_clock.elapse(1)
