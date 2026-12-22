@@ -41,20 +41,8 @@
   let selected = $derived($rxNoiseSuppression.requested);
   let unavailable = $derived($rxNoiseSuppression.supported === false
     || ($rxNoiseSuppression.error !== null && $rxNoiseSuppression.error !== 'voice_mode_required'));
-  // The keys' floating title says what the key is; why it does nothing right
-  // now is a second line under it. Only a failure takes a line of its own.
-  let hint = $derived.by(() => {
-    const about = t('listening.noise.hint');
-    let state = '';
-    if (!voice) state = t('core.dsp.voiceNr.voiceOnly');
-    else if (!$rxNoiseSuppression.active) state = t('listening.noise.inactive');
-    else if ($rxNoiseSuppression.supported === false) state = t('listening.noise.notIncluded');
-    return state ? `${about}\n${state}` : about;
-  });
-  let failure = $derived.by(() => {
+  let problem = $derived.by(() => {
     const state = $rxNoiseSuppression;
-    if (state.storageFailed) return t('listening.noise.storageFailed');
-    if (!state.requested || !voice || state.supported === false) return null;
     switch (state.error) {
       case null:
       case 'voice_mode_required': return null;
@@ -68,6 +56,24 @@
       case 'unavailable': return t('listening.noise.unavailable');
       default: return t('listening.noise.unknown');
     }
+  });
+  // The keys' floating title says what the key is; why it does nothing right
+  // now is a second line under it. Only a failure takes a line of its own.
+  let hint = $derived.by(() => {
+    const about = t('listening.noise.hint');
+    let state = '';
+    if (!voice) state = t('core.dsp.voiceNr.voiceOnly');
+    else if (!$rxNoiseSuppression.active) state = t('listening.noise.inactive');
+    else if ($rxNoiseSuppression.supported === false) state = t('listening.noise.notIncluded');
+    // A key disabled by the stream itself cannot be pressed to show why.
+    else if (!$rxNoiseSuppression.requested) state = problem ?? '';
+    return state ? `${about}\n${state}` : about;
+  });
+  let failure = $derived.by(() => {
+    const state = $rxNoiseSuppression;
+    if (state.storageFailed) return t('listening.noise.storageFailed');
+    if (!state.requested || !voice || state.supported === false) return null;
+    return problem;
   });
 
   const percent = (value: number): string => new Intl.NumberFormat(getLocale(), {

@@ -268,5 +268,21 @@ describe('MOR-2333 App routing restoration reaches mounted controls', () => {
     expect(popup().textContent).not.toContain('Neural-network');
     publish('CW');
     expect(slider('Strength').getAttribute('aria-disabled')).toBe('true');
+
+    // A stream that cannot be processed disables the key before it was ever
+    // pressed: the title's second line says why. Binding last: it replaces the
+    // audio manager's binding for the rest of this file.
+    publish('USB');
+    const { bindRxNoiseSuppression } = await import('$lib/audio/rx-noise-suppression');
+    bindRxNoiseSuppression(() => {}, () => {})({
+      requested: false, pending: false, active: true, storageFailed: false,
+      supported: true, applied: false, error: 'codec_unsupported', sampleRate: null, channels: null,
+      settings: { strength: 100, pauseSuppression: 0 },
+    });
+    svelte.flushSync();
+    expect(rnn.disabled).toBe(true);
+    expect(rnn.title).toBe(
+      `${about}\nThis radio sends compressed (Opus) audio. Noise reduction cannot be applied.`,
+    );
   });
 });
