@@ -271,10 +271,24 @@ async function expectLineStickyAtTop(page: Page, lineTestId: string, label: stri
   const content = page.locator('.m-content');
   const line = page.getByTestId(lineTestId).first();
   await expect(line, `${label}: the line is not showing`).toBeVisible();
-  // The SCOPE chip carries the most controls; more content below the
-  // panorama means the panorama can scroll further away.
-  await page.locator('.m-chip', { hasText: /scope/i }).first().click();
-  await expect(page.locator('#m-chip-panel-scope')).toBeVisible();
+  // Find the chip whose panel reaches furthest: the more content below the
+  // panorama, the further the panorama can scroll away. The measured
+  // per-chip maxima land in the failure text — the answer to "how far can
+  // the panorama scroll away".
+  const chips = page.locator('.m-chip');
+  const chipCount = await chips.count();
+  const maxima: string[] = [];
+  let tallest = 0;
+  let maxScroll = -1;
+  for (let i = 0; i < chipCount; i++) {
+    await chips.nth(i).click();
+    await page.waitForTimeout(50);
+    const m = await content.evaluate((el) => el.scrollHeight - el.clientHeight);
+    maxima.push(`${(await chips.nth(i).textContent())?.trim()}=${m.toFixed(0)}`);
+    if (m > maxScroll) { maxScroll = m; tallest = i; }
+  }
+  await chips.nth(tallest).click();
+  await page.waitForTimeout(50);
   const scrolled = await content.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
     return { scrollTop: el.scrollTop, max: el.scrollHeight - el.clientHeight };
@@ -287,7 +301,7 @@ async function expectLineStickyAtTop(page: Page, lineTestId: string, label: stri
   expect(scrolled.scrollTop,
     `${label}: the panorama cannot scroll away far enough to pin the line`
       + ` (scrolled ${scrolled.scrollTop.toFixed(1)} of ${scrolled.max.toFixed(1)},`
-      + ` need ${(260 - lineBox.height).toFixed(1)})`)
+      + ` need ${(260 - lineBox.height).toFixed(1)}, per-chip maxima ${maxima.join(' ')})`)
     .toBeGreaterThanOrEqual(260 - lineBox.height - 1);
   await expect(line, `${label}: the line is gone after scrolling`).toBeVisible();
   await expect.poll(async () => (await line.boundingBox())!.y,
