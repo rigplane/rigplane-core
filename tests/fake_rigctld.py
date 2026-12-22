@@ -228,10 +228,20 @@ class FakeRigctldServer:
         if key in _GET_MODE:
             return f"{self.state.mode}\n{self.state.passband_hz}\n".encode("ascii")
         if key in _SET_MODE:
-            if len(tokens) not in {2, 3}:
+            # Like real rigctld, `M` requires the passband: a bare
+            # `M <mode>` never answers (the daemon waits for the
+            # passband), so it must never succeed here either. Answer
+            # EINVAL instead of hanging: the failure is loud either way.
+            if len(tokens) not in {3, 4}:
+                return _error(HamlibError.EINVAL)
+            try:
+                passband_hz = int(tokens[2])
+            except ValueError:
                 return _error(HamlibError.EINVAL)
             self.state.mode = tokens[1].upper()
-            self.state.passband_hz = int(tokens[2]) if len(tokens) == 3 else 0
+            # -1 is RIG_PASSBAND_NOCHANGE: the passband is kept.
+            if passband_hz != -1:
+                self.state.passband_hz = passband_hz
             return _ok()
 
         if key in _GET_PTT:
