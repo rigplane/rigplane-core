@@ -309,6 +309,10 @@ async function expectLineStickyAtTop(
   expect(count, `${label}: suspiciously few keys in the scrolling content`).toBeGreaterThanOrEqual(5);
   for (let i = 0; i < count; i++) {
     const key = keys.nth(i);
+    // The line's own controls (its Retry) are not "content keys".
+    if (await key.evaluate((el, lineSel) => el.closest(lineSel) !== null, `[data-testid="${lineTestId}"]`)) {
+      continue;
+    }
     if (!(await key.isVisible())) continue;
     await key.evaluate((el) => el.scrollIntoView({ block: 'center' }));
     const probe = await key.evaluate((el, lineSel) => {
