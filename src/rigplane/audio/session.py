@@ -664,6 +664,12 @@ class AudioSession:
         """
         desired = self._desired(tx_active=tx_active or recover)
         order = self._setup_order()
+        # MOR-6056: a restart out of RECOVERING tells the truth. A successful
+        # open is no proof — the state events, snapshot and runtime payload
+        # show stays RECOVERING until a NEW frame of the new stream arrives
+        # (the watchdog's ``rx_resumed``). Remember the entry so the settled
+        # demand state can be overlaid below.
+        overlay_recovering = recover and self._state is AudioSessionState.RECOVERING
         # Teardown disarm hint: the TX leg is down only when OBSERVED down AND
         # the session never recorded a TX-bearing state. ``self._state`` is a
         # reliable record of what WE armed (never read for ARMING decisions —
@@ -675,11 +681,17 @@ class AudioSession:
         )
 
         if desired is AudioSessionState.IDLE:
+            was_recovering = self._state is AudioSessionState.RECOVERING
             if tx_up:
                 await self._disarm_tx()  # MOR-574: TX down BEFORE RX drops
             await self._drop_rx(closing_rx)
             self._state = AudioSessionState.IDLE
             self._rx_resume_pending = False
+            if was_recovering:
+                # MOR-6056: the last listener left while RECOVERING — one
+                # event with state idle, once, so no later snapshot replays
+                # a stale "recovering" line.
+                self._emit("rx_idle")
         elif desired is AudioSessionState.TX_ONLY:
             # Full-duplex, TX demand, no RX. Shed any RX first (TX-down then
             # RX-drop if a TX leg is up — MOR-574), then arm TX alone.
@@ -703,6 +715,17 @@ class AudioSession:
             # _enter_rx_tx owns its terminal state: it settles at RX_ONLY on a
             # deferred-arm TX failure (no demanding caller), else RX_TX.
             await self._enter_rx_tx(order, recover=recover)
+        if overlay_recovering and self._state in (
+            AudioSessionState.RX_ONLY,
+            AudioSessionState.RX_TX,
+        ):
+            # The re-arm settled, but a successful open is no proof: report
+            # RECOVERING until a NEW frame of the new stream lands (the
+            # watchdog's rx_resumed, guarded on the re-arm point). A
+            # transmit lease held through this still opened the transmit
+            # audio above, exactly as before.
+            self._recovering_from = self._state
+            self._state = AudioSessionState.RECOVERING
 
     async def _ensure_tx_live(self) -> None:
         """Idempotent ``start_tx`` against the OBSERVED transport TX leg."""
@@ -917,6 +940,12 @@ class AudioSession:
             and now - last < self._rx_liveness_timeout
             # A heartbeat buffered before the FAILED verdict cannot clear it.
             and (failed_at is None or last > failed_at)
+            # MOR-6056: only a frame of the NEW stream resumes a session a
+            # restart left in RECOVERING — the heartbeat must be stamped no
+            # older than the re-arm point, which excludes a buffered frame
+            # of the dead stream. ``_rx_armed_at`` predates the silence in
+            # the plain watchdog path, so nothing changes there.
+            and last >= self._rx_armed_at
         ):
             self._rx_restore_failed_at = None
             self._rx_resume_pending = False

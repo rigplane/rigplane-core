@@ -5219,7 +5219,12 @@ class WebServer:
                 leg="rx",
                 timestamp=time.monotonic(),
             )
-        return _audio_session_event_json(event, rx_silent=rx_silent)
+        payload = _audio_session_event_json(event, rx_silent=rx_silent)
+        # MOR-6056: the snapshot answers for NOW — the session's CURRENT
+        # state, not the state frozen inside the last edge event (a session
+        # that left RECOVERING must not replay the stale "recovering" line).
+        payload["state"] = session.state.value
+        return payload
 
     def _runtime_connection_payload(self) -> dict[str, Any]:
         """Connection/reconnect status block for the runtime payload (MOR-594).
