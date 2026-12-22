@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import math
 from collections.abc import AsyncIterator, Coroutine
 from types import SimpleNamespace
@@ -1213,6 +1214,36 @@ async def test_audio_retry_refuses_transmitting_without_replacing_reader(
     assert reader.done()
 
 
+def _idle_repair_state(radio, session, clock, trigger) -> str:
+    """Where the silence repair stands, for the failure message of the wait.
+
+    The wait for the repair has timed out once in CI with the other workers
+    running normally, and the cause is not known: the message must say whether
+    the task ended early (episode no longer current, silence over), is still
+    parked (on a lock or a sleep) or never started.
+    """
+    task = radio._audio_silence_repair_task
+    triggered, civ_epoch, owner_stop_epoch = trigger
+    stack = io.StringIO()
+    if task is not None:
+        task.print_stack(file=stack)
+    return (
+        f"repair state: attempts={radio._audio_silence_repair_attempts} "
+        f"task={task!r} conn_state={radio._conn_state} "
+        f"civ_epoch={radio._civ_epoch} owner_stop_epoch={radio._owner_stop_epoch} "
+        f"rx_demand={session.rx_demand} tx_demand={session.tx_demand} "
+        f"transmitting={radio._audio_repair_transmitting()} "
+        f"silence_over={radio._silence_repair_silence_over()} "
+        f"session_lock={session._lock.locked()} "
+        f"tx_admission_lock={radio._audio_tx_admission_lock.locked()} "
+        f"ensure_lock={radio._audio_ensure_lock.locked()} "
+        f"at_trigger: task={triggered!r} civ_epoch={civ_epoch} "
+        f"owner_stop_epoch={owner_stop_epoch} "
+        f"clock={clock()} loop_time={asyncio.get_running_loop().time()} "
+        f"stack={stack.getvalue()!r}"
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(15)
 @pytest.mark.parametrize("tx_source", ["ptt", "managed", "frames"])
@@ -1268,6 +1299,11 @@ async def test_idle_bridge_repair_waits_for_transmission_to_end(
             await radio.push_tx(b"flowing-before-silence")
         try:
             session._check_liveness_locked()
+            trigger = (
+                radio._audio_silence_repair_task,
+                radio._civ_epoch,
+                radio._owner_stop_epoch,
+            )
             await clock.elapse(0.5)
             assert radio._audio_silence_repair_attempts == 0
             assert radio._audio_transport is transport
@@ -1281,13 +1317,18 @@ async def test_idle_bridge_repair_waits_for_transmission_to_end(
             else:
                 await clock.elapse(RX_LIVENESS_TIMEOUT_S)
             await clock.elapse(0.1)
-            assert await await_until(
-                lambda: (
-                    radio._audio_silence_repair_attempts == 1
-                    and radio._audio_silence_repair_task is None
-                ),
-                timeout=2.0,
-            )
+            try:
+                await await_until(
+                    lambda: (
+                        radio._audio_silence_repair_attempts == 1
+                        and radio._audio_silence_repair_task is None
+                    ),
+                    timeout=2.0,
+                )
+            except AssertionError as error:
+                raise AssertionError(
+                    f"{error}; {_idle_repair_state(radio, session, clock, trigger)}"
+                ) from error
             rebuilt = radio._audio_transport
             assert rebuilt is not None and rebuilt is not transport
             assert reader.done()

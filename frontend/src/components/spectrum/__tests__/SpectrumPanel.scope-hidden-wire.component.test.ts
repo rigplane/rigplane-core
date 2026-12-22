@@ -124,6 +124,7 @@ describe('SpectrumPanel scope-hidden note over the real wire documents (MOR-4014
     // Nothing judged yet: the ordinary state. No frames either, so the
     // generic overlay speaks, never the radio-menu note.
     expect(getRadioHealth()?.scopeHidden).toBeUndefined();
+    expect(getRadioHealth()?.scopeFlagReadback).toBeUndefined();
     expect(note()).toBeNull();
     expect(disconnected()).not.toBeNull();
 
@@ -134,6 +135,7 @@ describe('SpectrumPanel scope-hidden note over the real wire documents (MOR-4014
 
     deliver('hidden');
     expect(runtime.radioHealth?.scopeHidden).toBe(true);
+    expect(runtime.radioHealth?.scopeFlagReadback).toEqual({ scopeOn: true, outputOn: true });
     // The wire document's cause is `silent`: the menu message, and the
     // operator's explicit turn-on button rides the same overlay (MOR-5640).
     expect(note()?.textContent).toContain(HIDDEN);
@@ -142,6 +144,7 @@ describe('SpectrumPanel scope-hidden note over the real wire documents (MOR-4014
 
     deliver('recovered');
     expect(runtime.radioHealth?.scopeHidden).toBe(false);
+    expect(runtime.radioHealth?.scopeFlagReadback).toBeUndefined();
     expect(note()).toBeNull();
     expect(disconnected()).not.toBeNull();
   });

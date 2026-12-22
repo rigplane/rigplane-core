@@ -156,6 +156,8 @@ async def test_scope_hidden_state_documents_are_the_shared_golden() -> None:
             timeout=5.0,
             description="scope enable on the radio",
         )
+        # With both flags still ON in the menu this is the silent case.
+        radio.get_scope_session_state.return_value = (True, True)
         # The control client the web UI is: leaf deltas (``state_delta=2``).
         control_reader, control_writer, _ = await _ws_connect(
             host, port, "/api/v1/ws?state_delta=2"

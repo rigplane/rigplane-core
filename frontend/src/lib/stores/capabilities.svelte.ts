@@ -1,10 +1,12 @@
 import type { Capabilities, ControlRange } from '../types/capabilities';
+import { heldScopeFacts, noteAcceptedSnapshot, setSnapshotSource, type ScopeFacts } from './scope-hold.svelte';
 
 // Capabilities accepted from the generation-gated WebSocket full snapshot.
 // MOR-4213: raw, like `radio.current`: a snapshot is only ever replaced as a
 // whole, and a deep proxy made every capability read in the view-model
 // derivations pay a proxy trap (the top self-time frame in the UI profile).
 let capabilities = $state.raw<Capabilities | null>(null);
+setSnapshotSource(() => capabilities);
 type CapabilitiesSubscriber = (caps: Capabilities | null) => void;
 const subscribers = new Set<CapabilitiesSubscriber>();
 
@@ -43,6 +45,7 @@ export function setCapabilities(caps: Capabilities): boolean {
     notifySubscribers();
     return false;
   }
+  noteAcceptedSnapshot(caps);
   capabilities = caps;
   notifySubscribers();
   return true;
@@ -74,22 +77,28 @@ export function capabilitiesMatchGeneration(providerGeneration: unknown): boolea
     && (capabilities as Record<string, unknown>).providerGeneration === providerGeneration;
 }
 
+function scopeFacts(): ScopeFacts | null {
+  return capabilities ?? heldScopeFacts();
+}
+
 export function hasSpectrum(): boolean {
-  return capabilities?.scope ?? false;
+  return scopeFacts()?.scope ?? false;
 }
 
 export function hasAnyScope(): boolean {
   // True if hardware scope OR audio FFT scope available
-  return (capabilities?.scope ?? false) || (capabilities?.scopeSources?.length ?? 0) > 0 || getScopeSource() === 'audio_fft';
+  const facts = scopeFacts();
+  return (facts?.scope ?? false) || (facts?.scopeSources?.length ?? 0) > 0 || getScopeSource() === 'audio_fft';
 }
 
 export function getScopeSource(): string | null {
-  const selected = capabilities?.scopeDefaultSourceId;
+  const facts = scopeFacts();
+  const selected = facts?.scopeDefaultSourceId;
   if (selected != null) return selected === 'audio_fft' ? 'audio_fft' : 'hardware';
-  const sources = capabilities?.scopeSources;
+  const sources = facts?.scopeSources;
   if (sources) return sources.includes('radio') || sources.includes('iq_fft') ? 'hardware'
     : sources.includes('audio_fft') ? 'audio_fft' : null;
-  return capabilities?.scopeSource ?? null;
+  return facts?.scopeSource ?? null;
 }
 
 export function isAudioFftScope(): boolean {

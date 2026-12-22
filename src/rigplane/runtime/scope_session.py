@@ -10,7 +10,12 @@ from dataclasses import dataclass, replace
 from typing import Literal, Protocol, TypeAlias, cast
 
 from rigplane.core.types import ScopeFixedEdge
-from rigplane.core.exceptions import CommandError, CommandRejectedError, TimeoutError
+from rigplane.core.exceptions import (
+    CommandError,
+    CommandRejectedError,
+    ConnectionError,
+    TimeoutError,
+)
 from rigplane.scope import ScopeFrame
 from rigplane.scope.models import ScopeDemand
 
@@ -18,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 SCOPE_RECOVERY_SILENCE_SECONDS = 5.0
 SCOPE_RECOVERY_FRAME_WAIT_SECONDS = 30.0
+_HIDDEN_FLAG_READ_LIMIT = 3
 
 ScopeSetting: TypeAlias = Literal[
     "scope_on", "output_on", "mode", "span", "edge", "fixed_edge", "dual"
@@ -26,9 +32,12 @@ ScopeValue: TypeAlias = bool | int | ScopeFixedEdge
 
 # MOR-5640: why the panorama is hidden though it is demanded. ``scope_off``
 # is the radio's panel scope (0x27 0x10) reading OFF, ``output_off`` the
-# waveform output (0x27 0x11) reading OFF. ``silent`` covers stopped frames
+# waveform output (0x27 0x11) reading OFF, and ``scope_paused`` a live panel
+# OFF after streaming with the panel ON. ``silent`` covers stopped frames
 # (MOR-3690) or recovery without a frame before its deadline.
-ScopeHiddenCause: TypeAlias = Literal["scope_off", "output_off", "silent"]
+ScopeHiddenCause: TypeAlias = Literal[
+    "scope_off", "output_off", "silent", "scope_paused"
+]
 
 
 @dataclass(frozen=True)
@@ -48,6 +57,7 @@ class ScopeSessionHealth:
     out_of_range: bool
     # The state behind a True ``hidden``; None when hidden is None or False.
     cause: ScopeHiddenCause | None = None
+    flag_readback: tuple[bool, bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +112,7 @@ class ScopeSession:
         self._silence = silence_seconds
         self.hidden_grace_seconds = hidden_grace_seconds
         self._hidden_at: float | None = None
+        self._silent_guard_deferred = False
         self._connection_epoch: int | None = None
         self._release_at: float | None = None
         self._release_task: asyncio.Task[None] | None = None
@@ -113,6 +124,11 @@ class ScopeSession:
         self._last_frames_all_zero: bool | None = None
         self._scope_on_readback: bool | None = None
         self._output_on_readback: bool | None = None
+        self._scope_on_with_frame = False
+        self._hidden_flags: tuple[bool, bool] | None = None
+        self._hidden_flag_reads = 0
+        self._next_hidden_flag_read = 0.0
+        self._reading_hidden_flags = False
         self._paused = False
         self.generation = 0
         self.observed: ScopeState | None = None
@@ -292,6 +308,8 @@ class ScopeSession:
         self._connection_epoch = connection_epoch
         self.generation += 1
         if not self.menu_guard_active():
+            if not self._scope_paused_on_radio():
+                self._reset_hidden_flag_reads()
             self.observed = None
             self._reread_pending = True
             self._proven = None
@@ -357,6 +375,9 @@ class ScopeSession:
             self._desired[key] = value
 
     def observe(self, name: ScopeSetting, value: ScopeValue, receiver: int = 0) -> None:
+        # The CI-V dispatcher also delivers the probe's replies here.
+        if self._reading_hidden_flags and name in ("scope_on", "output_on"):
+            return
         if name == "dual":
             # Radio-global setting: the same single key configure() builds.
             receiver = 0
@@ -459,6 +480,9 @@ class ScopeSession:
             if demand != previous:
                 self.generation += 1
             self._paused = not any(d.active for d in self._demands.values())
+            if self._paused:
+                self._scope_on_with_frame = False
+                self._reset_hidden_flag_reads()
             if any(d.subscribers for d in self._demands.values()):
                 self._restore_pending = False
                 self._release_at = None
@@ -483,7 +507,7 @@ class ScopeSession:
                     )
             elif self._original is None:
                 self._desired.clear()
-            await self._reconcile()
+            await self._reconcile(automatic=False)
 
     async def flush_pending_restore(self) -> None:
         """Run a pending grace restore at once.
@@ -525,6 +549,10 @@ class ScopeSession:
         # observation that settles the request (MOR-4532, Change C).
         self._settling.discard((frame.receiver, "span"))
         self._last_frame_at = self._clock()
+        if self._scope_paused_on_radio():
+            self._hidden_at = None
+        self._scope_on_with_frame |= self._scope_on_readback is True
+        self._reset_hidden_flag_reads()
         if self._recovery_at is not None and self._last_frame_at > self._recovery_at:
             self._recovery_at = self._recovery_deadline = None
         self._out_of_range = frame.out_of_range
@@ -536,6 +564,9 @@ class ScopeSession:
         if (
             previous is None
             or now - previous <= SCOPE_RECOVERY_SILENCE_SECONDS
+            or self._reading_hidden_flags
+            or self.menu_guard_active()
+            or self._scope_paused_on_radio()
             or not any(d.active for d in self._demands.values())
             or not self._target_flags()[0]
         ):
@@ -543,6 +574,7 @@ class ScopeSession:
         self._recovery_at = now
         self._recovery_deadline = None
         self._hidden_at = None
+        self._reset_hidden_flag_reads()
         self._reread_pending = True
         self._proven = None
         self._unverified_writes = 0
@@ -564,12 +596,104 @@ class ScopeSession:
             and self._desired.get(key, applied) == applied
         )
 
+    def _reset_hidden_flag_reads(self) -> None:
+        self._hidden_flags = None
+        self._hidden_flag_reads = 0
+        self._next_hidden_flag_read = 0.0
+        self._silent_guard_deferred = False
+
+    def _scope_paused_on_radio(self) -> bool:
+        return (
+            self._scope_on_with_frame
+            and self._hidden_flags is not None
+            and not self._hidden_flags[0]
+        )
+
+    async def refresh_hidden_flags(
+        self,
+        *,
+        link_flowing: Callable[[], bool],
+        silence_seconds: float,
+        backoff_seconds: float | None = None,
+    ) -> bool:
+        """Probe if due and report whether a fresh readback was accepted."""
+        async with self._lock:
+            now = self._clock()
+            last = max(
+                (t for t in (self._last_frame_at, self._enabled_at) if t is not None),
+                default=now,
+            )
+            if (
+                not self._ready
+                or self._tx
+                or (self.tx_probe is not None and self.tx_probe())
+                or self._reread_pending
+                or (
+                    self._recovery_at is not None
+                    and (
+                        self._recovery_deadline is None or now < self._recovery_deadline
+                    )
+                )
+                or not any(d.active for d in self._demands.values())
+                or now - last <= silence_seconds
+                or self._hidden_flag_reads >= _HIDDEN_FLAG_READ_LIMIT
+                or now < self._next_hidden_flag_read
+                or not link_flowing()
+            ):
+                return False
+            backoff = silence_seconds if backoff_seconds is None else backoff_seconds
+            self._next_hidden_flag_read = now + max(1.0, backoff) * (
+                2**self._hidden_flag_reads
+            )
+            self._hidden_flag_reads += 1
+            generation = self.generation
+            self._reading_hidden_flags = True
+            try:
+                state = await self._read()
+            except (
+                CommandError,
+                ConnectionError,
+                TimeoutError,
+                asyncio.TimeoutError,
+                ValueError,
+            ):
+                logger.debug("scope health flag read failed", exc_info=True)
+            else:
+                if (
+                    self._hidden_flag_reads  # zero if a frame arrived during the read
+                    and self._ready
+                    and self.generation == generation
+                    and not self._tx
+                    and not (self.tx_probe is not None and self.tx_probe())
+                ):
+                    self._hidden_flags = (state.scope_on, state.output_on)
+                    return True
+            finally:
+                self._reading_hidden_flags = False
+            return False
+
+    def paused_fact(self, *, civ_flowing: bool) -> ScopeSessionHealth | None:
+        """Return the live pause verdict and arm its menu guard while CI-V flows."""
+        if not self._scope_paused_on_radio():
+            return None
+        if civ_flowing:
+            self._hidden_at = self._clock()
+        return ScopeSessionHealth(
+            True,
+            self._last_frame_at,
+            self._out_of_range,
+            "scope_paused",
+            self._hidden_flags,
+        )
+
     def health(
         self,
         *,
         civ_flowing: bool,
         silence_seconds: float | None = None,
         link_ready: bool = True,
+        defer_silent_guard: bool = False,
+        after_reconcile: bool = False,
     ) -> ScopeSessionHealth:
         now = self._clock()
         silence = self._silence if silence_seconds is None else silence_seconds
@@ -580,6 +704,7 @@ class ScopeSession:
             or (self.tx_probe is not None and self.tx_probe())
         ):
             self._enabled_at = now
+            self._silent_guard_deferred = False
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         demanded = any(d.active for d in self._demands.values())
         if (
@@ -590,32 +715,72 @@ class ScopeSession:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         if self._unverified_writes == 1:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
-        scope_on, output_on = self._health_flags()
         if demanded:
-            if scope_on is False:
-                return ScopeSessionHealth(
-                    True, self._last_frame_at, self._out_of_range, "scope_off"
-                )
-            if output_on is False:
-                return ScopeSessionHealth(
-                    True, self._last_frame_at, self._out_of_range, "output_off"
-                )
-        if not self.enabled or not demanded:
-            return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
+            # A live pause readback can precede the full silence window.
+            paused = self.paused_fact(civ_flowing=civ_flowing)
+            if paused is not None:
+                self._silent_guard_deferred = False
+                return paused
         recovery_expired = self._recovery_deadline is not None
         fresh = (
             self._last_frame_at is not None
             and now - self._last_frame_at <= silence
             and not recovery_expired
         )
+        if demanded and fresh and not self._reread_pending:
+            self._hidden_at = None
+            self._silent_guard_deferred = False
+            return ScopeSessionHealth(False, self._last_frame_at, self._out_of_range)
+        known_flags = self._health_flags()
+        scope_on, output_on = self._hidden_flags or known_flags
+        if demanded:
+            if scope_on is False or output_on is False:
+                self._silent_guard_deferred = False
+                # An OFF reply during live CI-V silence can be the menu
+                # itself. Keep the guard when the session was enabled or
+                # already guarded, independently of the published cause.
+                if (
+                    self._hidden_flags is not None
+                    and civ_flowing
+                    and (known_flags == (True, True) or self.menu_guard_active())
+                ):
+                    self._hidden_at = now
+                return ScopeSessionHealth(
+                    True,
+                    self._last_frame_at,
+                    self._out_of_range,
+                    "scope_off" if scope_on is False else "output_off",
+                    self._hidden_flags,
+                )
+        if not demanded or (self._hidden_flags is None and not self.enabled):
+            self._silent_guard_deferred = False
+            return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         if fresh:
             self._hidden_at = None
+            self._silent_guard_deferred = False
             return ScopeSessionHealth(False, self._last_frame_at, self._out_of_range)
-        last = max(t for t in (self._last_frame_at, self._enabled_at) if t is not None)
+        last = max(
+            (t for t in (self._last_frame_at, self._enabled_at) if t is not None),
+            default=now,
+        )
         if not civ_flowing:
             return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         hidden = recovery_expired or now - last > silence
+        # Both health checks on the first silent tick leave the guard and
+        # verdict pending. The next tick arms the guard before reconciling.
+        if (
+            hidden
+            and self._hidden_at is None
+            and self._hidden_flags == (True, True)
+            and (
+                (defer_silent_guard and not self._silent_guard_deferred)
+                or (after_reconcile and self._silent_guard_deferred)
+            )
+        ):
+            self._silent_guard_deferred = True
+            return ScopeSessionHealth(None, self._last_frame_at, self._out_of_range)
         if hidden and not self.menu_guard_active():
+            scope_on, output_on = self._diagnostic_flags()
             panel, output = self._target_flags()
             logger.info(
                 "event=scope_guard_refused at=%.6f cause=silent "
@@ -629,18 +794,25 @@ class ScopeSession:
                 self._last_frames_all_zero,
                 self._recovery_deadline,
             )
+        self._silent_guard_deferred = False
         self._hidden_at = now if hidden else None
         return ScopeSessionHealth(
             hidden,
             self._last_frame_at,
             self._out_of_range,
             "silent" if hidden else None,
+            self._hidden_flags if hidden else None,
         )
 
     def _health_flags(self) -> tuple[bool | None, bool | None]:
         if self._reread_pending:
             return self._proven if self._proven is not None else (None, None)
         return self._scope_on_readback, self._output_on_readback
+
+    def _diagnostic_flags(self) -> tuple[bool | None, bool | None]:
+        if self._hidden_flag_reads:
+            return self._hidden_flags or (None, None)
+        return self._health_flags()
 
     def hidden_diagnostics(self, *, now: float | None = None) -> ScopeHiddenDiagnostics:
         """The MOR-5640 evidence bundle for a hidden flip."""
@@ -649,7 +821,7 @@ class ScopeSession:
         elapsed = (
             None if self._last_frame_at is None else max(0.0, now - self._last_frame_at)
         )
-        scope_on, output_on = self._health_flags()
+        scope_on, output_on = self._diagnostic_flags()
         return ScopeHiddenDiagnostics(
             scope_on,
             output_on,
@@ -761,7 +933,7 @@ class ScopeSession:
             previous_desired = dict(self._desired)
             self._set_desired(receiver=receiver, **settings)
             try:
-                await self._reconcile()
+                await self._reconcile(automatic=False)
             except ValueError:
                 self._desired = previous_desired
                 raise
@@ -851,13 +1023,17 @@ class ScopeSession:
                 ):
                     del self._applied[key]
         self._applied[receiver, name] = value
+        if name == "scope_on" and not value:
+            self._scope_on_with_frame = False
+            self._reset_hidden_flag_reads()
         if name == "output_on" and value:
             self._enabled_at = self._clock()
+            self._silent_guard_deferred = False
             self._last_frame_at = None
             self._out_of_range = False
         self.observe(name, value, receiver)
 
-    async def _reconcile(self) -> None:
+    async def _reconcile(self, *, automatic: bool = True) -> None:
         if (
             not self._ready
             or self._tx
@@ -923,6 +1099,12 @@ class ScopeSession:
             self._settling.clear()
             self._restore_pending = self._paused = False
             self._connection_epoch = None
+            return
+        # Restoration and explicit demand changes still use their own
+        # write paths. A readiness transition must not replay active scope.
+        if automatic and not self._paused and self.menu_guard_active():
+            return
+        if self._scope_paused_on_radio() and self._target_flags()[0]:
             return
         state: ScopeState | None = None
         if (

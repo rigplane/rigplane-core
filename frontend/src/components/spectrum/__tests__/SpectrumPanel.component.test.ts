@@ -50,7 +50,8 @@ import VfoSurface from '../../../semantic/VfoSurface.svelte';
 import ScopeControlsSurface from '../../../semantic/ScopeControlsSurface.svelte';
 import { topologyFixtures, withScopeControls } from '../../../semantic/fixtures/topologies';
 import {
-  scopeSlotKey, type ScopeFrame, type SpectrumAuthority, type SpectrumFilterRule } from '$lib/runtime/adapters/scope-adapter';
+  scopeSlotKey, toSpectrumAuthority, type ScopeFrame, type SpectrumAuthority, type SpectrumFilterRule } from '$lib/runtime/adapters/scope-adapter';
+import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { FilterWidthDisplay, ScopeControlsViewModel } from '../../../semantic/radio-view-model';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
 import { ScopeRenderTrace, type TraceReceipt } from '$lib/runtime/scope-render-trace';
@@ -4320,7 +4321,7 @@ describe('managed scope projection (MOR-2367)', () => {
       expect(refs).toHaveLength(0);
     }
   }
-  function managed(initial: ScopePassbandDisplay | null | undefined) {
+  function managed(initial: ScopePassbandDisplay | null | undefined, frame?: EmitOverrides) {
     // The wiring's managed lease, stood in for by the harness: frames must
     // flow through the shared stream exactly as they do under SRS.
     harnessLeases.push(sharedLeaseAcquisitions());
@@ -4340,9 +4341,72 @@ describe('managed scope projection (MOR-2367)', () => {
       },
       get scopeDemanded() { return props.get('demanded') as boolean; }, onScopeDemandChange,
     });
-    emitFrame();
+    emitFrame(frame);
     return { target, props, onScopeDemandChange };
   }
+
+  it.each([
+    { model: 'IC-9700', mode: 1, startHz: 145_000_000, endHz: 146_000_000, tuneHz: 145_230_500, pct: 23.05 },
+    { model: 'IC-7300', mode: 1, startHz: 29_500_000, endHz: 29_700_000, tuneHz: 29_630_000, pct: 65 },
+    { model: 'IC-9700', mode: 3, startHz: 145_000_000, endHz: 146_000_000, tuneHz: 145_230_500, pct: 23.05 },
+  ] as const)('draws the $model FM carrier in scope mode $mode without a passband tuple (MOR-6004)',
+    async ({ model, mode, startHz, endHz, tuneHz, pct }) => {
+      const golden = stateWireGoldens[model];
+      const caps = validateCapabilities(golden.polledSquelchCapabilities);
+      // The dual-receiver producer golden has MAIN frequency/mode and scope
+      // observations but no width/PBT evidence. The IC-7300 capture carries
+      // receiver-level Selected/Unselected VFO observations without a slot ID.
+      const state = structuredClone(model === 'IC-9700'
+        ? stateWireGoldens['IC-9700'].allObserved.data as unknown as ServerState : IC7300_STATE);
+      state.providerGeneration = caps.providerGeneration as number;
+      Object.assign(state.main, { freqHz: tuneHz, mode: 'FM', filter: 2, dataMode: 0 });
+      Object.assign(state.scopeControls!, { mode, receiver: 0, dual: false, hold: false });
+      const status = state.fieldStatus!;
+      // The selected-mode response carries FIL2 and DATA off even when no
+      // filter width is observed. Keep the producer's missing width/PBT facts.
+      for (const leaf of ['filter', 'dataMode'] as const) {
+        status[`main.${leaf}`] = { ...status['main.mode'], storePath: IC7300_STATE.fieldStatus![`main.${leaf}`].storePath };
+      }
+      runtimeHarness.state.currentCaps = caps;
+      runtimeHarness.state.currentState = state;
+      authorityHarness.state.useProductionSelector = true;
+      expect(toSpectrumAuthority(state, caps)).toMatchObject({
+        receiver: 0, frequencyHz: tuneHz, mode: 'FM', filter: 'FIL2',
+        scopeControls: { mode: { reading: { status: 'known', value: mode } } },
+      });
+
+      const { target, props } = managed(null, { mode, receiver: 0, startFreq: startHz, endFreq: endHz });
+      const stream = scopeControllerHarness.stream('hardware');
+      const geometry = get(stream.geometry);
+      expect(geometry).toMatchObject({ source: 'radio', receiver: 0, mode, view: { startHz, endHz }, hasPixels: true });
+      const { display } = projectScopePassbandDisplay(EMPTY_SCOPE_PASSBAND_DISPLAY, {
+        state, caps, selection: model === 'IC-9700' ? { receiver: 'MAIN', slot: 'single' } : null,
+        session: { state: 'connected', epoch: 1 },
+        frame: { source: 'radio', receiver: 0, providerGeneration: state.providerGeneration!,
+          demanded: true, transport: 'connected', transportEpoch: stream.sessionEpoch, geometry,
+          lastFrameHasPixels: stream.lastFrameHasPixels, receipt: stream.geometryReceipt },
+      });
+      expect(display).toEqual({ state: 'unknown', reason: model === 'IC-9700' ? 'invalid-observation' : 'identity-unresolved' });
+      props.set('projection', display);
+      flushSync();
+
+      await vi.waitFor(() => expect(spectrumRendererHarness.lastOptions).toMatchObject({
+        spanHz: endHz - startHz, centerHz: (startHz + endHz) / 2, panoramaShiftHz: 0,
+        scopeMode: 1, showTuneIndicator: true, tuneHz, passbandHz: 0,
+      }));
+      const line = target.querySelector<HTMLElement>('.waterfall-content .tune-line');
+      expect(line).not.toBeNull();
+      expect(Number.parseFloat(line!.style.left)).toBeCloseTo(pct);
+      expect(target.querySelector('.passband-overlay')).toBeNull();
+
+      runtimeHarness.state.currentState = { ...state, main: { ...state.main, freqHz: endHz + 100 } };
+      flushSync();
+      expect(target.querySelector('.waterfall-content .tune-line')).toBeNull();
+      await vi.waitFor(() => expect(spectrumRendererHarness.lastOptions).toMatchObject({
+        showTuneIndicator: false, tuneHz: 0, passbandHz: 0,
+      }));
+    });
+
   it('does not paint a managed passband when a FIX-scope requested preset excludes its carrier', async () => {
     const media = window.matchMedia;
     window.matchMedia = vi.fn().mockReturnValue({ matches: true, addEventListener: noop, removeEventListener: noop });

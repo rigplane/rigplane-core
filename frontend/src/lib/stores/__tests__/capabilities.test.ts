@@ -110,6 +110,94 @@ describe('capabilities store', () => {
     expect(seen).toEqual([null, generation0, null, generation1]);
   });
 
+  describe('scope facts held across a socket drop (MOR-5983)', () => {
+    let hold: typeof import('../scope-hold.svelte');
+    beforeEach(async () => { hold = await import('../scope-hold.svelte'); });
+
+    it('keeps the scope gates answering until released, while capabilities stay null', () => {
+      store.setCapabilities(makeCaps({ scope: true, scopeSources: ['radio'], scopeDefaultSourceId: 'radio' }));
+      hold.holdScope();
+      store.clearCapabilities();
+
+      expect(store.getCapabilities()).toBeNull();
+      expect(store.hasCapability('scope')).toBe(false);
+      expect(store.hasSpectrum()).toBe(true);
+      expect(store.hasAnyScope()).toBe(true);
+      expect(store.getScopeSource()).toBe('hardware');
+
+      hold.releaseHeldScope();
+      expect(store.hasSpectrum()).toBe(false);
+      expect(store.hasAnyScope()).toBe(false);
+      expect(store.getScopeSource()).toBeNull();
+    });
+
+    it('a plain clear does not start a hold and does not end one in place', () => {
+      store.setCapabilities(makeCaps({ scope: true }));
+      store.clearCapabilities();
+      expect(store.hasSpectrum()).toBe(false);
+
+      store.setCapabilities(makeCaps({ scope: true }));
+      hold.holdScope();
+      store.clearCapabilities();
+      store.clearCapabilities();
+      expect(store.hasSpectrum()).toBe(true);
+    });
+
+    it('the next accepted snapshot of the same session is read at once', () => {
+      store.setCapabilities(makeCaps({ scope: true }));
+      hold.holdScope();
+      store.clearCapabilities();
+      store.setCapabilities(makeCaps({ scope: false }));
+      expect(store.hasSpectrum()).toBe(false);
+    });
+
+    it.each([
+      ['another radio model', { model: 'IC-7300' }],
+      ['another receiver count', { receivers: 1 }],
+      ['another provider session', { providerGeneration: 5 }],
+    ])('drops the held facts and rebuilds the scope surfaces for %s', (_label, change) => {
+      store.setCapabilities(makeCaps({ scope: true, receivers: 2, providerGeneration: 4 }));
+      hold.holdScope();
+      store.clearCapabilities();
+      hold.keepMoreOpenThroughHold();
+      const epoch = hold.getScopeViewEpoch();
+
+      store.setCapabilities(makeCaps({ scope: true, receivers: 2, providerGeneration: 4, ...change }));
+
+      expect(hold.isScopeHeld()).toBe(false);
+      expect(hold.getScopeViewEpoch()).toBe(epoch + 1);
+      expect(hold.takeHeldMoreOpen()).toBe(false);
+    });
+
+    it('keeps the hold and the view for the same radio session coming back', () => {
+      store.setCapabilities(makeCaps({ scope: true, providerGeneration: 4 }));
+      hold.holdScope();
+      store.clearCapabilities();
+      const epoch = hold.getScopeViewEpoch();
+
+      store.setCapabilities(makeCaps({ scope: true, providerGeneration: 4 }));
+
+      expect(hold.getScopeViewEpoch()).toBe(epoch);
+      expect(hold.isScopeHeld()).toBe(true);
+    });
+
+    it('carries the MORE-open flag to the first surface that mounts, once, and only during a hold', () => {
+      hold.keepMoreOpenThroughHold();
+      expect(hold.takeHeldMoreOpen()).toBe(false);
+
+      store.setCapabilities(makeCaps({ scope: true }));
+      hold.holdScope();
+      store.clearCapabilities();
+      hold.keepMoreOpenThroughHold();
+      expect(hold.takeHeldMoreOpen()).toBe(true);
+      expect(hold.takeHeldMoreOpen()).toBe(false);
+
+      hold.keepMoreOpenThroughHold();
+      hold.releaseHeldScope();
+      expect(hold.takeHeldMoreOpen()).toBe(false);
+    });
+  });
+
   describe('hasSpectrum', () => {
     it('returns true when scope is true', () => {
       store.setCapabilities(makeCaps({ scope: true }));

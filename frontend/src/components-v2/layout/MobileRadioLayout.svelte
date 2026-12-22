@@ -5,6 +5,7 @@
   import { t } from '$lib/i18n';
   import { isStackedTraceEnabled, isStackedTraceUnavailable, setStackedTraceEnabled } from '$lib/stores/stacked-trace.svelte';
   import { hasTx, hasDualReceiver, hasAnyScope, hasSpectrum, hasCapability, receiverLabel } from '$lib/stores/capabilities.svelte';
+  import { getScopeViewEpoch } from '$lib/stores/scope-hold.svelte';
   import { HardwareButton } from '$lib/Button';
   import SpectrumPanel from '../../components/spectrum/SpectrumPanel.svelte';
   // MOR-2851: the SCOPE chip tab's four screen keys use the same flat-key
@@ -657,10 +658,12 @@
            portrait mount binds below. -->
       <SemanticRadioSurfaces>
         {#snippet children(instruments: InstrumentComposition)}
+          {#key getScopeViewEpoch()}
           <SpectrumPanel hideAutoStepToggle={true}
             scopeRegion={instruments.managedScope}
             scopeDemanded={instruments.managedScope?.demanded ?? true}
             onScopeDemandChange={instruments.managedScope?.setDemand} />
+          {/key}
         {/snippet}
       </SemanticRadioSurfaces>
     </div>
@@ -874,11 +877,13 @@
              MobileRadioLayout.component.svelte.test.ts. -->
         {#if hasSpectrum()}
           <section class="m-spectrum">
+            {#key getScopeViewEpoch()}
             <SpectrumPanel hideAutoStepToggle={true} hideToolbar={true} defaultSplitRatio={0.38}
               bind:enableAvg={scopeAvg} bind:enableSmooth={scopeSmooth} bind:enablePeakHold={scopePeakHold} bind:showBandPlan={scopeBandPlan}
               scopeRegion={managedScopeRegion ?? undefined}
               scopeDemanded={managedScopeRegion?.demanded ?? true}
               onScopeDemandChange={managedScopeRegion?.setDemand} />
+            {/key}
           </section>
         {/if}
 

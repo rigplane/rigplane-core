@@ -1817,6 +1817,48 @@ describe('control channel singleton', () => {
     unsubscribe();
   });
 
+  it('MOR-5983: tells the user once when a command is refused after the control channel dropped', async () => {
+    const { connect, disconnectAll, onMessage, sendCommand } = await import('../ws-client');
+    const notices: Array<Record<string, unknown>> = [];
+    const unsubscribe = onMessage((m) => { if (m.type === 'notification') notices.push(m as unknown as Record<string, unknown>); });
+
+    // Never opened yet (page start): refused silently, no reconnect talk.
+    expect(sendCommand('vfo_swap', {}, 'start-1')).toBe(false);
+    expect(notices).toEqual([]);
+
+    connect('ws://test/api/v1/ws');
+    instances[0].simulateOpen();
+    instances[0].simulateClose();
+    expect(sendCommand('vfo_swap', {}, 'down-1')).toBe(false);
+    expect(sendCommand('vfo_swap', {}, 'down-2')).toBe(false);
+
+    expect(notices).toMatchObject([{ level: 'warning', code: 'commandNotSentReconnecting' }]);
+    unsubscribe();
+    disconnectAll();
+  });
+
+  it('MOR-5983: a recognised action refused while the channel is down uses the same notice', async () => {
+    const { connect, disconnectAll, onMessage } = await import('../ws-client');
+    const { noteActionNotSent } = await import('../../stores/command-not-sent');
+    const notices: Array<Record<string, unknown>> = [];
+    const unsubscribe = onMessage((m) => { if (m.type === 'notification') notices.push(m as unknown as Record<string, unknown>); });
+
+    noteActionNotSent();
+    expect(notices).toEqual([]);
+
+    connect('ws://test/api/v1/ws');
+    instances[0].simulateOpen();
+    noteActionNotSent();
+    expect(notices).toEqual([]);
+
+    instances[0].simulateClose();
+    noteActionNotSent();
+    noteActionNotSent();
+    expect(notices).toMatchObject([{ level: 'warning', code: 'commandNotSentReconnecting' }]);
+    unsubscribe();
+    disconnectAll();
+  });
+
   it('never mutates radio truth on dispatch; only a contradictory Observation changes it', async () => {
     const { connect, sendCommand } = await import('../ws-client');
     connect('ws://test/api/v1/ws');
