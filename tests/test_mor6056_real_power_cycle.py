@@ -519,10 +519,12 @@ async def _wait_audio_back(rig, old_stream=None):
     driver, backend = rig.driver, rig.backend
     await rig.pump.wait_for(
         lambda: (
-            driver.rx_running
-            and (old_stream is None or backend.rx_streams[-1] is not old_stream)
-        )
-        or None,
+            (
+                driver.rx_running
+                and (old_stream is None or backend.rx_streams[-1] is not old_stream)
+            )
+            or None
+        ),
         description="receive audio back by itself",
         timeout=60.0,
     )

@@ -490,8 +490,7 @@ def _spinning_task_stacks() -> str:
         frame = getattr(inner, "cr_frame", None) or getattr(inner, "gi_frame", None)
         if frame is not None:
             lines.extend(
-                f"    {line}"
-                for line in traceback.format_stack(frame, limit=6)
+                f"    {line}" for line in traceback.format_stack(frame, limit=6)
             )
     return "\n".join(lines)
 

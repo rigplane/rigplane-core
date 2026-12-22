@@ -15,8 +15,6 @@ to press and release transmit against it. Pins, on the real
 """
 
 import asyncio
-
-import pytest
 from test_mor6056_real_power_cycle import (
     _power_cycle_rig,
     _power_off,
