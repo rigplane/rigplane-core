@@ -219,6 +219,8 @@ async function sendRawCommand(
 async function confirmStoreDialog(page: Page, channel: string): Promise<void> {
   const dialog = page.getByRole('alertdialog');
   await expect(dialog.getByTestId('confirm-dialog-message')).toHaveText(`Replace channel ${channel}?`);
+  // The panel's key face must not paint over the dialog's primary button.
+  await expect(dialog.getByTestId('confirm-dialog-confirm')).toHaveCSS('background-image', 'none');
   await dialog.getByTestId('confirm-dialog-confirm').click();
   await expect(page.getByRole('alertdialog')).toHaveCount(0);
 }

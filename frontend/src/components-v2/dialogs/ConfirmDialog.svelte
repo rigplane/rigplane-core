@@ -277,6 +277,14 @@
     color: #0a0a0f;
   }
 
+  /* A dialog opened from inside a control panel keeps its own primary button:
+     the panel's key face (control-button.css) outranks these selectors and
+     painted its dark gradient under the dark label (MOR-6150). */
+  .modal-footer .btn-primary {
+    background-image: none !important;
+    background-color: var(--v2-accent-cyan, #06b6d4) !important;
+  }
+
   .btn-primary:hover:not(:disabled) {
     background: #22c5e3;
     border-color: #22c5e3;

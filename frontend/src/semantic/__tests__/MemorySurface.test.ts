@@ -135,6 +135,12 @@ describe('recall — per-channel wiring (MUTATION: wiring every button to channe
 });
 
 describe('recall highlight follows the server\'s answer (MOR-6150)', () => {
+  it('highlights no row before any recall was accepted', () => {
+    seed({ 1: { freq: 1, mode: 'USB', name: '' }, 2: { freq: 2, mode: 'USB', name: '' } });
+    const r = render(KNOWN);
+    expect(r.target.querySelectorAll('.channel-row.selected')).toHaveLength(0);
+  });
+
   it('highlights the row only after the recall is reported accepted', async () => {
     seed({ 2: { freq: 1, mode: 'USB', name: '' } });
     let answer!: (accepted: boolean) => void;

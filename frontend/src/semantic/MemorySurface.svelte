@@ -68,7 +68,8 @@
   let { facts, onRecall, onStore, onClear, onRename, radioMemories, groupedMemory = false }: Props = $props();
 
   let channels = $state(loadMemoryChannels());
-  let selectedChannel = $state(1);
+  /** 0: nothing is highlighted until the radio accepts a recall (MOR-6150). */
+  let selectedChannel = $state(0);
   let showEmpty = $state(false);
   let editingName = $state<number | null>(null);
   let editNameValue = $state('');
