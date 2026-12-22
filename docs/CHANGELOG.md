@@ -11,6 +11,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.8rc1] - 2026-12-21
+
+### Added
+
+- A per-listener noise reduction switch. It takes effect only with a noise reduction provider installed and 48 kHz audio; whether it is available shows once live audio starts, and a refused switch says why. (MOR-5917)
+- The band selector has a **Broadcast** tab; broadcast bands no longer sit in Settings. (MOR-5791)
+- Some spectrum and 3D waterfall preferences are also available in Settings under **Appearance and tuning**; they stay in **More** too. (MOR-5791)
+- The panorama MORE menu is grouped into labelled sections. (MOR-5869)
+- The controller status keeps a short history of the gaps between handled heartbeats and of why sessions ended, to help diagnose dropped remote sessions. (MOR-5946)
+
+### Changed
+
+- The web Settings dialog is regrouped into sections such as **Appearance and tuning** and **Transmit**, titles are localized and duplicate TX controls are removed. (MOR-5791)
+- The audio scope and audio panorama update up to 30 times a second. (MOR-5985)
+- In CW, when the pitch and filter width are known, the audio panorama zooms into the filter passband so a narrow tone shows real detail, and it draws the filter outline (two outlines when either passband control is shifted and both can be placed). In SSB, RTTY, DSB, AM and FM modes the audio view keeps its usual range, drawn without a filter outline, with a note that the radio does not report filter edges. (MOR-5985)
+
+### Fixed
+
+- Settings dialog panels no longer shrink and clip; the body scrolls. (MOR-5908)
+- The audio scope's level mapper estimates its floor over the displayed passband. (MOR-5910)
+- The scope MORE panel stays open when its own content scrolls. (MOR-5920)
+- When a verified radio on a serial connection stops answering, Core reports its identity as not responding (in the server info and on the control channel) instead of leaving it verified. (MOR-5916)
+- When TURN keeps failing after a network change, the remote session ends so a new connection can be made with fresh TURN credentials; a client that sent a correlation id in its offer and subscribed to session events is also told that TURN was the reason. (MOR-5912)
+- When an Icom panorama that was running stops because the scope was switched off on the radio, it says "Scope paused on the radio" instead of looking frozen. (MOR-5888)
+- The tuned-carrier marker is no longer missing in the FIX and SCROLL-F windows when the radio does not report its filter settings. (MOR-6004)
+- The scope keeps its view across a silent controller recovery, and while the controller reconnects, most commands that cannot be sent show "Command not sent — reconnecting". (MOR-5983)
+
 ## [3.6.7] - 2026-12-18
 
 Final release. Version-only change on top of 3.6.7rc2 (576fbdec); the code is identical to the candidate.
