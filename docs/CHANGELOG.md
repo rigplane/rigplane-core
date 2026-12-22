@@ -19,12 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The band selector has a **Broadcast** tab; broadcast bands no longer sit in Settings. (MOR-5791)
 - Spectrum and 3D waterfall preferences moved into Settings under Appearance and tuning. (MOR-5791)
 - The panorama MORE menu is grouped into labelled sections. (MOR-5869)
-- A bounded heartbeat trace (handled-beat gaps, lease lapses) on the controller status, for support reports. (MOR-5946)
+- Support reports now include a short record of missed controller heartbeats. (MOR-5946)
 
 ### Changed
 
 - The web Settings dialog is regrouped (Appearance, Transmit audio, and others), titles are localized and duplicate TX controls are removed. (MOR-5791)
-- The audio panorama (follow-VFO view) is drawn inside the filter trapezoid, and its zoom FFT is computed over the audio passband for finer detail. (MOR-5985)
+- The audio scope and audio panorama update up to 30 times a second (were limited to about 10). (MOR-5985)
+- In CW, the audio panorama zooms into the filter passband, so a narrow tone shows real detail, and it draws the filter outline (both outlines when the passband is shifted). In other modes (SSB, data, AM, FM) the audio view keeps its usual range, drawn without a filter outline, with a note that the radio does not report filter edges. (MOR-5985)
 
 ### Fixed
 
