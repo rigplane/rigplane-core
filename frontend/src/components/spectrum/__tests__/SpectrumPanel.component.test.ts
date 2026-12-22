@@ -24,7 +24,7 @@ import { RecordedPath, recordCanvasLayers } from '$lib/renderers/__tests__/canva
  * tests/web/test_iq_scope_replay_fixture.py::test_iq_placement_status_documents_are_what_the_real_server_sends.
  * Malformed grants are parser-rejection cases in scope-wire-v2.test.ts.
  */
-import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock, onTestFinished } from 'vitest';
 import { createRawSnippet, mount, unmount, flushSync, type Snippet } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { get } from 'svelte/store';
@@ -4456,6 +4456,12 @@ describe('managed scope projection (MOR-2367)', () => {
     ['LSB', [-2500, -600]],
   ] as const)('draws the same %s Twin PBT overlap in segmentline, panorama and audio scope (MOR-5986)',
     async (mode, expectedEdges) => {
+      // This file replaces the geometry with a centring fake; this test needs the real one.
+      const actual = await vi.importActual<typeof import('../passband-geometry')>('../passband-geometry');
+      const { getPassbandGeometry } = await import('../passband-geometry');
+      const fake = vi.mocked(getPassbandGeometry).getMockImplementation()!;
+      vi.mocked(getPassbandGeometry).mockImplementation(actual.getPassbandGeometry);
+      onTestFinished(() => { vi.mocked(getPassbandGeometry).mockImplementation(fake); });
       const dialHz = 14_074_000;
       const startHz = 14_000_000;
       const endHz = 14_100_000;
