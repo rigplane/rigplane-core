@@ -386,8 +386,21 @@ class _PowerCycleBackend(RefreshingFakeAudioBackend):
         return stream
 
     def refresh_devices(self) -> bool:
+        """The re-scan, as the real one decides it
+        (``PortAudioBackend.refresh_devices``): PortAudio is restarted —
+        which closes every open stream — so it runs only while NO stream is
+        open anywhere (``_open_streams.restart_if_idle``: a stream is counted
+        from its open until its close). Declined only while a stream is
+        still running; the stream lists are logs, a stopped stream stays in
+        them and holds nothing. (A2: with the Windows rig the radio codec is
+        really gone from the list, so the re-scan is what makes the returned
+        codec visible; declining it for a closed stream left every repair
+        round on "USB topology does not match enumerated audio devices".)"""
         self.refresh_devices_calls += 1
-        if self.rx_streams or self.tx_streams or self.duplex_streams:
+        if any(
+            stream.running
+            for stream in (*self.rx_streams, *self.tx_streams, *self.duplex_streams)
+        ):
             self.refresh_declined += 1
             return False
         if self.radio_present:
@@ -800,18 +813,19 @@ async def test_power_cycle_held_web_listener_recovers(clock, monkeypatch, person
         await _inject(backend, pump, 1)
         await _expect_block(reader, pump, 1)
 
-        # Radio off 08:14:56. The demand stays held.
+        # Radio off 08:14:56. MOR-6056: nothing is closed at the loss, on
+        # either family — a silent CAT says nothing about a healthy USB
+        # capture; the frames decide at the return. The demand stays held.
+        # (Icom: a removed cable fails the CI-V write, so the watchdog's
+        # first tick goes straight to ``soft_reconnect`` — the path that
+        # stops nothing; MOR-1440's stop belongs to the link-down
+        # DECLARATION, the silent-port path.) The RETURN is the same one
+        # mechanism on both: the session's re-establish under its lock
+        # (Icom: the reconnect tail's held-demand recovery and the silence
+        # watchdog's repair round; they open the device once between them).
         await _power_off(rig)
         await _wait_link_down(rig)
-        if personality == "icom":
-            # MOR-1440: the link-down declaration stops the capture; the
-            # return is what MOR-6056 A2 adds.
-            assert not driver.rx_running
-        else:
-            # MOR-6056: nothing is closed at the loss — a silent CAT says
-            # nothing about a healthy USB capture; the frames decide at
-            # the return.
-            assert driver.rx_running, "the loss touched the audio capture"
+        assert driver.rx_running, "the loss touched the audio capture"
         assert radio.audio_session.rx_demand == 1
         await clock.elapse(_RADIO_OFF_S)
 
@@ -1320,15 +1334,14 @@ async def test_two_power_cycles_off_again_during_restart(
         await _inject(backend, pump, 1)
         await _expect_block(reader, pump, 1)
 
-        # First cycle.
+        # First cycle. MOR-6056: nothing closes at the loss — on Icom too:
+        # the removed cable is a CI-V write error, and the watchdog's
+        # ``soft_reconnect`` path stops nothing (MOR-1440's stop is the
+        # silent port's link-down declaration).
         old_stream = backend.rx_streams[-1]
         await _power_off(rig)
         await _wait_link_down(rig)
-        if personality == "icom":
-            # MOR-1440: the loss declaration stops the capture.
-            assert not rig.driver.rx_running
-        else:
-            assert rig.driver.rx_running  # MOR-6056: nothing closes at the loss
+        assert rig.driver.rx_running  # MOR-6056: nothing closes at the loss
         await clock.elapse(30.0)
         await _power_on(rig)
         await _wait_link_up(rig)
@@ -1343,10 +1356,7 @@ async def test_two_power_cycles_off_again_during_restart(
         pump.slow = True
         await _power_off(rig)
         await _wait_link_down(rig)
-        if personality == "icom":
-            assert not rig.driver.rx_running
-        else:
-            assert rig.driver.rx_running  # MOR-6056: nothing closes at the loss
+        assert rig.driver.rx_running  # MOR-6056: nothing closes at the loss
         await clock.elapse(20.0)
         await _power_on(rig)
         await _wait_link_up(rig)
