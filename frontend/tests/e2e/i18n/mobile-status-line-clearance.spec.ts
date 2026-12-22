@@ -618,7 +618,7 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
   await failure.getByRole('button').click();
   await expect.poll(() => prepared.commands.filter((name) => name === 'audio_retry').length)
     .toBe(retriesBefore + 1);
-  await expect(failure.getByText(/Audio retry is not available/)).toBeVisible();
+  await expect(failure.getByText(/Retry is not available/)).toBeVisible();
   expectBoxesUnmoved(baseline, await measureKeys(page, PORTRAIT_KEYS), 'portrait/failure-refusal');
 
   // Connection loss wins: with the failure retained in the state and a
@@ -715,7 +715,7 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
   await failure.getByRole('button').click();
   await expect.poll(() => prepared.commands.filter((name) => name === 'audio_retry').length)
     .toBe(retriesBefore + 1);
-  await expect(failure.getByText(/Audio retry is not available/)).toBeVisible();
+  await expect(failure.getByText(/Retry is not available/)).toBeVisible();
   expectBoxesUnmoved(baseline, await measureKeys(page, LANDSCAPE_KEYS), 'landscape/failure-refusal');
   await expectScopeMessageClear(page, failure, 'rx-audio-restore-failed', 'landscape/failure-refusal');
 
@@ -816,7 +816,7 @@ test('portrait: no status line covers a button or the frequency', async ({ page 
   await expect(failure).toBeVisible();
   await expectNoControlCovered(page, 'rx-audio-restore-failed', baseline, 'portrait/failure');
   await failure.getByRole('button').click();
-  await expect(failure.getByText(/Audio retry is not available/)).toBeVisible();
+  await expect(failure.getByText(/Retry is not available/)).toBeVisible();
   await expectNoControlCovered(page, 'rx-audio-restore-failed', baseline, 'portrait/failure-refusal');
 
   // Connection loss, with the stale veil up: controls the veil makes inert
@@ -875,7 +875,7 @@ test('landscape: no status line covers a button or the frequency', async ({ page
   await expect(failure).toBeVisible();
   await expectNoControlCovered(page, 'rx-audio-restore-failed', baseline, 'landscape/failure');
   await failure.getByRole('button').click();
-  await expect(failure.getByText(/Audio retry is not available/)).toBeVisible();
+  await expect(failure.getByText(/Retry is not available/)).toBeVisible();
   await expectNoControlCovered(page, 'rx-audio-restore-failed', baseline, 'landscape/failure-refusal');
 
   // Connection loss, with the stale veil up: controls the veil makes inert

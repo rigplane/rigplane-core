@@ -31,10 +31,10 @@ const failure: AudioReceiveFailurePublic = {
   stage: 'rx_recovery', code: 'core_rx_restore_failed', reason: 'retries_exhausted',
 };
 const locales: [LocaleCode, string, string, string, string, string][] = [
-  ['en-US', 'Retry', 'Audio retry is not supported.', 'Audio retry is not available in the current state.',
-    'Audio retry is not available while transmitting.', 'Audio retry was refused.'],
-  ['ru-RU', 'Повторить', 'Повторное восстановление звука не поддерживается.', 'Повторное восстановление звука сейчас недоступно.',
-    'Повторное восстановление звука недоступно во время передачи.', 'В повторном восстановлении звука отказано.'],
+  ['en-US', 'Retry', 'Retry is not supported.', 'Retry is not available right now.',
+    'Retry is not available while transmitting.', 'Retry did not work.'],
+  ['ru-RU', 'Повторить', 'Повтор не поддерживается.', 'Повтор сейчас недоступен.',
+    'Во время передачи повтор недоступен.', 'Повторить не удалось.'],
   ['ja-JP', '再試行', '音声の再試行はサポートされていません。', '現在の状態では音声を再試行できません。',
     '送信中は音声を再試行できません。', '音声の再試行が拒否されました。'],
 ];
@@ -138,7 +138,7 @@ describe('RX restoration retry', () => {
     } else if (outcome === 'timeout') await vi.runAllTimersAsync();
     await tick();
     expect(button.disabled).toBe(false);
-    expect(target.textContent).toContain('Audio retry failed. Please try again.');
+    expect(target.textContent).toContain('Retry did not work. Please try again.');
   });
 
   it('removes pending listeners when unmounted', async () => {

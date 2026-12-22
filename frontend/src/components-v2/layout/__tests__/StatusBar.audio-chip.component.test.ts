@@ -196,7 +196,7 @@ describe('StatusBar audio chip honesty (MOR-3753)', () => {
     resolve({ accepted: false, reason: 'unsupported' });
     await tick();
     expect(retry.disabled).toBe(false);
-    expect(target?.textContent).toContain('Audio retry is not supported.');
+    expect(target?.textContent).toContain('Retry is not supported.');
   });
 
   it('[baseline behavior] requested but socket absent is an attempt, never a fault', () => {
