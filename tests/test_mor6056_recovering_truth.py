@@ -233,9 +233,7 @@ async def test_disconnect_connect_during_the_list_wait_repairs(clock, monkeypatc
         # The codec dies while CAT stays up: the silence repair starts.
         pump.slow = True
         backend.set_radio_present(False)
-        await _wait_state(
-            rig, AudioSessionState.RECOVERING, "the silence seen"
-        )
+        await _wait_state(rig, AudioSessionState.RECOVERING, "the silence seen")
         # The repair is inside the device open: its USB list read is
         # blocked in the fake slow reader.
         await pump.wait_for(
