@@ -358,7 +358,7 @@ async def test_control_ws_refuses_legacy_span_preserving_subscription(sdk):
                     "params": {"span": 3},
                 }
             )
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(_STUCK_S):
                 while True:
                     response = await control.receive_json()
                     if (
@@ -370,7 +370,7 @@ async def test_control_ws_refuses_legacy_span_preserving_subscription(sdk):
             assert response["error"] == "unsupported_command"
             assert "scope subscription view" in response["message"]
             await ws.send_str(subscription)
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(_STUCK_S):
                 while True:
                     message = await _receive_ws(ws, timeout=_STUCK_S)
                     if message.type is aiohttp.WSMsgType.TEXT:
@@ -1787,7 +1787,7 @@ async def test_native_width_regrant_carries_native_coverage(windowed_sdk):
             # binary frame.
             granted = [initial]
             native_width = None
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(_STUCK_S):
                 while native_width is None:
                     message = await _receive_ws(ws, timeout=_STUCK_S)
                     if message.type is aiohttp.WSMsgType.TEXT:
@@ -2313,7 +2313,7 @@ async def test_request_seq_buffered_delivery_never_reverses_a_settled_grant(
             assert await await_until(lambda: new.granted.request_state == "settled")
             release.set()
             seen = []
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(_STUCK_S):
                 while True:
                     message = await _receive_ws(ws, timeout=_STUCK_S)
                     if message.type is aiohttp.WSMsgType.TEXT:
@@ -2547,8 +2547,9 @@ async def test_web_fixture_heartbeats_its_controller_session(windowed_sdk, monke
 
     monkeypatch.setattr(ControllerAuthority, "heartbeat", counting_heartbeat)
     async with web(radio):
+        # Twenty beats take 1 s at the advertised 50 ms; a fixture that ignored the
+        # interval (seconds between beats) could not deliver them inside the bound.
         await await_until(
-            lambda: len(beats) >= 2,
+            lambda: len(beats) >= 20,
             description="the fixture's controller heartbeats reached the server",
         )
-        assert len(beats) >= 2
