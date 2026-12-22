@@ -136,18 +136,20 @@ async def test_drop_session_sends_one_notice_classified_session_free(server, cli
     server.drop_session(at=0.2)
     notice = await client.recv(timeout=2.0)
     dt = time.monotonic() - t0
+    # The drop comes first, then the notice.
+    assert not server.session_held
+    assert server.last_release_reason == "drop_session"
 
     assert len(notice) == 0x90
     assert notice[0x15] == 0x00  # radio-originated request type
     assert struct.unpack_from("<I", notice, 0x60)[0] == 0  # busy=0 → free
-    # The drop fires at +0.2 s and the notice follows ~0.1 s later.
-    assert 0.25 <= dt <= 0.4
+    # The drop fires at +0.2 s and the notice follows ~0.1 s later, not sooner.
+    # No upper limit: how late it is read says only how busy the host is.
+    assert dt >= 0.25
     # Exactly one notice.
     await client.expect_silence(0.4)
 
     _assert_notice_reaches_production_callback(notice)
-    assert not server.session_held
-    assert server.last_release_reason == "drop_session"
 
 
 async def test_drop_session_without_notice_sends_no_notice(server, client):

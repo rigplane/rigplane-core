@@ -464,6 +464,7 @@ const handlerHarness = vi.hoisted(() => {
   return {
     vfo,
     filter,
+    holdTuningGesture: vi.fn((_receiver: number): (() => void) => () => undefined),
     getVfoHandlers: vi.fn(() => vfo),
     getFilterHandlers: vi.fn(() => filter),
   };
@@ -609,6 +610,7 @@ vi.mock('$lib/runtime/adapters/panel-adapters', async (importOriginal) => {
   return {
     ...actual,
     getVfoHandlers: handlerHarness.getVfoHandlers,
+    holdTuningGesture: handlerHarness.holdTuningGesture,
     getFilterHandlers: handlerHarness.getFilterHandlers,
     getFilterWidthCommandLifecycle: () => filterWidthLifecycleState.get('value')!,
     getPendingFrequencyHz: (receiver: 0 | 1) =>
@@ -3145,6 +3147,24 @@ describe('SpectrumPanel Observation authority and final-gesture intents', () => 
     pointer(spectrum, 'pointerup', 7, 120);
     expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledTimes(2);
     expect(handlerHarness.vfo.onFreqChange).toHaveBeenCalledWith(14_040_000, 0);
+  });
+
+  it('MOR-6039: holds the tuning gesture from press to release, cancel and lost capture', () => {
+    const target = mountPanel();
+    emitFrame();
+    const { spectrum } = prepareGeometry(target);
+    const release = vi.fn();
+    handlerHarness.holdTuningGesture.mockReturnValue(release);
+    for (const [index, end] of (['pointerup', 'pointercancel', 'lostpointercapture'] as const).entries()) {
+      const pointerId = 20 + index;
+      pointer(spectrum, 'pointerdown', pointerId, 100);
+      expect(handlerHarness.holdTuningGesture).toHaveBeenLastCalledWith(0);
+      pointer(spectrum, 'pointermove', pointerId, 120);
+      expect(release).toHaveBeenCalledTimes(index);
+      pointer(spectrum, end, pointerId, 120);
+      expect(release).toHaveBeenCalledTimes(index + 1);
+    }
+    expect(handlerHarness.holdTuningGesture).toHaveBeenCalledTimes(3);
   });
 
   it('tunes a below-threshold spectrum release to the clicked frequency and emits zero for a no-change drag', () => {

@@ -103,12 +103,19 @@ jobs:
         # only in the version (or is that commit). If a full-matrix run (3 Pythons, slow-marked
         # tests, tag push) passed on exactly that commit, validate does not run the suite
         # again: it took 22-26 min a leg and one flaky or OOM-killed leg blocked PyPI for hours.
+        # A dispatch on a tag gets the same lookup with the tag's own commit: GITHUB_SHA of a
+        # tag dispatch is the commit the tag points to, annotated tags included (the 2026-12-22
+        # publish runs on v3.6.8rc1), and the rc tag push already ran the full matrix on it.
+        # A rehearsal on a branch (schedule or dispatch) has no tag evidence and always runs
+        # the suite.
         id: reuse
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Validated by the receipts checker above, not re-read from the release assets.
-          TESTED_SHA: ${{ steps.receipts.outputs.tested_sha }}
+          # Release: validated by the receipts checker above, not re-read from the release
+          # assets. Any other event: that event's own commit. On a release the expression is
+          # exactly the receipts' output; the leading `!=` keeps a release off github.sha.
+          TESTED_SHA: ${{ github.event_name != 'release' && github.sha || steps.receipts.outputs.tested_sha }}
         run: |
           set -uo pipefail
           # A failed lookup is "no evidence to reuse": the suite runs, the release is not blocked.
