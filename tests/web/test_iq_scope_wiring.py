@@ -258,13 +258,17 @@ async def test_iq_full_capture_follow_rf_and_configured_inversion(invert):
         assert (
             subscription.granted.view.start_hz + subscription.granted.view.end_hz
         ) / 2 == 14_101_000
+        # MOR-6038: pump() emits its blocks at once, at this centre. The debounced
+        # retune for the follow view may land before the checks below read it.
+        pumped_center = provider.center_freq_hz
         provider.pump(8)
         await await_until(lambda: any(frame.pixels for frame in frames), timeout=2)
         frame = next(frame for frame in frames if frame.pixels)
         assert frame.coverage.end_hz - frame.coverage.start_hz == 48_000
+        assert (frame.coverage.start_hz + frame.coverage.end_hz) / 2 == pumped_center
         peak = max(range(len(frame.pixels)), key=frame.pixels.__getitem__)
         peak_hz = frame.coverage.start_hz + (peak + 0.5) * 48_000 / len(frame.pixels)
-        expected = provider.center_freq_hz + (-6000 if invert else 6000)
+        expected = pumped_center + (-6000 if invert else 6000)
         assert abs(peak_hz - expected) < 300
     finally:
         detach()
