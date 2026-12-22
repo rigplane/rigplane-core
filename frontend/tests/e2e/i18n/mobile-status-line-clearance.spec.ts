@@ -1919,5 +1919,12 @@ for (const viewport of PAINT_VIEWPORTS) {
         `${size}/resume: the dark area's ${edge} is not the spectrum part's`
           + ` (${shown.painted![edge].toFixed(1)} vs ${areaBox[edge].toFixed(1)})`).toBeLessThanOrEqual(0.5);
     }
+    // The message sits where it had its place without the layer: centred
+    // in the spectrum part (a 44 px offset over a 0 px scale put its
+    // centre 22 px to the right).
+    const messageBox = await scopeMessageBox(page);
+    expect(Math.abs(messageBox.x + messageBox.width / 2 - (areaBox.x + areaBox.width / 2)),
+      `${size}/resume: the message's centre is not the spectrum part's centre`
+        + ` (${(messageBox.x + messageBox.width / 2).toFixed(1)} vs ${(areaBox.x + areaBox.width / 2).toFixed(1)})`).toBeLessThanOrEqual(0.5);
   });
 }
