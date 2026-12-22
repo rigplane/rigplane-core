@@ -359,6 +359,20 @@ jobs:
           --grep 'settles subscriptions and WebKit renderer work' --repeat-each=5
           --reporter=list,./tests/e2e/journey/panorama-performance-reporter.ts
 
+      # A failed run keeps its trace and error context: the runner is recycled
+      # after the job, so nothing else survives. Only on failure (MOR-4718), for
+      # three days. The output directory is hidden; each attempt has its own name.
+      - name: Upload panorama failure output
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: panorama-performance-output-${{ github.run_attempt }}
+          path: .playwright-output/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 3
+
   capture-harness:
     needs: fresh
     if: needs.fresh.outputs.run == 'true'
