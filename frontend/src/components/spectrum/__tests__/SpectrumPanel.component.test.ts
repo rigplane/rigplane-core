@@ -50,7 +50,7 @@ import VfoSurface from '../../../semantic/VfoSurface.svelte';
 import ScopeControlsSurface from '../../../semantic/ScopeControlsSurface.svelte';
 import { topologyFixtures, withScopeControls } from '../../../semantic/fixtures/topologies';
 import {
-  scopeSlotKey, toSpectrumAuthority, type ScopeFrame, type SpectrumAuthority, type SpectrumFilterRule } from '$lib/runtime/adapters/scope-adapter';
+  audioScopeWindow, scopeSlotKey, toSpectrumAuthority, type ScopeFrame, type SpectrumAuthority, type SpectrumFilterRule } from '$lib/runtime/adapters/scope-adapter';
 import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { FilterWidthDisplay, ScopeControlsViewModel } from '../../../semantic/radio-view-model';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
@@ -4450,6 +4450,81 @@ describe('managed scope projection (MOR-2367)', () => {
     expect(target.querySelector('.passband-resize-zone')).toBeNull();
     expect(spectrumRendererHarness.lastOptions.passband).toMatchObject({ lowHz: -2500, highHz: -600 });
   });
+
+  it.each([
+    ['USB', [600, 2500]],
+    ['LSB', [-2500, -600]],
+  ] as const)('draws the same %s Twin PBT overlap in segmentline, panorama and audio scope (MOR-5986)',
+    async (mode, expectedEdges) => {
+      const dialHz = 14_074_000;
+      const startHz = 14_000_000;
+      const endHz = 14_100_000;
+      const fixedScopeMode = 1;
+      const filterWidth = 2_400;
+      const caps = IC7300_STEPPED_CAPABILITIES;
+      const state = structuredClone(IC7300_STATE);
+      state.scopeControls!.mode = fixedScopeMode;
+      const main = state.main;
+      const selectedVfo = { freqHz: dialHz, mode, filterNum: 1, dataMode: 0 };
+      Object.assign(main, {
+        freqHz: dialHz, mode, filter: 1, dataMode: 0, activeSlot: 'A', filterWidth,
+        pbtInner: 159, pbtOuter: 107, vfoA: selectedVfo,
+      });
+      const paths = ['main', 'main.freqHz', 'main.mode', 'main.filter', 'main.dataMode',
+        'main.activeSlot', 'main.filterWidth', 'main.pbtInner', 'main.pbtOuter',
+        ...Object.keys(selectedVfo).map(leaf => `main.vfoA.${leaf}`)];
+      for (const path of paths) {
+        state.fieldStatus![path] = { storePath: path, observed: true, freshness: 'fresh',
+          availability: 'available', lastObservedMonotonic: 10 };
+      }
+      runtimeHarness.state.currentState = state;
+      runtimeHarness.state.currentCaps = caps;
+      authorityHarness.state.useProductionSelector = true;
+
+      const { props } = managed(null, { mode: fixedScopeMode, startFreq: startHz, endFreq: endHz });
+      const stream = scopeControllerHarness.stream('hardware');
+      const { display } = projectScopePassbandDisplay(EMPTY_SCOPE_PASSBAND_DISPLAY, {
+        state, caps, selection: { receiver: 'MAIN', slot: 'A' }, session: runtimeHarness.state.currentSession,
+        frame: { source: 'radio', receiver: 0, providerGeneration: state.providerGeneration!,
+          transportEpoch: stream.sessionEpoch, demanded: true, transport: 'connected',
+          geometry: get(stream.geometry), lastFrameHasPixels: stream.lastFrameHasPixels,
+          receipt: stream.geometryReceipt },
+      });
+      expect(display.state).toBe('current');
+      props.set('projection', display);
+
+      const lcdTarget = document.createElement('div');
+      document.body.append(lcdTarget);
+      components.push(mount(PanadapterDisplay, { target: lcdTarget, props: {
+        model: { ...projectPeerSplitDisplay(toRadioViewModel(state, caps)!), rfPassband: display },
+        scopeStream: stream,
+      } }));
+      flushSync();
+      await flushWaterfallPaint();
+
+      const panorama = spectrumRendererHarness.lastOptions?.passband;
+      if (!panorama) throw new Error('SpectrumPanel renderer did not receive a passband');
+      const panoramaEdges = [panorama.lowHz, panorama.highHz];
+
+      const plot = lcdTarget.querySelector('[data-testid="lcd-rf-panadapter"]');
+      const rectangle = plot?.querySelector('.rf-passband');
+      if (!plot || !rectangle) throw new Error('Segmentline did not draw a passband');
+      const [plotLeft, , plotWidth] = plot.getAttribute('viewBox')!.split(/\s+/).map(Number);
+      const left = Number.parseFloat(rectangle.getAttribute('x')!);
+      const right = left + Number.parseFloat(rectangle.getAttribute('width')!);
+      const dialOffsetHz = (x: number) => startHz - dialHz + (x - plotLeft) / plotWidth * (endHz - startHz);
+      expect(dialOffsetHz(left)).toBeCloseTo(panorama.lowHz, 6);
+      expect(dialOffsetHz(right)).toBeCloseTo(panorama.highHz, 6);
+
+      const audio = audioScopeWindow(state, caps);
+      if (!audio?.outline) throw new Error('Audio scope projection did not produce a passband');
+      // The outline is in audio Hz, so the lower-sideband axis reverses its RF edges.
+      const { lowHz, highHz } = audio.outline;
+      const audioEdges = audio.lower ? [-highHz, -lowHz] : [lowHz, highHz];
+      expect(audioEdges.map(hz => audio.carrierOffsetHz + hz)).toEqual(panoramaEdges);
+      expect(panoramaEdges).toEqual(expectedEdges);
+      expect(panorama.highHz - panorama.lowHz).toBeLessThan(filterWidth);
+    });
 
   it.each([
     { model: 'IC-9700', mode: 1, startHz: 145_000_000, endHz: 146_000_000, tuneHz: 145_230_500, pct: 23.05 },
