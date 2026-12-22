@@ -254,7 +254,8 @@ async def test_iq_full_capture_follow_rf_and_configured_inversion(invert):
         Subscription("iq_fft", None, FollowView("vfo", 20_000), 1024, 20)
     )
     try:
-        assert provider.center_freq_hz > 0
+        first_center = provider.center_freq_hz
+        assert first_center > 0
         assert (
             subscription.granted.view.start_hz + subscription.granted.view.end_hz
         ) / 2 == 14_101_000
@@ -264,7 +265,11 @@ async def test_iq_full_capture_follow_rf_and_configured_inversion(invert):
         assert frame.coverage.end_hz - frame.coverage.start_hz == 48_000
         peak = max(range(len(frame.pixels)), key=frame.pixels.__getitem__)
         peak_hz = frame.coverage.start_hz + (peak + 0.5) * 48_000 / len(frame.pixels)
-        expected = provider.center_freq_hz + (-6000 if invert else 6000)
+        # MOR-6038: the debounced retune for the follow view may land before this
+        # check, so the peak is judged against the centre the frame was captured at.
+        captured = (frame.coverage.start_hz + frame.coverage.end_hz) / 2
+        assert captured in (first_center, provider.center_freq_hz)
+        expected = captured + (-6000 if invert else 6000)
         assert abs(peak_hz - expected) < 300
     finally:
         detach()
