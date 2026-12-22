@@ -220,6 +220,11 @@ class TxLease:
             raise ValueError("TX lease push takes a guard or an admission, not both")
         if self._released:
             raise RuntimeError(f"TX lease {self.owner!r} already released")
+        # MOR-6056: the trace of a transmission while the sound is being
+        # restored — written before anything below can wait for the session
+        # lock (a repair round holds it through its device open). Transmit
+        # is never refused or delayed for it; the next episode logs again.
+        self._session._note_tx_audio_while_restoring(self.owner)
         # A held lease IS TX demand: converge the session to its armed state
         # before forwarding. Idempotent — a no-op when the TX leg is already
         # live. Converges, never rejects: the digital-TX (FT8/WSJT-X over the
@@ -294,6 +299,9 @@ class AudioSession:
         self._rx_silent_reported = False
         self._rx_restore_failed_at: float | None = None
         self._rx_resume_pending = False
+        # MOR-6056: the "transmit sound while the receive audio is being
+        # restored" warning of this RECOVERING episode is already in the log.
+        self._tx_audio_while_restoring_logged = False
         # The receive-audio silence repair loop (MOR-3401, MOR-6056): only a
         # radio implementing RxRepairRadio gets one; any other radio keeps
         # having no repair, exactly as before the loop moved here.
@@ -422,6 +430,11 @@ class AudioSession:
             timestamp=self._monotonic(),
         )
         self._last_event = event
+        # MOR-6056: the RECOVERING episode ended (this event no longer
+        # reports it) or a new one began — the transmit-while-restoring
+        # warning may be written once again.
+        if event.state is not AudioSessionState.RECOVERING or reason == "rx_silent":
+            self._tx_audio_while_restoring_logged = False
         for listener in list(self._listeners):
             try:
                 listener(event)
@@ -476,6 +489,28 @@ class AudioSession:
                 lease._released = True
                 raise
             return lease
+
+    def _note_tx_audio_while_restoring(self, owner: str) -> None:
+        """One warning per RECOVERING episode that transmit sound arrived
+        while the receive sound was still being restored (MOR-6056).
+
+        The press is never refused or delayed for it: this only leaves the
+        trace in the log. One line per episode — the flag is cleared in
+        :meth:`_emit` where an episode ends (an event that no longer
+        reports RECOVERING) or a new one begins (``rx_silent``).
+        """
+        if (
+            self.reported_state is AudioSessionState.RECOVERING
+            and not self._tx_audio_while_restoring_logged
+        ):
+            self._tx_audio_while_restoring_logged = True
+            logger.warning(
+                "event=tx_audio_while_restoring owner=%s transmit sound from this "
+                "source arrived while the receive audio is being restored: the "
+                "radio transmits without the sound from this source until the "
+                "audio is back",
+                owner,
+            )
 
     async def _converge_for_push(self) -> None:
         """Converge the TX leg for a held-lease :meth:`TxLease.push`.

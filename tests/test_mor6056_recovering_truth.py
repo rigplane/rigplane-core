@@ -21,7 +21,15 @@ itself. An owner ``disconnect()`` still ends everything.
 """
 
 import asyncio
+import logging
 
+from _order_sensitive_radios import LanLikeRadio
+from test_audio_session_health import (
+    _TIMEOUT,
+    _ManualClock,
+    _clocked_session,
+    _stamp_heartbeat,
+)
 from test_mor6056_real_power_cycle import (
     _expect_block,
     _inject,
@@ -38,8 +46,9 @@ from test_mor6056_real_power_cycle import (
 from test_serial_link_health import _patch_serial_monotonic
 from test_web_server import _ws_send_text
 
+from rigplane.audio import session as session_module
 from rigplane.audio.session import AudioSessionState
-from rigplane.testing.timing import virtual_clock
+from rigplane.testing.timing import await_until, virtual_clock
 from rigplane.web.server import WebConfig, WebServer
 
 
@@ -228,6 +237,81 @@ async def test_tx_lease_in_recovering_still_opens_tx_audio(clock, monkeypatch):
         assert not rig.driver.tx_running
     finally:
         await _teardown(rig, server, writers, stop, keepalive)
+
+
+class _WarningLines(logging.Handler):
+    """Every WARNING the given logger writes while attached."""
+
+    def __init__(self, logger: logging.Logger) -> None:
+        super().__init__(level=logging.WARNING)
+        self.lines: list[str] = []
+        logger.addHandler(self)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(record.getMessage())
+
+    def detach(self, logger: logging.Logger) -> None:
+        logger.removeHandler(self)
+
+
+_LINE = (
+    "event=tx_audio_while_restoring owner=wsjt-x transmit sound from this source "
+    "arrived while the receive audio is being restored: the radio transmits "
+    "without the sound from this source until the audio is back"
+)
+
+
+def _restoring(caught: _WarningLines) -> list[str]:
+    """Only the transmit-while-restoring lines (the watchdog warns too)."""
+    return [line for line in caught.lines if "event=tx_audio_while_restoring" in line]
+
+
+async def test_transmit_sound_while_restoring_is_logged_once_per_episode() -> None:
+    """The log trace of a transmission while the sound is being restored.
+
+    Transmit sound pushed while the session REPORTS RECOVERING is never
+    refused or delayed — it leaves ONE warning per episode in the log,
+    naming the lease owner; the next episode logs again. Sound pushed
+    outside an episode leaves nothing.
+    """
+    clock = _ManualClock()
+    radio = LanLikeRadio()
+    session = _clocked_session(radio, clock)
+    caught = _WarningLines(session_module.logger)
+    try:
+        sub = await session.subscribe_rx("listener")
+        lease = await session.acquire_tx("wsjt-x")
+        assert session.reported_state is AudioSessionState.RX_TX
+        await lease.push(b"\x01" * 8)
+        assert caught.lines == []
+
+        # First episode: two pushes, one line.
+        clock.advance(2 * _TIMEOUT)
+        assert await await_until(
+            lambda: session.reported_state is AudioSessionState.RECOVERING
+        )
+        await lease.push(b"\x02" * 8)
+        await lease.push(b"\x03" * 8)
+        assert _restoring(caught) == [_LINE], caught.lines
+
+        # The episode ends: a push leaves nothing; the next episode logs
+        # again.
+        _stamp_heartbeat(radio, session, clock)
+        assert await await_until(
+            lambda: session.reported_state is AudioSessionState.RX_TX
+        )
+        await lease.push(b"\x04" * 8)
+        assert _restoring(caught) == [_LINE], caught.lines
+        clock.advance(2 * _TIMEOUT)
+        assert await await_until(
+            lambda: session.reported_state is AudioSessionState.RECOVERING
+        )
+        await lease.push(b"\x05" * 8)
+        assert _restoring(caught) == [_LINE, _LINE], caught.lines
+        await lease.release()
+        await sub.release()
+    finally:
+        caught.detach(session_module.logger)
 
 
 @virtual_clock(real_timeout_s=300)
