@@ -11,6 +11,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.8rc1] - 2026-12-21
+
+### Added
+
+- Per-listener noise reduction switch: each listener can turn noise reduction on or off for their own audio, and a refused switch now says why. (MOR-5917)
+- The band selector has a **Broadcast** tab; broadcast bands no longer sit in Settings. (MOR-5791)
+- Spectrum and 3D waterfall preferences moved into Settings under Appearance and tuning. (MOR-5791)
+- The panorama MORE menu is grouped into labelled sections. (MOR-5869)
+- A bounded heartbeat trace (handled-beat gaps, lease lapses) on the controller status, for support reports. (MOR-5946)
+
+### Changed
+
+- The web Settings dialog is regrouped (Appearance, Transmit audio, and others), titles are localized and duplicate TX controls are removed. (MOR-5791)
+- The audio panorama (follow-VFO view) is drawn inside the filter trapezoid, and its zoom FFT is computed over the audio passband for finer detail. (MOR-5985)
+
+### Fixed
+
+- Settings dialog panels no longer shrink and clip; the body scrolls. (MOR-5908)
+- The audio scope's level mapper estimates its floor over the displayed passband. (MOR-5910)
+- The scope MORE panel stays open when its own content scrolls. (MOR-5920)
+- A radio that stops answering is shown as not verified, by one shared rule for all radios, instead of staying connected. (MOR-5916)
+- Remote sessions re-allocate TURN when ChannelBind or Refresh keeps failing after a network change. (MOR-5912)
+- The Icom scope shows "paused on the radio" with live flags after the radio's own menu is used. (MOR-5888)
+- The tuned carrier is drawn in FIX and SCROLL-F windows. (MOR-6004)
+- The scope keeps its view state across a silent controller recovery. (MOR-5983)
+
 ## [3.6.7] - 2026-12-18
 
 Final release. Version-only change on top of 3.6.7rc2 (576fbdec); the code is identical to the candidate.
