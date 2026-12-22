@@ -1,12 +1,13 @@
 """MOR-6056: YaesuCatRadio's RxRepairRadio facts and actions.
 
 Pins the choices the session-owned repair loop relies on for the FTX-1:
-the transmitting fact reads the reported PTT, the managed transmit
-intent, and the USB audio driver's TX leg (never a frame counter the
-repair could delay); the generation fact is ``_identity_generation``
-twice because every connect and every disconnect advances it; the TX
-admission is a no-wait context because no second taker exists on this
-backend — a TX push never queues behind a repair round.
+the transmitting fact reads the reported PTT and the managed transmit
+intent — never the USB audio driver's TX leg (the WSJT-X bridge holds
+its lease while the radio receives) and never a frame counter the repair
+could delay; the generation fact is ``_identity_generation`` twice
+because every connect and every disconnect advances it; the TX admission
+is a no-wait context because no second taker exists on this backend — a
+TX push never queues behind a repair round.
 """
 
 import asyncio
@@ -126,7 +127,17 @@ def test_not_transmitting_when_managed_tx_intent_is_rx(
     assert radio.rx_repair_transmitting() is False
 
 
-async def test_transmitting_when_driver_tx_leg_live(radio: YaesuCatRadio) -> None:
+async def test_not_transmitting_when_only_the_tx_leg_is_live(
+    radio: YaesuCatRadio,
+) -> None:
+    """An open transmit audio leg is NOT a transmission (MOR-6056).
+
+    On macOS receive and transmit share one duplex stream, and the WSJT-X
+    bridge holds its transmit lease the whole time it runs. Read as
+    "transmitting", that leg parked the silence repair for ever after a
+    power cycle and Retry refused with it. Reported PTT and the managed
+    intent say when the radio transmits — nothing else.
+    """
     driver = radio._audio_driver
     # A TX leg that never ends on its own: an event that is never set, not a
     # long sleep — the realtime guard would stop the session over a 3600 s
@@ -134,6 +145,14 @@ async def test_transmitting_when_driver_tx_leg_live(radio: YaesuCatRadio) -> Non
     never = asyncio.Event()
     driver._tx_task = asyncio.ensure_future(never.wait())
     try:
+        assert driver.tx_running
+        assert radio.rx_repair_transmitting() is False
+        # The transmission is what the driver cannot see: reported PTT and
+        # the managed intent still count, leg or no leg.
+        radio._state.ptt = True
+        assert radio.rx_repair_transmitting() is True
+        radio._state.ptt = False
+        radio._managed_tx_composition = _composition(ManagedTxIntentKind.PTT)  # type: ignore[assignment]
         assert radio.rx_repair_transmitting() is True
     finally:
         driver._tx_task.cancel()

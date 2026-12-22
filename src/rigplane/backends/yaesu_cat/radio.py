@@ -1010,16 +1010,16 @@ class YaesuCatRadio:
     async def close_dead_audio_capture(self) -> None:
         """Close the audio capture the frames proved dead (MOR-6056).
 
-        Called at the link RETURN, once no new RX frame arrived after the
-        link came back — never at the loss, where a silent CAT says
-        nothing about a healthy capture; also by the bus's frame-verdict
-        re-arm (``AudioBus.restart_rx(frames_decide=True)``) when an
-        "already started" answer meets no fresh frames. A powered-off
-        radio takes its USB audio codec with it; the driver still believes
-        the stream runs, so the restart would meet
-        ``AudioAlreadyStartedError`` on a dead stream and the PortAudio
-        device re-scan would decline while that stream stays open.
-        Mirrors the Icom USB teardown
+        Called by the bus's frame-verdict re-arm
+        (``AudioBus.restart_rx(frames_decide=True)``) when an "already
+        started" answer meets no fresh frames — the repair round the
+        session's silence watchdog offers while RECOVERING, under the
+        session lock, never at a link edge by itself: a silent CAT says
+        nothing about a healthy capture. A powered-off radio takes its
+        USB audio codec with it; the driver still believes the stream
+        runs, so the restart would meet ``AudioAlreadyStartedError`` on
+        a dead stream and the PortAudio device re-scan would decline
+        while that stream stays open. Mirrors the Icom USB teardown
         (``_IcomSerialRadioBase._stop_serial_audio_driver``), TX before
         RX: with the device dead there is no live TX leg to keep. The
         identity generation deliberately does NOT move: this is not a new
@@ -1063,8 +1063,12 @@ class YaesuCatRadio:
         return (self._identity_generation, self._identity_generation)
 
     def rx_repair_transmitting(self) -> bool:
-        """RxRepairRadio: reported PTT, managed transmit intent, or the USB
-        audio driver's TX leg live. Pinned by
+        """RxRepairRadio: reported PTT or managed transmit intent — the
+        radio TRANSMITS. The USB audio driver's TX leg alone does not
+        count: on macOS receive and transmit share one duplex stream, and
+        the WSJT-X bridge holds its transmit lease the whole time it runs,
+        so a leg that is merely open says nothing about a transmission —
+        read as "transmitting" it parked the repair for ever. Pinned by
         ``tests/test_yaesu_rx_repair.py``."""
         if self._state.ptt:
             return True
@@ -1073,7 +1077,7 @@ class YaesuCatRadio:
             projection = composition.authority.snapshot_nowait()
             if projection.state.intent.kind is not ManagedTxIntentKind.RX:
                 return True
-        return bool(getattr(self._audio_driver, "tx_running", False))
+        return False
 
     async def rx_repair_teardown_transport(self) -> None:
         """RxRepairRadio: no network audio transport exists on this backend
