@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A per-listener noise reduction switch for setups that have a noise reduction provider installed and use 48 kHz audio; without one the switch is shown disabled. A refused switch says why. (MOR-5917)
+- A per-listener noise reduction switch. It takes effect only with a noise reduction provider installed and 48 kHz audio; whether it is available shows once live audio starts, and a refused switch says why. (MOR-5917)
 - The band selector has a **Broadcast** tab; broadcast bands no longer sit in Settings. (MOR-5791)
 - Some spectrum and 3D waterfall preferences are also available in Settings under **Appearance and tuning**; they stay in **More** too. (MOR-5791)
 - The panorama MORE menu is grouped into labelled sections. (MOR-5869)
@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The audio scope's level mapper estimates its floor over the displayed passband. (MOR-5910)
 - The scope MORE panel stays open when its own content scrolls. (MOR-5920)
 - When a verified radio on a serial connection stops answering, Core reports its identity as not responding (in the server info and on the control channel) instead of leaving it verified. (MOR-5916)
-- When TURN keeps failing after a network change, the remote session ends, and a client that subscribed to session events is told that TURN was the reason, so a new connection can be made with fresh TURN credentials. (MOR-5912)
+- When TURN keeps failing after a network change, the remote session ends so a new connection can be made with fresh TURN credentials; a client that sent a correlation id in its offer and subscribed to session events is also told that TURN was the reason. (MOR-5912)
 - When an Icom panorama that was running stops because the scope was switched off on the radio, it says "Scope paused on the radio" instead of looking frozen. (MOR-5888)
 - The tuned-carrier marker is no longer missing in the FIX and SCROLL-F windows when the radio does not report its filter settings. (MOR-6004)
 - The scope keeps its view across a silent controller recovery, and while the controller reconnects, most commands that cannot be sent show "Command not sent — reconnecting". (MOR-5983)
