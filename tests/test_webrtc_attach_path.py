@@ -499,7 +499,9 @@ class _DcAvPeer:
     channel, text frames (attach, ``audio_start``) on the reliable
     ordered ``audio-text`` companion. Each kind carries its session's
     attach frame; control attaches first because the audio attach is an
-    auxiliary one and needs the primary in place.
+    auxiliary one and needs the primary in place. Like the web client, it
+    beats its session every HEARTBEAT_MS from the control attach to close,
+    so a slow host cannot let the 6 s lease lapse under a test (MOR-6058).
     """
 
     def __init__(self) -> None:
@@ -509,6 +511,7 @@ class _DcAvPeer:
         self._audio_text: Any = None
         self._received: list[Any] = []
         self._audio_received: list[Any] = []
+        self._beat: asyncio.Task[None] | None = None
 
     async def connect(self, web: WebServer, *, via_http: bool = False) -> None:
         from aiortc import RTCPeerConnection, RTCSessionDescription
@@ -607,12 +610,21 @@ class _DcAvPeer:
                 }
             )
         )
-        return await self._until(
+        hello = await self._until(
             self._received,
             lambda m: m.get("type") == "hello",
             timeout=10.0,
             description="hello",
         )
+        self._beat = asyncio.create_task(self._keep_alive())
+        return hello
+
+    async def _keep_alive(self) -> None:
+        while True:
+            with contextlib.suppress(Exception):
+                assert self._control is not None
+                self._control.send(json.dumps({"type": "controller_heartbeat"}))
+            await asyncio.sleep(ControllerAuthority.HEARTBEAT_MS / 1000)
 
     async def attach_audio(self, key: str) -> dict[str, Any]:
         """Attach the audio channel, arm TX, return the audio_tx_format."""
@@ -652,8 +664,14 @@ class _DcAvPeer:
         )
 
     async def heartbeat(self) -> None:
-        """Refresh the session deadline (the TTL would otherwise expire)."""
+        """Prove the control channel still answers a heartbeat."""
         assert self._control is not None
+        # Replies to earlier beats must not stand in for this one.
+        self._received[:] = [
+            m
+            for m in self._received
+            if not (isinstance(m, str) and '"controller_heartbeat"' in m)
+        ]
         self._control.send(json.dumps({"type": "controller_heartbeat"}))
         await self._until(
             self._received,
@@ -667,6 +685,11 @@ class _DcAvPeer:
         self._audio.send(frame)
 
     async def close(self) -> None:
+        # A closed peer is silent: nothing beats for it any more.
+        if self._beat is not None:
+            self._beat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._beat
         if self._pc is not None:
             with contextlib.suppress(Exception):
                 await self._pc.close()
@@ -679,21 +702,6 @@ def _pcm_tx_frame(samples: int) -> bytes:
         + b"\x00" * (AUDIO_HEADER_SIZE - 2)
         + b"\x10\x00" * samples
     )
-
-
-async def _keepalive_while(peer: _DcAvPeer, done: asyncio.Event) -> None:
-    """Beat a peer every 2 s until ``done`` (real-time pacing).
-
-    Only for bridging a multi-second gap (a second peer's ICE negotiate)
-    that would otherwise outlast the 6 s controller session TTL. Fire and
-    forget: the server refreshes the deadline on receipt; replies just
-    accumulate for the matchers to skip.
-    """
-    while not done.is_set():
-        with contextlib.suppress(Exception):
-            assert peer._control is not None
-            peer._control.send(json.dumps({"type": "controller_heartbeat"}))
-        await asyncio.sleep(2.0)
 
 
 async def _stream_audio(peer: _DcAvPeer, samples: int, frames: int = 10) -> None:
@@ -1147,18 +1155,10 @@ async def test_only_holders_audio_reaches_radio_over_data_channels(
         holder_key = await _acquire_session(stack.web.port)
         await holder.attach_control(holder_key)
         await holder.attach_audio(holder_key)
-        # The second negotiate takes seconds; keep the holder's session
-        # alive across it or the supervisor aborts its channels on expiry.
-        connected = asyncio.Event()
-        keepalive = asyncio.create_task(_keepalive_while(holder, connected))
-        try:
-            await other.connect(stack.web)
-            other_key = await _acquire_session(stack.web.port)
-            await other.attach_control(other_key)
-            await other.attach_audio(other_key)
-        finally:
-            connected.set()
-            await keepalive
+        await other.connect(stack.web)
+        other_key = await _acquire_session(stack.web.port)
+        await other.attach_control(other_key)
+        await other.attach_audio(other_key)
         # Refresh both deadlines: the keying below must meet live sessions,
         # and the other's frames must reach the pin (not die on expiry).
         await holder.heartbeat()
