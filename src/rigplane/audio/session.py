@@ -294,6 +294,12 @@ class AudioSession:
         self._rx_silent_reported = False
         self._rx_restore_failed_at: float | None = None
         self._rx_resume_pending = False
+        # Restart overlay bookkeeping (MOR-6056): while a restart keeps the
+        # session REPORTED as RECOVERING, the watchdog re-publishes the
+        # silence once per re-arm so the repair loop funds its next round —
+        # the pre-overlay RECOVERING → RX_ONLY → RECOVERING oscillation did
+        # the same by re-entering the state.
+        self._overlay_silence_reported_at: float | None = None
         # The receive-audio silence repair loop (MOR-3401, MOR-6056): only a
         # radio implementing RxRepairRadio gets one; any other radio keeps
         # having no repair, exactly as before the loop moved here.
@@ -687,6 +693,7 @@ class AudioSession:
             await self._drop_rx(closing_rx)
             self._state = AudioSessionState.IDLE
             self._rx_resume_pending = False
+            self._overlay_silence_reported_at = None
             if was_recovering:
                 # MOR-6056: the last listener left while RECOVERING — one
                 # event with state idle, once, so no later snapshot replays
@@ -950,6 +957,7 @@ class AudioSession:
             self._rx_restore_failed_at = None
             self._rx_resume_pending = False
             self._recovering_from = None
+            self._overlay_silence_reported_at = None
             self._state = self._desired()
             logger.info("audio-session: RX frames resumed — %s", self._state.value)
             self._emit("rx_resumed")
@@ -971,6 +979,26 @@ class AudioSession:
             ):
                 self._rx_resume_pending = False
                 self._emit("rx_resumed")
+        elif (
+            self._state is AudioSessionState.RECOVERING
+            and self._recovering_from is not None
+            and now - self._rx_armed_at >= self._rx_liveness_timeout
+            and (
+                self._overlay_silence_reported_at is None
+                or self._overlay_silence_reported_at < self._rx_armed_at
+            )
+        ):
+            # The restart overlay: the re-arm settled, but one liveness
+            # window later still no NEW frame arrived — the round changed
+            # nothing. Re-publish the silence once per re-arm so the repair
+            # loop funds its next round, exactly what the pre-overlay
+            # RECOVERING → RX_ONLY → RECOVERING oscillation did.
+            self._overlay_silence_reported_at = now
+            logger.warning(
+                "audio-session: RX still silent %.1fs after the re-arm — RECOVERING",
+                now - self._rx_armed_at,
+            )
+            self._emit("rx_silent")
         # MOR-2792: surface digital-silence edges on the same loop (the USB
         # driver's frame watchdog owns detection; this only publishes edges).
         silent = self.rx_silent
