@@ -17,26 +17,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Per-listener noise reduction switch: each listener can turn noise reduction on or off for their own audio, and a refused switch now says why. (MOR-5917)
 - The band selector has a **Broadcast** tab; broadcast bands no longer sit in Settings. (MOR-5791)
-- Spectrum and 3D waterfall preferences moved into Settings under Appearance and tuning. (MOR-5791)
+- Some spectrum and 3D waterfall preferences are also available in Settings under **Appearance and tuning**; they stay in **More** too. (MOR-5791)
 - The panorama MORE menu is grouped into labelled sections. (MOR-5869)
-- Support reports now include a short record of missed controller heartbeats. (MOR-5946)
+- The controller status keeps a short history of the gaps between handled heartbeats and of why sessions ended, to help diagnose dropped remote sessions. (MOR-5946)
 
 ### Changed
 
-- The web Settings dialog is regrouped (Appearance, Transmit audio, and others), titles are localized and duplicate TX controls are removed. (MOR-5791)
-- The audio scope and audio panorama update up to 30 times a second (were limited to about 10). (MOR-5985)
-- In CW, the audio panorama zooms into the filter passband, so a narrow tone shows real detail, and it draws the filter outline (both outlines when the passband is shifted). In other modes (SSB, data, AM, FM) the audio view keeps its usual range, drawn without a filter outline, with a note that the radio does not report filter edges. (MOR-5985)
+- The web Settings dialog is regrouped into sections such as **Appearance and tuning** and **Transmit**, titles are localized and duplicate TX controls are removed. (MOR-5791)
+- The audio scope and audio panorama update up to 30 times a second. (MOR-5985)
+- In CW, when the pitch and filter width are known, the audio panorama zooms into the filter passband so a narrow tone shows real detail, and it draws the filter outline (two outlines when both passband controls are shifted). In other modes (SSB, data, AM, FM) the audio view keeps its usual range, drawn without a filter outline, with a note that the radio does not report filter edges. (MOR-5985)
 
 ### Fixed
 
 - Settings dialog panels no longer shrink and clip; the body scrolls. (MOR-5908)
 - The audio scope's level mapper estimates its floor over the displayed passband. (MOR-5910)
 - The scope MORE panel stays open when its own content scrolls. (MOR-5920)
-- A radio that stops answering is shown as not verified, by one shared rule for all radios, instead of staying connected. (MOR-5916)
-- Remote sessions re-allocate TURN when ChannelBind or Refresh keeps failing after a network change. (MOR-5912)
-- The Icom scope shows "paused on the radio" with live flags after the radio's own menu is used. (MOR-5888)
-- The tuned carrier is drawn in FIX and SCROLL-F windows. (MOR-6004)
-- The scope keeps its view state across a silent controller recovery. (MOR-5983)
+- When a verified radio on a serial connection stops answering, its identity is no longer shown as verified and the status says the radio is not responding. (MOR-5916)
+- When TURN keeps failing after a network change, the remote session ends with a stated reason so a new connection can be made with fresh TURN credentials. (MOR-5912)
+- When an Icom radio's scope is switched off on the radio, the panorama says "Scope paused on the radio" instead of looking frozen. (MOR-5888)
+- The tuned-carrier marker is no longer missing in the FIX and SCROLL-F windows when the radio does not report its filter settings. (MOR-6004)
+- While the controller reconnects, commands that cannot be sent show "Command not sent - reconnecting", and the scope keeps its view across a silent recovery. (MOR-5983)
 
 ## [3.6.7] - 2026-12-18
 
