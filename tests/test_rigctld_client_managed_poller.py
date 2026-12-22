@@ -13,6 +13,7 @@ from rigplane.web.web_startup import (
     attach_managed_tx_composition,
     prepare_managed_tx_observation_generation,
 )
+from rigplane.testing.timing import await_until
 
 
 import time
@@ -248,15 +249,6 @@ async def test_transmit_recovers_after_rigctld_restart(tmp_path):
         RigctldClientObservationPoller,
     )
 
-    async def wait_for(description, predicate, timeout=10.0):
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while loop.time() < deadline:
-            if predicate():
-                return
-            await asyncio.sleep(0.05)
-        raise AssertionError(f"timed out waiting for {description}")
-
     async with FakeRigctldServer() as fake:
         host, port = fake.host, fake.port
         radio = RigctldClientRadio(host=host, port=port, timeout=2.0)
@@ -281,10 +273,11 @@ async def test_transmit_recovers_after_rigctld_restart(tmp_path):
         )
         await poller.start()
         try:
-            await wait_for(
-                "the initial managed-TX provider",
+            await await_until(
                 lambda: composition.authority.snapshot_nowait().provider_generation
                 is not None,
+                timeout=10.0,
+                description="the initial managed-TX provider",
             )
             # Restart the daemon on the same port: the drop retires the
             # provider, the poller reopens the socket by itself.
@@ -292,15 +285,17 @@ async def test_transmit_recovers_after_rigctld_restart(tmp_path):
             replacement = FakeRigctldServer(host=host, port=port)
             await replacement.start()
             try:
-                await wait_for(
-                    "the poller to reconnect",
+                await await_until(
                     lambda: radio.connected,
+                    timeout=10.0,
+                    description="the poller to reconnect",
                 )
-                await wait_for(
-                    "the managed-TX provider to return",
+                await await_until(
                     lambda: composition.authority.snapshot_nowait()
                     .provider_generation
                     is not None,
+                    timeout=10.0,
+                    description="the managed-TX provider to return",
                 )
                 submission = await composition.authority.submit_transmit_on()
                 await submission.wait_settlement()
