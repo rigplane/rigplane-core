@@ -45,8 +45,14 @@
  * The refusal sweep at the end takes the failure line after a refused
  * Retry — its tallest state — through every refusal text in en-US,
  * ru-RU and ja-JP, portrait 390x844 and 360x740, landscape 844x390 and
- * 667x375: no control covered, Retry reachable. One real Retry per
- * case; the other texts are measured in place on the refusal span.
+ * 667x375: no control covered, Retry reachable, and in portrait every
+ * line (restoring, failure, link-loss) capped at 80 px of real content.
+ * One real Retry per case; the other texts are measured in place on the
+ * refusal span. The last two tests pin Retry's place: in portrait its
+ * right edge never moves between the message, the pending wait, the
+ * refusal and the return after the refusal's 5 s self-dismiss, with the
+ * focus held on the button throughout; in landscape Retry stands right
+ * of the text in the message and the refusal state alike.
  */
 
 import { expect, test, type Locator, type Page } from '@playwright/test';
@@ -163,15 +169,21 @@ interface Prepared {
   setManaged: (next: unknown) => void;
   sendControl: (frame: unknown) => void;
   commands: string[];
+  /** Sends the audio_retry responses held back by { holdRetry: true }. */
+  releaseRetries: () => void;
 }
 
 test.use({ hasTouch: true, isMobile: true });
 
-async function prepare(page: Page, options: { locale?: string } = {}): Promise<Prepared> {
+async function prepare(page: Page, options: { locale?: string; holdRetry?: boolean } = {}): Promise<Prepared> {
   let servedState: ServerState = mockState;
   let managedDoc: unknown = managedRx;
   const commands: string[] = [];
   let control: { send: (msg: string) => void } | null = null;
+  // With holdRetry the mock acks an audio_retry only when the test calls
+  // releaseRetries() — the pending state (Retry disabled, response still
+  // out) becomes a certain state instead of a clock race.
+  const heldResponses: (() => void)[] = [];
 
   await page.addInitScript((value) => {
     localStorage.setItem('rigplane:workspace', JSON.stringify(value.workspace));
@@ -215,9 +227,14 @@ async function prepare(page: Page, options: { locale?: string } = {}): Promise<P
       if ((frame.type !== 'cmd' && frame.type !== 'command') || !frame.id || !frame.name) return;
       commands.push(frame.name);
       const result = frame.name === 'audio_retry' ? { accepted: false, reason: 'not_applicable' } : undefined;
-      setTimeout(() => socket.send(JSON.stringify({
+      const respond = () => socket.send(JSON.stringify({
         type: 'response', id: frame.id, ok: true, ...(result ? { result } : {}),
-      })), 0);
+      }));
+      if (frame.name === 'audio_retry' && options.holdRetry) {
+        heldResponses.push(respond);
+        return;
+      }
+      setTimeout(respond, 0);
     });
     if (pathname === '/api/v1/ws') {
       control = socket;
@@ -233,6 +250,9 @@ async function prepare(page: Page, options: { locale?: string } = {}): Promise<P
     setManaged: (next) => { managedDoc = next; },
     sendControl: (frame) => control?.send(JSON.stringify(frame)),
     commands,
+    releaseRetries: () => {
+      for (const respond of heldResponses.splice(0)) respond();
+    },
   };
 }
 
@@ -1289,7 +1309,141 @@ for (const [locale, catalog] of REFUSAL_LOCALES) {
           return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el;
         });
         expect(retryHittable, `${label}: Retry is not reachable at its centre`).toBe(true);
+        // MOR-6056 web part: the height cap reads the REAL content (the
+        // box above, scrollHeight here) — a fixed max-height on the host
+        // would hide an overflow instead of failing this.
+        if (!viewport.landscape) {
+          const contentHeight = await failure.evaluate((el) => el.scrollHeight);
+          expect(contentHeight, `${label}: the line's content is taller than 80 px`)
+            .toBeLessThanOrEqual(80 + 0.5);
+        }
+      }
+
+      // MOR-6056 web part: EVERY line's height, not only the failure
+      // line's — the restoring line and the link-loss line in this
+      // language and geometry, capped at 80 px like the failure line.
+      if (!viewport.landscape) {
+        const measureLine = async (testId: string, label: string): Promise<void> => {
+          const line = page.getByTestId(testId);
+          await expect(line, `${label}: the line is not showing`).toBeVisible({ timeout: 5_000 });
+          const box = (await line.boundingBox())!;
+          const contentHeight = await line.evaluate((el) => el.scrollHeight);
+          expect(box.height, `${label}: the line is taller than 80 px`)
+            .toBeLessThanOrEqual(80 + 0.5);
+          expect(contentHeight, `${label}: the line's content is taller than 80 px`)
+            .toBeLessThanOrEqual(80 + 0.5);
+        };
+        prepared.setState(mockState);
+        await page.goto('/');
+        await settled(page);
+        prepared.sendControl(RECOVERING_EVENT);
+        await measureLine('rx-audio-restoring', `${locale} ${viewport.label}/restoring`);
+        prepared.setState(disconnectedWithFailureState);
+        await page.goto('/');
+        await settled(page);
+        await measureLine('radio-link-line', `${locale} ${viewport.label}/link-loss`);
       }
     });
   }
 }
+
+/* ── MOR-6056 web part, Retry's place ─────────────────────────────────
+   Portrait: Retry is pinned to the line's right edge and its right edge
+   does not move between the message, the pending wait, the refusal and
+   the return to the message after the refusal's 5 s self-dismiss; a focus
+   held on the button survives the refusal→message swap — the button
+   element is never re-created (the message↔refusal swap re-orders by CSS
+   `order`, not a DOM move). The pending wait is a certain state, not a
+   clock race: the mock holds the audio_retry response until the test
+   releases it. (Chromium blurs a button the moment it becomes disabled,
+   so the focus proof runs over the states where the button is enabled —
+   the refusal and the restored message — never the pending wait.)
+   Landscape: text and Retry stand together, Retry right of the text in
+   the message state and the refusal state alike. */
+
+test("portrait: Retry's right edge and focus never move between the states", async ({ page }) => {
+  const prepared = await prepare(page, { holdRetry: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  prepared.setState(failureState);
+  await page.goto('/');
+  await settled(page);
+  const failure = page.getByTestId('rx-audio-restore-failed');
+  await expect(failure).toBeVisible();
+  const retry = failure.getByRole('button');
+  const rightEdge = async (): Promise<number> => {
+    const box = (await retry.boundingBox())!;
+    return box.x + box.width;
+  };
+
+  // The message state.
+  await expect(page.getByTestId('rx-audio-restore-message')).toBeVisible();
+  const messageEdge = await rightEdge();
+
+  // The pending wait: the mock holds the response, so the button stays
+  // disabled until releaseRetries() — same right edge. (A disabled button
+  // cannot hold focus in Chromium; the focus proof comes below.)
+  await retry.click();
+  await expect(retry, 'portrait: Retry is not disabled while its answer is out').toBeDisabled();
+  const pendingEdge = await rightEdge();
+
+  // The refusal: the response arrives, the refusal text replaces the
+  // message — Retry's right edge does not move, and a focus put on the
+  // button now is the focus the swap below must keep.
+  prepared.releaseRetries();
+  await expect(page.getByTestId('rx-audio-restore-refusal')).toBeVisible();
+  await expect(retry).toBeEnabled();
+  const refusalEdge = await rightEdge();
+  await retry.focus();
+  await expect(retry, 'portrait/refusal: Retry cannot take the focus').toBeFocused();
+
+  // After the refusal's 5 s self-dismiss the message with Retry comes
+  // back — same right edge, and the button kept its focus through the
+  // refusal→message swap (same element, never re-created).
+  await expect(page.getByTestId('rx-audio-restore-refusal'),
+    'portrait: the refusal did not dismiss itself').toHaveCount(0, { timeout: 8_000 });
+  await expect(page.getByTestId('rx-audio-restore-message')).toBeVisible();
+  const restoredEdge = await rightEdge();
+  await expect(retry, 'portrait/restored: the swap back to the message cost Retry its focus')
+    .toBeFocused();
+
+  for (const [state, edge] of [
+    ['pending', pendingEdge],
+    ['refusal', refusalEdge],
+    ['restored', restoredEdge],
+  ] as const) {
+    expect(Math.abs(edge - messageEdge),
+      `portrait: Retry's right edge moved between the message and the ${state} state`
+        + ` (${edge.toFixed(2)} vs ${messageEdge.toFixed(2)})`)
+      .toBeLessThanOrEqual(0.5);
+  }
+});
+
+test('landscape: Retry stands right of the text in the message and the refusal state', async ({ page }) => {
+  const prepared = await prepare(page);
+  await page.setViewportSize({ width: 844, height: 390 });
+  prepared.setState(failureState);
+  await page.goto('/');
+  await settled(page);
+  await expect(page.locator('.m-landscape')).toBeVisible();
+  const failure = page.getByTestId('rx-audio-restore-failed');
+  await expect(failure).toBeVisible();
+  const retry = failure.getByRole('button');
+
+  // The message state: text left of Retry.
+  const message = page.getByTestId('rx-audio-restore-message');
+  await expect(message).toBeVisible();
+  const messageBox = (await message.boundingBox())!;
+  let retryBox = (await retry.boundingBox())!;
+  expect(retryBox.x, 'landscape: Retry is not right of the message text')
+    .toBeGreaterThanOrEqual(messageBox.x + messageBox.width - 0.5);
+
+  // The refusal state: the refusal text replaces the message, Retry still
+  // stands right of the text (CSS `order`, the button never moved).
+  await retry.click();
+  const refusal = page.getByTestId('rx-audio-restore-refusal');
+  await expect(refusal).toBeVisible();
+  const refusalBox = (await refusal.boundingBox())!;
+  retryBox = (await retry.boundingBox())!;
+  expect(retryBox.x, 'landscape: Retry is not right of the refusal text')
+    .toBeGreaterThanOrEqual(refusalBox.x + refusalBox.width - 0.5);
+});
