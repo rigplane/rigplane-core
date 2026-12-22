@@ -2416,6 +2416,45 @@ class _IcomSerialRadioBase(CoreRadio):
         await self._stop_serial_audio_driver()
         await self._serial_session.disconnect()
 
+    async def close_dead_audio_capture(self) -> None:
+        """Close the audio capture the frames proved dead (MOR-6056).
+
+        Called by the bus's frame-verdict re-arm
+        (``AudioBus.restart_rx(frames_decide=True)``) when an "already
+        started" answer meets no fresh frames — the repair round the
+        session's silence watchdog offers while RECOVERING, under the
+        session lock, never at a link edge by itself: a silent CI-V says
+        nothing about a healthy capture. A powered-off radio takes its USB
+        audio codec with it; the driver still believes the stream runs, so
+        the restart would meet ``AudioAlreadyStartedError`` on a dead
+        stream and the PortAudio device re-scan would decline while that
+        stream stays open. The close is the same teardown
+        ``_declare_serial_link_down`` runs at the loss
+        (``_stop_serial_audio_driver``, TX before RX: with the device dead
+        there is no live TX leg to keep) plus the cached USB-tree drop a
+        PortAudio re-scan needs before the returned device becomes visible
+        to the reopen.
+        """
+        driver = self._serial_audio_driver
+        had_rx = bool(getattr(driver, "rx_running", False))
+        self._invalidate_serial_audio_tree()
+        await self._stop_serial_audio_driver()
+        if had_rx:
+            logger.info(
+                "rigplane (%s): no new RX frame after the link return — "
+                "receive-audio capture closed",
+                self.model,
+            )
+
+    async def rx_repair_teardown_transport(self) -> None:
+        """RxRepairRadio: a serial radio has no LAN audio transport —
+        nothing to tear down. The dead USB capture is the re-arm's to
+        close (``close_dead_audio_capture``, MOR-6056)."""
+
+    async def rx_repair_rebuild_transport(self) -> None:
+        """RxRepairRadio: nothing to rebuild; the re-arm goes through
+        ``bus.restart_rx`` in ``AudioSession._reestablish_locked``."""
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------

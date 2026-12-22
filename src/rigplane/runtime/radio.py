@@ -1444,29 +1444,18 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         session-owned repair loop
         (``audio/rx_repair.py: RxSilenceRepair.handle_session_event``).
 
-        ``rx_silent`` reaches the loop only through
-        :meth:`_schedule_audio_silence_repair`, whose ``backend_id``
-        check keeps the automatic LAN repair off USB-audio radios
-        (serial Icom inherits this listener); ``rx_resumed`` and
-        ``rx_reopened`` go to the loop unchecked, as before MOR-6056.
+        One path for every backend (MOR-6056): the loop's own refusals —
+        a spent budget, a dead link, a running task — decide, and only a
+        radio offering the typed USB-capture surface gets the per-tick
+        offer (``AudioSession._check_liveness_locked``), so a LAN radio
+        keeps its edge-triggered path without a ``backend_id`` check here.
         """
-        if event.reason == "rx_silent":
-            self._schedule_audio_silence_repair()
-            return
         session = self._audio_session
         if session is not None and session._rx_repair is not None:
             session._rx_repair.handle_session_event(event.reason)
 
-    def _schedule_audio_silence_repair(self) -> None:
-        """Admit automatic repair against the existing episode and demand."""
-        if self.backend_id != "rigplane":
-            return
-        session = self._audio_session
-        if session is not None and session._rx_repair is not None:
-            session._rx_repair.offer_repair()
-
     async def retry_audio(self, *, wait: bool = True) -> bool:
-        """Start or join the bounded LAN audio repair with live RX demand.
+        """Start or join the bounded audio repair with live RX demand.
 
         An explicit retry renews a spent episode; automatic repair rounds
         retain their existing cap. Concurrent calls join the same task.
@@ -1475,11 +1464,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         With ``wait=False``, return as soon as the task is accepted/joined.
 
         Returns True for an accepted/joined task, not proof of fresh audio.
-        Returns False without LAN RX demand on a connected control session,
+        Returns False without RX demand on a connected control session,
         or while PTT, managed transmit intent or recent TX frames are active.
         """
-        if self.backend_id != "rigplane":
-            return False
         session = self._audio_session
         if session is None or session._rx_repair is None:
             return False

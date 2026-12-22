@@ -13,8 +13,12 @@ the positive-control calls — ``_teardown_audio_transport`` →
 rounds (1 s then 2 s backoff); after the cap it reports FAILED once through
 the existing ``on_audio_recovery`` callback. (``AudioRecoveryRuntime.recover``
 is deliberately NOT called per round: it would report FAILED on every failed
-round instead of once at the cap.) Serial Icom and Yaesu backends are
-excluded (``backend_id`` is not ``"rigplane"``). The tests below use the same
+round instead of once at the cap.) USB-audio backends (serial Icom, Yaesu)
+run the SAME loop through their own surface since MOR-6056 A2: their
+transport teardown/rebuild are no-ops (a serial radio has no LAN audio
+transport) and the dead capture is closed through the typed
+``DeadAudioCaptureClosable`` surface — never through the LAN
+``_teardown_audio_transport``. The tests below use the same
 ``IcomRadio`` + ``MockIcomRadio`` stack as
 ``tests/test_web_owner_reconnect_audio.py``
 (``scripts/soak/soak_driver.py::_start_simulator_stack``).
@@ -1178,9 +1182,16 @@ async def test_two_rx_silent_start_one_repair_task(
         await stack.aclose()
 
 
-async def test_serial_backend_does_not_run_lan_repair(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """A serial Icom backend with RX demand and an rx_silent does not run the
-    LAN repair (``backend_id`` is ``"icom_serial"``, not ``"rigplane"``)."""
+async def test_serial_backend_runs_the_repair_without_the_lan_transport(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """A serial Icom backend runs the SAME session-owned repair, through its
+    own surface (MOR-6056 A2): an ``rx_silent`` starts the shared repair
+    loop, but the LAN ``_teardown_audio_transport`` is never touched — the
+    serial base's ``rx_repair_teardown_transport``/``rx_repair_rebuild_transport``
+    are no-ops, and a dead USB capture is closed through
+    ``close_dead_audio_capture`` (the typed ``DeadAudioCaptureClosable``
+    surface), never through the LAN transport. Here the fake USB driver's
+    re-arm refuses (its RX leg is already running), so the loop spends its
+    three attempts and reports ONE ``rx_restore_failed``."""
     from rigplane.backends._icom_serial_base import _IcomSerialRadioBase
     from rigplane.backends.icom7610 import Icom7610SerialRadio
     from test_icom7610_serial_radio import _FakeSerialCivLink, _FakeUsbAudioDriver
@@ -1214,8 +1225,16 @@ async def test_serial_backend_does_not_run_lan_repair(monkeypatch) -> None:  # t
             session._emit("rx_silent")  # noqa: SLF001
             async with VirtualClock.on_running_loop() as clock:
                 await clock.elapse(0.5)
-            assert calls == []
-            assert radio.audio_session._rx_repair._audio_silence_repair_task is None
+                # The repair started — through the serial surface.
+                repair = radio.audio_session._rx_repair
+                assert repair._audio_silence_repair_task is not None
+                # The budget spends out and reports ONE failure.
+                await clock.elapse(10.0)
+            assert calls == []  # the LAN transport was never torn down
+            assert repair._audio_silence_repair_attempts == 3
+            assert repair._audio_silence_repair_task is None
+            assert session.rx_restore_failed
+            assert radio._audio_transport is None  # never built: no LAN leg
         finally:
             restore()
         await sub.release()

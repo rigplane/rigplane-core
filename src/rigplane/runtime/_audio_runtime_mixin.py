@@ -166,7 +166,9 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
                 last is None
                 or session._monotonic() - last >= session._rx_liveness_timeout
             ):
-                self._schedule_audio_silence_repair()
+                repair = session._rx_repair
+                if repair is not None:
+                    repair.offer_repair()
 
     async def _start_tx_stream(self) -> None:
         """Raw TX stream start (the legacy ``start_audio_tx_opus`` body).

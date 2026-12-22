@@ -1,4 +1,4 @@
-"""MOR-6056, work A1 parts 3 and 4 (Yaesu only).
+"""MOR-6056, work A1 parts 3 and 4 (A2: both USB families).
 
 Part 3 — "Restoring" tells the truth:
 
@@ -22,9 +22,11 @@ itself. An owner ``disconnect()`` still ends everything.
 
 import asyncio
 
+import pytest
 from test_mor6056_real_power_cycle import (
     _expect_block,
     _inject,
+    _newest_tx_stream,
     _power_cycle_rig,
     _power_off,
     _power_on,
@@ -53,7 +55,8 @@ async def _wait_state(rig, state, description):
 
 
 @virtual_clock(real_timeout_s=300)
-async def test_recovering_reported_until_a_new_frame(clock, monkeypatch):
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_recovering_reported_until_a_new_frame(clock, monkeypatch, personality):
     """Part 3 rule 1: a successful open is no proof.
 
     The link returns, the repair round closes the dead capture and the
@@ -63,7 +66,7 @@ async def test_recovering_reported_until_a_new_frame(clock, monkeypatch):
     The internal state machine is untouched: it settles at RX_ONLY.
     """
     _patch_serial_monotonic(clock, monkeypatch)
-    rig = _power_cycle_rig("yaesu", clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
     radio, backend, pump = rig.radio, rig.backend, rig.pump
     session = radio.audio_session
     events = []
@@ -124,7 +127,10 @@ async def test_recovering_reported_until_a_new_frame(clock, monkeypatch):
 
 
 @virtual_clock(real_timeout_s=300)
-async def test_last_listener_leaving_recovering_emits_one_idle(clock, monkeypatch):
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_last_listener_leaving_recovering_emits_one_idle(
+    clock, monkeypatch, personality
+):
     """Part 3 rule 2: one idle event, and the snapshot tells the truth.
 
     The session sits in RECOVERING (the radio is off); the last listener
@@ -133,7 +139,7 @@ async def test_last_listener_leaving_recovering_emits_one_idle(clock, monkeypatc
     replayed to a page that opens later.
     """
     _patch_serial_monotonic(clock, monkeypatch)
-    rig = _power_cycle_rig("yaesu", clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
     radio, backend, pump = rig.radio, rig.backend, rig.pump
     session = radio.audio_session
     events = []
@@ -174,7 +180,10 @@ async def test_last_listener_leaving_recovering_emits_one_idle(clock, monkeypatc
 
 
 @virtual_clock(real_timeout_s=300)
-async def test_tx_lease_in_recovering_still_opens_tx_audio(clock, monkeypatch):
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_tx_lease_in_recovering_still_opens_tx_audio(
+    clock, monkeypatch, personality
+):
     """Part 3 rule 3: a transmit lease in RECOVERING opens the TX leg.
 
     The repair overlay changes what the session REPORTS, never what a
@@ -186,7 +195,7 @@ async def test_tx_lease_in_recovering_still_opens_tx_audio(clock, monkeypatch):
     the leg with the capture.
     """
     _patch_serial_monotonic(clock, monkeypatch)
-    rig = _power_cycle_rig("yaesu", clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
     radio, backend, pump = rig.radio, rig.backend, rig.pump
     session = radio.audio_session
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
@@ -218,7 +227,7 @@ async def test_tx_lease_in_recovering_still_opens_tx_audio(clock, monkeypatch):
         frame = b"\x3c\xc3" * 960
         await pump.finish(lease.push(frame), "the pushed frame")
         assert rig.driver.tx_running
-        assert frame in backend.capture_log[-1].written_frames
+        assert frame in _newest_tx_stream(rig).written_frames
         await pump.finish(lease.release())
         await pump.wait_for(
             lambda: (not rig.driver.tx_running) or None,
@@ -231,7 +240,10 @@ async def test_tx_lease_in_recovering_still_opens_tx_audio(clock, monkeypatch):
 
 
 @virtual_clock(real_timeout_s=300)
-async def test_disconnect_connect_during_the_list_wait_repairs(clock, monkeypatch):
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_disconnect_connect_during_the_list_wait_repairs(
+    clock, monkeypatch, personality
+):
     """Part 4 (1): disconnect()+connect() during the USB list wait.
 
     The repair waits out a slow USB device-list read when the owner
@@ -239,7 +251,7 @@ async def test_disconnect_connect_during_the_list_wait_repairs(clock, monkeypatc
     dropped: audio comes back by itself on a NEW stream.
     """
     _patch_serial_monotonic(clock, monkeypatch)
-    rig = _power_cycle_rig("yaesu", clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
     radio, backend, pump = rig.radio, rig.backend, rig.pump
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     writers = []
@@ -283,7 +295,10 @@ async def test_disconnect_connect_during_the_list_wait_repairs(clock, monkeypatc
 
 
 @virtual_clock(real_timeout_s=300)
-async def test_power_cycle_during_the_list_wait_repairs(clock, monkeypatch):
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_power_cycle_during_the_list_wait_repairs(
+    clock, monkeypatch, personality
+):
     """Part 4 (2): a second power cycle during the USB list wait.
 
     The radio goes off and comes back; the repair round the watchdog
@@ -295,7 +310,7 @@ async def test_power_cycle_during_the_list_wait_repairs(clock, monkeypatch):
     stream.
     """
     _patch_serial_monotonic(clock, monkeypatch)
-    rig = _power_cycle_rig("yaesu", clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
     radio, backend, pump = rig.radio, rig.backend, rig.pump
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     writers = []

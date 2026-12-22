@@ -470,7 +470,7 @@ no radio is configured.
 
 Dispatcher and outage regression coverage is in
 `tests/test_audio_rebuild_demand.py: test_audio_cut_returns_with_one_retry_after_failed`
-and `tests/test_audio_rebuild_demand.py: test_web_audio_retry_refuses_when_no_lan_repair_applies`.
+and `tests/test_audio_rebuild_demand.py: test_web_audio_retry_refuses_when_repair_preconditions_missing`.
 Receive-loop coverage is in
 `tests/test_audio_rebuild_demand.py: test_control_run_receives_while_audio_retry_connect_is_pending`;
 TX refusal coverage is in

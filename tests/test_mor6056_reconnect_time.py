@@ -194,7 +194,8 @@ class _ReconnectTimePump:
 
 
 def _reconnect_rig(personality, clock, monkeypatch, read_duration):
-    """A serial radio of *personality* on the fake cable, real USB driver.
+    """A serial radio of *personality* on the fake cable, real USB driver,
+    real reconnect machinery (poller for Yaesu, CI-V watchdog for Icom).
 
     The same shape as ``_mor5889_rig`` (this branch), built from pieces
     that already exist on e54c220158 so the identical file measures both
@@ -260,8 +261,70 @@ def _reconnect_rig(personality, clock, monkeypatch, read_duration):
             # never goes quiet (MOR-6056: the "endless task" was THIS
             # test-side waiter, not product code).
             cable.present = True
-    else:  # pragma: no cover - the parametrize lists Yaesu only (A1)
-        raise AssertionError(f"unknown personality {personality!r}")
+    else:
+        from rigplane.audio import _usb_raw_windows
+        from test_mor6056_real_power_cycle import (
+            _PowerCycleBackend,
+            _civ_keepalive,
+        )
+        from test_usb_pairing_windows import _inject_windows, _w1_session
+
+        from rigplane.backends.ic7300 import Ic7300SerialRadio
+        from rigplane.backends.icom7610.drivers.serial_civ_link import (
+            SerialCivLink,
+        )
+        from rigplane.core.types import AudioCodec
+        from rigplane.profiles import get_radio_profile
+
+        base, _ = _inject_windows(monkeypatch, _w1_session())
+        backend = _PowerCycleBackend(base.list_devices())
+        monkeypatch.setattr(
+            usb_driver, "PortAudioBackend", lambda *args, **kwargs: backend
+        )
+        cable = _Cable("icom")
+        link = SerialCivLink(
+            device="COM3",
+            open_serial_connection=cable.open,
+            require_optional_deps=False,
+        )
+        radio = Ic7300SerialRadio(
+            device="COM3",
+            profile=get_radio_profile("IC-7300"),
+            audio_codec=AudioCodec.PCM_1CH_16BIT,
+            civ_link=link,
+            _enumerate_serial_ports_fn=lambda: [],
+        )
+        # The real watchdog, on a short retry backoff: an outage must not
+        # leave the return waiting out a capped backoff interval.
+        radio._SERIAL_WATCHDOG_RETRY_S = 0.5
+        radio._SERIAL_WATCHDOG_RETRY_MAX_S = 1.0
+        driver = radio._serial_audio_driver
+        pump = _ReconnectTimePump(clock, driver, read_duration)
+        monkeypatch.setattr(
+            _usb_raw_windows,
+            "read_raw_windows",
+            pump.wrap_reader(_usb_raw_windows.read_raw_windows),
+        )
+        keepalive_stop = asyncio.Event()
+        keepalive: dict[str, asyncio.Task] = {}
+
+        async def link_down():
+            # The real path: the CI-V keepalive turns the dead port into
+            # the timeout evidence the watchdog's link-down rule eats; the
+            # watchdog itself declares the loss.
+            keepalive["task"] = asyncio.create_task(
+                _civ_keepalive(radio, keepalive_stop)
+            )
+            cable.present = False
+            await pump.wait_for(
+                lambda: (not radio.connected) or None,
+                "the watchdog seeing the CI-V port go",
+            )
+
+        async def link_return():
+            # Only hand the port back — the watchdog's soft_reconnect
+            # does the rest (see link_return's note on the Yaesu side).
+            cable.present = True
 
     driver._monotonic = clock
     # One time base (MOR-607): the session liveness watchdog and the bus RX
@@ -277,11 +340,13 @@ def _reconnect_rig(personality, clock, monkeypatch, read_duration):
         link_down=link_down,
         link_return=link_return,
         poller=poller,
+        keepalive=keepalive if personality == "icom" else None,
+        keepalive_stop=keepalive_stop if personality == "icom" else None,
     )
 
 
 @virtual_clock
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
 @pytest.mark.parametrize("read_duration", _READ_DURATIONS_S)
 async def test_reconnect_usable_while_the_list_read_still_runs(
     clock, monkeypatch, personality, read_duration
@@ -289,17 +354,17 @@ async def test_reconnect_usable_while_the_list_read_still_runs(
     """Control comes back first, audio afterwards — the pin.
 
     With RX demand held across the drop, NO audio work runs in the
-    reconnect's path (MOR-6056, one mechanism): the dead capture is the
-    session's liveness watchdog's, which offers the repair on its first
-    tick after the link is back. That repair's re-open starts a USB
-    device-list read of *read_duration* virtual seconds. The radio is
-    usable (link up, the identity gate's command round-trip answered)
-    with nothing of the kind entered, stays usable while the read is
-    blocked on its worker — control keeps flowing for seconds into it —
-    and audio follows when the read ends. The numbers are
-    printed for the e54c220158 comparison: ``usable_s`` (port back →
-    usable), ``read_started_s`` (port back → the repair's list read
-    entered), ``audio_s`` (port back → the new capture).
+    reconnect's path before the link is usable (MOR-6056, one mechanism):
+    the re-establish — the session's own, under its lock — runs in the
+    reconnect's TAIL (Icom) respectively in the silence watchdog's repair
+    round the first tick after the link is back (Yaesu). That re-open
+    starts a USB device-list read of *read_duration* virtual seconds. The
+    radio is usable (link up, commands answered) with nothing of the kind
+    entered, stays usable while the read is blocked on its worker —
+    control keeps flowing for seconds into it — and audio follows when
+    the read ends. The numbers are printed for the e54c220158 comparison:
+    ``usable_s`` (port back → usable), ``read_started_s`` (port back →
+    the list read entered), ``audio_s`` (port back → the new capture).
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _reconnect_rig(personality, clock, monkeypatch, read_duration)
@@ -330,7 +395,7 @@ async def test_reconnect_usable_while_the_list_read_still_runs(
         returned_s = clock() - t0
         assert radio.connected
 
-        # The repair's list read: entered on a usable radio, never before
+        # The return's list read: entered on a usable radio, never before
         # the port returned.
         record = await pump.wait_for(pump._live_record, "the audio repair's list read")
         assert radio.connected
@@ -338,10 +403,9 @@ async def test_reconnect_usable_while_the_list_read_still_runs(
         read_started_s = record.started - t0
 
         # The pin: the read is blocked on its worker and control flows
-        # anyway — the poller's own reads keep the link up, no reconnect,
-        # for the first seconds of the read (a direct query would race
-        # the poller's ``FA;`` on the fake cable, so the link itself is
-        # the witness).
+        # anyway — the link stays up, no reconnect, for the first seconds
+        # of the read (a direct query would race the keepalive/poller on
+        # the fake cable, so the link itself is the witness).
         t_cmd = clock()
         for _ in range(3):
             await pump.elapse(1.0, "control during the list read")
@@ -358,7 +422,10 @@ async def test_reconnect_usable_while_the_list_read_still_runs(
         )
         audio_s = clock() - t0
         assert audio_s >= record.due - t0, "audio came back before the read ended"
-        assert radio.connected and rig.cable.opens == 1, "control dropped in the read"
+        assert radio.connected, "control dropped in the read"
+        # Yaesu keeps one open CAT port across the silence; Icom's
+        # watchdog re-opens the session it disconnected at the loss.
+        assert rig.cable.opens == (2 if personality == "icom" else 1)
         print(
             f"RECONNECT-TIME personality={personality} read_s={read_duration:g} "
             f"usable_s={usable_s:.3f} returned_s={returned_s:.3f} "
@@ -374,6 +441,13 @@ async def test_reconnect_usable_while_the_list_read_still_runs(
         try:
             if rig.poller is not None:
                 await rig.poller.stop()
+            if rig.keepalive_stop is not None:
+                rig.keepalive_stop.set()
+            if rig.keepalive:
+                task = rig.keepalive.get("task")
+                if task is not None:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
             await await_until(
                 lambda: usb_driver.bounded_portaudio_pool.inflight == 0,
                 description="the PortAudio worker pool draining",

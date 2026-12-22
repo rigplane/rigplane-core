@@ -667,7 +667,10 @@ async def _read_blocks(reader, numbers: list[int]) -> None:
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+# Icom USB is A2 and stays out here: Icom closes the capture at the loss
+# (MOR-1440 — ``_declare_serial_link_down`` stops the audio driver), so the
+# "same stream object over a CAT loss" case cannot exist for it.
+@pytest.mark.parametrize("personality", ["yaesu"])
 @pytest.mark.parametrize("fault", ["port_gone", "no_reply"])
 async def test_control_lost_audio_alive_keeps_the_same_stream(
     clock, monkeypatch, personality, fault
@@ -750,19 +753,22 @@ async def test_control_lost_audio_alive_keeps_the_same_stream(
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
 async def test_power_cycle_held_web_listener_recovers(clock, monkeypatch, personality):
     """Matrix (ii)+(v): the bench timeline with a web listener that stays.
 
     RX runs; the radio is off for 3.5 minutes (the CAT port and the USB
     codec both gone); the radio returns. Audio must come back BY ITSELF
-    through the real reconnect path — nothing is closed at the loss; the
-    silence watchdog has the session RECOVERING, refuses the repair while
-    the link is down and offers it on its first tick after the link is
-    back, and that repair round closes the dead capture and re-opens it
-    — and a web listener joining 5 minutes later gets the live blocks
-    too: every block once, no old block. The virtual seconds between the
-    link's return and the new capture are printed (``AUDIO-BACK``).
+    through the real reconnect path — and a web listener joining 5 minutes
+    later gets the live blocks too: every block once, no old block. The
+    loss itself differs by family: Yaesu closes nothing at the loss (a
+    silent CAT says nothing about a healthy capture) while Icom stops the
+    capture with the link-down declaration (MOR-1440) — the RETURN is the
+    same one mechanism on both: the session's re-establish under its lock
+    (Icom: the reconnect tail's held-demand recovery and the silence
+    watchdog's repair round; they open the device once between them). The
+    virtual seconds between the link's return and the new capture are
+    printed (``AUDIO-BACK``).
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig(personality, clock, monkeypatch)
@@ -783,18 +789,26 @@ async def test_power_cycle_held_web_listener_recovers(clock, monkeypatch, person
         await _inject(backend, pump, 1)
         await _expect_block(reader, pump, 1)
 
-        # Radio off 08:14:56. MOR-6056: nothing is closed at the loss, on
-        # either family — a silent CAT says nothing about a healthy USB
-        # capture; the frames decide at the return. The demand stays held.
+        # Radio off 08:14:56. The demand stays held.
         await _power_off(rig)
         await _wait_link_down(rig)
-        assert driver.rx_running, "the loss touched the audio capture"
+        if personality == "icom":
+            # MOR-1440: the link-down declaration stops the capture; the
+            # return is what MOR-6056 A2 adds.
+            assert not driver.rx_running
+        else:
+            # MOR-6056: nothing is closed at the loss — a silent CAT says
+            # nothing about a healthy USB capture; the frames decide at
+            # the return.
+            assert driver.rx_running, "the loss touched the audio capture"
         assert radio.audio_session.rx_demand == 1
         await clock.elapse(_RADIO_OFF_S)
 
         # Radio on 08:18:30: CAT returns through the real reconnect path
         # and audio comes back by itself — no new listener, no client
-        # retry. The reopened capture is a NEW stream, not the dead one.
+        # retry. The reopened capture is a NEW stream, not the dead one,
+        # and the return opens the device ONCE (the reconnect tail and the
+        # silence repair both go through the session's re-establish).
         power_on_at = clock()
         await _power_on(rig)
         await _wait_link_up(rig)
@@ -807,6 +821,7 @@ async def test_power_cycle_held_web_listener_recovers(clock, monkeypatch, person
         )
         assert backend.rx_streams[-1] is not old_stream
         assert radio.audio_session.rx_demand == 1
+        assert backend.open_attempts == 2, "the return opened the device twice"
 
         # The first block after the return reaches the held listener; it is
         # block 2, not a replayed pre-outage block.
@@ -826,7 +841,10 @@ async def test_power_cycle_held_web_listener_recovers(clock, monkeypatch, person
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+# Icom USB is A2 and stays out here: Icom stops the capture at the
+# link-down declaration (MOR-1440), so "the capture outlives the control
+# link" cannot exist for it.
+@pytest.mark.parametrize("personality", ["yaesu"])
 async def test_audio_dies_after_control_recovers(clock, monkeypatch, personality):
     """Matrix (iii): audio stops AFTER control is already lost.
 
@@ -904,7 +922,7 @@ async def test_audio_dies_after_control_recovers(clock, monkeypatch, personality
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
 @pytest.mark.parametrize("off_s", [1.0, 2.0])
 async def test_short_power_blink_recovers(clock, monkeypatch, personality, off_s):
     """Matrix (iv): the radio is off for 1 s / 2 s and comes back.
@@ -947,7 +965,7 @@ async def test_short_power_blink_recovers(clock, monkeypatch, personality, off_s
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
 @pytest.mark.parametrize("slow", [False, True])
 async def test_codec_only_death_recovers(clock, monkeypatch, personality, slow):
     """Only the codec dies (CAT alive), gone for 2 s — fast and slow list.
@@ -992,14 +1010,18 @@ async def test_codec_only_death_recovers(clock, monkeypatch, personality, slow):
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
 async def test_cat_silent_and_codec_dead_both_return(clock, monkeypatch, personality):
     """CAT stops answering (port open) and the codec dies; both return.
 
-    No reopen: the port stays open the whole time (``cable.opens == 1``).
-    The silence seen during the link loss is not forgotten — once the
-    link answers again the per-tick offer starts the repair and audio
-    comes back by itself on a NEW stream (MOR-6056 rule 2).
+    Yaesu: no reopen — the port stays open the whole time
+    (``cable.opens == 1``); the silence seen during the link loss is not
+    forgotten — once the link answers again the per-tick offer starts the
+    repair and audio comes back by itself on a NEW stream (MOR-6056
+    rule 2). Icom: the same one return mechanism through its own path —
+    the link-down declaration stops the capture and the watchdog's
+    soft_reconnect re-opens the session (``cable.opens == 2``); its
+    held-demand recovery re-establishes audio on a NEW stream.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig(personality, clock, monkeypatch)
@@ -1024,11 +1046,15 @@ async def test_cat_silent_and_codec_dead_both_return(clock, monkeypatch, persona
         await _wait_link_down(rig)
         await clock.elapse(10.0)
 
-        # Both return, without a reopen.
+        # Both return.
         rig.cable.respond = True
         backend.set_radio_present(True)
         await _wait_link_up(rig)
-        assert rig.cable.opens == 1, "a silent port was reopened"
+        if personality == "icom":
+            # The watchdog's soft_reconnect re-opened the session.
+            assert rig.cable.opens == 2
+        else:
+            assert rig.cable.opens == 1, "a silent port was reopened"
 
         await _wait_audio_back(rig, old_stream)
         assert backend.rx_streams[-1] is not old_stream
@@ -1040,7 +1066,7 @@ async def test_cat_silent_and_codec_dead_both_return(clock, monkeypatch, persona
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
 async def test_codec_never_returns_one_failure_then_retry(
     clock, monkeypatch, personality
 ):
@@ -1108,7 +1134,11 @@ async def test_codec_never_returns_one_failure_then_retry(
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+# Icom USB is A2 and stays out here: Icom declares the silent link down
+# and its soft_reconnect moves the connection generation, which starts a
+# fresh repair episode by design (MOR-3401) — the "same episode across the
+# silent link" case cannot exist for it.
+@pytest.mark.parametrize("personality", ["yaesu"])
 async def test_link_silent_after_the_third_attempt_still_one_failure(
     clock, monkeypatch, personality
 ):
@@ -1212,22 +1242,21 @@ async def test_link_silent_after_the_third_attempt_still_one_failure(
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
 async def test_healthy_cable_stays_healthy_120s(clock, monkeypatch, personality):
     """The fake cable answers like the real radio: no flapping link.
 
-    Every read of the poller's fast, medium and slow loops is answered —
-    from the bench recording, or with the real radio's ``?;`` — so none
-    costs the 1 s timeout that read as a silent link. The link is watched
-    for the WHOLE 120 virtual seconds, not only at the end: sampled every
-    0.5 s it never drops, no query stays unanswered and no reconnect
-    happens — the precondition every list-wait and repair test of this
-    file stands on (MOR-6056).
+    Every read of the rig is answered — Yaesu from the bench recording
+    (``?;`` for the rest, like the real FTX-1), Icom from the cable's
+    CI-V answer map — so none costs the timeout that reads as a silent
+    link. The link is watched for the WHOLE 120 virtual seconds, not only
+    at the end: sampled every 0.5 s it never drops, no query stays
+    unanswered and no reconnect happens — the precondition every
+    list-wait and repair test of this file stands on (MOR-6056).
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig(personality, clock, monkeypatch)
     radio = rig.radio
-    replies = rig.cable.reply_overrides
     stop, keepalive = None, None
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     try:
@@ -1238,14 +1267,20 @@ async def test_healthy_cable_stays_healthy_120s(clock, monkeypatch, personality)
             connected.append(radio.connected)
         down_at = [i * 0.5 for i, up in enumerate(connected) if not up]
         assert not down_at, f"a healthy cable read as a silent link at {down_at} s"
-        assert not replies.unknown_reads, replies.unknown_reads
+        if personality == "icom":
+            # Every query of the Icom rig was answered: the link-down
+            # detector never fired and the port was never reopened.
+            assert not radio._civ_link_down_ever_declared
+        else:
+            replies = rig.cable.reply_overrides
+            assert not replies.unknown_reads, replies.unknown_reads
         assert rig.cable.opens == 1, "a healthy cable saw a reconnect"
     finally:
         await _teardown(rig, server, [], stop, keepalive)
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
 async def test_two_power_cycles_off_again_during_restart(
     clock, monkeypatch, personality
 ):
@@ -1278,7 +1313,11 @@ async def test_two_power_cycles_off_again_during_restart(
         old_stream = backend.rx_streams[-1]
         await _power_off(rig)
         await _wait_link_down(rig)
-        assert rig.driver.rx_running  # MOR-6056: nothing closes at the loss
+        if personality == "icom":
+            # MOR-1440: the loss declaration stops the capture.
+            assert not rig.driver.rx_running
+        else:
+            assert rig.driver.rx_running  # MOR-6056: nothing closes at the loss
         await clock.elapse(30.0)
         await _power_on(rig)
         await _wait_link_up(rig)
@@ -1293,7 +1332,10 @@ async def test_two_power_cycles_off_again_during_restart(
         pump.slow = True
         await _power_off(rig)
         await _wait_link_down(rig)
-        assert rig.driver.rx_running  # MOR-6056: nothing closes at the loss
+        if personality == "icom":
+            assert not rig.driver.rx_running
+        else:
+            assert rig.driver.rx_running  # MOR-6056: nothing closes at the loss
         await clock.elapse(20.0)
         await _power_on(rig)
         await _wait_link_up(rig)
@@ -1320,18 +1362,33 @@ _TX_FRAME = b"\x5a\xa5" * 960
 
 
 async def _inject_newest(rig, pump, n: int):
-    """Inject block *n* into the NEWEST capture — on the shared macOS
-    codec a transmit arm moves receive onto the duplex stream, which
-    ``rx_streams`` does not list."""
-    rig.backend.capture_log[-1].inject_frame(_block(n))
+    """Inject block *n* into the NEWEST receive capture — on the shared
+    macOS codec a transmit arm moves receive onto the duplex stream (the
+    Yaesu rig), while the split Windows devices (the Icom rig) keep it on
+    the capture stream."""
+    _newest_rx_capture(rig).inject_frame(_block(n))
     await pump.elapse(0.05, f"block {n} delivery")
+
+
+def _newest_rx_capture(rig):
+    """The stream receive frames live on (see ``_inject_newest``)."""
+    if rig.poller is None:  # the Icom rig has no poller
+        return rig.backend.rx_streams[-1]
+    return rig.backend.capture_log[-1]
+
+
+def _newest_tx_stream(rig):
+    """The stream a pushed TX frame is written to (same split)."""
+    if rig.poller is None:
+        return rig.backend.tx_streams[-1]
+    return rig.backend.capture_log[-1]
 
 
 async def _wait_capture_back(rig, old_capture, what="receive audio back by itself"):
     """A NEW capture is open and running, wherever it lives."""
     await rig.pump.wait_for(
         lambda: (
-            (rig.driver.rx_running and rig.backend.capture_log[-1] is not old_capture)
+            (rig.driver.rx_running and _newest_rx_capture(rig) is not old_capture)
             or None
         ),
         description=what,
@@ -1340,7 +1397,7 @@ async def _wait_capture_back(rig, old_capture, what="receive audio back by itsel
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
 async def test_power_cycle_with_a_held_tx_lease_recovers_rx_and_tx(
     clock, monkeypatch, personality
 ):
@@ -1348,12 +1405,13 @@ async def test_power_cycle_with_a_held_tx_lease_recovers_rx_and_tx(
 
     The WSJT-X bridge holds its transmit lease the whole time it runs;
     on the macOS shared codec receive and transmit share ONE duplex
-    stream. Read as "transmitting", that open leg kept the repair
-    waiting for ever after a power cycle and Retry refused with it.
-    Here: one receive listener plus a held ``audio-bridge`` lease, the
-    radio in receive; power off, 10 s, power on. Receive audio comes
-    back by itself on a NEW stream AND the transmit leg is up again — a
-    pushed frame reaches the new stream.
+    stream (the split Windows devices of the Icom rig behave the same
+    through the same session). Read as "transmitting", that open leg kept
+    the repair waiting for ever after a power cycle and Retry refused
+    with it. Here: one receive listener plus a held ``audio-bridge``
+    lease, the radio in receive; power off, 10 s, power on. Receive audio
+    comes back by itself on a NEW stream AND the transmit leg is up again
+    — a pushed frame reaches the new stream.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig(personality, clock, monkeypatch)
@@ -1372,11 +1430,10 @@ async def test_power_cycle_with_a_held_tx_lease_recovers_rx_and_tx(
         reader, writer = await _ws_audio_start(server, pump)
         writers.append(writer)
 
-        # The bridge's lease: receive moves onto the shared duplex stream,
-        # the radio still in receive.
+        # The bridge's lease: the radio still in receive.
         lease = await pump.finish(session.acquire_tx("audio-bridge"), "the lease")
         assert driver.tx_running and driver.rx_running
-        first = backend.capture_log[-1]
+        first = _newest_rx_capture(rig)
         await _inject_newest(rig, pump, 1)
         await _expect_block(reader, pump, 1)
 
@@ -1395,7 +1452,7 @@ async def test_power_cycle_with_a_held_tx_lease_recovers_rx_and_tx(
         await _expect_block(reader, pump, 2)
         # ... and a pushed frame reaches it.
         await pump.finish(lease.push(_TX_FRAME), "the pushed frame")
-        newest = backend.capture_log[-1]
+        newest = _newest_tx_stream(rig)
         assert newest is not first
         assert _TX_FRAME in newest.written_frames
         assert not session.rx_restore_failed
@@ -1404,7 +1461,7 @@ async def test_power_cycle_with_a_held_tx_lease_recovers_rx_and_tx(
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
 async def test_repair_waits_for_the_transmission_and_then_recovers(
     clock, monkeypatch, tmp_path, personality
 ):
@@ -1435,12 +1492,14 @@ async def test_repair_waits_for_the_transmission_and_then_recovers(
         )
         reader, writer = await _ws_audio_start(server, pump)
         writers.append(writer)
-        await pump.finish(
-            composition.transport_ready(radio._transport._writer),
-            "the composition told the live transport",
-        )
+        if rig.poller is not None:
+            await pump.finish(
+                composition.transport_ready(radio._transport._writer),
+                "the composition told the live transport",
+            )
+        # Icom: the connect armed the composition on the CI-V transport.
         lease = await pump.finish(session.acquire_tx("audio-bridge"), "the lease")
-        first = backend.capture_log[-1]
+        first = _newest_rx_capture(rig)
         await _inject_newest(rig, pump, 1)
         await _expect_block(reader, pump, 1)
 
@@ -1464,12 +1523,11 @@ async def test_repair_waits_for_the_transmission_and_then_recovers(
 
         # While it transmits: nothing closed, nothing opened — also when
         # the codec returns under the transmission.
-        opens = len(backend.capture_log)
+        opens = backend.open_attempts
         await clock.elapse(10.0)
         backend.set_radio_present(True)
         await clock.elapse(5.0)
         assert radio.rx_repair_transmitting()
-        assert len(backend.capture_log) == opens
         assert backend.open_attempts == opens, "an open was attempted"
         assert first.running and driver.rx_running, "the capture was closed"
 
@@ -1490,7 +1548,7 @@ async def test_repair_waits_for_the_transmission_and_then_recovers(
         await _inject_newest(rig, pump, 2)
         await _expect_block(reader, pump, 2)
         await pump.finish(lease.push(_TX_FRAME), "the pushed frame")
-        assert _TX_FRAME in backend.capture_log[-1].written_frames
+        assert _TX_FRAME in _newest_tx_stream(rig).written_frames
     finally:
         try:
             await _teardown(rig, server, writers, stop, keepalive)
@@ -1501,7 +1559,11 @@ async def test_repair_waits_for_the_transmission_and_then_recovers(
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+# Icom USB is A2 and stays out here: Icom's own reconnect re-establishes
+# held audio at the link return by design (MOR-3436), so "a link edge
+# closes and opens nothing" cannot exist for it — its return open is the
+# reconnect tail's, outside the repair budget.
+@pytest.mark.parametrize("personality", ["yaesu"])
 async def test_flapping_link_codec_gone_three_opens_one_failure(
     clock, monkeypatch, personality
 ):
@@ -1561,7 +1623,10 @@ async def test_flapping_link_codec_gone_three_opens_one_failure(
 
 
 @virtual_clock(real_timeout_s=300)
-@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+# Icom USB is A2 and stays out here: Icom's link-down detector needs
+# seconds of CI-V evidence, longer than the 3 s liveness window, so "the
+# link returns inside the window" cannot exist for it.
+@pytest.mark.parametrize("personality", ["yaesu"])
 async def test_listener_back_within_the_window_keeps_its_new_capture(
     clock, monkeypatch, personality
 ):

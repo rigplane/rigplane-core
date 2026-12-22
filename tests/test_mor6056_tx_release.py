@@ -1,20 +1,22 @@
 """MOR-6056 rule 4: the transmit release never waits for audio work.
 
-A power-cycle return runs the audio repair (the dead capture's close and
-re-open) in the session's silence-repair task, never in the poller's
-reconnect path; here every USB device-list read takes 6 virtual seconds,
-so the repair sits INSIDE the device open long enough to transmit against
-it. Pins, on the real ``YaesuCatPoller`` over the fake cable, with the
-production managed-transmit composition installed before the connect —
-the path a browser's PTT press and release take
+A power-cycle return runs the audio work (the dead capture's close and
+re-open) in the session's own re-establish — the silence-repair task for
+Yaesu, the reconnect tail for Icom — never ahead of the link's usability;
+here every USB device-list read takes 6 virtual seconds, so the re-open
+sits INSIDE the device open long enough to transmit against it. Pins, on
+the real reconnect machinery over the fake cable (the ``YaesuCatPoller``
+respectively the CI-V link watchdog), with the production
+managed-transmit composition installed before the connect — the path a
+browser's PTT press and release take
 (``ControlHandler._enqueue_managed_ptt`` ->
 ``ManagedTxAuthority.submit_ptt``):
 
-(a) the CAT "transmit off" goes out at once while the repair is inside
+(a) the CAT "transmit off" goes out at once while the re-open is inside
     that open;
 (b) transmit pressed during the open is keyed at once too — the transmit
-    leg is neither closed nor delayed by the repair, and the repair ends
-    without harm;
+    leg is neither closed nor delayed by the audio work, and the re-open
+    ends without harm;
 (c) a frequency command goes out at once as well.
 """
 
@@ -32,6 +34,8 @@ from test_mor6056_real_power_cycle import (
 )
 from test_serial_link_health import _patch_serial_monotonic
 
+import pytest
+
 from rigplane.core.state_store import StateStore
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
@@ -42,9 +46,12 @@ from rigplane.web.server import WebConfig, WebServer
 
 
 @virtual_clock(real_timeout_s=300)
-async def test_tx_release_never_waits_for_audio_repair(clock, monkeypatch, tmp_path):
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_tx_release_never_waits_for_audio_repair(
+    clock, monkeypatch, tmp_path, personality
+):
     _patch_serial_monotonic(clock, monkeypatch)
-    rig = _power_cycle_rig("yaesu", clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
     radio, pump = rig.radio, rig.pump
     # The production managed-transmit path, installed before the connect.
     composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
@@ -61,10 +68,12 @@ async def test_tx_release_never_waits_for_audio_repair(clock, monkeypatch, tmp_p
         reader, writer = await _ws_audio_start(server, pump)
         writers.append(writer)
         assert rig.driver.rx_running
-        await pump.finish(
-            composition.transport_ready(radio._transport._writer),
-            "the composition told the live transport",
-        )
+        if rig.poller is not None:
+            await pump.finish(
+                composition.transport_ready(radio._transport._writer),
+                "the composition told the live transport",
+            )
+        # Icom: the connect armed the composition on the CI-V transport.
 
         # Every USB device-list read now takes 6 virtual seconds.
         pump.slow = True
@@ -73,19 +82,19 @@ async def test_tx_release_never_waits_for_audio_repair(clock, monkeypatch, tmp_p
         await clock.elapse(30.0)
         await _power_on(rig)
         await _wait_link_up(rig)
-        # The repair is inside the device open: its USB list read is
-        # blocked in the fake slow reader.
+        # The return's re-open is inside the device open: its USB list
+        # read is blocked in the fake slow reader.
         await pump.wait_for(
             lambda: pump._live_record() is not None,
-            description="the audio repair inside the device open",
+            description="the audio work inside the device open",
             timeout=60.0,
         )
         assert pump._live_record() is not None
         writes = rig.cable.writer.writes
 
-        # (b) transmit is pressed while the repair is inside the open: the
-        # CAT keying goes out at once — the repair holds no lock the
-        # command path needs, and the transmit leg is not the repair's.
+        # (b) transmit is pressed while the re-open is inside the open:
+        # the keying goes out at once — the audio work holds no lock the
+        # command path needs, and the transmit leg is not the re-open's.
         # ``pump.finish`` drives the virtual clock for the effect lane.
         t0 = clock()
         on = await pump.finish(
@@ -93,25 +102,35 @@ async def test_tx_release_never_waits_for_audio_repair(clock, monkeypatch, tmp_p
         )
         await pump.finish(on.wait_settlement(), "PTT pressed settled")
         assert clock() - t0 < 1.0, "transmit on waited for the audio repair"
-        assert b"TX1;" in writes
-        assert rig.driver.tx_running is False  # the repair armed no TX leg
+        if personality == "icom":
+            assert any(w[4:-1] == b"\x1c\x00\x01" for w in writes), writes
+        else:
+            assert b"TX1;" in writes
+        assert rig.driver.tx_running is False  # the re-open armed no TX leg
 
-        # (a) the CAT "transmit off" — the release — goes out at once too.
+        # (a) the "transmit off" — the release — goes out at once too.
         t1 = clock()
         off = await pump.finish(
             composition.authority.submit_ptt(False, "test-owner"), "PTT released"
         )
         await pump.finish(off.wait_settlement(), "PTT release settled")
         assert clock() - t1 < 1.0, "transmit off waited for the audio repair"
-        assert b"TX0;" in writes
+        if personality == "icom":
+            assert any(w[4:-1] == b"\x1c\x00\x00" for w in writes), writes
+        else:
+            assert b"TX0;" in writes
 
         # (c) a frequency command goes out at once too.
+        before = len(writes)
         t2 = clock()
         await pump.finish(radio.set_freq(14_074_000))
         assert clock() - t2 < 1.0, "the frequency command waited for the repair"
-        assert b"FA014074000;" in writes
+        if personality == "icom":
+            assert len(writes) > before, "the frequency command never went out"
+        else:
+            assert b"FA014074000;" in writes
 
-        # The repair ends without harm: audio comes back by itself.
+        # The re-open ends without harm: audio comes back by itself.
         await _wait_audio_back(rig)
     finally:
         try:

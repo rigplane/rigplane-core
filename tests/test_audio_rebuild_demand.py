@@ -625,10 +625,9 @@ async def test_explicit_audio_retry_while_still_offline_caps_new_episode(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unavailable", ["no_demand", "owner_stopped", "non_lan"])
+@pytest.mark.parametrize("unavailable", ["no_demand", "owner_stopped"])
 async def test_explicit_audio_retry_requires_existing_repair_preconditions(
     demanded_radio: IcomRadio,
-    monkeypatch: pytest.MonkeyPatch,
     unavailable: str,
 ) -> None:
     radio = demanded_radio
@@ -636,8 +635,6 @@ async def test_explicit_audio_retry_requires_existing_repair_preconditions(
         await radio.audio_session.subscribe_rx("held")
     if unavailable == "owner_stopped":
         radio._connected = False
-    elif unavailable == "non_lan":
-        monkeypatch.setattr(type(radio), "backend_id", "icom_serial")
     transport = radio._audio_transport
     assert not await radio.retry_audio()
     assert radio.audio_session._rx_repair._audio_silence_repair_task is None
@@ -646,10 +643,9 @@ async def test_explicit_audio_retry_requires_existing_repair_preconditions(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ingress", ["websocket", "http"])
-@pytest.mark.parametrize("unavailable", ["no_demand", "owner_stopped", "non_lan"])
-async def test_web_audio_retry_refuses_when_no_lan_repair_applies(
+@pytest.mark.parametrize("unavailable", ["no_demand", "owner_stopped"])
+async def test_web_audio_retry_refuses_when_repair_preconditions_missing(
     demanded_radio: IcomRadio,
-    monkeypatch: pytest.MonkeyPatch,
     ingress: str,
     unavailable: str,
 ) -> None:
@@ -658,8 +654,6 @@ async def test_web_audio_retry_refuses_when_no_lan_repair_applies(
         await radio.audio_session.subscribe_rx("held")
     if unavailable == "owner_stopped":
         radio._connected = False
-    elif unavailable == "non_lan":
-        monkeypatch.setattr(type(radio), "backend_id", "icom_serial")
     transport = radio._audio_transport
 
     assert await _request_audio_retry(radio, ingress, receiver=1) == {
