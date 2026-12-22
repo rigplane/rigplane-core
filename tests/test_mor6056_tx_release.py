@@ -1,11 +1,12 @@
 """MOR-6056 rule 4: the transmit release never waits for audio work.
 
-A power-cycle return runs the audio restart (the dead capture's close and
-re-open) in the poller's owned task; here every USB device-list read takes
-6 virtual seconds, so the restart sits INSIDE the device open long enough
-to transmit against it. Pins, on the real ``YaesuCatPoller`` over the fake
-cable, with the production managed-transmit composition installed before
-the connect — the path a browser's PTT press and release take
+A power-cycle return runs the audio repair (the dead capture's close and
+re-open) in the session's silence-repair task, never in the poller's
+reconnect path; here every USB device-list read takes 6 virtual seconds,
+so the repair sits INSIDE the device open long enough to transmit against
+it. Pins, on the real ``YaesuCatPoller`` over the fake cable, with the
+production managed-transmit composition installed before the connect —
+the path a browser's PTT press and release take
 (``ControlHandler._enqueue_managed_ptt`` ->
 ``ManagedTxAuthority.submit_ptt``):
 
@@ -72,8 +73,8 @@ async def test_tx_release_never_waits_for_audio_repair(clock, monkeypatch, tmp_p
         await clock.elapse(30.0)
         await _power_on(rig)
         await _wait_link_up(rig)
-        # The link-return repair is inside the device open: its USB list
-        # read is blocked in the fake slow reader.
+        # The repair is inside the device open: its USB list read is
+        # blocked in the fake slow reader.
         await pump.wait_for(
             lambda: pump._live_record() is not None,
             description="the audio repair inside the device open",

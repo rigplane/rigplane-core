@@ -44,16 +44,21 @@ from test_usb_pairing_windows import _inject_windows, _w1_session
 from test_web_server import _close_ws, _ws_connect, _ws_recv_frame, _ws_send_text
 
 from rigplane.audio import usb_driver
-from rigplane.audio.backend import (
-    RefreshingFakeAudioBackend,
-)
+from rigplane.audio.backend import RefreshingFakeAudioBackend
+from rigplane.audio.session import AudioSessionState
+from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError
 from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
 from rigplane.backends.yaesu_cat import transport as cat_transport
 from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.core.state_store import StateStore
 from rigplane.core.types import AudioCodec
 from rigplane.profiles import get_radio_profile
+from rigplane.runtime.managed_tx_composition import (
+    ManagedTxComposition,
+    install_managed_tx_composition,
+)
 from rigplane.testing.timing import await_until, virtual_clock
 from rigplane.web.protocol import AUDIO_HEADER_SIZE, MSG_TYPE_AUDIO_RX
 from rigplane.web.server import WebConfig, WebServer
@@ -298,12 +303,43 @@ class _PowerCycleBackend(RefreshingFakeAudioBackend):
         assert self._radio_devices, "the fake session carries no radio codec"
         self.radio_present = True
         self.refresh_declined = 0
+        # Every stream open the driver asked for, in order, across the three
+        # kinds (a test finds the newest capture wherever it lives: after a
+        # transmit arm on the shared macOS codec it is the duplex stream).
+        self.capture_log: list = []
+        # ``open_rx`` / ``open_duplex`` / ``open_tx`` calls on the radio
+        # codec, failed ones too — the "attempted opens" of the budget.
+        self.open_attempts = 0
+        # A gone codec the OS list still NAMES (PortAudio lists devices only
+        # when it starts): the pairing finds it, and its open never
+        # completes. Off, a gone codec simply drops out of the list.
+        self.dead_codec_listed = False
 
     def set_radio_present(self, present: bool) -> None:
         self.radio_present = present
-        if not present:
+        if not present and not self.dead_codec_listed:
             gone = {device.id for device in self._radio_devices}
             self._devices = [d for d in self._devices if d.id not in gone]
+
+    def _is_radio_codec(self, device) -> bool:
+        """Whether *device* names the radio codec — the same ``d.id ==
+        device`` lookup the fake's own ``open_*`` does."""
+        return any(
+            d.id == device and "USB Audio CODEC" in d.name for d in self._devices
+        )
+
+    def _refuse_dead_codec(self, device) -> None:
+        """Count the open (failed ones too); refuse it while the radio
+        codec is gone but the OS list still names it."""
+        self.open_attempts += 1
+        if (
+            not self.radio_present
+            and self.dead_codec_listed
+            and self._is_radio_codec(device)
+        ):
+            raise AudioCaptureOpenTimeoutError(
+                "USB Audio CODEC listed, but the open never completed"
+            )
 
     def open_rx(self, device, **kwargs):
         """Open as usual; a radio-codec capture then REFUSES frames while
@@ -311,8 +347,10 @@ class _PowerCycleBackend(RefreshingFakeAudioBackend):
         ``rx_running`` is still true is the trap this whole file guards
         against, so the fake makes it a loud error instead of a quiet
         pass."""
+        self._refuse_dead_codec(device)
         stream = super().open_rx(device, **kwargs)
-        if device in {d.id for d in self._radio_devices}:
+        self.capture_log.append(stream)
+        if self._is_radio_codec(device):
             original = stream.inject_frame
             backend = self
 
@@ -322,6 +360,18 @@ class _PowerCycleBackend(RefreshingFakeAudioBackend):
                 original(frame, **kw)
 
             stream.inject_frame = guarded
+        return stream
+
+    def open_tx(self, device, **kwargs):
+        self._refuse_dead_codec(device)
+        stream = super().open_tx(device, **kwargs)
+        self.capture_log.append(stream)
+        return stream
+
+    def open_duplex(self, device, **kwargs):
+        self._refuse_dead_codec(device)
+        stream = super().open_duplex(device, **kwargs)
+        self.capture_log.append(stream)
         return stream
 
     def refresh_devices(self) -> bool:
@@ -707,9 +757,12 @@ async def test_power_cycle_held_web_listener_recovers(clock, monkeypatch, person
     RX runs; the radio is off for 3.5 minutes (the CAT port and the USB
     codec both gone); the radio returns. Audio must come back BY ITSELF
     through the real reconnect path — nothing is closed at the loss; the
-    frames decide at the return and the dead capture is closed and
-    re-opened — and a web listener joining 5 minutes later gets the live
-    blocks too: every block once, no old block.
+    silence watchdog has the session RECOVERING, refuses the repair while
+    the link is down and offers it on its first tick after the link is
+    back, and that repair round closes the dead capture and re-opens it
+    — and a web listener joining 5 minutes later gets the live blocks
+    too: every block once, no old block. The virtual seconds between the
+    link's return and the new capture are printed (``AUDIO-BACK``).
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig(personality, clock, monkeypatch)
@@ -742,9 +795,16 @@ async def test_power_cycle_held_web_listener_recovers(clock, monkeypatch, person
         # Radio on 08:18:30: CAT returns through the real reconnect path
         # and audio comes back by itself — no new listener, no client
         # retry. The reopened capture is a NEW stream, not the dead one.
+        power_on_at = clock()
         await _power_on(rig)
         await _wait_link_up(rig)
+        link_up_at = clock()
         await _wait_audio_back(rig, old_stream)
+        print(
+            f"AUDIO-BACK personality={personality} "
+            f"after_power_on_s={clock() - power_on_at:.2f} "
+            f"after_link_up_s={clock() - link_up_at:.2f}"
+        )
         assert backend.rx_streams[-1] is not old_stream
         assert radio.audio_session.rx_demand == 1
 
@@ -1191,9 +1251,12 @@ async def test_two_power_cycles_off_again_during_restart(
 ):
     """Matrix (vi): two power cycles in a row; off again mid-restart.
 
-    The restart machinery must survive the radio dying again while the
-    re-establish is in flight and still bring audio back on the final
-    return.
+    The restart machinery must survive the radio dying again WHILE a
+    repair round sits in its device open — the USB device-list read
+    blocked in the fake slow reader — and still bring audio back on the
+    final return. The interrupted round is spent against the budget like
+    any other; the watchdog's per-tick offer starts the next round once
+    the link is back.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig(personality, clock, monkeypatch)
@@ -1223,15 +1286,25 @@ async def test_two_power_cycles_off_again_during_restart(
         await _inject(backend, pump, 2)
         await _expect_block(reader, pump, 2)
 
-        # Second cycle, and the radio dies again while the restart is in
-        # flight: back off within the same virtual second the link returns.
+        # Second cycle, with every USB device-list read taking 6 virtual
+        # seconds: the repair round sits in its device open long enough
+        # to be interrupted.
         old_stream = backend.rx_streams[-1]
+        pump.slow = True
         await _power_off(rig)
         await _wait_link_down(rig)
         assert rig.driver.rx_running  # MOR-6056: nothing closes at the loss
         await clock.elapse(20.0)
         await _power_on(rig)
+        await _wait_link_up(rig)
+        await pump.wait_for(
+            lambda: pump._live_record() is not None,
+            description="the repair inside its device open",
+            timeout=60.0,
+        )
+        # NOW the radio dies again, and returns.
         await _power_off(rig)
+        await _wait_link_down(rig)
         await clock.elapse(20.0)
         await _power_on(rig)
         await _wait_link_up(rig)
@@ -1239,5 +1312,342 @@ async def test_two_power_cycles_off_again_during_restart(
         assert radio.audio_session.rx_demand == 1
         await _inject(backend, pump, 3)
         await _expect_block(reader, pump, 3)
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
+
+
+_TX_FRAME = b"\x5a\xa5" * 960
+
+
+async def _inject_newest(rig, pump, n: int):
+    """Inject block *n* into the NEWEST capture — on the shared macOS
+    codec a transmit arm moves receive onto the duplex stream, which
+    ``rx_streams`` does not list."""
+    rig.backend.capture_log[-1].inject_frame(_block(n))
+    await pump.elapse(0.05, f"block {n} delivery")
+
+
+async def _wait_capture_back(rig, old_capture, what="receive audio back by itself"):
+    """A NEW capture is open and running, wherever it lives."""
+    await rig.pump.wait_for(
+        lambda: (
+            (rig.driver.rx_running and rig.backend.capture_log[-1] is not old_capture)
+            or None
+        ),
+        description=what,
+        timeout=60.0,
+    )
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_power_cycle_with_a_held_tx_lease_recovers_rx_and_tx(
+    clock, monkeypatch, personality
+):
+    """A held transmit lease does not park the repair (MOR-6056).
+
+    The WSJT-X bridge holds its transmit lease the whole time it runs;
+    on the macOS shared codec receive and transmit share ONE duplex
+    stream. Read as "transmitting", that open leg kept the repair
+    waiting for ever after a power cycle and Retry refused with it.
+    Here: one receive listener plus a held ``audio-bridge`` lease, the
+    radio in receive; power off, 10 s, power on. Receive audio comes
+    back by itself on a NEW stream AND the transmit leg is up again — a
+    pushed frame reaches the new stream.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, driver, backend, pump = rig.radio, rig.driver, rig.backend, rig.pump
+    session = radio.audio_session
+    events = []
+    session.add_listener(events.append)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+
+        # The bridge's lease: receive moves onto the shared duplex stream,
+        # the radio still in receive.
+        lease = await pump.finish(session.acquire_tx("audio-bridge"), "the lease")
+        assert driver.tx_running and driver.rx_running
+        assert not radio.rx_repair_transmitting(), (
+            "an open TX leg is not a transmission"
+        )
+        first = backend.capture_log[-1]
+        await _inject_newest(rig, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        await _power_off(rig)
+        await _wait_link_down(rig)
+        await clock.elapse(10.0)
+        await _power_on(rig)
+        await _wait_link_up(rig)
+        await _wait_capture_back(rig, first)
+        assert not first.running, "the dead capture stayed open"
+        assert driver.rx_running and driver.tx_running, "the transmit leg is not up"
+        assert not lease.released and session.rx_demand == 1
+
+        # Receive audio on the NEW stream ...
+        await _inject_newest(rig, pump, 2)
+        await _expect_block(reader, pump, 2)
+        # ... and a pushed frame reaches it.
+        await pump.finish(lease.push(_TX_FRAME), "the pushed frame")
+        newest = backend.capture_log[-1]
+        assert newest is not first
+        assert _TX_FRAME in newest.written_frames
+        assert not session.rx_restore_failed
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_repair_waits_for_the_transmission_and_then_recovers(
+    clock, monkeypatch, tmp_path, personality
+):
+    """A transmission holds the repair; its release lets it run (MOR-6056).
+
+    Same set-up — a receive listener plus a held ``audio-bridge`` lease,
+    the production managed-transmit composition installed. The codec
+    dies and returns while the managed intent says TX: the silence is
+    seen (RECOVERING) and the repair is offered, but NOTHING is closed
+    or opened while the radio transmits — the dead capture stays, no
+    open is attempted. After the release audio comes back by itself on
+    a NEW stream, transmit leg and all.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, driver, backend, pump = rig.radio, rig.driver, rig.backend, rig.pump
+    session = radio.audio_session
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    await composition.bind_state_store(StateStore())
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        await pump.finish(
+            composition.transport_ready(radio._transport._writer),
+            "the composition told the live transport",
+        )
+        lease = await pump.finish(session.acquire_tx("audio-bridge"), "the lease")
+        first = backend.capture_log[-1]
+        await _inject_newest(rig, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        # The codec dies (CAT stays up); the managed intent goes on
+        # BEFORE the silence is declared.
+        backend.set_radio_present(False)
+        on = await pump.finish(
+            composition.authority.submit_ptt(True, "test-owner"), "PTT pressed"
+        )
+        await pump.finish(on.wait_settlement(), "PTT pressed settled")
+        await pump.wait_for(
+            radio.rx_repair_transmitting,
+            description="the managed intent seen as transmitting",
+            timeout=10.0,
+        )
+        await pump.wait_for(
+            lambda: session.state is AudioSessionState.RECOVERING or None,
+            description="the silence seen while it transmits",
+            timeout=60.0,
+        )
+
+        # While it transmits: nothing closed, nothing opened — also when
+        # the codec returns under the transmission.
+        opens = len(backend.capture_log)
+        await clock.elapse(10.0)
+        backend.set_radio_present(True)
+        await clock.elapse(5.0)
+        assert radio.rx_repair_transmitting()
+        assert len(backend.capture_log) == opens
+        assert backend.open_attempts == opens, "an open was attempted"
+        assert first.running and driver.rx_running, "the capture was closed"
+
+        # The release: audio comes back by itself, transmit leg and all.
+        off = await pump.finish(
+            composition.authority.submit_ptt(False, "test-owner"), "PTT released"
+        )
+        await pump.finish(off.wait_settlement(), "PTT release settled")
+        # The release is seen a poll later (reported PTT follows the
+        # cable's own flag); until then nothing was closed.
+        await pump.wait_for(
+            lambda: (not radio.rx_repair_transmitting()) or None,
+            description="the transmission over",
+            timeout=10.0,
+        )
+        await _wait_capture_back(rig, first)
+        assert driver.tx_running
+        await _inject_newest(rig, pump, 2)
+        await _expect_block(reader, pump, 2)
+        await pump.finish(lease.push(_TX_FRAME), "the pushed frame")
+        assert _TX_FRAME in backend.capture_log[-1].written_frames
+    finally:
+        try:
+            await _teardown(rig, server, writers, stop, keepalive)
+        finally:
+            termination = asyncio.Event()
+            termination.set()
+            await pump.finish(composition.shutdown(termination), "composition shutdown")
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_flapping_link_codec_gone_three_opens_one_failure(
+    clock, monkeypatch, personality
+):
+    """Five CAT losses without a reopen, the codec gone: THREE opens, ONE failure.
+
+    One mechanism restarts audio (MOR-6056): the watchdog's repair, which
+    counts every round against the budget of three. A link edge by
+    itself closes and opens nothing, so five losses and returns of the
+    CAT link cost exactly the budget — three attempted opens at the
+    backend, failed ones too — and ONE ``rx_restore_failed``; the fourth
+    and fifth return attempt nothing. A second restart path at the link
+    return would spend an open per return outside the budget.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, backend, pump = rig.radio, rig.backend, rig.pump
+    session = radio.audio_session
+    repair = session._rx_repair
+    events = []
+    session.add_listener(events.append)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        await _inject(backend, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        # The codec dies and never returns; the OS list still names it,
+        # so every repair round reaches the backend's open and fails there.
+        opens_before = backend.open_attempts
+        backend.dead_codec_listed = True
+        backend.set_radio_present(False)
+
+        for _ in range(5):
+            rig.cable.respond = False
+            await _wait_link_down(rig)
+            await clock.elapse(10.0)
+            rig.cable.respond = True
+            await _wait_link_up(rig)
+            await clock.elapse(10.0)
+        assert rig.cable.opens == 1, "a silent port was reopened"
+
+        opens = backend.open_attempts - opens_before
+        assert opens <= 3, opens
+        assert opens == repair._audio_silence_repair_attempts == 3
+        failures = [e for e in events if e.reason == "rx_restore_failed"]
+        assert len(failures) == 1, events
+        assert session.rx_restore_failed
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_listener_back_within_the_window_keeps_its_new_capture(
+    clock, monkeypatch, personality
+):
+    """A listener leaves and is back within 3 s of the return: its NEW capture stays.
+
+    The radio is off and back quickly enough that the link returns
+    inside the liveness window. The listener leaves (the bus closes the
+    dead capture) and comes back within that window: the bus opens a
+    NEW capture. No link-edge verdict may close a capture that was
+    opened a moment ago — the session's own silence clock, armed at the
+    re-open, is what watches it, and frames keep it alive: the stream
+    object is the same 10 s later and the blocks arrive.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, driver, backend, pump = rig.radio, rig.driver, rig.backend, rig.pump
+    session = radio.audio_session
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        old_stream = backend.rx_streams[-1]
+        await _inject(backend, pump, 1)
+        await _expect_block(reader, pump, 1)
+        last_frame_at = clock()
+
+        # Off and back at once: the link returns inside the window.
+        await _power_off(rig)
+        await _wait_link_down(rig)
+        await _power_on(rig)
+        await _wait_link_up(rig)
+        assert clock() - last_frame_at < 2.0, "the link returned too late"
+
+        # Within the window: the listener leaves and comes back.
+        await _ws_send_text(writer, '{"type": "audio_stop", "direction": "rx"}')
+        await pump.wait_for(
+            lambda: session.state is AudioSessionState.IDLE or None,
+            description="idle after the listener left",
+            timeout=10.0,
+        )
+        assert not driver.rx_running
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        new_stream = backend.rx_streams[-1]
+        assert new_stream is not old_stream and driver.rx_running
+        back_at = clock()
+        assert back_at - last_frame_at < 2.5, "the listener came back too late"
+
+        # Past the edge of the window (last frame + 3 s): still the same
+        # capture — nothing closed it, nothing re-opened it.
+        await clock.elapse(3.5 - (clock() - last_frame_at))
+        assert backend.rx_streams == [old_stream, new_stream]
+        assert driver.rx_running
+
+        # Frames keep it alive, as a healthy codec's do: the same stream
+        # object 10 s later, every block delivered once.
+        numbers: list[int] = []
+        reading = asyncio.create_task(_read_blocks(reader, numbers))
+        try:
+            await _inject(backend, pump, 2)
+            for n in range(3, 13):
+                await clock.elapse(1.0)
+                assert backend.rx_streams == [old_stream, new_stream]
+                await _inject(backend, pump, n)
+            await clock.elapse(1.0)
+        finally:
+            reading.cancel()
+            (result,) = await asyncio.gather(reading, return_exceptions=True)
+        if isinstance(result, BaseException) and not isinstance(
+            result, asyncio.CancelledError
+        ):
+            raise result
+        assert numbers == list(range(2, 13))
+        assert backend.rx_streams == [old_stream, new_stream]
+        assert backend.rx_streams[-1] is new_stream and driver.rx_running
+        assert backend.open_attempts == 2, "a capture was closed and re-opened"
+        assert session.rx_demand == 1
+        assert session.reported_state is AudioSessionState.RX_ONLY
     finally:
         await _teardown(rig, server, writers, stop, keepalive)

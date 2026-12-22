@@ -910,7 +910,8 @@ async def test_idle_wait_join_survives_a_cancelled_waiter(monkeypatch):
     queued.set_result(None)  # the queued read finally runs and finishes
     await await_until(second.done)
     second.result()  # raises if the join failed
-    assert driver.usb_tree_read_running is False
+    read = driver._usb_tree_read
+    assert read is None or read.future.done()
 
 
 @pytest.mark.parametrize("failure", ["none", "empty", "exception"])

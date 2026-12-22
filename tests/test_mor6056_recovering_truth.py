@@ -180,8 +180,10 @@ async def test_tx_lease_in_recovering_still_opens_tx_audio(clock, monkeypatch):
     The repair overlay changes what the session REPORTS, never what a
     held lease does: with the link up and the codec alive but the RX
     heartbeat stale (RECOVERING), acquiring the transmit lease arms the
-    transmit audio exactly as before — and the live TX leg parks the
-    silence repair while it is held.
+    transmit audio exactly as before — the leg is up AND a pushed frame
+    reaches the stream. A bare leg does not park the silence repair
+    (only a transmission does, MOR-6056): the rounds go on and re-arm
+    the leg with the capture.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig("yaesu", clock, monkeypatch)
@@ -210,12 +212,20 @@ async def test_tx_lease_in_recovering_still_opens_tx_audio(clock, monkeypatch):
             description="the TX leg opening while RECOVERING",
             timeout=60.0,
         )
+        # The transmit leg is up: a pushed frame reaches the stream that
+        # carries it (read right after the push — a repair round may
+        # re-arm the leg, but not between two synchronous statements).
+        frame = b"\x3c\xc3" * 960
+        await pump.finish(lease.push(frame), "the pushed frame")
+        assert rig.driver.tx_running
+        assert frame in backend.capture_log[-1].written_frames
         await pump.finish(lease.release())
         await pump.wait_for(
             lambda: (not rig.driver.tx_running) or None,
             description="the TX leg released",
             timeout=60.0,
         )
+        assert not rig.driver.tx_running
     finally:
         await _teardown(rig, server, writers, stop, keepalive)
 
@@ -276,12 +286,13 @@ async def test_disconnect_connect_during_the_list_wait_repairs(clock, monkeypatc
 async def test_power_cycle_during_the_list_wait_repairs(clock, monkeypatch):
     """Part 4 (2): a second power cycle during the USB list wait.
 
-    The radio goes off and comes back; the link-return repair sits down
-    in the device open, its USB device-list read blocked in the fake slow
-    reader. NOW the radio dies a second time: the reconnect moves the
-    connection generation under the waiting task, which then ends
-    without repairing. The shared loop offers the trigger once for the
-    current generation — audio comes back by itself on a NEW stream.
+    The radio goes off and comes back; the repair round the watchdog
+    offers sits down in the device open, its USB device-list read blocked
+    in the fake slow reader. NOW the radio dies a second time: the
+    reconnect moves the connection generation under the waiting task,
+    which then ends without repairing. The shared loop offers the trigger
+    once for the current generation — audio comes back by itself on a NEW
+    stream.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig("yaesu", clock, monkeypatch)
@@ -300,8 +311,9 @@ async def test_power_cycle_during_the_list_wait_repairs(clock, monkeypatch):
         await _inject(backend, pump, 1)
         await _expect_block(reader, pump, 1)
 
-        # First cycle: the link returns and its repair sits down in the
-        # device open (the list read is blocked in the fake slow reader).
+        # First cycle: the link returns and the repair round the watchdog
+        # offers sits down in the device open (the list read is blocked in
+        # the fake slow reader).
         pump.slow = True
         await _power_off(rig)
         await _wait_link_down(rig)
@@ -312,6 +324,7 @@ async def test_power_cycle_during_the_list_wait_repairs(clock, monkeypatch):
             description="the repair inside the list wait",
             timeout=60.0,
         )
+        assert pump._live_record() is not None
 
         # The radio dies again while the read is blocked, and returns.
         await _power_off(rig)

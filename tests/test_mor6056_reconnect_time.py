@@ -3,17 +3,17 @@
 Measures, in virtual time, how long the reconnect takes until the radio is
 usable again — link up, commands accepted (the identity gate's round-trip
 through the cable) — while the OS device-list read still runs (6 s and
-25 s), and pins that control comes back first: at the usable moment the
-list read is still blocked on its worker. Audio follows afterwards through
-the repair loop (covered by test_web_usb_pairing_integration).
+25 s), and pins that control comes back first: no audio work runs in the
+reconnect's path, the radio is usable before the audio repair's list read
+is entered and stays usable while that read is blocked on its worker.
+Audio follows afterwards through the session's repair loop (the same
+mechanism test_mor6056_real_power_cycle pins end to end).
 
-The harness is deliberately self-contained (the pump below is the
-``_Mor5889Pump`` shape from test_web_usb_pairing_integration, the rig the
-same family's): the identical file also runs on the pre-branch revision
-e54c220158, where ``_mor5889_rig`` does not exist, for the before/after
-numbers. Searched for an existing revision-portable rig first: the only
-ones (``_mor5889_rig``, this branch; the one-off setups in e54c220158's
-pairing tests) are each tied to their own revision.
+The harness is the ``_Mor5889Pump`` shape from test_web_usb_pairing_integration
+(trimmed to what the measurement needs) over the bench-answer cable of
+test_mor6056_real_power_cycle. An earlier revision of this file measured the
+pre-branch revision e54c220158 with its own cable; the harness there was
+tied to that revision, not reused.
 """
 
 import asyncio
@@ -22,6 +22,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from test_mor6056_real_power_cycle import _bench_replies
 from test_serial_link_health import _Cable, _patch_serial_monotonic
 from test_usb_pairing_macos import FTX_PORT, _inject_macos, _macos_session
 
@@ -209,14 +210,18 @@ def _reconnect_rig(personality, clock, monkeypatch, read_duration):
             usb_driver, "PortAudioBackend", lambda *args, **kwargs: backend
         )
         cable = _Cable("yaesu")
-        # The poller's medium and fast loops also read the mode, the
-        # S-meter and the filter width, for BOTH receivers of the
-        # dual-RX FTX-1; answer them so a healthy link reads healthy.
+        # Answered like the real radio (the bench recording, ``?;`` for
+        # the rest): an unanswered read costs the transport a 1 s timeout
+        # and reads as a silent link — this test watches the link for
+        # seconds after the return, so every read must be answered.
+        cable.reply_overrides = _bench_replies()
         cable.reply_overrides.update(
             {
+                b"FA;": b"FA014074000;",
+                b"IF;": b"IF00000014074000+000000200003;",
+                b"FB;": b"FB014074000;",
                 b"MD0;": b"MD02;",
                 b"MD1;": b"MD12;",
-                b"FB;": b"FB014074000;",
                 b"SM0;": b"SM0080;",
                 b"SM1;": b"SM1080;",
                 b"SH0;": b"SH0003;",
@@ -268,6 +273,7 @@ def _reconnect_rig(personality, clock, monkeypatch, read_duration):
         radio=radio,
         driver=driver,
         pump=pump,
+        cable=cable,
         link_down=link_down,
         link_return=link_return,
         poller=poller,
@@ -282,20 +288,29 @@ async def test_reconnect_usable_while_the_list_read_still_runs(
 ):
     """Control comes back first, audio afterwards — the pin.
 
-    With RX demand held across the drop, the link's return re-arms the
-    audio and that re-arm starts a USB device-list read of *read_duration*
-    virtual seconds. The radio is usable (link up, the identity gate's
-    command round-trip answered) long before the read ends; the number is
-    printed for the e54c220158 comparison.
+    With RX demand held across the drop, NO audio work runs in the
+    reconnect's path (MOR-6056, one mechanism): the dead capture is the
+    session's liveness watchdog's, which offers the repair on its first
+    tick after the link is back. That repair's re-open starts a USB
+    device-list read of *read_duration* virtual seconds. The radio is
+    usable (link up, the identity gate's command round-trip answered)
+    with nothing of the kind entered, stays usable while the read is
+    blocked on its worker — control keeps flowing for seconds into it —
+    and audio follows when the read ends. The numbers are
+    printed for the e54c220158 comparison: ``usable_s`` (port back →
+    usable), ``read_started_s`` (port back → the repair's list read
+    entered), ``audio_s`` (port back → the new capture).
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _reconnect_rig(personality, clock, monkeypatch, read_duration)
     radio, driver, pump = rig.radio, rig.driver, rig.pump
+    backend = driver._backend
     try:
         await pump.finish(radio.connect())
         assert radio.connected
         await pump.finish(radio.audio_session.subscribe_rx("measure"))
         assert driver.rx_running
+        old_stream = backend.rx_streams[-1]
 
         pump.slow = True
         await rig.link_down()
@@ -303,13 +318,10 @@ async def test_reconnect_usable_while_the_list_read_still_runs(
 
         t0 = clock()
         task = asyncio.create_task(rig.link_return())
-        seen = {}
 
         def usable():
             if not radio.connected:
                 return None
-            # First latch only: was the list read still running then?
-            seen.setdefault("read_blocked", pump._live_record() is not None)
             return clock() - t0
 
         usable_s = await pump.wait_for(usable, "the radio usable again")
@@ -317,16 +329,44 @@ async def test_reconnect_usable_while_the_list_read_still_runs(
         await task
         returned_s = clock() - t0
         assert radio.connected
+
+        # The repair's list read: entered on a usable radio, never before
+        # the port returned.
+        record = await pump.wait_for(pump._live_record, "the audio repair's list read")
+        assert radio.connected
+        assert record.started >= t0
+        read_started_s = record.started - t0
+
+        # The pin: the read is blocked on its worker and control flows
+        # anyway — the poller's own reads keep the link up, no reconnect,
+        # for the first seconds of the read (a direct query would race
+        # the poller's ``FA;`` on the fake cable, so the link itself is
+        # the witness).
+        t_cmd = clock()
+        for _ in range(3):
+            await pump.elapse(1.0, "control during the list read")
+            assert radio.connected, "control dropped while the read ran"
+            assert pump._live_record() is record, "the read was over too soon"
+        assert clock() - t_cmd >= 3.0
+
+        # Audio follows when the read ends: a NEW capture, running.
+        await pump.wait_for(
+            lambda: (
+                (driver.rx_running and backend.rx_streams[-1] is not old_stream) or None
+            ),
+            "audio back after the list read",
+        )
+        audio_s = clock() - t0
+        assert audio_s >= record.due - t0, "audio came back before the read ended"
+        assert radio.connected and rig.cable.opens == 1, "control dropped in the read"
         print(
             f"RECONNECT-TIME personality={personality} read_s={read_duration:g} "
-            f"usable_s={usable_s:.3f} returned_s={returned_s:.3f}"
+            f"usable_s={usable_s:.3f} returned_s={returned_s:.3f} "
+            f"read_started_s={read_started_s:.3f} audio_s={audio_s:.3f}"
         )
 
-        # The pin: a list read ran through the reconnect and was still
-        # running when the radio became usable — the reconnect never waited
-        # for it.
-        assert pump.reads, "no USB list read ran during the reconnect"
-        assert seen["read_blocked"], "the list read was over before the radio came back"
+        # The reconnect never waited for the read: usable long before it
+        # ended, and control flowing all through it.
         assert usable_s < read_duration
     finally:
         pump.slow = False
