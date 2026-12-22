@@ -178,7 +178,10 @@ class AudioRuntimeMixin(_MixinBase):  # type: ignore[misc]
             ConnectionError: If not connected or audio port unavailable.
         """
         # Repair re-arms held TX demand while already owning admission.
-        if asyncio.current_task() is getattr(self, "_audio_silence_repair_task", None):
+        session = getattr(self, "_audio_session", None)
+        repair = session._rx_repair if session is not None else None
+        repair_task = repair._audio_silence_repair_task if repair is not None else None
+        if asyncio.current_task() is repair_task:
             await self._start_tx_stream_locked()
             return
         async with self._audio_tx_admission_lock:

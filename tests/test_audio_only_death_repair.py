@@ -403,7 +403,7 @@ async def test_rx_silent_repairs_but_soft_reconnect_and_error_watchdog_do_not() 
     def record_event(event: AudioSessionEvent) -> None:
         events.append(event)
         if event.reason == "rx_silent":
-            task = radio._audio_silence_repair_task
+            task = radio.audio_session._rx_repair._audio_silence_repair_task
             if task is not None:
                 repair_tasks.append(task)
             silent_seen.set()
@@ -490,7 +490,7 @@ async def test_no_repair_without_rx_demand() -> None:
             async with VirtualClock.on_running_loop() as clock:
                 await clock.elapse(0.5)
             assert calls == []
-            assert radio._audio_silence_repair_task is None
+            assert radio.audio_session._rx_repair._audio_silence_repair_task is None
         finally:
             restore()
     finally:
@@ -512,7 +512,7 @@ async def test_no_repair_when_civ_not_healthy() -> None:
             async with VirtualClock.on_running_loop() as clock:
                 await clock.elapse(0.5)
             assert calls == []
-            assert radio._audio_silence_repair_task is None
+            assert radio.audio_session._rx_repair._audio_silence_repair_task is None
         finally:
             radio._conn_state = RadioConnectionState.CONNECTED
             restore()
@@ -549,7 +549,7 @@ async def test_owner_stop_during_backoff_cancels_pending_repair() -> None:
             await radio.disconnect()  # owner stops during the backoff sleep
             # The stop cancels the pending repair synchronously: no task
             # lingers in its backoff sleep after disconnect() returns.
-            assert radio._audio_silence_repair_task is None
+            assert radio.audio_session._rx_repair._audio_silence_repair_task is None
             async with VirtualClock.on_running_loop() as clock:
                 await clock.elapse(3.0)  # past every backoff window
             assert len(ensure_calls) == 1, "a stopped owner still got another attempt"
@@ -590,21 +590,21 @@ async def test_silence_repair_caps_at_three_attempts_and_reports_failed_once() -
 
             # 3 attempts with 1 s + 2 s backoff, then FAILED once.
             def _repair_done() -> bool:
-                done = radio._audio_silence_repair_task is None
+                done = radio.audio_session._rx_repair._audio_silence_repair_task is None
                 return done and len(ensure_calls) == 3
 
             assert await await_until(_repair_done, timeout=15.0), (
                 f"expected 3 attempts and a finished task, got {len(ensure_calls)}"
             )
             assert len(ensure_calls) == 3
-            assert radio._audio_silence_repair_attempts == 3
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 3
             assert recovery == [AudioRecoveryState.FAILED]
 
             # No further attempts for ≥ 5 s after the cap.
             async with VirtualClock.on_running_loop() as clock:
                 await clock.elapse(5.0)
             assert len(ensure_calls) == 3
-            assert radio._audio_silence_repair_attempts == 3
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 3
             assert recovery == [AudioRecoveryState.FAILED]
         finally:
             radio._ensure_audio_transport = orig_ensure  # type: ignore[method-assign]
@@ -668,7 +668,9 @@ async def test_rx_restore_failure_is_retained_at_third_attempt_and_clears_on_fra
                 await _drive_rx_silent(radio, heartbeat)
                 assert await await_until(
                     lambda: (
-                        len(attempts) == 3 and radio._audio_silence_repair_task is None
+                        len(attempts) == 3
+                        and radio.audio_session._rx_repair._audio_silence_repair_task
+                        is None
                     ),
                     timeout=15.0,
                 )
@@ -751,10 +753,13 @@ async def test_rx_resumed_during_backoff_does_not_grant_extra_attempt() -> None:
             # A buffered frame landing mid-episode must not fund another round.
             radio.audio_session._emit("rx_resumed")  # noqa: SLF001
             assert await await_until(
-                lambda: radio._audio_silence_repair_task is None, timeout=15.0
+                lambda: (
+                    radio.audio_session._rx_repair._audio_silence_repair_task is None
+                ),
+                timeout=15.0,
             ), f"repair never finished, got {len(ensure_calls)} ensure calls"
             assert len(ensure_calls) == 3
-            assert radio._audio_silence_repair_attempts == 3
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 3
             assert recovery == [AudioRecoveryState.FAILED]
         finally:
             radio._ensure_audio_transport = orig_ensure  # type: ignore[method-assign]
@@ -802,13 +807,16 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
             await _drive_rx_silent(radio, heartbeat)
             assert await _next_frame_or_none(sub, RESUME_BOUND_S) is not None
             assert await await_until(
-                lambda: radio._audio_silence_repair_task is None, timeout=15.0
+                lambda: (
+                    radio.audio_session._rx_repair._audio_silence_repair_task is None
+                ),
+                timeout=15.0,
             ), "repair never finished"
             assert len(teardown_calls) == 2, (
                 f"teardowns={len(teardown_calls)} ensures={len(ensure_calls)} "
-                f"attempts={radio._audio_silence_repair_attempts} "
+                f"attempts={radio.audio_session._rx_repair._audio_silence_repair_attempts} "
                 f"heartbeat={radio.audio_bus.last_rx_frame_monotonic!r} "
-                f"episode_start={radio._audio_silence_repair_episode_start_heartbeat!r} "
+                f"episode_start={radio.audio_session._rx_repair._audio_silence_repair_episode_start_heartbeat!r} "
                 f"session={radio.audio_session.state}"
             )
 
@@ -822,7 +830,7 @@ async def test_successful_round_consumes_budget_and_frames_reopen_episode() -> N
                 radio.audio_bus, baseline=heartbeat, timeout=_SANITY_FIRST_FRAME_S
             )
             radio.audio_session._check_liveness_locked()
-            assert radio._audio_silence_repair_attempts == 0
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
 
             _kill_client_audio_only(radio)
             await radio.stop_rx()  # settle the old playout, as above
@@ -906,7 +914,7 @@ async def test_third_successful_round_waits_for_real_frames(
             # episode finalizer cannot have reset it yet (the repair task
             # holds the locks). Records that the round reached reestablish.
             teardown_completed_in_third_round.append(
-                radio._audio_silence_repair_teardown_completed
+                radio.audio_session._rx_repair._audio_silence_repair_teardown_completed
             )
             if frames_before_return:
                 allow_frames.set()
@@ -927,7 +935,10 @@ async def test_third_successful_round_waits_for_real_frames(
             assert await await_until(lambda: "return" in delivery_order, timeout=12.0)
             assert await _next_frame_or_none(sub, 2.0) is not None
             assert await await_until(
-                lambda: radio._audio_silence_repair_task is None, timeout=5.0
+                lambda: (
+                    radio.audio_session._rx_repair._audio_silence_repair_task is None
+                ),
+                timeout=5.0,
             ), "third-round frame observation did not finish"
             assert len(teardown_calls) == 3
             assert len(teardown_completed_in_third_round) == 1
@@ -940,8 +951,11 @@ async def test_third_successful_round_waits_for_real_frames(
             assert heartbeats[0] > third_teardown_completed
             # Real RX frames closed the episode: the counter is back to 0
             # and the teardown stamp cleared (idle), not left at 3.
-            assert radio._audio_silence_repair_attempts == 0
-            assert radio._audio_silence_repair_teardown_completed is None
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
+            assert (
+                radio.audio_session._rx_repair._audio_silence_repair_teardown_completed
+                is None
+            )
         finally:
             if release_frames is not None:
                 release_frames.cancel()
@@ -985,7 +999,8 @@ async def test_genuine_rx_resumed_reopens_episode() -> None:
             _kill_client_audio_only(radio)
             assert await await_until(
                 lambda: (
-                    radio._audio_silence_repair_task is None and len(ensure_calls) == 3
+                    radio.audio_session._rx_repair._audio_silence_repair_task is None
+                    and len(ensure_calls) == 3
                 ),
                 timeout=15.0,
             ), f"expected 3 attempts and a finished task, got {len(ensure_calls)}"
@@ -1009,7 +1024,7 @@ async def test_genuine_rx_resumed_reopens_episode() -> None:
                 ),
                 timeout=8.0,
             ), "the session watchdog never emitted a genuine rx_resumed"
-            assert radio._audio_silence_repair_attempts == 0
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
             repaired_teardowns = len(teardown_calls)
 
             # A new real death gets a fresh budget and is repaired again.
@@ -1063,7 +1078,7 @@ async def test_two_rx_silent_start_one_repair_task(
 
         def record_task(event: AudioSessionEvent) -> None:
             if event.reason == "rx_silent":
-                task = radio._audio_silence_repair_task
+                task = radio.audio_session._rx_repair._audio_silence_repair_task
                 assert task is not None
                 repair_tasks.append(task)
 
@@ -1096,7 +1111,7 @@ async def test_two_rx_silent_start_one_repair_task(
             heartbeat_before_death = bus.last_rx_frame_monotonic
             assert heartbeat_before_death is not None
             session._emit("rx_silent")  # noqa: SLF001
-            first_task = radio._audio_silence_repair_task
+            first_task = radio.audio_session._rx_repair._audio_silence_repair_task
             assert first_task is not None
             session._emit("rx_silent")  # noqa: SLF001
             assert repair_tasks == [first_task, first_task]
@@ -1104,7 +1119,7 @@ async def test_two_rx_silent_start_one_repair_task(
                 first_task.done, timeout=RESUME_BOUND_S, description="first repair"
             )
             await first_task
-            assert radio._audio_silence_repair_task is None
+            assert radio.audio_session._rx_repair._audio_silence_repair_task is None
             assert teardown_tasks == [first_task]
 
             if later_watchdog_edge:
@@ -1121,7 +1136,7 @@ async def test_two_rx_silent_start_one_repair_task(
                     with monkeypatch.context() as clock_patch:
                         clock_patch.setattr(session, "_monotonic", clock)
                         session._check_liveness_locked()
-                second_task = radio._audio_silence_repair_task
+                second_task = radio.audio_session._rx_repair._audio_silence_repair_task
                 assert second_task is not None
                 assert second_task is not first_task
                 assert first_task.done()
@@ -1132,7 +1147,7 @@ async def test_two_rx_silent_start_one_repair_task(
                     description="second repair",
                 )
                 await second_task
-                assert radio._audio_silence_repair_task is None
+                assert radio.audio_session._rx_repair._audio_silence_repair_task is None
                 assert teardown_tasks == [first_task, second_task]
 
             def received_real_frame() -> bool:
@@ -1200,7 +1215,7 @@ async def test_serial_backend_does_not_run_lan_repair(monkeypatch) -> None:  # t
             async with VirtualClock.on_running_loop() as clock:
                 await clock.elapse(0.5)
             assert calls == []
-            assert radio._audio_silence_repair_task is None
+            assert radio.audio_session._rx_repair._audio_silence_repair_task is None
         finally:
             restore()
         await sub.release()
@@ -1247,12 +1262,13 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
             await _drive_rx_silent(radio, baseline)
             assert await await_until(
                 lambda: (
-                    radio._audio_silence_repair_task is None and len(ensure_calls) == 3
+                    radio.audio_session._rx_repair._audio_silence_repair_task is None
+                    and len(ensure_calls) == 3
                 ),
                 timeout=15.0,
             ), f"expected 3 attempts and a finished task, got {len(ensure_calls)}"
             assert recovery == [AudioRecoveryState.FAILED]
-            assert radio._audio_silence_repair_attempts == 3
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 3
 
             # The settled episode baseline (MOR-5247 r2): the failed
             # repair's finalizer settles its baseline at the newest stamp
@@ -1315,7 +1331,7 @@ async def test_spent_budget_reopens_after_audio_fixed_by_another_path(
                     patch.setattr(session, "_monotonic", decision)
                     async with session._lock:
                         session._check_liveness_locked()
-                task = radio._audio_silence_repair_task
+                task = radio.audio_session._rx_repair._audio_silence_repair_task
                 assert task is not None, (
                     "MOR-3401 r3: rx_silent after the second death scheduled no "
                     "repair — the budget spent on the first episode leaked"
@@ -1516,7 +1532,7 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
                 release_reader.clear()
                 reader_started.clear()
                 await _drive_rx_silent()
-                task = radio._audio_silence_repair_task
+                task = radio.audio_session._rx_repair._audio_silence_repair_task
                 assert task is not None, (
                     f"round {round_no}: rx_silent scheduled no repair task"
                 )
@@ -1537,8 +1553,11 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
                 )
                 await asyncio.wait_for(asyncio.shield(task), RESUME_BOUND_S)
                 assert bus.last_rx_frame_monotonic == heartbeat_before_death
-                assert radio._audio_silence_repair_task is None
-                assert radio._audio_silence_repair_attempts == round_no
+                assert radio.audio_session._rx_repair._audio_silence_repair_task is None
+                assert (
+                    radio.audio_session._rx_repair._audio_silence_repair_attempts
+                    == round_no
+                )
                 assert session.rx_restore_failed is (round_no == 3)
                 assert len(reestablished) == round_no
                 assert recovery == (
@@ -1553,12 +1572,12 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
             assert len(teardown_calls) == 3
             for _ in range(2):
                 await _drive_rx_silent()
-                assert radio._audio_silence_repair_task is None, (
-                    "a spent budget still scheduled a repair"
-                )
+                assert (
+                    radio.audio_session._rx_repair._audio_silence_repair_task is None
+                ), "a spent budget still scheduled a repair"
             assert len(teardown_calls) == 3
             assert len(reestablished) == 3
-            assert radio._audio_silence_repair_attempts == 3
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 3
             assert recovery == [AudioRecoveryState.FAILED]
 
             # Positive control: new ingress after re-arm still reaches the
@@ -1598,13 +1617,13 @@ async def test_successful_rounds_without_frames_cap_and_report_failed(
             assert session.state is AudioSessionState.RX_ONLY, (
                 "fresh RX was not observed by a healthy liveness decision"
             )
-            assert radio._audio_silence_repair_attempts == 0
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
             assert session.rx_restore_failed is False
             await _drive_rx_silent()
-            task = radio._audio_silence_repair_task
+            task = radio.audio_session._rx_repair._audio_silence_repair_task
             assert task is not None, "fresh ingress did not reopen the episode"
             await asyncio.wait_for(asyncio.shield(task), RESUME_BOUND_S)
-            assert radio._audio_silence_repair_attempts == 1
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 1
             assert len(teardown_calls) == 4
             assert len(reestablished) == 4
             assert recovery == [AudioRecoveryState.FAILED]
@@ -1649,7 +1668,7 @@ async def test_frames_resumed_during_backoff_stop_repair_without_teardown() -> N
             await _drive_rx_silent(radio, heartbeat)
             # Round 1 fails; the task now sleeps the 1 s backoff.
             assert await await_until(lambda: len(ensure_calls) >= 1, timeout=8.0)
-            task = radio._audio_silence_repair_task
+            task = radio.audio_session._rx_repair._audio_silence_repair_task
             assert task is not None
             # Another path heals audio mid-backoff: frames flow again well
             # before the repair wakes up.

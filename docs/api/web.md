@@ -1401,7 +1401,7 @@ audio-only repair attempt, the same field carries `stage: rx_recovery`,
 re-arming alone does not clear it; fresh RX frames must resume. The retained
 fact and WARNING log event `rx_audio_restore_failed` do not require an embedder
 callback (`src/rigplane/audio/session.py: AudioSession.mark_rx_restore_failed`,
-`src/rigplane/runtime/radio.py: CoreRadio._run_audio_silence_repair`,
+`src/rigplane/audio/rx_repair.py: RxSilenceRepair._run_audio_silence_repair`,
 `src/rigplane/web/handlers/audio.py: AudioBroadcaster.rx_start_status`).
 Consumers should tolerate unfamiliar failure codes. Pairing refusals with candidates
 add this field to `failure`:

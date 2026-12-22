@@ -68,6 +68,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Literal, cast
 
 from rigplane.audio.bus import AudioBus, AudioSubscription
+from rigplane.audio.rx_repair import RxRepairRadio, RxSilenceRepair
 from rigplane.audio.usb_driver import AudioAlreadyStartedError
 
 if TYPE_CHECKING:
@@ -293,6 +294,12 @@ class AudioSession:
         self._rx_silent_reported = False
         self._rx_restore_failed_at: float | None = None
         self._rx_resume_pending = False
+        # The receive-audio silence repair loop (MOR-3401, MOR-6056): only a
+        # radio implementing RxRepairRadio gets one; any other radio keeps
+        # having no repair, exactly as before the loop moved here.
+        self._rx_repair: RxSilenceRepair | None = (
+            RxSilenceRepair(self, radio) if isinstance(radio, RxRepairRadio) else None
+        )
 
     @property
     def state(self) -> AudioSessionState:

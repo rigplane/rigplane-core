@@ -374,7 +374,7 @@ the control receive loop. Acceptance does not confirm delivered audio.
 
 Implementation: `core/radio_protocol.py: AudioRetryCapable`,
 `runtime/radio.py: CoreRadio.retry_audio`,
-`runtime/radio.py: CoreRadio._run_audio_silence_repair`, and
+`audio/rx_repair.py: RxSilenceRepair._run_audio_silence_repair`, and
 `audio/session.py: AudioSession.reestablish`. Regression coverage:
 `tests/test_audio_rebuild_demand.py: test_audio_cut_returns_with_one_retry_after_failed`.
 
