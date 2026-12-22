@@ -274,13 +274,14 @@ async def test_disconnect_connect_during_the_list_wait_repairs(clock, monkeypatc
 
 @virtual_clock(real_timeout_s=300)
 async def test_power_cycle_during_the_list_wait_repairs(clock, monkeypatch):
-    """Part 4 (2): a power cycle during the USB list wait.
+    """Part 4 (2): a second power cycle during the USB list wait.
 
-    The radio returns while the repair's device-list read is blocked:
-    the reconnect moves the connection generation under the waiting
-    task, which then ends without repairing. The shared loop offers the
-    trigger once for the current generation — audio comes back by itself
-    on a NEW stream.
+    The radio goes off and comes back; the link-return repair sits down
+    in the device open, its USB device-list read blocked in the fake slow
+    reader. NOW the radio dies a second time: the reconnect moves the
+    connection generation under the waiting task, which then ends
+    without repairing. The shared loop offers the trigger once for the
+    current generation — audio comes back by itself on a NEW stream.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig("yaesu", clock, monkeypatch)
@@ -299,18 +300,22 @@ async def test_power_cycle_during_the_list_wait_repairs(clock, monkeypatch):
         await _inject(backend, pump, 1)
         await _expect_block(reader, pump, 1)
 
+        # First cycle: the link returns and its repair sits down in the
+        # device open (the list read is blocked in the fake slow reader).
         pump.slow = True
         await _power_off(rig)
         await _wait_link_down(rig)
-        # The silence repair is inside the device open: its USB list read
-        # is blocked in the fake slow reader.
+        await _power_on(rig)
+        await _wait_link_up(rig)
         await pump.wait_for(
             lambda: pump._live_record() is not None,
             description="the repair inside the list wait",
             timeout=60.0,
         )
 
-        # The radio returns while the read is blocked.
+        # The radio dies again while the read is blocked, and returns.
+        await _power_off(rig)
+        await _wait_link_down(rig)
         await _power_on(rig)
         await _wait_link_up(rig)
         await _wait_audio_back(rig, old_stream)
