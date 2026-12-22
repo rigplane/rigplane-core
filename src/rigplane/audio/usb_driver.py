@@ -2072,15 +2072,6 @@ class UsbAudioDriver:
             except AudioWorkerPoolSaturatedError:
                 pass
 
-    @property
-    def usb_tree_read_running(self) -> bool:
-        """Whether a USB topology read is in flight right now (MOR-6056)."""
-        with self._usb_tree_lock:
-            return (
-                self._usb_tree_read is not None
-                and not self._usb_tree_read.future.done()
-            )
-
     async def wait_usb_tree_read_idle(self) -> None:
         """Wait until no USB topology read is running (MOR-6056).
 
@@ -2889,17 +2880,6 @@ class UsbAudioDriver:
         except Exception as first:
             backend = self._backend
             if not isinstance(backend, DeviceRefreshingBackend):
-                raise
-            if (
-                classify_audio_start_failure(first).reason == "usb_topology_unavailable"
-                and self.usb_tree_read_running
-            ):
-                # The shared OS device-list read is still running: a re-scan
-                # retry would only wait on that same read a second time,
-                # doubling the block inside the radio's connect path
-                # (MOR-6056 — the radio must stay usable while audio is
-                # still being restored). The session's repair loop waits
-                # the read out and owns the retry.
                 raise
             try:
                 refreshed = await bounded_portaudio_pool.run_bounded(

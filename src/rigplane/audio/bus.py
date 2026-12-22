@@ -536,16 +536,17 @@ class AudioBus:
         the stream is live, as it always has (MOR-582) — a radio that
         delivers no receive frames while it transmits keeps its stream,
         and a stream that really died is the liveness watchdog's to find.
-        ``True`` is the link-return / repair-round re-arm: there the FRAMES
-        decide, never the kind of radio — but only a radio offering
+        ``True`` is the repair-round re-arm: there the FRAMES decide,
+        never the kind of radio — but only a radio offering
         ``DeadAudioCaptureClosable`` (a USB capture) is ever closed; any
         other radio (LAN) keeps the PR 1 verdict. While the bus heartbeat
         is fresh the running stream is live and is not touched; an
         "already started" with no frames arriving is a dead stream (a USB
         capture whose device vanished under it) and is closed first, then
-        re-opened fresh. The heartbeat is read under the bus lock, so a
-        caller that can wait for a late first frame does that BEFORE
-        calling (``YaesuCatPoller._run_audio_link_return``).
+        re-opened fresh. The heartbeat is read under the bus lock: a
+        late first frame is the session's liveness watchdog's to see —
+        the repair round runs only once the watchdog has declared the
+        silence (``AudioSession`` RECOVERING, ``RxSilenceRepair``).
         """
         async with self._lock:
             if not self._subscribers:

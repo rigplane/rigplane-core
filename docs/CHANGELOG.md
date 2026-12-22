@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Receive audio on the FTX-1 (Yaesu CAT with USB audio) comes back by itself after a radio power cycle: the loss no longer touches a healthy capture, and at the return new frames decide — a capture that died with the radio is closed (with the dead transmit leg of the same device) and re-opened, so a listener that stays connected hears the radio again without a manual retry. The transmit release never waits for this audio work, and control commands keep flowing while the operating system lists the USB audio devices again. Icom over USB follows on the same mechanism. (MOR-6056)
+- Receive audio on the FTX-1 (Yaesu CAT with USB audio) comes back by itself after a radio power cycle: the loss no longer touches a healthy capture, and a capture that died with the radio is found by the liveness watchdog and — in the session's own repair round, under its lock — closed (with the dead transmit leg of the same device) and re-opened, so a listener that stays connected hears the radio again without a manual retry. An open transmit audio leg alone no longer holds the repair back (the WSJT-X bridge holds its lease while the radio receives). The transmit release never waits for this audio work, and control commands keep flowing while the operating system lists the USB audio devices again. Icom over USB follows on the same mechanism. (MOR-6056)
 
 ## [3.6.8rc2] - 2026-12-22
 

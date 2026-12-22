@@ -135,18 +135,6 @@ class YaesuCatPoller:
         self._reopened_provider: tuple[YaesuCatTransport, object, int | None] | None = (
             None
         )
-        # MOR-6056: the audio edges of the serial link. The loss only sets
-        # the flag — a silent CAT says nothing about a healthy USB capture.
-        # The return starts ONE owned task that lets the FRAMES decide
-        # (``_run_audio_link_return``). All three poll loops reach
-        # ``_try_reconnect`` ~25 times a minute while the port is missing;
-        # the flag keeps that task at one per outage. A later PR (MOR-6111)
-        # hooks the same two edges.
-        self._audio_link_down = False
-        self._audio_link_return_task: asyncio.Task[None] | None = None
-        # A cancelled return task awaiting its settle (at the next start or
-        # ``stop()``) — never awaited on the transmit-release path.
-        self._audio_link_return_settling: asyncio.Task[None] | None = None
 
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -268,9 +256,6 @@ class YaesuCatPoller:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
         self._cancel_deferred_entry("poller stopped")
-        self._cancel_audio_link_return("poller stopped")
-        await self._settle_audio_link_return(self._audio_link_return_settling)
-        self._audio_link_return_settling = None
         if self._command_queue is not None and self._connection_generation_bound:
             self._command_queue.unbind_connection_generation(
                 self._connection_generation_capture
@@ -677,17 +662,6 @@ class YaesuCatPoller:
         self._reopened_provider = None
         self._cancel_deferred_entry("serial reconnect")
         transport.last_valid_frame_monotonic = None
-        # MOR-6056: the loss does NOTHING to audio — a silent CAT says
-        # nothing about a healthy USB capture (separate CAT and audio
-        # interfaces, a wrong baud rate, a hiccup). The frames decide at
-        # the RETURN (``_run_audio_link_return``). Only synchronous calls
-        # stand here: no await may delay the provider-generation advance
-        # and the transmit invalidation below. The cancelled return task
-        # is NOT awaited here either — the transmit release never waits
-        # for audio work, not even for a cancelled audio task; it is
-        # settled where the next one starts, and in ``stop()``.
-        self._audio_link_down = True
-        self._cancel_audio_link_return("link lost")
         advance = self._advance_provider_generation
         provider_generation = None if advance is None else advance()
         reconnect_generation = self._captured_provider_generation()
@@ -702,15 +676,6 @@ class YaesuCatPoller:
                 # This is the first successful open. Run the radio's normal
                 # identity gate and state seed before handing it to the poller.
                 await self._radio.connect()
-                # connect() owns the audio tail from here (its own
-                # ``_reestablish_audio_after_connect``, deferred to the
-                # identity hold's completion when the hold owns the link).
-                # The tail's instant verdict can keep a capture whose last
-                # frame is younger than the liveness window yet already
-                # dead (a blink outage); the session's silence watchdog
-                # finds it within the window and the repair round closes
-                # and re-opens it — the same backstop Icom USB rides.
-                self._audio_link_down = False
             else:
                 await transport.reconnect()
             composition = getattr(self._radio, "_managed_tx_composition", None)
@@ -726,7 +691,6 @@ class YaesuCatPoller:
                 await self._restore_reopened_provider()
             if getattr(transport, "connected", False) is True:
                 logger.info("YaesuCatPoller: reconnected successfully")
-                await self._start_audio_link_return()
         except RadioConnectionError:
             if (
                 not waiting_for_port
@@ -742,174 +706,6 @@ class YaesuCatPoller:
                 self._tx_target_invalidation = None
             self._tx_target_generation = generation
             self._reconnecting = False
-
-    async def _start_audio_link_return(self) -> None:
-        """The once-per-return audio step of a CAT link return (MOR-6056).
-
-        Starts ONE owned task and returns at once, so polling and commands
-        go on while it waits for frames or for the USB device list. The
-        task restarts held audio demand through the SAME entry point a
-        completed ``connect()`` uses
-        (``YaesuCatRadio._reestablish_audio_after_connect``). Callers offer
-        the edge after the managed-TX provider restore, so the order stays:
-        identity gate, "transport ready", then audio. The guard on the
-        live link lets every caller offer it; it starts once per return,
-        and only with demand held. A return task a new loss cancelled is
-        settled HERE, where the next one starts — never in
-        ``_try_reconnect``, whose transmit invalidation must not wait for
-        audio work (MOR-6056 rule: the transmit release never waits).
-        """
-        if not self._audio_link_down:
-            return
-        transport = getattr(self._radio, "_transport", None)
-        if transport is None or getattr(transport, "connected", False) is not True:
-            return
-        session = self._radio._audio_session
-        if session is None or (session.rx_demand <= 0 and session.tx_demand <= 0):
-            self._audio_link_down = False
-            return
-        task = self._audio_link_return_task
-        if task is not None and not task.done():
-            return
-        await self._settle_audio_link_return(self._audio_link_return_settling)
-        self._audio_link_return_settling = None
-        self._audio_link_down = False
-        self._audio_link_return_task = asyncio.get_running_loop().create_task(
-            self._run_audio_link_return(
-                self._radio._identity_generation,
-                self._captured_provider_generation(),
-            ),
-            name="yaesu-audio-link-return",
-        )
-
-    async def _run_audio_link_return(
-        self, generation: int, provider_generation: int | None
-    ) -> None:
-        """Let the FRAMES decide at the link return, then restart what is dead.
-
-        Audio counts as flowing only if a NEW frame arrived after the link
-        came back (MOR-6056):
-
-        * a frame newer than the return: the stream lives, nothing is
-          touched, no gap;
-        * no newer frame and the last one is older than the session's
-          liveness limit (``RX_LIVENESS_TIMEOUT_S``): dead at once;
-        * no newer frame yet, the last one younger: wait for one until it
-          is that old, then dead.
-
-        The heartbeat is stamped when a frame reaches the bus fan-out, so
-        one frame of the old stream that sat in a buffer can land after
-        the return and look new. ONE newer frame therefore proves
-        nothing: the stream has to keep going, and the SECOND frame newer
-        than the return makes it live (the same distrust of a buffered
-        pre-death frame as ``RxSilenceRepair._silence_repair_silence_over``,
-        which measures from its teardown instead). No receive demand
-        means no stream to vouch for the device: it is closed. A dead
-        capture takes its TX leg and the USB tree read with it
-        (``close_dead_audio_capture``) before the reopen. The wait runs
-        here, in the owned task — never under the bus, session or poll
-        lock. Never raises; cancellation propagates to the canceller.
-        """
-        try:
-            from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
-
-            session = self._radio._audio_session
-            bus = session._bus
-            # The bus's own clock: the heartbeat is stamped on it.
-            now = bus._monotonic
-            returned_at = now()
-            last = bus.last_rx_frame_monotonic
-            deadline = returned_at if last is None else last + RX_LIVENESS_TIMEOUT_S
-            newer = 0
-            if session.rx_demand > 0:
-                while True:
-                    if not self._audio_link_return_current(
-                        generation, provider_generation
-                    ):
-                        return
-                    heartbeat = bus.last_rx_frame_monotonic
-                    if heartbeat is not None and heartbeat > returned_at:
-                        if heartbeat != last:
-                            newer += 1
-                            last = heartbeat
-                            deadline = heartbeat + RX_LIVENESS_TIMEOUT_S
-                            if newer >= 2:
-                                logger.info(
-                                    "YaesuCatPoller: RX frames newer than the link "
-                                    "return — the stream lives"
-                                )
-                                return
-                    remaining = deadline - now()
-                    if remaining <= 0:
-                        break
-                    await asyncio.sleep(min(0.05, remaining))
-            logger.info(
-                "YaesuCatPoller: no new RX frame after the link return — "
-                "closing the dead capture and restarting held audio"
-            )
-            if not self._audio_link_return_current(generation, provider_generation):
-                return
-            await self._radio.close_dead_audio_capture()
-            if not self._audio_link_return_current(generation, provider_generation):
-                return
-            started = time.monotonic()
-            await self._radio._reestablish_audio_after_connect(generation)
-            logger.info(
-                "YaesuCatPoller: audio restart after the link return finished in %.1f s",
-                time.monotonic() - started,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning(
-                "YaesuCatPoller: audio restart after the link return failed",
-                exc_info=True,
-            )
-
-    def _audio_link_return_current(
-        self, generation: int, provider_generation: int | None
-    ) -> bool:
-        """Whether the return task still speaks for the live link.
-
-        False after a new loss (the flag, and the provider generation when
-        bound), after ``disconnect()`` or a new ``connect()`` (the identity
-        generation), and while the transport is down.
-        """
-        transport = getattr(self._radio, "_transport", None)
-        return (
-            not self._audio_link_down
-            and self._radio._identity_generation == generation
-            and self._provider_generation_is_current(provider_generation)
-            and transport is not None
-            and getattr(transport, "connected", False) is True
-        )
-
-    def _cancel_audio_link_return(self, reason: str) -> None:
-        """Cancel the owned return task (synchronous) and park it for
-        ``_settle_audio_link_return`` — awaited where the next one starts,
-        and in ``stop()``, never on the transmit-release path."""
-        task = self._audio_link_return_task
-        self._audio_link_return_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            self._audio_link_return_settling = task
-            logger.debug(
-                "YaesuCatPoller: audio restart after the link return cancelled (%s)",
-                reason,
-            )
-
-    @staticmethod
-    async def _settle_audio_link_return(
-        task: asyncio.Task[None] | None,
-    ) -> None:
-        """Await a cancelled return task: no orphan, no unretrieved result."""
-        if task is None:
-            return
-        try:
-            await task
-        except asyncio.CancelledError:
-            if not task.cancelled():
-                raise  # the caller itself was cancelled while settling
 
     async def _restore_reopened_provider(self) -> None:
         pending = self._reopened_provider
@@ -958,12 +754,6 @@ class YaesuCatPoller:
                         self._sync_tx_target_generation()
                         await coro_fn()
                         await self._restore_reopened_provider()
-                        # A reopen leaves the link silent until the first
-                        # accepted reply; that reply lands here, on the
-                        # success path, so the return edge fires here too
-                        # (a no-op unless an outage set the flag; the
-                        # restart itself runs in the poller's owned task).
-                        await self._start_audio_link_return()
                         _conn_backoff = 0.0  # reset on success
             except asyncio.CancelledError:
                 raise

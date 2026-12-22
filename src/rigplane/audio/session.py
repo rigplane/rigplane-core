@@ -829,8 +829,8 @@ class AudioSession:
         ``bus.restart_rx`` so the bus callback is re-wired onto the rebuilt
         transport regardless of the bus's stale ``rx_active`` flag. Surfaces a
         dead-RX re-arm to the caller so recovery can report FAILED. This is
-        the link-return / repair-round re-arm: the frames decide whether a
-        stream the transport still calls started is live (MOR-6056).
+        the repair-round re-arm: the frames decide whether a stream the
+        transport still calls started is live (MOR-6056).
         """
         await self._bus.restart_rx(frames_decide=True)
         if self._rx_subs and not self._bus.rx_active:
