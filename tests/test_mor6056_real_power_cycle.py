@@ -1436,7 +1436,7 @@ async def test_power_cycle_with_a_held_tx_lease_recovers_rx_and_tx(
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig(personality, clock, monkeypatch)
-    radio, driver, backend, pump = rig.radio, rig.driver, rig.backend, rig.pump
+    radio, driver, pump = rig.radio, rig.driver, rig.pump
     session = radio.audio_session
     events = []
     session.add_listener(events.append)
