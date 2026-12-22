@@ -2329,6 +2329,10 @@ class SoakDriver:
                 self._transient_paused = False
                 self._transient_condition.notify_all()
 
+    def _audio_rebuilding(self) -> bool:
+        adapter = self._runtime_task_adapter
+        return adapter is not None and adapter.audio_rebuilding()
+
     async def _stability_probe(
         self,
         phase: str = "pre",
@@ -2449,8 +2453,7 @@ class SoakDriver:
             _STABILITY_SETTLE_STABLE_READINGS,
             int(_STABILITY_SETTLE_WINDOW_S // _STABILITY_SETTLE_STEP_S),
         )
-        adapter = self._runtime_task_adapter
-        owned_counts = adapter is not None
+        owned_counts = self._runtime_task_adapter is not None
         floor: ProcessSample | None = None
         previous: ProcessSample | None = None
         probe: ProcessSample | None = None
@@ -2464,10 +2467,12 @@ class SoakDriver:
                 if remaining <= 0:
                     break
                 await asyncio.sleep(min(_STABILITY_SETTLE_STEP_S, remaining))
+            # Asked before and after: a rebuild may end while counts are taken.
+            rebuilding = self._audio_rebuilding()
             current = await self._settle_sample(deadline)
             if current is None:
                 break
-            if adapter is not None and adapter.audio_rebuilding():
+            if rebuilding or self._audio_rebuilding():
                 floor = previous = None
                 calm = 0
                 continue
@@ -2484,12 +2489,19 @@ class SoakDriver:
                 if remaining <= 0:
                     break
                 retry, retake = retake, True
-                with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(remaining):
-                        probe = await self._stability_probe_samples(phase, retry=retry)
-                if probe is None:
-                    break
-                if adapter is not None and adapter.audio_rebuilding():
+                rebuilding = self._audio_rebuilding()
+                if pre is None:
+                    # The window never cuts the baseline's own trio.
+                    probe = await self._stability_probe_samples(phase, retry=retry)
+                else:
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(remaining):
+                            probe = await self._stability_probe_samples(
+                                phase, retry=retry
+                            )
+                    if probe is None:
+                        break
+                if rebuilding or self._audio_rebuilding():
                     probe = floor = previous = None
                     calm = 0
                     continue
@@ -2639,8 +2651,15 @@ class SoakDriver:
             await asyncio.sleep(3.0)
             if diagnostics is not None:
                 diagnostics.boundary("settleEnd")
+            rebuilding = self._audio_rebuilding()
             post = await self._stability_probe("post")
-            if _stability_surplus(pre, post, self._runtime_task_adapter is not None):
+            # Counts taken during a rebuild are low: they can fail a clean run
+            # and hide a socket or task left over (MOR-6071).
+            if (
+                rebuilding
+                or self._audio_rebuilding()
+                or _stability_surplus(pre, post, self._runtime_task_adapter is not None)
+            ):
                 post = await self._stability_probe("post", pre=pre)
             entry["fdsPost"] = post.fds
             entry["tasksPost"] = post.asyncio_tasks

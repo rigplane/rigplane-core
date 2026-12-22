@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 import aiohttp
@@ -128,6 +129,9 @@ async def _poll_active_and_check_sink(stack: soak_driver._SimulatorStack) -> Non
         reply = outcome
         if reply.done():
             return
+        # Routing drops a sink older than the answer window before it resolves,
+        # so this reply cannot be what retires one.
+        oldest = time.monotonic() - radio._civ_get_timeout
         sinks = [
             waiter
             for waiter in tracker._ack_waiters
@@ -136,6 +140,7 @@ async def _poll_active_and_check_sink(stack: soak_driver._SimulatorStack) -> Non
             and (key := waiter.response_key) is not None
             and key.command == 0x07
             and key.data_prefix == b"\xd2"
+            and (waiter.sent_monotonic or waiter.created_monotonic) > oldest
         ]
         sent = [waiter for waiter in sinks if waiter.sent_monotonic is not None]
         if not sent:
@@ -169,8 +174,10 @@ async def _poll_active_and_check_sink(stack: soak_driver._SimulatorStack) -> Non
                 except BackgroundSendDropped:
                     await asyncio.sleep(0.01)
                     continue
-                settled = await outcome
-                if settled is not None:
+                # A read can be lost after it was queued: ask again once its
+                # answer window has passed.
+                await asyncio.wait({outcome}, timeout=radio._civ_get_timeout)
+                if outcome.done() and (settled := outcome.result()) is not None:
                     break
         _, retired = settled
         assert retired, "active poll reply left its response sink pending"

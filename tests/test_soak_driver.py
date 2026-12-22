@@ -1591,6 +1591,7 @@ async def _run_cycle_with_process_script(
     baseline_settle: bool = False,
     owned_counts: bool = False,
     audio_rebuilding: Callable[[], bool] = lambda: False,
+    reconnected: Callable[[], None] = lambda: None,
 ) -> tuple[soak_driver.SoakDriver, list[float]]:
     """One recovered cycle over a scripted feed; records asyncio.sleep delays.
 
@@ -1651,6 +1652,7 @@ async def _run_cycle_with_process_script(
         return True
 
     async def connect(deadline: float) -> bool:
+        reconnected()
         return True
 
     async def sleep(delay: float) -> None:
@@ -2136,34 +2138,43 @@ async def test_stability_without_baseline_settle_fails_a_drained_deficit(
     assert _stability_status(entry, "tasks")["status"] == "FAIL"
 
 
-@pytest.mark.parametrize(
-    ("before_dip", "dip"), [(0, 6), (4, 3)], ids=["calm-streak", "validating-trio"]
-)
+@pytest.mark.parametrize("dip_at", ["calm-streak", "pre-trio", "post-trio"])
 @pytest.mark.parametrize("leaked", [0, 1], ids=["clean", "one-socket-left-open"])
-async def test_stability_baseline_is_not_taken_while_audio_rebuilds(
-    monkeypatch: pytest.MonkeyPatch, before_dip: int, dip: int, leaked: int
+async def test_stability_counts_are_not_taken_while_audio_rebuilds(
+    monkeypatch: pytest.MonkeyPatch, dip_at: str, leaked: int
 ) -> None:
     """One socket is closed while the audio path is rebuilt (MOR-6071).
 
-    The count taken then must not become the pre value; a socket still open
-    after the reconnect must still fail.
+    A count taken then must not become the pre or the post value: it fails a
+    clean run, and after the reconnect it hides a socket left open.
     """
-    healthy = [12] * (before_dip or 7)
-    feed = [12] * before_dip + [11] * dip + healthy + [12 + leaked]
-    script = _process_script(feed)
-    last_fds: list[int] = []
+    # (fds, rebuilding) as read, before and after the forced reconnect.
+    low = (11 + (leaked if dip_at == "post-trio" else 0), True)
+    before = {
+        "calm-streak": [(11, True)] * 6,
+        "pre-trio": [(12, False)] * 4 + [(11, True)] * 3,
+        "post-trio": [],
+    }[dip_at]
+    after = [low] * 3 if dip_at == "post-trio" else []
+    feed, healthy = iter(before), 12
+    rebuilding = False
 
-    def recorded() -> dict[str, int]:
-        counts = script()
-        last_fds.append(counts["openFds"])
-        return counts
+    def counts() -> dict[str, int]:
+        nonlocal rebuilding
+        fds, rebuilding = next(feed, (healthy, False))
+        return {"rssBytes": 1024, "openFds": fds, "asyncioTasks": 30}
+
+    def reconnected() -> None:
+        nonlocal feed, healthy
+        feed, healthy = iter(after), 12 + leaked
 
     driver, _sleeps = await _run_cycle_with_process_script(
         monkeypatch,
-        recorded,
+        counts,
         baseline_settle=True,
         owned_counts=True,
-        audio_rebuilding=lambda: last_fds[-1] == 11,
+        audio_rebuilding=lambda: rebuilding,
+        reconnected=reconnected,
     )
     (entry,) = driver._reconnects
     assert entry["fdsPre"] == 12
