@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.8rc2] - 2026-12-21
+
+### Fixed
+
+- Dragging the panorama no longer silently stops tuning after the pointer rests for a few seconds, or when the radio answers very quickly. (MOR-6039)
+
 ## [3.6.8rc1] - 2026-12-21
 
 ### Added
