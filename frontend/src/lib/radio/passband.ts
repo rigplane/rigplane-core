@@ -22,10 +22,10 @@ const SYMMETRIC_PASSBAND_MODES = new Set([
 const RF_SYMMETRIC_MODES = new Set(['CW-U', 'CW-L', 'RTTY-U', 'RTTY-L', 'NFM', 'C4FM']);
 const LOWER_AUDIO_MODES = new Set(['LSB', 'DATA-L', 'CW-L', 'RTTY-L']);
 
-function passbandPlacement(mode: string, legacy = false): 'below' | 'centered' | 'above' {
+function passbandPlacement(mode: string): 'below' | 'centered' | 'above' {
   const name = mode.toUpperCase();
-  if (name === 'LSB' || (!legacy && name === 'DATA-L')) return 'below';
-  if (SYMMETRIC_PASSBAND_MODES.has(name) || (!legacy && RF_SYMMETRIC_MODES.has(name))) return 'centered';
+  if (name === 'LSB' || name === 'DATA-L') return 'below';
+  if (SYMMETRIC_PASSBAND_MODES.has(name) || RF_SYMMETRIC_MODES.has(name)) return 'centered';
   return 'above';
 }
 
@@ -68,11 +68,6 @@ export function getPassbandEdgesHz(mode: string | null, widthHz: number | null, 
   const hz = shift.kind === 'if-shift' ? shift.hz : 0;
   if (!Number.isFinite(hz)) return null;
   return { ...shiftedPassbandWindow(name, widthHz, hz), legs: null, position: 'convention' };
-}
-
-/** Existing placement for callers supplying a single RF offset. */
-export function getLegacyPassbandEdgesHz(mode: string, widthHz: number, rfShiftHz: number): PassbandEdges | null {
-  return widthHz > 0 ? shiftedWindow(passbandPlacement(mode, true), widthHz, rfShiftHz) : null;
 }
 
 export function canResizeFromRightEdge(mode: string): boolean {

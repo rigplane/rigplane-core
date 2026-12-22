@@ -4,7 +4,7 @@
 
 import { TRACE_ATTACK, TRACE_DECAY } from '../../components-v2/panels/audio-scope/audio-spectrum-renderer';
 import { getPassbandGeometry } from '../../components/spectrum/passband-geometry';
-import { getLegacyPassbandEdgesHz, type PassbandEdges } from '$lib/radio/passband';
+import type { PassbandEdges } from '$lib/radio/passband';
 import { isRadioOwnedWindowScope } from '../../components/spectrum/spectrum-logic';
 import { ADAPTIVE_LEVELS, trackLevels, type LevelState } from './noise-floor';
 
@@ -114,9 +114,8 @@ export interface SpectrumOptions {
   // Passband overlay
   tuneHz: number;     // current tuned frequency (0 = hide)
   passband?: PassbandEdges | null;
-  passbandHz: number; // filter passband width in Hz (0 = hide)
-  passbandShiftHz: number; // IF/PBT-derived passband offset from carrier
-  mode: string;       // current mode (USB/LSB/CW/AM/FM) — affects passband placement
+  passbandHz: number; // filter passband width in Hz
+  mode: string;       // current receive mode
   scopeMode: number;  // 0=CTR, 1=FIX, 2=SCROLL-C, 3=SCROLL-F
   // MOR-2464: viewport center minus sample-window center, Hz. Positive
   // shifts the sampled content left; positions outside stay blank.
@@ -134,7 +133,6 @@ export const defaultSpectrumOptions: SpectrumOptions = {
   lineWidth: 1.2,
   tuneHz: 0,
   passbandHz: 0,
-  passbandShiftHz: 0,
   mode: '',
   scopeMode: 0,
   panoramaShiftHz: 0,
@@ -239,7 +237,7 @@ type GradCache = {
 
 const paintStates = new WeakMap<CanvasRenderingContext2D, SpectrumPaintState>();
 const STATIC_KEYS: readonly (keyof SpectrumOptions)[] = ['bgColor', 'gridColor', 'textColor', 'spanHz', 'centerHz',
-  'tuneHz', 'passbandHz', 'passbandShiftHz', 'mode', 'scopeMode', 'showRfOverlays', 'showTuneIndicator',
+  'tuneHz', 'scopeMode', 'showRfOverlays', 'showTuneIndicator',
   'tuneLineColor', 'passbandFillColor', 'passbandEdgeColor', 'sampleSpanHz', 'panoramaShiftHz'];
 
 class SpectrumPaintState {
@@ -274,7 +272,6 @@ function staticChanged(state: SpectrumPaintState, ctx: CanvasRenderingContext2D,
     || state.backingW !== ctx.canvas.width || state.backingH !== ctx.canvas.height
     || old.coverage?.startHz !== options.coverage?.startHz || old.coverage?.endHz !== options.coverage?.endHz
     || old.passband?.lowHz !== options.passband?.lowHz || old.passband?.highHz !== options.passband?.highHz
-    || (old.passband === undefined) !== (options.passband === undefined)
     || !sameHatchRanges(old.hatchRanges, options.hatchRanges)) return true;
   for (const key of STATIC_KEYS) if (!Object.is(old[key], options[key])) return true;
   return false;
@@ -414,7 +411,7 @@ function drawSpectrumBackground(ctx: CanvasRenderingContext2D, width: number, he
 }
 
 function drawSpectrumOverlay(ctx: CanvasRenderingContext2D, width: number, height: number, options: SpectrumOptions): void {
-  const { spanHz, centerHz, tuneHz, passbandHz, passbandShiftHz } = options;
+  const { spanHz, centerHz, tuneHz, passband } = options;
   // Tuning indicator + passband overlay
   if (options.showRfOverlays !== false && spanHz > 0) {
     // scopeMode: 0=CTR, 1=FIX, 2=SCROLL-C, 3=SCROLL-F
@@ -424,9 +421,7 @@ function drawSpectrumOverlay(ctx: CanvasRenderingContext2D, width: number, heigh
       ? clamp(((tuneHz - startHz) / spanHz) * width, 0, width)
       : width / 2;
 
-    const edges = options.passband === undefined
-      ? getLegacyPassbandEdgesHz(options.mode ?? '', passbandHz, passbandShiftHz) : options.passband;
-    const geometry = getPassbandGeometry(edges, spanHz, width, tunePx);
+    const geometry = getPassbandGeometry(passband ?? null, spanHz, width, tunePx);
 
     if (geometry && geometry.widthPx > 0) {
       const pbLeft = geometry.leftPx;

@@ -42,12 +42,6 @@ describe('getPassbandGeometry', () => {
   it('returns null for zero canvas width', () => {
     expect(getPassbandGeometry({ lowHz: 0, highHz: 2400 }, 12000, 0)).toBeNull();
   });
-
-  it('projects the segmentline skin’s legacy RF offset', () => {
-    expect(getPassbandGeometry('LSB', 2400, 300, 12000, 600)).toEqual({
-      leftPx: 195, rightPx: 315, widthPx: 120,
-    });
-  });
 });
 
 describe('getPassbandGeometry with tunePx offset (#552)', () => {
