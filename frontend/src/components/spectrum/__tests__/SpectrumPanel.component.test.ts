@@ -1284,19 +1284,33 @@ describe('SpectrumPanel component', () => {
     expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleOffset: 2, sampleAmplitudeMax: 160, adaptiveLevels: false });
   });
 
-  it('retains default audio follow intent after granted RF geometry and a QSY', () => {
-    runtimeHarness.state.currentCaps = { scopeSource: 'audio_fft' };
-    const target = mountPanel();
-    const subscription = () => JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
-    expect(subscription().view).toEqual({ follow: 'vfo', spanHz: 48000 });
-    harnessChannels.scope.fire(new Uint8Array(scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
-      viewStartHz: 14_026_000, viewEndHz: 14_074_000, pixels: new Uint8Array([0, 80, 160, 0]) })));
-    flushSync();
-    expect(subscription().view).toEqual({ follow: 'vfo', spanHz: 48000 });
-    const state = runtimeHarness.state.currentState as ServerState;
-    runtimeHarness.state.currentState = { ...state, main: { ...state.main, freqHz: 14_200_000 } };
-    flushSync();
-    expect(subscription().view).toEqual({ follow: 'vfo', spanHz: 48000 });
+  it('retains default audio follow intent after granted AM geometry and a QSY', async () => {
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400);
+    const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
+    try {
+      runtimeHarness.state.currentCaps = { scopeSource: 'audio_fft', audioFftAvailable: true, capabilities: [] };
+      const observed = { observed: true, freshness: 'fresh', availability: 'available', lastObservedMonotonic: 1 };
+      const paths = ['main.freqHz', 'main.mode', 'main.filterWidth'];
+      runtimeHarness.state.currentState = { providerGeneration: 17, active: 'MAIN',
+        main: { freqHz: 14_050_000, mode: 'AM', filterWidth: 6000 },
+        fieldStatus: Object.fromEntries(paths.map(path => [path, { ...observed, storePath: path }])) };
+      const target = mountPanel();
+      const subscription = () => JSON.parse(target.querySelector('.spectrum-panel')!.getAttribute('data-scope-subscription')!);
+      expect(subscription().view).toEqual({ follow: 'vfo', spanHz: 48000 });
+      harnessChannels.scope.fire(new Uint8Array(scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
+        viewStartHz: 14_026_000, viewEndHz: 14_074_000, pixels: new Uint8Array([0, 80, 160, 0]) })));
+      flushSync(); await flushWaterfallPaint();
+      expect(subscription().view).toEqual({ follow: 'vfo', spanHz: 48000 });
+      expect(spectrumRendererHarness.lastOptions).toMatchObject({ sampleWindow: { start: 0.5, end: 1 } });
+      const points = target.querySelector('.audio-outlines polygon')!.getAttribute('points')!.split(' ')
+        .map(point => Number(point.split(',')[0]));
+      expect(points.slice(0, 2)).toEqual([0, 0]);
+      expect(points[3]).toBeCloseTo(50);
+      const state = runtimeHarness.state.currentState as ServerState;
+      runtimeHarness.state.currentState = { ...state, main: { ...state.main, freqHz: 14_200_000 } };
+      flushSync();
+      expect(subscription().view).toEqual({ follow: 'vfo', spanHz: 48000 });
+    } finally { width.mockRestore(); height.mockRestore(); }
   });
 
   it.each(['radio', 'iq_fft', 'audio_fft'] as const)('preserves the configured %s default in the mounted panorama among all sources', (scopeDefaultSourceId) => {
@@ -6969,13 +6983,9 @@ describe('golden wire through actual WebSocket transport (MOR-4270)', () => {
       expect([...audioState.pixels]).toEqual([1, 127, 254]);
       expect(audioState.bandwidth).toBe(3_000);
       expect(audioState.filterWidth).toBe(2_400);
-      // MOR-4604: the audio axis labels the drawn passband mapping — '0' sits
-      // at the trapezoid's left edge (width 800, height 200, 2400/3600 filter
-      // ratio: bl = 400 − (360 − 58.1)·0.5 − 58.1 ≈ 190.95), no longer at the
-      // canvas centre of the old 48 kHz scale.
+      // Without a projection, the 800 px audio axis places zero at its centre.
       const zeroLabel = (noopCanvas.fillText as Mock).mock.calls.find((call: unknown[]) => call[0] === '0');
-      expect(zeroLabel?.[1]).toBeCloseTo(190.95, 6);
-      expect(zeroLabel?.[2]).toBe(197);
+      expect(zeroLabel).toEqual(['0', 400, 197]);
       runtimeHarness.state.currentCaps = { ...runtimeHarness.state.currentCaps as typeof IC7300_CAPABILITIES, scopeSource: 'audio_fft' };
       const centralAudio = mountPanel();
       expect(centralAudio.querySelector('.audio-source-label')).not.toBeNull();

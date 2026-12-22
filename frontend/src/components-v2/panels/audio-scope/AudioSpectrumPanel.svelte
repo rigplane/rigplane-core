@@ -1,10 +1,9 @@
 <script lang="ts">
-  import { audioScopeDisplayWindow, audioScopeFactsRevision, audioScopeIsSsb, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
+  import { audioScopeDisplayWindow, audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { deriveAudioSpectrumProps } from '$lib/runtime/adapters/panel-adapters';
   import type { CanvasSurfaceFacts } from '$lib/canvas/canvas-surface.svelte';
-  import { t } from '$lib/i18n';
   import AudioSpectrumCanvas from './AudioSpectrumCanvas.svelte';
 
   // ── Radio state extraction (via runtime adapter) ──
@@ -27,7 +26,6 @@
   // the full-band follow view.
   let audioView = $derived(audioScopePassbandView(runtime.state, runtime.caps));
   let audioWindow = $derived(audioScopeWindow(runtime.state, runtime.caps));
-  let edgesUnknown = $derived(audioWindow?.outline === null && !audioScopeIsSsb(runtime.state));
   // MOR-5865: the CW pitch, or RTTY mark/space, marked on the axis.
   let fftTones = $derived(audioScopeToneMarkers(runtime.state, runtime.caps));
   // MOR-5865 (R7): the audio the canvas shows — 0..4 kHz by default on one
@@ -81,7 +79,6 @@
   view: audioView, revision: audioScopeFactsRevision(runtime.state, runtime.caps),
 }}>
   <AudioSpectrumCanvas
-    edgesLabel={edgesUnknown ? t('core.scope.filterEdgesNotReported') : null}
     projection={fftProjection}
     data={null}
     onRegisterPush={(fn) => { fftPush = fn; }}

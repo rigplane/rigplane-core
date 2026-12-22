@@ -179,11 +179,10 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
     expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 24000 });
   });
 
-  it.each(['USB', 'LSB', 'RTTY', 'DSB'])('shows the unknown-edge notice only outside SSB (%s)', async (mode) => {
+  it.each(['USB', 'LSB', 'RTTY', 'DSB'])('omits the edge notice in %s', async (mode) => {
     patchAudioState({ mode, filterWidth: 2400 });
     await mountAndSubscribe();
-    const label = mode === 'USB' || mode === 'LSB' ? null : 'Radio does not report filter edges';
-    expect(target.querySelector('canvas')?.getAttribute('aria-label')).toBe(label);
+    expect(target.querySelector('canvas')?.getAttribute('aria-label')).toBeNull();
   });
 
   it.each(['USB', 'LSB', 'DATA-U', 'DATA-L'])('%s suppresses the edge notice while the width and PBT are unread', async (mode) => {

@@ -57,6 +57,8 @@ describe('MOR-4272 static layers and reused buffers', () => {
     const { ctx, labels, gradient, draw } = contexts(); const rs = new AudioSpectrumRendererState();
     const state: SpectrumState = { pixels: new Uint8Array(100).fill(80), bandwidth: 12000,
       filterWidth: 2400, filterWidthMax: 4000, ifShift: 0, pbtInner: 128, pbtOuter: 128,
+      projection: { zero: 0, perHz: 1 / 12000, spanHz: 12000 },
+      passband: { lowHz: 600, highHz: 3000, position: 'observed' },
       manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128 };
     renderAudioSpectrum(ctx, 400, 160, state, rs);
     const labelled = labels.mock.calls.length, gradients = gradient.mock.calls.length;
@@ -66,8 +68,14 @@ describe('MOR-4272 static layers and reused buffers', () => {
     expect(gradient).toHaveBeenCalledTimes(gradients);
     expect(draw).toHaveBeenCalled();
     expect(allocated()).toBe(0);
-    renderAudioSpectrum(ctx, 400, 160, { ...state, ifShift: 200 }, rs);
+    const shifted = { ...state, ifShift: 200 };
+    renderAudioSpectrum(ctx, 400, 160, shifted, rs);
+    expect(labels).toHaveBeenCalledTimes(labelled);
+    expect(gradient).toHaveBeenCalledTimes(gradients);
+    renderAudioSpectrum(ctx, 400, 160, { ...shifted,
+      passband: { lowHz: 800, highHz: 3200, position: 'observed' } }, rs);
     expect(labels.mock.calls.length).toBeGreaterThan(labelled);
+    expect(gradient).toHaveBeenCalledTimes(gradients + 1);
   });
 });
 

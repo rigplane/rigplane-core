@@ -292,12 +292,6 @@ export function audioScopeWindow(state: ServerState | null, caps: Capabilities |
   };
 }
 
-/** The edge notice is suppressed for SSB even before its filter facts arrive. */
-export function audioScopeIsSsb(state: ServerState | null): boolean {
-  const mode = state?.main?.mode?.trim().toUpperCase().replace(/_/g, '-');
-  return mode === 'USB' || mode === 'LSB' || mode === 'DATA-U' || mode === 'DATA-L';
-}
-
 /** MOR-5865 (R7): the audio the canvas shows by default on one side of the dial. */
 export const AUDIO_SCOPE_WINDOW_HZ = 4000;
 /** MOR-5865: the window shows at least this multiple of an observed filter width. */

@@ -512,7 +512,7 @@ describe('renderAudioSpectrum', () => {
 
     it('keeps the raw 0-255 placement when no domain is published', () => {
       const x = notchApexX({
-        ...baseState, pixels: null, manualNotch: true, notchFreq: 100,
+        ...baseState, ...observedEdges, pixels: null, manualNotch: true, notchFreq: 100,
       });
       expect(x).toBeCloseTo(TL + (100 / 255) * (TR - TL), 9);
     });

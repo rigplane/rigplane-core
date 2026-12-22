@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { resolveScopeSourceId, audioScopeFactsRevision, audioScopeIsSsb, audioScopePassbandView, audioScopeProjection, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
+  import { resolveScopeSourceId, audioScopeFactsRevision, audioScopePassbandView, audioScopeProjection, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
   import { heldScopeFacts } from '$lib/stores/scope-hold.svelte';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { ScopeRenderTrace, type TraceToken, type TraceSource, type TraceStatus } from '../../lib/runtime/scope-render-trace';
@@ -437,7 +437,6 @@
   // MOR-5865: the window belongs to the audio frame, and to audio mode only —
   // an RF source never renders a mirrored audio sample window.
   let audioWindow = $derived(audioFft ? audioScopeWindow(runtime.state, runtime.caps) : null);
-  let audioEdgesUnknown = $derived(audioFft && audioWindow?.outline == null && !audioScopeIsSsb(runtime.state));
   // The producer-cropped CW frame already carries the audio window.
   let audioSampleWindow = $derived(audioFft && audioProjection ? audioWindow?.cropped
     ? { start: audioProjection.perHz < 0 ? 1 : 0, end: audioProjection.perHz < 0 ? 0 : 1 }
@@ -447,13 +446,21 @@
   let audioWaterfallWidth = $state(0);
   let audioWaterfallHeight = $state(0);
   function centreAudioPolygon(width: number, height: number): AudioTrapezoid | null {
-    const passband = audioWindow?.outline;
+    const window = audioWindow;
+    if (!window?.outline) return null;
+    const passband = window.outline;
     const projection = audioProjection;
     const sample = audioSampleWindow;
-    if (!passband || passband.lowHz >= passband.highHz || !projection || !sample || !width || !height
+    if (passband.lowHz >= passband.highHz || !projection || !sample || !width || !height
       || sample.start === sample.end) return null;
-    return audioTrapezoidGeometry((hz) => width * (projection.zero + hz * projection.perHz - sample.start)
+    const polygon = audioTrapezoidGeometry((hz) => width * (projection.zero + hz * projection.perHz - sample.start)
       / (sample.end - sample.start), passband, height * 0.35);
+    // A double-sided frame includes negative audio, but this panel samples only 0 Hz and above.
+    if (window.fromHz >= 0) return polygon;
+    const [bl, tl, tr, br] = polygon;
+    if (br <= 0 || bl >= width) return null;
+    const visibleX = (x: number) => Math.max(0, Math.min(width, x));
+    return [visibleX(bl), visibleX(tl), visibleX(tr), visibleX(br)];
   }
   function centreAudioClip(polygon: AudioTrapezoid | null, width: number): string | undefined {
     const outline = audioWindow?.outline;
@@ -2161,7 +2168,6 @@
   {#if audioFft}
     <div class="audio-source-label">
       <span>Audio FFT · AF</span>
-      {#if audioEdgesUnknown}<span class="edges-not-reported">{t('core.scope.filterEdgesNotReported')}</span>{/if}
       <button type="button" aria-label="Scope viewer" aria-pressed={scopeDemandOn} onclick={() => setScopeDemand(!scopeDemandOn)}>
         Viewer {scopeDemandOn ? 'ON' : 'OFF'}
       </button>
@@ -2417,7 +2423,6 @@
     border-inline: 1px dashed rgba(255, 255, 255, 0.25);
   }
   .audio-source-label { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; color: var(--text-muted); font-size: 12px; }
-  .edges-not-reported { font: 11px system-ui, sans-serif; }
   .audio-fft :global(canvas) { cursor: default; }
   .spectrum-panel {
     position: relative;
