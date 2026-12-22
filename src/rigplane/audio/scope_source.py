@@ -200,6 +200,7 @@ class AudioFftSource:
         receiver: int | None = None,
         *,
         apply_width: bool = True,
+        resume: bool = False,
     ) -> GrantedView:
         # The FFT crop writes nothing, so apply_width changes nothing here.
         resolved = self.resolve_view(view, receiver)

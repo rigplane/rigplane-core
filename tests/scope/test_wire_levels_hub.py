@@ -271,7 +271,7 @@ class Source:
     def coverage_for(self, view, receiver=None):
         return Coverage(0, 4)
 
-    async def set_view(self, view, receiver=None, *, apply_width=True):
+    async def set_view(self, view, receiver=None, *, apply_width=True, resume=False):
         return GrantedView(view, self.coverage_for(view, receiver))
 
     async def start(self):

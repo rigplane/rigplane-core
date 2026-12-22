@@ -16,6 +16,7 @@ from rigplane.core.exceptions import (
     ConnectionError,
     TimeoutError,
 )
+from rigplane.runtime.radio_scope_source import SPAN_APPLICABLE_SCOPE_MODES
 from rigplane.scope import ScopeFrame
 from rigplane.scope.models import ScopeDemand
 
@@ -159,6 +160,12 @@ class ScopeSession:
         # wait for the first frame after it (MOR-4532 bounded settle).
         self._settling: set[tuple[int, ScopeSetting]] = set()
         self._restore_pending = False
+        # May the pending restore remember the span it puts back? Only a
+        # restore from the last WEB viewer leaving may; an SDK release may not.
+        self._restore_remembers_span = False
+        # Per receiver: (user span preset, restored span preset), recorded
+        # when the grace restore's span write succeeds.
+        self._restored_spans: dict[int, tuple[int, int]] = {}
         self._event_tasks: set[asyncio.Task[None]] = set()
 
     @property
@@ -247,6 +254,49 @@ class ScopeSession:
         restore like every other setting.
         """
         await self.configure(receiver=receiver, span=self._spans.index(int(span_hz)))
+
+    async def resume_span(self, span_hz: float, receiver: int) -> None:
+        """Re-apply the span the grace restore put back, after a reconnect.
+
+        The first returning web follow subscription consumes the
+        remembered (user, restored) pair whether it matches or not.
+        ``span_hz`` is the profile preset value, like ``set_span``'s.
+        """
+        remembered = self._restored_spans.pop(receiver, None)
+        if remembered is None or self._read_receiver is None:
+            return
+        user_span, restored_span = remembered
+        try:
+            preset = self._spans.index(int(span_hz))
+        except ValueError:
+            return
+        if preset != user_span:
+            return
+        # A change on the radio wins: only a live per-receiver read (never
+        # the cached span) may confirm the radio still sits on the restored
+        # span; an unread, failed or differing read writes nothing.
+        try:
+            live = await self._read_receiver(receiver)
+        except (CommandError, ConnectionError, TimeoutError, asyncio.TimeoutError):
+            live = None
+        if (
+            live is None
+            or live.mode not in SPAN_APPLICABLE_SCOPE_MODES
+            or live.span != restored_span
+        ):
+            logger.info(
+                "event=scope_span_resume_dropped receiver=%s restored_span=%s live=%r",
+                receiver,
+                restored_span,
+                live,
+            )
+            return
+        # Through set_span/configure, so the span is captured and restored
+        # again later; a failure is a follow write failure (MOR-4532).
+        await self.set_span(span_hz, receiver)
+        logger.info(
+            "event=scope_span_resumed receiver=%s span_preset_hz=%s", receiver, span_hz
+        )
 
     async def set_center(self, center_hz: float, span_hz: float, receiver: int) -> None:
         """Center-mode viewport write.
@@ -475,6 +525,9 @@ class ScopeSession:
 
     async def set_demand(self, demand: ScopeDemand, *, owner: str = "web") -> None:
         async with self._lock:
+            if owner == "sdk" and not demand.subscribers:
+                # An explicit SDK release drops any remembered span resume.
+                self._restored_spans.clear()
             previous = self._demands.get(owner, ScopeDemand(0, 0))
             self._demands[owner] = demand
             if demand != previous:
@@ -500,6 +553,7 @@ class ScopeSession:
                     self._release_task = None
                 grace = 0.0 if owner == "sdk" else self._grace
                 self._restore_pending = True
+                self._restore_remembers_span = owner != "sdk"
                 self._release_at = self._clock() + grace
                 if grace:
                     self._release_task = asyncio.create_task(
@@ -930,6 +984,9 @@ class ScopeSession:
                     raise ValueError(f"unknown scope setting {name}")
                 if self._validate is not None:
                     self._validate(cast(ScopeSetting, name), value, receiver)
+            if "span" in settings:
+                # An explicit span request drops a remembered span resume.
+                self._restored_spans.pop(receiver, None)
             previous_desired = dict(self._desired)
             self._set_desired(receiver=receiver, **settings)
             try:
@@ -1060,10 +1117,22 @@ class ScopeSession:
                 # stale snapshot the copy above still carries.
                 if self._previous.get((receiver, name)) != value:
                     continue
+                applied_before = self._applied.get((receiver, name))
                 try:
                     await self._put(name, value, receiver)
                 except BaseException as exc:
                     failures.append(exc)
+                else:
+                    # The grace restore put the radio's own span back:
+                    # remember the pair for resume_span — only a successful
+                    # write that moved the span records one.
+                    if (
+                        name == "span"
+                        and self._restore_remembers_span
+                        and isinstance(applied_before, int)
+                        and applied_before != value
+                    ):
+                        self._restored_spans[receiver] = (applied_before, value)
             for slot, value in tuple(self._fixed.items()):
                 # Same adoption race for shared fixed-edge slots (the
                 # snapshot also keeps the iteration safe when an

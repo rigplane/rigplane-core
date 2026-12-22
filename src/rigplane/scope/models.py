@@ -472,9 +472,13 @@ class ScopeSourcePlugin(Protocol):
         receiver: int | None = None,
         *,
         apply_width: bool = True,
+        resume: bool = False,
     ) -> GrantedView:
         """Act on a view request; ``apply_width=False`` (MOR-4532) means a
-        follow width is context only and must cause no width write."""
+        follow width is context only and must cause no width write.
+        ``resume=True`` marks a real web subscription: only it may
+        consume a remembered span resume — an internal subscription,
+        restart or regrant must pass the default."""
         ...
 
     def view_settled(self, receiver: int | None = None) -> bool:

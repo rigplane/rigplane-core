@@ -73,6 +73,17 @@ class RadioScopeWriter(Protocol):
         write would flip it away.
         """
 
+    async def resume_span(self, span_hz: float, receiver: int) -> None:
+        """Re-apply a remembered span once after a reconnect, if valid.
+
+        ``span_hz`` is the profile preset value, like ``set_span``'s.
+        The writer remembered (user span, restored span) when its own
+        grace restore wrote the radio's original span back; the first
+        returning web follow subscription consumes that memory whether
+        it matches or not, live-reads the receiver, and writes only
+        when the radio still sits on the restored span.
+        """
+
     async def set_center(self, center_hz: float, span_hz: float, receiver: int) -> None:
         """Tune the center-mode viewport.
 
@@ -296,6 +307,7 @@ class RadioScopeSource:
         receiver: int | None = None,
         *,
         apply_width: bool = True,
+        resume: bool = False,
     ) -> GrantedView:
         selected = self._receiver(receiver)
         resolved = self.resolve_view(view, selected)
@@ -310,6 +322,16 @@ class RadioScopeSource:
             # MOR-4532: a re-sent subscription or requestSeq 0 carries its
             # follow width as context only: no span or mode write. The
             # grant follows the radio's own window, as after a failed write.
+            if resume:
+                # ...except when the session's grace restore put the
+                # user's span back while the page was away: this first
+                # returning web subscription may re-apply it (a failed
+                # write is a failed follow write — the grant follows).
+                _, preset = self._center_span(view, selected)
+                try:
+                    await self._writer.resume_span(preset, selected)
+                except (CommandError, TimeoutError, asyncio.TimeoutError):
+                    pass
             return self._follow_grant(view, selected)
         if observed_mode in RADIO_OWNED_WINDOW_SCOPE_MODES:
             # MOR-4392 round 2, gate round 1: the REQUESTED receiver is in

@@ -1632,3 +1632,232 @@ async def test_4565_unknown_observed_span_writes_once(model):
         ("span", profile.scope_span_presets_hz.index(25_000), 0)
     ]
     assert ("mode", 0, 0) in sim.writes
+
+
+# ---------------------------------------------------------------------------
+# Span resume after a reconnect (the grace restore remembers the user's
+# span; the first returning web follow subscription re-applies it once).
+# ---------------------------------------------------------------------------
+
+
+def _resume_rig(model, *, grace=0):
+    """The two real objects — RadioScopeSource over ScopeSession — on a
+    fake radio whose own span is the 100 kHz view (50 kHz half-width
+    preset) while the user views 200 kHz (100 kHz preset)."""
+    from rigplane.runtime.scope_session import ScopeSession
+
+    profile = load_rig(Path("rigs") / f"{model}.toml").to_profile()
+    sim = _SimRadio(profile, start_span_hz=50_000)
+
+    async def read_receiver(receiver):
+        from rigplane.runtime.scope_session import ScopeState
+
+        # The live per-receiver read: current sim state, so a test
+        # mutation of sim.span_index models a front-panel change.
+        return ScopeState(False, False, sim.mode, sim.span_index, 1)
+
+    sim.read_receiver = read_receiver
+    session = ScopeSession(
+        sim.read,
+        sim.write,
+        sim.read_fixed,
+        sim.read_receiver,
+        sim.tuned,
+        spans=profile.scope_span_presets_hz,
+        ready=True,
+        disable_grace_seconds=grace,
+    )
+    source = RadioScopeSource(profile, session)
+    hub, _, Subscription = _sim_hub(source)
+    return profile, sim, session, hub, Subscription
+
+
+def _span_writes(sim):
+    return [w for w in sim.writes if w[0] == "span"]
+
+
+async def _restore_after_200k_view(profile, sim, hub, Subscription):
+    """Subscribe at the 200 kHz view, then leave: the grace restore puts
+    the radio's own 100 kHz view back and the span write is remembered."""
+    user = profile.scope_span_presets_hz.index(100_000)
+    restored = profile.scope_span_presets_hz.index(50_000)
+    sub = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20)
+    )
+    assert _span_writes(sim) == [("span", user, 0)]
+    await sub.close()
+    assert sim.span_index == restored
+    sim.writes.clear()
+    return user, restored
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_reconnect_after_grace_restore_reapplies_user_span_once(model):
+    """The browser drops for longer than the 5 s web grace: the session
+    restores the radio's own span and remembers the pair. The returning
+    page re-sends its 200 kHz width as context only (requestSeq 0), and
+    the session writes the user's span again — exactly once."""
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    user, restored = await _restore_after_200k_view(profile, sim, hub, Subscription)
+    back = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+        apply_width=False,
+    )
+    try:
+        assert _span_writes(sim) == [("span", user, 0)]
+        assert sim.span_index == user
+        # Consumed: a second context-only resubscribe writes nothing.
+        sim.writes.clear()
+        again = await hub.subscribe(
+            Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+            apply_width=False,
+        )
+        try:
+            assert _span_writes(sim) == []
+        finally:
+            await again.close()
+    finally:
+        await back.close()
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_reconnect_after_grace_restore_writes_nothing_when_radio_moved(model):
+    """A change on the radio wins: the span was moved on the front panel
+    during the gap, so the live read differs from the restored value —
+    the memory is dropped and nothing is written."""
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    await _restore_after_200k_view(profile, sim, hub, Subscription)
+    moved = profile.scope_span_presets_hz.index(250_000)
+    sim.span_index = moved  # front panel, behind Core's back
+    back = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+        apply_width=False,
+    )
+    try:
+        assert _span_writes(sim) == []
+        assert sim.span_index == moved
+    finally:
+        await back.close()
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_other_width_reconnect_consumes_the_memory(model):
+    """The first web follow subscription after the restore consumes the
+    memory whether it matches or not: another page at a different width
+    reconnects first (nothing written), the original page then gets
+    nothing either."""
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    await _restore_after_200k_view(profile, sim, hub, Subscription)
+    other = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 50_000), 475, 20),
+        apply_width=False,
+    )
+    try:
+        assert _span_writes(sim) == []
+        original = await hub.subscribe(
+            Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+            apply_width=False,
+        )
+        try:
+            assert _span_writes(sim) == []
+        finally:
+            await original.close()
+    finally:
+        await other.close()
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_reconnect_within_grace_writes_nothing(model):
+    """A reconnect inside the 5 s grace cancels the restore: no span was
+    put back, nothing is remembered, the context-only width writes
+    nothing — the radio simply keeps the user's span."""
+    profile, sim, session, hub, Subscription = _resume_rig(model, grace=30)
+    user = profile.scope_span_presets_hz.index(100_000)
+    sub = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20)
+    )
+    assert _span_writes(sim) == [("span", user, 0)]
+    await sub.close()  # restore now pending on the 30 s grace
+    sim.writes.clear()
+    back = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+        apply_width=False,
+    )
+    try:
+        assert _span_writes(sim) == []
+        assert sim.span_index == user
+    finally:
+        await back.close()
+    # Do not leave the pending grace task behind for the loop teardown.
+    await session.flush_pending_restore()
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_explicit_span_request_drops_the_memory(model):
+    """An explicit span request (a new requestSeq, i.e. a span write
+    through configure) drops the memory: the later context-only
+    resubscribe re-applies nothing."""
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    await _restore_after_200k_view(profile, sim, hub, Subscription)
+    explicit = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 100_000), 475, 20)
+    )
+    try:
+        sim.writes.clear()
+        back = await hub.subscribe(
+            Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+            apply_width=False,
+        )
+        try:
+            assert _span_writes(sim) == []
+        finally:
+            await back.close()
+    finally:
+        await explicit.close()
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_sdk_release_drops_the_memory(model):
+    """An SDK release drops the memory: a context-only web resubscribe
+    after it re-applies nothing."""
+    from rigplane.scope.models import ScopeDemand
+
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    await _restore_after_200k_view(profile, sim, hub, Subscription)
+    await session.set_demand(ScopeDemand(0, 0), owner="sdk")
+    back = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+        apply_width=False,
+    )
+    try:
+        assert _span_writes(sim) == []
+    finally:
+        await back.close()
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_reapplied_span_is_restored_again_when_viewers_leave(model):
+    """The re-applied span goes through the normal configure path, so it
+    is captured like any other span: when the viewers leave again the
+    radio's own span is restored again — and the cycle can repeat."""
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    user, restored = await _restore_after_200k_view(profile, sim, hub, Subscription)
+    back = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+        apply_width=False,
+    )
+    assert _span_writes(sim) == [("span", user, 0)]
+    sim.writes.clear()
+    await back.close()
+    # Restored a second time, and remembered again.
+    assert ("span", restored, 0) in _span_writes(sim)
+    assert sim.span_index == restored
+    sim.writes.clear()
+    third = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+        apply_width=False,
+    )
+    try:
+        assert _span_writes(sim) == [("span", user, 0)]
+    finally:
+        await third.close()

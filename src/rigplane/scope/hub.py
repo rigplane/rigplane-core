@@ -396,7 +396,12 @@ class ScopeHub:
     ) -> HubSubscription:
         grant = (
             await source.plugin.set_view(
-                request.view, request.receiver, apply_width=apply_width
+                request.view,
+                request.receiver,
+                apply_width=apply_width,
+                # A real web subscription (the requestSeq path): the only
+                # caller allowed to consume a remembered span resume.
+                resume=True,
             )
             if request.max_fps > 0
             else GrantedView(
