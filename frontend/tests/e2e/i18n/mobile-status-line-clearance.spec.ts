@@ -264,7 +264,9 @@ async function probeRestoringDelay(
     };
     animation.currentTime = 1000;
     result.visibleVisibility = getComputedStyle(line).visibility;
-    animation.currentTime = null;
+    // Rewind instead of clearing: currentTime may not go from resolved back
+    // to unresolved, so hand the animation back to the clock via play().
+    animation.currentTime = 0;
     animation.play();
     return result;
   }, selectors);
