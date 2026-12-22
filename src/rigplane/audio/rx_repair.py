@@ -466,3 +466,21 @@ class RxSilenceRepair:
                     and self._silence_repair_silence_over()
                 ):
                     self._reset_audio_silence_repair_episode()
+                elif (
+                    self._radio.rx_repair_connection_generation()
+                    != (civ_epoch, owner_stop_epoch)
+                    and self._session.rx_demand > 0
+                    and self._radio.rx_repair_link_up()
+                    and not self._silence_repair_silence_over()
+                ):
+                    # MOR-6056, the dropped trigger: this task belongs to an
+                    # OLD connection generation (a reconnect or a power cycle
+                    # moved the generation under its wait), so it ends here
+                    # without repairing — and nobody would offer the trigger
+                    # again. Demand is still held and frames are still
+                    # missing, so offer it once for the CURRENT generation.
+                    # An owner ``disconnect()`` moves the generation too, but
+                    # it drops the RX demand and the link — and ``cancel()``
+                    # clears the task slot before this point — so an owner
+                    # stop still ends everything, with no endless restart.
+                    self._schedule_audio_silence_repair()
