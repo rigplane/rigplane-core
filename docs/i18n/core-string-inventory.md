@@ -485,9 +485,31 @@ marker instead of empty cells):
 - Empty state: `core.memory.noLocalChannels`
   (`RigPlane has not recorded any channels.`).
 
-Notes: `M` / `CH` / `CLR` are glossary-stable (hardware mnemonics).
+Notes: `M` / `CH` / `CLR` are glossary-stable (hardware mnemonics), except
+the Memory window's clear button and its channel-number field, which
+`core.memory.clear` and `core.memory.storeToChannel` translate.
 `Yes`/`No`/`Cancel`/`Click to edit name` and the `core.memory.*` strings
 are ordinary translatable copy.
+
+Extraction (semantic surfaces): the strings of
+`frontend/src/semantic/MemorySurface.svelte` and
+`frontend/src/semantic/RadioMemoryList.svelte` now live in the locale
+catalogs (`frontend/src/lib/i18n/locales/*.json`); the English source is
+unchanged, only its source moved. Reused keys: `core.memory.recall`,
+`core.memory.store`, `common.action.cancel`, `core.spectrum.more`.
+New keys: `core.memory.radioMemories`, `core.memory.radioMemoriesLabel`,
+`core.memory.group`, `core.memory.reload`, `core.memory.storedCount.one` /
+`.other` (via `tPlural`), `core.memory.reading` (`{count}`),
+`core.memory.recallOnRadio`, `core.memory.memoryChannelsLabel`,
+`core.memory.showAll`, `core.memory.storeToChannel`,
+`core.memory.clickToEditName`, `core.memory.recallToVfo`,
+`core.memory.clearChannel`, `core.memory.clear`,
+`core.memory.storeToChannelTitle`, `common.action.yes`,
+`common.action.no`. Both memory lists use `core.memory.recall` for the
+Recall button. Left in English on purpose: the server-rendered `error`
+text in the radio-memory status line, the `DATA` mode suffix (glossary
+token), and the shift/tone cells (produced by `memory-list-format.ts`,
+not by these components).
 
 ### P1.5 — VFO header, ops, panel, mobile VFO bar, BandPlan / EiBi overlays
 

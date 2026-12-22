@@ -25,6 +25,7 @@
 </script>
 
 <script lang="ts">
+  import { t, tPlural } from '$lib/i18n';
   import { formatFrequencyString } from '../components-v2/display/frequency-format';
   import { formatShift, formatTone } from './memory-list-format';
 
@@ -61,12 +62,12 @@
   }
 </script>
 
-<section class="radio-memories" data-testid="radio-memories" aria-label="Radio memory channels">
+<section class="radio-memories" data-testid="radio-memories" aria-label={t('core.memory.radioMemoriesLabel')}>
   <div class="radio-memories-toolbar">
-    <strong>Radio memories</strong>
+    <strong>{t('core.memory.radioMemories')}</strong>
     {#if hasGroups && group !== null && groups}
       <label>
-        Group
+        {t('core.memory.group')}
         <input
           type="number" min={groups.first} max={groups.last} value={group}
           data-testid="radio-memories-group"
@@ -75,15 +76,15 @@
       </label>
     {/if}
     <button type="button" data-testid="radio-memories-reload" onclick={() => onReload?.()} disabled={status === 'loading'}>
-      Reload
+      {t('core.memory.reload')}
     </button>
     {#if hasMore}
       <button type="button" data-testid="radio-memories-more" onclick={() => onLoadMore?.()} disabled={status === 'loading'}>
-        More
+        {t('core.spectrum.more')}
       </button>
     {/if}
     <span data-testid="radio-memories-status" data-status={status}>
-      {#if status === 'loading'}Reading… {stored.length}{:else if status === 'error'}{error}{:else if status === 'ready'}{stored.length} stored{/if}
+      {#if status === 'loading'}{t('core.memory.reading', { count: stored.length })}{:else if status === 'error'}{error}{:else if status === 'ready'}{tPlural('core.memory.storedCount', stored.length)}{/if}
     </span>
   </div>
   <div class="radio-memories-list" role="list">
@@ -99,12 +100,12 @@
         <span class="rm-shift">{formatShift(entry)}</span>
         <span class="rm-tone">{formatTone(entry)}</span>
         <button
-          type="button" class="rm-recall" title="Recall this channel on the radio"
+          type="button" class="rm-recall" title={t('core.memory.recallOnRadio')}
           data-testid={`radio-memory-${entry.channel}-recall`}
           disabled={!recall || !onRecall}
           onclick={() => recallEntry(entry)}
         >
-          Recall
+          {t('core.memory.recall')}
         </button>
       </div>
     {/each}

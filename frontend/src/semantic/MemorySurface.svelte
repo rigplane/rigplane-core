@@ -209,14 +209,14 @@
   const ACTIVE_VFO_RESERVE_CH = 22;
 </script>
 
-<section class="memory-surface" data-testid="memory-surface" aria-label="Memory channels">
+<section class="memory-surface" data-testid="memory-surface" aria-label={t('core.memory.memoryChannelsLabel')}>
   {#if radioMemories}
     <RadioMemoryList {...radioMemories} />
   {/if}
   <div class="memory-toolbar">
     <label class="show-empty">
       <input type="checkbox" bind:checked={showEmpty} />
-      <span>All</span>
+      <span>{t('core.memory.showAll')}</span>
     </label>
     <span class="channel-count" data-testid="memory-count">{populatedCount}/{MAX_MEMORY_CHANNELS}</span>
     <span
@@ -240,7 +240,7 @@
   {#if storeTarget !== null}
     <div class="store-bar">
       <label class="store-label">
-        Store to CH
+        {t('core.memory.storeToChannel')}
         <input type="number" class="store-input" min="1" max={MAX_MEMORY_CHANNELS} bind:value={storeTarget} />
       </label>
       <button
@@ -251,7 +251,7 @@
       >
         {t('core.memory.store')}
       </button>
-      <button type="button" class="action-btn cancel-btn" onclick={() => (storeTarget = null)}>Cancel</button>
+      <button type="button" class="action-btn cancel-btn" onclick={() => (storeTarget = null)}>{t('common.action.cancel')}</button>
     </div>
   {/if}
 
@@ -290,7 +290,7 @@
             />
           {:else}
             <button
-              type="button" class="ch-name" title="Click to edit name"
+              type="button" class="ch-name" title={t('core.memory.clickToEditName')}
               data-testid={`memory-channel-${ch}-name`}
               onclick={() => startEditName(ch)}
             >
@@ -300,7 +300,7 @@
 
           <div class="ch-actions">
             <button
-              type="button" class="action-btn recall-btn" title="Recall to VFO"
+              type="button" class="action-btn recall-btn" title={t('core.memory.recallToVfo')}
               data-testid={`memory-channel-${ch}-recall`}
               disabled={!facts.vfoIdentityKnown}
               data-disabled-reason={!facts.vfoIdentityKnown ? 'vfo-identity-unknown' : undefined}
@@ -310,15 +310,15 @@
             </button>
 
             {#if confirmClear === ch}
-              <button type="button" class="action-btn clear-confirm" onclick={() => clearChannel(ch)}>Yes</button>
-              <button type="button" class="action-btn cancel-btn" onclick={() => (confirmClear = null)}>No</button>
+              <button type="button" class="action-btn clear-confirm" onclick={() => clearChannel(ch)}>{t('common.action.yes')}</button>
+              <button type="button" class="action-btn cancel-btn" onclick={() => (confirmClear = null)}>{t('common.action.no')}</button>
             {:else}
               <button
-                type="button" class="action-btn clear-btn" title="Clear channel"
+                type="button" class="action-btn clear-btn" title={t('core.memory.clearChannel')}
                 data-testid={`memory-channel-${ch}-clear`}
                 onclick={() => (confirmClear = ch)}
               >
-                CLR
+                {t('core.memory.clear')}
               </button>
             {/if}
           </div>
@@ -330,7 +330,7 @@
           <span class="ch-unknown" data-observed="false">{t('core.memory.channelContentUnknown')}</span>
           <div class="ch-actions">
             <button
-              type="button" class="action-btn store-btn-inline" title="Store VFO to this channel"
+              type="button" class="action-btn store-btn-inline" title={t('core.memory.storeToChannelTitle')}
               data-testid={`memory-channel-${ch}-store`}
               disabled={!facts.vfoIdentityKnown}
               data-disabled-reason={!facts.vfoIdentityKnown ? 'vfo-identity-unknown' : undefined}
