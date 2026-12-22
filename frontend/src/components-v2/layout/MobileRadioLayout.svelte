@@ -637,6 +637,35 @@
     finiteValue(meter.rfPower) !== null && finiteValue(meter.swr) !== null
       && finiteValue(meter.alc) !== null
   );
+  // MOR-6056 web part: keeps `--m-line-h` on the portrait overlay host at
+  // the live height of whichever status line it currently holds (the lines
+  // swap: link-loss paragraph ↔ RX-audio component ↔ none). The sticky
+  // anchor's `top` is computed from that height, so the line lets go of the
+  // panorama's lower edge exactly when its own top edge reaches the top of
+  // the scroll area. The host itself is zero-height, so a MutationObserver
+  // re-arms the ResizeObserver on each new line element.
+  function overlayLineHeight(host: HTMLElement) {
+    let observed: Element | null = null;
+    const resize = new ResizeObserver(() => sync());
+    const mutations = new MutationObserver(() => sync());
+    function sync() {
+      const child = host.firstElementChild;
+      if (child !== observed) {
+        resize.disconnect();
+        observed = child;
+        if (child) resize.observe(child);
+      }
+      host.style.setProperty('--m-line-h', `${child ? child.getBoundingClientRect().height : 56}px`);
+    }
+    mutations.observe(host, { childList: true });
+    sync();
+    return {
+      destroy() {
+        resize.disconnect();
+        mutations.disconnect();
+      },
+    };
+  }
 </script>
 
 {#if isLandscape}
@@ -874,21 +903,25 @@
         {/if}
       </div>
 
-      <!-- MOR-6056: one host for the phone's status lines, directly under the
-           S-meter bar — the link-loss line or the RX-audio line, never both
-           (the link-loss line wins). Over a spectrum the host takes no layout
-           space (zero height): the line is drawn over the top of .m-content
-           instead of pushing it, so the panorama, the chip row and the keys
-           never move. Without a spectrum the first thing below is the chip
-           row and a line over it would cover keys, so the host stays in the
-           layout flow there. -->
-      <div class="m-line-host" class:m-line-overlay={hasSpectrum()}>
+      <!-- MOR-6056 web part: the phone's status lines are defined ONCE in
+           this snippet (the link-loss line or the RX-audio line, never both
+           — the link-loss line wins) and rendered by ONE host at a time.
+           Without a spectrum the host keeps its old place in the layout
+           flow, directly under the S-meter bar: the first thing below is
+           the chip row and a line over it would cover keys. With a spectrum
+           the host is the zero-height sticky anchor inside .m-content
+           below — the two branches never render together, so there is never
+           a second copy of the line. -->
+      {#snippet statusLine()}
         {#if radioLinkLine}
           <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
         {:else}
           <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
         {/if}
-      </div>
+      {/snippet}
+      {#if !hasSpectrum()}
+        <div class="m-line-host">{@render statusLine()}</div>
+      {/if}
 
       <!-- ═══ SCROLLABLE CONTENT ═══ -->
       <main class="m-content">
@@ -906,6 +939,25 @@
               onScopeDemandChange={managedScopeRegion?.setDemand} />
             {/key}
           </section>
+          <!-- MOR-6056 web part: over a spectrum the one status line lives
+               at the LOWER edge of the panorama block, over the waterfall
+               (the bottom ≤80 px band, always waterfall thanks to
+               MIN_WATERFALL_HEIGHT), directly above the TX fault line and
+               the chip row. The host is a zero-height sticky anchor right
+               after the panorama: the line is bottom-anchored to it (bottom:
+               100%), takes no layout space and nothing moves when it comes
+               or goes — and the anchor sits OUTSIDE the keyed panel above,
+               so a scope remount never costs the line its state (pending
+               Retry, refusal). The anchor sticks at top: H (H = the live
+               line height in --m-line-h, kept current by the
+               overlayLineHeight action): while the panorama scrolls up the
+               line rides its lower edge, and once the line's own top edge
+               would pass the top of the scroll area the anchor sticks and
+               the line stays there like a sticky heading while the keys
+               scroll out from under it. -->
+          <div class="m-line-host m-line-overlay" use:overlayLineHeight>
+            {@render statusLine()}
+          </div>
         {/if}
 
         <!-- MOR-2816 (owner ruling 2026-09-28): the portrait VFO / RX-TX deck
@@ -1853,19 +1905,27 @@
     border-bottom: 1px solid var(--v2-border-darker, #1a1a2e);
   }
 
-  /* ── MOR-6056: the phone status-line host ──
+  /* ── MOR-6056 web part: the phone status-line host ──
      One wrapper holds whichever line is showing (link loss or the RX-audio
-     line). In the flow by default — the no-spectrum case, where the first
-     thing below is the chip row and a line over it would cover keys. Over a
-     spectrum it is a zero-height anchor: the line is absolutely positioned
-     over the top of .m-content and takes no layout space. The host itself
-     never catches taps — only the line inside it does. */
+     line). Without a spectrum it stays in the flow directly under the
+     S-meter bar, as before. With a spectrum it is a zero-height sticky
+     anchor directly after the panorama section: the line is bottom-anchored
+     to it — the lower edge of the 260 px panorama block, over the
+     waterfall, directly above the TX fault line and the chip row — and
+     takes no layout space, so nothing moves when a line comes or goes. The
+     anchor sticks at top: H (H = the live line height in --m-line-h, kept
+     current by the overlayLineHeight action): while the panorama scrolls up
+     the line rides its lower edge, and once the line's own top edge would
+     pass the top of the scroll area the anchor sticks and the line stays
+     there like a sticky heading while the keys scroll out from under it.
+     The host itself never catches taps — only the line inside it does. */
   .m-line-host {
     flex-shrink: 0;
   }
 
   .m-line-overlay {
-    position: relative;
+    position: sticky;
+    top: var(--m-line-h, 56px);
     height: 0;
     z-index: 20;
     pointer-events: none;
@@ -1873,9 +1933,13 @@
 
   .m-line-overlay > :global(*) {
     position: absolute;
-    top: 0;
     left: 0;
     right: 0;
+    bottom: 100%;
+    /* The waterfall is always at least 80 px tall (MIN_WATERFALL_HEIGHT in
+       SpectrumPanel.svelte), so a line of at most 80 px always stays over
+       the waterfall, also with the divider dragged fully down. */
+    max-height: 80px;
     pointer-events: auto;
   }
 
