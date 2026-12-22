@@ -291,7 +291,7 @@ async def test_sub_view_real_dispatch_preserves_main_sdk_selection(sdk):
 
 async def test_sdk_frames_stay_visible_when_web_pauses(sdk):
     radio, _ = sdk
-    await radio.enable_scope(policy="verify")
+    await radio.enable_scope(policy="verify", timeout=_STUCK_S)
     async with web(radio) as (_, client, base, protocols, _):
         async with client.ws_connect(base + "/api/v1/scope", protocols=protocols) as ws:
             await grant(ws)
@@ -408,7 +408,7 @@ async def test_uncertain_write_cannot_suppress_the_previous_acknowledged_value(
 
 async def test_verify_requires_new_activity_after_a_previous_stream(sdk):
     radio, sim = sdk
-    await radio.enable_scope(policy="verify")
+    await radio.enable_scope(policy="verify", timeout=_STUCK_S)
     sim._scope_stream = False
     with pytest.raises(TimeoutError, match="verification"):
         await radio.enable_scope(policy="verify", timeout=0.1)
@@ -475,7 +475,7 @@ async def test_invalid_deferred_setting_cannot_poison_later_work(sdk, defer, set
 async def test_panel_output_readbacks_allow_sdk_reenable(sdk):
     radio, sim = sdk
     try:
-        await radio.enable_scope(policy="verify")
+        await radio.enable_scope(policy="verify", timeout=_STUCK_S)
     except CommandError as exc:
         # MOR-5622: the fake NAKs every 0x27 from a client that is not the owner
         # of its open CI-V stream. Name that state when the first read is refused.
@@ -488,7 +488,7 @@ async def test_panel_output_readbacks_allow_sdk_reenable(sdk):
     sim._scope_10 = sim._scope_11 = 0
     assert await radio.get_scope_session_state() == (False, False)
     assert not radio.scope_session().enabled
-    await radio.enable_scope(policy="verify")
+    await radio.enable_scope(policy="verify", timeout=_STUCK_S)
     assert sim._scope_10 == sim._scope_11 == 1
 
 
