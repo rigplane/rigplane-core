@@ -798,6 +798,10 @@
     return shift?.kind === 'twin-pbt' && shift.innerHz !== shift.outerHz;
   }
 
+  function canResizePassbandInMode(mode: string): boolean {
+    return mode.trim().toUpperCase() !== 'LSB';
+  }
+
   let authorityShift = $derived(readPassbandShift(spectrumAuthority));
   let confirmedPassband = $derived(
     tuneVisible
@@ -866,7 +870,7 @@
     confirmedPassband && !displayStale
       && spectrumAuthority !== null
       && spectrumAuthority.rule !== null
-      && (canResizeFromRightEdge(spectrumAuthority.mode!) || hasUnequalPbt(passbandShift)),
+      && canResizePassbandInMode(spectrumAuthority.mode!),
   );
   // Clamped: the FIX-mode drag preview (MOR-4256) may point outside the
   // fixed sample window, where the marker pins to the edge exactly like the
@@ -1647,7 +1651,7 @@
     const geometry = readSampleGeometry(waterfallContent);
     const shift = readPassbandShift(accepted);
     if (!accepted || !accepted.rule || !geometry || !shift
-      || (!canResizeFromRightEdge(accepted.mode!) && !hasUnequalPbt(shift))) return;
+      || !canResizePassbandInMode(accepted.mode!)) return;
     if (!frequencyInView(accepted.frequencyHz!)) return;
     const rect = waterfallContent.getBoundingClientRect();
     event.preventDefault();
@@ -1676,10 +1680,11 @@
     const hzPerPx = span / geometry.elementWidth;
     const mode = authority.mode!;
     const shift = capture.shift;
+    const fromRightEdge = canResizeFromRightEdge(mode);
     let widthHz: number | null;
-    if (hasUnequalPbt(shift)) {
+    if (!fromRightEdge || hasUnequalPbt(shift)) {
       const pointerDeltaHz = (event.clientX - capture.startX) * hzPerPx;
-      widthHz = authority.filterWidthHz! + (canResizeFromRightEdge(mode) ? pointerDeltaHz : -pointerDeltaHz);
+      widthHz = authority.filterWidthHz! + (fromRightEdge ? pointerDeltaHz : -pointerDeltaHz);
     } else {
       const sampleX = Math.max(0, Math.min(geometry.elementWidth, event.clientX - capture.elementLeft));
       const carrierX = capture.carrierPx ?? geometry.elementWidth / 2;

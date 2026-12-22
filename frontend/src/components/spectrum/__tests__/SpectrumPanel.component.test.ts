@@ -4366,7 +4366,13 @@ describe('managed scope projection (MOR-2367)', () => {
     return { target, props, onScopeDemandChange };
   }
 
-  it('draws the twin-PBT overlap and resizes by the pointer delta', async () => {
+  it.each([
+    { mode: 'USB', outerHz: -200, lowHz: 300, highHz: 2200, handlePct: 52.2, dragPx: 1 },
+    { mode: 'DATA-L', outerHz: -200, lowHz: -2200, highHz: -300, handlePct: 47.8, dragPx: -1 },
+    { mode: 'DATA-L', outerHz: 300, lowHz: -2700, highHz: -300, handlePct: 47.3, dragPx: -1 },
+  ])('widens the $mode twin-PBT overlap (outer $outerHz Hz) when dragging away from the dial', async ({
+    mode, outerHz, lowHz, highHz, handlePct, dragPx,
+  }) => {
     const geometry = await import('../passband-geometry');
     const actual = await vi.importActual<typeof import('../passband-geometry')>('../passband-geometry');
     const project = vi.mocked(geometry.getPassbandGeometry);
@@ -4374,31 +4380,49 @@ describe('managed scope projection (MOR-2367)', () => {
     project.mockImplementation(actual.getPassbandGeometry);
     try {
       runtimeHarness.state.currentCaps = IC7300_STEPPED_CAPABILITIES;
-      authorityHarness.state.current = authority({ ifShiftHz: 50, pbtInnerHz: 300, pbtOuterHz: -200 });
+      const shiftHz = (300 + outerHz) / 2;
+      authorityHarness.state.current = authority({ mode, ifShiftHz: shiftHz, pbtInnerHz: 300, pbtOuterHz: outerHz });
       const { target } = managed({ state: 'current', tuple: {
-        frequencyHz: 14_050_250, mode: 'USB', widthHz: 2_400, shiftHz: 50,
-        shift: { kind: 'twin-pbt', innerHz: 300, outerHz: -200 },
+        frequencyHz: 14_050_250, mode, widthHz: 2_400, shiftHz,
+        shift: { kind: 'twin-pbt', innerHz: 300, outerHz },
         frameMode: 0, startHz: 14_000_000, endHz: 14_100_000,
       } });
       await flushWaterfallPaint();
       const { waterfall } = prepareGeometry(target);
       const overlay = waterfall.querySelector<HTMLElement>('.passband-overlay')!;
-      expect(Number.parseFloat(overlay.style.left)).toBeCloseTo(50.3);
-      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(1.9);
-      expect(spectrumRendererHarness.lastOptions.passband).toMatchObject({ lowHz: 300, highHz: 2200 });
+      const widthPct = (highHz - lowHz) / 1000;
+      expect(Number.parseFloat(overlay.style.left)).toBeCloseTo(50 + lowHz / 1000);
+      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(widthPct);
+      expect(spectrumRendererHarness.lastOptions.passband).toMatchObject({ lowHz, highHz });
 
-      const zone = waterfall.querySelector('.passband-resize-zone')!;
-      pointer(zone, 'pointerdown', 84, 104);
-      pointer(waterfall, 'pointermove', 84, 105);
-      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(2.4);
-      pointer(waterfall, 'pointerup', 84, 105);
+      const zone = waterfall.querySelector<HTMLElement>('.passband-resize-zone')!;
+      expect(Number.parseFloat(zone.style.left)).toBeCloseTo(handlePct);
+      const startX = handlePct * 2;
+      pointer(zone, 'pointerdown', 84, startX);
+      pointer(waterfall, 'pointermove', 84, startX + dragPx);
+      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(widthPct + 0.5);
+      pointer(waterfall, 'pointerup', 84, startX + dragPx);
       expect(handlerHarness.filter.onFilterWidthCommit).toHaveBeenCalledExactlyOnceWith(2_900, 0, 17);
       setFilterWidthLifecycle(pendingFilterWidthLifecycle(2_900, 0));
       flushSync();
-      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(2.4);
+      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(widthPct + 0.5);
     } finally {
       project.mockImplementation(previous);
     }
+  });
+
+  it('shows the LSB twin-PBT overlap without a resize handle', async () => {
+    runtimeHarness.state.currentCaps = IC7300_STEPPED_CAPABILITIES;
+    authorityHarness.state.current = authority({ mode: 'LSB', ifShiftHz: 50, pbtInnerHz: 300, pbtOuterHz: -200 });
+    const { target } = managed({ state: 'current', tuple: {
+      frequencyHz: 14_050_250, mode: 'LSB', widthHz: 2_400, shiftHz: 50,
+      shift: { kind: 'twin-pbt', innerHz: 300, outerHz: -200 },
+      frameMode: 0, startHz: 14_000_000, endHz: 14_100_000,
+    } });
+    await flushWaterfallPaint();
+
+    expect(target.querySelector('.passband-overlay')).not.toBeNull();
+    expect(target.querySelector('.passband-resize-zone')).toBeNull();
   });
 
   it.each([

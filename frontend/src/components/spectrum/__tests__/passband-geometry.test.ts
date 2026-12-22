@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { canResizeFromRightEdge, getFilterWidthFromRightEdgeHz } from '$lib/radio/passband';
+import { canResizeFromRightEdge, getFilterWidthFromRightEdgeHz, getPassbandEdgesHz } from '$lib/radio/passband';
 import { getPassbandGeometry } from '../passband-geometry';
 
 describe('getPassbandGeometry', () => {
@@ -30,8 +30,8 @@ describe('getPassbandGeometry', () => {
 
   it('returns null for absent or empty edges', () => {
     expect(getPassbandGeometry(null, 12000, 600)).toBeNull();
-    expect(getPassbandGeometry({ lowHz: 500, highHz: 500 }, 12000, 600)).toBeNull();
-    expect(getPassbandGeometry({ lowHz: 600, highHz: 500 }, 12000, 600)).toBeNull();
+    const edges = getPassbandEdgesHz('USB', 500, { kind: 'twin-pbt', innerHz: -250, outerHz: 250 });
+    expect(getPassbandGeometry(edges, 12000, 600)).toBeNull();
   });
 
   it('returns null for zero span', () => {

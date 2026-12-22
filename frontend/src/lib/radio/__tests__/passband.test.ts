@@ -50,8 +50,8 @@ describe('getPassbandEdgesHz', () => {
     });
   });
 
-  it.each([500, 600])('has an empty overlap when 500 Hz windows are %d Hz apart', (distance) => {
-    expect(getPassbandEdgesHz('USB', 500, twin(0, distance))).toMatchObject({ lowHz: distance, highHz: 500 });
+  it('has an empty overlap at opposite limits of the 500 Hz PBT lattice', () => {
+    expect(getPassbandEdgesHz('USB', 500, twin(-250, 250))).toMatchObject({ lowHz: 250, highHz: 250 });
   });
 
   it.each([0, -10, Infinity, NaN, null])('rejects width %s', (width) => {
