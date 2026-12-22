@@ -272,6 +272,19 @@ class ScopeSession:
             return
         if preset != user_span:
             return
+        # Transmitting writes nothing: configure would only park the span
+        # in _desired and a later reconcile would write it without looking
+        # at the radio again, over whatever the operator set meanwhile.
+        # The remembered pair is already consumed, as in the other drop
+        # paths, and the same drop log covers it.
+        if self._tx or (self.tx_probe is not None and self.tx_probe()):
+            logger.info(
+                "event=scope_span_resume_dropped receiver=%s restored_span=%s live=%r",
+                receiver,
+                restored_span,
+                None,
+            )
+            return
         # A change on the radio wins: only a live per-receiver read (never
         # the cached span) may confirm the radio still sits on the restored
         # span; an unread, failed or differing read writes nothing.
@@ -279,10 +292,17 @@ class ScopeSession:
             live = await self._read_receiver(receiver)
         except (CommandError, ConnectionError, TimeoutError, asyncio.TimeoutError):
             live = None
+        # A radio report observed while the read was in flight moved the
+        # applied span — it wins too. Transmit may also have begun during
+        # the read, so it is re-checked before the write.
+        applied_span = self._applied.get((receiver, "span"))
         if (
             live is None
             or live.mode not in SPAN_APPLICABLE_SCOPE_MODES
             or live.span != restored_span
+            or (applied_span is not None and applied_span != restored_span)
+            or self._tx
+            or (self.tx_probe is not None and self.tx_probe())
         ):
             logger.info(
                 "event=scope_span_resume_dropped receiver=%s restored_span=%s live=%r",

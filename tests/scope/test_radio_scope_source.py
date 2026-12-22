@@ -1861,3 +1861,72 @@ async def test_reapplied_span_is_restored_again_when_viewers_leave(model):
         assert _span_writes(sim) == [("span", user, 0)]
     finally:
         await third.close()
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_resume_during_transmit_is_dropped_and_never_written(model):
+    """A resume requested while the session transmits writes nothing —
+    not even after transmit ends: configure would only park the span in
+    the desired set and a later reconcile would write it without looking
+    at the radio again, over whatever the operator set meanwhile. The
+    memory is consumed like in the other drop paths."""
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    await _restore_after_200k_view(profile, sim, hub, Subscription)
+    await session.set_tx(True)
+    back = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+        apply_width=False,
+    )
+    try:
+        assert _span_writes(sim) == []
+        # Transmit ends: the dropped resume must not surface as a late
+        # span write from the reconcile that follows.
+        await session.set_tx(False)
+        assert _span_writes(sim) == []
+    finally:
+        await back.close()
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_radio_report_during_live_read_drops_the_resume(model):
+    """A radio report observed while the live read is in flight wins:
+    the read still returns the restored span, but the applied span moved,
+    so the memory is dropped and nothing is written."""
+    import asyncio
+
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    _, restored = await _restore_after_200k_view(profile, sim, hub, Subscription)
+    # Seed the per-receiver view so the follow mode probe inside the
+    # subscribe below reads nothing; only resume_span's live read then
+    # reaches the radio read.
+    await session.observed_scope_mode(0)
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+    live_read = session._read_receiver
+
+    async def gated_read(receiver):
+        read_started.set()
+        await release_read.wait()
+        return await live_read(receiver)
+
+    session._read_receiver = gated_read
+    subscribing = asyncio.create_task(
+        hub.subscribe(
+            Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+            apply_width=False,
+        )
+    )
+    await asyncio.wait_for(read_started.wait(), 1)
+    # Front panel moves the span while the live read is in flight; the
+    # radio's own span index stays the restored one, so the read still
+    # returns it.
+    moved = profile.scope_span_presets_hz.index(250_000)
+    assert moved != restored
+    session.observe("span", moved, 0)
+    release_read.set()
+    back = await subscribing
+    try:
+        assert _span_writes(sim) == []
+        assert sim.span_index == restored
+    finally:
+        await back.close()
