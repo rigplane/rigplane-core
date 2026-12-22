@@ -1571,6 +1571,27 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
       'portrait: the pinned status line covers the transmit warning (hit test at the centre of its text)')
       .toBe(true);
     expect(probe.hitIsLine, 'portrait: the hit at the warning\'s text centre landed on the status line').toBe(false);
+
+    // MOR-6056 web part: the warning is OPAQUE and paints the page's own
+    // colour. The page behind it is the layout's gradient, whose top
+    // stop is the token the warning carries: where the two can meet — the
+    // first line-height of the scroll area — the page shows that colour,
+    // so nothing looks different when the warning is not over the line.
+    const paint = await page.evaluate(() => {
+      const warning = document.querySelector('[data-testid="tx-fault-recovery"]')!;
+      const pageGradient = getComputedStyle(document.querySelector('.m-layout')!).backgroundImage;
+      return {
+        warning: getComputedStyle(warning).backgroundColor,
+        pageTopStop: /^linear-gradient\((rgba?\([^)]*\)) 0%/.exec(pageGradient)?.[1] ?? null,
+      };
+    });
+    const warningPaint = channelsOf(paint.warning);
+    expect(warningPaint && warningPaint.a, `portrait: the transmit warning is not opaque ("${paint.warning}")`).toBe(1);
+    const pagePaint = paint.pageTopStop === null ? null : channelsOf(paint.pageTopStop);
+    expect(pagePaint, `portrait: the page's background is not the gradient this test reads ("${paint.pageTopStop}")`).not.toBeNull();
+    expect(warningPaint && { r: warningPaint.r, g: warningPaint.g, b: warningPaint.b },
+      `portrait: the transmit warning does not paint the page's colour ("${paint.warning}" vs the page's top stop ${paint.pageTopStop})`)
+      .toEqual(pagePaint && { r: pagePaint.r, g: pagePaint.g, b: pagePaint.b });
   });
 }
 

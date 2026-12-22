@@ -1970,6 +1970,13 @@
   .m-content :global(.tx-fault-recovery) {
     position: relative;
     z-index: 21;
+    /* MOR-6056 web part: opaque. Painted above the pinned line, a
+       transparent box let both texts show through each other. The page
+       behind it is the layout's gradient; the warning can meet the pinned
+       line only in the first line-height of the scroll area, where the
+       page shows the gradient's top stop — the token used here, so the
+       warning paints the page's own colour where the two meet. */
+    background: var(--v2-bg-gradient-start);
   }
 
   .m-line-overlay > :global(*) {
