@@ -85,13 +85,16 @@ body {
  * containing block for its `position: fixed` descendants: filtering
  * `.status-bar` would re-anchor the popovers it hosts to that strip. The
  * phone layout has no status bar; its `.m-radio-link-line` states the same
- * fault and is exempt on the same grounds.
+ * fault and is exempt on the same grounds. In landscape the line lives
+ * inside the `.m-ls-overlay` top column (MOR-6056), so the column is exempt
+ * too — the line and the bar that hosts it keep their colour while the face
+ * loses its.
  *
  * The receiver deck is skipped on its own line and its children taken
  * instead: on the two desktop faces the deck is `display: contents`
  * (RadioLayout.svelte's `.desktop-control-face > .receiver-deck`), where a
  * filter would generate no box at all and veil nothing. */
-[data-link-fault] > *:not(.status-bar, .control-link-lost, .receiver-deck, .m-radio-link-line),
+[data-link-fault] > *:not(.status-bar, .control-link-lost, .receiver-deck, .m-radio-link-line, .m-ls-overlay),
 [data-link-fault] > .receiver-deck > * {
   filter: saturate(0.08) contrast(0.5) brightness(0.62);
 }

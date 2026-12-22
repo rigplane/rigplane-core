@@ -398,19 +398,24 @@ interface Rect { x: number; y: number; width: number; height: number }
 
 interface RadioLinkLineMeasure {
   line: Rect;
-  next: Rect | null;
-  nextClass: string | null;
+  parentClass: string | null;
+  parentBox: Rect | null;
+  prevSiblingClass: string | null;
+  bar: Rect | null;
   overlay: Rect | null;
   spectrum: Rect | null;
+  content: Rect | null;
   hitIsLine: boolean;
   style: { fontFamily: string; fontSize: string; fontWeight: string; firstLetter: string };
 }
 
 /**
  * Geometry and typography of the phone's radio-link line, read in the page:
- * its box, the box of the element that follows it in the DOM, the landscape
- * overlay bar and spectrum, whether the line is what a hit test finds at its
- * own centre, and the computed style the operator sees (including the
+ * its box, its placement context (parent and previous sibling — the
+ * MOR-6056 status-line host in portrait, the `.m-ls-overlay` column under
+ * the bar row in landscape), the landscape bar row and spectrum, the
+ * portrait scrolling content, whether the line is what a hit test finds at
+ * its own centre, and the computed style the operator sees (including the
  * first-letter pseudo-element's text transform).
  */
 async function measureRadioLinkLine(page: Page): Promise<RadioLinkLineMeasure | null> {
@@ -427,10 +432,13 @@ async function measureRadioLinkLine(page: Page): Promise<RadioLinkLineMeasure | 
     const style = getComputedStyle(line);
     return {
       line: rect(line)!,
-      next: rect(line.nextElementSibling),
-      nextClass: line.nextElementSibling?.className ?? null,
+      parentClass: line.parentElement?.className ?? null,
+      parentBox: rect(line.parentElement),
+      prevSiblingClass: line.previousElementSibling?.className ?? null,
+      bar: rect(document.querySelector('.m-ls-bar')),
       overlay: rect(document.querySelector('.m-ls-overlay')),
       spectrum: rect(document.querySelector('.m-ls-spectrum')),
+      content: rect(document.querySelector('.m-content')),
       hitIsLine: hit !== null && line.contains(hit),
       style: {
         fontFamily: style.fontFamily,
@@ -650,7 +658,7 @@ test.describe('i18n visual smoke (RP-ML-006)', () => {
     }
   }
 
-  test('radio-link line takes layout space and keeps one style — portrait and landscape', async ({ page }) => {
+  test('radio-link line takes no layout space and keeps one style — portrait and landscape', async ({ page }) => {
     const label = 'radio-link-line/en-US';
     await preparePage(page, 'en-US', { name: 'mobile', width: 390, height: 844 }, {
       state: mockDisconnectedState,
@@ -669,21 +677,34 @@ test.describe('i18n visual smoke (RP-ML-006)', () => {
       const found = m!;
       expect(found.line.height, `${label}/${name}: line has no height`).toBeGreaterThan(0);
       expect(found.hitIsLine, `${label}/${name}: something covers the line's centre`).toBe(true);
-      expect(found.next, `${label}/${name}: no element follows the line`).not.toBeNull();
-      expect(overlaps(found.line, found.next!), `${label}/${name}: line overlaps the next sibling`).toBe(false);
-      expect(found.line.y + found.line.height, `${label}/${name}: next sibling starts above the line's bottom edge`)
-        .toBeLessThanOrEqual(found.next!.y + 0.5);
       expect(parseFloat(found.style.fontSize), `${label}/${name}: font size`).toBeGreaterThanOrEqual(16);
       expect(found.style.firstLetter, `${label}/${name}: first-letter text transform`).toBe('uppercase');
     }
-    expect(portrait!.nextClass, 'radio-link-line/portrait: next sibling').toContain('m-content');
-    expect(landscape!.nextClass, 'radio-link-line/landscape: next sibling').toContain('m-ls-body');
-    expect(landscape!.overlay, 'radio-link-line/landscape: overlay bar missing').not.toBeNull();
-    expect(overlaps(landscape!.line, landscape!.overlay!), 'radio-link-line/landscape: line overlaps the overlay bar')
+    // MOR-6056 portrait: the line lives in the zero-height status-line host
+    // and is drawn over the top of .m-content instead of pushing it.
+    expect(portrait!.parentClass, 'radio-link-line/portrait: parent').toContain('m-line-host');
+    expect(portrait!.parentClass, 'radio-link-line/portrait: parent').toContain('m-line-overlay');
+    expect(portrait!.parentBox, 'radio-link-line/portrait: host box').not.toBeNull();
+    expect(portrait!.parentBox!.height, 'radio-link-line/portrait: host takes layout space').toBe(0);
+    expect(portrait!.content, 'radio-link-line/portrait: content missing').not.toBeNull();
+    expect(overlaps(portrait!.line, portrait!.content!), 'radio-link-line/portrait: line not drawn over .m-content')
+      .toBe(true);
+    expect(Math.abs(portrait!.line.y - portrait!.content!.y), 'radio-link-line/portrait: line not at the top of .m-content')
+      .toBeLessThanOrEqual(0.5);
+    // MOR-6056 landscape: the line lives in the .m-ls-overlay column directly
+    // under the bar row — it covers the scope, never a key of the bar.
+    expect(landscape!.overlay, 'radio-link-line/landscape: overlay column missing').not.toBeNull();
+    expect(landscape!.parentClass, 'radio-link-line/landscape: parent').toContain('m-ls-overlay');
+    expect(landscape!.prevSiblingClass, 'radio-link-line/landscape: previous sibling').toContain('m-ls-bar');
+    expect(landscape!.bar, 'radio-link-line/landscape: bar row missing').not.toBeNull();
+    expect(overlaps(landscape!.line, landscape!.bar!), 'radio-link-line/landscape: line overlaps the bar')
       .toBe(false);
+    expect(Math.abs(landscape!.line.y - (landscape!.bar!.y + landscape!.bar!.height)),
+      'radio-link-line/landscape: line not directly under the bar')
+      .toBeLessThanOrEqual(0.5);
     expect(landscape!.spectrum, 'radio-link-line/landscape: spectrum missing').not.toBeNull();
-    expect(overlaps(landscape!.line, landscape!.spectrum!), 'radio-link-line/landscape: line overlaps the spectrum')
-      .toBe(false);
+    expect(overlaps(landscape!.line, landscape!.spectrum!), 'radio-link-line/landscape: line not drawn over the spectrum')
+      .toBe(true);
     expect(landscape!.style, 'radio-link-line: one typography in both orientations').toEqual(portrait!.style);
   });
 });

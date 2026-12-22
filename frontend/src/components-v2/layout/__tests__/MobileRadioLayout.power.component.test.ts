@@ -200,7 +200,10 @@ describe('MOR-4920 mobile RX audio restoration status', () => {
       expect(status()?.querySelector('button')?.textContent).toBe(retry);
       expect(status()?.getAttribute('role')).toBe('status');
       expect(phone.querySelectorAll('[data-testid="rx-audio-restore-failed"]')).toHaveLength(1);
-      expect(status()?.closest('.m-content, .m-sheet, .m-ls-overlay')).toBeNull();
+      // MOR-6056: in landscape the line lives in the .m-ls-overlay column
+      // directly under the bar row — never inside the bar row itself, the
+      // scrolling content or a sheet.
+      expect(status()?.closest('.m-content, .m-sheet, .m-ls-bar')).toBeNull();
 
       setViewport(!landscape);
       window.dispatchEvent(new Event('resize'));

@@ -111,7 +111,9 @@
 
   // MOR-2241 — the same link-fault veil RadioLayout carries (app.css keys the
   // shared rule on `[data-link-fault]`); this layout has no status bar, its
-  // `.m-radio-link-line` states the fault and is exempt from the filter there.
+  // `.m-radio-link-line` states the fault. In landscape the line lives in the
+  // `.m-ls-overlay` column, which app.css exempts from the filter so the bar
+  // and the line stay readable.
   let linkFault = $derived(deriveLinkFault({
     everConnected: hasEverConnected(),
     wsConnected: getWsConnected(),
@@ -640,15 +642,9 @@
 <!-- ═══ LANDSCAPE: fullscreen spectrum + VFO overlay ═══ -->
 <div class="m-landscape" data-link-fault={linkFaultAttribute}>
   <KeyboardHandler config={keyboardConfig} onAction={keyboardHandlers.dispatch} />
-  <!-- Radio-link reason line: in the layout flow, so .m-ls-body (spectrum and
-       overlay bar) starts below it. -->
-  {#if radioLinkLine}
-    <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
-  {/if}
-  <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
   <div class="m-ls-body">
   <!-- MOR-2511 — a radio without a spectrum renders no stage at all; the
-       overlay below is absolutely positioned inside .m-ls-body and does not
+       overlay below is absolutely positioned over .m-ls-body and does not
        depend on this element. Pinned by the no-spectrum orientation tests in
        MobileRadioLayout.component.svelte.test.ts. -->
   {#if hasSpectrum()}
@@ -668,7 +664,14 @@
       </SemanticRadioSurfaces>
     </div>
   {/if}
+  </div>
+  <!-- MOR-6056: the top overlay is ONE absolutely positioned column holding
+       the bar first and, below it, whichever status line is showing — the
+       link-loss line or the RX-audio line, never both. The line takes no
+       layout space (it is drawn over the scope), so the bar — the mode keys,
+       tuning, UNKEY and PTT — never moves when a line shows or hides. -->
   <div class="m-ls-overlay">
+    <div class="m-ls-bar">
     <div class="m-ls-vfo">
       <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}"></span>
       <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
@@ -733,7 +736,15 @@
         {/if}
       {/if}
     </div>
-  </div>
+    </div>
+    <!-- MOR-6056: the one status line, directly under the bar and never on
+         top of a key of the bar. The link-loss line wins: while it shows,
+         the audio line does not. -->
+    {#if radioLinkLine}
+      <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+    {:else}
+      <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
+    {/if}
   </div>
   {#if stepPickerOpen}
     <div
@@ -862,12 +873,21 @@
         {/if}
       </div>
 
-      <!-- Radio-link reason line: outside the scrolling .m-content, directly
-           under the S-meter bar. -->
-      {#if radioLinkLine}
-        <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
-      {/if}
-      <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
+      <!-- MOR-6056: one host for the phone's status lines, directly under the
+           S-meter bar — the link-loss line or the RX-audio line, never both
+           (the link-loss line wins). Over a spectrum the host takes no layout
+           space (zero height): the line is drawn over the top of .m-content
+           instead of pushing it, so the panorama, the chip row and the keys
+           never move. Without a spectrum the first thing below is the chip
+           row and a line over it would cover keys, so the host stays in the
+           layout flow there. -->
+      <div class="m-line-host" class:m-line-overlay={hasSpectrum()}>
+        {#if radioLinkLine}
+          <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+        {:else}
+          <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
+        {/if}
+      </div>
 
       <!-- ═══ SCROLLABLE CONTENT ═══ -->
       <main class="m-content">
@@ -1362,8 +1382,9 @@
     flex-direction: column;
   }
 
-  /* Everything below the radio-link line: the spectrum and, absolutely
-     positioned inside it, the overlay bar. */
+  /* The landscape body: the spectrum fills it. The overlay bar and the one
+     status line float above it (see .m-ls-overlay) — nothing inside this
+     box moves when a line shows or hides. */
   .m-ls-body {
     flex: 1;
     min-height: 0;
@@ -1386,19 +1407,31 @@
     border-radius: 0 !important;
   }
 
+  /* MOR-6056: the overlay is the one absolutely positioned top COLUMN — the
+     bar row (.m-ls-bar) first, then whichever status line is showing. The
+     column hugs its content, so it has no empty parts that could catch
+     taps; the line below the bar covers only the scope, never a key of the
+     bar. The placement is what the bar always had — safe-area insets,
+     z-index — so the bar keeps its place and size whether or not a line
+     shows. */
   .m-ls-overlay {
     position: absolute;
     top: env(safe-area-inset-top, 0px);
     left: env(safe-area-inset-left, 0px);
     right: env(safe-area-inset-right, 0px);
     display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 4px 8px;
+    flex-direction: column;
     /* MOR-2551: opaque (was rgba(0, 0, 0, 0.65)) since the blur is gone; stays dark in every theme — its text is hard-coded for a dark bar. */
     background: rgb(0, 0, 0);
     z-index: 60;
     pointer-events: auto;
+  }
+
+  .m-ls-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 8px;
   }
 
   .m-ls-vfo {
@@ -1804,6 +1837,32 @@
     padding: 0 4px;
     background: var(--v2-bg-darker, #0a0a14);
     border-bottom: 1px solid var(--v2-border-darker, #1a1a2e);
+  }
+
+  /* ── MOR-6056: the phone status-line host ──
+     One wrapper holds whichever line is showing (link loss or the RX-audio
+     line). In the flow by default — the no-spectrum case, where the first
+     thing below is the chip row and a line over it would cover keys. Over a
+     spectrum it is a zero-height anchor: the line is absolutely positioned
+     over the top of .m-content and takes no layout space. The host itself
+     never catches taps — only the line inside it does. */
+  .m-line-host {
+    flex-shrink: 0;
+  }
+
+  .m-line-overlay {
+    position: relative;
+    height: 0;
+    z-index: 20;
+    pointer-events: none;
+  }
+
+  .m-line-overlay > :global(*) {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    pointer-events: auto;
   }
 
   /* ── Radio-link reason line: plain text, no icon, no animation ──

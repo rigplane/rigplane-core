@@ -125,4 +125,20 @@
     background: var(--v2-bg-input, #1a1a2e);
     color: var(--v2-text-primary, #fff);
   }
+
+  /* MOR-6056: a delayed appearance, not a transition — the restoring line
+     becomes visible only after it has been wanted for 1 s, so a sub-second
+     recovery never flashes it. animation-delay is not a duration, so the
+     global reduced-motion reset (styles/animations.css, which shortens
+     durations only) leaves the delay in force there too. `visibility`
+     keeps the line's layout space while it is hidden, so the desktop
+     status bar does not jiggle when the line appears. */
+  .restoring {
+    animation: restoring-appear 0s linear 1s both;
+  }
+
+  @keyframes restoring-appear {
+    from { visibility: hidden; }
+    to { visibility: visible; }
+  }
 </style>
