@@ -262,33 +262,30 @@ async function expectLineAtLowerEdge(page: Page, line: Locator, label: string): 
 }
 
 /**
- * Scrolled all the way down (on the SCOPE chip, the longest chip content),
- * the line sticks to the top edge of the scroll area and every key in the
- * scrolling content can be scrolled free of it: centred, each is hit at
- * its own centre, never on the line.
+ * The scrolled case: the line sticks to the top edge of the scroll area
+ * and every key in the scrolling content can be scrolled free of it —
+ * centred, each is hit at its own centre, never on the line.
+ *
+ * MOR-6056 scroll-reach finding: at the reference phone heights the
+ * stubbed chip panels are short — measured maxima under the panorama are
+ * ~10 px at 390x844 and ~168 px at 360x740 (per chip), so there the
+ * panorama can never scroll away and the pin never engages. The scrolled
+ * case therefore runs with the window shortened to 500 px (a real
+ * portrait geometry, no DOM manipulation): the same content then
+ * genuinely scrolls past the pin threshold (260 − line height). The
+ * reference viewport is restored afterwards.
  */
-async function expectLineStickyAtTop(page: Page, lineTestId: string, label: string): Promise<void> {
+async function expectLineStickyAtTop(
+  page: Page,
+  viewport: { width: number; height: number },
+  lineTestId: string,
+  label: string,
+): Promise<void> {
   const content = page.locator('.m-content');
   const line = page.getByTestId(lineTestId).first();
   await expect(line, `${label}: the line is not showing`).toBeVisible();
-  // Find the chip whose panel reaches furthest: the more content below the
-  // panorama, the further the panorama can scroll away. The measured
-  // per-chip maxima land in the failure text — the answer to "how far can
-  // the panorama scroll away".
-  const chips = page.locator('.m-chip');
-  const chipCount = await chips.count();
-  const maxima: string[] = [];
-  let tallest = 0;
-  let maxScroll = -1;
-  for (let i = 0; i < chipCount; i++) {
-    await chips.nth(i).click();
-    await page.waitForTimeout(50);
-    const m = await content.evaluate((el) => el.scrollHeight - el.clientHeight);
-    maxima.push(`${(await chips.nth(i).textContent())?.trim()}=${m.toFixed(0)}`);
-    if (m > maxScroll) { maxScroll = m; tallest = i; }
-  }
-  await chips.nth(tallest).click();
-  await page.waitForTimeout(50);
+  await page.setViewportSize({ width: viewport.width, height: 500 });
+  await settled(page);
   const scrolled = await content.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
     return { scrollTop: el.scrollTop, max: el.scrollHeight - el.clientHeight };
@@ -301,7 +298,7 @@ async function expectLineStickyAtTop(page: Page, lineTestId: string, label: stri
   expect(scrolled.scrollTop,
     `${label}: the panorama cannot scroll away far enough to pin the line`
       + ` (scrolled ${scrolled.scrollTop.toFixed(1)} of ${scrolled.max.toFixed(1)},`
-      + ` need ${(260 - lineBox.height).toFixed(1)}, per-chip maxima ${maxima.join(' ')})`)
+      + ` need ${(260 - lineBox.height).toFixed(1)})`)
     .toBeGreaterThanOrEqual(260 - lineBox.height - 1);
   await expect(line, `${label}: the line is gone after scrolling`).toBeVisible();
   await expect.poll(async () => (await line.boundingBox())!.y,
@@ -326,6 +323,8 @@ async function expectLineStickyAtTop(page: Page, lineTestId: string, label: stri
     expect(probe.hitIsLine, `${label}: the line covers the key "${probe.name}"`).toBe(false);
     expect(probe.reachable, `${label}: the key "${probe.name}" is not hittable at its centre`).toBe(true);
   }
+  await page.setViewportSize(viewport);
+  await settled(page);
 }
 
 /**
@@ -989,7 +988,7 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
 
     // The scrolled case: the line sticks to the top edge of the scroll
     // area and every key can be scrolled free of it.
-    await expectLineStickyAtTop(page, 'rx-audio-restore-failed', `portrait ${viewport.width}/scrolled`);
+    await expectLineStickyAtTop(page, viewport, 'rx-audio-restore-failed', `portrait ${viewport.width}/scrolled`);
 
     // Link loss, back at the top of the scroll area.
     prepared.setState(disconnectedWithFailureState);
@@ -998,7 +997,7 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
     const linkLine = page.getByTestId('radio-link-line');
     await expect(linkLine).toBeVisible();
     await expectLineAtLowerEdge(page, linkLine, `portrait ${viewport.width}/link-loss`);
-    await expectLineStickyAtTop(page, 'radio-link-line', `portrait ${viewport.width}/link-loss-scrolled`);
+    await expectLineStickyAtTop(page, viewport, 'radio-link-line', `portrait ${viewport.width}/link-loss-scrolled`);
   });
 
   test(`portrait ${viewport.width}x${viewport.height}: the panorama's message and its Resume stay clear of every line`, async ({ page }) => {
