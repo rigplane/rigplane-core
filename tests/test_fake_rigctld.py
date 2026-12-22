@@ -175,6 +175,23 @@ async def test_rigctld_owned_set_mode_with_extra_token_is_rejected(
 
 
 @pytest.mark.timeout(30)
+async def test_rigctld_owned_set_mode_with_bad_passband_is_rejected(
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-5466: ``M`` with a non-numeric passband answers ``RPRT -1`` and
+    keeps the mode and the passband."""
+    async with FakeRigctldServer() as server:
+        reader, writer = await _connect(server)
+        try:
+            await _send_line(writer, "M LSB bad")
+            assert await _read_lines(reader, 1) == ["RPRT -1"]
+            await _send_line(writer, "m")
+            assert await _read_lines(reader, 2) == ["USB", "2400"]
+        finally:
+            await _close(writer)
+
+
+@pytest.mark.timeout(30)
 async def test_rigctld_owned_unsupported_command_returns_enimpl(
     virtual_clock: VirtualClock,
 ) -> None:

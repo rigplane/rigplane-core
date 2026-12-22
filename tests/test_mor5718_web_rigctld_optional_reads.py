@@ -11,6 +11,7 @@ from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
 from rigplane.backends.rigctld_client import RigctldClientRadio
 from rigplane.rig_loader import load_rig
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.state_schema import ServerStatePublic
 from testkit.test_sim_ftx1_send_cw_text import _request
 
 _RIGS = Path(__file__).parents[1] / "rigs"
@@ -117,14 +118,14 @@ async def test_web_survives_optional_rigctld_read_refusals(profile_file: str) ->
             assert status == 200, result
             assert result["ok"] is True, result
             assert "M LSB -1" in fake.commands_seen
+            # MOR-5466 follow-up: read the mode back through the public typed
+            # contract instead of raw dict keys.
             async with asyncio.timeout(15):
                 while True:
                     status, state = await _request(web.port, "GET", "/api/v1/state")
                     assert status == 200, state
-                    if (
-                        state["main"]["mode"] == "LSB"
-                        and state["main"].get("filterWidth") == 2400
-                    ):
+                    parsed = ServerStatePublic.model_validate(state)
+                    if parsed.main.mode == "LSB" and parsed.main.filterWidth == 2400:
                         break
                     await asyncio.sleep(0.05)
         finally:
