@@ -655,10 +655,27 @@ class _RigctldCommandExecutor:
                     )
                 )
                 and self.handler._has_canonical_state_store
-                and self.handler._resolve_rigctld_rf_state()
-                is not tx_interlock.RfState.RX
             ):
-                raise _RigctldCommandFailure(HamlibError.ERJCTED)
+                rf_state = self.handler._resolve_rigctld_rf_state()
+                if rf_state is tx_interlock.RfState.UNKNOWN and isinstance(
+                    classification.command, tx_commands.PttOn
+                ):
+                    # MOR-1810: transmit is not blocked by missing
+                    # confirmation. The PTT observation can be missing or
+                    # stale when a client keys — on the standalone server it
+                    # is periodically not fresh (MOR-1903/MOR-1929 track why)
+                    # — and refusing the key here answered ``RPRT -9``, which
+                    # a hamlib client reads as a hard rig-control failure: a
+                    # logger lost a transmit slot with nothing wrong. The key
+                    # goes out and the missing reading is logged. The
+                    # positive TX reading below still refuses, and so does
+                    # every other BLOCK family on UNKNOWN.
+                    logger.warning(
+                        "rigctld: PTT ON without a usable PTT/RF reading "
+                        "(missing or stale); keying anyway"
+                    )
+                elif rf_state is not tx_interlock.RfState.RX:
+                    raise _RigctldCommandFailure(HamlibError.ERJCTED)
         await self._wait_predecessor()
         if ticket is not None:
             ticket.authority.validate(ticket)
@@ -1079,8 +1096,8 @@ class RigctldHandler:
           honestly report success. UNKNOWN below may not: it is a fault of
           unbounded duration, not a condition that resolves on its own.
         * **Unknown/stale RF truth** — truthful refusal, unchanged from
-          before this design and from what BLOCK-classified families still
-          do inside the executor.
+          before this design and from what the BLOCK-classified families
+          still do inside the executor (the key excepted, MOR-1810).
         """
         classification = _classify_rigctld_tx_intent(intent)
         if (
@@ -2339,21 +2356,22 @@ class RigctldHandler:
         what we started. RF truth decays, so that veto must latch when it is
         seen rather than be re-read at expiry.
 
-        ``UNKNOWN`` fires, and what earns that is decay **after a successful
-        arm** — not a rig that never had RF truth. ``PttOn`` is BLOCK-classified
-        (``_RigctldCommandExecutor.execute``), so against a canonical store the
-        key is already refused unless RF reads ``RX``: a rig with no PTT field
-        never reaches an arm at all. Two routes do reach it. The common one is
-        decay: the field we did observe goes STALE mid-over — polling stops,
+        ``UNKNOWN`` fires. Three routes reach it. Decay **after a successful
+        arm**: the field we did observe goes STALE mid-over — polling stops,
         the link degrades, the provider generation turns over — and the
-        resolver drops to ``UNKNOWN`` with the rig still keyed. The other is a
-        seat with no canonical store, where ``_has_canonical_state_store`` is
-        false, the BLOCK gate is skipped entirely, and a key is accepted at
-        ``rf=unknown`` and arms; not how the server wires this today, but the
-        branch is live. Voiding on either would discard the bound at precisely
-        the moment nothing else is watching. Still strictly safer
-        than the accepted precedent: MOR-1220 fires with no RF check whatever,
-        so this adds a veto and removes none.
+        resolver drops to ``UNKNOWN`` with the rig still keyed. Since
+        MOR-1810 a key is also *accepted* at ``rf=unknown``: a missing or
+        stale PTT reading no longer refuses ``PttOn`` (only a positive TX
+        reading does), so a rig whose PTT is never observed arms here
+        directly and, with no RX ever seen to void it, fires at the
+        deadline. The third is a seat with no canonical store, where
+        ``_has_canonical_state_store`` is false, the BLOCK gate is skipped
+        entirely, and a key is accepted at ``rf=unknown`` and arms; not how
+        the server wires this today, but the branch is live. Voiding on any
+        of these would discard the bound at precisely the moment nothing else
+        is watching. Still strictly safer than the accepted precedent:
+        MOR-1220 fires with no RF check whatever, so this adds a veto and
+        removes none.
 
         The write re-enters :meth:`_route_ptt`, byte-identical to a client
         ``T 0``, so a rig that somehow became managed in between stays the

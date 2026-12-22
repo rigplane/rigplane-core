@@ -224,9 +224,19 @@ def _attempt(radio: AsyncMock, routing: Mock, wire: bytes) -> AsyncMock:
     return radio._send_civ_raw
 
 
+# Every BLOCK wire is refused on a positive TX reading. On a missing or stale
+# reading every BLOCK wire but ``T 1`` is refused too: the key is the one
+# exception (MOR-1810, ``test_ptt_on_is_sent_without_a_usable_rf_reading``).
+_HARD_BLOCK_REFUSAL_ROWS = tuple(
+    (case, wire)
+    for case in ("tx", "absent", "stale", "generation")
+    for wire in _BLOCK_WIRES
+    if case == "tx" or wire != b"T 1"
+)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["tx", "absent", "stale", "generation"])
-@pytest.mark.parametrize("wire", _BLOCK_WIRES)
+@pytest.mark.parametrize(("case", "wire"), _HARD_BLOCK_REFUSAL_ROWS)
 @pytest.mark.parametrize(
     "public_store", [True, False], ids=["radio-store", "server-store"]
 )
@@ -255,6 +265,70 @@ async def test_hard_blocks_dispatch_once_with_fresh_rx(wire: bytes) -> None:
         radio._send_civ_raw.assert_awaited_once_with(
             bytes.fromhex(wire[2:].decode("ascii").replace(" ", ""))
         )
+
+
+# ── MOR-1810: a key is not blocked by a missing or stale PTT/RF reading ─────
+# Owner rule: transmit is not blocked by missing confirmation. On the
+# standalone server the ``tx_state.ptt`` observation is periodically missing
+# or stale, and ``T 1`` was refused with a bare ``RPRT -9`` inside every
+# not-fresh window, so a logger lost a transmit slot with nothing wrong. The
+# key now goes out and the missing reading is logged. The refusal that rests
+# on a positive reading -- the radio is known to be transmitting -- stays, and
+# so does the fail-closed refusal of every other BLOCK family (rows above).
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["absent", "stale", "generation"])
+@pytest.mark.parametrize(
+    "public_store", [True, False], ids=["radio-store", "server-store"]
+)
+async def test_ptt_on_is_sent_without_a_usable_rf_reading(
+    case: str,
+    public_store: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store, forced = _store(case)
+    handler, radio, _routing = _handler(store, public_store=public_store)
+    if forced is not None:
+        monkeypatch.setattr(StateStore, "snapshot", lambda _: forced)
+    caplog.set_level(logging.WARNING, logger="rigplane.rigctld.handler")
+    command = parse_line(b"T 1")
+    try:
+        response = await handler.execute(command)
+    finally:
+        # A key that reached the rig armed the key-down bound; retire it.
+        handler.stop_key_down_backstop()
+
+    assert response.ok
+    assert format_response(command, response, ClientSession()) == b"RPRT 0\n"
+    radio.set_ptt.assert_awaited_once_with(True)
+    readings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "missing or stale" in record.getMessage()
+    ]
+    assert len(readings) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "public_store", [True, False], ids=["radio-store", "server-store"]
+)
+async def test_ptt_on_is_still_refused_while_the_radio_is_known_to_transmit(
+    public_store: bool,
+) -> None:
+    """A positive reading still refuses: what MOR-1810 removed rested only on a
+    missing or stale one."""
+    handler, radio, _routing = _handler(_store("tx")[0], public_store=public_store)
+    command = parse_line(b"T 1")
+
+    response = await handler.execute(command)
+
+    assert response.error is HamlibError.ERJCTED
+    assert format_response(command, response, ClientSession()) == b"RPRT -9\n"
+    radio.set_ptt.assert_not_awaited()
 
 
 # ── MOR-3378: an unmanaged raw de-key must never be refused ─────────────────
