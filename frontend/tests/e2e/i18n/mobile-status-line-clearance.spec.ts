@@ -37,6 +37,12 @@
  * overlap) and checks the message is fully inside the viewport with a hit
  * test at its centre, plus one state whose message carries a button (the
  * radio keeping its panorama off) while the failure line stands.
+ *
+ * The refusal sweep at the end takes the failure line after a refused
+ * Retry — its tallest state — through every refusal text in en-US,
+ * ru-RU and ja-JP, portrait 390x844 and 360x740, landscape 844x390 and
+ * 667x375: no control covered, Retry reachable. One real Retry per
+ * case; the other texts are measured in place on the refusal span.
  */
 
 import { expect, test, type Locator, type Page } from '@playwright/test';
@@ -50,6 +56,9 @@ import {
   mockState,
 } from './fixtures';
 import type { ServerState } from '../../../src/lib/types/state';
+import enUS from '../../../src/lib/i18n/locales/en-US.json' with { type: 'json' };
+import jaJP from '../../../src/lib/i18n/locales/ja-JP.json' with { type: 'json' };
+import ruRU from '../../../src/lib/i18n/locales/ru-RU.json' with { type: 'json' };
 
 const workspace = {
   version: 1,
@@ -75,18 +84,28 @@ const disconnectedWithFailureState: ServerState = {
 
 // The radio keeps its panorama off (MOR-5640: the scope-hidden overlay with
 // the operator's turn-on button) while the RX-audio failure line stands.
+const hiddenScopeHealth: NonNullable<ServerState['radioHealth']> = {
+  serverReachable: true,
+  radioLink: 'connected',
+  readiness: 'ready',
+  likelyCause: 'unknown',
+  sinceMs: 0,
+  lastError: null,
+  scopeHidden: true,
+  scopeHiddenCause: 'scope_paused',
+};
+
 const hiddenScopeWithFailureState: ServerState = {
   ...failureState,
-  radioHealth: {
-    serverReachable: true,
-    radioLink: 'connected',
-    readiness: 'ready',
-    likelyCause: 'unknown',
-    sinceMs: 0,
-    lastError: null,
-    scopeHidden: true,
-    scopeHiddenCause: 'scope_paused',
-  },
+  radioHealth: hiddenScopeHealth,
+};
+
+// The same hidden panorama without the failure: the no-line baseline for
+// the button-message state, so the scope message's own button is collected
+// and hit-tested like every other control.
+const hiddenScopeState: ServerState = {
+  ...mockState,
+  radioHealth: hiddenScopeHealth,
 };
 
 const managedRx = {
@@ -130,16 +149,16 @@ interface Prepared {
 
 test.use({ hasTouch: true, isMobile: true });
 
-async function prepare(page: Page): Promise<Prepared> {
+async function prepare(page: Page, options: { locale?: string } = {}): Promise<Prepared> {
   let servedState: ServerState = mockState;
   let managedDoc: unknown = managedRx;
   const commands: string[] = [];
   let control: { send: (msg: string) => void } | null = null;
 
   await page.addInitScript((value) => {
-    localStorage.setItem('rigplane:workspace', JSON.stringify(value));
-    localStorage.setItem('rigplane.i18n.locale', 'en-US');
-  }, workspace);
+    localStorage.setItem('rigplane:workspace', JSON.stringify(value.workspace));
+    localStorage.setItem('rigplane.i18n.locale', value.locale);
+  }, { workspace, locale: options.locale ?? 'en-US' });
 
   await page.route('**/api/**', async (route) => {
     const request = route.request();
@@ -354,6 +373,185 @@ async function probeRestoringDelay(
     animation.play();
     return result;
   }, selectors);
+}
+
+/* ── MOR-6056 web part, the COVER proof ─────────────────────────────
+   The two tests above prove the lines never MOVE the keys; the two
+   below prove a line never COVERS a control or the frequency. The
+   control list is collected from the live DOM — every visible button,
+   role=button, link, select, slider and the panorama's resize
+   separator, plus the frequency display — never a hand-written list,
+   so a control added later joins the proof on its own. The status
+   line's own Retry is excluded; the panorama's own controls (toolbar,
+   resize handle, the "resume"-class buttons in scope messages) are
+   collected like any other. */
+
+const CONTROL_SELECTOR = [
+  'button',
+  '[role="button"]',
+  'a[href]',
+  'select',
+  'input[type="range"]',
+  '[role="slider"]',
+  // The panorama's split handle is an interactive separator (tabbable,
+  // aria-valuenow), not a plain separator — it counts as a control.
+  '[role="separator"][tabindex]',
+].join(', ');
+const STATUS_LINE_SELECTOR =
+  '[data-testid="radio-link-line"], [data-testid="rx-audio-restore-failed"], [data-testid="rx-audio-restoring"]';
+const FREQUENCY_SELECTOR = '.m-vfo-freq .freq, .m-ls-vfo .freq';
+const POINT_NAMES = ['centre', 'top-left', 'top-right', 'bottom-left', 'bottom-right'] as const;
+
+interface CoverPoint {
+  x: number;
+  y: number;
+  reachable: boolean;
+  hitIsLine: boolean;
+}
+
+interface CoverProbe {
+  name: string;
+  kind: string;
+  box: Box;
+  /** Disabled / aria-disabled / pointer-events:none — intentionally inert. */
+  inert: boolean;
+  points: CoverPoint[];
+}
+
+/**
+ * Collects every visible control on the page plus the frequency display
+ * and hit-tests each at the centre and near the four corners. The DOM
+ * order is stable while only a status line comes or goes (the line's own
+ * buttons are excluded), so a probe matches its baseline by index.
+ */
+async function collectControls(page: Page): Promise<CoverProbe[]> {
+  return page.evaluate(({ controlSelector, lineSelector, frequencySelector }) => {
+    const lines = [...document.querySelectorAll(lineSelector)];
+    const insideLine = (el: Element) => lines.some((line) => line.contains(el));
+    const isVisible = (el: Element) => {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 2 && r.height >= 2
+        && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight;
+    };
+    const targets = [...document.querySelectorAll(controlSelector)]
+      .filter((el) => !insideLine(el) && isVisible(el));
+    const frequency = document.querySelector(frequencySelector);
+    if (frequency && isVisible(frequency)) targets.push(frequency);
+    return targets.map((el) => {
+      const r = el.getBoundingClientRect();
+      const inset = 3;
+      const rawPoints = [
+        { x: r.x + r.width / 2, y: r.y + r.height / 2 },
+        { x: r.x + inset, y: r.y + inset },
+        { x: r.x + r.width - inset, y: r.y + inset },
+        { x: r.x + inset, y: r.y + r.height - inset },
+        { x: r.x + r.width - inset, y: r.y + r.height - inset },
+      ];
+      const style = getComputedStyle(el);
+      const textName = (el.textContent ?? '').trim().replace(/\s+/g, ' ').slice(0, 60);
+      const name = el === frequency ? 'frequency display'
+        : el.getAttribute('aria-label') ?? (textName !== '' ? textName : el.tagName.toLowerCase());
+      return {
+        name,
+        kind: el === frequency ? 'frequency' : el.tagName.toLowerCase(),
+        box: { x: r.x, y: r.y, width: r.width, height: r.height },
+        inert: (el instanceof HTMLButtonElement || el instanceof HTMLSelectElement
+            || el instanceof HTMLInputElement) && el.disabled
+          || el.getAttribute('aria-disabled') === 'true'
+          || style.pointerEvents === 'none',
+        points: rawPoints.map((point) => {
+          if (point.x < 0 || point.y < 0 || point.x >= innerWidth || point.y >= innerHeight) {
+            return { ...point, reachable: false, hitIsLine: false };
+          }
+          const hit = document.elementFromPoint(point.x, point.y);
+          return {
+            ...point,
+            reachable: hit !== null && (hit === el || el.contains(hit)),
+            hitIsLine: hit !== null && lines.some((line) => hit === line || line.contains(hit)),
+          };
+        }),
+      };
+    });
+  }, { controlSelector: CONTROL_SELECTOR, lineSelector: STATUS_LINE_SELECTOR, frequencySelector: FREQUENCY_SELECTOR });
+}
+
+function boxesOverlap(a: Box, b: Box): boolean {
+  return a.x < b.x + b.width - 0.5 && b.x < a.x + a.width - 0.5
+    && a.y < b.y + b.height - 0.5 && b.y < a.y + a.height - 0.5;
+}
+
+const fmtBox = (b: Box) => `x=${b.x.toFixed(1)} y=${b.y.toFixed(1)} w=${b.width.toFixed(1)} h=${b.height.toFixed(1)}`;
+
+interface CoverSummary {
+  total: number;
+  reachable: number;
+  boxOnly: string[];
+}
+
+/**
+ * With `lineTestId` standing, every control a hit test found without the
+ * line must still be found at the same points, and the line's box must
+ * overlap no collected box. Under the connection-loss veil a control the
+ * veil makes inert on purpose (disabled / pointer-events: none) is
+ * compared by box only and its name is reported in `boxOnly`. Failure
+ * messages carry the orientation and line (the label) and the control's
+ * accessible name.
+ */
+async function expectNoControlCovered(
+  page: Page,
+  lineTestId: 'radio-link-line' | 'rx-audio-restore-failed' | 'rx-audio-restoring',
+  baseline: CoverProbe[],
+  label: string,
+  options: { veil?: boolean } = {},
+): Promise<CoverSummary> {
+  const line = page.getByTestId(lineTestId).first();
+  await expect(line, `${label}: the status line is not showing`).toBeVisible();
+  const lineBox = (await line.boundingBox())!;
+  const current = await collectControls(page);
+  expect(current.length,
+    `${label}: the control set changed with the line (baseline ${baseline.length}, now ${current.length})`)
+    .toBe(baseline.length);
+  const boxOnly: string[] = [];
+  let reachable = 0;
+  for (let i = 0; i < baseline.length; i++) {
+    const before = baseline[i];
+    const now = current[i];
+    expect(now.name, `${label}: control #${i} changed from "${before.name}" to "${now.name}"`)
+      .toBe(before.name);
+    expect(boxesOverlap(lineBox, now.box),
+      `${label}: the line's box overlaps "${now.name}"`
+        + ` (line ${fmtBox(lineBox)}, "${now.name}" ${fmtBox(now.box)})`).toBe(false);
+    const checkedPoints = before.points
+      .map((point, j) => ({ ...point, j }))
+      .filter((point) => point.reachable);
+    if (checkedPoints.length === 0) continue;
+    reachable++;
+    let veiledInert = false;
+    for (const point of checkedPoints) {
+      const after = now.points[point.j];
+      if (!after.reachable && options.veil && now.inert) {
+        veiledInert = true;
+        break;
+      }
+      const at = `${POINT_NAMES[point.j]} (${Math.round(point.x)},${Math.round(point.y)})`;
+      expect(after.reachable,
+        `${label}: "${now.name}" was reachable at ${at} without the line and is not with it`
+          + (after.hitIsLine ? ' — the hit lands on the status line' : ''))
+        .toBe(true);
+      expect(after.hitIsLine, `${label}: the line covers "${now.name}" at ${at}`).toBe(false);
+    }
+    if (veiledInert) boxOnly.push(now.name);
+  }
+  // No console summary: the count proof stays as an assertion — every
+  // state must hit-test-prove at least as many controls as the baseline
+  // floor, so a degenerate probe (nothing reachable even without the
+  // line) fails here instead of passing silently.
+  expect(reachable, `${label}: too few controls were reachable without the line`)
+    .toBeGreaterThanOrEqual(8);
+  const summary: CoverSummary = { total: baseline.length, reachable, boxOnly };
+  return summary;
 }
 
 const PORTRAIT_KEYS = {
@@ -584,3 +782,215 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
     .toBe(false);
   expect(turnOnProbe.hitIsButton, 'landscape/button-message: the button is not hittable').toBe(true);
 });
+
+test('portrait: no status line covers a button or the frequency', async ({ page }) => {
+  const prepared = await prepare(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await settled(page);
+  await expect(page.locator('.m-layout')).toBeVisible();
+
+  // Baseline: no line shown — collect every visible control and the
+  // frequency display and note which of them a hit test finds.
+  await expect(page.getByTestId('radio-link-line')).toHaveCount(0);
+  await expect(page.getByTestId('rx-audio-restore-failed')).toHaveCount(0);
+  await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
+  const baseline = await collectControls(page);
+  expect(baseline.length, 'portrait: the collected control list is suspiciously short')
+    .toBeGreaterThanOrEqual(8);
+  expect(baseline.some((control) => control.kind === 'frequency'),
+    'portrait: the frequency display was not collected').toBe(true);
+
+  // Restoring.
+  prepared.sendControl(RECOVERING_EVENT);
+  await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
+  await expectNoControlCovered(page, 'rx-audio-restoring', baseline, 'portrait/restoring');
+  prepared.sendControl(LIVE_EVENT);
+  await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
+
+  // Failure with Retry, then the longer refusal text after Retry.
+  prepared.setState(failureState);
+  await page.goto('/');
+  await settled(page);
+  const failure = page.getByTestId('rx-audio-restore-failed');
+  await expect(failure).toBeVisible();
+  await expectNoControlCovered(page, 'rx-audio-restore-failed', baseline, 'portrait/failure');
+  await failure.getByRole('button').click();
+  await expect(failure.getByText(/Audio retry is not available/)).toBeVisible();
+  await expectNoControlCovered(page, 'rx-audio-restore-failed', baseline, 'portrait/failure-refusal');
+
+  // Connection loss, with the stale veil up: controls the veil makes inert
+  // on purpose are compared by box only — the summary names them.
+  prepared.setState(mockDisconnectedState);
+  await page.goto('/');
+  await settled(page);
+  await expect(page.getByTestId('radio-link-line')).toBeVisible();
+  await expect(page.locator('.m-layout'))
+    .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
+  await expectNoControlCovered(page, 'radio-link-line', baseline, 'portrait/link-loss', { veil: true });
+
+  // The owed-release state: UNKEY sits in the FAB's place; its baseline is
+  // collected on this variant and the restoring line must cover nothing.
+  prepared.setState(mockState);
+  prepared.setManaged(managedOwed);
+  await page.goto('/');
+  await settled(page);
+  await expect(page.getByTestId('ptt-fab-unkey')).toBeVisible();
+  const owedBaseline = await collectControls(page);
+  expect(owedBaseline.length, 'portrait/owed: the collected control list is suspiciously short')
+    .toBeGreaterThanOrEqual(8);
+  prepared.sendControl(RECOVERING_EVENT);
+  await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
+  await expectNoControlCovered(page, 'rx-audio-restoring', owedBaseline, 'portrait/owed-restoring');
+});
+
+test('landscape: no status line covers a button or the frequency', async ({ page }) => {
+  const prepared = await prepare(page);
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.goto('/');
+  await settled(page);
+  await expect(page.locator('.m-landscape')).toBeVisible();
+
+  await expect(page.getByTestId('radio-link-line')).toHaveCount(0);
+  await expect(page.getByTestId('rx-audio-restore-failed')).toHaveCount(0);
+  await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
+  const baseline = await collectControls(page);
+  expect(baseline.length, 'landscape: the collected control list is suspiciously short')
+    .toBeGreaterThanOrEqual(8);
+  expect(baseline.some((control) => control.kind === 'frequency'),
+    'landscape: the frequency display was not collected').toBe(true);
+
+  // Restoring.
+  prepared.sendControl(RECOVERING_EVENT);
+  await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
+  await expectNoControlCovered(page, 'rx-audio-restoring', baseline, 'landscape/restoring');
+  prepared.sendControl(LIVE_EVENT);
+  await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
+
+  // Failure with Retry, then the longer refusal text after Retry.
+  prepared.setState(failureState);
+  await page.goto('/');
+  await settled(page);
+  const failure = page.getByTestId('rx-audio-restore-failed');
+  await expect(failure).toBeVisible();
+  await expectNoControlCovered(page, 'rx-audio-restore-failed', baseline, 'landscape/failure');
+  await failure.getByRole('button').click();
+  await expect(failure.getByText(/Audio retry is not available/)).toBeVisible();
+  await expectNoControlCovered(page, 'rx-audio-restore-failed', baseline, 'landscape/failure-refusal');
+
+  // Connection loss, with the stale veil up: controls the veil makes inert
+  // on purpose are compared by box only — the summary names them.
+  prepared.setState(mockDisconnectedState);
+  await page.goto('/');
+  await settled(page);
+  await expect(page.getByTestId('radio-link-line')).toBeVisible();
+  await expect(page.locator('.m-landscape'))
+    .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
+  await expectNoControlCovered(page, 'radio-link-line', baseline, 'landscape/link-loss', { veil: true });
+
+  // A scope message with a button — the radio keeps its panorama off
+  // (MOR-5640). The message's own "resume"-class button is a control like
+  // any other: collected in this state's own no-line baseline, then proven
+  // reachable and uncovered while the failure line stands.
+  prepared.setState(hiddenScopeState);
+  await page.goto('/');
+  await settled(page);
+  await expect(page.getByTestId('scope-hidden-overlay')).toBeVisible();
+  await expect(page.getByTestId('rx-audio-restore-failed')).toHaveCount(0);
+  const messageBaseline = await collectControls(page);
+  expect(messageBaseline.some((control) => /resume|turn/i.test(control.name)),
+    'landscape/button-message: the scope message button was not collected').toBe(true);
+  prepared.setState(hiddenScopeWithFailureState);
+  await page.goto('/');
+  await settled(page);
+  await expect(page.getByTestId('rx-audio-restore-failed')).toBeVisible();
+  await expect(page.getByTestId('scope-hidden-overlay')).toBeVisible();
+  await expectNoControlCovered(page, 'rx-audio-restore-failed', messageBaseline,
+    'landscape/button-message');
+});
+
+/* ── MOR-6056 web part, the refusal sweep ─────────────────────────────
+   The finding behind the fix: after a refused Retry the portrait
+   failure line grew to 126.4 px (message row, button row, a two-line
+   refusal) and covered the panorama's resize handle; the room under
+   the S-meter bar is about 107 px. The Russian and Japanese refusal
+   texts are longer or shorter than the English ones and were never
+   measured. The sweep below takes every refusal text in every shipped
+   language, portrait and landscape, on the two narrowest supported
+   phone geometries each, and proves the line covers no control and
+   Retry stays reachable.
+
+   Every case walks one REAL Retry — the mock refuses it as
+   `not_applicable` and the shown text is asserted against the locale
+   catalog. The other four refusal texts are then set directly on the
+   refusal span and measured in place: same element, same fonts, same
+   CSS — walking sixty real refusals instead would make the suite slow
+   without testing anything extra. */
+
+const REFUSAL_KEYS = [
+  ['unsupported', 'core.statusbar.audio.retryUnsupported'],
+  ['not_applicable', 'core.statusbar.audio.retryNotApplicable'],
+  ['transmitting', 'core.statusbar.audio.retryTransmitting'],
+  ['refused', 'core.statusbar.audio.retryRefused'],
+  ['failed', 'core.statusbar.audio.retryFailed'],
+] as const;
+
+const REFUSAL_LOCALES = [
+  ['en-US', enUS],
+  ['ru-RU', ruRU],
+  ['ja-JP', jaJP],
+] as const;
+
+const REFUSAL_VIEWPORTS = [
+  { label: 'portrait 390x844', width: 390, height: 844, landscape: false },
+  { label: 'portrait 360x740', width: 360, height: 740, landscape: false },
+  { label: 'landscape 844x390', width: 844, height: 390, landscape: true },
+  { label: 'landscape 667x375', width: 667, height: 375, landscape: true },
+] as const;
+
+for (const [locale, catalog] of REFUSAL_LOCALES) {
+  for (const viewport of REFUSAL_VIEWPORTS) {
+    test(`${locale} ${viewport.label}: no refusal text covers a control`, async ({ page }) => {
+      const prepared = await prepare(page, { locale });
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await page.goto('/');
+      await settled(page);
+      await expect(page.locator(viewport.landscape ? '.m-landscape' : '.m-layout')).toBeVisible();
+
+      // Baseline without the line.
+      await expect(page.getByTestId('rx-audio-restore-failed')).toHaveCount(0);
+      const baseline = await collectControls(page);
+      expect(baseline.length,
+        `${locale} ${viewport.label}: the collected control list is suspiciously short`)
+        .toBeGreaterThanOrEqual(8);
+
+      // The failure line with a real refused Retry (not_applicable).
+      prepared.setState(failureState);
+      await page.goto('/');
+      await settled(page);
+      const failure = page.getByTestId('rx-audio-restore-failed');
+      await expect(failure).toBeVisible();
+      const retry = failure.getByRole('button');
+      const retriesBefore = prepared.commands.filter((name) => name === 'audio_retry').length;
+      await retry.click();
+      await expect.poll(() => prepared.commands.filter((name) => name === 'audio_retry').length)
+        .toBe(retriesBefore + 1);
+      const refusal = page.getByTestId('rx-audio-restore-refusal');
+      await expect(refusal).toHaveText(catalog['core.statusbar.audio.retryNotApplicable']);
+
+      for (const [reason, key] of REFUSAL_KEYS) {
+        const label = `${locale} ${viewport.label}/refusal-${reason}`;
+        // The first iteration re-sets the text the real Retry already
+        // showed; the rest measure the remaining catalog texts in place.
+        await refusal.evaluate((el, value) => { el.textContent = value; }, catalog[key]);
+        await expectNoControlCovered(page, 'rx-audio-restore-failed', baseline, label);
+        // Retry itself stays hittable at its centre with this text.
+        const retryHittable = await retry.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el;
+        });
+        expect(retryHittable, `${label}: Retry is not reachable at its centre`).toBe(true);
+      }
+    });
+  }
+}
