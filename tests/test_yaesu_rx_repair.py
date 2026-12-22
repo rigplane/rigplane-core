@@ -1,13 +1,16 @@
 """MOR-6056: YaesuCatRadio's RxRepairRadio facts and actions.
 
 Pins the choices the session-owned repair loop relies on for the FTX-1:
-the transmitting fact reads the reported PTT and the managed transmit
-intent — never the USB audio driver's TX leg (the WSJT-X bridge holds
+the transmitting fact reads the reported PTT — the solicited ``get_ptt``
+fact AND the poller's observation read, the only place a press on the
+radio itself shows — and the managed transmit intent — never the USB
+audio driver's TX leg (the WSJT-X bridge holds
 its lease while the radio receives) and never a frame counter the repair
 could delay; the generation fact is ``_identity_generation`` twice
 because every connect and every disconnect advances it; the TX admission
 is a no-wait context because no second taker exists on this backend — a
-TX push never queues behind a repair round.
+TX push never queues behind a repair round; the USB device-list wait is
+the radio's own typed method, forwarded to its driver.
 """
 
 import asyncio
@@ -19,7 +22,9 @@ import pytest
 
 from rigplane.audio.session import AudioSession
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.backends.yaesu_cat.transport import CatTimeoutError
 from rigplane.runtime.managed_tx_state import ManagedTxIntentKind
+from rigplane.runtime.radio import CoreRadio
 
 
 class _FakeAudioDriver:
@@ -28,6 +33,8 @@ class _FakeAudioDriver:
     def __init__(self) -> None:
         self._rx_task: asyncio.Task[None] | None = None
         self._tx_task: asyncio.Task[None] | None = None
+        # How many times a USB device-list read was waited on.
+        self.list_waits = 0
 
     @property
     def rx_running(self) -> bool:
@@ -40,12 +47,36 @@ class _FakeAudioDriver:
     def warm_usb_tree(self) -> None:
         """Product code calls the typed method; the double carries it."""
 
+    async def wait_usb_tree_read_idle(self) -> None:
+        self.list_waits += 1
+
+    async def stop_rx(self) -> None:
+        self._rx_task = None
+
+    async def stop_tx(self) -> None:
+        self._tx_task = None
+
 
 def _cat_reply(command: str) -> str:
     return {
         "ID;": "ID0840",
         "IF;": "IF00000014228000+000000200003",
     }[command]
+
+
+class _PttRead:
+    """``YaesuCatRadio.read_ptt_token`` double: the PTT read answers
+    ``token`` or raises ``error`` — the one place ``read_transmit_state``
+    talks to the radio."""
+
+    def __init__(self) -> None:
+        self.token = "0"
+        self.error: Exception | None = None
+
+    async def __call__(self, **kwargs: object) -> str:
+        if self.error is not None:
+            raise self.error
+        return self.token
 
 
 @pytest.fixture
@@ -127,6 +158,72 @@ def test_not_transmitting_when_managed_tx_intent_is_rx(
     assert radio.rx_repair_transmitting() is False
 
 
+def _ptt_read(radio: YaesuCatRadio, monkeypatch: pytest.MonkeyPatch) -> _PttRead:
+    """Route the radio's PTT token read through a :class:`_PttRead`."""
+    read = _PttRead()
+    monkeypatch.setattr(YaesuCatRadio, "read_ptt_token", read)
+    assert radio._state.ptt is False
+    return read
+
+
+async def test_transmitting_after_the_observation_read_reported_ptt(
+    radio: YaesuCatRadio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A press on the radio itself is seen through the observation read
+    (MOR-6056).
+
+    In the web server nothing writes ``_state.ptt`` for a press on the
+    radio's own microphone or foot switch: the poller calls
+    ``read_transmit_state()``, which used to leave that fact alone, so the
+    repair closed the shared stream while the radio transmits.
+    """
+    read = _ptt_read(radio, monkeypatch)
+    assert radio.rx_repair_transmitting() is False
+    read.token = "1"
+    reading = await radio.read_transmit_state()
+    assert reading.value is True and reading.failure is None
+    assert radio.rx_repair_transmitting() is True
+    # The observation read leaves the solicited fact alone on purpose.
+    assert radio._state.ptt is False
+
+
+async def test_not_transmitting_after_the_observation_read_reported_receive(
+    radio: YaesuCatRadio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = _ptt_read(radio, monkeypatch)
+    read.token = "1"
+    await radio.read_transmit_state()
+    assert radio.rx_repair_transmitting() is True
+    read.token = "0"
+    reading = await radio.read_transmit_state()
+    assert reading.value is False
+    assert radio.rx_repair_transmitting() is False
+
+
+async def test_failed_observation_read_is_not_a_transmission(
+    radio: YaesuCatRadio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = _ptt_read(radio, monkeypatch)
+    read.token = "1"
+    await radio.read_transmit_state()
+    assert radio.rx_repair_transmitting() is True
+    read.error = CatTimeoutError("PTT read timed out", command="TX;")
+    reading = await radio.read_transmit_state()
+    assert reading.value is None and reading.failure == "timeout"
+    assert radio.rx_repair_transmitting() is False
+
+
+async def test_disconnect_forgets_the_reported_transmit_state(
+    radio: YaesuCatRadio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = _ptt_read(radio, monkeypatch)
+    read.token = "1"
+    await radio.read_transmit_state()
+    assert radio.rx_repair_transmitting() is True
+    await radio.disconnect()
+    assert radio.rx_repair_transmitting() is False
+
+
 async def test_not_transmitting_when_only_the_tx_leg_is_live(
     radio: YaesuCatRadio,
 ) -> None:
@@ -194,3 +291,24 @@ async def test_retry_audio_refuses_without_rx_demand(radio: YaesuCatRadio) -> No
     # Same contract as CoreRadio.retry_audio: no RX demand, no repair.
     assert await radio.retry_audio() is False
     assert radio.audio_session._rx_repair._audio_silence_repair_task is None
+
+
+async def test_device_list_wait_goes_to_the_driver(radio: YaesuCatRadio) -> None:
+    """The repair waits the USB list read out through the typed radio
+    method (MOR-6056): ``YaesuCatRadio`` forwards to its driver's
+    ``wait_usb_tree_read_idle``."""
+    await radio.rx_repair_wait_device_list()
+    assert radio._audio_driver.list_waits == 1
+    # The session no longer looks the driver up through private field
+    # names — the loop asks the radio.
+    assert not hasattr(AudioSession, "_usb_device_lister")
+    assert not hasattr(AudioSession, "_wait_device_list_idle")
+
+
+async def test_network_radio_has_no_device_list_to_wait_for() -> None:
+    """``CoreRadio`` answers at once: a network radio has no USB list."""
+    radio = CoreRadio.__new__(CoreRadio)
+    loop = asyncio.get_running_loop()
+    before = loop.time()
+    await asyncio.wait_for(radio.rx_repair_wait_device_list(), timeout=5.0)
+    assert loop.time() - before < 1.0, "the wait did not return at once"

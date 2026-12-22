@@ -554,11 +554,7 @@ class AudioBus:
             try:
                 await self._begin_rx()
             except AudioAlreadyStartedError:
-                if (
-                    frames_decide
-                    and not self._rearm_frames_fresh()
-                    and await self._force_close_rx()
-                ):
+                if frames_decide and await self._close_dead_rx_locked():
                     logger.info(
                         "audio-bus: 'already started' with no RX frames on re-arm "
                         "— the dead stream was closed; reopening fresh"
@@ -591,6 +587,31 @@ class AudioBus:
         """
         last = self._last_rx_frame_monotonic
         return last is not None and self._monotonic() - last < _RX_REARM_FRAMES_FRESH_S
+
+    async def close_dead_rx(self) -> bool:
+        """Close the capture the FRAMES proved dead, both legs of its
+        device, under the bus lock (MOR-6056).
+
+        The session's re-establish edge calls it before it reads the
+        transmit leg: a dead duplex stream still reads as a live TX leg,
+        and without this close the edge hands the device to plain receive
+        (``stop_tx`` with an RX callback wired), has the repair re-arm
+        close that and open another, then opens the duplex — three device
+        opens where one is due, and a frame of such a temporary stream
+        reads as restored sound. The verdict is the one :meth:`restart_rx`
+        applies with ``frames_decide``: while the bus heartbeat is fresh
+        the running stream is live and nothing is closed, and a radio
+        without ``DeadAudioCaptureClosable`` (LAN) is never closed.
+        Returns whether a stream was closed.
+        """
+        async with self._lock:
+            return await self._close_dead_rx_locked()
+
+    async def _close_dead_rx_locked(self) -> bool:
+        """The frame verdict of a re-arm; the caller holds the bus lock."""
+        if self._rearm_frames_fresh():
+            return False
+        return await self._force_close_rx()
 
     async def _force_close_rx(self) -> bool:
         """Best-effort close of a stream the frames proved dead.

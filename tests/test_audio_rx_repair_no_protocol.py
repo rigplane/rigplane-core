@@ -38,6 +38,9 @@ class _RepairRadio:
     def rx_repair_report_failed(self) -> None:
         pass
 
+    async def rx_repair_wait_device_list(self) -> None:
+        pass
+
 
 def test_radio_without_repair_protocol_gets_no_repair_task() -> None:
     session = AudioSession(_BareRadio())
@@ -80,6 +83,9 @@ class _LateFieldsRadio:
         return asyncio.Lock()
 
     def rx_repair_report_failed(self) -> None:
+        pass
+
+    async def rx_repair_wait_device_list(self) -> None:
         pass
 
 

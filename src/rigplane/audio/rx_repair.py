@@ -77,6 +77,17 @@ class RxRepairRadio(Protocol):
         """Report a failed recovery (FAILED) to the radio's owner."""
         ...
 
+    async def rx_repair_wait_device_list(self) -> None:
+        """Wait out the USB device-list read the radio's audio driver runs.
+
+        A driver still reading the OS device list fails every device open
+        with "list not ready", so the loop waits the read out instead of
+        burning an attempt against it. Bounded per joined read by the
+        reader's own timeout; never starts a read, never raises. A radio
+        without such a list (a network radio) returns at once.
+        """
+        ...
+
 
 class RxSilenceRepair:
     """The bounded receive-audio silence repair loop (MOR-3401).
@@ -398,9 +409,11 @@ class RxSilenceRepair:
                 # timeout and stays OUTSIDE the session lock and the TX
                 # admission lock — a leaving listener must release at once
                 # and a transmission must never queue behind the OS
-                # enumeration.
+                # enumeration. The radio owns the wait
+                # (:meth:`RxRepairRadio.rx_repair_wait_device_list`); a
+                # network radio answers at once.
                 while True:
-                    await self._session._wait_device_list_idle()
+                    await self._radio.rx_repair_wait_device_list()
                     if not self._silence_repair_episode_current(
                         civ_epoch, owner_stop_epoch
                     ):

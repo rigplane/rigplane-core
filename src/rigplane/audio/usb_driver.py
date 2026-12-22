@@ -1654,6 +1654,8 @@ class UsbAudioTreeDriver(Protocol):
 
     def invalidate_usb_tree(self) -> None: ...
 
+    async def wait_usb_tree_read_idle(self) -> None: ...
+
 
 @dataclass(slots=True)
 class _UsbTreeRead:

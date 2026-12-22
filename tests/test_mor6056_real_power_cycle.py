@@ -32,19 +32,30 @@ job before each virtual step.
 
 import asyncio
 import json
+import logging
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from _order_sensitive_radios import LanLikeRadio
+from test_audio_session_health import _TIMEOUT, _ManualClock, _clocked_session
 from test_serial_link_health import _Cable, _patch_serial_monotonic
 from test_usb_pairing_macos import FTX_PORT, _inject_macos, _macos_session
 from test_usb_pairing_windows import _inject_windows, _w1_session
 from test_web_server import _close_ws, _ws_connect, _ws_recv_frame, _ws_send_text
 
+from rigplane.audio import bridge as bridge_module
+from rigplane.audio import session as session_module
 from rigplane.audio import usb_driver
-from rigplane.audio.backend import RefreshingFakeAudioBackend
+from rigplane.audio.backend import (
+    AudioDeviceId,
+    AudioDeviceInfo,
+    FakeAudioBackend,
+    RefreshingFakeAudioBackend,
+)
+from rigplane.audio.bridge import AudioBridge
 from rigplane.audio.session import AudioSessionState
 from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError
 from rigplane.backends.ic7300 import Ic7300SerialRadio
@@ -1442,7 +1453,12 @@ async def test_power_cycle_with_a_held_tx_lease_recovers_rx_and_tx(
         await clock.elapse(10.0)
         await _power_on(rig)
         await _wait_link_up(rig)
+        link_up_at = clock()
         await _wait_capture_back(rig, first)
+        print(
+            f"AUDIO-BACK-HELD-LEASE personality={personality} "
+            f"after_link_up_s={clock() - link_up_at:.2f}"
+        )
         assert not first.running, "the dead capture stayed open"
         assert driver.rx_running and driver.tx_running, "the transmit leg is not up"
         assert not lease.released and session.rx_demand == 1
@@ -1556,6 +1572,95 @@ async def test_repair_waits_for_the_transmission_and_then_recovers(
             termination = asyncio.Event()
             termination.set()
             await pump.finish(composition.shutdown(termination), "composition shutdown")
+
+
+async def _wait_ptt_read(rig, pump, before: int, what: str) -> None:
+    """The real poller has read the PTT state once more since *before*
+    (``TX;`` writes on the cable) — its answer follows the cable's own
+    ``transmitting`` flag."""
+    await pump.wait_for(
+        lambda: rig.cable.writer.writes.count(b"TX;") > before or None,
+        description=what,
+        timeout=30.0,
+    )
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_press_on_the_radio_itself_holds_the_repair(
+    clock, monkeypatch, personality
+):
+    """A press ON THE RADIO holds the repair; its release lets it run
+    (MOR-6056).
+
+    Nobody pressed through the server: the cable's own flag says the
+    radio transmits (its microphone, a foot switch) and no managed intent
+    exists, so ``_state.ptt`` — written by ``get_ptt`` / ``set_ptt``
+    only — stays False. The real poller's observation read is the one
+    place the press shows. Same set-up — a receive listener plus a held
+    ``audio-bridge`` lease — the codec dies under the press: NOTHING is
+    closed or opened while it lasts, also when the codec returns under
+    it. After the release audio comes back by itself on a NEW stream,
+    transmit leg and all.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, driver, backend, pump = rig.radio, rig.driver, rig.backend, rig.pump
+    session = radio.audio_session
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        lease = await pump.finish(session.acquire_tx("audio-bridge"), "the lease")
+        first = backend.capture_log[-1]
+        await _inject_newest(rig, pump, 1)
+        await _expect_block(reader, pump, 1)
+        assert not hasattr(radio, "_managed_tx_composition")
+
+        # The press on the radio itself, read by the real poller.
+        reads = rig.cable.writer.writes.count(b"TX;")
+        rig.cable.transmitting = True
+        await _wait_ptt_read(rig, pump, reads, "the poller reading the press")
+        # The codec dies under the press (CAT stays up); the silence is
+        # declared like any other.
+        backend.set_radio_present(False)
+        await pump.wait_for(
+            lambda: session.state is AudioSessionState.RECOVERING or None,
+            description="the silence seen while the radio transmits",
+            timeout=60.0,
+        )
+
+        # While it transmits: nothing closed, nothing opened — also when
+        # the codec returns under the transmission.
+        opens = len(backend.capture_log)
+        await clock.elapse(10.0)
+        backend.set_radio_present(True)
+        await clock.elapse(5.0)
+        assert rig.cable.transmitting, "the press is still on"
+        assert len(backend.capture_log) == opens, "a stream was opened under the press"
+        assert backend.open_attempts == opens, "an open was attempted"
+        assert first.running and driver.rx_running, "the capture was closed"
+
+        # The release on the radio: audio comes back by itself, transmit
+        # leg and all.
+        reads = rig.cable.writer.writes.count(b"TX;")
+        rig.cable.transmitting = False
+        await _wait_ptt_read(rig, pump, reads, "the poller reading the release")
+        await _wait_capture_back(rig, first)
+        assert driver.tx_running
+        await _inject_newest(rig, pump, 2)
+        await _expect_block(reader, pump, 2)
+        await pump.finish(lease.push(_TX_FRAME), "the pushed frame")
+        assert _TX_FRAME in backend.capture_log[-1].written_frames
+        assert not session.rx_restore_failed
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
 
 
 @virtual_clock(real_timeout_s=300)
@@ -1713,3 +1818,581 @@ async def test_listener_back_within_the_window_keeps_its_new_capture(
         assert session.reported_state is AudioSessionState.RX_ONLY
     finally:
         await _teardown(rig, server, writers, stop, keepalive)
+
+
+# -- A transmission while the sound is being restored (MOR-6056) -----------
+
+_CABLE = AudioDeviceInfo(
+    id=AudioDeviceId(90),
+    name="RigPlane Virtual Cable",
+    input_channels=2,
+    output_channels=2,
+)
+# 20 ms tone frames the cable delivers (peak 64–66, well above the
+# bridge's silence threshold); one per step, so "this tone reached the
+# radio" cannot be satisfied by an earlier one.
+_TONE_HEALTHY = b"\x3f\x00" * 960
+_TONE_DURING = b"\x40\x00" * 960
+_TONE_STILL_RESTORING = b"\x41\x00" * 960
+_TONE_AFTER = b"\x42\x00" * 960
+_TX_WHILE_RESTORING = "event=tx_audio_while_restoring"
+_TX_WHILE_RESTORING_LINE = (
+    "event=tx_audio_while_restoring owner=audio-bridge transmit sound from "
+    "this source arrived while the receive audio is being restored: the "
+    "radio transmits without the sound from this source until the audio is back"
+)
+
+
+class _WarningLines(logging.Handler):
+    """Every WARNING a logger writes while attached to it."""
+
+    def __init__(self, logger: logging.Logger) -> None:
+        super().__init__(level=logging.WARNING)
+        self.lines: list[str] = []
+        logger.addHandler(self)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(record.getMessage())
+
+    def detach(self, logger: logging.Logger) -> None:
+        logger.removeHandler(self)
+
+
+def _restoring_lines(caught: _WarningLines) -> list[str]:
+    """Only the transmit-while-restoring lines (the watchdog warns too)."""
+    return [line for line in caught.lines if _TX_WHILE_RESTORING in line]
+
+
+async def _wait_tone(rig, tone: bytes, what: str, *, after=None):
+    """A stream of the radio codec NEWER than *after* carries *tone*;
+    returns that stream. While the session reports RECOVERING the repair
+    rounds follow each other, so "the newest stream" is a moving target:
+    the tone is looked up in every stream opened after *after*."""
+    backend = rig.backend
+
+    def carried():
+        for stream in backend.capture_log[
+            backend.capture_log.index(after) + 1 if after is not None else 0 :
+        ]:
+            if tone in getattr(stream, "written_frames", ()):
+                return stream
+        return None
+
+    return await rig.pump.wait_for(carried, description=what, timeout=15.0)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_transmit_sound_during_the_repair_leaves_one_log_line(
+    clock, monkeypatch, tmp_path, personality
+):
+    """A transmission while the sound is being restored leaves a trace.
+
+    A real ``AudioBridge`` streams: receive sound reaches the cable, a
+    tone from the cable reaches the radio. The codec dies and returns
+    with a slow device-list read (6 s): the silence is declared and the
+    repair round sits inside its device open — the managed transmit is
+    pressed right there. ``TX1;`` goes out within a virtual second and
+    the cable delivers a tone; the bridge pushes it, nothing is refused,
+    and ONE warning names the lease owner. After the repair the tone
+    reaches the NEW stream of the radio, receive sound reaches the cable
+    again, and the episode leaves exactly one line.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, driver, backend, pump = rig.radio, rig.driver, rig.backend, rig.pump
+    session = radio.audio_session
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    await composition.bind_state_store(StateStore())
+    cable = FakeAudioBackend([_CABLE])
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        label="test-bridge",
+        backend=cable,
+    )
+    assert bridge._tx_enabled, "the bridge came up RX-only"
+    caught = _WarningLines(session_module.logger)
+    bridge_log = _WarningLines(bridge_module.logger)
+    events: list = []
+    session.add_listener(events.append)
+    stop, keepalive = None, None
+    pressed = None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        await pump.finish(
+            composition.transport_ready(radio._transport._writer),
+            "the composition told the live transport",
+        )
+        await pump.finish(bridge.start(), "the bridge start")
+        assert bridge._tx_enabled, "the bridge came up RX-only"
+        assert session.tx_demand == 1 and session.rx_demand == 1
+        first = backend.capture_log[-1]
+        assert driver.tx_running and driver.rx_running
+
+        # The bridge streams: receive sound reaches the cable, and a tone
+        # the cable delivers reaches the radio.
+        await _inject_newest(rig, pump, 1)
+        await pump.wait_for(
+            lambda: (_block(1) in cable.tx_streams[0].written_frames) or None,
+            description="receive sound on the cable",
+        )
+        cable.rx_streams[0].inject_frame(_TONE_HEALTHY)
+        newest = await _wait_tone(rig, _TONE_HEALTHY, "the tone on the radio")
+        assert newest is first
+        assert _restoring_lines(caught) == []
+
+        # The codec dies (CAT stays up) and is back before the silence is
+        # declared; the device-list read is slow (6 s).
+        pump.slow = True
+        backend.set_radio_present(False)
+        await clock.elapse(2.0)
+        backend.set_radio_present(True)
+        # The silence is seen and the repair round sits inside its device
+        # open: it holds the session lock, the fake USB list reader blocks.
+        await pump.wait_for(
+            lambda: (
+                (
+                    session.reported_state is AudioSessionState.RECOVERING
+                    and session._lock.locked()
+                    and pump._live_record() is not None
+                )
+                or None
+            ),
+            description="the repair inside the device open",
+            timeout=60.0,
+        )
+        assert _restoring_lines(caught) == []
+
+        # The managed transmit is pressed right there: TX1; goes out at
+        # once, within one virtual second.
+        tx1 = rig.cable.writer.writes.count(b"TX1;")
+        pressed_at = clock()
+        pressed = await pump.finish(
+            composition.authority.submit_ptt(True, "test-owner"), "PTT pressed"
+        )
+        await pump.wait_for(
+            lambda: (rig.cable.writer.writes.count(b"TX1;") > tx1) or None,
+            description="TX1; on the cable",
+            timeout=10.0,
+        )
+        assert clock() - pressed_at <= 1.0, clock() - pressed_at
+        assert radio.rx_repair_transmitting()
+
+        # The cable delivers the tone. The push is not refused: its trace
+        # is in the log BEFORE the push waits for the session lock.
+        cable.rx_streams[0].inject_frame(_TONE_DURING)
+        await pump.wait_for(
+            lambda: (_TX_WHILE_RESTORING in "".join(caught.lines)) or None,
+            description="the transmit-while-restoring warning",
+            timeout=10.0,
+        )
+        assert _restoring_lines(caught) == [_TX_WHILE_RESTORING_LINE]
+        assert session._lock.locked(), "the warning waited for the repair round"
+
+        # The round ends: the tone reached the NEW stream of the radio,
+        # while the radio transmits.
+        try:
+            newest = await _wait_tone(
+                rig, _TONE_DURING, "the tone on the new stream", after=first
+            )
+        except AssertionError as exc:
+            pytest.fail(
+                f"{exc}\n\nevidence: bridge TX enabled={bridge._tx_enabled}, "
+                f"bridge TX frames={bridge._tx_frames}, "
+                f"driver tx_running={driver.tx_running}, "
+                f"rx_running={driver.rx_running}, "
+                f"session state={session.state}, reported={session.reported_state}, "
+                f"leases={len(session._tx_leases)}, "
+                f"restore failed={session.rx_restore_failed}\n"
+                f"streams of the radio codec: "
+                f"{[(type(st).__name__, st.running) for st in backend.capture_log]}\n"
+                f"events: {[e.reason for e in events][-12:]}\n"
+                f"bridge log: {bridge_log.lines}\n"
+                f"session log: {caught.lines}"
+            )
+        assert newest is not first and driver.tx_running
+        assert not session.rx_restore_failed
+        pump.slow = False
+
+        # Still "restoring" as reported (no new frame yet): a second tone
+        # is pushed and logged no second time.
+        assert session.reported_state is AudioSessionState.RECOVERING
+        cable.rx_streams[0].inject_frame(_TONE_STILL_RESTORING)
+        await _wait_tone(rig, _TONE_STILL_RESTORING, "the second tone on the radio")
+        assert _restoring_lines(caught) == [_TX_WHILE_RESTORING_LINE]
+
+        # Receive sound reaches the cable again — and the episode ends.
+        await pump.wait_for(
+            lambda: (not session._lock.locked()) or None,
+            description="the session lock free",
+            timeout=60.0,
+        )
+        await _inject_newest(rig, pump, 2)
+        await pump.wait_for(
+            lambda: (_block(2) in cable.tx_streams[0].written_frames) or None,
+            description="receive sound on the cable again",
+        )
+        await pump.wait_for(
+            lambda: session.reported_state is not AudioSessionState.RECOVERING or None,
+            description="the episode over",
+            timeout=60.0,
+        )
+        assert any(e.reason == "rx_resumed" for e in events)
+
+        # Outside the episode a tone reaches the radio and leaves no line.
+        cable.rx_streams[0].inject_frame(_TONE_AFTER)
+        await _wait_tone(rig, _TONE_AFTER, "the tone after the repair")
+        assert _restoring_lines(caught) == [_TX_WHILE_RESTORING_LINE]
+        assert bridge._tx_enabled, "the bridge switched itself to RX-only"
+        assert not bridge_log.lines, bridge_log.lines
+    finally:
+        caught.detach(session_module.logger)
+        bridge_log.detach(bridge_module.logger)
+        try:
+            if pressed is not None:
+                off = await pump.finish(
+                    composition.authority.submit_ptt(False, "test-owner"),
+                    "PTT released",
+                )
+                await pump.finish(off.wait_settlement(), "PTT release settled")
+            rig.pump.slow = False
+            await pump.finish(bridge.stop(), "bridge stop")
+            rig.pump.release_all()
+            if stop is not None:
+                stop.set()
+            if rig.poller is not None:
+                await rig.poller.stop()
+            await await_until(
+                lambda: usb_driver.bounded_portaudio_pool.inflight == 0,
+                description="the PortAudio worker pool draining",
+            )
+            await pump.finish(radio.disconnect())
+        finally:
+            termination = asyncio.Event()
+            termination.set()
+            await pump.finish(composition.shutdown(termination), "composition shutdown")
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_return_with_a_held_lease_opens_one_duplex_no_plain_receive(
+    clock, monkeypatch, personality
+):
+    """The teardown order of ``close_dead_audio_capture``, pinned.
+
+    A held transmit lease, ONE duplex stream on the shared macOS codec;
+    the radio is powered off and on. The round the link return runs
+    opens the duplex stream first (``audio_setup_order``), then re-arms
+    receive with the frames deciding — an "already started" answer with
+    no fresh frames closes the dead capture first
+    (``close_dead_audio_capture``). There the driver asks for NO plain
+    receive stream, and the round opens exactly ONE duplex stream. A
+    teardown that stops transmit first handed the device back to plain
+    receive (``driver.stop_tx`` while an RX callback is still wired): a
+    wasted device open, and a frame of such a stream could read as
+    sound.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, driver, backend, pump = rig.radio, rig.driver, rig.backend, rig.pump
+    session = radio.audio_session
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        lease = await pump.finish(session.acquire_tx("audio-bridge"), "the lease")
+        first = backend.capture_log[-1]
+        # The listener's plain receive stream, then the lease's duplex one.
+        kinds = [type(s).__name__ for s in backend.capture_log]
+        assert kinds == ["FakeRxStream", "FakeDuplexStream"], kinds
+        duplex_before = len(backend.duplex_streams)
+        await _inject_newest(rig, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        # Every stream open the driver asks for from here on, with its
+        # virtual time; the plain receive ones are counted separately.
+        plain_opens: list[float] = []
+        opened: list = []
+        opens = {
+            "rx": backend.open_rx,
+            "tx": backend.open_tx,
+            "duplex": backend.open_duplex,
+        }
+
+        def counted(kind):
+            def open_stream(device, **kwargs):
+                if kind == "rx":
+                    plain_opens.append(clock())
+                opened.append((kind, round(clock(), 3)))
+                return opens[kind](device, **kwargs)
+
+            return open_stream
+
+        for kind in opens:
+            monkeypatch.setattr(backend, f"open_{kind}", counted(kind))
+
+        power_on_at = None
+
+        # Off, 10 s, on — receive audio comes back by itself on a NEW
+        # stream, transmit leg and all.
+        await _power_off(rig)
+        await _wait_link_down(rig)
+        await clock.elapse(10.0)
+        await _power_on(rig)
+        await _wait_link_up(rig)
+        await _wait_capture_back(rig, first)
+        assert not first.running, "the dead capture stayed open"
+        assert driver.rx_running and driver.tx_running, "the transmit leg is not up"
+        await _inject_newest(rig, pump, 2)
+        await _expect_block(reader, pump, 2)
+        await pump.finish(lease.push(_TX_FRAME), "the pushed frame")
+        assert _TX_FRAME in backend.capture_log[-1].written_frames
+        assert not session.rx_restore_failed
+        assert plain_opens == [], (
+            f"the return asked for a plain receive stream; power on at "
+            f"{power_on_at}, opened {opened}"
+        )
+        assert len(backend.duplex_streams) == duplex_before + 1, opened
+        assert len(backend.rx_streams) == 1, opened
+        assert not lease.released and session.rx_demand == 1
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
+
+
+# Twenty ms tone frames after the restoration FAILED (MOR-6056).
+_TONE_FAILED = b"\x43\x00" * 960
+_TONE_AFTER_RETRY = b"\x44\x00" * 960
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_tones_after_the_failed_restoration_open_once_and_retry_carries_the_next(
+    clock, monkeypatch, personality
+):
+    """A transmission after the restoration FAILED is not the bridge's end.
+
+    A real ``AudioBridge`` streams; the codec dies and never returns, the
+    repair spends its budget and reports ONE ``rx_restore_failed``. Twenty
+    tone frames arrive from the cable: none of them opens a device, the
+    bridge is not switched to RX-only, and the episode leaves ONE
+    warning. Then the codec returns and Retry opens the duplex: the next
+    tone reaches the NEW stream and the bridge still transmits.
+
+    The fake's dead codec keeps accepting opens while it delivers no
+    frame (a capture whose device is gone keeps its ``running`` flag), so
+    the leg reads live and the twenty tones go into the dead stream: the
+    converge attempt of a push is pinned with a radio that refuses it in
+    ``test_mor6056_recovering_truth``.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, driver, backend, pump = rig.radio, rig.driver, rig.backend, rig.pump
+    session = radio.audio_session
+    cable = FakeAudioBackend([_CABLE])
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        label="test-bridge",
+        backend=cable,
+    )
+    caught = _WarningLines(session_module.logger)
+    bridge_log = _WarningLines(bridge_module.logger)
+    events: list = []
+    session.add_listener(events.append)
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        await pump.finish(bridge.start(), "the bridge start")
+        assert bridge._tx_enabled, "the bridge came up RX-only"
+        assert driver.tx_running and driver.rx_running
+        first = backend.capture_log[-1]
+        await _inject_newest(rig, pump, 1)
+        await pump.wait_for(
+            lambda: (_block(1) in cable.tx_streams[0].written_frames) or None,
+            description="receive sound on the cable",
+        )
+        cable.rx_streams[0].inject_frame(_TONE_HEALTHY)
+        newest = await _wait_tone(rig, _TONE_HEALTHY, "the tone on the radio")
+        assert newest is first
+        assert _restoring_lines(caught) == []
+
+        # The codec dies and never returns: the repair spends its budget.
+        backend.set_radio_present(False)
+        await pump.wait_for(
+            lambda: session.rx_restore_failed or None,
+            description="the ONE rx_restore_failed",
+            timeout=120.0,
+        )
+        assert [e.reason for e in events].count("rx_restore_failed") == 1, events
+        # The watchdog has declared the round's stream silent too: the
+        # episode is the failure's from here on, with no new ``rx_silent``
+        # (a new episode) under the tones.
+        await pump.wait_for(
+            lambda: (session.state is AudioSessionState.RECOVERING) or None,
+            description="the failed round's stream seen silent",
+            timeout=10.0,
+        )
+        dead = backend.capture_log[-1]
+        opens = backend.open_attempts
+
+        # Twenty tone frames, one per step: no device open comes from
+        # them, none is refused, and the bridge keeps its transmit side.
+        for _ in range(20):
+            cable.rx_streams[0].inject_frame(_TONE_FAILED)
+            await pump.elapse(0.05, "a tone frame")
+        await pump.wait_for(
+            lambda: (bridge._tx_frames >= 21) or None,
+            description="the bridge having taken every tone",
+            timeout=10.0,
+        )
+        await pump.wait_for(
+            lambda: (not session._lock.locked()) or None,
+            description="the session lock free",
+            timeout=10.0,
+        )
+        assert bridge._tx_enabled, "the bridge switched itself to RX-only"
+        assert not bridge_log.lines, bridge_log.lines
+        assert backend.open_attempts - opens <= 1, backend.open_attempts - opens
+        assert backend.capture_log[-1] is dead, "a push opened a stream"
+        assert _restoring_lines(caught) == [_TX_WHILE_RESTORING_LINE], caught.lines
+
+        # The codec returns; Retry opens the duplex (both legs): the next
+        # tone reaches the NEW stream and the bridge still transmits.
+        backend.set_radio_present(True)
+        assert await pump.finish(radio.retry_audio(), "retry_audio")
+        await _wait_capture_back(rig, dead)
+        assert driver.tx_running and driver.rx_running, "the transmit leg is not up"
+        cable.rx_streams[0].inject_frame(_TONE_AFTER_RETRY)
+        newest = await _wait_tone(
+            rig, _TONE_AFTER_RETRY, "the tone on the new stream", after=dead
+        )
+        assert newest is not dead
+        assert bridge._tx_enabled, "the bridge switched itself to RX-only"
+        assert not bridge_log.lines, bridge_log.lines
+        assert _restoring_lines(caught) == [_TX_WHILE_RESTORING_LINE], caught.lines
+
+        # Receive sound resumes and the episode ends; a tone afterwards
+        # reaches the radio and leaves no line.
+        await _inject_newest(rig, pump, 2)
+        await pump.wait_for(
+            lambda: (_block(2) in cable.tx_streams[0].written_frames) or None,
+            description="receive sound on the cable again",
+        )
+        await pump.wait_for(
+            lambda: (not session.rx_restore_failed) or None,
+            description="the failure cleared by the resumed frames",
+            timeout=60.0,
+        )
+        cable.rx_streams[0].inject_frame(_TONE_AFTER)
+        await _wait_tone(rig, _TONE_AFTER, "the tone after the episode")
+        assert _restoring_lines(caught) == [_TX_WHILE_RESTORING_LINE], caught.lines
+        assert bridge._tx_enabled
+    finally:
+        caught.detach(session_module.logger)
+        bridge_log.detach(bridge_module.logger)
+        rig.pump.slow = False
+        try:
+            await pump.finish(bridge.stop(), "bridge stop")
+        finally:
+            rig.pump.release_all()
+            if stop is not None:
+                stop.set()
+            if rig.poller is not None:
+                await rig.poller.stop()
+            await await_until(
+                lambda: usb_driver.bounded_portaudio_pool.inflight == 0,
+                description="the PortAudio worker pool draining",
+            )
+            await pump.finish(radio.disconnect())
+
+
+class _PushRefusingLanRadio(LanLikeRadio):
+    """A LAN radio whose ``push_tx`` fails while ``refuse_push`` is set."""
+
+    def __init__(self, session) -> None:
+        super().__init__()
+        self._session = session
+        self.refuse_push = False
+        self.refusals = 0
+
+    @property
+    def audio_session(self):
+        return self._session
+
+    async def push_tx(self, audio_data: bytes) -> None:
+        if self.refuse_push:
+            self.refusals += 1
+            raise RuntimeError("induced TX push failure")
+        await super().push_tx(audio_data)
+
+
+@pytest.mark.parametrize("restoring", [False, True])
+async def test_a_refused_push_degrades_the_bridge_only_outside_a_restoration(
+    restoring,
+):
+    """The bridge's degrade-to-RX-only (MOR-242) is for a healthy session.
+
+    Outside a restoration a ``RuntimeError`` from the push still reaches
+    ``AudioBridge._tx_loop``: it switches to RX-only and logs it once.
+    While the receive audio is being restored the same refusal is dropped
+    (MOR-6056): the loop goes on, the bridge keeps its transmit side, and
+    the bridge logger stays silent.
+    """
+    clock = _ManualClock()
+    radio = _PushRefusingLanRadio(None)
+    if restoring:
+        radio._session = _clocked_session(radio, clock)
+    cable = FakeAudioBackend([_CABLE])
+    bridge = AudioBridge(
+        radio,
+        device_name="RigPlane Virtual Cable",
+        label="test-bridge",
+        backend=cable,
+    )
+    bridge_log = _WarningLines(bridge_module.logger)
+    try:
+        await bridge.start()
+        assert bridge._tx_enabled, "the bridge came up RX-only"
+        if restoring:
+            clock.advance(2 * _TIMEOUT)
+            assert await await_until(
+                lambda: bridge._session.reported_state is AudioSessionState.RECOVERING
+            )
+
+        radio.refuse_push = True
+        cable.rx_streams[0].inject_frame(_TONE_DURING)
+        assert await await_until(
+            lambda: radio.refusals == 1, timeout=5.0, description="the refused push"
+        )
+        if not restoring:
+            assert await await_until(
+                lambda: not bridge._tx_enabled,
+                timeout=5.0,
+                description="the bridge switched to RX-only",
+            )
+            degraded = [line for line in bridge_log.lines if "RX-only" in line]
+            assert len(degraded) == 1, bridge_log.lines
+        else:
+            # The loop is still running: a second tone is refused too, and
+            # the bridge keeps its transmit side.
+            cable.rx_streams[0].inject_frame(_TONE_STILL_RESTORING)
+            assert await await_until(
+                lambda: radio.refusals == 2,
+                timeout=5.0,
+                description="the second refused push",
+            )
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert bridge._tx_enabled, "the bridge switched itself to RX-only"
+            assert not bridge_log.lines, bridge_log.lines
+    finally:
+        bridge_log.detach(bridge_module.logger)
+        await bridge.stop()
