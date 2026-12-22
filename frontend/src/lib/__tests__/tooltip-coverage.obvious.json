@@ -19,36 +19,6 @@
       "reason": "Plain x close button"
     }
   },
-  "../../components-v2/dialogs/ConfirmDialog.svelte": {
-    "button data-testid=\"confirm-dialog-close\"": {
-      "count": 1,
-      "reason": "Plain Close button with a visible word"
-    }
-  },
-  "../../components-v2/dialogs/SendReportDialog.svelte": {
-    "button aria-label={t('common.action.close')}": {
-      "count": 1,
-      "reason": "Plain x close button"
-    },
-    "button data-testid=\"btn-cancel\"": {
-      "count": 1,
-      "reason": "Plain Cancel button with a visible word"
-    },
-    "button data-testid=\"btn-close\"": {
-      "count": 1,
-      "reason": "Plain Close button with a visible word"
-    },
-    "button {t('common.action.cancel')}": {
-      "count": 1,
-      "reason": "Plain Cancel button with a visible word"
-    }
-  },
-  "../../components-v2/layout/KeyboardHandler.svelte": {
-    "button Close": {
-      "count": 1,
-      "reason": "Plain Close button with a visible word"
-    }
-  },
   "../../components-v2/layout/MobileRadioLayout.svelte": {
     "HardwareButton {d === 0 ? 'OFF' : `D${d}`}": {
       "count": 1,
@@ -121,12 +91,6 @@
       "reason": "Plain x close button"
     }
   },
-  "../../components/spectrum/EiBiBrowser.svelte": {
-    "button ✕": {
-      "count": 1,
-      "reason": "Plain x close button"
-    }
-  },
   "../../components/spectrum/ScopeSettingsPopover.svelte": {
     "button x": {
       "count": 1,
@@ -147,18 +111,6 @@
     "button data-testid={`band-choice-${choice.name}`}": {
       "count": 1,
       "reason": "Band key: the visible label names the band"
-    }
-  },
-  "../../semantic/FrequencyEntryDialog.svelte": {
-    "button aria-label={closeLabel}": {
-      "count": 1,
-      "reason": "Plain x close button"
-    }
-  },
-  "../../semantic/MemorySurface.svelte": {
-    "button Cancel": {
-      "count": 1,
-      "reason": "Plain Cancel button with a visible word"
     }
   }
 }

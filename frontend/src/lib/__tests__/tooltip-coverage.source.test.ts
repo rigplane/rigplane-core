@@ -41,10 +41,32 @@ const INTERACTIVE_ROLES = new Set(['button', 'switch', 'slider', 'checkbox',
 const HANDLER_ATTRS = ['onclick', 'onchange', 'oninput', 'onpointerdown',
   'onpointerup', 'binding', 'seat', 'value'];
 
+// This audit covers the main window. Settings, dialogs, the menus and other
+// windows below are being rebuilt with shared interface elements (MOR-6181)
+// and get their tooltips there; each joins the audit when it is rebuilt.
+const OTHER_WINDOWS = [
+  'components-v2/controls/InstallPrompt.svelte',
+  'components-v2/controls/SpectrumPreferences.svelte',
+  'components-v2/controls/ThemePicker.svelte',
+  'components-v2/controls/TxInputDeviceControl.svelte',
+  'components-v2/controls/TxMicProcessingControl.svelte',
+  'components-v2/controls/WorkspaceImportExport.svelte',
+  'components-v2/controls/WorkspaceSettingsPanel.svelte',
+  'components-v2/dialogs/ConfirmDialog.svelte',
+  'components-v2/dialogs/SendReportDialog.svelte',
+  'components-v2/layout/KeyboardHandler.svelte',
+  'components/spectrum/EiBiBrowser.svelte',
+  'lib/local-extensions/LocalExtensionsHost.svelte',
+  'semantic/FrequencyEntryDialog.svelte',
+  'semantic/MemorySurface.svelte',
+  'semantic/RadioMemoryList.svelte',
+];
+
 // Pass-through renderers only forward the caller's title prop, so they are
 // not checked inside; their callers are. Demos are not product UI.
 function isScanned(path: string): boolean {
   if (!path.endsWith('.svelte')) return false;
+  if (OTHER_WINDOWS.some((name) => path === `../../${name}`)) return false;
   if (path.endsWith('/ControlButtonDemo.svelte')) return false;
   if (path.endsWith('/ValueControlLab.svelte')) return false;
   if (path.includes('/lib/Button/')) return false;
@@ -290,6 +312,10 @@ describe('tooltip coverage', () => {
     expect(product.length).toBeGreaterThan(0);
     expect(product.every(([path]) => isScanned(path))).toBe(true);
     expect(sources['../../components-v2/layout/RadioLayout.svelte']).toBeDefined();
+  });
+
+  it('keeps the list of other windows current', () => {
+    expect(OTHER_WINDOWS.filter((name) => !sources[`../../${name}`])).toEqual([]);
   });
 
   it.each(product.filter(([path]) => path.endsWith('.svelte')))(

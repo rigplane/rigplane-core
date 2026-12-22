@@ -5,16 +5,6 @@
       "reason": "Untranslated tooltip string"
     }
   },
-  "../../components-v2/controls/ThemePicker.svelte": {
-    "Choose theme": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Use main theme for VFO": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
   "../../components-v2/layout/MobileRadioLayout.svelte": {
     "Unkey transmitter": {
       "count": 2,
@@ -147,54 +137,8 @@
       "reason": "Untranslated tooltip string"
     }
   },
-  "../../lib/local-extensions/LocalExtensionsHost.svelte": {
-    "Collapse": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Dock bottom": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Dock left": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Dock right": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Float": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
   "../../semantic/DspSurface.svelte": {
     "AGC Time — click for settings": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
-  "../../semantic/MemorySurface.svelte": {
-    "Clear channel": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Click to edit name": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Recall to VFO": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    },
-    "Store VFO to this channel": {
-      "count": 1,
-      "reason": "Untranslated tooltip string"
-    }
-  },
-  "../../semantic/RadioMemoryList.svelte": {
-    "Recall this channel on the radio": {
       "count": 1,
       "reason": "Untranslated tooltip string"
     }

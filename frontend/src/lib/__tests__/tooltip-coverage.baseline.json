@@ -15,16 +15,6 @@
       "reason": "Panel header toggle without tooltip (the header shows the panel title)"
     }
   },
-  "../../components-v2/controls/InstallPrompt.svelte": {
-    "button aria-label={t('core.installPrompt.dismiss')}": {
-      "count": 1,
-      "reason": "Icon-only dismiss button without tooltip"
-    },
-    "button {t('core.installPrompt.install')}": {
-      "count": 1,
-      "reason": "Install prompt control without tooltip"
-    }
-  },
   "../../components-v2/controls/ManagedTotControl.svelte": {
     "button data-testid=\"managed-tot-save\"": {
       "count": 1,
@@ -51,168 +41,6 @@
     "button {t('core.statusbar.audio.retry')}": {
       "count": 1,
       "reason": "Audio restore retry without tooltip"
-    }
-  },
-  "../../components-v2/controls/SpectrumPreferences.svelte": {
-    "button data-testid=\"spectrum-pref-reset\"": {
-      "count": 1,
-      "reason": "Spectrum preference control without tooltip"
-    },
-    "input data-testid=\"spectrum-pref-auto-step\"": {
-      "count": 1,
-      "reason": "Spectrum preference control without tooltip"
-    },
-    "input data-testid=\"spectrum-pref-stacked\"": {
-      "count": 1,
-      "reason": "Spectrum preference control without tooltip"
-    },
-    "input data-testid={`spectrum-pref-tune-${item.key}`}": {
-      "count": 1,
-      "reason": "Spectrum preference control without tooltip"
-    },
-    "select data-testid=\"spectrum-pref-region\"": {
-      "count": 1,
-      "reason": "Spectrum preference control without tooltip"
-    },
-    "select data-testid=\"spectrum-pref-step\"": {
-      "count": 1,
-      "reason": "Spectrum preference control without tooltip"
-    },
-    "summary onclick={(event) => toggleGroup(event, 'depth')}": {
-      "count": 1,
-      "reason": "Spectrum preference control without tooltip"
-    },
-    "summary onclick={(event) => toggleGroup(event, 'scope')}": {
-      "count": 1,
-      "reason": "Spectrum preference control without tooltip"
-    },
-    "summary onclick={(event) => toggleGroup(event, 'step')}": {
-      "count": 1,
-      "reason": "Spectrum preference control without tooltip"
-    }
-  },
-  "../../components-v2/controls/ThemePicker.svelte": {
-    "button onclick={() => selectTheme(theme.id)}": {
-      "count": 1,
-      "reason": "Theme option key without tooltip"
-    }
-  },
-  "../../components-v2/controls/TxInputDeviceControl.svelte": {
-    "button data-testid=\"tx-input-device-show-names\"": {
-      "count": 1,
-      "reason": "TX input device control without tooltip"
-    },
-    "select data-testid=\"tx-input-device-select\"": {
-      "count": 1,
-      "reason": "TX input device control without tooltip"
-    }
-  },
-  "../../components-v2/controls/TxMicProcessingControl.svelte": {
-    "input data-testid={`tx-mic-processing-${option}`}": {
-      "count": 1,
-      "reason": "TX mic processing mode radio without tooltip"
-    }
-  },
-  "../../components-v2/controls/WorkspaceImportExport.svelte": {
-    "button data-testid=\"workspace-export-button\"": {
-      "count": 1,
-      "reason": "Workspace import/export control without tooltip"
-    },
-    "button data-testid=\"workspace-import-button\"": {
-      "count": 1,
-      "reason": "Workspace import/export control without tooltip"
-    },
-    "input data-testid=\"workspace-import-file\"": {
-      "count": 1,
-      "reason": "Workspace import/export control without tooltip"
-    },
-    "textarea data-testid=\"workspace-import-textarea\"": {
-      "count": 1,
-      "reason": "Workspace import/export control without tooltip"
-    }
-  },
-  "../../components-v2/controls/WorkspaceSettingsPanel.svelte": {
-    "button data-testid=\"workspace-notice-dismiss\"": {
-      "count": 1,
-      "reason": "Workspace setting control without tooltip"
-    },
-    "button data-testid=\"workspace-override-reset\"": {
-      "count": 1,
-      "reason": "Workspace setting control without tooltip"
-    },
-    "button data-testid=\"workspace-reset-button\"": {
-      "count": 1,
-      "reason": "Workspace setting control without tooltip"
-    },
-    "button data-testid=\"workspace-undo-button\"": {
-      "count": 1,
-      "reason": "Workspace setting control without tooltip"
-    },
-    "select data-testid=\"workspace-language-select\"": {
-      "count": 1,
-      "reason": "Workspace setting control without tooltip"
-    },
-    "select data-testid=\"workspace-layout-select\"": {
-      "count": 1,
-      "reason": "Workspace setting control without tooltip"
-    },
-    "select data-testid=\"workspace-theme-select\"": {
-      "count": 1,
-      "reason": "Workspace setting control without tooltip"
-    }
-  },
-  "../../components-v2/dialogs/ConfirmDialog.svelte": {
-    "button data-testid=\"confirm-dialog-cancel\"": {
-      "count": 1,
-      "reason": "Dialog action without tooltip (caller-supplied label)"
-    },
-    "button data-testid=\"confirm-dialog-confirm\"": {
-      "count": 1,
-      "reason": "Dialog action without tooltip (caller-supplied label)"
-    }
-  },
-  "../../components-v2/dialogs/SendReportDialog.svelte": {
-    "button data-testid=\"btn-copy\"": {
-      "count": 1,
-      "reason": "Report dialog control without tooltip"
-    },
-    "button data-testid=\"btn-generate\"": {
-      "count": 1,
-      "reason": "Report dialog control without tooltip"
-    },
-    "button data-testid=\"btn-save\"": {
-      "count": 1,
-      "reason": "Report dialog control without tooltip"
-    },
-    "button data-testid=\"btn-send\"": {
-      "count": 1,
-      "reason": "Report dialog control without tooltip"
-    },
-    "input data-testid=\"consent-checkbox\"": {
-      "count": 1,
-      "reason": "Report dialog control without tooltip"
-    },
-    "input data-testid=\"field-callsign\"": {
-      "count": 1,
-      "reason": "Report dialog control without tooltip"
-    },
-    "input data-testid=\"field-email\"": {
-      "count": 1,
-      "reason": "Report dialog control without tooltip"
-    },
-    "input data-testid=\"field-issue\"": {
-      "count": 1,
-      "reason": "Report dialog control without tooltip"
-    },
-    "textarea data-testid=\"field-description\"": {
-      "count": 1,
-      "reason": "Report dialog control without tooltip"
-    }
-  },
-  "../../components-v2/layout/KeyboardHandler.svelte": {
-    "button aria-label=\"Close keyboard help\"": {
-      "count": 1,
-      "reason": "Click-through backdrop without tooltip"
     }
   },
   "../../components-v2/layout/LeftSidebar.svelte": {
@@ -853,44 +681,6 @@
       "reason": "Click-through backdrop without tooltip"
     }
   },
-  "../../components/spectrum/EiBiBrowser.svelte": {
-    "button {#if fetching}⏳ Fetching...{:else}🔄 Fetch{/if}": {
-      "count": 1,
-      "reason": "Station browser control without tooltip"
-    },
-    "button ▶": {
-      "count": 1,
-      "reason": "Station browser control without tooltip"
-    },
-    "button ◀": {
-      "count": 1,
-      "reason": "Station browser control without tooltip"
-    },
-    "button ⭐": {
-      "count": 1,
-      "reason": "Station browser control without tooltip"
-    },
-    "button 📻 Tune to {s.freq_khz} kHz": {
-      "count": 1,
-      "reason": "Station browser control without tooltip"
-    },
-    "div aria-label=\"Close EiBi browser\"": {
-      "count": 1,
-      "reason": "Click-through backdrop without tooltip"
-    },
-    "input onchange={handleFilterChange}": {
-      "count": 2,
-      "reason": "Station browser control without tooltip"
-    },
-    "input oninput={onSearchInput}": {
-      "count": 1,
-      "reason": "Station browser control without tooltip"
-    },
-    "select onchange={handleFilterChange}": {
-      "count": 3,
-      "reason": "Station browser control without tooltip"
-    }
-  },
   "../../components/spectrum/ScopeMorePanel.svelte": {
     "summary onclick={(event) => toggleSection(event, panelId)}": {
       "count": 1,
@@ -1099,46 +889,6 @@
     "input value={filterWidthView.displayed ?? numberOf(modeFilter.filterWidth, 0)}": {
       "count": 1,
       "reason": "Filter surface control without tooltip"
-    }
-  },
-  "../../semantic/MemorySurface.svelte": {
-    "button No": {
-      "count": 1,
-      "reason": "Memory surface control without tooltip"
-    },
-    "button Yes": {
-      "count": 1,
-      "reason": "Memory surface control without tooltip"
-    },
-    "button data-testid=\"memory-store-confirm\"": {
-      "count": 1,
-      "reason": "Memory surface control without tooltip"
-    },
-    "button data-testid=\"memory-store-toggle\"": {
-      "count": 1,
-      "reason": "Memory surface control without tooltip"
-    },
-    "input (no identity)": {
-      "count": 2,
-      "reason": "Memory surface control without tooltip"
-    },
-    "input data-testid={`memory-channel-${ch}-name-input`}": {
-      "count": 1,
-      "reason": "Memory surface control without tooltip"
-    }
-  },
-  "../../semantic/RadioMemoryList.svelte": {
-    "button data-testid=\"radio-memories-more\"": {
-      "count": 1,
-      "reason": "Radio memory browser control without tooltip"
-    },
-    "button data-testid=\"radio-memories-reload\"": {
-      "count": 1,
-      "reason": "Radio memory browser control without tooltip"
-    },
-    "input data-testid=\"radio-memories-group\"": {
-      "count": 1,
-      "reason": "Radio memory browser control without tooltip"
     }
   },
   "../../semantic/RepeaterSurface.svelte": {
