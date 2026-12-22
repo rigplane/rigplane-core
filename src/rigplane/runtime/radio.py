@@ -1518,6 +1518,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     exc_info=True,
                 )
 
+    async def rx_repair_wait_device_list(self) -> None:
+        """RxRepairRadio: a network radio has no OS USB device list to
+        wait for — return at once."""
+        return None
+
     def _audio_repair_transmitting(self) -> bool:
         from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
         from rigplane.core.acquisition_scheduler import derive_tx_active

@@ -370,35 +370,6 @@ class AudioSession:
                 return candidate
         return None
 
-    def _usb_device_lister(self) -> Any | None:
-        """The driver that reads the OS USB device list, or ``None``.
-
-        Same duck-typed discovery as ``_rx_silence_detector``: only the USB
-        audio driver offers ``wait_usb_tree_read_idle`` (MOR-6056); a LAN
-        radio and its stream have no list to wait on and answer ``None``.
-        """
-        radio = self._radio
-        for candidate in (
-            radio,
-            getattr(radio, "_serial_audio_driver", None),
-            getattr(radio, "_audio_driver", None),
-        ):
-            if callable(getattr(candidate, "wait_usb_tree_read_idle", None)):
-                return candidate
-        return None
-
-    async def _wait_device_list_idle(self) -> None:
-        """Wait out a USB device-list read the driver is running (MOR-6056).
-
-        No-op where nothing reads the list (LAN radios). Never starts a
-        read; the wait is bounded per joined read by the reader's own
-        ``_USB_TOPOLOGY_READER_TIMEOUT_S`` (see
-        ``UsbAudioDriver.wait_usb_tree_read_idle``).
-        """
-        lister = self._usb_device_lister()
-        if lister is not None:
-            await lister.wait_usb_tree_read_idle()
-
     @property
     def rx_silent(self) -> bool:
         """True while the RX capture path reports only digital silence
