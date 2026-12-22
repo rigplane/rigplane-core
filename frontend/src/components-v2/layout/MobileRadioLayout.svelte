@@ -671,6 +671,20 @@
   }
 </script>
 
+<!-- MOR-6056: the ONE definition of a status line — the link-loss line or
+     the RX-audio line, never both; the link-loss line wins. Both
+     orientations render it: landscape from the overlay column directly
+     under the bar, portrait from one host (in the flow without a spectrum,
+     the zero-height sticky anchor over a spectrum). Same DOM and test ids
+     from either branch. -->
+{#snippet statusLine()}
+  {#if radioLinkLine}
+    <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
+  {:else}
+    <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
+  {/if}
+{/snippet}
+
 {#if isLandscape}
 <!-- ═══ LANDSCAPE: fullscreen spectrum + VFO overlay ═══ -->
 <div class="m-landscape" data-link-fault={linkFaultAttribute}>
@@ -770,14 +784,9 @@
       {/if}
     </div>
     </div>
-    <!-- MOR-6056: the one status line, directly under the bar and never on
-         top of a key of the bar. The link-loss line wins: while it shows,
-         the audio line does not. -->
-    {#if radioLinkLine}
-      <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
-    {:else}
-      <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
-    {/if}
+    <!-- MOR-6056: the one status line (the top-level `statusLine` snippet),
+         directly under the bar and never on top of a key of the bar. -->
+    {@render statusLine()}
   </div>
   {#if stepPickerOpen}
     <div
@@ -906,22 +915,14 @@
         {/if}
       </div>
 
-      <!-- MOR-6056 web part: the phone's status lines are defined ONCE in
-           this snippet (the link-loss line or the RX-audio line, never both
-           — the link-loss line wins) and rendered by ONE host at a time.
-           Without a spectrum the host keeps its old place in the layout
-           flow, directly under the S-meter bar: the first thing below is
-           the chip row and a line over it would cover keys. With a spectrum
-           the host is the zero-height sticky anchor inside .m-content
-           below — the two branches never render together, so there is never
-           a second copy of the line. -->
-      {#snippet statusLine()}
-        {#if radioLinkLine}
-          <p class="m-radio-link-line" data-testid="radio-link-line" role="status">{radioLinkLine}</p>
-        {:else}
-          <RxAudioRestoreStatus failure={radioState?.audioReceive?.failure} block />
-        {/if}
-      {/snippet}
+      <!-- MOR-6056 web part: the phone's status lines come from the ONE
+           top-level `statusLine` snippet and are rendered by ONE host at a
+           time. Without a spectrum the host keeps its old place in the
+           layout flow, directly under the S-meter bar: the first thing
+           below is the chip row and a line over it would cover keys. With a
+           spectrum the host is the zero-height sticky anchor inside
+           .m-content below — the two branches never render together, so
+           there is never a second copy of the line. -->
       {#if !hasSpectrum()}
         <div class="m-line-host">{@render statusLine()}</div>
       {/if}
