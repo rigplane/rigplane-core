@@ -613,6 +613,29 @@ def test_rc_receipts_pass_for_a_version_only_final(
     ), stdout
 
 
+def test_rc_check_git_arguments_have_no_braces(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MSYS git on Windows expands braces in an argv built by a non-MSYS parent."""
+    repo, candidate, final = _build_rc_repo(tmp_path)
+    rx, tx = _rc_pair(candidate)
+    run = subprocess.run
+    argvs: list[list[str]] = []
+
+    def recording_run(argv: list[Any], *args: Any, **kwargs: Any) -> Any:
+        argvs.append([str(arg) for arg in argv])
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    rc, _, stderr = _write_and_check(
+        tmp_path, capsys, rx=rx, tx=tx, tag=TAG, sha=final, repo=repo
+    )
+    assert rc == 0, f"a version-only final must pass; stderr:\n{stderr}"
+    assert any("rev-parse" in argv for argv in argvs), argvs
+    braces = [arg for argv in argvs for arg in argv if "{" in arg or "}" in arg]
+    assert not braces, argvs
+
+
 def test_rc_receipts_fail_when_code_changes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -231,10 +231,9 @@ async def test_an_unknown_rf_state_still_fires(
 ) -> None:
     """No RF truth at the deadline must not mean "assume the rig is idle".
 
-    This is the branch, not the production route to it: ``PttOn`` is
-    BLOCK-classified, so against a canonical store a rig with no PTT field is
-    refused the key before it can arm. The route that reaches this in
-    production is decay after a successful arm — pinned below."""
+    Since MOR-1810 this is a production route too: a key is accepted without
+    a usable PTT reading and arms here. The other route is decay after a
+    successful arm — pinned below."""
     _pin_clocks_to_virtual(virtual_clock, monkeypatch)
     rig = seat()
 
