@@ -78,8 +78,13 @@ applied on that connection. A re-sent subscription with the same `requestSeq`
 (a resize, a visibility or frame-rate change) carries the follow width as
 context and writes nothing; its grant follows the radio's own window. A fresh
 connection (page load or reconnect) starts at `requestSeq` 0, and 0 is never a
-request: whatever width it carries causes no span write and its grant is
-settled. Without `requestSeq` a subscription behaves as before. The hub itself
+request: by itself it causes no span write and its grant is settled, with one
+exception. When Core restored the radio's own span because the last web viewer
+had left, the radio source remembers the span it replaced, and the first
+context-only web follow subscription for that receiver consumes that memory: if
+its width maps to the remembered preset, the scope mode takes a span and a live
+read still shows the restored span, the remembered span is written once. See
+`src/rigplane/runtime/scope_session.py: ScopeSession.resume_span`. Without `requestSeq` a subscription behaves as before. The hub itself
 does not skip a re-sent subscription whose view is unchanged; only the scope
 session's same-preset skip avoids a repeated span SET, which does not cover a
 width the radio changed meanwhile. See

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A panorama widened past the radio's own span gets that width back when the page reconnects after a gap, unless the span was changed on the radio or another viewer came back first. (MOR-6126)
+
 ## [3.6.8rc2] - 2026-12-22
 
 ### Fixed
