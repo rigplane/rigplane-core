@@ -104,8 +104,11 @@ Before connecting, ensure your radio is configured for LAN control:
 ### IC-705
 
 1. **Menu → Set → WLAN Set** — connect to your WiFi network
-2. **Menu → Set → Network → Remote Control** — enable
-3. **Menu → Set → Network → Network User** — create credentials
+2. **Menu → Set → WLAN Set → Remote Settings → Network Control** — set to ON (takes effect
+   after the radio restarts)
+3. **Menu → Set → WLAN Set → Remote Settings → Network User1** — set an ID and a password of
+   8 to 16 characters
+4. Default port: **50001**
 
 ### IC-7300
 
