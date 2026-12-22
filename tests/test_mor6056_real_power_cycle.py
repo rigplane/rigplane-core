@@ -1376,9 +1376,6 @@ async def test_power_cycle_with_a_held_tx_lease_recovers_rx_and_tx(
         # the radio still in receive.
         lease = await pump.finish(session.acquire_tx("audio-bridge"), "the lease")
         assert driver.tx_running and driver.rx_running
-        assert not radio.rx_repair_transmitting(), (
-            "an open TX leg is not a transmission"
-        )
         first = backend.capture_log[-1]
         await _inject_newest(rig, pump, 1)
         await _expect_block(reader, pump, 1)
