@@ -1939,9 +1939,9 @@ async def test_cmd_discover_hamlib_validation_confirms_real_parsed_catalog(
 
     from rigplane.backends import hamlib_models
 
-    fixture = (Path(__file__).parent / "fixtures" / "hamlib_rigctl_list_4_7_2.txt").read_text(
-        encoding="utf-8"
-    )
+    fixture = (
+        Path(__file__).parent / "fixtures" / "hamlib_rigctl_list_4_7_2.txt"
+    ).read_text(encoding="utf-8")
 
     def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert kwargs["shell"] is False

@@ -413,10 +413,7 @@ def rank_hamlib_probe(
     if len(matches) == 1:
         confidence: Confidence = (
             "high"
-            if not token_only
-            and info_text
-            and frequency_readable
-            and mode_readable
+            if not token_only and info_text and frequency_readable and mode_readable
             else "medium"
         )
         return [
