@@ -16,16 +16,13 @@ import {
 } from '$lib/runtime/adapters/scope-adapter';
 import type { Capabilities } from '$lib/types/capabilities';
 import {
-  IC7300_STATE,
-  IC7300_CAPABILITIES,
-} from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
-import {
   FTX1_STATE,
   FTX1_CAPABILITIES,
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 import { G7250_CAPABILITIES, G7250_STATE } from '$lib/runtime/adapters/__tests__/fixtures/g7250-profile';
 import { AudioSpectrumRendererState, type SpectrumState } from '../audio-spectrum-renderer';
 import {
+  IC7300_AUDIO_CAPS as IC7300_CAPABILITIES, IC7300_AUDIO_STATE as IC7300_STATE,
   AXIS_H, AXIS_W, audioState, grantedFrame, renderOnce, TRACE_STYLE, windowMidRfHz, type Stroke, type Text,
 } from './audio-scope-fixture';
 
@@ -107,10 +104,9 @@ describe('audioScopeToneMarkers (MOR-5865)', () => {
     // The dial shows the mark tone (`dial`), and no side is assumed for an
     // RTTY name: nothing is mirrored.
     expect(audioScopeCarrier(state, IC7300_RTTY_CAPS)).toEqual({ carrierHz: state.main!.freqHz! - 2125, lower: false });
-    // R1/R4: no outline is invented, and the documented pair is a default,
-    // never a zoom: the window is the whole audio range whatever the filter
-    // width, so an operator's other mark tone stays in the data.
-    expect(audioScopePassband(state, IC7300_RTTY_CAPS)).toBeNull();
+    expect(audioScopePassband(state, IC7300_RTTY_CAPS)).toEqual({
+      lowHz: 2125 - filterWidth / 2, highHz: 2125 + filterWidth / 2, position: 'convention',
+    });
     const window = audioScopeWindow(state, IC7300_RTTY_CAPS)!;
     expect([window.fromHz, window.toHz]).toEqual([0, 24000]);
     expect(audioScopePassbandView(state, IC7300_RTTY_CAPS)).toEqual({ follow: 'vfo', spanHz: 24000 });
@@ -128,7 +124,9 @@ describe('audioScopeToneMarkers (MOR-5865)', () => {
       expect(audioScopeCarrier(state, FTX1_RTTY_CAPS), mode).toEqual({
         carrierHz: state.main!.freqHz! - 2125, lower: false,
       });
-      expect(audioScopePassband(state, FTX1_RTTY_CAPS), mode).toBeNull();
+      expect(audioScopePassband(state, FTX1_RTTY_CAPS), mode).toEqual({
+        lowHz: 1875, highHz: 2375, position: 'convention',
+      });
     }
   });
 

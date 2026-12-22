@@ -1312,7 +1312,7 @@ describe('SpectrumPanel component', () => {
   it.each(audioScopeGoldenNames)('keeps real %s pixels and observed AF coordinates through the actual panel', async (name) => {
     const { buffer, expected } = loadAudioScopeGolden(name);
     runtimeHarness.state.currentCaps = { scopeSource: null, scopeDefaultSourceId: 'audio_fft',
-      scopeSources: ['radio', 'iq_fft', 'audio_fft'], audio: true, audioFftAvailable: true };
+      scopeSources: ['radio', 'iq_fft', 'audio_fft'], audio: true, audioFftAvailable: true, capabilities: [] };
     const observed = { observed: true, freshness: 'fresh', availability: 'available', lastObservedMonotonic: 1 };
     // MOR-5865: the golden was recorded with this filter width observed; the
     // CW window (the pitch ± half the width, plus margin) is derived from it.
@@ -1352,7 +1352,7 @@ describe('SpectrumPanel component', () => {
     const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400);
     const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
     try {
-      runtimeHarness.state.currentCaps = { scopeSource: 'audio_fft', audioFftAvailable: true };
+      runtimeHarness.state.currentCaps = { scopeSource: 'audio_fft', audioFftAvailable: true, capabilities: [] };
       const observed = { observed: true, freshness: 'fresh', availability: 'available', lastObservedMonotonic: 1 };
       const paths = ['main.freqHz', 'main.mode', 'main.filterWidth', 'cwPitch'];
       runtimeHarness.state.currentState = { providerGeneration: 17, active: 'MAIN',
@@ -1379,12 +1379,12 @@ describe('SpectrumPanel component', () => {
   });
 
   it.each(['audio-cwu-tone', 'audio-cwl-tone', 'audio-usb-tone', 'audio-lsb-tone'] as const)(
-    'clips centre audio canvases only for reported edges: %s', async (name) => {
+    'draws an outline and clips centre audio only at an observed CW position: %s', async (name) => {
       const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400);
       const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
       try {
         const { buffer, expected } = loadAudioScopeGolden(name);
-        runtimeHarness.state.currentCaps = { scopeSource: 'audio_fft', audioFftAvailable: true };
+        runtimeHarness.state.currentCaps = { scopeSource: 'audio_fft', audioFftAvailable: true, capabilities: [] };
         const observed = { observed: true, freshness: 'fresh', availability: 'available', lastObservedMonotonic: 1 };
         const paths = ['main.freqHz', 'main.mode', 'main.filterWidth', 'cwPitch'];
         runtimeHarness.state.currentState = { providerGeneration: 17, active: 'MAIN',
@@ -1398,27 +1398,27 @@ describe('SpectrumPanel component', () => {
         const known = name.includes('cw');
         expect(trace.style.clipPath.startsWith('polygon(')).toBe(known);
         expect(waterfall.style.clipPath.startsWith('polygon(')).toBe(known);
-        expect(target.querySelectorAll('.audio-outlines polygon').length).toBe(known ? 1 : 0);
-        expect(target.textContent?.includes('Radio does not report filter edges')).toBe(!known);
+        expect(target.querySelectorAll('.audio-outlines polygon')).toHaveLength(1);
+        expect(target.textContent).not.toContain('Radio does not report filter edges');
       } finally { width.mockRestore(); height.mockRestore(); }
     },
   );
 
-  it('keeps both shifted PBT outlines while clipping both centre canvases to their overlap', async () => {
+  it('draws one shifted PBT overlap and clips both centre canvases to it', async () => {
     const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400);
     const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
     try {
       const { buffer, expected } = loadAudioScopeGolden('audio-cwu-tone');
       runtimeHarness.state.currentCaps = { ...IC7300_STEPPED_CAPABILITIES, scopeSource: 'audio_fft', scopeDefaultSourceId: 'audio_fft', audioFftAvailable: true };
       const observed = { observed: true, freshness: 'fresh', availability: 'available', lastObservedMonotonic: 1 };
-      const paths = ['main.freqHz', 'main.mode', 'main.filterWidth', 'main.pbtInner', 'main.pbtOuter', 'cwPitch'];
+      const paths = ['main.freqHz', 'main.mode', 'main.filterWidth', 'main.pbtInner', 'main.pbtOuter', 'main.dataMode', 'cwPitch'];
       runtimeHarness.state.currentState = { providerGeneration: 17, active: 'MAIN',
-        main: { freqHz: expected.audioPassband.tunedHz, mode: 'CW', filterWidth: expected.input.filterWidthHz, pbtInner: 200, pbtOuter: 56 },
+        main: { freqHz: expected.audioPassband.tunedHz, mode: 'CW', filterWidth: expected.input.filterWidthHz, pbtInner: 200, pbtOuter: 56, dataMode: 0 },
         cwPitch: expected.input.cwPitchHz,
         fieldStatus: Object.fromEntries(paths.map(path => [path, { ...observed, storePath: path }])) };
       const target = mountPanel();
       harnessChannels.scope.fire(new Uint8Array(buffer)); flushSync(); await flushWaterfallPaint();
-      expect(target.querySelectorAll('.audio-outlines polygon')).toHaveLength(2);
+      expect(target.querySelectorAll('.audio-outlines polygon')).toHaveLength(1);
       expect(target.querySelector<HTMLElement>('[data-testid="centre-audio-trace-clip"]')!.style.clipPath).toContain('polygon(');
       expect(target.querySelector<HTMLElement>('[data-testid="centre-audio-waterfall-clip"]')!.style.clipPath).toContain('polygon(');
     } finally { width.mockRestore(); height.mockRestore(); }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { audioScopeDisplayWindow, audioScopeFactsRevision, audioScopePassband, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
+  import { audioScopeDisplayWindow, audioScopeFactsRevision, audioScopeIsSsb, audioScopePassbandView, audioScopeProjection, audioScopeToneMarkers, audioScopeWindow } from '$lib/runtime/adapters/scope-adapter';
   import { scopeSubscriptionSurface } from '$lib/runtime/scope-view';
   import { presentationResources, runtime } from '$lib/runtime/frontend-runtime';
   import { deriveAudioSpectrumProps } from '$lib/runtime/adapters/panel-adapters';
@@ -26,10 +26,8 @@
   // native FFT bins; while the passband facts are unobserved the helper keeps
   // the full-band follow view.
   let audioView = $derived(audioScopePassbandView(runtime.state, runtime.caps));
-  // MOR-5865: the passband the receiver passes, as audio frequencies — the
-  // outline of the spectrum the frame carries (CW pitch ± BW/2, SSB 0..BW).
-  let fftPassband = $derived(audioScopePassband(runtime.state, runtime.caps));
-  let edgesUnknown = $derived(audioScopeWindow(runtime.state, runtime.caps)?.outline === null);
+  let audioWindow = $derived(audioScopeWindow(runtime.state, runtime.caps));
+  let edgesUnknown = $derived(audioWindow?.outline === null && !audioScopeIsSsb(runtime.state));
   // MOR-5865: the CW pitch, or RTTY mark/space, marked on the axis.
   let fftTones = $derived(audioScopeToneMarkers(runtime.state, runtime.caps));
   // MOR-5865 (R7): the audio the canvas shows — 0..4 kHz by default on one
@@ -92,16 +90,12 @@
     filterWidth={p.filterWidth}
     filterWidthMax={p.filterWidthMax}
     ifShift={p.ifShift}
-    pbtInner={p.pbtInner}
-    pbtOuter={p.pbtOuter}
-    pbtRange={p.pbtRange}
-    pbtStepHz={p.pbtStepHz}
     manualNotch={p.manualNotch}
     notchFreq={p.notchFreq}
     notchFreqDomain={p.notchFreqDomain}
     contour={p.contour}
     contourFreq={p.contourFreq}
-    passband={fftPassband}
+    passband={audioWindow?.outline ?? null}
     tones={fftTones}
     display={fftDisplay}
   />

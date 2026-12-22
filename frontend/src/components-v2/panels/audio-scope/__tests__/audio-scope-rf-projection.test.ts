@@ -1,9 +1,9 @@
+import { FTX1_CAPABILITIES, FTX1_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 import { webglFixture } from '$lib/renderers/__tests__/webgl-fixture';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { audioScopeGoldenNames, loadAudioScopeGolden } from '$lib/runtime/__tests__/scope-wire-fixture';
 import { audioScopePassband, audioScopeWindow, ingressScopeFrame } from '$lib/runtime/adapters/scope-adapter';
-import { IC7300_CAPABILITIES, IC7300_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
-import { audioState } from './audio-scope-fixture';
+import { IC7300_AUDIO_CAPS as IC7300_CAPABILITIES, IC7300_AUDIO_STATE as IC7300_STATE, audioState } from './audio-scope-fixture';
 import { renderAudioSpectrum as rawRenderAudioSpectrum, AudioSpectrumRendererState, type SpectrumState } from '../audio-spectrum-renderer';
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
 function renderAudioSpectrum(ctx: CanvasRenderingContext2D, width: number, height: number, state: SpectrumState, rs = new AudioSpectrumRendererState()) {
@@ -47,11 +47,13 @@ describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
   const facts = expected.audioPassband;
   // MOR-5865 (R6): the outline comes from the one shared window function, from
   // the radio state the frame was recorded for — the twin of the server mapping.
-  const radio = audioState(IC7300_STATE, {
+  const sidedCw = expected.input.mode === 'CW-U' || expected.input.mode === 'CW-L';
+  const caps = sidedCw ? FTX1_CAPABILITIES : IC7300_CAPABILITIES;
+  const radio = audioState(sidedCw ? FTX1_STATE : IC7300_STATE, {
     mode: expected.input.mode, filterWidth: expected.input.filterWidthHz, cwPitch: expected.input.cwPitchHz,
   });
-  const window = audioScopeWindow(radio, IC7300_CAPABILITIES)!;
-  const passband = audioScopePassband(radio, IC7300_CAPABILITIES);
+  const window = audioScopeWindow(radio, caps)!;
+  const passband = audioScopePassband(radio, caps);
   const rfOf = (hz: number) => facts.carrierOffsetHz + sign * hz;
   const rendererState: SpectrumState = {
     pixels: frame.pixels, bandwidth: rfSpan, projection, filterWidth: expected.input.filterWidthHz,

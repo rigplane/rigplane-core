@@ -1,12 +1,4 @@
-/**
- * MOR-5865 — the Audio Scope axis is the frame's own audio range, drawn to
- * scale, and the filter outline sits at the passband's observed audio edges:
- * CW pitch ± BW/2, from the observed pitch and width. Without an observed
- * edge nothing is outlined: SSB (the state carries no low/high cuts) and the
- * double-sideband modes show the whole audio range. A tone therefore peaks at
- * its own audio frequency, under its label where the axis has one, and the
- * labels never overlap.
- */
+/** MOR-5865 and MOR-5986: audio tones and the shared outline use the same axis. */
 import { describe, expect, it } from 'vitest';
 import type { SpectrumState } from '../audio-spectrum-renderer';
 import { audioScopePassband } from '$lib/runtime/adapters/scope-adapter';
@@ -18,10 +10,7 @@ import {
   FTX1_STATE,
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 import {
-  IC7300_CAPABILITIES,
-  IC7300_STATE,
-} from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
-import {
+  IC7300_AUDIO_CAPS as IC7300_CAPABILITIES, IC7300_AUDIO_STATE as IC7300_STATE,
   AXIS_H, AXIS_W, audioState, grantedFrame, hasOutline, labelHz, passbandEdge, renderOnce, ticks, tracePeakX, TRACE_STYLE,
   type AudioStatePatch,
 } from './audio-scope-fixture';
@@ -85,12 +74,10 @@ describe.each(STATIONS)('$name: the outline is drawn where the audio is (MOR-586
   it.each([
     ['USB', 12000, false],
     ['LSB', -12000, true],
-  ] as const)('%s: no outline without observed cuts; the whole audio range, the tone at its own frequency', (mode, rfMidHz, mirrored) => {
+  ] as const)('%s: a conventional outline and the whole audio range, with the tone at its own frequency', (mode, rfMidHz, mirrored) => {
     const patch = { mode, filterWidth: 2400 };
     const tone = draw(station, patch, rfMidHz, 1200);
-    // R2: the state carries no low/high filter cuts, so "0..BW" is not
-    // invented as an outline; the server crops nothing either.
-    expect(hasOutline(tone.strokes)).toBe(false);
+    expect(hasOutline(tone.strokes)).toBe(true);
     expect(Math.abs(tracePeakX(tone.strokes) - columnOf(tone.projection, 1200))).toBeLessThanOrEqual(2);
     expect(ticks(tone.texts, AXIS_H).map((tick) => labelHz(tick.text)))
       .toEqual(mirrored ? [20000, 15000, 10000, 5000] : [5000, 10000, 15000, 20000]);
@@ -161,11 +148,9 @@ describe('double-sideband modes (MOR-5865)', () => {
   /** The whole PCM range at 400 px: 5 kHz steps from −20 kHz to +20 kHz. */
   const WHOLE_RANGE_LABELS = ['−20k', '−15k', '−10k', '−5k', '0', '5k', '10k', '15k', '20k'];
 
-  it('AM on the FTX-1: the whole audio range, no outline; a tone peaks under its label', () => {
+  it('AM on the FTX-1: the whole audio range and a tone outside the outline peaks under its label', () => {
     const { strokes, texts } = draw(STATIONS[1], { mode: 'AM', filterWidth: 6000 }, 0, 5000);
-    // R5: a 6 kHz IF filter is not "±3 kHz of audio"; the frame is the whole
-    // audio range and nothing is outlined.
-    expect(hasOutline(strokes)).toBe(false);
+    expect(hasOutline(strokes)).toBe(true);
     expect(ticks(texts, AXIS_H).map((tick) => tick.text)).toEqual(WHOLE_RANGE_LABELS);
     const label = texts.find((entry) => entry.text === '5k');
     expect(label).toBeDefined();
@@ -175,7 +160,7 @@ describe('double-sideband modes (MOR-5865)', () => {
   it('FM on the IC-7300: the axis names the whole audio range, not the IF width', () => {
     const { strokes, texts } = draw(STATIONS[0], { mode: 'FM', filterWidth: 12000 }, 0, null);
     expect(strokes.some((stroke) => stroke.style === TRACE_STYLE)).toBe(true);
-    expect(hasOutline(strokes)).toBe(false);
+    expect(hasOutline(strokes)).toBe(true);
     expect(ticks(texts, AXIS_H).map((tick) => tick.text)).toEqual(WHOLE_RANGE_LABELS);
   });
 

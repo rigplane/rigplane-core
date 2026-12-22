@@ -15,6 +15,17 @@ import { audioScopePassbandView, audioScopeProjection, audioScopeWindow } from '
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 
+import { IC7300_CAPABILITIES, IC7300_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
+
+export const IC7300_AUDIO_CAPS: Capabilities = {
+  ...IC7300_CAPABILITIES,
+  filterConfig: Object.fromEntries(Object.entries(IC7300_CAPABILITIES.filterConfig ?? {}).map(([mode, config]) => [
+    mode, mode === 'FM' ? config : { ...config, pbtStepHz: mode === 'AM' ? 200 : 50 },
+  ])),
+};
+
+export const IC7300_AUDIO_STATE = audioState(IC7300_STATE, { pbtInner: 128, pbtOuter: 128 });
+
 type FieldStatus = NonNullable<ServerState['fieldStatus']>[string];
 
 function mark(state: ServerState, path: string, observed: boolean): void {
@@ -33,6 +44,9 @@ export interface AudioStatePatch {
   filterWidth?: number | null;
   /** `null` leaves the pitch unread. */
   cwPitch?: number | null;
+  pbtInner?: number | null;
+  pbtOuter?: number | null;
+  ifShift?: number | null;
 }
 
 /** A copy of a captured state with the patched leaves freshly observed. */
@@ -45,6 +59,13 @@ export function audioState(base: ServerState, patch: AudioStatePatch): ServerSta
   }
   if (patch.cwPitch !== undefined) {
     state.cwPitch = patch.cwPitch; mark(state, 'cwPitch', patch.cwPitch !== null);
+  }
+  for (const field of ['pbtInner', 'pbtOuter', 'ifShift'] as const) {
+    const value = patch[field];
+    if (value !== undefined) {
+      state.main[field] = value;
+      mark(state, `main.${field}`, value !== null);
+    }
   }
   return state;
 }

@@ -83,7 +83,9 @@ import type { Capabilities, FilterModeConfig, FilterSegmentConfig } from '$lib/t
 import { isFieldFreshlyObserved } from '$lib/state/field-status';
 import type { ServerState } from '$lib/types/state';
 import type { FilterWidthDisplay, ScopeControlsViewModel } from '../../../semantic/radio-view-model';
-import { resolveFilterModeConfig } from '$lib/runtime/props/panel-props';
+import { modeHasTwinPbt, resolveFilterModeConfig } from '$lib/runtime/props/panel-props';
+import { measuredPbtRawToHz, pbtRangeFromCaps } from '$lib/radio/filter-controls';
+import { getPassbandEdgesHz, type PassbandEdges, type PassbandShift } from '$lib/radio/passband';
 import { toRadioViewModel } from './radio-view-model-adapter';
 
 /** Configured selection is distinct from source availability, including failed optional providers. */
@@ -160,7 +162,13 @@ const DOUBLE_SIDEBAND_MODES: ReadonlySet<string> = new Set([
 /** The widest follow view: the whole PCM range of a 48 kHz stream, both sides of the dial. */
 const FULL_BAND_SPAN_HZ = 48000;
 
-/** What the Audio Scope shows: one window of audio, built from observed facts. */
+export interface AudioPassband extends PassbandEdges {
+  readonly position: 'observed' | 'convention';
+  readonly contourReference?: PassbandEdges;
+  readonly notchLegs?: readonly PassbandEdges[];
+}
+
+/** The audio frame window and the independently derived filter outline. */
 export interface AudioScopeWindow {
   /** Audio Hz at the left and the right end of the axis. */
   readonly fromHz: number;
@@ -171,8 +179,9 @@ export interface AudioScopeWindow {
    * columns on RF that carries no audio.
    */
   readonly spanHz: number;
-  /** The receiver's audio edges while they are observed, else null — nothing is invented. */
-  readonly outline: { readonly lowHz: number; readonly highHz: number } | null;
+  readonly outline: AudioPassband | null;
+  /** The producer crops CW frames to the observed pitch and width. */
+  readonly cropped: boolean;
   /** Dial-relative RF offset of audio 0 Hz; a `lower` axis runs towards lower RF. */
   readonly carrierOffsetHz: number;
   readonly lower: boolean;
@@ -186,32 +195,67 @@ function observedRttyTones(caps: Capabilities | null): { readonly markHz: number
   return { markHz: tones.markHz, shiftHz: tones.shiftHz, dial: tones.dial };
 }
 
-/**
- * MOR-5865 (R1–R6): the window the Audio Scope displays and the outline it
- * may draw inside it, from the PRIMARY receiver's observed facts — the same
- * receiver the server's FFT tap reads, whether or not SUB is active. The
- * server crops the FFT to this same window (its twin), so it never loses a
- * tone the selected filter passes: it is the observed passband plus an eighth
- * of the filter width on each side. A missing fact crops nothing — the whole
- * audio range — and draws no outline:
- *
- *  - SSB: the state carries no low/high cuts, so the whole range, unoutlined;
- *  - CW: the pitch (plus an observed IF shift) ± BW/2, never mirrored unless
- *    the mode name itself says the side (`CW-L`) — plain `CW`/`CW-R` may sit
- *    on either side, and the audio band is the same on both;
- *  - RTTY: the profile's tones are documented defaults, not observed
- *    settings, so nothing is cropped or zoomed to them: the window is the
- *    whole audio range. The documented pair only places the frame (the dial
- *    reference) and draws markers, labelled as defaults;
- *  - AM/FM/WFM/DV: the whole PCM range, both sides of the dial.
- *
- * The follow span is the window's audio width itself. The server centres the
- * view on the window, so a one-sided range asks for Nyquist (24 kHz): a 48 kHz
- * span there would put half the granted columns outside the audio.
- *
- * Null while the server itself refuses the frame (frequency or mode unseen,
- * or a sided CW name without its pitch).
- */
+function observedAudioShift(
+  state: ServerState, caps: Capabilities | null, mode: string, width: number | null, nativeShift: number | null,
+): PassbandShift | null {
+  if (!caps?.capabilities) return null;
+  if (caps.capabilities.includes('if_shift')) {
+    return finiteNumber(nativeShift) ? { kind: 'if-shift', hz: nativeShift } : null;
+  }
+  if (!caps.capabilities.includes('pbt')) return { kind: 'none' };
+  const scale = pbtRangeFromCaps(caps);
+  if (!scale || scale.rawCenter <= 0 || scale.displayMax <= 0 || scale.displayMin >= scale.displayMax) return null;
+  const dataMode = strictlySeen(state, 'main.dataMode') ? state.main.dataMode : null;
+  if (caps.capabilities.includes('data_mode') && !nonnegativeInteger(dataMode)) return null;
+  const config = resolveFilterModeConfig(caps, mode, dataMode ?? undefined);
+  if (!modeHasTwinPbt(caps, config)) return { kind: 'none' };
+  const step = config?.pbtStepHz;
+  const { pbtInner, pbtOuter } = state.main;
+  if (width === null || step === undefined || !strictlySeen(state, 'main.pbtInner')
+    || !strictlySeen(state, 'main.pbtOuter') || !finiteNumber(pbtInner) || !finiteNumber(pbtOuter)) return null;
+  const innerHz = measuredPbtRawToHz(pbtInner, width, step);
+  const outerHz = measuredPbtRawToHz(pbtOuter, width, step);
+  return innerHz === null || outerHz === null ? null : { kind: 'twin-pbt', innerHz, outerHz };
+}
+
+function audioPassband(
+  mode: string, width: number | null, shift: PassbandShift | null, pitch: number | null, dialTone: number | null,
+): AudioPassband | null {
+  if (!shift) return null;
+  const cw = CW_MODES.has(mode);
+  const rtty = RTTY_MODES.has(mode);
+  const family = cw ? 'CW' : rtty ? 'RTTY' : DOUBLE_SIDEBAND_MODES.has(mode) ? 'AM'
+    : mode === 'USB' || mode === 'LSB' ? 'USB' : null;
+  const tone = cw ? pitch : rtty ? dialTone : 0;
+  if (family === null || tone === null) return null;
+  // The source's signed shift is in audio Hz. Using the upper or symmetric
+  // family here undoes the RF reflection for lower-sideband modes.
+  const band = getPassbandEdgesHz(family, width, shift);
+  if (!band) return null;
+  const atTone = ({ lowHz, highHz }: PassbandEdges): PassbandEdges => ({
+    lowHz: cw ? Math.max(0, tone + lowHz) : tone + lowHz, highHz: tone + highHz,
+  });
+  const edges = atTone(band);
+  const position = cw ? 'observed' : band.position;
+  if (cw && band.legs && shift.kind === 'twin-pbt' && (shift.innerHz !== 0 || shift.outerHz !== 0)) {
+    // CW contour is relative to the unshifted filter. The frequency-domain
+    // notch can sit anywhere in either PBT leg, even outside the overlap.
+    const nominal = getPassbandEdgesHz(family, width, { kind: 'none' })!;
+    return { ...edges, position, contourReference: atTone(nominal), notchLegs: band.legs.map(atTone) };
+  }
+  return { ...edges, position };
+}
+
+/** This projection is the wire contract in web/scope_sources.py. */
+function cwFrameWindow(pitch: number, width: number, nativeShift: number, lower: boolean) {
+  const centre = pitch + nativeShift;
+  return {
+    fromHz: Math.max(0, centre - width * 0.625), toHz: centre + width * 0.625, spanHz: width * 1.25,
+    carrierOffsetHz: lower ? centre : -centre, lower, cropped: true,
+  };
+}
+
+/** The primary receiver is the server's FFT tap even when SUB is active. */
 export function audioScopeWindow(state: ServerState | null, caps: Capabilities | null): AudioScopeWindow | null {
   if (state === null) return null;
   const read = <T>(path: string, value: T | undefined): T | null => strictlySeen(state, path) ? value ?? null : null;
@@ -221,44 +265,37 @@ export function audioScopeWindow(state: ServerState | null, caps: Capabilities |
   const mode = AUDIO_MODE_ALIASES[rawMode] ?? rawMode;
   const sampleRate = positiveInteger(caps?.audioConfig?.sampleRate) ? caps.audioConfig.sampleRate : FULL_BAND_SPAN_HZ;
   const nyquist = sampleRate / 2;
-  const full = (lower: boolean): AudioScopeWindow => ({
-    fromHz: lower ? nyquist : 0, toHz: lower ? 0 : nyquist, spanHz: nyquist, outline: null, carrierOffsetHz: 0, lower,
-  });
+  const isCw = CW_MODES.has(mode);
+  const pitchReading = isCw ? read('cwPitch', state.cwPitch) : null;
+  const pitch = finiteNumber(pitchReading) && pitchReading > 0 ? pitchReading : null;
+  if (pitch === null && SIDED_CW_MODES.has(mode)) return null;
+
+  const widthReading = read('main.filterWidth', state.main?.filterWidth);
+  const width = finiteNumber(widthReading) && widthReading > 0 ? widthReading : null;
+  const nativeShift = caps?.capabilities?.includes('if_shift') ? read('main.ifShift', state.main?.ifShift) : null;
+  const tones = RTTY_MODES.has(mode) ? observedRttyTones(caps) : null;
+  const dialTone = tones === null ? null : tones.dial === 'mark' ? tones.markHz : tones.markHz + tones.shiftHz / 2;
+  const shift = observedAudioShift(state, caps, rawMode, width, nativeShift);
+  const outline = audioPassband(mode, width, shift, pitch, dialTone);
+
+  // The existing carrier and crop use only native IF shift, including the
+  // server's zero fallback while that shift is unread. PBT moves the outline.
+  const frameShift = finiteNumber(nativeShift) ? nativeShift : 0;
+  const lower = mode === 'CW-L' || mode === 'LSB';
+  if (pitch !== null && width !== null) return { ...cwFrameWindow(pitch, width, frameShift, lower), outline };
   if (DOUBLE_SIDEBAND_MODES.has(mode)) {
-    return { fromHz: -nyquist, toHz: nyquist, spanHz: sampleRate, outline: null, carrierOffsetHz: 0, lower: false };
+    return { fromHz: -nyquist, toHz: nyquist, spanHz: sampleRate, outline, carrierOffsetHz: 0, lower: false, cropped: false };
   }
-  const width = read('main.filterWidth', state.main?.filterWidth);
-  const hasWidth = finiteNumber(width) && width > 0;
-  const ifShift = caps?.capabilities?.includes('if_shift') ? read('main.ifShift', state.main?.ifShift) : null;
-  const shift = finiteNumber(ifShift) ? ifShift : 0;
-  if (CW_MODES.has(mode)) {
-    const pitch = read('cwPitch', state.cwPitch);
-    const atPitch = finiteNumber(pitch) && pitch > 0;
-    if (!atPitch && SIDED_CW_MODES.has(mode)) return null;
-    // MOR-5865: without a reported width the whole audio range is shown, and
-    // a sided name keeps its side — the server's own fallback — so the frame
-    // still has a projection and the pitch marker stays on the axis.
-    if (!atPitch || !hasWidth) return full(mode === 'CW-L');
-    const centre = pitch + shift;
-    return {
-      fromHz: Math.max(0, centre - width * 0.625), toHz: centre + width * 0.625, spanHz: width * 1.25,
-      outline: { lowHz: Math.max(0, centre - width / 2), highHz: centre + width / 2 },
-      carrierOffsetHz: mode === 'CW-L' ? centre : -centre, lower: mode === 'CW-L',
-    };
-  }
-  if (RTTY_MODES.has(mode)) {
-    const tones = observedRttyTones(caps);
-    if (tones === null) return full(false);
-    // MOR-5865: the documented pair is a default, never a zoom. An operator
-    // may run another mark tone (1275 Hz on an IC-7300): the window is the
-    // whole audio range, and the pair only says where audio 0 Hz sits.
-    const dialTone = tones.dial === 'mark' ? tones.markHz : tones.markHz + tones.shiftHz / 2;
-    return {
-      fromHz: 0, toHz: nyquist, spanHz: nyquist, outline: null,
-      carrierOffsetHz: -(dialTone + shift), lower: false,
-    };
-  }
-  return full(mode === 'LSB');
+  return {
+    fromHz: lower ? nyquist : 0, toHz: lower ? 0 : nyquist, spanHz: nyquist, outline,
+    carrierOffsetHz: dialTone === null ? 0 : -(dialTone + frameShift), lower, cropped: false,
+  };
+}
+
+/** The edge notice is suppressed for SSB even before its filter facts arrive. */
+export function audioScopeIsSsb(state: ServerState | null): boolean {
+  const mode = state?.main?.mode?.trim().toUpperCase().replace(/_/g, '-');
+  return mode === 'USB' || mode === 'LSB' || mode === 'DATA-U' || mode === 'DATA-L';
 }
 
 /** MOR-5865 (R7): the audio the canvas shows by default on one side of the dial. */
@@ -276,16 +313,9 @@ const AUDIO_SCOPE_FILTER_WIDTH_DISPLAY = 1.5;
  * other mode shows audio 0..4 kHz, where the receiver's tones are: on a
  * 184-px sidebar the documented RTTY pair (2125/2295 Hz) is 1.3 px apart
  * over 24 kHz and 7.8 px here, so a valley can be drawn between the two.
- * An observed passband that reaches above 4 kHz widens the window to its
- * upper edge plus the crop's own margin (an eighth of the filter width),
- * and nothing outside the frame is drawn: a window the server cropped
- * narrower (CW at its pitch) is shown as it came.
- *
- * MOR-5865: an observed filter width widens the window to at least 1.5
- * times the width (a 4 kHz filter shows 6 kHz). SSB draws no outline, and
- * an IF shift moves a wide filter's top tones above 4 kHz while the
- * server still sends them (FTX-1 USB, 4 kHz filter, 1.2 kHz shift: a
- * 4.5 kHz tone is on the wire). A narrow or an unread width keeps 4 kHz.
+ * A producer-cropped CW window is shown as it came. On other single-sided
+ * frames the display covers at least 1.5 times the observed filter width,
+ * capped by the frame. An outline by convention does not set this range.
  */
 export function audioScopeDisplayWindow(
   state: ServerState | null,
@@ -299,10 +329,9 @@ export function audioScopeDisplayWindow(
   if (Math.min(window.fromHz, window.toHz) < 0) return null;
   const rawWidth = strictlySeen(state!, 'main.filterWidth') ? state!.main?.filterWidth : null;
   const width = finiteNumber(rawWidth) && rawWidth > 0 ? rawWidth : null;
-  const outline = window.outline;
   const top = Math.min(high, Math.max(
     AUDIO_SCOPE_WINDOW_HZ,
-    outline === null ? 0 : outline.highHz + (width === null ? 0 : width / 8),
+    window.cropped ? high : 0,
     width === null ? 0 : width * AUDIO_SCOPE_FILTER_WIDTH_DISPLAY,
   ));
   // A `lower` axis runs right to left, as the frame's own projection does.
@@ -318,7 +347,7 @@ export function audioScopeCarrier(
   return window === null ? null : { carrierHz: state!.main!.freqHz! + window.carrierOffsetHz, lower: window.lower };
 }
 
-/** MOR-5865: the receiver's observed audio edges (`audioScopeWindow().outline`), or null. */
+/** The primary receiver's audio outline, or null while its inputs are unavailable. */
 export function audioScopePassband(state: ServerState | null, caps: Capabilities | null): AudioScopeWindow['outline'] {
   return audioScopeWindow(state, caps)?.outline ?? null;
 }
