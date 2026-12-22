@@ -1049,6 +1049,110 @@ async def test_codec_never_returns_one_failure_then_retry(
 
 @virtual_clock(real_timeout_s=300)
 @pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_link_silent_after_the_third_attempt_still_one_failure(
+    clock, monkeypatch, personality
+):
+    """The budget ends on a silent link: still ONE failure, no fourth try.
+
+    The codec dies and never returns. The three attempts are spent and
+    the task waits for frames before it reports the failure — and in that
+    wait the cable stops answering (the port stays, no reopen). The task
+    then ends without a word. When the link answers again, the watchdog's
+    per-tick offer must not refuse for ever on the spent budget: it is
+    the same episode and no failure was recorded, so the failure is
+    reported — exactly once, no fourth new stream, and nothing more for
+    120 virtual seconds (MOR-6056).
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, backend, pump = rig.radio, rig.backend, rig.pump
+    session = radio.audio_session
+    repair = session._rx_repair
+    events = []
+    session.add_listener(events.append)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        await _inject(backend, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        # The codec dies and never returns; the attempts are spent. Every
+        # USB device-list read now takes 6 virtual seconds, so each
+        # attempt's device open sits in the slow reader.
+        pump.slow = True
+        backend.set_radio_present(False)
+        await pump.wait_for(
+            lambda: repair._audio_silence_repair_attempts == 2 or None,
+            description="the second attempt spent",
+            timeout=90.0,
+        )
+        torn = repair._audio_silence_repair_teardown_completed
+        await pump.wait_for(
+            lambda: repair._audio_silence_repair_teardown_completed != torn or None,
+            description="the third attempt's teardown",
+            timeout=60.0,
+        )
+        # The third attempt sits in its device open. NOW the cable stops
+        # answering; the port stays. The open is let finish half a second
+        # later: the attempt completes on the link that is still up, and
+        # the link reads silent in the task's wait for frames after it.
+        rig.cable.respond = False
+        await pump.wait_for(
+            lambda: pump._live_record() is not None,
+            description="the third attempt inside its device open",
+            timeout=10.0,
+        )
+        await pump.elapse(0.5)
+        pump.release_all()
+        await pump.wait_for(
+            lambda: repair._audio_silence_repair_attempts == 3 or None,
+            description="the third attempt spent",
+            timeout=60.0,
+        )
+        await _wait_link_down(rig)
+        await pump.wait_for(
+            lambda: repair._audio_silence_repair_task is None or None,
+            description="the spent task ending on the silent link",
+            timeout=30.0,
+        )
+        assert not session.rx_restore_failed, "the task ended without a word"
+
+        # 10 virtual seconds of silence, then the link answers again.
+        await clock.elapse(10.0)
+        rig.cable.respond = True
+        await _wait_link_up(rig)
+        assert rig.cable.opens == 1, "a silent port was reopened"
+
+        # The ONE failure.
+        await pump.wait_for(
+            lambda: session.rx_restore_failed or None,
+            description="the ONE rx_restore_failed",
+            timeout=60.0,
+        )
+        failures = [e for e in events if e.reason == "rx_restore_failed"]
+        assert len(failures) == 1, events
+        streams_after_failure = len(backend.rx_streams)
+
+        # 120 virtual seconds: no fourth attempt, no second failure.
+        await clock.elapse(120.0)
+        assert [e for e in events if e.reason == "rx_restore_failed"] == failures
+        assert len(backend.rx_streams) == streams_after_failure
+        assert repair._audio_silence_repair_attempts == 3, "a fourth attempt ran"
+        assert repair._audio_silence_repair_task is None
+        assert session.rx_restore_failed
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
 async def test_healthy_cable_stays_healthy_120s(clock, monkeypatch, personality):
     """The fake cable answers like the real radio: no flapping link.
 

@@ -165,6 +165,17 @@ class RxSilenceRepair:
         RECOVERING. Every refusal lives here — a task already running, the
         episode budget spent, the link down, a newer connection owning the
         radio — so an offer is always safe and nothing can be forgotten.
+
+        A spent budget is refused once the episode's failure is on
+        record, and while the radio transmits (the release never waits
+        for audio work; the per-tick offer comes again after it). When
+        neither holds — the last task ended without a verdict because
+        the link went silent or the demand dropped in its wait for
+        frames after the last attempt — the task is started again for
+        the same episode: its loop is skipped on the spent budget and
+        its last part reports the failure once (MOR-6056). Without this
+        the offer refused for ever: no audio, no failure, "restoring"
+        without end.
         """
         task = self._audio_silence_repair_task
         if task is not None and not task.done():
@@ -186,7 +197,15 @@ class RxSilenceRepair:
             self._audio_silence_repair_episode_start_heartbeat = heartbeat
             self._audio_silence_repair_baseline_heartbeat = heartbeat
         if self._silence_repair_budget_spent():
-            self._log_offer_refusal("the episode's attempt budget is spent")
+            if (
+                not self._session.rx_restore_failed
+                and not self._radio.rx_repair_transmitting()
+                and self._silence_repair_episode_current(civ_epoch, owner_stop_epoch)
+            ):
+                self._offer_refusal_reason = None
+                self._start_audio_silence_repair()
+            else:
+                self._log_offer_refusal("the episode's attempt budget is spent")
             return
         if not self._silence_repair_episode_current(civ_epoch, owner_stop_epoch):
             self._log_offer_refusal(
