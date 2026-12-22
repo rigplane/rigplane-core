@@ -73,6 +73,20 @@ permissions:
 concurrency:
   group: tests-quick-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # A superseded run must stop at once, so no job-level `if:` below uses
+  # `always()`: every one is `!cancelled()`. On cancel GitHub re-evaluates the
+  # queued jobs' conditions and still starts those that stay true, so an
+  # `always()` job kept starting for the superseded head, the run stayed open
+  # until those jobs finished, and the successor sat `pending` with no jobs at
+  # all (Core #5416: run 51172875870 was still starting e2e legs 26 minutes
+  # after its successor 51174043024 was created, and the `quick` aggregator of
+  # cancelled run 51172661928 reported success). `!cancelled()` is the same
+  # condition in every run that is not cancelled, a failed or timed-out
+  # earlier job included. A dropped job reports `cancelled`, which branch
+  # protection and the merge queue do not count as a pass; a `skipped` job
+  # would. Step-level `always()` stays: it runs inside a job that is already
+  # running and keeps the failure records of a killed leg.
+  # Pinned by .github/scripts/quick-path-filters.test.py.
 
 env:
   # MOR-4373: one constant per sharded matrix tier. The matrix lists further
@@ -204,7 +218,7 @@ jobs:
     # and a merge-queue entry whose tree is the tested head tree (reuse) skips
     # every quick job; the skipped `quick` satisfies the required context.
     if: >-
-      always() &&
+      !cancelled() &&
       needs.classify.outputs.docs != 'true' &&
       needs.classify.outputs.reuse != 'true' &&
       (github.event_name == 'merge_group' ||
@@ -219,8 +233,8 @@ jobs:
     # direction 2026-11-20): every build runner, ARM64 or X64, carries
     # self-hosted,Linux,build, so either pool may pick this job up.
     # Merge groups request the reserved queue lane (MOR-4097): the X64 queue
-    # runners carry self-hosted,Linux,X64,queue and no build label (the one
-    # ARM64 queue runner carries queue-arm64, kept for the visual e2e leg), so
+    # runners carry self-hosted,Linux,X64,queue and no build label (the
+    # ARM64 queue runners carry queue-arm64, for the visual e2e leg), so
     # a merge group no longer waits FIFO behind pull-request runs on
     # the shared build pool. Pull-request runs keep the build pool.
     # runs-on-allowlist: event-conditional pool — merge_group requests
@@ -339,7 +353,7 @@ jobs:
     # and a merge-queue entry whose tree is the tested head tree (reuse) skips
     # every quick job; the skipped `quick` satisfies the required context.
     if: >-
-      always() &&
+      !cancelled() &&
       needs.classify.outputs.docs != 'true' &&
       needs.classify.outputs.reuse != 'true' &&
       (github.event_name == 'merge_group' ||
@@ -353,7 +367,7 @@ jobs:
     # architecture as the visual.yml pixel-diff job, so it must run on ARM64
     # and must not regenerate baselines from an X64 render.
     # The visual leg requests the ARM64 queue-arm64 lane for every event
-    # (MOR-4097 lane, 4 slots: mm-queue-core-1, mini-server-queue-core-1..3).
+    # (MOR-4097 lane, 2 slots: mm-queue-core-1, mini-server-queue-core-1).
     # On the build pool it starved: arch-neutral build jobs take the five
     # ARM64 build slots first-come, so with four pull-request runs in flight
     # the visual leg waited 19 minutes while the queue-arm64 slots sat idle
@@ -570,7 +584,7 @@ jobs:
   quick-python:
     needs: classify
     if: >-
-      always() &&
+      !cancelled() &&
       needs.classify.outputs.docs != 'true' &&
       needs.classify.outputs.reuse != 'true' &&
       (github.event_name == 'merge_group' ||
@@ -583,8 +597,8 @@ jobs:
     # architecture requirement — before MOR-4214 it ran on ARM64 — so any
     # build runner may pick this job up.
     # Merge groups request the reserved queue lane (MOR-4097): the X64 queue
-    # runners carry self-hosted,Linux,X64,queue and no build label (the one
-    # ARM64 queue runner carries queue-arm64, kept for the visual e2e leg), so
+    # runners carry self-hosted,Linux,X64,queue and no build label (the
+    # ARM64 queue runners carry queue-arm64, for the visual e2e leg), so
     # a merge group no longer waits FIFO behind pull-request runs on
     # the shared build pool. Pull-request runs keep the build pool.
     # runs-on-allowlist: event-conditional pool — merge_group requests
@@ -772,7 +786,7 @@ jobs:
   quick-python-tests:
     needs: classify
     if: >-
-      always() &&
+      !cancelled() &&
       needs.classify.outputs.docs != 'true' &&
       needs.classify.outputs.reuse != 'true' &&
       (github.event_name == 'merge_group' ||
@@ -783,8 +797,8 @@ jobs:
     # architecture requirement — before MOR-4214 it ran on ARM64 — so any
     # build runner may pick this job up.
     # Merge groups request the reserved queue lane (MOR-4097): the X64 queue
-    # runners carry self-hosted,Linux,X64,queue and no build label (the one
-    # ARM64 queue runner carries queue-arm64, kept for the visual e2e leg), so
+    # runners carry self-hosted,Linux,X64,queue and no build label (the
+    # ARM64 queue runners carry queue-arm64, for the visual e2e leg), so
     # a merge group no longer waits FIFO behind pull-request runs on
     # the shared build pool. Pull-request runs keep the build pool.
     # runs-on-allowlist: event-conditional pool — merge_group requests
@@ -938,9 +952,13 @@ jobs:
     # every unselected half or tier was skipped. A matrix job's result is
     # success only when every leg succeeded (MOR-4373). It runs on the light
     # pool so it never waits behind build jobs for a runner (MOR-3875).
+    # `!cancelled()` like every job here: in a cancelled run it must not
+    # start, because it reports success whenever every selected half had
+    # already passed before the cancel. GitHub then reports the required
+    # `quick` context as `cancelled`, which is never a pass.
     needs: [classify, quick-frontend, quick-frontend-e2e, quick-python, quick-python-tests]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.classify.outputs.docs != 'true' &&
       needs.classify.outputs.reuse != 'true' &&
       (github.event_name == 'merge_group' ||
