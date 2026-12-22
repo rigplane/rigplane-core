@@ -31,7 +31,11 @@ from rigplane.audio import AudioPacket
 from rigplane.audio._transcoder import create_pcm_opus_transcoder
 from rigplane.audio_bus import AudioBus
 from rigplane.core.exceptions import AudioCodecBackendError
-from rigplane.core.state_pipeline_contracts import FieldPath, Observation, SourceMetadata
+from rigplane.core.state_pipeline_contracts import (
+    FieldPath,
+    Observation,
+    SourceMetadata,
+)
 from rigplane.core.state_store import StateStore
 from rigplane.radio_protocol import AudioCapable
 from rigplane.testing.timing import await_until
@@ -326,7 +330,9 @@ class _ListeningPipeline:
 def _observe(store: StateStore, path: FieldPath, value: object) -> None:
     store.apply_current(
         Observation(
-            path=path, value=value, timestamp_monotonic=time.monotonic(),
+            path=path,
+            value=value,
+            timestamp_monotonic=time.monotonic(),
             source=SourceMetadata(source="poll_response", provider="test"),
         )
     )
@@ -369,10 +375,17 @@ class TestListeningContract:
         )
         ws = _make_ws()
         handler = AudioHandler(ws, radio, broadcaster)
-        await handler._handle_control({
-            "type": "audio_start", "focus": "sub", "rx_noise_suppression": True,
-            "rx_noise_suppression_settings": {"strength": 60, "pause_suppression": 25},
-        })
+        await handler._handle_control(
+            {
+                "type": "audio_start",
+                "focus": "sub",
+                "rx_noise_suppression": True,
+                "rx_noise_suppression_settings": {
+                    "strength": 60,
+                    "pause_suppression": 25,
+                },
+            }
+        )
         queue = handler._frame_queue
         packet = struct.pack("<hh", 100, 200) * 960
 
@@ -388,10 +401,16 @@ class TestListeningContract:
         assert await payload() == struct.pack("<hh", 100, -200) * 960
         assert settings_received == [(60, 25)]
 
-        await handler._handle_control({
-            "type": "audio_config", "rx_noise_suppression": True,
-            "rx_noise_suppression_settings": {"strength": 0, "pause_suppression": 100},
-        })
+        await handler._handle_control(
+            {
+                "type": "audio_config",
+                "rx_noise_suppression": True,
+                "rx_noise_suppression_settings": {
+                    "strength": 0,
+                    "pause_suppression": 100,
+                },
+            }
+        )
         assert settings_received[-1] == (0, 100)
         _observe(store, sub_data, 1)
         assert await payload() == packet
@@ -465,7 +484,9 @@ class TestListeningContract:
     async def test_strict_bool(self, value: Any, message_type: str) -> None:
         radio, _ = _make_radio()
         broadcaster = AudioBroadcaster(
-            radio, state_store=_voice_store(), listening_pipeline_factory=_ListeningPipeline
+            radio,
+            state_store=_voice_store(),
+            listening_pipeline_factory=_ListeningPipeline,
         )
         ws = _make_ws()
         handler = AudioHandler(ws, radio, broadcaster)
@@ -514,7 +535,10 @@ class TestListeningContract:
             {
                 "type": "audio_config",
                 "rx_noise_suppression": True,
-                "rx_noise_suppression_settings": {"strength": 80, "pause_suppression": 15},
+                "rx_noise_suppression_settings": {
+                    "strength": 80,
+                    "pause_suppression": 15,
+                },
             }
         )
         assert _suppression_ack(ws) == {
@@ -590,7 +614,9 @@ class TestListeningContract:
         )
         radio, bus = _make_radio()
         broadcaster = AudioBroadcaster(
-            radio, state_store=_voice_store(), listening_pipeline_factory=lambda: pipeline
+            radio,
+            state_store=_voice_store(),
+            listening_pipeline_factory=lambda: pipeline,
         )
         handler = AudioHandler(_make_ws(), radio, broadcaster)
         await handler._start_rx(
@@ -671,7 +697,9 @@ class TestListeningContract:
                 side_effect=RuntimeError("private provider detail")
             )
         broadcaster = AudioBroadcaster(
-            radio, state_store=_voice_store(), listening_pipeline_factory=lambda: pipeline
+            radio,
+            state_store=_voice_store(),
+            listening_pipeline_factory=lambda: pipeline,
         )
         ws = _make_ws()
         handler = AudioHandler(ws, radio, broadcaster)
@@ -694,7 +722,9 @@ class TestListeningContract:
     ) -> None:
         radio, _ = _make_radio()
         broadcaster = AudioBroadcaster(
-            radio, state_store=_voice_store(), listening_pipeline_factory=_ListeningPipeline
+            radio,
+            state_store=_voice_store(),
+            listening_pipeline_factory=_ListeningPipeline,
         )
         ws = _make_ws()
         handler = AudioHandler(ws, radio, broadcaster)
@@ -773,7 +803,9 @@ class TestListeningContract:
         radio, _ = _make_radio(codec=AudioCodec.PCM_2CH_16BIT)
         created = [_ListeningPipeline(), _ListeningPipeline()]
         broadcaster = AudioBroadcaster(
-            radio, state_store=_voice_store(), listening_pipeline_factory=MagicMock(side_effect=created)
+            radio,
+            state_store=_voice_store(),
+            listening_pipeline_factory=MagicMock(side_effect=created),
         )
         ws = _make_ws()
         handler = AudioHandler(ws, radio, broadcaster)
@@ -800,7 +832,9 @@ class TestListeningContract:
     async def test_absent_live_flag_turns_off(self) -> None:
         radio, _ = _make_radio()
         broadcaster = AudioBroadcaster(
-            radio, state_store=_voice_store(), listening_pipeline_factory=_ListeningPipeline
+            radio,
+            state_store=_voice_store(),
+            listening_pipeline_factory=_ListeningPipeline,
         )
         ws = _make_ws()
         handler = AudioHandler(ws, radio, broadcaster)
@@ -858,18 +892,29 @@ class TestRxNoiseSuppressionContract:
             "rx_noise_suppression": value
         }
 
-    def test_request_parse_defaults_missing_settings_and_ignores_unknown_fields(self) -> None:
-        assert parse_rx_noise_suppression_request({
-            "rx_noise_suppression": True,
-            "rx_noise_suppression_settings": {"future": "ignored"},
-        }) == {"rx_noise_suppression": True, "settings": ListeningSettings(100, 0)}
+    def test_request_parse_defaults_missing_settings_and_ignores_unknown_fields(
+        self,
+    ) -> None:
+        assert parse_rx_noise_suppression_request(
+            {
+                "rx_noise_suppression": True,
+                "rx_noise_suppression_settings": {"future": "ignored"},
+            }
+        ) == {"rx_noise_suppression": True, "settings": ListeningSettings(100, 0)}
 
     @pytest.mark.parametrize("field", ["strength", "pause_suppression"])
     @pytest.mark.parametrize("value", [True, None, -1, 101, 10.5, "20"])
-    def test_request_parse_rejects_invalid_percent(self, field: str, value: object) -> None:
-        assert parse_rx_noise_suppression_request({
-            "rx_noise_suppression_settings": {field: value},
-        }) is None
+    def test_request_parse_rejects_invalid_percent(
+        self, field: str, value: object
+    ) -> None:
+        assert (
+            parse_rx_noise_suppression_request(
+                {
+                    "rx_noise_suppression_settings": {field: value},
+                }
+            )
+            is None
+        )
 
     @pytest.mark.parametrize("value", [None, 0, 1, "true", "false", [], {}])
     def test_request_parse_rejects_non_boolean(self, value: Any) -> None:

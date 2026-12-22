@@ -1774,7 +1774,9 @@ class AudioBroadcaster:
         return tuple(range(self._channels)) if active and is_voice(active) else ()
 
     def _configure_listening(
-        self, state: _ClientListeningState, voice_channels: tuple[int, ...] | None = None
+        self,
+        state: _ClientListeningState,
+        voice_channels: tuple[int, ...] | None = None,
     ) -> None:
         self._close_listening_pipelines(state)
         state.error = None
@@ -1856,14 +1858,20 @@ class AudioBroadcaster:
             return
         settings = state.settings if settings is None else settings
         focus = state.focus if focus is None else focus
-        if (state.requested, state.settings, state.focus) != (requested, settings, focus):
+        if (state.requested, state.settings, state.focus) != (
+            requested,
+            settings,
+            focus,
+        ):
             state.requested, state.settings, state.focus = requested, settings, focus
             self._configure_listening(state)
             self._clear_listening_egress(id(queue))
 
     def _process_client_listening(self, client_id: int, pcm_data: bytes) -> bytes:
         state = self._client_listening[client_id]
-        if state.requested and (state.pipelines or state.error == "voice_mode_required"):
+        if state.requested and (
+            state.pipelines or state.error == "voice_mode_required"
+        ):
             channels = self._listening_voice_channels(state.focus)
             if channels != state.voice_channels:
                 self._configure_listening(state, channels)

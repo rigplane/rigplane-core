@@ -5881,9 +5881,7 @@ class WebServer:
                 mode
                 for mode in payload["modes"]
                 if mode in LISTENING_VOICE_MODES
-                and not any(
-                    mode in modes for modes in families.values()
-                )
+                and not any(mode in modes for modes in families.values())
             ]
             if voice:
                 families["voice"] = voice
