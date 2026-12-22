@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Changing the mode of a radio used through Hamlib no longer breaks the connection. (MOR-5466)
+
 ## [3.6.8] - 2026-12-22
 
 ### Fixed
