@@ -34,6 +34,7 @@ import asyncio
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -57,14 +58,62 @@ from rigplane.testing.timing import await_until, virtual_clock
 from rigplane.web.protocol import AUDIO_HEADER_SIZE, MSG_TYPE_AUDIO_RX
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.ws import WS_OP_BINARY, WS_OP_TEXT
+from rigplane_testkit.fixture_rows import read_cat_rows
+from rigplane_testkit.yaesu.replay import RecordedCatAnswerTable
 
 _RADIO_OFF_S = 210.0  # the bench log: off 08:14:56, on 08:18:30
 _LATE_LISTENER_DELAY_S = 300.0  # the browser listener joined 08:23:50
+
+_FTX1_CAT_PAIRS = (
+    Path(__file__).resolve().parent / "fixtures" / "ftx1" / "cat_pairs.jsonl"
+)
+
+# The writes these tests send. The real radio answers a write with
+# silence, and the bench recording holds reads only, so they are named.
+_SILENT_WRITES = frozenset({b"TX0;", b"TX1;", b"FA014074000;"})
 
 _RX_START = json.dumps(
     {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
 )
 _STEP_S = 0.05
+
+
+class _BenchReplies(dict):
+    """``_Cable.reply_overrides`` fed from the bench recording (MOR-6056).
+
+    A read the recording holds gets the recorded answer. A read it does
+    not hold is refused with ``?;``, the way the real FTX-1 refuses an
+    unknown read — never silence: an unanswered query costs the transport
+    a 1 s timeout, and enough of them read as a silent link. A write is
+    answered with silence, as the real radio does. ``unknown_reads``
+    collects every read that needed the ``?;`` fallback.
+    """
+
+    def __init__(self, table: RecordedCatAnswerTable) -> None:
+        super().__init__()
+        for request in table.requests():
+            answer = table.lookup(request)
+            if answer is not None and answer.reply is not None:
+                self[request.encode("ascii")] = answer.reply.encode("ascii")
+        self.unknown_reads: list[bytes] = []
+
+    def get(self, key, default=None):
+        if key in self:
+            return super().get(key)
+        if default is not None:
+            return default
+        if key in _SILENT_WRITES:
+            return None
+        self.unknown_reads.append(key)
+        return b"?;"
+
+
+def _bench_replies() -> _BenchReplies:
+    table = RecordedCatAnswerTable.from_cat_pairs(read_cat_rows(_FTX1_CAT_PAIRS))
+    replies = _BenchReplies(table)
+    # The PTT read answers from the cable's own ``transmitting`` flag.
+    del replies[b"TX;"]
+    return replies
 
 
 class _PowerCyclePump:
@@ -332,42 +381,23 @@ def _power_cycle_rig(personality, clock, monkeypatch):
             usb_driver, "PortAudioBackend", lambda *args, **kwargs: backend
         )
         cable = _Cable("yaesu")
-        # The poller's medium and fast loops also read the mode, the
-        # S-meter and the filter width, for BOTH receivers of the
-        # dual-RX FTX-1; answer them so a healthy link reads healthy.
-        # The slow loop's AGC/level/meter queries answer the way the real
-        # radio did on the bench (tests/fixtures/ftx1/cat_pairs.jsonl):
-        # an unanswered query costs a 1 s timeout, so ~35 of them per slow
-        # cycle read as a silent link and flap ``connected`` (MOR-6056).
+        # The cable answers like the real radio did on the bench
+        # (tests/fixtures/ftx1/cat_pairs.jsonl), through the one recorded
+        # answer table. An unanswered query costs the transport a 1 s
+        # timeout, and a poll cycle of them reads as a silent link
+        # (MOR-6056); a read the recording does not hold is refused with
+        # ``?;`` instead, the way the real FTX-1 refuses it. The few
+        # values the tests of this file rely on stay as they were; the
+        # PTT read (``TX;``) stays off the table so the cable's own answer
+        # follows its ``transmitting`` flag.
+        cable.reply_overrides = _bench_replies()
         cable.reply_overrides.update(
             {
+                b"FA;": b"FA014074000;",
+                b"IF;": b"IF00000014074000+000000200003;",
+                b"FB;": b"FB014074000;",
                 b"MD0;": b"MD02;",
                 b"MD1;": b"MD12;",
-                b"FB;": b"FB014074000;",
-                b"SM0;": b"SM0080;",
-                b"SM1;": b"SM1080;",
-                b"SH0;": b"SH0003;",
-                b"AC;": b"AC100;",
-                b"AG0;": b"AG0000;",
-                b"AG1;": b"AG1000;",
-                b"BC0;": b"BC01;",
-                b"CO00;": b"CO000001;",
-                b"GT0;": b"GT00;",
-                b"IS0;": b"IS00-0001;",
-                b"LK;": b"LK0;",
-                b"MG;": b"MG050;",
-                b"NL0;": b"NL0000;",
-                b"PA0;": b"PA00;",
-                b"PC;": b"PC2015;",
-                b"PR0;": b"PR01;",
-                b"RA0;": b"?;",
-                b"RG0;": b"RG0255;",
-                b"RG1;": b"RG1255;",
-                b"RL0;": b"RL000;",
-                b"SQ0;": b"SQ0030;",
-                b"SQ1;": b"SQ1000;",
-                b"ST;": b"ST0;",
-                b"VX;": b"VX0;",
             }
         )
         monkeypatch.setattr(cat_transport, "open_serial_port", cable.open)
@@ -1022,20 +1052,29 @@ async def test_codec_never_returns_one_failure_then_retry(
 async def test_healthy_cable_stays_healthy_120s(clock, monkeypatch, personality):
     """The fake cable answers like the real radio: no flapping link.
 
-    Every query of the poller's fast, medium and slow loops gets the
-    recorded bench reply, so 120 virtual seconds of healthy link produce
-    no silence verdict and no reconnect — the precondition every
-    list-wait and repair test of this file stands on (MOR-6056).
+    Every read of the poller's fast, medium and slow loops is answered —
+    from the bench recording, or with the real radio's ``?;`` — so none
+    costs the 1 s timeout that read as a silent link. The link is watched
+    for the WHOLE 120 virtual seconds, not only at the end: sampled every
+    0.5 s it never drops, no query stays unanswered and no reconnect
+    happens — the precondition every list-wait and repair test of this
+    file stands on (MOR-6056).
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig(personality, clock, monkeypatch)
     radio = rig.radio
+    replies = rig.cable.reply_overrides
     stop, keepalive = None, None
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     try:
         stop, keepalive = await _start_rig(rig, monkeypatch)
-        await clock.elapse(120.0)
-        assert radio.connected, "a healthy cable read as a silent link"
+        connected = []
+        for _ in range(240):
+            await rig.pump.elapse(0.5)
+            connected.append(radio.connected)
+        down_at = [i * 0.5 for i, up in enumerate(connected) if not up]
+        assert not down_at, f"a healthy cable read as a silent link at {down_at} s"
+        assert not replies.unknown_reads, replies.unknown_reads
         assert rig.cable.opens == 1, "a healthy cable saw a reconnect"
     finally:
         await _teardown(rig, server, [], stop, keepalive)
