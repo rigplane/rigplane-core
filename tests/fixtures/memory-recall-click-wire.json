@@ -1,0 +1,61 @@
+{
+  "about": [
+    "MOR-5724: the contract between the page's Recall click and the server. Both sides read it.",
+    "The vitest file frontend/src/components-v2/wiring/__tests__/semantic-memory-wiring.component.test.ts",
+    "clicks Recall for every row and requires the page to send exactly `request` and nothing else;",
+    "tests/test_memory_recall.py sends that same `request` over the control WebSocket of a real",
+    "WebServer and requires the radio to receive exactly `wire`. `wire` is hex per CI-V frame for",
+    "`icom_civ`, ASCII text per CAT write for `yaesu_cat`. `group` is the group the server selects",
+    "(the list's one group on a channel-addressed radio). Rows exist only for a profile that declares",
+    "`[memory] recall = true`; any other radio, and a server that publishes no `memory` section,",
+    "never receives `recall` from the page."
+  ],
+  "clicks": [
+    {
+      "id": "IC-7610-catalogue",
+      "model": "IC-7610",
+      "backend": "icom_civ",
+      "civ_address": 152,
+      "panel": "catalogue",
+      "channel": 10,
+      "group": 0,
+      "request": { "name": "set_memory_mode", "params": { "channel": 10, "recall": true } },
+      "result": { "group": 0, "channel": 10 },
+      "wire": ["fefe98e0080010fd", "fefe98e008fd"]
+    },
+    {
+      "id": "IC-705-radio-list",
+      "model": "IC-705",
+      "backend": "icom_civ",
+      "civ_address": 164,
+      "panel": "radio-list",
+      "channel": 4,
+      "group": 7,
+      "request": { "name": "set_memory_mode", "params": { "channel": 4, "group": 7, "recall": true } },
+      "result": { "group": 7, "channel": 4 },
+      "wire": ["fefea4e008a00007fd", "fefea4e0080004fd", "fefea4e008fd"]
+    },
+    {
+      "id": "FTX-1-catalogue",
+      "model": "FTX-1",
+      "backend": "yaesu_cat",
+      "panel": "catalogue",
+      "channel": 25,
+      "group": 0,
+      "request": { "name": "set_memory_mode", "params": { "channel": 25, "recall": true } },
+      "result": { "group": 0, "channel": 25 },
+      "wire": ["MC000025;", "VM0;"]
+    },
+    {
+      "id": "FTX-1-radio-list",
+      "model": "FTX-1",
+      "backend": "yaesu_cat",
+      "panel": "radio-list",
+      "channel": 25,
+      "group": 0,
+      "request": { "name": "set_memory_mode", "params": { "channel": 25, "group": 0, "recall": true } },
+      "result": { "group": 0, "channel": 25 },
+      "wire": ["MC000025;", "VM0;"]
+    }
+  ]
+}
