@@ -1500,6 +1500,95 @@ async def test_repair_waits_for_the_transmission_and_then_recovers(
             await pump.finish(composition.shutdown(termination), "composition shutdown")
 
 
+async def _wait_ptt_read(rig, pump, before: int, what: str) -> None:
+    """The real poller has read the PTT state once more since *before*
+    (``TX;`` writes on the cable) — its answer follows the cable's own
+    ``transmitting`` flag."""
+    await pump.wait_for(
+        lambda: rig.cable.writer.writes.count(b"TX;") > before or None,
+        description=what,
+        timeout=30.0,
+    )
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_press_on_the_radio_itself_holds_the_repair(
+    clock, monkeypatch, personality
+):
+    """A press ON THE RADIO holds the repair; its release lets it run
+    (MOR-6056).
+
+    Nobody pressed through the server: the cable's own flag says the
+    radio transmits (its microphone, a foot switch) and no managed intent
+    exists, so ``_state.ptt`` — written by ``get_ptt`` / ``set_ptt``
+    only — stays False. The real poller's observation read is the one
+    place the press shows. Same set-up — a receive listener plus a held
+    ``audio-bridge`` lease — the codec dies under the press: NOTHING is
+    closed or opened while it lasts, also when the codec returns under
+    it. After the release audio comes back by itself on a NEW stream,
+    transmit leg and all.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, driver, backend, pump = rig.radio, rig.driver, rig.backend, rig.pump
+    session = radio.audio_session
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        lease = await pump.finish(session.acquire_tx("audio-bridge"), "the lease")
+        first = backend.capture_log[-1]
+        await _inject_newest(rig, pump, 1)
+        await _expect_block(reader, pump, 1)
+        assert not hasattr(radio, "_managed_tx_composition")
+
+        # The press on the radio itself, read by the real poller.
+        reads = rig.cable.writer.writes.count(b"TX;")
+        rig.cable.transmitting = True
+        await _wait_ptt_read(rig, pump, reads, "the poller reading the press")
+        # The codec dies under the press (CAT stays up); the silence is
+        # declared like any other.
+        backend.set_radio_present(False)
+        await pump.wait_for(
+            lambda: session.state is AudioSessionState.RECOVERING or None,
+            description="the silence seen while the radio transmits",
+            timeout=60.0,
+        )
+
+        # While it transmits: nothing closed, nothing opened — also when
+        # the codec returns under the transmission.
+        opens = len(backend.capture_log)
+        await clock.elapse(10.0)
+        backend.set_radio_present(True)
+        await clock.elapse(5.0)
+        assert rig.cable.transmitting, "the press is still on"
+        assert len(backend.capture_log) == opens, "a stream was opened under the press"
+        assert backend.open_attempts == opens, "an open was attempted"
+        assert first.running and driver.rx_running, "the capture was closed"
+
+        # The release on the radio: audio comes back by itself, transmit
+        # leg and all.
+        reads = rig.cable.writer.writes.count(b"TX;")
+        rig.cable.transmitting = False
+        await _wait_ptt_read(rig, pump, reads, "the poller reading the release")
+        await _wait_capture_back(rig, first)
+        assert driver.tx_running
+        await _inject_newest(rig, pump, 2)
+        await _expect_block(reader, pump, 2)
+        await pump.finish(lease.push(_TX_FRAME), "the pushed frame")
+        assert _TX_FRAME in backend.capture_log[-1].written_frames
+        assert not session.rx_restore_failed
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
+
+
 @virtual_clock(real_timeout_s=300)
 @pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
 async def test_flapping_link_codec_gone_three_opens_one_failure(

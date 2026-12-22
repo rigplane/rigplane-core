@@ -467,6 +467,14 @@ class YaesuCatRadio:
         # the audio re-establishment; the re-read completion consumes it,
         # any generation advance (``disconnect``, a new connect) drops it.
         self._audio_reestablish_generation: int | None = None
+        # MOR-6056: the transmit state the last observation read
+        # (:meth:`read_transmit_state`, the poller's PTT read) reported —
+        # ``True`` / ``False``, ``None`` (unknown) until the first read and
+        # after a failed one. A press on the radio itself (microphone, foot
+        # switch) goes through no command of ours, so ``_state.ptt`` —
+        # written by ``get_ptt`` / ``set_ptt`` only — never sees it; the
+        # repair's "transmitting" fact reads this instead.
+        self._observed_transmitting: bool | None = None
 
     # -- Lifecycle ----------------------------------------------------------
 
@@ -597,6 +605,7 @@ class YaesuCatRadio:
             self._connection_identity = None
             self._mode_write_evidence.reset()
             self._audio_reestablish_generation = None
+            self._observed_transmitting = None
             # An owner stop supersedes any audio-silence repair still in
             # flight (MOR-3401): cancel it first so a backoff sleep or a
             # device-list wait cannot fire another attempt while the
@@ -1020,8 +1029,12 @@ class YaesuCatRadio:
         runs, so the restart would meet ``AudioAlreadyStartedError`` on
         a dead stream and the PortAudio device re-scan would decline
         while that stream stays open. Mirrors the Icom USB teardown
-        (``_IcomSerialRadioBase._stop_serial_audio_driver``), TX before
-        RX: with the device dead there is no live TX leg to keep. The
+        (``_IcomSerialRadioBase._stop_serial_audio_driver``), RX before
+        TX: ``UsbAudioDriver.stop_tx`` returns the device to plain receive
+        when an RX callback is still wired (``stop_rx`` unwires it first),
+        so TX first reopened plain receive on a dead device — a wasted
+        device open, and a frame of such a temporary stream could read as
+        sound. With RX stopped first both legs are down afterwards. The
         identity generation deliberately does NOT move: this is not a new
         connect, and the identity gate keeps its evidence.
         """
@@ -1029,18 +1042,18 @@ class YaesuCatRadio:
         had_rx = bool(getattr(driver, "rx_running", False))
         self._invalidate_usb_tree()
         try:
-            await driver.stop_tx()
-        except Exception:
-            logger.debug(
-                "rigplane (%s): link-loss audio TX stop failed",
-                self.model,
-                exc_info=True,
-            )
-        try:
             await driver.stop_rx()
         except Exception:
             logger.debug(
                 "rigplane (%s): link-loss audio RX stop failed",
+                self.model,
+                exc_info=True,
+            )
+        try:
+            await driver.stop_tx()
+        except Exception:
+            logger.debug(
+                "rigplane (%s): link-loss audio TX stop failed",
                 self.model,
                 exc_info=True,
             )
@@ -1064,13 +1077,17 @@ class YaesuCatRadio:
 
     def rx_repair_transmitting(self) -> bool:
         """RxRepairRadio: reported PTT or managed transmit intent — the
-        radio TRANSMITS. The USB audio driver's TX leg alone does not
-        count: on macOS receive and transmit share one duplex stream, and
-        the WSJT-X bridge holds its transmit lease the whole time it runs,
-        so a leg that is merely open says nothing about a transmission —
-        read as "transmitting" it parked the repair for ever. Pinned by
-        ``tests/test_yaesu_rx_repair.py``."""
-        if self._state.ptt:
+        radio TRANSMITS. Reported PTT is both facts: ``_state.ptt`` (the
+        solicited ``get_ptt``) and the last observation read
+        (:attr:`_observed_transmitting`) — a press on the radio itself
+        (microphone, foot switch) reaches only the second, and without it
+        the repair closed the shared stream under a transmission. The USB
+        audio driver's TX leg alone does not count: on macOS receive and
+        transmit share one duplex stream, and the WSJT-X bridge holds its
+        transmit lease the whole time it runs, so a leg that is merely open
+        says nothing about a transmission — read as "transmitting" it
+        parked the repair for ever. Pinned by ``tests/test_yaesu_rx_repair.py``."""
+        if self._state.ptt or self._observed_transmitting:
             return True
         composition = getattr(self, "_managed_tx_composition", None)
         if composition is not None:
@@ -1099,6 +1116,12 @@ class YaesuCatRadio:
         session-retained failure (``rx_restore_failed``) is the record the
         web surface reads."""
         logger.warning("rigplane (%s): receive audio could not be restored", self.model)
+
+    async def rx_repair_wait_device_list(self) -> None:
+        """RxRepairRadio: join the USB device-list read the driver runs
+        (``UsbAudioDriver.wait_usb_tree_read_idle``) — a serial USB radio
+        opens its codec against that list."""
+        await self._audio_driver.wait_usb_tree_read_idle()
 
     async def retry_audio(self, *, wait: bool = True) -> bool:
         """Start or join the bounded receive-audio repair with live RX demand.
@@ -2683,17 +2706,23 @@ class YaesuCatRadio:
         try:
             token = await self.read_ptt_token()
         except (CatCommandRejected, CatParseError):
-            return TxStateReading(value=None, failure="read-error")
+            reading = TxStateReading(value=None, failure="read-error")
         except CatTimeoutError:
-            return TxStateReading(value=None, failure="timeout")
+            reading = TxStateReading(value=None, failure="timeout")
         except CatTransportError:
-            return TxStateReading(value=None, failure="transport")
-        return TxStateReading(
-            value=self._interpret_ptt_token(token),
-            attributed=self.profile.tx_policy.attribution(token),
-            source="yaesu_poll_response",
-            verified_readback=True,
-        )
+            reading = TxStateReading(value=None, failure="transport")
+        else:
+            reading = TxStateReading(
+                value=self._interpret_ptt_token(token),
+                attributed=self.profile.tx_policy.attribution(token),
+                source="yaesu_poll_response",
+                verified_readback=True,
+            )
+        # MOR-6056: keep the answer for ``rx_repair_transmitting``. A failed
+        # read is "unknown", never a transmission. ``_state.ptt`` is left
+        # alone on purpose: it stays the solicited ``get_ptt`` fact.
+        self._observed_transmitting = reading.value if reading.failure is None else None
+        return reading
 
     # -- S-meter ------------------------------------------------------------
 
