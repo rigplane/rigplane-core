@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from rigplane.testing.timing import await_until
 from rigplane.profiles.rig_loader import load_rig
 from rigplane.runtime.radio_scope_source import RadioScopeSource, RadioScopeWriter
 from rigplane.scope import ScopeFrame
@@ -1916,7 +1917,7 @@ async def test_radio_report_during_live_read_drops_the_resume(model):
             apply_width=False,
         )
     )
-    await asyncio.wait_for(read_started.wait(), 1)
+    await await_until(read_started.is_set, description="the live read")
     # Front panel moves the span while the live read is in flight; the
     # radio's own span index stays the restored one, so the read still
     # returns it.
