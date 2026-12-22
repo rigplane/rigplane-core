@@ -235,6 +235,89 @@ async def test_managed_legacy_on_denied_and_off_reachable(managed):
     assert "T 0" in rig.fake.commands_seen
 
 
+async def test_transmit_recovers_after_rigctld_restart(tmp_path):
+    """MOR-6174: a rigctld restart must not wedge managed transmit.
+
+    Receive recovers by itself through the poller's reconnect, and the
+    reconnected socket must re-arm the managed-TX provider exactly like
+    ``connect()`` does — otherwise ``transmit_on`` keeps answering 409
+    ``authority_unavailable`` until an operator reconnect. Fails on code
+    that reconnects the transport without publishing the new writer.
+    """
+    from rigplane.backends.rigctld_client.radio import (
+        RigctldClientObservationPoller,
+    )
+
+    async def wait_for(description, predicate, timeout=10.0):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            if predicate():
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"timed out waiting for {description}")
+
+    async with FakeRigctldServer() as fake:
+        host, port = fake.host, fake.port
+        radio = RigctldClientRadio(host=host, port=port, timeout=2.0)
+        composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+        install_managed_tx_composition(radio, composition)
+        await radio.connect()
+        server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        prepare_managed_tx_observation_generation(server)
+        await composition.bind_state_store(server.command_state_store)
+        attach_managed_tx_composition(server, composition)
+        poller = RigctldClientObservationPoller(
+            radio,
+            lambda _batch: None,
+            command_queue=server.command_queue,
+            medium_interval=0.05,
+            slow_interval=3600.0,
+        )
+        poller.bind_managed_tx_authority(composition.authority)
+        poller.bind_provider_generation(
+            capture=lambda: server.command_state_store.provider_generation,
+            advance=server.command_state_store.begin_provider_generation,
+        )
+        await poller.start()
+        try:
+            await wait_for(
+                "the initial managed-TX provider",
+                lambda: composition.authority.snapshot_nowait().provider_generation
+                is not None,
+            )
+            # Restart the daemon on the same port: the drop retires the
+            # provider, the poller reopens the socket by itself.
+            await fake.stop()
+            replacement = FakeRigctldServer(host=host, port=port)
+            await replacement.start()
+            try:
+                await wait_for(
+                    "the poller to reconnect",
+                    lambda: radio.connected,
+                )
+                await wait_for(
+                    "the managed-TX provider to return",
+                    lambda: composition.authority.snapshot_nowait()
+                    .provider_generation
+                    is not None,
+                )
+                submission = await composition.authority.submit_transmit_on()
+                await submission.wait_settlement()
+                assert submission.outcome is ManagedTxOutcome.ACCEPTED
+                assert "T 1" in replacement.commands_seen
+                release = await composition.authority.submit_force_off()
+                await release.wait_settlement()
+                assert release.outcome is ManagedTxOutcome.ACCEPTED
+                assert "T 0" in replacement.commands_seen
+            finally:
+                await replacement.stop()
+        finally:
+            await poller.stop()
+            await composition.shutdown(asyncio.Event())
+            await radio.disconnect()
+
+
 async def test_unmanaged_provider_ptt_and_connection_binding_lifecycle():
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)

@@ -222,7 +222,9 @@ class RigctldClientObservationPoller:
         Reuse the transport's own ``connect()`` — the same open path
         startup uses — rather than a second reconnect mechanism; both
         loops may race here, and its lifecycle lock plus the ``connected``
-        short-circuit make that safe. An *intentional* disconnect
+        short-circuit make that safe. A reopened socket then re-arms the
+        managed-TX provider through the same shared step ``connect()``
+        ends with (MOR-6174). An *intentional* disconnect
         (``RigctldClientRadio.disconnect``, e.g. the operator's
         ``/api/v1/radio/disconnect``) is never undone here: the radio's
         ``_intentional_disconnect`` flag — the IcomRadio idiom — makes
@@ -239,6 +241,20 @@ class RigctldClientObservationPoller:
             await transport.connect()
         except Exception:
             logger.warning("rigctld-client transport reconnect failed", exc_info=True)
+            return
+        # MOR-6174: a reconnected socket is a new command path, so it
+        # re-arms the managed-TX provider exactly like ``connect()``
+        # does — no second mechanism. Without this the authority stays
+        # provider-less and every ``transmit_on`` is refused with
+        # ``authority_unavailable`` until the operator reconnects, while
+        # a release (``force_off``) never needs the provider and keeps
+        # working throughout.
+        try:
+            await self._radio._publish_managed_tx_command_path()
+        except Exception:
+            logger.warning(
+                "rigctld-client managed TX re-arm failed", exc_info=True
+            )
 
     async def _poll_medium(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -897,17 +913,31 @@ class RigctldClientRadio:
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
         await self._probe_vfo_support()
+        await self._publish_managed_tx_command_path()
+
+    async def _publish_managed_tx_command_path(self) -> None:
+        """Publish the live command path to the managed-TX composition.
+
+        The one post-connect step shared by the explicit ``connect()``
+        and the poller's own ``_reconnect_transport``: the authority
+        admits a key only for a published provider standing on this
+        writer, so a reconnected socket without this call leaves
+        ``transmit_on`` refused with ``authority_unavailable`` while
+        receive already works. The writer is re-read after the call —
+        a racing reconnect may have replaced it meanwhile.
+        """
         composition = getattr(self, "_managed_tx_composition", None)
         writer = getattr(self._transport, "_writer", None)
-        if composition is not None and writer is not None and self.connected:
-            await composition.transport_ready(writer)
-            current_writer = getattr(self._transport, "_writer", None)
-            if (
-                current_writer is not None
-                and current_writer is not writer
-                and self.connected
-            ):
-                await composition.transport_ready(current_writer)
+        if composition is None or writer is None or not self.connected:
+            return
+        await composition.transport_ready(writer)
+        current_writer = getattr(self._transport, "_writer", None)
+        if (
+            current_writer is not None
+            and current_writer is not writer
+            and self.connected
+        ):
+            await composition.transport_ready(current_writer)
 
     async def disconnect(self) -> None:
         async with release_managed_tx_before_retirement(

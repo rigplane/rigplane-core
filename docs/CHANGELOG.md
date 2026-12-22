@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- After an external `rigctld` restarts, managed transmit works again as soon as polling reconnects; `transmit_on` no longer stays refused until the operator disconnects and connects again. (MOR-6174)
+
 ## [3.6.8] - 2026-12-22
 
 ### Fixed
