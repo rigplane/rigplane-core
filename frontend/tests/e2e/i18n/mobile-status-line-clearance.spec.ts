@@ -1738,3 +1738,92 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
     });
   }
 }
+
+/* ── MOR-6056 web part, the message layer's background ─────────────────
+   The layer over the spectrum row (`.scope-message-layer`) is mounted for
+   the whole life of the landscape panel, so its dark message background
+   must come with a message and leave with it: with no message nothing is
+   painted over the spectrum part; with a message the dark area is the
+   spectrum part exactly — right of the 44 px dB scale, above the
+   frequency axis and the divider — which is the area the message itself
+   covered before the layer existed (3f1fcc29e8).
+   The stub has no scope stream, so neither the live scope nor the waiting
+   dot is reachable here. The no-message case runs in the third state that
+   is not a message, transmitting, whose transmit overlay stays inside
+   `.spectrum-area` as it always did. */
+
+/** The channels of a computed `rgb()`/`rgba()` colour; null for any other text. */
+function channelsOf(colour: string): { r: number; g: number; b: number; a: number } | null {
+  const match = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)$/.exec(colour);
+  return match === null ? null : {
+    r: Number(match[1]), g: Number(match[2]), b: Number(match[3]), a: match[4] === undefined ? 1 : Number(match[4]),
+  };
+}
+
+/**
+ * What the message layer paints: its computed background colour and the
+ * box that colour covers (the layer's box less its padding — the
+ * background is clipped to the content box). `background: null` when the
+ * panel mounts no layer at all.
+ */
+async function messageLayerPaint(page: Page): Promise<{ background: string | null; painted: Box | null }> {
+  const layer = page.locator('.m-ls-spectrum .scope-message-layer');
+  if ((await layer.count()) === 0) return { background: null, painted: null };
+  return layer.evaluate((el) => {
+    const style = getComputedStyle(el);
+    const box = el.getBoundingClientRect();
+    return {
+      background: style.backgroundColor,
+      painted: {
+        x: box.x + parseFloat(style.paddingLeft), y: box.y,
+        width: box.width - parseFloat(style.paddingLeft), height: box.height,
+      },
+    };
+  });
+}
+
+// The radio transmits with no intent of its own: the scope panel's
+// `transmitting` state.
+const managedTxObserved = { ...managedRx, txObservation: { observedPtt: 'on' } };
+
+for (const viewport of LANDSCAPE_VIEWPORTS) {
+  test(`landscape ${viewport.width}x${viewport.height}: the message layer paints its dark background only while a message shows`, async ({ page }) => {
+    const prepared = await prepare(page);
+    await page.setViewportSize(viewport);
+    const size = `${viewport.width}x${viewport.height}`;
+
+    // No message — the radio transmits. The transmit overlay is not a
+    // message: it stays in the spectrum area, as before the layer.
+    prepared.setManaged(managedTxObserved);
+    prepared.setState(mockState);
+    await page.goto('/');
+    await settled(page);
+    const txOverlay = page.locator('.m-ls-spectrum .spectrum-area .scope-tx-overlay');
+    await expect(txOverlay, `${size}/no-message: the transmit overlay is missing from the spectrum area`).toBeVisible();
+    await expect(page.locator('.scope-disconnected-overlay'), `${size}/no-message: a scope message shows`).toHaveCount(0);
+    expect(await txOverlay.evaluate((el) => getComputedStyle(el).backgroundColor),
+      `${size}/no-message: the transmit overlay's own background changed`).toBe('rgba(10, 10, 15, 0.72)');
+    const quiet = await messageLayerPaint(page);
+    expect(channelsOf(quiet.background ?? '')?.a,
+      `${size}/no-message: the message layer paints "${quiet.background}" with no message`)
+      .toBe(0);
+
+    // The Resume message (the radio keeps its panorama off): the dark
+    // background over the spectrum part, and over nothing else.
+    prepared.setManaged(managedRx);
+    prepared.setState(hiddenScopeState);
+    await page.goto('/');
+    await settled(page);
+    await expect(page.getByTestId('scope-turn-on'), `${size}/resume: Resume is missing`).toBeVisible();
+    const shown = await messageLayerPaint(page);
+    expect(shown.background !== null && channelsOf(shown.background),
+      `${size}/resume: the message layer paints nothing with a message`).toEqual({ r: 10, g: 10, b: 15, a: 0.72 });
+    const areaBox = (await page.locator('.m-ls-spectrum .spectrum-area').boundingBox())!;
+    expect(shown.painted, `${size}/resume: the painted area is missing`).not.toBeNull();
+    for (const edge of ['x', 'y', 'width', 'height'] as const) {
+      expect(Math.abs(shown.painted![edge] - areaBox[edge]),
+        `${size}/resume: the dark area's ${edge} is not the spectrum part's`
+          + ` (${shown.painted![edge].toFixed(1)} vs ${areaBox[edge].toFixed(1)})`).toBeLessThanOrEqual(0.5);
+    }
+  });
+}

@@ -304,6 +304,15 @@
     if (runtime.caps !== null && runtime.caps.scope !== true && selectedScopeId === null) return 'no-source';
     return 'disconnected';
   });
+  // MOR-6056 web part: whether a scope MESSAGE shows — a state the
+  // `scopeStatusMessage` snippet draws. The waiting dot and the transmit
+  // overlay are not messages (they stay inside the area in every mount),
+  // and no state at all is the live scope. The landscape message layer
+  // (`.scope-message-layer`, mounted for the panel's whole life) paints
+  // its dark background only for a message.
+  let scopeMessageShown = $derived(
+    scopeStatusOverlay !== null && scopeStatusOverlay !== 'waiting' && scopeStatusOverlay !== 'transmitting',
+  );
   let scopeLease: ReturnType<typeof runtime.acquireHardwareScope> | null = null;
   let brtLevel = $state(0);
   let autoFloorRef = $state(0);
@@ -2422,7 +2431,7 @@
     </div>
   </div>
   {#if messageLayer}
-    <div class="scope-message-layer" bind:this={scopeMessageLayer}>{@render scopeStatusMessage()}</div>
+    <div class="scope-message-layer" class:scope-message-painted={scopeMessageShown} bind:this={scopeMessageLayer}>{@render scopeStatusMessage()}</div>
   {/if}
   </div>
 </div>
@@ -2795,11 +2804,12 @@
      never sizes the row), with the spectrum row's own area as its box.
      Being outside `.spectrum-with-scales`, the row's clip no longer cuts
      them: a message pushed below the status-line column may reach over the
-     frequency axis and the divider into the waterfall. The layer carries
-     the dark message background over exactly the spectrum part (the 44 px
-     dB scale and the divider excluded), sits above the divider (z-index
-     20) so a message's button wins the tap, and catches nothing itself —
-     the button does.
+     frequency axis and the divider into the waterfall. While a message
+     shows, the layer carries the dark message background over exactly
+     the spectrum part (the 44 px dB scale and the divider excluded); with
+     no message it paints nothing over the live scope. The layer sits
+     above the divider (z-index 20) so a message's button wins the tap,
+     and catches nothing itself — the button does.
      The message's place is ONE rule for every message of the family: its
      top edge is at least 6 px below the lower edge of the layout's overlay
      column (bar plus status line, at its live height: the layout publishes
@@ -2819,6 +2829,13 @@
     z-index: 30;
     pointer-events: none;
     padding-left: 44px;
+  }
+
+  /* The dark message background comes with a message and leaves with it
+     (the markup's `scope-message-painted`): the layer itself is mounted
+     for the panel's whole life, and with no message nothing may be
+     painted over the live spectrum. */
+  .scope-message-layer.scope-message-painted {
     background: rgba(10, 10, 15, 0.72);
     background-clip: content-box;
   }
