@@ -350,6 +350,35 @@ class AudioSession:
                 return candidate
         return None
 
+    def _usb_device_lister(self) -> Any | None:
+        """The driver that reads the OS USB device list, or ``None``.
+
+        Same duck-typed discovery as ``_rx_silence_detector``: only the USB
+        audio driver offers ``wait_usb_tree_read_idle`` (MOR-6056); a LAN
+        radio and its stream have no list to wait on and answer ``None``.
+        """
+        radio = self._radio
+        for candidate in (
+            radio,
+            getattr(radio, "_serial_audio_driver", None),
+            getattr(radio, "_audio_driver", None),
+        ):
+            if callable(getattr(candidate, "wait_usb_tree_read_idle", None)):
+                return candidate
+        return None
+
+    async def _wait_device_list_idle(self) -> None:
+        """Wait out a USB device-list read the driver is running (MOR-6056).
+
+        No-op where nothing reads the list (LAN radios). Never starts a
+        read; the wait is bounded per joined read by the reader's own
+        ``_USB_TOPOLOGY_READER_TIMEOUT_S`` (see
+        ``UsbAudioDriver.wait_usb_tree_read_idle``).
+        """
+        lister = self._usb_device_lister()
+        if lister is not None:
+            await lister.wait_usb_tree_read_idle()
+
     @property
     def rx_silent(self) -> bool:
         """True while the RX capture path reports only digital silence
@@ -404,6 +433,21 @@ class AudioSession:
                 listener(event)
             except Exception:
                 logger.warning("audio-session: event listener error", exc_info=True)
+
+    def notify_tx_stopped(self) -> None:
+        """The radio's TX leg went down: re-admit the silence repair.
+
+        The repair loop parks while the radio transmits; when ``stop_tx``
+        lands on a session whose RX is still dead (RECOVERING with a stale
+        heartbeat) the wait would otherwise outlive the transmission for no
+        reason. Called by the radio's own ``stop_tx`` after the leg is down.
+        """
+        repair = self._rx_repair
+        if repair is None or self._state is not AudioSessionState.RECOVERING:
+            return
+        last = self._bus.last_rx_frame_monotonic
+        if last is None or self._monotonic() - last >= self._rx_liveness_timeout:
+            repair._schedule_audio_silence_repair()
 
     # ── Demand API ───────────────────────────────────────────────────────
 
@@ -768,9 +812,11 @@ class AudioSession:
         Unlike :meth:`_arm_rx` (which joins an already-live leg), this drives
         ``bus.restart_rx`` so the bus callback is re-wired onto the rebuilt
         transport regardless of the bus's stale ``rx_active`` flag. Surfaces a
-        dead-RX re-arm to the caller so recovery can report FAILED.
+        dead-RX re-arm to the caller so recovery can report FAILED. This is
+        the link-return / repair-round re-arm: the frames decide whether a
+        stream the transport still calls started is live (MOR-6056).
         """
-        await self._bus.restart_rx()
+        await self._bus.restart_rx(frames_decide=True)
         if self._rx_subs and not self._bus.rx_active:
             raise RuntimeError(
                 "radio RX failed to re-establish after reconnect "
@@ -822,7 +868,17 @@ class AudioSession:
     async def _reestablish_locked(self) -> None:
         self._recovering_from = None
         self._rx_resume_pending = bool(self._rx_subs)
-        await self._apply(recover=True)
+        try:
+            await self._apply(recover=True)
+        except Exception:
+            # The re-arm failed. When the session already sits in RECOVERING
+            # (the silence was noticed before the reconnect), the watchdog's
+            # rx_silent edge fired back then and does not re-fire from this
+            # state — so without re-publishing the continuing silence the
+            # repair loop would never learn the link is back.
+            if self._rx_subs and self._state is AudioSessionState.RECOVERING:
+                self._emit("rx_silent")
+            raise
 
     # ── Health watchdog (MOR-581 — surface only, recovery is step 20) ────
 

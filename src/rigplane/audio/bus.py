@@ -43,7 +43,7 @@ import inspect
 import logging
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from rigplane.audio.backend import AudioLibraryMissingError
 from rigplane.audio.usb_driver import (
@@ -82,7 +82,31 @@ STAGE_RX_PCM = "rx.pcm"
 STAGE_RX_POST_DSP = "rx.post_dsp"
 
 _DEFAULT_QUEUE_SIZE = 64
+
+#: Freshness window for the frame-based "already started" verdict on a
+#: re-arm (MOR-6056): an "already started" answer only means "live" while
+#: the bus heartbeat is younger than this — the same 3 s the session's
+#: liveness watchdog applies (``AudioSession.RX_LIVENESS_TIMEOUT_S``),
+#: duplicated here because the session imports the bus, never the other
+#: way around.
+_RX_REARM_FRAMES_FRESH_S: float = 3.0
 _DEFAULT_CLOSE_TIMEOUT = 2.0
+
+
+@runtime_checkable
+class DeadAudioCaptureClosable(Protocol):
+    """A radio that can close the audio capture the frames proved dead
+    (MOR-6056).
+
+    Only a USB-capture radio offers this (its close also drops the dead
+    transmit leg of the same device and invalidates the USB tree read,
+    which a PortAudio re-scan needs). A LAN radio does not, so the
+    frame-verdict re-arm never touches it — typed, no ``getattr`` guess.
+    """
+
+    async def close_dead_audio_capture(self) -> None:
+        """Close the dead capture (and the dead TX leg of the device)."""
+        ...
 
 
 def _accepts_jitter_depth(start_rx: Any) -> bool:
@@ -494,7 +518,7 @@ class AudioBus:
         async with self._lock:
             self._rx_library_missing = False
 
-    async def restart_rx(self) -> None:
+    async def restart_rx(self, *, frames_decide: bool = False) -> None:
         """Re-establish RX on the radio using the bus's own callback.
 
         Used after a half-duplex TX cycle (e.g. the web poller's PTT-off
@@ -505,9 +529,23 @@ class AudioBus:
         A re-arm failure is non-fatal for the established session (a hiccup
         must not crash healthy subscribers) but never masked as success:
         ``rx_active`` drops to False so stats and the recovery watchdog see
-        the dead RX leg (MOR-582). The typed already-started case is benign
-        — RX stayed live through the TX cycle (LAN) and remains wired to
-        this bus, so it stays marked live.
+        the dead RX leg (MOR-582).
+
+        ``frames_decide`` (MOR-6056) says who is asking. The default is
+        the re-arm after a transmission: an "already started" answer means
+        the stream is live, as it always has (MOR-582) — a radio that
+        delivers no receive frames while it transmits keeps its stream,
+        and a stream that really died is the liveness watchdog's to find.
+        ``True`` is the link-return / repair-round re-arm: there the FRAMES
+        decide, never the kind of radio — but only a radio offering
+        ``DeadAudioCaptureClosable`` (a USB capture) is ever closed; any
+        other radio (LAN) keeps the PR 1 verdict. While the bus heartbeat
+        is fresh the running stream is live and is not touched; an
+        "already started" with no frames arriving is a dead stream (a USB
+        capture whose device vanished under it) and is closed first, then
+        re-opened fresh. The heartbeat is read under the bus lock, so a
+        caller that can wait for a late first frame does that BEFORE
+        calling (``YaesuCatPoller._run_audio_link_return``).
         """
         async with self._lock:
             if not self._subscribers:
@@ -515,6 +553,24 @@ class AudioBus:
             try:
                 await self._begin_rx()
             except AudioAlreadyStartedError:
+                if (
+                    frames_decide
+                    and not self._rearm_frames_fresh()
+                    and await self._force_close_rx()
+                ):
+                    logger.info(
+                        "audio-bus: 'already started' with no RX frames on re-arm "
+                        "— the dead stream was closed; reopening fresh"
+                    )
+                    try:
+                        await self._begin_rx()
+                    except Exception:
+                        self._rx_active = False
+                        logger.exception("audio-bus: failed to re-arm RX")
+                        return
+                    self._rx_active = True
+                    logger.info("audio-bus: RX re-armed on a fresh stream")
+                    return
                 self._rx_active = True
                 logger.debug("audio-bus: RX already live on re-arm", exc_info=True)
                 return
@@ -524,6 +580,37 @@ class AudioBus:
                 return
             self._rx_active = True
             logger.info("audio-bus: RX re-armed after TX")
+
+    def _rearm_frames_fresh(self) -> bool:
+        """Whether RX frames are arriving on the current stream right now.
+
+        The same freshness window the session's liveness watchdog applies
+        (``AudioSession.RX_LIVENESS_TIMEOUT_S``), duplicated as a constant
+        here because the session imports the bus, never the other way.
+        """
+        last = self._last_rx_frame_monotonic
+        return last is not None and self._monotonic() - last < _RX_REARM_FRAMES_FRESH_S
+
+    async def _force_close_rx(self) -> bool:
+        """Best-effort close of a stream the frames proved dead.
+
+        Only a radio offering the typed ``DeadAudioCaptureClosable``
+        surface (a USB capture, MOR-6056) is closed: its close also drops
+        the dead transmit leg of the same device and invalidates the USB
+        tree read, which a PortAudio re-scan needs before the returned
+        device becomes visible to the reopen. Any other radio (LAN)
+        answers False and keeps the PR 1 verdict: "already started" means
+        live.
+        """
+        radio = self._radio
+        if not isinstance(radio, DeadAudioCaptureClosable):
+            return False
+        self._rx_active = False
+        try:
+            await radio.close_dead_audio_capture()
+        except Exception:
+            logger.debug("audio-bus: closing the dead RX stream failed", exc_info=True)
+        return True
 
     async def _stop_rx(self) -> None:
         """Stop receiving audio from the radio."""

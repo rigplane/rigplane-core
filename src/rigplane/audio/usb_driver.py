@@ -2072,6 +2072,50 @@ class UsbAudioDriver:
             except AudioWorkerPoolSaturatedError:
                 pass
 
+    @property
+    def usb_tree_read_running(self) -> bool:
+        """Whether a USB topology read is in flight right now (MOR-6056)."""
+        with self._usb_tree_lock:
+            return (
+                self._usb_tree_read is not None
+                and not self._usb_tree_read.future.done()
+            )
+
+    async def wait_usb_tree_read_idle(self) -> None:
+        """Wait until no USB topology read is running (MOR-6056).
+
+        Joins the one shared read the driver already runs: it never starts
+        a read and never raises a read's error to the waiter. The join is
+        bounded by the reader's own limit
+        (``_USB_TOPOLOGY_READER_TIMEOUT_S``, the timeout every read is
+        started with): a read that outlives it — a worker that never comes
+        back — is left behind instead of re-joined, so the wait cannot
+        park the repair loop forever; the caller's next attempt then meets
+        the still-unready list on its own budget. A read that starts
+        after this returns is not waited on; the caller re-checks before
+        it acts. The join never cancels the shared read: the waiting task
+        timing out or being cancelled leaves the read running for the
+        other waiters.
+        """
+        while True:
+            with self._usb_tree_lock:
+                read = self._usb_tree_read
+                if read is None or read.future.done():
+                    return
+            try:
+                # Join through the read's own reused waiter (asyncio.wait,
+                # no cancel propagation): wait_for(wrap_future(...)) would
+                # cancel the shared pool future on timeout or when this
+                # waiting task is cancelled, killing the read for everyone.
+                await read.wait(_USB_TOPOLOGY_READER_TIMEOUT_S)
+            except Exception:
+                # The joined read failed (its error stays with the read)
+                # or outlived the reader's own limit: either way the wait
+                # is over — the caller re-checks and acts. A cancel of this
+                # waiting task itself (CancelledError, not caught) still
+                # propagates.
+                return
+
     def _usable_usb_tree(
         self,
         cached: _CachedUsbTree | None,
@@ -2846,6 +2890,17 @@ class UsbAudioDriver:
             backend = self._backend
             if not isinstance(backend, DeviceRefreshingBackend):
                 raise
+            if (
+                classify_audio_start_failure(first).reason == "usb_topology_unavailable"
+                and self.usb_tree_read_running
+            ):
+                # The shared OS device-list read is still running: a re-scan
+                # retry would only wait on that same read a second time,
+                # doubling the block inside the radio's connect path
+                # (MOR-6056 — the radio must stay usable while audio is
+                # still being restored). The session's repair loop waits
+                # the read out and owns the retry.
+                raise
             try:
                 refreshed = await bounded_portaudio_pool.run_bounded(
                     backend.refresh_devices,
@@ -2857,6 +2912,13 @@ class UsbAudioDriver:
                 logger.warning("usb-audio: device refresh failed", exc_info=True)
                 raise first from None
             if not refreshed or self._stop_epoch != epoch:
+                if not refreshed and self._stop_epoch == epoch:
+                    logger.info(
+                        "usb-audio: %s start failed (%s); the device re-scan "
+                        "was declined — a stream is open in the process",
+                        direction.upper(),
+                        first,
+                    )
                 raise first
             logger.info(
                 "usb-audio: %s start failed (%s); retrying after a device re-scan",

@@ -34,18 +34,25 @@ class RxRepairRadio(Protocol):
     opens, when the budget is spent, and when preconditions hold.
     """
 
-    @property
     def rx_repair_link_up(self) -> bool:
-        """Whether the radio link is up (CONNECTED)."""
+        """Whether the radio link is up (CONNECTED).
+
+        A plain method, not a property: on Python 3.11 ``isinstance()``
+        against this runtime-checkable protocol evaluates property getters,
+        so a session created before the radio's connection fields exist
+        (a radio built without ``__init__``) would be born with no repair
+        loop. A method is never evaluated by ``isinstance`` (MOR-6056).
+        """
         ...
 
-    @property
     def rx_repair_connection_generation(self) -> tuple[int, int]:
         """The connection generation as a ``(civ_epoch, owner_stop_epoch)``
         pair.
 
         The loop compares the pair only for equality, except that a new
         episode's "epoch moved" check reads ``[0]`` (the CI-V epoch) alone.
+        A plain method for the same ``isinstance`` reason as
+        :meth:`rx_repair_link_up`.
         """
         ...
 
@@ -156,7 +163,7 @@ class RxSilenceRepair:
             heartbeat is not None
             and heartbeat != self._audio_silence_repair_baseline_heartbeat
         )
-        civ_epoch, owner_stop_epoch = self._radio.rx_repair_connection_generation
+        civ_epoch, owner_stop_epoch = self._radio.rx_repair_connection_generation()
         epoch_moved = civ_epoch != self._audio_silence_repair_episode_epoch
         if (
             self._audio_silence_repair_attempts == 0
@@ -168,14 +175,22 @@ class RxSilenceRepair:
             self._audio_silence_repair_episode_start_heartbeat = heartbeat
             self._audio_silence_repair_baseline_heartbeat = heartbeat
         if self._silence_repair_budget_spent():
+            logger.info(
+                "audio-silence repair not started: the episode's attempt "
+                "budget is spent"
+            )
             return
         if not self._silence_repair_episode_current(civ_epoch, owner_stop_epoch):
+            logger.info(
+                "audio-silence repair not started: no held RX demand, the "
+                "link is down, or a newer connection owns the radio"
+            )
             return
         self._start_audio_silence_repair()
 
     async def retry(self, *, wait: bool = True) -> bool:
         """Start or join the bounded repair (the ``retry_audio`` body)."""
-        civ_epoch, owner_stop_epoch = self._radio.rx_repair_connection_generation
+        civ_epoch, owner_stop_epoch = self._radio.rx_repair_connection_generation()
         if not self._silence_repair_preconditions_ok(civ_epoch, owner_stop_epoch):
             return False
         task = self._audio_silence_repair_task
@@ -207,7 +222,7 @@ class RxSilenceRepair:
     def _reset_audio_silence_repair_episode(self) -> None:
         self._audio_silence_repair_attempts = 0
         self._audio_silence_repair_episode_epoch = (
-            self._radio.rx_repair_connection_generation[0]
+            self._radio.rx_repair_connection_generation()[0]
         )
         heartbeat = self._silence_repair_rx_heartbeat()
         self._audio_silence_repair_episode_start_heartbeat = heartbeat
@@ -215,7 +230,7 @@ class RxSilenceRepair:
         self._audio_silence_repair_teardown_completed = None
 
     def _start_audio_silence_repair(self) -> asyncio.Task[None]:
-        civ_epoch, owner_stop_epoch = self._radio.rx_repair_connection_generation
+        civ_epoch, owner_stop_epoch = self._radio.rx_repair_connection_generation()
         task = asyncio.get_running_loop().create_task(
             self._run_audio_silence_repair(
                 civ_epoch=civ_epoch,
@@ -279,8 +294,8 @@ class RxSilenceRepair:
         """
         return bool(
             self._session.rx_demand > 0
-            and self._radio.rx_repair_link_up
-            and self._radio.rx_repair_connection_generation
+            and self._radio.rx_repair_link_up()
+            and self._radio.rx_repair_connection_generation()
             == (civ_epoch, owner_stop_epoch)
         )
 
@@ -337,6 +352,25 @@ class RxSilenceRepair:
                     owner_stop_epoch,
                 ):
                     return
+                # A USB driver still reading the OS device list fails every
+                # device open with "list not ready": wait the read out
+                # instead of burning an attempt against it (MOR-6056). The
+                # wait is bounded per joined read by the reader's own
+                # timeout and stays OUTSIDE the session lock and the TX
+                # admission lock — a leaving listener must release at once
+                # and a transmission must never queue behind the OS
+                # enumeration.
+                while True:
+                    await self._session._wait_device_list_idle()
+                    if not self._silence_repair_episode_current(
+                        civ_epoch, owner_stop_epoch
+                    ):
+                        return
+                    if self._silence_repair_silence_over():
+                        return
+                    if not self._radio.rx_repair_transmitting():
+                        break
+                    await asyncio.sleep(0.05)
                 try:
                     async with self._session._lock:
                         async with self._radio.rx_repair_tx_admission():
@@ -365,12 +399,17 @@ class RxSilenceRepair:
                     raise
                 except Exception:
                     logger.warning(
-                        "audio-silence repair attempt failed",
+                        "audio-silence repair attempt %d failed",
+                        self._audio_silence_repair_attempts + 1,
                         exc_info=True,
                     )
                     self._audio_silence_repair_attempts += 1
                     continue
                 self._audio_silence_repair_attempts += 1
+                logger.info(
+                    "audio-silence repair attempt %d finished",
+                    self._audio_silence_repair_attempts,
+                )
                 if self._silence_repair_budget_spent():
                     from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
 
@@ -422,7 +461,7 @@ class RxSilenceRepair:
             if self._audio_silence_repair_task is asyncio.current_task():
                 self._audio_silence_repair_task = None
                 if (
-                    self._radio.rx_repair_connection_generation
+                    self._radio.rx_repair_connection_generation()
                     == (civ_epoch, owner_stop_epoch)
                     and self._silence_repair_silence_over()
                 ):

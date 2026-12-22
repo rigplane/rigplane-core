@@ -1487,12 +1487,10 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
     # ── RxRepairRadio: facts and actions for the session-owned loop ──────
 
-    @property
     def rx_repair_link_up(self) -> bool:
         """RxRepairRadio: the radio link is up (CONNECTED)."""
         return self._conn_state is RadioConnectionState.CONNECTED
 
-    @property
     def rx_repair_connection_generation(self) -> tuple[int, int]:
         """RxRepairRadio: the ``(civ_epoch, owner_stop_epoch)`` generation."""
         return (self._civ_epoch, self._owner_stop_epoch)
