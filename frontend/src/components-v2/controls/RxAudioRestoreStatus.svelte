@@ -140,28 +140,39 @@
        button under the text: a wrapping text grows the row's height only
        while the button stays put, so the portrait line stays clear of the
        panorama's resize handle. The desktop status bar (no .block) keeps
-       its wrapping inline-flex untouched. */
+       its wrapping inline-flex untouched.
+       MOR-6056 web part: the text is on the LEFT and Retry on the RIGHT in
+       every state — before, a refusal (which follows the button in the DOM)
+       drew right of the button and dragged Retry to the left edge. The fix
+       is `order`, not a DOM move: the button element is never re-created,
+       so a held focus survives the message↔refusal swap, and its right edge
+       never moves. */
     display: flex;
     flex-wrap: nowrap;
-    justify-content: center;
+    justify-content: flex-start;
     flex-shrink: 0;
     padding: 6px 10px;
     background: #7f1d1d;
     color: #fff;
     font-size: 16px;
     line-height: 1.3;
-    text-align: center;
+    text-align: left;
     overflow-wrap: anywhere;
   }
 
   /* Let the text take the width the button leaves and wrap inside itself;
-     the button keeps its size (its touch size is not the lever here). */
+     the button keeps its size (its touch size is not the lever here). Both
+     texts order before the button, so Retry stays the right-most item in
+     every state. */
   .block .message,
   .block .refusal {
+    order: 1;
+    flex: 1 1 auto;
     min-width: 0;
   }
 
   .block button {
+    order: 2;
     flex-shrink: 0;
   }
 
