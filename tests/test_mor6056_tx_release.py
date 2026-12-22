@@ -123,11 +123,25 @@ async def test_tx_release_never_waits_for_audio_repair(
         # (c) a frequency command goes out at once too.
         before = len(writes)
         t2 = clock()
-        await pump.finish(radio.set_freq(14_074_000))
-        assert clock() - t2 < 1.0, "the frequency command waited for the repair"
+        # On Icom the cable's fake peer answers no frequency SET, so there
+        # the pin is the write itself: on the wire in under a second while
+        # the re-open still sits in its device open; the unanswered command
+        # is then dropped by the caller.
         if personality == "icom":
-            assert len(writes) > before, "the frequency command never went out"
+            set_task = asyncio.ensure_future(radio.set_freq(14_074_000))
+            try:
+                await pump.wait_for(
+                    lambda: (len(writes) > before) or None,
+                    description="the frequency command on the wire",
+                    timeout=5.0,
+                )
+                assert clock() - t2 < 1.0, "the frequency command waited for the repair"
+            finally:
+                set_task.cancel()
+                await asyncio.gather(set_task, return_exceptions=True)
         else:
+            await pump.finish(radio.set_freq(14_074_000))
+            assert clock() - t2 < 1.0, "the frequency command waited for the repair"
             assert b"FA014074000;" in writes
 
         # The re-open ends without harm: audio comes back by itself.
