@@ -104,6 +104,7 @@ from .routing import (  # noqa: TID251
     _format_raw_scaled_float,
     _format_strength,
     create_routing,
+    rated_max_power_w,
 )
 
 __all__ = ["RigctldHandler"]
@@ -969,7 +970,12 @@ class RigctldHandler:
         self._key_down_backstop_task: asyncio.Task[None] | None = None
         self._key_down_backstop_token: int = 0
         self._key_down_backstop_session: str | None = None
-        self._routing = create_routing(radio, getattr(config, "max_power_w", 100.0))
+        # MOR-1814: one rated maximum for every RF-power conversion this
+        # seat makes — ``l``/``L RFPOWER`` on a watts-native backend,
+        # ``\power2mW`` and ``\mW2power`` — read once from the radio's
+        # resolved profile, never assumed.
+        self._rated_max_power_w = rated_max_power_w(radio)
+        self._routing = create_routing(radio, self._rated_max_power_w)
         profile = getattr(radio, "profile", None)
         mode_profile = profile if isinstance(profile, RadioProfile) else None
         self._combined_data_mode = bool(
@@ -3716,10 +3722,11 @@ class RigctldHandler:
     # Power conversion (WSJT-X needs these)
     # ------------------------------------------------------------------
 
-    _MAX_POWER_W: int = 100  # IC-7610 max power
-
     async def _cmd_power2mw(self, cmd: RigctldCommand) -> RigctldResponse:
         """Convert normalized power (0.0-1.0) to milliwatts.
+
+        A fraction of the radio's rated maximum (``self._rated_max_power_w``),
+        the same scale ``RFPOWER`` is read and written on.
 
         Args from rigctl: power_float freq mode (freq/mode ignored).
         """
@@ -3729,11 +3736,13 @@ class RigctldHandler:
             power = float(cmd.args[0])
         except ValueError:
             return _err(HamlibError.EINVAL)
-        mw = int(power * self._MAX_POWER_W * 1000)
+        mw = int(power * self._rated_max_power_w * 1000)
         return RigctldResponse(values=[str(mw)])
 
     async def _cmd_mw2power(self, cmd: RigctldCommand) -> RigctldResponse:
         """Convert milliwatts to normalized power (0.0-1.0).
+
+        The inverse of :meth:`_cmd_power2mw`, on the same rated maximum.
 
         Args from rigctl: mw freq mode (freq/mode ignored).
         """
@@ -3743,7 +3752,7 @@ class RigctldHandler:
             mw = float(cmd.args[0])
         except ValueError:
             return _err(HamlibError.EINVAL)
-        power = mw / (self._MAX_POWER_W * 1000)
+        power = mw / (self._rated_max_power_w * 1000)
         return RigctldResponse(values=[f"{power:.6f}"])
 
     async def _cmd_get_lock_mode(self, cmd: RigctldCommand) -> RigctldResponse:

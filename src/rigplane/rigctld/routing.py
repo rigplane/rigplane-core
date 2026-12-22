@@ -32,7 +32,13 @@ from .contract import HamlibError, RigctldResponse  # noqa: TID251
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["RigctldRouting", "YaesuRouting", "create_routing"]
+__all__ = [
+    "RigctldRouting",
+    "YaesuRouting",
+    "create_routing",
+    "rated_max_power_w",
+    "resolved_radio_profile",
+]
 
 _StateObserver = Callable[[FieldPath, object], None]
 
@@ -656,13 +662,70 @@ class YaesuRouting:
 
 
 # ---------------------------------------------------------------------------
+# Rated maximum TX power
+# ---------------------------------------------------------------------------
+
+# What :func:`rated_max_power_w` answers for a radio whose profile declares
+# no ``[power].max_watts`` — the answer this server gave before it consulted
+# profiles at all. Not a scaling assumption: every profile that declares a
+# rating is scaled by it.
+_UNRATED_PROFILE_POWER_W = 100.0
+
+
+def resolved_radio_profile(radio: object) -> Any | None:
+    """Return a radio's attached profile, else the one its model name resolves to.
+
+    ``None`` when neither identifies a radio (a test double, or a backend that
+    carries neither).
+    """
+    raw_profile = getattr(radio, "profile", None)
+    if raw_profile is not None:
+        return raw_profile
+
+    model = getattr(radio, "model", None)
+    if not isinstance(model, str):
+        return None
+
+    try:
+        from ..profiles import resolve_radio_profile  # noqa: PLC0415
+
+        return resolve_radio_profile(model=model)
+    except Exception:
+        logger.debug("rigctld: failed to resolve radio profile by model", exc_info=True)
+        return None
+
+
+def rated_max_power_w(radio: object) -> float:
+    """The radio's rated maximum TX power in watts — the one scale rigctld uses.
+
+    Read from ``[power].max_watts`` of the radio's resolved profile
+    (:func:`resolved_radio_profile`). Hamlib's ``RFPOWER`` is a fraction of
+    this maximum, so every conversion between that fraction and watts or
+    milliwatts goes through this one value: ``l`` / ``L RFPOWER`` on a
+    watts-native backend and ``\\power2mW`` / ``\\mW2power`` on every radio
+    answer consistently (MOR-1814: an IC-705 reported 100 W where its rating
+    is 10 W).
+
+    A profile that declares no rating keeps the answer this server always
+    gave, :data:`_UNRATED_PROFILE_POWER_W`. The alternatives are worse: an
+    error refuses a conversion this wire has always answered, and ``0`` would
+    make a client that scales its power by ``\\power2mW`` transmit at nothing
+    without a word. Such a profile needs its ``max_watts`` row.
+    """
+    watts = getattr(resolved_radio_profile(radio), "max_watts", None)
+    if isinstance(watts, (int, float)) and not isinstance(watts, bool) and watts > 0:
+        return float(watts)
+    return _UNRATED_PROFILE_POWER_W
+
+
+# ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
 
 
 def create_routing(
     radio: "Radio",
-    max_power_w: float = 100.0,
+    max_power_w: float,
 ) -> RigctldRouting | None:
     """Create a vendor-specific :class:`RigctldRouting` for ``radio``.
 
@@ -673,6 +736,10 @@ def create_routing(
     in the future). Radios that do not — Icom CI-V — return ``None``
     and the handler's built-in Icom routing is used as the default
     path.
+
+    ``max_power_w`` is the radio's rated maximum — callers pass
+    :func:`rated_max_power_w`, the one scale for RF power — and is
+    required: a default here would silently rate every radio the same.
     """
     from rigplane.core.radio_protocol import RigctldRoutable
 

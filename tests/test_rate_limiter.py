@@ -14,15 +14,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from rigplane.testing.timing import VirtualClock, await_until
-
+from rigplane.rigctld import protocol
 from rigplane.rigctld.contract import (
     HamlibError,
     RigctldCommand,
     RigctldConfig,
     RigctldResponse,
 )
-from rigplane.rigctld.server import RigctldServer
+from rigplane.rigctld.handler import RigctldHandler
+from rigplane.rigctld.server import _MAX_PENDING_CLIENT_RESPONSES, RigctldServer
+from rigplane.testing.timing import VirtualClock, await_until
 
 
 # ---------------------------------------------------------------------------
@@ -413,3 +414,169 @@ class TestRateWindowCleanup:
 
             await _close(w1)
             await _close(w2)
+
+
+# ---------------------------------------------------------------------------
+# MOR-1814 — the release of transmit is never throttled or refused
+# ---------------------------------------------------------------------------
+
+
+class _UnkeyRadio:
+    """The smallest radio the real handler can unkey, with no managed TX bound.
+
+    ``rigplane serve`` starts its server exactly this way — no authority, no
+    queue — which is the shape in which ``T 0`` was answered ``RPRT -6``
+    under ``--rate-limit``.
+    """
+
+    connected = radio_ready = control_connected = True
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.capabilities: set[str] = set()
+
+    async def set_ptt(self, on: bool) -> None:
+        self.calls.append(f"T-{int(on)}")
+
+
+class _BlockedHandler:
+    """A handler whose reads park until released; writes answer at once."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.executed: list[str] = []
+
+    async def execute(self, cmd: RigctldCommand, **_kwargs: object) -> RigctldResponse:
+        self.executed.append(cmd.long_cmd)
+        if not cmd.is_set:
+            await self.release.wait()
+            return RigctldResponse(
+                values=["14074000" if cmd.long_cmd == "get_freq" else "0"]
+            )
+        return RigctldResponse(values=[])
+
+
+async def _reply_line(reader: asyncio.StreamReader, description: str) -> bytes:
+    task = asyncio.ensure_future(reader.readline())
+    await await_until(task.done, timeout=5.0, description=description)
+    return task.result()
+
+
+def _unmanaged_server(
+    handler: object | None,
+    rate_limit: float | None,
+    clock: Callable[[], float],
+) -> tuple[RigctldServer, _UnkeyRadio]:
+    """The real protocol over ``handler`` — the real handler when ``None``.
+
+    No managed TX authority is bound, as in ``rigplane serve``.
+    """
+    radio = _UnkeyRadio()
+    cfg = RigctldConfig(
+        host="127.0.0.1",
+        port=0,
+        command_rate_limit=rate_limit,
+        client_timeout=5.0,
+        command_timeout=1.0,
+    )
+    server = RigctldServer(
+        radio,  # type: ignore[arg-type]
+        cfg,
+        _protocol=protocol,
+        _handler=handler if handler is not None else RigctldHandler(radio, cfg),  # type: ignore[arg-type]
+        clock=clock,
+    )
+    return server, radio
+
+
+class TestPttOffIsNeverThrottled:
+    @pytest.mark.timeout(30)
+    async def test_t0_reaches_the_radio_inside_a_full_window(
+        self, virtual_clock: VirtualClock
+    ) -> None:
+        """``T 0`` reaches the radio while every other command is refused."""
+        srv, radio = _unmanaged_server(None, 1, virtual_clock)
+        async with srv:
+            r, w = await _connect(srv)
+            # The first command takes the window's only slot...
+            w.write(b"\\chk_vfo\n")
+            await w.drain()
+            assert await _reply_line(r, "the allowed command") == b"0\n"
+            # ...so the next one is refused: the window is provably full...
+            w.write(b"\\chk_vfo\n")
+            await w.drain()
+            assert await _reply_line(r, "the throttled command") == b"RPRT -6\n"
+            # ...and the unkey reaches the radio anyway.
+            w.write(b"T 0\n")
+            await w.drain()
+            assert await _reply_line(r, "the unkey reply") == b"RPRT 0\n"
+            assert radio.calls == ["T-0"]
+            await _close(w)
+
+    @pytest.mark.timeout(30)
+    async def test_t0_takes_no_slot_from_the_window(
+        self, virtual_clock: VirtualClock
+    ) -> None:
+        """An unkey leaves the window as it found it: no rate limit applies to it."""
+        srv, radio = _unmanaged_server(None, 1, virtual_clock)
+        async with srv:
+            r, w = await _connect(srv)
+            w.write(b"T 0\n")
+            await w.drain()
+            assert await _reply_line(r, "the unkey reply") == b"RPRT 0\n"
+            assert radio.calls == ["T-0"]
+            # The slot the unkey did not take is still the next command's.
+            w.write(b"\\chk_vfo\n")
+            await w.drain()
+            assert await _reply_line(r, "the next command") == b"0\n"
+            await _close(w)
+
+    @pytest.mark.timeout(30)
+    async def test_t0_is_executed_at_response_capacity(
+        self, virtual_clock: VirtualClock
+    ) -> None:
+        """A connection whose every response slot is pending still unkeys.
+
+        Any other command at that point closes the connection instead of
+        queueing a reply; the unkey is taken and executed once the pending
+        replies drain.
+        """
+        handler = _BlockedHandler()
+        srv, _radio = _unmanaged_server(handler, None, virtual_clock)
+        read_lines: list[bytes] = []
+        readline = srv._readline
+
+        async def observed(reader: asyncio.StreamReader) -> bytes | None:
+            raw = await readline(reader)
+            if raw:
+                read_lines.append(raw)
+            return raw
+
+        srv._readline = observed  # type: ignore[method-assign]
+        async with srv:
+            r, w = await _connect(srv)
+            w.write(b"f\n" * _MAX_PENDING_CLIENT_RESPONSES)
+            await w.drain()
+            await await_until(
+                lambda: len(read_lines) == _MAX_PENDING_CLIENT_RESPONSES,
+                timeout=5.0,
+                description="the pending reads",
+            )
+            w.write(b"T 0\n")
+            await await_until(
+                lambda: len(read_lines) == _MAX_PENDING_CLIENT_RESPONSES + 1,
+                timeout=5.0,
+                description="the unkey line",
+            )
+            handler.release.set()
+            replies = [
+                await _reply_line(r, f"reply #{i}")
+                for i in range(_MAX_PENDING_CLIENT_RESPONSES + 1)
+            ]
+            assert replies == [b"14074000\n"] * _MAX_PENDING_CLIENT_RESPONSES + [
+                b"RPRT 0\n"
+            ]
+            assert handler.executed == ["get_freq"] * _MAX_PENDING_CLIENT_RESPONSES + [
+                "set_ptt"
+            ]
+            await _close(w)

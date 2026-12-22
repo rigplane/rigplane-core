@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The standalone rigctld server (`rigplane serve`) no longer refuses `T 0` (PTT off) when `--rate-limit` is set: a client that had used up its command quota got `RPRT -6` for the unkey and the radio stayed keyed. Releasing transmit is never rate-limited or refused, with or without a rate limit; other commands keep their limit. (MOR-1814)
+- The rigctld server scales RF power by the radio's rated maximum from its profile (`[power].max_watts`) instead of assuming 100 W for every radio: an IC-705 answers `\power2mW 1.0` with 10000 mW (10 W) where it answered 100000, and `l`/`L RFPOWER`, `\power2mW` and `\mW2power` agree with each other. A profile without `max_watts` (X6100, X6200) keeps the previous 100 W answer until the profile declares its rating. (MOR-1814)
+
 ## [3.6.8] - 2026-12-22
 
 ### Fixed

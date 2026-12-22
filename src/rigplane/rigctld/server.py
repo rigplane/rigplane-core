@@ -73,6 +73,7 @@ from . import audit as _audit  # noqa: TID251
 from .circuit_breaker import CircuitBreaker, CircuitState  # noqa: TID251
 from .contract import ClientSession, HamlibError, RigctldConfig  # noqa: TID251
 from .protocol import ArgumentCountError  # noqa: TID251
+from .routing import resolved_radio_profile  # noqa: TID251
 from .utils import get_mode_reader  # noqa: TID251
 
 if TYPE_CHECKING:
@@ -279,17 +280,21 @@ class RigctldServer:
             return cast(Coroutine[Any, Any, Any], execute(cmd, **kwargs))
         return cast(Coroutine[Any, Any, Any], execute(cmd))
 
-    def _is_managed_off(self, cmd: Any) -> bool:
-        if (
-            self._managed_tx_authority is None
-            or cmd.long_cmd != "set_ptt"
-            or not cmd.args
-        ):
+    def _is_ptt_off(self, cmd: Any) -> bool:
+        """``T 0`` / ``\\set_ptt 0`` — the release of transmit.
+
+        Parsed the way the handler parses it (``int`` of the argument), so the
+        two never disagree about which command is an unkey.
+        """
+        if cmd.long_cmd != "set_ptt" or not cmd.args:
             return False
         try:
             return int(cmd.args[0]) == 0
         except ValueError:
             return False
+
+    def _is_managed_off(self, cmd: Any) -> bool:
+        return self._managed_tx_authority is not None and self._is_ptt_off(cmd)
 
     def _is_managed_ptt(self, cmd: Any) -> bool:
         return bool(
@@ -366,24 +371,7 @@ class RigctldServer:
 
     def _resolved_radio_profile(self) -> Any | None:
         """Return the attached or model-resolved radio profile, if any."""
-        raw_profile = getattr(self._radio, "profile", None)
-        if raw_profile is not None:
-            return raw_profile
-
-        model = getattr(self._radio, "model", None)
-        if not isinstance(model, str):
-            return None
-
-        try:
-            from ..profiles import resolve_radio_profile  # noqa: PLC0415
-
-            profile = resolve_radio_profile(model=model)
-        except Exception:
-            logger.debug(
-                "rigctld state acquisition: failed to resolve profile", exc_info=True
-            )
-            return None
-        return profile
+        return resolved_radio_profile(self._radio)
 
     def _profile_state_acquisition(self) -> RadioAcquisitionProfile | None:
         """Return profile acquisition metadata for the attached radio, if any."""
@@ -1390,13 +1378,22 @@ class RigctldServer:
                     graceful_quit = True
                     break
 
-                managed_off = self._is_managed_off(cmd)
-                if at_capacity and not managed_off:
+                # MOR-1814: the release of transmit is never throttled or
+                # refused by this server. That holds with or without a
+                # managed TX authority — the standalone ``rigplane serve``
+                # binds none, and there ``T 0`` used to be answered
+                # ``RPRT -6`` under ``--rate-limit`` and to close the
+                # connection at response capacity. The unkey takes no
+                # rate-limit slot either. Only the queue jump in
+                # ``_execute_and_retire_client_command`` (``_is_managed_off``)
+                # stays bound to managed TX.
+                ptt_off = self._is_ptt_off(cmd)
+                if at_capacity and not ptt_off:
                     logger.warning("client #%d response capacity reached", client_id)
                     break
 
                 # ── rate limit ───────────────────────────────────────
-                if not self._check_rate_limit(client_id) and not managed_off:
+                if not ptt_off and not self._check_rate_limit(client_id):
                     logger.warning(
                         "client #%d rate limited (limit=%.1f cmds/sec)",
                         client_id,
