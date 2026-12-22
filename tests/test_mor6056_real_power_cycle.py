@@ -1396,7 +1396,12 @@ async def test_power_cycle_with_a_held_tx_lease_recovers_rx_and_tx(
         await clock.elapse(10.0)
         await _power_on(rig)
         await _wait_link_up(rig)
+        link_up_at = clock()
         await _wait_capture_back(rig, first)
+        print(
+            f"AUDIO-BACK-HELD-LEASE personality={personality} "
+            f"after_link_up_s={clock() - link_up_at:.2f}"
+        )
         assert not first.running, "the dead capture stayed open"
         assert driver.rx_running and driver.tx_running, "the transmit leg is not up"
         assert not lease.released and session.rx_demand == 1
