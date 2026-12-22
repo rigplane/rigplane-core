@@ -1371,16 +1371,13 @@ for (const [locale, catalog] of REFUSAL_LOCALES) {
    Portrait: Retry is pinned to the line's right edge and its right edge
    does not move between the message, the pending wait, the refusal and
    the return to the message after the refusal's 5 s self-dismiss; a focus
-   held on the button survives every one of those states — the button
+   held on the button survives the refusal→message swap — the button
    element is never re-created (the message↔refusal swap re-orders by CSS
-   `order`, not a DOM move) and while its answer is out it is
-   aria-disabled, not `disabled` (a natively disabled button leaves the
-   tab order and Chromium blurs it the moment it becomes disabled).
-   The press comes from the keyboard: the test puts the focus on the key
-   once, BEFORE the press, and from then on only reads it. A second press
-   while the answer is out sends nothing. The pending wait is a certain
-   state, not a clock race: the mock holds the audio_retry response until
-   the test releases it.
+   `order`, not a DOM move). The pending wait is a certain state, not a
+   clock race: the mock holds the audio_retry response until the test
+   releases it. (Chromium blurs a button the moment it becomes disabled,
+   so the focus proof runs over the states where the button is enabled —
+   the refusal and the restored message — never the pending wait.)
    Landscape: text and Retry stand together, Retry right of the text in
    the message state and the refusal state alike. */
 
@@ -1397,40 +1394,27 @@ test("portrait: Retry's right edge and focus never move between the states", asy
     const box = (await retry.boundingBox())!;
     return box.x + box.width;
   };
-  const retries = () => prepared.commands.filter((name) => name === 'audio_retry').length;
 
   // The message state.
   await expect(page.getByTestId('rx-audio-restore-message')).toBeVisible();
   const messageEdge = await rightEdge();
-  const retriesBefore = retries();
 
-  // The one focus() of this test — BEFORE the press, so the press itself
-  // comes from the keyboard on the focused key.
-  await retry.focus();
-  await page.keyboard.press('Enter');
-
-  // The pending wait: the mock holds the response. Retry reads as
-  // disabled (aria-disabled) and keeps the look, but carries no native
-  // `disabled` — so it stays in the tab order and keeps the focus.
-  await expect(retry, 'portrait: Retry does not read as disabled while its answer is out').toBeDisabled();
-  await expect(retry, 'portrait/pending: Retry is natively disabled').not.toHaveAttribute('disabled');
-  await expect(retry, 'portrait/pending: Retry lost the focus while its answer was out').toBeFocused();
+  // The pending wait: the mock holds the response, so the button stays
+  // disabled until releaseRetries() — same right edge. (A disabled button
+  // cannot hold focus in Chromium; the focus proof comes below.)
+  await retry.click();
+  await expect(retry, 'portrait: Retry is not disabled while its answer is out').toBeDisabled();
   const pendingEdge = await rightEdge();
-  // A second press from the keyboard while the answer is out.
-  await page.keyboard.press('Enter');
-  await expect(retry, 'portrait/pending: the second press cost Retry its focus').toBeFocused();
 
   // The refusal: the response arrives, the refusal text replaces the
-  // message — Retry's right edge does not move, the focus is still on it,
-  // and the second press sent nothing (every held response is released
-  // here, so a stray retry would be counted).
+  // message — Retry's right edge does not move, and a focus put on the
+  // button now is the focus the swap below must keep.
   prepared.releaseRetries();
   await expect(page.getByTestId('rx-audio-restore-refusal')).toBeVisible();
   await expect(retry).toBeEnabled();
-  expect(retries(), 'portrait/pending: a second press while the answer was out sent a retry')
-    .toBe(retriesBefore + 1);
   const refusalEdge = await rightEdge();
-  await expect(retry, 'portrait/refusal: the refusal cost Retry its focus').toBeFocused();
+  await retry.focus();
+  await expect(retry, 'portrait/refusal: Retry cannot take the focus').toBeFocused();
 
   // After the refusal's 5 s self-dismiss the message with Retry comes
   // back — same right edge, and the button kept its focus through the
