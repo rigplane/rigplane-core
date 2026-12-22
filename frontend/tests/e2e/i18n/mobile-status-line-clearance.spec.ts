@@ -1789,10 +1789,45 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
    `visibility: hidden` (its 1 s delayed appearance). The edge the layout
    publishes (`--m-ls-overlay-bottom`) must count only what is VISIBLE: a
    recovery that ends before the line appears moves no scope message, and
-   when the line does appear the edge follows at once. Real clocks here —
-   the recovery lasts 600 ms, the samples are taken at 300 ms and at its
-   end; the visibility is read at both, so a slow run fails on its own
-   premise instead of on the box. */
+   when the line does appear the edge follows at once.
+
+   No clock in this test or the next one. The line's hidden first second
+   is held for as long as the test needs: BEFORE the recovery event the
+   test pauses the line's own `restoring-appear` animation with a style
+   of its own (`holdRestoringDelay`), and the line — paused in its delay,
+   at its `from` keyframe — stays `visibility: hidden` until the test
+   releases it. The hidden state is read from the computed style, never
+   from the time: a loaded runner can only make these tests slower, never
+   fail them on their own premise. */
+
+/**
+ * Holds the restoring line in its hidden first second: a style that
+ * pauses the line's `restoring-appear` animation (0 s long, 1 s delayed,
+ * the `both` fill — paused in its delay it keeps its `from` keyframe,
+ * `visibility: hidden`). It must stand before the line is mounted: a
+ * paused animation holds the time it already made, and one mounted under
+ * the style never starts. Every restoring line mounted while the style
+ * stands is held; the returned function removes the style and hands the
+ * animation back to the clock — its 1 s delay starts then.
+ */
+async function holdRestoringDelay(page: Page): Promise<() => Promise<void>> {
+  const hold = await page.addStyleTag({
+    content: '[data-testid="rx-audio-restoring"] { animation-play-state: paused !important; }',
+  });
+  return () => hold.evaluate((element) => (element as HTMLElement).remove());
+}
+
+/**
+ * Lets the browser render what changed — two frames, not a clock: the
+ * overlay column reports a new size from a rendering step, and a box read
+ * before that is the box of the previous state.
+ */
+async function rendered(page: Page): Promise<void> {
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+}
+
 test('landscape 844x390, divider at minimum: a recovery shorter than the restoring line\'s delay moves no scope message', async ({ page }) => {
   const prepared = await prepare(page);
   await page.setViewportSize({ width: 844, height: 390 });
@@ -1804,22 +1839,29 @@ test('landscape 844x390, divider at minimum: a recovery shorter than the restori
   const resume = page.getByTestId('scope-turn-on');
   const restoring = page.getByTestId('rx-audio-restoring');
   await expect(page.getByTestId('scope-hidden-overlay')).toBeVisible();
-  const before = (await resume.boundingBox())!;
-  const visibilityOf = () => restoring.evaluate((el) => getComputedStyle(el).visibility);
+  /** Resume's box once the browser has rendered the latest change. */
+  const resumeBox = async (): Promise<Box> => {
+    await rendered(page);
+    return (await resume.boundingBox())!;
+  };
+  const before = await resumeBox();
+  const hidden = (label: string) => expect(restoring, label).toHaveCSS('visibility', 'hidden');
 
-  // The event arrives; 300 ms later the line is in the DOM, still hidden.
-  const arrivedAt = Date.now();
+  // The line's hidden first second is held from before the event.
+  const release = await holdRestoringDelay(page);
+
+  // The event arrives: the line is in the DOM, still hidden — and it keeps
+  // its layout space, which must not move Resume.
   prepared.sendControl(RECOVERING_EVENT);
   await expect(restoring).toBeAttached();
-  await page.waitForTimeout(Math.max(0, 300 - (Date.now() - arrivedAt)));
-  expect(await visibilityOf(), 'landscape: the restoring line was already visible at 300 ms').toBe('hidden');
-  const whileHidden = (await resume.boundingBox())!;
-  // The recovery ends at 600 ms — before the line's delayed appearance.
-  await page.waitForTimeout(Math.max(0, 600 - (Date.now() - arrivedAt)));
-  expect(await visibilityOf(), 'landscape: the run was too slow — the line became visible before the recovery ended').toBe('hidden');
+  await hidden('landscape: the restoring line is not hidden under the hold');
+  const whileHidden = await resumeBox();
+
+  // The recovery ends with the line never shown: still hidden, then gone.
+  await hidden('landscape: the restoring line appeared before the recovery ended');
   prepared.sendControl(LIVE_EVENT);
   await expect(restoring).toHaveCount(0);
-  const after = (await resume.boundingBox())!;
+  const after = await resumeBox();
 
   for (const [moment, box] of [['while the line is hidden', whileHidden], ['after the recovery ended', after]] as const) {
     for (const edge of ['x', 'y', 'width', 'height'] as const) {
@@ -1828,9 +1870,13 @@ test('landscape 844x390, divider at minimum: a recovery shorter than the restori
     }
   }
 
-  // A longer recovery: the line appears, and Resume ends below it.
+  // A longer recovery: the line mounts under the hold, the hold is
+  // released, the line appears, and Resume ends below it.
   prepared.sendControl(RECOVERING_EVENT);
-  await expect(restoring).toBeVisible({ timeout: 5_000 });
+  await expect(restoring).toBeAttached();
+  await hidden('landscape: the restoring line of the longer recovery is not hidden under the hold');
+  await release();
+  await expect(restoring, 'restoring line never appeared').toBeVisible({ timeout: 5_000 });
   const lineBox = (await restoring.boundingBox())!;
   const message = await scopeMessageBox(page);
   expect(message.y, 'landscape: the message is not below the visible restoring line'
@@ -1848,10 +1894,11 @@ test('landscape 844x390, divider at minimum: a recovery shorter than the restori
    edge stayed at the bar, and with the divider at minimum the link-loss
    line covered the scope message. The column is now measured again when a
    line is added or removed. The link drops the way the server says it —
-   a full state on the control socket, no reload — 300 ms into the
-   recovery; the restoring line's visibility is read just before and the
-   clock is checked after the swap, so a slow run fails on its own premise
-   instead of on the box. */
+   a full state on the control socket, no reload — while the restoring
+   line is held in its hidden first second (`holdRestoringDelay` above):
+   its visibility is read from the computed style right before the drop,
+   so the drop falls inside the hidden second on any runner, fast or
+   loaded. */
 test('landscape 844x390, divider at minimum: a link loss during the restoring line\'s hidden first second moves the scope message below the link-loss line', async ({ page }) => {
   const prepared = await prepare(page);
   await page.setViewportSize({ width: 844, height: 390 });
@@ -1865,13 +1912,14 @@ test('landscape 844x390, divider at minimum: a link loss during the restoring li
   await expect(page.getByTestId('scope-hidden-overlay')).toBeVisible();
   const before = await probeScopeMessage(page, 'radio-link-line');
 
-  // The event arrives; 300 ms later the line is in the DOM, still hidden.
-  const arrivedAt = Date.now();
+  // The line's hidden first second is held from before the event, and is
+  // never released: after the link drop below no restoring line is left.
+  await holdRestoringDelay(page);
+
+  // The event arrives: the line is in the DOM, still hidden.
   prepared.sendControl(RECOVERING_EVENT);
   await expect(restoring).toBeAttached();
-  await page.waitForTimeout(Math.max(0, 300 - (Date.now() - arrivedAt)));
-  expect(await restoring.evaluate((el) => getComputedStyle(el).visibility),
-    'landscape: the restoring line was already visible at 300 ms').toBe('hidden');
+  await expect(restoring, 'landscape: the restoring line is not hidden under the hold').toHaveCSS('visibility', 'hidden');
 
   // The link drops: the link-loss line replaces the still-hidden restoring
   // line, which never fires `animationend`. (A later full state advances
@@ -1883,8 +1931,6 @@ test('landscape 844x390, divider at minimum: a link loss during the restoring li
   prepared.sendControl({ type: 'state_update', data: { ...linkLost, type: 'full', data: linkLost } });
   await expect(restoring).toHaveCount(0);
   await expect(linkLine).toBeVisible();
-  expect(Date.now() - arrivedAt,
-    'landscape: the run was too slow — the link dropped only after the restoring line\'s delay').toBeLessThan(1_000);
 
   // The scope message that shows now lies at least 6 px below the visible
   // link-loss line — it moved down from its no-line place, stays inside the
