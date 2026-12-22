@@ -406,7 +406,7 @@
   "core.memory.recall": "Вызвать",
   "core.memory.store": "Записать",
   "core.memory.replaceChannel": "Заменить канал {channel}?",
-  "core.memory.storeContentUnknown": "RigPlane не видит, что там записано",
+  "core.memory.storeContentUnknown": "RigPlane не видит, что там записано.",
   "core.memory.channelContentUnknown": "Неизвестно",
   "core.memory.noLocalChannels": "RigPlane пока не записал ни одного канала.",
   "core.memory.storeInSelectedGroup": "Канал находится в группе памяти, выбранной на радио.",

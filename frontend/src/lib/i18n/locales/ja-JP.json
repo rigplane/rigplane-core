@@ -433,7 +433,7 @@
   "core.memory.recall": "呼出",
   "core.memory.store": "登録",
   "core.memory.replaceChannel": "チャンネル {channel} を置き換えますか？",
-  "core.memory.storeContentUnknown": "そこに何が保存されているか RigPlane には見えません",
+  "core.memory.storeContentUnknown": "そこに何が保存されているか RigPlane には見えません。",
   "core.memory.channelContentUnknown": "不明",
   "core.memory.noLocalChannels": "RigPlane に記録されたチャンネルはまだありません。",
   "core.memory.storeInSelectedGroup": "チャンネルはトランシーバーで選択されているメモリーグループにあります。",

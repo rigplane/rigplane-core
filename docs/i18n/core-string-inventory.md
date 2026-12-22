@@ -474,7 +474,7 @@ marker instead of empty cells):
   `Store to CH`, `Cancel`.
 - Store confirmation dialog: `core.memory.replaceChannel`
   (`Replace channel {channel}?`), `core.memory.storeContentUnknown`
-  (`RigPlane cannot see what is stored there`). In the Memory dialog
+  (`RigPlane cannot see what is stored there.`). In the Memory dialog
   (`MemorySurface.svelte`) a radio whose profile names more than one memory
   group also shows `core.memory.storeInSelectedGroup`
   (`The channel is in the memory group selected on the radio.`).

@@ -289,7 +289,7 @@ describe('store — always confirms first (MOR-6150)', () => {
     const dialog = r.target.querySelector('[role="alertdialog"]')!;
     expect(dialog.querySelector('[data-testid="confirm-dialog-message"]')?.textContent).toBe('Replace channel 07?');
     const detail = dialog.querySelector('[data-testid="confirm-dialog-detail"]');
-    expect(detail?.textContent).toBe('RigPlane cannot see what is stored there');
+    expect(detail?.textContent).toBe('RigPlane cannot see what is stored there.');
     expect(detail?.textContent).not.toContain('MINE');
     expect(detail?.textContent).not.toContain('14.074');
     r.dispose();
@@ -327,7 +327,7 @@ describe('store — always confirms first (MOR-6150)', () => {
     r.btn(7, 'store')!.click();
     flushSync();
     expect(r.target.querySelector('[data-testid="confirm-dialog-detail"]')?.textContent)
-      .toBe('RigPlane cannot see what is stored there');
+      .toBe('RigPlane cannot see what is stored there.');
     r.dispose();
   });
 
@@ -354,13 +354,13 @@ describe('store — always confirms first (MOR-6150)', () => {
     // says which group the store lands in.
     expect(confirmation({ groupedMemory: true })).toEqual({
       message: 'Replace channel 01?',
-      detail: 'RigPlane cannot see what is stored there',
+      detail: 'RigPlane cannot see what is stored there.',
       note: 'The channel is in the memory group selected on the radio.',
     });
     // One numbered channel list: nothing about a group.
     const flat = {
       message: 'Replace channel 01?',
-      detail: 'RigPlane cannot see what is stored there',
+      detail: 'RigPlane cannot see what is stored there.',
       note: null,
     };
     expect(confirmation({})).toEqual(flat);
