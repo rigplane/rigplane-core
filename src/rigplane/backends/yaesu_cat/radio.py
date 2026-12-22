@@ -1373,8 +1373,6 @@ class YaesuCatRadio:
     async def stop_tx(self) -> None:
         """Close the TX path (``AudioTransport.stop_tx``)."""
         await self._audio_driver.stop_tx()
-        if self._audio_session is not None:
-            self._audio_session.notify_tx_stopped()
 
     # -- AudioCapable methods (legacy shims -> neutral AudioTransport) -------
 

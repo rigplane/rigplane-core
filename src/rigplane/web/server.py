@@ -5189,7 +5189,7 @@ class WebServer:
         rx_silent = bool(getattr(session, "rx_silent", False))
         return {
             "enabled": True,
-            "state": session.state.value,
+            "state": session.reported_state.value,
             "lastEvent": (
                 None
                 if event is None
@@ -5214,16 +5214,18 @@ class WebServer:
         if event is None:
             # No edge yet — synthesize so ``rxSilent`` still reaches the client.
             event = AudioSessionEvent(
-                state=session.state,
+                state=session.reported_state,
                 reason="snapshot",
                 leg="rx",
                 timestamp=time.monotonic(),
             )
         payload = _audio_session_event_json(event, rx_silent=rx_silent)
-        # MOR-6056: the snapshot answers for NOW — the session's CURRENT
-        # state, not the state frozen inside the last edge event (a session
-        # that left RECOVERING must not replay the stale "recovering" line).
-        payload["state"] = session.state.value
+        # MOR-6056: the snapshot answers for NOW — the session's REPORTED
+        # state of this moment with the reason of the last event, never a
+        # state frozen inside an old edge (a re-arm that settled stays
+        # "recovering" until the first new frame; a session that left
+        # RECOVERING must not replay the stale line).
+        payload["state"] = session.reported_state.value
         return payload
 
     def _runtime_connection_payload(self) -> dict[str, Any]:

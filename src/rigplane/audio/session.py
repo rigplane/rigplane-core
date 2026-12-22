@@ -67,7 +67,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Literal, cast
 
-from rigplane.audio.bus import AudioBus, AudioSubscription
+from rigplane.audio.bus import AudioBus, AudioSubscription, DeadAudioCaptureClosable
 from rigplane.audio.rx_repair import RxRepairRadio, RxSilenceRepair
 from rigplane.audio.usb_driver import AudioAlreadyStartedError
 
@@ -294,12 +294,6 @@ class AudioSession:
         self._rx_silent_reported = False
         self._rx_restore_failed_at: float | None = None
         self._rx_resume_pending = False
-        # Restart overlay bookkeeping (MOR-6056): while a restart keeps the
-        # session REPORTED as RECOVERING, the watchdog re-publishes the
-        # silence once per re-arm so the repair loop funds its next round —
-        # the pre-overlay RECOVERING → RX_ONLY → RECOVERING oscillation did
-        # the same by re-entering the state.
-        self._overlay_silence_reported_at: float | None = None
         # The receive-audio silence repair loop (MOR-3401, MOR-6056): only a
         # radio implementing RxRepairRadio gets one; any other radio keeps
         # having no repair, exactly as before the loop moved here.
@@ -309,6 +303,26 @@ class AudioSession:
 
     @property
     def state(self) -> AudioSessionState:
+        return self._state
+
+    @property
+    def reported_state(self) -> AudioSessionState:
+        """The state events, snapshots and the runtime payload show (MOR-6056).
+
+        Read-only display view: the internal state machine is unchanged,
+        except that RX_ONLY / RX_TX is reported as RECOVERING while
+        ``_rx_resume_pending`` is set and the last event reported
+        RECOVERING — a re-arm settled, but no NEW frame of the new stream
+        has arrived yet, and a successful open is no proof. The first new
+        frame clears ``_rx_resume_pending`` and emits ``rx_resumed``.
+        """
+        if (
+            self._state in (AudioSessionState.RX_ONLY, AudioSessionState.RX_TX)
+            and self._rx_resume_pending
+            and self._last_event is not None
+            and self._last_event.state is AudioSessionState.RECOVERING
+        ):
+            return AudioSessionState.RECOVERING
         return self._state
 
     @property
@@ -431,7 +445,10 @@ class AudioSession:
 
     def _emit(self, reason: str, leg: str = "rx") -> None:
         event = AudioSessionEvent(
-            state=self._state, reason=reason, leg=leg, timestamp=self._monotonic()
+            state=self.reported_state,
+            reason=reason,
+            leg=leg,
+            timestamp=self._monotonic(),
         )
         self._last_event = event
         for listener in list(self._listeners):
@@ -439,21 +456,6 @@ class AudioSession:
                 listener(event)
             except Exception:
                 logger.warning("audio-session: event listener error", exc_info=True)
-
-    def notify_tx_stopped(self) -> None:
-        """The radio's TX leg went down: re-admit the silence repair.
-
-        The repair loop parks while the radio transmits; when ``stop_tx``
-        lands on a session whose RX is still dead (RECOVERING with a stale
-        heartbeat) the wait would otherwise outlive the transmission for no
-        reason. Called by the radio's own ``stop_tx`` after the leg is down.
-        """
-        repair = self._rx_repair
-        if repair is None or self._state is not AudioSessionState.RECOVERING:
-            return
-        last = self._bus.last_rx_frame_monotonic
-        if last is None or self._monotonic() - last >= self._rx_liveness_timeout:
-            repair._schedule_audio_silence_repair()
 
     # ── Demand API ───────────────────────────────────────────────────────
 
@@ -670,12 +672,6 @@ class AudioSession:
         """
         desired = self._desired(tx_active=tx_active or recover)
         order = self._setup_order()
-        # MOR-6056: a restart out of RECOVERING tells the truth. A successful
-        # open is no proof — the state events, snapshot and runtime payload
-        # show stays RECOVERING until a NEW frame of the new stream arrives
-        # (the watchdog's ``rx_resumed``). Remember the entry so the settled
-        # demand state can be overlaid below.
-        overlay_recovering = recover and self._state is AudioSessionState.RECOVERING
         # Teardown disarm hint: the TX leg is down only when OBSERVED down AND
         # the session never recorded a TX-bearing state. ``self._state`` is a
         # reliable record of what WE armed (never read for ARMING decisions —
@@ -687,17 +683,18 @@ class AudioSession:
         )
 
         if desired is AudioSessionState.IDLE:
-            was_recovering = self._state is AudioSessionState.RECOVERING
+            # MOR-6056: the last listener leaving while RECOVERING was
+            # REPORTED emits one event with state idle, so no later snapshot
+            # replays a stale "recovering" line.
+            was_reported_recovering = (
+                self.reported_state is AudioSessionState.RECOVERING
+            )
             if tx_up:
                 await self._disarm_tx()  # MOR-574: TX down BEFORE RX drops
             await self._drop_rx(closing_rx)
             self._state = AudioSessionState.IDLE
             self._rx_resume_pending = False
-            self._overlay_silence_reported_at = None
-            if was_recovering:
-                # MOR-6056: the last listener left while RECOVERING — one
-                # event with state idle, once, so no later snapshot replays
-                # a stale "recovering" line.
+            if was_reported_recovering:
                 self._emit("rx_idle")
         elif desired is AudioSessionState.TX_ONLY:
             # Full-duplex, TX demand, no RX. Shed any RX first (TX-down then
@@ -722,17 +719,6 @@ class AudioSession:
             # _enter_rx_tx owns its terminal state: it settles at RX_ONLY on a
             # deferred-arm TX failure (no demanding caller), else RX_TX.
             await self._enter_rx_tx(order, recover=recover)
-        if overlay_recovering and self._state in (
-            AudioSessionState.RX_ONLY,
-            AudioSessionState.RX_TX,
-        ):
-            # The re-arm settled, but a successful open is no proof: report
-            # RECOVERING until a NEW frame of the new stream lands (the
-            # watchdog's rx_resumed, guarded on the re-arm point). A
-            # transmit lease held through this still opened the transmit
-            # audio above, exactly as before.
-            self._recovering_from = self._state
-            self._state = AudioSessionState.RECOVERING
 
     async def _ensure_tx_live(self) -> None:
         """Idempotent ``start_tx`` against the OBSERVED transport TX leg."""
@@ -898,17 +884,7 @@ class AudioSession:
     async def _reestablish_locked(self) -> None:
         self._recovering_from = None
         self._rx_resume_pending = bool(self._rx_subs)
-        try:
-            await self._apply(recover=True)
-        except Exception:
-            # The re-arm failed. When the session already sits in RECOVERING
-            # (the silence was noticed before the reconnect), the watchdog's
-            # rx_silent edge fired back then and does not re-fire from this
-            # state — so without re-publishing the continuing silence the
-            # repair loop would never learn the link is back.
-            if self._rx_subs and self._state is AudioSessionState.RECOVERING:
-                self._emit("rx_silent")
-            raise
+        await self._apply(recover=True)
 
     # ── Health watchdog (MOR-581 — surface only, recovery is step 20) ────
 
@@ -947,17 +923,10 @@ class AudioSession:
             and now - last < self._rx_liveness_timeout
             # A heartbeat buffered before the FAILED verdict cannot clear it.
             and (failed_at is None or last > failed_at)
-            # MOR-6056: only a frame of the NEW stream resumes a session a
-            # restart left in RECOVERING — the heartbeat must be stamped no
-            # older than the re-arm point, which excludes a buffered frame
-            # of the dead stream. ``_rx_armed_at`` predates the silence in
-            # the plain watchdog path, so nothing changes there.
-            and last >= self._rx_armed_at
         ):
             self._rx_restore_failed_at = None
             self._rx_resume_pending = False
             self._recovering_from = None
-            self._overlay_silence_reported_at = None
             self._state = self._desired()
             logger.info("audio-session: RX frames resumed — %s", self._state.value)
             self._emit("rx_resumed")
@@ -979,26 +948,23 @@ class AudioSession:
             ):
                 self._rx_resume_pending = False
                 self._emit("rx_resumed")
-        elif (
+        # MOR-6056, one rule: while the session is RECOVERING the watchdog
+        # offers the silence repair on every tick. ``offer_repair`` itself
+        # refuses while a task runs, the budget is spent, the link is down
+        # or a newer connection owns the radio, so the offer is harmless
+        # and nothing can be forgotten: silence seen during a loss, a
+        # failed restart, a task of an old connection, the end of a
+        # transmission. Only the typed USB-capture surface qualifies (the
+        # same gate ``AudioBus.restart_rx`` applies to the dead-stream
+        # close); network radios keep their edge-triggered path exactly as
+        # before.
+        if (
             self._state is AudioSessionState.RECOVERING
-            and self._recovering_from is not None
-            and now - self._rx_armed_at >= self._rx_liveness_timeout
-            and (
-                self._overlay_silence_reported_at is None
-                or self._overlay_silence_reported_at < self._rx_armed_at
-            )
+            and self._rx_subs
+            and self._rx_repair is not None
+            and isinstance(self._radio, DeadAudioCaptureClosable)
         ):
-            # The restart overlay: the re-arm settled, but one liveness
-            # window later still no NEW frame arrived — the round changed
-            # nothing. Re-publish the silence once per re-arm so the repair
-            # loop funds its next round, exactly what the pre-overlay
-            # RECOVERING → RX_ONLY → RECOVERING oscillation did.
-            self._overlay_silence_reported_at = now
-            logger.warning(
-                "audio-session: RX still silent %.1fs after the re-arm — RECOVERING",
-                now - self._rx_armed_at,
-            )
-            self._emit("rx_silent")
+            self._rx_repair.offer_repair()
         # MOR-2792: surface digital-silence edges on the same loop (the USB
         # driver's frame watchdog owns detection; this only publishes edges).
         silent = self.rx_silent

@@ -120,6 +120,10 @@ class RxSilenceRepair:
         # into the bus, so only heartbeats NEWER than this prove audio
         # really flows again.
         self._audio_silence_repair_teardown_completed: float | None = None
+        # Why the last offer was refused (MOR-6056): the watchdog offers the
+        # repair on every tick while RECOVERING, so the "not started" line
+        # logs only when the reason CHANGES, never on every tick.
+        self._offer_refusal_reason: str | None = None
 
     def handle_session_event(self, reason: str) -> None:
         """React to an :class:`AudioSession` liveness event (MOR-3401).
@@ -151,10 +155,17 @@ class RxSilenceRepair:
             return
         if reason != "rx_silent":
             return
-        self._schedule_audio_silence_repair()
+        self.offer_repair()
 
-    def _schedule_audio_silence_repair(self) -> None:
-        """Admit automatic repair against the existing episode and demand."""
+    def offer_repair(self) -> None:
+        """Admit automatic repair against the existing episode and demand.
+
+        The one entry point for every automatic trigger (MOR-6056): the
+        ``rx_silent`` edge AND the session watchdog's per-tick offer while
+        RECOVERING. Every refusal lives here — a task already running, the
+        episode budget spent, the link down, a newer connection owning the
+        radio — so an offer is always safe and nothing can be forgotten.
+        """
         task = self._audio_silence_repair_task
         if task is not None and not task.done():
             return
@@ -175,18 +186,27 @@ class RxSilenceRepair:
             self._audio_silence_repair_episode_start_heartbeat = heartbeat
             self._audio_silence_repair_baseline_heartbeat = heartbeat
         if self._silence_repair_budget_spent():
-            logger.info(
-                "audio-silence repair not started: the episode's attempt "
-                "budget is spent"
-            )
+            self._log_offer_refusal("the episode's attempt budget is spent")
             return
         if not self._silence_repair_episode_current(civ_epoch, owner_stop_epoch):
-            logger.info(
-                "audio-silence repair not started: no held RX demand, the "
-                "link is down, or a newer connection owns the radio"
+            self._log_offer_refusal(
+                "no held RX demand, the link is down, or a newer connection "
+                "owns the radio"
             )
             return
+        self._offer_refusal_reason = None
         self._start_audio_silence_repair()
+
+    def _log_offer_refusal(self, reason: str) -> None:
+        """Log why an offer was refused — once per reason change (MOR-6056).
+
+        The watchdog offers on every tick while RECOVERING; a refused offer
+        must not log every tick.
+        """
+        if reason == self._offer_refusal_reason:
+            return
+        self._offer_refusal_reason = reason
+        logger.info("audio-silence repair not started: %s", reason)
 
     async def retry(self, *, wait: bool = True) -> bool:
         """Start or join the bounded repair (the ``retry_audio`` body)."""
@@ -460,26 +480,9 @@ class RxSilenceRepair:
             )
             if self._audio_silence_repair_task is asyncio.current_task():
                 self._audio_silence_repair_task = None
-                generation = self._radio.rx_repair_connection_generation()
                 if (
-                    generation == (civ_epoch, owner_stop_epoch)
+                    self._radio.rx_repair_connection_generation()
+                    == (civ_epoch, owner_stop_epoch)
                     and self._silence_repair_silence_over()
                 ):
                     self._reset_audio_silence_repair_episode()
-                elif (
-                    generation[0] != civ_epoch
-                    and self._session.rx_demand > 0
-                    and self._radio.rx_repair_link_up()
-                    and not self._silence_repair_silence_over()
-                ):
-                    # MOR-6056, the dropped trigger: this task's CONNECTION
-                    # generation moved under its wait (a reconnect or a power
-                    # cycle — the CI-V epoch names the connection), so it
-                    # ends here without repairing, and nobody would offer the
-                    # trigger again. Demand is still held and frames are
-                    # still missing, so offer it once for the CURRENT
-                    # generation. Only the CI-V epoch qualifies: an owner
-                    # ``disconnect()`` moving the owner-stop epoch alone ends
-                    # everything (and ``cancel()`` clears the task slot
-                    # before this point), so there is no endless restart.
-                    self._schedule_audio_silence_repair()

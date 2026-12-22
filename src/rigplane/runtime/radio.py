@@ -1463,7 +1463,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             return
         session = self._audio_session
         if session is not None and session._rx_repair is not None:
-            session._rx_repair._schedule_audio_silence_repair()
+            session._rx_repair.offer_repair()
 
     async def retry_audio(self, *, wait: bool = True) -> bool:
         """Start or join the bounded LAN audio repair with live RX demand.
