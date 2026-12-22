@@ -13,23 +13,23 @@ test('MOR-5917 saves the listening preference and reports Core refusal on LIVE',
       });
     });
 
-    const noise = page.getByRole('switch', { name: 'Noise reduction (RNNoise)', exact: true });
+    const noise = page.getByRole('button', { name: 'RNN', exact: true });
     await page.goto(`http://127.0.0.1:${port}/?ui=v2`, { waitUntil: 'domcontentloaded' });
-    await expect(noise).not.toBeChecked();
-    await expect(page.getByText('Start live audio to check noise reduction.')).toBeVisible();
-    await noise.check();
+    await expect(noise).toHaveAttribute('aria-pressed', 'false');
+    await expect(noise).toHaveAttribute('title', /Turn on LIVE to hear it\./);
+    await noise.click({ timeout: 10_000 });
     expect(audioRequests).toEqual([]);
 
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 10_000 });
-    await expect(noise).toBeChecked();
+    await expect(noise).toHaveAttribute('aria-pressed', 'true');
     await page.getByTestId('rx-audio-monitor-live').click({ timeout: 10_000 });
     await expect.poll(() => audioRequests).toContainEqual(expect.objectContaining({
       type: 'audio_start', direction: 'rx', rx_noise_suppression: true,
     }));
-    await expect(page.getByText('Not included in this build.')).toBeVisible();
+    await expect(noise).toHaveAttribute('title', /Not included in this build\./);
     await expect(page.getByTestId('rx-audio-monitor')).toHaveAttribute('data-monitor-mode', 'live');
 
-    await noise.uncheck();
+    await noise.click({ timeout: 10_000 });
     await expect.poll(() => audioRequests).toContainEqual({
       type: 'audio_config', rx_noise_suppression: false,
     });

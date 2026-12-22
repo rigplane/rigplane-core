@@ -16,9 +16,9 @@
   let settingsOpen = $state(false);
   let caps = $derived(runtime.caps);
   let radio = $derived(runtime.state);
-  let offered = $derived(caps?.capabilities.includes(RX_NOISE_SUPPRESSION_TAG));
-  let configurable = $derived(caps?.capabilities.includes(RX_NOISE_SUPPRESSION_SETTINGS_TAG));
-  let separated = $derived(caps?.capabilities.includes('lan_dual_rx_audio_routing')
+  let offered = $derived(caps?.capabilities?.includes(RX_NOISE_SUPPRESSION_TAG));
+  let configurable = $derived(caps?.capabilities?.includes(RX_NOISE_SUPPRESSION_SETTINGS_TAG));
+  let separated = $derived(caps?.capabilities?.includes('lan_dual_rx_audio_routing')
     && ($rxNoiseSuppression.channels ?? 2) === 2);
   let focus = $derived(runtime.audioRouting?.focus ?? 'both');
   let voice = $derived.by(() => {
