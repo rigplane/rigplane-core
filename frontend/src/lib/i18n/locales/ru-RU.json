@@ -409,6 +409,7 @@
   "core.memory.storeContentUnknown": "RigPlane не видит, что там записано",
   "core.memory.channelContentUnknown": "Неизвестно",
   "core.memory.noLocalChannels": "RigPlane пока не записал ни одного канала.",
+  "core.memory.storeInSelectedGroup": "Канал находится в группе памяти, выбранной на радио.",
   "core.mobile.nav.label": "Навигация по радио",
   "core.mobile.nav.tab.vfo": "VFO",
   "core.mobile.nav.tab.spectrum": "Спектр",

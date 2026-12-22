@@ -439,6 +439,30 @@ describe('Recall sends the frame the server recalls with (MOR-5724)', () => {
     expect(q('[role="alertdialog"]')).toBeNull();
     expect(commands()).toEqual([]);
   });
+
+  // MOR-6150: a radio whose profile names more than one memory group stores
+  // into the group selected on the radio, which the channel number alone
+  // does not name. The line comes from the capability's `[memory]` section
+  // (the state-wire goldens): no radio here lists its memories
+  // (`memory_read` is absent), so a loaded page cannot be what carries it.
+  it.each([
+    ['IC-705', 'The channel is in the memory group selected on the radio.'],
+    ['IC-9700', 'The channel is in the memory group selected on the radio.'],
+    ['IC-7610', null],
+    ['FTX-1', null],
+  ] as const)('%s: the store confirmation names the group only for a radio with memory groups', (model, note) => {
+    useState(liveState(), recallCaps(model));
+    renderHosted();
+    openMemory();
+    press(q<HTMLElement>('[data-testid="memory-store-toggle"]')!);
+    flushSync();
+    press(q<HTMLElement>('[data-testid="memory-store-confirm"]')!);
+    flushSync();
+    const dialog = q<HTMLElement>('[role="alertdialog"]')!;
+    expect(dialog.querySelector('[data-testid="confirm-dialog-message"]')?.textContent)
+      .toBe('Replace channel 01?');
+    expect(dialog.querySelector('[data-testid="confirm-dialog-note"]')?.textContent ?? null).toBe(note);
+  });
 });
 
 it('makes no memories requests in a hosted layout without a memory zone, even with memory_read', async () => {
@@ -601,7 +625,7 @@ it('acquires IC-705 radio memories only with memory_read, renders them, selects 
   // MOR-6150: the highlight waits for the server-reported outcome, not the
   // click — the command is still pending, so nothing is highlighted yet.
   expect(q('[data-testid="radio-memory-4"]')?.classList.contains('selected')).toBe(false);
-  const record = getCommandLifecycles().findLast(
+  const record = [...getCommandLifecycles()].reverse().find(
     (candidate) => candidate.name === 'set_memory_mode'
       && candidate.params.channel === 4 && candidate.params.group === 7,
   );

@@ -436,6 +436,7 @@
   "core.memory.storeContentUnknown": "そこに何が保存されているか RigPlane には見えません",
   "core.memory.channelContentUnknown": "不明",
   "core.memory.noLocalChannels": "RigPlane に記録されたチャンネルはまだありません。",
+  "core.memory.storeInSelectedGroup": "チャンネルはトランシーバーで選択されているメモリーグループにあります。",
   "core.mobile.nav.label": "トランシーバーのナビゲーション",
   "core.mobile.nav.tab.vfo": "VFO",
   "core.mobile.nav.tab.spectrum": "スペクトラム",

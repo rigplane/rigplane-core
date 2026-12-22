@@ -474,7 +474,10 @@ marker instead of empty cells):
   `Store to CH`, `Cancel`.
 - Store confirmation dialog: `core.memory.replaceChannel`
   (`Replace channel {channel}?`), `core.memory.storeContentUnknown`
-  (`RigPlane cannot see what is stored there`).
+  (`RigPlane cannot see what is stored there`). In the Memory dialog
+  (`MemorySurface.svelte`) a radio whose profile names more than one memory
+  group also shows `core.memory.storeInSelectedGroup`
+  (`The channel is in the memory group selected on the radio.`).
 - Action tooltips: `Click to edit name`, `Recall to VFO`, `Clear channel`,
   `Store VFO to this channel`.
 - Row literals: `Yes`, `No`, `CLR`, `core.memory.recall`, `core.memory.store`,

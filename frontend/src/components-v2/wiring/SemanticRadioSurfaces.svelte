@@ -750,6 +750,14 @@
   /** MOR-3627: the radio's stored channels, read-only. */
   const radioMemoryList = new MemoryListController(memoryHandlers.fetchPage);
   let memoryReadable = $derived(runtime.caps?.capabilities?.includes('memory_read') ?? false);
+  /** MOR-6150: the profile's `[memory]` section names more than one group,
+   *  so a Store lands in the group selected on the radio — the store
+   *  confirmation says so. From the capability, not the listed page: the
+   *  store needs neither `memory_read` nor a loaded list. */
+  let groupedMemory = $derived.by(() => {
+    const memory = runtime.caps?.memory;
+    return memory !== undefined && memory.lastGroup > memory.firstGroup;
+  });
   let radioMemories = $derived(memoryReadable ? {
     status: radioMemoryList.status, error: radioMemoryList.error, entries: radioMemoryList.entries,
     group: radioMemoryList.group, groups: radioMemoryList.groups, recall: radioMemoryList.recall,
@@ -2791,6 +2799,9 @@
     `deriveMemoryPanelProps()` / `getMemoryHandlers()` singleton the legacy
     panel uses (declared above); `onRename` is left unwired, same as the
     legacy panel — nothing in `panel-commands.ts` owns a rename intent.
+    `groupedMemory` (MOR-6150) is the profile's `[memory]` section read off
+    `runtime.caps` (declared above): it says a Store lands in the memory
+    group selected on the radio, which the store confirmation names.
   -->
   {#snippet memorySurface()}
     <!-- MOR-4220 (owner): the memory list is not shown inline; the Memory
@@ -2817,6 +2828,7 @@
             onStore={memoryHandlers.onStore}
             onClear={memoryHandlers.onClear}
             {radioMemories}
+            {groupedMemory}
           />
         {/snippet}
       </FrequencyEntryDialog>

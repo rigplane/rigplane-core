@@ -22,6 +22,7 @@ type SetupProps = {
   error?: string | null;
   busy?: boolean;
   detail?: string | null;
+  note?: string | null;
 };
 
 function setup(props: SetupProps = {}) {
@@ -41,6 +42,7 @@ function setup(props: SetupProps = {}) {
       error: props.error ?? null,
       busy: props.busy ?? false,
       detail: props.detail ?? null,
+      note: props.note ?? null,
     },
   });
   flushSync();
@@ -90,6 +92,27 @@ describe('ConfirmDialog', () => {
     );
     const without = setup({ message: 'Replace channel 02?' });
     expect(q(without.target, '[data-testid="confirm-dialog-detail"]')).toBeNull();
+  });
+
+  it('renders the optional note line under the detail, and nothing without it (MOR-6150)', () => {
+    const withNote = setup({
+      message: 'Replace channel 01?',
+      detail: 'RigPlane cannot see what is stored there',
+      note: 'The channel is in the memory group selected on the radio.',
+    });
+    const lines = [...withNote.target.querySelectorAll('.modal-body .message')].map((node) => node.textContent);
+    expect(lines).toEqual([
+      'Replace channel 01?',
+      'RigPlane cannot see what is stored there',
+      'The channel is in the memory group selected on the radio.',
+    ]);
+    expect(q(withNote.target, '[data-testid="confirm-dialog-note"]')?.textContent)
+      .toBe('The channel is in the memory group selected on the radio.');
+    // The note alone, the detail alone, and neither: each renders only what it was given.
+    expect(q(setup({ note: 'Only the note' }).target, '[data-testid="confirm-dialog-detail"]')).toBeNull();
+    const detailOnly = setup({ detail: 'Only the detail' });
+    expect(q(detailOnly.target, '[data-testid="confirm-dialog-note"]')).toBeNull();
+    expect(q(setup().target, '[data-testid="confirm-dialog-note"]')).toBeNull();
   });
 
   it('cancel button calls onCancel once, never onConfirm', () => {

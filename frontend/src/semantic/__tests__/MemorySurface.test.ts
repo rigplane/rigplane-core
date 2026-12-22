@@ -173,6 +173,63 @@ describe('recall highlight follows the server\'s answer (MOR-6150)', () => {
     expect(r.row(5)?.classList.contains('selected')).toBe(false);
     r.dispose();
   });
+
+  describe('an accepted recall moves the highlight unless a later one was already accepted (MOR-6150)', () => {
+    /** Channel 02 then 05 recalled at once, both still undecided. */
+    function pendingRecalls() {
+      seed({ 2: { freq: 1, mode: 'USB', name: '' }, 5: { freq: 2, mode: 'USB', name: '' } });
+      const answers: Array<(accepted: boolean) => void> = [];
+      const onRecall = vi.fn(() => new Promise<boolean>((resolve) => { answers.push(resolve); }));
+      const r = render(KNOWN, { onRecall });
+      const selected = (ch: number) => r.row(ch)?.classList.contains('selected');
+      const answer = async (index: number, accepted: boolean) => {
+        answers[index]!(accepted);
+        await Promise.resolve();
+        flushSync();
+      };
+      r.btn(2, 'recall')!.click();
+      flushSync();
+      r.btn(5, 'recall')!.click();
+      flushSync();
+      return { r, selected, answer };
+    }
+
+    it('moves it when the radio accepts the first and refuses the second', async () => {
+      const { r, selected, answer } = pendingRecalls();
+      await answer(0, true);
+      expect(selected(2)).toBe(true);
+      await answer(1, false);
+      // The refusal moves nothing: the highlight stays on the channel the radio took.
+      expect(selected(2)).toBe(true);
+      expect(selected(5)).toBe(false);
+      r.dispose();
+    });
+
+    it('does not move it back when the later recall was accepted first', async () => {
+      const { r, selected, answer } = pendingRecalls();
+      await answer(1, true);
+      expect(selected(5)).toBe(true);
+      // 02's answer arrives late; the radio is on 05 now.
+      await answer(0, true);
+      expect(selected(5)).toBe(true);
+      expect(selected(2)).toBe(false);
+      r.dispose();
+    });
+  });
+
+  it('gives the recalled row the selected look of the other memory list, in that list\'s own colours (MOR-6150)', () => {
+    // The `selected` class alone paints nothing: the rule must exist, and
+    // each of its colours must be the one `MemoryPanel.svelte` already uses.
+    const rule = /\.channel-row\.selected\s*\{([^}]*)\}/.exec(SOURCE)?.[1] ?? '';
+    const legacy = /\.channel-row\.selected\s*\{([^}]*)\}/.exec(
+      readFileSync('src/components-v2/panels/MemoryPanel.svelte', 'utf8'),
+    )?.[1] ?? '';
+    expect(rule).not.toBe('');
+    for (const colour of ['background: rgba(0, 212, 255, 0.08)', 'var(--v2-accent-cyan, #00d4ff)']) {
+      expect(rule).toContain(colour);
+      expect(legacy).toContain(colour);
+    }
+  });
 });
 
 describe('store — always confirms first (MOR-6150)', () => {
@@ -266,6 +323,42 @@ describe('store — always confirms first (MOR-6150)', () => {
     expect(r.target.querySelector('[data-testid="confirm-dialog-detail"]')?.textContent)
       .toBe('RigPlane cannot see what is stored there');
     r.dispose();
+  });
+
+  it('says the channel is in the memory group selected on the radio — only for a radio with memory groups (MOR-6150)', () => {
+    /** The store confirmation the toolbar flow opens, as its three lines. */
+    const confirmation = (props: Record<string, unknown>) => {
+      const r = render(KNOWN, { onStore: vi.fn(() => true), ...props });
+      (r.target.querySelector('[data-testid="memory-store-toggle"]') as HTMLButtonElement).click();
+      flushSync();
+      (r.target.querySelector('[data-testid="memory-store-confirm"]') as HTMLButtonElement).click();
+      flushSync();
+      const line = (testid: string) =>
+        r.target.querySelector(`[data-testid="${testid}"]`)?.textContent ?? null;
+      const text = {
+        message: line('confirm-dialog-message'),
+        detail: line('confirm-dialog-detail'),
+        note: line('confirm-dialog-note'),
+      };
+      r.dispose();
+      return text;
+    };
+    // A radio with memory groups: the question still names the channel, the
+    // detail still says RigPlane cannot see its content, and one more line
+    // says which group the store lands in.
+    expect(confirmation({ groupedMemory: true })).toEqual({
+      message: 'Replace channel 01?',
+      detail: 'RigPlane cannot see what is stored there',
+      note: 'The channel is in the memory group selected on the radio.',
+    });
+    // One numbered channel list: nothing about a group.
+    const flat = {
+      message: 'Replace channel 01?',
+      detail: 'RigPlane cannot see what is stored there',
+      note: null,
+    };
+    expect(confirmation({})).toEqual(flat);
+    expect(confirmation({ groupedMemory: false })).toEqual(flat);
   });
 
   // MUTATION: removing the `!facts.vfoIdentityKnown` guard inside

@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, tick, unmount } from 'svelte';
 import { readFileSync } from 'node:fs';
 
-const handlers = vi.hoisted(() => ({ onRecall: vi.fn(() => false), onStore: vi.fn(() => false), onClear: vi.fn(() => false) }));
+const handlers = vi.hoisted(() => ({
+  // `onRecall` answers the way the real handler does: `false`, or a promise.
+  onRecall: vi.fn<() => false | Promise<boolean>>(() => false), onStore: vi.fn(() => false), onClear: vi.fn(() => false),
+}));
 const props = vi.hoisted(() => ({ activeFreqHz: 14_074_000, activeMode: 'USB', vfoIdentityKnown: true }));
 vi.mock('$lib/runtime/adapters/panel-adapters', () => ({
   deriveMemoryPanelProps: () => props,
@@ -21,12 +24,56 @@ describe('MOR-1409 A05a MemoryPanel authority boundary', () => {
     expect(source).not.toContain("from '$lib/runtime'");
     expect(source).not.toMatch(/\bruntime\.send\b/);
     // MOR-6150: the recall highlight waits for the server-reported outcome
-    // the handler returns; nothing highlights on the click itself.
+    // the handler returns; nothing highlights on the click itself, and an
+    // acceptance lands unless a later click was already accepted.
     expect(source).toMatch(/const outcome = memory\.onRecall\(ch\);\s+\/\/ `false`: nothing was sent — the highlight must not move\.\s+if \(!outcome\) return;/);
-    expect(source).toMatch(/void outcome\.then\(\(accepted\) => \{\s+if \(accepted && token === recallToken\) selectedChannel = ch;\s+\}\);/);
+    expect(source).toMatch(/void outcome\.then\(\(accepted\) => \{\s+if \(!accepted \|\| token <= acceptedToken\) return;\s+acceptedToken = token;\s+selectedChannel = ch;\s+\}\);/);
     expect(source).toMatch(/if \(!memory\.onStore\(ch, freq, mode\)\) return;/);
     expect(source).toMatch(/if \(!memory\.onClear\(ch\)\) return;/);
     expect(source).not.toMatch(/(?:getCommandLifecycles|onCommandDelivery|onControlSessionTransition)/);
+  });
+
+  it('moves the highlight to an accepted recall unless a later one was already accepted (MOR-6150)', async () => {
+    localStorage.setItem('rigplane:memory-channels', JSON.stringify({
+      2: { freq: 7_100_000, mode: 'LSB', name: 'saved' },
+      5: { freq: 14_074_000, mode: 'USB', name: 'net' },
+    }));
+    const answers: Array<(accepted: boolean) => void> = [];
+    handlers.onRecall.mockImplementation(() => new Promise<boolean>((resolve) => { answers.push(resolve); }));
+    const row = (ch: number) => document.querySelector(`[data-channel="${ch}"]`);
+    const selected = (ch: number) => row(ch)?.classList.contains('selected');
+    const recall = async (ch: number) => {
+      (row(ch)!.querySelector('.recall-btn') as HTMLButtonElement).click();
+      await tick();
+    };
+    const answer = async (index: number, accepted: boolean) => {
+      answers[index]!(accepted);
+      await Promise.resolve();
+      await tick();
+    };
+    try {
+      component = mount(MemoryPanel, { target: document.body });
+      await tick();
+      // 02 then 05 at once; the radio accepts 02 and refuses 05.
+      await recall(2);
+      await recall(5);
+      await answer(0, true);
+      expect(selected(2)).toBe(true);
+      await answer(1, false);
+      expect(selected(2)).toBe(true);
+      expect(selected(5)).toBe(false);
+      // The other order: 05 is accepted first, so 02's late acceptance
+      // must not pull the highlight back — the radio is on 05.
+      answers.length = 0;
+      await recall(2);
+      await recall(5);
+      await answer(1, true);
+      await answer(0, true);
+      expect(selected(5)).toBe(true);
+      expect(selected(2)).toBe(false);
+    } finally {
+      handlers.onRecall.mockImplementation(() => false);
+    }
   });
 
   it('does not mutate action-local state or persistence after a rejected clear', async () => {

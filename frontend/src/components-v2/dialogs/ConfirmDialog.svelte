@@ -37,9 +37,14 @@
      *  radio is known to hold on the channel, or that RigPlane cannot
      *  see it). Presentational only; the outcome contract is unchanged. */
     detail?: string | null;
+    /** MOR-6150: an optional line under `detail` — a second fact the
+     *  decision needs that is neither the question nor the detail (for a
+     *  grouped radio's memory store, that the channel lies in the memory
+     *  group selected on the radio). Presentational only. */
+    note?: string | null;
   };
 
-  let { open, message, confirmLabel, cancelLabel, onConfirm, onCancel, error = null, busy = false, capability, detail = null }: Props =
+  let { open, message, confirmLabel, cancelLabel, onConfirm, onCancel, error = null, busy = false, capability, detail = null, note = null }: Props =
     $props();
 
   let modalRoot = $state<HTMLDivElement | null>(null);
@@ -117,6 +122,9 @@
         <p class="message" id="confirm-dialog-message" data-testid="confirm-dialog-message">{message}</p>
         {#if detail}
           <p class="message detail" data-testid="confirm-dialog-detail">{detail}</p>
+        {/if}
+        {#if note}
+          <p class="message detail" data-testid="confirm-dialog-note">{note}</p>
         {/if}
         {#if error}
           <p class="error-detail" role="alert" data-testid="confirm-dialog-error">{error}</p>

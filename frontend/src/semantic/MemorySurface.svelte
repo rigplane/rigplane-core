@@ -17,8 +17,11 @@
   (`panel-commands.ts`) — a caller does the same wiring for this surface.
   MOR-6150: `onRecall` refuses synchronously with `false` (nothing was
   sent) or returns the server-reported outcome as a promise; the row
-  highlight moves only after that promise resolves accepted, and a refusal
-  leaves the previous highlight untouched.
+  highlight moves only after that promise resolves accepted — unless a
+  later recall was already accepted — and a refusal leaves the previous
+  highlight untouched. `groupedMemory` says the radio's memory has more
+  than one group, so a Store lands in the group selected on the radio and
+  the store confirmation says so.
   `onRename` has no radio-side counterpart: nothing in `panel-commands.ts`
   owns a rename intent, because a channel name is local-only bookkeeping
   the radio never sees. It is an optional notification hook a caller may
@@ -57,8 +60,12 @@
     onRename?: (channel: number, name: string) => void;
     /** The radio's own stored channels (MOR-3627); absent on radios that cannot list them. */
     radioMemories?: RadioMemoryListProps;
+    /** MOR-6150: the radio's memory has more than one group (the profile's
+     *  `[memory]` section), so a Store lands in the group selected on the
+     *  radio — the confirmation then says so. */
+    groupedMemory?: boolean;
   }
-  let { facts, onRecall, onStore, onClear, onRename, radioMemories }: Props = $props();
+  let { facts, onRecall, onStore, onClear, onRename, radioMemories, groupedMemory = false }: Props = $props();
 
   let channels = $state(loadMemoryChannels());
   let selectedChannel = $state(1);
@@ -69,8 +76,10 @@
   let storeTarget = $state<number | null>(null);
   /** MOR-6150: the channel the store confirmation dialog asks about. */
   let confirmStore = $state<number | null>(null);
-  /** MOR-6150: invalidates a late recall outcome once a newer click landed. */
+  /** MOR-6150: every recall click takes the next number; a late outcome
+   *  lands only while no later click was already accepted. */
   let recallToken = 0;
+  let acceptedToken = 0;
 
   function findNextEmpty(): number {
     for (let i = 1; i <= MAX_MEMORY_CHANNELS; i++) {
@@ -84,10 +93,14 @@
     // `false`/absent: nothing was sent — the highlight must not move.
     if (!outcome) return;
     // MOR-6150: the highlight follows the server's answer, not the click.
-    // A refusal leaves the previous selection untouched.
+    // A refusal leaves the previous selection untouched; an acceptance moves
+    // it unless a later recall was already accepted (the radio is on that
+    // one now).
     const token = ++recallToken;
     void outcome.then((accepted) => {
-      if (accepted && token === recallToken) selectedChannel = ch;
+      if (!accepted || token <= acceptedToken) return;
+      acceptedToken = token;
+      selectedChannel = ch;
     });
   }
 
@@ -114,6 +127,12 @@
     confirmStore === null
       ? null
       : radioReadContent(confirmStore) ?? t('core.memory.storeContentUnknown'),
+  );
+
+  /** MOR-6150: a grouped radio stores into the group selected on the radio,
+   *  which the channel number alone does not name. */
+  let confirmStoreNote = $derived(
+    groupedMemory ? t('core.memory.storeInSelectedGroup') : null,
   );
 
   function openStoreConfirm(ch: number): void {
@@ -235,11 +254,13 @@
     </div>
   {/if}
 
-  <!-- MOR-6150: every store confirms first — Cancel sends nothing. -->
+  <!-- MOR-6150: every store confirms first — Cancel sends nothing; on a
+       radio with memory groups it also says which group the store lands in. -->
   <ConfirmDialog
     open={confirmStore !== null}
     message={t('core.memory.replaceChannel', { channel: String(confirmStore ?? 0).padStart(2, '0') })}
     detail={confirmStoreDetail}
+    note={confirmStoreNote}
     confirmLabel={t('core.memory.store')}
     cancelLabel={t('common.action.cancel')}
     onConfirm={confirmStoreDialog}
@@ -324,7 +345,9 @@
 </section>
 
 <style>
-  /* Structure only — a design language owns colour (MOR-977, forced-colors). */
+  /* Structure only — a design language owns colour (MOR-977, forced-colors).
+     The one painted state is the recalled row's selected look (below), the
+     other memory list's own. */
   .memory-surface { display: flex; flex-direction: column; gap: 0.25rem; }
   .memory-toolbar { display: flex; align-items: center; gap: 0.5rem; }
   .active-vfo {
@@ -334,7 +357,12 @@
   }
   .channel-count { margin-left: auto; }
   .channel-list { display: flex; flex-direction: column; }
-  .channel-row { display: flex; align-items: center; gap: 0.375rem; }
+  /* MOR-6150: every row keeps 4px of left room, so the selected bar replaces
+     part of it without moving the row's content. */
+  .channel-row { display: flex; align-items: center; gap: 0.375rem; padding-left: 4px; }
+  /* MOR-6150: the recalled row takes the selected look of the other memory
+     list (`MemoryPanel.svelte`) — its own declarations, no new colour. */
+  .channel-row.selected { background: rgba(0, 212, 255, 0.08); border-left: 2px solid var(--v2-accent-cyan, #00d4ff); padding-left: 2px; }
   .ch-actions { display: flex; gap: 0.1875rem; margin-left: auto; }
   /* MOR-6150: the unknown marker takes the value cells' shared flex slot,
      so an unknown row keeps the populated row's geometry. */

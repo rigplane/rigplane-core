@@ -32,19 +32,31 @@
 
   let stored = $derived(entries.filter((entry) => !entry.empty));
   let hasGroups = $derived(groups !== null && groups.last > groups.first);
-  let recalled = $state<number | null>(null);
-  /** MOR-6150: invalidates a late recall outcome once a newer click landed. */
+  /** MOR-6150: the last recall the server accepted, by group AND channel —
+   *  group 07 channel 04 and group 02 channel 04 are different memories. */
+  let recalled = $state<{ group: number; channel: number } | null>(null);
+  /** MOR-6150: every click takes the next number; a late outcome lands only
+   *  while no later click was already accepted. */
   let recallToken = 0;
+  let acceptedToken = 0;
+
+  function isRecalled(entry: MemoryEntryDto): boolean {
+    return recalled !== null && recalled.group === entry.group && recalled.channel === entry.channel;
+  }
 
   function recallEntry(entry: MemoryEntryDto): void {
     const outcome = onRecall?.(entry.group, entry.channel);
     // `false`/absent: nothing was sent — the highlight must not move.
     if (!outcome) return;
     // MOR-6150: the highlight follows the server's answer, not the click.
-    // A refusal leaves the previous selection untouched.
+    // A refusal leaves the previous selection untouched; an acceptance moves
+    // it unless a later recall was already accepted (the radio is on that
+    // one now).
     const token = ++recallToken;
     void outcome.then((accepted) => {
-      if (accepted && token === recallToken) recalled = entry.channel;
+      if (!accepted || token <= acceptedToken) return;
+      acceptedToken = token;
+      recalled = { group: entry.group, channel: entry.channel };
     });
   }
 </script>
@@ -77,7 +89,7 @@
   <div class="radio-memories-list" role="list">
     {#each stored as entry (`${entry.group}/${entry.channel}`)}
       <div
-        class="radio-memory-row" class:selected={entry.channel === recalled} role="listitem"
+        class="radio-memory-row" class:selected={isRecalled(entry)} role="listitem"
         data-testid={`radio-memory-${entry.channel}`}
       >
         <span class="rm-channel">{String(entry.channel).padStart(2, '0')}</span>
@@ -106,7 +118,12 @@
   .radio-memories { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
   .radio-memories-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.5rem; }
   .radio-memories-list { display: flex; flex-direction: column; max-height: 24rem; overflow-y: auto; }
-  .radio-memory-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.125rem 0.375rem; font-variant-numeric: tabular-nums; }
+  /* MOR-6150: every row keeps 4px of left room, so the selected bar replaces
+     part of it without moving the row's content. */
+  .radio-memory-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.125rem 0.375rem; font-variant-numeric: tabular-nums; padding-left: 4px; }
+  /* MOR-6150: the recalled row takes the selected look of the other memory
+     list (`MemoryPanel.svelte`) — its own declarations, no new colour. */
+  .radio-memory-row.selected { background: rgba(0, 212, 255, 0.08); border-left: 2px solid var(--v2-accent-cyan, #00d4ff); padding-left: 2px; }
   .rm-name { min-width: 8ch; overflow-wrap: anywhere; }
   .rm-recall { margin-left: auto; }
   button:disabled { cursor: not-allowed; }

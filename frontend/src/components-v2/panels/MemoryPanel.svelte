@@ -9,7 +9,8 @@
    * MOR-6150: Store always confirms first (this legacy panel holds no
    * radio-read channel list, so the dialog says RigPlane cannot see what
    * is stored there); the Recall highlight follows the server-reported
-   * outcome `makeMemoryHandlers().onRecall` returns, never the click.
+   * outcome `makeMemoryHandlers().onRecall` returns, never the click —
+   * an acceptance moves it unless a later recall was already accepted.
    */
   import { deriveMemoryPanelProps, getMemoryHandlers } from '$lib/runtime/adapters/panel-adapters';
   import { formatFrequencyString } from '../display/frequency-format';
@@ -34,8 +35,10 @@
   let storeTarget = $state<number | null>(null);
   /** MOR-6150: the channel the store confirmation dialog asks about. */
   let confirmStore = $state<number | null>(null);
-  /** MOR-6150: invalidates a late recall outcome once a newer click landed. */
+  /** MOR-6150: every recall click takes the next number; a late outcome
+   *  lands only while no later click was already accepted. */
   let recallToken = 0;
+  let acceptedToken = 0;
 
   function persist() {
     persistMemoryChannels(channels);
@@ -46,10 +49,14 @@
     // `false`: nothing was sent — the highlight must not move.
     if (!outcome) return;
     // MOR-6150: the highlight follows the server's answer, not the click.
-    // A refusal leaves the previous selection untouched.
+    // A refusal leaves the previous selection untouched; an acceptance moves
+    // it unless a later recall was already accepted (the radio is on that
+    // one now).
     const token = ++recallToken;
     void outcome.then((accepted) => {
-      if (accepted && token === recallToken) selectedChannel = ch;
+      if (!accepted || token <= acceptedToken) return;
+      acceptedToken = token;
+      selectedChannel = ch;
     });
   }
 

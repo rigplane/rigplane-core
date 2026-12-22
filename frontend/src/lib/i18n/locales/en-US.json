@@ -409,6 +409,7 @@
   "core.memory.storeContentUnknown": "RigPlane cannot see what is stored there",
   "core.memory.channelContentUnknown": "Unknown",
   "core.memory.noLocalChannels": "RigPlane has not recorded any channels.",
+  "core.memory.storeInSelectedGroup": "The channel is in the memory group selected on the radio.",
   "core.mobile.nav.label": "Radio navigation",
   "core.mobile.nav.tab.vfo": "VFO",
   "core.mobile.nav.tab.spectrum": "Spectrum",
