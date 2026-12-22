@@ -1652,6 +1652,21 @@ async function dragLandscapeDividerToMinimum(page: Page): Promise<void> {
     .toBeLessThanOrEqual(66.5);
 }
 
+/** Drags the landscape panorama's split separator fully down: the spectrum part at its ceiling (MAX_SPLIT_RATIO's 0.8 of the pane), well above its default share. */
+async function dragLandscapeDividerToMaximum(page: Page): Promise<void> {
+  const separator = page.locator('.m-ls-spectrum .spectrum-split-separator');
+  const box = (await separator.boundingBox())!;
+  const panelBox = (await page.locator('.m-ls-spectrum .spectrum-panel').boundingBox())!;
+  const x = box.x + box.width / 2;
+  await page.mouse.move(x, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x, panelBox.y + panelBox.height - 4, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(async () => (await page.locator('.m-ls-spectrum .spectrum-with-scales').boundingBox())!.height,
+    { message: 'landscape: the divider did not reach the spectrum part\'s ceiling' })
+    .toBeGreaterThan(panelBox.height * 0.6);
+}
+
 /** The hit at an element's centre: what it is, relative to the element. */
 async function hitAtCentre(locator: Locator) {
   return locator.evaluate((el) => {
