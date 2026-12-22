@@ -189,6 +189,25 @@ async function prepare(page: Page, options: { locale?: string; holdRetry?: boole
   await page.addInitScript((value) => {
     localStorage.setItem('rigplane:workspace', JSON.stringify(value.workspace));
     localStorage.setItem('rigplane.i18n.locale', value.locale);
+    // MOR-6056 web part: the trusted pointer events that reached the page,
+    // by target — the proof that a press landed on the key it aimed at.
+    const browser = window as Window & {
+      __trustedPointerTargets?: Array<{ event: string; trusted: boolean; target: string }>;
+    };
+    browser.__trustedPointerTargets = [];
+    for (const eventName of ['pointerdown', 'pointerup', 'click']) {
+      document.addEventListener(eventName, (event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        browser.__trustedPointerTargets?.push({
+          event: event.type,
+          trusted: event.isTrusted,
+          target: target?.closest('button')?.getAttribute('data-testid')
+            ?? target?.closest('[data-testid]')?.getAttribute('data-testid')
+            ?? target?.tagName
+            ?? 'unknown',
+        });
+      }, true);
+    }
   }, { workspace, locale: options.locale ?? 'en-US' });
 
   await page.route('**/api/**', async (route) => {
@@ -453,7 +472,9 @@ interface ScopeMessageProbe {
  * pointer-inert text.
  */
 async function probeScopeMessage(page: Page, lineTestId: string): Promise<ScopeMessageProbe> {
-  const overlay = page.locator('.spectrum-area .scope-disconnected-overlay').first();
+  // In the phone's landscape mount the messages come from the layer over
+  // the spectrum row (`.scope-message-layer`), elsewhere from the area.
+  const overlay = page.locator('.spectrum-area .scope-disconnected-overlay, .scope-message-layer .scope-disconnected-overlay').first();
   await expect(overlay, `scope message missing while ${lineTestId} stands`).toBeVisible();
   return overlay.evaluate((el, lineSel): ScopeMessageProbe => {
     const range = document.createRange();
@@ -1037,7 +1058,7 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
       await page.goto('/');
       await settled(page);
       if (divider !== 'default') await dragDividerTo(page, divider);
-      await expect(page.locator('.spectrum-area .scope-disconnected-overlay').first(),
+      await expect(page.locator('.spectrum-area .scope-disconnected-overlay, .scope-message-layer .scope-disconnected-overlay').first(),
         `${at}: the no-button panorama message is missing`).toBeVisible();
       prepared.sendControl(RECOVERING_EVENT);
       const restoring = page.getByTestId('rx-audio-restoring');
@@ -1467,3 +1488,253 @@ test('landscape: Retry stands right of the text in the message and the refusal s
   expect(retryBox.x, 'landscape: Retry is not right of the refusal text')
     .toBeGreaterThanOrEqual(refusalBox.x + refusalBox.width - 0.5);
 });
+
+/* ── MOR-6056 web part: the transmit warning above the pinned line ────
+   In portrait the TX-fault warning (`instruments.txFaultRecovery()`, the
+   shared wiring's one line) stands in the page flow right after the
+   panorama and appears by itself. With the page scrolled, the pinned
+   failure line (`.m-line-overlay`, z-index 20) could cover it. The
+   warning is now painted above the line whenever the two meet — same
+   box, same size, same taps. The fault arrives the way the server brings
+   it: the `managed_transmit_changed` event makes the app re-read the
+   managed-transmit document, which then reports the failed release — no
+   reload, so the scroll stays where the test put it. The reference
+   heights cannot scroll the panorama away, so the window is lowered to
+   500 px (the scrolled case above) and the page is scrolled exactly far
+   enough to put the warning's place under the pinned line. */
+
+// A release still owed after a failed release: `projectManagedTx` reads
+// `lastError` (no notice code) as a fault, the phase is 'failed'.
+const managedFault = {
+  ...managedRx,
+  managedTransmit: { ...managedRx.managedTransmit, releaseRequired: true, lastError: 'release_failed' },
+};
+
+for (const viewport of PORTRAIT_VIEWPORTS) {
+  test(`portrait ${viewport.width}x${viewport.height}: the transmit warning is painted above the pinned failure line`, async ({ page }) => {
+    const prepared = await prepare(page);
+    await page.setViewportSize({ width: viewport.width, height: 500 });
+    prepared.setState(failureState);
+    await page.goto('/');
+    await settled(page);
+    const failure = page.getByTestId('rx-audio-restore-failed');
+    await expect(failure).toBeVisible();
+    await expect(page.getByTestId('tx-fault-recovery')).toHaveCount(0);
+
+    // The page scrolls so that the warning's place — the panorama's lower
+    // edge, where the flow continues — sits 30 px below the top of the
+    // scroll area, inside the failure line that pins there (the line pins
+    // once the panorama has scrolled up by its own height).
+    const content = page.locator('.m-content');
+    const WARNING_PLACE_UNDER_TOP = 30;
+    await content.evaluate((el, top) => { el.scrollTop = 260 - top; }, WARNING_PLACE_UNDER_TOP);
+    const scrolled = await content.evaluate((el) => el.scrollTop);
+    expect(scrolled, 'portrait: the page did not scroll far enough to pin the line')
+      .toBeGreaterThanOrEqual(260 - WARNING_PLACE_UNDER_TOP - 1);
+    const contentBox = (await content.boundingBox())!;
+    await expect.poll(async () => (await failure.boundingBox())!.y,
+      { message: 'portrait: the failure line did not pin at the top edge of the scroll area', timeout: 2_000 })
+      .toBeCloseTo(contentBox.y, 0);
+
+    // The fault arrives with the page left scrolled.
+    prepared.setManaged(managedFault);
+    prepared.sendControl({ type: 'event', name: 'managed_transmit_changed' });
+    const warning = page.getByTestId('tx-fault-recovery');
+    await expect(warning).toBeVisible();
+    const note = page.getByTestId('tx-fault-reset-blocked');
+    await expect(note).toHaveText(enUS['core.rxTx.fault.recoveryPending']);
+
+    // In the flow, right after the panorama: the warning did not move (the
+    // panorama is measured again — the browser keeps the scrolled view
+    // anchored when the content grows above it).
+    const spectrumNow = (await page.locator('.m-spectrum').boundingBox())!;
+    const warningBox = (await warning.boundingBox())!;
+    expect(Math.abs(warningBox.y - (spectrumNow.y + spectrumNow.height)),
+      'portrait: the transmit warning left its place after the panorama').toBeLessThanOrEqual(0.5);
+
+    // The centre of its text lies inside the line's box, and the hit
+    // there gives the warning, not the line.
+    const probe = await note.evaluate((el, lineSel) => {
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      const line = document.querySelector(lineSel);
+      const lineRect = line ? line.getBoundingClientRect() : null;
+      return {
+        centreY: r.y + r.height / 2,
+        underLine: lineRect !== null && r.y + r.height / 2 >= lineRect.y && r.y + r.height / 2 <= lineRect.y + lineRect.height,
+        hitIsLine: hit !== null && hit.closest(lineSel) !== null,
+        hitIsWarning: hit !== null && (hit === el || el.contains(hit)),
+      };
+    }, '[data-testid="rx-audio-restore-failed"]');
+    expect(probe.underLine, 'portrait: the warning\'s text centre is not under the line — the case proves nothing').toBe(true);
+    expect(probe.hitIsWarning,
+      'portrait: the pinned status line covers the transmit warning (hit test at the centre of its text)')
+      .toBe(true);
+    expect(probe.hitIsLine, 'portrait: the hit at the warning\'s text centre landed on the status line').toBe(false);
+  });
+}
+
+/* ── MOR-6056 web part: Resume under a line with the panorama at its minimum ──
+   In landscape the scope's own message sits at the bottom of the spectrum
+   part. With the divider dragged fully down that part is 64 px, and the
+   overlay column (bar plus a status line) reaches past it: the message
+   with its Resume did not fit between the line and the divider, and a
+   tap on Resume hit the line's Retry instead. One rule for every scope
+   message: its top edge is at least 6 px below the lower edge of the
+   column, at the column's live height; when the bottom of the spectrum
+   part is already lower, the message keeps that place to the pixel (the
+   DEFAULT divider boxes are pinned against 3f1fcc29e8 below). Where the
+   rule pushes it, the message reaches over the divider — and Resume,
+   above the divider's touch target, still takes the tap.
+   Both phone landscape sizes × the divider at minimum and at default ×
+   no line, the failure line and the restoring line: Resume is hit at
+   its centre and the press reaches it; with the failure line Retry is
+   hit at its centre and works. */
+
+const LANDSCAPE_VIEWPORTS = [
+  { width: 844, height: 390 },
+  { width: 667, height: 375 },
+] as const;
+
+// The message's content box (text + Resume) at the DEFAULT divider, as
+// 3f1fcc29e8 draws it in landscape — the present place, identical with
+// and without a line. Measured with this suite's stub.
+const DEFAULT_DIVIDER_MESSAGE_BOX: Record<string, Box> = {
+  '844x390': { x: 313, y: 101, width: 262, height: 24 },
+  '667x375': { x: 224.5, y: 96.5, width: 262, height: 24 },
+};
+
+/** The content box of the panorama's hidden message: a Range over the overlay's children (the text and its button). */
+async function scopeMessageBox(page: Page): Promise<Box> {
+  const overlay = page.getByTestId('scope-hidden-overlay');
+  await expect(overlay).toBeVisible();
+  return overlay.evaluate((el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const r = range.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  });
+}
+
+/** Drags the landscape panorama's split separator fully up: the spectrum part at its floor (64 px, 66 px where the 0.2 ratio floor is the higher one). */
+async function dragLandscapeDividerToMinimum(page: Page): Promise<void> {
+  const separator = page.locator('.m-ls-spectrum .spectrum-split-separator');
+  const box = (await separator.boundingBox())!;
+  const panelBox = (await page.locator('.m-ls-spectrum .spectrum-panel').boundingBox())!;
+  const x = box.x + box.width / 2;
+  await page.mouse.move(x, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x, panelBox.y + 4, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(async () => (await page.locator('.m-ls-spectrum .spectrum-with-scales').boundingBox())!.height,
+    { message: 'landscape: the divider did not reach the spectrum part\'s floor' })
+    .toBeLessThanOrEqual(66.5);
+}
+
+/** The hit at an element's centre: what it is, relative to the element. */
+async function hitAtCentre(locator: Locator) {
+  return locator.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    return { hitIsElement: hit !== null && (hit === el || el.contains(hit)) };
+  });
+}
+
+async function trustedPressesOn(page: Page, testId: string): Promise<number> {
+  return page.evaluate((id) => {
+    const targets = (window as Window & { __trustedPointerTargets?: Array<{ event: string; trusted: boolean; target: string }> })
+      .__trustedPointerTargets ?? [];
+    return targets.filter(({ event, trusted, target }) => event === 'pointerdown' && trusted && target === id).length;
+  }, testId);
+}
+
+for (const viewport of LANDSCAPE_VIEWPORTS) {
+  for (const divider of ['minimum', 'default'] as const) {
+    test(`landscape ${viewport.width}x${viewport.height}, divider at ${divider}: Resume stays reachable under every line`, async ({ page }) => {
+      const prepared = await prepare(page);
+      const size = `${viewport.width}x${viewport.height}`;
+      await page.setViewportSize(viewport);
+      await page.goto('/');
+      await settled(page);
+      await expect(page.locator('.m-landscape')).toBeVisible();
+      if (divider === 'minimum') await dragLandscapeDividerToMinimum(page);
+      const column = page.locator('.m-ls-overlay');
+      const resume = page.getByTestId('scope-turn-on');
+      const restoring = page.getByTestId('rx-audio-restoring');
+      const expectedBox = DEFAULT_DIVIDER_MESSAGE_BOX[size];
+
+      const states = [
+        { name: 'no-line', lineTestId: null as string | null,
+          load: async () => { prepared.setState(hiddenScopeState); await page.goto('/'); } },
+        { name: 'failure', lineTestId: 'rx-audio-restore-failed',
+          load: async () => { prepared.setState(hiddenScopeWithFailureState); await page.goto('/'); } },
+        { name: 'restoring', lineTestId: 'rx-audio-restoring',
+          load: async () => {
+            prepared.setState(hiddenScopeState);
+            await page.goto('/');
+            await settled(page);
+            prepared.sendControl(RECOVERING_EVENT);
+            await expect(restoring).toBeVisible({ timeout: 5_000 });
+          } },
+      ];
+
+      for (const state of states) {
+        const label = `landscape ${size}/${divider}/${state.name}`;
+        await state.load();
+        await settled(page);
+        await expect(page.getByTestId('scope-hidden-overlay')).toBeVisible();
+        if (state.lineTestId) await expect(page.getByTestId(state.lineTestId).first()).toBeVisible({ timeout: 5_000 });
+        else {
+          await expect(page.getByTestId('rx-audio-restore-failed')).toHaveCount(0);
+          await expect(page.getByTestId('radio-link-line')).toHaveCount(0);
+          await expect(restoring).toHaveCount(0);
+        }
+
+        const box = await scopeMessageBox(page);
+        const columnBox = (await column.boundingBox())!;
+        const rowBox = (await page.locator('.m-ls-spectrum .spectrum-with-scales').boundingBox())!;
+        console.log(`[scope-message] ${label}: x=${box.x.toFixed(1)} y=${box.y.toFixed(1)} w=${box.width.toFixed(1)} h=${box.height.toFixed(1)}`
+          + ` bar=${fmtBox((await page.locator('.m-ls-bar').boundingBox())!)}`
+          + ` line=${state.lineTestId ? fmtBox((await page.getByTestId(state.lineTestId).first().boundingBox())!) : '-'}`
+          + ` resume=${fmtBox((await resume.boundingBox())!)}`
+          + ` spectrum-row-bottom=${(rowBox.y + rowBox.height).toFixed(1)}`);
+        // The rule: at least 6 px below the lower edge of the overlay column.
+        expect(box.y, `${label}: the message is less than 6 px below the overlay column`)
+          .toBeGreaterThanOrEqual(columnBox.y + columnBox.height + 6 - 0.5);
+        if (divider === 'default') {
+          // The present place: bottom-anchored 6 px above the divider, and
+          // unchanged to the pixel.
+          expect(Math.abs(box.y + box.height - (rowBox.y + rowBox.height - 6)),
+            `${label}: the message is not 6 px above the divider`).toBeLessThanOrEqual(0.5);
+          for (const edge of ['x', 'y', 'width', 'height'] as const) {
+            expect(Math.abs(box[edge] - expectedBox[edge]),
+              `${label}: the message's ${edge} moved from the present place (${box[edge].toFixed(2)} vs ${expectedBox[edge].toFixed(2)})`)
+              .toBeLessThanOrEqual(0.5);
+          }
+        }
+
+        // Resume: hit at its centre, and the press reaches it.
+        const resumeHit = await hitAtCentre(resume);
+        expect(resumeHit.hitIsElement, `${label}: Resume is not hit at its centre`).toBe(true);
+        const pressesBefore = await trustedPressesOn(page, 'scope-turn-on');
+        await resume.click();
+        expect(await trustedPressesOn(page, 'scope-turn-on'),
+          `${label}: the press on Resume did not reach Resume`).toBe(pressesBefore + 1);
+
+        if (state.name === 'failure') {
+          // Retry: hit at its centre and works.
+          const retry = page.getByTestId('rx-audio-restore-failed').getByRole('button');
+          const retryHit = await hitAtCentre(retry);
+          expect(retryHit.hitIsElement, `${label}: Retry is not hit at its centre`).toBe(true);
+          const retriesBefore = prepared.commands.filter((name) => name === 'audio_retry').length;
+          await retry.click();
+          await expect.poll(() => prepared.commands.filter((name) => name === 'audio_retry').length,
+            { message: `${label}: Retry did not send its retry` }).toBe(retriesBefore + 1);
+          await expect(page.getByTestId('rx-audio-restore-refusal')).toBeVisible();
+          // The refusal state: the same line height, Resume still on top.
+          expect((await hitAtCentre(resume)).hitIsElement, `${label}/refusal: Resume is not hit at its centre`).toBe(true);
+        }
+      }
+    });
+  }
+}

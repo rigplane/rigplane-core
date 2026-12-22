@@ -669,6 +669,30 @@
       },
     };
   }
+
+  // MOR-6056 web part: publishes the LOWER edge of the landscape overlay
+  // column (the bar plus whichever status line shows) as
+  // `--m-ls-overlay-bottom` on the landscape root, in viewport pixels, at
+  // its live height — the column stands at the safe-area inset, so the
+  // edge includes it. The scope's own messages read it (SpectrumPanel's
+  // landscape rule) and keep 6 px below it; no fixed number for a line's
+  // height anywhere.
+  function overlayColumnBottom(column: HTMLElement) {
+    const root = column.closest<HTMLElement>('.m-landscape') ?? column;
+    const sync = () => {
+      root.style.setProperty('--m-ls-overlay-bottom', `${column.getBoundingClientRect().bottom}px`);
+    };
+    // ResizeObserver is absent in the component-test DOM (happy-dom):
+    // there the edge is read once, on mount.
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => sync());
+    resize?.observe(column);
+    sync();
+    return {
+      destroy() {
+        resize?.disconnect();
+      },
+    };
+  }
 </script>
 
 <!-- MOR-6056: the ONE definition of a status line — the link-loss line or
@@ -702,7 +726,7 @@
       <SemanticRadioSurfaces>
         {#snippet children(instruments: InstrumentComposition)}
           {#key getScopeViewEpoch()}
-          <SpectrumPanel hideAutoStepToggle={true}
+          <SpectrumPanel hideAutoStepToggle={true} messageLayer={true}
             scopeRegion={instruments.managedScope}
             scopeDemanded={instruments.managedScope?.demanded ?? true}
             onScopeDemandChange={instruments.managedScope?.setDemand} />
@@ -717,7 +741,7 @@
        link-loss line or the RX-audio line, never both. The line takes no
        layout space (it is drawn over the scope), so the bar — the mode keys,
        tuning, UNKEY and PTT — never moves when a line shows or hides. -->
-  <div class="m-ls-overlay">
+  <div class="m-ls-overlay" use:overlayColumnBottom>
     <div class="m-ls-bar">
     <div class="m-ls-vfo">
       <span class="m-tx-indicator" data-rf={managedTxRf} style="background: {txIndicatorColor}"></span>
