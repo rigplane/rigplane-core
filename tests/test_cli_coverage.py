@@ -1919,7 +1919,7 @@ async def test_cmd_discover_hamlib_validation_is_read_only_and_auto_selects_sing
     assert hamlib["summary"]["autoSelectableCount"] == 1
     assert hamlib["candidates"][0]["confidence"] == "high"
     assert hamlib["candidates"][0]["autoSelectable"] is True
-    assert set(server.commands_seen) <= {r"\get_info", "f", "m"}
+    assert set(server.commands_seen) <= {r"\get_info", "f", "m", r"\dump_state"}
 
 
 @pytest.mark.asyncio
@@ -1973,7 +1973,7 @@ async def test_cmd_discover_hamlib_validation_keeps_ambiguous_candidates_manual(
     assert {candidate["autoSelectable"] for candidate in hamlib["candidates"]} == {
         False
     }
-    assert set(server.commands_seen) <= {r"\get_info", "f", "m"}
+    assert set(server.commands_seen) <= {r"\get_info", "f", "m", r"\dump_state"}
 
 
 def test_main_branches(monkeypatch, capsys: pytest.CaptureFixture[str]) -> None:

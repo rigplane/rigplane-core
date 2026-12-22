@@ -1996,7 +1996,7 @@ def _hamlib_validation_payload(results: list[object]) -> dict[str, object]:
     return {
         "status": status,
         "readOnly": True,
-        "safeOperations": ["read_info", "read_frequency", "read_mode"],
+        "safeOperations": ["read_info", "read_frequency", "read_mode", "read_model"],
         "targetRefs": [getattr(result, "target_ref") for result in results],
         "frequencyReadable": frequency_readable,
         "modeReadable": mode_readable,

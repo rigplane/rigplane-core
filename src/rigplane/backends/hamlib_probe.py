@@ -41,6 +41,7 @@ AuditStatus = Literal[
 _READ_INFO = r"\get_info"
 _READ_FREQUENCY = "f"
 _READ_MODE = "m"
+_READ_DUMP_STATE = r"\dump_state"
 _TARGET_LOCKS: dict[str, asyncio.Lock] = {}
 
 
@@ -120,9 +121,14 @@ async def probe_hamlib_rigctld_targets(
 ) -> list[ProbeResult]:
     """Probe external ``rigctld`` targets using only safe read commands.
 
-    The runner sends only ``\\get_info``, ``f``, and ``m``. It does not call the
-    higher-level radio backend because backend connection setup may perform
-    additional reads outside this discovery safety envelope.
+    The runner sends only ``\\get_info``, ``f``, ``m``, and ``\\dump_state``.
+    ``\\dump_state`` goes last: its reply is a variable-length block and the
+    probe reads only the first two lines (protocol version, model number),
+    so the unread tail never sits ahead of another command — the probe
+    closes the connection right after and the tail dies with it. The runner
+    does not call the higher-level radio backend because backend connection
+    setup may perform additional reads outside this discovery safety
+    envelope.
     """
     probe_options = options or ProbeOptions()
     if not probe_options.enabled:
@@ -213,6 +219,7 @@ async def _probe_one(
     info_text: str | None = None
     frequency_readable = False
     mode_readable = False
+    dump_state_model_id: int | None = None
 
     try:
         await asyncio.wait_for(transport.connect(), timeout=options.command_timeout)
@@ -224,6 +231,11 @@ async def _probe_one(
             audit,
         )
         mode_readable = await _query_mode(transport, options, target_ref, audit)
+        # Last: the reply is a variable-length block and only its first two
+        # lines are read, so the unread tail cannot shift a later command.
+        dump_state_model_id = await _query_dump_state_model(
+            transport, options, target_ref, audit
+        )
     except asyncio.CancelledError:
         audit.append(
             ProbeAuditRecord(
@@ -262,6 +274,7 @@ async def _probe_one(
         info_text=info_text,
         frequency_readable=frequency_readable,
         mode_readable=mode_readable,
+        dump_state_model_id=dump_state_model_id,
     )
     return ProbeResult(target_ref=target_ref, candidates=candidates, audit=audit)
 
@@ -344,6 +357,55 @@ async def _query_mode(
     return status == "ok"
 
 
+async def _query_dump_state_model(
+    transport: RigctldTransport,
+    options: ProbeOptions,
+    target_ref: str,
+    audit: list[ProbeAuditRecord],
+) -> int | None:
+    """Read the Hamlib model number from the ``\\dump_state`` reply.
+
+    Only the first two reply lines are consumed: line 1 is the protocol
+    version, line 2 the model number. The rest of the variable-length block
+    (up to the trailing ``done`` on newer servers) stays buffered and dies
+    with the connection, which the caller closes right after — so the probe
+    never waits for ``done`` and nothing shifts. A refused or unanswered
+    command, or a non-numeric second line, yields ``None``; a number outside
+    the catalog simply matches nothing, so ranking carries on exactly as
+    without it.
+    """
+    lines, status, duration_ms = await _query_read(
+        transport,
+        command=_READ_DUMP_STATE,
+        response_lines=2,
+        timeout=options.command_timeout,
+    )
+    model_id: int | None = None
+    if status == "ok":
+        model_id = _parse_dump_state_model(lines)
+        if model_id is None:
+            status = "malformed"
+    audit.append(
+        ProbeAuditRecord(
+            target_ref=target_ref,
+            operation="read_model",
+            status=status,
+            duration_ms=duration_ms,
+            detail=_status_detail(status),
+        )
+    )
+    return model_id
+
+
+def _parse_dump_state_model(lines: list[str]) -> int | None:
+    if len(lines) < 2:
+        return None
+    try:
+        return int(lines[1].strip())
+    except ValueError:
+        return None
+
+
 async def _query_read(
     transport: RigctldTransport,
     *,
@@ -377,15 +439,17 @@ def rank_hamlib_probe(
     info_text: str | None = None,
     frequency_readable: bool = False,
     mode_readable: bool = False,
+    dump_state_model_id: int | None = None,
 ) -> list[DiscoveryCandidate]:
     """Rank safe Hamlib observations into one or more candidates."""
-    matches = _matched_models(target, catalog, info_text)
+    matches = _matched_models(target, catalog, info_text, dump_state_model_id)
     evidence = _ranking_evidence(
         target=target,
         catalog=catalog,
         info_text=info_text,
         frequency_readable=frequency_readable,
         mode_readable=mode_readable,
+        dump_state_model_id=dump_state_model_id,
     )
 
     if len(matches) > 1:
@@ -404,6 +468,14 @@ def rank_hamlib_probe(
         confidence: Confidence = (
             "high" if info_text and frequency_readable and mode_readable else "medium"
         )
+        if (
+            target.model_id is not None
+            and dump_state_model_id is not None
+            and dump_state_model_id != target.model_id
+        ):
+            # The operator selected one model but the radio reports another:
+            # keep the selection, but never confirm it on this evidence.
+            confidence = "medium"
         return [
             _candidate(
                 target=target,
@@ -461,6 +533,11 @@ def _candidate(
         observed_identity["frequency"] = "readable"
     if any(item.kind == "mode" and item.status == "readable" for item in evidence):
         observed_identity["mode"] = "readable"
+    if any(
+        item.kind == "rigctld_dump_state" and item.status == "available"
+        for item in evidence
+    ):
+        observed_identity["rigctld_dump_state"] = "available"
 
     return DiscoveryCandidate(
         transport="rigctld",
@@ -478,9 +555,12 @@ def _matched_models(
     target: HamlibProbeTarget,
     catalog: HamlibModelCatalog,
     info_text: str | None,
+    dump_state_model_id: int | None = None,
 ) -> list[HamlibModelMetadata]:
     if target.model_id is not None and target.model_id in catalog.models:
         return [catalog.models[target.model_id]]
+    if dump_state_model_id is not None and dump_state_model_id in catalog.models:
+        return [catalog.models[dump_state_model_id]]
     if not info_text or not catalog.models:
         return []
 
@@ -520,6 +600,7 @@ def _ranking_evidence(
     info_text: str | None,
     frequency_readable: bool,
     mode_readable: bool,
+    dump_state_model_id: int | None = None,
 ) -> list[DiscoveryEvidence]:
     evidence: list[DiscoveryEvidence] = []
     if target.model_id is not None:
@@ -558,6 +639,27 @@ def _ranking_evidence(
                 status="readable",
             )
         )
+    if dump_state_model_id is not None:
+        if target.model_id is not None and dump_state_model_id != target.model_id:
+            evidence.append(
+                DiscoveryEvidence(
+                    source="rigctld_probe",
+                    kind="rigctld_dump_state",
+                    status="mismatch",
+                    detail=(
+                        f"reported {dump_state_model_id}, "
+                        f"selected {target.model_id}"
+                    ),
+                )
+            )
+        elif dump_state_model_id in catalog.models:
+            evidence.append(
+                DiscoveryEvidence(
+                    source="rigctld_probe",
+                    kind="rigctld_dump_state",
+                    status="available",
+                )
+            )
     if catalog.degraded_reason is not None:
         evidence.append(
             DiscoveryEvidence(

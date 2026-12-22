@@ -115,11 +115,12 @@ read operations against the external `rigctld` endpoint:
 
 - identity or info evidence;
 - current frequency read;
-- current mode read.
+- current mode read;
+- radio model-number read (the first two `dump_state` reply lines only).
 
 During discovery, RigPlane does not transmit, toggle PTT, write memories, set
-frequency, set mode, send CW, issue raw CI-V, run `dump_state`, or make
-persistent rig setting changes. Candidates that need operator confirmation are
+frequency, set mode, send CW, issue raw CI-V, read past the `dump_state`
+model number, or make persistent rig setting changes. Candidates that need operator confirmation are
 reported as manual or confirm-model next actions instead of being auto-selected.
 
 ## Two rigctld directions

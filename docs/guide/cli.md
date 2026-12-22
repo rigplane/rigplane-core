@@ -707,15 +707,17 @@ with `safeNextAction: confirm_model` and `autoSelectable: false`.
 
 `--hamlib-validate` is read-only. It sends only the safe `rigctld` read
 operations used by the backend probe layer: identity evidence, frequency read,
-and mode read. It does not set frequency or mode, toggle PTT, transmit audio,
-send CW, write memories, issue raw CI-V, or call `\dump_state`. Validation JSON
+mode read, and the radio model-number read (the first two `\dump_state` reply
+lines only). It does not set frequency or mode, toggle PTT, transmit audio,
+send CW, write memories, issue raw CI-V, or read past the `\dump_state` model
+number. Validation JSON
 includes:
 
 | Field | Meaning |
 |-------|---------|
 | `status` | `confirmed`, `partial`, or `unconfirmed` |
 | `readOnly` | Always `true` |
-| `safeOperations` | Semantic operations attempted: `read_info`, `read_frequency`, `read_mode` |
+| `safeOperations` | Semantic operations attempted: `read_info`, `read_frequency`, `read_mode`, `read_model` |
 | `frequencyReadable` | Whether the current frequency was read successfully |
 | `modeReadable` | Whether the current mode was read successfully |
 | `identityEvidence` | Whether safe identity evidence was available |
