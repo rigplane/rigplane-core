@@ -123,6 +123,50 @@ describe('RX restoration retry', () => {
     });
   });
 
+  it('clears a refusal by itself 5 s after it appeared, bringing the message with Retry back', async () => {
+    vi.useFakeTimers();
+    const target = render();
+    const button = retryButton(target);
+    button.click();
+    reply({ accepted: false, reason: 'not_applicable' });
+    await tick();
+    expect(target.textContent).toContain('Retry is not available right now.');
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(target.textContent).toContain('Retry is not available right now.');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(target.textContent).not.toContain('Retry is not available right now.');
+    expect(target.textContent).toContain('RX audio could not be restored');
+    expect(button.disabled).toBe(false);
+  });
+
+  it('re-arms the 5 s clock on a new press and never fires the timer after unmount', async () => {
+    vi.useFakeTimers();
+    const target = render();
+    const button = retryButton(target);
+    button.click();
+    reply({ accepted: false, reason: 'not_applicable' });
+    await tick();
+    await vi.advanceTimersByTimeAsync(4_000);
+    // A new press starts the clock anew: the second refusal still stands
+    // 4.999 s after IT appeared.
+    button.click();
+    reply({ accepted: false, reason: 'unsupported' }, transport.sendCommand.mock.calls[1][2]!);
+    await tick();
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(target.textContent).toContain('Retry is not supported.');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(target.textContent).not.toContain('Retry is not supported.');
+    // A refusal whose timer is still pending must not fire after unmount.
+    button.click();
+    reply({ accepted: false, reason: 'not_applicable' }, transport.sendCommand.mock.calls[2][2]!);
+    await tick();
+    await unmount(component!);
+    component = null;
+    await vi.runAllTimersAsync();
+    await tick();
+    expect(target.textContent).toContain('Retry is not available right now.');
+  });
+
   it.each(['not-sent', 'error', 'invalid-result', 'disconnected', 'timeout'])('re-enables after %s and shows a failure', async (outcome) => {
     vi.useFakeTimers();
     if (outcome === 'not-sent') transport.sendCommand.mockReturnValue(false);
