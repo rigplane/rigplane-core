@@ -307,7 +307,6 @@ class RadioScopeSource:
         receiver: int | None = None,
         *,
         apply_width: bool = True,
-        resume: bool = False,
     ) -> GrantedView:
         selected = self._receiver(receiver)
         resolved = self.resolve_view(view, selected)
@@ -322,16 +321,6 @@ class RadioScopeSource:
             # MOR-4532: a re-sent subscription or requestSeq 0 carries its
             # follow width as context only: no span or mode write. The
             # grant follows the radio's own window, as after a failed write.
-            if resume:
-                # ...except when the session's grace restore put the
-                # user's span back while the page was away: this first
-                # returning web subscription may re-apply it (a failed
-                # write is a failed follow write — the grant follows).
-                _, preset = self._center_span(view, selected)
-                try:
-                    await self._writer.resume_span(preset, selected)
-                except (CommandError, TimeoutError, asyncio.TimeoutError):
-                    pass
             return self._follow_grant(view, selected)
         if observed_mode in RADIO_OWNED_WINDOW_SCOPE_MODES:
             # MOR-4392 round 2, gate round 1: the REQUESTED receiver is in
@@ -386,6 +375,19 @@ class RadioScopeSource:
                 raise
             return self._follow_grant(view, selected)
         return GrantedView(resolved, coverage)
+
+    async def resume_view(self, view: ViewRequest, receiver: int | None = None) -> None:
+        """Re-apply a remembered span for the first returning web follow
+        subscription. Only a follow view carries the width to re-apply;
+        a failed write is a failed follow write."""
+        if not isinstance(view, FollowView):
+            return
+        selected = self._receiver(receiver)
+        _, preset = self._center_span(view, selected)
+        try:
+            await self._writer.resume_span(preset, selected)
+        except (CommandError, TimeoutError, asyncio.TimeoutError):
+            pass
 
     def _follow_grant(self, view: FollowView, receiver: int) -> GrantedView:
         """A follow grant from the radio's last streamed window, no write."""

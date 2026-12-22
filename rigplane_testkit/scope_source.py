@@ -59,7 +59,6 @@ class FakeViewRenderingSource:
         receiver: int | None = None,
         *,
         apply_width: bool = True,
-        resume: bool = False,
     ) -> GrantedView:
         return GrantedView(self.resolve_view(view, receiver), self.coverage)
 
