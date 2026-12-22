@@ -98,6 +98,35 @@ async def test_web_survives_optional_rigctld_read_refusals(profile_file: str) ->
             assert result["ok"] is True, result
             assert "F 7074000" in fake.commands_seen
             await state_when_ready(7_074_000)
+
+            # MOR-5466: a user changes the mode through the local API, which
+            # queues SetMode with filter_width=None. The client must send
+            # `M LSB -1` (RIG_PASSBAND_NOCHANGE keeps the 2400 Hz passband);
+            # a bare `M LSB` is refused by the fake, so the POST fails and
+            # the state never reaches LSB on the old code.
+            status, result = await _request(
+                web.port,
+                "POST",
+                "/api/v1/commands",
+                {
+                    "id": "mor5466-mode",
+                    "name": "set_mode",
+                    "params": {"mode": "LSB"},
+                },
+            )
+            assert status == 200, result
+            assert result["ok"] is True, result
+            assert "M LSB -1" in fake.commands_seen
+            async with asyncio.timeout(15):
+                while True:
+                    status, state = await _request(web.port, "GET", "/api/v1/state")
+                    assert status == 200, state
+                    if (
+                        state["main"]["mode"] == "LSB"
+                        and state["main"].get("filterWidth") == 2400
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
         finally:
             await web.stop()
             await radio.disconnect()
