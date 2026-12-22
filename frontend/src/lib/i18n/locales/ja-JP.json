@@ -573,7 +573,7 @@
   "core.dsp.voiceNr.pauseSuppression": "無音区間の抑制",
   "core.dsp.voiceNr.off": "オフ",
   "listening.noise.label": "RNN",
-  "listening.noise.hint": "音声用のニューラルネットワーク式ノイズ低減です。CW とデジタル信号を除去します。",
+  "listening.noise.hint": "音声用のニューラルネットワーク式ノイズ低減です。音楽、CW、デジタル信号を除去します。",
   "listening.noise.notIncluded": "このビルドには含まれていません。",
   "listening.noise.codecUnsupported": "この無線機は圧縮音声（Opus）を送信するため、ノイズ低減は使用できません。",
   "listening.noise.rateUnsupported": "ノイズ低減には 48 kHz の音声が必要です。この無線機の音声は {rate} kHz です。",

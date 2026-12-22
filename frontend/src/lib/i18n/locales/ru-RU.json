@@ -596,7 +596,7 @@
   "core.dsp.voiceNr.pauseSuppression": "Подавление в паузах",
   "core.dsp.voiceNr.off": "Выкл.",
   "listening.noise.label": "RNN",
-  "listening.noise.hint": "Нейросетевой шумодав для голоса. CW и цифровые сигналы он убирает.",
+  "listening.noise.hint": "Нейросетевой шумодав для голоса. Музыку, CW и цифровые сигналы он убирает.",
   "listening.noise.notIncluded": "Не входит в эту сборку.",
   "listening.noise.codecUnsupported": "Это радио передаёт сжатый звук (Opus). Шумоподавление недоступно.",
   "listening.noise.rateUnsupported": "Для шумоподавления нужен звук с частотой 48 кГц. Радио передаёт звук с частотой {rate} кГц.",
