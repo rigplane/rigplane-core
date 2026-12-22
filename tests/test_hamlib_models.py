@@ -15,6 +15,8 @@ from rigplane.backends.hamlib_models import (
 
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "hamlib_rigctl_list.txt"
+_FIXTURE_4_6_2 = Path(__file__).parent / "fixtures" / "hamlib_rigctl_list_4_6_2.txt"
+_FIXTURE_4_7_2 = Path(__file__).parent / "fixtures" / "hamlib_rigctl_list_4_7_2.txt"
 
 
 def test_parse_hamlib_model_list_fixture() -> None:
@@ -28,6 +30,84 @@ def test_parse_hamlib_model_list_fixture() -> None:
     )
     assert models[2].name == "Hamlib NET rigctl"
     assert models[1040].status == "Untested"
+
+
+def test_parse_hamlib_model_list_with_macro_column_4_6_2() -> None:
+    models = parse_hamlib_model_list(_FIXTURE_4_6_2.read_text(encoding="utf-8"))
+
+    assert models[1] == HamlibModelMetadata(
+        model_id=1,
+        name="Hamlib Dummy",
+        version="20240709.0",
+        status="Stable",
+    )
+    assert models[4] == HamlibModelMetadata(
+        model_id=4,
+        name="FLRig",
+        version="20250107.0",
+        status="Stable",
+    )
+    assert models[2037] == HamlibModelMetadata(
+        model_id=2037,
+        name="Kenwood TS-590SG",
+        version="20250107.12",
+        status="Stable",
+    )
+    assert models[1036] == HamlibModelMetadata(
+        model_id=1036,
+        name="Yaesu FT-891",
+        version="20241118.11",
+        status="Stable",
+    )
+    assert models[3073] == HamlibModelMetadata(
+        model_id=3073,
+        name="Icom IC-7300",
+        version="20250107.14",
+        status="Stable",
+    )
+    for model in models.values():
+        assert "RIG_MODEL_" not in model.name
+        assert "RIG_MODEL_" not in (model.version or "")
+        assert "RIG_MODEL_" not in (model.status or "")
+
+
+def test_parse_hamlib_model_list_with_macro_column_4_7_2() -> None:
+    models = parse_hamlib_model_list(_FIXTURE_4_7_2.read_text(encoding="utf-8"))
+
+    assert models[1] == HamlibModelMetadata(
+        model_id=1,
+        name="Hamlib Dummy",
+        version="20240709.0",
+        status="Stable",
+    )
+    assert models[4] == HamlibModelMetadata(
+        model_id=4,
+        name="FLRig FLRig",
+        version="20260130.0",
+        status="Stable",
+    )
+    assert models[2037] == HamlibModelMetadata(
+        model_id=2037,
+        name="Kenwood TS-590SG",
+        version="20250515.12",
+        status="Stable",
+    )
+    assert models[1036] == HamlibModelMetadata(
+        model_id=1036,
+        name="Yaesu FT-891",
+        version="20241118.11",
+        status="Stable",
+    )
+    assert models[3073] == HamlibModelMetadata(
+        model_id=3073,
+        name="Icom IC-7300",
+        version="20250517.14",
+        status="Stable",
+    )
+    for model in models.values():
+        assert "RIG_MODEL_" not in model.name
+        assert "RIG_MODEL_" not in (model.version or "")
+        assert "RIG_MODEL_" not in (model.status or "")
 
 
 def test_parse_hamlib_model_list_skips_unparseable_lines() -> None:

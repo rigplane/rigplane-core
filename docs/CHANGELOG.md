@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Radios used through Hamlib 4.6 and 4.7 were listed with wrong names and could not be confirmed; now they can. (MOR-6129)
+
 ## [3.6.8] - 2026-12-22
 
 ### Fixed
