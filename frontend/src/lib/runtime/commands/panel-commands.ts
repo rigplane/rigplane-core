@@ -274,6 +274,19 @@ function validMemoryChannel(channel: number): boolean {
   return Number.isSafeInteger(channel) && channel >= 1 && channel <= 99;
 }
 
+/**
+ * MOR-5724 — whether the radio's server side recalls a channel: the
+ * profile's `[memory] recall`, served as `capabilities.memory.recall`
+ * (`web/api_contract.py: MemoryCapability`). Only the operator's Recall
+ * sends `recall: true`. A radio without the fact, and an older server that
+ * publishes no `memory` section, keep the frames they always sent: the
+ * server refuses `recall` for them (`control.py: _enqueue_rc_memory`), and
+ * a command that works today must not turn into an error.
+ */
+function serverRecalls(): boolean {
+  return getCapabilities()?.memory?.recall === true;
+}
+
 /** MOR-5872 — the capability tag the server derives from the radio admitting
  *  `select_tuning_source` (`web/runtime_helpers.py: projected_tuning_source_tag`):
  *  the radio's V/M switch, which the server serves for exactly the radios
@@ -302,6 +315,14 @@ export function makeMemoryHandlers() {
     fetchPage: (...args: Parameters<typeof runtime.fetchMemoryPage>) => runtime.fetchMemoryPage(...args),
     onRecall: (channel: number): boolean => {
       if (!validMemoryChannel(channel) || currentMemorySnapshot() === null) return false;
+      if (serverRecalls()) {
+        // MOR-5724: `recall: true` is what puts the radio on the channel in
+        // the Memory mode. `{channel}` alone is the select a Store writes
+        // through (the Yaesu backend refuses it), so the memory-to-VFO copy
+        // that follows it elsewhere is not sent after a recall.
+        dispatchRadioIntent({ name: 'set_memory_mode', params: { channel, recall: true } });
+        return true;
+      }
       dispatchRadioIntent({ name: 'set_memory_mode', params: { channel } });
       dispatchRadioIntent({ name: 'memory_to_vfo', params: { channel } });
       return true;
@@ -310,7 +331,10 @@ export function makeMemoryHandlers() {
     onRecallListed: (group: number, channel: number): boolean => {
       if (!hasCapability('memory_read') || !Number.isSafeInteger(group) || group < 0
         || !Number.isSafeInteger(channel) || channel < 0) return false;
-      dispatchRadioIntent({ name: 'set_memory_mode', params: { channel, group } });
+      // MOR-5724: with `recall` the server answers with the radio's outcome,
+      // so a refused or unanswered recall is reported as one.
+      const params = serverRecalls() ? { channel, group, recall: true } : { channel, group };
+      dispatchRadioIntent({ name: 'set_memory_mode', params });
       return true;
     },
     /** MOR-5872: `false` and no frame for a radio that does not publish `select_tuning_source`. */
