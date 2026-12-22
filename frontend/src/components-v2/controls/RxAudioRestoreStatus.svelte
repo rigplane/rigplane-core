@@ -91,7 +91,12 @@
     {#if !block || refusal === null}
       <span class="message" data-testid="rx-audio-restore-message">{t('core.statusbar.audio.restoreFailed')}</span>
     {/if}
-    <button type="button" disabled={pending} onclick={retry}>{t('core.statusbar.audio.retry')}</button>
+    <!-- MOR-6056 web part: while the answer is out the key is aria-disabled,
+         not `disabled` — a disabled button is thrown out of the tab order
+         and Chromium blurs it, so a keyboard user lost the focus on every
+         press. The `pending` guard in retry() still sends nothing for a
+         second press; the look of the disabled state stays. -->
+    <button type="button" aria-disabled={pending} onclick={retry}>{t('core.statusbar.audio.retry')}</button>
     {#if refusal === 'failed'}
       <span class="refusal" data-testid="rx-audio-restore-refusal">{t('core.statusbar.audio.retryFailed')}</span>
     {:else if refusal?.reason === 'unsupported'}
@@ -128,7 +133,8 @@
     cursor: pointer;
   }
 
-  button:disabled {
+  button:disabled,
+  button[aria-disabled="true"] {
     opacity: 0.6;
     cursor: wait;
   }

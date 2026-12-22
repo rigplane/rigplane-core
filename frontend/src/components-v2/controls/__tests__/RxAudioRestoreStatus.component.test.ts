@@ -98,6 +98,35 @@ describe('RX restoration retry', () => {
     expect(target.textContent).not.toContain('not supported');
   });
 
+  // MOR-6056 web part: `disabled` threw a keyboard user off the key on
+  // every press — a disabled button leaves the tab order and Chromium
+  // blurs it. While the answer is out the key is aria-disabled instead:
+  // it keeps its tab stop and the focus, looks disabled, and a second
+  // press sends nothing (the `pending` guard in retry()).
+  it('keeps the focus and sends nothing for a second press while the answer is out', async () => {
+    const target = render();
+    const button = retryButton(target);
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    button.click();
+    flushSync();
+    expect(transport.sendCommand).toHaveBeenCalledTimes(1);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.disabled).toBe(false);
+    expect(document.activeElement).toBe(button);
+    // A second press while pending sends nothing and changes nothing.
+    button.click();
+    flushSync();
+    expect(transport.sendCommand).toHaveBeenCalledTimes(1);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(button);
+    reply({ accepted: true });
+    await tick();
+    expect(button.getAttribute('aria-disabled')).not.toBe('true');
+    expect(button.disabled).toBe(false);
+    expect(document.activeElement).toBe(button);
+  });
+
   describe.each(locales)('%s', (locale, label, unsupported, notApplicable, transmitting, refused) => {
     it.each([
       ['unsupported', unsupported], ['not_applicable', notApplicable],
