@@ -575,9 +575,17 @@ async def test_disconnect_connect_during_the_list_wait_repairs(
             timeout=60.0,
         )
 
-        # The owner disconnects and reconnects during the wait.
+        # The owner disconnects and reconnects during the wait. The
+        # connect's audio tail meets the dead codec: two device opens — the
+        # second after the re-scan the real backend runs while no stream is
+        # open — each outlasting its topology budget on the slow reader,
+        # past the 10 virtual seconds ``finish`` allows one connect.
         await pump.finish(radio.disconnect())
-        await pump.finish(radio.connect())
+        connect = asyncio.ensure_future(radio.connect())
+        await pump.wait_for(
+            lambda: connect.done() or None, description="the connect", timeout=60.0
+        )
+        connect.result()
         backend.set_radio_present(True)
 
         # Audio comes back by itself on a NEW stream.
