@@ -83,8 +83,10 @@ import aiohttp
 from rigplane_testkit.icom.faults import FaultPlan, FaultRule
 from serial_stub import SerialMockRadio
 
+from rigplane.audio.session import AudioSessionState
 from rigplane.core.transport import PING_PERIOD
 from rigplane.runtime.controller_authority import ControllerAuthority
+from rigplane.runtime.radio import IcomRadio
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 from rigplane.web.handlers.control import ControlHandler
 from rigplane.web.server import WebServer
@@ -1588,6 +1590,8 @@ async def _run_cycle_with_process_script(
     clock: _SettleClock | None = None,
     baseline_settle: bool = False,
     owned_counts: bool = False,
+    audio_rebuilding: Callable[[], bool] = lambda: False,
+    reconnected: Callable[[], None] = lambda: None,
 ) -> tuple[soak_driver.SoakDriver, list[float]]:
     """One recovered cycle over a scripted feed; records asyncio.sleep delays.
 
@@ -1648,6 +1652,7 @@ async def _run_cycle_with_process_script(
         return True
 
     async def connect(deadline: float) -> bool:
+        reconnected()
         return True
 
     async def sleep(delay: float) -> None:
@@ -1671,7 +1676,9 @@ async def _run_cycle_with_process_script(
         pass
 
     if owned_counts:
-        driver._runtime_task_adapter = SimpleNamespace(wait_for_transient_work=drain)
+        driver._runtime_task_adapter = SimpleNamespace(
+            wait_for_transient_work=drain, audio_rebuilding=audio_rebuilding
+        )
     monkeypatch.setattr(driver, "_stability_probe", probe)
     monkeypatch.setattr(sampler, "fetch_runtime", runtime)
     monkeypatch.setattr(sampler, "fetch_connection_status", status)
@@ -2129,6 +2136,69 @@ async def test_stability_without_baseline_settle_fails_a_drained_deficit(
     assert entry["tasksPre"] == 40
     assert entry["tasksPost"] == 34
     assert _stability_status(entry, "tasks")["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("dip_at", ["calm-streak", "pre-trio", "post-trio"])
+@pytest.mark.parametrize("leaked", [0, 1], ids=["clean", "one-socket-left-open"])
+async def test_stability_counts_are_not_taken_while_audio_rebuilds(
+    monkeypatch: pytest.MonkeyPatch, dip_at: str, leaked: int
+) -> None:
+    """One socket is closed while the audio path is rebuilt (MOR-6071).
+
+    A count taken then must not become the pre or the post value: it fails a
+    clean run, and after the reconnect it hides a socket left open.
+    """
+    # (fds, rebuilding) as read, before and after the forced reconnect.
+    low = (11 + (leaked if dip_at == "post-trio" else 0), True)
+    before = {
+        "calm-streak": [(11, True)] * 6,
+        "pre-trio": [(12, False)] * 4 + [(11, True)] * 3,
+        "post-trio": [],
+    }[dip_at]
+    after = [low] * 3 if dip_at == "post-trio" else []
+    feed, healthy = iter(before), 12
+    rebuilding = False
+
+    def counts() -> dict[str, int]:
+        nonlocal rebuilding
+        fds, rebuilding = next(feed, (healthy, False))
+        return {"rssBytes": 1024, "openFds": fds, "asyncioTasks": 30}
+
+    def reconnected() -> None:
+        nonlocal feed, healthy
+        feed, healthy = iter(after), 12 + leaked
+
+    driver, _sleeps = await _run_cycle_with_process_script(
+        monkeypatch,
+        counts,
+        baseline_settle=True,
+        owned_counts=True,
+        audio_rebuilding=lambda: rebuilding,
+        reconnected=reconnected,
+    )
+    (entry,) = driver._reconnects
+    assert entry["fdsPre"] == 12
+    assert entry["fdsPost"] == 12 + leaked
+    assert _stability_status(entry, "fds")["status"] == ("FAIL" if leaked else "PASS")
+
+
+async def test_adapter_reports_the_radios_audio_rebuild() -> None:
+    """The two signals are read off a real radio, not off a stand-in."""
+    radio = IcomRadio("127.0.0.1", model="IC-7610")
+    adapter = soak_driver._RuntimeTaskAdapter(
+        SimpleNamespace(web=SimpleNamespace(), radio=radio), None
+    )
+    assert not adapter.audio_rebuilding()
+    session = radio.audio_session
+    assert not adapter.audio_rebuilding()
+
+    repair = radio._start_audio_silence_repair()
+    assert adapter.audio_rebuilding()
+    await repair
+    assert not adapter.audio_rebuilding()
+
+    session._state = AudioSessionState.RECOVERING
+    assert adapter.audio_rebuilding()
 
 
 async def test_stability_pre_probe_is_not_lifted_by_the_stacks_own_poll_work(
