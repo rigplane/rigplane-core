@@ -230,33 +230,40 @@ describe('MOR-2333 App routing restoration reaches mounted controls', () => {
     renderSemantic();
 
     const rnn = target.querySelector<HTMLButtonElement>('[data-testid="dsp-surface"] button[title="Voice only: SSB, AM, FM"]')!;
-    const settings = target.querySelector<HTMLButtonElement>('button[aria-label="RNN settings"]')!;
+    const settings = () => target.querySelector<HTMLButtonElement>('button[aria-label="RNN settings"]');
     expect(el('monitor')).not.toBeNull();
     expect(el('monitor').parentElement?.querySelector('input[role="switch"]')).toBeNull();
     expect(rnn.disabled).toBe(true);
-    settings.click();
-    svelte.flushSync();
-    const popup = () => document.getElementById(settings.getAttribute('aria-controls')!)!;
-    expect(popup().textContent).toContain('Turn on LIVE to hear it.');
-    expect(popup().querySelector('[role="slider"]')).toBeNull();
+    // A provider without settings gets the key alone.
+    expect(settings()).toBeNull();
 
     publish('FM');
     expect(rnn.disabled).toBe(false);
+    expect(rnn.title).toBe('Turn on LIVE to hear it.');
     rnn.click();
     svelte.flushSync();
     expect(localStorage.getItem(RX_NOISE_SUPPRESSION_STORAGE_KEY)).toBe('true');
     publish(null);
     expect(rnn.disabled).toBe(true);
+    expect(rnn.title).toBe('Voice only: SSB, AM, FM');
     expect(rnn.getAttribute('aria-pressed')).toBe('true');
     publish('USB', 1);
     expect(rnn.disabled).toBe(true);
     publish('USB');
     expect(rnn.disabled).toBe(false);
-    expect(popup().querySelector('[role="slider"]')).toBeNull();
 
     setCapabilities({ ...caps, capabilities: [...caps.capabilities, 'rx_noise_suppression_settings'] });
     svelte.flushSync();
-    expect(popup().querySelector('[aria-label="Strength"]')?.getAttribute('aria-valuenow')).toBe('100');
-    expect(popup().querySelector('[aria-label="Pause suppression"]')?.getAttribute('aria-valuenow')).toBe('0');
+    settings()!.click();
+    svelte.flushSync();
+    const popup = () => document.getElementById(settings()!.getAttribute('aria-controls')!)!;
+    const slider = (label: string) => popup().querySelector(`[aria-label="${label}"]`)!;
+    expect(slider('Strength').getAttribute('aria-valuenow')).toBe('100');
+    expect(slider('Pause suppression').getAttribute('aria-valuenow')).toBe('0');
+    // The box holds the two sliders and no hint text.
+    expect(popup().textContent).not.toContain('Turn on LIVE');
+    expect(popup().textContent).not.toContain('Neural-network');
+    publish('CW');
+    expect(slider('Strength').getAttribute('aria-disabled')).toBe('true');
   });
 });

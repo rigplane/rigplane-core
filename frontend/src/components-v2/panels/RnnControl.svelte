@@ -41,12 +41,20 @@
   let selected = $derived($rxNoiseSuppression.requested);
   let unavailable = $derived($rxNoiseSuppression.supported === false
     || ($rxNoiseSuppression.error !== null && $rxNoiseSuppression.error !== 'voice_mode_required'));
-  let status = $derived.by(() => {
+  // Hints are the keys' floating title. Only a failure takes a line of its own.
+  let hint = $derived.by(() => {
+    if (!voice) return t('core.dsp.voiceNr.voiceOnly');
+    if (!$rxNoiseSuppression.active) return t('listening.noise.inactive');
+    if ($rxNoiseSuppression.supported === false) return t('listening.noise.notIncluded');
+    return t('listening.noise.hint');
+  });
+  let failure = $derived.by(() => {
     const state = $rxNoiseSuppression;
-    if (!voice || state.error === 'voice_mode_required') return t('core.dsp.voiceNr.voiceOnly');
-    if (!state.active) return t('listening.noise.inactive');
-    if (state.supported === false) return t('listening.noise.notIncluded');
+    if (state.storageFailed) return t('listening.noise.storageFailed');
+    if (!state.requested || !voice || state.supported === false) return null;
     switch (state.error) {
+      case null:
+      case 'voice_mode_required': return null;
       case 'codec_unsupported': return t('listening.noise.codecUnsupported');
       case 'sample_rate_unsupported': return state.sampleRate === null
         ? t('listening.noise.rateUnknown')
@@ -55,10 +63,8 @@
         });
       case 'provider_error': return t('listening.noise.providerError');
       case 'unavailable': return t('listening.noise.unavailable');
+      default: return t('listening.noise.unknown');
     }
-    if (state.error !== null) return t('listening.noise.unknown');
-    if (state.pending) return t('listening.noise.pending');
-    return t(state.applied ? 'listening.noise.on' : 'listening.noise.off');
   });
 
   const percent = (value: number): string => new Intl.NumberFormat(getLocale(), {
@@ -77,45 +83,41 @@
 }} />
 
 {#if offered}
-  {@const title = voice ? t('listening.noise.hint') : t('core.dsp.voiceNr.voiceOnly')}
   {@const color = phone ? (selected && voice ? 'green' : 'muted') : 'cyan'}
-  <div class="rnn-keys" class:phone bind:this={keys} title={title}>
+  {@const title = phone ? undefined : hint}
+  <div class="rnn-keys" class:phone class:alone={!configurable} bind:this={keys} {title}>
     <HardwareButton
       active={voice && selected} pressed={selected}
       disabled={!voice || (!selected && unavailable)}
       indicator="edge-left" {color} {title}
       onclick={() => rxNoiseSuppression.setRequested(!selected)}
     >{t('listening.noise.label')}</HardwareButton>
-    <HardwareButton
-      compact={true} indicator="edge-left" active={settingsOpen} {color}
-      title={t('core.dsp.voiceNr.settings')} ariaLabel={t('core.dsp.voiceNr.settings')}
-      ariaExpanded={settingsOpen} ariaControls={settingsId}
-      onclick={() => settingsOpen = !settingsOpen}
-    >{settingsOpen ? '▴' : '▾'}</HardwareButton>
+    {#if configurable}
+      <HardwareButton
+        compact={true} indicator="edge-left" active={settingsOpen} {color}
+        title={t('core.dsp.voiceNr.settings')} ariaLabel={t('core.dsp.voiceNr.settings')}
+        ariaExpanded={settingsOpen} ariaControls={settingsId}
+        onclick={() => settingsOpen = !settingsOpen}
+      >{settingsOpen ? '▴' : '▾'}</HardwareButton>
+    {/if}
   </div>
-  {#if settingsOpen}
+  {#if failure}<div class="rnn-failure" role="status">{failure}</div>{/if}
+  {#if settingsOpen && configurable}
     <div class="rnn-settings" class:popover={position !== undefined}
       id={settingsId} role="group" aria-label={t('core.dsp.voiceNr.settings')} style={position?.(keys)}>
-      <div class="rnn-hint">{t('listening.noise.hint')}</div>
-      {#if voice && configurable}
-        <ValueControl
-          label={t('core.dsp.voiceNr.strength')} value={$rxNoiseSuppression.settings.strength}
-          min={0} max={100} step={1} renderer="hbar" variant="hardware-illuminated"
-          accentColor="var(--v2-accent-cyan-alt)" displayFn={percent}
-          onChange={(strength) => rxNoiseSuppression.setSettings({ strength })}
-        />
-        <ValueControl
-          label={t('core.dsp.voiceNr.pauseSuppression')} value={$rxNoiseSuppression.settings.pauseSuppression}
-          min={0} max={100} step={1} renderer="hbar" variant="hardware-illuminated"
-          accentColor="var(--v2-accent-cyan-alt)"
-          displayFn={(value) => value === 0 ? t('core.dsp.voiceNr.off') : percent(value)}
-          onChange={(pauseSuppression) => rxNoiseSuppression.setSettings({ pauseSuppression })}
-        />
-      {/if}
-      <div class:yellow={voice && !$rxNoiseSuppression.active} role="status">{status}</div>
-      {#if $rxNoiseSuppression.storageFailed}
-        <div role="status">{t('listening.noise.storageFailed')}</div>
-      {/if}
+      <ValueControl
+        label={t('core.dsp.voiceNr.strength')} value={$rxNoiseSuppression.settings.strength}
+        min={0} max={100} step={1} renderer="hbar" variant="hardware-illuminated" disabled={!voice}
+        accentColor="var(--v2-accent-cyan-alt)" displayFn={percent}
+        onChange={(strength) => rxNoiseSuppression.setSettings({ strength })}
+      />
+      <ValueControl
+        label={t('core.dsp.voiceNr.pauseSuppression')} value={$rxNoiseSuppression.settings.pauseSuppression}
+        min={0} max={100} step={1} renderer="hbar" variant="hardware-illuminated" disabled={!voice}
+        accentColor="var(--v2-accent-cyan-alt)"
+        displayFn={(value) => value === 0 ? t('core.dsp.voiceNr.off') : percent(value)}
+        onChange={(pauseSuppression) => rxNoiseSuppression.setSettings({ pauseSuppression })}
+      />
     </div>
   {/if}
 {/if}
@@ -129,6 +131,7 @@
   }
 
   .rnn-keys.phone { grid-template-columns: minmax(0, 1fr) 44px; }
+  .rnn-keys.alone { grid-template-columns: minmax(0, 1fr); }
   .rnn-keys > :global(button) { min-width: 0; min-height: 34px; padding-inline: 2px; }
   .rnn-keys.phone > :global(button) { min-height: 44px; }
   .rnn-settings {
@@ -156,5 +159,5 @@
     box-shadow: 0 10px 24px var(--v2-attenuator-shadow);
   }
 
-  .yellow { color: var(--v2-accent-yellow, #facc15); }
+  .rnn-failure { grid-column: 1 / -1; color: var(--v2-accent-yellow, #facc15); font: 10px/1.4 'Roboto Mono', monospace; }
 </style>
