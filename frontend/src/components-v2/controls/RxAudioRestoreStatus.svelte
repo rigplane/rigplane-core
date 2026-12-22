@@ -141,39 +141,55 @@
        while the button stays put, so the portrait line stays clear of the
        panorama's resize handle. The desktop status bar (no .block) keeps
        its wrapping inline-flex untouched.
-       MOR-6056 web part: the text is on the LEFT and Retry on the RIGHT in
-       every state — before, a refusal (which follows the button in the DOM)
-       drew right of the button and dragged Retry to the left edge. The fix
-       is `order`, not a DOM move: the button element is never re-created,
-       so a held focus survives the message↔refusal swap, and its right edge
-       never moves. */
+       MOR-6056 web part: centred like the link-loss line — in LANDSCAPE
+       text and Retry stand together in the middle (text left of Retry),
+       and the restoring line is centred in both orientations. Only the
+       PORTRAIT failure/refusal line splits (the rule below): text on the
+       left, Retry at the right edge. */
     display: flex;
     flex-wrap: nowrap;
-    justify-content: flex-start;
+    justify-content: center;
     flex-shrink: 0;
     padding: 6px 10px;
     background: #7f1d1d;
     color: #fff;
     font-size: 16px;
     line-height: 1.3;
-    text-align: left;
+    text-align: center;
     overflow-wrap: anywhere;
   }
 
   /* Let the text take the width the button leaves and wrap inside itself;
      the button keeps its size (its touch size is not the lever here). Both
-     texts order before the button, so Retry stays the right-most item in
-     every state. */
+     texts order before the button, so Retry comes AFTER the text in every
+     state — before, a refusal (which follows the button in the DOM) drew
+     right of the button and dragged Retry to the left edge. The fix is
+     `order`, not a DOM move: the button element is never re-created, so a
+     held focus survives the message↔refusal swap. */
   .block .message,
   .block .refusal {
     order: 1;
-    flex: 1 1 auto;
     min-width: 0;
   }
 
   .block button {
     order: 2;
     flex-shrink: 0;
+  }
+
+  /* Portrait only (the .m-layout mount), failure and refusal: the text on
+     the left, Retry pinned to the right edge — the text grows to fill the
+     middle, so the button's right edge never moves between the message,
+     the pending wait, the refusal and the return to the message. The
+     restoring line and the landscape mount keep the centred look. */
+  :global(.m-layout) .block:not(.restoring) {
+    justify-content: flex-start;
+    text-align: left;
+  }
+
+  :global(.m-layout) .block:not(.restoring) .message,
+  :global(.m-layout) .block:not(.restoring) .refusal {
+    flex: 1 1 auto;
   }
 
   /* MOR-6056: restoring is a working state, not a fault — on the phone it

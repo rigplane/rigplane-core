@@ -1940,9 +1940,11 @@
     right: 0;
     bottom: 100%;
     /* The waterfall is always at least 80 px tall (MIN_WATERFALL_HEIGHT in
-       SpectrumPanel.svelte), so a line of at most 80 px always stays over
-       the waterfall, also with the divider dragged fully down. */
-    max-height: 80px;
+       SpectrumPanel.svelte), and the e2e clearance suite caps every line's
+       real content at 80 px (scrollHeight and the box), so a line always
+       stays over the waterfall, also with the divider dragged fully down.
+       No max-height here: a fixed limit would HIDE an overflow instead of
+       preventing it — and would empty the 80 px test. */
     pointer-events: auto;
   }
 
