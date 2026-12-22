@@ -217,9 +217,9 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
     for (const callback of [...pending.values()]) callback(0);
 
     expect(outlines).toHaveLength(1);
-    // The sidebar shows 4000..0 Hz across 400 px, so 2400..0 Hz spans x=160..400.
-    expect(outlines[0][1]).toBeCloseTo(160);
-    expect(outlines[0][4]).toBeCloseTo(400);
+    // The sidebar shows 4000..0 Hz across 400 px, so 2700..300 Hz spans x=130..370.
+    expect(outlines[0][1]).toBeCloseTo(130);
+    expect(outlines[0][4]).toBeCloseTo(370);
     expect(clip).not.toHaveBeenCalled();
   });
 

@@ -97,8 +97,9 @@ describe('audio passband never reads PBT metadata from the capabilities store (M
     renderAudioSpectrum(ctx, 400, 160, baseState({ projection, passband }));
     const outlines = strokes.filter((stroke) => stroke.style === PLAIN_STROKE);
     expect(outlines).toHaveLength(1);
-    expect(outlines[0].points[1][0]).toBeCloseTo(70);
-    expect(outlines[0].points[4][0]).toBeCloseTo(170);
+    // PBT shifts the 300..2700 Hz window by +700 and -700 Hz, leaving 1000..2000 Hz in both legs.
+    expect(outlines[0].points[1][0]).toBeCloseTo(100);
+    expect(outlines[0].points[4][0]).toBeCloseTo(200);
   });
 
   it('draws no outline when the explicit capabilities omit the range even if the store has it', () => {
