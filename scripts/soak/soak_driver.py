@@ -44,6 +44,7 @@ from typing import Any, AsyncIterator, Callable
 
 import aiohttp
 
+from rigplane.audio.session import AudioSessionState
 from rigplane.profiles import resolve_radio_profile
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
@@ -654,6 +655,20 @@ class _RuntimeTaskAdapter:
         await web._controller.settle()
         while pending := {task for task in web._bg_tasks if not task.done()}:
             await asyncio.wait(pending)
+
+    def audio_rebuilding(self) -> bool:
+        """Whether the radio is rebuilding its audio path (MOR-6071).
+
+        A rebuild closes a socket and ends tasks before it opens new ones,
+        so a count taken then is below the healthy one.
+        """
+        radio = getattr(self._stack, "radio", None)
+        repair = getattr(radio, "_audio_silence_repair_task", None)
+        if repair is not None and not repair.done():
+            return True
+        # Still RECOVERING: a rebuild may have run and ended between two counts.
+        session = getattr(radio, "_audio_session", None)
+        return getattr(session, "state", None) is AudioSessionState.RECOVERING
 
     def owned_fd_count(self, skip_ports: frozenset[int] | None = None) -> int | None:
         """The owned-socket FD count; None when it cannot be measured."""
@@ -2419,10 +2434,13 @@ class SoakDriver:
     ) -> ProcessSample:
         """Use the lower of the probe median and the settle floor (MOR-5212).
 
-        After a calm post streak, validate with a trio inside the settle
-        window. If it shows a surplus, start a fresh streak and floor.
+        After a calm streak, validate with a trio inside the settle window.
+        If a post trio shows a surplus, start a fresh streak and floor.
         Only another calm streak within tolerance can confirm that the
         surplus was transient. Otherwise report the trio as measured.
+
+        Readings taken while the audio path is being rebuilt are dropped:
+        they are low, and the floor would keep them (MOR-6071).
         """
         assert self._sampler is not None
         gc.collect()
@@ -2431,12 +2449,15 @@ class SoakDriver:
             _STABILITY_SETTLE_STABLE_READINGS,
             int(_STABILITY_SETTLE_WINDOW_S // _STABILITY_SETTLE_STEP_S),
         )
-        owned_counts = self._runtime_task_adapter is not None
+        adapter = self._runtime_task_adapter
+        owned_counts = adapter is not None
         floor: ProcessSample | None = None
         previous: ProcessSample | None = None
         probe: ProcessSample | None = None
         settled = False
         calm = 0
+        # A post trio replaces the one already retained; so does any second one.
+        retake = pre is not None
         for step in range(budget + 1):
             if step:
                 remaining = deadline - time.monotonic()
@@ -2446,6 +2467,10 @@ class SoakDriver:
             current = await self._settle_sample(deadline)
             if current is None:
                 break
+            if adapter is not None and adapter.audio_rebuilding():
+                floor = previous = None
+                calm = 0
+                continue
             floor = _lower_counts(current, floor)
             if previous is not None:
                 calm = 0 if _stability_counts_decreased(previous, current) else calm + 1
@@ -2454,16 +2479,21 @@ class SoakDriver:
                 pre is not None and _stability_surplus(pre, current, owned_counts)
             ):
                 continue
-            if pre is not None and probe is None:
+            if probe is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                retry, retake = retake, True
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(remaining):
-                        probe = await self._stability_probe_samples(phase, retry=True)
+                        probe = await self._stability_probe_samples(phase, retry=retry)
                 if probe is None:
                     break
-                if _stability_surplus(pre, probe, owned_counts):
+                if adapter is not None and adapter.audio_rebuilding():
+                    probe = floor = previous = None
+                    calm = 0
+                    continue
+                if pre is not None and _stability_surplus(pre, probe, owned_counts):
                     # An earlier low reading cannot rule out a leak that
                     # started during validation. Look for a new floor.
                     previous = probe
@@ -2473,9 +2503,8 @@ class SoakDriver:
             settled = True
             break
         if probe is None:
-            # Baseline probe, or the final measurement when a post settle
-            # ran out of time before completing a validating trio.
-            probe = await self._stability_probe_samples(phase, retry=pre is not None)
+            # The settle ran out of time before completing a validating trio.
+            probe = await self._stability_probe_samples(phase, retry=retake)
         return _lower_counts(probe, floor if pre is None or settled else None)
 
     def _record_unrecovered_cycle(self, reason: str) -> None:
