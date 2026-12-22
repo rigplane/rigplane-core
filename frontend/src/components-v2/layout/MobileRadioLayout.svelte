@@ -678,18 +678,34 @@
   // landscape rule) and keep 6 px below it; no fixed number for a line's
   // height anywhere.
   function overlayColumnBottom(column: HTMLElement) {
-    const root = column.closest<HTMLElement>('.m-landscape') ?? column;
+    // The column is rendered only inside the landscape root (the one
+    // `{#if isLandscape}` branch), so the root always exists here.
+    const root = column.closest<HTMLElement>('.m-landscape')!;
+    // Only the VISIBLE parts of the column count: the restoring line keeps
+    // its layout space during its 1 s delayed appearance
+    // (`visibility: hidden`), and a recovery that ends before that must
+    // not move a scope message.
     const sync = () => {
-      root.style.setProperty('--m-ls-overlay-bottom', `${column.getBoundingClientRect().bottom}px`);
+      let bottom = column.getBoundingClientRect().top;
+      for (const part of Array.from(column.children)) {
+        if (getComputedStyle(part).visibility === 'hidden') continue;
+        bottom = Math.max(bottom, part.getBoundingClientRect().bottom);
+      }
+      root.style.setProperty('--m-ls-overlay-bottom', `${bottom}px`);
     };
+    // The line's appearance changes no size, so the ResizeObserver stays
+    // silent then; its `animationend` bubbles to the column and the edge
+    // follows at once — no timer, no second copy of the 1 s.
     // ResizeObserver is absent in the component-test DOM (happy-dom):
     // there the edge is read once, on mount.
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => sync());
     resize?.observe(column);
+    column.addEventListener('animationend', sync);
     sync();
     return {
       destroy() {
         resize?.disconnect();
+        column.removeEventListener('animationend', sync);
       },
     };
   }

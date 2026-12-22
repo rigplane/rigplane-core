@@ -1807,7 +1807,16 @@ async function messageLayerPaint(page: Page): Promise<{ background: string | nul
 // `transmitting` state.
 const managedTxObserved = { ...managedRx, txObservation: { observedPtt: 'on' } };
 
-for (const viewport of LANDSCAPE_VIEWPORTS) {
+// The paint test's sizes: the two phone landscape sizes, and a screen
+// 640 px wide or less in landscape (an iPhone SE 1st generation) — there
+// the dB scale is 0 wide and the layer must start at the spectrum part's
+// left edge like the scale does, from the one value both read.
+const PAINT_VIEWPORTS = [
+  ...LANDSCAPE_VIEWPORTS,
+  { width: 568, height: 320 },
+] as const;
+
+for (const viewport of PAINT_VIEWPORTS) {
   test(`landscape ${viewport.width}x${viewport.height}: the message layer paints its dark background only while a message shows`, async ({ page }) => {
     const prepared = await prepare(page);
     await page.setViewportSize(viewport);
