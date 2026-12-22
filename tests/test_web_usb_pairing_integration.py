@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -13,6 +14,7 @@ from test_icom7610_serial_radio import (
     _connect_driven,
     _disconnect_driven,
 )
+from test_serial_link_health import _Cable, _finish, _patch_serial_monotonic
 from test_usb_pairing_windows import (
     W3_ENDPOINT_RENAMES,
     _inject_windows,
@@ -47,13 +49,20 @@ from rigplane.audio._usb_holder import UNKNOWN_HOLDER, HolderInfo
 from rigplane.backends.ic7300 import Ic7300SerialRadio
 from rigplane.backends.ic705 import Ic705SerialRadio
 from rigplane.backends.icom7610 import Icom7610SerialRadio
+from rigplane.backends.icom7610.drivers.serial_civ_link import SerialCivLink
+from rigplane.backends.yaesu_cat import transport as cat_transport
 from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core.radio_protocol import UsbAudioTreeWarmupCapable, radio_audio_ready
 from rigplane.core.types import AudioCodec
 from rigplane.core.usb_identity import UsbAudioIdentity, UsbFunctionId
 from rigplane.profiles import get_radio_profile
 from rigplane.runtime.radio import IcomRadio
-from rigplane.testing.timing import await_until, virtual_clock, wait_until
+from rigplane.testing.timing import (
+    await_until,
+    await_until_released,
+    virtual_clock,
+    wait_until,
+)
 from rigplane.web.protocol import (
     AUDIO_CODEC_PCM16,
     AUDIO_HEADER_SIZE,
@@ -1650,3 +1659,386 @@ async def test_cold_web_audio_start_recovers_from_the_original_late_read(
                 await server.stop()
             finally:
                 await _disconnect_driven(radio, clock)
+
+
+# ---------------------------------------------------------------------------
+# MOR-5889: a slow USB device-list read across a serial drop and return
+# ---------------------------------------------------------------------------
+
+# Virtual seconds the OS USB tree read takes in these scenarios. 3 s fits the
+# receive start's own topology budget (``usb_driver._USB_TOPOLOGY_TIMEOUT_S``)
+# from wherever the read starts; the rest do not. Against the 8 s client
+# delay of case B, a warm read started at the link's return covers up to the
+# delay plus that budget; 15 s and 25 s stay out of reach.
+_MOR5889_READ_DURATIONS_S = [3.0, 6.0, 10.0, 15.0, 25.0]
+_MOR5889_AUDIO_START_DELAY_S = 8.0
+_MOR5889_RX_START = json.dumps(
+    {"type": "audio_start", "direction": "rx", "preferred_rx_codec": "pcm16"}
+)
+
+
+def _mor5889_rig(personality, clock, monkeypatch, read_duration):
+    """A serial radio of *personality* (Icom CI-V or Yaesu CAT) on the shared
+    fake cable, with its real USB audio driver over the family's recorded OS
+    session.
+
+    Both families run their real serial link (``SerialCivLink`` /
+    ``YaesuCatTransport``), so the reopen record (MOR-5664) fires the way it
+    does in production. Once ``slow`` is engaged, every USB tree read
+    finishes *read_duration* virtual seconds after it started; ``reads``
+    collects their virtual starts. ``aborted`` releases a read still blocked
+    at teardown.
+    """
+    from rigplane.audio import _usb_raw_macos, _usb_raw_windows
+
+    reads: list[float] = []
+    slow = [False]
+    aborted = [False]
+
+    def gate(fast_read):
+        def read(timeout_s, **kwargs):
+            if not slow[0]:
+                return fast_read(timeout_s, **kwargs)
+            started = clock()
+            reads.append(started)
+            wait_until(
+                lambda: aborted[0] or clock() - started >= read_duration,
+                timeout=120.0,
+                interval=0.005,
+                description="the slow USB tree read's recorded duration",
+            )
+            return fast_read(timeout_s, **kwargs)
+
+        return read
+
+    if personality == "icom":
+        backend, _ = _inject_windows(monkeypatch, _w1_session())
+        monkeypatch.setattr(
+            _usb_raw_windows,
+            "read_raw_windows",
+            gate(_usb_raw_windows.read_raw_windows),
+        )
+        monkeypatch.setattr(
+            usb_driver, "PortAudioBackend", lambda *args, **kwargs: backend
+        )
+        cable = _Cable("icom")
+        link = SerialCivLink(
+            device="COM3",
+            open_serial_connection=cable.open,
+            require_optional_deps=False,
+        )
+        radio = Ic7300SerialRadio(
+            device="COM3",
+            profile=get_radio_profile("IC-7300"),
+            audio_codec=AudioCodec.PCM_1CH_16BIT,
+            civ_link=link,
+            _enumerate_serial_ports_fn=lambda: [],
+        )
+        # No CI-V watchdog ticks: the test drives the link-down and the
+        # reconnect itself (the hold-off test_owner_reconnect_audio_non_lan
+        # uses for the same reason).
+        radio._SERIAL_WATCHDOG_INTERVAL_S = 3600.0
+        driver = radio._serial_audio_driver
+
+        async def drop_and_return():
+            await _finish(clock, radio._declare_serial_link_down())
+            await _finish(clock, radio.soft_reconnect())
+
+    else:
+        backend, _ = _inject_macos(monkeypatch, _macos_session())
+        monkeypatch.setattr(
+            _usb_raw_macos,
+            "read_raw_macos",
+            gate(_usb_raw_macos.read_raw_macos),
+        )
+        monkeypatch.setattr(
+            usb_driver, "PortAudioBackend", lambda *args, **kwargs: backend
+        )
+        cable = _Cable("yaesu")
+        monkeypatch.setattr(cat_transport, "open_serial_port", cable.open)
+        radio = YaesuCatRadio(device=FTX_PORT, profile="ftx1")
+        driver = radio._audio_driver
+
+        async def drop_and_return():
+            # The Yaesu backend has no link watchdog of its own: the owner
+            # disconnect + connect pair is its serial drop and return (see
+            # test_owner_reconnect_audio_non_lan.py).
+            await _finish(clock, radio.disconnect())
+            await _finish(clock, radio.connect())
+
+    driver._monotonic = clock
+    return SimpleNamespace(
+        radio=radio,
+        driver=driver,
+        backend=backend,
+        reads=reads,
+        slow=slow,
+        aborted=aborted,
+        drop_and_return=drop_and_return,
+    )
+
+
+async def _mor5889_start_outcome(reader_ws, clock, received):
+    """The next deciding answer to an ``audio_start``: ``error`` or
+    ``audio_format``, collecting every text message on the way.
+
+    The answer can be gated on a virtual-clock budget (the topology read's),
+    so the wait releases the clock while it polls (``await_until_released``).
+    """
+
+    async def collect():
+        while True:
+            opcode, payload = await _ws_recv_frame(reader_ws, timeout=3600.0)
+            if opcode != WS_OP_TEXT:
+                continue
+            message = json.loads(payload)
+            received.append(message)
+            if message["type"] in {"error", "audio_format"}:
+                return message["type"]
+
+    task = asyncio.create_task(collect())
+    try:
+        return await await_until_released(
+            lambda: task.result() if task.done() else None,
+            clock,
+            timeout=30.0,
+            step=0.05,
+            description="the audio_start outcome",
+        )
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _mor5889_assert_pcm_flows(reader_ws, backend, clock):
+    """A PCM frame injected on the driver's live RX stream reaches the
+    WebSocket as a binary pcm16 frame."""
+    pcm = b"\x01\x00" * 960
+    backend.rx_streams[-1].inject_frame(pcm)
+
+    async def next_binary():
+        while True:
+            opcode, payload = await _ws_recv_frame(reader_ws, timeout=3600.0)
+            if opcode == WS_OP_BINARY:
+                return payload
+
+    task = asyncio.create_task(next_binary())
+    try:
+        frame = await await_until_released(
+            lambda: task.result() if task.done() else None,
+            clock,
+            timeout=30.0,
+            step=0.05,
+            description="the PCM WebSocket frame",
+        )
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert frame[:2] == bytes([MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16])
+    assert frame[AUDIO_HEADER_SIZE:] == pcm
+
+
+async def _mor5889_teardown(rig, server, writer, clock):
+    rig.aborted[0] = True
+    rig.slow[0] = False
+    try:
+        if writer is not None:
+            await _close_ws(writer)
+        await await_until(
+            lambda: usb_driver.bounded_portaudio_pool.inflight == 0,
+            description="the PortAudio worker pool draining",
+        )
+    finally:
+        try:
+            await server.stop()
+        finally:
+            await _finish(clock, rig.radio.disconnect())
+
+
+@virtual_clock
+@pytest.mark.parametrize("personality", ["icom", "yaesu"])
+@pytest.mark.parametrize("read_duration", _MOR5889_READ_DURATIONS_S)
+async def test_serial_reconnect_held_rx_demand_slow_usb_tree(
+    clock, monkeypatch, personality, read_duration
+):
+    """MOR-5889 case A: RX demand held across a serial drop and return.
+
+    The radio layer re-arms the held demand right after the link returns
+    (``_icom_serial_base.py: _recover_serial_audio_after_connect`` /
+    ``yaesu_cat/radio.py: _reestablish_audio_after_connect``), and that
+    re-arm starts its own USB tree read, so the read's budget is the
+    start's own ``_USB_TOPOLOGY_TIMEOUT_S`` whether or not a warm read ran
+    at the reopen. A read inside the budget ends with RX live and no client
+    action. A longer read fails the re-arm (the demand survives; nothing
+    retries it on its own), the late read still lands in the driver's
+    ``_last_good_tree``, and the next client demand edge starts RX from it.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _mor5889_rig(personality, clock, monkeypatch, read_duration)
+    radio, driver, backend = rig.radio, rig.driver, rig.backend
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writer = None
+    try:
+        await _finish(clock, radio.connect())
+        assert radio.connected
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer, _ = await _ws_connect("127.0.0.1", server.port, "/api/v1/audio")
+        received: list[dict] = []
+        await _ws_send_text(writer, _MOR5889_RX_START)
+        assert await _mor5889_start_outcome(reader, clock, received) == "audio_format"
+        assert not any(message["type"] == "error" for message in received)
+        assert driver.rx_running
+        assert radio.audio_session.rx_demand == 1
+        await _mor5889_assert_pcm_flows(reader, backend, clock)
+
+        rig.slow[0] = True
+        await rig.drop_and_return()
+        assert radio.connected
+        assert len(rig.reads) == 1  # one tree read serves the re-arm
+
+        if read_duration <= usb_driver._USB_TOPOLOGY_TIMEOUT_S:
+            # The re-arm's read made its budget: RX is back by itself.
+            assert driver.rx_running
+            await _mor5889_assert_pcm_flows(reader, backend, clock)
+            return
+
+        # The re-arm blew the topology budget: RX stays down and the demand
+        # survives. The web surface keeps no RX failure — the relay's own
+        # start never failed; the radio-layer recovery did.
+        assert not driver.rx_running
+        assert radio.audio_session.rx_demand == 1
+        status, _, body = await _http_get("127.0.0.1", server.port, "/api/v1/info")
+        assert status == 200
+        assert json.loads(body)["audioReceive"] == {"schemaVersion": 1, "failure": None}
+
+        # The abandoned read still lands in the cache; the next client
+        # demand edge — here a fresh audio channel — starts RX from it.
+        await clock.elapse(max(0.0, rig.reads[-1] + read_duration - clock()) + 0.1)
+        await await_until(
+            lambda: driver._last_good_tree is not None,
+            description="the late USB tree read's cache landing",
+        )
+        await _close_ws(writer)
+        writer = None
+        await await_until(
+            lambda: radio.audio_session.rx_demand == 0,
+            description="the closed channel's RX demand release",
+        )
+        reader, writer, _ = await _ws_connect("127.0.0.1", server.port, "/api/v1/audio")
+        received = []
+        await _ws_send_text(writer, _MOR5889_RX_START)
+        assert await _mor5889_start_outcome(reader, clock, received) == "audio_format"
+        assert not any(message["type"] == "error" for message in received)
+        assert driver.rx_running
+        await _mor5889_assert_pcm_flows(reader, backend, clock)
+    finally:
+        await _mor5889_teardown(rig, server, writer, clock)
+
+
+@virtual_clock
+@pytest.mark.parametrize("personality", ["icom", "yaesu"])
+@pytest.mark.parametrize("read_duration", _MOR5889_READ_DURATIONS_S)
+async def test_serial_reconnect_delayed_audio_start_slow_usb_tree(
+    clock, monkeypatch, personality, read_duration
+):
+    """MOR-5889 case B: the audio channel outlives the outage; no RX demand
+    is held, and the client's ``audio_start`` lands
+    ``_MOR5889_AUDIO_START_DELAY_S`` after the link is ready again, into a
+    USB tree read that takes *read_duration*.
+
+    A warm read started at the link's return covers reads up to the delay
+    plus the start's own ``_USB_TOPOLOGY_TIMEOUT_S`` budget: the start joins
+    the warm flight or its cache and RX runs. A longer read still fails the
+    start after one budget — ``usb_topology_unavailable`` with
+    ``device_tree_read_budget_exceeded`` / ``native_pending``, the field
+    report's signature — then lands in the cache and carries the client's
+    retry.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _mor5889_rig(personality, clock, monkeypatch, read_duration)
+    radio, driver, backend = rig.radio, rig.driver, rig.backend
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writer = None
+    try:
+        await _finish(clock, radio.connect())
+        assert radio.connected
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer, _ = await _ws_connect("127.0.0.1", server.port, "/api/v1/audio")
+        # The channel-open warm read (fast here) caches the old link's tree.
+        await await_until(
+            lambda: driver._last_good_tree is not None,
+            description="the channel-open USB tree warm read",
+        )
+        assert not driver.rx_running
+
+        rig.slow[0] = True
+        await rig.drop_and_return()
+        assert radio.connected
+        # The dead link's tree stays dropped; nothing has re-read it yet.
+        assert driver._last_good_tree is None
+
+        # The client asks for RX 8 s after the link is ready again.
+        await clock.elapse(_MOR5889_AUDIO_START_DELAY_S)
+        received: list[dict] = []
+        await _ws_send_text(writer, _MOR5889_RX_START)
+        first = await _mor5889_start_outcome(reader, clock, received)
+        covered = read_duration <= (
+            _MOR5889_AUDIO_START_DELAY_S + usb_driver._USB_TOPOLOGY_TIMEOUT_S
+        )
+        assert len(rig.reads) == 1  # one tree read serves the start
+        if covered:
+            assert first == "audio_format"
+            assert not any(message["type"] == "error" for message in received)
+            assert driver.rx_running
+            assert radio.audio_session.rx_demand == 1
+            status, _, body = await _http_get("127.0.0.1", server.port, "/api/v1/info")
+            assert status == 200
+            assert json.loads(body)["audioReceive"] == {
+                "schemaVersion": 1,
+                "failure": None,
+            }
+            await _mor5889_assert_pcm_flows(reader, backend, clock)
+            return
+
+        # The start blew the topology budget after one wait; the failure
+        # keeps the field report's signature.
+        assert first == "error"
+        # The failed start still sends its advisory format reply after the
+        # error (pinned the same way in
+        # test_cold_web_audio_start_recovers_from_the_original_late_read).
+        assert await _mor5889_start_outcome(reader, clock, received) == "audio_format"
+        assert not driver.rx_running
+        assert radio.audio_session.rx_demand == 0
+        status, _, body = await _http_get("127.0.0.1", server.port, "/api/v1/info")
+        assert status == 200
+        failure = json.loads(body)["audioReceive"]["failure"]
+        assert failure["code"] == "core_rx_start_failed"
+        assert failure["reason"] == "usb_topology_unavailable"
+        detail = failure["detail"]
+        assert detail["pairingCheck"] == "device_tree_read_budget_exceeded"
+        assert detail["treeReadCause"] == "native_pending"
+        assert detail["treeReadDurationMs"] == pytest.approx(5000, abs=1)
+        assert "treeSource" not in detail
+
+        # The read lands in the cache when it finishes; the client's retry
+        # on the same channel starts RX from it.
+        await clock.elapse(max(0.0, rig.reads[-1] + read_duration - clock()) + 0.1)
+        await await_until(
+            lambda: driver._last_good_tree is not None,
+            description="the late USB tree read's cache landing",
+        )
+        await _ws_send_text(writer, _MOR5889_RX_START)
+        assert await _mor5889_start_outcome(reader, clock, received) == "audio_format"
+        assert driver.rx_running
+        assert radio.audio_session.rx_demand == 1
+        await _mor5889_assert_pcm_flows(reader, backend, clock)
+        status, _, body = await _http_get("127.0.0.1", server.port, "/api/v1/info")
+        assert json.loads(body)["audioReceive"] == {"schemaVersion": 1, "failure": None}
+    finally:
+        await _mor5889_teardown(rig, server, writer, clock)
