@@ -37,6 +37,9 @@ class FakeRigctldState:
     # Hamlib model number reported as line 2 of ``\dump_state``. ``None``
     # keeps the historical behavior: the endpoint refuses the command.
     dump_state_model_id: int | None = None
+    # Raw ``\dump_state`` reply bytes replayed verbatim (for example recorded
+    # from a real rigctld). Takes precedence over ``dump_state_model_id``.
+    dump_state_raw: bytes | None = None
     rf_gain: float = 0.5
     af: float = 0.3
     preamp_db: int = 0
@@ -267,6 +270,8 @@ class FakeRigctldServer:
             return f"{self.state.info}\n".encode("ascii")
 
         if key in _DUMP_STATE:
+            if self.state.dump_state_raw is not None:
+                return self.state.dump_state_raw
             if self.state.dump_state_model_id is None:
                 return _error(HamlibError.ENIMPL)
             return _dump_state_block(self.state.dump_state_model_id)

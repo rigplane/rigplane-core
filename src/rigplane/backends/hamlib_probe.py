@@ -465,8 +465,20 @@ def rank_hamlib_probe(
         ]
 
     if len(matches) == 1:
+        number_matched = (
+            dump_state_model_id is not None
+            and dump_state_model_id in catalog.models
+        )
+        # The reported number is identity evidence on its own: with readable
+        # frequency and mode it confirms the match even when ``\get_info``
+        # was refused or went unanswered. Matches that come only from text
+        # still need the ``\get_info`` text itself.
         confidence: Confidence = (
-            "high" if info_text and frequency_readable and mode_readable else "medium"
+            "high"
+            if (info_text or number_matched)
+            and frequency_readable
+            and mode_readable
+            else "medium"
         )
         if (
             target.model_id is not None

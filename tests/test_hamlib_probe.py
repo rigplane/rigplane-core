@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -432,6 +433,106 @@ async def test_probe_unknown_dump_state_number_matches_nothing() -> None:
     assert candidate.suggested_model == "3073 Icom IC-7610"
     assert candidate.confidence == "high"
     assert all(item.kind != "rigctld_dump_state" for item in candidate.evidence)
+
+
+_RECORDED_RIGCTLD_CASES = [
+    (1, "Dummy", "4_6_2"),
+    (1, "Dummy", "4_7_2"),
+    (2037, "TS-590SG", "4_6_2"),
+    (2037, "TS-590SG", "4_7_2"),
+    (1036, "FT-891", "4_6_2"),
+    (1036, "FT-891", "4_7_2"),
+]
+
+
+def _recorded_catalog() -> HamlibModelCatalog:
+    return _catalog(
+        HamlibModelMetadata(model_id=1, name="Dummy"),
+        HamlibModelMetadata(model_id=2037, name="TS-590SG"),
+        HamlibModelMetadata(model_id=1036, name="FT-891"),
+    )
+
+
+def _recorded_rigctld_state(model_id: int, hamlib_version: str) -> FakeRigctldState:
+    """Replay a real ``rigctld`` recording for *model_id* and Hamlib version.
+
+    The ``\\get_info`` fixture carries the reply line; the ``\\dump_state``
+    fixture is served byte for byte instead of the hand-written block.
+    """
+    fixture_dir = Path(__file__).parent / "fixtures"
+    info = (
+        (fixture_dir / f"rigctld_get_info_{model_id}_{hamlib_version}.txt")
+        .read_text(encoding="ascii")
+        .splitlines()[0]
+    )
+    dump_raw = (
+        fixture_dir / f"rigctld_dump_state_{model_id}_{hamlib_version}.txt"
+    ).read_bytes()
+    return FakeRigctldState(info=info, dump_state_raw=dump_raw)
+
+
+@pytest.mark.parametrize(
+    ("model_id", "model_name", "hamlib_version"), _RECORDED_RIGCTLD_CASES
+)
+async def test_probe_replays_recorded_rigctld_replies(
+    model_id: int, model_name: str, hamlib_version: str
+) -> None:
+    """Every recording identifies one ``high`` candidate by reported number."""
+    async with FakeRigctldServer(
+        state=_recorded_rigctld_state(model_id, hamlib_version)
+    ) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=_recorded_catalog(),
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model == f"{model_id} {model_name}"
+    assert candidate.confidence == "high"
+    assert candidate.safe_next_action == "read_only_probe_confirmed"
+    assert server.commands_seen[-1] == r"\dump_state"
+
+
+async def test_probe_refused_get_info_with_number_present_is_high() -> None:
+    """A reported number with readable frequency and mode confirms alone."""
+    behavior = FakeRigctldBehavior(unsupported_commands={r"\get_info"})
+    state = _recorded_rigctld_state(2037, "4_7_2")
+
+    async with FakeRigctldServer(state=state, behavior=behavior) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=_recorded_catalog(),
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model == "2037 TS-590SG"
+    assert candidate.confidence == "high"
+    assert candidate.safe_next_action == "read_only_probe_confirmed"
+
+
+async def test_probe_unusable_number_and_anonymous_info_is_unchanged() -> None:
+    """No usable number and a ``\\get_info`` naming nothing: as before."""
+    state = FakeRigctldState(info="None")
+
+    async with FakeRigctldServer(state=state) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=_recorded_catalog(),
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model is None
+    assert candidate.confidence == "medium"
+    assert candidate.safe_next_action == "confirm_model"
 
 
 def test_rank_dump_state_mismatch_caps_selected_model_confidence() -> None:

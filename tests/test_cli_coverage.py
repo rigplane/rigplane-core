@@ -1978,6 +1978,62 @@ async def test_cmd_discover_hamlib_validation_confirms_real_parsed_catalog(
 
 
 @pytest.mark.asyncio
+async def test_cmd_discover_hamlib_validation_audit_shows_failed_read_model(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Without a usable number the validation payload still says why.
+
+    The desktop app will not save such an endpoint. The CLI and the web
+    server share ``build_hamlib_discovery_payload``, whose
+    ``validation.audit`` carries the failed ``read_model`` record.
+    """
+    from fake_rigctld import FakeRigctldServer, FakeRigctldState
+    from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
+
+    catalog = HamlibModelCatalog(
+        models={
+            1: HamlibModelMetadata(model_id=1, name="Dummy"),
+            2037: HamlibModelMetadata(model_id=2037, name="TS-590SG"),
+            1036: HamlibModelMetadata(model_id=1036, name="FT-891"),
+        },
+        source_tool="rigctld",
+    )
+    async with FakeRigctldServer(state=FakeRigctldState(info="None")) as server:
+        args = SimpleNamespace(
+            serial_only=True,
+            lan_only=False,
+            timeout=0.1,
+            json=True,
+            hamlib_candidates=False,
+            hamlib_validate=True,
+            rigctld_host=server.host,
+            rigctld_port=server.port,
+            hamlib_model_id=None,
+        )
+        with (
+            patch(
+                "rigplane.discovery.discover_serial_radios",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "rigplane.backends.hamlib_models.load_hamlib_model_catalog",
+                return_value=catalog,
+            ),
+        ):
+            rc = await _cmd_discover(None, args)
+
+    assert rc == 0
+    hamlib = json.loads(capsys.readouterr().out)["hamlib"]
+    read_model_records = [
+        record
+        for record in hamlib["validation"]["audit"]
+        if record["operation"] == "read_model"
+    ]
+    assert len(read_model_records) == 1
+    assert read_model_records[0]["status"] != "ok"
+
+
+@pytest.mark.asyncio
 async def test_cmd_discover_hamlib_validation_keeps_ambiguous_candidates_manual(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
