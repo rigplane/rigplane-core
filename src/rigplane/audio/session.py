@@ -221,7 +221,9 @@ class TxLease:
         switch itself to receive-only for good behind a transmission whose
         sound arrived a moment too early. The warning
         ``tx_audio_while_restoring`` is its trace. Outside a restoration
-        such a push raises, as before.
+        such a push raises, as before. A USB capture (the typed
+        ``DeadAudioCaptureClosable`` surface) converges once per episode;
+        a network radio keeps converging on every push.
         """
         if submission_guard is not None and admission is not None:
             raise ValueError("TX lease push takes a guard or an admission, not both")
@@ -232,15 +234,21 @@ class TxLease:
             # MOR-6056: while the sound is being restored, the FIRST push of
             # the episode leaves its trace in the log — written before
             # anything below can wait for the session lock (a repair round
-            # holds it through its device open) — and converges like any
-            # push: a network radio needs it. Every later push of the
-            # episode reaches the radio only while the transmit leg is live
-            # and is dropped on the spot otherwise, without the session
-            # lock: a frame comes every 20 ms, and every attempt holds the
-            # lock and can take seconds — the repair itself and a leaving
-            # listener would wait behind it.
+            # holds it through its device open). On a USB capture it is
+            # also the episode's one push that converges; every later push
+            # of the episode reaches the radio only while the transmit leg
+            # is live and is dropped on the spot otherwise, without the
+            # session lock: a frame comes every 20 ms, and every attempt
+            # holds the lock and can take seconds — the repair itself and
+            # a leaving listener would wait behind it. A network radio
+            # converges on every push, as before: its converge opens
+            # nothing, and one blip must not silence the rest of the
+            # transmission.
             restoring = session._restoring()
-            if restoring and not session._note_tx_audio_while_restoring(self.owner):
+            first_of_episode = restoring and session._note_tx_audio_while_restoring(
+                self.owner
+            )
+            if restoring and not first_of_episode and session._dead_capture_closable():
                 if not session._tx_leg_live():
                     return
             else:
@@ -329,7 +337,8 @@ class AudioSession:
         # MOR-6056: a push of this RECOVERING episode is already noted —
         # its "transmit sound while the receive audio is being restored"
         # warning is in the log, and it was the episode's one push that
-        # converges (the later ones wait for the transmit leg).
+        # converges on a USB capture (the later ones wait for the transmit
+        # leg).
         self._tx_audio_while_restoring_noted = False
         # The receive-audio silence repair loop (MOR-3401, MOR-6056): only a
         # radio implementing RxRepairRadio gets one; any other radio keeps
@@ -520,24 +529,39 @@ class AudioSession:
             return lease
 
     def _restoring(self) -> bool:
-        """Whether the receive audio is being restored (MOR-6056): the
-        session reports RECOVERING, or the repair of the episode failed
-        and no Retry has brought the sound back yet."""
-        return (
+        """Whether the receive audio is being restored (MOR-6056): a
+        receive listener is held, and the session reports RECOVERING or
+        the repair of the episode failed and no Retry has brought the
+        sound back yet.
+
+        Without a listener nothing is being restored: ``rx_restore_failed``
+        stands on for ever once the last listener left (only frames clear
+        it), and read as "restoring" it swallowed for good the transmit
+        error of a transmit-only client.
+        """
+        return bool(self._rx_subs) and (
             self.reported_state is AudioSessionState.RECOVERING
             or self._rx_restore_failed_at is not None
         )
+
+    def _dead_capture_closable(self) -> bool:
+        """The radio offers the typed ``DeadAudioCaptureClosable`` surface
+        (a USB capture): the one the silence repair is offered to and the
+        one whose stream a push can re-open. A network radio does not, and
+        keeps its path of before MOR-6056."""
+        return isinstance(self._radio, DeadAudioCaptureClosable)
 
     def _note_tx_audio_while_restoring(self, owner: str) -> bool:
         """Note a :meth:`TxLease.push` while the sound is being restored;
         True when it is the FIRST push of the episode (MOR-6056).
 
         The first push of an episode writes the one warning — transmit
-        sound arrived while the receive audio is being restored — and is
-        the one that converges; every later push of the episode is dropped
-        unless the transmit leg is live. The press is never refused or
-        delayed for it: the warning is only the trace. One flag carries
-        both facts of the episode, cleared in :meth:`_emit` where an
+        sound arrived while the receive audio is being restored — on every
+        radio, and is the one that converges on a USB capture; every later
+        push of the episode is dropped there unless the transmit leg is
+        live. A network radio converges on every push. The press is never
+        refused or delayed for it: the warning is only the trace. One flag
+        carries both facts of the episode, cleared in :meth:`_emit` where an
         episode ends (an event that no longer reports RECOVERING) or a new
         one begins (``rx_silent``).
         """
@@ -569,8 +593,10 @@ class AudioSession:
                 # exclusive codec re-opens its duplex, receive included) —
                 # silence is measured from THIS arm, not from the round
                 # before it, or the watchdog declares a fresh stream silent
-                # and the repair closes it again.
-                self._rx_armed_at = self._monotonic()
+                # and the repair closes it again. A network radio's converge
+                # opens no stream: its reference stays.
+                if self._dead_capture_closable():
+                    self._rx_armed_at = self._monotonic()
                 await self._sync_watchdog()
 
     async def _release_rx(self, sub: RxSubscription) -> None:
@@ -1033,7 +1059,7 @@ class AudioSession:
             self._state is AudioSessionState.RECOVERING
             and self._rx_subs
             and self._rx_repair is not None
-            and isinstance(self._radio, DeadAudioCaptureClosable)
+            and self._dead_capture_closable()
         ):
             self._rx_repair.offer_repair()
         # MOR-2792: surface digital-silence edges on the same loop (the USB

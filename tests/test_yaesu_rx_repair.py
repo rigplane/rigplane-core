@@ -203,13 +203,34 @@ async def test_not_transmitting_after_the_observation_read_reported_receive(
 async def test_failed_observation_read_is_not_a_transmission(
     radio: YaesuCatRadio, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A failed observation read says nothing new (MOR-6056).
+
+    With no earlier read it is not a transmission. But one timeout must
+    not END a transmission that was seen either: someone transmits with
+    the microphone, the repair needs the link up anyway, and the next
+    successful read corrects the value — read as "receiving", the repair
+    started in the middle of it. Only a successful read or
+    ``disconnect()`` changes the fact.
+    """
     read = _ptt_read(radio, monkeypatch)
+    read.error = CatTimeoutError("PTT read timed out", command="TX;")
+    reading = await radio.read_transmit_state()
+    assert reading.value is None and reading.failure == "timeout"
+    assert radio.rx_repair_transmitting() is False
+
+    read.error = None
     read.token = "1"
     await radio.read_transmit_state()
     assert radio.rx_repair_transmitting() is True
     read.error = CatTimeoutError("PTT read timed out", command="TX;")
     reading = await radio.read_transmit_state()
     assert reading.value is None and reading.failure == "timeout"
+    assert radio.rx_repair_transmitting() is True
+
+    read.error = None
+    read.token = "0"
+    reading = await radio.read_transmit_state()
+    assert reading.value is False
     assert radio.rx_repair_transmitting() is False
 
 

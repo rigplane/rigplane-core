@@ -24,7 +24,7 @@ import asyncio
 import logging
 
 import pytest
-from _order_sensitive_radios import LanLikeRadio
+from _order_sensitive_radios import ExclusiveUsbRadio, LanLikeRadio
 from test_audio_session_health import (
     _TIMEOUT,
     _ManualClock,
@@ -320,14 +320,25 @@ async def test_transmit_sound_while_restoring_is_logged_once_per_episode() -> No
         caught.detach(session_module.logger)
 
 
-class _LegDownWhileRestoring(LanLikeRadio):
-    """A LAN radio whose transmit leg is down and whose arm fails while
-    ``codec_gone`` stands — the sound has not been restored yet."""
+class _LegDownWhileRestoring(ExclusiveUsbRadio):
+    """A USB-capture radio whose transmit leg is down and whose arm fails
+    while ``codec_gone`` stands — the sound has not been restored yet.
+
+    ``close_dead_audio_capture`` is the typed ``DeadAudioCaptureClosable``
+    surface that makes it a USB capture: the one-converge rule of a push
+    while restoring is the USB rule. A LAN-shaped radio converges on every
+    frame instead (``test_lan_pushes_converge_every_frame_while_restoring``).
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.codec_gone = False
         self.pushed: list[bytes] = []
+
+    async def close_dead_audio_capture(self) -> None:
+        """DeadAudioCaptureClosable: both legs of the device go down."""
+        self.rx_running = False
+        self.tx_running = False
 
     async def start_tx(self) -> None:
         self.calls.append("start_tx")
@@ -346,7 +357,8 @@ async def test_twenty_pushes_while_restoring_converge_once_then_wait_for_the_leg
     """A push that cannot reach the radio while the sound is being
     restored is DROPPED, never raised (MOR-6056).
 
-    The leg is down and its arm fails. The FIRST push of the episode
+    A USB capture (the typed ``DeadAudioCaptureClosable`` surface): its
+    leg is down and its arm fails. The FIRST push of the episode
     converges — ONE arm attempt — and is dropped; the nineteen that
     follow are dropped at once: no arm attempt, no wait for the session
     lock. A repair (here the re-establish edge) brings the leg back, and
@@ -361,7 +373,7 @@ async def test_twenty_pushes_while_restoring_converge_once_then_wait_for_the_leg
         sub = await session.subscribe_rx("listener")
         lease = await session.acquire_tx("wsjt-x")
         assert session.reported_state is AudioSessionState.RX_TX
-        radio.state = "receiving"  # the leg died; the stream still receives
+        radio.tx_running = False  # the leg died; the stream still receives
         radio.codec_gone = True
         clock.advance(2 * _TIMEOUT)
         assert await await_until(
@@ -396,6 +408,140 @@ async def test_twenty_pushes_while_restoring_converge_once_then_wait_for_the_leg
         await sub.release()
     finally:
         caught.detach(session_module.logger)
+
+
+class _LanBlipRadio(LanLikeRadio):
+    """A LAN-shaped radio: no ``DeadAudioCaptureClosable`` surface, so no
+    USB capture to repair and no stream a push could re-open. Its transmit
+    arm and its push fail while ``arm_error`` / ``push_error`` stand; the
+    frames that reached it are recorded."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.arm_error: Exception | None = None
+        self.push_error: Exception | None = None
+        self.pushed: list[bytes] = []
+
+    async def start_tx(self) -> None:
+        if self.arm_error is not None:
+            self.calls.append("start_tx")
+            raise self.arm_error
+        await super().start_tx()
+
+    async def push_tx(self, audio_data: bytes) -> None:
+        if self.push_error is not None:
+            raise self.push_error
+        await super().push_tx(audio_data)
+        self.pushed.append(audio_data)
+
+
+async def test_lan_pushes_converge_every_frame_while_restoring() -> None:
+    """A network radio keeps what it had: every push converges (MOR-6056).
+
+    The one-converge rule (the later pushes of an episode only while the
+    leg is live) is the USB capture's: its converge can re-open the
+    device and take seconds. On a LAN-shaped radio, RECOVERING with the
+    leg down, the FIRST frame's converge fails with a transient
+    ``ConnectionError`` — dropped, never raised, the one warning written
+    — and the SECOND frame converges again and reaches the radio: the
+    same transmission. Under the USB rule the rest of it stayed silent.
+    """
+    radio = _LanBlipRadio()
+    clock = _ManualClock()
+    session = _clocked_session(radio, clock)
+    caught = _WarningLines(session_module.logger)
+    try:
+        sub = await session.subscribe_rx("listener")
+        lease = await session.acquire_tx("wsjt-x")
+        assert session.reported_state is AudioSessionState.RX_TX
+        radio.state = "receiving"  # the leg died; the stream still receives
+        radio.arm_error = ConnectionError("link blip")
+        clock.advance(2 * _TIMEOUT)
+        assert await await_until(
+            lambda: session.reported_state is AudioSessionState.RECOVERING
+        )
+
+        arms = radio.calls.count("start_tx")
+        # The first frame: its converge meets the blip — dropped, never raised.
+        await lease.push(b"\x01" * 8)
+        assert radio.pushed == []
+        assert radio.calls.count("start_tx") == arms + 1, radio.calls
+        # The blip is over: the second frame converges AGAIN and reaches
+        # the radio — the same transmission, the one warning.
+        radio.arm_error = None
+        await lease.push(b"\x02" * 8)
+        assert radio.pushed == [b"\x02" * 8]
+        assert radio.calls.count("start_tx") == arms + 2, radio.calls
+        assert _restoring(caught) == [_LINE], caught.lines
+        await lease.release()
+        await sub.release()
+    finally:
+        caught.detach(session_module.logger)
+
+
+async def test_lan_push_arming_only_the_transmit_leg_keeps_the_silence_reference() -> (
+    None
+):
+    """A network radio keeps what it had: a push opens no stream (MOR-6056).
+
+    The digital-TX path (FT8/WSJT-X over the companion): only a transmit
+    lease is held, and its push arms the lone transmit leg. No stream was
+    opened, so the receive silence reference stays where it was; moving
+    it is the USB capture's rule, whose converge can re-open the duplex.
+    """
+    radio = LanLikeRadio()
+    clock = _ManualClock()
+    session = _clocked_session(radio, clock)
+    lease = await session.acquire_tx("wsjt-x")
+    assert session.state is AudioSessionState.IDLE  # a bare lease defers the arm
+    armed_before = session._rx_armed_at
+    try:
+        await lease.push(b"\x07" * 8)
+        assert session.state is AudioSessionState.TX_ONLY
+        assert radio.state == "transmitting" and radio.calls == ["start_tx"]
+        assert session._rx_armed_at == armed_before
+    finally:
+        await lease.release()
+
+
+async def test_push_error_reaches_the_caller_once_no_listener_is_left() -> None:
+    """No restoration without a listener (MOR-6056).
+
+    The repair failed and the last receive listener left; the transmit
+    lease stays. ``rx_restore_failed`` still stands (only frames clear
+    it), but nothing is being restored for anyone — a transmit error is a
+    transmit error again and reaches the caller (the bridge degrades,
+    MOR-242) instead of being dropped for ever behind a failure nobody is
+    left to see.
+    """
+    radio = _LanBlipRadio()
+    clock = _ManualClock()
+    session = _clocked_session(radio, clock)
+    caught = _WarningLines(session_module.logger)
+    sub = lease = None
+    try:
+        sub = await session.subscribe_rx("listener")
+        lease = await session.acquire_tx("wsjt-x")
+        session.mark_rx_restore_failed()
+        assert session.rx_restore_failed
+
+        # The last listener leaves; the lease stays, the failure stands.
+        await sub.release()
+        sub = None
+        assert session.rx_demand == 0 and session.tx_demand == 1
+        assert session.rx_restore_failed
+
+        radio.push_error = ConnectionError("link blip")
+        with pytest.raises(ConnectionError, match="link blip"):
+            await lease.push(b"\x02" * 8)
+        assert radio.pushed == []
+        assert _restoring(caught) == [], caught.lines
+    finally:
+        caught.detach(session_module.logger)
+        if lease is not None:
+            await lease.release()
+        if sub is not None:
+            await sub.release()
 
 
 class _DeadDuplexRadio:
