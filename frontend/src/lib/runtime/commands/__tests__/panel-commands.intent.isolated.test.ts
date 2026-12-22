@@ -138,6 +138,8 @@ import {
   makeVoxHandlers,
   makeKeyboardHandlers,
   dispatchKeyboardRadioAction,
+  holdTuningGesture,
+  isTuningBurstObservation,
 } from '../panel-commands';
 import { resetSharedTuningAccumulatorForTests } from '../tuning-accumulator';
 import {
@@ -1587,6 +1589,71 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
     // The pre-reset paced flush must never fire and emit a stray 3rd call.
     vi.advanceTimersByTime(60);
     expect(h.sendCommand).toHaveBeenCalledTimes(2);
+  });
+
+  describe('MOR-6039: a held frequency drag keeps recognising its own sends', () => {
+    const observe = (frequency: number, marker: number) => {
+      h.state = { ...h.state!, main: { ...h.state!.main!, freqHz: frequency }, fieldStatus: {
+        ...h.state!.fieldStatus, 'main.freqHz': {
+          ...freshStatus, storePath: 'main.freqHz', lastObservedMonotonic: marker,
+        },
+      } };
+    };
+    const acknowledgeLatest = () => {
+      const command = getCommandLifecycles().at(-1)!;
+      acknowledgeCommand(command.id, command.originalEpoch, command.originalEpoch);
+    };
+
+    it('after the pointer has rested longer than the burst window, until release', () => {
+      const vfo = makeVfoHandlers();
+      const start = observedFreq();
+      const release = holdTuningGesture(0);
+      vfo.onFreqChange(start + 8_000, 0, 'drag');
+      acknowledgeLatest();
+      observe(start + 8_000, 2);
+      vi.advanceTimersByTime(5_000);
+      expect(isTuningBurstObservation(0, start + 8_000)).toBe(true);
+      release();
+      expect(isTuningBurstObservation(0, start + 8_000)).toBe(false);
+    });
+
+    it('when the radio echo is processed before the ACK', () => {
+      const vfo = makeVfoHandlers();
+      const start = observedFreq();
+      const release = holdTuningGesture(0);
+      vfo.onFreqChange(start + 8_000, 0, 'drag');
+      observe(start + 8_000, 2);
+      acknowledgeLatest();
+      expect(isTuningBurstObservation(0, start + 8_000)).toBe(true);
+      release();
+    });
+
+    it('but never a retune to a value it did not send, during a rest or not', () => {
+      const vfo = makeVfoHandlers();
+      const start = observedFreq();
+      const release = holdTuningGesture(0);
+      vfo.onFreqChange(start + 8_000, 0, 'drag');
+      acknowledgeLatest();
+      observe(start + 3_000, 2); // the radio's own knob
+      expect(isTuningBurstObservation(0, start + 3_000)).toBe(false);
+      vi.advanceTimersByTime(5_000);
+      observe(start + 5_500, 3);
+      expect(isTuningBurstObservation(0, start + 5_500)).toBe(false);
+      release();
+    });
+
+    it('and the next gesture does not inherit what the previous one sent', () => {
+      const vfo = makeVfoHandlers();
+      const start = observedFreq();
+      holdTuningGesture(0);
+      vfo.onFreqChange(start + 8_000, 0, 'drag');
+      acknowledgeLatest();
+      observe(start + 8_000, 2);
+      vi.advanceTimersByTime(5_000);
+      const release = holdTuningGesture(0);
+      expect(isTuningBurstObservation(0, start + 8_000)).toBe(false);
+      release();
+    });
   });
 
   it('MOR-1864: associates delayed accepted echoes by exact target and marker across a reversal', () => {

@@ -65,6 +65,24 @@ describe('MOR-1425 tuning accumulator', () => {
     drag.cancel();
   });
 
+  it('MOR-6039: a held drag claims only what it sent, until the context changes or it is cancelled', () => {
+    let context = 'MAIN:A';
+    const drag = createTuningAccumulator({ emit, context: () => context });
+    drag.hold(0);
+    drag.jump(0, 14_040_000, 14_050_000, 1, true);
+    drag.jump(0, 14_030_000, 14_050_000, 1, true); // paced, not sent yet
+    expect(drag.acceptsObservation(0, 14_040_000, 2)).toBe(true);
+    expect(drag.acceptsObservation(0, 14_030_000, 2)).toBe(false);
+    vi.advanceTimersByTime(5_000);
+    expect(drag.acceptsObservation(0, 14_040_000, 2)).toBe(true);
+    expect(drag.acceptsObservation(1, 14_040_000, 2)).toBe(false);
+    context = 'MAIN:B';
+    expect(drag.acceptsObservation(0, 14_040_000, 2)).toBe(false);
+    context = 'MAIN:A';
+    drag.cancel(0);
+    expect(drag.acceptsObservation(0, 14_040_000, 2)).toBe(false);
+  });
+
   it('(f) emits an isolated single step immediately, unpaced', () => {
     acc.step(0, 14_074_000, 14_075_000, 1);
     expect(emit).toHaveBeenCalledExactlyOnceWith(0, 14_075_000);

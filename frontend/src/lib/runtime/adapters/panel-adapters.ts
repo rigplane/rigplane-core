@@ -23,9 +23,9 @@ import {
   makeTxHandlers, makeFilterHandlers, makeBandHandlers,
   makePresetHandlers, makeAudioRoutingHandlers, makeRxAudioHandlers,
   makeVfoHandlers, makeScopeControlsHandlers, makeVoxHandlers, makeMemoryHandlers,
-  makeKeyboardHandlers, makeSystemHandlers, makeRepeaterHandlers, isTuningBurstObservation,
+  makeKeyboardHandlers, makeSystemHandlers, makeRepeaterHandlers, isTuningBurstObservation, holdTuningGesture,
 } from '../commands/panel-commands';
-export { isTuningBurstObservation, memoryTagLeave } from '../commands/panel-commands';
+export { holdTuningGesture, isTuningBurstObservation, memoryTagLeave } from '../commands/panel-commands';
 import { toRadioViewModel } from './radio-view-model-adapter';
 import {
   getManagedAppTxController, type ManagedAppTxController,

@@ -32,6 +32,7 @@
     getPendingFrequencyHz,
     hasPendingScopeModeChange,
     getTuningBurstFrequencyHz,
+    holdTuningGesture,
     isTuningBurstObservation,
     getVfoHandlers,
     bindSemanticSurfaceHandlers,
@@ -425,6 +426,7 @@
   });
 
   onDestroy(() => {
+    endTuningHold();
     unbindPanoramaSnapshot();
     unsubscribeTrace?.();
     trace?.dispose();
@@ -689,6 +691,12 @@
   let dragCandidate: number | null = null;
   let gestureCandidateHz = $state<number | null>(null);
   let dragging = $state(false);
+  // MOR-6039: while the pointer is held, this gesture's own sends stay recognised.
+  let releaseTuningHold: (() => void) | null = null;
+  function endTuningHold(): void {
+    releaseTuningHold?.();
+    releaseTuningHold = null;
+  }
 
   let centerHz = $derived(
     startFreq >= 0 && endFreq > startFreq ? (startFreq + endFreq) / 2 : 0,
@@ -1768,6 +1776,8 @@
       authority: accepted,
       geometry,
     });
+    endTuningHold();
+    releaseTuningHold = holdTuningGesture(accepted.receiver);
   }
 
   const DRAG_THRESHOLD_PX = 5;
@@ -1834,6 +1844,7 @@
     if (!capture || capture.pointerId !== event.pointerId || !dragSurface) return;
     const candidate = dragCandidate;
     const stable = captureFrequencyStillCurrent(capture, dragSurface);
+    endTuningHold();
     // MOR-2464 click-to-tune: a release that never crossed the drag
     // threshold on the spectrum area is a click. The upper canvas has no
     // tap recognizer of its own (unlike WaterfallCanvas, whose gesture
@@ -1866,6 +1877,7 @@
 
   function handleDragCancel(event: PointerEvent): void {
     if (!dragCapture || dragCapture.pointerId !== event.pointerId) return;
+    endTuningHold();
     dragging = false;
     dragCapture = null;
     dragSurface = null;
@@ -1891,6 +1903,7 @@
   let acceptScopeFrame: ((frame: ScopeFrame, slotKey: string) => void) | null = null;
 
   function cancelScopeGestures(): void {
+    endTuningHold();
     resizeCapture = null;
     resizeCandidate = null;
     dragCapture = null;
