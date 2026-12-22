@@ -103,6 +103,14 @@ class ProbeAuditRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class _MatchedModels:
+    """Models matched from probe info and how certain the match kind is."""
+
+    models: list[HamlibModelMetadata]
+    token_only: bool
+
+
+@dataclass(frozen=True, slots=True)
 class ProbeResult:
     """Read-only probe outcome for one redacted target."""
 
@@ -379,7 +387,9 @@ def rank_hamlib_probe(
     mode_readable: bool = False,
 ) -> list[DiscoveryCandidate]:
     """Rank safe Hamlib observations into one or more candidates."""
-    matches = _matched_models(target, catalog, info_text)
+    matched = _matched_models(target, catalog, info_text)
+    matches = matched.models
+    token_only = matched.token_only
     evidence = _ranking_evidence(
         target=target,
         catalog=catalog,
@@ -402,7 +412,12 @@ def rank_hamlib_probe(
 
     if len(matches) == 1:
         confidence: Confidence = (
-            "high" if info_text and frequency_readable and mode_readable else "medium"
+            "high"
+            if not token_only
+            and info_text
+            and frequency_readable
+            and mode_readable
+            else "medium"
         )
         return [
             _candidate(
@@ -478,11 +493,13 @@ def _matched_models(
     target: HamlibProbeTarget,
     catalog: HamlibModelCatalog,
     info_text: str | None,
-) -> list[HamlibModelMetadata]:
+) -> _MatchedModels:
     if target.model_id is not None and target.model_id in catalog.models:
-        return [catalog.models[target.model_id]]
+        return _MatchedModels(
+            models=[catalog.models[target.model_id]], token_only=False
+        )
     if not info_text or not catalog.models:
-        return []
+        return _MatchedModels(models=[], token_only=False)
 
     info = info_text.lower()
     ids = {int(value) for value in re.findall(r"\b\d{2,6}\b", info)}
@@ -490,7 +507,10 @@ def _matched_models(
         model for model_id, model in catalog.models.items() if model_id in ids
     ]
     if id_matches:
-        return sorted(id_matches, key=lambda item: item.model_id)
+        return _MatchedModels(
+            models=sorted(id_matches, key=lambda item: item.model_id),
+            token_only=False,
+        )
 
     full_name_matches = [
         model
@@ -498,7 +518,10 @@ def _matched_models(
         if _contains_full_name(info, model.name.lower())
     ]
     if full_name_matches:
-        return sorted(full_name_matches, key=lambda item: item.model_id)
+        return _MatchedModels(
+            models=sorted(full_name_matches, key=lambda item: item.model_id),
+            token_only=False,
+        )
 
     info_tokens = {
         token
@@ -506,13 +529,16 @@ def _matched_models(
         if len(token) >= 4 and not token.isdigit()
     }
     if not info_tokens:
-        return []
+        return _MatchedModels(models=[], token_only=True)
     token_matches = [
         model
         for model in catalog.models.values()
         if info_tokens & set(re.split(r"[^a-z0-9]+", model.name.lower()))
     ]
-    return sorted(token_matches, key=lambda item: item.model_id)
+    return _MatchedModels(
+        models=sorted(token_matches, key=lambda item: item.model_id),
+        token_only=True,
+    )
 
 
 def _contains_full_name(info: str, name: str) -> bool:
