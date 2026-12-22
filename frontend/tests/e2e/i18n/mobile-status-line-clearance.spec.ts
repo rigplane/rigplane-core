@@ -1669,8 +1669,12 @@ async function trustedPressesOn(page: Page, testId: string): Promise<number> {
   }, testId);
 }
 
+// The divider positions: its floor (the spectrum part at 64 px), its
+// default, and its ceiling (the waterfall at its 80 px floor).
+const DIVIDERS = ['minimum', 'default', 'maximum'] as const;
+
 for (const viewport of LANDSCAPE_VIEWPORTS) {
-  for (const divider of ['minimum', 'default'] as const) {
+  for (const divider of DIVIDERS) {
     test(`landscape ${viewport.width}x${viewport.height}, divider at ${divider}: Resume stays reachable under every line`, async ({ page }) => {
       const prepared = await prepare(page);
       const size = `${viewport.width}x${viewport.height}`;
@@ -1679,6 +1683,7 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
       await settled(page);
       await expect(page.locator('.m-landscape')).toBeVisible();
       if (divider === 'minimum') await dragLandscapeDividerToMinimum(page);
+      if (divider === 'maximum') await dragLandscapeDividerToMaximum(page);
       const column = page.locator('.m-ls-overlay');
       const resume = page.getByTestId('scope-turn-on');
       const restoring = page.getByTestId('rx-audio-restoring');
@@ -1734,7 +1739,11 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
           }
         }
 
-        // Resume: hit at its centre, and the press reaches it.
+        // Resume: hit at its centre, and the press reaches it. (The frame
+        // it asks the server with, `{"type":"enable"}` on the scope
+        // channel, is not observable in this stub: the scope channel never
+        // opens here — `requestPanoramaEnable` finds no connected channel
+        // and sends nothing — so that is left to a run against a server.)
         const resumeHit = await hitAtCentre(resume);
         expect(resumeHit.hitIsElement, `${label}: Resume is not hit at its centre`).toBe(true);
         const pressesBefore = await trustedPressesOn(page, 'scope-turn-on');
@@ -1759,6 +1768,61 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
     });
   }
 }
+
+/* ── MOR-6056 web part: a recovery shorter than the line's delay ──────
+   The restoring line keeps its layout space while it is still
+   `visibility: hidden` (its 1 s delayed appearance). The edge the layout
+   publishes (`--m-ls-overlay-bottom`) must count only what is VISIBLE: a
+   recovery that ends before the line appears moves no scope message, and
+   when the line does appear the edge follows at once. Real clocks here —
+   the recovery lasts 600 ms, the samples are taken at 300 ms and at its
+   end; the visibility is read at both, so a slow run fails on its own
+   premise instead of on the box. */
+test('landscape 844x390, divider at minimum: a recovery shorter than the restoring line\'s delay moves no scope message', async ({ page }) => {
+  const prepared = await prepare(page);
+  await page.setViewportSize({ width: 844, height: 390 });
+  prepared.setState(hiddenScopeState);
+  await page.goto('/');
+  await settled(page);
+  await expect(page.locator('.m-landscape')).toBeVisible();
+  await dragLandscapeDividerToMinimum(page);
+  const resume = page.getByTestId('scope-turn-on');
+  const restoring = page.getByTestId('rx-audio-restoring');
+  await expect(page.getByTestId('scope-hidden-overlay')).toBeVisible();
+  const before = (await resume.boundingBox())!;
+  const visibilityOf = () => restoring.evaluate((el) => getComputedStyle(el).visibility);
+
+  // The event arrives; 300 ms later the line is in the DOM, still hidden.
+  const arrivedAt = Date.now();
+  prepared.sendControl(RECOVERING_EVENT);
+  await expect(restoring).toBeAttached();
+  await page.waitForTimeout(Math.max(0, 300 - (Date.now() - arrivedAt)));
+  expect(await visibilityOf(), 'landscape: the restoring line was already visible at 300 ms').toBe('hidden');
+  const whileHidden = (await resume.boundingBox())!;
+  // The recovery ends at 600 ms — before the line's delayed appearance.
+  await page.waitForTimeout(Math.max(0, 600 - (Date.now() - arrivedAt)));
+  expect(await visibilityOf(), 'landscape: the run was too slow — the line became visible before the recovery ended').toBe('hidden');
+  prepared.sendControl(LIVE_EVENT);
+  await expect(restoring).toHaveCount(0);
+  const after = (await resume.boundingBox())!;
+
+  for (const [moment, box] of [['while the line is hidden', whileHidden], ['after the recovery ended', after]] as const) {
+    for (const edge of ['x', 'y', 'width', 'height'] as const) {
+      expect(Math.abs(box[edge] - before[edge]),
+        `landscape: Resume's ${edge} moved ${moment} (${box[edge].toFixed(2)} vs ${before[edge].toFixed(2)})`).toBeLessThanOrEqual(0.5);
+    }
+  }
+
+  // A longer recovery: the line appears, and Resume ends below it.
+  prepared.sendControl(RECOVERING_EVENT);
+  await expect(restoring).toBeVisible({ timeout: 5_000 });
+  const lineBox = (await restoring.boundingBox())!;
+  const message = await scopeMessageBox(page);
+  expect(message.y, 'landscape: the message is not below the visible restoring line'
+    + ` (message y=${message.y.toFixed(1)}, line bottom=${(lineBox.y + lineBox.height).toFixed(1)})`)
+    .toBeGreaterThanOrEqual(lineBox.y + lineBox.height + 6 - 0.5);
+  expect((await resume.boundingBox())!.y, 'landscape: Resume did not move below the visible line').toBeGreaterThan(before.y + 0.5);
+});
 
 /* ── MOR-6056 web part, the message layer's background ─────────────────
    The layer over the spectrum row (`.scope-message-layer`) is mounted for

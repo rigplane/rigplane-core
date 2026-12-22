@@ -2456,6 +2456,11 @@
   .edges-not-reported { font: 11px system-ui, sans-serif; }
   .audio-fft :global(canvas) { cursor: default; }
   .spectrum-panel {
+    /* MOR-6056 web part: the ONE value of the dB scale's width — read by
+       the scale itself and by the message layer's two offsets, so the
+       layer starts exactly where the spectrum part does at every width
+       (the media rule at the end is the one place it changes). */
+    --db-scale-w: 44px;
     position: relative;
     display: flex;
     flex-direction: column;
@@ -2496,7 +2501,7 @@
   }
 
   .db-scale {
-    flex: 0 0 44px;
+    flex: 0 0 var(--db-scale-w);
     position: relative;
     background: var(--panel);
     border-right: 1px solid var(--panel-border);
@@ -2828,7 +2833,7 @@
     min-height: 0;
     z-index: 30;
     pointer-events: none;
-    padding-left: 44px;
+    padding-left: var(--db-scale-w);
   }
 
   /* The dark message background comes with a message and leaves with it
@@ -2844,7 +2849,7 @@
      height follows its content and is never less than the row. */
   .scope-message-layer .scope-disconnected-overlay {
     bottom: auto;
-    left: 44px;
+    left: var(--db-scale-w);
     min-height: 100%;
     box-sizing: border-box;
     background: none;
@@ -2882,9 +2887,13 @@
 
   /* Mobile: hide dB scale and waterfall scale to maximize spectrum width */
   @media (max-width: 640px) {
+    /* The scale's width (`.spectrum-panel` above) goes to 0 here — one
+       value for the scale and for the message layer's two offsets. */
+    .spectrum-panel {
+      --db-scale-w: 0px;
+    }
+
     .db-scale {
-      flex: 0 0 0px;
-      width: 0;
       overflow: hidden;
       border: none;
     }
