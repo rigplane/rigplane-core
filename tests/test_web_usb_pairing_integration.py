@@ -1702,6 +1702,26 @@ class _Mor5889Pump:
     loop has settled, before time moves on. Virtual time can therefore never
     pass a read's start or its due moment.
 
+    Run 4: the tree read is not the only real thread. ``virtual_clock``
+    inlines only the loop's default executor, so every job on
+    ``bounded_portaudio_pool`` — the enumeration and pairing
+    (``run_bounded``) around the tree read in ``_select_devices_bounded``,
+    stream opens (``open_stream_bounded``) and stops (``_submit_stop``) —
+    runs on a real worker, while the loop-side caller bounds it with a
+    VIRTUAL timer. A step that moved time while such a job was still queued
+    burned its whole budget in the real milliseconds the worker needed to
+    start (CI: "RX device enumeration timed out after 5.000000000000001s"
+    for a job that takes no time, the 8 s "RX stream stop timed out", a
+    connect that never completed in 10 virtual seconds, a read that started
+    at 0.6 instead of 0.0). So before every step the pump also waits, on
+    real time, until ``bounded_portaudio_pool.inflight`` counts nothing but
+    a slow read blocked in the fake reader (that one is submitted through
+    ``submit_tracked_sync`` and counts too; the pump releases it at its due
+    second), then lets the loop settle and repeats until quiet: a settled
+    job's loop-side waiter can submit the next one (enumeration → tree read
+    → pairing → open). No pool job here needs virtual time to finish, so
+    the real-time wait cannot deadlock.
+
     ``reads`` collects one record per slow read in worker-entry order, with
     the ``started`` / ``due`` / ``ended`` virtual seconds. ``slow`` engages
     the fake reader; ``release_all`` frees every blocked read at teardown.
@@ -1765,45 +1785,84 @@ class _Mor5889Pump:
             return record
         return None
 
-    async def elapse(self, delta, description=""):
-        """Advance virtual time by *delta*; never past a slow read's due."""
-        clock = self.clock
-        target = clock() + delta
+    def _blocked_records(self):
+        """Every slow-read record whose worker is parked in the fake reader."""
+        with self._reads_lock:
+            return [
+                record
+                for record in self.reads
+                if record.entered.is_set() and not record.release.is_set()
+            ]
+
+    async def _settle_pool(self, description=""):
+        """Wait out every PortAudio pool job but a blocked slow tree read.
+
+        Real time only (``await_until``); virtual time does not move here.
+        The pool is read through the module at call time: the suite's pool
+        isolation fixture resets the singleton in place. The one allowed
+        survivor is a slow tree read blocked in the fake reader — the pump
+        releases it itself at its due second. A pending read that has not
+        reached its worker yet counts in ``inflight`` without a record, so
+        it is awaited into the fake reader first.
+        """
+        pool = usb_driver.bounded_portaudio_pool
         while True:
             read = self._in_flight_read()
             if read is not None:
-                entered = await await_until(
-                    lambda: self._live_record() or read.future.done(),
+                await await_until(
+                    lambda: self._live_record() is not None or read.future.done(),
                     timeout=60.0,
                     description="the in-flight USB tree read entering the fake"
                     f" reader ({description})",
                 )
-                record = entered if entered is not True else None
-                if record is not None:
-                    if record.due <= target:
-                        # Due inside this window: land exactly on it, release
-                        # the worker, and wait out the completion and the
-                        # loop settle before time moves on.
-                        await clock.elapse(max(0.0, record.due - clock()))
-                        record.release.set()
-                        await await_until(
-                            read.future.done,
-                            timeout=60.0,
-                            description="the due USB tree read finishing"
-                            f" ({description})",
-                        )
-                        record.ended = clock()
-                        await clock.elapse(0)
-                        continue
-                    # Due beyond this window: land on the target without
-                    # passing the read.
-                    await clock.elapse(max(0.0, target - clock()))
-                    return
+            await await_until(
+                lambda: pool.inflight <= len(self._blocked_records()),
+                timeout=60.0,
+                description=f"the PortAudio worker pool settling ({description})",
+            )
+            # A settled job's loop-side waiter can submit the next one.
+            await self.clock.elapse(0)
+            read = self._in_flight_read()
+            if pool.inflight <= len(self._blocked_records()) and (
+                read is None or self._live_record() is not None
+            ):
+                return
+
+    async def elapse(self, delta, description=""):
+        """Advance virtual time by *delta*; never past a slow read's due.
+
+        Every movement is one capped step, preceded by the pool settle: a
+        pool job submitted by a timer fired inside a step is waited out
+        before the next step, long before its virtual budget can burn. A
+        blocked read's steps stop exactly at its due second.
+        """
+        clock = self.clock
+        target = clock() + delta
+        while True:
+            await self._settle_pool(description)
+            read = self._in_flight_read()
+            record = self._live_record() if read is not None else None
+            if record is not None and clock() >= record.due:
+                # The read is due: release the worker, and wait out the
+                # completion and the loop settle before time moves on.
+                record.release.set()
+                await await_until(
+                    read.future.done,
+                    timeout=60.0,
+                    description=f"the due USB tree read finishing ({description})",
+                )
+                record.ended = clock()
+                await clock.elapse(0)
+                continue
             remaining = target - clock()
             if remaining <= 0:
                 await clock.elapse(0)
                 return
-            await clock.elapse(min(_MOR5889_PUMP_STEP_S, remaining))
+            step = min(_MOR5889_PUMP_STEP_S, remaining)
+            if record is not None:
+                # Never pass the read's due second: the last step lands on it.
+                step = min(step, record.due - clock())
+            await clock.elapse(step)
 
     async def wait_for(self, condition, description, timeout=30.0):
         """Poll *condition* on a real deadline, moving time only via the pump.
@@ -1823,8 +1882,9 @@ class _Mor5889Pump:
                     f"timed out after {timeout}s and {released:g}s of released "
                     f"virtual time waiting for {description}"
                 )
+            before = self.clock()
             await self.elapse(_MOR5889_PUMP_STEP_S, description)
-            released += _MOR5889_PUMP_STEP_S
+            released += self.clock() - before
             time.sleep(0.01)
             await asyncio.sleep(0)
 
