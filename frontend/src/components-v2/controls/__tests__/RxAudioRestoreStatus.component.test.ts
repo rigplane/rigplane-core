@@ -189,12 +189,19 @@ describe('RX restoration retry', () => {
     button.click();
     reply({ accepted: false, reason: 'not_applicable' }, transport.sendCommand.mock.calls[2][2]!);
     await tick();
+    // The refusal's own 5 s clock is the only timer left (the command's
+    // 10 s timeout went with its reply), so the clear below is proven on
+    // a timer that really exists.
+    expect(vi.getTimerCount()).toBe(1);
     await unmount(component!);
     component = null;
+    // The timer is really cleared by the unmount, not merely silent.
+    expect(vi.getTimerCount()).toBe(0);
     // No clock fire after unmount: running every timer to completion must
     // simply do nothing (a leaked timer would throw on the dead component).
     await vi.runAllTimersAsync();
     await tick();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each(['not-sent', 'error', 'invalid-result', 'disconnected', 'timeout'])('re-enables after %s and shows a failure', async (outcome) => {

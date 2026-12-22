@@ -2407,9 +2407,16 @@ describe('control channel singleton', () => {
     expect(isRxRestoring()).toBe(false);
     expect(isRxSilent()).toBe(false);
 
-    // An unknown or missing state counts as "not restoring".
+    // An unknown or missing state counts as "not restoring". Each case
+    // starts from `recovering`, so a handler that ignored the message
+    // would leave the store restoring and fail here (from `rx_only` both
+    // cases passed for nothing).
+    sendAudioSession({ state: 'recovering', rxSilent: true });
+    expect(isRxRestoring()).toBe(true);
     sendAudioSession({ state: 'bogus' });
     expect(isRxRestoring()).toBe(false);
+    sendAudioSession({ state: 'recovering', rxSilent: true });
+    expect(isRxRestoring()).toBe(true);
     sendAudioSession({ rxSilent: false });
     expect(isRxRestoring()).toBe(false);
     disconnect();
