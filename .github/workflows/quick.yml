@@ -233,8 +233,8 @@ jobs:
     # direction 2026-11-20): every build runner, ARM64 or X64, carries
     # self-hosted,Linux,build, so either pool may pick this job up.
     # Merge groups request the reserved queue lane (MOR-4097): the X64 queue
-    # runners carry self-hosted,Linux,X64,queue and no build label (the one
-    # ARM64 queue runner carries queue-arm64, kept for the visual e2e leg), so
+    # runners carry self-hosted,Linux,X64,queue and no build label (the
+    # ARM64 queue runners carry queue-arm64, for the visual e2e leg), so
     # a merge group no longer waits FIFO behind pull-request runs on
     # the shared build pool. Pull-request runs keep the build pool.
     # runs-on-allowlist: event-conditional pool — merge_group requests
@@ -367,7 +367,7 @@ jobs:
     # architecture as the visual.yml pixel-diff job, so it must run on ARM64
     # and must not regenerate baselines from an X64 render.
     # The visual leg requests the ARM64 queue-arm64 lane for every event
-    # (MOR-4097 lane, 4 slots: mm-queue-core-1, mini-server-queue-core-1..3).
+    # (MOR-4097 lane, 2 slots: mm-queue-core-1, mini-server-queue-core-1).
     # On the build pool it starved: arch-neutral build jobs take the five
     # ARM64 build slots first-come, so with four pull-request runs in flight
     # the visual leg waited 19 minutes while the queue-arm64 slots sat idle
@@ -597,8 +597,8 @@ jobs:
     # architecture requirement — before MOR-4214 it ran on ARM64 — so any
     # build runner may pick this job up.
     # Merge groups request the reserved queue lane (MOR-4097): the X64 queue
-    # runners carry self-hosted,Linux,X64,queue and no build label (the one
-    # ARM64 queue runner carries queue-arm64, kept for the visual e2e leg), so
+    # runners carry self-hosted,Linux,X64,queue and no build label (the
+    # ARM64 queue runners carry queue-arm64, for the visual e2e leg), so
     # a merge group no longer waits FIFO behind pull-request runs on
     # the shared build pool. Pull-request runs keep the build pool.
     # runs-on-allowlist: event-conditional pool — merge_group requests
@@ -797,8 +797,8 @@ jobs:
     # architecture requirement — before MOR-4214 it ran on ARM64 — so any
     # build runner may pick this job up.
     # Merge groups request the reserved queue lane (MOR-4097): the X64 queue
-    # runners carry self-hosted,Linux,X64,queue and no build label (the one
-    # ARM64 queue runner carries queue-arm64, kept for the visual e2e leg), so
+    # runners carry self-hosted,Linux,X64,queue and no build label (the
+    # ARM64 queue runners carry queue-arm64, for the visual e2e leg), so
     # a merge group no longer waits FIFO behind pull-request runs on
     # the shared build pool. Pull-request runs keep the build pool.
     # runs-on-allowlist: event-conditional pool — merge_group requests
