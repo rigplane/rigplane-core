@@ -496,9 +496,10 @@ Extraction (semantic surfaces): the strings of
 `frontend/src/semantic/RadioMemoryList.svelte` now live in the locale
 catalogs (`frontend/src/lib/i18n/locales/*.json`); the English source is
 unchanged, only its source moved. Reused keys: `core.memory.recall`,
-`core.memory.store`, `common.action.cancel`, `core.spectrum.more`.
+`core.memory.store`, `common.action.cancel`.
 New keys: `core.memory.radioMemories`, `core.memory.radioMemoriesLabel`,
-`core.memory.group`, `core.memory.reload`, `core.memory.storedCount.one` /
+`core.memory.group`, `core.memory.reload`, `core.memory.loadMore`,
+`core.memory.storedCount.one` /
 `.other` (via `tPlural`), `core.memory.reading` (`{count}`),
 `core.memory.recallOnRadio`, `core.memory.memoryChannelsLabel`,
 `core.memory.showAll`, `core.memory.storeToChannel`,

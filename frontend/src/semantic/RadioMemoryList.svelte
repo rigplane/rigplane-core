@@ -80,7 +80,7 @@
     </button>
     {#if hasMore}
       <button type="button" data-testid="radio-memories-more" onclick={() => onLoadMore?.()} disabled={status === 'loading'}>
-        {t('core.spectrum.more')}
+        {t('core.memory.loadMore')}
       </button>
     {/if}
     <span data-testid="radio-memories-status" data-status={status}>

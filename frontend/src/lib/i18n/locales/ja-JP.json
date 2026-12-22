@@ -443,6 +443,7 @@
   "core.memory.radioMemoriesLabel": "トランシーバーのメモリーチャンネル",
   "core.memory.group": "グループ",
   "core.memory.reload": "再読込",
+  "core.memory.loadMore": "さらに表示",
   "core.memory.storedCount.one": "保存済み {count} 件",
   "core.memory.storedCount.other": "保存済み {count} 件",
   "core.memory.reading": "読み取り中… {count}",

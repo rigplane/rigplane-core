@@ -416,6 +416,7 @@
   "core.memory.radioMemoriesLabel": "Radio memory channels",
   "core.memory.group": "Group",
   "core.memory.reload": "Reload",
+  "core.memory.loadMore": "More",
   "core.memory.storedCount.one": "{count} stored",
   "core.memory.storedCount.other": "{count} stored",
   "core.memory.reading": "Reading… {count}",

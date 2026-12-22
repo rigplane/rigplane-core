@@ -416,6 +416,7 @@
   "core.memory.radioMemoriesLabel": "Каналы памяти радио",
   "core.memory.group": "Группа",
   "core.memory.reload": "Обновить",
+  "core.memory.loadMore": "Ещё",
   "core.memory.storedCount.one": "Сохранено: {count}",
   "core.memory.storedCount.other": "Сохранено: {count}",
   "core.memory.reading": "Чтение… {count}",
