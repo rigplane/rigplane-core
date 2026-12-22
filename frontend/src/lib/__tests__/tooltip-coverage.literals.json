@@ -1,0 +1,202 @@
+{
+  "../../AppGlobalHost.svelte": {
+    "Unkey transmitter": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../components-v2/controls/ThemePicker.svelte": {
+    "Choose theme": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Use main theme for VFO": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../components-v2/layout/MobileRadioLayout.svelte": {
+    "Unkey transmitter": {
+      "count": 2,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../components-v2/panels/AudioRoutingControl.svelte": {
+    "Route MAIN to left channel, SUB to right channel": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../components-v2/panels/DspPanel.svelte": {
+    "AGC Time — click for settings": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Auto Notch": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Manual Notch — click to toggle; long-press for settings": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "NB — click to toggle; long-press for settings": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "NR — click to toggle; long-press for settings": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../components-v2/panels/MemoryPanel.svelte": {
+    "Clear channel": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Click to edit name": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Recall to VFO": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Store VFO to this channel": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../components/spectrum/SpectrumPanel.svelte": {
+    "Drag to resize filter width": {
+      "count": 2,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../components/spectrum/SpectrumToolbar.svelte": {
+    "Automatic waterfall noise floor": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Click to step up, right-click to step down": {
+      "count": 2,
+      "reason": "Untranslated tooltip string"
+    },
+    "Decrease span": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Decrease speed": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Decrease tuning step": {
+      "count": 2,
+      "reason": "Untranslated tooltip string"
+    },
+    "Display settings (BRT / REF)": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Dual scope": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Increase span": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Increase speed": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Increase tuning step": {
+      "count": 2,
+      "reason": "Untranslated tooltip string"
+    },
+    "Request scope viewer data": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Scope hold": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Scope settings": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Scope span": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Scope sweep speed": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Select visible layers": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Show/hide band plan overlay": {
+      "count": 2,
+      "reason": "Untranslated tooltip string"
+    },
+    "Switch scope receiver": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../lib/local-extensions/LocalExtensionsHost.svelte": {
+    "Collapse": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Dock bottom": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Dock left": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Dock right": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Float": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../semantic/DspSurface.svelte": {
+    "AGC Time — click for settings": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../semantic/MemorySurface.svelte": {
+    "Clear channel": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Click to edit name": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Recall to VFO": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Store VFO to this channel": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../semantic/RadioMemoryList.svelte": {
+    "Recall this channel on the radio": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  }
+}

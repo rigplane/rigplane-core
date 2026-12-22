@@ -1,0 +1,164 @@
+{
+  "../../components-v2/controls/BandSelector.svelte": {
+    "HardwareButton {preset.name}": {
+      "count": 1,
+      "reason": "Band preset key: the visible label names the band"
+    },
+    "button HAM": {
+      "count": 1,
+      "reason": "Band tab key: the visible word names the band set"
+    },
+    "button {t('core.band.tab.broadcast')}": {
+      "count": 1,
+      "reason": "Band tab key: the visible word names the band set"
+    }
+  },
+  "../../components-v2/controls/ManagedTotStatusControl.svelte": {
+    "button data-testid=\"managed-tot-close\"": {
+      "count": 1,
+      "reason": "Plain x close button"
+    }
+  },
+  "../../components-v2/dialogs/ConfirmDialog.svelte": {
+    "button data-testid=\"confirm-dialog-close\"": {
+      "count": 1,
+      "reason": "Plain Close button with a visible word"
+    }
+  },
+  "../../components-v2/dialogs/SendReportDialog.svelte": {
+    "button aria-label={t('common.action.close')}": {
+      "count": 1,
+      "reason": "Plain x close button"
+    },
+    "button data-testid=\"btn-cancel\"": {
+      "count": 1,
+      "reason": "Plain Cancel button with a visible word"
+    },
+    "button data-testid=\"btn-close\"": {
+      "count": 1,
+      "reason": "Plain Close button with a visible word"
+    },
+    "button {t('common.action.cancel')}": {
+      "count": 1,
+      "reason": "Plain Cancel button with a visible word"
+    }
+  },
+  "../../components-v2/layout/KeyboardHandler.svelte": {
+    "button Close": {
+      "count": 1,
+      "reason": "Plain Close button with a visible word"
+    }
+  },
+  "../../components-v2/layout/MobileRadioLayout.svelte": {
+    "HardwareButton {d === 0 ? 'OFF' : `D${d}`}": {
+      "count": 1,
+      "reason": "Data mode key: the visible label names the data mode"
+    },
+    "HardwareButton {m}": {
+      "count": 1,
+      "reason": "Operating mode key: the visible label names the mode"
+    },
+    "button {m}": {
+      "count": 1,
+      "reason": "Operating mode key: the visible label names the mode"
+    }
+  },
+  "../../components-v2/layout/RadioLayout.svelte": {
+    "button aria-label={t('common.action.close')}": {
+      "count": 1,
+      "reason": "Plain x close button"
+    }
+  },
+  "../../components-v2/layout/StatusBar.svelte": {
+    "button ✕": {
+      "count": 1,
+      "reason": "Plain x close button"
+    }
+  },
+  "../../components-v2/panels/CwPanel.svelte": {
+    "HardwareButton {choice.label}": {
+      "count": 1,
+      "reason": "Break-in mode key: the visible label names the mode"
+    }
+  },
+  "../../components-v2/panels/EssentialsPanel.svelte": {
+    "HardwareButton {m}": {
+      "count": 1,
+      "reason": "Operating mode key: the visible label names the mode"
+    }
+  },
+  "../../components-v2/panels/FilterPanel.svelte": {
+    "button Close": {
+      "count": 1,
+      "reason": "Plain Close button with a visible word"
+    }
+  },
+  "../../components-v2/panels/MemoryPanel.svelte": {
+    "button Cancel": {
+      "count": 1,
+      "reason": "Plain Cancel button with a visible word"
+    }
+  },
+  "../../components-v2/panels/ModePanel.svelte": {
+    "HardwareButton DATA": {
+      "count": 1,
+      "reason": "Data mode toggle: the visible word names the mode"
+    },
+    "HardwareButton {option.label}": {
+      "count": 1,
+      "reason": "Data mode key: the visible label names the mode"
+    }
+  },
+  "../../components-v2/panels/TxPanel.svelte": {
+    "button aria-label={t('common.action.close')}": {
+      "count": 1,
+      "reason": "Plain x close button"
+    }
+  },
+  "../../components/spectrum/BandPlanOverlay.svelte": {
+    "button ✕": {
+      "count": 1,
+      "reason": "Plain x close button"
+    }
+  },
+  "../../components/spectrum/EiBiBrowser.svelte": {
+    "button ✕": {
+      "count": 1,
+      "reason": "Plain x close button"
+    }
+  },
+  "../../components/spectrum/ScopeSettingsPopover.svelte": {
+    "button x": {
+      "count": 1,
+      "reason": "Plain x close button"
+    }
+  },
+  "../../components/spectrum/SpectrumToolbar.svelte": {
+    "button aria-label=\"Close\"": {
+      "count": 1,
+      "reason": "Plain x close button"
+    },
+    "button {e}": {
+      "count": 1,
+      "reason": "Digit key: the visible label is the scope edge number"
+    }
+  },
+  "../../semantic/BandInstrumentHost.svelte": {
+    "button data-testid={`band-choice-${choice.name}`}": {
+      "count": 1,
+      "reason": "Band key: the visible label names the band"
+    }
+  },
+  "../../semantic/FrequencyEntryDialog.svelte": {
+    "button aria-label={closeLabel}": {
+      "count": 1,
+      "reason": "Plain x close button"
+    }
+  },
+  "../../semantic/MemorySurface.svelte": {
+    "button Cancel": {
+      "count": 1,
+      "reason": "Plain Cancel button with a visible word"
+    }
+  }
+}
