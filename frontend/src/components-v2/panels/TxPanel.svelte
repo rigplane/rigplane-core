@@ -1,7 +1,9 @@
 <script lang="ts">
   import { CAPABILITY_ATTRIBUTE, CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
-  import { onDestroy, untrack } from 'svelte';
-  import type { TxAuxScalarHandles } from '../../semantic/tx-aux-scalar';
+  import { getContext, onDestroy, untrack } from 'svelte';
+  import {
+    TX_AUDIO_SETTINGS_CONTEXT, type OpenTxAudioSettings, type TxAuxScalarHandles, type TxAuxScalarPresentation,
+  } from '../../semantic/tx-aux-scalar';
   import type { TxAuxFiniteHandles } from '../../semantic/tx-aux-finite';
   import { HardwareButton } from '$lib/Button';
   import { ValueControl } from '../controls/value-control';
@@ -34,8 +36,16 @@
   import { t } from '$lib/i18n';
   import ModInputTxWarning from './ModInputTxWarning.svelte';
   import ManagedTotControl from '../controls/ManagedTotControl.svelte';
-  import TxMicProcessingControl from '../controls/TxMicProcessingControl.svelte';
-  import TxInputDeviceControl from '../controls/TxInputDeviceControl.svelte';
+
+  // The microphone controls live in exactly one place per layout (the desktop
+  // Settings transmit section, the phone TX sheet). This dialog links there
+  // instead of mounting them again.
+  const openTxAudioSettings = getContext<OpenTxAudioSettings | undefined>(TX_AUDIO_SETTINGS_CONTEXT);
+
+  const levelPresentation = (label: string): TxAuxScalarPresentation => ({
+    form: 'hbar', showLabel: true, showValue: true,
+    variant: 'hardware-illuminated', label, showDisabledReason: true,
+  });
 
   let {
     showManagedTotControl = false,
@@ -271,8 +281,8 @@
       // on <html>). The dialog follows its anchor, but stays inside the
       // viewport: never above the chrome edge, never so low that less than
       // MIN_TX_MODAL_HEIGHT remains reachable, and height-capped at what is
-      // left so the level rows and the microphone processing rows scroll
-      // (MOR-4596) instead of running past the bottom edge.
+      // left so the level rows and the settings link scroll into view
+      // instead of running past the bottom edge.
       const chromeTop = Number.parseFloat(
         getComputedStyle(document.documentElement).getPropertyValue('--rp-chrome-top'),
       ) || 0;
@@ -420,73 +430,86 @@
         onpointercancel={lpEnd}
         onpointerleave={lpEnd}
       >
-        ⚙ LEVELS
+        ⚙ {t('core.settings.txLevels.trigger')}
       </HardwareButton>
     </div>
   </div>
 {/if}
 
 {#if settingsOpen}
-  <button type="button" class="modal-backdrop" aria-label="Close TX settings" onclick={() => (settingsOpen = false)}></button>
-  <div class="tx-modal" role="dialog" aria-label="TX level settings" style={modalStyle}>
+  <button type="button" class="modal-backdrop" aria-label={t('core.settings.txLevels.close')} onclick={() => (settingsOpen = false)}></button>
+  <div class="tx-modal" role="dialog" aria-label={t('core.settings.txLevels.dialogLabel')} style={modalStyle}>
     <div class="modal-header">
-      <span class="modal-title">TX LEVELS</span>
-      <button class="modal-close" onclick={() => (settingsOpen = false)}>✕</button>
+      <span class="modal-title">{t('core.settings.txLevels.title')}</span>
+      <button class="modal-close" aria-label={t('common.action.close')} onclick={() => (settingsOpen = false)}>✕</button>
     </div>
     <div class="modal-body" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txSettings.id }}>
       <div class="tx-level-slot" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.rfPower.id }}>
         {#if scalarHandles}
-          {@render scalarHandles.rfPower({ form: 'hbar', showLabel: true, showValue: true, variant: 'hardware-illuminated' })}
+          {@render scalarHandles.rfPower(levelPresentation(t('core.settings.txLevels.rfPower')))}
         {:else}
-          <ValueControl {...feedbackIntegratedControl} label="RF Power" binding={rfPowerBinding}
+          <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.rfPower')} binding={rfPowerBinding}
             renderer="hbar" displayFn={rfPowerLabel} accentColor="var(--v2-accent-red)"
             issuedStatusPresentation={rfPowerStatus} variant="hardware-illuminated" />
+          {#if !rfPowerBinding.view.editable}
+            <p class="tx-level-reason">{t('core.settings.txLevels.disabledReason')}</p>
+          {/if}
         {/if}
       </div>
       <!-- MOR-2658: each level value keeps its own reserved slot (`4ch`
            covers `100%`) so a first reading cannot shift the row. -->
       <div class="tx-level-slot">
         {#if scalarHandles}
-          {@render scalarHandles.micGain({ form: 'hbar', showLabel: true, showValue: true, variant: 'hardware-illuminated' })}
+          {@render scalarHandles.micGain(levelPresentation(t('core.settings.txLevels.micGain')))}
         {:else}
-          <ValueControl {...feedbackIntegratedControl} label="Mic Gain" binding={micGainBinding}
+          <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.micGain')} binding={micGainBinding}
             renderer="hbar" displayFn={rawTxLevelDisplay} accentColor="var(--v2-accent-orange)"
             issuedStatusPresentation={micGainStatus} variant="hardware-illuminated" />
+          {#if !micGainBinding.view.editable}
+            <p class="tx-level-reason">{t('core.settings.txLevels.disabledReason')}</p>
+          {/if}
         {/if}
       </div>
       {#if compActive}
         <div class="tx-level-slot">
           {#if scalarHandles}
-            {@render scalarHandles.compressorLevel({ form: 'hbar', showLabel: true, showValue: true, variant: 'hardware-illuminated' })}
+            {@render scalarHandles.compressorLevel(levelPresentation(t('core.settings.txLevels.compressorLevel')))}
           {:else}
-            <ValueControl {...feedbackIntegratedControl} label="Comp Level" binding={compLevelBinding}
+            <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.compressorLevel')} binding={compLevelBinding}
               renderer="hbar" displayFn={rawTxLevelDisplay} accentColor="var(--v2-accent-orange)"
               issuedStatusPresentation={compLevelStatus} variant="hardware-illuminated" />
+            {#if !compLevelBinding.view.editable}
+              <p class="tx-level-reason">{t('core.settings.txLevels.disabledReason')}</p>
+            {/if}
           {/if}
         </div>
       {/if}
       {#if showMon && monActive}
         <div class="tx-level-slot">
           {#if scalarHandles}
-            {@render scalarHandles.monitorLevel({ form: 'hbar', showLabel: true, showValue: true, variant: 'hardware-illuminated' })}
+            {@render scalarHandles.monitorLevel(levelPresentation(t('core.settings.txLevels.monitorLevel')))}
           {:else}
-            <ValueControl {...feedbackIntegratedControl} label="Mon Level" binding={monLevelBinding}
+            <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.monitorLevel')} binding={monLevelBinding}
               renderer="hbar" displayFn={rawTxLevelDisplay} accentColor="var(--v2-accent-orange)"
               issuedStatusPresentation={monLevelStatus} variant="hardware-illuminated" />
+            {#if !monLevelBinding.view.editable}
+              <p class="tx-level-reason">{t('core.settings.txLevels.disabledReason')}</p>
+            {/if}
           {/if}
         </div>
       {/if}
       <div class="tx-level-slot">
         {#if scalarHandles}
-          {@render scalarHandles.driveGain({ form: 'hbar', showLabel: true, showValue: true, variant: 'hardware-illuminated' })}
+          {@render scalarHandles.driveGain(levelPresentation(t('core.settings.txLevels.driveGain')))}
         {:else}
-          <ValueControl {...feedbackIntegratedControl} label="Drive Gain" binding={driveGainBinding}
+          <ValueControl {...feedbackIntegratedControl} label={t('core.settings.txLevels.driveGain')} binding={driveGainBinding}
             renderer="hbar" displayFn={rawTxLevelDisplay} accentColor="var(--v2-accent-orange)"
             issuedStatusPresentation={driveGainStatus} variant="hardware-illuminated" />
+          {#if !driveGainBinding.view.editable}
+            <p class="tx-level-reason">{t('core.settings.txLevels.disabledReason')}</p>
+          {/if}
         {/if}
-      </div>
-      <TxMicProcessingControl />
-      <TxInputDeviceControl />
+        </div>
       {#if autoLan.available}
         <!-- MOR-618: opt-in auto LAN MOD-input for web TX (default OFF) -->
         <div class="auto-lan-section">
@@ -503,6 +526,16 @@
         </div>
       {/if}
     </div>
+    {#if openTxAudioSettings}
+      <!-- Outside the capability-marked body on purpose: opening Settings is
+           not a TX operation, and the link must stay usable whenever the
+           dialog itself opens. -->
+      <a href="#settings-tx-audio" class="tx-audio-settings-link" onclick={(event) => {
+        event.preventDefault();
+        settingsOpen = false;
+        openTxAudioSettings();
+      }}>{t('core.settings.txAudio.openLink')}</a>
+    {/if}
   </div>
 {/if}
 
@@ -652,6 +685,19 @@
     display: inline-block;
     min-width: 4ch;
     font-variant-numeric: tabular-nums;
+  }
+
+  .tx-level-reason {
+    margin: 4px 0 0;
+    color: var(--v2-text-dim, #888);
+    font-size: 10px;
+  }
+
+  .tx-audio-settings-link {
+    display: block;
+    margin: 0 10px 10px;
+    color: var(--v2-accent-cyan);
+    font-size: 11px;
   }
 
   .auto-lan-section {

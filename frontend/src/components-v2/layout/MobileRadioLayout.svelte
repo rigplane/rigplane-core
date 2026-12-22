@@ -24,6 +24,7 @@
   import FilterPanel from '../panels/FilterPanel.svelte';
   import RxAudioPanel from '../panels/RxAudioPanel.svelte';
   import TxPanel from '../panels/TxPanel.svelte';
+  import { TX_AUDIO_SETTINGS_CONTEXT, type OpenTxAudioSettings } from '../../semantic/tx-aux-scalar';
   import TxMicProcessingControl from '../controls/TxMicProcessingControl.svelte';
   import TxInputDeviceControl from '../controls/TxInputDeviceControl.svelte';
   import DspPanel from '../panels/DspPanel.svelte';
@@ -86,7 +87,7 @@
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { createManagedTxGesture, createPttHold } from '../wiring/managed-tx-gesture';
   import { vibrate } from '$lib/utils/haptics';
-  import { onMount, onDestroy, tick } from 'svelte';
+  import { onMount, onDestroy, setContext, tick } from 'svelte';
   import { acquireSwapBridge } from '$lib/runtime/swap-bridge';
 
   // ── State — via runtime ──
@@ -222,8 +223,48 @@
   let modeModalOpen = $state(false);
   let filterModalOpen = $state(false);
   let txSettingsOpen = $state(false);
+  let txAudioSettings = $state<HTMLDivElement | null>(null);
   let powerModalOpen = $state(false);
   let mobileMeterSource = $state<MeterSource>('POWER');
+  let setupOpener: HTMLElement | null = null;
+
+  /**
+   * MOR-5791 C1 — the single entry point for the phone settings surfaces.
+   * The Setup entry and the TX levels link both come through here. Opening
+   * Setup first unmounts the TX sheet, so only one settings surface is ever
+   * mounted; closing Setup returns focus to the entry that opened it.
+   *
+   * MOR-5791 C1 fix: this refuses NOTHING for remote controllers. On
+   * origin/main both entries were unconditional — only the power control hid
+   * itself from remotes (still gated in the sheet below), while the extension
+   * host still refuses radio-controls/power for them. Restoring exactly that.
+   */
+  async function requestOpen(
+    target: 'setup-entry' | 'tx-sheet',
+    intent: 'root' | 'tx-audio' = 'root',
+    opener?: HTMLElement | null,
+  ): Promise<boolean> {
+    if (target === 'setup-entry') {
+      if (txSettingsOpen) {
+        txSettingsOpen = false;
+        await tick();
+      }
+      setupOpener = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      setupOpen = true;
+      await tick();
+    } else if (intent === 'tx-audio') {
+      txAudioSettings?.focus();
+    }
+    return true;
+  }
+
+  function returnSetupFocus(): void {
+    const opener = setupOpener;
+    setupOpener = null;
+    if (opener && document.contains(opener)) opener.focus();
+  }
+
+  setContext<OpenTxAudioSettings>(TX_AUDIO_SETTINGS_CONTEXT, () => { void requestOpen('tx-sheet', 'tx-audio'); });
 
   function selectMobileMeterSource(source: string) {
     if (source === 'S' || source === 'SWR' || source === 'POWER') {
@@ -751,7 +792,7 @@
       <div class="m-vfo-freq" bind:this={vfoFreqElement}>
         <FrequencyDisplay freq={headerFrequency.frequencyHz} pendingDisplayHz={headerPendingFrequencyHz} compact active />
       </div>
-      <button class="m-settings-btn" onclick={() => (setupOpen = true)} aria-label={t('core.mobile.setupButton')}>
+      <button class="m-settings-btn" onclick={(event) => void requestOpen('setup-entry', 'root', event.currentTarget)} aria-label={t('core.mobile.setupButton')}>
         <Settings size={16} />
         <span>{t('core.mobile.sheet.setup')}</span>
       </button>
@@ -1069,12 +1110,15 @@
                stays the one banner: TxPanel's inline copy is suppressed. -->
           <TxPanel showManagedTotControl={true} suppressModInputTxWarning
             scalarHandles={instruments.txAuxScalars} finiteHandles={instruments.txAuxInstruments} />
-          <!-- MOR-4596: TxPanel's own copy sits in its nested levels dialog, which
-               is positioned from the panel's viewport box and opens below this
-               bottom-anchored sheet; the phone gets the switch here instead. -->
-          <TxMicProcessingControl />
-          <!-- MOR-5701: the TX input device picker, here for the same reason. -->
-          <TxInputDeviceControl />
+          <!-- One home for the microphone controls on the phone: inline in this
+               sheet (the TX LEVELS dialog links here instead of duplicating).
+               MOR-4596/MOR-5701: TxPanel's own nested dialog is positioned
+               from the panel's viewport box and opens below this
+               bottom-anchored sheet, so the phone keeps the switch here. -->
+          <div id="settings-tx-audio" tabindex="-1" bind:this={txAudioSettings}>
+            <TxMicProcessingControl />
+            <TxInputDeviceControl />
+          </div>
   </BottomSheet>
     {/snippet}
   </SemanticRadioSurfaces>
@@ -1161,12 +1205,15 @@
        Per docs/plans/2026-04-18-mobile-ia.md §6, rare-config home.
        BAND / DSP / RF / MODE / FILTER / ESSENTIALS live in chips.
        Remaining here: RIT/XIT (until #842 chip lands), ANTENNA, CW. -->
-  <BottomSheet bind:open={setupOpen} title={t('core.mobile.sheet.setup')}>
+  <BottomSheet bind:open={setupOpen} title={t('core.mobile.sheet.setup')} onclose={returnSetupFocus}>
           {#if hasCapability('power_control') && !runtime.remoteController}
             <button type="button" class="power-toggle-btn m-radio-power" {...{ [CAPABILITY_ATTRIBUTE]: radioPowerOn === false ? TRANSMIT_CAPABILITIES.powerOn.id : undefined }} disabled={radioPowerOn === null}
               onclick={() => { if (radioPowerOn !== null) getHostUi()?.setRadioPower(!radioPowerOn); }}>
               {powerLabel}
             </button>
+            {#if radioPowerOn === null}
+              <p class="setup-disabled-reason">{t('core.settings.power.disabledReason')}</p>
+            {/if}
           {/if}
           <!-- VFO/BAND, DSP panels removed (#841) — BAND lives in the "band" chip,
                VFO ops (SPLIT/A↔B/A=B) live in ESSENTIALS, DSP levels+toggles live
@@ -1174,18 +1221,18 @@
 
           <!-- RF FRONT END panel removed (#841) — lives in the "rf" chip. -->
 
-          <CollapsiblePanel title="RIT / XIT" panelId="m-rit">
+          <CollapsiblePanel title={t('core.mobile.chip.ritXit')} panelId="m-rit">
             <RitXitPanel />
           </CollapsiblePanel>
 
           {#if antenna.antennaCount > 1}
-            <CollapsiblePanel title="ANTENNA" panelId="m-antenna">
+            <CollapsiblePanel title={t('core.settings.section.antenna')} panelId="m-antenna">
               <AntennaPanel />
             </CollapsiblePanel>
           {/if}
 
           <CollapsiblePanel
-            title="CW"
+            title={t('core.scope.segment.cw')}
             panelId="m-cw"
             autoCollapseWhen={mode.currentMode !== 'CW' && mode.currentMode !== 'CW-R'}
           >
@@ -1266,6 +1313,12 @@
 {/if}
 
 <style>
+  .setup-disabled-reason {
+    margin: 4px 8px;
+    color: var(--v2-text-dim, #888);
+    font-size: 10px;
+  }
+
   .m-radio-power {
     min-height: 44px;
     margin: 12px;
