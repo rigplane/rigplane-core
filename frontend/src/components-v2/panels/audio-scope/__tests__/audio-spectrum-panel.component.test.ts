@@ -179,19 +179,7 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
     expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 24000 });
   });
 
-  it.each(['USB', 'LSB', 'RTTY', 'DSB'])('omits the edge notice in %s', async (mode) => {
-    patchAudioState({ mode, filterWidth: 2400 });
-    await mountAndSubscribe();
-    expect(target.querySelector('canvas')?.getAttribute('aria-label')).toBeNull();
-  });
-
-  it.each(['USB', 'LSB', 'DATA-U', 'DATA-L'])('%s suppresses the edge notice while the width and PBT are unread', async (mode) => {
-    patchAudioState({ mode, filterWidth: null, pbtInner: null, pbtOuter: null });
-    await mountAndSubscribe();
-    expect(target.querySelector('canvas')?.getAttribute('aria-label')).toBeNull();
-  });
-
-  it('draws the LSB 2400 Hz overlap with centred PBT and no edge notice', async () => {
+  it('draws the LSB 2400 Hz overlap with centred PBT without clipping', async () => {
     const pending = new Map<number, FrameRequestCallback>();
     let id = 0;
     vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
@@ -200,7 +188,6 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
     });
     vi.stubGlobal('cancelAnimationFrame', (handle: number) => pending.delete(handle));
     const outlines: number[][] = [];
-    const writtenText = vi.fn();
     let style = '';
     let xs: number[] = [];
     const clip = vi.fn();
@@ -213,7 +200,7 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
       closePath: noop, fill: noop, clip,
       stroke: () => { if (style === 'rgba(240, 240, 240, 0.8)') outlines.push(xs); },
       set strokeStyle(value: string) { style = value; },
-      fillText: writtenText, measureText: (label: string) => ({ width: label.length * 7 }),
+      fillText: noop,
       createLinearGradient: () => ({ addColorStop: noop }),
     } as unknown as CanvasRenderingContext2D);
 
@@ -234,14 +221,6 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
     expect(outlines[0][1]).toBeCloseTo(160);
     expect(outlines[0][4]).toBeCloseTo(400);
     expect(clip).not.toHaveBeenCalled();
-    expect(target.querySelector('canvas')?.getAttribute('aria-label')).toBeNull();
-    expect(writtenText.mock.calls.flat().join(' ')).not.toContain('Radio does not report filter edges');
-  });
-
-  it('does not show the unknown-edge notice for a known CW passband', async () => {
-    patchAudioState({ mode: 'CW', filterWidth: 500, cwPitch: 600 });
-    await mountAndSubscribe();
-    expect(target.querySelector('canvas')?.getAttribute('aria-label')).toBeNull();
   });
 
   it('requests the whole audio range while the filter width is unobserved', async () => {

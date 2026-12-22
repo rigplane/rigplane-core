@@ -1413,7 +1413,6 @@ describe('SpectrumPanel component', () => {
         expect(trace.style.clipPath.startsWith('polygon(')).toBe(known);
         expect(waterfall.style.clipPath.startsWith('polygon(')).toBe(known);
         expect(target.querySelectorAll('.audio-outlines polygon')).toHaveLength(1);
-        expect(target.textContent).not.toContain('Radio does not report filter edges');
       } finally { width.mockRestore(); height.mockRestore(); }
     },
   );

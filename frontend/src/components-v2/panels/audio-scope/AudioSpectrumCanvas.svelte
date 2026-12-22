@@ -9,7 +9,6 @@
 
   interface Props {
     projection?: ScopeAudioProjection | null;
-    edgesLabel?: string | null;
     /** FFT pixel data from AudioFftScope (0-160 range) */
     data: Uint8Array | null;
     /** Register a push callback for streaming updates */
@@ -53,7 +52,6 @@
   let {
     data,
     projection = null,
-    edgesLabel = null,
     onRegisterPush,
     onSurfaceChange,
     bandwidth = 48000,
@@ -102,7 +100,7 @@
         state.pbtInner = pbtInner; state.pbtOuter = pbtOuter; state.pbtRange = pbtRange; state.pbtStepHz = pbtStepHz;
         state.manualNotch = manualNotch; state.notchFreq = notchFreq; state.notchFreqDomain = notchFreqDomain;
         state.contour = contour; state.contourFreq = contourFreq; state.passband = passband; state.tones = tones;
-        state.display = display; state.edgesLabel = edgesLabel;
+        state.display = display;
         // The pre-surface component floored the observer rect for drawing;
         // the surface now carries the fractional box, so the historical
         // floor lives here.
@@ -113,7 +111,7 @@
 
   // A control/readout change must repaint even between FFT frames.
   $effect(() => {
-    data; edgesLabel; bandwidth; filterWidth; filterWidthMax; ifShift; pbtInner; pbtOuter;
+    data; bandwidth; filterWidth; filterWidthMax; ifShift; pbtInner; pbtOuter;
     pbtRange; pbtStepHz; manualNotch; notchFreq; notchFreqDomain; contour; contourFreq; passband; tones; display;
     scheduler.wake('view');
   });
@@ -145,7 +143,7 @@
   });
 </script>
 
-<canvas bind:this={canvas} class="audio-spectrum-canvas" aria-label={edgesLabel ?? undefined}></canvas>
+<canvas bind:this={canvas} class="audio-spectrum-canvas"></canvas>
 
 <style>
   canvas {

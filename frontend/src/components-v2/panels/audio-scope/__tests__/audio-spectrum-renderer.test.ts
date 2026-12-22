@@ -89,53 +89,16 @@ describe('renderAudioSpectrum', () => {
     contourFreq: 128,
   };
 
-  it('places the translated unknown-edge label below a colliding filter label', () => {
-    const label = 'Радио не сообщает границы фильтра';
+  it('centres the filter width label on a narrow canvas', () => {
     const ctx = mockCtx();
     const calls: Array<{ text: string; x: number; y: number; align: string; font: string }> = [];
     let align = '';
     let font = '';
     Object.defineProperty(ctx, 'textAlign', { set: (value: string) => { align = value; } });
     Object.defineProperty(ctx, 'font', { set: (value: string) => { font = value; } });
-    Object.defineProperty(ctx, 'measureText', { value: (text: string) => ({ width: text.length * (font.startsWith('9px') ? (/[А-Яа-я]/.test(text) ? 6 : 5) : 7) }) });
     Object.defineProperty(ctx, 'fillText', { value: (text: string, x: number, y: number) => calls.push({ text, x, y, align, font }) });
-    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: label });
+    renderAudioSpectrum(ctx, 200, 100, baseState);
     expect(calls).toContainEqual({ text: 'Filter: 2400 Hz', x: 100, y: 13, align: 'center', font: '11px system-ui, sans-serif' });
-    const lines = calls.filter(call => call.y === 25 || call.y === 37);
-    expect(lines.map(call => call.text).join(' ')).toBe(label);
-    expect(lines).toHaveLength(2);
-    expect(lines.every(call => call.x === 100 && call.align === 'center' &&
-      call.font.startsWith('9px') && call.text.length * 6 <= 188)).toBe(true);
-    calls.length = 0;
-    renderAudioSpectrum(ctx, 1400, 100, { ...baseState, edgesLabel: label });
-    expect(calls).toContainEqual({ text: label, x: 1394, y: 13, align: 'right', font: '11px system-ui, sans-serif' });
-    calls.length = 0;
-    const english = 'Radio does not report filter edges';
-    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: english });
-    const englishLines = calls.filter(call => call.text === english);
-    expect(englishLines).toHaveLength(1);
-    expect(englishLines[0]).toMatchObject({ x: 100, y: 25, align: 'center', font: '9px system-ui, sans-serif' });
-    expect(english.length * 5).toBeLessThanOrEqual(188);
-    calls.length = 0;
-    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: null, passband: { lowHz: 350, highHz: 850, position: 'observed' } });
-    expect(calls.some(call => call.text === label)).toBe(false);
-  });
-
-  it.each([
-    ['無線機はフィルターの境界を報告しません', 200],
-    ['無線機はフィルターの境界を報告しません', 120],
-    ['AReallyLongUnbrokenWordThatNeedsMoreThanTwoLinesAtThisWidth', 120],
-  ])('wraps unbroken label %s within width %i', (label, width) => {
-    const ctx = mockCtx();
-    const calls: Array<{ text: string; y: number; font: string }> = [];
-    let font = '';
-    Object.defineProperty(ctx, 'font', { set: (value: string) => { font = value; } });
-    Object.defineProperty(ctx, 'measureText', { value: (text: string) => ({ width: Array.from(text).length * (font.startsWith('9px') ? 9 : 11) }) });
-    Object.defineProperty(ctx, 'fillText', { value: (text: string, _x: number, y: number) => calls.push({ text, y, font }) });
-    renderAudioSpectrum(ctx, width, 100, { ...baseState, edgesLabel: label });
-    const lines = calls.filter(call => call.font.startsWith('9px') && call.y >= 25 && call.y < 97);
-    expect(lines.map(call => call.text).join('')).toBe(label);
-    expect(lines.every(call => Array.from(call.text).length * 9 <= width - 12)).toBe(true);
   });
 
   const cwOverlap = {
