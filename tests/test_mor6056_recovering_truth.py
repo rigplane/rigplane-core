@@ -57,14 +57,17 @@ async def test_recovering_reported_until_a_new_frame(clock, monkeypatch):
     """Part 3 rule 1: a successful open is no proof.
 
     The link returns, the repair round closes the dead capture and the
-    open of the NEW stream succeeds — and still the session reports
-    RECOVERING (state, web snapshot, runtime payload) until the first
-    frame of the new stream lands; only then ``rx_resumed`` fires.
+    open of the NEW stream succeeds — and still the session REPORTS
+    RECOVERING (reported_state, web snapshot, runtime payload) until the
+    first frame of the new stream lands; only then ``rx_resumed`` fires.
+    The internal state machine is untouched: it settles at RX_ONLY.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig("yaesu", clock, monkeypatch)
     radio, backend, pump = rig.radio, rig.backend, rig.pump
     session = radio.audio_session
+    events = []
+    session.add_listener(events.append)
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     writers = []
     stop, keepalive = None, None
@@ -88,19 +91,31 @@ async def test_recovering_reported_until_a_new_frame(clock, monkeypatch):
         await _wait_link_up(rig)
         await _wait_audio_back(rig, old_stream)
         # The open succeeded — and yet: no frame of the new stream yet.
-        assert session.state is AudioSessionState.RECOVERING
+        # The REPORTED state stays RECOVERING until the first new frame
+        # (display only, MOR-6056); the untouched internal machine sits in
+        # an RX-bearing state.
+        assert session.state in (
+            AudioSessionState.RX_ONLY,
+            AudioSessionState.RECOVERING,
+        )
+        assert session.reported_state is AudioSessionState.RECOVERING
         snapshot = server.current_audio_session_event_json()
         assert snapshot is not None and snapshot["state"] == "recovering"
         runtime = server._runtime_audio_session_payload()
         assert runtime["state"] == "recovering"
 
-        # The first frame of the new stream: rx_resumed.
+        # The first frame of the new stream: rx_resumed, and the report
+        # tells the truth from then on (the internal machine may flap back
+        # to RECOVERING on the next silence window — the EVENT is the
+        # resume's proof).
+        events.clear()
         await _inject(backend, pump, 2)
-        await _wait_state(
-            rig, AudioSessionState.RX_ONLY, "rx_resumed after the new frame"
+        await pump.wait_for(
+            lambda: any(e.reason == "rx_resumed" for e in events) or None,
+            description="rx_resumed after the new frame",
+            timeout=60.0,
         )
-        assert session.last_event is not None
-        assert session.last_event.reason == "rx_resumed"
+        assert session.reported_state is AudioSessionState.RX_ONLY
         snapshot = server.current_audio_session_event_json()
         assert snapshot is not None and snapshot["state"] == "rx_only"
         await _expect_block(reader, pump, 2)

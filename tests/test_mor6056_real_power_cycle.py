@@ -335,6 +335,10 @@ def _power_cycle_rig(personality, clock, monkeypatch):
         # The poller's medium and fast loops also read the mode, the
         # S-meter and the filter width, for BOTH receivers of the
         # dual-RX FTX-1; answer them so a healthy link reads healthy.
+        # The slow loop's AGC/level/meter queries answer the way the real
+        # radio did on the bench (tests/fixtures/ftx1/cat_pairs.jsonl):
+        # an unanswered query costs a 1 s timeout, so ~35 of them per slow
+        # cycle read as a silent link and flap ``connected`` (MOR-6056).
         cable.reply_overrides.update(
             {
                 b"MD0;": b"MD02;",
@@ -343,6 +347,27 @@ def _power_cycle_rig(personality, clock, monkeypatch):
                 b"SM0;": b"SM0080;",
                 b"SM1;": b"SM1080;",
                 b"SH0;": b"SH0003;",
+                b"AC;": b"AC100;",
+                b"AG0;": b"AG0000;",
+                b"AG1;": b"AG1000;",
+                b"BC0;": b"BC01;",
+                b"CO00;": b"CO000001;",
+                b"GT0;": b"GT00;",
+                b"IS0;": b"IS00-0001;",
+                b"LK;": b"LK0;",
+                b"MG;": b"MG050;",
+                b"NL0;": b"NL0000;",
+                b"PA0;": b"PA00;",
+                b"PC;": b"PC2015;",
+                b"PR0;": b"PR01;",
+                b"RA0;": b"?;",
+                b"RG0;": b"RG0255;",
+                b"RG1;": b"RG1255;",
+                b"RL0;": b"RL000;",
+                b"SQ0;": b"SQ0030;",
+                b"SQ1;": b"SQ1000;",
+                b"ST;": b"ST0;",
+                b"VX;": b"VX0;",
             }
         )
         monkeypatch.setattr(cat_transport, "open_serial_port", cable.open)
@@ -829,6 +854,191 @@ async def test_short_power_blink_recovers(clock, monkeypatch, personality, off_s
         await _expect_block(reader, pump, 2)
     finally:
         await _teardown(rig, server, writers, stop, keepalive)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("slow", [False, True])
+async def test_codec_only_death_recovers(clock, monkeypatch, personality, slow):
+    """Only the codec dies (CAT alive), gone for 2 s — fast and slow list.
+
+    The USB codec vanishes for 2 virtual seconds while the CAT link stays
+    healthy; the device-list read runs fast or takes 6 virtual seconds.
+    Audio comes back by itself on a NEW stream and the next block is
+    delivered exactly once (MOR-6056 rule 2: the watchdog offers the
+    repair on every tick while RECOVERING).
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, backend, pump = rig.radio, rig.backend, rig.pump
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        old_stream = backend.rx_streams[-1]
+        await _inject(backend, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        # Only the codec dies, CAT alive; the list read fast or slow (6 s).
+        pump.slow = slow
+        backend.set_radio_present(False)
+        await clock.elapse(2.0)
+        backend.set_radio_present(True)
+
+        await _wait_audio_back(rig, old_stream)
+        assert backend.rx_streams[-1] is not old_stream
+        assert radio.connected, "the codec death touched the CAT link"
+        assert radio.audio_session.rx_demand == 1
+        await _inject(backend, pump, 2)
+        await _expect_block(reader, pump, 2)
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_cat_silent_and_codec_dead_both_return(clock, monkeypatch, personality):
+    """CAT stops answering (port open) and the codec dies; both return.
+
+    No reopen: the port stays open the whole time (``cable.opens == 1``).
+    The silence seen during the link loss is not forgotten — once the
+    link answers again the per-tick offer starts the repair and audio
+    comes back by itself on a NEW stream (MOR-6056 rule 2).
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, backend, pump = rig.radio, rig.backend, rig.pump
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        old_stream = backend.rx_streams[-1]
+        await _inject(backend, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        # The port stays open but answers nothing; the codec dies too.
+        rig.cable.respond = False
+        backend.set_radio_present(False)
+        await _wait_link_down(rig)
+        await clock.elapse(10.0)
+
+        # Both return, without a reopen.
+        rig.cable.respond = True
+        backend.set_radio_present(True)
+        await _wait_link_up(rig)
+        assert rig.cable.opens == 1, "a silent port was reopened"
+
+        await _wait_audio_back(rig, old_stream)
+        assert backend.rx_streams[-1] is not old_stream
+        assert radio.audio_session.rx_demand == 1
+        await _inject(backend, pump, 2)
+        await _expect_block(reader, pump, 2)
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_codec_never_returns_one_failure_then_retry(
+    clock, monkeypatch, personality
+):
+    """The codec never returns: ONE failure, no more attempts, then Retry.
+
+    The bounded repair exhausts its budget against the dead codec and
+    reports ONE ``rx_restore_failed``; for 120 virtual seconds after it no
+    attempt runs (the per-tick offer is refused on the spent budget).
+    When the codec returns, ``retry_audio()`` brings the audio back on a
+    NEW stream (MOR-6056: the budget stays).
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, backend, pump = rig.radio, rig.backend, rig.pump
+    session = radio.audio_session
+    events = []
+    session.add_listener(events.append)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        old_stream = backend.rx_streams[-1]
+        await _inject(backend, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        # The codec dies and never returns.
+        backend.set_radio_present(False)
+        await pump.wait_for(
+            lambda: session.rx_restore_failed or None,
+            description="the ONE rx_restore_failed",
+            timeout=120.0,
+        )
+        failures = [e for e in events if e.reason == "rx_restore_failed"]
+        assert len(failures) == 1, events
+        streams_after_failure = len(backend.rx_streams)
+
+        # 120 virtual seconds: no further attempt, no second failure.
+        await clock.elapse(120.0)
+        assert [e for e in events if e.reason == "rx_restore_failed"] == failures
+        assert len(backend.rx_streams) == streams_after_failure
+        assert session._rx_repair is not None
+        assert session._rx_repair._audio_silence_repair_task is None
+        assert session.rx_restore_failed
+
+        # The codec returns; the user's Retry brings the audio back.
+        backend.set_radio_present(True)
+        assert await pump.finish(radio.retry_audio(), "retry_audio")
+        await _wait_audio_back(rig, old_stream)
+        assert backend.rx_streams[-1] is not old_stream
+        await _inject(backend, pump, 2)
+        await _expect_block(reader, pump, 2)
+        await pump.wait_for(
+            lambda: (not session.rx_restore_failed) or None,
+            description="the failure cleared by the resumed frames",
+            timeout=60.0,
+        )
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+async def test_healthy_cable_stays_healthy_120s(clock, monkeypatch, personality):
+    """The fake cable answers like the real radio: no flapping link.
+
+    Every query of the poller's fast, medium and slow loops gets the
+    recorded bench reply, so 120 virtual seconds of healthy link produce
+    no silence verdict and no reconnect — the precondition every
+    list-wait and repair test of this file stands on (MOR-6056).
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio = rig.radio
+    stop, keepalive = None, None
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        await clock.elapse(120.0)
+        assert radio.connected, "a healthy cable read as a silent link"
+        assert rig.cable.opens == 1, "a healthy cable saw a reconnect"
+    finally:
+        await _teardown(rig, server, [], stop, keepalive)
 
 
 @virtual_clock(real_timeout_s=300)
