@@ -62,18 +62,25 @@
 
 {#if failure?.code === 'core_rx_restore_failed'}
   <span class="restore-status" class:block role="status" data-testid="rx-audio-restore-failed">
-    <span data-testid="rx-audio-restore-message">{t('core.statusbar.audio.restoreFailed')}</span>
+    <!-- MOR-6056: on the phone (block) the refusal text REPLACES the
+         message while it is shown — with the button beside them the two
+         texts in one column still grew past the room above the panorama's
+         resize handle (ru-RU portrait needed 122-141 px of ~108). The
+         desktop status bar keeps message and refusal side by side. -->
+    {#if !block || refusal === null}
+      <span class="message" data-testid="rx-audio-restore-message">{t('core.statusbar.audio.restoreFailed')}</span>
+    {/if}
     <button type="button" disabled={pending} onclick={retry}>{t('core.statusbar.audio.retry')}</button>
     {#if refusal === 'failed'}
-      <span>{t('core.statusbar.audio.retryFailed')}</span>
+      <span class="refusal" data-testid="rx-audio-restore-refusal">{t('core.statusbar.audio.retryFailed')}</span>
     {:else if refusal?.reason === 'unsupported'}
-      <span>{t('core.statusbar.audio.retryUnsupported')}</span>
+      <span class="refusal" data-testid="rx-audio-restore-refusal">{t('core.statusbar.audio.retryUnsupported')}</span>
     {:else if refusal?.reason === 'not_applicable'}
-      <span>{t('core.statusbar.audio.retryNotApplicable')}</span>
+      <span class="refusal" data-testid="rx-audio-restore-refusal">{t('core.statusbar.audio.retryNotApplicable')}</span>
     {:else if refusal?.reason === 'transmitting'}
-      <span>{t('core.statusbar.audio.retryTransmitting')}</span>
+      <span class="refusal" data-testid="rx-audio-restore-refusal">{t('core.statusbar.audio.retryTransmitting')}</span>
     {:else if refusal}
-      <span>{t('core.statusbar.audio.retryRefused')}</span>
+      <span class="refusal" data-testid="rx-audio-restore-refusal">{t('core.statusbar.audio.retryRefused')}</span>
     {/if}
   </span>
 {:else if restoring}
@@ -107,7 +114,14 @@
 
   .block {
     box-sizing: border-box;
+    /* MOR-6056: on the phone one text (the message, or the refusal that
+       replaces it) stands beside Retry in ONE row that never wraps the
+       button under the text: a wrapping text grows the row's height only
+       while the button stays put, so the portrait line stays clear of the
+       panorama's resize handle. The desktop status bar (no .block) keeps
+       its wrapping inline-flex untouched. */
     display: flex;
+    flex-wrap: nowrap;
     justify-content: center;
     flex-shrink: 0;
     padding: 6px 10px;
@@ -117,6 +131,17 @@
     line-height: 1.3;
     text-align: center;
     overflow-wrap: anywhere;
+  }
+
+  /* Let the text take the width the button leaves and wrap inside itself;
+     the button keeps its size (its touch size is not the lever here). */
+  .block .message,
+  .block .refusal {
+    min-width: 0;
+  }
+
+  .block button {
+    flex-shrink: 0;
   }
 
   /* MOR-6056: restoring is a working state, not a fault — on the phone it
