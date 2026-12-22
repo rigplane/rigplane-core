@@ -1872,9 +1872,10 @@ async def test_cmd_discover_hamlib_serial_candidate_json_and_human_output(
 
 
 @pytest.mark.asyncio
-async def test_cmd_discover_hamlib_validation_is_read_only_and_auto_selects_single_high(
+async def test_cmd_discover_hamlib_validation_without_reported_number_is_medium(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """A hint with no reported number never confirms: medium, not selectable."""
     from fake_rigctld import FakeRigctldServer, FakeRigctldState
     from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
 
@@ -1913,24 +1914,24 @@ async def test_cmd_discover_hamlib_validation_is_read_only_and_auto_selects_sing
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     hamlib = payload["hamlib"]
-    assert hamlib["validation"]["status"] == "confirmed"
+    assert hamlib["validation"]["status"] == "partial"
     assert hamlib["validation"]["frequencyReadable"] is True
     assert hamlib["validation"]["modeReadable"] is True
-    assert hamlib["summary"]["autoSelectableCount"] == 1
-    assert hamlib["candidates"][0]["confidence"] == "high"
-    assert hamlib["candidates"][0]["autoSelectable"] is True
+    assert hamlib["summary"]["autoSelectableCount"] == 0
+    assert hamlib["candidates"][0]["confidence"] == "medium"
+    assert hamlib["candidates"][0]["autoSelectable"] is False
     assert set(server.commands_seen) <= {r"\get_info", "f", "m", r"\dump_state"}
 
 
-@pytest.mark.asyncio
-async def test_cmd_discover_hamlib_validation_confirms_real_parsed_catalog(
+def test_cmd_discover_hamlib_validation_confirms_reported_number_through_main(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """End to end: six-column tool output through the real catalog loader.
+    """End to end through ``rigplane.cli.main`` with the documented flags.
 
-    Only the subprocess call is faked; parsing, caching, probing, and the
-    validation payload all run for real, so removing the Macro-column parser
-    fix changes the confirmed model name and fails this test.
+    Only the catalog subprocess call is faked; parsing, probing, and the
+    validation payload all run for real. No model hint is passed, and the
+    endpoint names nothing in ``\\get_info``: the ``confirmed`` verdict rests
+    on the reported number 3073 alone.
     """
     import subprocess
     from pathlib import Path
@@ -1949,32 +1950,51 @@ async def test_cmd_discover_hamlib_validation_confirms_real_parsed_catalog(
 
     monkeypatch.setattr("rigplane.backends.hamlib_models.subprocess.run", fake_run)
     monkeypatch.setattr(hamlib_models, "_CATALOG_CACHE", {})
+    monkeypatch.setenv("ICOM_DEBUG", "0")
+    monkeypatch.setenv("ICOM_LOG_FILE", "off")
 
-    async with FakeRigctldServer(
-        state=FakeRigctldState(info="Model 3073 Icom IC-7300")
-    ) as server:
-        args = SimpleNamespace(
-            serial_only=True,
-            lan_only=False,
-            timeout=0.1,
-            json=True,
-            hamlib_candidates=False,
-            hamlib_validate=True,
-            rigctld_host=server.host,
-            rigctld_port=server.port,
-            hamlib_model_id=3073,
-        )
-        with patch(
-            "rigplane.discovery.discover_serial_radios",
-            AsyncMock(return_value=[]),
-        ):
-            rc = await _cmd_discover(None, args)
+    def invoke_main() -> int:
+        try:
+            main()
+        except SystemExit as exc:
+            assert isinstance(exc.code, int)
+            return exc.code
+        raise AssertionError("main() did not exit")
 
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    hamlib = payload["hamlib"]
+    async def scenario() -> int:
+        async with FakeRigctldServer(
+            state=FakeRigctldState(
+                info="Generic serial CAT device", dump_state_model_id=3073
+            )
+        ) as server:
+            argv = [
+                "rigplane",
+                "--json",
+                "discover",
+                "--serial-only",
+                "--hamlib-validate",
+                "--rigctld-host",
+                server.host,
+                "--rigctld-port",
+                str(server.port),
+            ]
+            with (
+                patch("sys.argv", argv),
+                patch(
+                    "rigplane.discovery.discover_serial_radios",
+                    AsyncMock(return_value=[]),
+                ),
+            ):
+                return await asyncio.get_running_loop().run_in_executor(
+                    None, invoke_main
+                )
+
+    assert asyncio.run(scenario()) == 0
+    hamlib = json.loads(capsys.readouterr().out)["hamlib"]
     assert hamlib["validation"]["status"] == "confirmed"
     assert hamlib["candidates"][0]["suggestedModel"] == "3073 Icom IC-7300"
+    assert hamlib["candidates"][0]["confidence"] == "high"
+    assert hamlib["candidates"][0]["autoSelectable"] is True
 
 
 @pytest.mark.asyncio

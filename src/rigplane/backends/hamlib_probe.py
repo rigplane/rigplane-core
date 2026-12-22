@@ -104,14 +104,6 @@ class ProbeAuditRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class _MatchedModels:
-    """Models matched from probe info and how certain the match kind is."""
-
-    models: list[HamlibModelMetadata]
-    token_only: bool
-
-
-@dataclass(frozen=True, slots=True)
 class ProbeResult:
     """Read-only probe outcome for one redacted target."""
 
@@ -450,9 +442,7 @@ def rank_hamlib_probe(
     dump_state_model_id: int | None = None,
 ) -> list[DiscoveryCandidate]:
     """Rank safe Hamlib observations into one or more candidates."""
-    matched = _matched_models(target, catalog, info_text, dump_state_model_id)
-    matches = matched.models
-    token_only = matched.token_only
+    matches = _matched_models(target, catalog, info_text, dump_state_model_id)
     evidence = _ranking_evidence(
         target=target,
         catalog=catalog,
@@ -475,31 +465,20 @@ def rank_hamlib_probe(
         ]
 
     if len(matches) == 1:
-        number_matched = (
+        # Only the number the radio itself reports confirms a model: it must
+        # name a catalog entry, frequency and mode must read, and a selected
+        # model id must agree with it. Text guesses and the hint alone only
+        # order candidates, so everything else stays ``medium``.
+        number_confirms = (
             dump_state_model_id is not None
             and dump_state_model_id in catalog.models
-        )
-        # The reported number is identity evidence on its own: with readable
-        # frequency and mode it confirms the match even when ``\get_info``
-        # was refused or went unanswered. Matches that come only from text
-        # still need the ``\get_info`` text itself, and a token-only match
-        # never confirms.
-        confidence: Confidence = (
-            "high"
-            if not token_only
-            and (info_text or number_matched)
             and frequency_readable
             and mode_readable
-            else "medium"
+            and (
+                target.model_id is None or target.model_id == dump_state_model_id
+            )
         )
-        if (
-            target.model_id is not None
-            and dump_state_model_id is not None
-            and dump_state_model_id != target.model_id
-        ):
-            # The operator selected one model but the radio reports another:
-            # keep the selection, but never confirm it on this evidence.
-            confidence = "medium"
+        confidence: Confidence = "high" if number_confirms else "medium"
         return [
             _candidate(
                 target=target,
@@ -580,17 +559,13 @@ def _matched_models(
     catalog: HamlibModelCatalog,
     info_text: str | None,
     dump_state_model_id: int | None = None,
-) -> _MatchedModels:
+) -> list[HamlibModelMetadata]:
     if target.model_id is not None and target.model_id in catalog.models:
-        return _MatchedModels(
-            models=[catalog.models[target.model_id]], token_only=False
-        )
+        return [catalog.models[target.model_id]]
     if dump_state_model_id is not None and dump_state_model_id in catalog.models:
-        return _MatchedModels(
-            models=[catalog.models[dump_state_model_id]], token_only=False
-        )
+        return [catalog.models[dump_state_model_id]]
     if not info_text or not catalog.models:
-        return _MatchedModels(models=[], token_only=False)
+        return []
 
     info = info_text.lower()
     ids = {int(value) for value in re.findall(r"\b\d{2,6}\b", info)}
@@ -598,21 +573,13 @@ def _matched_models(
         model for model_id, model in catalog.models.items() if model_id in ids
     ]
     if id_matches:
-        return _MatchedModels(
-            models=sorted(id_matches, key=lambda item: item.model_id),
-            token_only=False,
-        )
+        return sorted(id_matches, key=lambda item: item.model_id)
 
     full_name_matches = [
-        model
-        for model in catalog.models.values()
-        if _contains_full_name(info, model.name.lower())
+        model for model in catalog.models.values() if model.name.lower() in info
     ]
     if full_name_matches:
-        return _MatchedModels(
-            models=sorted(full_name_matches, key=lambda item: item.model_id),
-            token_only=False,
-        )
+        return sorted(full_name_matches, key=lambda item: item.model_id)
 
     info_tokens = {
         token
@@ -620,31 +587,13 @@ def _matched_models(
         if len(token) >= 4 and not token.isdigit()
     }
     if not info_tokens:
-        return _MatchedModels(models=[], token_only=True)
+        return []
     token_matches = [
         model
         for model in catalog.models.values()
         if info_tokens & set(re.split(r"[^a-z0-9]+", model.name.lower()))
     ]
-    return _MatchedModels(
-        models=sorted(token_matches, key=lambda item: item.model_id),
-        token_only=True,
-    )
-
-
-def _contains_full_name(info: str, name: str) -> bool:
-    """Check for a complete name: no letter or digit directly adjacent."""
-    start = 0
-    while True:
-        index = info.find(name, start)
-        if index < 0:
-            return False
-        before_ok = index == 0 or not info[index - 1].isalnum()
-        end = index + len(name)
-        after_ok = end == len(info) or not info[end].isalnum()
-        if before_ok and after_ok:
-            return True
-        start = index + 1
+    return sorted(token_matches, key=lambda item: item.model_id)
 
 
 def _ranking_evidence(

@@ -120,7 +120,10 @@ read operations against the external `rigctld` endpoint:
 
 During discovery, RigPlane does not transmit, toggle PTT, write memories, set
 frequency, set mode, send CW, issue raw CI-V, read past the `dump_state`
-model number, or make persistent rig setting changes. Candidates that need operator confirmation are
+model number, or make persistent rig setting changes. Only the reported model
+number confirms a candidate: with readable frequency and mode it selects the
+catalog entry (agreeing with any operator-supplied model id), while
+`\get_info` text and the hint alone only order candidates. Candidates that need operator confirmation are
 reported as manual or confirm-model next actions instead of being auto-selected.
 
 ## Two rigctld directions

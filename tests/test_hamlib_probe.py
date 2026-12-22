@@ -49,7 +49,7 @@ def test_disabled_probe_options_do_no_io() -> None:
     assert result == []
 
 
-async def test_successful_probe_ranks_exact_identity_high_and_uses_read_only_commands() -> (
+async def test_successful_probe_ranks_hint_identity_medium_without_reported_number() -> (
     None
 ):
     catalog = _catalog(
@@ -66,10 +66,10 @@ async def test_successful_probe_ranks_exact_identity_high_and_uses_read_only_com
 
     assert len(results) == 1
     candidate = results[0].candidates[0]
-    assert candidate.confidence == "high"
+    assert candidate.confidence == "medium"
     assert candidate.suggested_backend == "hamlib"
     assert candidate.suggested_model == "3073 Icom IC-7610"
-    assert candidate.safe_next_action == "read_only_probe_confirmed"
+    assert candidate.safe_next_action == "confirm_model"
     assert {record.operation for record in results[0].audit} == {
         "read_info",
         "read_frequency",
@@ -102,7 +102,8 @@ def test_ranking_returns_multiple_confirmation_candidates_when_ambiguous() -> No
     assert {candidate.safe_next_action for candidate in candidates} == {"confirm_model"}
 
 
-def test_ranking_full_name_match_still_confirms_exact_name() -> None:
+def test_ranking_full_name_match_is_medium_without_reported_number() -> None:
+    """Text alone never confirms: only the reported number does."""
     catalog = _catalog(
         HamlibModelMetadata(model_id=3073, name="Icom IC-7300"),
     )
@@ -116,9 +117,9 @@ def test_ranking_full_name_match_still_confirms_exact_name() -> None:
     )
 
     assert len(candidates) == 1
-    assert candidates[0].confidence == "high"
+    assert candidates[0].confidence == "medium"
     assert candidates[0].suggested_model == "3073 Icom IC-7300"
-    assert candidates[0].safe_next_action == "read_only_probe_confirmed"
+    assert candidates[0].safe_next_action == "confirm_model"
 
 
 @pytest.mark.parametrize(
@@ -408,7 +409,8 @@ async def test_probe_malformed_dump_state_model_number_is_ignored() -> None:
     assert len(results[0].candidates) == 1
     candidate = results[0].candidates[0]
     assert candidate.suggested_model == "3073 Icom IC-7610"
-    assert candidate.confidence == "high"
+    assert candidate.confidence == "medium"
+    assert candidate.safe_next_action == "confirm_model"
     assert {
         (record.operation, record.status) for record in results[0].audit
     } >= {("read_model", "malformed")}
@@ -431,7 +433,8 @@ async def test_probe_unknown_dump_state_number_matches_nothing() -> None:
     assert len(results[0].candidates) == 1
     candidate = results[0].candidates[0]
     assert candidate.suggested_model == "3073 Icom IC-7610"
-    assert candidate.confidence == "high"
+    assert candidate.confidence == "medium"
+    assert candidate.safe_next_action == "confirm_model"
     assert all(item.kind != "rigctld_dump_state" for item in candidate.evidence)
 
 
@@ -559,3 +562,43 @@ def test_rank_dump_state_mismatch_caps_selected_model_confidence() -> None:
         item.kind == "rigctld_dump_state" and item.status == "mismatch"
         for item in candidates[0].evidence
     )
+
+
+def test_rank_hint_different_from_reported_number_is_not_high() -> None:
+    """A hint alone never confirms, even with a usable reported number."""
+    catalog = _catalog(
+        HamlibModelMetadata(model_id=3073, name="Icom IC-7610"),
+        HamlibModelMetadata(model_id=2037, name="Kenwood TS-2000"),
+    )
+
+    candidates = rank_hamlib_probe(
+        target=HamlibProbeTarget(host="127.0.0.1", port=4532, model_id=3073),
+        catalog=catalog,
+        frequency_readable=True,
+        mode_readable=True,
+        dump_state_model_id=2037,
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0].suggested_model == "3073 Icom IC-7610"
+    assert candidates[0].confidence == "medium"
+    assert candidates[0].safe_next_action == "confirm_model"
+
+
+def test_rank_hint_without_reported_number_is_not_high() -> None:
+    """A selected model id with no reported number stays ``medium``."""
+    catalog = _catalog(
+        HamlibModelMetadata(model_id=3073, name="Icom IC-7610"),
+    )
+
+    candidates = rank_hamlib_probe(
+        target=HamlibProbeTarget(host="127.0.0.1", port=4532, model_id=3073),
+        catalog=catalog,
+        frequency_readable=True,
+        mode_readable=True,
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0].suggested_model == "3073 Icom IC-7610"
+    assert candidates[0].confidence == "medium"
+    assert candidates[0].safe_next_action == "confirm_model"

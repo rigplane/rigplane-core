@@ -710,7 +710,10 @@ operations used by the backend probe layer: identity evidence, frequency read,
 mode read, and the radio model-number read (the first two `\dump_state` reply
 lines only). It does not set frequency or mode, toggle PTT, transmit audio,
 send CW, write memories, issue raw CI-V, or read past the `\dump_state` model
-number. Validation JSON
+number. A model counts as confirmed only when the number the radio itself
+reports names a model in the catalog, with frequency and mode readable and
+matching any `--hamlib-model-id` hint; name or number text from `\get_info`
+and the hint alone only order candidates and never confirm. Validation JSON
 includes:
 
 | Field | Meaning |

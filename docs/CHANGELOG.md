@@ -13,8 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Radios used through Hamlib 4.6 and 4.7 were listed with wrong names and could not be confirmed; now they can. (MOR-6129)
-- A radio used through Hamlib can now be recognised and saved. (MOR-6167)
+- A radio used through Hamlib (4.6 and newer included) is now recognised and can be saved. (MOR-6129, MOR-6167)
 
 ## [3.6.8] - 2026-12-22
 
