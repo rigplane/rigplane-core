@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from rigplane.audio import AudioPacket
+from rigplane.audio.usb_driver import AudioAlreadyStartedError
 from rigplane.audio_bus import AudioBus, AudioSubscription
 from rigplane.testing.timing import VirtualClock, await_until, virtual_clock
 
@@ -628,4 +629,95 @@ async def test_restart_rx_failure_nonfatal_but_observable():
     assert not bus.rx_active  # observable (step-14 watchdog input)
     assert sub.active  # established subscriber survives
     assert bus.subscriber_count == 1
+    await sub.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Frame-based "already started" verdict on a re-arm (MOR-6056)
+# ---------------------------------------------------------------------------
+
+
+class _DeadCaptureRadio:
+    """A USB-ish radio: the re-arm meets 'already started' until closed.
+
+    ``rx_open`` models the driver still believing the capture runs; a
+    re-arm on it raises ``AudioAlreadyStartedError`` until the dead
+    capture is closed. Offers the typed ``DeadAudioCaptureClosable``
+    surface (MOR-6056): without it the bus keeps 'already started =
+    live', as for a LAN radio.
+    """
+
+    def __init__(self):
+        self.start_calls = 0
+        self.stop_calls = 0
+        self.rx_open = False
+
+    async def start_rx(self, callback):
+        if self.rx_open:
+            raise AudioAlreadyStartedError("RX stream already started.")
+        self.start_calls += 1
+        self.rx_open = True
+
+    async def close_dead_audio_capture(self):
+        """DeadAudioCaptureClosable: close the capture the frames proved
+        dead (counts as the close the test asserts on)."""
+        self.stop_calls += 1
+        self.rx_open = False
+
+
+async def test_restart_rx_frameless_already_started_closes_and_reopens():
+    """USB, link return: 'already started' with NO frames arriving is a
+    dead stream — the bus closes it first, then opens a fresh one
+    (MOR-6056). The verdict is asked for explicitly by the link-return /
+    repair-round re-arm."""
+    radio = _DeadCaptureRadio()
+    bus = AudioBus(radio)
+    sub = bus.subscribe(name="s1")
+    await sub.start()
+    assert bus.rx_active
+
+    await bus.restart_rx(frames_decide=True)
+
+    assert radio.stop_calls == 1  # the dead stream was closed first
+    assert radio.start_calls == 2  # then a fresh one was opened
+    assert bus.rx_active
+    await sub.aclose()
+
+
+async def test_restart_rx_after_tx_frameless_already_started_stays_live():
+    """The re-arm after a transmission keeps 'already started = live'
+    (MOR-582): a radio that delivers no receive frames while it transmits
+    (a 15 s FT8 transmission on a network radio) keeps its stream — no
+    close, no reopen. A stream that really died is the liveness
+    watchdog's to find (MOR-6056)."""
+    radio = _DeadCaptureRadio()
+    bus = AudioBus(radio)
+    sub = bus.subscribe(name="s1")
+    await sub.start()
+    assert bus.rx_active
+    assert bus.last_rx_frame_monotonic is None  # no frame ever arrived
+
+    await bus.restart_rx()
+
+    assert radio.stop_calls == 0  # nothing closed
+    assert radio.start_calls == 1  # nothing reopened
+    assert bus.rx_active
+    await sub.aclose()
+
+
+async def test_restart_rx_live_already_started_stays_without_reopen():
+    """Link return with frames still arriving: the stream stays live — no
+    close, no reopen; frames decide, never the radio kind (MOR-6056)."""
+    radio = _DeadCaptureRadio()
+    bus = AudioBus(radio)
+    sub = bus.subscribe(name="s1")
+    await sub.start()
+    # RX kept flowing through the outage: the bus heartbeat is fresh.
+    bus._on_opus_packet(AudioPacket(ident=0x80, send_seq=1, data=b"\x01" * 960))
+
+    await bus.restart_rx(frames_decide=True)
+
+    assert radio.stop_calls == 0  # nothing closed
+    assert radio.start_calls == 1  # nothing reopened
+    assert bus.rx_active
     await sub.aclose()

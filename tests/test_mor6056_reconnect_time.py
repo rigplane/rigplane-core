@@ -1,0 +1,342 @@
+"""MOR-6056 PR 2: the serial reconnect never waits for the USB list read.
+
+Measures, in virtual time, how long the reconnect takes until the radio is
+usable again — link up, commands accepted (the identity gate's round-trip
+through the cable) — while the OS device-list read still runs (6 s and
+25 s), and pins that control comes back first: at the usable moment the
+list read is still blocked on its worker. Audio follows afterwards through
+the repair loop (covered by test_web_usb_pairing_integration).
+
+The harness is deliberately self-contained (the pump below is the
+``_Mor5889Pump`` shape from test_web_usb_pairing_integration, the rig the
+same family's): the identical file also runs on the pre-branch revision
+e54c220158, where ``_mor5889_rig`` does not exist, for the before/after
+numbers. Searched for an existing revision-portable rig first: the only
+ones (``_mor5889_rig``, this branch; the one-off setups in e54c220158's
+pairing tests) are each tied to their own revision.
+"""
+
+import asyncio
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+from test_serial_link_health import _Cable, _patch_serial_monotonic
+from test_usb_pairing_macos import FTX_PORT, _inject_macos, _macos_session
+
+from rigplane.audio import usb_driver
+from rigplane.backends.yaesu_cat import transport as cat_transport
+from rigplane.backends.yaesu_cat.poller import YaesuCatPoller
+from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+from rigplane.testing.timing import await_until, virtual_clock
+
+_STEP_S = 0.05
+_READ_DURATIONS_S = (6.0, 25.0)
+
+
+class _ReconnectTimePump:
+    """The ``_Mor5889Pump`` discipline, trimmed to what the measurement needs.
+
+    The fake slow reader records its virtual start, signals entry and
+    blocks on a ``threading.Event`` — it never polls the clock. The loop
+    side settles every real PortAudio pool job before each virtual step and
+    releases a blocked read exactly at its due second, so virtual time can
+    never pass a read's start or due moment.
+    """
+
+    def __init__(self, clock, driver, read_duration):
+        self.clock = clock
+        self._driver = driver
+        self.read_duration = read_duration
+        self.slow = False
+        self.reads: list[SimpleNamespace] = []
+        self._reads_lock = threading.Lock()
+
+    def wrap_reader(self, fast_read):
+        def read(timeout_s, **kwargs):
+            if not self.slow:
+                return fast_read(timeout_s, **kwargs)
+            started = self.clock()
+            record = SimpleNamespace(
+                started=started,
+                due=started + self.read_duration,
+                entered=threading.Event(),
+                release=threading.Event(),
+                ended=None,
+            )
+            with self._reads_lock:
+                self.reads.append(record)
+            record.entered.set()
+            record.release.wait()
+            return fast_read(timeout_s, **kwargs)
+
+        return read
+
+    def release_all(self):
+        with self._reads_lock:
+            records = list(self.reads)
+        for record in records:
+            record.release.set()
+
+    def _in_flight_read(self):
+        with self._driver._usb_tree_lock:
+            read = self._driver._usb_tree_read
+        if read is None or read.future.done():
+            return None
+        return read
+
+    def _live_record(self):
+        with self._reads_lock:
+            record = self.reads[-1] if self.reads else None
+        if (
+            record is not None
+            and record.entered.is_set()
+            and not record.release.is_set()
+        ):
+            return record
+        return None
+
+    def _blocked_records(self):
+        with self._reads_lock:
+            return [
+                record
+                for record in self.reads
+                if record.entered.is_set() and not record.release.is_set()
+            ]
+
+    async def _settle_pool(self, description=""):
+        pool = usb_driver.bounded_portaudio_pool
+        while True:
+            read = self._in_flight_read()
+            if read is not None:
+                await await_until(
+                    lambda: self._live_record() is not None or read.future.done(),
+                    timeout=60.0,
+                    description="the in-flight USB tree read entering the fake"
+                    f" reader ({description})",
+                )
+            await await_until(
+                lambda: pool.inflight <= len(self._blocked_records()),
+                timeout=60.0,
+                description=f"the PortAudio worker pool settling ({description})",
+            )
+            await self.clock.elapse(0)
+            read = self._in_flight_read()
+            if pool.inflight <= len(self._blocked_records()) and (
+                read is None or self._live_record() is not None
+            ):
+                return
+
+    async def elapse(self, delta, description=""):
+        clock = self.clock
+        target = clock() + delta
+        while True:
+            await self._settle_pool(description)
+            read = self._in_flight_read()
+            record = self._live_record() if read is not None else None
+            if record is not None and clock() >= record.due:
+                record.release.set()
+                await await_until(
+                    read.future.done,
+                    timeout=60.0,
+                    description=f"the due USB tree read finishing ({description})",
+                )
+                record.ended = clock()
+                await clock.elapse(0)
+                continue
+            remaining = target - clock()
+            if remaining <= 0:
+                await clock.elapse(0)
+                return
+            step = min(_STEP_S, remaining)
+            if record is not None:
+                step = min(step, record.due - clock())
+            await clock.elapse(step)
+
+    async def wait_for(self, condition, description, timeout=30.0):
+        deadline = time.monotonic() + timeout
+        released = 0.0
+        while True:
+            value = condition()
+            if value:
+                return value
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"timed out after {timeout}s and {released:g}s of released "
+                    f"virtual time waiting for {description}"
+                )
+            before = self.clock()
+            await self.elapse(_STEP_S, description)
+            released += self.clock() - before
+            time.sleep(0.01)
+            await asyncio.sleep(0)
+
+    async def finish(self, operation, description=None):
+        name = (
+            description
+            or getattr(operation, "__name__", None)
+            or type(operation).__name__
+        )
+        task = asyncio.create_task(operation)
+        try:
+            for _ in range(100):
+                await self.elapse(0, name)
+                if task.done():
+                    return task.result()
+                await self.elapse(0.1, name)
+            pytest.fail(f"{name} did not complete in 10 virtual seconds")
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+def _reconnect_rig(personality, clock, monkeypatch, read_duration):
+    """A serial radio of *personality* on the fake cable, real USB driver.
+
+    The same shape as ``_mor5889_rig`` (this branch), built from pieces
+    that already exist on e54c220158 so the identical file measures both
+    revisions. Once ``pump.slow`` is engaged, every USB tree read finishes
+    *read_duration* virtual seconds after it started.
+    """
+    from rigplane.audio import _usb_raw_macos
+
+    poller = None
+    if personality == "yaesu":
+        backend, _ = _inject_macos(monkeypatch, _macos_session())
+        monkeypatch.setattr(
+            usb_driver, "PortAudioBackend", lambda *args, **kwargs: backend
+        )
+        cable = _Cable("yaesu")
+        # The poller's medium and fast loops also read the mode, the
+        # S-meter and the filter width, for BOTH receivers of the
+        # dual-RX FTX-1; answer them so a healthy link reads healthy.
+        cable.reply_overrides.update(
+            {
+                b"MD0;": b"MD02;",
+                b"MD1;": b"MD12;",
+                b"FB;": b"FB014074000;",
+                b"SM0;": b"SM0080;",
+                b"SM1;": b"SM1080;",
+                b"SH0;": b"SH0003;",
+            }
+        )
+        monkeypatch.setattr(cat_transport, "open_serial_port", cable.open)
+        driver = usb_driver.UsbAudioDriver(
+            backend=backend, serial_port=FTX_PORT, monotonic=clock
+        )
+        radio = YaesuCatRadio(device=FTX_PORT, audio_driver=driver)
+        pump = _ReconnectTimePump(clock, driver, read_duration)
+        monkeypatch.setattr(
+            _usb_raw_macos,
+            "read_raw_macos",
+            pump.wrap_reader(_usb_raw_macos.read_raw_macos),
+        )
+        poller = YaesuCatPoller(radio)
+
+        async def link_down():
+            # The real path: the CAT port disappears under a running
+            # poller; the owner disconnect/connect pair is not it.
+            await poller.start()
+            cable.present = False
+            await pump.wait_for(
+                lambda: (not radio.connected) or None,
+                "the poller seeing the CAT port go",
+            )
+
+        async def link_return():
+            # Only hand the port back. The poller reconnects in its own
+            # tasks, and the main task's ``pump.wait_for(usable)`` observes
+            # the link coming up: a SECOND concurrent pump.wait_for here
+            # parks this task on the bare ``asyncio.sleep(0)`` in
+            # wait_for's tail, which re-queues into ``loop._ready`` on
+            # every settle turn of the main task's elapse — the loop then
+            # never goes quiet (MOR-6056: the "endless task" was THIS
+            # test-side waiter, not product code).
+            cable.present = True
+    else:  # pragma: no cover - the parametrize lists Yaesu only (A1)
+        raise AssertionError(f"unknown personality {personality!r}")
+
+    driver._monotonic = clock
+    # One time base (MOR-607): the session liveness watchdog and the bus RX
+    # heartbeat share the virtual clock.
+    session = radio.audio_session
+    session._monotonic = clock
+    session._bus._monotonic = clock
+    return SimpleNamespace(
+        radio=radio,
+        driver=driver,
+        pump=pump,
+        link_down=link_down,
+        link_return=link_return,
+        poller=poller,
+    )
+
+
+@virtual_clock
+@pytest.mark.parametrize("personality", ["yaesu"])  # Icom USB is A2 (MOR-6056)
+@pytest.mark.parametrize("read_duration", _READ_DURATIONS_S)
+async def test_reconnect_usable_while_the_list_read_still_runs(
+    clock, monkeypatch, personality, read_duration
+):
+    """Control comes back first, audio afterwards — the pin.
+
+    With RX demand held across the drop, the link's return re-arms the
+    audio and that re-arm starts a USB device-list read of *read_duration*
+    virtual seconds. The radio is usable (link up, the identity gate's
+    command round-trip answered) long before the read ends; the number is
+    printed for the e54c220158 comparison.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _reconnect_rig(personality, clock, monkeypatch, read_duration)
+    radio, driver, pump = rig.radio, rig.driver, rig.pump
+    try:
+        await pump.finish(radio.connect())
+        assert radio.connected
+        await pump.finish(radio.audio_session.subscribe_rx("measure"))
+        assert driver.rx_running
+
+        pump.slow = True
+        await rig.link_down()
+        assert not radio.connected
+
+        t0 = clock()
+        task = asyncio.create_task(rig.link_return())
+        seen = {}
+
+        def usable():
+            if not radio.connected:
+                return None
+            # First latch only: was the list read still running then?
+            seen.setdefault("read_blocked", pump._live_record() is not None)
+            return clock() - t0
+
+        usable_s = await pump.wait_for(usable, "the radio usable again")
+        await pump.wait_for(lambda: task.done() or None, "the reconnect call returning")
+        await task
+        returned_s = clock() - t0
+        assert radio.connected
+        print(
+            f"RECONNECT-TIME personality={personality} read_s={read_duration:g} "
+            f"usable_s={usable_s:.3f} returned_s={returned_s:.3f}"
+        )
+
+        # The pin: a list read ran through the reconnect and was still
+        # running when the radio became usable — the reconnect never waited
+        # for it.
+        assert pump.reads, "no USB list read ran during the reconnect"
+        assert seen["read_blocked"], "the list read was over before the radio came back"
+        assert usable_s < read_duration
+    finally:
+        pump.slow = False
+        pump.release_all()
+        try:
+            if rig.poller is not None:
+                await rig.poller.stop()
+            await await_until(
+                lambda: usb_driver.bounded_portaudio_pool.inflight == 0,
+                description="the PortAudio worker pool draining",
+            )
+        finally:
+            await pump.finish(radio.disconnect())

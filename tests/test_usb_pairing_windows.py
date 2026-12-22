@@ -856,6 +856,63 @@ async def test_warm_read_leaves_worker_capacity_for_foreground(monkeypatch):
         await driver.stop_rx()
 
 
+async def test_idle_wait_join_survives_a_cancelled_waiter(monkeypatch):
+    """A waiter that leaves (cancelled: its client went away, a disconnect)
+    must not cancel the shared, still-queued topology read — the next waiter
+    joins the same read and gets its result (MOR-6056).
+
+    The read stays queued and never starts: the pool submit is replaced by a
+    plain Future. On the old join (``wait_for(wrap_future(...))``) the
+    cancellation of the first waiting task propagated into the shared pool
+    future and cancelled the read for everyone; this test then failed at
+    ``assert not queued.cancelled()``.
+    """
+    from concurrent.futures import Future
+
+    from rigplane.audio import usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    queued: Future = Future()  # queued in the pool, not started
+
+    monkeypatch.setattr(
+        usb_driver.bounded_portaudio_pool,
+        "submit_tracked_sync",
+        lambda fn, *, reserve_workers=0: queued,
+    )
+    driver = usb_driver.UsbAudioDriver(backend=backend, serial_port="COM3")
+    driver.warm_usb_tree()
+    flight = driver._usb_tree_read
+    assert flight is not None and not flight.future.done()
+
+    # Observe the join itself: both the old wait_for(wrap_future(...)) and
+    # the reused-waiter join reach asyncio.wrap_future when the waiter
+    # starts waiting on the shared read.
+    joined = asyncio.Event()
+    wrap_future = asyncio.wrap_future
+
+    def observed_wrap(cfut, *, loop=None):
+        if cfut is queued:
+            joined.set()
+        return wrap_future(cfut, loop=loop)
+
+    monkeypatch.setattr(asyncio, "wrap_future", observed_wrap)
+
+    first = asyncio.create_task(driver.wait_usb_tree_read_idle())
+    await await_until(joined.is_set)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    # The leaving waiter must not have cancelled the shared read.
+    assert not queued.cancelled()
+
+    second = asyncio.create_task(driver.wait_usb_tree_read_idle())
+    await asyncio.sleep(0)  # bare loop turn: let the second waiter join
+    queued.set_result(None)  # the queued read finally runs and finishes
+    await await_until(second.done)
+    second.result()  # raises if the join failed
+    assert driver.usb_tree_read_running is False
+
+
 @pytest.mark.parametrize("failure", ["none", "empty", "exception"])
 async def test_first_rx_retries_completed_failed_warm_read(monkeypatch, failure):
     from subprocess import TimeoutExpired
