@@ -57,6 +57,9 @@ class _Writer:
     async def set_span(self, span_hz: float, receiver: int) -> None:
         pass
 
+    async def resume_span(self, span_hz: float, receiver: int) -> None:
+        pass
+
     async def set_center(self, center_hz: float, span_hz: float, receiver: int) -> None:
         if self._case.get("refused", False):
             raise CommandError("span refused")
