@@ -5,10 +5,14 @@
  * The lines share one placement per orientation, drawn over the panorama
  * and taking no layout space: in landscape the line lives in the
  * absolutely positioned `.m-ls-overlay` column directly under the bar row;
- * in portrait it lives in the zero-height `.m-line-overlay` host over the
- * top of `.m-content`. Only one line shows at a time — the link-loss line
- * wins over the audio lines. The restoring line appears only after it has
- * been wanted for 1 s (a CSS delayed appearance).
+ * in portrait it lives in the zero-height sticky `.m-line-overlay` host
+ * right after the panorama block — the line rides the panorama's LOWER
+ * edge over the waterfall (directly above the TX fault line and the chip
+ * row) and, once the panorama has scrolled away, sticks to the top edge
+ * of the scroll area while the keys scroll out from under it. Only one
+ * line shows at a time — the link-loss line wins over the audio lines.
+ * The restoring line appears only after it has been wanted for 1 s (a CSS
+ * delayed appearance).
  *
  * The backend is stubbed like mobile-tx-warning-clearance.spec.ts: HTTP
  * routes serve the fixture documents, the control WebSocket acks commands
@@ -106,6 +110,20 @@ const hiddenScopeWithFailureState: ServerState = {
 const hiddenScopeState: ServerState = {
   ...mockState,
   radioHealth: hiddenScopeHealth,
+};
+
+// MOR-6056 web part: the button-message panorama state under a lost link —
+// the link-loss line wins over the audio lines while the radio keeps its
+// panorama off. Whichever panorama message the panel then shows (the
+// hidden message with its Resume, or the disconnected message) must stay
+// clear of the line.
+const disconnectedHiddenScopeState: ServerState = {
+  ...disconnectedWithFailureState,
+  radioHealth: {
+    ...mockDisconnectedState.radioHealth!,
+    scopeHidden: true,
+    scopeHiddenCause: 'scope_paused',
+  },
 };
 
 const managedRx = {
@@ -221,6 +239,138 @@ async function prepare(page: Page, options: { locale?: string } = {}): Promise<P
 async function settled(page: Page): Promise<void> {
   await expect(page.locator('.m-layout, .m-landscape')).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
+}
+
+/* ── MOR-6056 web part, portrait placement ────────────────────────────
+   The line rides the panorama's LOWER edge: at most 80 px tall, inside
+   the bottom 80 px band of the panorama block (always waterfall —
+   MIN_WATERFALL_HEIGHT in SpectrumPanel.svelte), its bottom flush with
+   the block, never reaching up to the S-meter bar. */
+
+/** The line sits in the bottom 80 px band of the panorama, flush with its lower edge, below the S-meter bar. */
+async function expectLineAtLowerEdge(page: Page, line: Locator, label: string): Promise<void> {
+  const lineBox = (await line.boundingBox())!;
+  const spectrum = (await page.locator('.m-spectrum').boundingBox())!;
+  const smeter = (await page.locator('.m-smeter-bar').boundingBox())!;
+  expect(lineBox.height, `${label}: the line is taller than 80 px`).toBeLessThanOrEqual(80 + 0.5);
+  expect(lineBox.y, `${label}: the line reaches above the waterfall's bottom 80 px band`)
+    .toBeGreaterThanOrEqual(spectrum.y + spectrum.height - 80 - 0.5);
+  expect(Math.abs(lineBox.y + lineBox.height - (spectrum.y + spectrum.height)),
+    `${label}: the line is not flush with the panorama's lower edge`).toBeLessThanOrEqual(0.5);
+  expect(lineBox.y, `${label}: the line reaches up to the S-meter bar`)
+    .toBeGreaterThanOrEqual(smeter.y + smeter.height - 0.5);
+}
+
+/**
+ * Scrolled all the way down (on the SCOPE chip, the longest chip content),
+ * the line sticks to the top edge of the scroll area and every key in the
+ * scrolling content can be scrolled free of it: centred, each is hit at
+ * its own centre, never on the line.
+ */
+async function expectLineStickyAtTop(page: Page, lineTestId: string, label: string): Promise<void> {
+  const content = page.locator('.m-content');
+  const line = page.getByTestId(lineTestId).first();
+  await expect(line, `${label}: the line is not showing`).toBeVisible();
+  // The SCOPE chip carries the most controls; more content below the
+  // panorama means the panorama can scroll further away.
+  await page.locator('.m-chip', { hasText: /scope/i }).first().click();
+  await expect(page.locator('#m-chip-panel-scope')).toBeVisible();
+  const scrolled = await content.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+    return { scrollTop: el.scrollTop, max: el.scrollHeight - el.clientHeight };
+  });
+  const contentBox = (await content.boundingBox())!;
+  const lineBox = (await line.boundingBox())!;
+  // The pin engages once the panorama's lower edge has scrolled up to the
+  // line's own height: 260 - H. Report both numbers in the failure text —
+  // they are the answer to "how far can the panorama scroll away".
+  expect(scrolled.scrollTop,
+    `${label}: the panorama cannot scroll away far enough to pin the line`
+      + ` (scrolled ${scrolled.scrollTop.toFixed(1)} of ${scrolled.max.toFixed(1)},`
+      + ` need ${(260 - lineBox.height).toFixed(1)})`)
+    .toBeGreaterThanOrEqual(260 - lineBox.height - 1);
+  await expect(line, `${label}: the line is gone after scrolling`).toBeVisible();
+  await expect.poll(async () => (await line.boundingBox())!.y,
+    { message: `${label}: the line did not settle at the top edge of the scroll area`, timeout: 2_000 })
+    .toBeCloseTo(contentBox.y, 0);
+  const keys = page.locator('.m-content').getByRole('button');
+  const count = await keys.count();
+  expect(count, `${label}: suspiciously few keys in the scrolling content`).toBeGreaterThanOrEqual(5);
+  for (let i = 0; i < count; i++) {
+    const key = keys.nth(i);
+    if (!(await key.isVisible())) continue;
+    await key.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    const probe = await key.evaluate((el, lineSel) => {
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      return {
+        name: (el.textContent ?? '').trim().replace(/\s+/g, ' ').slice(0, 40),
+        reachable: hit !== null && (hit === el || el.contains(hit)),
+        hitIsLine: hit !== null && hit.closest(lineSel) !== null,
+      };
+    }, `[data-testid="${lineTestId}"]`);
+    expect(probe.hitIsLine, `${label}: the line covers the key "${probe.name}"`).toBe(false);
+    expect(probe.reachable, `${label}: the key "${probe.name}" is not hittable at its centre`).toBe(true);
+  }
+}
+
+/**
+ * Portrait variant of expectScopeMessageClear: the line rides the
+ * panorama's lower edge, so the scope's own message (in the spectrum
+ * graph pane) sits ABOVE it — the proof is no overlap, the message fully
+ * inside the viewport, and a hit test at the message centre never landing
+ * on the line.
+ */
+async function expectScopeMessageClearPortrait(
+  page: Page,
+  line: Locator,
+  lineTestId: string,
+  label: string,
+): Promise<void> {
+  const probe = await probeScopeMessage(page, lineTestId);
+  const lineBox = (await line.boundingBox())!;
+  expect(probe.box.y + probe.box.height, `${label}: the scope message is under the status line`)
+    .toBeLessThanOrEqual(lineBox.y + 0.5);
+  expect(probe.box.y, `${label}: the scope message starts above the viewport`)
+    .toBeGreaterThanOrEqual(0);
+  expect(probe.box.x, `${label}: the scope message starts left of the viewport`)
+    .toBeGreaterThanOrEqual(0);
+  expect(probe.box.y + probe.box.height, `${label}: the scope message runs past the viewport bottom`)
+    .toBeLessThanOrEqual(probe.viewport.height + 0.5);
+  expect(probe.box.x + probe.box.width, `${label}: the scope message runs past the viewport right edge`)
+    .toBeLessThanOrEqual(probe.viewport.width + 0.5);
+  expect(probe.hitIsLine, `${label}: the status line covers the scope message`).toBe(false);
+  expect(probe.hitInMessage || probe.hitInScope,
+    `${label}: hit test at the scope message centre finds neither message nor scope`).toBe(true);
+}
+
+/** The panorama's own Resume is hit at its centre, never on the line. */
+async function expectTurnOnClear(page: Page, lineTestId: string, label: string): Promise<void> {
+  const turnOn = page.getByTestId('scope-turn-on');
+  await expect(turnOn, `${label}: the panorama's Resume button is missing`).toBeVisible();
+  const probe = await turnOn.evaluate((el, lineSel) => {
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    return {
+      hitIsButton: hit !== null && (hit === el || el.contains(hit)),
+      hitIsLine: hit !== null && hit.closest(lineSel) !== null,
+    };
+  }, `[data-testid="${lineTestId}"]`);
+  expect(probe.hitIsLine, `${label}: the status line covers Resume`).toBe(false);
+  expect(probe.hitIsButton, `${label}: Resume is not hittable at its centre`).toBe(true);
+}
+
+/** Drags the panorama's split separator to one end (waterfall min or max). */
+async function dragDividerTo(page: Page, end: 'top' | 'bottom'): Promise<void> {
+  const separator = page.locator('.spectrum-split-separator');
+  const box = (await separator.boundingBox())!;
+  const panelBox = (await page.locator('.m-spectrum .spectrum-panel').boundingBox())!;
+  const x = box.x + box.width / 2;
+  const targetY = end === 'bottom' ? panelBox.y + panelBox.height - 4 : panelBox.y + 4;
+  await page.mouse.move(x, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x, targetY, { steps: 8 });
+  await page.mouse.up();
 }
 
 /** Records the boxes of the given keys; keys absent in the DOM are skipped. */
@@ -783,6 +933,129 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
   expect(turnOnProbe.hitIsButton, 'landscape/button-message: the button is not hittable').toBe(true);
 });
 
+/* ── MOR-6056 web part, the new portrait place ──────────────────────────
+   The finding behind the move: in portrait the line stood over the TOP of
+   the panorama and covered the panorama's own Resume button and its
+   disconnected message. Now the line rides the panorama's LOWER edge over
+   the waterfall, takes no layout space, and sticks to the top edge of the
+   scroll area once the panorama has scrolled away. */
+
+const PORTRAIT_VIEWPORTS = [
+  { width: 390, height: 844 },
+  { width: 360, height: 740 },
+] as const;
+
+for (const viewport of PORTRAIT_VIEWPORTS) {
+  test(`portrait ${viewport.width}x${viewport.height}: the lines ride the lower edge of the waterfall and stick to the scroll top`, async ({ page }) => {
+    const prepared = await prepare(page);
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    await page.goto('/');
+    await settled(page);
+    await expect(page.locator('.m-layout')).toBeVisible();
+
+    // Restoring.
+    prepared.sendControl(RECOVERING_EVENT);
+    const restoring = page.getByTestId('rx-audio-restoring');
+    await expect(restoring).toBeVisible({ timeout: 5_000 });
+    await expectLineAtLowerEdge(page, restoring, `portrait ${viewport.width}/restoring`);
+    prepared.sendControl(LIVE_EVENT);
+    await expect(restoring).toHaveCount(0);
+
+    // Failure with Retry, then the refusal state (which may wrap and grow
+    // the line — still at most 80 px, still flush with the lower edge).
+    prepared.setState(failureState);
+    await page.goto('/');
+    await settled(page);
+    const failure = page.getByTestId('rx-audio-restore-failed');
+    await expect(failure).toBeVisible();
+    await expectLineAtLowerEdge(page, failure, `portrait ${viewport.width}/failure`);
+    await failure.getByRole('button').click();
+    await expect(failure.getByText(/Retry is not available/)).toBeVisible();
+    await expectLineAtLowerEdge(page, failure, `portrait ${viewport.width}/failure-refusal`);
+
+    // The scrolled case: the line sticks to the top edge of the scroll
+    // area and every key can be scrolled free of it.
+    await expectLineStickyAtTop(page, 'rx-audio-restore-failed', `portrait ${viewport.width}/scrolled`);
+
+    // Link loss, back at the top of the scroll area.
+    prepared.setState(disconnectedWithFailureState);
+    await page.goto('/');
+    await settled(page);
+    const linkLine = page.getByTestId('radio-link-line');
+    await expect(linkLine).toBeVisible();
+    await expectLineAtLowerEdge(page, linkLine, `portrait ${viewport.width}/link-loss`);
+    await expectLineStickyAtTop(page, 'radio-link-line', `portrait ${viewport.width}/link-loss-scrolled`);
+  });
+
+  test(`portrait ${viewport.width}x${viewport.height}: the panorama's message and its Resume stay clear of every line`, async ({ page }) => {
+    const prepared = await prepare(page);
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+
+    for (const divider of ['default', 'bottom', 'top'] as const) {
+      const at = `portrait ${viewport.width}/divider-${divider}`;
+      // A panorama message WITHOUT a button (the disconnected message the
+      // stub's missing stream draws), with each of the three lines.
+      prepared.setState(mockState);
+      await page.goto('/');
+      await settled(page);
+      if (divider !== 'default') await dragDividerTo(page, divider);
+      await expect(page.locator('.spectrum-area .scope-disconnected-overlay').first(),
+        `${at}: the no-button panorama message is missing`).toBeVisible();
+      prepared.sendControl(RECOVERING_EVENT);
+      const restoring = page.getByTestId('rx-audio-restoring');
+      await expect(restoring).toBeVisible({ timeout: 5_000 });
+      await expectScopeMessageClearPortrait(page, restoring, 'rx-audio-restoring', `${at}/restoring`);
+      prepared.sendControl(LIVE_EVENT);
+      await expect(restoring).toHaveCount(0);
+
+      prepared.setState(failureState);
+      await page.goto('/');
+      await settled(page);
+      const failure = page.getByTestId('rx-audio-restore-failed');
+      await expect(failure).toBeVisible();
+      await expectScopeMessageClearPortrait(page, failure, 'rx-audio-restore-failed', `${at}/failure`);
+
+      prepared.setState(disconnectedWithFailureState);
+      await page.goto('/');
+      await settled(page);
+      const linkLine = page.getByTestId('radio-link-line');
+      await expect(linkLine).toBeVisible();
+      await expectScopeMessageClearPortrait(page, linkLine, 'radio-link-line', `${at}/link-loss`);
+
+      // A panorama message WITH a button — the radio keeps its panorama
+      // off (MOR-5640). Resume is hit at its centre with each line.
+      prepared.setState(hiddenScopeState);
+      await page.goto('/');
+      await settled(page);
+      await expect(page.getByTestId('scope-hidden-overlay')).toBeVisible();
+      prepared.sendControl(RECOVERING_EVENT);
+      await expect(restoring).toBeVisible({ timeout: 5_000 });
+      await expectScopeMessageClearPortrait(page, restoring, 'rx-audio-restoring', `${at}/button-restoring`);
+      await expectTurnOnClear(page, 'rx-audio-restoring', `${at}/button-restoring`);
+      prepared.sendControl(LIVE_EVENT);
+
+      prepared.setState(hiddenScopeWithFailureState);
+      await page.goto('/');
+      await settled(page);
+      await expect(failure).toBeVisible();
+      await expectScopeMessageClearPortrait(page, failure, 'rx-audio-restore-failed', `${at}/button-failure`);
+      await expectTurnOnClear(page, 'rx-audio-restore-failed', `${at}/button-failure`);
+
+      prepared.setState(disconnectedHiddenScopeState);
+      await page.goto('/');
+      await settled(page);
+      await expect(linkLine).toBeVisible();
+      // Under a lost link the panel may show the hidden message with its
+      // Resume or fall back to the disconnected message; whichever shows
+      // must be clear of the line.
+      await expectScopeMessageClearPortrait(page, linkLine, 'radio-link-line', `${at}/button-link-loss`);
+      if ((await page.getByTestId('scope-turn-on').count()) > 0) {
+        await expectTurnOnClear(page, 'radio-link-line', `${at}/button-link-loss`);
+      }
+    }
+  });
+}
+
 test('portrait: no status line covers a button or the frequency', async ({ page }) => {
   const prepared = await prepare(page);
   await page.setViewportSize({ width: 390, height: 844 });
@@ -913,12 +1186,15 @@ test('landscape: no status line covers a button or the frequency', async ({ page
    The finding behind the fix: after a refused Retry the portrait
    failure line grew to 126.4 px (message row, button row, a two-line
    refusal) and covered the panorama's resize handle; the room under
-   the S-meter bar is about 107 px. The Russian and Japanese refusal
+   the S-meter bar is about 107 px — so the line moved to the lower edge
+   of the panorama over the waterfall. The Russian and Japanese refusal
    texts are longer or shorter than the English ones and were never
    measured. The sweep below takes every refusal text in every shipped
    language, portrait and landscape, on the two narrowest supported
    phone geometries each, and proves the line covers no control and
-   Retry stays reachable.
+   Retry stays reachable — and in the phone geometries that the line
+   keeps its new place: at most 80 px tall, flush with the panorama's
+   lower edge.
 
    Every case walks one REAL Retry — the mock refuses it as
    `not_applicable` and the shown text is asserted against the locale
@@ -984,6 +1260,12 @@ for (const [locale, catalog] of REFUSAL_LOCALES) {
         // showed; the rest measure the remaining catalog texts in place.
         await refusal.evaluate((el, value) => { el.textContent = value; }, catalog[key]);
         await expectNoControlCovered(page, 'rx-audio-restore-failed', baseline, label);
+        // In the phone geometries the line keeps its new place at the
+        // panorama's lower edge, at most 80 px tall even with the
+        // longest text.
+        if (!viewport.landscape) {
+          await expectLineAtLowerEdge(page, failure, label);
+        }
         // Retry itself stays hittable at its centre with this text.
         const retryHittable = await retry.evaluate((el) => {
           const r = el.getBoundingClientRect();

@@ -404,6 +404,7 @@ interface RadioLinkLineMeasure {
   bar: Rect | null;
   overlay: Rect | null;
   spectrum: Rect | null;
+  panorama: Rect | null;
   content: Rect | null;
   hitIsLine: boolean;
   style: { fontFamily: string; fontSize: string; fontWeight: string; firstLetter: string };
@@ -438,6 +439,7 @@ async function measureRadioLinkLine(page: Page): Promise<RadioLinkLineMeasure | 
       bar: rect(document.querySelector('.m-ls-bar')),
       overlay: rect(document.querySelector('.m-ls-overlay')),
       spectrum: rect(document.querySelector('.m-ls-spectrum')),
+      panorama: rect(document.querySelector('.m-spectrum')),
       content: rect(document.querySelector('.m-content')),
       hitIsLine: hit !== null && line.contains(hit),
       style: {
@@ -680,16 +682,20 @@ test.describe('i18n visual smoke (RP-ML-006)', () => {
       expect(parseFloat(found.style.fontSize), `${label}/${name}: font size`).toBeGreaterThanOrEqual(16);
       expect(found.style.firstLetter, `${label}/${name}: first-letter text transform`).toBe('uppercase');
     }
-    // MOR-6056 portrait: the line lives in the zero-height status-line host
-    // and is drawn over the top of .m-content instead of pushing it.
+    // MOR-6056 web part portrait: the line lives in the zero-height
+    // status-line host and is drawn over the LOWER edge of the panorama
+    // (over the waterfall, directly above the TX fault line and the chip
+    // row) instead of pushing anything.
     expect(portrait!.parentClass, 'radio-link-line/portrait: parent').toContain('m-line-host');
     expect(portrait!.parentClass, 'radio-link-line/portrait: parent').toContain('m-line-overlay');
     expect(portrait!.parentBox, 'radio-link-line/portrait: host box').not.toBeNull();
     expect(portrait!.parentBox!.height, 'radio-link-line/portrait: host takes layout space').toBe(0);
-    expect(portrait!.content, 'radio-link-line/portrait: content missing').not.toBeNull();
-    expect(overlaps(portrait!.line, portrait!.content!), 'radio-link-line/portrait: line not drawn over .m-content')
-      .toBe(true);
-    expect(Math.abs(portrait!.line.y - portrait!.content!.y), 'radio-link-line/portrait: line not at the top of .m-content')
+    expect(portrait!.panorama, 'radio-link-line/portrait: panorama missing').not.toBeNull();
+    expect(overlaps(portrait!.line, portrait!.panorama!),
+      'radio-link-line/portrait: line not drawn over the panorama').toBe(true);
+    expect(Math.abs(portrait!.line.y + portrait!.line.height
+      - (portrait!.panorama!.y + portrait!.panorama!.height)),
+      'radio-link-line/portrait: line not at the lower edge of the panorama')
       .toBeLessThanOrEqual(0.5);
     // MOR-6056 landscape: the line lives in the .m-ls-overlay column directly
     // under the bar row — it covers the scope, never a key of the bar.
