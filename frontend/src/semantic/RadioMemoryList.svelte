@@ -19,7 +19,8 @@
     onGroupChange?: (group: number) => void;
     onReload?: () => void;
     onLoadMore?: () => void;
-    onRecall?: (group: number, channel: number) => boolean;
+    /** MOR-6150: `false` = refused to send; a promise = the server's answer. */
+    onRecall?: (group: number, channel: number) => false | Promise<boolean>;
   }
 </script>
 
@@ -32,9 +33,19 @@
   let stored = $derived(entries.filter((entry) => !entry.empty));
   let hasGroups = $derived(groups !== null && groups.last > groups.first);
   let recalled = $state<number | null>(null);
+  /** MOR-6150: invalidates a late recall outcome once a newer click landed. */
+  let recallToken = 0;
 
   function recallEntry(entry: MemoryEntryDto): void {
-    if (onRecall?.(entry.group, entry.channel)) recalled = entry.channel;
+    const outcome = onRecall?.(entry.group, entry.channel);
+    // `false`/absent: nothing was sent — the highlight must not move.
+    if (!outcome) return;
+    // MOR-6150: the highlight follows the server's answer, not the click.
+    // A refusal leaves the previous selection untouched.
+    const token = ++recallToken;
+    void outcome.then((accepted) => {
+      if (accepted && token === recallToken) recalled = entry.channel;
+    });
   }
 </script>
 

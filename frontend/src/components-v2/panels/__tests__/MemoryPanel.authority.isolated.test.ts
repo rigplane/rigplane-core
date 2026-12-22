@@ -20,7 +20,10 @@ describe('MOR-1409 A05a MemoryPanel authority boundary', () => {
     expect(source).toContain('getMemoryHandlers');
     expect(source).not.toContain("from '$lib/runtime'");
     expect(source).not.toMatch(/\bruntime\.send\b/);
-    expect(source).toMatch(/if \(!memory\.onRecall\(ch\)\) return;\s+selectedChannel = ch;/);
+    // MOR-6150: the recall highlight waits for the server-reported outcome
+    // the handler returns; nothing highlights on the click itself.
+    expect(source).toMatch(/const outcome = memory\.onRecall\(ch\);\s+\/\/ `false`: nothing was sent — the highlight must not move\.\s+if \(!outcome\) return;/);
+    expect(source).toMatch(/void outcome\.then\(\(accepted\) => \{\s+if \(accepted && token === recallToken\) selectedChannel = ch;\s+\}\);/);
     expect(source).toMatch(/if \(!memory\.onStore\(ch, freq, mode\)\) return;/);
     expect(source).toMatch(/if \(!memory\.onClear\(ch\)\) return;/);
     expect(source).not.toMatch(/(?:getCommandLifecycles|onCommandDelivery|onControlSessionTransition)/);
@@ -33,6 +36,9 @@ describe('MOR-1409 A05a MemoryPanel authority boundary', () => {
     (document.querySelector('.store-btn') as HTMLButtonElement).click();
     await tick();
     (document.querySelector('.store-confirm') as HTMLButtonElement).click();
+    await tick();
+    // MOR-6150: the store-bar's Store only asks; the dialog's confirm sends.
+    (document.querySelector('[data-testid="confirm-dialog-confirm"]') as HTMLButtonElement).click();
     await tick();
     (document.querySelector('.clear-btn') as HTMLButtonElement).click();
     await tick();
@@ -47,19 +53,25 @@ describe('MOR-1409 A05a MemoryPanel authority boundary', () => {
     localStorage.setItem('rigplane:memory-channels', JSON.stringify({
       2: { freq: 7_100_000, mode: 'LSB', name: 'saved' },
     }));
-    handlers.onRecall.mockReturnValueOnce(true);
+    handlers.onRecall.mockResolvedValueOnce(true);
     handlers.onStore.mockReturnValueOnce(true);
     handlers.onClear.mockReturnValueOnce(true);
     component = mount(MemoryPanel, { target: document.body });
     await tick();
 
     (document.querySelector('[data-channel="2"] .recall-btn') as HTMLButtonElement).click();
+    await Promise.resolve();
     await tick();
     expect(document.querySelector('[data-channel="2"]')?.classList.contains('selected')).toBe(true);
 
     (document.querySelector('.store-btn') as HTMLButtonElement).click();
     await tick();
     (document.querySelector('.store-confirm') as HTMLButtonElement).click();
+    await tick();
+    // MOR-6150: Store always asks first; nothing is stored until the
+    // dialog's own confirm runs.
+    expect(handlers.onStore).not.toHaveBeenCalled();
+    (document.querySelector('[data-testid="confirm-dialog-confirm"]') as HTMLButtonElement).click();
     await tick();
     expect(document.querySelector('[data-channel="1"] .ch-freq')?.textContent).toContain('14.074');
     expect(JSON.parse(localStorage.getItem('rigplane:memory-channels') ?? '{}')).toMatchObject({
@@ -87,6 +99,10 @@ describe('MOR-1409 A05a MemoryPanel authority boundary', () => {
     await tick();
     (document.querySelector('.store-confirm') as HTMLButtonElement).click();
     await tick();
+    // MOR-6150: the store-bar's Store only opens the dialog; a rejected
+    // store still writes nothing once the dialog's confirm runs.
+    (document.querySelector('[data-testid="confirm-dialog-confirm"]') as HTMLButtonElement).click();
+    await tick();
     (document.querySelector('[data-channel="2"] .clear-btn') as HTMLButtonElement).click();
     await tick();
     (document.querySelector('[data-channel="2"] .clear-confirm') as HTMLButtonElement).click();
@@ -103,6 +119,8 @@ describe('MOR-1409 A05a MemoryPanel authority boundary', () => {
       expect(document.querySelector('[data-channel="2"]')?.classList.contains('selected')).toBe(false);
       handlers.onStore.mockImplementationOnce(() => { throw new Error('store failure'); });
       (document.querySelector('.store-confirm') as HTMLButtonElement).click();
+      await tick();
+      (document.querySelector('[data-testid="confirm-dialog-confirm"]') as HTMLButtonElement).click();
       await tick();
       handlers.onClear.mockImplementationOnce(() => { throw new Error('clear failure'); });
       (document.querySelector('[data-channel="2"] .clear-confirm') as HTMLButtonElement).click();

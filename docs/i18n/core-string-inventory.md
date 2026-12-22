@@ -83,7 +83,7 @@ Scope / spectrum: `SCOPE`, `BANDS`, `STEP`, `SPAN`, `SPEED`, `EDGE`,
 (sweep speeds), `WIDE` / `MID` / `NAR` (notch widths),
 `Wide` / `Mid` / `Narrow` (RBW), `dBm`, `kHz`, `MHz`, `Hz`.
 
-Memory: `M`, `CH`, `CLR` (clear), `VFO->M`, `>>VFO`.
+Memory: `M`, `CH`, `CLR` (clear).
 
 Protocol / ecosystem: `rigctld`, `Hamlib`, `CI-V`, `WSJT-X`, `fldigi`,
 `JS8Call`, `WAV`, `LIVE` (audio stream).
@@ -459,21 +459,31 @@ False positives in this surface (do not catalog):
 
 ### P1.4 — Memory panel
 
-File: `frontend/src/components-v2/panels/MemoryPanel.svelte` (524 LOC).
+File: `frontend/src/components-v2/panels/MemoryPanel.svelte`.
 
 Estimated string count: ~12.
 
-Representative strings:
+Representative strings (MOR-6150: the arrow buttons are gone — Store and
+Recall are the localized words `core.memory.store` / `core.memory.recall`,
+Store always confirms through the shared `ConfirmDialog` with
+`core.memory.replaceChannel` + `core.memory.storeContentUnknown`, and a
+channel the app has no record of shows the `core.memory.channelContentUnknown`
+marker instead of empty cells):
 
 - Toolbar: `All`, `{populated}/{MAX_CHANNELS}` (number-only, exclude),
-  `VFO -> M` (glossary), `Store to CH`, `Store`, `Cancel`.
+  `Store to CH`, `Cancel`.
+- Store confirmation dialog: `core.memory.replaceChannel`
+  (`Replace channel {channel}?`), `core.memory.storeContentUnknown`
+  (`RigPlane cannot see what is stored there`).
 - Action tooltips: `Click to edit name`, `Recall to VFO`, `Clear channel`,
   `Store VFO to this channel`.
-- Row literals: `Yes`, `No`, `CLR`, `>>VFO`, `<<VFO`, `-- empty --`, `---`.
-- Empty state: `No stored channels. Use "VFO -> M" to store the current frequency.`.
+- Row literals: `Yes`, `No`, `CLR`, `core.memory.recall`, `core.memory.store`,
+  `core.memory.channelContentUnknown`.
+- Empty state: `core.memory.noLocalChannels`
+  (`RigPlane has not recorded any channels.`).
 
-Notes: `>>VFO` / `<<VFO` / `CLR` / `VFO -> M` are glossary-stable (hardware
-mnemonics). `Yes`/`No`/`Cancel`/`Click to edit name`/`No stored channels…`
+Notes: `M` / `CH` / `CLR` are glossary-stable (hardware mnemonics).
+`Yes`/`No`/`Cancel`/`Click to edit name` and the `core.memory.*` strings
 are ordinary translatable copy.
 
 ### P1.5 — VFO header, ops, panel, mobile VFO bar, BandPlan / EiBi overlays

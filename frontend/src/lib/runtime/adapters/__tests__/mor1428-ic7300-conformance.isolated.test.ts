@@ -313,7 +313,8 @@ describe('IC-7300 fixture — handler dispatch through real factories (MOR-1418/
         ['memory_to_vfo', { channel: 7 }],
       ],
     );
-    expect(ok).toBe(true);
+    // MOR-6150: a sent recall returns the server-outcome promise, not `true`.
+    expect(ok).not.toBe(false);
   });
 
   it('memory store: dispatches set_memory_mode + memory_write for the fixture\'s live freq/mode', () => {

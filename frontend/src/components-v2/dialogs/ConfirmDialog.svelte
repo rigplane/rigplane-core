@@ -32,9 +32,14 @@
     error?: string | null;
     busy?: boolean;
     capability?: TransmitCapability;
+    /** MOR-6150: an optional second line under the question — the context
+     *  the decision needs (for the memory store confirmation, what the
+     *  radio is known to hold on the channel, or that RigPlane cannot
+     *  see it). Presentational only; the outcome contract is unchanged. */
+    detail?: string | null;
   };
 
-  let { open, message, confirmLabel, cancelLabel, onConfirm, onCancel, error = null, busy = false, capability }: Props =
+  let { open, message, confirmLabel, cancelLabel, onConfirm, onCancel, error = null, busy = false, capability, detail = null }: Props =
     $props();
 
   let modalRoot = $state<HTMLDivElement | null>(null);
@@ -110,6 +115,9 @@
       </div>
       <div class="modal-body">
         <p class="message" id="confirm-dialog-message" data-testid="confirm-dialog-message">{message}</p>
+        {#if detail}
+          <p class="message detail" data-testid="confirm-dialog-detail">{detail}</p>
+        {/if}
         {#if error}
           <p class="error-detail" role="alert" data-testid="confirm-dialog-error">{error}</p>
         {/if}
@@ -209,6 +217,10 @@
     font-size: 12px;
     line-height: 1.5;
     color: var(--v2-text-primary, #e0e0e0);
+  }
+
+  .detail {
+    color: var(--v2-text-dim, #888);
   }
 
   .error-detail {

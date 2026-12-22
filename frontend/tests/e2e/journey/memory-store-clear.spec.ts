@@ -42,12 +42,16 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  * - MOR-4220: the memory list is not on the page; the zone's Memory button
  *   opens it in a dialog, which a modal backdrop covers the rest of the page
  *   with, so the steps that tune the VFO close it first (Escape). A recall
- *   from either panel inside the dialog (the channel row's >>VFO on the
+ *   from either panel inside the dialog (the channel row's Recall on the
  *   IC-7610, the radio's own RECALL on the IC-705) crosses the same seam:
  *   set_memory_mode{channel[, group], recall: true} -> server -> the
  *   simulator, whose operating frequency and mode become the stored
  *   channel's (MOR-5724: on a profile that declares recall the panel sends
  *   the recall itself, with no memory_to_vfo behind it).
+ *
+ * - MOR-6150: the store bar's Store button only asks "Replace channel NN?"
+ *   in the shared confirmation dialog; the dialog's own confirm is what
+ *   sends set_memory_mode + memory_write, and Cancel sends nothing.
  */
 
 interface WsCommandRecord {
@@ -210,6 +214,15 @@ async function sendRawCommand(
   );
 }
 
+/** MOR-6150: the store bar's Store only asks; the shared dialog's own
+ *  confirm is what sends the store frames. */
+async function confirmStoreDialog(page: Page, channel: string): Promise<void> {
+  const dialog = page.getByRole('alertdialog');
+  await expect(dialog.getByTestId('confirm-dialog-message')).toHaveText(`Replace channel ${channel}?`);
+  await dialog.getByTestId('confirm-dialog-confirm').click();
+  await expect(page.getByRole('alertdialog')).toHaveCount(0);
+}
+
 async function expectServerMain(
   page: Page,
   expected: { freqHz?: number; mode?: string },
@@ -323,10 +336,12 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
 
     // Store the active VFO (14.074.000 USB) into empty channel 1: the panel
     // dispatches set_memory_mode{channel:1} then memory_write{} — the
-    // radio-side write-VFO-to-memory, not a host-built record.
+    // radio-side write-VFO-to-memory, not a host-built record — but only
+    // after the MOR-6150 "Replace channel 01?" dialog confirms.
     await surface.getByTestId('memory-store-toggle').click();
     await surface.locator('.store-input').fill('1');
     await surface.getByTestId('memory-store-confirm').click();
+    await confirmStoreDialog(page, '01');
     await expect.poll(() => sentMemoryCommands(page)).toEqual([
       { name: 'set_memory_mode', params: { channel: 1 } },
       { name: 'memory_write', params: {} },
@@ -400,11 +415,13 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     const surface = await openMemorySurface(page);
 
     // The panel's own catalogue bound is 1-99 (MAX_MEMORY_CHANNELS): typing
-    // 100 into the store bar makes onStore refuse the dispatch, so nothing
-    // reaches the WebSocket and no refusal comes back.
+    // 100 into the store bar makes onStore refuse the dispatch once the
+    // MOR-6150 confirmation is answered, so nothing reaches the WebSocket
+    // and no refusal comes back.
     await surface.getByTestId('memory-store-toggle').click();
     await surface.locator('.store-input').fill('100');
     await surface.getByTestId('memory-store-confirm').click();
+    await confirmStoreDialog(page, '100');
     // Absence assertion: give any (mis-)dispatch a moment to land, then pin.
     await page.waitForTimeout(500);
     expect(await sentCommands(page, MEMORY_COMMANDS)).toEqual([]);
@@ -442,10 +459,12 @@ test.describe('memory seam, IC-705 simulator (group-addressed, verified write la
 
     // Store channel 5 through the panel. The handler sends
     // set_memory_mode{channel:5} — note the ABSENT group: the panel has no
-    // group to send, and the channel-only select is admitted (1-101).
+    // group to send, and the channel-only select is admitted (1-101) — but
+    // only after the MOR-6150 "Replace channel 05?" dialog confirms.
     await surface.getByTestId('memory-store-toggle').click();
     await surface.locator('.store-input').fill('5');
     await surface.getByTestId('memory-store-confirm').click();
+    await confirmStoreDialog(page, '05');
     await expect.poll(() => sentMemoryCommands(page)).toEqual([
       { name: 'set_memory_mode', params: { channel: 5 } },
       { name: 'memory_write', params: {} },
@@ -510,10 +529,12 @@ test.describe('memory seam, IC-705 simulator: recall from the memory dialog', ()
     const surface = await openMemorySurface(page);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
 
-    // A stored channel to recall: 14.074.000 USB into group 0 channel 5.
+    // A stored channel to recall: 14.074.000 USB into group 0 channel 5,
+    // confirmed through the MOR-6150 dialog like every store.
     await surface.getByTestId('memory-store-toggle').click();
     await surface.locator('.store-input').fill('5');
     await surface.getByTestId('memory-store-confirm').click();
+    await confirmStoreDialog(page, '05');
     await expect.poll(() => readMemoryEntry(page, 5)).toMatchObject({ channel: 5, empty: false });
 
     // Move the VFO away on a control socket of its own; the dialog stays open.
@@ -597,9 +618,11 @@ test.describe('memory seam, FTX-1 simulator (no verified write layout)', () => {
     // [memory].write_layout — memory_write is the radio-side
     // write-VFO-to-memory (the radio encodes its own record; nothing
     // host-built crosses the wire), so the layout gate does not apply to it.
+    // The MOR-6150 "Replace channel 03?" dialog confirms first.
     await surface.getByTestId('memory-store-toggle').click();
     await surface.locator('.store-input').fill('3');
     await surface.getByTestId('memory-store-confirm').click();
+    await confirmStoreDialog(page, '03');
     await expect.poll(() => sentMemoryCommands(page)).toEqual([
       { name: 'set_memory_mode', params: { channel: 3 } },
       { name: 'memory_write', params: {} },

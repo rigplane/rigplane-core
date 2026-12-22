@@ -131,6 +131,7 @@ vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
 import { sendCommand } from '$lib/transport/ws-client';
 import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
 import { setCapabilities } from '$lib/stores/capabilities.svelte';
+import { getCommandLifecycles } from '$lib/stores/commands.svelte';
 import { persistMemoryChannels } from '../../../semantic/memory-channels';
 import HostedRadioLayoutFixture from '../../layout/__tests__/fixtures/HostedRadioLayoutFixture.svelte';
 import { desktopV2Layout, sdrTestLayout } from '../../../presentation/layouts/declarations';
@@ -407,6 +408,15 @@ describe('Recall sends the frame the server recalls with (MOR-5724)', () => {
     flushSync();
     press(q<HTMLElement>('[data-testid="memory-store-confirm"]')!);
     flushSync();
+    // MOR-6150: the store-bar's Store only asks "Replace channel 01?"; the
+    // dialog's own confirm sends the same frames the one-click store sent.
+    expect(commands()).toEqual([]);
+    const dialog = q<HTMLElement>('[role="alertdialog"]');
+    expect(dialog, 'the store confirmation').not.toBeNull();
+    expect(dialog!.querySelector('[data-testid="confirm-dialog-message"]')?.textContent)
+      .toBe('Replace channel 01?');
+    press(dialog!.querySelector<HTMLElement>('[data-testid="confirm-dialog-confirm"]')!);
+    flushSync();
     // The bar opens on the first empty channel (1). The memory step's
     // `{channel, group}` frame is pinned the same way over these goldens in
     // mor5860-memory-step.isolated.test.ts.
@@ -414,6 +424,20 @@ describe('Recall sends the frame the server recalls with (MOR-5724)', () => {
       { name: 'set_memory_mode', params: { channel: 1 } },
       { name: 'memory_write', params: {} },
     ]);
+  });
+
+  it('a cancelled store confirmation sends nothing (MOR-6150)', () => {
+    useState(liveState(), recallCaps('IC-7610'));
+    renderHosted();
+    openMemory();
+    press(q<HTMLElement>('[data-testid="memory-store-toggle"]')!);
+    flushSync();
+    press(q<HTMLElement>('[data-testid="memory-store-confirm"]')!);
+    flushSync();
+    press(q<HTMLElement>('[data-testid="confirm-dialog-cancel"]')!);
+    flushSync();
+    expect(q('[role="alertdialog"]')).toBeNull();
+    expect(commands()).toEqual([]);
   });
 });
 
@@ -574,6 +598,18 @@ it('acquires IC-705 radio memories only with memory_read, renders them, selects 
   press(recall!);
   flushSync();
   expect(commands()).toEqual([{ name: 'set_memory_mode', params: { group: 7, channel: 4 } }]);
+  // MOR-6150: the highlight waits for the server-reported outcome, not the
+  // click — the command is still pending, so nothing is highlighted yet.
+  expect(q('[data-testid="radio-memory-4"]')?.classList.contains('selected')).toBe(false);
+  const record = getCommandLifecycles().findLast(
+    (candidate) => candidate.name === 'set_memory_mode'
+      && candidate.params.channel === 4 && candidate.params.group === 7,
+  );
+  expect(record, 'the recall command lifecycle').toBeDefined();
+  h.delivery!({ kind: 'ack', commandId: record!.id, originalEpoch: record!.originalEpoch, eventEpoch: 1 });
+  // The outcome poll (panel-commands.ts `recallOutcome`) observes the ack.
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  flushSync();
   expect(q('[data-testid="radio-memory-4"]')?.classList.contains('selected')).toBe(true);
 
   const reload = q<HTMLButtonElement>('[data-testid="radio-memories-reload"]');

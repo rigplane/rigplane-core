@@ -82,11 +82,13 @@ const VIEWPORTS: ViewportSpec[] = [
  * by composing them as interpolation values at the call site
  * (see `frontend/src/lib/i18n/pseudo.ts` header).
  *
- * All six render on the desktop app-shell under every supported locale,
- * `qps-ploc` included — `VFO` inside the memory dialog: its only
- * app-shell source is the memory surface ("VFO -> M", ">>VFO"), which
- * MOR-4220 moved from the page into the dialog the Memory button opens,
- * so the check opens the dialog for it. The radio model is deliberately NOT asserted:
+ * All five render on the desktop app-shell under every supported locale,
+ * `qps-ploc` included. `VFO` used to render inside the memory dialog via
+ * the memory surface's arrow buttons ("VFO -> M", ">>VFO"), which
+ * MOR-4220 moved from the page into the dialog; MOR-6150 then renamed
+ * those buttons to the words "Store" and "Recall", so the surface no
+ * longer renders the token (its remaining VFO mentions are `title`
+ * attributes, never innerText) and the dialog check is retired. The radio model is deliberately NOT asserted:
  * no surface this suite drives renders the model string at all (the
  * fixtures publish `mockCapabilities.model` and it never reaches the
  * DOM), so there is no verbatim model text to guard. Mobile is excluded
@@ -95,8 +97,6 @@ const VIEWPORTS: ViewportSpec[] = [
  * cannot honestly apply there.
  */
 const GLOSSARY_TOKENS_DESKTOP = ['MAIN', 'SUB', 'USB', 'LSB', 'RTTY'];
-/** Rendered by the memory surface, which lives in the memory dialog (MOR-4220). */
-const GLOSSARY_TOKENS_MEMORY_DIALOG = ['VFO'];
 
 /**
  * Characters that can only come from the `qps-ploc` transform in
@@ -331,6 +331,10 @@ async function assertNoLookupMisses(page: Page, surfaceLabel: string): Promise<v
  * `qps-ploc`. Restricted to desktop: the mobile portrait layout renders
  * only the active receiver, and its DOM carries no SUB/RTTY/VFO text at
  * all, so the desktop token set cannot apply there.
+ *
+ * MOR-6150: the memory dialog no longer renders the `VFO` token — the
+ * arrow buttons that carried it are the words "Store"/"Recall" now — so
+ * the token set is the app-shell set alone.
  */
 async function assertGlossaryTokens(
   page: Page,
@@ -344,16 +348,6 @@ async function assertGlossaryTokens(
       `${surfaceLabel}: glossary token "${token}" missing`,
     ).toContainText(token, { useInnerText: true });
   }
-  await page.getByTestId('memory-open').click();
-  const dialog = page.getByRole('dialog');
-  for (const token of GLOSSARY_TOKENS_MEMORY_DIALOG) {
-    await expect(
-      dialog,
-      `${surfaceLabel}: glossary token "${token}" missing from the memory dialog`,
-    ).toContainText(token, { useInnerText: true });
-  }
-  await page.keyboard.press('Escape');
-  await expect(dialog, `${surfaceLabel}: memory dialog did not close`).toHaveCount(0);
 }
 
 /**

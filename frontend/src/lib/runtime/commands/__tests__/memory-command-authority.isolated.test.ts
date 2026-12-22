@@ -41,7 +41,7 @@ vi.mock('$lib/stores/tuning.svelte', () => ({ getTuningStep: () => 1_000 }));
 vi.mock('$lib/i18n', () => ({ t: (key: string) => key }));
 
 import { dispatchKeyboardRadioAction, makeMemoryHandlers, memoryTagLeave, resetTuningSourceToggleForTests } from '../panel-commands';
-import { failCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
+import { acknowledgeCommand, failCommand, getCommandLifecycles, resetCommandLifecycle } from '$lib/stores/commands.svelte';
 
 const fresh = { storePath: 'x', observed: true, freshness: 'fresh', availability: 'available' } as const;
 
@@ -67,7 +67,8 @@ describe('MOR-1409 A05a memory command authority', () => {
 
   it('uses strict observed state and starts ordered non-optimistic intents with distinct lifecycle ids', () => {
     const handlers = makeMemoryHandlers();
-    expect(handlers.onRecall(1)).toBe(true);
+    // MOR-6150: a sent recall returns the outcome promise, not `true`.
+    expect(handlers.onRecall(1)).not.toBe(false);
     expect(handlers.onStore(2, 14_074_000, 'USB')).toBe(true);
     expect(handlers.onClear(99)).toBe(true);
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
@@ -87,7 +88,7 @@ describe('MOR-1409 A05a memory command authority', () => {
       expect(handlers.onRecallListed(invalid[0], invalid[1])).toBe(false);
     }
     expect(h.calls).toHaveLength(0);
-    expect(handlers.onRecallListed(0, 4)).toBe(true);
+    expect(handlers.onRecallListed(0, 4)).not.toBe(false);
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
       { name: 'set_memory_mode', params: { channel: 4, group: 0 } },
     ]);
@@ -101,7 +102,7 @@ describe('MOR-1409 A05a memory command authority', () => {
         h.caps = { ...h.caps, vfoReadback: 'selected_unselected' };
         delete (h.state.fieldStatus as Record<string, unknown>)['main.activeSlot'];
       }
-      expect(makeMemoryHandlers().onRecall(3)).toBe(true);
+      expect(makeMemoryHandlers().onRecall(3)).not.toBe(false);
     }
   });
 
@@ -149,7 +150,7 @@ describe('MOR-1409 A05a memory command authority', () => {
     delete (h.state.fieldStatus as Record<string, unknown>).active;
 
     const handlers = makeMemoryHandlers();
-    expect(handlers.onRecall(1)).toBe(true);
+    expect(handlers.onRecall(1)).not.toBe(false);
     expect(handlers.onStore(2, 14_074_000, 'USB')).toBe(true);
     expect(handlers.onClear(99)).toBe(true);
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
@@ -194,6 +195,64 @@ describe('MOR-1409 A05a memory command authority', () => {
     h.throwOnCall = 2;
     expect(() => makeMemoryHandlers().onRecall(1)).toThrow('injected dispatcher failure');
     expect(h.calls.map((call) => call.name)).toEqual(['set_memory_mode']);
+  });
+
+  describe('the recall outcome promise (MOR-6150)', () => {
+    const ackAll = () => {
+      for (const record of getCommandLifecycles()) {
+        if (record.status === 'pending') acknowledgeCommand(record.id, record.originalEpoch, 7);
+      }
+    };
+
+    it('resolves accepted only once every dispatched recall command is acknowledged', async () => {
+      const outcome = makeMemoryHandlers().onRecall(4);
+      expect(outcome).not.toBe(false);
+      // One of the two commands is still pending: the server has not
+      // reported acceptance yet.
+      const first = getCommandLifecycles()[0]!;
+      acknowledgeCommand(first.id, first.originalEpoch, 7);
+      let settled: boolean | undefined;
+      void (outcome as Promise<boolean>).then((accepted) => { settled = accepted; });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(settled).toBeUndefined();
+      ackAll();
+      await expect(outcome).resolves.toBe(true);
+    });
+
+    it('resolves refused as soon as the server reports a refusal', async () => {
+      const outcome = makeMemoryHandlers().onRecall(4);
+      const first = getCommandLifecycles()[0]!;
+      failCommand(first.id, first.originalEpoch, 7, 'refused');
+      await expect(outcome).resolves.toBe(false);
+    });
+
+    it('resolves refused when the recall goes unanswered (lifecycle timeout)', async () => {
+      vi.useFakeTimers();
+      try {
+        const outcome = makeMemoryHandlers().onRecall(4);
+        let settled: boolean | undefined;
+        void (outcome as Promise<boolean>).then((accepted) => { settled = accepted; });
+        // The lifecycle's own 5 s deadline flips pending to timed-out; the
+        // poll observes it and settles refused.
+        await vi.advanceTimersByTimeAsync(6_000);
+        expect(settled).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('reports the single recall frame the server recalls with (MOR-5724)', async () => {
+      h.caps = {
+        ...caps('main_sub'),
+        memory: { addressing: 'channel', firstGroup: 0, lastGroup: 0, firstChannel: 1, lastChannel: 99, recall: true },
+      } as Capabilities;
+      const outcome = makeMemoryHandlers().onRecall(4);
+      expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
+        { name: 'set_memory_mode', params: { channel: 4, recall: true } },
+      ]);
+      ackAll();
+      await expect(outcome).resolves.toBe(true);
+    });
   });
 
   it('keeps memory ownership out of raw transport, optimistic state, and Store writers', () => {

@@ -5,9 +5,16 @@
    * The IC-7610 does not support reading memory channel contents via CI-V,
    * so this panel tracks channel data locally (localStorage) and provides
    * controls for recall, store, clear, and channel selection.
+   *
+   * MOR-6150: Store always confirms first (this legacy panel holds no
+   * radio-read channel list, so the dialog says RigPlane cannot see what
+   * is stored there); the Recall highlight follows the server-reported
+   * outcome `makeMemoryHandlers().onRecall` returns, never the click.
    */
   import { deriveMemoryPanelProps, getMemoryHandlers } from '$lib/runtime/adapters/panel-adapters';
   import { formatFrequencyString } from '../display/frequency-format';
+  import ConfirmDialog from '../dialogs/ConfirmDialog.svelte';
+  import { t } from '$lib/i18n';
   import {
     loadMemoryChannels, persistMemoryChannels, MAX_MEMORY_CHANNELS, type MemoryEntry,
   } from '../../semantic/memory-channels';
@@ -25,14 +32,39 @@
   let editNameValue = $state('');
   let confirmClear = $state<number | null>(null);
   let storeTarget = $state<number | null>(null);
+  /** MOR-6150: the channel the store confirmation dialog asks about. */
+  let confirmStore = $state<number | null>(null);
+  /** MOR-6150: invalidates a late recall outcome once a newer click landed. */
+  let recallToken = 0;
 
   function persist() {
     persistMemoryChannels(channels);
   }
 
   function recallChannel(ch: number) {
-    if (!memory.onRecall(ch)) return;
-    selectedChannel = ch;
+    const outcome = memory.onRecall(ch);
+    // `false`: nothing was sent — the highlight must not move.
+    if (!outcome) return;
+    // MOR-6150: the highlight follows the server's answer, not the click.
+    // A refusal leaves the previous selection untouched.
+    const token = ++recallToken;
+    void outcome.then((accepted) => {
+      if (accepted && token === recallToken) selectedChannel = ch;
+    });
+  }
+
+  function openStoreConfirm(ch: number) {
+    // Refusal, not merely a disabled control, same doctrine as the store
+    // path below: an unattributed VFO reading never reaches a store.
+    if (!p.vfoIdentityKnown) return;
+    confirmStore = ch;
+  }
+
+  function confirmStoreDialog() {
+    const ch = confirmStore;
+    confirmStore = null;
+    if (ch === null) return;
+    storeVfoToChannel(ch);
   }
 
   function storeVfoToChannel(ch: number) {
@@ -105,7 +137,7 @@
       title={!p.vfoIdentityKnown ? 'VFO identity is unknown' : undefined}
       onclick={() => { storeTarget = storeTarget === null ? findNextEmpty() : null; }}
     >
-      VFO {'->'} M
+      {t('core.memory.store')}
     </button>
   </div>
 
@@ -124,8 +156,8 @@
       <button type="button" class="action-btn store-confirm"
         disabled={!p.vfoIdentityKnown}
         data-disabled-reason={!p.vfoIdentityKnown ? 'vfo-identity-unknown' : undefined}
-        onclick={() => storeVfoToChannel(storeTarget!)}>
-        Store
+        onclick={() => openStoreConfirm(storeTarget!)}>
+        {t('core.memory.store')}
       </button>
       <button type="button" class="action-btn cancel-btn" onclick={() => (storeTarget = null)}>
         Cancel
@@ -133,10 +165,23 @@
     </div>
   {/if}
 
+  <!-- MOR-6150: every store confirms first — Cancel sends nothing. This
+       panel holds no radio-read channel list, so the dialog can only say
+       RigPlane cannot see what is stored there. -->
+  <ConfirmDialog
+    open={confirmStore !== null}
+    message={t('core.memory.replaceChannel', { channel: String(confirmStore ?? 0).padStart(2, '0') })}
+    detail={t('core.memory.storeContentUnknown')}
+    confirmLabel={t('core.memory.store')}
+    cancelLabel={t('common.action.cancel')}
+    onConfirm={confirmStoreDialog}
+    onCancel={() => { confirmStore = null; }}
+  />
+
   <div class="channel-list" role="list">
     {#if channelList.length === 0}
       <div class="empty-state">
-        No stored channels. Use "VFO {'->'}  M" to store the current frequency.
+        {t('core.memory.noLocalChannels')}
       </div>
     {/if}
 
@@ -146,7 +191,6 @@
       <div
         class="channel-row"
         class:selected={isSelected}
-        class:empty={!entry}
         role="listitem"
         data-channel={ch}
       >
@@ -189,7 +233,7 @@
               data-disabled-reason={!p.vfoIdentityKnown ? 'vfo-identity-unknown' : undefined}
               onclick={() => recallChannel(ch)}
             >
-              {'>>'}VFO
+              {t('core.memory.recall')}
             </button>
 
             {#if confirmClear === ch}
@@ -219,14 +263,11 @@
             {/if}
           </div>
         {:else}
-          <!-- MOR-2682: an unpopulated channel is an empty row, never a
-               dash-framed label — a real radio's memory list shows an empty
-               channel as an empty row. The cells mirror the populated row,
-               so the row keeps its height and the list cannot move when the
-               channel fills. -->
-          <span class="ch-freq"></span>
-          <span class="ch-mode"></span>
-          <span class="ch-name"></span>
+          <!-- MOR-6150: a channel the app has no record of is UNKNOWN, not
+               empty — the radio may hold something there (this radio cannot
+               be read at all). It never takes the empty-row treatment: no
+               dimming, no "empty" wording, one explicit unknown marker. -->
+          <span class="ch-unknown">{t('core.memory.channelContentUnknown')}</span>
           <div class="ch-actions">
             <button
               type="button"
@@ -234,9 +275,9 @@
               title="Store VFO to this channel"
               disabled={!p.vfoIdentityKnown}
               data-disabled-reason={!p.vfoIdentityKnown ? 'vfo-identity-unknown' : undefined}
-              onclick={() => storeVfoToChannel(ch)}
+              onclick={() => openStoreConfirm(ch)}
             >
-              {'<<'}VFO
+              {t('core.memory.store')}
             </button>
           </div>
         {/if}
@@ -359,14 +400,6 @@
     padding-left: 2px;
   }
 
-  .channel-row.empty {
-    opacity: 0.4;
-  }
-
-  .channel-row.empty:hover {
-    opacity: 0.7;
-  }
-
   .ch-number {
     color: var(--v2-text-dim, #888);
     font-size: 10px;
@@ -419,6 +452,21 @@
     color: var(--v2-text-primary, #eee);
     text-decoration: underline;
     text-decoration-style: dotted;
+  }
+
+  /* MOR-6150: the unknown marker takes the name cell's flex slot, so an
+     unknown row keeps the populated row's geometry. It is dim and italic
+     (the codebase's unread-value convention), never the removed
+     `.channel-row.empty` dimming of the whole row. */
+  .ch-unknown {
+    color: var(--v2-text-dim, #888);
+    font-size: 10px;
+    font-style: italic;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .ch-name-input {

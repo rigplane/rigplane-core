@@ -59,10 +59,12 @@ function forceClick(node: HTMLElement): void {
 afterEach(() => { localStorage.clear(); });
 
 describe('the memory surface owns no radio state and duplicates no storage logic', () => {
-  it('imports only facts, display formatting and the shared storage module', () => {
+  it('imports only facts, display formatting, the shared confirm dialog, i18n and the shared storage module', () => {
     const specifiers = [...CODE.matchAll(/from\s+'([^']+)'/g)].map((m) => m[1]);
     expect(specifiers.length).toBeGreaterThan(0);
     expect([...new Set(specifiers)].sort()).toEqual([
+      '$lib/i18n',
+      '../components-v2/dialogs/ConfirmDialog.svelte',
       '../components-v2/display/frequency-format',
       '../lib/runtime/props/panel-props',
       './RadioMemoryList.svelte',
@@ -113,7 +115,7 @@ describe('the channel list', () => {
 describe('recall — per-channel wiring (MUTATION: wiring every button to channel 0)', () => {
   it.each([2, 5, 9])('channel %d recalls itself, not channel 0 or another channel', (ch) => {
     seed({ 2: { freq: 1, mode: 'USB', name: '' }, 5: { freq: 2, mode: 'USB', name: '' }, 9: { freq: 3, mode: 'USB', name: '' } });
-    const onRecall = vi.fn(() => true);
+    const onRecall = vi.fn(() => Promise.resolve(true));
     const r = render(KNOWN, { onRecall });
     r.btn(ch, 'recall')!.click();
     flushSync();
@@ -123,7 +125,7 @@ describe('recall — per-channel wiring (MUTATION: wiring every button to channe
 
   it('does not recall when the button reports refusal', () => {
     seed({ 2: { freq: 1, mode: 'USB', name: '' } });
-    const onRecall = vi.fn(() => false);
+    const onRecall = vi.fn(() => false as false | Promise<boolean>);
     const r = render(KNOWN, { onRecall });
     r.btn(2, 'recall')!.click();
     flushSync();
@@ -132,8 +134,49 @@ describe('recall — per-channel wiring (MUTATION: wiring every button to channe
   });
 });
 
-describe('store', () => {
-  it('calls onStore exactly once with the target channel, active frequency and mode', () => {
+describe('recall highlight follows the server\'s answer (MOR-6150)', () => {
+  it('highlights the row only after the recall is reported accepted', async () => {
+    seed({ 2: { freq: 1, mode: 'USB', name: '' } });
+    let answer!: (accepted: boolean) => void;
+    const onRecall = vi.fn(() => new Promise<boolean>((resolve) => { answer = resolve; }));
+    const r = render(KNOWN, { onRecall });
+    r.btn(2, 'recall')!.click();
+    flushSync();
+    // The click alone never moves the highlight — it is still undecided.
+    expect(r.row(2)?.classList.contains('selected')).toBe(false);
+    answer(true);
+    await Promise.resolve();
+    flushSync();
+    expect(r.row(2)?.classList.contains('selected')).toBe(true);
+    r.dispose();
+  });
+
+  it('keeps the previous highlight after a refusal', async () => {
+    seed({ 2: { freq: 1, mode: 'USB', name: '' }, 5: { freq: 2, mode: 'USB', name: '' } });
+    const answers: Array<(accepted: boolean) => void> = [];
+    const onRecall = vi.fn(() => new Promise<boolean>((resolve) => { answers.push(resolve); }));
+    const r = render(KNOWN, { onRecall });
+    // Channel 2 is accepted — the highlight lands on it.
+    r.btn(2, 'recall')!.click();
+    flushSync();
+    answers[0]!(true);
+    await Promise.resolve();
+    flushSync();
+    expect(r.row(2)?.classList.contains('selected')).toBe(true);
+    // Channel 5 is recalled next but refused: the highlight stays on 2.
+    r.btn(5, 'recall')!.click();
+    flushSync();
+    answers[1]!(false);
+    await Promise.resolve();
+    flushSync();
+    expect(r.row(2)?.classList.contains('selected')).toBe(true);
+    expect(r.row(5)?.classList.contains('selected')).toBe(false);
+    r.dispose();
+  });
+});
+
+describe('store — always confirms first (MOR-6150)', () => {
+  it('asks "Replace channel NN?" before anything is sent; confirm calls onStore exactly once with the target channel, active frequency and mode', () => {
     const onStore = vi.fn(() => true);
     const r = render(KNOWN, { onStore });
     const checkbox = r.target.querySelector('input[type="checkbox"]') as HTMLInputElement;
@@ -141,14 +184,94 @@ describe('store', () => {
     flushSync();
     r.btn(7, 'store')!.click();
     flushSync();
+    // Nothing is sent before the dialog's own confirm.
+    expect(onStore).not.toHaveBeenCalled();
+    const dialog = r.target.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.querySelector('[data-testid="confirm-dialog-message"]')?.textContent).toBe('Replace channel 07?');
+    (dialog!.querySelector('[data-testid="confirm-dialog-confirm"]') as HTMLButtonElement).click();
+    flushSync();
     expect(onStore).toHaveBeenCalledExactlyOnceWith(7, 14_074_000, 'USB');
     r.dispose();
   });
 
+  it('Cancel sends nothing and closes the dialog', () => {
+    const onStore = vi.fn(() => true);
+    const r = render(KNOWN, { onStore });
+    const checkbox = r.target.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    checkbox.click();
+    flushSync();
+    r.btn(7, 'store')!.click();
+    flushSync();
+    const dialog = r.target.querySelector('[role="alertdialog"]')!;
+    (dialog.querySelector('[data-testid="confirm-dialog-cancel"]') as HTMLButtonElement).click();
+    flushSync();
+    expect(onStore).not.toHaveBeenCalled();
+    expect(r.target.querySelector('[role="alertdialog"]')).toBeNull();
+    r.dispose();
+  });
+
+  it('says RigPlane cannot see what is stored there when the radio was never read — the app\'s own record is not the radio\'s content', () => {
+    seed({ 7: { freq: 14_074_000, mode: 'USB', name: 'MINE' } });
+    const r = render(KNOWN, { onStore: vi.fn(() => true) });
+    // The toolbar store flow reaches a channel with a LOCAL record.
+    (r.target.querySelector('[data-testid="memory-store-toggle"]') as HTMLButtonElement).click();
+    flushSync();
+    const input = r.target.querySelector('.store-input') as HTMLInputElement;
+    input.value = '7';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    (r.target.querySelector('[data-testid="memory-store-confirm"]') as HTMLButtonElement).click();
+    flushSync();
+    const dialog = r.target.querySelector('[role="alertdialog"]')!;
+    expect(dialog.querySelector('[data-testid="confirm-dialog-message"]')?.textContent).toBe('Replace channel 07?');
+    const detail = dialog.querySelector('[data-testid="confirm-dialog-detail"]');
+    expect(detail?.textContent).toBe('RigPlane cannot see what is stored there');
+    expect(detail?.textContent).not.toContain('MINE');
+    expect(detail?.textContent).not.toContain('14.074');
+    r.dispose();
+  });
+
+  it('shows the old content RigPlane actually read from the radio (single channel list)', () => {
+    const r = render(KNOWN, {
+      onStore: vi.fn(() => true),
+      radioMemories: {
+        status: 'ready', error: null, group: 0, groups: { first: 0, last: 0 }, recall: true,
+        entries: [{ group: 0, channel: 7, empty: false, name: 'TEST RPT', frequencyHz: 146_940_000, mode: 'FM' }],
+      },
+    });
+    const checkbox = r.target.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    checkbox.click();
+    flushSync();
+    r.btn(7, 'store')!.click();
+    flushSync();
+    const detail = r.target.querySelector('[data-testid="confirm-dialog-detail"]');
+    expect(detail?.textContent).toBe('146.940.000 FM TEST RPT');
+    r.dispose();
+  });
+
+  it('cannot map a grouped radio\'s channel number onto the flat catalogue, so it says it cannot see', () => {
+    const r = render(KNOWN, {
+      onStore: vi.fn(() => true),
+      radioMemories: {
+        status: 'ready', error: null, group: 0, groups: { first: 0, last: 99 }, recall: true,
+        entries: [{ group: 0, channel: 7, empty: false, name: 'TEST RPT', frequencyHz: 146_940_000, mode: 'FM' }],
+      },
+    });
+    const checkbox = r.target.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    checkbox.click();
+    flushSync();
+    r.btn(7, 'store')!.click();
+    flushSync();
+    expect(r.target.querySelector('[data-testid="confirm-dialog-detail"]')?.textContent)
+      .toBe('RigPlane cannot see what is stored there');
+    r.dispose();
+  });
+
   // MUTATION: removing the `!facts.vfoIdentityKnown` guard inside
-  // `storeVfoToChannel` must be caught even though the button is ALSO
+  // `openStoreConfirm` must be caught even though the button is ALSO
   // `disabled` — bypass the attribute with a real dispatched click.
-  it('is refused — onStore never fires — when vfoIdentityKnown is false, even past the disabled attribute', () => {
+  it('never opens the dialog — and never fires onStore — when vfoIdentityKnown is false, even past the disabled attribute', () => {
     const onStore = vi.fn(() => true);
     const r = render(UNKNOWN_IDENTITY, { onStore });
     const checkbox = r.target.querySelector('input[type="checkbox"]') as HTMLInputElement;
@@ -157,6 +280,7 @@ describe('store', () => {
     const button = r.btn(11, 'store')!;
     expect(button.disabled).toBe(true);
     forceClick(button);
+    expect(r.target.querySelector('[role="alertdialog"]')).toBeNull();
     expect(onStore).not.toHaveBeenCalled();
     r.dispose();
   });
@@ -234,15 +358,14 @@ describe('unknown VFO identity (WRONG-VFO GUARD)', () => {
 });
 
 /**
- * MOR-2682 — an unpopulated channel renders as an empty row, never
- * '-- empty --'. The same treatment as the legacy `MemoryPanel` twin: the
- * unpopulated branch renders the same three value cells as a populated row
- * (`.ch-freq` / `.ch-mode` / `.ch-name`), empty, in their reserved slots.
- * The row keeps the channel number and its store affordance; the value
- * carries no "empty" wording, so the accessible name derives from the
- * number and the store action alone, with no override.
+ * MOR-6150 — a channel the app has no record of is UNKNOWN, never "empty":
+ * the radio may hold something there (some radios cannot be read at all).
+ * The unknown row keeps the channel number and its Store affordance, shows
+ * one explicit unknown marker, and takes no empty wording or empty styling
+ * (no dimmed `empty` row class). This supersedes MOR-2682's empty-row
+ * treatment, which read as "nothing is stored here".
  */
-describe('unpopulated channels render as empty rows (MOR-2682)', () => {
+describe('channels the app knows nothing about render as unknown, not empty (MOR-6150)', () => {
   function renderAll(): ReturnType<typeof render> {
     seed({ 2: { freq: 7_100_000, mode: 'LSB', name: 'saved' } });
     const r = render(KNOWN);
@@ -252,70 +375,68 @@ describe('unpopulated channels render as empty rows (MOR-2682)', () => {
     return r;
   }
 
-  it('shows the unpopulated channel alongside the populated one once "All" is shown', () => {
+  it('shows the unknown channel alongside the populated one once "All" is shown', () => {
     const r = renderAll();
     expect(r.row(1)).not.toBeNull();
     expect(r.row(2)).not.toBeNull();
     r.dispose();
   });
 
-  it('renders no "-- empty --" label element for an unpopulated channel', () => {
+  it('marks the unknown channel with the unknown marker, never empty wording or the empty row class', () => {
     const r = renderAll();
     const row = r.row(1);
     expect(row).not.toBeNull();
-    expect(row?.querySelector('.ch-empty-label')).toBeNull();
-    expect(row?.textContent).not.toContain('-- empty --');
-    r.dispose();
-  });
-
-  it('keeps the channel number and renders the value cells empty', () => {
-    const r = renderAll();
-    const row = r.row(1);
-    expect(row?.querySelector('.ch-number')?.textContent).toBe('01');
-    expect(row?.querySelector('.ch-freq')?.textContent).toBe('');
-    expect(row?.querySelector('.ch-mode')?.textContent).toBe('');
-    expect(row?.querySelector('.ch-name')?.textContent).toBe('');
-    r.dispose();
-  });
-
-  it('renders the empty value as nothing at all: no dash-framed word, no "empty" wording', () => {
-    const r = renderAll();
-    const row = r.row(1);
-    const value = ['.ch-freq', '.ch-mode', '.ch-name']
-      .map((sel) => row?.querySelector(sel)?.textContent ?? 'MISSING')
-      .join('|');
-    expect(value).toBe('||');
+    expect(row?.classList.contains('empty')).toBe(false);
     expect(row?.getAttribute('aria-label')).toBeNull();
     expect(row?.textContent).not.toContain('empty');
+    expect(row?.textContent).not.toContain('-- empty --');
+    expect(row?.querySelector('.ch-empty-label')).toBeNull();
+    const marker = row?.querySelector('.ch-unknown');
+    expect(marker?.textContent?.trim()).toBe('Unknown');
     r.dispose();
   });
 
-  it('gives the empty name slot no edit affordance: a span, never the rename button', () => {
+  it('keeps the channel number and gives the unknown marker no edit affordance', () => {
     const r = renderAll();
-    expect(r.row(1)?.querySelector('.ch-name')?.tagName).toBe('SPAN');
+    expect(r.row(1)?.querySelector('.ch-number')?.textContent).toBe('01');
+    expect(r.row(1)?.querySelector('.ch-unknown')?.tagName).toBe('SPAN');
     expect(r.row(2)?.querySelector('.ch-name')?.tagName).toBe('BUTTON');
     r.dispose();
   });
 
-  it('keeps the store affordance on the empty row', () => {
+  it('keeps the store affordance on the unknown row, labelled in words', () => {
     const r = renderAll();
     const store = r.btn(1, 'store');
     expect(store).not.toBeNull();
-    expect(store?.textContent?.trim()).toBe('<<VFO');
+    expect(store?.textContent?.trim()).toBe('Store');
     expect(store?.disabled).toBe(false);
     r.dispose();
   });
 
-  it('keeps the channel row a centered flex row, so empty cells cannot re-seat it', () => {
+  it('labels the recall affordance in words too', () => {
+    const r = renderAll();
+    expect(r.btn(2, 'recall')?.textContent?.trim()).toBe('Recall');
+    r.dispose();
+  });
+
+  it('keeps the channel row a centered flex row, so the marker cannot re-seat it', () => {
     const rule = /\.channel-row\s*\{([^}]*)\}/.exec(SOURCE)?.[1] ?? '';
     expect(rule).toContain('display: flex');
     expect(rule).toContain('align-items: center');
+  });
+
+  it('the unknown marker shares the unread-value convention: italic through data-observed', () => {
+    const r = renderAll();
+    expect(r.row(1)?.querySelector('.ch-unknown')?.getAttribute('data-observed')).toBe('false');
+    const rule = /\.ch-unknown\s*\{([^}]*)\}/.exec(SOURCE)?.[1] ?? '';
+    expect(rule).toContain('flex: 1 1 auto');
+    r.dispose();
   });
 });
 
 describe('the radio\'s own stored channels (MOR-3627)', () => {
   it('renders a stored channel through the surface and passes the explicit recall click on', () => {
-    const onRecall = vi.fn(() => true);
+    const onRecall = vi.fn(() => Promise.resolve(true));
     const r = render(KNOWN, {
       radioMemories: {
         status: 'ready', error: null, group: 0, groups: { first: 0, last: 99 }, recall: true, onRecall,

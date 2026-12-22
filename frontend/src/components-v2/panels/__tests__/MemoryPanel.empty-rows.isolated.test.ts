@@ -1,14 +1,11 @@
 /**
- * MOR-2682 — an unpopulated memory channel renders as an empty row, never '-- empty --'.
- *
- * A real radio's memory list shows an empty channel as an empty row (or
- * skips it); it never prints a dash-framed word. The treatment follows
- * MOR-2668's decision for empty mode/name cells: the unpopulated branch
- * renders the same three value cells as a populated row (`.ch-freq` /
- * `.ch-mode` / `.ch-name`), empty, in their reserved slots. The row keeps
- * the channel number and its store affordance; the value carries no
- * "empty" wording, so the accessible name derives from the number and the
- * store action alone, with no override.
+ * MOR-6150 — a memory channel the app has no record of is UNKNOWN, never
+ * "empty": the radio may hold something there (the IC-7610 class cannot be
+ * read over CI-V at all, `memory-channels.ts`). The unknown row keeps the
+ * channel number and its Store affordance, shows one explicit unknown
+ * marker (`.ch-unknown`), and takes no empty wording or empty styling —
+ * MOR-2682's empty-row treatment (dimmed `.channel-row.empty`, blank value
+ * cells) read as "nothing is stored here" and is superseded.
  *
  * Seeding/mount idiom mirrors `MemoryPanel.empty-fields.isolated.test.ts`
  * (mocked panel-adapters, localStorage seed before mount); the "All"
@@ -57,8 +54,8 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe('MemoryPanel unpopulated rows render as empty rows (MOR-2682)', () => {
-  it('shows every channel once "All" is checked, populated and unpopulated alike', async () => {
+describe('MemoryPanel channels the app knows nothing about render as unknown, not empty (MOR-6150)', () => {
+  it('shows every channel once "All" is checked, recorded and unknown alike', async () => {
     seed({ 2: { freq: 7_100_000, mode: 'LSB', name: 'saved' } });
     const t = await render();
     await showAll(t);
@@ -67,59 +64,59 @@ describe('MemoryPanel unpopulated rows render as empty rows (MOR-2682)', () => {
     expect(t.querySelector('[data-channel="2"]')).not.toBeNull();
   });
 
-  it('renders no "-- empty --" label element for an unpopulated channel', async () => {
+  it('marks the unknown channel with the unknown marker, never empty wording or the empty row class', async () => {
     seed({ 2: { freq: 7_100_000, mode: 'LSB', name: 'saved' } });
     const t = await render();
     await showAll(t);
     const row = t.querySelector('[data-channel="1"]');
     expect(row).not.toBeNull();
-    expect(row?.querySelector('.ch-empty-label')).toBeNull();
-    expect(row?.textContent).not.toContain('-- empty --');
-  });
-
-  it('keeps the channel number and renders the value cells empty', async () => {
-    seed({ 2: { freq: 7_100_000, mode: 'LSB', name: 'saved' } });
-    const t = await render();
-    await showAll(t);
-    const row = t.querySelector('[data-channel="1"]');
-    expect(row?.querySelector('.ch-number')?.textContent).toBe('01');
-    expect(row?.querySelector('.ch-freq')?.textContent).toBe('');
-    expect(row?.querySelector('.ch-mode')?.textContent).toBe('');
-    expect(row?.querySelector('.ch-name')?.textContent).toBe('');
-  });
-
-  it('renders the empty value as nothing at all: no dash-framed word, no "empty" wording', async () => {
-    seed({ 2: { freq: 7_100_000, mode: 'LSB', name: 'saved' } });
-    const t = await render();
-    await showAll(t);
-    const row = t.querySelector('[data-channel="1"]');
-    const value = ['.ch-freq', '.ch-mode', '.ch-name']
-      .map((sel) => row?.querySelector(sel)?.textContent ?? 'MISSING')
-      .join('|');
-    expect(value).toBe('||');
+    expect(row?.classList.contains('empty')).toBe(false);
     expect(row?.getAttribute('aria-label')).toBeNull();
     expect(row?.textContent).not.toContain('empty');
+    expect(row?.textContent).not.toContain('-- empty --');
+    expect(row?.querySelector('.ch-empty-label')).toBeNull();
+    const marker = row?.querySelector('.ch-unknown');
+    expect(marker?.textContent?.trim()).toBe('Unknown');
   });
 
-  it('gives the empty name slot no edit affordance: a span, never the rename button', async () => {
+  it('keeps the channel number and gives the unknown marker no edit affordance', async () => {
     seed({ 2: { freq: 7_100_000, mode: 'LSB', name: 'saved' } });
     const t = await render();
     await showAll(t);
-    expect(t.querySelector('[data-channel="1"] .ch-name')?.tagName).toBe('SPAN');
+    expect(t.querySelector('[data-channel="1"] .ch-number')?.textContent).toBe('01');
+    expect(t.querySelector('[data-channel="1"] .ch-unknown')?.tagName).toBe('SPAN');
     expect(t.querySelector('[data-channel="2"] .ch-name')?.tagName).toBe('BUTTON');
   });
 
-  it('keeps the store affordance on the empty row', async () => {
+  it('keeps the store affordance on the unknown row, labelled in words', async () => {
     seed({ 2: { freq: 7_100_000, mode: 'LSB', name: 'saved' } });
     const t = await render();
     await showAll(t);
     const store = t.querySelector('[data-channel="1"] .store-btn-inline') as HTMLButtonElement | null;
     expect(store).not.toBeNull();
-    expect(store?.textContent?.trim()).toBe('<<VFO');
+    expect(store?.textContent?.trim()).toBe('Store');
     expect(store?.disabled).toBe(false);
   });
 
-  it('reserves the frequency slot the empty row shares with populated rows', async () => {
+  it('labels the recall affordance in words too', async () => {
+    seed({ 2: { freq: 7_100_000, mode: 'LSB', name: 'saved' } });
+    const t = await render();
+    const recall = t.querySelector('[data-channel="2"] .recall-btn') as HTMLButtonElement | null;
+    expect(recall?.textContent?.trim()).toBe('Recall');
+  });
+
+  it('drops the empty-row dimming from the stylesheet entirely', () => {
+    const source = readFileSync('src/components-v2/panels/MemoryPanel.svelte', 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(source).not.toContain('.channel-row.empty');
+    expect(source).not.toContain('class:empty');
+    const marker = source.match(/\.ch-unknown \{([^}]*)\}/);
+    expect(marker).not.toBeNull();
+    expect(marker![1]).toContain('flex: 1 1 auto');
+    expect(marker![1]).toContain('font-style: italic');
+  });
+
+  it('reserves the frequency slot the populated rows keep', () => {
     const source = readFileSync('src/components-v2/panels/MemoryPanel.svelte', 'utf8')
       .replace(/\/\*[\s\S]*?\*\//g, '');
     const rule = source.match(/\.ch-freq \{([^}]*)\}/);
@@ -127,12 +124,15 @@ describe('MemoryPanel unpopulated rows render as empty rows (MOR-2682)', () => {
     expect(rule![1]).toContain('min-width: 80px');
   });
 
-  it('keeps the pointer cursor on the name button only, never on the empty name slot', async () => {
+  it('keeps the pointer cursor on the name button only, never on the unknown marker', () => {
     const source = readFileSync('src/components-v2/panels/MemoryPanel.svelte', 'utf8')
       .replace(/\/\*[\s\S]*?\*\//g, '');
     const name = source.match(/\.ch-name \{([^}]*)\}/);
     expect(name).not.toBeNull();
     expect(name![1]).not.toContain('cursor');
+    const unknown = source.match(/\.ch-unknown \{([^}]*)\}/);
+    expect(unknown).not.toBeNull();
+    expect(unknown![1]).not.toContain('cursor');
     const button = source.match(/button\.ch-name \{([^}]*)\}/);
     expect(button).not.toBeNull();
     expect(button![1]).toContain('cursor: pointer');

@@ -15,6 +15,10 @@
   `onRecall`/`onStore`/`onClear` are the same three-callback shape
   `MemoryPanel.svelte` already wires to `makeMemoryHandlers()`
   (`panel-commands.ts`) — a caller does the same wiring for this surface.
+  MOR-6150: `onRecall` refuses synchronously with `false` (nothing was
+  sent) or returns the server-reported outcome as a promise; the row
+  highlight moves only after that promise resolves accepted, and a refusal
+  leaves the previous highlight untouched.
   `onRename` has no radio-side counterpart: nothing in `panel-commands.ts`
   owns a rename intent, because a channel name is local-only bookkeeping
   the radio never sees. It is an optional notification hook a caller may
@@ -39,12 +43,15 @@
 
 <script lang="ts">
   import { formatFrequencyString } from '../components-v2/display/frequency-format';
+  import ConfirmDialog from '../components-v2/dialogs/ConfirmDialog.svelte';
+  import { t } from '$lib/i18n';
   import type { MemoryPanelProps } from '../lib/runtime/props/panel-props';
   import RadioMemoryList, { type RadioMemoryListProps } from './RadioMemoryList.svelte';
 
   interface Props {
     facts: MemoryPanelProps;
-    onRecall?: (channel: number) => boolean;
+    /** MOR-6150: `false` = refused to send; a promise = the server's answer. */
+    onRecall?: (channel: number) => false | Promise<boolean>;
     onStore?: (channel: number, frequencyHz: number, mode: string) => boolean;
     onClear?: (channel: number) => boolean;
     onRename?: (channel: number, name: string) => void;
@@ -60,6 +67,10 @@
   let editNameValue = $state('');
   let confirmClear = $state<number | null>(null);
   let storeTarget = $state<number | null>(null);
+  /** MOR-6150: the channel the store confirmation dialog asks about. */
+  let confirmStore = $state<number | null>(null);
+  /** MOR-6150: invalidates a late recall outcome once a newer click landed. */
+  let recallToken = 0;
 
   function findNextEmpty(): number {
     for (let i = 1; i <= MAX_MEMORY_CHANNELS; i++) {
@@ -69,8 +80,55 @@
   }
 
   function recallChannel(ch: number): void {
-    if (!onRecall?.(ch)) return;
-    selectedChannel = ch;
+    const outcome = onRecall?.(ch);
+    // `false`/absent: nothing was sent — the highlight must not move.
+    if (!outcome) return;
+    // MOR-6150: the highlight follows the server's answer, not the click.
+    // A refusal leaves the previous selection untouched.
+    const token = ++recallToken;
+    void outcome.then((accepted) => {
+      if (accepted && token === recallToken) selectedChannel = ch;
+    });
+  }
+
+  /**
+   * MOR-6150: what RigPlane actually read from the radio about channel `ch`
+   * — only the radio's own list (MOR-3627), and only when that list is one
+   * numbered channel list (a grouped radio's channel number cannot be
+   * mapped onto this flat catalogue without guessing a group). The app's
+   * own record of what it wrote earlier is NEVER shown here: it is not the
+   * radio's content. `null` means "not read" and the dialog says so.
+   */
+  function radioReadContent(ch: number): string | null {
+    if (!radioMemories || radioMemories.status !== 'ready') return null;
+    const groups = radioMemories.groups;
+    if (!groups || groups.first !== groups.last) return null;
+    const entry = radioMemories.entries.find((e) => e.channel === ch && !e.empty);
+    if (!entry || typeof entry.frequencyHz !== 'number') return null;
+    return [formatFrequencyString(entry.frequencyHz), entry.mode ?? '', entry.name ?? '']
+      .filter((part) => part.length > 0)
+      .join(' ');
+  }
+
+  let confirmStoreDetail = $derived(
+    confirmStore === null
+      ? null
+      : radioReadContent(confirmStore) ?? t('core.memory.storeContentUnknown'),
+  );
+
+  function openStoreConfirm(ch: number): void {
+    // Refusal, not merely a disabled control: an unattributed VFO reading
+    // must never reach a store, even if a caller bypasses the disabled
+    // button (see the WRONG-VFO GUARD note above).
+    if (!facts.vfoIdentityKnown) return;
+    confirmStore = ch;
+  }
+
+  function confirmStoreDialog(): void {
+    const ch = confirmStore;
+    confirmStore = null;
+    if (ch === null) return;
+    storeVfoToChannel(ch);
   }
 
   function storeVfoToChannel(ch: number): void {
@@ -155,7 +213,7 @@
       data-disabled-reason={!facts.vfoIdentityKnown ? 'vfo-identity-unknown' : undefined}
       onclick={() => { storeTarget = storeTarget === null ? findNextEmpty() : null; }}
     >
-      VFO {'->'} M
+      {t('core.memory.store')}
     </button>
   </div>
 
@@ -169,19 +227,30 @@
         type="button" class="action-btn store-confirm" data-testid="memory-store-confirm"
         disabled={!facts.vfoIdentityKnown}
         data-disabled-reason={!facts.vfoIdentityKnown ? 'vfo-identity-unknown' : undefined}
-        onclick={() => storeVfoToChannel(storeTarget!)}
+        onclick={() => openStoreConfirm(storeTarget!)}
       >
-        Store
+        {t('core.memory.store')}
       </button>
       <button type="button" class="action-btn cancel-btn" onclick={() => (storeTarget = null)}>Cancel</button>
     </div>
   {/if}
 
+  <!-- MOR-6150: every store confirms first — Cancel sends nothing. -->
+  <ConfirmDialog
+    open={confirmStore !== null}
+    message={t('core.memory.replaceChannel', { channel: String(confirmStore ?? 0).padStart(2, '0') })}
+    detail={confirmStoreDetail}
+    confirmLabel={t('core.memory.store')}
+    cancelLabel={t('common.action.cancel')}
+    onConfirm={confirmStoreDialog}
+    onCancel={() => { confirmStore = null; }}
+  />
+
   <div class="channel-list" role="list">
     {#each channelList as ch (ch)}
       {@const entry = channels.get(ch)}
       <div
-        class="channel-row" class:selected={ch === selectedChannel} class:empty={!entry}
+        class="channel-row" class:selected={ch === selectedChannel}
         role="listitem" data-channel={ch} data-testid={`memory-channel-${ch}`}
       >
         <span class="ch-number">{String(ch).padStart(2, '0')}</span>
@@ -215,7 +284,7 @@
               data-disabled-reason={!facts.vfoIdentityKnown ? 'vfo-identity-unknown' : undefined}
               onclick={() => recallChannel(ch)}
             >
-              {'>>'}VFO
+              {t('core.memory.recall')}
             </button>
 
             {#if confirmClear === ch}
@@ -232,22 +301,20 @@
             {/if}
           </div>
         {:else}
-          <!-- MOR-2682: an unpopulated channel is an empty row, never a
-               dash-framed label — the `MemoryPanel.svelte` shape. The cells
-               mirror the populated row, so the row keeps its height and the
-               list cannot move when the channel fills. -->
-          <span class="ch-freq"></span>
-          <span class="ch-mode"></span>
-          <span class="ch-name"></span>
+          <!-- MOR-6150: a channel the app has no record of is UNKNOWN, not
+               empty — the radio may hold something there (some radios cannot
+               be read at all). It never takes the empty-row treatment: no
+               dimming, no "empty" wording, one explicit unknown marker. -->
+          <span class="ch-unknown" data-observed="false">{t('core.memory.channelContentUnknown')}</span>
           <div class="ch-actions">
             <button
               type="button" class="action-btn store-btn-inline" title="Store VFO to this channel"
               data-testid={`memory-channel-${ch}-store`}
               disabled={!facts.vfoIdentityKnown}
               data-disabled-reason={!facts.vfoIdentityKnown ? 'vfo-identity-unknown' : undefined}
-              onclick={() => storeVfoToChannel(ch)}
+              onclick={() => openStoreConfirm(ch)}
             >
-              {'<<'}VFO
+              {t('core.memory.store')}
             </button>
           </div>
         {/if}
@@ -269,6 +336,9 @@
   .channel-list { display: flex; flex-direction: column; }
   .channel-row { display: flex; align-items: center; gap: 0.375rem; }
   .ch-actions { display: flex; gap: 0.1875rem; margin-left: auto; }
+  /* MOR-6150: the unknown marker takes the value cells' shared flex slot,
+     so an unknown row keeps the populated row's geometry. */
+  .ch-unknown { flex: 1 1 auto; min-width: 0; }
   [data-observed='false'] { font-style: italic; }
   button:disabled, input:disabled { cursor: not-allowed; }
 </style>

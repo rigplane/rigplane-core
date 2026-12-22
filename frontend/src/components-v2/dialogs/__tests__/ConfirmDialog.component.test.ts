@@ -21,6 +21,7 @@ type SetupProps = {
   cancelLabel?: string;
   error?: string | null;
   busy?: boolean;
+  detail?: string | null;
 };
 
 function setup(props: SetupProps = {}) {
@@ -39,6 +40,7 @@ function setup(props: SetupProps = {}) {
       onCancel,
       error: props.error ?? null,
       busy: props.busy ?? false,
+      detail: props.detail ?? null,
     },
   });
   flushSync();
@@ -79,6 +81,15 @@ describe('ConfirmDialog', () => {
     q(target, '[data-testid="confirm-dialog-confirm"]')!.click();
     expect(onConfirm).toHaveBeenCalledTimes(1);
     expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it('renders the optional detail line under the message, and nothing without it (MOR-6150)', () => {
+    const withDetail = setup({ message: 'Replace channel 01?', detail: 'RigPlane cannot see what is stored there' });
+    expect(q(withDetail.target, '[data-testid="confirm-dialog-detail"]')?.textContent).toBe(
+      'RigPlane cannot see what is stored there',
+    );
+    const without = setup({ message: 'Replace channel 02?' });
+    expect(q(without.target, '[data-testid="confirm-dialog-detail"]')).toBeNull();
   });
 
   it('cancel button calls onCancel once, never onConfirm', () => {

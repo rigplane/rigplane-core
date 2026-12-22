@@ -65,11 +65,34 @@ describe('RadioMemoryList', () => {
   });
 
   it('recall is an explicit click that passes the slot to the callback', () => {
-    const onRecall = vi.fn(() => true);
+    const onRecall = vi.fn(() => Promise.resolve(true));
     const root = render({ onRecall });
     expect(onRecall).not.toHaveBeenCalled();
     (root.querySelector('[data-testid="radio-memory-4-recall"]') as HTMLButtonElement).click();
     expect(onRecall).toHaveBeenCalledWith(0, 4);
+  });
+
+  it('highlights the row only after the recall is reported accepted, and keeps it after a refusal (MOR-6150)', async () => {
+    const answers: Array<(accepted: boolean) => void> = [];
+    const onRecall = vi.fn(() => new Promise<boolean>((resolve) => { answers.push(resolve); }));
+    const root = render({ entries: [stored, { ...stored, channel: 6 }], onRecall });
+    const row = (ch: number) => root.querySelector(`[data-testid="radio-memory-${ch}"]`);
+    (root.querySelector('[data-testid="radio-memory-4-recall"]') as HTMLButtonElement).click();
+    flushSync();
+    // The click alone never moves the highlight — it is still undecided.
+    expect(row(4)?.classList.contains('selected')).toBe(false);
+    answers[0]!(true);
+    await Promise.resolve();
+    flushSync();
+    expect(row(4)?.classList.contains('selected')).toBe(true);
+    // A refused recall of another channel leaves the highlight where it was.
+    (root.querySelector('[data-testid="radio-memory-6-recall"]') as HTMLButtonElement).click();
+    flushSync();
+    answers[1]!(false);
+    await Promise.resolve();
+    flushSync();
+    expect(row(4)?.classList.contains('selected')).toBe(true);
+    expect(row(6)?.classList.contains('selected')).toBe(false);
   });
 
   it('shows the group chooser only for radios with groups and reports a change', () => {
@@ -114,7 +137,7 @@ describe('RadioMemoryList', () => {
 
 describe('RadioMemoryList controls in the memory rail', () => {
   it('keeps Recall and the toolbar controls available with a long channel name', () => {
-    const onRecall = vi.fn(() => true);
+    const onRecall = vi.fn(() => Promise.resolve(true));
     const onReload = vi.fn();
     const onGroupChange = vi.fn();
     const root = render({
@@ -143,7 +166,7 @@ describe('RadioMemoryList controls in the memory rail', () => {
 
   it('renders a long list with the last Recall and the toolbar still available', () => {
     const entries = Array.from({ length: 100 }, (_, channel) => ({ ...stored, channel }));
-    const onRecall = vi.fn(() => true);
+    const onRecall = vi.fn(() => Promise.resolve(true));
     const root = render({ entries, onRecall });
     const list = root.querySelector<HTMLElement>('[role="list"]')!;
     const toolbar = root.querySelector<HTMLElement>('.radio-memories-toolbar')!;

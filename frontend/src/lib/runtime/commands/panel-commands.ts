@@ -44,7 +44,7 @@ import { adjustTuningStep, getTuningStep } from '$lib/stores/tuning.svelte';
 import {
   currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel, notifyOperator,
 } from './radio-intents';
-import { getCommandLifecycle, getCommandLifecycles } from '$lib/stores/commands.svelte';
+import { getCommandLifecycle, getCommandLifecycles, type CommandLifecycle } from '$lib/stores/commands.svelte';
 import { messageFromReasonCode } from '$lib/i18n';
 import { stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
 import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
@@ -287,6 +287,45 @@ function serverRecalls(): boolean {
   return getCapabilities()?.memory?.recall === true;
 }
 
+/**
+ * MOR-6150 — the server's answer to a recall, as a promise the memory
+ * surfaces await before they move the highlight. The surfaces are
+ * presentation-only (their authority tests forbid the command store in
+ * them), so the command layer hands back the outcome itself: `false`
+ * synchronously when nothing was sent, otherwise a promise that resolves
+ * `true` once every dispatched lifecycle is acknowledged/confirmed (the
+ * server reported the radio accepted the recall, MOR-5724) and `false` on
+ * the first refusal, cancellation or timeout. The lifecycle's own deadline
+ * (`commands.svelte.ts`) turns an unanswered recall into `timed-out`, so
+ * the promise always settles; the poll only ever observes the store's
+ * public getters and stops on the first settle. A retired record (gone
+ * before the poll saw it) counts as no positive answer — never as one.
+ */
+const RECALL_OUTCOME_POLL_MS = 100;
+
+function recallOutcome(lifecycles: readonly CommandLifecycle[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setInterval(() => {
+      const statuses = lifecycles.map(
+        (lifecycle) => getCommandLifecycle(lifecycle.id, lifecycle.originalEpoch)?.status,
+      );
+      if (statuses.some((status) =>
+        status === undefined || status === 'failed' || status === 'cancelled' || status === 'timed-out'
+      )) {
+        clearInterval(timer);
+        resolve(false);
+      } else if (statuses.every((status) => status === 'acknowledged' || status === 'confirmed')) {
+        clearInterval(timer);
+        resolve(true);
+      }
+    }, RECALL_OUTCOME_POLL_MS);
+  });
+}
+
+/** MOR-6150: a memory recall either refuses synchronously (`false`, nothing
+ *  was sent) or returns the server-reported outcome (`recallOutcome`). */
+export type MemoryRecallResult = false | Promise<boolean>;
+
 /** MOR-5872 — the capability tag the server derives from the radio admitting
  *  `select_tuning_source` (`web/runtime_helpers.py: projected_tuning_source_tag`):
  *  the radio's V/M switch, which the server serves for exactly the radios
@@ -313,29 +352,30 @@ export function makeMemoryHandlers() {
   };
   return {
     fetchPage: (...args: Parameters<typeof runtime.fetchMemoryPage>) => runtime.fetchMemoryPage(...args),
-    onRecall: (channel: number): boolean => {
+    onRecall: (channel: number): MemoryRecallResult => {
       if (!validMemoryChannel(channel) || currentMemorySnapshot() === null) return false;
       if (serverRecalls()) {
         // MOR-5724: `recall: true` is what puts the radio on the channel in
         // the Memory mode. `{channel}` alone is the select a Store writes
         // through (the Yaesu backend refuses it), so the memory-to-VFO copy
         // that follows it elsewhere is not sent after a recall.
-        dispatchRadioIntent({ name: 'set_memory_mode', params: { channel, recall: true } });
-        return true;
+        return recallOutcome([
+          dispatchRadioIntent({ name: 'set_memory_mode', params: { channel, recall: true } }),
+        ]);
       }
-      dispatchRadioIntent({ name: 'set_memory_mode', params: { channel } });
-      dispatchRadioIntent({ name: 'memory_to_vfo', params: { channel } });
-      return true;
+      return recallOutcome([
+        dispatchRadioIntent({ name: 'set_memory_mode', params: { channel } }),
+        dispatchRadioIntent({ name: 'memory_to_vfo', params: { channel } }),
+      ]);
     },
     /** Recall of a channel listed from the radio itself (MOR-3627); an explicit click, never automatic. */
-    onRecallListed: (group: number, channel: number): boolean => {
+    onRecallListed: (group: number, channel: number): MemoryRecallResult => {
       if (!hasCapability('memory_read') || !Number.isSafeInteger(group) || group < 0
         || !Number.isSafeInteger(channel) || channel < 0) return false;
       // MOR-5724: with `recall` the server answers with the radio's outcome,
       // so a refused or unanswered recall is reported as one.
       const params = serverRecalls() ? { channel, group, recall: true } : { channel, group };
-      dispatchRadioIntent({ name: 'set_memory_mode', params });
-      return true;
+      return recallOutcome([dispatchRadioIntent({ name: 'set_memory_mode', params })]);
     },
     /** MOR-5872: `false` and no frame for a radio that does not publish `select_tuning_source`. */
     onSelectTuningSource: selectTuningSource,
