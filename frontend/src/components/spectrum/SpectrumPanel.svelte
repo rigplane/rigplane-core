@@ -2739,7 +2739,11 @@
     flex-direction: row;
     flex-wrap: wrap;
     align-content: flex-end;
-    align-items: flex-end;
+    /* MOR-6056: within a row the items centre on each other — with
+       align-items: flex-end the text of a button message sat ~3 px below
+       the button's text. The rows themselves stay anchored to the lower
+       part of the area by align-content: flex-end above. */
+    align-items: center;
     justify-content: center;
     padding-bottom: 6px;
   }
