@@ -111,6 +111,7 @@
   import { getActiveFrequencyHz } from '$lib/runtime/adapters/panel-adapters';
   import { deriveRadioHealthLabel } from '$lib/runtime/adapters/radio-health-label';
   import { getAudioState } from '$lib/stores/audio.svelte';
+  import { isRxRestoring } from '$lib/stores/rx-silence.svelte';
   import { hasAnyScope, hasAudio, hasSpectrum, hasCapability } from '$lib/stores/capabilities.svelte';
   import { getLayoutMode, setLayoutMode, type LayoutMode } from '$lib/stores/layout.svelte';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
@@ -196,9 +197,14 @@
   let rxRestoreFailed = $derived(
     runtime.state?.audioReceive?.failure?.code === 'core_rx_restore_failed',
   );
+  // MOR-6056: while Core rebuilds silent receive audio, the dot must not
+  // claim "connected". `deriveAudioIndicatorState`'s in-progress state
+  // ('connecting', yellow) is the fitting one; the latched failure still wins.
+  let rxRestoring = $derived(isRxRestoring());
   let audioState = $derived(
     rxRestoreFailed ? 'failed'
-      : deriveAudioIndicatorState(getAudioState(), isAudioConnected(), isPoweredOff),
+      : rxRestoring ? 'connecting'
+        : deriveAudioIndicatorState(getAudioState(), isAudioConnected(), isPoweredOff),
   );
   let audioTooltip = $derived(t(`core.statusbar.audio.${audioState}`));
   // MOR-1791: the server cannot decode Opus, so browser TX runs on the PCM16

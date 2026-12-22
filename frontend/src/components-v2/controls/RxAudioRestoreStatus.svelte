@@ -2,6 +2,7 @@
   import { t } from '$lib/i18n';
   import { onDestroy } from 'svelte';
   import { getAudioRetryHandler } from '$lib/runtime/adapters/audio-retry-adapter';
+  import { isRxRestoring } from '$lib/stores/rx-silence.svelte';
   import type { AudioReceiveFailurePublic } from '$lib/types/state';
 
   let { failure, block = false }: {
@@ -9,6 +10,10 @@
     block?: boolean;
   } = $props();
 
+  // MOR-6056: Core reports `recovering` on the audio_session event while it
+  // rebuilds silent receive audio (up to ~30 s). One plain line, no action —
+  // the user has nothing to do. The failure below wins when both apply.
+  let restoring = $derived(isRxRestoring());
   let pending = $state(false);
   const retryAudio = getAudioRetryHandler();
   type RetryRefusal = Extract<Awaited<ReturnType<typeof retryAudio>>, { accepted: false }> | 'failed' | null;
@@ -71,6 +76,10 @@
       <span>{t('core.statusbar.audio.retryRefused')}</span>
     {/if}
   </span>
+{:else if restoring}
+  <span class="restore-status restoring" class:block role="status" data-testid="rx-audio-restoring">
+    <span data-testid="rx-audio-restoring-message">{t('core.statusbar.audio.restoring')}</span>
+  </span>
 {/if}
 
 <style>
@@ -108,5 +117,12 @@
     line-height: 1.3;
     text-align: center;
     overflow-wrap: anywhere;
+  }
+
+  /* MOR-6056: restoring is a working state, not a fault — on the phone it
+     borrows the neutral input-surface token instead of the failure red. */
+  .restoring.block {
+    background: var(--v2-bg-input, #1a1a2e);
+    color: var(--v2-text-primary, #fff);
   }
 </style>

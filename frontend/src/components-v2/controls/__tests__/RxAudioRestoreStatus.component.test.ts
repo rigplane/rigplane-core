@@ -25,6 +25,7 @@ vi.mock('$lib/transport/ws-client', () => ({
 import RxAudioRestoreStatus from '../RxAudioRestoreStatus.svelte';
 import { setLocale } from '$lib/i18n';
 import { retryAudio } from '$lib/runtime/commands/audio-retry';
+import { setAudioSessionState } from '$lib/stores/rx-silence.svelte';
 
 const failure: AudioReceiveFailurePublic = {
   stage: 'rx_recovery', code: 'core_rx_restore_failed', reason: 'retries_exhausted',
@@ -58,6 +59,7 @@ function reply(result: Record<string, unknown>, id = transport.sendCommand.mock.
 beforeEach(() => {
   transport.sendCommand.mockReset().mockReturnValue(true);
   setLocale('en-US');
+  setAudioSessionState(null);
 });
 afterEach(async () => {
   if (component) await unmount(component);
@@ -67,6 +69,7 @@ afterEach(async () => {
   vi.useRealTimers();
   document.body.innerHTML = '';
   setLocale('en-US');
+  setAudioSessionState(null);
 });
 
 describe('RX restoration retry', () => {
@@ -153,6 +156,48 @@ describe('RX restoration retry', () => {
     const button = retryButton(render());
     expect(button.textContent).not.toContain('[missing:');
     expect(button.textContent?.trim()).not.toBe('Retry');
+  });
+});
+
+describe('RX restore in progress (MOR-6056)', () => {
+  const restoringTexts: [LocaleCode, string][] = [
+    ['en-US', 'Restoring RX audio…'],
+    ['ru-RU', 'Восстанавливаю звук приёма (RX)…'],
+    ['ja-JP', 'RX 音声を復旧しています…'],
+  ];
+
+  it.each(restoringTexts)('shows the line in %s with no button and no failure styling', (locale, text) => {
+    setLocale(locale);
+    setAudioSessionState('recovering');
+    const target = render(null);
+    expect(target.querySelector('[data-testid="rx-audio-restoring-message"]')?.textContent).toBe(text);
+    expect(target.querySelector('button')).toBeNull();
+    expect(target.querySelector('[data-testid="rx-audio-restore-failed"]')).toBeNull();
+  });
+
+  it('disappears once the session reports a live state', () => {
+    setAudioSessionState('recovering');
+    const target = render(null);
+    expect(target.querySelector('[data-testid="rx-audio-restoring"]')).not.toBeNull();
+    setAudioSessionState('rx_only');
+    flushSync();
+    expect(target.querySelector('[data-testid="rx-audio-restoring"]')).toBeNull();
+    expect(target.textContent).toBe('');
+  });
+
+  it('lets the failure text and Retry win over the restoring line', () => {
+    setAudioSessionState('recovering');
+    const target = render();
+    expect(target.querySelector('[data-testid="rx-audio-restore-failed"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="rx-audio-restoring"]')).toBeNull();
+    expect(retryButton(target).textContent?.trim()).toBe('Retry');
+  });
+
+  it.each(['bogus', null] as (string | null)[])('shows nothing for the state %j', (state) => {
+    setAudioSessionState(state);
+    const target = render(null);
+    expect(target.querySelector('[data-testid="rx-audio-restoring"]')).toBeNull();
+    expect(target.textContent).toBe('');
   });
 });
 
