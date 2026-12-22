@@ -26,15 +26,22 @@
  *   (f) MOR-4220: the zone shows a Memory button, not the list; the list
  *       opens in the shared dialog (keyboard, Escape, backdrop), and a
  *       recall from the dialog reaches the real command path.
+ *   (g) MOR-5724: a Recall from either panel sends the frame the server
+ *       recalls with. The frame comes from `tests/fixtures/memory-recall-
+ *       click-wire.json`, which `tests/test_memory_recall.py` sends through
+ *       the real WebServer to the radio and checks against the bytes on the
+ *       wire — the same row, read by both sides of that seam.
  *
  * Isolated pool by name (`*.component.test.ts`), per the MOR-1272 doctrine.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import type { Capabilities } from '$lib/types/capabilities';
+import { validateCapabilities, type Capabilities, type MemoryCapability } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
 import type { MemoryPageDto } from '$lib/types/memory-list';
 import ic705MemoryPage from '../../../../../tests/fixtures/ic705-memory-page.json';
+import recallClickWire from '../../../../../tests/fixtures/memory-recall-click-wire.json';
+import goldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { CommandDeliveryEvent, ControlSessionTransition } from '$lib/transport/ws-client';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
 import type { RxAudioTargetSnapshot } from '$lib/stores/audio.svelte';
@@ -290,6 +297,8 @@ describe('the memory surface mounts on the declared desktop-v2 zone', () => {
 /* ── (b) RECALL — the real command-authority intent, per channel ── */
 
 describe('recall dispatches the real memory-to-vfo intent, per channel', () => {
+  // `liveCaps()` publishes no `memory` section (a radio without the fact, or
+  // an older server), so these are the frames that case keeps (MOR-5724).
   it.each([5, 9])('channel %d: recalling it sends set_memory_mode + memory_to_vfo exactly once', (ch) => {
     useState(liveState(), liveCaps());
     persistMemoryChannels(new Map([[ch, { freq: 14_074_000, mode: 'USB', name: '' }]]));
@@ -302,6 +311,108 @@ describe('recall dispatches the real memory-to-vfo intent, per channel', () => {
     expect(commands()).toEqual([
       { name: 'set_memory_mode', params: { channel: ch } },
       { name: 'memory_to_vfo', params: { channel: ch } },
+    ]);
+  });
+});
+
+/* ── (g) RECALL — the frame the server recalls with (MOR-5724) ────── */
+
+/** One Recall click of `tests/fixtures/memory-recall-click-wire.json`. */
+type RecallModel = 'IC-7610' | 'IC-705' | 'FTX-1' | 'IC-9700';
+interface RecallClick {
+  id: string;
+  model: RecallModel;
+  panel: 'catalogue' | 'radio-list';
+  channel: number;
+  group: number;
+  request: { name: string; params: Record<string, unknown> };
+  wire: string[];
+}
+const recallClicks = (recallClickWire as unknown as { clicks: RecallClick[] }).clicks;
+
+/** The profile `[memory]` section the server serves for `model`: the
+ *  state-wire goldens, which `tests/test_memory_capability.py` keeps equal
+ *  to `/api/v1/capabilities`. The page gates `recall` on its `recall` fact. */
+function servedMemory(model: RecallModel): MemoryCapability | undefined {
+  const golden = (goldens as unknown as Record<RecallModel, { capabilities: Record<string, unknown> }>)[model];
+  return validateCapabilities(golden.capabilities).memory;
+}
+
+/** `liveCaps()` as `model` serves its memory section, plus `extra` capability tags. */
+function recallCaps(model: RecallModel, extra: string[] = []): Capabilities {
+  const memory = servedMemory(model);
+  return {
+    ...liveCaps(), model, capabilities: ['dual_rx', ...extra],
+    ...(memory === undefined ? {} : { memory }),
+  };
+}
+
+/** `/api/v1/memories` answering with the one channel `click` recalls. */
+function stubMemories(click: RecallClick): void {
+  const memory = servedMemory(click.model)!;
+  const page: MemoryPageDto = {
+    addressing: memory.addressing, group: click.group,
+    groups: { first: memory.firstGroup, last: memory.lastGroup },
+    channels: { first: memory.firstChannel, last: memory.lastChannel }, recall: memory.recall,
+    entries: [{
+      group: click.group, channel: click.channel, empty: false, name: 'TEST RPT',
+      frequencyHz: 146_940_000, mode: 'FM',
+    }],
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => page } as Response)));
+}
+
+describe('Recall sends the frame the server recalls with (MOR-5724)', () => {
+  // Each row is one Recall click on one radio and one panel. The page must
+  // send exactly `request`: `tests/test_memory_recall.py` sends that same
+  // request through the real WebServer and gets `wire` on the radio's wire,
+  // so a `{channel}`-only frame here is a recall the radio never receives.
+  it.each(recallClicks)('$id: the Recall click sends the recall, and nothing else', async (click) => {
+    const listed = click.panel === 'radio-list';
+    if (listed) stubMemories(click);
+    useState(liveState(), recallCaps(click.model, listed ? ['memory_read'] : []));
+    persistMemoryChannels(new Map([[click.channel, { freq: 14_074_000, mode: 'USB', name: '' }]]));
+    renderHosted();
+    await settleList();
+    openMemory();
+    const testid = listed ? `radio-memory-${click.channel}-recall` : `memory-channel-${click.channel}-recall`;
+    const recall = q<HTMLButtonElement>(`[data-testid="${testid}"]`);
+    expect(recall, `${click.id}: the Recall button`).not.toBeNull();
+    expect(recall!.disabled).toBe(false);
+    press(recall!);
+    flushSync();
+    expect(commands(), click.id).toEqual([click.request]);
+  });
+
+  it('a radio whose profile declares no recall (IC-9700) keeps the select + memory-to-VFO frames: nothing asks for a recall the server refuses', () => {
+    useState(liveState(), recallCaps('IC-9700'));
+    persistMemoryChannels(new Map([[12, { freq: 14_074_000, mode: 'USB', name: '' }]]));
+    renderHosted();
+    openMemory();
+    const recall = q<HTMLElement>('[data-testid="memory-channel-12-recall"]');
+    expect(recall).not.toBeNull();
+    press(recall!);
+    flushSync();
+    expect(commands()).toEqual([
+      { name: 'set_memory_mode', params: { channel: 12 } },
+      { name: 'memory_to_vfo', params: { channel: 12 } },
+    ]);
+  });
+
+  it('Store still sends the plain channel select on a radio that can recall: only Recall carries `recall`', () => {
+    useState(liveState(), recallCaps('IC-7610'));
+    renderHosted();
+    openMemory();
+    press(q<HTMLElement>('[data-testid="memory-store-toggle"]')!);
+    flushSync();
+    press(q<HTMLElement>('[data-testid="memory-store-confirm"]')!);
+    flushSync();
+    // The bar opens on the first empty channel (1). The memory step's
+    // `{channel, group}` frame is pinned the same way over these goldens in
+    // mor5860-memory-step.isolated.test.ts.
+    expect(commands()).toEqual([
+      { name: 'set_memory_mode', params: { channel: 1 } },
+      { name: 'memory_write', params: {} },
     ]);
   });
 });
