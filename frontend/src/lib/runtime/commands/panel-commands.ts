@@ -1476,6 +1476,11 @@ function tuningAccumulator(): ReturnType<typeof getSharedTuningAccumulator> {
   });
 }
 
+/** MOR-6039: keep a held drag's own sends recognised; returns the release. */
+export function holdTuningGesture(receiver: number): () => void {
+  return tuningAccumulator().hold(receiver);
+}
+
 export function isTuningBurstObservation(receiver: number, frequency: number): boolean {
   return tuningAccumulator().acceptsObservation(receiver, frequency, currentTuningMarker(receiver));
 }

@@ -49,6 +49,12 @@ interface PendingTuning {
   anchor: BurstAnchor;
 }
 
+/** A frequency drag the user is still holding, and what it has sent so far. */
+interface HeldGesture extends Pick<PendingTuning, 'epoch' | 'generation'> {
+  context: string | null;
+  targets: Set<number>;
+}
+
 export interface TuningAccumulatorOptions {
   emit: (receiver: number, freq: number) => EmittedLifecycle | void;
   now?: () => number;
@@ -68,6 +74,13 @@ export interface TuningAccumulator {
   step(receiver: number, confirmedFreq: number, requestedFreq: number, observationMarker?: number | null): void;
   jump(receiver: number, freq: number, confirmedFreq?: number, observationMarker?: number | null, paced?: boolean): void;
   acceptsObservation(receiver: number, frequency: number, observationMarker: number | null): boolean;
+  /**
+   * MOR-6039: a pointer is held on a frequency drag. Until the returned release
+   * is called, a readback equal to a target sent since now is this gesture's
+   * own, however long the pointer rests and whether the radio's echo or the
+   * command's ACK arrived first. Any other value is someone else's retune.
+   */
+  hold(receiver: number): () => void;
   /** Retire queued relative intent before an explicit VFO identity command. */
   cancel(receiver?: number): void;
 }
@@ -121,6 +134,12 @@ export function createTuningAccumulator(options: TuningAccumulatorOptions): Tuni
     acceptedTarget = () => false,
   } = options;
   const pending = new Map<number, PendingTuning>();
+  const held = new Map<number, HeldGesture>();
+
+  function send(receiver: number, freq: number): EmittedLifecycle | void {
+    held.get(receiver)?.targets.add(freq);
+    return emit(receiver, freq);
+  }
 
   function publishBurst(
     receiver: number,
@@ -158,7 +177,10 @@ export function createTuningAccumulator(options: TuningAccumulatorOptions): Tuni
     burstPublications.delete(receiver);
   }
 
-  function contextChanged(receiver: number, state: PendingTuning): boolean {
+  function contextChanged(
+    receiver: number,
+    state: Pick<HeldGesture, 'epoch' | 'generation' | 'context'>,
+  ): boolean {
     return state.epoch !== getEpoch()
       || state.generation !== getGeneration()
       || state.context !== getContext(receiver);
@@ -177,7 +199,7 @@ export function createTuningAccumulator(options: TuningAccumulatorOptions): Tuni
     if (!stillLive(receiver, state, t)) { clear(receiver); return; }
     state.flushTimer = null;
     state.lastEmitAt = t;
-    state.lastLifecycle = emit(receiver, state.target) ?? null;
+    state.lastLifecycle = send(receiver, state.target) ?? null;
     // The publication must judge liveness by the FRESHEST emitted
     // lifecycle, not stay tied to the one captured at the last input: a
     // terminal failure of the just-flushed target invalidates the
@@ -216,7 +238,7 @@ export function createTuningAccumulator(options: TuningAccumulatorOptions): Tuni
       && previous.context === getContext(receiver) ? previous.anchor : null;
     clear(receiver);
     const context = getContext(receiver);
-    const lifecycle = emit(receiver, requestedFreq) ?? null;
+    const lifecycle = send(receiver, requestedFreq) ?? null;
     publishBurst(receiver, requestedFreq, lifecycle, context);
     if (context === null || !validMarker(observationMarker)) return;
     pending.set(receiver, {
@@ -282,7 +304,21 @@ export function createTuningAccumulator(options: TuningAccumulatorOptions): Tuni
       scheduleFlush(receiver);
       publishBurst(receiver, state.target, state.lastLifecycle, state.context);
     },
+    hold(receiver) {
+      const gesture: HeldGesture = {
+        epoch: getEpoch(),
+        generation: getGeneration(),
+        context: getContext(receiver),
+        targets: new Set(),
+      };
+      held.set(receiver, gesture);
+      return () => {
+        if (held.get(receiver) === gesture) held.delete(receiver);
+      };
+    },
     acceptsObservation(receiver, frequency, observationMarker) {
+      const gesture = held.get(receiver);
+      if (gesture?.targets.has(frequency) && !contextChanged(receiver, gesture)) return true;
       const state = pending.get(receiver);
       if (!state || !stillLive(receiver, state, now()) || !validMarker(observationMarker)
         || observationMarker < state.lastObservationMarker) return false;
@@ -319,11 +355,12 @@ export function createTuningAccumulator(options: TuningAccumulatorOptions): Tuni
         return;
       }
       clear(receiver);
-      const lifecycle = emit(receiver, freq) ?? null;
+      const lifecycle = send(receiver, freq) ?? null;
       publishBurst(receiver, freq, lifecycle, getContext(receiver));
     },
     cancel(receiver) {
-      if (receiver !== undefined) { clear(receiver); return; }
+      if (receiver !== undefined) { held.delete(receiver); clear(receiver); return; }
+      held.clear();
       // Publications can exist for receivers with no pending entry (jump,
       // or a cold step without a valid marker) — cancel-all retires those
       // visual targets too.
