@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
+import shutil
 import subprocess
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
@@ -16,12 +19,46 @@ __all__ = [
     "load_hamlib_model_catalog",
     "parse_hamlib_dump_caps",
     "parse_hamlib_model_list",
+    "resolve_hamlib_tool",
 ]
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TOOLS = ("rigctld", "rigctl")
 _DEFAULT_TIMEOUT = 2.0
+
+# Homebrew binary prefixes, mirroring the libopus fallback list in
+# ``audio/_transcoder.py``. An app started from the macOS Finder runs with
+# ``PATH=/usr/bin:/bin:/usr/sbin:/sbin``, so Homebrew's Hamlib is invisible
+# until these prefixes are consulted (MOR-6178). Kept explicit on purpose --
+# no filesystem walking.
+_MACOS_HOMEBREW_TOOL_DIRS: tuple[str, ...] = (
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+)
+
+
+def resolve_hamlib_tool(tool: str) -> str:
+    """Return the argv entry to exec for a Hamlib command-line tool.
+
+    ``PATH`` wins: when the tool is found there the bare name is returned
+    unchanged. Only when it is missing from ``PATH``, and only on macOS,
+    the Homebrew prefixes are tried in order. An explicit path from the
+    caller (anything containing ``/``) is used as is. When nothing is
+    found the bare name is returned so callers keep today's ``FileNotFoundError``
+    path and degraded reason.
+    """
+    if "/" in tool:
+        return tool
+    if shutil.which(tool) is not None:
+        return tool
+    if sys.platform != "darwin":
+        return tool
+    for directory in _MACOS_HOMEBREW_TOOL_DIRS:
+        candidate = os.path.join(directory, tool)
+        if os.path.isfile(candidate):
+            return candidate
+    return tool
 _CATALOG_CACHE: dict[tuple[tuple[str, ...], float], "HamlibModelCatalog"] = {}
 
 
@@ -107,9 +144,10 @@ def _load_from_tool(
     tool: str,
     timeout: float,
 ) -> tuple[HamlibModelCatalog | None, str]:
+    resolved = resolve_hamlib_tool(tool)
     try:
         completed = subprocess.run(
-            [tool, "-l"],
+            [resolved, "-l"],
             shell=False,
             capture_output=True,
             text=True,
@@ -139,7 +177,7 @@ def _load_from_tool(
         logger.debug("hamlib model list had no parseable models: %s", tool)
         return None, "hamlib model list unavailable: no parseable models"
 
-    return HamlibModelCatalog(models=models, source_tool=tool), ""
+    return HamlibModelCatalog(models=models, source_tool=resolved), ""
 
 
 # ---------------------------------------------------------------------------
@@ -265,9 +303,10 @@ def load_hamlib_caps(
     with a fixed ``degraded_reason``. Raw subprocess output is NEVER
     interpolated into ``degraded_reason``.
     """
+    resolved = resolve_hamlib_tool(tool)
     try:
         completed = subprocess.run(
-            [tool, "-m", str(model_id), "--dump-caps"],
+            [resolved, "-m", str(model_id), "--dump-caps"],
             shell=False,
             capture_output=True,
             text=True,
