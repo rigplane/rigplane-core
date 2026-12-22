@@ -1935,6 +1935,19 @@
     pointer-events: none;
   }
 
+  /* MOR-6056 web part: the TX-fault warning — the shared wiring's one
+     line (`txFaultRecovery`), mounted in the flow right after the
+     panorama — is painted ABOVE the pinned status line whenever the two
+     meet: with the page scrolled, the warning's place lies under the
+     pinned line, and a fault that appears then must not hide under it.
+     Same box, same size, same taps as before: only the paint order
+     changes (the line host is z-index 20). Done here, at the mount's
+     stylesheet, not in the shared wiring. */
+  .m-content :global(.tx-fault-recovery) {
+    position: relative;
+    z-index: 21;
+  }
+
   .m-line-overlay > :global(*) {
     position: absolute;
     left: 0;
