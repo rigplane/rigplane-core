@@ -83,7 +83,11 @@ Scope / spectrum: `SCOPE`, `BANDS`, `STEP`, `SPAN`, `SPEED`, `EDGE`,
 (sweep speeds), `WIDE` / `MID` / `NAR` (notch widths),
 `Wide` / `Mid` / `Narrow` (RBW), `dBm`, `kHz`, `MHz`, `Hz`.
 
-Memory: `M`, `CH`, `CLR` (clear).
+Memory: `M`, `CH`.
+
+Rule: names printed on a radio's front panel (`NB`, `NR`, `ATT`, `SPLIT`)
+stay English; actions of RigPlane's own windows are translated. So the Memory
+window's `Recall`, `Store` and `CLR` are translated.
 
 Protocol / ecosystem: `rigctld`, `Hamlib`, `CI-V`, `WSJT-X`, `fldigi`,
 `JS8Call`, `WAV`, `LIVE` (audio stream).
@@ -485,9 +489,9 @@ marker instead of empty cells):
 - Empty state: `core.memory.noLocalChannels`
   (`RigPlane has not recorded any channels.`).
 
-Notes: `M` / `CH` / `CLR` are glossary-stable (hardware mnemonics), except
-the Memory window's clear button and its channel-number field, which
-`core.memory.clear` and `core.memory.storeToChannel` translate.
+Notes: the Memory window's `CLR` and `Store to CH` are actions of our own
+window and are translated (`core.memory.clear`, `core.memory.storeToChannel`);
+see the rule under Glossary tokens.
 `Yes`/`No`/`Cancel`/`Click to edit name` and the `core.memory.*` strings
 are ordinary translatable copy.
 

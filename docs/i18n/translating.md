@@ -139,6 +139,10 @@ expansion:
 Surrounding prose may be translated — only the token itself stays in
 English.
 
+Rule: names printed on a radio's front panel (NB, NR, ATT, SPLIT) stay
+English; actions of RigPlane's own windows (the Memory window's Recall, Store,
+Clear) are translated.
+
 ### Glossary tokens
 
 Some everyday radio nouns have widely-used local forms (e.g. Japanese
