@@ -124,7 +124,7 @@ async def test_web_survives_optional_rigctld_read_refusals(profile_file: str) ->
                 while True:
                     status, state = await _request(web.port, "GET", "/api/v1/state")
                     assert status == 200, state
-                    parsed = ServerStatePublic.model_validate(state)
+                    parsed = ServerStatePublic.model_validate(state, strict=True)
                     if parsed.main.mode == "LSB" and parsed.main.filterWidth == 2400:
                         break
                     await asyncio.sleep(0.05)
