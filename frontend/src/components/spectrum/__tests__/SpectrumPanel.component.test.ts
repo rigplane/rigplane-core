@@ -4380,12 +4380,15 @@ describe('managed scope projection (MOR-2367)', () => {
   }
 
   it.each([
-    { mode: 'USB', innerHz: 300, outerHz: -200, lowHz: 600, highHz: 2500, handlePct: 52.5, dragPx: 0.5 },
-    { mode: 'USB', innerHz: -200, outerHz: 300, lowHz: 600, highHz: 2500, handlePct: 52.5, dragPx: 0.5 },
-    { mode: 'DATA-L', innerHz: 300, outerHz: -200, lowHz: -2200, highHz: -300, handlePct: 47.8, dragPx: -1 },
-    { mode: 'DATA-L', innerHz: 300, outerHz: 300, lowHz: -2700, highHz: -300, handlePct: 47.3, dragPx: -1 },
-  ])('widens the $mode twin-PBT overlap (inner $innerHz Hz, outer $outerHz Hz) when dragging away from the dial', async ({
-    mode, innerHz, outerHz, lowHz, highHz, handlePct, dragPx,
+    { mode: 'USB', innerHz: 300, outerHz: -200, lowHz: 600, highHz: 2500, handlePct: 52.5, dragPx: 0.5, expectedWidthHz: 2900 },
+    { mode: 'USB', innerHz: -200, outerHz: 300, lowHz: 600, highHz: 2500, handlePct: 52.5, dragPx: 0.5, expectedWidthHz: 2900 },
+    { mode: 'DATA-U', innerHz: 300, outerHz: -200, lowHz: 600, highHz: 2500, handlePct: 52.5, dragPx: 0.5, expectedWidthHz: 2900 },
+    { mode: 'DATA-L', innerHz: 300, outerHz: -200, lowHz: -2500, highHz: -600, handlePct: 47.5, dragPx: -0.5, expectedWidthHz: 2900 },
+    { mode: 'DATA-L', innerHz: -200, outerHz: 300, lowHz: -2500, highHz: -600, handlePct: 47.5, dragPx: 0.5, expectedWidthHz: 1900 },
+    { mode: 'DATA-L', innerHz: 300, outerHz: 300, lowHz: -3000, highHz: -600, handlePct: 47, dragPx: -0.5, expectedWidthHz: 2900 },
+    { mode: 'DATA-L', innerHz: 300, outerHz: 300, lowHz: -3000, highHz: -600, handlePct: 47, dragPx: 0.5, expectedWidthHz: 1900 },
+  ])('tracks the dragged $mode twin-PBT edge (inner $innerHz Hz, outer $outerHz Hz, delta $dragPx px)', async ({
+    mode, innerHz, outerHz, lowHz, highHz, handlePct, dragPx, expectedWidthHz,
   }) => {
     const geometry = await import('../passband-geometry');
     const actual = await vi.importActual<typeof import('../passband-geometry')>('../passband-geometry');
@@ -4414,16 +4417,19 @@ describe('managed scope projection (MOR-2367)', () => {
 
       const zone = waterfall.querySelector<HTMLElement>('.passband-resize-zone')!;
       expect(Number.parseFloat(zone.style.left)).toBeCloseTo(handlePct);
-      const startX = handlePct * 2 + (mode === 'USB' ? 2 : 0);
+      const startX = handlePct * 2 + 2;
+      const draggedHandlePct = handlePct + dragPx / 2;
+      const resizedWidthPct = widthPct + (expectedWidthHz - 2400) / 1000;
       pointer(zone, 'pointerdown', 84, startX);
       pointer(waterfall, 'pointermove', 84, startX + dragPx);
-      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(widthPct + 0.5);
-      if (mode === 'USB') expect(Number.parseFloat(zone.style.left)).toBeCloseTo(handlePct + dragPx / 2);
+      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(resizedWidthPct);
+      expect(Number.parseFloat(zone.style.left)).toBeCloseTo(draggedHandlePct);
       pointer(waterfall, 'pointerup', 84, startX + dragPx);
-      expect(handlerHarness.filter.onFilterWidthCommit).toHaveBeenCalledExactlyOnceWith(2_900, 0, 17);
-      setFilterWidthLifecycle(pendingFilterWidthLifecycle(2_900, 0));
+      expect(handlerHarness.filter.onFilterWidthCommit).toHaveBeenCalledExactlyOnceWith(expectedWidthHz, 0, 17);
+      setFilterWidthLifecycle(pendingFilterWidthLifecycle(expectedWidthHz, 0));
       flushSync();
-      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(widthPct + 0.5);
+      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(resizedWidthPct);
+      expect(Number.parseFloat(zone.style.left)).toBeCloseTo(draggedHandlePct);
     } finally {
       project.mockImplementation(previous);
       passbandHarness.getFilterWidthFromRightEdgeHz.mockImplementation(previousWidth);

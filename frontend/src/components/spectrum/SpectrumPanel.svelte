@@ -69,7 +69,9 @@
   import BandPlanOverlay from './BandPlanOverlay.svelte';
   import EiBiBrowser from './EiBiBrowser.svelte';
   import { t } from '$lib/i18n';
-  import { canResizeFromRightEdge, getFilterWidthFromRightEdgeHz, getPassbandEdgesHz, type PassbandShift } from '$lib/radio/passband';
+  import {
+    canResizeFromRightEdge, getFilterWidthFromLeftEdgeHz, getFilterWidthFromRightEdgeHz, getPassbandEdgesHz, type PassbandShift,
+  } from '$lib/radio/passband';
   import { getPassbandGeometry } from './passband-geometry';
   import {
     freqTickDecimals,
@@ -1673,22 +1675,26 @@
     const span = capture.view.endHz - capture.view.startHz;
     const hzPerPx = span / geometry.elementWidth;
     const mode = authority.mode!;
+    const modeName = mode.trim().toUpperCase();
     const shift = capture.shift;
     const fromRightEdge = canResizeFromRightEdge(mode);
     const unequalPbt = shift.kind === 'twin-pbt' && shift.innerHz !== shift.outerHz;
     const pointerDeltaHz = (event.clientX - capture.startX) * hzPerPx;
     let widthHz: number | null;
-    if (!fromRightEdge || (unequalPbt && mode.trim().toUpperCase() !== 'USB')) {
-      widthHz = authority.filterWidthHz! + (fromRightEdge ? pointerDeltaHz : -pointerDeltaHz);
+    if (unequalPbt && fromRightEdge && modeName !== 'USB' && modeName !== 'DATA-U') {
+      widthHz = authority.filterWidthHz! + pointerDeltaHz;
     } else {
       const sampleX = Math.max(0, Math.min(geometry.elementWidth, event.clientX - capture.elementLeft));
       const carrierX = capture.carrierPx ?? geometry.elementWidth / 2;
+      // The smaller audio shift bounds the outer edge of the overlap on either side of the dial.
       const audioShiftHz = shift.kind === 'twin-pbt' ? Math.min(shift.innerHz, shift.outerHz)
         : shift.kind === 'if-shift' ? shift.hz : 0;
-      const capturedEdges = unequalPbt ? getPassbandEdgesHz(mode, authority.filterWidthHz, shift) : null;
-      const rightEdgeHz = capturedEdges ? capturedEdges.highHz + pointerDeltaHz : (sampleX - carrierX) * hzPerPx;
-      const width = getFilterWidthFromRightEdgeHz(mode, audioShiftHz, rightEdgeHz);
-      widthHz = width === null ? null : clampFilterWidth(width, authority.rule!.maxHz);
+      const capturedEdges = unequalPbt || !fromRightEdge ? getPassbandEdgesHz(mode, authority.filterWidthHz, shift) : null;
+      const edgeHz = capturedEdges ? (fromRightEdge ? capturedEdges.highHz : capturedEdges.lowHz) + pointerDeltaHz
+        : (sampleX - carrierX) * hzPerPx;
+      const width = fromRightEdge ? getFilterWidthFromRightEdgeHz(mode, audioShiftHz, edgeHz)
+        : getFilterWidthFromLeftEdgeHz(mode, audioShiftHz, edgeHz);
+      widthHz = width !== null && fromRightEdge ? clampFilterWidth(width, authority.rule!.maxHz) : width;
     }
     const snapped = widthHz === null ? null : snapSpectrumFilterWidth(widthHz, authority.rule);
     resizeCandidate = snapped !== null && snapped !== authority.filterWidthHz ? snapped : null;

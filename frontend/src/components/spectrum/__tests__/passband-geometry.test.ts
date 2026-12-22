@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { canResizeFromRightEdge, getFilterWidthFromRightEdgeHz, getPassbandEdgesHz } from '$lib/radio/passband';
+import { canResizeFromRightEdge, getFilterWidthFromLeftEdgeHz, getFilterWidthFromRightEdgeHz, getPassbandEdgesHz } from '$lib/radio/passband';
 import { getPassbandGeometry } from '../passband-geometry';
 
 describe('getPassbandGeometry', () => {
@@ -106,5 +106,13 @@ describe('getFilterWidthFromRightEdgeHz', () => {
   it('disables right-edge resize for LSB', () => {
     expect(canResizeFromRightEdge('LSB')).toBe(false);
     expect(getFilterWidthFromRightEdgeHz('LSB', 0, 0)).toBeNull();
+  });
+});
+
+describe('getFilterWidthFromLeftEdgeHz', () => {
+  it('recovers the full DATA-L width when the outline is clipped at the carrier', () => {
+    const edges = getPassbandEdgesHz('DATA-L', 3600, { kind: 'if-shift', hz: -300 });
+    expect(edges).toMatchObject({ lowHz: -3000, highHz: 0 });
+    expect(getFilterWidthFromLeftEdgeHz('DATA-L', -300, edges!.lowHz)).toBe(3600);
   });
 });

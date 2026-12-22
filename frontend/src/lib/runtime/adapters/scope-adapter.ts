@@ -225,8 +225,7 @@ function audioPassband(
   const cw = CW_MODES.has(mode);
   const rtty = RTTY_MODES.has(mode);
   const family = cw ? 'CW' : rtty ? 'RTTY' : DOUBLE_SIDEBAND_MODES.has(mode) ? 'AM'
-    : mode === 'USB' || mode === 'LSB' ? 'USB'
-    : mode === 'DATA-U' || mode === 'DATA-L' ? 'DATA-U' : null;
+    : mode === 'USB' || mode === 'LSB' ? 'USB' : null;
   const tone = cw ? pitch : rtty ? dialTone : 0;
   if (family === null || tone === null) return null;
   // The source's signed shift is in audio Hz. Using the upper or symmetric
@@ -277,7 +276,7 @@ export function audioScopeWindow(state: ServerState | null, caps: Capabilities |
   const tones = RTTY_MODES.has(mode) ? observedRttyTones(caps) : null;
   const dialTone = tones === null ? null : tones.dial === 'mark' ? tones.markHz : tones.markHz + tones.shiftHz / 2;
   const shift = observedAudioShift(state, caps, rawMode, width, nativeShift);
-  const outline = audioPassband(rawMode, width, shift, pitch, dialTone);
+  const outline = audioPassband(mode, width, shift, pitch, dialTone);
 
   // The existing carrier and crop use only native IF shift, including the
   // server's zero fallback while that shift is unread. PBT moves the outline.

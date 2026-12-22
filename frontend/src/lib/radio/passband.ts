@@ -14,6 +14,7 @@ export interface Passband extends PassbandEdges {
 }
 
 const SSB_AUDIO_CENTRE_HZ = 1500;
+const SSB_PASSBAND_MODES = new Set(['USB', 'LSB', 'DATA-U', 'DATA-L']);
 const SYMMETRIC_PASSBAND_MODES = new Set([
   'CW', 'CW-R', 'RTTY', 'RTTY-R', 'AM', 'AM-N', 'FM', 'FM-N', 'WFM',
   'DATA-FM', 'DATA-FM-N', 'C4FM-DN', 'C4FM-VW', 'DV',
@@ -39,11 +40,11 @@ function shiftedWindow(placement: ReturnType<typeof passbandPlacement>, widthHz:
 }
 
 function shiftedPassbandWindow(mode: string, widthHz: number, audioShiftHz: number): PassbandEdges {
-  if (mode === 'USB' || mode === 'LSB') {
+  if (SSB_PASSBAND_MODES.has(mode)) {
     const centreHz = SSB_AUDIO_CENTRE_HZ + audioShiftHz;
     const lowHz = Math.max(0, centreHz - widthHz / 2);
     const highHz = Math.max(0, centreHz + widthHz / 2);
-    return mode === 'LSB' ? { lowHz: 0 - highHz, highHz: 0 - lowHz } : { lowHz, highHz };
+    return LOWER_AUDIO_MODES.has(mode) ? { lowHz: 0 - highHz, highHz: 0 - lowHz } : { lowHz, highHz };
   }
   return shiftedWindow(passbandPlacement(mode), widthHz, passbandRfShiftHz(mode, audioShiftHz));
 }
@@ -80,8 +81,13 @@ export function canResizeFromRightEdge(mode: string): boolean {
 
 export function getFilterWidthFromRightEdgeHz(mode: string, audioShiftHz: number, rightEdgeHz: number): number | null {
   const name = mode.trim().toUpperCase();
-  if (name === 'USB') return (rightEdgeHz - (SSB_AUDIO_CENTRE_HZ + audioShiftHz)) * 2;
   const placement = passbandPlacement(name);
   if (placement === 'below') return null;
+  if (SSB_PASSBAND_MODES.has(name)) return (rightEdgeHz - (SSB_AUDIO_CENTRE_HZ + audioShiftHz)) * 2;
   return (rightEdgeHz - passbandRfShiftHz(name, audioShiftHz)) * (placement === 'centered' ? 2 : 1);
+}
+
+export function getFilterWidthFromLeftEdgeHz(mode: string, audioShiftHz: number, leftEdgeHz: number): number | null {
+  if (passbandPlacement(mode.trim()) !== 'below') return null;
+  return (-leftEdgeHz - (SSB_AUDIO_CENTRE_HZ + audioShiftHz)) * 2;
 }
