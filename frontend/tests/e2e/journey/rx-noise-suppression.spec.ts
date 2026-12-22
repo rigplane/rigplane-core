@@ -13,6 +13,21 @@ test('MOR-5917 saves the listening preference and reports Core refusal on LIVE',
       });
     });
 
+    // The key is offered only by a build that has noise reduction. This one has
+    // none, so announce it and let Core refuse the audio stream for real.
+    await page.route('**/api/v1/capabilities', async route => {
+      const response = await route.fetch();
+      const body = await response.json();
+      await route.fulfill({
+        response,
+        json: {
+          ...body,
+          capabilities: [...body.capabilities, 'rx_noise_suppression'],
+          modeFamilies: { ...body.modeFamilies, voice: ['LSB', 'USB', 'AM', 'FM'] },
+        },
+      });
+    });
+
     const noise = page.getByRole('button', { name: 'RNN', exact: true });
     await page.goto(`http://127.0.0.1:${port}/?ui=v2`, { waitUntil: 'domcontentloaded' });
     await expect(noise).toHaveAttribute('aria-pressed', 'false');
