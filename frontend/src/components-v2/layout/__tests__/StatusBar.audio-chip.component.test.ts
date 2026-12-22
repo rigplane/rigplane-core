@@ -77,6 +77,7 @@ import {
   getRadioPowerOn, isAudioConnected,
 } from '$lib/stores/connection.svelte';
 import { getAudioState } from '$lib/stores/audio.svelte';
+import { setAudioSessionState } from '$lib/stores/rx-silence.svelte';
 import { radio, resetRadioState } from '$lib/stores/radio.svelte';
 import { setLocale } from '$lib/i18n';
 import type { LocaleCode } from '$lib/i18n/types';
@@ -106,6 +107,7 @@ describe('StatusBar audio chip honesty (MOR-3753)', () => {
     (runtime as { remoteController: boolean }).remoteController = false;
     resetRadioState();
     setLocale('en-US');
+    setAudioSessionState(null);
     vi.mocked(retryAudio).mockReset();
   });
 
@@ -247,6 +249,54 @@ describe('StatusBar audio chip honesty (MOR-3753)', () => {
   it('[new contract] powered off with live demand is unavailable/red', () => {
     const chip = renderAudioChip({ powerOn: false, rxEnabled: true, audioConnected: false });
     expect(chip.getAttribute('style')).toContain('#ef4444');
+  });
+
+  it('[new contract] restoring turns a healthy connected dot into connecting/yellow (MOR-6056)', () => {
+    setAudioSessionState('recovering');
+    const chip = renderAudioChip({ rxEnabled: true, audioConnected: true });
+    expect(chip.getAttribute('style')).toContain('#facc15');
+    expect(chip.getAttribute('style')).not.toContain('#4ade80');
+    expect(chip.getAttribute('title')).toBe('Audio is connecting…');
+  });
+
+  it.each<[AudioScene]>([
+    [{ rxEnabled: true, rxError: true, audioConnected: true }],
+    [{ txEnabled: true, txError: true, audioConnected: true }],
+  ])('[new contract] DISCRIMINATING: restoring keeps a latched browser audio error failed/red (MOR-6056) for %j', (scene) => {
+    setAudioSessionState('recovering');
+    const chip = renderAudioChip(scene);
+    expect(chip.getAttribute('style')).toContain('#ef4444');
+    expect(chip.getAttribute('title')).toBe('Audio connection failed');
+  });
+
+  it('[new contract] DISCRIMINATING: restoring keeps a powered-off dot disconnected (MOR-6056)', () => {
+    setAudioSessionState('recovering');
+    const chip = renderAudioChip({ powerOn: false, rxEnabled: true });
+    expect(chip.getAttribute('style')).toContain('#ef4444');
+    expect(chip.getAttribute('title')).toBe('Audio unavailable — the radio is off');
+  });
+
+  it('[new contract] restoring leaves a no-demand dot inactive/neutral (MOR-6056)', () => {
+    setAudioSessionState('recovering');
+    const chip = renderAudioChip({});
+    expect(chip.getAttribute('style')).toContain('#666');
+    expect(chip.getAttribute('title')).toBe('Audio is off');
+  });
+
+  it('[new contract] rxRestoreFailed still wins over restoring (MOR-6056)', () => {
+    setAudioSessionState('recovering');
+    renderAudioChip({ rxEnabled: true, audioConnected: true });
+    radio.current = {
+      audioReceive: {
+        schemaVersion: 1,
+        failure: {
+          stage: 'rx_recovery', code: 'core_rx_restore_failed', reason: 'retries_exhausted',
+        },
+      },
+    } as ServerState;
+    flushSync();
+    const chip = target!.querySelector('[data-testid="audio-chip"]');
+    expect(chip?.getAttribute('style')).toContain('#ef4444');
   });
 
   it.each<[AudioScene, string]>([
