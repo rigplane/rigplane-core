@@ -2725,6 +2725,25 @@
     pointer-events: none;
   }
 
+  /* MOR-6056: on the phone in landscape the bar and a status line float
+     over the top of the scope while the scope's own message area is only
+     ~95-100 px tall — centred, the message sat half under the line. Anchor
+     every scope message to the LOWER part of its area, always, with or
+     without a line, so nothing is hidden and nothing jumps when a line
+     comes or goes. Button messages turn from a column into a row: measured
+     at 844x390 and 667x375 the space below a one-line status line is
+     ~36-40 px — a 50 px column would not fit, a <=24 px row does. The
+     scope canvas is untouched; portrait and desktop keep the centred
+     layout (the rule is scoped to the landscape layout). */
+  :global(.m-landscape) .scope-disconnected-overlay {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-content: flex-end;
+    align-items: flex-end;
+    justify-content: center;
+    padding-bottom: 6px;
+  }
+
   .scope-out-of-range {
     flex-direction: column;
     gap: 8px;

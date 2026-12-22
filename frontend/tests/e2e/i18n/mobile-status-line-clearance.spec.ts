@@ -28,6 +28,15 @@
  * belong to the bar row), and the portrait host catches nothing either.
  * Under the link-loss veil the landscape bar veils with the face and only
  * the connection-loss line keeps its colour.
+ *
+ * MOR-6056 web part: in landscape the scope's own message (the
+ * `.scope-disconnected-overlay` family — "Scope disconnected —
+ * reconnecting…" here) sits in the lower part of its area, always below
+ * the place of a one-line status line. For each of the three lines the
+ * test measures the message's own content box against the line's box (no
+ * overlap) and checks the message is fully inside the viewport with a hit
+ * test at its centre, plus one state whose message carries a button (the
+ * radio keeping its panorama off) while the failure line stands.
  */
 
 import { expect, test, type Locator, type Page } from '@playwright/test';
@@ -62,6 +71,22 @@ const failureState: ServerState = { ...mockState, audioReceive: RX_RESTORE_FAILE
 const disconnectedWithFailureState: ServerState = {
   ...mockDisconnectedState,
   audioReceive: RX_RESTORE_FAILED,
+};
+
+// The radio keeps its panorama off (MOR-5640: the scope-hidden overlay with
+// the operator's turn-on button) while the RX-audio failure line stands.
+const hiddenScopeWithFailureState: ServerState = {
+  ...failureState,
+  radioHealth: {
+    serverReachable: true,
+    radioLink: 'connected',
+    readiness: 'ready',
+    likelyCause: 'unknown',
+    sinceMs: 0,
+    lastError: null,
+    scopeHidden: true,
+    scopeHiddenCause: 'scope_paused',
+  },
 };
 
 const managedRx = {
@@ -201,6 +226,65 @@ function expectBoxesUnmoved(
   for (const [name, box] of Object.entries(baseline)) {
     expect(actual[name], `${label}: key "${name}" missing or moved`).toEqual(box);
   }
+}
+
+interface ScopeMessageProbe {
+  box: Box;
+  viewport: { width: number; height: number };
+  hitIsLine: boolean;
+  hitInMessage: boolean;
+  hitInScope: boolean;
+}
+
+/**
+ * MOR-6056 web part: probes the scope's own message against the status
+ * line showing in landscape. The overlay host is `inset: 0` and
+ * pointer-inert by design, so the probe measures the message's own content
+ * box (a Range over the host's children) and hit-tests its centre: the hit
+ * must never land on the status line; it lands on the message's button
+ * when there is one, otherwise on the scope surface directly under the
+ * pointer-inert text.
+ */
+async function probeScopeMessage(page: Page, lineTestId: string): Promise<ScopeMessageProbe> {
+  const overlay = page.locator('.spectrum-area .scope-disconnected-overlay').first();
+  await expect(overlay, `scope message missing while ${lineTestId} stands`).toBeVisible();
+  return overlay.evaluate((el, lineSel): ScopeMessageProbe => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const r = range.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    return {
+      box: { x: r.x, y: r.y, width: r.width, height: r.height },
+      viewport: { width: innerWidth, height: innerHeight },
+      hitIsLine: hit !== null && hit.closest(lineSel) !== null,
+      hitInMessage: hit !== null && (hit === el || el.contains(hit)),
+      hitInScope: hit !== null && hit.closest('.spectrum-area') !== null,
+    };
+  }, `[data-testid="${lineTestId}"]`);
+}
+
+/** The message box clears the line box and stays fully inside the viewport. */
+async function expectScopeMessageClear(
+  page: Page,
+  line: Locator,
+  lineTestId: string,
+  label: string,
+): Promise<void> {
+  const probe = await probeScopeMessage(page, lineTestId);
+  const lineBox = (await line.boundingBox())!;
+  expect(probe.box.y, `${label}: the scope message is under the status line`)
+    .toBeGreaterThanOrEqual(lineBox.y + lineBox.height - 0.5);
+  expect(probe.box.y, `${label}: the scope message starts above the viewport`)
+    .toBeGreaterThanOrEqual(0);
+  expect(probe.box.x, `${label}: the scope message starts left of the viewport`)
+    .toBeGreaterThanOrEqual(0);
+  expect(probe.box.y + probe.box.height, `${label}: the scope message runs past the viewport bottom`)
+    .toBeLessThanOrEqual(probe.viewport.height + 0.5);
+  expect(probe.box.x + probe.box.width, `${label}: the scope message runs past the viewport right edge`)
+    .toBeLessThanOrEqual(probe.viewport.width + 0.5);
+  expect(probe.hitIsLine, `${label}: the status line covers the scope message`).toBe(false);
+  expect(probe.hitInMessage || probe.hitInScope,
+    `${label}: hit test at the scope message centre finds neither message nor scope`).toBe(true);
 }
 
 interface DelayProbeResult {
@@ -414,6 +498,7 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
   const bar = await barBox();
   expect(restoringBox.y, 'landscape: restoring line overlaps the bar')
     .toBeGreaterThanOrEqual(bar.y + bar.height - 0.5);
+  await expectScopeMessageClear(page, restoring, 'rx-audio-restoring', 'landscape/restoring');
   prepared.sendControl(LIVE_EVENT);
   await expect(restoring).toHaveCount(0);
 
@@ -427,12 +512,14 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
   const failureBox = (await failure.boundingBox())!;
   expect(failureBox.y, 'landscape: failure line overlaps the bar')
     .toBeGreaterThanOrEqual((await barBox()).y + (await barBox()).height - 0.5);
+  await expectScopeMessageClear(page, failure, 'rx-audio-restore-failed', 'landscape/failure');
   const retriesBefore = prepared.commands.filter((name) => name === 'audio_retry').length;
   await failure.getByRole('button').click();
   await expect.poll(() => prepared.commands.filter((name) => name === 'audio_retry').length)
     .toBe(retriesBefore + 1);
   await expect(failure.getByText(/Audio retry is not available/)).toBeVisible();
   expectBoxesUnmoved(baseline, await measureKeys(page, LANDSCAPE_KEYS), 'landscape/failure-refusal');
+  await expectScopeMessageClear(page, failure, 'rx-audio-restore-failed', 'landscape/failure-refusal');
 
   // Connection loss wins over both audio lines.
   prepared.setState(disconnectedWithFailureState);
@@ -449,6 +536,7 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
   expect(linkBox.y, 'landscape: link line overlaps the bar')
     .toBeGreaterThanOrEqual((await barBox()).y + (await barBox()).height - 0.5);
   expectBoxesUnmoved(baseline, await measureKeys(page, LANDSCAPE_KEYS), 'landscape/link-loss');
+  await expectScopeMessageClear(page, linkLine, 'radio-link-line', 'landscape/link-loss');
 
   // Under the link-loss veil the stale bar veils with the face; only the
   // connection-loss line keeps its colour. The veil trips on the 5 s
@@ -467,4 +555,32 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
   expect(veil.bar, 'landscape: the stale bar kept full colour')
     .toBe('saturate(0.08) contrast(0.5) brightness(0.62)');
   expect(veil.line, 'landscape: the connection-loss line is veiled').toBe('none');
+
+  // A message with a button — the radio keeps its panorama off (MOR-5640):
+  // it must not disappear for as long as the failure line stands, and its
+  // button stays hittable below the line.
+  prepared.setState(hiddenScopeWithFailureState);
+  await page.goto('/');
+  await settled(page);
+  const failureStanding = page.getByTestId('rx-audio-restore-failed');
+  await expect(failureStanding).toBeVisible();
+  const hidden = page.getByTestId('scope-hidden-overlay');
+  await expect(hidden).toBeVisible();
+  await expectScopeMessageClear(page, failureStanding, 'rx-audio-restore-failed',
+    'landscape/button-message');
+  const turnOnProbe = await page.getByTestId('scope-turn-on').evaluate((el, lineSel) => {
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    return {
+      box: { x: r.x, y: r.y, width: r.width, height: r.height },
+      hitIsButton: hit === el,
+      hitIsLine: hit !== null && hit.closest(lineSel) !== null,
+    };
+  }, '[data-testid="rx-audio-restore-failed"]');
+  const standingBox = (await failureStanding.boundingBox())!;
+  expect(turnOnProbe.box.y, 'landscape/button-message: the button is under the status line')
+    .toBeGreaterThanOrEqual(standingBox.y + standingBox.height - 0.5);
+  expect(turnOnProbe.hitIsLine, 'landscape/button-message: the status line covers the button')
+    .toBe(false);
+  expect(turnOnProbe.hitIsButton, 'landscape/button-message: the button is not hittable').toBe(true);
 });
