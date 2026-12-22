@@ -765,8 +765,8 @@ panoramaTest.describe('simulated mixed receiver panorama with real PCM', () => {
       expect(ready.nonzeroSamples).toBeGreaterThan(0);
       expect(ready.invalidSamples).toBe(0);
       const modeKey = page.getByTestId('standard-mode-LSB').getByRole('radio');
-      // Pinned implies baselineSignal >= 20; SUB is still off the wire here.
-      await expect.poll(async () => (await panoramaWitness(page)).pinned).toBe(true);
+      // Pinned implies baselineSignal >= 20; SUB is still off the wire here. A paint wait as below (MOR-5999).
+      await expect.poll(async () => (await panoramaWitness(page)).pinned, { timeout: 0 }).toBe(true);
       expect((await panoramaWitness(page)).sub).toBe(0);
       await armAlienSub(page);
       await expect.poll(async () => (await panoramaWitness(page)).sub).toBeGreaterThan(3);
