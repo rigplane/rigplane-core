@@ -201,7 +201,12 @@ class _PowerCyclePump:
             before = self.clock()
             await self.elapse(_STEP_S, description)
             released += self.clock() - before
-            time.sleep(0.01)
+            if self._blocked_records() or usb_driver.bounded_portaudio_pool.inflight:
+                # Real worker threads are in flight (a blocked fake USB list
+                # read or a PortAudio pool job): yield real time so they
+                # progress. Everything else on this loop — the fake cable,
+                # the websockets — is asyncio and needs no real sleep.
+                time.sleep(0.01)
             await asyncio.sleep(0)
 
     async def finish(self, operation, description=None):
@@ -621,7 +626,10 @@ async def test_control_lost_audio_alive_keeps_the_same_stream(
             assert radio.audio_session.rx_demand == 1
         finally:
             feeding.set()
-            await feeder
+            # The feeder sleeps on the VIRTUAL clock: a bare ``await`` of it
+            # parks the main task, and nobody moves the clock any more.
+            feeder.cancel()
+            await asyncio.gather(feeder, return_exceptions=True)
             await clock.elapse(1.0)  # the last blocks reach the listener
             reading.cancel()
             (result,) = await asyncio.gather(reading, return_exceptions=True)
@@ -712,7 +720,10 @@ async def test_audio_dies_after_control_recovers(clock, monkeypatch, personality
     codec dies too. The return must still bring audio back by itself:
     at the return the heartbeat is stale, so the frame verdict closes
     the dead capture and re-opens it — a NEW stream, the next block
-    delivered once.
+    delivered once. Every block fed BEFORE the codec died reaches the
+    listener exactly once and in order — a reader that only asks at the
+    end would read the oldest queued block and mistake it for the new
+    stream's first one.
     """
     _patch_serial_monotonic(clock, monkeypatch)
     rig = _power_cycle_rig(personality, clock, monkeypatch)
@@ -731,30 +742,48 @@ async def test_audio_dies_after_control_recovers(clock, monkeypatch, personality
         old_stream = backend.rx_streams[-1]
 
         count = [0]
+        numbers: list[int] = []
+        reading = asyncio.create_task(_read_blocks(reader, numbers))
         feeding = asyncio.Event()
         feeder = asyncio.create_task(_feed_blocks(rig, feeding, count))
+        try:
+            # CAT lost; audio keeps flowing for 10 s afterwards.
+            rig.cable.present = False
+            await _wait_link_down(rig)
+            assert driver.rx_running, "the loss closed a healthy capture"
+            await clock.elapse(10.0)
+            assert backend.rx_streams == [old_stream]
 
-        # CAT lost; audio keeps flowing for 10 s afterwards.
-        rig.cable.present = False
-        await _wait_link_down(rig)
-        assert driver.rx_running, "the loss closed a healthy capture"
-        await clock.elapse(10.0)
-        assert backend.rx_streams == [old_stream]
+            # Now the codec dies too.
+            feeding.set()
+            # The feeder sleeps on the VIRTUAL clock: a bare ``await`` of it
+            # parks the main task, and nobody moves the clock any more.
+            feeder.cancel()
+            await asyncio.gather(feeder, return_exceptions=True)
+            rig.backend.set_radio_present(False)
+            await clock.elapse(30.0)
 
-        # Now the codec dies too.
-        feeding.set()
-        await feeder
-        rig.backend.set_radio_present(False)
-        await clock.elapse(30.0)
-
-        # Both return; audio comes back by itself on a NEW stream.
-        await _power_on(rig)
-        await _wait_link_up(rig)
-        await _wait_audio_back(rig, old_stream)
-        assert backend.rx_streams[-1] is not old_stream
-        n = count[-1] + 1
-        await _inject(backend, pump, n)
-        await _expect_block(reader, pump, n)
+            # Both return; audio comes back by itself on a NEW stream.
+            await _power_on(rig)
+            await _wait_link_up(rig)
+            await _wait_audio_back(rig, old_stream)
+            assert backend.rx_streams[-1] is not old_stream
+            n = count[-1] + 1
+            await _inject(backend, pump, n)
+            # Every pre-outage block once and in order, then the first
+            # block of the new stream.
+            await pump.wait_for(
+                lambda: len(numbers) >= n or None,
+                description=f"block {n} on the wire",
+            )
+        finally:
+            reading.cancel()
+            (result,) = await asyncio.gather(reading, return_exceptions=True)
+        if isinstance(result, BaseException) and not isinstance(
+            result, asyncio.CancelledError
+        ):
+            raise result
+        assert numbers == list(range(1, n + 1))
     finally:
         await _teardown(rig, server, writers, stop, keepalive)
 

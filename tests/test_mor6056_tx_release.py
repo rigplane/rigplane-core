@@ -68,8 +68,9 @@ async def test_tx_release_never_waits_for_audio_repair(clock, monkeypatch):
         # (b) transmit is pressed while the repair is inside the open: the
         # CAT keying goes out at once — the repair holds no lock the
         # command path needs, and the transmit leg is not the repair's.
+        # ``pump.finish`` drives the virtual clock for the command queue.
         t0 = clock()
-        await radio.set_ptt(True)
+        await pump.finish(radio.set_ptt(True))
         assert clock() - t0 < 1.0, "transmit on waited for the audio repair"
         assert rig.cable.writer is not None
         assert b"TX1;" in rig.cable.writer.writes
@@ -77,13 +78,13 @@ async def test_tx_release_never_waits_for_audio_repair(clock, monkeypatch):
 
         # (a) the CAT "transmit off" goes out at once too.
         t1 = clock()
-        await radio.set_ptt(False)
+        await pump.finish(radio.set_ptt(False))
         assert clock() - t1 < 1.0, "transmit off waited for the audio repair"
         assert b"TX0;" in rig.cable.writer.writes
 
         # (c) releasing the transmit audio does not wait for the open.
         t2 = clock()
-        await radio.stop_tx()
+        await pump.finish(radio.stop_tx())
         assert clock() - t2 < 1.0, "stop_tx waited for the audio repair"
 
         # The repair ends without harm: audio comes back by itself.
