@@ -493,7 +493,9 @@ def _matched_models(
         return sorted(id_matches, key=lambda item: item.model_id)
 
     full_name_matches = [
-        model for model in catalog.models.values() if model.name.lower() in info
+        model
+        for model in catalog.models.values()
+        if _contains_full_name(info, model.name.lower())
     ]
     if full_name_matches:
         return sorted(full_name_matches, key=lambda item: item.model_id)
@@ -511,6 +513,21 @@ def _matched_models(
         if info_tokens & set(re.split(r"[^a-z0-9]+", model.name.lower()))
     ]
     return sorted(token_matches, key=lambda item: item.model_id)
+
+
+def _contains_full_name(info: str, name: str) -> bool:
+    """Check for a complete name: no letter or digit directly adjacent."""
+    start = 0
+    while True:
+        index = info.find(name, start)
+        if index < 0:
+            return False
+        before_ok = index == 0 or not info[index - 1].isalnum()
+        end = index + len(name)
+        after_ok = end == len(info) or not info[end].isalnum()
+        if before_ok and after_ok:
+            return True
+        start = index + 1
 
 
 def _ranking_evidence(

@@ -1923,6 +1923,61 @@ async def test_cmd_discover_hamlib_validation_is_read_only_and_auto_selects_sing
 
 
 @pytest.mark.asyncio
+async def test_cmd_discover_hamlib_validation_confirms_real_parsed_catalog(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end: six-column tool output through the real catalog loader.
+
+    Only the subprocess call is faked; parsing, caching, probing, and the
+    validation payload all run for real, so removing the Macro-column parser
+    fix changes the confirmed model name and fails this test.
+    """
+    import subprocess
+    from pathlib import Path
+
+    from fake_rigctld import FakeRigctldServer, FakeRigctldState
+
+    from rigplane.backends import hamlib_models
+
+    fixture = (Path(__file__).parent / "fixtures" / "hamlib_rigctl_list_4_7_2.txt").read_text(
+        encoding="utf-8"
+    )
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert kwargs["shell"] is False
+        return subprocess.CompletedProcess(args, 0, stdout=fixture, stderr="")
+
+    monkeypatch.setattr("rigplane.backends.hamlib_models.subprocess.run", fake_run)
+    monkeypatch.setattr(hamlib_models, "_CATALOG_CACHE", {})
+
+    async with FakeRigctldServer(
+        state=FakeRigctldState(info="Model 3073 Icom IC-7300")
+    ) as server:
+        args = SimpleNamespace(
+            serial_only=True,
+            lan_only=False,
+            timeout=0.1,
+            json=True,
+            hamlib_candidates=False,
+            hamlib_validate=True,
+            rigctld_host=server.host,
+            rigctld_port=server.port,
+            hamlib_model_id=3073,
+        )
+        with patch(
+            "rigplane.discovery.discover_serial_radios",
+            AsyncMock(return_value=[]),
+        ):
+            rc = await _cmd_discover(None, args)
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    hamlib = payload["hamlib"]
+    assert hamlib["validation"]["status"] == "confirmed"
+    assert hamlib["candidates"][0]["suggestedModel"] == "3073 Icom IC-7300"
+
+
+@pytest.mark.asyncio
 async def test_cmd_discover_hamlib_validation_keeps_ambiguous_candidates_manual(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
