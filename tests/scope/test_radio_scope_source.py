@@ -2069,38 +2069,40 @@ async def test_resume_waiting_for_the_lock_loses_to_a_radio_report(model):
 
 
 @pytest.mark.parametrize("model", ["ic705", "ic7610"])
-async def test_transmit_inside_the_resume_reconcile_drops_it(model):
-    """Transmit that begins inside the resume's own reconcile — after the
-    desired span is set, before the write — drops the resume for good: no
-    span write then, and none after transmit ends."""
+@pytest.mark.parametrize("step", ["_set_desired", "_put"])
+async def test_transmit_inside_the_resume_write_drops_it(model, step, monkeypatch):
+    """Transmit that begins inside the resume's own write — right after the
+    desired span is set, or as the write starts — drops the resume for
+    good: no span write then, and none after transmit ends."""
     profile, sim, session, hub, Subscription = _resume_rig(model)
     await _restore_after_200k_view(profile, sim, hub, Subscription)
-    # Seed the per-receiver view so the follow mode probe inside the
-    # subscribe below reads nothing; only resume_span's live read then
-    # reaches the radio read.
-    await session.observed_scope_mode(0)
-    probe = {"calls": 0, "tx": False}
+    tx = {"on": False}
+    session.tx_probe = lambda: tx["on"]
+    set_desired, put = session._set_desired, session._put
 
-    def tx_probe():
-        probe["calls"] += 1
-        # The resume's own two probes and the reconcile's entry probe
-        # still see no transmit; the fourth — _put's check, after the
-        # desired span was set and before the write — sees it begin.
-        if probe["calls"] == 4:
-            probe["tx"] = True
-        return probe["tx"]
+    def set_desired_then_transmit(**kwargs):
+        set_desired(**kwargs)
+        if "span" in kwargs:
+            tx["on"] = True
 
-    session.tx_probe = tx_probe
+    async def transmit_then_put(name, value, receiver=0):
+        if name == "span":
+            tx["on"] = True
+        await put(name, value, receiver)
+
+    hook = {"_set_desired": set_desired_then_transmit, "_put": transmit_then_put}
+    monkeypatch.setattr(session, step, hook[step])
     back = await hub.subscribe(
         Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
         apply_width=False,
     )
     try:
-        assert probe["calls"] >= 4
+        assert tx["on"], "the resume never reached its write"
         assert _span_writes(sim) == []
         # Transmit ends: the dropped resume must not surface as a late
         # span write from the reconcile that follows.
-        probe["tx"] = False
+        monkeypatch.undo()
+        tx["on"] = False
         await session.set_tx(False)
         assert _span_writes(sim) == []
     finally:
