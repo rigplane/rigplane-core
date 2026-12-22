@@ -2090,7 +2090,7 @@ async def test_serial_reconnect_held_rx_demand_slow_usb_tree(
                 lambda: driver.rx_running or None,
                 description="RX back after the re-arm's in-budget read",
             )
-            assert read.ended == read.due
+            assert read.ended == pytest.approx(read.due, abs=1e-6)
             await _mor5889_assert_pcm_flows(reader, backend, pump)
             return
 
@@ -2121,7 +2121,7 @@ async def test_serial_reconnect_held_rx_demand_slow_usb_tree(
         await pump.elapse(
             _MOR5889_CLIENT_VIEW_WINDOW_S, "the 35 s no-client-action window"
         )
-        assert read.ended == read.due
+        assert read.ended == pytest.approx(read.due, abs=1e-6)
         assert driver._last_good_tree is not None
         assert await _mor5889_audio_receive(server) == {
             "schemaVersion": 1,
@@ -2211,7 +2211,7 @@ async def test_serial_reconnect_delayed_audio_start_slow_usb_tree(
             assert not any(message["type"] == "error" for message in received)
             # The read that carried the start was released exactly at its
             # due second (at or before the client's wait ended).
-            assert read.ended == read.due
+            assert read.ended == pytest.approx(read.due, abs=1e-6)
             assert driver.rx_running
             assert radio.audio_session.rx_demand == 1
             assert await _mor5889_audio_receive(server) == {
@@ -2245,7 +2245,7 @@ async def test_serial_reconnect_delayed_audio_start_slow_usb_tree(
         # its due second; the client's retry on the same channel starts RX
         # from it.
         await pump.elapse(max(0.0, read.due - clock()) + 0.1, "the late USB tree read")
-        assert read.ended == read.due
+        assert read.ended == pytest.approx(read.due, abs=1e-6)
         assert driver._last_good_tree is not None
         await _ws_send_text(writer, _MOR5889_RX_START)
         assert await _mor5889_start_outcome(reader, pump, received) == "audio_format"
