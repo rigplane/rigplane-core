@@ -89,7 +89,7 @@ def test_homebrew_prefix_loads_catalog(monkeypatch, tmp_path: Path) -> None:
 
     expected = str(prefix / "rigctld")
     assert catalog.degraded_reason is None
-    assert catalog.source_tool == expected
+    assert catalog.source_tool == "rigctld"  # the short name, not a local path
     assert calls == [[expected, "-l"]]
     assert 3073 in catalog.models
 

@@ -59,6 +59,8 @@ def resolve_hamlib_tool(tool: str) -> str:
         if os.path.isfile(candidate):
             return candidate
     return tool
+
+
 _CATALOG_CACHE: dict[tuple[tuple[str, ...], float], "HamlibModelCatalog"] = {}
 
 
@@ -177,7 +179,7 @@ def _load_from_tool(
         logger.debug("hamlib model list had no parseable models: %s", tool)
         return None, "hamlib model list unavailable: no parseable models"
 
-    return HamlibModelCatalog(models=models, source_tool=resolved), ""
+    return HamlibModelCatalog(models=models, source_tool=tool), ""
 
 
 # ---------------------------------------------------------------------------
