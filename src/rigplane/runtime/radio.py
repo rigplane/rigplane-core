@@ -1442,7 +1442,17 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     def _on_audio_session_event(self, event: Any) -> None:
         """AudioSession listener: hand the liveness event to the
         session-owned repair loop
-        (``audio/rx_repair.py: RxSilenceRepair.handle_session_event``)."""
+        (``audio/rx_repair.py: RxSilenceRepair.handle_session_event``).
+
+        ``rx_silent`` reaches the loop only through
+        :meth:`_schedule_audio_silence_repair`, whose ``backend_id``
+        check keeps the automatic LAN repair off USB-audio radios
+        (serial Icom inherits this listener); ``rx_resumed`` and
+        ``rx_reopened`` go to the loop unchecked, as before MOR-6056.
+        """
+        if event.reason == "rx_silent":
+            self._schedule_audio_silence_repair()
+            return
         session = self._audio_session
         if session is not None and session._rx_repair is not None:
             session._rx_repair.handle_session_event(event.reason)
@@ -1655,7 +1665,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 return
             # A new connect starts a fresh audio-silence episode (MOR-3401):
             # a repair budget exhausted on the old connection is forgotten.
-            session = self._audio_session
+            session = getattr(self, "_audio_session", None)
             if session is not None and session._rx_repair is not None:
                 session._rx_repair.on_new_connection()
             self._reset_external_cat_session()
