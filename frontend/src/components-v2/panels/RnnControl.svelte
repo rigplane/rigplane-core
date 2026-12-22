@@ -43,8 +43,8 @@
     || ($rxNoiseSuppression.error !== null && $rxNoiseSuppression.error !== 'voice_mode_required'));
   let status = $derived.by(() => {
     const state = $rxNoiseSuppression;
-    if (!state.active) return t('listening.noise.inactive');
     if (!voice || state.error === 'voice_mode_required') return t('core.dsp.voiceNr.voiceOnly');
+    if (!state.active) return t('listening.noise.inactive');
     if (state.supported === false) return t('listening.noise.notIncluded');
     switch (state.error) {
       case 'codec_unsupported': return t('listening.noise.codecUnsupported');
@@ -112,10 +112,7 @@
           onChange={(pauseSuppression) => rxNoiseSuppression.setSettings({ pauseSuppression })}
         />
       {/if}
-      {#if !voice && !$rxNoiseSuppression.active}
-        <div>{t('core.dsp.voiceNr.voiceOnly')}</div>
-      {/if}
-      <div class:yellow={!$rxNoiseSuppression.active} role="status">{status}</div>
+      <div class:yellow={voice && !$rxNoiseSuppression.active} role="status">{status}</div>
       {#if $rxNoiseSuppression.storageFailed}
         <div role="status">{t('listening.noise.storageFailed')}</div>
       {/if}
@@ -135,6 +132,9 @@
   .rnn-keys > :global(button) { min-width: 0; min-height: 34px; padding-inline: 2px; }
   .rnn-keys.phone > :global(button) { min-height: 44px; }
   .rnn-settings {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
     grid-column: 1 / -1;
     padding: 6px;
     border: 1px solid var(--v2-border-subtle, rgba(255, 255, 255, .12));
@@ -156,6 +156,5 @@
     box-shadow: 0 10px 24px var(--v2-attenuator-shadow);
   }
 
-  .rnn-hint { margin-bottom: 8px; }
   .yellow { color: var(--v2-accent-yellow, #facc15); }
 </style>
