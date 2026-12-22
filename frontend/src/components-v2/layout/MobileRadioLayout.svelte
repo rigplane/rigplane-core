@@ -112,8 +112,9 @@
   // MOR-2241 — the same link-fault veil RadioLayout carries (app.css keys the
   // shared rule on `[data-link-fault]`); this layout has no status bar, its
   // `.m-radio-link-line` states the fault. In landscape the line lives in the
-  // `.m-ls-overlay` column, which app.css exempts from the filter so the bar
-  // and the line stay readable.
+  // `.m-ls-overlay` column; app.css skips the column and filters its children
+  // instead, so the stale bar veils with the face and only the line keeps
+  // its colour.
   let linkFault = $derived(deriveLinkFault({
     everConnected: hasEverConnected(),
     wsConnected: getWsConnected(),
@@ -1409,11 +1410,13 @@
 
   /* MOR-6056: the overlay is the one absolutely positioned top COLUMN — the
      bar row (.m-ls-bar) first, then whichever status line is showing. The
-     column hugs its content, so it has no empty parts that could catch
-     taps; the line below the bar covers only the scope, never a key of the
-     bar. The placement is what the bar always had — safe-area insets,
-     z-index — so the bar keeps its place and size whether or not a line
-     shows. */
+     placement is what the bar always had — safe-area insets, z-index — so
+     the bar keeps its place and size whether or not a line shows. The column
+     itself paints nothing and catches nothing: while the restoring line is
+     only `visibility: hidden` (its 1 s delayed appearance) it already has
+     height, and a black, tap-catching column would cover the top of the
+     scope for that second — the black strip and the taps belong to the
+     visible parts below, never to the column. */
   .m-ls-overlay {
     position: absolute;
     top: env(safe-area-inset-top, 0px);
@@ -1421,9 +1424,14 @@
     right: env(safe-area-inset-right, 0px);
     display: flex;
     flex-direction: column;
-    /* MOR-2551: opaque (was rgba(0, 0, 0, 0.65)) since the blur is gone; stays dark in every theme — its text is hard-coded for a dark bar. */
-    background: rgb(0, 0, 0);
     z-index: 60;
+    pointer-events: none;
+  }
+
+  /* The visible parts of the column — the bar and whichever line shows —
+     take their own taps; a line that is only `visibility: hidden` hit-tests
+     nothing, so the tap there falls through to the scope. */
+  .m-ls-overlay > :global(*) {
     pointer-events: auto;
   }
 
@@ -1432,6 +1440,12 @@
     align-items: center;
     gap: 12px;
     padding: 4px 8px;
+    pointer-events: auto;
+    /* MOR-2551: opaque (was rgba(0, 0, 0, 0.65)) since the blur is gone;
+       stays dark in every theme — its text is hard-coded for a dark bar.
+       MOR-6056: the strip lives on the bar row, not the column, so the
+       not-yet-visible restoring line shows no band over the scope. */
+    background: rgb(0, 0, 0);
   }
 
   .m-ls-vfo {

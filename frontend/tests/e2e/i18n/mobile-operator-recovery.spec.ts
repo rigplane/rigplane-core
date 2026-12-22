@@ -774,11 +774,14 @@ test('panorama and its landscape and station overlays render without blur (MOR-2
   const overlay = page.locator('.m-ls-overlay');
   await expect(overlay).toBeVisible();
   await expect(overlay).toHaveCSS('position', 'absolute');
-  // Opaque black in every theme (github-light here): the bar has no blur any
-  // more, and its text is hard-coded for a dark bar.
-  await expect(overlay).toHaveCSS('background-color', 'rgb(0, 0, 0)');
+  // MOR-6056: the pin for the opaque black strip moved from the overlay
+  // column to the bar row — the column itself now paints nothing, so the
+  // not-yet-visible restoring line shows no band over the scope. Opaque in
+  // every theme (github-light here): the bar has no blur any more, and its
+  // text is hard-coded for a dark bar.
+  await expect(page.locator('.m-ls-bar')).toHaveCSS('background-color', 'rgb(0, 0, 0)');
   await expect(page.locator('.spectrum-panel')).toBeVisible();
-  const effects = await readEffects('.spectrum-panel, .spectrum-panel *, .m-ls-overlay');
+  const effects = await readEffects('.spectrum-panel, .spectrum-panel *, .m-ls-overlay, .m-ls-bar');
   await page.evaluate(async () => {
     if (document.fullscreenElement) await document.exitFullscreen();
   });

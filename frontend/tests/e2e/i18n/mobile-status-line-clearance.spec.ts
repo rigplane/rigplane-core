@@ -19,9 +19,18 @@
  * `mockDisconnectedState`. The mock refuses `audio_retry` as
  * `not_applicable`, so the refusal text — which may wrap to several lines —
  * is part of one measured state.
+ *
+ * The restoring line's 1 s delay is checked without a clock race: the test
+ * pauses the line's `restoring-appear` CSS animation and samples the
+ * visibility just below and at 1000 ms. While the line is hidden a hit test
+ * at its centre finds the scope below it — the landscape overlay column
+ * paints nothing and catches nothing there (the black strip and the taps
+ * belong to the bar row), and the portrait host catches nothing either.
+ * Under the link-loss veil the landscape bar veils with the face and only
+ * the connection-loss line keeps its colour.
  */
 
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import {
   fulfillControllerRoute,
   mockCapabilities,
@@ -194,6 +203,71 @@ function expectBoxesUnmoved(
   }
 }
 
+interface DelayProbeResult {
+  animationFound: boolean;
+  hiddenVisibility: string | null;
+  visibleVisibility: string | null;
+  hitIsLine: boolean | null;
+  hitScopeClass: string | null;
+  hostPointerEvents: string | null;
+  hostBackground: string | null;
+  barPointerEvents: string | null;
+  barBackground: string | null;
+}
+
+/**
+ * Checks the restoring line's 1 s delayed appearance without a clock race:
+ * pauses the line's `restoring-appear` CSS animation, samples the visibility
+ * and the hit test just below the 1000 ms delay and the visibility at it,
+ * then hands the animation back to the live clock.
+ */
+async function probeRestoringDelay(
+  restoring: Locator,
+  selectors: { host: string; hitScope: string; bar?: string },
+): Promise<DelayProbeResult> {
+  return restoring.evaluate((line, sel): DelayProbeResult => {
+    const empty: DelayProbeResult = {
+      animationFound: false,
+      hiddenVisibility: null,
+      visibleVisibility: null,
+      hitIsLine: null,
+      hitScopeClass: null,
+      hostPointerEvents: null,
+      hostBackground: null,
+      barPointerEvents: null,
+      barBackground: null,
+    };
+    const animation = line.getAnimations().find(
+      (candidate) => (candidate as CSSAnimation).animationName === 'restoring-appear',
+    );
+    if (!animation) return empty;
+    const read = (selector: string | undefined, prop: 'backgroundColor' | 'pointerEvents') => {
+      const element = selector ? document.querySelector(selector) : null;
+      return element ? getComputedStyle(element)[prop] : null;
+    };
+    animation.pause();
+    animation.currentTime = 999;
+    const box = line.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    const result: DelayProbeResult = {
+      ...empty,
+      animationFound: true,
+      hiddenVisibility: getComputedStyle(line).visibility,
+      hitIsLine: hit !== null && (hit === line || line.contains(hit)),
+      hitScopeClass: hit?.closest(sel.hitScope)?.className ?? null,
+      hostPointerEvents: read(sel.host, 'pointerEvents'),
+      hostBackground: read(sel.host, 'backgroundColor'),
+      barPointerEvents: read(sel.bar, 'pointerEvents'),
+      barBackground: read(sel.bar, 'backgroundColor'),
+    };
+    animation.currentTime = 1000;
+    result.visibleVisibility = getComputedStyle(line).visibility;
+    animation.currentTime = null;
+    animation.play();
+    return result;
+  }, selectors);
+}
+
 const PORTRAIT_KEYS = {
   ptt: '.ptt-fab',
   tuneDownFast: '.m-tuning-strip .m-tune-btn >> nth=0',
@@ -227,11 +301,20 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
   expect(Object.keys(baseline).length, 'portrait: not enough keys measured').toBeGreaterThanOrEqual(5);
 
   // Restoring: the line is driven by the audio_session event and becomes
-  // visible only after its 1 s delayed appearance; nothing moves.
+  // visible only after its 1 s delayed appearance; nothing moves. The delay
+  // is sampled on the paused CSS animation, not against the wall clock.
   prepared.sendControl(RECOVERING_EVENT);
   const restoring = page.getByTestId('rx-audio-restoring');
   await expect(restoring).toBeAttached();
-  expect(await restoring.isVisible(), 'restoring line visible before its 1 s delay').toBe(false);
+  const probe = await probeRestoringDelay(restoring, { host: '.m-line-host', hitScope: '.m-content' });
+  expect(probe.animationFound, 'portrait: restoring-appear animation not found').toBe(true);
+  expect(probe.hiddenVisibility, 'portrait: restoring line visible before its 1 s delay').toBe('hidden');
+  expect(probe.visibleVisibility, 'portrait: restoring line not visible at its 1 s delay').toBe('visible');
+  // While the line is hidden it catches no tap: a hit test at its centre
+  // finds the content below, and the host itself is tap-transparent.
+  expect(probe.hitIsLine, 'portrait: the hidden line caught the tap').toBe(false);
+  expect(probe.hitScopeClass, 'portrait: hit test under the hidden line missed the content').not.toBeNull();
+  expect(probe.hostPointerEvents, 'portrait: the line host catches taps').toBe('none');
   await expect(restoring, 'restoring line never appeared').toBeVisible({ timeout: 5_000 });
   expectBoxesUnmoved(baseline, await measureKeys(page, PORTRAIT_KEYS), 'portrait/restoring');
   prepared.sendControl(LIVE_EVENT);
@@ -299,11 +382,28 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
 
   // Restoring: attached right after the event, visible only after the 1 s
   // delayed appearance; the bar and its keys never move and the line sits
-  // directly under the bar, never on top of a key.
+  // directly under the bar, never on top of a key. The delay is sampled on
+  // the paused CSS animation, not against the wall clock.
   prepared.sendControl(RECOVERING_EVENT);
   const restoring = page.getByTestId('rx-audio-restoring');
   await expect(restoring).toBeAttached();
-  expect(await restoring.isVisible(), 'restoring line visible before its 1 s delay').toBe(false);
+  const probe = await probeRestoringDelay(restoring, {
+    host: '.m-ls-overlay',
+    hitScope: '.m-ls-spectrum',
+    bar: '.m-ls-bar',
+  });
+  expect(probe.animationFound, 'landscape: restoring-appear animation not found').toBe(true);
+  expect(probe.hiddenVisibility, 'landscape: restoring line visible before its 1 s delay').toBe('hidden');
+  expect(probe.visibleVisibility, 'landscape: restoring line not visible at its 1 s delay').toBe('visible');
+  // While the line is hidden the overlay column paints no band and catches
+  // no tap there: a hit test at the line's centre finds the scope below;
+  // the black strip and the taps belong to the bar row.
+  expect(probe.hitIsLine, 'landscape: the hidden line caught the tap').toBe(false);
+  expect(probe.hitScopeClass, 'landscape: hit test under the hidden line missed the scope').not.toBeNull();
+  expect(probe.hostBackground, 'landscape: the overlay column paints a band').toBe('rgba(0, 0, 0, 0)');
+  expect(probe.hostPointerEvents, 'landscape: the overlay column catches taps').toBe('none');
+  expect(probe.barBackground, 'landscape: the bar lost its black strip').toBe('rgb(0, 0, 0)');
+  expect(probe.barPointerEvents, 'landscape: the bar no longer takes taps').toBe('auto');
   await expect(restoring, 'restoring line never appeared').toBeVisible({ timeout: 5_000 });
   expectBoxesUnmoved(baseline, await measureKeys(page, LANDSCAPE_KEYS), 'landscape/restoring');
   const restoringBox = (await restoring.boundingBox())!;
@@ -345,4 +445,22 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
   expect(linkBox.y, 'landscape: link line overlaps the bar')
     .toBeGreaterThanOrEqual((await barBox()).y + (await barBox()).height - 0.5);
   expectBoxesUnmoved(baseline, await measureKeys(page, LANDSCAPE_KEYS), 'landscape/link-loss');
+
+  // Under the link-loss veil the stale bar veils with the face; only the
+  // connection-loss line keeps its colour. The veil trips on the 5 s
+  // staleness threshold (connection.svelte.ts: STALE_THRESHOLD_MS) and the
+  // mock sends no further state, so this is a wait for a certain event, not
+  // a clock race.
+  await expect(page.locator('.m-landscape'))
+    .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
+  const veil = await page.evaluate(() => {
+    const readFilter = (selector: string) => {
+      const element = document.querySelector(selector);
+      return element ? getComputedStyle(element).filter : null;
+    };
+    return { bar: readFilter('.m-ls-bar'), line: readFilter('[data-testid="radio-link-line"]') };
+  });
+  expect(veil.bar, 'landscape: the stale bar kept full colour')
+    .toBe('saturate(0.08) contrast(0.5) brightness(0.62)');
+  expect(veil.line, 'landscape: the connection-loss line is veiled').toBe('none');
 });
