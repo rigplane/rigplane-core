@@ -43,10 +43,11 @@
  * radio keeping its panorama off) while the failure line stands.
  *
  * The refusal sweep at the end takes the failure line after a refused
- * Retry — its tallest state — through every refusal text in en-US,
- * ru-RU and ja-JP, portrait 390x844 and 360x740, landscape 844x390 and
- * 667x375: no control covered, Retry reachable, and in portrait every
- * line (restoring, failure, link-loss) capped at 80 px of real content.
+ * Retry through every refusal text in en-US, ru-RU and ja-JP, portrait
+ * 390x844 and 360x740, landscape 844x390 and 667x375: no control covered,
+ * Retry reachable, and in portrait every line (restoring, link-loss, and
+ * the failure line both in its message state and with every refusal text)
+ * capped at 80 px of real content.
  * One real Retry per case; the other texts are measured in place on the
  * refusal span. The last two tests pin Retry's place: in portrait its
  * right edge never moves between the message, the pending wait, the
@@ -1333,6 +1334,25 @@ for (const [locale, catalog] of REFUSAL_LOCALES) {
           expect(contentHeight, `${label}: the line's content is taller than 80 px`)
             .toBeLessThanOrEqual(80 + 0.5);
         };
+        // The failure line's FIRST state too: its own message beside Retry,
+        // before any Retry was pressed. The sweep above measured the refusal
+        // texts only; the message is a text of its own (ru-RU at 360 px:
+        // 74.4 px of the 80, against 56 px in the other five cases). The
+        // message's text and Retry's are asserted against the locale
+        // catalog, so the height belongs to this language, not to a
+        // fallback.
+        prepared.setState(failureState);
+        await page.goto('/');
+        await settled(page);
+        const failureLabel = `${locale} ${viewport.label}/failure-message`;
+        const failureMessage = page.getByTestId('rx-audio-restore-message');
+        await expect(failureMessage, `${failureLabel}: the message is not showing`).toBeVisible();
+        await expect(failureMessage, `${failureLabel}: the message is not the locale's text`)
+          .toHaveText(catalog['core.statusbar.audio.restoreFailed']);
+        await expect(page.getByTestId('rx-audio-restore-refusal')).toHaveCount(0);
+        await expect(failure.getByRole('button'), `${failureLabel}: Retry is not the locale's text`)
+          .toHaveText(catalog['core.statusbar.audio.retry']);
+        await measureLine('rx-audio-restore-failed', failureLabel);
         prepared.setState(mockState);
         await page.goto('/');
         await settled(page);
