@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import json
 import struct
-import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -332,7 +331,7 @@ def _observe(store: StateStore, path: FieldPath, value: object) -> None:
         Observation(
             path=path,
             value=value,
-            timestamp_monotonic=time.monotonic(),
+            timestamp_monotonic=1.0,  # ordering only; no reader ages it
             source=SourceMetadata(source="poll_response", provider="test"),
         )
     )
