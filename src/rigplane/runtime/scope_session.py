@@ -261,6 +261,9 @@ class ScopeSession:
         The first returning web follow subscription consumes the
         remembered (user, restored) pair whether it matches or not.
         ``span_hz`` is the profile preset value, like ``set_span``'s.
+        A consumed resume is either written now or dropped for good: it
+        is never parked in the desired set, where a later reconcile
+        would write it without looking at the radio again.
         """
         remembered = self._restored_spans.pop(receiver, None)
         if remembered is None or self._read_receiver is None:
@@ -272,11 +275,9 @@ class ScopeSession:
             return
         if preset != user_span:
             return
-        # Transmitting writes nothing: configure would only park the span
-        # in _desired and a later reconcile would write it without looking
-        # at the radio again, over whatever the operator set meanwhile.
-        # The remembered pair is already consumed, as in the other drop
-        # paths, and the same drop log covers it.
+        # Transmitting writes nothing: the remembered pair is already
+        # consumed, as in the other drop paths, and the same drop log
+        # covers it.
         if self._tx or (self.tx_probe is not None and self.tx_probe()):
             logger.info(
                 "event=scope_span_resume_dropped receiver=%s restored_span=%s live=%r",
@@ -292,17 +293,10 @@ class ScopeSession:
             live = await self._read_receiver(receiver)
         except (CommandError, ConnectionError, TimeoutError, asyncio.TimeoutError):
             live = None
-        # A radio report observed while the read was in flight moved the
-        # applied span — it wins too. Transmit may also have begun during
-        # the read, so it is re-checked before the write.
-        applied_span = self._applied.get((receiver, "span"))
         if (
             live is None
             or live.mode not in SPAN_APPLICABLE_SCOPE_MODES
             or live.span != restored_span
-            or (applied_span is not None and applied_span != restored_span)
-            or self._tx
-            or (self.tx_probe is not None and self.tx_probe())
         ):
             logger.info(
                 "event=scope_span_resume_dropped receiver=%s restored_span=%s live=%r",
@@ -311,9 +305,55 @@ class ScopeSession:
                 live,
             )
             return
-        # Through set_span/configure, so the span is captured and restored
-        # again later; a failure is a follow write failure (MOR-4532).
-        await self.set_span(span_hz, receiver)
+        # The last checks and the write share one hold of the lock, so a
+        # transmit that begins or a radio report that arrives while the
+        # resume waits for the lock is seen here, never overwritten.
+        async with self._lock:
+            # A radio report observed while the read was in flight moved
+            # the applied span — it wins too. Transmit may also have
+            # begun during the read, so it is re-checked before the write.
+            applied_span = self._applied.get((receiver, "span"))
+            if (
+                (applied_span is not None and applied_span != restored_span)
+                or self._tx
+                or (self.tx_probe is not None and self.tx_probe())
+            ):
+                logger.info(
+                    "event=scope_span_resume_dropped receiver=%s "
+                    "restored_span=%s live=%r",
+                    receiver,
+                    restored_span,
+                    live,
+                )
+                return
+            # Through configure's own locked body, so the span is captured
+            # and restored again later; a radio failure is a follow write
+            # failure (MOR-4532).
+            wrote = False
+            try:
+                await self._configure_locked(receiver=receiver, span=preset)
+            except RuntimeError:
+                # Transmit began (or readiness was lost) inside the
+                # reconcile, after the checks above and before the write.
+                pass
+            else:
+                wrote = self._applied.get((receiver, "span")) == preset
+            finally:
+                if not wrote:
+                    # The reconcile did not actually write the span
+                    # (transmit began inside it, the session is not
+                    # ready, the write raised): the desired span leaves
+                    # with the lock, so no later reconcile writes it.
+                    self._desired.pop((receiver, "span"), None)
+            if not wrote:
+                logger.info(
+                    "event=scope_span_resume_dropped receiver=%s "
+                    "restored_span=%s live=%r",
+                    receiver,
+                    restored_span,
+                    live,
+                )
+                return
         logger.info(
             "event=scope_span_resumed receiver=%s span_preset_hz=%s", receiver, span_hz
         )
@@ -991,29 +1031,39 @@ class ScopeSession:
 
     async def configure(self, *, receiver: int = 0, **settings: ScopeValue) -> None:
         async with self._lock:
-            for name, value in settings.items():
-                if name not in (
-                    "scope_on",
-                    "output_on",
-                    "mode",
-                    "span",
-                    "edge",
-                    "fixed_edge",
-                    "dual",
-                ):
-                    raise ValueError(f"unknown scope setting {name}")
-                if self._validate is not None:
-                    self._validate(cast(ScopeSetting, name), value, receiver)
-            if "span" in settings:
-                # An explicit span request drops a remembered span resume.
-                self._restored_spans.pop(receiver, None)
-            previous_desired = dict(self._desired)
-            self._set_desired(receiver=receiver, **settings)
-            try:
-                await self._reconcile(automatic=False)
-            except ValueError:
-                self._desired = previous_desired
-                raise
+            await self._configure_locked(receiver=receiver, **settings)
+
+    async def _configure_locked(
+        self, *, receiver: int = 0, **settings: ScopeValue
+    ) -> None:
+        """configure()'s body for a caller already holding ``self._lock``.
+
+        ``resume_span`` runs it so its last checks and the write share
+        one hold of the lock.
+        """
+        for name, value in settings.items():
+            if name not in (
+                "scope_on",
+                "output_on",
+                "mode",
+                "span",
+                "edge",
+                "fixed_edge",
+                "dual",
+            ):
+                raise ValueError(f"unknown scope setting {name}")
+            if self._validate is not None:
+                self._validate(cast(ScopeSetting, name), value, receiver)
+        if "span" in settings:
+            # An explicit span request drops a remembered span resume.
+            self._restored_spans.pop(receiver, None)
+        previous_desired = dict(self._desired)
+        self._set_desired(receiver=receiver, **settings)
+        try:
+            await self._reconcile(automatic=False)
+        except ValueError:
+            self._desired = previous_desired
+            raise
 
     async def _put(
         self, name: ScopeSetting, value: ScopeValue, receiver: int = 0

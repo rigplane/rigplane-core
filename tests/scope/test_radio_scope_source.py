@@ -1931,3 +1931,177 @@ async def test_radio_report_during_live_read_drops_the_resume(model):
         assert sim.span_index == restored
     finally:
         await back.close()
+
+
+async def _hold_session_lock(session, held, release):
+    """Hold the session lock until ``release`` is set: the resume under
+    test waits for the lock in the window this opens."""
+    async with session._lock:
+        held.set()
+        await release.wait()
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_resume_waiting_for_the_lock_loses_to_transmit(model):
+    """Transmit that begins while the resume waits for the session lock
+    wins: the resumed span is never written — not then, and not by the
+    reconcile that runs when transmit ends. The memory is consumed like
+    in the other drop paths."""
+    import asyncio
+
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    await _restore_after_200k_view(profile, sim, hub, Subscription)
+    # Seed the per-receiver view so the follow mode probe inside the
+    # subscribe below reads nothing; only resume_span's live read then
+    # reaches the radio read.
+    await session.observed_scope_mode(0)
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+    read_done = asyncio.Event()
+    live_read = session._read_receiver
+
+    async def gated_read(receiver):
+        read_started.set()
+        await release_read.wait()
+        try:
+            return await live_read(receiver)
+        finally:
+            read_done.set()
+
+    session._read_receiver = gated_read
+    subscribing = asyncio.create_task(
+        hub.subscribe(
+            Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+            apply_width=False,
+        )
+    )
+    await await_until(read_started.is_set, description="the live read")
+    lock_held = asyncio.Event()
+    release_lock = asyncio.Event()
+    holder = asyncio.create_task(_hold_session_lock(session, lock_held, release_lock))
+    try:
+        await await_until(lock_held.is_set, description="the session lock")
+        release_read.set()
+        # read_done proves the resume passed its pre-lock checks; the rest
+        # of its path to the lock is synchronous, so by the time the poll
+        # sees the event the resume waits for the lock. Transmit begins in
+        # that window, before the holder lets go.
+        await await_until(read_done.is_set, description="the live read result")
+        session.notify_tx(True)
+        release_lock.set()
+        back = await subscribing
+        try:
+            assert _span_writes(sim) == []
+            # Transmit ends: the dropped resume must not surface as a late
+            # span write from the reconcile that follows.
+            await session.set_tx(False)
+            assert _span_writes(sim) == []
+        finally:
+            await back.close()
+    finally:
+        release_read.set()
+        release_lock.set()
+        await holder
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_resume_waiting_for_the_lock_loses_to_a_radio_report(model):
+    """A radio span report that arrives while the resume waits for the
+    session lock wins: the report moved the applied span, so the resumed
+    span is never written — not then, and not by a later reconcile."""
+    import asyncio
+
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    _, restored = await _restore_after_200k_view(profile, sim, hub, Subscription)
+    # Seed the per-receiver view so the follow mode probe inside the
+    # subscribe below reads nothing; only resume_span's live read then
+    # reaches the radio read.
+    await session.observed_scope_mode(0)
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+    read_done = asyncio.Event()
+    live_read = session._read_receiver
+
+    async def gated_read(receiver):
+        read_started.set()
+        await release_read.wait()
+        try:
+            return await live_read(receiver)
+        finally:
+            read_done.set()
+
+    session._read_receiver = gated_read
+    subscribing = asyncio.create_task(
+        hub.subscribe(
+            Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+            apply_width=False,
+        )
+    )
+    await await_until(read_started.is_set, description="the live read")
+    lock_held = asyncio.Event()
+    release_lock = asyncio.Event()
+    holder = asyncio.create_task(_hold_session_lock(session, lock_held, release_lock))
+    try:
+        await await_until(lock_held.is_set, description="the session lock")
+        release_read.set()
+        await await_until(read_done.is_set, description="the live read result")
+        # The radio's own span index stays the restored one, so the live
+        # read still returned it; the report moved only Core's applied span.
+        moved = profile.scope_span_presets_hz.index(250_000)
+        assert moved != restored
+        session.observe("span", moved, 0)
+        release_lock.set()
+        back = await subscribing
+        try:
+            assert _span_writes(sim) == []
+            assert sim.span_index == restored
+            # A transmit cycle forces the reconcile that would write a
+            # parked span: nothing was parked.
+            await session.set_tx(True)
+            await session.set_tx(False)
+            assert _span_writes(sim) == []
+        finally:
+            await back.close()
+    finally:
+        release_read.set()
+        release_lock.set()
+        await holder
+
+
+@pytest.mark.parametrize("model", ["ic705", "ic7610"])
+async def test_transmit_inside_the_resume_reconcile_drops_it(model):
+    """Transmit that begins inside the resume's own reconcile — after the
+    desired span is set, before the write — drops the resume for good: no
+    span write then, and none after transmit ends."""
+    profile, sim, session, hub, Subscription = _resume_rig(model)
+    await _restore_after_200k_view(profile, sim, hub, Subscription)
+    # Seed the per-receiver view so the follow mode probe inside the
+    # subscribe below reads nothing; only resume_span's live read then
+    # reaches the radio read.
+    await session.observed_scope_mode(0)
+    probe = {"calls": 0, "tx": False}
+
+    def tx_probe():
+        probe["calls"] += 1
+        # The resume's own two probes and the reconcile's entry probe
+        # still see no transmit; the fourth — _put's check, after the
+        # desired span was set and before the write — sees it begin.
+        if probe["calls"] == 4:
+            probe["tx"] = True
+        return probe["tx"]
+
+    session.tx_probe = tx_probe
+    back = await hub.subscribe(
+        Subscription("radio", 0, FollowView("vfo", 200_000), 475, 20),
+        apply_width=False,
+    )
+    try:
+        assert probe["calls"] >= 4
+        assert _span_writes(sim) == []
+        # Transmit ends: the dropped resume must not surface as a late
+        # span write from the reconcile that follows.
+        probe["tx"] = False
+        await session.set_tx(False)
+        assert _span_writes(sim) == []
+    finally:
+        await back.close()
