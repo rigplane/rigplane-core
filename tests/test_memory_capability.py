@@ -139,13 +139,15 @@ async def test_a_configured_model_without_a_radio_publishes_its_section() -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["FTX-1", "IC-7610"])
+@pytest.mark.parametrize("model", ["FTX-1", "IC-7610", "IC-705"])
 async def test_state_wire_goldens_carry_the_served_memory_section(model: str) -> None:
-    """The frontend reads the bounds from the state-wire goldens.
+    """The frontend reads the bounds and the ``recall`` fact from the goldens.
 
     ``frontend/src/lib/runtime/commands/__tests__/mor5860-memory-step
-    .isolated.test.ts`` steps channels over these two models' capabilities,
-    so their committed ``memory`` must be what the handler serves.
+    .isolated.test.ts`` steps channels over the FTX-1's and the IC-7610's
+    capabilities, and ``semantic-memory-wiring.component.test.ts`` gates its
+    Recall clicks (MOR-5724) on the ``recall`` of these three, so their
+    committed ``memory`` must be what the handler serves.
     """
     server = WebServer(
         _production_radio(_RIGS[model]),

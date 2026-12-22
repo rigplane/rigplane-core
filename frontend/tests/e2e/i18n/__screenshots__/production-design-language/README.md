@@ -6,7 +6,30 @@ the immutable built-dist i18n suite. They are not fixture-harness captures.
 `scripts/i18n-preview-server.mjs`, while the test stubs only the backend at the
 page boundary and opens `/`.
 
-## Linux re-pin provenance (current — 2026-09-27, MOR-2674 TOT readouts unlit)
+## Linux re-pin provenance (current — 2026-12-22, MOR-6133 FieldLine dark)
+
+FieldLine dark re-pinned at source head
+`c27b4e33ffbaf5b8c86563cb39526c9b5c9fb308`. core#5388 (MOR-5917) added the
+RX AUDIO "Noise reduction (RNNoise)" switch and re-pinned the other three
+images. This one was left because its comparison still passed: at
+`threshold: 0.2` the old image differed by 995 pixels, and
+`maxDiffPixelRatio: 0.001` allows 1024. On a Linux x64 host, where the
+panorama row's MORE / SRC / full-screen controls also render 1–2 px apart from
+this image, the same stale baseline failed with 1354 pixels.
+
+Capture: an isolated container from the Linux ARM64 runner image
+`rigplane-ci-build-core-arm64-runner:5810e5138560` (image ID
+`sha256:0b9809097dae2dbbfe1cb347cb5ba995c833551e09f2f287613ecf50bd35cbdf`),
+Node v20.20.2. This was not a GitHub Actions capture: the CI comparison passed,
+so there was no artifact. In that container the other three committed images
+compared with `maxDiffPixels: 0` (0 differing pixels at `threshold: 0.2`).
+
+| Scene | Disposition | SHA-256 |
+| --- | --- | --- |
+| FieldLine × dark | compared-pass after re-pin | `f36d90f7f93acc04063bbc9d48373e610cb34d8cc4f28e361ad32e94b4aba2ce` |
+| StudioLine × dark, StudioLine × light, FieldLine × light | compared-pass, unchanged | — |
+
+## Linux re-pin provenance (superseded — 2026-09-27, MOR-2674 TOT readouts unlit)
 
 StudioLine dark and FieldLine dark re-pinned at source head
 `b6bc91d8abf49d446e75dcb4e6b966f32c79bea7` (PR 3749). The MOR-2674 change

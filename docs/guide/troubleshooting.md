@@ -339,7 +339,7 @@ authentication entirely. Reconnect takes ~1 second.
 **Solutions:**
 1. Wait 30–60 seconds before reconnecting
 2. v0.8.0+ uses optimistic default ports — connects instantly even with `civ_port=0`
-3. If persistent: power-cycle the radio's network (Menu → Set → Network → LAN → Off/On)
+3. If persistent: turn the radio off and on again
 
 ## Retrying LAN Audio After Bounded Repair Fails
 
