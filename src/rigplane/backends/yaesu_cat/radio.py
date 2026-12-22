@@ -467,13 +467,14 @@ class YaesuCatRadio:
         # the audio re-establishment; the re-read completion consumes it,
         # any generation advance (``disconnect``, a new connect) drops it.
         self._audio_reestablish_generation: int | None = None
-        # MOR-6056: the transmit state the last observation read
+        # MOR-6056: the transmit state the last successful observation read
         # (:meth:`read_transmit_state`, the poller's PTT read) reported —
         # ``True`` / ``False``, ``None`` (unknown) until the first read and
-        # after a failed one. A press on the radio itself (microphone, foot
-        # switch) goes through no command of ours, so ``_state.ptt`` —
-        # written by ``get_ptt`` / ``set_ptt`` only — never sees it; the
-        # repair's "transmitting" fact reads this instead.
+        # after ``disconnect()``; a failed read keeps the last answer. A
+        # press on the radio itself (microphone, foot switch) goes through
+        # no command of ours, so ``_state.ptt`` — written by ``get_ptt`` /
+        # ``set_ptt`` only — never sees it; the repair's "transmitting"
+        # fact reads this instead.
         self._observed_transmitting: bool | None = None
 
     # -- Lifecycle ----------------------------------------------------------
@@ -2719,9 +2720,14 @@ class YaesuCatRadio:
                 verified_readback=True,
             )
         # MOR-6056: keep the answer for ``rx_repair_transmitting``. A failed
-        # read is "unknown", never a transmission. ``_state.ptt`` is left
-        # alone on purpose: it stays the solicited ``get_ptt`` fact.
-        self._observed_transmitting = reading.value if reading.failure is None else None
+        # read changes nothing: one timeout while someone transmits with the
+        # microphone must not let the repair start in the middle of it (the
+        # repair needs the link up anyway, and the next successful read
+        # corrects the value). Only a successful read or ``disconnect()``
+        # changes it. ``_state.ptt`` is left alone on purpose: it stays the
+        # solicited ``get_ptt`` fact.
+        if reading.failure is None:
+            self._observed_transmitting = reading.value
         return reading
 
     # -- S-meter ------------------------------------------------------------
