@@ -1839,6 +1839,92 @@ test('landscape 844x390, divider at minimum: a recovery shorter than the restori
   expect((await resume.boundingBox())!.y, 'landscape: Resume did not move below the visible line').toBeGreaterThan(before.y + 0.5);
 });
 
+/* ── MOR-6056 web part: the link drops during the restoring line's delay ──
+   The hidden restoring line keeps its layout space, so the column already
+   has the height of "bar plus a line". When the radio link drops during
+   that first second the visible link-loss line replaces it at the SAME
+   height: no size changes, and the removed line never fires
+   `animationend`. Neither signal re-measured the column, the published
+   edge stayed at the bar, and with the divider at minimum the link-loss
+   line covered the scope message. The column is now measured again when a
+   line is added or removed. The link drops the way the server says it —
+   a full state on the control socket, no reload — 300 ms into the
+   recovery; the restoring line's visibility is read just before and the
+   clock is checked after the swap, so a slow run fails on its own premise
+   instead of on the box. */
+test('landscape 844x390, divider at minimum: a link loss during the restoring line\'s hidden first second moves the scope message below the link-loss line', async ({ page }) => {
+  const prepared = await prepare(page);
+  await page.setViewportSize({ width: 844, height: 390 });
+  prepared.setState(hiddenScopeState);
+  await page.goto('/');
+  await settled(page);
+  await expect(page.locator('.m-landscape')).toBeVisible();
+  await dragLandscapeDividerToMinimum(page);
+  const restoring = page.getByTestId('rx-audio-restoring');
+  const linkLine = page.getByTestId('radio-link-line');
+  await expect(page.getByTestId('scope-hidden-overlay')).toBeVisible();
+  const before = await probeScopeMessage(page, 'radio-link-line');
+
+  // The event arrives; 300 ms later the line is in the DOM, still hidden.
+  const arrivedAt = Date.now();
+  prepared.sendControl(RECOVERING_EVENT);
+  await expect(restoring).toBeAttached();
+  await page.waitForTimeout(Math.max(0, 300 - (Date.now() - arrivedAt)));
+  expect(await restoring.evaluate((el) => getComputedStyle(el).visibility),
+    'landscape: the restoring line was already visible at 300 ms').toBe('hidden');
+
+  // The link drops: the link-loss line replaces the still-hidden restoring
+  // line, which never fires `animationend`. (A later full state advances
+  // the revision, or the client drops it as stale.)
+  const linkLost = {
+    ...disconnectedHiddenScopeState, revision: 2, stateRevision: 2, freshnessRevision: 2,
+  };
+  prepared.setState(linkLost);
+  prepared.sendControl({ type: 'state_update', data: { ...linkLost, type: 'full', data: linkLost } });
+  await expect(restoring).toHaveCount(0);
+  await expect(linkLine).toBeVisible();
+  expect(Date.now() - arrivedAt,
+    'landscape: the run was too slow — the link dropped only after the restoring line\'s delay').toBeLessThan(1_000);
+
+  // The scope message that shows now lies at least 6 px below the visible
+  // link-loss line — it moved down from its no-line place, stays inside the
+  // viewport and is not covered — and the published edge is the line's
+  // lower edge. Like the divider-at-minimum tests above, the proof of a
+  // reachable message is Resume hit at its own centre: the pushed message
+  // reaches over the divider, so its box centre is no place to hit-test.
+  const lineBox = (await linkLine.boundingBox())!;
+  const lineBottom = lineBox.y + lineBox.height;
+  const label = 'landscape/link-loss-during-delay';
+  const message = await probeScopeMessage(page, 'radio-link-line');
+  expect(message.box.y,
+    `${label}: the message is less than 6 px below the link-loss line`
+    + ` (message y=${message.box.y.toFixed(1)}, line bottom=${lineBottom.toFixed(1)})`)
+    .toBeGreaterThanOrEqual(lineBottom + 6 - 0.5);
+  expect(message.box.y,
+    `${label}: the message did not move down from its no-line place`
+    + ` (${message.box.y.toFixed(2)} vs ${before.box.y.toFixed(2)})`)
+    .toBeGreaterThan(before.box.y + 0.5);
+  expect(message.box.y, `${label}: the message starts above the viewport`).toBeGreaterThanOrEqual(0);
+  expect(message.box.x, `${label}: the message starts left of the viewport`).toBeGreaterThanOrEqual(0);
+  expect(message.box.y + message.box.height, `${label}: the message runs past the viewport bottom`)
+    .toBeLessThanOrEqual(message.viewport.height + 0.5);
+  expect(message.box.x + message.box.width, `${label}: the message runs past the viewport right edge`)
+    .toBeLessThanOrEqual(message.viewport.width + 0.5);
+  expect(message.hitIsLine, `${label}: the status line covers the scope message`).toBe(false);
+  // Under a lost link the panel may show the hidden message with its
+  // Resume or fall back to the disconnected message; a Resume that shows
+  // is hit at its centre.
+  const resume = page.getByTestId('scope-turn-on');
+  if ((await resume.count()) > 0) {
+    expect((await hitAtCentre(resume)).hitIsElement, `${label}: Resume is not hit at its centre`).toBe(true);
+  }
+  const edge = await page.locator('.m-landscape').evaluate((el) =>
+    parseFloat(getComputedStyle(el).getPropertyValue('--m-ls-overlay-bottom')));
+  expect(Math.abs(edge - lineBottom),
+    `landscape: the published edge is not the link-loss line's lower edge (${edge.toFixed(2)} vs ${lineBottom.toFixed(2)})`)
+    .toBeLessThanOrEqual(0.5);
+});
+
 /* ── MOR-6056 web part, the message layer's background ─────────────────
    The layer over the spectrum row (`.scope-message-layer`) is mounted for
    the whole life of the landscape panel, so its dark message background

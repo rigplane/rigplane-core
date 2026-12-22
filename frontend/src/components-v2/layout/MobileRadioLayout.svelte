@@ -699,12 +699,20 @@
     // ResizeObserver is absent in the component-test DOM (happy-dom):
     // there the edge is read once, on mount.
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => sync());
+    // A line swapped for another of the same height changes no size and
+    // ends no animation either (the link-loss line replaces the restoring
+    // line while that is still hidden in its first second, and the removed
+    // line never fires `animationend`), so the swap itself is watched: the
+    // column's child list, the way the portrait host's action above does.
+    const mutations = new MutationObserver(() => sync());
     resize?.observe(column);
+    mutations.observe(column, { childList: true });
     column.addEventListener('animationend', sync);
     sync();
     return {
       destroy() {
         resize?.disconnect();
+        mutations.disconnect();
         column.removeEventListener('animationend', sync);
       },
     };
