@@ -19,6 +19,18 @@
   type RetryRefusal = Extract<Awaited<ReturnType<typeof retryAudio>>, { accepted: false }> | 'failed' | null;
   let refusal = $state<RetryRefusal>(null);
   let request: AbortController | null = null;
+  // MOR-6056 web part: a refusal goes away by itself — 5 s after it
+  // appeared the original message with Retry comes back (phone and desktop
+  // alike). A new press re-arms the clock, a new state (audio back,
+  // restoring, link lost) wins at once via the reset effect below.
+  let refusalTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearRefusalTimer(): void {
+    if (refusalTimer !== null) {
+      clearTimeout(refusalTimer);
+      refusalTimer = null;
+    }
+  }
 
   function cancelRequest(): void {
     const previous = request;
@@ -29,11 +41,12 @@
   $effect(() => {
     if (failure?.code !== 'core_rx_restore_failed') {
       cancelRequest();
+      clearRefusalTimer();
       pending = false;
       refusal = null;
     }
   });
-  onDestroy(cancelRequest);
+  onDestroy(() => { cancelRequest(); clearRefusalTimer(); });
 
   function retry(): void {
     if (pending) return;
@@ -41,12 +54,20 @@
     request = current;
     pending = true;
     refusal = null;
+    clearRefusalTimer();
 
     function finish(result: RetryRefusal): void {
       if (request !== current) return;
       refusal = result;
       request = null;
       pending = false;
+      if (result !== null) {
+        clearRefusalTimer();
+        refusalTimer = setTimeout(() => {
+          refusalTimer = null;
+          refusal = null;
+        }, 5_000);
+      }
     }
 
     try {
