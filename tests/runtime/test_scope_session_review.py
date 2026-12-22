@@ -1,6 +1,7 @@
 """R5 review regressions: real Core RX, SDK and local WebSocket seams."""
 
 import asyncio
+import functools
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ from rigplane.radio import IcomRadio
 from rigplane.profiles import resolve_radio_profile
 from rigplane.scope.hub import HubSubscription
 from rigplane.scope.models import FollowView, Subscription, View
-from rigplane.testing.timing import await_until
+from rigplane.testing.timing import await_until as _await_until
 from rigplane.web.protocol import (
     decode_scope_frame_v2,
     decode_scope_granted,
@@ -33,6 +34,12 @@ pytestmark = [
     pytest.mark.timeout(30),
     pytest.mark.usefixtures("no_web_scope_grace"),
 ]
+
+# MOR-6171: every wait here is for a real event (a grant, a frame, a simulator change).
+# A busy host may stall the process for seconds, so the bound only ends a stuck run; it
+# stays below this module's 30 s limit so the failure still names what never came.
+_STUCK_S = 25.0
+await_until = functools.partial(_await_until, timeout=_STUCK_S)
 
 
 @pytest.fixture
@@ -65,7 +72,7 @@ _WS_TERMINAL_TYPES = frozenset(
 )
 
 
-async def _receive_ws(ws, timeout=5, *, detail=None):
+async def _receive_ws(ws, timeout=_STUCK_S, *, detail=None):
     """Receive one WS message, failing at once on close or error instead of
     letting a caller loop spin synchronously on aiohttp's cached CLOSED."""
     message = await ws.receive(timeout=timeout)
@@ -126,7 +133,7 @@ async def grant(ws, receiver=0, fps=20):
         )
     )
     while True:
-        message = await _receive_ws(ws, timeout=5)
+        message = await _receive_ws(ws, timeout=_STUCK_S)
         if message.type is aiohttp.WSMsgType.TEXT:
             assert '"error"' not in message.data
             return
@@ -189,7 +196,7 @@ async def test_mixed_journey_server_grants_follow_before_refusing_pinned_view(
                     frames = {0: [], 1: []}
                     grants = set()
                     while not (grants == {0, 1} and all(frames.values())):
-                        message = await ws.receive(timeout=5)
+                        message = await ws.receive(timeout=_STUCK_S)
                         if message.type is aiohttp.WSMsgType.TEXT:
                             assert '"error"' not in message.data, (
                                 message.data,
@@ -209,14 +216,14 @@ async def test_mixed_journey_server_grants_follow_before_refusing_pinned_view(
                         )
                     )
                     while True:
-                        message = await _receive_ws(ws, timeout=5)
+                        message = await _receive_ws(ws, timeout=_STUCK_S)
                         if message.type is aiohttp.WSMsgType.TEXT:
                             assert '"error"' in message.data
                             break
                     for receiver in frames:
                         previous = frames[receiver][-1].seq
                         while True:
-                            message = await _receive_ws(ws, timeout=5)
+                            message = await _receive_ws(ws, timeout=_STUCK_S)
                             if message.type is aiohttp.WSMsgType.BINARY:
                                 frame = decode_scope_frame_v2(message.data)
                                 if frame.receiver == receiver and frame.seq > previous:
@@ -261,13 +268,17 @@ async def test_sub_view_real_dispatch_preserves_main_sdk_selection(sdk):
     async with web(radio) as (_, client, base, protocols, _):
         async with client.ws_connect(base + "/api/v1/scope", protocols=protocols) as ws:
             await grant(ws, receiver=1)
-            assert (await ws.receive(timeout=5)).type is aiohttp.WSMsgType.BINARY
+            assert (await ws.receive(timeout=_STUCK_S)).type is aiohttp.WSMsgType.BINARY
             async with client.ws_connect(
                 base + "/api/v1/scope", protocols=protocols
             ) as main:
                 await grant(main)
-                assert (await main.receive(timeout=5)).type is aiohttp.WSMsgType.BINARY
-                assert (await ws.receive(timeout=5)).type is aiohttp.WSMsgType.BINARY
+                assert (
+                    await main.receive(timeout=_STUCK_S)
+                ).type is aiohttp.WSMsgType.BINARY
+                assert (
+                    await ws.receive(timeout=_STUCK_S)
+                ).type is aiohttp.WSMsgType.BINARY
             assert radio._scope_controls().receiver == 0
             await radio.set_scope_span(4)
             assert sim.views[0][1] == 4
@@ -289,7 +300,7 @@ async def test_sdk_frames_stay_visible_when_web_pauses(sdk):
             radio._scope_stream_callbacks.append(arrivals.put_nowait)
             try:
                 for _ in range(3):
-                    await asyncio.wait_for(arrivals.get(), 5)
+                    await asyncio.wait_for(arrivals.get(), _STUCK_S)
                 assert (
                     radio.scope_session()
                     .health(civ_flowing=True, silence_seconds=0.05)
@@ -333,8 +344,8 @@ async def test_control_ws_refuses_legacy_span_preserving_subscription(sdk):
                 Subscription("radio", 0, FollowView("vfo", 200000), 100, 20)
             )
             await ws.send_str(subscription)
-            granted = decode_scope_granted(await ws.receive_str(timeout=5))
-            await ws.receive_bytes(timeout=5)
+            granted = decode_scope_granted(await ws.receive_str(timeout=_STUCK_S))
+            await ws.receive_bytes(timeout=_STUCK_S)
             before = scope_writes()
             assert before
             views = dict(sim.views)
@@ -361,11 +372,11 @@ async def test_control_ws_refuses_legacy_span_preserving_subscription(sdk):
             await ws.send_str(subscription)
             async with asyncio.timeout(5):
                 while True:
-                    message = await _receive_ws(ws, timeout=5)
+                    message = await _receive_ws(ws, timeout=_STUCK_S)
                     if message.type is aiohttp.WSMsgType.TEXT:
                         assert decode_scope_granted(message.data) == granted
                         break
-            frame = decode_scope_frame_v2(await ws.receive_bytes(timeout=5))
+            frame = decode_scope_frame_v2(await ws.receive_bytes(timeout=_STUCK_S))
             assert (frame.view_start_hz, frame.view_end_hz) == (
                 granted.view.start_hz,
                 granted.view.end_hz,
@@ -415,7 +426,7 @@ async def test_sub_fixed_slot_capture_preserves_main_selected_edge(sdk):
                     Subscription("radio", 1, View(14100000, 14120000), 100, 20)
                 )
             )
-            message = await ws.receive(timeout=5)
+            message = await ws.receive(timeout=_STUCK_S)
             assert message.type is aiohttp.WSMsgType.TEXT
             assert '"error"' not in message.data
             assert sim.views[1][2] == 2
@@ -441,7 +452,7 @@ async def test_standalone_sdk_span_setter_retires_after_ack(sdk, monkeypatch):
         monkeypatch.setattr(radio.scope_session(), "reconcile", tick)
         monitor = asyncio.create_task(server._scope_health_monitor())
         try:
-            await asyncio.wait_for(reconciled.wait(), 5)
+            await asyncio.wait_for(reconciled.wait(), _STUCK_S)
             assert sim.views[0][1] == 4
         finally:
             monitor.cancel()
@@ -519,7 +530,7 @@ async def test_successive_fixed_sessions_capture_fresh_panel_slot(sdk):
                         Subscription("radio", 0, View(14100000, 14120000), 100, 20)
                     )
                 )
-                message = await ws.receive(timeout=5)
+                message = await ws.receive(timeout=_STUCK_S)
                 assert message.type is aiohttp.WSMsgType.TEXT
                 assert '"error"' not in message.data
                 assert sim.fixed[b"\x06\x01"] == requested
@@ -629,13 +640,13 @@ def _viewport_writes(sim) -> list:
 async def _subscribe(ws, subscription):
     await ws.send_str(encode_scope_subscription(subscription))
     while True:
-        message = await _receive_ws(ws, timeout=5)
+        message = await _receive_ws(ws, timeout=_STUCK_S)
         if message.type is aiohttp.WSMsgType.TEXT:
             assert '"error"' not in message.data, message.data
             return decode_scope_granted(message.data)
 
 
-async def _frame_with(ws, view, timeout=5):
+async def _frame_with(ws, view, timeout=_STUCK_S):
     """The next binary wire frame whose view matches ``view`` exactly."""
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -870,7 +881,7 @@ async def test_sub_follow_refuses_failed_dual_acquisition(windowed_sdk, monkeypa
                     Subscription("radio", 1, FollowView("vfo", 100_000), 475, 20)
                 )
             )
-            message = await ws.receive(timeout=5)
+            message = await ws.receive(timeout=_STUCK_S)
             assert message.type is aiohttp.WSMsgType.TEXT
             assert '"type":"error"' in message.data
         assert await await_until(lambda: not radio.scope_session().active)
@@ -1554,7 +1565,7 @@ async def test_held_span_ack_survives_new_report_then_late_older_waveform(
                 ws, Subscription("radio", 0, FollowView("vfo", 500_000), 475, 20)
             )
         )
-        await asyncio.wait_for(held.wait(), 5)
+        await asyncio.wait_for(held.wait(), _STUCK_S)
         assert sim.views[0] == (2, new, 1)
         # The radio already streams the new width: a report of the new span.
         assert await await_until(lambda: session._applied.get((0, "span")) == new)
@@ -1564,7 +1575,7 @@ async def test_held_span_ack_survives_new_report_then_late_older_waveform(
         sim.views[0] = (2, new, 1)
         assert await await_until(lambda: session._applied.get((0, "span")) == new)
         release.set()
-        await asyncio.wait_for(widen, 5)
+        await asyncio.wait_for(widen, _STUCK_S)
         assert session._desired.get((0, "span")) == new
         assert session._previous.get((0, "span")) == original
         sim.civ_frames_received.clear()
@@ -1778,7 +1789,7 @@ async def test_native_width_regrant_carries_native_coverage(windowed_sdk):
             native_width = None
             async with asyncio.timeout(5):
                 while native_width is None:
-                    message = await _receive_ws(ws, timeout=5)
+                    message = await _receive_ws(ws, timeout=_STUCK_S)
                     if message.type is aiohttp.WSMsgType.TEXT:
                         granted.append(decode_scope_granted(message.data))
                     elif message.type is aiohttp.WSMsgType.BINARY:
@@ -1937,7 +1948,7 @@ async def test_native_width_known_at_subscribe_needs_no_regrant(windowed_sdk):
             assert initial.coverage.end_hz > initial.view.end_hz
             # No width-change regrant is required: the first wire message
             # after the grant is the binary frame, at the same width.
-            message = await ws.receive(timeout=5)
+            message = await ws.receive(timeout=_STUCK_S)
             assert message.type is aiohttp.WSMsgType.BINARY
             assert decode_scope_frame_v2(message.data).width == native_width
 
@@ -1956,12 +1967,12 @@ def _request(request_seq, span_hz):
     )
 
 
-async def _grants(ws, until, timeout=10):
+async def _grants(ws, until, timeout=_STUCK_S):
     """Every granted document, in arrival order, until ``until(grant)``."""
     grants = []
     async with asyncio.timeout(timeout):
         while True:
-            message = await _receive_ws(ws, timeout=5)
+            message = await _receive_ws(ws, timeout=_STUCK_S)
             if message.type is not aiohttp.WSMsgType.TEXT:
                 continue
             assert '"error"' not in message.data, message.data
@@ -2001,12 +2012,12 @@ def _span_sets(sim):
     return [w for w in _viewport_writes(sim) if w.sub == 0x15]
 
 
-async def _texts_until_frames(ws, view, count, timeout=10):
+async def _texts_until_frames(ws, view, count, timeout=_STUCK_S):
     """Every text document received until ``count`` frames show ``view``."""
     documents = []
     async with asyncio.timeout(timeout):
         while count:
-            message = await _receive_ws(ws, timeout=5)
+            message = await _receive_ws(ws, timeout=_STUCK_S)
             if message.type is aiohttp.WSMsgType.TEXT:
                 documents.append(json.loads(message.data))
             elif message.type is aiohttp.WSMsgType.BINARY:
@@ -2155,11 +2166,11 @@ async def test_request_seq_another_clients_span_change_leaves_this_grant_settled
                 base + "/api/v1/scope", protocols=protocols
             ) as b:
                 narrow = asyncio.create_task(_subscribe(b, _request(9, 50_000)))
-                await asyncio.wait_for(held.wait(), 5)
+                await asyncio.wait_for(held.wait(), _STUCK_S)
                 # A's frames keep flowing while B's write awaits its answer.
                 seen = await _texts_until_frames(a, (14_075_000, 14_125_000), 3)
                 release.set()
-                await asyncio.wait_for(narrow, 5)
+                await asyncio.wait_for(narrow, _STUCK_S)
                 seen += await _texts_until_frames(a, (14_075_000, 14_125_000), 3)
     # Any grant A received meanwhile is still request 1, settled.
     for document in seen:
@@ -2287,7 +2298,7 @@ async def test_request_seq_buffered_delivery_never_reverses_a_settled_grant(
                     )
                 )
             )
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), _STUCK_S)
             source = server.scope_hub._sources["radio"]
             (new,) = [c for c in source.clients if c._request.request_seq == 2]
             # The first frame during TX is buffered as a pending delivery.
@@ -2304,7 +2315,7 @@ async def test_request_seq_buffered_delivery_never_reverses_a_settled_grant(
             seen = []
             async with asyncio.timeout(10):
                 while True:
-                    message = await _receive_ws(ws, timeout=5)
+                    message = await _receive_ws(ws, timeout=_STUCK_S)
                     if message.type is aiohttp.WSMsgType.TEXT:
                         seen.append(json.loads(message.data))
                     elif message.type is aiohttp.WSMsgType.BINARY:
