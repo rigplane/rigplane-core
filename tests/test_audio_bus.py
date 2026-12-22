@@ -666,10 +666,10 @@ class _DeadCaptureRadio:
 
 
 async def test_restart_rx_frameless_already_started_closes_and_reopens():
-    """USB, link return: 'already started' with NO frames arriving is a
+    """USB, repair round: 'already started' with NO frames arriving is a
     dead stream — the bus closes it first, then opens a fresh one
-    (MOR-6056). The verdict is asked for explicitly by the link-return /
-    repair-round re-arm."""
+    (MOR-6056). The verdict is asked for explicitly by the repair-round
+    re-arm the session's watchdog offers (never by a link edge)."""
     radio = _DeadCaptureRadio()
     bus = AudioBus(radio)
     sub = bus.subscribe(name="s1")
