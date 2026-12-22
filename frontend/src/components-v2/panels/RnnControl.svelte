@@ -41,12 +41,15 @@
   let selected = $derived($rxNoiseSuppression.requested);
   let unavailable = $derived($rxNoiseSuppression.supported === false
     || ($rxNoiseSuppression.error !== null && $rxNoiseSuppression.error !== 'voice_mode_required'));
-  // Hints are the keys' floating title. Only a failure takes a line of its own.
+  // The keys' floating title says what the key is; why it does nothing right
+  // now is a second line under it. Only a failure takes a line of its own.
   let hint = $derived.by(() => {
-    if (!voice) return t('core.dsp.voiceNr.voiceOnly');
-    if (!$rxNoiseSuppression.active) return t('listening.noise.inactive');
-    if ($rxNoiseSuppression.supported === false) return t('listening.noise.notIncluded');
-    return t('listening.noise.hint');
+    const about = t('listening.noise.hint');
+    let state = '';
+    if (!voice) state = t('core.dsp.voiceNr.voiceOnly');
+    else if (!$rxNoiseSuppression.active) state = t('listening.noise.inactive');
+    else if ($rxNoiseSuppression.supported === false) state = t('listening.noise.notIncluded');
+    return state ? `${about}\n${state}` : about;
   });
   let failure = $derived.by(() => {
     const state = $rxNoiseSuppression;

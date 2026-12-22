@@ -229,7 +229,10 @@ describe('MOR-2333 App routing restoration reaches mounted controls', () => {
     audioManager.setAudioConfig({ focus: 'sub' });
     renderSemantic();
 
-    const rnn = target.querySelector<HTMLButtonElement>('[data-testid="dsp-surface"] button[title="Voice only: SSB, AM, FM"]')!;
+    // The title's first line says what the key is; the state is the second line.
+    const about = 'Neural-network noise reduction for voice. Removes music, CW and digital signals.';
+    const rnn = target.querySelector<HTMLButtonElement>('[data-testid="dsp-surface"] button[title$="Voice only: SSB, AM, FM"]')!;
+    expect(rnn.title).toBe(`${about}\nVoice only: SSB, AM, FM`);
     const settings = () => target.querySelector<HTMLButtonElement>('button[aria-label="RNN settings"]');
     expect(el('monitor')).not.toBeNull();
     expect(el('monitor').parentElement?.querySelector('input[role="switch"]')).toBeNull();
@@ -239,13 +242,13 @@ describe('MOR-2333 App routing restoration reaches mounted controls', () => {
 
     publish('FM');
     expect(rnn.disabled).toBe(false);
-    expect(rnn.title).toBe('Turn on LIVE to hear it.');
+    expect(rnn.title).toBe(`${about}\nTurn on LIVE to hear it.`);
     rnn.click();
     svelte.flushSync();
     expect(localStorage.getItem(RX_NOISE_SUPPRESSION_STORAGE_KEY)).toBe('true');
     publish(null);
     expect(rnn.disabled).toBe(true);
-    expect(rnn.title).toBe('Voice only: SSB, AM, FM');
+    expect(rnn.title).toBe(`${about}\nVoice only: SSB, AM, FM`);
     expect(rnn.getAttribute('aria-pressed')).toBe('true');
     publish('USB', 1);
     expect(rnn.disabled).toBe(true);
