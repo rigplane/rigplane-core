@@ -23,6 +23,7 @@ itself. An owner ``disconnect()`` still ends everything.
 import asyncio
 import logging
 
+import pytest
 from _order_sensitive_radios import LanLikeRadio
 from test_audio_session_health import (
     _TIMEOUT,
@@ -46,10 +47,15 @@ from test_mor6056_real_power_cycle import (
 from test_serial_link_health import _patch_serial_monotonic
 from test_web_server import _ws_send_text
 
+from rigplane.audio import AudioPacket
 from rigplane.audio import session as session_module
-from rigplane.audio.session import AudioSessionState
+from rigplane.audio.bus import AudioBus
+from rigplane.audio.session import AudioSession, AudioSessionState
+from rigplane.audio.usb_driver import AudioAlreadyStartedError, AudioNotStartedError
 from rigplane.testing.timing import await_until, virtual_clock
 from rigplane.web.server import WebConfig, WebServer
+
+_PACKET = AudioPacket(ident=0x0080, send_seq=1, data=b"\x01\x00" * 160)
 
 
 async def _wait_state(rig, state, description):
@@ -312,6 +318,213 @@ async def test_transmit_sound_while_restoring_is_logged_once_per_episode() -> No
         await sub.release()
     finally:
         caught.detach(session_module.logger)
+
+
+class _LegDownWhileRestoring(LanLikeRadio):
+    """A LAN radio whose transmit leg is down and whose arm fails while
+    ``codec_gone`` stands — the sound has not been restored yet."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.codec_gone = False
+        self.pushed: list[bytes] = []
+
+    async def start_tx(self) -> None:
+        self.calls.append("start_tx")
+        if self.codec_gone:
+            raise RuntimeError("codec gone")
+        await super().start_tx()
+
+    async def push_tx(self, audio_data: bytes) -> None:
+        await super().push_tx(audio_data)
+        self.pushed.append(audio_data)
+
+
+async def test_twenty_pushes_while_restoring_converge_once_then_wait_for_the_leg() -> (
+    None
+):
+    """A push that cannot reach the radio while the sound is being
+    restored is DROPPED, never raised (MOR-6056).
+
+    The leg is down and its arm fails. The FIRST push of the episode
+    converges — ONE arm attempt — and is dropped; the nineteen that
+    follow are dropped at once: no arm attempt, no wait for the session
+    lock. A repair (here the re-establish edge) brings the leg back, and
+    the next push of the same episode reaches the radio without a
+    converge. The episode over, a push is the push of a healthy session.
+    """
+    radio = _LegDownWhileRestoring()
+    clock = _ManualClock()
+    session = _clocked_session(radio, clock)
+    caught = _WarningLines(session_module.logger)
+    try:
+        sub = await session.subscribe_rx("listener")
+        lease = await session.acquire_tx("wsjt-x")
+        assert session.reported_state is AudioSessionState.RX_TX
+        radio.state = "receiving"  # the leg died; the stream still receives
+        radio.codec_gone = True
+        clock.advance(2 * _TIMEOUT)
+        assert await await_until(
+            lambda: session.reported_state is AudioSessionState.RECOVERING
+        )
+
+        arms = radio.calls.count("start_tx")
+        for n in range(20):
+            await lease.push(bytes([n]) * 8)
+        assert radio.calls.count("start_tx") == arms + 1, radio.calls
+        assert radio.pushed == []
+
+        # The repair has the leg live again (the codec is back): the next
+        # push of the episode reaches the radio, with no arm of its own.
+        radio.codec_gone = False
+        await session.reestablish()
+        assert session.reported_state is AudioSessionState.RECOVERING
+        arms = radio.calls.count("start_tx")
+        await lease.push(b"\x2a" * 8)
+        assert radio.pushed == [b"\x2a" * 8]
+        assert radio.calls.count("start_tx") == arms, radio.calls
+
+        # The episode over: a push is a healthy session's push.
+        _stamp_heartbeat(radio, session, clock)
+        assert await await_until(
+            lambda: session.reported_state is AudioSessionState.RX_TX
+        )
+        await lease.push(b"\x2b" * 8)
+        assert radio.pushed == [b"\x2a" * 8, b"\x2b" * 8]
+        assert _restoring(caught) == [_LINE], caught.lines
+        await lease.release()
+        await sub.release()
+    finally:
+        caught.detach(session_module.logger)
+
+
+class _DeadDuplexRadio:
+    """An exclusive-codec radio with the typed dead-capture close
+    (MOR-6056). Every stream open is counted, plain and duplex;
+    ``stop_tx`` hands the device back to plain receive while an RX
+    callback is wired (``UsbAudioDriver.stop_tx``, MOR-546)."""
+
+    audio_setup_order = "atomic"
+
+    def __init__(self) -> None:
+        self.audio_bus = AudioBus(self)
+        self.opens: list[str] = []
+        self.closed = 0
+        self.rx_open = False
+        self.duplex_open = False
+        self.rx_callback: object | None = None
+
+    @property
+    def tx_running(self) -> bool:
+        return self.duplex_open
+
+    def _open(self, kind: str) -> None:
+        self.opens.append(kind)
+
+    async def start_rx(
+        self, callback: object, *, jitter_depth: int | None = None
+    ) -> None:
+        self.rx_callback = callback
+        if self.duplex_open:
+            return  # RX joins the running duplex stream
+        if self.rx_open:
+            raise AudioAlreadyStartedError("RX stream already started.")
+        self._open("rx")
+        self.rx_open = True
+
+    async def stop_rx(self) -> None:
+        self.rx_callback = None
+        if not self.duplex_open:
+            self.rx_open = False
+
+    async def start_tx(self) -> None:
+        if self.duplex_open:
+            raise AudioAlreadyStartedError("TX stream already started.")
+        self._open("duplex")
+        self.rx_open = False  # a live plain stream yields the device
+        self.duplex_open = True
+
+    async def stop_tx(self) -> None:
+        if not self.duplex_open:
+            return
+        self.duplex_open = False
+        if self.rx_callback is not None:
+            self._open("rx")
+            self.rx_open = True
+
+    async def close_dead_audio_capture(self) -> None:
+        self.closed += 1
+        self.rx_callback = None
+        self.rx_open = False
+        self.duplex_open = False
+
+    async def push_tx(self, audio_data: bytes) -> None:
+        if not self.duplex_open:
+            raise AudioNotStartedError("TX not armed")
+
+
+async def test_recover_edge_closes_the_dead_duplex_first_and_opens_one_stream() -> None:
+    """One repair round, ONE stream (MOR-6056).
+
+    A held lease, the duplex stream dead (its ``running`` flag is still
+    up, no frame arrives). The re-establish edge closes it FIRST, both
+    legs, then opens the duplex ONCE and receive joins it — not
+    stop-transmit (a plain stream back), the re-arm closing that and
+    opening another, and then the duplex: three opens, and a frame of a
+    temporary stream reading as restored sound.
+    """
+    radio = _DeadDuplexRadio()
+    session = AudioSession(radio)
+    sub = await session.subscribe_rx("listener")
+    lease = await session.acquire_tx("audio-bridge")
+    assert radio.opens == ["rx", "duplex"] and radio.tx_running
+    radio.opens.clear()
+
+    await session.reestablish()
+
+    assert radio.closed == 1
+    assert radio.opens == ["duplex"], radio.opens
+    assert radio.tx_running and session.bus.rx_active
+    await lease.release()
+    await sub.release()
+
+
+async def test_recover_edge_closes_nothing_while_frames_are_fresh() -> None:
+    """Frames arriving: the stream is live and the typed close is not asked."""
+    radio = _DeadDuplexRadio()
+    session = AudioSession(radio)
+    sub = await session.subscribe_rx("listener")
+    lease = await session.acquire_tx("audio-bridge")
+    radio.audio_bus._on_opus_packet(_PACKET)
+
+    await session.reestablish()
+
+    assert radio.closed == 0
+    assert radio.tx_running and session.bus.rx_active
+    await lease.release()
+    await sub.release()
+
+
+@pytest.mark.parametrize("lease", [False, True])
+async def test_recover_edge_with_a_dead_stream_opens_exactly_one_stream(lease) -> None:
+    """A dead stream with no transmit leg (the ``RX_ONLY`` target) or with
+    the lease released during the outage: the re-establish edge asks for
+    exactly ONE stream — a plain capture, since no transmit remains."""
+    radio = _DeadDuplexRadio()
+    session = AudioSession(radio)
+    sub = await session.subscribe_rx("listener")
+    held = await session.acquire_tx("audio-bridge") if lease else None
+    if held is not None:
+        # The lease is released before the radio comes back: the plain
+        # stream that release leaves is the dead stream of this test.
+        await held.release()
+    radio.opens.clear()
+
+    await session.reestablish()
+
+    assert len(radio.opens) == 1, radio.opens
+    assert session.bus.rx_active and not radio.tx_running
+    await sub.release()
 
 
 @virtual_clock(real_timeout_s=300)
