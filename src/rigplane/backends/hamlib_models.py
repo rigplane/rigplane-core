@@ -38,28 +38,6 @@ _MACOS_HOMEBREW_TOOL_DIRS: tuple[str, ...] = (
 )
 
 
-def _resolve_on_path(tool: str) -> str | None:
-    """Return the argv entry when ``tool`` is an explicit path or on ``PATH``."""
-    if "/" in tool:
-        return tool
-    return tool if shutil.which(tool) is not None else None
-
-
-def _resolve_in_homebrew(tool: str) -> str | None:
-    """Return the argv entry when ``tool`` is in a Homebrew prefix, else ``None``.
-
-    Only on macOS, and only through :func:`shutil.which`, so a non-executable
-    file in one prefix does not hide a working one in the next.
-    """
-    if "/" in tool or sys.platform != "darwin":
-        return None
-    for directory in _MACOS_HOMEBREW_TOOL_DIRS:
-        found = shutil.which(tool, path=directory)
-        if found is not None:
-            return found
-    return None
-
-
 def resolve_hamlib_tool(tool: str) -> str:
     """Return the argv entry to exec for a Hamlib command-line tool.
 
@@ -70,7 +48,14 @@ def resolve_hamlib_tool(tool: str) -> str:
     found the bare name is returned so callers keep today's ``FileNotFoundError``
     path and degraded reason.
     """
-    return _resolve_on_path(tool) or _resolve_in_homebrew(tool) or tool
+    if "/" in tool or shutil.which(tool) is not None or sys.platform != "darwin":
+        return tool
+    for directory in _MACOS_HOMEBREW_TOOL_DIRS:
+        # ``which`` skips a non-executable file, so it cannot hide a later one.
+        found = shutil.which(tool, path=directory)
+        if found is not None:
+            return found
+    return tool
 
 
 _CATALOG_CACHE: dict[tuple[tuple[str, ...], float], "HamlibModelCatalog"] = {}
@@ -142,18 +127,16 @@ def load_hamlib_model_catalog(
         return cached
 
     last_reason = "hamlib model list unavailable: no tools configured"
-    # Every tool that PATH (or an explicit path) finds is tried before any
-    # Homebrew fallback, so a Homebrew rigctld never outranks a PATH rigctl.
-    for resolver in (_resolve_on_path, _resolve_in_homebrew):
-        for tool in tool_tuple:
-            resolved = resolver(tool)
-            if resolved is None:
-                continue
-            catalog, reason = _load_from_tool(tool, resolved, timeout)
-            if catalog is not None:
-                _CATALOG_CACHE[cache_key] = catalog
-                return catalog
-            last_reason = reason
+    # Tools that PATH (or an explicit path) finds go first, so a Homebrew
+    # ``rigctld`` never outranks a ``rigctl`` on PATH.
+    for tool in sorted(
+        tool_tuple, key=lambda name: "/" not in name and shutil.which(name) is None
+    ):
+        catalog, reason = _load_from_tool(tool, timeout)
+        if catalog is not None:
+            _CATALOG_CACHE[cache_key] = catalog
+            return catalog
+        last_reason = reason
 
     degraded = HamlibModelCatalog(models={}, degraded_reason=last_reason)
     _CATALOG_CACHE[cache_key] = degraded
@@ -162,9 +145,9 @@ def load_hamlib_model_catalog(
 
 def _load_from_tool(
     tool: str,
-    resolved: str,
     timeout: float,
 ) -> tuple[HamlibModelCatalog | None, str]:
+    resolved = resolve_hamlib_tool(tool)
     try:
         completed = subprocess.run(
             [resolved, "-l"],

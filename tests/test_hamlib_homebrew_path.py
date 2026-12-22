@@ -265,12 +265,13 @@ def test_cli_discover_hamlib_candidates_from_homebrew(
     from cli_main_harness import run_main
 
     homebrew = tmp_path / "opt-homebrew" / "bin"
-    _tool(homebrew, "rigctld")
+    # A real executable: it prints the recorded ``rigctld -l`` table.
+    _tool(homebrew, "rigctld").write_text(
+        f'#!/bin/sh\nexec cat "{_FIXTURE}"\n', encoding="utf-8"
+    )
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setenv("PATH", _BARE_PATH)
-    monkeypatch.setattr(
-        hamlib_models, "_MACOS_HOMEBREW_TOOL_DIRS", (str(homebrew),)
-    )
+    monkeypatch.setattr(hamlib_models, "_MACOS_HOMEBREW_TOOL_DIRS", (str(homebrew),))
     monkeypatch.setattr(
         "rigplane.discovery.discover_serial_radios", AsyncMock(return_value=[])
     )

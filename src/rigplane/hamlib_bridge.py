@@ -105,7 +105,9 @@ class HamlibBridge:
         self.civaddr = civaddr
         self.host = host
         self.front_port = front_port
-        self._rigctld_path = rigctld_path or shutil.which("rigctld") or resolve_hamlib_tool("rigctld")
+        self._rigctld_path = (
+            rigctld_path or shutil.which("rigctld") or resolve_hamlib_tool("rigctld")
+        )
         self._rigctld_conf = rigctld_conf
         self._stderr_path = stderr_path
         self._on_frame = on_frame
