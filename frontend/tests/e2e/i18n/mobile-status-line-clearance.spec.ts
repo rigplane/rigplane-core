@@ -237,8 +237,10 @@ async function probeRestoringDelay(
       barPointerEvents: null,
       barBackground: null,
     };
+    // Svelte prefixes scoped keyframes (`svelte-<hash>-restoring-appear`),
+    // so match the end of the name, not the whole of it.
     const animation = line.getAnimations().find(
-      (candidate) => (candidate as CSSAnimation).animationName === 'restoring-appear',
+      (candidate) => (candidate as CSSAnimation).animationName.endsWith('restoring-appear'),
     );
     if (!animation) return empty;
     const read = (selector: string | undefined, prop: 'backgroundColor' | 'pointerEvents') => {
