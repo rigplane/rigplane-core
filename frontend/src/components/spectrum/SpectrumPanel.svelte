@@ -6,7 +6,7 @@
   import SpectrumCanvas from './SpectrumCanvas.svelte';
   import { audioTrapezoidGeometry, type AudioTrapezoid } from '../../components-v2/panels/audio-scope/audio-spectrum-renderer';
   import { toAudioSpectrumProps } from '$lib/runtime/props/panel-props';
-  import { measuredPbtRawToHz } from '$lib/radio/filter-controls';
+  import { clampFilterWidth, measuredPbtRawToHz } from '$lib/radio/filter-controls';
   import WaterfallCanvas from './WaterfallCanvas.svelte';
   import DxOverlay from './DxOverlay.svelte';
   import {
@@ -70,11 +70,8 @@
   import BandPlanOverlay from './BandPlanOverlay.svelte';
   import EiBiBrowser from './EiBiBrowser.svelte';
   import { t } from '$lib/i18n';
-  import {
-    canResizeFromRightEdge,
-    getFilterWidthFromRightEdgePx,
-    getPassbandGeometry,
-  } from './passband-geometry';
+  import { canResizeFromRightEdge, getFilterWidthFromRightEdgeHz, getPassbandEdgesHz, type PassbandShift } from '$lib/radio/passband';
+  import { getPassbandGeometry } from './passband-geometry';
   import {
     freqTickDecimals,
     isRadioOwnedWindowScope as isRadioOwnedWindowScopeFn,
@@ -684,7 +681,8 @@
     requestedView?: View | null;
   }>;
 
-  let resizeCapture = $state<GestureCapture | null>(null);
+  type ResizeCapture = GestureCapture & { readonly shift: PassbandShift };
+  let resizeCapture = $state<ResizeCapture | null>(null);
   let resizeCandidate = $state<number | null>(null);
   let dragCapture = $state<GestureCapture | null>(null);
   let dragSurface: HTMLElement | null = null;
@@ -786,12 +784,27 @@
   // instead (in CENTER the renderer anchors the marker at 50% and ignores
   // it — the preview reaches that mode through `panoramaTargetHz`).
   let tuneHz = $derived(tuneVisible ? (activeDragPreviewHz ?? tuneFrequencyHz ?? 0) : 0);
+  function readPassbandShift(authority: SpectrumAuthority | null): PassbandShift | null {
+    if (!authority) return null;
+    const tags = runtime.caps?.capabilities;
+    if (tags?.includes('pbt') && !tags.includes('if_shift')) {
+      const { pbtInnerHz: innerHz, pbtOuterHz: outerHz } = authority;
+      return innerHz !== null && outerHz !== null ? { kind: 'twin-pbt', innerHz, outerHz } : null;
+    }
+    return authority.ifShiftHz === null ? null : { kind: 'if-shift', hz: authority.ifShiftHz };
+  }
+
+  function hasUnequalPbt(shift: PassbandShift | null): boolean {
+    return shift?.kind === 'twin-pbt' && shift.innerHz !== shift.outerHz;
+  }
+
+  let authorityShift = $derived(readPassbandShift(spectrumAuthority));
   let confirmedPassband = $derived(
     tuneVisible
       && spectrumAuthority?.mode !== null
       && spectrumAuthority?.mode !== undefined
       && spectrumAuthority.filterWidthHz !== null
-      && spectrumAuthority.ifShiftHz !== null,
+      && authorityShift !== null,
   );
   let rxMode = $derived(managed ? displayTuple?.mode ?? '' : confirmedPassband ? spectrumAuthority!.mode! : '');
   let lifecyclePassbandHz = $derived(
@@ -807,7 +820,7 @@
     resizeCapture !== null
       && resizeCandidate !== null
       && spectrumAuthority !== null
-      && sameResizeAuthority(resizeCapture.authority, spectrumAuthority)
+      && sameResizeAuthority(resizeCapture, spectrumAuthority)
       ? resizeCandidate
       : null,
   );
@@ -820,7 +833,8 @@
         ? activeResizePassbandHz ?? lifecyclePassbandHz : null) ?? displayTuple.widthHz) : 0
       : confirmedPassband ? (activeResizePassbandHz ?? lifecyclePassbandHz ?? spectrumAuthority!.filterWidthHz!) : 0,
   );
-  let passbandShiftHz = $derived(managed ? displayTuple?.shiftHz ?? 0 : confirmedPassband ? spectrumAuthority!.ifShiftHz! : 0);
+  let passbandShift = $derived(managed ? displayTuple?.shift ?? null : authorityShift);
+  let passbandEdges = $derived(passbandShift ? getPassbandEdgesHz(rxMode, passbandHz, passbandShift) : null);
   // MOR-3677: the Hz-less width states say WHY on the scope itself — a text
   // chip, never geometry. Known/unobserved/unsupported draw nothing (a known
   // width draws the real overlay; an unobserved one has nothing honest to
@@ -852,7 +866,7 @@
     confirmedPassband && !displayStale
       && spectrumAuthority !== null
       && spectrumAuthority.rule !== null
-      && canResizeFromRightEdge(spectrumAuthority.mode!),
+      && (canResizeFromRightEdge(spectrumAuthority.mode!) || hasUnequalPbt(passbandShift)),
   );
   // Clamped: the FIX-mode drag preview (MOR-4256) may point outside the
   // fixed sample window, where the marker pins to the edge exactly like the
@@ -1442,7 +1456,7 @@
     geometryKey: spectrumGeometryKey,
     tuneHz,
     passbandHz: tuneVisible ? passbandHz : 0,
-    passbandShiftHz,
+    passband: tuneVisible ? passbandEdges : null,
     adaptiveLevels,
     refLevel: adaptiveLevels ? waterfallRefLevel : refLevel,
     mode: rxMode,
@@ -1484,12 +1498,12 @@
 
   // Passband overlay position derived from the same geometry as the spectrum renderer.
   let passbandOverlay = $derived(
-    getPassbandGeometry(rxMode, passbandHz, passbandShiftHz, viewportSpanHz, 100,
+    getPassbandGeometry(passbandEdges, viewportSpanHz, 100,
       proportionalIndicator ? tuneLinePct : undefined),
   );
   let pbWidthPct = $derived(passbandOverlay?.widthPx ?? 0);
   let pbLeftPct = $derived(passbandOverlay?.leftPx ?? 0);
-  let pbRightPct = $derived(passbandOverlay?.rightPx ?? 0);
+  let pbResizePct = $derived(canResizeFromRightEdge(rxMode) ? passbandOverlay?.rightPx ?? 0 : pbLeftPct);
 
   // MOR-4387 owner build-4: the passband overlay blinked ~1 s during a
   // tuning burst and across a ZOOM preset switch. The overlay renders only
@@ -1534,7 +1548,7 @@
     const current = readAuthority();
     if (scopeGestureBlocked || (managed && scopeRegion?.passband.state !== 'current')) return null;
     if (!current || current.frequencyHz === null || current.mode === null
-      || current.filterWidthHz === null || current.ifShiftHz === null
+      || current.filterWidthHz === null || readPassbandShift(current) === null
       || (requireRule && current.rule === null)) return null;
     return current;
   }
@@ -1565,10 +1579,10 @@
     });
   }
 
-  function captureStillCurrent(capture: GestureCapture, element: HTMLElement): boolean {
+  function captureStillCurrent(capture: ResizeCapture, element: HTMLElement): boolean {
     const current = readAuthority();
     const geometry = readSampleGeometry(element);
-    return current !== null && sameResizeAuthority(capture.authority, current)
+    return current !== null && sameResizeAuthority(capture, current)
       && geometry?.frameMode === capture.geometry.frameMode
       && geometry.startFreq === capture.geometry.startFreq
       && geometry.endFreq === capture.geometry.endFreq
@@ -1582,15 +1596,11 @@
 
   /**
    * Resizing depends on the active receiver/filter, its passband geometry,
-   * and the mode/DATA-specific width rule.  The full spectrum digest also
-   * carries filter shape, raw PBT leaves, and scope-toolbar state; none of
-   * those changes the right-edge-to-width mapping, so polling them must not
-   * cancel an otherwise valid gesture.
+   * and the mode/DATA-specific width rule. Twin PBT can change the edges
+   * even when its average stays fixed.
    */
-  function sameResizeAuthority(
-    captured: SpectrumAuthority,
-    current: SpectrumAuthority,
-  ): boolean {
+  function sameResizeAuthority(capture: ResizeCapture, current: SpectrumAuthority): boolean {
+    const captured = capture.authority;
     return current.providerGeneration === captured.providerGeneration
       && current.receiver === captured.receiver
       && current.frequencyHz === captured.frequencyHz
@@ -1598,6 +1608,9 @@
       && current.filter === captured.filter
       && current.filterWidthHz === captured.filterWidthHz
       && current.ifShiftHz === captured.ifShiftHz
+      && readPassbandShift(current)?.kind === capture.shift.kind
+      && (capture.shift.kind !== 'twin-pbt'
+        || (current.pbtInnerHz === captured.pbtInnerHz && current.pbtOuterHz === captured.pbtOuterHz))
       && current.dataMode === captured.dataMode
       && JSON.stringify(current.rule) === JSON.stringify(captured.rule);
   }
@@ -1632,7 +1645,9 @@
     if (!waterfallContent) return;
     const accepted = completeGestureAuthority(true);
     const geometry = readSampleGeometry(waterfallContent);
-    if (!accepted || !accepted.rule || !geometry || !canResizeFromRightEdge(accepted.mode!)) return;
+    const shift = readPassbandShift(accepted);
+    if (!accepted || !accepted.rule || !geometry || !shift
+      || (!canResizeFromRightEdge(accepted.mode!) && !hasUnequalPbt(shift))) return;
     if (!frequencyInView(accepted.frequencyHz!)) return;
     const rect = waterfallContent.getBoundingClientRect();
     event.preventDefault();
@@ -1648,6 +1663,7 @@
       elementLeft: rect.left,
       authority: accepted,
       geometry,
+      shift,
     });
     (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
   }
@@ -1657,21 +1673,21 @@
     if (!capture || capture.pointerId !== event.pointerId) return;
     const { authority, geometry } = capture;
     const span = capture.view.endHz - capture.view.startHz;
-    const sampleX = Math.max(0, Math.min(
-      geometry.elementWidth,
-      event.clientX - capture.elementLeft,
-    ));
-    const carrierX = capture.carrierPx ?? geometry.elementWidth / 2;
-    const normalizedX = sampleX - carrierX + geometry.elementWidth / 2;
-    const raw = getFilterWidthFromRightEdgePx(
-      authority.mode!,
-      authority.ifShiftHz!,
-      span,
-      geometry.elementWidth,
-      normalizedX,
-      authority.rule!.maxHz,
-    );
-    const snapped = raw === null ? null : snapSpectrumFilterWidth(raw, authority.rule);
+    const hzPerPx = span / geometry.elementWidth;
+    const mode = authority.mode!;
+    const shift = capture.shift;
+    let widthHz: number | null;
+    if (hasUnequalPbt(shift)) {
+      const pointerDeltaHz = (event.clientX - capture.startX) * hzPerPx;
+      widthHz = authority.filterWidthHz! + (canResizeFromRightEdge(mode) ? pointerDeltaHz : -pointerDeltaHz);
+    } else {
+      const sampleX = Math.max(0, Math.min(geometry.elementWidth, event.clientX - capture.elementLeft));
+      const carrierX = capture.carrierPx ?? geometry.elementWidth / 2;
+      const audioShiftHz = shift.kind === 'twin-pbt' ? shift.innerHz : shift.kind === 'if-shift' ? shift.hz : 0;
+      const width = getFilterWidthFromRightEdgeHz(mode, audioShiftHz, (sampleX - carrierX) * hzPerPx);
+      widthHz = width === null ? null : clampFilterWidth(width, authority.rule!.maxHz);
+    }
+    const snapped = widthHz === null ? null : snapSpectrumFilterWidth(widthHz, authority.rule);
     resizeCandidate = snapped !== null && snapped !== authority.filterWidthHz ? snapped : null;
   }
 
@@ -2263,7 +2279,7 @@
           type="button"
           class="passband-resize-zone"
           class:active={resizeCapture !== null}
-          style="left:{pbRightPct}%"
+          style="left:{pbResizePct}%"
           onpointerdown={handlePassbandResizeStart}
           aria-label="Resize filter width"
           title="Drag to resize filter width"
@@ -2349,7 +2365,7 @@
               type="button"
               class="passband-resize-zone"
               class:active={resizeCapture !== null}
-              style="left:{pbRightPct}%"
+              style="left:{pbResizePct}%"
               onpointerdown={handlePassbandResizeStart}
               aria-label="Resize filter width"
               title="Drag to resize filter width"

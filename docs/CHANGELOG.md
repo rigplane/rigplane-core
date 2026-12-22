@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The RF panorama shows the overlap of the two filter windows when the Twin PBT settings differ. (MOR-5986)
+
 ## [3.6.8rc2] - 2026-12-22
 
 ### Fixed
