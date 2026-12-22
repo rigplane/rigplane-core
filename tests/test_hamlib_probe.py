@@ -101,6 +101,51 @@ def test_ranking_returns_multiple_confirmation_candidates_when_ambiguous() -> No
     assert {candidate.safe_next_action for candidate in candidates} == {"confirm_model"}
 
 
+def test_ranking_full_name_match_still_confirms_exact_name() -> None:
+    catalog = _catalog(
+        HamlibModelMetadata(model_id=3073, name="Icom IC-7300"),
+    )
+
+    candidates = rank_hamlib_probe(
+        target=HamlibProbeTarget(host="radio.local", port=4532),
+        catalog=catalog,
+        info_text="Icom IC-7300 (rigplane)",
+        frequency_readable=True,
+        mode_readable=True,
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0].confidence == "high"
+    assert candidates[0].suggested_model == "3073 Icom IC-7300"
+    assert candidates[0].safe_next_action == "read_only_probe_confirmed"
+
+
+@pytest.mark.parametrize(
+    ("model_id", "model_name", "info_text"),
+    [
+        (3073, "Icom IC-7300", "Icom IC-7300MK2 (rigplane)"),
+        (2036, "Kenwood TS-590S", "Kenwood TS-590SG"),
+        (1045, "Yaesu FT-450", "Yaesu FT-450D"),
+    ],
+)
+def test_ranking_full_name_match_rejects_longer_model_names(
+    model_id: int, model_name: str, info_text: str
+) -> None:
+    """A longer model name sharing a prefix must not confirm the shorter entry."""
+    catalog = _catalog(HamlibModelMetadata(model_id=model_id, name=model_name))
+
+    candidates = rank_hamlib_probe(
+        target=HamlibProbeTarget(host="radio.local", port=4532),
+        catalog=catalog,
+        info_text=info_text,
+        frequency_readable=True,
+        mode_readable=True,
+    )
+
+    assert candidates
+    assert all(candidate.confidence != "high" for candidate in candidates)
+
+
 def test_ranking_degrades_to_low_when_catalog_is_unavailable() -> None:
     candidates = rank_hamlib_probe(
         target=HamlibProbeTarget(host="127.0.0.1", port=4532, model_id=9999),
