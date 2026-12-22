@@ -540,7 +540,7 @@ describe('renderAudioSpectrum', () => {
     }
 
     it('draws the measured SSB overlap', () => {
-      expect(pbtOutline('USB')).toEqual([270, 370]);
+      expect(pbtOutline('USB')).toEqual([300, 400]);
     });
 
     it('draws no outline when no PBT range is published', () => {

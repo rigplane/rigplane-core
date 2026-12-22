@@ -4380,24 +4380,28 @@ describe('managed scope projection (MOR-2367)', () => {
   }
 
   it.each([
-    { mode: 'USB', outerHz: -200, lowHz: 300, highHz: 2200, handlePct: 52.2, dragPx: 1 },
-    { mode: 'DATA-L', outerHz: -200, lowHz: -2200, highHz: -300, handlePct: 47.8, dragPx: -1 },
-    { mode: 'DATA-L', outerHz: 300, lowHz: -2700, highHz: -300, handlePct: 47.3, dragPx: -1 },
-  ])('widens the $mode twin-PBT overlap (outer $outerHz Hz) when dragging away from the dial', async ({
-    mode, outerHz, lowHz, highHz, handlePct, dragPx,
+    { mode: 'USB', innerHz: 300, outerHz: -200, lowHz: 600, highHz: 2500, handlePct: 52.5, dragPx: 0.5 },
+    { mode: 'USB', innerHz: -200, outerHz: 300, lowHz: 600, highHz: 2500, handlePct: 52.5, dragPx: 0.5 },
+    { mode: 'DATA-L', innerHz: 300, outerHz: -200, lowHz: -2200, highHz: -300, handlePct: 47.8, dragPx: -1 },
+    { mode: 'DATA-L', innerHz: 300, outerHz: 300, lowHz: -2700, highHz: -300, handlePct: 47.3, dragPx: -1 },
+  ])('widens the $mode twin-PBT overlap (inner $innerHz Hz, outer $outerHz Hz) when dragging away from the dial', async ({
+    mode, innerHz, outerHz, lowHz, highHz, handlePct, dragPx,
   }) => {
     const geometry = await import('../passband-geometry');
     const actual = await vi.importActual<typeof import('../passband-geometry')>('../passband-geometry');
     const project = vi.mocked(geometry.getPassbandGeometry);
     const previous = project.getMockImplementation()!;
+    const passband = await vi.importActual<typeof import('$lib/radio/passband')>('$lib/radio/passband');
+    const previousWidth = passbandHarness.getFilterWidthFromRightEdgeHz.getMockImplementation()!;
     project.mockImplementation(actual.getPassbandGeometry);
+    passbandHarness.getFilterWidthFromRightEdgeHz.mockImplementation(passband.getFilterWidthFromRightEdgeHz);
     try {
       runtimeHarness.state.currentCaps = IC7300_STEPPED_CAPABILITIES;
-      const shiftHz = (300 + outerHz) / 2;
-      authorityHarness.state.current = authority({ mode, ifShiftHz: shiftHz, pbtInnerHz: 300, pbtOuterHz: outerHz });
+      const shiftHz = (innerHz + outerHz) / 2;
+      authorityHarness.state.current = authority({ mode, ifShiftHz: shiftHz, pbtInnerHz: innerHz, pbtOuterHz: outerHz });
       const { target } = managed({ state: 'current', tuple: {
         frequencyHz: 14_050_250, mode, widthHz: 2_400, shiftHz,
-        shift: { kind: 'twin-pbt', innerHz: 300, outerHz },
+        shift: { kind: 'twin-pbt', innerHz, outerHz },
         frameMode: 0, startHz: 14_000_000, endHz: 14_100_000,
       } });
       await flushWaterfallPaint();
@@ -4410,10 +4414,11 @@ describe('managed scope projection (MOR-2367)', () => {
 
       const zone = waterfall.querySelector<HTMLElement>('.passband-resize-zone')!;
       expect(Number.parseFloat(zone.style.left)).toBeCloseTo(handlePct);
-      const startX = handlePct * 2;
+      const startX = handlePct * 2 + (mode === 'USB' ? 2 : 0);
       pointer(zone, 'pointerdown', 84, startX);
       pointer(waterfall, 'pointermove', 84, startX + dragPx);
       expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(widthPct + 0.5);
+      if (mode === 'USB') expect(Number.parseFloat(zone.style.left)).toBeCloseTo(handlePct + dragPx / 2);
       pointer(waterfall, 'pointerup', 84, startX + dragPx);
       expect(handlerHarness.filter.onFilterWidthCommit).toHaveBeenCalledExactlyOnceWith(2_900, 0, 17);
       setFilterWidthLifecycle(pendingFilterWidthLifecycle(2_900, 0));
@@ -4421,6 +4426,7 @@ describe('managed scope projection (MOR-2367)', () => {
       expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(widthPct + 0.5);
     } finally {
       project.mockImplementation(previous);
+      passbandHarness.getFilterWidthFromRightEdgeHz.mockImplementation(previousWidth);
     }
   });
 
@@ -4436,6 +4442,7 @@ describe('managed scope projection (MOR-2367)', () => {
 
     expect(target.querySelector('.passband-overlay')).not.toBeNull();
     expect(target.querySelector('.passband-resize-zone')).toBeNull();
+    expect(spectrumRendererHarness.lastOptions.passband).toMatchObject({ lowHz: -2500, highHz: -600 });
   });
 
   it.each([
@@ -7099,7 +7106,7 @@ describe('review corrections for requested View and sample retirement', () => {
       else { target = mountPanel(); emitFrame(); target.querySelector<HTMLButtonElement>('[data-testid="scope-zoom-in"]')!.click(); flushSync(); await flushWaterfallPaint(); }
       const { waterfall } = prepareGeometry(target);
       const zone = waterfall.querySelector('.passband-resize-zone')!;
-      const edge = kind === 'zoom' ? 110 : 52.5;
+      const edge = kind === 'zoom' ? 111 : 52.75;
       pointer(zone, 'pointerdown', 203, edge); pointer(waterfall, 'pointermove', 203, edge); pointer(waterfall, 'pointerup', 203, edge);
       expect(handlerHarness.filter.onFilterWidthCommit).toHaveBeenCalledExactlyOnceWith(2_500, 0, 17);
     } finally {

@@ -116,20 +116,23 @@ describe('audioScopePassband (MOR-5865)', () => {
   });
 
   it.each([
-    ['USB', 2400, [0, 24000], false, 24000],
-    ['DATA-U', 1800, [0, 24000], false, 24000],
-    ['LSB', 2400, [24000, 0], true, 24000],
-    ['DATA-L', 1800, [24000, 0], true, 24000],
-    ['DSB', 6000, [0, 24000], false, 24000],
-    ['AM', 6000, [-24000, 24000], false, 48000],
-    ['FM', 12000, [-24000, 24000], false, 48000],
-  ] as const)('%s keeps the whole audio range independently of its outline', (mode, filterWidth, [fromHz, toHz], lower, spanHz) => {
+    ['USB', 2400, [0, 24000], false, 24000, [300, 2700]],
+    ['DATA-U', 1800, [0, 24000], false, 24000, [0, 1800]],
+    ['LSB', 2400, [24000, 0], true, 24000, [300, 2700]],
+    ['DATA-L', 1800, [24000, 0], true, 24000, [0, 1800]],
+    ['DSB', 6000, [0, 24000], false, 24000, null],
+    ['AM', 6000, [-24000, 24000], false, 48000, [-3000, 3000]],
+    ['FM', 12000, [-24000, 24000], false, 48000, [-6000, 6000]],
+  ] as const)('%s keeps the whole audio range independently of its outline', (mode, filterWidth, [fromHz, toHz], lower, spanHz, edges) => {
     const caps = mode.startsWith('DATA-') ? FTX1_CAPABILITIES : IC7300_CAPABILITIES;
     const state = audioState(mode.startsWith('DATA-') ? FTX1_STATE : IC7300_STATE, { mode, filterWidth });
-    const outline = mode === 'DSB' ? null : fromHz < 0
-      ? { lowHz: -filterWidth / 2, highHz: filterWidth / 2, position: 'convention' }
-      : { lowHz: 0, highHz: filterWidth, position: 'convention' };
+    const outline = edges && { lowHz: edges[0], highHz: edges[1], position: 'convention' };
     expect(audioScopePassband(state, caps)).toEqual(outline);
+    if (outline && fromHz >= 0) {
+      expect(getPassbandEdgesHz(mode, filterWidth, { kind: 'none' })).toMatchObject(lower
+        ? { lowHz: 0 - outline.highHz, highHz: 0 - outline.lowHz }
+        : { lowHz: outline.lowHz, highHz: outline.highHz });
+    }
     const top = Math.max(4000, filterWidth * 1.5);
     expect(audioScopeDisplayWindow(state, caps)).toEqual(
       fromHz < 0 ? null : lower ? { fromHz: top, toHz: 0 } : { fromHz: 0, toHz: top },
@@ -150,7 +153,7 @@ describe('audioScopePassband (MOR-5865)', () => {
       highHz: mode === 'LSB' ? -rf.lowHz : rf.highHz,
       position: 'convention',
     });
-    expect(audioScopePassband(state, IC7300_CAPABILITIES)).toMatchObject({ lowHz: 700, highHz: 1700 });
+    expect(audioScopePassband(state, IC7300_CAPABILITIES)).toMatchObject({ lowHz: 1000, highHz: 2000 });
     expect(audioScopePassbandView(state, IC7300_CAPABILITIES)).toEqual(SIDEBAND_RANGE);
     expect(audioScopePassband(audioState(state, { pbtOuter: null }), IC7300_CAPABILITIES)).toBeNull();
   });

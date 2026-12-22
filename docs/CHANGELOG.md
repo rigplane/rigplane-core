@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The RF panorama draws the overlap for unequal Twin PBT settings, centres Yaesu CW-U/CW-L, RTTY-U/RTTY-L and C4FM on the dial, and places DATA-L below it. Positive IF shift and PBT offsets move the passband toward lower RF frequencies in lower-side modes. (MOR-5986)
 - The audio scope and audio panorama draw the filter in SSB, AM/FM and RTTY (with profile tones) from the reported width and applicable Twin PBT or IF shift. Positions based on convention are outlined without clipping. The "Radio does not report filter edges" notice is gone. (MOR-5986)
+- USB and LSB passband outlines use a 1500 Hz audio centre and stop at the carrier in the audio views and RF panorama. (MOR-5986)
 
 ## [3.6.8] - 2026-12-22
 

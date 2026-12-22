@@ -259,7 +259,7 @@ describe('the window follows the observed filter width (MOR-5865)', () => {
   it('FTX-1 USB, 4 kHz filter, 1.2 kHz IF shift: the 4.5 kHz tone the filter passes is inside the window, at its own frequency', () => {
     const state = audioState(FTX1_STATE, { mode: 'USB', filterWidth: 4000, ifShift: 1200 });
     expect(audioScopeWindow(state, FTX1_CAPABILITIES)?.outline).toEqual({
-      lowHz: 1200, highHz: 5200, position: 'convention',
+      lowHz: 700, highHz: 4700, position: 'convention',
     });
     const display = audioScopeDisplayWindow(state, FTX1_CAPABILITIES)!;
     expect([display.fromHz, display.toHz]).toEqual([0, 6000]);

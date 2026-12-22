@@ -792,10 +792,6 @@
     return authority.ifShiftHz === null ? null : { kind: 'if-shift', hz: authority.ifShiftHz };
   }
 
-  function hasUnequalPbt(shift: PassbandShift | null): boolean {
-    return shift?.kind === 'twin-pbt' && shift.innerHz !== shift.outerHz;
-  }
-
   function canResizePassbandInMode(mode: string): boolean {
     return mode.trim().toUpperCase() !== 'LSB';
   }
@@ -1679,15 +1675,19 @@
     const mode = authority.mode!;
     const shift = capture.shift;
     const fromRightEdge = canResizeFromRightEdge(mode);
+    const unequalPbt = shift.kind === 'twin-pbt' && shift.innerHz !== shift.outerHz;
+    const pointerDeltaHz = (event.clientX - capture.startX) * hzPerPx;
     let widthHz: number | null;
-    if (!fromRightEdge || hasUnequalPbt(shift)) {
-      const pointerDeltaHz = (event.clientX - capture.startX) * hzPerPx;
+    if (!fromRightEdge || (unequalPbt && mode.trim().toUpperCase() !== 'USB')) {
       widthHz = authority.filterWidthHz! + (fromRightEdge ? pointerDeltaHz : -pointerDeltaHz);
     } else {
       const sampleX = Math.max(0, Math.min(geometry.elementWidth, event.clientX - capture.elementLeft));
       const carrierX = capture.carrierPx ?? geometry.elementWidth / 2;
-      const audioShiftHz = shift.kind === 'twin-pbt' ? shift.innerHz : shift.kind === 'if-shift' ? shift.hz : 0;
-      const width = getFilterWidthFromRightEdgeHz(mode, audioShiftHz, (sampleX - carrierX) * hzPerPx);
+      const audioShiftHz = shift.kind === 'twin-pbt' ? Math.min(shift.innerHz, shift.outerHz)
+        : shift.kind === 'if-shift' ? shift.hz : 0;
+      const capturedEdges = unequalPbt ? getPassbandEdgesHz(mode, authority.filterWidthHz, shift) : null;
+      const rightEdgeHz = capturedEdges ? capturedEdges.highHz + pointerDeltaHz : (sampleX - carrierX) * hzPerPx;
+      const width = getFilterWidthFromRightEdgeHz(mode, audioShiftHz, rightEdgeHz);
       widthHz = width === null ? null : clampFilterWidth(width, authority.rule!.maxHz);
     }
     const snapped = widthHz === null ? null : snapSpectrumFilterWidth(widthHz, authority.rule);

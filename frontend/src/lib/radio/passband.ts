@@ -13,6 +13,7 @@ export interface Passband extends PassbandEdges {
   readonly position: 'convention';
 }
 
+const SSB_AUDIO_CENTRE_HZ = 1500;
 const SYMMETRIC_PASSBAND_MODES = new Set([
   'CW', 'CW-R', 'RTTY', 'RTTY-R', 'AM', 'AM-N', 'FM', 'FM-N', 'WFM',
   'DATA-FM', 'DATA-FM-N', 'C4FM-DN', 'C4FM-VW', 'DV',
@@ -37,6 +38,16 @@ function shiftedWindow(placement: ReturnType<typeof passbandPlacement>, widthHz:
   return { lowHz: rfShiftHz, highHz: rfShiftHz + widthHz };
 }
 
+function shiftedPassbandWindow(mode: string, widthHz: number, audioShiftHz: number): PassbandEdges {
+  if (mode === 'USB' || mode === 'LSB') {
+    const centreHz = SSB_AUDIO_CENTRE_HZ + audioShiftHz;
+    const lowHz = Math.max(0, centreHz - widthHz / 2);
+    const highHz = Math.max(0, centreHz + widthHz / 2);
+    return mode === 'LSB' ? { lowHz: 0 - highHz, highHz: 0 - lowHz } : { lowHz, highHz };
+  }
+  return shiftedWindow(passbandPlacement(mode), widthHz, passbandRfShiftHz(mode, audioShiftHz));
+}
+
 /**
  * IF shift and PBT use positive values for movement toward higher audio
  * frequencies. On LSB, DATA-L, CW-L and RTTY-L that moves the window toward
@@ -44,19 +55,18 @@ function shiftedWindow(placement: ReturnType<typeof passbandPlacement>, widthHz:
  * overlap has highHz <= lowHz, with both legs still available.
  */
 export function getPassbandEdgesHz(mode: string | null, widthHz: number | null, shift: PassbandShift): Passband | null {
-  const name = mode?.trim();
+  const name = mode?.trim().toUpperCase();
   if (!name || widthHz === null || !Number.isFinite(widthHz) || widthHz <= 0) return null;
-  const placement = passbandPlacement(name);
   if (shift.kind === 'twin-pbt') {
     if (!Number.isFinite(shift.innerHz) || !Number.isFinite(shift.outerHz)) return null;
-    const inner = shiftedWindow(placement, widthHz, passbandRfShiftHz(name, shift.innerHz));
-    const outer = shiftedWindow(placement, widthHz, passbandRfShiftHz(name, shift.outerHz));
+    const inner = shiftedPassbandWindow(name, widthHz, shift.innerHz);
+    const outer = shiftedPassbandWindow(name, widthHz, shift.outerHz);
     return { lowHz: Math.max(inner.lowHz, outer.lowHz), highHz: Math.min(inner.highHz, outer.highHz),
       legs: [inner, outer], position: 'convention' };
   }
   const hz = shift.kind === 'if-shift' ? shift.hz : 0;
   if (!Number.isFinite(hz)) return null;
-  return { ...shiftedWindow(placement, widthHz, passbandRfShiftHz(name, hz)), legs: null, position: 'convention' };
+  return { ...shiftedPassbandWindow(name, widthHz, hz), legs: null, position: 'convention' };
 }
 
 /** Existing placement for callers supplying a single RF offset. */
@@ -69,7 +79,8 @@ export function canResizeFromRightEdge(mode: string): boolean {
 }
 
 export function getFilterWidthFromRightEdgeHz(mode: string, audioShiftHz: number, rightEdgeHz: number): number | null {
-  const name = mode.trim();
+  const name = mode.trim().toUpperCase();
+  if (name === 'USB') return (rightEdgeHz - (SSB_AUDIO_CENTRE_HZ + audioShiftHz)) * 2;
   const placement = passbandPlacement(name);
   if (placement === 'below') return null;
   return (rightEdgeHz - passbandRfShiftHz(name, audioShiftHz)) * (placement === 'centered' ? 2 : 1);
