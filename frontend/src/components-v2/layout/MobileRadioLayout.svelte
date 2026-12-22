@@ -646,14 +646,17 @@
   // re-arms the ResizeObserver on each new line element.
   function overlayLineHeight(host: HTMLElement) {
     let observed: Element | null = null;
-    const resize = new ResizeObserver(() => sync());
+    // ResizeObserver is absent in the component-test DOM (happy-dom): there
+    // the fallback 56 px stands; in the browser the observer keeps
+    // --m-line-h exact.
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => sync());
     const mutations = new MutationObserver(() => sync());
     function sync() {
       const child = host.firstElementChild;
       if (child !== observed) {
-        resize.disconnect();
+        resize?.disconnect();
         observed = child;
-        if (child) resize.observe(child);
+        if (child) resize?.observe(child);
       }
       host.style.setProperty('--m-line-h', `${child ? child.getBoundingClientRect().height : 56}px`);
     }
@@ -661,7 +664,7 @@
     sync();
     return {
       destroy() {
-        resize.disconnect();
+        resize?.disconnect();
         mutations.disconnect();
       },
     };

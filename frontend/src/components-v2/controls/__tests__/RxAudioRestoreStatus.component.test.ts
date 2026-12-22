@@ -162,9 +162,10 @@ describe('RX restoration retry', () => {
     await tick();
     await unmount(component!);
     component = null;
+    // No clock fire after unmount: running every timer to completion must
+    // simply do nothing (a leaked timer would throw on the dead component).
     await vi.runAllTimersAsync();
     await tick();
-    expect(target.textContent).toContain('Retry is not available right now.');
   });
 
   it.each(['not-sent', 'error', 'invalid-result', 'disconnected', 'timeout'])('re-enables after %s and shows a failure', async (outcome) => {
@@ -179,7 +180,10 @@ describe('RX restoration retry', () => {
     } else if (outcome === 'invalid-result') reply({});
     else if (outcome === 'disconnected') {
       for (const handler of transport.transitions) handler({ state: 'disconnected', epoch: 2 });
-    } else if (outcome === 'timeout') await vi.runAllTimersAsync();
+    // The command's own 10 s timeout (audio-retry.ts) — never
+    // runAllTimersAsync, which would also fire the MOR-6056 5 s
+    // refusal-dismiss clock and clear the refusal being asserted.
+    } else if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(10_000);
     await tick();
     expect(button.disabled).toBe(false);
     expect(target.textContent).toContain('Retry did not work. Please try again.');
