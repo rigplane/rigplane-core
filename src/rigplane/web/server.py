@@ -1371,6 +1371,13 @@ class ConnectionManager:
         if not conns:
             self._connections.pop(key, None)
 
+    def has_connections(self, channel: str) -> bool:
+        """Whether any client scope currently holds a connection on *channel*."""
+        return any(
+            path == channel and bool(conns)
+            for (_scope, path), conns in self._connections.items()
+        )
+
     def reap_dead(self) -> list[Connection]:
         """Remove and return all tracked connections where ws.is_alive() == False."""
         dead: list[Connection] = []
@@ -3380,7 +3387,7 @@ class WebServer:
             return []
         return [record.wire_row() for record in radio.reconnect_attempts()]
 
-    def _on_reconnect_attempt(self, _attempt: ReconnectAttempt) -> None:
+    def _on_reconnect_attempt(self, attempt: ReconnectAttempt) -> None:
         """A reopen was recorded: the state that carries it goes out now.
 
         Both serial links keep the record inside the open, before their
@@ -3390,10 +3397,37 @@ class WebServer:
         previous one. The push is therefore made on the loop's next turn,
         after that write; records kept in one synchronous section share it.
         """
+        if attempt.open_result == "opened":
+            self._warm_usb_audio_tree_on_reopen()
         if self._reconnect_attempt_push_pending:
             return
         self._reconnect_attempt_push_pending = True
         asyncio.get_running_loop().call_soon(self._push_reconnect_attempts)
+
+    def _warm_usb_audio_tree_on_reopen(self) -> None:
+        """Prefetch the USB device list as soon as a serial link returns.
+
+        MOR-5889: the reopen record is the earliest moment the returned
+        link's USB tree can be re-read. ``_warm_usb_audio_tree`` cannot
+        serve this edge: its ``radio_audio_ready`` gate is false while the
+        link is still latching (the reopen is recorded before the identity
+        answer), and that window is exactly the head start the read needs.
+        Warm only when audio is wanted — an open audio channel, or a bridge
+        running or about to start (warming at port discovery, without that
+        gate, broke unrelated TX-state tests under load in core#5361). The
+        old tree stays dropped: the radios invalidated it when the link went
+        away, and the driver keys the new read on the new link's generation.
+        """
+        bridge = self._audio_bridge
+        if (
+            (bridge is None or not bridge.running)
+            and self._deferred_bridge_start is None
+            and not self._conn_manager.has_connections(_ATTACH_PATH_FOR_KIND["audio"])
+        ):
+            return
+        radio = self._radio
+        if isinstance(radio, UsbAudioTreeWarmupCapable):
+            radio.warm_usb_audio_tree()
 
     def _push_reconnect_attempts(self) -> None:
         self._reconnect_attempt_push_pending = False
