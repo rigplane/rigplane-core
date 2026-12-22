@@ -19,6 +19,7 @@ from typing import (
     Any,
     Callable,
     Literal,
+    NotRequired,
     Protocol,
     TypedDict,
     cast,
@@ -67,6 +68,7 @@ from ..api_contract import (  # noqa: TID251
     AudioReceiveFailureRecord,
     AudioReceiveRecord,
 )
+from ..mod_input_warning import VOICE_MODES  # noqa: TID251
 from ..protocol import (  # noqa: TID251
     AUDIO_CODEC_OPUS,
     AUDIO_CODEC_PCM16,
@@ -77,7 +79,10 @@ from ..protocol import (  # noqa: TID251
     encode_audio_frame,
     encode_json,
 )
-from ..runtime_helpers import runtime_capabilities  # noqa: TID251
+from ..runtime_helpers import (  # noqa: TID251
+    primary_receiver_snapshot_ids,
+    runtime_capabilities,
+)
 from ..transport import Connection  # noqa: TID251
 from ...ws import WS_OP_BINARY, WS_OP_TEXT  # noqa: TID251
 
@@ -98,6 +103,7 @@ __all__ = [
     "AudioHandler",
     "AudioRxFormat",
     "AudioTxFormat",
+    "ConfigurableListeningPipelineFactory",
     "ListeningPipeline",
     "ListeningPipelineFactory",
     "RxNoiseSuppressionRequest",
@@ -119,6 +125,11 @@ _MAIN_MODE_PATHS = tuple(
     FieldPath.active(receiver, "freq_mode", "mode") for receiver in ("main", "0")
 )
 _DUAL_WATCH_PATH = FieldPath.global_("tx_state", "dual_watch")
+LISTENING_VOICE_MODES = VOICE_MODES | {"AM-N", "FM-N"}
+_LISTENING_RECEIVER_IDS = {
+    "MAIN": primary_receiver_snapshot_ids(),
+    "SUB": ("1", "sub"),
+}
 
 _PLAYBACK_COUNTERS = {
     "receivedFrames",
@@ -199,18 +210,26 @@ def audio_tx_format_message(opus_decode: bool, sample_rate: int) -> AudioTxForma
 
 # Additive wire values. Receivers should tolerate new reasons.
 RxNoiseSuppressionError = Literal[
-    "unavailable", "provider_error", "codec_unsupported", "sample_rate_unsupported"
+    "unavailable",
+    "provider_error",
+    "codec_unsupported",
+    "sample_rate_unsupported",
+    "voice_mode_required",
 ]
+ListeningFocus = Literal["main", "sub", "both"]
+
+
+@dataclass(frozen=True)
+class ListeningSettings:
+    strength: int = 100
+    pause_suppression: int = 0
 
 
 class RxNoiseSuppressionRequest(TypedDict):
-    """The listening opt-in parsed from ``audio_start`` / ``audio_config``.
-
-    The wire extension is one optional boolean; parsing resolves the
-    absent key to ``False`` and rejects any non-boolean value (the
-    handler answers that with the ``invalid_type`` error)."""
+    """The listening opt-in and settings parsed from RX audio controls."""
 
     rx_noise_suppression: bool
+    settings: NotRequired[ListeningSettings]
 
 
 class RxNoiseSuppressionStatus(TypedDict):
@@ -240,16 +259,26 @@ class AudioRxFormat(TypedDict):
 def parse_rx_noise_suppression_request(
     msg: dict[str, Any],
 ) -> RxNoiseSuppressionRequest | None:
-    """Parse the opt-in extension of an ``audio_start``/``audio_config`` message.
-
-    Returns ``None`` when the field is present but not a boolean — the
-    handler answers that with the ``invalid_type`` error. The absent key
-    resolves to ``False``: the feature is opt-in per client.
-    """
+    """Parse known fields and ignore additive settings from newer clients."""
     value = msg.get("rx_noise_suppression", False)
     if not isinstance(value, bool):
         return None
-    return RxNoiseSuppressionRequest(rx_noise_suppression=value)
+    request = RxNoiseSuppressionRequest(rx_noise_suppression=value)
+    if "rx_noise_suppression_settings" in msg:
+        settings = msg["rx_noise_suppression_settings"]
+        if not isinstance(settings, dict):
+            return None
+        strength = settings.get("strength", 100)
+        pause_suppression = settings.get("pause_suppression", 0)
+        if (
+            type(strength) is not int
+            or not 0 <= strength <= 100
+            or type(pause_suppression) is not int
+            or not 0 <= pause_suppression <= 100
+        ):
+            return None
+        request["settings"] = ListeningSettings(strength, pause_suppression)
+    return request
 
 
 def rx_noise_suppression_status(
@@ -257,6 +286,13 @@ def rx_noise_suppression_status(
 ) -> RxNoiseSuppressionStatus:
     """Build the ``rx_noise_suppression`` acknowledgement object."""
     return RxNoiseSuppressionStatus(supported=supported, applied=applied, error=error)
+
+
+def _parse_listening_focus(msg: dict[str, Any]) -> ListeningFocus | None:
+    focus = msg.get("focus")
+    if focus in ("main", "sub", "both"):
+        return cast(ListeningFocus, focus)
+    return None
 
 
 def audio_candidate_record(candidate: AudioCandidate) -> AudioDeviceCandidateRecord:
@@ -873,10 +909,31 @@ class _ListeningSampleRate(Protocol):
 ListeningPipelineFactory = Callable[[], ListeningPipeline]
 
 
+class ConfigurableListeningPipelineFactory(Protocol):
+    """A zero-argument factory that also accepts the two integer percentages."""
+
+    supports_settings: Literal[True]
+
+    def __call__(
+        self, *, strength: int = 100, pause_suppression: int = 0
+    ) -> ListeningPipeline: ...
+
+
+def listening_settings_factory(
+    factory: ListeningPipelineFactory | None,
+) -> ConfigurableListeningPipelineFactory | None:
+    if inspect.getattr_static(factory, "supports_settings", None) is True:
+        return cast(ConfigurableListeningPipelineFactory, factory)
+    return None
+
+
 @dataclass
 class _ClientListeningState:
     requested: bool = False
-    pipelines: list[ListeningPipeline] = field(default_factory=list)
+    settings: ListeningSettings = field(default_factory=ListeningSettings)
+    focus: ListeningFocus = "both"
+    voice_channels: tuple[int, ...] = ()
+    pipelines: dict[int, ListeningPipeline] = field(default_factory=dict)
     error: RxNoiseSuppressionError | None = None
 
 
@@ -1026,6 +1083,8 @@ class AudioBroadcaster:
         identity: str | None = None,
         retry_start: bool = False,
         rx_noise_suppression: bool = False,
+        listening_settings: ListeningSettings = ListeningSettings(),
+        listening_focus: ListeningFocus = "both",
     ) -> asyncio.Queue[bytes]:
         """Register a new WebSocket client and start relaying if first.
 
@@ -1105,9 +1164,11 @@ class AudioBroadcaster:
                         await self._notify_relay_start_failure(
                             AudioLibraryMissingError(), client=ws
                         )
-            self._configure_listening(
-                self._client_listening[client_id], rx_noise_suppression
-            )
+            listening = self._client_listening[client_id]
+            listening.requested = rx_noise_suppression
+            listening.settings = listening_settings
+            listening.focus = listening_focus
+            self._configure_listening(listening)
         # Close any superseded sockets OUTSIDE the lock — the close awaits a
         # drain and must never block subscribe under the broadcaster lock.
         for old_ws in stale_ws:
@@ -1573,7 +1634,7 @@ class AudioBroadcaster:
     def _refresh_listening_clients(self, *, first: bool = False) -> None:
         for client_id, listening in self._client_listening.items():
             previous_error = listening.error
-            self._configure_listening(listening, listening.requested)
+            self._configure_listening(listening)
             if listening.requested:
                 self._clear_listening_egress(client_id)
             if listening.requested or (not first and previous_error != listening.error):
@@ -1660,19 +1721,64 @@ class AudioBroadcaster:
 
     @staticmethod
     def _close_listening_pipelines(state: _ClientListeningState) -> None:
-        pipelines, state.pipelines = state.pipelines, []
-        for pipeline in pipelines:
+        pipelines, state.pipelines = state.pipelines, {}
+        for pipeline in pipelines.values():
             try:
                 pipeline.close()
             except Exception:
                 logger.debug("audio: listening pipeline close failed", exc_info=True)
 
+    def _listening_voice_channels(self, focus: ListeningFocus) -> tuple[int, ...]:
+        store = self._state_store
+        if store is None:
+            return ()
+        profile = getattr(self._radio, "profile", None)
+
+        def is_voice(receiver: str) -> bool:
+            for receiver_id in _LISTENING_RECEIVER_IDS.get(receiver, ()):
+                mode = self._fresh_monitor_value(
+                    FieldPath.active(receiver_id, "freq_mode", "mode")
+                )
+                if not isinstance(mode, str):
+                    continue
+                data_mode = self._fresh_monitor_value(
+                    FieldPath.active(receiver_id, "freq_mode", "data_mode")
+                )
+                return mode in LISTENING_VOICE_MODES and (
+                    data_mode == 0
+                    or (
+                        data_mode is None
+                        and (
+                            not isinstance(profile, RadioProfile)
+                            or profile.data_mode_count == 0
+                        )
+                    )
+                )
+            return False
+
+        if (
+            self._channels == 2
+            and self._radio is not None
+            and CAP_LAN_DUAL_RX_AUDIO_ROUTING in self._radio.capabilities
+        ):
+            return tuple(
+                channel
+                for channel, receiver in enumerate(("MAIN", "SUB"))
+                if focus in ("both", receiver.lower()) and is_voice(receiver)
+            )
+        active = (
+            "MAIN"
+            if isinstance(profile, RadioProfile) and profile.receiver_count == 1
+            else derive_active_receiver_value(store)
+        )
+        return tuple(range(self._channels)) if active and is_voice(active) else ()
+
     def _configure_listening(
-        self, state: _ClientListeningState, requested: bool
+        self, state: _ClientListeningState, voice_channels: tuple[int, ...] | None = None
     ) -> None:
         self._close_listening_pipelines(state)
-        state.requested = requested
         state.error = None
+        state.voice_channels = ()
         factory = self._listening_pipeline_factory
         if factory is None or self._subscription is None:
             state.error = "unavailable"
@@ -1683,15 +1789,31 @@ class AudioBroadcaster:
         elif codec not in _PCM_TAP_CODECS:
             state.error = "unavailable"
         if state.error is not None:
-            if requested:
+            if state.requested:
                 logger.info("audio: listening noise reduction: %s", state.error)
             return
-        if not requested:
+        if not state.requested:
             return
+        state.voice_channels = (
+            self._listening_voice_channels(state.focus)
+            if voice_channels is None
+            else voice_channels
+        )
+        if not state.voice_channels:
+            state.error = "voice_mode_required"
+            return
+        configurable = listening_settings_factory(factory)
         try:
-            for _ in range(self._channels):
-                pipeline = factory()
-                state.pipelines.append(pipeline)
+            for channel in state.voice_channels:
+                pipeline = (
+                    factory()
+                    if configurable is None
+                    else configurable(
+                        strength=state.settings.strength,
+                        pause_suppression=state.settings.pause_suppression,
+                    )
+                )
+                state.pipelines[channel] = pipeline
                 required_rate = (
                     pipeline.required_sample_rate
                     if isinstance(pipeline, _ListeningSampleRate)
@@ -1723,15 +1845,30 @@ class AudioBroadcaster:
             queue.get_nowait()
 
     def configure_client_listening(
-        self, queue: asyncio.Queue[bytes], requested: bool
+        self,
+        queue: asyncio.Queue[bytes],
+        requested: bool,
+        settings: ListeningSettings | None = None,
+        focus: ListeningFocus | None = None,
     ) -> None:
         state = self._client_listening.get(id(queue))
-        if state is not None and state.requested != requested:
-            self._configure_listening(state, requested)
+        if state is None:
+            return
+        settings = state.settings if settings is None else settings
+        focus = state.focus if focus is None else focus
+        if (state.requested, state.settings, state.focus) != (requested, settings, focus):
+            state.requested, state.settings, state.focus = requested, settings, focus
+            self._configure_listening(state)
             self._clear_listening_egress(id(queue))
 
     def _process_client_listening(self, client_id: int, pcm_data: bytes) -> bytes:
         state = self._client_listening[client_id]
+        if state.requested and (state.pipelines or state.error == "voice_mode_required"):
+            channels = self._listening_voice_channels(state.focus)
+            if channels != state.voice_channels:
+                self._configure_listening(state, channels)
+                self._clear_listening_egress(client_id)
+                self._send_format_ack(client_id, requested_only=True)
         if not state.pipelines:
             return pcm_data
 
@@ -1741,8 +1878,8 @@ class AudioBroadcaster:
             source: np.ndarray[Any, np.dtype[np.int16]] = np.frombuffer(
                 pcm_data, dtype="<i2"
             ).reshape(-1, self._channels)
-            output = np.empty_like(source)
-            for channel, pipeline in enumerate(state.pipelines):
+            output = source.copy()
+            for channel, pipeline in state.pipelines.items():
                 samples = source[:, channel].astype(np.float32) / 32768.0
                 processed = pipeline.process(samples, self._sample_rate)
                 if processed.shape != samples.shape or not np.isfinite(processed).all():
@@ -2712,12 +2849,14 @@ class AudioHandler:
             if direction == "rx":
                 suppression = parse_rx_noise_suppression_request(msg)
                 if suppression is None:
-                    await self._send_rx_noise_suppression_type_error()
+                    await self._send_rx_noise_suppression_type_error(msg)
                     return
                 await self._start_rx(
                     preferred_rx_codec=_parse_preferred_rx_codec(msg),
                     identity=_parse_client_identity(msg),
                     rx_noise_suppression=suppression["rx_noise_suppression"],
+                    listening_settings=suppression.get("settings", ListeningSettings()),
+                    listening_focus=_parse_listening_focus(msg) or "both",
                 )
             elif direction == "tx":
                 if self._controller is not None and self._controller_ticket is not None:
@@ -2803,11 +2942,14 @@ class AudioHandler:
         elif msg_type == "audio_config":
             suppression = parse_rx_noise_suppression_request(msg)
             if suppression is None:
-                await self._send_rx_noise_suppression_type_error()
+                await self._send_rx_noise_suppression_type_error(msg)
                 return
             if self._rx_active and self._broadcaster is not None:
                 self._broadcaster.configure_client_listening(
-                    self._frame_queue, suppression["rx_noise_suppression"]
+                    self._frame_queue,
+                    suppression["rx_noise_suppression"],
+                    suppression.get("settings"),
+                    _parse_listening_focus(msg),
                 )
                 await self._send_json(
                     {
@@ -2828,14 +2970,18 @@ class AudioHandler:
             if tx_input is not None:
                 self._tx_input_facts = tx_input
 
-    async def _send_rx_noise_suppression_type_error(self) -> None:
-        """Reject a non-boolean ``rx_noise_suppression`` request field."""
+    async def _send_rx_noise_suppression_type_error(self, msg: dict[str, Any]) -> None:
+        field = "rx_noise_suppression"
+        message = "rx_noise_suppression must be a boolean"
+        if isinstance(msg.get(field, False), bool):
+            field = "rx_noise_suppression_settings"
+            message = "strength and pause_suppression must be integers from 0 to 100"
         await self._send_json(
             {
                 "type": "error",
                 "code": "invalid_type",
-                "field": "rx_noise_suppression",
-                "message": "rx_noise_suppression must be a boolean",
+                "field": field,
+                "message": message,
             }
         )
 
@@ -3338,6 +3484,8 @@ class AudioHandler:
         preferred_rx_codec: int | None = None,
         identity: str | None = None,
         rx_noise_suppression: bool = False,
+        listening_settings: ListeningSettings = ListeningSettings(),
+        listening_focus: ListeningFocus = "both",
     ) -> None:
         """Subscribe to audio broadcaster for RX frames (idempotent re-arm).
 
@@ -3360,6 +3508,8 @@ class AudioHandler:
             identity=identity,
             retry_start=True,
             rx_noise_suppression=rx_noise_suppression,
+            listening_settings=listening_settings,
+            listening_focus=listening_focus,
         )
         if old_queue is not None:
             await self._broadcaster.unsubscribe(old_queue)

@@ -783,6 +783,47 @@ describe('AudioManager websocket subscriptions', () => {
     }
   });
 
+  it('persists RNN settings and sends them on start and live config when advertised', async () => {
+    const { RX_NOISE_SUPPRESSION_SETTINGS_STORAGE_KEY } = await import('../rx-noise-suppression');
+    localStorage.setItem(RX_NOISE_SUPPRESSION_SETTINGS_STORAGE_KEY, JSON.stringify({
+      strength: 62, pauseSuppression: 120,
+    }));
+    const { audioManager } = await import('../audio-manager');
+    const { setCapabilities } = await import('$lib/stores/capabilities.svelte');
+    const wire = stateWireGoldens['IC-7610'].capabilities;
+    const capabilities = [...wire.capabilities, 'rx_noise_suppression'];
+    try {
+      expect(setCapabilities(validateCapabilities({ ...wire, capabilities }))).toBe(true);
+      expect(audioManager.getRxNoiseSuppression().settings).toEqual({
+        strength: 62, pauseSuppression: 0,
+      });
+      audioManager.startRx();
+      const ws = FakeWebSocket.instances[0]!;
+      ws.open();
+      expect(rxStartMessages(ws)[0]).not.toHaveProperty('rx_noise_suppression_settings');
+      expect(setCapabilities(validateCapabilities({
+        ...wire, capabilities: [...capabilities, 'rx_noise_suppression_settings'],
+      }))).toBe(true);
+      audioManager.setRxNoiseSuppressionSettings({ pauseSuppression: 25 });
+      expect(JSON.parse(String(ws.sent.at(-1)))).toMatchObject({
+        type: 'audio_config',
+        rx_noise_suppression_settings: { strength: 62, pause_suppression: 25 },
+      });
+      expect(JSON.parse(localStorage.getItem(RX_NOISE_SUPPRESSION_SETTINGS_STORAGE_KEY)!))
+        .toEqual({ strength: 62, pauseSuppression: 25 });
+      audioManager.stopRx();
+      audioManager.startRx();
+      const replacement = FakeWebSocket.instances.at(-1)!;
+      replacement.open();
+      expect(rxStartMessages(replacement).at(-1)).toMatchObject({
+        rx_noise_suppression_settings: { strength: 62, pause_suppression: 25 },
+      });
+    } finally {
+      audioManager.destroy();
+      localStorage.removeItem(RX_NOISE_SUPPRESSION_SETTINGS_STORAGE_KEY);
+    }
+  });
+
   it('requests opus when AudioDecoder is available', async () => {
     vi.stubGlobal('AudioDecoder', class {});
     const { audioManager } = await import('../audio-manager');

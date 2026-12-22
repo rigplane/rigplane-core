@@ -24,6 +24,7 @@
  * emitted model through the real `validateRadioViewModel`.
  */
 import type { Capabilities, FreqRange } from '$lib/types/capabilities';
+import { RX_NOISE_SUPPRESSION_TAG } from '$lib/audio/rx-noise-suppression';
 import type { FieldStatusPublic, ServerState } from '$lib/types/state';
 import type {
   RadioViewModel, TxAuxField, TxAuxViewModel, AtuStatus,
@@ -953,7 +954,8 @@ function deriveDsp(
   const hasNotchCap = hasCap(caps, 'notch');
   const hasAgcCap = hasCap(caps, 'agc');
   const hasNbDepth = (caps.controls?.nb_depth ?? null) !== null;
-  if (!hasNrCap && !hasNbCap && !hasNotchCap && !hasAgcCap && !hasNbDepth) return undefined;
+  if (!hasNrCap && !hasNbCap && !hasNotchCap && !hasAgcCap && !hasNbDepth
+    && !hasCap(caps, RX_NOISE_SUPPRESSION_TAG)) return undefined;
 
   const onSub = state?.active === 'SUB';
   const rx = onSub ? state?.sub : state?.main;
