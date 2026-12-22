@@ -235,8 +235,14 @@ def test_validate_reuses_a_passed_full_matrix_only_after_the_receipts_gate() -> 
         "Type-check SDR package",
         "Run tests",
     } <= gated
-    # a rehearsal has no release: the reuse step is release-only, so it always runs the suite
-    assert steps[reuse]["if"] == "github.event_name == 'release'"
+    # A release, and a dispatch on a tag (the same lookup with the tag's own commit), are
+    # the only events that may skip the suite; a rehearsal on a branch always runs it.
+    # The truth table of the condition is pinned by
+    # test_reuse_step_runs_for_a_release_or_a_tag_dispatch_only.
+    assert steps[reuse]["if"] == (
+        "github.event_name == 'release' || "
+        "(github.event_name == 'workflow_dispatch' && github.ref_type == 'tag')"
+    )
     build = yaml.safe_load(PUBLISH.read_text())["jobs"]["build"]["steps"]
     assert any(
         step.get("name") == "Wheel version equals the release tag" for step in build
@@ -284,9 +290,13 @@ def test_quick_python_tests_release_legs_exist_and_resolve(tmp_path: Path) -> No
         ]
 
 
-def _reuse_script() -> str:
+def _reuse_step() -> dict[str, Any]:
     steps = yaml.safe_load(PUBLISH.read_text())["jobs"]["validate"]["steps"]
-    return next(s for s in steps if s.get("id") == "reuse")["run"]
+    return next(s for s in steps if s.get("id") == "reuse")
+
+
+def _reuse_script() -> str:
+    return str(_reuse_step()["run"])
 
 
 def _run_reuse(tmp_path: Path, gh_body: str) -> str:
@@ -328,5 +338,97 @@ def test_reuse_reads_the_commit_the_receipts_checker_validated() -> None:
     receipts = next(s for s in steps if s.get("id") == "receipts")
     assert '--tested-sha-output "$GITHUB_OUTPUT"' in receipts["run"]
     reuse = next(s for s in steps if s.get("id") == "reuse")
-    assert reuse["env"]["TESTED_SHA"] == "${{ steps.receipts.outputs.tested_sha }}"
+    # The receipts' output stays the release's commit exactly as before (MOR-4544); the
+    # leading `!=` sends every other event to its own commit. Evaluated for each event by
+    # test_reuse_step_runs_for_a_release_or_a_tag_dispatch_only.
+    assert reuse["env"]["TESTED_SHA"] == (
+        "${{ github.event_name != 'release' && github.sha "
+        "|| steps.receipts.outputs.tested_sha }}"
+    )
     assert "release download" not in reuse["run"]
+
+
+_EXPRESSION_TOKEN = re.compile(
+    r"\s*(?:(?P<name>(?:github|steps)(?:\.\w+)+)|(?P<string>'[^']*')"
+    r"|(?P<call>startsWith)|(?P<op>&&|\|\||==|!=)|(?P<paren>[()]))"
+)
+
+
+def _evaluate(expression: str, values: dict[str, str]) -> object:
+    """Evaluate a GitHub Actions expression whose dotted names take ``values``.
+
+    Only the forms the reuse step uses, so a new operator fails here instead of
+    evaluating to something GitHub would not: string literals, ``==``, ``!=``,
+    ``&&``, ``||``, parentheses, ``startsWith(text, prefix)`` and ``github.*`` /
+    ``steps.*`` names. ``&&`` and ``||`` return an operand and an empty string is
+    falsy, in GitHub as in Python; a name that was never set is ``''``.
+    """
+    expression = expression.strip()
+    parts: list[str] = []
+    pos = 0
+    while pos < len(expression):
+        token = _EXPRESSION_TOKEN.match(expression, pos)
+        assert token, (
+            f"{expression[pos:]!r} is no GitHub expression form this test reads"
+        )
+        pos = token.end()
+        kind = token.lastgroup
+        text = token[kind]
+        if kind == "name":
+            parts.append(f"values.get({text!r}, '')")
+        elif kind == "call":
+            parts.append("str.startswith")
+        elif kind == "op":
+            parts.append({"&&": " and ", "||": " or "}.get(text, text))
+        else:
+            parts.append(text)
+    return eval("".join(parts), {"__builtins__": {}}, {"values": values, "str": str})
+
+
+def test_reuse_step_runs_for_a_release_or_a_tag_dispatch_only() -> None:
+    """The events that may skip the suite, and the commit each one looks up.
+
+    A release keeps the receipts checker's commit exactly as before (MOR-4544).
+    A dispatch on a tag is the tag's own commit (GITHUB_SHA of the dispatch), so
+    the same lookup finds the full-matrix run of the rc tag push and validate
+    does not repeat it. The nightly schedule and a dispatch on a branch have no
+    tag evidence and run the suite as before (MOR-4375).
+    """
+    reuse = _reuse_step()
+    tested_sha = re.fullmatch(r"\$\{\{ (.*) \}\}", str(reuse["env"]["TESTED_SHA"]))
+    assert tested_sha, reuse["env"]["TESTED_SHA"]
+    rc, final, head = "1" * 40, "2" * 40, "3" * 40
+    tag, branch = "tag", "branch"
+    cases = [
+        # event_name, ref, ref_type, GITHUB_SHA, receipts tested_sha -> step runs, TESTED_SHA
+        ("release", "refs/tags/v3.6.8", tag, final, rc, True, rc),
+        # A release whose receipts step wrote nothing keeps today's behaviour: the
+        # empty output, never GITHUB_SHA (the final commit was never the tested one).
+        ("release", "refs/tags/v3.6.8", tag, final, "", True, ""),
+        ("schedule", "refs/heads/main", branch, head, "", False, None),
+        ("workflow_dispatch", "refs/heads/main", branch, head, "", False, None),
+        (
+            "workflow_dispatch",
+            "refs/heads/release/3.6.x",
+            branch,
+            head,
+            "",
+            False,
+            None,
+        ),
+        ("workflow_dispatch", "refs/tags/v3.6.8rc1", tag, rc, "", True, rc),
+    ]
+    for event, ref, ref_type, sha, receipts_sha, runs, expected_sha in cases:
+        values = {
+            "github.event_name": event,
+            "github.ref": ref,
+            "github.ref_type": ref_type,
+            "github.sha": sha,
+            "steps.receipts.outputs.tested_sha": receipts_sha,
+        }
+        assert bool(_evaluate(str(reuse["if"]), values)) is runs, (event, ref)
+        if runs:
+            assert _evaluate(tested_sha.group(1), values) == expected_sha, (event, ref)
+    # The same lookup for both events: the script has no event branch of its own.
+    assert "GITHUB_EVENT_NAME" not in reuse["run"]
+    assert "event_name" not in reuse["run"]
