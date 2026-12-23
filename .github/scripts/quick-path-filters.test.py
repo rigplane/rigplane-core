@@ -589,7 +589,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             set(jobs),
             {
                 "classify",
-                "shadow-mapped-upload",
                 "quick-frontend",
                 "quick-frontend-e2e",
                 "quick-python",
@@ -733,8 +732,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             "quick-python-tests": selected
             + " && needs.classify.outputs.core == 'true'",
             "quick": selected,
-            # No status function, so the implicit success() already drops it.
-            "shadow-mapped-upload": None,
         }
         self.assertEqual(set(jobs), {*expected, "classify"})
         for name, block in jobs.items():
