@@ -145,40 +145,46 @@
 
   <div class="ws-row">
     <span class="ws-row-title">{t('core.settings.workspace.layoutLabel')}</span>
-    <UiSelect
-      ariaLabel={t('core.settings.workspace.layoutLabel')}
-      options={layoutOptions}
-      value={workspace.layout}
-      testid="workspace-layout-select"
-      onchange={handleLayoutChange}
-    />
+    <div class="ws-control">
+      <UiSelect
+        ariaLabel={t('core.settings.workspace.layoutLabel')}
+        options={layoutOptions}
+        value={workspace.layout}
+        testid="workspace-layout-select"
+        onchange={handleLayoutChange}
+      />
+    </div>
   </div>
 
   {#if declared}
     <div class="ws-row">
       <span class="ws-row-title">{t('core.settings.workspace.designLanguageLabel')}</span>
-      <UiSelect
-        ariaLabel={t('core.settings.workspace.designLanguageLabel')}
-        options={languageOptions}
-        value={language}
-        testid="workspace-language-select"
-        onchange={handleLanguageChange}
-      />
+      <div class="ws-control">
+        <UiSelect
+          ariaLabel={t('core.settings.workspace.designLanguageLabel')}
+          options={languageOptions}
+          value={language}
+          testid="workspace-language-select"
+          onchange={handleLanguageChange}
+        />
+      </div>
     </div>
   {/if}
 
   <div class="ws-row">
     <span class="ws-row-title">{t('core.settings.workspace.themeLabel')}</span>
-    <UiSelect
-      ariaLabel={t('core.settings.workspace.themeLabel')}
-      options={themeOptions}
-      value={workspace.theme}
-      testid="workspace-theme-select"
-      onchange={handleThemeChange}
-    />
+    <div class="ws-control">
+      <UiSelect
+        ariaLabel={t('core.settings.workspace.themeLabel')}
+        options={themeOptions}
+        value={workspace.theme}
+        testid="workspace-theme-select"
+        onchange={handleThemeChange}
+      />
+    </div>
   </div>
 
-  <div class="ws-reset-row">
+  <div class="ws-actions">
     <UiButton testid="workspace-reset-button" onclick={handleReset}>
       {#snippet children()}{t('core.settings.workspace.resetButton')}{/snippet}
     </UiButton>
@@ -187,34 +193,50 @@
         {#snippet children()}{t('core.settings.workspace.undoButton')}{/snippet}
       </UiButton>
     {/if}
+    <p class="ws-hint">{t('core.settings.workspace.resetHint')}</p>
   </div>
-  <p class="ws-hint">{t('core.settings.workspace.resetHint')}</p>
 </div>
 
 <style>
+  /* MOR-6325: rows of the dialog card — title on the left, the control in one
+     fixed column on the right, separated by lines; button rows and notices
+     are padded blocks. */
   .ws-panel {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
     min-width: 0;
     font-size: 14px;
     color: var(--ui-text);
   }
   .ws-row {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(200px, 38%);
+    gap: 4px 16px;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
+    min-width: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
   }
   .ws-row-title {
-    flex: none;
+    min-width: 0;
     font-size: 16px;
     font-weight: 650;
+    overflow-wrap: anywhere;
   }
-  .ws-row :global(.ui-select) {
-    width: min(280px, 55%);
+  .ws-control {
+    min-width: 0;
+  }
+  .ws-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
+  }
+  .ws-actions .ws-hint {
+    flex-basis: 100%;
+    margin: 0;
   }
   .ws-notice {
+    margin: 13px 18px 0;
     border: 1px solid var(--ui-danger);
     border-radius: var(--ui-radius);
     padding: 8px;
@@ -229,8 +251,7 @@
     font-size: 13px;
     color: var(--ui-text-soft);
   }
-  .ws-notice-actions,
-  .ws-reset-row {
+  .ws-notice-actions {
     display: flex;
     gap: 8px;
     flex-wrap: wrap;
@@ -240,5 +261,11 @@
     font-size: 13px;
     line-height: 1.4;
     color: var(--ui-text-soft);
+  }
+
+  @container settings-page (max-width: 600px) {
+    .ws-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 </style>

@@ -57,14 +57,16 @@ test('desktop Settings fits the viewport and scrolls to TX input device help', a
       expect(helpBox!.y + helpBox!.height, 'help bottom')
         .toBeLessThanOrEqual(scrolledBox.y + scrolledBox.height + 1);
 
-      if (height === 660) {
-        // The Transmit page fits the short viewport: nothing needs scrolling
-        // and the help is already inside the panel.
+      if (height === 720) {
+        // The Transmit page fits without scrolling from 720px up. At 660px
+        // it needs a short vertical scroll: the approved cards (header
+        // strips, 13px rows — MOR-6325 third pass) made the page taller than
+        // the 660 panel, so only 720+ asserts this.
         const scrolled = await panel.evaluate((element) => ({
           overflow: element.scrollHeight > element.clientHeight,
           position: element.scrollTop,
         }));
-        expect(scrolled.overflow, 'no overflow at 660px').toBe(false);
+        expect(scrolled.overflow, 'no overflow at 720px').toBe(false);
         expect(scrolled.position, 'body not scrolled').toBe(0);
       }
     });

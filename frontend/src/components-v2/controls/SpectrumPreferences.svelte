@@ -162,29 +162,37 @@
   <section class="sp-card" data-testid="spectrum-pref-group-step" aria-labelledby={`${uid}-step-title`}>
     <h3 class="sp-card-title" id={`${uid}-step-title`}>{t('core.scope.preferences.group.step')}</h3>
     <div class="sp-rows">
-      <div class="sp-row">
-        <UiCheckbox
-          label={t('core.scope.more.autoStep')}
-          title={t('core.scope.more.autoStep.hint')}
-          checked={autoStep}
-          testid="spectrum-pref-auto-step"
-          onchange={setAuto}
-        />
-        <p class="sp-hint">{t('core.scope.more.autoStep.hint')}</p>
+      <div class="sp-row is-switch-row">
+        <div class="sp-copy">
+          <span class="sp-row-title">{t('core.scope.more.autoStep')}</span>
+          <p class="sp-hint">{t('core.scope.more.autoStep.hint')}</p>
+        </div>
+        <div class="sp-control sp-control-switch">
+          <UiCheckbox
+            appearance="switch"
+            label={t('core.scope.more.autoStep')}
+            title={t('core.scope.more.autoStep.hint')}
+            checked={autoStep}
+            testid="spectrum-pref-auto-step"
+            onchange={setAuto}
+          />
+        </div>
       </div>
       <div class="sp-row">
         <div class="sp-copy">
           <span class="sp-row-title" id={`${uid}-step-label`}>{t('core.scope.more.step')}</span>
           <p class="sp-hint">{t('core.scope.more.step.hint')}</p>
         </div>
-        <UiSelect
-          ariaLabel={t('core.scope.more.step')}
-          title={t('core.scope.more.step.hint')}
-          options={stepOptions}
-          value={String(stepHz)}
-          testid="spectrum-pref-step"
-          onchange={chooseStep}
-        />
+        <div class="sp-control">
+          <UiSelect
+            ariaLabel={t('core.scope.more.step')}
+            title={t('core.scope.more.step.hint')}
+            options={stepOptions}
+            value={String(stepHz)}
+            testid="spectrum-pref-step"
+            onchange={chooseStep}
+          />
+        </div>
       </div>
     </div>
   </section>
@@ -213,17 +221,23 @@
           {/if}
         </div>
       </div>
-      <div class="sp-row">
-        <UiCheckbox
-          label={t('core.scope.more.stacked')}
-          title={t('core.scope.more.stacked.hint')}
-          checked={stacked}
-          disabled={stackedUnavailable}
-          describedby={stackedUnavailable ? `${uid}-stacked-reason` : undefined}
-          testid="spectrum-pref-stacked"
-          onchange={setStacked}
-        />
-        <p class="sp-hint">{t('core.scope.more.stacked.hint')}</p>
+      <div class="sp-row is-switch-row">
+        <div class="sp-copy">
+          <span class="sp-row-title">{t('core.scope.more.stacked')}</span>
+          <p class="sp-hint">{t('core.scope.more.stacked.hint')}</p>
+        </div>
+        <div class="sp-control sp-control-switch">
+          <UiCheckbox
+            appearance="switch"
+            label={t('core.scope.more.stacked')}
+            title={t('core.scope.more.stacked.hint')}
+            checked={stacked}
+            disabled={stackedUnavailable}
+            describedby={stackedUnavailable ? `${uid}-stacked-reason` : undefined}
+            testid="spectrum-pref-stacked"
+            onchange={setStacked}
+          />
+        </div>
         {#if stackedUnavailable}
           <p class="sp-reason" id={`${uid}-stacked-reason`} data-testid="spectrum-pref-stacked-reason">{t('core.scope.stackedTrace.unavailable')}</p>
         {/if}
@@ -239,16 +253,20 @@
       {#each stackedTraceTunables as item (item.key)}
         {@const inputId = `${uid}-tune-${item.key}`}
         <div class="sp-row">
-          <label class="sp-row-title" for={inputId}>{t(`core.scope.stackedTrace.tune.${item.key}`)}</label>
-          <div class="sp-range">
-            <input {...FEEDBACK_INTEGRATED} type="range" id={inputId} data-testid={`spectrum-pref-tune-${item.key}`}
-              data-setting={item.key} min={item.min} max={item.max} step={item.step} value={settings[item.key]}
-              oninput={(event) => setStackedTraceSettings({ [item.key]: Number(event.currentTarget.value) })} />
-            <output for={inputId}>{Number(settings[item.key].toFixed(2))}</output>
+          <div class="sp-copy">
+            <label class="sp-row-title" for={inputId}>{t(`core.scope.stackedTrace.tune.${item.key}`)}</label>
+          </div>
+          <div class="sp-control">
+            <div class="sp-range">
+              <input {...FEEDBACK_INTEGRATED} type="range" id={inputId} data-testid={`spectrum-pref-tune-${item.key}`}
+                data-setting={item.key} min={item.min} max={item.max} step={item.step} value={settings[item.key]}
+                oninput={(event) => setStackedTraceSettings({ [item.key]: Number(event.currentTarget.value) })} />
+              <output for={inputId}>{Number(settings[item.key].toFixed(2))}</output>
+            </div>
           </div>
         </div>
       {/each}
-      <div class="sp-footer">
+      <div class="sp-actions">
         <UiButton testid="spectrum-pref-reset" onclick={() => (resetOpen = true)}>
           {#snippet children()}{t('core.scope.preferences.depth.reset')}{/snippet}
         </UiButton>
@@ -262,15 +280,22 @@
 </div>
 
 <style>
+  /* MOR-6325: every group is a card of the dialog — a box with a header strip
+     and rows (title + hint on the left, the control in one fixed column on
+     the right), separated by lines. On/off settings are switches. */
   .spectrum-preferences {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 14px;
     min-width: 0;
   }
 
   .sp-card {
     min-width: 0;
+    border: 1px solid var(--ui-line);
+    border-radius: var(--ui-radius);
+    background: var(--ui-surface);
+    overflow: clip;
   }
 
   .sp-card-title {
@@ -278,12 +303,20 @@
     font-size: 19px;
     font-weight: 700;
     color: var(--ui-text);
+    overflow-wrap: anywhere;
+  }
+
+  section.sp-card > .sp-card-title {
+    background: var(--ui-surface-soft);
+    padding: 14px 18px;
   }
 
   .sp-fold {
     display: flex;
     align-items: center;
     gap: 8px;
+    background: var(--ui-surface-soft);
+    padding: 14px 18px;
     cursor: pointer;
     list-style: none;
     user-select: none;
@@ -293,9 +326,13 @@
     display: none;
   }
 
+  .sp-fold > .sp-card-title {
+    flex: 1;
+  }
+
   .sp-fold::after {
     content: '▸';
-    margin-left: auto;
+    flex: none;
     color: var(--ui-text-soft);
     font-size: 14px;
   }
@@ -307,21 +344,20 @@
   .sp-rows {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    margin-top: 8px;
-  }
-
-  .sp-row {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 6px 12px;
     min-width: 0;
   }
 
+  .sp-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(200px, 38%);
+    gap: 4px 16px;
+    align-items: center;
+    min-width: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
+  }
+
   .sp-copy {
-    flex: 1 1 12rem;
     min-width: 0;
   }
 
@@ -329,6 +365,11 @@
     font-size: 16px;
     font-weight: 650;
     color: var(--ui-text);
+    overflow-wrap: anywhere;
+  }
+
+  label.sp-row-title {
+    cursor: pointer;
   }
 
   .sp-hint {
@@ -339,11 +380,11 @@
   }
 
   .sp-reason {
-    margin: 2px 0 0;
+    margin: 0;
     font-size: 13px;
     line-height: 1.4;
     color: var(--ui-accent);
-    flex-basis: 100%;
+    grid-column: 1 / -1;
   }
 
   .sp-error {
@@ -354,28 +395,37 @@
   }
 
   .sp-control {
+    min-width: 0;
+  }
+
+  .sp-control-switch {
+    justify-self: end;
+  }
+
+  .sp-actions {
     display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    flex: 0 1 auto;
-    width: min(280px, 100%);
-    max-width: 100%;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
   }
 
   .sp-range {
     display: flex;
     align-items: center;
     gap: 8px;
-    flex: 0 1 auto;
+    width: 100%;
   }
 
   /* The keyboard focus ring of a range slider is the shared app.css rule (MOR-2522). */
   .sp-range input {
-    width: 9rem;
+    flex: 1;
+    min-width: 0;
     accent-color: var(--ui-accent);
   }
 
   .sp-range output {
+    flex: none;
     min-width: 3.5em;
     text-align: right;
     font-size: 12px;
@@ -383,8 +433,13 @@
     color: var(--ui-text);
   }
 
-  .sp-footer {
-    display: flex;
-    justify-content: flex-end;
+  @container settings-page (max-width: 600px) {
+    .sp-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .sp-row.is-switch-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
   }
 </style>

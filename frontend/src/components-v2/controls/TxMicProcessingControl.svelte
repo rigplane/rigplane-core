@@ -82,21 +82,41 @@
     letter-spacing: 0.08em;
     color: var(--v2-text-dim);
   }
-  /* MOR-6325 bare: the dialog card carries the heading and the spacing. */
+  /* MOR-6325 bare: the dialog card carries the heading; the choices are rows
+     of the card (one row each, separated by lines), the help a padded block.
+     The phone TX sheet keeps the default above. */
   .tx-mic-processing.is-bare {
     margin: 0;
     padding: 0;
     border: 0;
+    font-size: 14px;
+    color: var(--ui-text);
   }
-  .tx-mic-processing-row {
+  .tx-mic-processing.is-bare .tx-mic-processing-row {
     display: flex;
     align-items: center;
-    gap: 8px;
-    min-height: 32px;
+    gap: 12px;
+    min-height: 0;
+    margin: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
+    font-size: 15px;
+    font-weight: 650;
+    cursor: pointer;
   }
-  .tx-mic-processing-help {
-    margin: 4px 0 0;
-    color: var(--v2-text-dim);
-    font-size: 11px;
+  .tx-mic-processing.is-bare .tx-mic-processing-row input {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--ui-accent);
+  }
+  .tx-mic-processing.is-bare .tx-mic-processing-help {
+    margin: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
+    color: var(--ui-text-soft);
+    font-size: 13px;
+    line-height: 1.4;
   }
 </style>

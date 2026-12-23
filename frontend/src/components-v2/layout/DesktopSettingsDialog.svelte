@@ -276,6 +276,8 @@
     flex-direction: column;
     gap: 14px;
     min-width: 0;
+    container-type: inline-size;
+    container-name: settings-page;
   }
 
   .st-page-title {
@@ -293,15 +295,21 @@
     min-width: 0;
   }
 
+  /* MOR-6325 third pass: every group is a card — a box with a header strip
+     and no inner gap; the rows inside the control components carry their own
+     padding and the lines between them. */
   .st-card {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
     min-width: 0;
+    border: 1px solid var(--ui-line);
+    border-radius: var(--ui-radius);
+    background: var(--ui-surface);
+    overflow: clip;
   }
 
   .st-card-title {
     margin: 0;
+    background: var(--ui-surface-soft);
+    padding: 14px 18px;
     font-size: 19px;
     font-weight: 700;
     color: var(--ui-text);
@@ -310,6 +318,8 @@
 
   .st-hint {
     margin: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
     font-size: 13px;
     line-height: 1.4;
     color: var(--ui-text-soft);

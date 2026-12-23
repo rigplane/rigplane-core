@@ -76,24 +76,41 @@
 </script>
 
 {#if !hostDeclaration.language}
+<!-- MOR-6325: the card heading already names this row (build point 1), so the
+     row shows the hint on the left and the control in the fixed right column. -->
 <div class="language-selector" data-testid="language-selector">
-  <UiSelect
-    ariaLabel={chooseText}
-    title={chooseText}
-    options={options}
-    value={current}
-    testid="language-select"
-    onchange={handleChange}
-  />
-  <p class="lang-hint" data-testid="language-hint">{srHintText}</p>
+  <div class="lang-row">
+    <p class="lang-hint" data-testid="language-hint">{srHintText}</p>
+    <div class="lang-control">
+      <UiSelect
+        ariaLabel={chooseText}
+        title={chooseText}
+        options={options}
+        value={current}
+        testid="language-select"
+        onchange={handleChange}
+      />
+    </div>
+  </div>
 </div>
 {/if}
 
 <style>
   .language-selector {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+    min-width: 0;
+  }
+
+  .lang-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(200px, 38%);
+    gap: 4px 16px;
+    align-items: center;
+    min-width: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
+  }
+
+  .lang-control {
     min-width: 0;
   }
 
@@ -102,5 +119,11 @@
     font-size: 13px;
     line-height: 1.4;
     color: var(--ui-text-soft);
+  }
+
+  @container settings-page (max-width: 600px) {
+    .lang-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 </style>

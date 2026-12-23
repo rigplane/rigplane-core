@@ -138,47 +138,68 @@
 
 {#if canList}
   {#if bare}
+    <!-- MOR-6325 bare: the dialog card carries the heading, so the hint comes
+         first and the select spans the full row width below it (build point 2).
+         The select keeps its native popup and its keyed options, but looks
+         like the other selects: the same UiSelect field values and chevron. -->
     <div class="tx-input-device is-bare" role="group" aria-label={labelText}
       data-testid="tx-input-device" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txMicPath.id }}>
-      <select
-        class="tx-input-device-select"
-        data-testid="tx-input-device-select"
-        aria-label={labelText}
-        value={choice?.deviceId ?? ''}
-        onchange={choose}
-      >
-        <option value="">{t('core.txMic.inputDevice.default')}</option>
-        <!-- A device the browser cannot yet name is not offered: the operator
-             could not tell it apart, and its id changes once the permission
-             is granted. Keyed by position: until then every input has the same
-             empty id, which is no key (two inputs would be one, and the list
-             would be lost). -->
-        {#each devices as device, index (index)}
-          <option value={device.deviceId} disabled={device.label === ''}>{nameOf(device, index)}</option>
-        {/each}
-        {#if choice !== null && savedNotFound}
-          <option value={choice.deviceId} disabled>{savedNotFoundLabel}</option>
+      <p class="tx-input-device-lead">{t('core.txMic.inputDevice.help')}</p>
+      <div class="tx-input-device-field">
+        <div class="tx-input-device-control">
+          <select
+            class="ui-focus-ring"
+            data-testid="tx-input-device-select"
+            aria-label={labelText}
+            value={choice?.deviceId ?? ''}
+            onchange={choose}
+          >
+            <option value="">{t('core.txMic.inputDevice.default')}</option>
+            <!-- A device the browser cannot yet name is not offered: the operator
+                 could not tell it apart, and its id changes once the permission
+                 is granted. Keyed by position: until then every input has the same
+                 empty id, which is no key (two inputs would be one, and the list
+                 would be lost). -->
+            {#each devices as device, index (index)}
+              <option value={device.deviceId} disabled={device.label === ''}>{nameOf(device, index)}</option>
+            {/each}
+            {#if choice !== null && savedNotFound}
+              <option value={choice.deviceId} disabled>{savedNotFoundLabel}</option>
+            {/if}
+          </select>
+          <svg
+            class="tx-input-device-chevron"
+            viewBox="0 0 12 7"
+            aria-hidden="true"
+            ><path
+              d="M1 1l5 5 5-5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            /></svg
+          >
+        </div>
+        {#if listFailed}
+          <p class="tx-input-device-message" role="alert">{t('core.txMic.inputDevice.listFailed')}</p>
         {/if}
-      </select>
-      {#if listFailed}
-        <p class="tx-input-device-help" role="alert">{t('core.txMic.inputDevice.listFailed')}</p>
-      {/if}
-      {#if saveFailed}
-        <p class="tx-input-device-help" role="alert">{t('core.txMic.inputDevice.saveFailed')}</p>
-      {/if}
-      {#if namesHidden}
-        <p class="tx-input-device-help">{t('core.txMic.inputDevice.namesHidden')}</p>
-        {#if namesRefused}
-          <p class="tx-input-device-help" role="alert">{t('core.txMic.inputDevice.namesUnavailable')}</p>
+        {#if saveFailed}
+          <p class="tx-input-device-message" role="alert">{t('core.txMic.inputDevice.saveFailed')}</p>
         {/if}
-        <button
-          type="button"
-          class="tx-input-device-names"
-          data-testid="tx-input-device-show-names"
-          onclick={showNames}
-        >{t('core.txMic.inputDevice.showNames')}</button>
-      {/if}
-      <p class="tx-input-device-help">{t('core.txMic.inputDevice.help')}</p>
+        {#if namesHidden}
+          <p class="tx-input-device-message">{t('core.txMic.inputDevice.namesHidden')}</p>
+          {#if namesRefused}
+            <p class="tx-input-device-message" role="alert">{t('core.txMic.inputDevice.namesUnavailable')}</p>
+          {/if}
+          <button
+            type="button"
+            class="tx-input-device-names"
+            data-testid="tx-input-device-show-names"
+            onclick={showNames}
+          >{t('core.txMic.inputDevice.showNames')}</button>
+        {/if}
+      </div>
     </div>
   {:else}
   <fieldset class="tx-input-device" data-testid="tx-input-device" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txMicPath.id }}>
@@ -245,14 +266,92 @@
     letter-spacing: 0.08em;
     color: var(--v2-text-dim);
   }
-  /* MOR-6325 bare: the dialog card carries the heading; the select spans the
-     card width so a whole device name shows (build point 2). */
+  /* MOR-6325 bare: rows of the dialog card. The hint comes first, the
+     select spans the full row width below it (build point 2). The select
+     looks like the other selects: the same UiSelect field values, chevron
+     and shared .ui-focus-ring frame. The phone sheet keeps the default below. */
   .tx-input-device.is-bare {
     margin: 0;
     padding: 0;
     border: 0;
+    color: var(--ui-text);
+    font-size: 14px;
   }
-  .tx-input-device-select {
+  .tx-input-device.is-bare .tx-input-device-lead {
+    margin: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
+    color: var(--ui-text-soft);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .tx-input-device.is-bare .tx-input-device-field {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
+  }
+  .tx-input-device.is-bare .tx-input-device-control {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .tx-input-device.is-bare select {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    height: var(--ui-field-height);
+    padding: 6px 28px 6px 10px;
+    border: 1px solid var(--ui-edge);
+    border-radius: var(--ui-radius);
+    background-color: var(--ui-field);
+    color: var(--ui-text);
+    font: inherit;
+    font-size: 14px;
+    cursor: pointer;
+    appearance: none;
+    -webkit-appearance: none;
+  }
+  .tx-input-device.is-bare select::-ms-expand {
+    display: none;
+  }
+  .tx-input-device.is-bare .tx-input-device-chevron {
+    position: absolute;
+    right: 14px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 10px;
+    height: auto;
+    color: var(--ui-text-soft);
+    pointer-events: none;
+  }
+  .tx-input-device.is-bare .tx-input-device-message {
+    margin: 0;
+    color: var(--ui-text-soft);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .tx-input-device.is-bare .tx-input-device-names {
+    align-self: flex-start;
+    min-height: var(--ui-control-height);
+    padding: 6px 13px;
+    background: var(--ui-button);
+    border: 1px solid var(--ui-edge);
+    border-radius: var(--ui-radius);
+    color: var(--ui-text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 550;
+    cursor: pointer;
+  }
+  .tx-input-device.is-bare .tx-input-device-names:hover {
+    background: var(--ui-hover);
+    border-color: var(--ui-text-soft);
+  }
+  /* The phone TX sheet keeps its own look. */
+  .tx-input-device:not(.is-bare) .tx-input-device-select {
     display: block;
     box-sizing: border-box;
     width: 100%;
@@ -266,10 +365,10 @@
     font: inherit;
     cursor: pointer;
   }
-  .tx-input-device-select:hover {
+  .tx-input-device:not(.is-bare) .tx-input-device-select:hover {
     border-color: var(--v2-border-lighter, #555);
   }
-  .tx-input-device-select option {
+  .tx-input-device:not(.is-bare) .tx-input-device-select option {
     background: var(--v2-bg-input, #1a1a2e);
     color: var(--v2-text-primary, #fff);
   }

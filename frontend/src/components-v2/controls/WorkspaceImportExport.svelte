@@ -70,76 +70,89 @@
     </UiButton>
   </div>
 
-  <div class="ws-io-field">
+  <div class="ws-io-row">
     <span class="ws-io-title">{t('core.settings.workspace.importFileLabel')}</span>
-    <div class="ws-io-file-row">
-      <UiButton testid="workspace-import-file-button" onclick={() => fileInput?.click()}>
-        {#snippet children()}{t('core.settings.workspace.importFileButton')}{/snippet}
-      </UiButton>
-      {#if fileName !== ''}
-        <UiTextField
-          value={fileName}
-          ariaLabel={t('core.settings.workspace.importFileLabel')}
-          disabled
-          testid="workspace-import-file-name"
+    <div class="ws-io-control">
+      <div class="ws-io-file-row">
+        <UiButton testid="workspace-import-file-button" onclick={() => fileInput?.click()}>
+          {#snippet children()}{t('core.settings.workspace.importFileButton')}{/snippet}
+        </UiButton>
+        {#if fileName !== ''}
+          <UiTextField
+            value={fileName}
+            ariaLabel={t('core.settings.workspace.importFileLabel')}
+            disabled
+            testid="workspace-import-file-name"
+          />
+        {/if}
+        <input
+          type="file"
+          accept="application/json,.json"
+          onchange={handleFileChange}
+          data-testid="workspace-import-file"
+          bind:this={fileInput}
+          hidden
         />
-      {/if}
-      <input
-        type="file"
-        accept="application/json,.json"
-        onchange={handleFileChange}
-        data-testid="workspace-import-file"
-        bind:this={fileInput}
-        hidden
-      />
+      </div>
     </div>
   </div>
 
-  <div class="ws-io-field">
+  <div class="ws-io-full">
     <span class="ws-io-title">{t('core.settings.workspace.importPasteLabel')}</span>
     <textarea class="ui-focus-ring" rows="4" bind:value={pasteText} data-testid="workspace-import-textarea"></textarea>
-  </div>
-  <div class="ws-io-actions">
-    <UiButton testid="workspace-import-button" onclick={handlePasteImport}>
-      {#snippet children()}{t('core.settings.workspace.importButton')}{/snippet}
-    </UiButton>
+    <div class="ws-io-import-button">
+      <UiButton testid="workspace-import-button" onclick={handlePasteImport}>
+        {#snippet children()}{t('core.settings.workspace.importButton')}{/snippet}
+      </UiButton>
+    </div>
   </div>
 
   {#if rejections}
-    <div class="ws-io-rejected" role="alert" data-testid="workspace-import-rejected">
-      <p>{t('core.settings.workspace.importRejectedTitle')}</p>
-      <ul>
-        {#each rejections as r (r.field + r.reason)}
-          <li>{r.field || '(document)'}: {r.reason}</li>
-        {/each}
-      </ul>
+    <div class="ws-io-full" role="alert" data-testid="workspace-import-rejected">
+      <div class="ws-io-rejected">
+        <p class="ws-io-rejected-title">{t('core.settings.workspace.importRejectedTitle')}</p>
+        <ul class="ws-io-rejected-list">
+          {#each rejections as r (r.field + r.reason)}
+            <li>{r.field || '(document)'}: {r.reason}</li>
+          {/each}
+        </ul>
+      </div>
     </div>
   {/if}
 </div>
 
 <style>
+  /* MOR-6325: blocks of the dialog card, separated by lines — button rows,
+     the import-from-file row, the full-width paste box. */
   .ws-io {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
     min-width: 0;
     font-size: 14px;
     color: var(--ui-text);
   }
-  .ws-io-field {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    min-width: 0;
-  }
   .ws-io-title {
+    min-width: 0;
     font-size: 16px;
     font-weight: 650;
+    overflow-wrap: anywhere;
   }
   .ws-io-actions {
     display: flex;
     gap: 8px;
     flex-wrap: wrap;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
+  }
+  .ws-io-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(200px, 38%);
+    gap: 4px 16px;
+    align-items: center;
+    min-width: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
+  }
+  .ws-io-control {
+    min-width: 0;
   }
   .ws-io-file-row {
     display: flex;
@@ -151,12 +164,23 @@
     flex: 1;
     min-width: 0;
   }
+  .ws-io-full {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    padding: 13px 18px;
+    border-top: 1px solid var(--ui-line);
+  }
+  .ws-io-import-button {
+    display: flex;
+  }
   .ws-io textarea {
     box-sizing: border-box;
     width: 100%;
     min-width: 0;
     padding: 6px 10px;
-    border: 1px solid var(--ui-edge);
+    border: 1px solid var(--ui-line);
     border-radius: var(--ui-radius);
     background: var(--ui-field);
     color: var(--ui-text);
@@ -170,13 +194,21 @@
     padding: 8px;
     font-size: 14px;
   }
-  .ws-io-rejected p {
+  .ws-io-rejected-title {
     margin: 0 0 6px 0;
+    font-size: 14px;
+    font-weight: 650;
   }
-  .ws-io-rejected ul {
+  .ws-io-rejected-list {
     margin: 0;
     padding-left: 16px;
     font-size: 13px;
     color: var(--ui-text-soft);
+  }
+
+  @container settings-page (max-width: 600px) {
+    .ws-io-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 </style>
