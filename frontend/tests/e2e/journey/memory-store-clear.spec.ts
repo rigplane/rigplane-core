@@ -5,28 +5,28 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  * MOR-6205: Store/Clear in the NEW memory window, end to end through the
  * real WebServer into a simulator radio — the window's own buttons and
  * dialogs -> panel-commands (`requestRadioStore` / `requestRadioClear`) ->
- * WebSocket (`set_memory_mode` carrying the chosen group with `recall: false`
- * / `memory_write`, grouped `memory_clear`) -> server handler
+ * WebSocket (one addressed `memory_write` carrying the chosen group and
+ * channel, grouped `memory_clear`) -> server handler
  * (src/rigplane/web/handlers/control.py: `_enqueue_rc_memory`) -> command
  * queue drain -> the fake's MemoryCapable surface, then the
  * `GET /api/v1/memories` read-back. Every radio here is simulated
  * (tests/e2e/memory_journey_web_server.py, MemoryJourneyRadio); nothing in
  * this spec can touch hardware. The fake stands in for the real Icom
  * backend's memory surface (src/rigplane/runtime/radio.py IcomRadio:
- * `set_memory_mode` / `memory_write` / `memory_clear` /
- * `read_memory_entries` — CI-V 0x08 select, 0x09 write-VFO-to-memory, the
- * profile-declared clear and the 1A 00 channel read).
+ * `memory_write` / `memory_clear` / `read_memory_entries` — CI-V 0x09
+ * write-VFO-to-memory, the profile-declared clear and the 1A 00 channel
+ * read).
  *
  * Behaviour this spec owns (all simulated):
  *
  * - Store on a readable radio (IC-705, the table): the Store dialog lists
  *   the chosen group's channels with honest labels (stored shows its
  *   frequency, Empty says Empty, Unreadable says Unreadable — never "free"),
- *   suggests a genuinely empty channel, asks once before overwriting a
- *   stored or an unreadable slot, stores into an empty slot without a
- *   question, sends the select with the chosen group and `recall: false`
- *   (the VFO never moves), and reports the listing read-back plainly
- *   (Stored / mismatch / could not be read back).
+ *   suggests a genuinely empty channel, probes the chosen channel and asks
+ *   once before overwriting a stored or an unreadable slot, stores into an
+ *   empty slot without a question, sends ONE addressed `memory_write` with
+ *   the chosen group and channel (the VFO never moves), and reports the
+ *   listing read-back plainly (Stored / mismatch / could not be read back).
  * - Clear on a readable radio: the row's own Clear button asks once, sends
  *   the grouped clear, and the read-back drops the row.
  * - Store/Clear on a channel-addressed radio without a list (IC-7610,
@@ -244,11 +244,8 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expect(page.getByTestId('mw-write-notice')).toContainText('Stored in 03.');
     await expect
       .poll(() => sentMemoryCommands(page))
-      .toEqual([
-        { name: 'set_memory_mode', params: { channel: 3, recall: false } },
-        { name: 'memory_write', params: {} },
-      ]);
-    // The Store select never puts the radio on the channel.
+      .toEqual([{ name: 'memory_write', params: { channel: 3 } }]);
+    // The Store write never puts the radio on the channel.
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
 
@@ -350,7 +347,7 @@ test.describe('memory seam, IC-7610 simulator: the read-back disagrees with what
     // instead of claiming the store.
     await expect(page.getByTestId('mw-write-notice')).toContainText('not what was sent');
     await expect(page.getByTestId('mw-write-notice')).toContainText('14.075');
-    // And the Store select never put the radio on the channel: the VFO is
+    // And the Store write never put the radio on the channel: the VFO is
     // still where the operator left it.
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
@@ -394,11 +391,8 @@ test.describe('memory seam, IC-905 simulator (no memory section: the single read
     await expect(page.getByTestId('mw-write-notice')).toContainText('Sent to 03.');
     await expect
       .poll(() => sentMemoryCommands(page))
-      .toEqual([
-        { name: 'set_memory_mode', params: { channel: 3, recall: false } },
-        { name: 'memory_write', params: {} },
-      ]);
-    // The Store select never puts the radio on the channel.
+      .toEqual([{ name: 'memory_write', params: { channel: 3 } }]);
+    // The Store write never puts the radio on the channel.
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
 });
@@ -457,13 +451,10 @@ test.describe('memory seam, IC-705 simulator (group-addressed, verified write la
     // read-back lands in the notice and in the list.
     await expect(page.getByTestId('mw-write-notice')).toContainText('Stored in Group 0 · 06.');
     await expect(memoryWindow.getByTestId('mw-row-radio/0/6')).toBeVisible();
-    // The select names the chosen slot without recalling it.
+    // One addressed write names the chosen slot.
     await expect
       .poll(() => sentMemoryCommands(page))
-      .toEqual([
-        { name: 'set_memory_mode', params: { channel: 6, group: 0, recall: false } },
-        { name: 'memory_write', params: {} },
-      ]);
+      .toEqual([{ name: 'memory_write', params: { channel: 6, group: 0 } }]);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
 
@@ -487,8 +478,7 @@ test.describe('memory seam, IC-705 simulator (group-addressed, verified write la
       .poll(() => sentMemoryCommands(page))
       .toEqual([
         ...before,
-        { name: 'set_memory_mode', params: { channel: 5, group: 0, recall: false } },
-        { name: 'memory_write', params: {} },
+        { name: 'memory_write', params: { channel: 5, group: 0 } },
       ]);
   });
 
@@ -518,14 +508,12 @@ test.describe('memory seam, IC-705 simulator (group-addressed, verified write la
     await page.getByTestId('mw-store-group').selectOption('1');
     await page.getByTestId('mw-store-go').click({ timeout: 5_000 });
 
-    // Group 1 was never read: stored without a question, into group 1.
+    // Group 1 was never listed: the probe reads that one channel, finds it
+    // empty, and stores without a question — into group 1.
     await expect(page.getByTestId('mw-write-notice')).toContainText('Stored in Group 1 · 00.');
     await expect
       .poll(() => sentMemoryCommands(page))
-      .toEqual([
-        { name: 'set_memory_mode', params: { channel: 0, group: 1, recall: false } },
-        { name: 'memory_write', params: {} },
-      ]);
+      .toEqual([{ name: 'memory_write', params: { channel: 0, group: 1 } }]);
   });
 
   test('clear from the row asks once and the read-back drops the row', async ({ page }) => {
@@ -599,7 +587,7 @@ test.describe('memory seam, IC-705 simulator: the read-back disagrees with what 
     // instead of claiming the store.
     await expect(page.getByTestId('mw-write-notice')).toContainText('not what was sent');
     await expect(page.getByTestId('mw-write-notice')).toContainText('14.075');
-    // And the Store select never put the radio on the channel: the VFO is
+    // And the Store write never put the radio on the channel: the VFO is
     // still where the operator left it.
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
