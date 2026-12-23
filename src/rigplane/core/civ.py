@@ -15,11 +15,13 @@ from .types import CivFrame
 _REQUEST_DATA_PREFIX_COMMANDS = frozenset({0x07, 0x25, 0x26})
 #: CI-V broadcast address: a transceive frame sent to it answers no request.
 _BROADCAST_ADDR = 0x00
-#: Fixed data-prefix lengths keyed by ``(command, sub)``. The ``1A 00``
-#: memory read is not listed here: its address length comes from the
-#: radio's profile (``memory_address_len``), passed as
-#: ``request_key_from_frame``'s ``memory_address_len`` argument (MOR-6205).
-_REQUEST_DATA_PREFIX_LENGTHS: dict[tuple[int, int | None], tuple[int, ...]] = {}
+#: Fixed data-prefix lengths keyed by ``(command, sub)``. A ``1A 00`` frame
+#: 3 or 4 bytes long is a memory read for the callers with no profile. A
+#: caller passing ``memory_address_len`` (the profile's ``[memory]`` address
+#: length, MOR-6205) refines the ``1A 00`` decision to that length instead.
+_REQUEST_DATA_PREFIX_LENGTHS: dict[tuple[int, int | None], tuple[int, ...]] = {
+    (0x1A, 0x00): (3, 4),
+}
 
 __all__ = [
     "CivEvent",
@@ -239,17 +241,18 @@ def request_key_from_frame(
     whose reply must echo the address, so the whole data is the match
     prefix. A clear (address + ``FF``) and a write (address + record) are
     SETs and carry no prefix. Without the length (callers with no
-    profile) a ``1A 00`` frame carries no prefix.
+    profile) the historical fixed decision applies: a 3- or 4-byte
+    ``1A 00`` frame carries its data as the prefix.
     """
-    if frame.command in _REQUEST_DATA_PREFIX_COMMANDS or len(frame.data) in (
+    if (frame.command, frame.sub) == (0x1A, 0x00) and memory_address_len is not None:
+        # A profiled caller refines the ``1A 00`` decision to its own
+        # address length; the fixed table below does not apply.
+        if len(frame.data) == memory_address_len and frame.data[-1:] != b"\xff":
+            data_prefix = frame.data
+        else:
+            data_prefix = b""
+    elif frame.command in _REQUEST_DATA_PREFIX_COMMANDS or len(frame.data) in (
         _REQUEST_DATA_PREFIX_LENGTHS.get((frame.command, frame.sub), ())
-    ):
-        data_prefix = frame.data
-    elif (
-        (frame.command, frame.sub) == (0x1A, 0x00)
-        and memory_address_len is not None
-        and len(frame.data) == memory_address_len
-        and frame.data[-1:] != b"\xff"
     ):
         data_prefix = frame.data
     else:

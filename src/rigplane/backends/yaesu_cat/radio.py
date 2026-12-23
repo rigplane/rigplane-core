@@ -5304,9 +5304,7 @@ class YaesuCatRadio:
         except CatReadParseError as exc:
             raise CommandError(f"Radio did not confirm {source.name} mode") from exc
 
-    async def set_memory_mode(
-        self, channel: int, group: int | None = None, *, recall: bool = True
-    ) -> None:
+    async def set_memory_mode(self, channel: int, group: int | None = None) -> None:
         if isinstance(channel, TuningSource):
             if group is not None:
                 raise ValueError("group is only valid with a memory channel")
@@ -5329,27 +5327,18 @@ class YaesuCatRadio:
         if not memory.first_channel <= channel <= memory.last_channel:
             raise ValueError(f"memory channel out of range: {channel}")
         async with memory_slot_operation(self):
-            switch_write = self._get_spec("select_tuning_source_memory").write or ""
-            if not recall and "{chan" in switch_write:
-                # MOR-6205: the mode switch itself carries the channel
-                # (FTX-1: MC), so no VFO-preserving slot select exists on
-                # this radio — a silent no-op select would store into the
-                # wrong slot, so refuse instead.
-                raise CommandUnsupportedError(
-                    "this radio cannot select a memory slot without entering memory mode"
-                )
-            if "{chan" not in switch_write:
+            memory_write = self._get_spec("select_tuning_source_memory").write or ""
+            if "{chan" not in memory_write:
                 # The memory-mode switch is a bare command on this profile,
                 # so the channel is selected first…
                 await self._write("select_memory_channel", chan=f"{channel:05d}")
-            # MOR-6205: a select names the slot for a later Store and stays
-            # in VFO; only a recall enters the memory mode.
-            if recall:
-                await self._select_tuning_source(
-                    TuningSource.MEMORY, chan=f"{channel:05d}"
-                )
+            # …otherwise the switch itself carries the channel (FTX-1: MC
+            # selects the channel AND enters memory mode; MOR-5759).
+            await self._select_tuning_source(TuningSource.MEMORY, chan=f"{channel:05d}")
 
-    async def memory_write(self) -> None:
+    async def memory_write(
+        self, channel: int | None = None, group: int | None = None
+    ) -> None:
         raise NotImplementedError("Memory write not supported on this radio")
 
     async def memory_to_vfo(self, channel: int) -> None:

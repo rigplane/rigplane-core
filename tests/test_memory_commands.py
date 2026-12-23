@@ -411,10 +411,9 @@ class TestIcomRadioMemoryMethods:
         radio = MagicMock()
         radio._radio_addr = RADIO_ADDR
         radio._profile = rig.to_profile()
-        # MOR-6205: the paths under test dispatch to real async helpers on
-        # the instance — bind them like the exercised ``set_memory_mode``,
-        # or the mock's own child mocks stand in and cannot be awaited.
-        radio._select_memory_slot = IcomRadio._select_memory_slot.__get__(radio)
+        # The recall path under test dispatches to a real async helper on
+        # the instance — bind it like the exercised ``set_memory_mode``,
+        # or the mock's own child mock stands in and cannot be awaited.
         radio._expect_memory_ack = IcomRadio._expect_memory_ack.__get__(radio)
         radio._send_fire_and_forget = AsyncMock()
         radio._send_civ_expect = AsyncMock(
@@ -427,25 +426,6 @@ class TestIcomRadioMemoryMethods:
         return radio
 
     @pytest.mark.asyncio
-    async def test_grouped_select_sends_group_and_channel_without_the_mode(
-        self,
-    ) -> None:
-        """MOR-6205: IC-705 select is 08 A0 + 08 + channel, never the bare
-        08 — the radio stays in VFO for the later Store."""
-        from rigplane.radio import IcomRadio
-
-        radio = self._make_grouped_radio("ic705")
-        bound = IcomRadio.set_memory_mode.__get__(radio, type(radio))
-        await bound(5, group=7, recall=False)
-        assert radio._send_fire_and_forget.await_count == 2
-        group_frame = radio._send_fire_and_forget.call_args_list[0][0][0]
-        channel_frame = radio._send_fire_and_forget.call_args_list[1][0][0]
-        assert group_frame[4:6] == b"\x08\xa0"  # the memory group
-        assert channel_frame[4] == 0x08  # the channel, not the Memory mode
-        assert len(channel_frame) > 5  # an address rides along, not a bare 08
-        radio._send_civ_expect.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_grouped_recall_keeps_the_bare_08_last(self) -> None:
         from rigplane.radio import IcomRadio
 
@@ -455,38 +435,6 @@ class TestIcomRadioMemoryMethods:
         group_frame = radio._send_civ_expect.call_args_list[0][0][0]
         assert group_frame[4:6] == b"\x08\xa0"
         assert radio._send_civ_expect.await_count == 3
-
-    @pytest.mark.asyncio
-    async def test_band_channel_select_carries_the_channel_alone(self) -> None:
-        """MOR-6205: no CI-V group select exists on band_channel (IC-9700),
-        so the select is the channel frame; the Store's own read-back
-        reports where the write landed."""
-        from rigplane.radio import IcomRadio
-
-        radio = self._make_grouped_radio("ic9700")
-        bound = IcomRadio.set_memory_mode.__get__(radio, type(radio))
-        await bound(5, group=2, recall=False)
-        radio._send_fire_and_forget.assert_awaited_once()
-        frame_arg = radio._send_fire_and_forget.call_args[0][0]
-        assert frame_arg[4] == 0x08
-        assert len(frame_arg) > 5
-
-    @pytest.mark.asyncio
-    async def test_select_holds_the_profile_bounds(self) -> None:
-        from rigplane.radio import IcomRadio
-
-        radio = self._make_grouped_radio("ic705")
-        bound = IcomRadio.set_memory_mode.__get__(radio, type(radio))
-        with pytest.raises(ValueError, match="out of range"):
-            await bound(5, group=100, recall=False)
-        channel_only = self._make_grouped_radio("ic7610")
-        channel_bound = IcomRadio.set_memory_mode.__get__(
-            channel_only, type(channel_only)
-        )
-        with pytest.raises(ValueError, match="must be 0"):
-            await channel_bound(5, group=1, recall=False)
-        radio._send_fire_and_forget.assert_not_awaited()
-        channel_only._send_fire_and_forget.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_set_memory_contents_calls_builder(self) -> None:
