@@ -100,12 +100,7 @@
 <script lang="ts">
   import { disabledFieldReasonText } from './disabled-reason';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
-  import {
-    breakInDelayMsForRaw,
-    breakInDelayMsText,
-    breakInDelayRawForMs,
-  } from '$lib/radio/break-in-delay';
-  import type { ControlDomain } from '$lib/types/capabilities';
+  import { controlRawBounds, type ControlContract } from '$lib/radio/filter-controls';
   import { onDestroy, untrack } from 'svelte';
   import {
     type ControlFeedbackPresentationInput,
@@ -143,9 +138,9 @@
      *  (X6100, X6200). Absent (`undefined`) means no break-in control,
      *  the same no-choice treatment `notchWidthChoices` takes. */
     breakInChoices?: readonly BreakInChoice[];
-    /** MOR-6253: the published break-in delay table (raw codes to ms);
-     *  `null`/`undefined` keeps the legacy 0..255 wire-unit behaviour. */
-    breakInDelayDomain?: ControlDomain | null;
+    /** MOR-6253: the published break-in delay contract (radio codes to ms);
+     *  with no published domain the slider stays 0..255 wire units. */
+    breakInDelayContract?: ControlContract | null;
     autoTuneAvailable?: boolean;
     onAutoTune?: () => void;
   }
@@ -154,7 +149,7 @@
     onBreakInMode, onLevelChange, onApfOn, onTwinPeakToggle, onReversePaddleToggle,
     breakInDelayFeedback,
     breakInChoices,
-    breakInDelayDomain,
+    breakInDelayContract,
     autoTuneAvailable = false, onAutoTune,
   }: Props = $props();
 
@@ -248,20 +243,20 @@
     transitionId: null, outcome: null,
   });
   const breakInDelayRange = CW_LEVELS.find(([field]) => field === 'breakInDelay')!;
-  // MOR-6253: the published break-in delay table (FTX-1 raw codes 0..33 to
-  // ms); null keeps the legacy 0..255 wire-unit behaviour (every Icom).
-  let delayTable = $derived(breakInDelayDomain ?? null);
+  // MOR-6253: a published break-in delay domain puts the slider over the
+  // radio's codes and reads milliseconds; without one the slider stays 0..255.
+  let delayContract = $derived(breakInDelayContract ?? null);
+  let delayCodes = $derived(controlRawBounds(delayContract));
   const validLevel = (value: unknown): value is number =>
     typeof value === 'number' && Number.isSafeInteger(value)
-      && (delayTable === null
+      && (delayCodes === null
         ? value >= breakInDelayRange[2] && value <= breakInDelayRange[3]
           && (value - breakInDelayRange[2]) % breakInDelayRange[4] === 0
-        : breakInDelayRawForMs(delayTable, value) !== null);
-  /** The slider position: the raw code in table mode, the value itself otherwise. */
+        : delayContract!.displayToRaw(value) !== null);
+  /** The slider position: the radio's code when published, the value itself otherwise. */
   const delaySliderValue = (ms: number | null): number | null => {
     if (ms === null) return null;
-    if (delayTable === null) return ms;
-    return breakInDelayRawForMs(delayTable, ms);
+    return delayCodes === null ? ms : delayContract!.displayToRaw(ms);
   };
   function validFeedback(value: Readonly<ControlFeedbackPresentationInput<number>>): boolean {
     const { confirmed, target, requestedTarget, phase, transitionId, outcome } = value;
@@ -315,14 +310,13 @@
     }),
     {
       accepts: validLevel,
-      normalize: (value) => delayTable === null
+      normalize: (value) => delayCodes === null
         ? snapToStep(clamp(
           value, breakInDelayRange[2], breakInDelayRange[3],
         ), breakInDelayRange[4], breakInDelayRange[2])
-        : (breakInDelayRawForMs(delayTable, value) === null ? null : value),
+        : (delayContract!.displayToRaw(value) === null ? null : value),
       draftPolicy: 'reject-invalid',
-      describeTarget: (value) => delayTable === null
-        ? String(value) : breakInDelayMsText(value),
+      describeTarget: (value) => delayCodes === null ? String(value) : `${value} ms`,
     },
     (value) => setLevel('breakInDelay', value),
   );
@@ -342,9 +336,9 @@
     if (confirmed === null) {
       return t('core.cwKeyer.breakInDelay.valueText.unavailable');
     }
-    // MOR-6253: table-mode numbers read in milliseconds.
+    // MOR-6253: published delays read in milliseconds.
     const fmt = (value: number): string | number =>
-      delayTable === null ? value : breakInDelayMsText(value);
+      delayCodes === null ? value : `${value} ms`;
     const draft = breakInDelayView.draft;
     if (draft !== null) {
       return t('core.cwKeyer.breakInDelay.valueText.draft', {
@@ -369,13 +363,9 @@
     }
     return t('core.cwKeyer.breakInDelay.valueText.confirmed', { confirmed: fmt(confirmed) });
   });
-  /** The slider carries raw codes in table mode; the scalar carries ms. */
+  /** The slider carries the radio's codes when published; the scalar carries ms. */
   function delayInputMs(raw: number): number | null {
-    return delayTable === null ? raw : breakInDelayMsForRaw(delayTable, raw);
-  }
-  function delayRestoreRaw(restored: number, fallback: number): number {
-    return delayTable === null ? restored
-      : (breakInDelayRawForMs(delayTable, restored) ?? fallback);
+    return delayCodes === null ? raw : delayContract!.rawToDisplay(raw);
   }
   function noteBreakInDelayInput(target: HTMLInputElement): void {
     const ms = delayInputMs(target.valueAsNumber);
@@ -385,11 +375,11 @@
     const ms = delayInputMs(target.valueAsNumber);
     if (ms === null) return;
     const restored = breakInDelayLease.commit(ms);
-    if (restored !== null) target.value = String(delayRestoreRaw(restored, target.valueAsNumber));
+    if (restored !== null) target.value = String(delaySliderValue(restored) ?? target.valueAsNumber);
   }
   function cancelBreakInDelay(target: HTMLInputElement): void {
     const restored = breakInDelayLease.cancel();
-    if (restored !== null) target.value = String(delayRestoreRaw(restored, restored));
+    if (restored !== null) target.value = String(delaySliderValue(restored) ?? restored);
   }
   function keyBreakInDelay(event: KeyboardEvent & { currentTarget: HTMLInputElement }): void {
     if (event.key !== 'Escape') return;
@@ -494,10 +484,10 @@
           {#if field === 'breakInDelay'}
             <input
               {...INTEGRATED_RANGE_POLICY} type="range"
-              min={delayTable?.raw_min ?? min} max={delayTable?.raw_max ?? max}
-              step={delayTable?.raw_step ?? step}
+              min={delayCodes?.min ?? min} max={delayCodes?.max ?? max}
+              step={delayCodes ? 1 : step}
               value={delaySliderValue(breakInDelayView.displayed)
-                ?? (hasBreakInDelayFeedback ? undefined : (delayTable?.raw_min ?? min))}
+                ?? (hasBreakInDelayFeedback ? undefined : (delayCodes?.min ?? min))}
               title={disabledFieldReasonText(f)}
               disabled={hasBreakInDelayFeedback ? !breakInDelayView.editable : !usable(f)}
               data-command-phase={hasBreakInDelayFeedback
@@ -518,8 +508,8 @@
               data-testid="cw-keyer-breakInDelay-value"
               data-command-phase={breakInDelayView.feedback.phase}
             >{breakInDelayView.displayed === null ? ''
-                : delayTable === null ? breakInDelayView.displayed
-                : breakInDelayMsText(breakInDelayView.displayed)}
+                : delayCodes === null ? breakInDelayView.displayed
+                : `${breakInDelayView.displayed} ms`}
               <span class:command-pending={breakInDelayBusy}>{breakInDelayPhaseLabel}</span>
             </output>
             {#if breakInDelayView.announcement !== null}
@@ -537,7 +527,7 @@
               <output
                 class="cw-keyer-readout"
                 data-testid="cw-keyer-breakInDelay-value"
-              >{delayTable === null
+              >{delayCodes === null
                 ? `${rawDelayText}${rawDelayText !== '' && unit !== '' ? ` ${unit}` : ''}`
                 : (rawDelayText === '' ? '' : `${rawDelayText} ms`)}</output>
             {/if}

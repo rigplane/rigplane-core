@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
 import type { ControlFeedback } from '$lib/runtime/adapters/panel-adapters';
-import type { ControlDisplayDomain } from '$lib/radio/filter-controls';
+import { resolveControlContract } from '$lib/radio/filter-controls';
+import type { ControlContract, ControlDisplayDomain } from '$lib/radio/filter-controls';
 import { toCwProps } from '$lib/runtime/props/panel-props';
 import type { Capabilities, ControlDomain } from '$lib/types/capabilities';
 import { exactDecimalInteger } from '$lib/types/exact-decimal';
@@ -28,7 +29,7 @@ const mockProps = {
   autoTuneAvailable: false,
   cwPitchDomain: null as ControlDisplayDomain | null,
   keySpeedDomain: null as ControlDisplayDomain | null,
-  breakInDelayDomain: null as ControlDomain | null,
+  breakInDelayContract: null as ControlContract | null,
 };
 
 const mockHandlers = {
@@ -92,7 +93,7 @@ function mountPanel(overrides?: Partial<typeof mockProps>) {
       apfDisabled: false, tpfDisabled: false,
       hasCw: true, hasBreakIn: true, hasApf: true, hasTwinPeak: true,
       autoTuneAvailable: false, cwPitchDomain: null, keySpeedDomain: null,
-      breakInDelayDomain: null,
+      breakInDelayContract: null,
     });
   Object.values(mockHandlers).forEach((fn) => fn.mockClear());
   Object.assign(mockFeedback, {
@@ -377,7 +378,7 @@ describe('CwPanel key-speed domain (MOR-2475 F1)', () => {
 });
 
 describe('CwPanel break-in delay table (MOR-6253)', () => {
-  /** The FTX-1 `controls.break_in_delay` lookup domain, in caps shape. */
+  /** A published `controls.break_in_delay` lookup domain, in caps shape. */
   const tableDomain = (): ControlDomain => ({
     mapping: 'lookup',
     raw_min: 0, raw_max: 33, raw_step: 1, raw_origin: 0,
@@ -396,6 +397,10 @@ describe('CwPanel break-in delay table (MOR-6253)', () => {
       })),
     ],
   });
+  const delayContract = (controls: Record<string, ControlDomain>) => resolveControlContract(
+    { capabilities: ['cw', 'break_in'], receivers: 1, controls } as unknown as Capabilities,
+    'break_in_delay',
+  );
   const delayInput = (t: HTMLElement) =>
     t.querySelector<HTMLInputElement>('[data-testid="cw-break-in-delay"]')!;
   const mountTable = (confirmedMs: number) => {
@@ -403,7 +408,9 @@ describe('CwPanel break-in delay table (MOR-6253)', () => {
       confirmed: confirmedMs, target: null, requestedTarget: null,
       phase: 'idle', busy: false, availability: 'available', outcome: null,
     });
-    return mountPanel({ breakIn: 1, breakInDelayDomain: tableDomain() });
+    return mountPanel({
+      breakIn: 1, breakInDelayContract: delayContract({ break_in_delay: tableDomain() }),
+    });
   };
 
   it('offers only the table codes on the slider and reads milliseconds', () => {
@@ -431,8 +438,8 @@ describe('CwPanel break-in delay table (MOR-6253)', () => {
     expect(mockHandlers.onBreakInDelayChange).toHaveBeenCalledExactlyOnceWith(500);
   });
 
-  it('keeps the 0..255 percent slider without a published domain', () => {
-    const t = mountPanel({ breakIn: 1 });
+  it('keeps the 0..255 percent slider for a radio that publishes no domain (Icom)', () => {
+    const t = mountPanel({ breakIn: 1, breakInDelayContract: delayContract({}) });
     const input = delayInput(t);
     expect(input.min).toBe('0');
     expect(input.max).toBe('255');

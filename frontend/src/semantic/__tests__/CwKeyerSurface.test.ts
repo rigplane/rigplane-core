@@ -51,7 +51,9 @@ import type {
   Availability, BreakInMode, CwKeyerField, CwKeyerViewModel, DisabledReason, RadioViewModel,
 } from '../radio-view-model';
 import { setLocale, getLocale } from '$lib/i18n';
+import { resolveControlContract } from '$lib/radio/filter-controls';
 import { exactDecimalInteger } from '$lib/types/exact-decimal';
+import type { Capabilities } from '$lib/types/capabilities';
 import type {
   ControlFeedbackPresentationInput, PresentationPhase,
 } from '../../primitives/control-feedback/control-feedback-presentation';
@@ -99,7 +101,7 @@ type Handlers = {
   onTwinPeakToggle?: () => void;
   onReversePaddleToggle?: () => void;
   breakInDelayFeedback?: Readonly<BreakInDelayFeedback>;
-  breakInDelayDomain?: import('$lib/types/capabilities').ControlDomain | null;
+  breakInDelayContract?: import('$lib/radio/filter-controls').ControlContract | null;
   breakInChoices?: readonly BreakInChoice[];
   onAutoTune?: () => void;
 };
@@ -583,8 +585,14 @@ describe('Break-in Delay separates draft, submitted target and confirmed truth',
     }
   });
 
-  it('keeps the legacy 0..255 slider and bare readout without a published domain', () => {
-    const r = render(base(), { breakInDelayFeedback: feedback('idle', { confirmed: 64 }) });
+  it('keeps the 0..255 slider and bare readout for a radio with no domain (Icom)', () => {
+    const r = render(base(), {
+      breakInDelayFeedback: feedback('idle', { confirmed: 64 }),
+      breakInDelayContract: resolveControlContract(
+        { capabilities: ['cw', 'break_in'], receivers: 1, controls: {} } as unknown as Capabilities,
+        'break_in_delay',
+      ),
+    });
     try {
       const input = r.input('breakInDelay')!;
       expect(input.min).toBe('0');
@@ -765,7 +773,7 @@ describe('Break-in Delay separates draft, submitted target and confirmed truth',
 /* ── MOR-6253 — the published break-in delay table ─────────── */
 
 describe('Break-in Delay follows the published table when the caps carry it', () => {
-  /** The FTX-1 `controls.break_in_delay` lookup domain, in caps shape. */
+  /** A published `controls.break_in_delay` lookup domain, in caps shape. */
   const tableDomain = () => ({
     mapping: 'lookup' as const,
     raw_min: 0, raw_max: 33, raw_step: 1, raw_origin: 0,
@@ -785,9 +793,17 @@ describe('Break-in Delay follows the published table when the caps carry it', ()
     ],
   });
 
+  const tableContract = () => resolveControlContract(
+    {
+      capabilities: ['cw', 'break_in'], receivers: 1,
+      controls: { break_in_delay: tableDomain() },
+    } as unknown as Capabilities,
+    'break_in_delay',
+  );
+
   it('offers only the table codes on the slider and reads milliseconds', () => {
     const r = render(base(), {
-      breakInDelayDomain: tableDomain(),
+      breakInDelayContract: tableContract(),
       breakInDelayFeedback: feedback('idle', { confirmed: 200 }),
     });
     try {
@@ -805,7 +821,7 @@ describe('Break-in Delay follows the published table when the caps carry it', ()
     const onLevelChange = vi.fn();
     const r = render(base(), {
       onLevelChange,
-      breakInDelayDomain: tableDomain(),
+      breakInDelayContract: tableContract(),
       breakInDelayFeedback: feedback('idle', { confirmed: 200 }),
     });
     try {
@@ -822,7 +838,7 @@ describe('Break-in Delay follows the published table when the caps carry it', ()
 
   it('renders the confirmed table value with its unit after confirmation', () => {
     const r = render(base(), {
-      breakInDelayDomain: tableDomain(),
+      breakInDelayContract: tableContract(),
       breakInDelayFeedback: feedback('confirmed', {
         confirmed: 3000, requestedTarget: 3000,
         transitionId: '[1,"command","confirmed"]', outcome: { phase: 'confirmed' },

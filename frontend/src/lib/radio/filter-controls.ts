@@ -270,7 +270,8 @@ export type NrLevelProjection = Readonly<{
 }>;
 
 /** The `controls` entries served by the shared contract path (MOR-2475). */
-export type ControlDomainKey = 'nr_level' | 'manual_notch_freq' | 'nb_depth';
+export type ControlDomainKey =
+  'nr_level' | 'manual_notch_freq' | 'nb_depth' | 'break_in_delay';
 
 type ControlSpec = Readonly<{
   /** Capability tag whose declaration makes the control adjustable; `null`
@@ -285,6 +286,7 @@ const CONTROL_SPECS: Readonly<Record<ControlDomainKey, ControlSpec>> = {
   nr_level: { capability: 'nr', defaults: CONTROL_DEFAULTS.nr_level },
   manual_notch_freq: { capability: null, defaults: null },
   nb_depth: { capability: null, defaults: null },
+  break_in_delay: { capability: null, defaults: null },
 };
 
 const nrLevelContracts = new WeakMap<ControlDisplayRange, NrLevelContract>();
@@ -520,6 +522,19 @@ export function resolveControlContract(
   } catch {
     return emptyControlContract();
   }
+}
+
+/** The raw codes at the two ends of a published contract, for a control whose
+ *  slider runs over the codes because its display values are unevenly spaced;
+ *  `null` when the radio publishes nothing usable. */
+export function controlRawBounds(
+  contract: ControlContract | null | undefined,
+): Readonly<{ min: number; max: number }> | null {
+  const domain = contract?.displayDomain;
+  if (!contract || !domain) return null;
+  const min = contract.displayToRaw(domain.min);
+  const max = contract.displayToRaw(domain.max);
+  return min === null || max === null ? null : { min, max };
 }
 
 /** Resolve NR display/readback and command encoding from the shared contract. */

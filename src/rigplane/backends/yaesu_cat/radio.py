@@ -3897,12 +3897,10 @@ class YaesuCatRadio:
     def _break_in_delay_ms_from_code(self, code: int) -> int:
         """Decode a CAT break-in delay code into ms via the profile domain.
 
-        The code addresses the ``break_in_delay`` raw lattice directly and
-        the decoded display value is the delay in ms (FTX-1 CAT manual
-        2508-C p.23: 00 = 30 ms … 33 = 3000 ms). Without a published domain
-        the number passes through unchanged (FT-991A keeps its current
-        behaviour). Raises ``ValueError`` when the profile publishes a
-        domain and the code falls outside it.
+        A profile that publishes a ``break_in_delay`` domain lists which delay
+        each code stands for; without one the number on the wire is passed
+        through. Raises ``ValueError`` when a domain is published and the code
+        falls outside it.
         """
         domain = self._published_control_domain("break_in_delay")
         if domain is None:
@@ -3926,10 +3924,9 @@ class YaesuCatRadio:
     async def set_break_in_delay(self, delay: int) -> None:
         """Set CW break-in delay in milliseconds (30–3000).
 
-        The value must lie on the profile's ``break_in_delay`` domain; an
-        off-table value raises ``ValueError`` before any CAT write. Without
-        a published domain the number passes through unchanged (FT-991A
-        keeps its current behaviour).
+        With a published ``break_in_delay`` domain the value must be one of
+        its delays; any other raises ``ValueError`` before any CAT write.
+        Without a domain the number passes through unchanged.
         """
         domain = self._published_control_domain("break_in_delay")
         if domain is None:

@@ -21,8 +21,8 @@
     breakInDelayFeedback?: Readonly<BreakInDelayFeedback>;
     /** MOR-2729: profile-published break-in choices for the surface pin. */
     breakInChoices?: readonly { value: number; label: string }[];
-    /** MOR-6253: published break-in delay table; absent keeps legacy units. */
-    breakInDelayDomain?: import('$lib/types/capabilities').ControlDomain | null;
+    /** MOR-6253: published break-in delay contract; absent keeps legacy units. */
+    breakInDelayContract?: import('$lib/radio/filter-controls').ControlContract | null;
     pitchFeedback?: Readonly<CommandScalarFeedback>;
     keySpeedFeedback?: Readonly<CommandScalarFeedback>;
     autoTuneAvailable?: boolean;
@@ -36,7 +36,7 @@
 
   let {
     view, presentation = 'grouped', standard = false, scalarPresentation,
-    breakInDelayFeedback, breakInChoices, breakInDelayDomain, pitchFeedback, keySpeedFeedback, autoTuneAvailable = false,
+    breakInDelayFeedback, breakInChoices, breakInDelayContract, pitchFeedback, keySpeedFeedback, autoTuneAvailable = false,
     onBreakInMode, onLevelChange, onApfOn, onTwinPeakToggle, onReversePaddleToggle, onAutoTune,
   }: Props = $props();
 </script>
@@ -47,7 +47,7 @@
       {#if presentation === 'grouped'}
         <CwKeyerSurface
           {view} continuousHandles={handles} {standard} {breakInDelayFeedback} {breakInChoices}
-          {breakInDelayDomain} {autoTuneAvailable}
+          {breakInDelayContract} {autoTuneAvailable}
           {onBreakInMode} {onLevelChange} {onApfOn} {onTwinPeakToggle}
           {onReversePaddleToggle} {onAutoTune}
         />
@@ -57,7 +57,7 @@
           <div data-slot="pitch-hz">{@render handles.pitchHz(scalarPresentation)}</div>
           <CwKeyerSurface
             {view} continuousHandles={handles} showKeyerSpeed={false} showPitchHz={false}
-            {breakInDelayFeedback} {breakInChoices} {breakInDelayDomain} {autoTuneAvailable}
+            {breakInDelayFeedback} {breakInChoices} {breakInDelayContract} {autoTuneAvailable}
             {onBreakInMode} {onLevelChange} {onApfOn} {onTwinPeakToggle}
             {onReversePaddleToggle} {onAutoTune}
           />

@@ -143,9 +143,8 @@ _PLACEHOLDER_REGEX: dict[str, tuple[str, Any]] = {
     # reply parser accept the same shape.
     "code:02d": (r"(?P<code>\d{2})", int),
     "idx:02d": (r"(?P<idx>\d{2})", int),
-    # ``SD`` break-in delay. The FTX-1 reply is a two-digit code (MOR-6253);
-    # the FT-991A template is four digits and keeps the lenient 2-4 digit
-    # read (MOR-561).
+    # ``SD`` break-in delay, as the profile's template declares it: a two-digit
+    # code (MOR-6253), or four digits with a lenient 2-4 digit read (MOR-561).
     "delay:02d": (r"(?P<delay>\d{2})", int),
     "delay:04d": (r"(?P<delay>\d{2,4})", int),
     "head": (r"(?P<head>.)", str),
