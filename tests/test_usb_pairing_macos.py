@@ -24,6 +24,7 @@ from rigplane.audio._usb_pairing import (
 )
 from rigplane.audio._usb_raw_macos import RawMacos
 from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo, FakeAudioBackend
+from rigplane.audio.usb_driver import AudioDeviceSelectionError, UsbAudioDriver
 from rigplane.profiles import get_radio_profile
 from rigplane.testing.timing import await_until, virtual_clock, wait_until
 
@@ -215,8 +216,8 @@ def test_recording_adapter_uses_usb_ancestry_and_uid_location(
 
 
 @pytest.mark.parametrize("radio_capture_present", [True, False])
-def test_uid_serial_location_collision_never_assigns_webcam_to_radio(
-    radio_capture_present,
+async def test_uid_serial_location_collision_never_assigns_webcam_to_radio(
+    radio_capture_present, monkeypatch
 ):
     session = _macos_session()
     raw = session["raw"]["macos"]
@@ -229,7 +230,8 @@ def test_uid_serial_location_collision_never_assigns_webcam_to_radio(
             row for row in raw["audio_devices"] if row["device_id"] != 137
         ]
     snapshot = _adapt(session)
-    result = pair(snapshot, MAC_PORT, get_radio_profile("IC-705").usb_identity)
+    identity = get_radio_profile("IC-705").usb_identity
+    result = pair(snapshot, MAC_PORT, identity)
     if radio_capture_present:
         assert isinstance(result, PairOk), result
         assert (result.rx_index, result.tx_index, result.codec_node) == (
@@ -238,11 +240,20 @@ def test_uid_serial_location_collision_never_assigns_webcam_to_radio(
             "4295496626",
         )
     else:
-        assert isinstance(result, PairRefused), result
-        assert result.reason == "no_codec"
-        assert result.candidates
-        candidate = next(c for c in result.candidates if c.portaudio_index == 4)
-        assert (candidate.direction, candidate.near_radio) == ("capture", False)
+        # MOR-6241: the radio's own codec lists render only. The webcam is
+        # never the radio's receive: receive has no device, transmit is the
+        # radio's codec, and a receive start refuses on its own.
+        assert isinstance(result, PairOk), result
+        assert result.rx_index is None
+        assert (result.tx_index, result.codec_node) == (1, "4295496626")
+        backend, _ = _inject_macos(monkeypatch, session)
+        driver = UsbAudioDriver(
+            backend=backend, serial_port=MAC_PORT, usb_identity=identity
+        )
+        with pytest.raises(AudioDeviceSelectionError) as raised:
+            await driver.start_rx(lambda _frame: None)
+        assert raised.value.missing_direction == "rx"
+        assert not (backend.rx_streams or backend.tx_streams or backend.duplex_streams)
     endpoint = next(e for e in snapshot.endpoints if e.os_id == webcam["uid"])
     assert endpoint.owner == "opaque:" + webcam["uid"]
 

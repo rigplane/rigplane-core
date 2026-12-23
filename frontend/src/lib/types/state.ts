@@ -504,11 +504,14 @@ export interface AudioDeviceCandidatePublic {
  * refusal. On ``device_in_use`` only, MOR-5628 adds the endpoint that was
  * opened (with its PortAudio device name), the modes, the raw error and
  * who holds it; see ``api_contract.AudioStartFailureDetailRecord``.
+ * ``missingDirection`` (MOR-6241) is the direction whose device is
+ * missing when the refusal is one direction's own.
  */
 export interface AudioStartFailureDetailPublic {
   reason: string;
   candidates: AudioCandidateSummaryPublic[] | null;
   pairingCheck?: string;
+  missingDirection?: "rx" | "tx";
   treeReadCause?: "native_pending" | "powershell_fallback" | "pool_saturated";
   treeReadDurationMs?: number;
   treeSource?: "last_good";

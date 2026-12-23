@@ -352,6 +352,9 @@ _RIGS_DIR = Path(__file__).parents[1] / "rigs"
 # loudly (format_command raises) instead of the profile silently timing
 # out on the wire.
 _READ_SAMPLE_PARAMS: tuple[dict[str, str], ...] = (
+    {"band": "0"},
+    {"band": "1"},
+    {"band": "2"},
     {"receiver": "0"},
     {"receiver": "1"},
     {"type": "8"},

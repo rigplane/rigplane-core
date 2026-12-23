@@ -179,6 +179,7 @@ from .api_contract import (  # noqa: TID251
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
     MemoryCapability,
+    PreampBandGroup,
     UnappliedWritesCapability,
 )
 from .handlers.scope_summary import (  # noqa: TID251
@@ -990,6 +991,28 @@ def _serialize_choices(
     if not values or not labels:
         return []
     return [{"value": value, "label": labels[str(value)]} for value in values]
+
+
+def _serialize_pre_band_groups(profile: "RadioProfile") -> list[PreampBandGroup]:
+    """Publish the preamp's band groups (MOR-6247), in declared order.
+
+    Returns one entry per ``[[preamp.band_groups]]`` row — the wire digit,
+    the ``[minHz, maxHz)`` tuning range it serves and its own steps and
+    labels — and ``[]`` for every profile whose preamp command carries no
+    band digit. The web UI picks the entry holding the tuned frequency, so
+    ``preValues``/``preLabels`` beside it stay the radio-wide domain that
+    served before any frequency is known.
+    """
+    return [
+        {
+            "group": band_group.group,
+            "minHz": band_group.min_hz,
+            "maxHz": band_group.max_hz,
+            "values": list(band_group.values),
+            "labels": dict(band_group.labels or {}),
+        }
+        for band_group in profile.pre_band_groups
+    ]
 
 
 def _serialize_tx_bands(profile: "RadioProfile") -> list[dict[str, object]] | None:
@@ -4902,6 +4925,11 @@ class WebServer:
                         list(profile.pre_values) if profile.pre_values else None
                     ),
                     "preLabels": profile.pre_labels,
+                    **(
+                        {"preBandGroups": _serialize_pre_band_groups(profile)}
+                        if profile.pre_band_groups
+                        else {}
+                    ),
                     "agcModes": (
                         list(profile.agc_modes) if profile.agc_modes else None
                     ),
@@ -5829,6 +5857,11 @@ class WebServer:
                         list(profile.pre_values) if profile.pre_values else [0]
                     ),
                     "preLabels": profile.pre_labels if profile.pre_labels else {},
+                    **(
+                        {"preBandGroups": _serialize_pre_band_groups(profile)}
+                        if profile.pre_band_groups
+                        else {}
+                    ),
                     "agcModes": (list(profile.agc_modes) if profile.agc_modes else []),
                     "agcLabels": profile.agc_labels if profile.agc_labels else {},
                     "agcReadback": _serialize_agc_readback(profile),

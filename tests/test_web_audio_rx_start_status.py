@@ -738,10 +738,13 @@ def test_topology_that_does_not_match_the_enumeration_names_it(monkeypatch):
         lambda *args, **kwargs: PairOk(41, 42, "rx", "tx", "codec", "MME", ()),
     )
     records = RawWindows.from_json_dict(_w1_session()["raw"]["windows"])
+    selection = UsbAudioDriver._select_topology_devices(driver, [], records, "COM3")
+    # MOR-6241: each direction carries the refusal; receive raises its own.
     with pytest.raises(AudioDeviceSelectionError) as raised:
-        UsbAudioDriver._select_topology_devices(driver, [], records, "COM3")
+        selection.device("rx")
     detail = classify_audio_start_failure(raised.value)
     assert (detail.reason, detail.detail_reason) == ("other", "topology_mismatch")
+    assert detail.missing_direction == "rx"
 
 
 def test_untyped_selection_error_stays_unclassified_and_a_typed_one_wins():

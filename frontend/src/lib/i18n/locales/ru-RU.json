@@ -348,6 +348,7 @@
   "core.toast.controllerLocalRequired": "Это действие доступно только на локальном хосте.",
   "core.toast.remoteDisabled": "Удалённое управление на хосте выключено.",
   "core.toast.txAudioServerUnavailable": "TX-аудио недоступно — сервер отказался запускать передачу",
+  "core.toast.txAudioStationDeviceMissing": "На компьютере станции не найдено звуковое устройство радио для передачи. Закройте программы, которые используют звуковую карту радио, или выберите устройство в настройках звука на том компьютере и попробуйте снова.",
   "core.toast.txAudioMicPermissionDenied": "Доступ к микрофону запрещён — TX-аудио не запустить",
   "core.toast.txAudioCaptureUnsupported": "Этот браузер не поддерживает захват микрофона",
   "core.toast.txAudioInsecureContext": "Микрофону нужно защищённое соединение. Откройте страницу по адресу https:// (сервер с --tls) или на localhost.",

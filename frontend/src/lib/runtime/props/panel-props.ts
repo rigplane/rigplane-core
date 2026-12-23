@@ -25,6 +25,7 @@ import {
 } from '$lib/radio/filter-controls';
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
 import { decodeControlDomain, encodeControlDomain } from '$lib/radio/control-domain';
+import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { isFieldAvailable, isFieldFreshlyObserved, isFieldRead } from '$lib/state/field-status';
 import { finiteValue } from '../../../primitives/reading-text';
 import { FULL_RF_POWER_SCALE, type RfPowerScale } from '../../../primitives/scalar/value-control-core';
@@ -403,8 +404,10 @@ export function toRfFrontEndProps(
   // (declared [0, 1], no P.AMP2 stage) would otherwise get an invented
   // option it can't honor. Mirrors `toAgcProps`'s `agcModes: caps?.agcModes
   // ?? []` (MOR-1523 R1: this was the last un-converted twin of that fix).
-  const preValues = caps?.preValues ?? [];
-  const preLabels = caps?.preLabels ?? {};
+  // MOR-6247: a radio whose preamp command addresses a band group offers
+  // only the steps of the group holding the active receiver's tuned
+  // frequency; every other radio keeps the radio-wide catalog.
+  const { values: preValues, labels: preLabels } = preampChoicesFor(caps, rx?.freqHz);
   const rfGainAvailable = activeFieldShown(state, 'rfGain');
   const squelchAvailable = activeFieldShown(state, 'squelch');
   const attAvailable = activeFieldShown(state, 'att');

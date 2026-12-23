@@ -130,7 +130,8 @@ def read_raw_linux(sysfs_root: str = "/sys", timeout_s: float = 5.0) -> RawLinux
     }
     devices: dict[str, list[dict[str, Any]]] = {"tty": [], "sound": []}
     for kind in devices:
-        for entry in entries(root / "class" / kind, kind):
+        class_entries = entries(root / "class" / kind, kind)
+        for entry in class_entries:
             if kind == "sound" and not re.fullmatch(r"card\d+", entry.name):
                 continue
             try:
@@ -152,6 +153,12 @@ def read_raw_linux(sysfs_root: str = "/sys", timeout_s: float = 5.0) -> RawLinux
                 if kind == "sound":
                     row["id"] = read(entry / "id", optional=True)
                     row["name"] = names.get(int(entry.name[4:]))
+                    # The card's own directions, there whoever holds the device (MOR-6241).
+                    row["pcm"] = sorted(
+                        pcm.name
+                        for pcm in class_entries
+                        if re.fullmatch(rf"pcmC{entry.name[4:]}D0[cp]", pcm.name)
+                    )
                 devices[kind].append(row)
             except Exception as exc:
                 fail(kind, exc)

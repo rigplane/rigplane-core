@@ -494,7 +494,7 @@ def native_driver(monkeypatch: pytest.MonkeyPatch):
     device = usb_driver.UsbAudioDevice(19, "USB Audio CODEC", 2, 2)
 
     async def select(**_kwargs: object):
-        return device, device
+        return usb_driver.UsbAudioSelection(device, device)
 
     monkeypatch.setattr(driver, "_select_devices_bounded", select)
     return driver, state, events, handles

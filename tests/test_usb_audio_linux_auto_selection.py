@@ -1,31 +1,77 @@
 """Synthetic Linux USB driver selection; not hardware-verified."""
 
+from dataclasses import replace
+
 import pytest
 from test_usb_pairing_linux import LINUX_PORT, _inject_linux
 
-from rigplane.audio.usb_driver import AudioDeviceSelectionError, UsbAudioDriver
+from rigplane.audio.usb_driver import (
+    AudioDeviceSelectionError,
+    UsbAudioDriver,
+    classify_audio_start_failure,
+)
 
 
 @pytest.mark.parametrize("direction", ["rx", "tx"])
 @pytest.mark.parametrize("channels", [(0, 2), (2, 0), (0, 0)])
-async def test_linux_serial_auto_requires_complete_usb_pair_before_open(
+async def test_linux_serial_auto_starts_the_listed_direction_and_refuses_the_other(
     tmp_path, monkeypatch, direction, channels
 ):
-    """Synthetic missing channel directions; not hardware-verified."""
+    """Synthetic missing channel directions; not hardware-verified.
+
+    MOR-6241: the direction the radio's card lists starts on its own and the
+    other is refused alone with its own reason; a card listing neither
+    direction refuses both.
+    """
     backend, sd, identity, _ = _inject_linux(tmp_path, monkeypatch)
     row = sd.query_devices()[0]
     row["max_input_channels"], row["max_output_channels"] = channels
+    backend._devices[0] = replace(
+        backend._devices[0], input_channels=channels[0], output_channels=channels[1]
+    )
     driver = UsbAudioDriver(
         backend=backend, serial_port=LINUX_PORT, usb_identity=identity
     )
-    with pytest.raises(RuntimeError):
-        if direction == "rx":
-            await driver.start_rx(lambda _: None)
+    listed = {name for name, count in zip(("rx", "tx"), channels, strict=True) if count}
+    other = "tx" if direction == "rx" else "rx"
+    start = (
+        (lambda: driver.start_rx(lambda _: None))
+        if direction == "rx"
+        else driver.start_tx
+    )
+    try:
+        if direction not in listed:
+            with pytest.raises(RuntimeError) as raised:
+                await start()
+            detail = classify_audio_start_failure(raised.value)
+            if listed:
+                assert (detail.detail_reason, detail.missing_direction) == (
+                    f"no_{direction}_device",
+                    direction,
+                )
+            else:
+                assert (detail.detail_reason, detail.missing_direction) == (
+                    "no_codec",
+                    None,
+                )
+            assert not (
+                backend.rx_streams or backend.tx_streams or backend.duplex_streams
+            )
         else:
-            await driver.start_tx()
-    assert not (backend.rx_streams or backend.tx_streams or backend.duplex_streams)
-    assert driver.selected_rx_device is None
-    assert driver.selected_tx_device is None
+            await start()
+            streams = backend.rx_streams if direction == "rx" else backend.tx_streams
+            assert len(streams) == 1 and streams[0].running
+            assert getattr(driver, f"selected_{direction}_device").index == 0
+        # The cache says what was really found: only the listed direction.
+        assert (getattr(driver, f"selected_{direction}_device") is not None) == (
+            direction in listed
+        )
+        assert (getattr(driver, f"selected_{other}_device") is not None) == (
+            other in listed
+        )
+    finally:
+        await driver.stop_tx()
+        await driver.stop_rx()
 
 
 @pytest.mark.parametrize(

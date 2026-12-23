@@ -375,6 +375,7 @@
   "core.toast.controllerLocalRequired": "この操作はローカルホストでのみ利用できます。",
   "core.toast.remoteDisabled": "このホストではリモート制御が無効になっています。",
   "core.toast.txAudioServerUnavailable": "TX オーディオを利用できません — サーバーが送信の開始を拒否しました",
+  "core.toast.txAudioStationDeviceMissing": "ステーションのパソコンで、無線機の送信用オーディオ機器が見つかりません。無線機のサウンドカードを使っているプログラムを閉じるか、そのパソコンのオーディオ設定で機器を選び、もう一度お試しください。",
   "core.toast.txAudioMicPermissionDenied": "マイクへのアクセスが拒否されました — TX オーディオを開始できません",
   "core.toast.txAudioCaptureUnsupported": "このブラウザーはマイクのキャプチャに対応していません",
   "core.toast.txAudioInsecureContext": "マイクには安全な接続が必要です。このページを https://（サーバーの --tls アドレス）または localhost で開いてください。",
