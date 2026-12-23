@@ -16,8 +16,10 @@ through ``GET /api/v1/memories`` or a ``memory_to_vfo`` recall.
 
 - ``IC-7610`` (default): channel-addressed memory with a verified
   ``[memory].write_layout`` and no ``memory_read`` capability — Store and
-  Clear both pass the write-layout admission gate; read-back is a recall.
-  The fake admits ``set_memory_mode`` / ``memory_write`` / ``memory_clear``
+  Clear both pass the write-layout admission gate. The single-channel read
+  decodes from that write record (MOR-6205), so the server answers
+  ``count=1`` and the Store/Clear read-back applies. The fake admits
+  ``set_memory_mode`` / ``memory_write`` / ``memory_clear``
   in ``supports_command`` (MOR-6205), so the server publishes the
   ``memory_write`` / ``memory_clear`` tags and the new window offers
   Store/Clear on the number grid.
@@ -32,6 +34,11 @@ through ``GET /api/v1/memories`` or a ``memory_to_vfo`` recall.
   refused ``memory_write_unverified`` before anything is enqueued, and the
   fake admits no memory verb in ``supports_command`` — no tag is published
   and the window offers no Store/Clear button.
+- ``IC-905``: NO ``[memory]`` section at all — the window gets the number
+  grid with Store only (``memory_write`` needs no write layout, but
+  ``memory_clear`` does, so no Clear tag and no Clear button), and every
+  single-channel read answers 404 "no memory listing" (MOR-6205: the Store
+  read-back keeps the "sent" verdict).
 
 Seeding (all repeatable, ``GROUP:CHANNEL`` addresses group 0 on the
 channel-addressed fakes):
@@ -74,7 +81,7 @@ sys.path.insert(0, str(ROOT / "tests" / "e2e"))
 from journey_web_server import JourneyRadio  # noqa: E402
 from serial_stub import _MockObservationPoller  # noqa: E402
 
-MODELS = ("IC-7610", "IC-705", "FTX-1")
+MODELS = ("IC-7610", "IC-705", "FTX-1", "IC-905")
 
 
 class MemoryJourneyRadio(JourneyRadio):

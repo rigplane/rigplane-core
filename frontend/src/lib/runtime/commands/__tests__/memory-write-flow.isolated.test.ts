@@ -170,6 +170,8 @@ describe('MOR-6205 requestRadioStore', () => {
     await untilCalls(2);
     ackPending(1);
     await expect(promise).resolves.toMatchObject({ outcome: 'sent', entry: null });
+    // The verdict is sent AFTER the single read answered 404 — not instead of it.
+    expect(readSlot).toHaveBeenCalledExactlyOnceWith(null, 5);
   });
 
   it('reports a non-404 read failure as unread, not sent', async () => {
@@ -319,6 +321,8 @@ describe('MOR-6205 requestRadioClear', () => {
     await Promise.resolve();
     ackPending(0);
     await expect(promise).resolves.toMatchObject({ outcome: 'sent', entry: null });
+    // The verdict is sent AFTER the single read answered 404 — not instead of it.
+    expect(readSlot).toHaveBeenCalledExactlyOnceWith(null, 5);
   });
 
   it('reports a non-404 read failure after the clear as unread, not sent', async () => {

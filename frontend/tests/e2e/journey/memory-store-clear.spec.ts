@@ -29,9 +29,13 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  *   (Stored / mismatch / could not be read back).
  * - Clear on a readable radio: the row's own Clear button asks once, sends
  *   the grouped clear, and the read-back drops the row.
- * - Store/Clear on a radio the program cannot read (IC-7610, the number
- *   grid): the pickers list bare numbers — nothing is claimed about the
- *   slots — and the window says only what was sent ("Sent to N").
+ * - Store/Clear on a channel-addressed radio without a list (IC-7610,
+ *   the number grid): the pickers list bare numbers — nothing is claimed
+ *   about the slots — but the write still reads the one channel back and
+ *   reports it (Stored / mismatch / not stored / Cleared / still stored).
+ * - Store on a radio the server cannot read at all (IC-905, no memory
+ *   section: the single read answers 404): the window says only what was
+ *   sent ("Sent to N").
  * - A radio without the write (FTX-1): no Store/Clear buttons anywhere,
  *   even with stored channels listed.
  */
@@ -217,7 +221,7 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     ));
   });
 
-  test('store from the window says only what was sent (the radio cannot be read back)', async ({ page }) => {
+  test('store from the window reads the channel back and says it is stored', async ({ page }) => {
     await openMemorySurface(page);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
     // The IC-7610 profile declares no memory_read capability: the window is
@@ -234,9 +238,10 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await page.getByTestId('mw-store-channel').selectOption('3');
     await page.getByTestId('mw-store-go').click({ timeout: 5_000 });
 
-    // Unknown contents: stored without a second question, and the window
-    // reports only what was sent — no read-back exists on this radio.
-    await expect(page.getByTestId('mw-write-notice')).toContainText('Sent to 03.');
+    // The single-channel probe found the slot empty, so the write goes out
+    // without a second question — and the read-back after it reports the
+    // store, even though this radio has no channel list.
+    await expect(page.getByTestId('mw-write-notice')).toContainText('Stored in 03.');
     await expect
       .poll(() => sentMemoryCommands(page))
       .toEqual([
@@ -247,7 +252,7 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
 
-  test('clear from the grid dialog asks once and says only what was sent', async ({ page }) => {
+  test('clear from the grid dialog asks once and the read-back reports it cleared', async ({ page }) => {
     await openMemorySurface(page);
 
     await expect(page.getByTestId('mw-clear-open')).toBeVisible();
@@ -257,7 +262,7 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expect(page.getByTestId('mw-clear-ask')).toContainText('Clear 03?');
     await page.getByTestId('mw-clear-go').click({ timeout: 5_000 });
 
-    await expect(page.getByTestId('mw-write-notice')).toContainText('Sent to 03.');
+    await expect(page.getByTestId('mw-write-notice')).toContainText('Cleared 03.');
     await expect
       .poll(() => sentMemoryCommands(page))
       .toEqual([{ name: 'memory_clear', params: { channel: 3 } }]);
@@ -308,6 +313,93 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expect(page.getByTestId('mw-store-channel')).toHaveCount(0);
     await expect(page.getByTestId('memory-window')).toBeVisible();
     await expect(page.getByTestId('mw-store')).toBeVisible();
+  });
+});
+
+const IC7610_SPOIL_PORT = journeyPort(18775);
+
+test.describe('memory seam, IC-7610 simulator: the read-back disagrees with what was sent', () => {
+  test.use({ baseURL: `http://127.0.0.1:${IC7610_SPOIL_PORT}` });
+
+  let server: JourneyServerHandle | undefined;
+  test.beforeAll(async () => {
+    // Channel 6 is stored with 7.100.000 LSB and spoils writes 1 kHz up, so
+    // the read-back after a Store mismatches what the window sent.
+    server = await startMemoryServer(IC7610_SPOIL_PORT, 'IC-7610', [
+      '--seed', '0:6=7100000,LSB',
+      '--spoil', '0:6',
+    ]);
+  });
+  test.afterAll(async () => {
+    await server?.kill();
+  });
+
+  test('the window says the slot holds something else, not what was sent', async ({ page }) => {
+    await openMemorySurface(page);
+    await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
+
+    await page.getByTestId('mw-store').click({ timeout: 5_000 });
+    await page.getByTestId('mw-store-channel').selectOption('6');
+    await page.getByTestId('mw-store-go').click({ timeout: 5_000 });
+
+    // The stored question names what is there now.
+    await expect(page.getByTestId('mw-store-ask')).toContainText('7.100');
+    await page.getByTestId('mw-store-go').click({ timeout: 5_000 });
+
+    // The read-back disagrees: the window says plainly what the slot holds
+    // instead of claiming the store.
+    await expect(page.getByTestId('mw-write-notice')).toContainText('not what was sent');
+    await expect(page.getByTestId('mw-write-notice')).toContainText('14.075');
+    // And the Store select never put the radio on the channel: the VFO is
+    // still where the operator left it.
+    await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
+  });
+});
+
+const IC905_PORT = journeyPort(18776);
+
+test.describe('memory seam, IC-905 simulator (no memory section: the single read answers 404)', () => {
+  test.use({ baseURL: `http://127.0.0.1:${IC905_PORT}` });
+
+  let server: JourneyServerHandle | undefined;
+  test.beforeAll(async () => {
+    server = await startMemoryServer(IC905_PORT, 'IC-905');
+  });
+  test.afterAll(async () => {
+    await server?.kill();
+  });
+
+  test('store from the window says only what was sent (the radio cannot be read back)', async ({ page }) => {
+    await openMemorySurface(page);
+    await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
+    // No memory section, no list, no Clear tag: the number grid with Store
+    // only.
+    await expect(page.getByTestId('mw-slot-3')).toHaveText('03');
+    await expect(page.getByTestId('mw-clear-open')).toHaveCount(0);
+
+    await expect(page.getByTestId('mw-store')).toBeVisible();
+    await page.getByTestId('mw-store').click({ timeout: 5_000 });
+    // Bare numbers — the picker claims nothing about the slots.
+    expect(await storeOptionLabels(page)).toContain('03');
+    await page.getByTestId('mw-store-channel').selectOption('3');
+    await page.getByTestId('mw-store-go').click({ timeout: 5_000 });
+
+    // The probe cannot tell what is there (the single read answers 404),
+    // so the question says so honestly …
+    await expect(page.getByTestId('mw-store-ask')).toContainText('cannot tell');
+    await page.getByTestId('mw-store-go').click({ timeout: 5_000 });
+
+    // … and the read-back after the write answers the same 404, so the
+    // window reports only what was sent.
+    await expect(page.getByTestId('mw-write-notice')).toContainText('Sent to 03.');
+    await expect
+      .poll(() => sentMemoryCommands(page))
+      .toEqual([
+        { name: 'set_memory_mode', params: { channel: 3, recall: false } },
+        { name: 'memory_write', params: {} },
+      ]);
+    // The Store select never puts the radio on the channel.
+    await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
 });
 
