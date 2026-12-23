@@ -88,10 +88,8 @@ class _Authority:
         *,
         ready: asyncio.Future[None],
         expires_at_monotonic: float,
-        request_provider_generation: int | None = None,
     ) -> asyncio.Task[_Submission]:
         self.calls.append("transmit_on")
-        del request_provider_generation
         submission = _Submission(self.next_outcome)
         self.submissions.append(submission)
 

@@ -15,10 +15,8 @@ export interface ManagedTxDependencies {
   invalidate(): void;
   /** MOR-5457: drop the retained TX claim (intentional disconnect / radio change). */
   clearClaim?(): void;
-  /** MOR-6111: the provider generation known at the press; absent reads as unknown. */
-  pressProviderGeneration?(): number | null;
-  sendPtt(operation: PttOperation, providerGeneration?: number | null): Promise<Outcome>;
-  submit(operation: ManagedOperation, providerGeneration?: number | null): Promise<Outcome>;
+  sendPtt(operation: PttOperation): Promise<Outcome>;
+  submit(operation: ManagedOperation): Promise<Outcome>;
   onLatchRefusal?(error?: unknown): void;
   /** Persists TOT and owns canonical projection invalidation on failure. */
   setTot(configuredSeconds: number | null): Promise<void>;
@@ -48,6 +46,7 @@ export class ManagedTxController {
   #audioPreparation: Promise<boolean> | null = null;
   #audioNeedsCleanup = false;
   #forceOffInFlight: Promise<void> | null = null;
+  #submitInFlight = false;
   #offAudioDied: () => void;
   #offPresentationTick: () => void;
   #offAuthorityChanged: () => void;
@@ -94,13 +93,10 @@ export class ManagedTxController {
 
   pttOn(): void {
     const generation = ++this.#generation;
-    // MOR-6111: capture the generation before the microphone opens; the
-    // request belongs to the radio connection it was made under.
-    const pressGeneration = this.dependencies.pressProviderGeneration?.() ?? null;
     this.#flow = 'ptt';
     this.#pttAttempted = false;
     this.#onCycle = { pending: true };
-    void this.#sendPttOn(generation, pressGeneration);
+    void this.#sendPttOn(generation);
   }
 
   async pttOff(options: { automatic?: boolean } = {}): Promise<void> {
@@ -126,12 +122,9 @@ export class ManagedTxController {
       return;
     }
     const generation = ++this.#generation;
-    // MOR-6111: capture the generation before the microphone opens; the
-    // request belongs to the radio connection it was made under.
-    const pressGeneration = this.dependencies.pressProviderGeneration?.() ?? null;
     this.#flow = 'transmit';
     this.#onCycle = { pending: true };
-    void this.#sendTransmitOn(generation, pressGeneration);
+    void this.#sendTransmitOn(generation);
   }
 
   async forceOff(options: { automatic?: boolean } = {}): Promise<void> {
@@ -191,6 +184,21 @@ export class ManagedTxController {
     this.invalidate();
   }
 
+  /**
+   * MOR-6111: the provider generation changed while a start was still
+   * waiting for the microphone and nothing was sent yet. Drop it the way
+   * an unsent abandon does — the microphone closes, the flow goes idle, a
+   * later release sends nothing and a new press works — and say so once
+   * through the established latch-refusal notice. A start that was
+   * already sent, and a transmission that is on, are not touched.
+   */
+  dropUnsentStart(): void {
+    if (this.#flow === 'idle' || this.#onCycle === null || !('pending' in this.#onCycle)) return;
+    if (this.#pttAttempted || this.#submitInFlight) return;
+    this.abandonSession();
+    this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
+  }
+
   dispose(): void {
     ++this.#generation;
     this.#offAuthorityChanged();
@@ -203,16 +211,12 @@ export class ManagedTxController {
     this.#stopAudio();
   }
 
-  async #sendPttOn(generation: number, pressGeneration: number | null): Promise<void> {
+  async #sendPttOn(generation: number): Promise<void> {
     if (!await this.#prepareAudio()) return;
     if (generation !== this.#generation || this.#flow !== 'ptt') return;
     this.#pttAttempted = true;
     let outcome: Outcome;
-    try {
-      outcome = pressGeneration === null
-        ? await this.dependencies.sendPtt('ptt_on')
-        : await this.dependencies.sendPtt('ptt_on', pressGeneration);
-    }
+    try { outcome = await this.dependencies.sendPtt('ptt_on'); }
     catch { outcome = 'rejected'; }
     if (generation !== this.#generation || this.#flow !== 'ptt') return;
     if (outcome === 'accepted') {
@@ -222,14 +226,11 @@ export class ManagedTxController {
       this.#pttAttempted = false;
       this.#flow = 'idle';
       this.#stopAudio();
-      // A refused hold tells the operator too, through the existing latch
-      // refusal path with its generic code (the WS delivery carries none).
-      this.dependencies.onLatchRefusal?.();
     }
     this.#publish();
   }
 
-  async #sendTransmitOn(generation: number, pressGeneration: number | null): Promise<void> {
+  async #sendTransmitOn(generation: number): Promise<void> {
     if (!await this.#prepareAudio()) return;
     if (generation !== this.#generation || this.#flow !== 'transmit') return;
     if (this.#pttAttempted) {
@@ -248,12 +249,10 @@ export class ManagedTxController {
     }
     let outcome: Outcome;
     let failure: unknown;
-    try {
-      outcome = pressGeneration === null
-        ? await this.dependencies.submit('transmit_on')
-        : await this.dependencies.submit('transmit_on', pressGeneration);
-    }
+    this.#submitInFlight = true;
+    try { outcome = await this.dependencies.submit('transmit_on'); }
     catch (error) { outcome = 'rejected'; failure = error; }
+    finally { this.#submitInFlight = false; }
     if (generation !== this.#generation || this.#flow !== 'transmit') return;
     if (outcome === 'accepted') {
       this.#completeOnCycle();

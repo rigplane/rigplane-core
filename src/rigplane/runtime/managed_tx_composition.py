@@ -223,9 +223,6 @@ class ManagedTxComposition:
             self._unsubscribe = store.subscribe_provider_generation(
                 self._provider_generation_changed
             )
-            self._authority.bind_store_generation_capture(
-                lambda: int(store.provider_generation)
-            )
             await self._ensure_current_locked()
 
     def radio_tx_since(self, since: float) -> bool:

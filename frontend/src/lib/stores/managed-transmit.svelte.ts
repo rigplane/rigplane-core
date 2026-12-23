@@ -43,19 +43,7 @@ export async function refreshManagedTransmit(
   if (refresh !== refreshRevision || !contextIsCurrent(invalidationAtStart)) return;
   receiveManagedTransmitSnapshot(value);
 }
-export async function submitManagedTransmit(
-  operation: 'transmit_on' | 'force_off',
-  providerGeneration?: number | null,
-  client = new ManagedTransmitClient(),
-): Promise<'accepted' | 'rejected'> {
-  // MOR-6111: the press-time generation rides only on `transmit_on`; an
-  // unknown generation sends no field (the client omits it).
-  const outcome = operation === 'transmit_on'
-    ? await client.command(operation, providerGeneration ?? undefined)
-    : await client.command(operation);
-  await refreshManagedTransmit(client);
-  return outcome;
-}
+export async function submitManagedTransmit(operation: 'transmit_on' | 'force_off', client = new ManagedTransmitClient()): Promise<'accepted' | 'rejected'> { const outcome = await client.command(operation); await refreshManagedTransmit(client); return outcome; }
 export async function setManagedTransmitTot(
   configuredSeconds: number | null,
   client: Pick<ManagedTransmitClient, 'setTot'> = new ManagedTransmitClient(),

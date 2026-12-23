@@ -283,9 +283,7 @@ describe('managed App TX host', () => {
     expect(h.refresh).toHaveBeenCalledTimes(1);
     expect(h.submit).not.toHaveBeenCalled();
     getManagedAppTxController().transmitOn();
-    // MOR-6111: refreshAuthority(3) above made the generation known, so the
-    // press carries it with the request.
-    await vi.waitFor(() => expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on', 3));
+    await vi.waitFor(() => expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on'));
     expect(h.sendPtt).not.toHaveBeenCalled();
     expect(getManagedAppTxController().snapshot()).toMatchObject({ phase: 'idle', fresh: true });
 

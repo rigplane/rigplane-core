@@ -33,12 +33,6 @@ export function createManagedBrowserDependencies() {
   let presentationTimer: ReturnType<typeof setInterval> | null = null;
   let disposed = false;
   let latchRefusal: ManagedTransmitError | undefined;
-  // MOR-6111: a PTT hold refused before it reached the server was already
-  // told by this module (the degraded-link warning inside sendCommand, or
-  // the controllerLost notice below) — the controller's latch-refusal call
-  // for the same hold must not add a second, generic one. Cleared on every
-  // new send so a superseded hold never mutes a later refusal.
-  let pttLocalRefusalTold = false;
   const stopPresentationTicker = () => {
     if (presentationTimer === null) return;
     clearInterval(presentationTimer);
@@ -72,18 +66,9 @@ export function createManagedBrowserDependencies() {
     cleanups.add(remove);
     return remove;
   };
-  // MOR-6111: the press-time generation rides only on a positive request;
-  // releases never carry it, and an unknown generation sends no field.
-  const pressGenerationParam = (value: number | null | undefined) => (
-    Number.isSafeInteger(value) && (value as number) >= 0 ? { providerGeneration: value as number } : {}
-  );
-  const sendPtt = (operation: PttOperation, providerGeneration?: number | null): Promise<'accepted' | 'rejected'> => {
-    // A superseded hold leaves a stale flag behind (its latch-refusal call
-    // never runs); a new send owns the flag from here.
-    pttLocalRefusalTold = false;
+  const sendPtt = (operation: PttOperation): Promise<'accepted' | 'rejected'> => {
     if (disposed) return Promise.resolve('rejected');
     const commandId = makeCommandId();
-    const params = operation === 'ptt_on' ? pressGenerationParam(providerGeneration) : {};
     return new Promise((resolve) => {
       let settled = false;
       const finish = (outcome: 'accepted' | 'rejected') => {
@@ -102,11 +87,10 @@ export function createManagedBrowserDependencies() {
         finish(outcome);
         void refreshManagedTransmit().catch(() => invalidateManagedTransmit());
       }));
-      if (!sendCommand(operation, params, commandId)) {
+      if (!sendCommand(operation, {}, commandId)) {
         remove();
         finish('rejected');
         if (operation === 'ptt_on') {
-          pttLocalRefusalTold = true;
           // MOR-4651: sendCommand also refuses on a LIVE session while the
           // radio link is degraded (its own warning already ran there);
           // claim a lost control connection only when that is what happened.
@@ -162,16 +146,9 @@ export function createManagedBrowserDependencies() {
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,
     sendPtt,
-    submit: async (operation, providerGeneration) => {
+    submit: async (operation) => {
       if (operation === 'transmit_on') latchRefusal = undefined;
-      try {
-        // MOR-6111: an unknown generation sends no field (the call keeps
-        // the legacy shape); a known one rides with the request.
-        const field = operation === 'transmit_on' ? pressGenerationParam(providerGeneration) : {};
-        return await ('providerGeneration' in field
-          ? submitManagedTransmit(operation, field.providerGeneration)
-          : submitManagedTransmit(operation));
-      }
+      try { return await submitManagedTransmit(operation); }
       catch (error) {
         if (!(error instanceof ManagedTransmitError) || error.status !== 409) throw error;
         if (operation === 'transmit_on') latchRefusal = error;
@@ -180,11 +157,6 @@ export function createManagedBrowserDependencies() {
       }
     },
     onLatchRefusal: (error) => {
-      // MOR-6111: a locally refused PTT hold was already told above; the
-      // controller reports every refusal, but only the first notice ships.
-      const locallyTold = pttLocalRefusalTold;
-      pttLocalRefusalTold = false;
-      if (error === undefined && locallyTold) return;
       error ??= latchRefusal;
       latchRefusal = undefined;
       const code = error instanceof ManagedTransmitError || error instanceof LocalTxRefusal ? error.code
