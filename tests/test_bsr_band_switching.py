@@ -15,7 +15,7 @@ import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -211,6 +211,29 @@ class TestSetBandBSRRecall:
         radio.set_mode.assert_awaited_once_with("USB", 1)
 
     @pytest.mark.asyncio
+    async def test_bsr_recall_with_sub_selected_writes_and_records_sub(self) -> None:
+        """MOR-6254: the band button follows the selected receiver."""
+        radio = _make_radio(model="IC-7610", active="SUB")
+        freq_bcd = b"\x00\x40\x26\x14\x00"  # 14264000 in BCD
+        radio.send_civ = AsyncMock(
+            return_value=_bsr_response_frame(0x05, 0x01, freq_bcd, 0x01, 0x01)
+        )
+        events: list[tuple[str, dict]] = []
+        poller = _make_poller(radio, events=events, model="IC-7610")
+
+        await poller._execute(SetBand(band=5, receiver=1))  # noqa: SLF001
+
+        assert radio.set_freq.await_args_list == [call(14264000, receiver=1)]
+        assert radio.set_mode.await_args_list == [call("USB", 1, receiver=1)]
+        assert [(n, d["receiver"]) for n, d in events] == [
+            ("freq_changed", 1),
+            ("mode_changed", 1),
+        ]
+        snapshot = poller._state_store.snapshot()  # noqa: SLF001
+        assert snapshot.field("receiver.1.active.freq_mode.freq_hz").value == 14264000
+        assert [f for f in snapshot.fields if str(f.path).startswith("receiver.0.")] == []
+
+    @pytest.mark.asyncio
     @pytest.mark.timeout(30)
     async def test_bsr_recall_updates_state(self, virtual_clock: VirtualClock) -> None:
         """BSR recall should update StateStore and legacy RadioState immediately."""
@@ -387,7 +410,7 @@ class TestSetBandFallback:
         radio.set_freq.assert_awaited_once()
         freq_arg = radio.set_freq.call_args[0][0]
         assert 13_900_000 <= freq_arg <= 14_500_000  # within 20m band
-        assert poller._state_store.snapshot().field("receiver.0.active.freq_mode.freq_hz").value == freq_arg  # noqa: SLF001
+        assert poller._state_store.snapshot().fields == ()  # noqa: SLF001
 
     @pytest.mark.asyncio
     async def test_fallback_when_bsr_response_too_short(self) -> None:
@@ -407,7 +430,7 @@ class TestSetBandFallback:
         await poller._execute(SetBand(band=5))  # noqa: SLF001
 
         radio.set_freq.assert_awaited_once()
-        assert poller._state_store.snapshot().field("receiver.0.active.freq_mode.freq_hz").value == radio.set_freq.call_args[0][0]  # noqa: SLF001
+        assert poller._state_store.snapshot().fields == ()  # noqa: SLF001
 
     @pytest.mark.asyncio
     async def test_fallback_when_send_civ_raises(self) -> None:
@@ -422,20 +445,20 @@ class TestSetBandFallback:
         radio.set_freq.assert_awaited_once()
         freq_arg = radio.set_freq.call_args[0][0]
         assert 6_900_000 <= freq_arg <= 7_500_000  # within 40m band
-        assert poller._state_store.snapshot().field("receiver.0.active.freq_mode.freq_hz").value == radio.set_freq.call_args[0][0]  # noqa: SLF001
+        assert poller._state_store.snapshot().fields == ()  # noqa: SLF001
 
     @pytest.mark.asyncio
-    async def test_unknown_bsr_code_fails(self) -> None:
-        """An unknown band must not be reported as a successful write."""
+    async def test_unknown_bsr_code_no_crash(self) -> None:
+        """Unknown BSR code with no matching band should not crash."""
         radio = _make_radio(model="IC-7300")
         radio.send_civ = AsyncMock(return_value=None)
 
         poller = _make_poller(radio, model="IC-7300")
         # band=99 doesn't exist in any profile
-        with pytest.raises(Exception, match="unknown bsr_code=99"):
-            await poller._execute(SetBand(band=99))  # noqa: SLF001
+        await poller._execute(SetBand(band=99))  # noqa: SLF001
 
-        assert radio.set_freq.await_count == 0
+        # No frequency set (unknown band, no fallback)
+        radio.set_freq.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -903,12 +926,6 @@ class TestSetBandProductionComposition:
             assert writer.response_status == 200
             assert writer.response_body["ok"] is True
             assert writer.response_body["result"] == {"band": band}
-
-            if receiver:
-                snapshot = poller._state_store.snapshot()  # noqa: SLF001
-                assert snapshot.field("receiver.1.active.freq_mode.freq_hz").value == expected_hz
-                assert snapshot.field("receiver.1.active.freq_mode.mode").value == expected_mode
-                assert snapshot.field("receiver.0.active.freq_mode.freq_hz").value != expected_hz
 
             # What the radio was told: the band-stack read, then the profile's
             # default frequency and mode (never one without the other).

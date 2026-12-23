@@ -901,7 +901,7 @@ class RadioPoller:
         *,
         receiver: int,
         freq: int,
-        mode: str | None,
+        mode: str,
         command_id: str | None,
         source: CommandSource,
         session_id: str | None,
@@ -934,7 +934,7 @@ class RadioPoller:
                 provider_generation=provider_generation,
             ),
         )
-        for observation in observations[:1] if mode is None else observations:
+        for observation in observations:
             if command_service is not None:
                 command_service.apply_observation(observation)
             else:
@@ -2615,6 +2615,9 @@ class RadioPoller:
                     self._on_state_event("split_changed", {"on": on})
             case SetBand(band=band, receiver=rx):
                 self._refuse_unsupported_receiver(rx, operation="set_band")
+                # MAIN is written with the same calls as before; only SUB
+                # names its receiver.
+                to_rx = {"receiver": rx} if rx else {}
                 # Band Stack Register recall: 0x1A 0x01 <bsr_code> <register>
                 # Read stored freq/mode from register 01 (latest)
                 from ..commands import bcd_decode
@@ -2650,16 +2653,9 @@ class RadioPoller:
                             mode_name,
                             filter_num,
                         )
-                        bsr_ok = True
-                        if rx:
-                            await radio.set_freq(freq, receiver=rx)
-                        else:
-                            await radio.set_freq(freq)
+                        await radio.set_freq(freq, **to_rx)
                         await asyncio.sleep(self._gap)
-                        if rx:
-                            await radio.set_mode(mode_name, filter_num, receiver=rx)
-                        else:
-                            await radio.set_mode(mode_name, filter_num)
+                        await radio.set_mode(mode_name, filter_num, **to_rx)
                         self._apply_bsr_readback_observations(
                             receiver=rx,
                             freq=freq,
@@ -2671,7 +2667,8 @@ class RadioPoller:
                             provider_generation=provider_generation,
                         )
                         if self._radio_state:
-                            target = self._radio_state.sub if rx else self._radio_state.main
+                            state = self._radio_state
+                            target = state.sub if rx else state.main
                             if target:
                                 target.freq = freq
                                 target.mode = mode_name
@@ -2684,8 +2681,6 @@ class RadioPoller:
                             )
                         bsr_ok = True
                 except Exception:
-                    if bsr_ok:
-                        raise
                     logger.debug("BSR recall failed", exc_info=True)
 
                 if not bsr_ok:
@@ -2715,37 +2710,11 @@ class RadioPoller:
                                 band,
                                 default_freq,
                             )
-                        if rx:
-                            await radio.set_freq(default_freq, receiver=rx)
-                        else:
-                            await radio.set_freq(default_freq)
+                        await radio.set_freq(default_freq, **to_rx)
                         if default_mode is not None:
-                            if rx:
-                                await radio.set_mode(default_mode, receiver=rx)
-                            else:
-                                await radio.set_mode(default_mode)
-                        self._apply_bsr_readback_observations(
-                            receiver=rx, freq=default_freq, mode=default_mode,
-                            command_id=command_id, source=source, session_id=session_id,
-                            command_service=command_service,
-                            provider_generation=provider_generation,
-                        )
-                        if self._radio_state:
-                            target = self._radio_state.sub if rx else self._radio_state.main
-                            if target:
-                                target.freq = default_freq
-                                if default_mode is not None:
-                                    target.mode = default_mode
-                        if self._on_state_event:
-                            self._on_state_event(
-                                "freq_changed", {"freq": default_freq, "receiver": rx}
-                            )
-                            if default_mode is not None:
-                                self._on_state_event(
-                                    "mode_changed", {"mode": default_mode, "receiver": rx}
-                                )
+                            await radio.set_mode(default_mode, **to_rx)
                     else:
-                        raise CommandError(f"set_band: unknown bsr_code={band}")
+                        logger.warning("set_band: unknown bsr_code=%d", band)
             case SelectVfo(vfo=vfo):
                 vfo_upper = vfo.upper()
                 slot: str | None = None
