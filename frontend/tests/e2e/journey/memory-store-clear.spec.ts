@@ -233,15 +233,15 @@ async function expectReadoutHz(readout: Locator, hz: number): Promise<void> {
 
 /** Tune the active VFO through the frequency entry dialog (journey pattern). */
 async function tuneViaEntry(page: Page, mhz: string): Promise<void> {
-  await page.locator('.receiver-instrument [data-vfo-freq]').first().click();
+  await page.locator('.receiver-instrument [data-vfo-freq]').first().click({ timeout: 5_000 });
   await page.getByTestId('band-entry-input').fill(mhz);
   await expect(page.getByTestId('band-entry-set')).toBeEnabled();
-  await page.getByTestId('band-entry-set').click();
+  await page.getByTestId('band-entry-set').click({ timeout: 5_000 });
 }
 
 /** Open the memory dialog from the zone's Memory button. */
 async function openMemory(page: Page): Promise<Locator> {
-  await page.getByTestId('memory-open').click();
+  await page.getByTestId('memory-open').click({ timeout: 5_000 });
   const memoryWindow = page.getByRole('dialog', { name: 'Memory' }).getByTestId('memory-window');
   await expect(memoryWindow).toBeVisible();
   return memoryWindow;
@@ -340,10 +340,10 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     // restoration dropped.
     const modeKey = (name: string) => page.locator(`[data-testid="standard-mode-${name}"]`).getByRole('radio');
     await tuneViaEntry(page, '7.100');
-    await modeKey('LSB').click();
+    await modeKey('LSB').click({ timeout: 5_000 });
     await expectServerMain(page, { freqHz: 7_100_000, mode: 'LSB' });
     const memoryWindow = await openMemory(page);
-    await memoryWindow.getByTestId('mw-slot-1').click();
+    await memoryWindow.getByTestId('mw-slot-1').click({ timeout: 5_000 });
     // MOR-5724: the IC-7610 profile declares recall, so the recall itself
     // goes out and no memory_to_vfo behind it; the server answers once the
     // radio has gone to the channel.
@@ -481,7 +481,7 @@ test.describe('memory seam, IC-705 simulator: recall from the memory dialog', ()
     const memoryWindow = await openMemory(page);
     const recall = memoryWindow.getByTestId('mw-row-radio/0/5').getByRole('button');
     await expect(recall).toBeEnabled();
-    await recall.click();
+    await recall.click({ timeout: 5_000 });
     // MOR-5724: the profile declares recall, so the recall carries `recall`
     // and its reply is the radio's outcome, not an enqueue ACK. (The store
     // pair went over the raw socket above, so the page saw only the recall.)
