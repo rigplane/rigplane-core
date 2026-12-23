@@ -248,6 +248,7 @@
   <details class="sp-card" data-testid="spectrum-pref-group-depth" open={depthOpen()}>
     <summary class="sp-fold ui-focus-ring" onclick={(event) => toggleDepth(event)}>
       <h3 class="sp-card-title">{t('core.scope.preferences.group.depth')}</h3>
+      <svg class="sp-chevron" viewBox="0 0 12 7" aria-hidden="true"><path d="M1 1l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
     </summary>
     <div class="sp-rows">
       {#each stackedTraceTunables as item (item.key)}
@@ -330,15 +331,15 @@
     flex: 1;
   }
 
-  .sp-fold::after {
-    content: '▸';
+  .sp-chevron {
     flex: none;
+    width: 12px;
+    height: 7px;
     color: var(--ui-text-soft);
-    font-size: 14px;
   }
 
-  details[open] > .sp-fold::after {
-    content: '▾';
+  details[open] > .sp-fold > .sp-chevron {
+    transform: rotate(180deg);
   }
 
   .sp-rows {

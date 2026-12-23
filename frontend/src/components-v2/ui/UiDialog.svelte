@@ -207,7 +207,7 @@
           testid="ui-dialog-close"
           onclick={onClose}
         >
-          {#snippet children()}<span aria-hidden="true" class="ui-cross">×</span>{/snippet}
+          {#snippet children()}<svg class="ui-cross" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>{/snippet}
         </UiButton>
       </header>
       <div class="ui-body">{@render children()}</div>
@@ -275,8 +275,9 @@
   }
 
   .ui-cross {
-    font-size: 16px;
-    line-height: 1;
+    width: 14px;
+    height: 14px;
+    flex: none;
   }
 
   .ui-body {
