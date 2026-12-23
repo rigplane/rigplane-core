@@ -37,7 +37,7 @@ function isLegacyControlRange(control: unknown): control is CapabilityControlRan
  * `pbtStructural` and derived IF-shift availability gate,
  * `radio-view-model-adapter.ts`'s `hasPbtRange`,
  * `scope-passband-display.ts`'s `validScale`, and
- * `toAudioSpectrumProps`'s renderer `pbtRange` prop. Returns `undefined`
+ * `scope-adapter.ts`'s `observedAudioShift`. Returns `undefined`
  * when the caps object carries no usable range: absent, never fabricated.
  *
  * MOR-1291: "usable" requires each of `raw_center`/`display_min`/

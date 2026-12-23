@@ -100,7 +100,7 @@ afterEach(async () => {
 
 function mountCanvas(props: Record<string, unknown> = {}): void {
   component = mount(AudioSpectrumCanvas, { target, props: {
-    data: null, bandwidth: 3600, filterWidth: 2400, filterWidthMax: 3600, ifShift: 0,
+    data: null, bandwidth: 3600, filterWidth: 2400,
     onRegisterPush: (fn: (pixels: Uint8Array) => void) => { push = fn; },
     ...props,
   } });
