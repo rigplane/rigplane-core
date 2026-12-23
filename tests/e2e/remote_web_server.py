@@ -13,10 +13,12 @@ server on --sim-port answers
 
     GET  /sim          -> SimSnapshot as JSON (ptt_on, freq_hz, ptt_transitions
                           [[unix_s, bool], ...]: the simulator's own PTT journal)
-    GET  /sim/contract -> the field annotations of SimSnapshot (the response)
-                          and SimFreqRequest (the request); the Node consumer
-                          validates every /sim response against the first and
-                          builds its /sim/freq body from the second
+    GET  /sim/clock    -> SimLatencyClock as JSON (now_s, ptt_on, ptt_transitions
+                          [[monotonic_s, bool], ...]: latency-measurement clock)
+    GET  /sim/contract -> the field annotations of SimSnapshot, SimLatencyClock
+                          (responses) and SimFreqRequest (the request); the Node
+                          consumer validates every response against the first two
+                          and builds its /sim/freq body from the third
     POST /sim/freq  -> SimFreqRequest {"hz": int} sets the simulator frequency
                        silently (the radio's state poller picks it up, ~2 s
                        cadence); a body that is not a SimFreqRequest is a 400
@@ -92,6 +94,35 @@ def sim_snapshot(sim: Any) -> SimSnapshot:
 
 
 @dataclasses.dataclass(frozen=True)
+class SimLatencyClock:
+    """The producer-owned shape of ``GET /sim/clock``.
+
+    This is the clock for latency measurements; ``/sim`` stamps are wall time
+    and must not be compared with a test's own clock.
+    """
+
+    now_s: float
+    ptt_on: bool
+    #: ``MockIcomRadio.ptt_transitions`` unchanged (monotonic seconds, keyed).
+    ptt_transitions: tuple[tuple[float, bool], ...]
+
+
+def sim_latency_clock(sim: Any) -> SimLatencyClock:
+    """Read the simulator's PTT state and journal on its own monotonic clock.
+
+    This is the clock for latency measurements; ``/sim`` stamps are wall time
+    and must not be compared with a test's own clock.
+    """
+    ptt_on = bool(sim.ptt_on)
+    transitions = tuple((stamp, keyed) for stamp, keyed in sim.ptt_transitions)
+    return SimLatencyClock(
+        now_s=time.monotonic(),
+        ptt_on=ptt_on,
+        ptt_transitions=transitions,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
 class SimFreqRequest:
     """The producer-owned shape of the ``POST /sim/freq`` body."""
 
@@ -119,7 +150,7 @@ def sim_contract() -> dict[str, dict[str, str]]:
     that cross the sidecar's HTTP boundary."""
     return {
         cls.__name__: {field.name: str(field.type) for field in dataclasses.fields(cls)}
-        for cls in (SimSnapshot, SimFreqRequest)
+        for cls in (SimSnapshot, SimLatencyClock, SimFreqRequest)
     }
 
 
@@ -175,6 +206,10 @@ class _SimSidecar:
         if method == "GET" and path == "/sim":
             await self._respond(
                 writer, 200, dataclasses.asdict(sim_snapshot(self._sim))
+            )
+        elif method == "GET" and path == "/sim/clock":
+            await self._respond(
+                writer, 200, dataclasses.asdict(sim_latency_clock(self._sim))
             )
         elif method == "GET" and path == "/sim/contract":
             await self._respond(writer, 200, sim_contract())
