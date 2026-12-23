@@ -517,6 +517,14 @@ class AudioSession:
             try:
                 if not holds_demand_only:
                     await self._apply(recover=recover)
+                elif self._bus.rx_active:
+                    # MOR-6056: the bus still has a stream — start the
+                    # inner subscription so this listener hears the frames
+                    # the capture delivers by itself; ``_add_subscriber``
+                    # then only registers it (no device open, no stop). A
+                    # bus without a stream is left to the repair: starting
+                    # would open the device under the transmission.
+                    await sub._inner.start()
             except BaseException:
                 self._rx_subs.remove(sub)
                 await sub._inner.aclose()
@@ -585,9 +593,12 @@ class AudioSession:
         repair is offered once more, the episode budget intact. A session
         that never declared the silence (a fresh subscribe, a hand-emitted
         ``rx_silent``) does not report RECOVERING and is never yielded to.
+        Only a radio with the typed dead-capture surface (a USB capture)
+        is yielded to — a network radio keeps its repair path of before.
         """
         return (
-            self._state in (AudioSessionState.RX_ONLY, AudioSessionState.RX_TX)
+            self._dead_capture_closable()
+            and self._state in (AudioSessionState.RX_ONLY, AudioSessionState.RX_TX)
             and self.reported_state is AudioSessionState.RECOVERING
             and self._monotonic() - self._rx_armed_at < self._rx_liveness_timeout
         )
