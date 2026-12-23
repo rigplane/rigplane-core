@@ -123,11 +123,18 @@ class ProbeAuditRecord:
 
 @dataclass(frozen=True, slots=True)
 class ProbeResult:
-    """Read-only probe outcome for one redacted target."""
+    """Read-only probe outcome for one redacted target.
+
+    ``reported_model_id`` is the model number the endpoint gave on line 2 of
+    its ``\\dump_state`` reply, as given: also when the catalog cannot name
+    it, because ranking is not the only consumer. ``None`` when the endpoint
+    gave no usable number.
+    """
 
     target_ref: str
     candidates: list[DiscoveryCandidate]
     audit: list[ProbeAuditRecord] = field(default_factory=list)
+    reported_model_id: int | None = None
 
 
 async def probe_hamlib_rigctld_targets(
@@ -294,7 +301,12 @@ async def _probe_one(
         mode_readable=mode_readable,
         dump_state_model_id=dump_state_model_id,
     )
-    return ProbeResult(target_ref=target_ref, candidates=candidates, audit=audit)
+    return ProbeResult(
+        target_ref=target_ref,
+        candidates=candidates,
+        audit=audit,
+        reported_model_id=dump_state_model_id,
+    )
 
 
 async def _query_info(

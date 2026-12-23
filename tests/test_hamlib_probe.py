@@ -323,6 +323,7 @@ async def test_probe_identifies_dummy_from_dump_state_model_number() -> None:
     assert candidate.suggested_model == "1 Hamlib Dummy"
     assert candidate.confidence == "high"
     assert candidate.safe_next_action == "read_only_probe_confirmed"
+    assert results[0].reported_model_id == 1
     # The reported number adds no ``observedIdentity`` key.
     assert set(candidate.observed_identity) == {
         "rigctld_endpoint",
@@ -402,6 +403,7 @@ async def test_probe_refused_dump_state_behaves_as_before() -> None:
         for record in results[0].audit
         if record.status == "unsupported"
     } == {"read_model"}
+    assert results[0].reported_model_id is None
 
 
 async def test_probe_malformed_dump_state_model_number_is_ignored() -> None:
@@ -520,6 +522,8 @@ async def test_probe_unknown_dump_state_number_matches_nothing() -> None:
     assert candidate.confidence == "medium"
     assert candidate.safe_next_action == "confirm_model"
     assert all(item.kind != "rigctld_dump_state" for item in candidate.evidence)
+    # Ranking drops a number it cannot name; the result still carries it.
+    assert results[0].reported_model_id == 9999
 
 
 @pytest.mark.parametrize(
