@@ -319,7 +319,7 @@ function isExplicitEmptyTitle(attr: Node): boolean {
 function collectControls(source: string): { untitled: Finding[]; literals: LiteralFinding[] } {
   const untitled: Finding[] = [];
   const literals: LiteralFinding[] = [];
-  const root = parse(source, { modern: true }) as Node;
+  const root = parse(source, { modern: true }) as unknown as Node;
   const aliases = controlAliases(root);
   function visit(node: unknown, covered: boolean): boolean {
     if (Array.isArray(node)) return node.map((child) => visit(child, covered)).some(Boolean);
