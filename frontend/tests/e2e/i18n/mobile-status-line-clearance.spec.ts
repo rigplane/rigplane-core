@@ -149,11 +149,41 @@ const managedRx = {
 };
 
 // A release still owed (`txClaim` → 'owed'): the portrait tuning strip
-// shows UNKEY in the FAB's place instead of PTT.
+// keeps PTT and offers UNKEY beside it in the strip
+// (`ptt-strip-unkey`). While the radio itself REPORTS transmit
+// (`txClaim` → 'owed-on-air', `managedOwedOnAir` below) UNKEY takes the
+// FAB's place instead (`ptt-fab-unkey`). MOR-6189.
 const managedOwed = {
   ...managedRx,
   managedTransmit: { ...managedRx.managedTransmit, releaseRequired: true },
 };
+
+// The same owed release with the readback still saying TX: the radio
+// reports keyed, so UNKEY takes the FAB's own place and no idle PTT shows
+// while the release is still owed.
+const managedOwedOnAir = {
+  ...managedRx,
+  managedTransmit: { ...managedRx.managedTransmit, releaseRequired: true },
+  txObservation: { observedPtt: 'on' },
+};
+
+// The two owed-release states (MOR-6189) every portrait owed section
+// covers: 'owed-on-air' (UNKEY in the FAB's place, no idle PTT) and
+// 'owed' (UNKEY in the strip beside a kept PTT).
+const owedVariants = [
+  {
+    name: 'owed-on-air',
+    managed: managedOwedOnAir,
+    unkey: '[data-testid="ptt-fab-unkey"]',
+    other: '[data-testid="ptt-strip-unkey"]',
+  },
+  {
+    name: 'owed',
+    managed: managedOwed,
+    unkey: '[data-testid="ptt-strip-unkey"]',
+    other: '[data-testid="ptt-fab-unkey"]',
+  },
+] as const;
 
 const RECOVERING_EVENT = { type: 'event', name: 'audio_session', data: { state: 'recovering' } };
 const LIVE_EVENT = { type: 'event', name: 'audio_session', data: { state: 'rx_only' } };
@@ -843,23 +873,36 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
   await expect(page.getByTestId('radio-link-line')).toBeVisible();
   expectBoxesUnmoved(baseline, await measureKeys(page, PORTRAIT_KEYS), 'portrait/link-loss');
 
-  // The owed-release variant: UNKEY sits in the FAB's place in the tuning
-  // strip; the restoring line still moves nothing.
-  prepared.setManaged(managedOwed);
-  prepared.setState(mockState);
-  await page.goto('/');
-  await settled(page);
-  const unkey = page.getByTestId('ptt-fab-unkey');
-  await expect(unkey).toBeVisible();
-  const owedKeys = {
-    unkey: '[data-testid="ptt-fab-unkey"]',
-    tuneStep: '.m-tune-step',
-    tuneDown: '.m-tuning-strip .m-tune-btn >> nth=1',
-  };
-  const owedBaseline = await measureKeys(page, owedKeys);
-  prepared.sendControl(RECOVERING_EVENT);
-  await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
-  expectBoxesUnmoved(owedBaseline, await measureKeys(page, owedKeys), 'portrait/owed-restoring');
+  // The owed-release variants (MOR-6189): while the radio itself REPORTS
+  // transmit ('owed-on-air') UNKEY takes the FAB's place (`ptt-fab-unkey`,
+  // no idle PTT); a release that is only owed ('owed') keeps PTT with
+  // UNKEY beside it in the strip (`ptt-strip-unkey`). In each state the
+  // restoring line still moves nothing — neither the UNKEY key, nor the
+  // kept PTT, nor the tuning keys.
+  for (const owed of owedVariants) {
+    prepared.setManaged(owed.managed);
+    prepared.setState(mockState);
+    await page.goto('/');
+    await settled(page);
+    await expect(page.locator(owed.unkey), `portrait/${owed.name}: the state's UNKEY is missing`).toBeVisible();
+    await expect(page.locator(owed.other), `portrait/${owed.name}: the other state's UNKEY shows`).toHaveCount(0);
+    if (owed.name === 'owed-on-air') {
+      await expect(page.locator('.ptt-fab'),
+        `portrait/${owed.name}: an idle PTT shows while the radio reports transmit`).toHaveCount(0);
+    }
+    const variantKeys = {
+      unkey: owed.unkey,
+      ptt: '.ptt-fab',
+      tuneStep: '.m-tune-step',
+      tuneDown: '.m-tuning-strip .m-tune-btn >> nth=1',
+    };
+    const variantBaseline = await measureKeys(page, variantKeys);
+    prepared.sendControl(RECOVERING_EVENT);
+    await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
+    expectBoxesUnmoved(variantBaseline, await measureKeys(page, variantKeys), `portrait/${owed.name}-restoring`);
+    prepared.sendControl(LIVE_EVENT);
+    await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
+  }
 });
 
 test('landscape: the status lines never move the bar or its keys', async ({ page }) => {
@@ -1161,19 +1204,27 @@ test('portrait: no status line covers a button or the frequency', async ({ page 
     .toHaveAttribute('data-link-fault', 'radio-silent', { timeout: 10_000 });
   await expectNoControlCovered(page, 'radio-link-line', baseline, 'portrait/link-loss', { veil: true });
 
-  // The owed-release state: UNKEY sits in the FAB's place; its baseline is
-  // collected on this variant and the restoring line must cover nothing.
-  prepared.setState(mockState);
-  prepared.setManaged(managedOwed);
-  await page.goto('/');
-  await settled(page);
-  await expect(page.getByTestId('ptt-fab-unkey')).toBeVisible();
-  const owedBaseline = await collectControls(page);
-  expect(owedBaseline.length, 'portrait/owed: the collected control list is suspiciously short')
-    .toBeGreaterThanOrEqual(8);
-  prepared.sendControl(RECOVERING_EVENT);
-  await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
-  await expectNoControlCovered(page, 'rx-audio-restoring', owedBaseline, 'portrait/owed-restoring');
+  // The owed-release variants (MOR-6189): 'owed-on-air' shows UNKEY in
+  // the FAB's place, 'owed' beside a kept PTT in the strip. Each variant
+  // collects its own no-line baseline — the UNKEY key and the kept PTT
+  // join the collected controls like any other — and the restoring line
+  // must cover nothing in either.
+  for (const owed of owedVariants) {
+    prepared.setState(mockState);
+    prepared.setManaged(owed.managed);
+    await page.goto('/');
+    await settled(page);
+    await expect(page.locator(owed.unkey), `portrait/${owed.name}: the state's UNKEY is missing`).toBeVisible();
+    await expect(page.locator(owed.other), `portrait/${owed.name}: the other state's UNKEY shows`).toHaveCount(0);
+    const variantBaseline = await collectControls(page);
+    expect(variantBaseline.length, `portrait/${owed.name}: the collected control list is suspiciously short`)
+      .toBeGreaterThanOrEqual(8);
+    prepared.sendControl(RECOVERING_EVENT);
+    await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
+    await expectNoControlCovered(page, 'rx-audio-restoring', variantBaseline, `portrait/${owed.name}-restoring`);
+    prepared.sendControl(LIVE_EVENT);
+    await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
+  }
 });
 
 test('landscape: no status line covers a button or the frequency', async ({ page }) => {
