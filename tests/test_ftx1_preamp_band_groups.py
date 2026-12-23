@@ -475,6 +475,14 @@ async def test_the_radio_wide_preamp_domain_is_still_published() -> None:
     assert capabilities["preLabels"] == {"0": "IPO", "1": "AMP1", "2": "AMP2"}
 
 
+def _published(web: WebServer, path: str) -> Any:
+    """The observed value of *path*, ``None`` before its first observation."""
+    try:
+        return web.command_state_store.snapshot().field(path).value
+    except KeyError:
+        return None
+
+
 async def test_http_preamp_tracks_tuned_band_and_preserves_hf(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -488,15 +496,16 @@ async def test_http_preamp_tracks_tuned_band_and_preserves_hf(
         assert status == 200
         assert json.loads(body)["preBandGroups"] == _FTX1_BAND_GROUPS
 
+        # The band is changed on the radio itself: the sim profile is seeded
+        # in MEMORY mode, where the radio refuses every MAIN ``FA`` SET.
         for frequency, preamp in ((_HF, 2), (_UHF, 0)):
-            status, result = await _request(web, "http", "set_freq", {"freq": frequency})
-            assert status == 200 and result["ok"] is True
-            await await_until(lambda: f"FA{frequency:09d};" in wire, timeout=20)
+            fake.frequency_hz = frequency
             await await_until(
-                lambda: web.command_state_store.snapshot().field(
-                    "receiver.0.active.freq_mode.freq_hz"
-                ).value == frequency
-                and web.command_state_store.snapshot().field(_PREAMP_PATH).value == preamp,
+                lambda: (
+                    _published(web, "receiver.main.active.freq_mode.freq_hz")
+                    == frequency
+                    and _published(web, _PREAMP_PATH) == preamp
+                ),
                 timeout=20,
             )
             status, _, body = await _http_get("127.0.0.1", web.port, "/api/v1/state")
@@ -508,10 +517,7 @@ async def test_http_preamp_tracks_tuned_band_and_preserves_hf(
         status, result = await _request(web, "http", "set_preamp", {"level": 1})
         assert status == 200 and result["ok"] is True
         await await_until(lambda: "PA21;" in wire, timeout=20)
-        await await_until(
-            lambda: web.command_state_store.snapshot().field(_PREAMP_PATH).value == 1,
-            timeout=20,
-        )
+        await await_until(lambda: _published(web, _PREAMP_PATH) == 1, timeout=20)
         status, _, body = await _http_get("127.0.0.1", web.port, "/api/v1/state")
         assert status == 200 and json.loads(body)["main"]["preamp"] == 1
         assert fake.model.handle("PA0;") == "PA02;"
@@ -539,13 +545,8 @@ async def test_http_preamp_does_not_write_when_frequency_query_is_silent(
         monkeypatch.setattr(fake.model, "handle_with_outcome", silent_fa)
         wire.clear()
         status, result = await _request(web, "http", "set_preamp", {"level": 1})
-        assert status == 200 and result["ok"] is True
-        await await_until(lambda: "FA;" in wire, timeout=20)
-        # A subsequent queued frequency write marks completion of the failed
-        # preamp operation, including its timeout and any retries.
-        status, result = await _request(web, "http", "set_freq", {"freq": _UHF})
-        assert status == 200 and result["ok"] is True
-        await await_until(lambda: f"FA{_UHF:09d};" in wire, timeout=30)
+        assert status == 500 and result["error"] == "command_failed"
+        assert "FA;" in wire
         assert not any(line.startswith("PA") and len(line) == 5 for line in wire)
     finally:
         await web.stop()
