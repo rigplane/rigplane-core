@@ -22,6 +22,10 @@ type SetFreqParams = Extract<RadioIntent, { name: 'set_freq' }>['params'];
 for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7610', 1]] as const).entries()) {
   for (const zoom of [false, true, 'span'] as const) {
     test(`${model}: ${zoom === 'span' ? 'span arrows and keyboard' : zoom ? 'zoom then drag' : 'one drag'} settles subscriptions and WebKit renderer work`, async ({ page }, info) => {
+      // MOR-6239: about 18 s of this row are fixed observation windows, so a 2x
+      // slower host reaches the 60 s default. Every check has its own limit or
+      // is a readiness wait; the whole-test cap only ends a stuck run.
+      test.setTimeout(120_000);
       const evidence = info.outputPath('radio.jsonl');
       const port = journeyPort(Number(process.env.PANORAMA_PORT ?? 18845) + index);
       const server = await startJourneyServer(port, 14_250_000,
