@@ -2226,9 +2226,7 @@ def build_hamlib_discovery_payload(
             )
 
     high_candidate_ids = [
-        str(entry["id"])
-        for entry in candidates
-        if entry.get("confidence") == "high"
+        str(entry["id"]) for entry in candidates if entry.get("confidence") == "high"
     ]
     if len(high_candidate_ids) == 1:
         for entry in candidates:
