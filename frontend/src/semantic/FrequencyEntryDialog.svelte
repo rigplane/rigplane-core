@@ -100,14 +100,25 @@
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (!open || panel?.contains(event.target as Node)) return;
     // MOR-6204 SAFETY: a key that started on the global force-off UNKEY is
-    // never swallowed — Enter/Space activate it, and Tab steps from it back
-    // into the dialog's cycle (the modal owns the keyboard otherwise).
+    // never swallowed INTO the dialog — but with the window open during a
+    // latched transmit the UNKEY holds focus, and a key that leaks past it
+    // reaches the layout shortcuts (`x` would send a RIT/XIT command). So
+    // only Enter/Space (the button's own activation — never cancelled) and
+    // Tab (the step back into the dialog's cycle) live; every other key is
+    // cancelled right here, before any window-level shortcut listener.
     if (event.target instanceof HTMLElement && event.target.closest('[data-tx-force-off]')) {
       if (event.key === 'Tab') {
         event.preventDefault();
         event.stopPropagation();
         const nodes = panel ? queryFocusable(panel) : [];
         (event.shiftKey ? nodes[nodes.length - 1] : nodes[0])?.focus();
+      } else if (event.key === 'Enter' || event.key === ' ') {
+        // Stop the leak to the shortcuts only: the default button
+        // activation (UNKEY fires) must survive.
+        event.stopPropagation();
+      } else {
+        event.preventDefault();
+        event.stopPropagation();
       }
       return;
     }

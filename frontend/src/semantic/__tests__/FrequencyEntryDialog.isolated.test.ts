@@ -207,6 +207,49 @@ describe('FrequencyEntryDialog', () => {
     }
   });
 
+  it('never lets a key on the focused force-off UNKEY reach the layout shortcuts (MOR-6204 SAFETY)', async () => {
+    // The window open during a latched transmit, the global UNKEY holding
+    // focus: a letter key pressed there must not fire a radio shortcut
+    // behind the dialog (`x` would send a RIT/XIT command). Enter and Space
+    // keep activating UNKEY, Tab stays in the cycle.
+    const onclose = vi.fn();
+    const unkey = document.createElement('button');
+    unkey.setAttribute('data-tx-force-off', '');
+    unkey.textContent = 'UNKEY';
+    document.body.appendChild(unkey);
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, title: 'Memory', hideHeader: true, onclose, children: content },
+    });
+    flushSync();
+    await Promise.resolve();
+    const shortcut = vi.fn();
+    window.addEventListener('keydown', shortcut);
+    try {
+      unkey.focus();
+      expect(document.activeElement).toBe(unkey);
+
+      const keyX = new KeyboardEvent('keydown', { key: 'x', bubbles: true, cancelable: true });
+      unkey.dispatchEvent(keyX);
+      expect(shortcut).not.toHaveBeenCalled(); // the layout never sees it
+      expect(keyX.defaultPrevented).toBe(true); // and nothing else acts on it
+      expect(onclose).not.toHaveBeenCalled();
+
+      // Enter and Space still ACTIVATE the button: never cancelled, and the
+      // window-level shortcut listener does not see them either.
+      for (const key of ['Enter', ' ']) {
+        const press = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+        unkey.dispatchEvent(press);
+        expect(press.defaultPrevented).toBe(false);
+        expect(shortcut).not.toHaveBeenCalled();
+      }
+      expect(onclose).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', shortcut);
+      unmount(component);
+      unkey.remove();
+    }
+  });
+
   it('keeps the frequency-entry heading and close label by default', () => {
     const component = mount(FrequencyEntryDialog, {
       target, props: { open: true, targetLabel: 'VFO A', children: content },
