@@ -31,6 +31,7 @@ job before each virtual step.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import threading
@@ -531,6 +532,21 @@ def _block(n: int) -> bytes:
     return n.to_bytes(2, "little") * 960
 
 
+async def _await_frame(task, pump, description: str) -> None:
+    """Wait for *task*, which reads a real localhost socket.
+
+    The server's audio sender may sit on its own timer (up to 0.5 s) before
+    it writes, so virtual time is released, but by at most one second. The
+    socket takes REAL time, and virtual seconds that pass meanwhile are
+    silence to the session's watchdog (MOR-6337): from there the clock is
+    held still."""
+    for _ in range(round(1.0 / _STEP_S)):
+        if task.done():
+            return
+        await pump.elapse(_STEP_S, description)
+    await await_until(task.done, timeout=60.0, interval=0.001, description=description)
+
+
 async def _expect_format(reader, pump) -> None:
     async def collect():
         while True:
@@ -544,9 +560,7 @@ async def _expect_format(reader, pump) -> None:
 
     task = asyncio.create_task(collect())
     try:
-        await pump.wait_for(
-            lambda: task.done() or None, description="the audio_format answer"
-        )
+        await _await_frame(task, pump, "the audio_format answer")
         await task
     finally:
         if not task.done():
@@ -568,9 +582,7 @@ async def _expect_block(reader, pump, n: int) -> None:
 
     task = asyncio.create_task(collect())
     try:
-        await pump.wait_for(
-            lambda: task.done() or None, description=f"block {n} on the wire"
-        )
+        await _await_frame(task, pump, f"block {n} on the wire")
         await task
     finally:
         if not task.done():
@@ -762,7 +774,13 @@ async def test_control_lost_audio_alive_keeps_the_same_stream(
             # parks the main task, and nobody moves the clock any more.
             feeder.cancel()
             await asyncio.gather(feeder, return_exceptions=True)
-            await clock.elapse(1.0)  # the last blocks reach the listener
+            await clock.elapse(1.0)  # the last blocks leave the server
+            # ... and cross the socket, which takes real time. A block that
+            # never comes is reported by the comparison below.
+            with contextlib.suppress(AssertionError):
+                await await_until(
+                    lambda: len(numbers) >= count[-1] or reading.done(), timeout=60.0
+                )
             reading.cancel()
             (result,) = await asyncio.gather(reading, return_exceptions=True)
         if isinstance(result, BaseException) and not isinstance(
@@ -1786,7 +1804,9 @@ async def test_listener_back_within_the_window_keeps_its_new_capture(
         await _wait_link_up(rig)
         assert clock() - last_frame_at < 2.0, "the link returned too late"
 
-        # Within the window: the listener leaves and comes back.
+        # Within the window: the listener leaves, and comes back 1.5 s after
+        # the last frame. A watchdog tick of the NEW capture then falls past
+        # the old window (last frame + 3 s) while its own 3 s still run.
         await _ws_send_text(writer, '{"type": "audio_stop", "direction": "rx"}')
         await pump.wait_for(
             lambda: session.state is AudioSessionState.IDLE or None,
@@ -1794,16 +1814,27 @@ async def test_listener_back_within_the_window_keeps_its_new_capture(
             timeout=10.0,
         )
         assert not driver.rx_running
+        await pump.elapse(1.5 - (clock() - last_frame_at), "the listener away")
+        opened: list[float] = []
+        open_rx = backend.open_rx
+
+        def timed_open_rx(device, **kwargs):
+            opened.append(clock())
+            return open_rx(device, **kwargs)
+
+        monkeypatch.setattr(backend, "open_rx", timed_open_rx)
         reader, writer = await _ws_audio_start(server, pump)
         writers.append(writer)
         new_stream = backend.rx_streams[-1]
         assert new_stream is not old_stream and driver.rx_running
-        back_at = clock()
-        assert back_at - last_frame_at < 2.5, "the listener came back too late"
+        (opened_at,) = opened
+        assert opened_at - last_frame_at < 2.5, "the listener came back too late"
 
-        # Past the edge of the window (last frame + 3 s): still the same
-        # capture — nothing closed it, nothing re-opened it.
-        await clock.elapse(3.5 - (clock() - last_frame_at))
+        # 2.5 s after ITS opening: at least 1 s past the old window, and
+        # 0.5 s short of its own 3 s. Still the same capture — nothing
+        # closed it, nothing re-opened it.
+        await clock.elapse(opened_at + 2.5 - clock())
+        assert clock() - last_frame_at >= 4.0
         assert backend.rx_streams == [old_stream, new_stream]
         assert driver.rx_running
 
@@ -1818,6 +1849,11 @@ async def test_listener_back_within_the_window_keeps_its_new_capture(
                 assert backend.rx_streams == [old_stream, new_stream]
                 await _inject(backend, pump, n)
             await clock.elapse(1.0)
+            await await_until(
+                lambda: len(numbers) >= 11 or reading.done(),
+                timeout=60.0,
+                description="the eleven blocks off the socket",
+            )
         finally:
             reading.cancel()
             (result,) = await asyncio.gather(reading, return_exceptions=True)
