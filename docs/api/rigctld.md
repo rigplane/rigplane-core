@@ -43,13 +43,13 @@ Options:
 |------|---------|-------------|
 | `--listen ADDR` | `0.0.0.0` | Listen address |
 | `--port PORT` | `4532` | TCP port |
-| `--read-only` | off | Reject all set commands and all raw `w` / `send_raw` frames (including reads) with `RPRT -22` |
+| `--read-only` | off | Reject all set commands and all raw `w` / `send_raw` frames (including reads) with `RPRT -22`. The release of transmit (`T 0`) is the exception: it is not refused by this gate |
 | `--max-clients N` | `10` | Maximum concurrent clients |
 | `--cache-ttl S` | `0.2` | Frequency/mode cache TTL (seconds) |
 | `--wsjtx-compat` | off | Auto-enable DATA mode on first client connect |
 | `--log-level LEVEL` | `INFO` | Logging verbosity |
 | `--audit-log PATH` | disabled | Path for JSONL audit log |
-| `--rate-limit N` | unlimited | Max commands/second per client |
+| `--rate-limit N` | unlimited | Max commands/second per client. Releasing transmit (`T 0`) is never refused by this gate, but it takes a slot in the window like every command |
 | `--preset NAME` | — | Apply a named preset (`hamradio`, `digimode`, `serial`, `headless`); user flags override preset values |
 
 ### Embedded in the web server (`rigplane web`)
@@ -247,7 +247,7 @@ RigctldConfig(
 | `wsjtx_compat` | `bool` | `False` | Auto-enable DATA mode on first client connect |
 | `wsjtx_data_mode` | `int \| None` | `None` | Explicit DATA sub-mode for packet modes |
 | `wsjtx_data_mod_input` | `int \| None` | `None` | Optional DATAx modulation source |
-| `command_rate_limit` | `float \| None` | `None` | Max commands/second per client; `None` = unlimited |
+| `command_rate_limit` | `float \| None` | `None` | Max commands/second per client; `None` = unlimited. `T 0` (PTT off) is never refused by this gate and takes a slot in the window like every command |
 | `ts2000` | `bool` | `False` | Enable the receive-only TS-2000 TCP facade |
 | `ts2000_host` | `str` | `"127.0.0.1"` | TS-2000 listen address |
 | `ts2000_port` | `int` | `4533` | TS-2000 TCP port |
@@ -336,8 +336,8 @@ the handler in the dispatch table, and translates exceptions:
 | `\get_info` | `get_info` | CTL | Rig info string |
 | `\chk_vfo` | `chk_vfo` | CTL | VFO mode check |
 | `\get_powerstat` | `get_powerstat` | CTL | Power status (always 1) |
-| `\power2mW` | `power2mW` | CTL | Normalised power → milliwatts |
-| `\mW2power` | `mW2power` | CTL | Milliwatts → normalised power |
+| `\power2mW` | `power2mW` | CTL | Normalised power → milliwatts, scaled by the radio profile's rated maximum (`[power].max_watts`) |
+| `\mW2power` | `mW2power` | CTL | Milliwatts → normalised power, on the same rated maximum |
 | `\get_lock_mode` | `get_lock_mode` | CTL | Lock mode (always 0) |
 | `w` | `send_raw` | CTL | Raw CI-V passthrough (hex in, hex out) |
 

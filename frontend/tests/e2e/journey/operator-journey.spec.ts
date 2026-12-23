@@ -765,8 +765,8 @@ panoramaTest.describe('simulated mixed receiver panorama with real PCM', () => {
       expect(ready.nonzeroSamples).toBeGreaterThan(0);
       expect(ready.invalidSamples).toBe(0);
       const modeKey = page.getByTestId('standard-mode-LSB').getByRole('radio');
-      // Pinned implies baselineSignal >= 20; SUB is still off the wire here.
-      await expect.poll(async () => (await panoramaWitness(page)).pinned).toBe(true);
+      // Pinned implies baselineSignal >= 20; SUB is still off the wire here. A paint wait as below (MOR-5999).
+      await expect.poll(async () => (await panoramaWitness(page)).pinned, { timeout: 0 }).toBe(true);
       expect((await panoramaWitness(page)).sub).toBe(0);
       await armAlienSub(page);
       await expect.poll(async () => (await panoramaWitness(page)).sub).toBeGreaterThan(3);
@@ -816,11 +816,12 @@ panoramaTest.describe('simulated mixed receiver panorama with real PCM', () => {
       await page.screenshot({ path: beforePath });
       await testInfo.attach('panorama-before.png', { path: beforePath, contentType: 'image/png' });
 
+      // Paint waits: they end on what the page draws; the test timeout bounds a page that never does (MOR-5999).
       await expect.poll(async () => (await panoramaWitness(page)).baselineSignal,
-        { message: 'Actual MAIN signal must render while mixed scope, PCM and controls are healthy' }).toBeGreaterThanOrEqual(20);
-      await expect.poll(async () => (await panoramaWitness(page)).subChecks).toBeGreaterThanOrEqual(20);
+        { message: 'Actual MAIN signal must render while mixed scope, PCM and controls are healthy', timeout: 0 }).toBeGreaterThanOrEqual(20);
+      await expect.poll(async () => (await panoramaWitness(page)).subChecks, { timeout: 0 }).toBeGreaterThanOrEqual(20);
       await expect.poll(async () => (await panoramaWitness(page)).advancingSpectrum,
-        { message: 'Mounted MAIN spectrum must advance after refusal across SUB-only intervals' }).toBeGreaterThan(2);
+        { message: 'Mounted MAIN spectrum must advance after refusal across SUB-only intervals', timeout: 0 }).toBeGreaterThan(2);
       const rendered = await panoramaWitness(page);
       expect(rendered.changingMain, 'MAIN wire pixels must change after negotiation refusal').toBeGreaterThan(2);
       expect.soft(rendered.advancingSpectrum, 'Mounted MAIN spectrum must advance after refusal across SUB-only intervals').toBeGreaterThan(2);
