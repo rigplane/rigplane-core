@@ -218,7 +218,7 @@ const PYTHON_TEST_LEGS = Object.freeze([
   'quick-python-tests (1-py3.12)',
   'quick-python-tests (1-py3.13)',
 ]);
-const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)']);
+const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)', 'quick-frontend-e2e (journey-4)', 'quick-frontend-e2e (journey-5)', 'quick-frontend-e2e (journey-6)', 'quick-frontend-e2e (journey-7)']);
 function hasLabels(job, labels) { return Array.isArray(job?.labels) && labels.every((label) => job.labels.some((actual) => typeof actual === 'string' && actual.toLowerCase() === label)); }
 // Neutral or ARM64 build request (the pre-2026-11-20 frontend shape) is
 // valid; an X64 request on a frontend worker is not.

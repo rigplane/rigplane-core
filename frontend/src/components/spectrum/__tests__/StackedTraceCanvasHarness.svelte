@@ -26,7 +26,7 @@
     const element = host;
     if (element) return untrack(() => surface.attach(element));
   });
-  let options = $derived({ ...defaultSpectrumOptions, centerHz, spanHz: 100_000, tuneHz: centerHz, passbandHz: 2_400, mode: 'USB' });
+  let options = $derived({ ...defaultSpectrumOptions, centerHz, spanHz: 100_000, tuneHz: centerHz });
 </script>
 
 <div bind:this={host}>

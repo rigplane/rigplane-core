@@ -24,6 +24,86 @@ MAX_PAGE = 50
 
 DuplexValue = Literal["simplex", "plus", "minus"]
 
+#: One slot's read state (MOR-6209): ``stored`` is a decoded record,
+#: ``empty`` is the radio's own "nothing here" answer for that address, and
+#: ``unreadable`` is a slot the radio answered but whose record cannot be
+#: decoded. A client treats a status it does not know as ``unreadable``.
+MemorySlotStatus = Literal["stored", "empty", "unreadable"]
+
+#: What one stored record of a radio carries (MOR-6209): the window hides a
+#: column whose name is absent here. ``tone``/``tsql`` are the tone values,
+#: ``toneMode`` the tone mode alone (a radio can carry the mode without the
+#: values); ``split`` comes from the record's select byte.
+MemoryField = Literal[
+    "name",
+    "frequency",
+    "mode",
+    "filter",
+    "dataMode",
+    "duplex",
+    "offset",
+    "toneMode",
+    "tone",
+    "tsql",
+    "dtcs",
+    "split",
+]
+
+#: The canonical order ``page_payload`` lists ``fields`` in.
+_MEMORY_FIELD_ORDER: tuple[MemoryField, ...] = (
+    "name",
+    "frequency",
+    "mode",
+    "filter",
+    "dataMode",
+    "duplex",
+    "offset",
+    "toneMode",
+    "tone",
+    "tsql",
+    "dtcs",
+    "split",
+)
+
+#: Write-layout encodings mapped to the record fields they carry (MOR-6209):
+#: ``fields`` comes from the same record layout the profile's write path
+#: uses, so an Icom layout that gains read support later gets the right
+#: fields with no code change. ``fixed`` bytes (digital squelch, DV code,
+#: call signs) carry nothing the read model exposes.
+_ENCODING_FIELDS: dict[str, tuple[MemoryField, ...]] = {
+    "frequency": ("frequency",),
+    "mode": ("mode",),
+    "mode_bcd": ("mode",),
+    "filter": ("filter",),
+    "data_mode": ("dataMode",),
+    "data_tone": ("dataMode", "toneMode"),
+    "duplex_tone": ("duplex", "toneMode"),
+    "tone": ("tone",),
+    "tone_hz_bcd": ("tone",),
+    "tsql": ("tsql",),
+    "tsql_hz_bcd": ("tsql",),
+    "dtcs": ("dtcs",),
+    "duplex_offset": ("offset",),
+    "name": ("name",),
+    "name_nul": ("name",),
+    "select": (),  # its split bit is claimed where the decoder reads it, see below
+    "scan": (),
+    "fixed": (),
+}
+
+#: What the Yaesu MR/MT codec carries (MOR-6209): the MR answer's mode,
+#: shift and tone-mode codes plus the MT tag. It carries a tone mode but
+#: no tone values, and no offset, DTCS, filter or second block — see
+#: ``backends/yaesu_cat/memory.py: memory_entry_from_cat``.
+_YAESU_MR_MT_FIELDS: tuple[MemoryField, ...] = (
+    "name",
+    "frequency",
+    "mode",
+    "dataMode",
+    "duplex",
+    "toneMode",
+)
+
 _DUPLEX: dict[RepeaterShiftDirection, DuplexValue] = {
     RepeaterShiftDirection.SIMPLEX: "simplex",
     RepeaterShiftDirection.PLUS: "plus",
@@ -63,12 +143,15 @@ class MemoryEntryPayload(TypedDict):
 
     The MOR-3648 additions -- ``filter``, ``dtcsPolarity``, ``split`` and
     ``txBlock`` -- are contract fields, typed here, not re-guessed dict
-    keys at the consumer.
+    keys at the consumer. ``status`` (MOR-6209) is always present; an
+    unreadable slot carries only its address, ``empty`` false and
+    ``status`` ``"unreadable"``.
     """
 
     group: int
     channel: int
     empty: bool
+    status: MemorySlotStatus
     name: NotRequired[str]
     frequencyHz: NotRequired[int | None]
     mode: NotRequired[str | None]
@@ -86,13 +169,18 @@ class MemoryEntryPayload(TypedDict):
 
 
 class MemoryPagePayload(TypedDict):
-    """The response body: the profile's bounds plus the requested page."""
+    """The response body: the profile's bounds plus the requested page.
+
+    ``fields`` (MOR-6209) says what a stored record of this radio carries;
+    the window hides the columns whose names are absent.
+    """
 
     addressing: Literal["group_channel", "band_channel", "channel"]
     group: int
     groups: MemoryRangePayload
     channels: MemoryRangePayload
     recall: bool
+    fields: list[MemoryField]
     entries: list[MemoryEntryPayload]
 
 
@@ -210,11 +298,23 @@ def _block_payload(block: MemoryBlock) -> MemoryBlockPayload:
 
 
 def entry_payload(entry: MemoryEntry) -> MemoryEntryPayload:
-    """One slot as JSON; an empty slot carries only its address."""
+    """One slot as JSON; an empty slot carries only its address.
+
+    An unreadable slot (MOR-6209) carries only its address, with ``empty``
+    false: the radio answered the slot, so it is neither stored nor free.
+    """
+    if entry.unreadable:
+        return {
+            "group": entry.group,
+            "channel": entry.channel,
+            "empty": False,
+            "status": "unreadable",
+        }
     payload: MemoryEntryPayload = {
         "group": entry.group,
         "channel": entry.channel,
         "empty": entry.empty,
+        "status": "empty" if entry.empty else "stored",
     }
     if entry.empty:
         return payload
@@ -242,6 +342,27 @@ def entry_payload(entry: MemoryEntry) -> MemoryEntryPayload:
     return payload
 
 
+def fields_for_memory(memory: MemoryProfile) -> list[MemoryField]:
+    """What a stored record of this radio carries (MOR-6209).
+
+    From the profile's own memory write layout -- the same record
+    description the write path encodes -- so a layout that gains read
+    support later reports the right fields with no code change, except
+    ``split``: the read decoder reads that bit only from the group+channel
+    record (``parse_memory_entry``) and refuses it in every other. A
+    profile with no write layout is the Yaesu MR/MT shape: what that codec
+    carries, a tone mode but no tone values.
+    """
+    if memory.write_layout is None:
+        return list(_YAESU_MR_MT_FIELDS)
+    carried: set[MemoryField] = set()
+    for field in memory.write_layout.fields:
+        carried.update(_ENCODING_FIELDS.get(field.encoding, ()))
+    if memory.addressing == "group_channel":
+        carried.add("split")  # where the decoder reads the select byte's split bit
+    return [name for name in _MEMORY_FIELD_ORDER if name in carried]
+
+
 def page_payload(
     memory: MemoryProfile, group: int, entries: list[MemoryEntry]
 ) -> MemoryPagePayload:
@@ -252,5 +373,6 @@ def page_payload(
         "groups": {"first": memory.first_group, "last": memory.last_group},
         "channels": {"first": memory.first_channel, "last": memory.last_channel},
         "recall": memory.recall,
+        "fields": fields_for_memory(memory),
         "entries": [entry_payload(entry) for entry in entries],
     }

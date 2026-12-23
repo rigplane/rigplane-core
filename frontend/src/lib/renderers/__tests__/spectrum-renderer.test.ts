@@ -86,7 +86,7 @@ describe('renderSpectrum', () => {
     const pixels = new Uint8Array([0, 20, 80, 40, 0]);
     renderSpectrum(ctx, pixels, 80, 40, opts({
       spanHz: 12000, centerHz: 6000, showRfOverlays: false,
-      tuneHz: 6000, passbandHz: 2400, mode: 'USB',
+      tuneHz: 6000, passband: { lowHz: 300, highHz: 2700 },
     }));
     renderSpectrum(reference.ctx, pixels, 80, 40, opts());
     expect(log.fillText).toEqual([]);
@@ -124,16 +124,16 @@ describe('renderSpectrum', () => {
     const { ctx, log } = createMockCtx();
     renderSpectrum(ctx, data50(), 800, 400, opts({
       spanHz: 1e6, centerHz: 14_074_000, tuneHz: 14_074_000,
-      passbandHz: 3000, mode: 'USB', scopeMode: 0,
+      passband: { lowHz: 0, highHz: 3000 }, scopeMode: 0,
     }));
     expect(log.fillRect.length).toBeGreaterThanOrEqual(1);
     expect(log.setLineDash.length).toBe(2); // set dash + reset
   });
 
-  it('no passband when passbandHz=0', () => {
+  it('requires explicit edges to draw a passband', () => {
     const { ctx, log } = createMockCtx();
     renderSpectrum(ctx, data50(), 800, 400, opts({
-      spanHz: 1e6, centerHz: 14_074_000, passbandHz: 0, mode: 'USB',
+      spanHz: 1e6, centerHz: 14_074_000, passband: null,
     }));
     expect(log.setLineDash.length).toBe(0);
   });
@@ -643,7 +643,8 @@ function createPaintCtx() {
 }
 
 const overlayOpts = (o: Partial<SpectrumOptions> = {}): SpectrumOptions => opts({
-  spanHz: 1e6, centerHz: 14_500_000, tuneHz: 14_500_000, passbandHz: 2_400, mode: 'USB', ...o,
+  spanHz: 1e6, centerHz: 14_500_000, tuneHz: 14_500_000,
+  passband: { lowHz: 300, highHz: 2700 }, ...o,
 });
 
 // ── Panorama viewport shift (MOR-2464) ───────────────────────────────────────
@@ -1022,7 +1023,7 @@ it('can hide only the carrier marker while retaining RF geometry and labels', ()
 // background (the trace gap leaves them blank, never hatched).
 describe('canvas hatch ranges (MOR-4451)', () => {
   const hatchOpts = (o: Partial<SpectrumOptions> = {}): SpectrumOptions => opts({
-    spanHz: 100_000, centerHz: 14_250_000, scopeMode: 0, passbandHz: 0, ...o,
+    spanHz: 100_000, centerHz: 14_250_000, scopeMode: 0, ...o,
   });
   // The overlay fill paints one full-canvas fillRect through the clip; the
   // background never paints one (bgColor stays transparent) and the trace

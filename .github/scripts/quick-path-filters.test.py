@@ -728,7 +728,8 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIsNotNone(group_matrix)
         assert legs is not None and group_matrix is not None
         self.assertEqual(
-            legs.group(1).split(), ["visual", "journey-1", "journey-2", "journey-3"]
+            legs.group(1).split(),
+            ["visual"] + [f"journey-{index}" for index in range(1, 8)],
         )
         self.assertEqual(
             [value.strip() for value in group_matrix.group(1).split(",")],
@@ -769,13 +770,57 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("worker-diagnostics-quick-${{ matrix.shard }}", tests_job)
         # MOR-4685: the journey legs shard Playwright the same way — the
         # shard index is stripped from the leg name and every leg shifts all
-        # journey server ports by (shard - 1) * 4000 so legs sharing one CI
-        # host cannot collide (the port range is 18766..22346, below the
-        # stride).
+        # journey server ports by (shard - 1) * 400 so legs sharing one CI
+        # host cannot collide. The base ports sit in two windows,
+        # 18766..19165 and 22210..22609, each no wider than the stride, so
+        # shifted legs stay disjoint for up to 8 legs; the port literals are
+        # pinned to those windows below.
         e2e_job = jobs["quick-frontend-e2e"]
         self.assertIn('--shard "$shard/$QUICK_JOURNEY_SHARDS"', e2e_job)
         self.assertIn('shard="${shard#journey-}"', e2e_job)
-        self.assertIn("export JOURNEY_PORT_OFFSET=$(( (shard - 1) * 4000 ))", e2e_job)
+        self.assertIn("export JOURNEY_PORT_OFFSET=$(( (shard - 1) * 400 ))", e2e_job)
+        # The shards are sized by test count from QUICK_JOURNEY_SHARD_WEIGHTS
+        # (balanced by per-test duration): one positive integer per shard,
+        # handed to Playwright as PWTEST_SHARD_WEIGHTS.
+        shard_count = int(journey_shards.group(1))
+        self.assertLessEqual(shard_count, 8)
+        weights = re.search(r'^  QUICK_JOURNEY_SHARD_WEIGHTS: "([\d:]+)"$', quick, re.M)
+        self.assertIsNotNone(
+            weights, "quick.yml must define QUICK_JOURNEY_SHARD_WEIGHTS"
+        )
+        assert weights is not None
+        weight_values = [int(weight) for weight in weights.group(1).split(":")]
+        self.assertEqual(len(weight_values), shard_count)
+        self.assertTrue(all(weight > 0 for weight in weight_values), weight_values)
+        self.assertIn(
+            'export PWTEST_SHARD_WEIGHTS="$QUICK_JOURNEY_SHARD_WEIGHTS"', e2e_job
+        )
+        # Every journey port literal sits in a base window, so the
+        # (shard - 1) * 400 shifts keep the legs disjoint.
+        journey_ports: set[int] = set()
+        port_sources = sorted(
+            (ROOT / "frontend" / "tests" / "e2e" / "journey").glob("*.ts")
+        ) + [
+            ROOT / "frontend" / "tests" / "e2e" / "remote" / "station.ts",
+            ROOT / "frontend" / "playwright.journey.config.ts",
+        ]
+        for path in port_sources:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if "port" not in line.lower():
+                    continue
+                journey_ports.update(
+                    int(value)
+                    for value in re.findall(r"(?<![\w.])\d{5}(?!\w)", line)
+                )
+        self.assertTrue(journey_ports)
+        self.assertEqual(
+            journey_ports,
+            {
+                port
+                for port in journey_ports
+                if 18766 <= port < 19166 or 22210 <= port < 22610
+            },
+        )
         # upload-artifact v7 rejects duplicate names, so every upload in the
         # sharded jobs carries its leg suffix.
         for job in ("quick-python-tests", "quick-frontend-e2e"):

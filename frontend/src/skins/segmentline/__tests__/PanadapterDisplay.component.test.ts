@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import type { ScopePassbandDisplay } from '$lib/runtime/adapters/scope-passband-display';
 import { afterEach, describe, expect, it, beforeEach, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { installObservedAudioState, lcdStreamFixture } from './scope-stream-fixture';
@@ -84,11 +85,12 @@ function render(
   displayModel: PeerSplitDisplayModel = model,
   pixelsByReceiver?: Partial<Record<'MAIN' | 'SUB', Uint8Array>>,
   rfFrame?: unknown,
+  rfPassband?: ScopePassbandDisplay,
 ): HTMLElement {
   const target = document.createElement('div');
   document.body.appendChild(target);
   component = mount(PanadapterDisplay, {
-    target, props: { model: displayModel, scopeStream: lcdStreamFixture(rfFrame),
+    target, props: { model: { ...displayModel, rfPassband }, scopeStream: lcdStreamFixture(rfFrame),
       audioScopeStream: pixelsByReceiver?.MAIN ? lcdStreamFixture({ source: 'audio-fft', receiver: 'MAIN',
         freshness: 'fresh', startHz: 0, endHz: 24_000, pixels: pixelsByReceiver.MAIN }) : null },
   });
@@ -170,8 +172,30 @@ describe('PanadapterDisplay', () => {
       .toEqual([...pixels]);
     expect(target.querySelector('.rf-carrier')?.getAttribute('data-carrier-hz'))
       .toBe('14250000');
-    expect(target.querySelector('.rf-passband')?.getAttribute('data-passband-mode'))
-      .toBe('USB');
+    expect(target.querySelector('.rf-passband')).toBeNull();
+  });
+
+  it('uses the projected tuple for RF instead of the display model’s scalar shift', () => {
+    const frame = hardwareFrame();
+    const target = render(model, undefined, frame, {
+      state: 'current', tuple: {
+        frequencyHz: 14_240_000, mode: 'LSB', widthHz: 2_400, shiftHz: 200,
+        shift: { kind: 'twin-pbt', innerHz: -200, outerHz: 600 },
+        frameMode: 1, startHz: frame.startHz, endHz: frame.endHz,
+      },
+    });
+
+    const passband = target.querySelector('.rf-passband');
+    expect(passband?.getAttribute('data-passband-mode')).toBe('LSB');
+    expect(Number(passband?.getAttribute('x'))).toBeCloseTo(225, 6);
+    expect(Number(passband?.getAttribute('width'))).toBeCloseTo(9.6, 6);
+  });
+
+  it('keeps the carrier and omits the passband when its projection is unknown', () => {
+    const target = render(model, undefined, hardwareFrame(), { state: 'unknown', reason: 'not-observed' });
+
+    expect(target.querySelector('.rf-carrier')).not.toBeNull();
+    expect(target.querySelector('.rf-passband')).toBeNull();
   });
 
   it('fails RF receiver mismatch closed at the active-receiver boundary', () => {

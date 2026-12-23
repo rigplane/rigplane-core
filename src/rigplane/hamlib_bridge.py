@@ -31,6 +31,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from rigplane.backends.hamlib_models import resolve_hamlib_tool
+
 logger = logging.getLogger(__name__)
 
 # Conservative defaults for the Hamlib side: let RigPlane own pacing, never let a
@@ -103,7 +105,9 @@ class HamlibBridge:
         self.civaddr = civaddr
         self.host = host
         self.front_port = front_port
-        self._rigctld_path = rigctld_path or shutil.which("rigctld") or "rigctld"
+        self._rigctld_path = (
+            rigctld_path or shutil.which("rigctld") or resolve_hamlib_tool("rigctld")
+        )
         self._rigctld_conf = rigctld_conf
         self._stderr_path = stderr_path
         self._on_frame = on_frame
@@ -167,6 +171,10 @@ class HamlibBridge:
             self.model,
             "-r",
             f"{self.host}:{self.back_port}",
+            # rigctld listens on 0.0.0.0 unless told otherwise, and it has no
+            # authentication: anyone on the LAN could key the radio (MOR-6225).
+            "-T",
+            self.host,
             "-t",
             str(self.front_port),
         ]

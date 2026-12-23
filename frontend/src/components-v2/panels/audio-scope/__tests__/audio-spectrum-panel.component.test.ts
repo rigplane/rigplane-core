@@ -11,7 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { ScopeController } from '$lib/runtime/scope-controller.svelte';
 import { PresentationResourceHost } from '$lib/runtime/resource-host';
-import { IC7300_CAPABILITIES, IC7300_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
+import { scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
+import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
+import { audioState, IC7300_AUDIO_CAPS, IC7300_AUDIO_STATE } from './audio-scope-fixture';
 import { WsChannel } from '$lib/transport/ws-client';
 import { controllerClient } from '$lib/transport/controller-client';
 import { MockWebSocket, instances as wsInstances } from '$lib/transport/__tests__/support/fake-ws-backend';
@@ -72,8 +74,8 @@ beforeEach(() => {
     return channels[name]!;
   });
   h.scope = scope;
-  h.state = structuredClone(IC7300_STATE);
-  h.caps = structuredClone(IC7300_CAPABILITIES);
+  h.state = structuredClone(IC7300_AUDIO_STATE);
+  h.caps = structuredClone(IC7300_AUDIO_CAPS);
   h.host = new PresentationResourceHost('mor4271');
   h.host.configure('audio-fft', { available: true, selected: true, driver: scope.audioFftDriver });
   scope.registerPresentationDriver(h.host);
@@ -131,18 +133,8 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
     });
   }
 
-  function patchAudioState(patch: { mode?: string; filterWidth?: number; cwPitch?: number }): void {
-    const state = structuredClone(IC7300_STATE);
-    if (patch.mode !== undefined) state.main.mode = patch.mode;
-    if (patch.filterWidth !== undefined) state.main.filterWidth = patch.filterWidth;
-    if (patch.cwPitch !== undefined) state.cwPitch = patch.cwPitch;
-    const paths = ['main.freqHz', 'main.mode', 'main.filterWidth'];
-    if (patch.cwPitch !== undefined) paths.push('cwPitch');
-    for (const path of paths) {
-      state.fieldStatus![path] = { ...state.fieldStatus!['main.freqHz']!,
-        observed: true, freshness: 'fresh', availability: 'available' };
-    }
-    h.state = state;
+  function patchAudioState(patch: Parameters<typeof audioState>[1]): void {
+    h.state = audioState(IC7300_AUDIO_STATE, patch);
   }
 
   function audioSubscribe(): Record<string, unknown> | undefined {
@@ -179,7 +171,7 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
     expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 625 });
   });
 
-  it.each(['USB', 'LSB'])('SSB (%s) has no observed low/high cuts: the whole audio range of the sideband, not 0..BW', async (mode) => {
+  it.each(['USB', 'LSB'])('SSB (%s) still subscribes to the whole audio range of the sideband', async (mode) => {
     patchAudioState({ mode, filterWidth: 2400 });
     await mountAndSubscribe();
     // Nyquist is the whole audio range on one side of the dial; a 48 kHz span
@@ -187,16 +179,48 @@ describe('AudioSpectrumPanel passband view subscription (MOR-4604)', () => {
     expect(audioSubscribe()?.['view']).toEqual({ follow: 'vfo', spanHz: 24000 });
   });
 
-  it.each(['USB', 'LSB', 'RTTY', 'DSB'])('shows the unknown-edge notice for %s', async (mode) => {
-    patchAudioState({ mode, filterWidth: 2400 });
-    await mountAndSubscribe();
-    expect(target.querySelector('canvas')?.getAttribute('aria-label')).toBe('Radio does not report filter edges');
-  });
+  it('draws the LSB 2400 Hz overlap with centred PBT without clipping', async () => {
+    const pending = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      pending.set(++id, callback);
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (handle: number) => pending.delete(handle));
+    const outlines: number[][] = [];
+    let style = '';
+    let xs: number[] = [];
+    const clip = vi.fn();
+    const noop = () => {};
+    recordCanvasLayers({
+      setTransform: noop, clearRect: noop, fillRect: noop, drawImage: noop,
+      beginPath: () => { xs = []; },
+      moveTo: (x: number) => xs.push(x),
+      lineTo: (x: number) => xs.push(x),
+      closePath: noop, fill: noop, clip,
+      stroke: () => { if (style === 'rgba(240, 240, 240, 0.8)') outlines.push(xs); },
+      set strokeStyle(value: string) { style = value; },
+      fillText: noop,
+      createLinearGradient: () => ({ addColorStop: noop }),
+    } as unknown as CanvasRenderingContext2D);
 
-  it('does not show the unknown-edge notice for a known CW passband', async () => {
-    patchAudioState({ mode: 'CW', filterWidth: 500, cwPitch: 600 });
+    const dial = IC7300_AUDIO_STATE.main.freqHz!;
+    patchAudioState({ mode: 'LSB', filterWidth: 2400, pbtInner: 128, pbtOuter: 128 });
     await mountAndSubscribe();
-    expect(target.querySelector('canvas')?.getAttribute('aria-label')).toBeNull();
+    const socket = wsInstances.find((ws) => ws.url.includes('/api/v1/scope'))!;
+    const view = { startHz: dial - 24000, endHz: dial };
+    socket.simulateMessage(JSON.stringify({ type: 'granted', sourceId: 'audio_fft', receiver: null,
+      view, coverage: view, width: 800, fps: 20 }));
+    socket.simulateMessage(scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
+      viewStartHz: view.startHz, viewEndHz: view.endHz, pixels: new Uint8Array(800).fill(20) }));
+    flushSync();
+    for (const callback of [...pending.values()]) callback(0);
+
+    expect(outlines).toHaveLength(1);
+    // The sidebar shows 4000..0 Hz across 400 px, so 2700..300 Hz spans x=130..370.
+    expect(outlines[0][1]).toBeCloseTo(130);
+    expect(outlines[0][4]).toBeCloseTo(370);
+    expect(clip).not.toHaveBeenCalled();
   });
 
   it('requests the whole audio range while the filter width is unobserved', async () => {
