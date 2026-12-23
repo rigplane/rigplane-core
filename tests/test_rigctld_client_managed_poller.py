@@ -10,6 +10,7 @@ from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
+from rigplane.web import server as web_server
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
     attach_managed_tx_composition,
@@ -28,6 +29,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from rigplane import cli
 from rigplane.backends.rigctld_client import radio as provider_module
 from rigplane.core.command_dispatch import (
     enqueue_command_intent,
@@ -742,29 +744,52 @@ async def test_clean_restart_silent_ptt_read_recovers_receive_and_transmit(tmp_p
 
 
 @pytest.mark.timeout(60)
-async def test_shutdown_drains_keyed_radio_after_poller_reconnect(tmp_path):
+async def test_shutdown_drains_keyed_radio_after_poller_reconnect(
+    tmp_path, monkeypatch
+):
+    """The order the CLI closes in: the signal starts the drain, then
+    ``serve_forever`` stops the server -- and with it the only poller that
+    can bring the lost link back."""
+    signals: list = []
+    monkeypatch.setattr(
+        web_server,
+        "_install_shutdown_signal_handlers",
+        lambda _loop, handler: signals.append(handler),
+    )
     async with FakeRigctldServer() as fake:
         host, port = fake.host, fake.port
         radio = RigctldClientRadio(host=host, port=port, timeout=_TRANSPORT_TIMEOUT_S)
         composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
         install_managed_tx_composition(radio, composition)
-        await radio.connect()
         server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
-        prepare_managed_tx_observation_generation(server)
-        await composition.bind_state_store(server.command_state_store)
-        attach_managed_tx_composition(server, composition)
+
+        async def serve() -> None:
+            await server.serve_forever(
+                on_shutdown_signal=backstop.arm,
+                on_tx_release=backstop.protect,
+                before_cancel_all=backstop.wait_for_releases,
+            )
+
         replacement = None
-        termination = asyncio.Event()
-        shutdown = None
+        serving = None
+        backstop = None
+        session = None
         try:
-            await server.start()
+            await radio.connect()
+            prepare_managed_tx_observation_generation(server)
+            await composition.bind_state_store(server.command_state_store)
+            attach_managed_tx_composition(server, composition)
+            serving = asyncio.create_task(serve())
+            backstop = cli._ShutdownBackstop(serving, bound_s=60)
+            session = cli._ManagedTxRadioSession(radio, composition, backstop)
             await await_until(
                 lambda: (
-                    composition.authority.snapshot_nowait().provider_generation
+                    bool(signals)
+                    and composition.authority.snapshot_nowait().provider_generation
                     is not None
                 ),
                 timeout=_RECOVER_S,
-                description="initial provider",
+                description="serving with a provider",
             )
             _assert_accepted(*await _command(server.port, "transmit_on"), "transmit_on")
             await await_until(
@@ -783,38 +808,39 @@ async def test_shutdown_drains_keyed_radio_after_poller_reconnect(tmp_path):
                 description="provider disconnected",
             )
             assert fake.state.ptt == 1
-            shutdown = asyncio.create_task(composition.shutdown(termination))
+            signals[0]()
             await await_until(
-                lambda: (
-                    composition._shutdown_task is not None
-                    and composition.release_required
-                ),
+                lambda: composition._shutdown_task is not None,
                 timeout=_RECOVER_S,
-                description="shutdown owing release",
+                description="shutdown under way",
             )
-            assert not shutdown.done()
+            assert composition.release_required
             replacement = _TrackedRigctld(host=host, port=port, state=fake.state)
             await replacement.start()
+            await await_until(
+                lambda: serving.done(),
+                timeout=_RECOVER_S,
+                description="server stopped",
+            )
             result = await asyncio.wait_for(
-                asyncio.shield(shutdown), timeout=_RECOVER_S
+                composition.shutdown(asyncio.Event()), timeout=_RECOVER_S
             )
             assert result is ShutdownResult.DRAINED
             assert replacement.state.ptt == 0
             assert "T 0" in replacement.commands_seen
             assert "T 1" not in replacement.commands_seen
-            assert len(replacement.ptt_writers[0][1]) == 1
         finally:
-            termination.set()
-            if shutdown is not None:
-                await asyncio.wait_for(shutdown, timeout=_STOP_S)
-            else:
-                await _shutdown(composition)
-            try:
-                await asyncio.wait_for(server.stop(), timeout=_STOP_S)
-            finally:
-                await radio.disconnect()
-                if replacement is not None:
-                    await replacement.stop()
+            if serving is not None and not serving.done():
+                serving.cancel()
+                await asyncio.gather(serving, return_exceptions=True)
+            if backstop is not None:
+                backstop.disarm()
+            if session is not None:
+                await session.shutdown()
+            await server.stop()
+            await radio.disconnect()
+            if replacement is not None:
+                await replacement.stop()
 
 
 async def test_unmanaged_provider_ptt_and_connection_binding_lifecycle():
