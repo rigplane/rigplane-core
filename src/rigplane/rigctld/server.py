@@ -71,7 +71,7 @@ from ..startup_checks import (
 )
 from . import audit as _audit  # noqa: TID251
 from .circuit_breaker import CircuitBreaker, CircuitState  # noqa: TID251
-from .contract import ClientSession, HamlibError, RigctldConfig  # noqa: TID251
+from .contract import ClientSession, HamlibError, RigctldConfig, is_ptt_off  # noqa: TID251
 from .protocol import ArgumentCountError  # noqa: TID251
 from .routing import resolved_radio_profile  # noqa: TID251
 from .utils import get_mode_reader  # noqa: TID251
@@ -280,21 +280,8 @@ class RigctldServer:
             return cast(Coroutine[Any, Any, Any], execute(cmd, **kwargs))
         return cast(Coroutine[Any, Any, Any], execute(cmd))
 
-    def _is_ptt_off(self, cmd: Any) -> bool:
-        """``T 0`` / ``\\set_ptt 0`` — the release of transmit.
-
-        Parsed the way the handler parses it (``int`` of the argument), so the
-        two never disagree about which command is an unkey.
-        """
-        if cmd.long_cmd != "set_ptt" or not cmd.args:
-            return False
-        try:
-            return int(cmd.args[0]) == 0
-        except ValueError:
-            return False
-
     def _is_managed_off(self, cmd: Any) -> bool:
-        return self._managed_tx_authority is not None and self._is_ptt_off(cmd)
+        return self._managed_tx_authority is not None and is_ptt_off(cmd)
 
     def _is_managed_ptt(self, cmd: Any) -> bool:
         return bool(
@@ -1387,7 +1374,7 @@ class RigctldServer:
                 # every command. Only the queue jump in
                 # ``_execute_and_retire_client_command`` (``_is_managed_off``)
                 # stays bound to managed TX.
-                ptt_off = self._is_ptt_off(cmd)
+                ptt_off = is_ptt_off(cmd)
                 if at_capacity and not ptt_off:
                     logger.warning("client #%d response capacity reached", client_id)
                     break
