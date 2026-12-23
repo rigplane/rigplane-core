@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RnnControl from '../components-v2/panels/RnnControl.svelte';
   import { onDestroy, type Snippet } from 'svelte';
   import { ControlButton, HardwareButton } from '$lib/Button';
   import { t } from '$lib/i18n';
@@ -253,6 +254,7 @@
 {#snippet compactNb()}{@render compactDspButton('nb', 'NB')}{/snippet}
 {#snippet compactNr()}{@render compactDspButton('nr', 'NR')}{/snippet}
 {#snippet compactManualNotch()}{@render compactDspButton('notch', 'NOTCH')}{/snippet}
+{#snippet compactRnn()}<RnnControl />{/snippet}
 {#snippet compactAutoNotch()}
   {#if dsp?.notchMode.availability.structural}
     {@const pending = notchTogglePending('auto')}
@@ -373,7 +375,7 @@
 
 {@render children({
   nrActive, nbActive, notchMode, manualNotch, autoNotch,
-  compactNb, compactNr, compactManualNotch, compactAutoNotch, agcMode,
+  compactNb, compactNr, compactManualNotch, compactAutoNotch, compactRnn, agcMode,
 })}
 
 <style>

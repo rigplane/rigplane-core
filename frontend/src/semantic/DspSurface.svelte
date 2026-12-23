@@ -346,6 +346,7 @@
 
     {#if !finiteLayout}
       {#if part !== 'agc'}{@render finiteHandles.notchMode()}{/if}
+      {#if part !== 'agc' && finiteHandles.compactRnn}{@render finiteHandles.compactRnn()}{/if}
       {#if part !== 'dsp'}{@render finiteHandles.agcMode()}{/if}
     {/if}
   </section>

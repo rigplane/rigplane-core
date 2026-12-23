@@ -1,9 +1,9 @@
 {
   "ticket": "MOR-1090",
-  "generatedAt": "2026-12-18T04:52:15.004Z",
-  "commit": "3c6db52d16bc16a590870a03f9609d69555d911a",
-  "commitShort": "3c6db52d",
-  "branch": "codex/MOR-5868-spectrum-trace",
+  "generatedAt": "2026-12-22T22:02:05.491Z",
+  "commit": "78bcec72ee6712573d97733e6df45e8d76963cb5",
+  "commitShort": "78bcec72",
+  "branch": "codex/MOR-6132-rnn",
   "platform": "linux-arm64",
   "node": "v20.20.2",
   "playwright": "1.58.2",

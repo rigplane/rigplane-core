@@ -205,8 +205,10 @@ from .handlers import (  # noqa: TID251
     ScopeHandler,
 )
 from .handlers.audio import (  # noqa: TID251
+    LISTENING_VOICE_MODES,
     ListeningPipelineFactory,
     browser_tx_audio_facts,
+    listening_settings_factory,
 )
 from .handlers.control import _consume_normalized_level_unit  # noqa: TID251
 from .handlers.rigctl import OpenRigctlChannel, RigctlChannelHandler  # noqa: TID251
@@ -5876,6 +5878,21 @@ class WebServer:
             else (),
         ).to_json()
         payload.update(self._get_meter_cal_payload())
+        factory = self._config.listening_pipeline_factory
+        if factory is not None and "audio" in caps:
+            tags = caps | {"rx_noise_suppression"}
+            if listening_settings_factory(factory) is not None:
+                tags.add("rx_noise_suppression_settings")
+            payload["capabilities"] = sorted(tags)
+            families = payload["modeFamilies"]
+            voice = [
+                mode
+                for mode in payload["modes"]
+                if mode in LISTENING_VOICE_MODES
+                and not any(mode in modes for modes in families.values())
+            ]
+            if voice:
+                families["voice"] = voice
         if self.command_state_store.provider_generation != snapshot.provider_generation:
             if _delivery_attempt + 1 < _DELIVERY_EPOCH_ATTEMPTS:
                 await self._serve_capabilities(
