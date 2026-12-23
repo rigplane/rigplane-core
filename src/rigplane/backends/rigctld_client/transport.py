@@ -116,6 +116,76 @@ def _parse_dump_state_db_list(line: str) -> tuple[int, ...] | None:
     return tuple(values)
 
 
+#: Bit positions of the six controls MOR-181 gates, from Hamlib's
+#: ``include/hamlib/rig.h`` (4.7.2 tarball): ``RIG_LEVEL_PREAMP`` is bit 0
+#: (line 1070), ``RIG_LEVEL_ATT`` bit 1 (line 1071), ``RIG_LEVEL_AF``
+#: bit 3 (line 1073), ``RIG_LEVEL_RF`` bit 4 (line 1074);
+#: ``RIG_FUNC_NB`` bit 1 (line 1269), ``RIG_FUNC_NR`` bit 9
+#: (line 1277). ``CONSTANT_64BIT_FLAG(B)`` is ``(1ull << (B))``
+#: (line 154). ``RIG_FUNC_MUTE`` bit 17 (line 1285) is the cross-check:
+#: the FLEX-6500 masks carry MUTE only.
+_RIG_LEVEL_PREAMP = 1 << 0
+_RIG_LEVEL_ATT = 1 << 1
+_RIG_LEVEL_AF = 1 << 3
+_RIG_LEVEL_RF = 1 << 4
+_RIG_FUNC_NB = 1 << 1
+_RIG_FUNC_NR = 1 << 9
+
+
+@dataclass(frozen=True, slots=True)
+class RigctldControlSupport:
+    """Which of the six gated controls a daemon lists for both directions.
+
+    MOR-181. Parsed from the six mask lines of a ``+\\dump_state`` block
+    (``has_get_func``, ``has_set_func``, ``has_get_level``,
+    ``has_set_level``, ``has_get_parm``, ``has_set_parm``, in that order
+    right after the attenuator line -- the order
+    ``tests/rigctl_parse.c`` prints them in, lines 4786-4791). A control
+    counts as supported when the daemon lists both reading and setting
+    it; the parm masks are parsed so a misshapen tail is not mistaken
+    for a statement, but no control is gated on them.
+    """
+
+    preamp: bool
+    attenuator: bool
+    rf_gain: bool
+    af_level: bool
+    nb: bool
+    nr: bool
+
+
+def parse_dump_state_control_support(
+    block: DumpStateBlock,
+) -> RigctldControlSupport | None:
+    """Return which gated controls the block's mask lines list, or ``None``.
+
+    MOR-181. ``None`` when the block carries no masks to read (not yet
+    read, sections never closed, a short block, an unparsable mask):
+    missing information must not remove controls, so callers keep
+    declaring the six tags as today.
+    """
+
+    if block.preamp_index < 0:
+        return None
+    first = block.preamp_index + 2
+    if first + 6 > len(block.lines):
+        return None
+    try:
+        get_func, set_func, get_level, set_level, _get_parm, _set_parm = (
+            int(block.lines[index].strip(), 16) for index in range(first, first + 6)
+        )
+    except ValueError:
+        return None
+    return RigctldControlSupport(
+        preamp=bool(get_level & _RIG_LEVEL_PREAMP and set_level & _RIG_LEVEL_PREAMP),
+        attenuator=bool(get_level & _RIG_LEVEL_ATT and set_level & _RIG_LEVEL_ATT),
+        rf_gain=bool(get_level & _RIG_LEVEL_RF and set_level & _RIG_LEVEL_RF),
+        af_level=bool(get_level & _RIG_LEVEL_AF and set_level & _RIG_LEVEL_AF),
+        nb=bool(get_func & _RIG_FUNC_NB and set_func & _RIG_FUNC_NB),
+        nr=bool(get_func & _RIG_FUNC_NR and set_func & _RIG_FUNC_NR),
+    )
+
+
 def _dump_state_preamp_index(lines: list[str]) -> int | None:
     """Index of the preamp line in a complete ``+\\dump_state`` block.
 

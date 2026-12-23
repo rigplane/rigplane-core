@@ -26,8 +26,14 @@ from rigplane.backends.rigctld_client.radio import (
     _preamp_db_to_level,
     _preamp_level_to_db,
 )
+from rigplane.backends.rigctld_client.observations import (
+    RigctldClientObservationAdapter,
+    build_external_rigctld_acquisition_profile,
+)
 from rigplane.backends.rigctld_client.transport import (
     DumpStateBlock,
+    RigctldControlSupport,
+    parse_dump_state_control_support,
     parse_dump_state_preamp_values,
 )
 from rigplane.core.capabilities import CAP_FILTER_WIDTH_READBACK
@@ -2256,3 +2262,241 @@ async def test_negative_rprt_still_raises() -> None:
                 await transport.command("l RF")
         finally:
             await transport.close()
+
+
+# ---------------------------------------------------------------------------
+# Mask-gated controls (MOR-181)
+# ---------------------------------------------------------------------------
+
+#: The FLEX-6500 masks from the ticket: get/set func carry MUTE only,
+#: get/set level carry PREAMP only -- five of the six tags withdraw.
+_FLEX_6500_MASKS = (b"0x20000", b"0x20000", b"0x1", b"0x1", b"0x0", b"0x0")
+
+_ALL_SUPPORTED = RigctldControlSupport(
+    preamp=True,
+    attenuator=True,
+    rf_gain=True,
+    af_level=True,
+    nb=True,
+    nr=True,
+)
+
+
+def _dump_state_with_replacement_masks(
+    source_name: str, masks: tuple[bytes, ...]
+) -> bytes:
+    """Replay a recorded block with its six mask lines replaced."""
+    lines = (Path(__file__).parent / "fixtures" / source_name).read_bytes().splitlines()
+    assert lines[-7].strip() == b"10 20 30"  # attenuator line guard
+    assert len(masks) == 6
+    return b"\n".join([*lines[:-6], *masks]) + b"\n"
+
+
+def _mask_block(
+    get_func: str, set_func: str, get_level: str, set_level: str
+) -> DumpStateBlock:
+    """A minimal block whose masks are the four direction lines."""
+    lines = [
+        "1",
+        "1",
+        "0",
+        "10 ",
+        "10 20 30 ",
+        get_func,
+        set_func,
+        get_level,
+        set_level,
+        "0x0",
+        "0x0",
+    ]
+    return DumpStateBlock(lines=tuple(lines), preamp_index=3)
+
+
+@pytest.mark.parametrize(
+    ("model_id", "model_name", "hamlib_version", "expected_preamp"),
+    _RECORDED_DUMP_STATE_CASES,
+)
+async def test_dump_state_control_support_parses_recorded_masks(
+    model_id: int,
+    model_name: str,
+    hamlib_version: str,
+    expected_preamp: tuple[int, ...],
+) -> None:
+    """MOR-181: every recorded reply lists all six controls, both directions."""
+    del model_name
+    async with FakeRigctldServer(
+        state=_recorded_dump_state(model_id, hamlib_version)
+    ) as server:
+        transport = RigctldTransport(host=server.host, port=server.port)
+        await transport.connect()
+        try:
+            block = await transport.query_dump_state()
+        finally:
+            await transport.close()
+
+    assert parse_dump_state_preamp_values(block) == expected_preamp
+    assert parse_dump_state_control_support(block) == _ALL_SUPPORTED
+
+
+def test_dump_state_control_support_flex6500_lists_preamp_only() -> None:
+    """MOR-181: the FLEX-6500 masks (MUTE / PREAMP only) gate five tags."""
+    block = _mask_block(*[mask.decode("ascii") for mask in _FLEX_6500_MASKS[:4]])
+    assert parse_dump_state_control_support(block) == RigctldControlSupport(
+        preamp=True,
+        attenuator=False,
+        rf_gain=False,
+        af_level=False,
+        nb=False,
+        nr=False,
+    )
+
+
+def test_dump_state_control_support_needs_both_directions() -> None:
+    """A control listed for reading only (or setting only) is unsupported."""
+    assert (
+        parse_dump_state_control_support(_mask_block("0x2", "0x0", "0x1", "0x1")).nb
+        is False
+    )
+    assert (
+        parse_dump_state_control_support(_mask_block("0x0", "0x0", "0x1", "0x0")).preamp
+        is False
+    )
+    assert (
+        parse_dump_state_control_support(_mask_block("0x2", "0x2", "0x0", "0x0")).preamp
+        is False
+    )
+
+
+def test_dump_state_control_support_unparsable_is_unknown() -> None:
+    """No masks to read means no statement: callers keep declaring the tags."""
+    assert (
+        parse_dump_state_control_support(DumpStateBlock(lines=(), preamp_index=-1))
+        is None
+    )
+    short = DumpStateBlock(lines=("1", "1", "0", "10 ", "10 20 30 "), preamp_index=3)
+    assert parse_dump_state_control_support(short) is None
+    garbled = _mask_block("0x2", "0x2", "zz", "0x1")
+    assert parse_dump_state_control_support(garbled) is None
+
+
+def test_acquisition_profile_marks_unlisted_controls_unsupported() -> None:
+    """The contract carries the mask statement: unlisted paths cannot poll."""
+    flex = RigctldControlSupport(
+        preamp=True,
+        attenuator=False,
+        rf_gain=False,
+        af_level=False,
+        nb=False,
+        nr=False,
+    )
+    profile = build_external_rigctld_acquisition_profile(
+        vfo_supported=True, control_support=flex
+    )
+    assert profile.capability_for(
+        FieldPath.receiver("main", "operator_controls", "preamp")
+    ).can_poll
+    for name in ("att", "rf_gain", "af_level"):
+        assert not profile.capability_for(
+            FieldPath.receiver("main", "operator_controls", name)
+        ).can_poll
+    for name in ("nb", "nr"):
+        assert not profile.capability_for(
+            FieldPath.receiver("main", "operator_toggles", name)
+        ).can_poll
+
+    full = build_external_rigctld_acquisition_profile(vfo_supported=True)
+    assert full.capability_for(
+        FieldPath.receiver("main", "operator_controls", "rf_gain")
+    ).can_poll
+
+
+async def test_rigctld_capabilities_follow_the_daemon_masks() -> None:
+    """MOR-181: a FLEX-6500-shaped daemon offers preamp only.
+
+    The tags, the web capability document and the poll loops follow the
+    same statement: five tags withdraw and no unlisted control is asked.
+    """
+    raw = _dump_state_with_replacement_masks(
+        "rigctld_dump_state_1_4_7_2.txt", _FLEX_6500_MASKS
+    )
+    async with FakeRigctldServer(state=FakeRigctldState(dump_state_raw=raw)) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert radio.provider_preamp_values == (10,)
+            assert radio.capabilities == {
+                "tx",
+                "vfo",
+                "preamp",
+                "filter_width_readback",
+            }
+
+            server.commands_seen.clear()
+            adapter = RigctldClientObservationAdapter(radio)
+            assert [item.path.name for item in await adapter.read_slow_controls()] == [
+                "preamp"
+            ]
+            assert server.commands_seen == ["l PREAMP"]
+            medium = await adapter.read_freq_mode_controls()
+            assert [item.path.name for item in medium] == [
+                "freq_hz",
+                "mode",
+                "filter_width",
+            ]
+            assert "l RF" not in server.commands_seen
+            assert "l AF" not in server.commands_seen
+
+            web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+            try:
+                await web.start()
+                status, capabilities = await _request(
+                    web.port, "GET", "/api/v1/capabilities"
+                )
+                assert status == 200, capabilities
+                assert "preamp" in capabilities["capabilities"]
+                for tag in ("attenuator", "rf_gain", "af_level", "nb", "nr"):
+                    assert tag not in capabilities["capabilities"]
+            finally:
+                await web.stop()
+        finally:
+            await radio.disconnect()
+
+
+async def test_rigctld_unreadable_masks_keep_declaring_the_controls() -> None:
+    """MOR-181: missing mask information must not remove controls."""
+    refusing = FakeRigctldBehavior(unsupported_commands={r"+\dump_state"})
+    async with FakeRigctldServer(behavior=refusing) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert {
+                "rf_gain",
+                "af_level",
+                "preamp",
+                "attenuator",
+                "nb",
+                "nr",
+            } <= radio.capabilities
+        finally:
+            await radio.disconnect()
+
+    garbled_masks = (b"0x2", b"0x2", b"0x1", b"0x1", b"0x0", b"zz")
+    raw = _dump_state_with_replacement_masks(
+        "rigctld_dump_state_1_4_7_2.txt", garbled_masks
+    )
+    async with FakeRigctldServer(state=FakeRigctldState(dump_state_raw=raw)) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            # The preamp values still parse; the mask tail says nothing.
+            assert radio.provider_preamp_values == (10,)
+            assert {
+                "rf_gain",
+                "af_level",
+                "preamp",
+                "attenuator",
+                "nb",
+                "nr",
+            } <= radio.capabilities
+        finally:
+            await radio.disconnect()
