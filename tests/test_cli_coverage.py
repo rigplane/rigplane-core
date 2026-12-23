@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import threading
@@ -43,7 +44,7 @@ from rigplane.cli import (
     main,
 )
 from rigplane.core.capabilities import CAP_ATTENUATOR
-from rigplane.discovery import RadioDiscoveryResult
+from rigplane.discovery import ProbeOptions, RadioDiscoveryResult
 from rigplane.profiles import get_radio_profile
 from rigplane.radio_protocol import (
     AdvancedControlCapable,
@@ -1988,6 +1989,13 @@ def _discover_hamlib(
         "rigplane.discovery.discover_serial_radios", AsyncMock(return_value=[])
     )
     monkeypatch.setattr(logging, "basicConfig", lambda *args, **kwargs: None)
+    # These rows test what the replies mean, not the probe's 0.25 s read
+    # deadline: a loaded host outran it although the fake does answer. Here
+    # the deadline only ends a stuck run.
+    monkeypatch.setattr(
+        "rigplane.discovery.ProbeOptions",
+        functools.partial(ProbeOptions, command_timeout=10.0, target_timeout=30.0),
+    )
     run = run_main(
         [
             "--json",

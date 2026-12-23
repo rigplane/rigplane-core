@@ -34,6 +34,22 @@ class FakeRigctldState:
     ptt: int = 0
     vfo: str = "VFOA"
     info: str = "Fake rigctld"
+    # The modes ``M ?`` names, in the daemon's order. The default is what
+    # rigctld 4.7.2 answered for its ``dummy`` rig (measured 2026-12):
+    # one line of names closed by the ``RPRT 0`` that ends every
+    # set-command reply. Read-only, here as on the real daemon: the query
+    # changes nothing.
+    modes: tuple[str, ...] = (
+        "AM",
+        "CW",
+        "USB",
+        "LSB",
+        "RTTY",
+        "FM",
+        "WFM",
+        "CWR",
+        "RTTYR",
+    )
     # Hamlib model number reported as line 2 of ``\dump_state``. ``None``
     # keeps the historical behavior: the endpoint refuses the command.
     dump_state_model_id: int | None = None
@@ -249,6 +265,8 @@ class FakeRigctldServer:
         if key in _GET_MODE:
             return f"{self.state.mode}\n{self.state.passband_hz}\n".encode("ascii")
         if key in _SET_MODE:
+            if tokens[1:] == ["?"]:
+                return _mode_list(self.state.modes)
             # Like real rigctld, `M` takes exactly the mode and the
             # passband: a bare `M <mode>` never answers (the daemon waits
             # for the passband), so it must never succeed here either.
@@ -360,6 +378,11 @@ class FakeRigctldServer:
             self.state.nr = int(tokens[2])
             return _ok()
         return _error(HamlibError.ENIMPL)
+
+
+def _mode_list(modes: tuple[str, ...]) -> bytes:
+    """A ``M ?`` reply: the names on one line, then the ``RPRT 0`` status."""
+    return (" ".join(modes) + "\n").encode("ascii") + _ok()
 
 
 def _dump_state_block(model_id: int) -> bytes:
