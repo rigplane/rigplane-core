@@ -142,11 +142,23 @@ async function sentCommands(page: Page, names: string[]): Promise<WsCommandRecor
   }, names);
 }
 
+/** The id every `sendRawCommand` frame carries. */
+const RAW_SOCKET_ID = 'e2e-raw-memory';
+
+/**
+ * The page's OWN socket: the interceptor sees the raw seeding socket too (it
+ * is a page WebSocket like any other), so the frame assertions below filter
+ * it out by its id — what remains is exactly what the UI sent.
+ */
+async function sentPageCommands(page: Page, names: string[]): Promise<WsCommandRecord[]> {
+  return (await sentCommands(page, names)).filter(({ id }) => id !== RAW_SOCKET_ID);
+}
+
 const MEMORY_COMMANDS = ['set_memory_mode', 'memory_write', 'memory_to_vfo', 'memory_clear'];
 
-/** The memory command frames the page has sent so far as {name, params}, in send order. */
+/** The memory command frames the page's own socket has sent so far as {name, params}, in send order. */
 async function sentMemoryCommands(page: Page): Promise<Array<{ name: string; params: Record<string, unknown> }>> {
-  return (await sentCommands(page, MEMORY_COMMANDS)).map(({ name, params }) => ({ name, params }));
+  return (await sentPageCommands(page, MEMORY_COMMANDS)).map(({ name, params }) => ({ name, params }));
 }
 
 /** Ids of the ok responses the server has sent to the page so far, in arrival order. */
@@ -325,6 +337,9 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     // API is off for this radio, so read-back below goes through a recall.
     const listing = await page.request.get('/api/v1/memories?group=0&start=1&count=1');
     expect(listing.status()).toBe(404);
+    // The open dialog's modal backdrop covers the VFO steps below; the
+    // window is reopened (and reads again) right before the recall click.
+    await closeMemory(page);
 
     // Store the active VFO (14.074.000 USB) into empty channel 1 over the
     // raw socket (MOR-6204: no Store UI in this release):
@@ -477,17 +492,21 @@ test.describe('memory seam, IC-705 simulator: recall from the memory dialog', ()
 
     // The radio's own list, read by the new window, shows the channel;
     // RECALL sends the grouped recall through the WebSocket to the server
-    // and the simulator.
+    // and the simulator. The window open since `openMemorySurface` read the
+    // book BEFORE the store, so close it (Escape) and reopen: the reopen
+    // refetches and lists the stored channel.
+    await closeMemory(page);
     const memoryWindow = await openMemory(page);
     const recall = memoryWindow.getByTestId('mw-row-radio/0/5').getByRole('button');
     await expect(recall).toBeEnabled();
     await recall.click({ timeout: 5_000 });
     // MOR-5724: the profile declares recall, so the recall carries `recall`
     // and its reply is the radio's outcome, not an enqueue ACK. (The store
-    // pair went over the raw socket above, so the page saw only the recall.)
-    await expect.poll(async () => (await sentCommands(page, ['set_memory_mode'])).map(({ params }) => params))
+    // pair went over the raw socket above; `sentPageCommands` filters that
+    // socket's frames out, so what remains is the page's own recall only.)
+    await expect.poll(async () => (await sentPageCommands(page, ['set_memory_mode'])).map(({ params }) => params))
       .toEqual([{ channel: 5, group: 0, recall: true }]);
-    const recallCommand = (await sentCommands(page, ['set_memory_mode']))[0];
+    const recallCommand = (await sentPageCommands(page, ['set_memory_mode']))[0];
     await expect.poll(async () => (await receivedAcks(page)).includes(recallCommand.id)).toBe(true);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
