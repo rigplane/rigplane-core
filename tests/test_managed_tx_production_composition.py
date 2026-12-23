@@ -113,6 +113,24 @@ async def test_one_identity_graph_is_installed_and_shared(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_transport_ready_during_shutdown_without_release_is_ignored(tmp_path):
+    composition = ManagedTxComposition(
+        RecordingActuator(), config_path=tmp_path / "managed-tx.json"
+    )
+    blocker = asyncio.Event()
+    shutdown = asyncio.create_task(blocker.wait())
+    composition._shutdown_task = shutdown
+    try:
+        await composition.transport_ready(object())
+        assert composition.command_path_identity is None
+    finally:
+        blocker.set()
+        await shutdown
+        composition._shutdown_task = None
+        await composition.shutdown(asyncio.Event())
+
+
+@pytest.mark.asyncio
 async def test_yaesu_install_shares_runner_and_poison_suppresses_queued_cw_chunks(
     tmp_path,
 ) -> None:
