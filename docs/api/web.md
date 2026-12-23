@@ -1478,8 +1478,8 @@ schema version remains 1.
 
 When the refusal is one direction's own (MOR-6241), `detail` also carries
 `missingDirection`, `"rx"` or `"tx"`: the direction whose device is missing. It
-is present for `no_rx_device`, `no_tx_device` and for `override_not_found`, and
-absent for every other reason. It names no device. Receive and transmit select
+is present for `no_rx_device`, `no_tx_device`, `override_not_found` and
+`topology_mismatch`, and absent for every other reason. It names no device. Receive and transmit select
 their device each on its own: a receive start asks only for a capture device, a
 transmit start only for a playback device, and each is refused with its own
 reason when that device is missing while the other direction keeps running
@@ -1862,6 +1862,19 @@ read never answered); it is assigned by the shared RX admission
 unknown categories with the generic failure handling. Exception text
 is never sent, so the frame is safe to show a remote client (the one deliberate detail is `holder`, the executable file name of the program holding the radio's audio input, present only with `device_in_use` and only when it could be found); the same category
 appears under `audioReceive.failure.reason` in `GET /api/v1/info`.
+
+An `audio_start` with `direction: "tx"` that the device selection refuses for
+the transmit direction alone — the station computer lists no playback device
+for the radio (MOR-6241) — is answered on the same open socket with
+`{"type": "error", "message": "audio_start: TX audio failed to start: <category>", "reason": <detail reason>}`:
+`message` carries the publishable category (`other` for a missing device,
+`usb_topology_unavailable` when several are listed and none can be chosen)
+and `reason` the typed detail reason behind it (`no_tx_device`,
+`override_not_found`, `topology_mismatch`, `unavailable`), never exception
+text or a device name. It is decided by the refusal's type, not by text.
+The socket stays open and this client's receive goes on; the client ends
+only the transmit attempt. Every other transmit start failure keeps its
+earlier handling (the socket closes).
 
 ### `/api/v1/ws` command envelope
 

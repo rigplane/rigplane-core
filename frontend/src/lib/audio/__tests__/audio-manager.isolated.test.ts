@@ -1115,6 +1115,73 @@ describe('AudioManager TX failure notifications (MOR-1783)', () => {
     expect(ws.sent).toContain(JSON.stringify({ type: 'audio_stop', direction: 'tx' }));
   });
 
+  // MOR-6241: the station computer lists no playback device for the radio.
+  // The server refuses the transmit start alone and says so on the open
+  // socket; the message has its own toast, not "the transmission ended early".
+  const TX_DEVICE_REFUSAL = 'audio_start: TX audio failed to start: other';
+
+  it('a TX start refused for want of the station playback device raises one own banner and ends TX through the died path', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const audioManager = await withNotifier();
+    const died = vi.fn();
+    audioManager.onTxAudioDied(died);
+    await audioManager.startTx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    ws.sent = [];
+
+    serverText(ws, { type: 'error', message: TX_DEVICE_REFUSAL, reason: 'no_tx_device' });
+    serverText(ws, { type: 'error', message: TX_DEVICE_REFUSAL, reason: 'no_tx_device' });
+
+    expect(notifyOperator).toHaveBeenCalledTimes(1);
+    expect(notifyOperator).toHaveBeenCalledWith(
+      'error', expect.stringContaining('transmit sound device was not found'), 'txAudioStationDeviceMissing',
+    );
+    expect(notifyOperator).toHaveBeenCalledWith('error', expect.any(String), 'txAudioStationDeviceMissing');
+    expect(died).toHaveBeenCalledTimes(1);
+    expect(audioManager.txEnabled).toBe(false);
+    expect(ws.sent).toContain(JSON.stringify({ type: 'audio_stop', direction: 'tx' }));
+  });
+
+  it('the refused TX start does not stop RX, and the older messages keep their toasts', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const audioManager = await withNotifier();
+    audioManager.startRx();
+    await audioManager.startTx();
+    const ws = FakeWebSocket.instances[0];
+    ws.open();
+    ws.sent = [];
+
+    serverText(ws, {
+      type: 'error',
+      message: 'audio_start: TX audio failed to start: usb_topology_unavailable',
+      reason: 'unavailable',
+    });
+    expect(notifyOperator).toHaveBeenCalledTimes(1);
+    expect(notifyOperator).toHaveBeenLastCalledWith(
+      'error', expect.stringContaining('transmit sound device was not found'), 'txAudioStationDeviceMissing',
+    );
+    expect(audioManager.txEnabled).toBe(false);
+    expect(audioManager.rxEnabled).toBe(true);
+    expect(ws.sent).toContain(JSON.stringify({ type: 'audio_stop', direction: 'tx' }));
+    expect(ws.sent).not.toContain(JSON.stringify({ type: 'audio_stop', direction: 'rx' }));
+    expect(rxStop).not.toHaveBeenCalled();
+
+    // The RX start refusal keeps its own toast and its own scope.
+    notifyOperator.mockClear();
+    serverText(ws, {
+      type: 'error',
+      message: 'audio_start: RX audio failed to start: device_in_use',
+      reason: 'device_in_use',
+    });
+    expect(notifyOperator).toHaveBeenCalledTimes(1);
+    expect(notifyOperator).toHaveBeenLastCalledWith(
+      'error', expect.stringContaining('audio input is in use'), 'rxAudioDeviceInUse',
+    );
+    expect(notifyOperator.mock.calls[0][2]).not.toBe('txAudioStationDeviceMissing');
+    audioManager.stopRx();
+  });
+
   it('ignores audio-WS error envelopes that are not the TX refusal', async () => {
     const audioManager = await withNotifier();
     await audioManager.startTx();

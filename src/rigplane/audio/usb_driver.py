@@ -1432,11 +1432,6 @@ class UsbAudioSelection:
             None if isinstance(tx, Exception) else tx,
         )
 
-    def __iter__(self) -> Iterator[UsbAudioDevice]:
-        """The strict pair: both devices, or the first missing side's refusal."""
-        yield self.device("rx")
-        yield self.device("tx")
-
 
 def _select_usb_audio_devices(
     devices: list[UsbAudioDevice],
@@ -1547,15 +1542,17 @@ def _mapped_device(
     A pairing without an index for the direction (the OS lists only the
     codec's other direction) is that direction's own refusal (MOR-6241). An
     index naming no enumerated device with that direction is the topology
-    mismatch it always was.
+    mismatch it always was — refused for that direction alone, so the other
+    one still starts.
     """
     if index is None:
         return _no_device(direction)
     device = next((dev for dev in devices if dev.index == index), None)
     if device is None or not getattr(device, "supports_" + direction):
-        raise AudioDeviceSelectionError(
+        return AudioDeviceSelectionError(
             "USB topology does not match enumerated audio devices.",
             detail_reason="topology_mismatch",
+            missing_direction=direction,
         )
     return device
 
@@ -2347,16 +2344,9 @@ class UsbAudioDriver:
         records, read_check, overrun = await self._read_usb_tree_bounded(
             (system, serial_port, generation), config, topology_timeout
         )
-        try:
-            selected = await bounded_portaudio_pool.run_bounded(
-                lambda: self._select_topology_devices(
-                    devices, records, serial_port or ""
-                ),
-                what="device enumeration",
-                direction=direction,
-                timeout=remaining(),
-            )
-        except (AudioDeviceSelectionError, WindowsAudioTopologyError) as exc:
+
+        def describe(exc: Exception) -> None:
+            """Attach what is known about the tree read to a selection refusal."""
             if isinstance(exc, AudioTopologyUnavailableError):
                 exc.pairing_check = read_check
             elif (
@@ -2367,6 +2357,18 @@ class UsbAudioDriver:
             ):
                 exc.refusal = replace(exc.refusal, pairing_check=read_check)
             setattr(exc, "tree_overrun", overrun)
+
+        try:
+            selected = await bounded_portaudio_pool.run_bounded(
+                lambda: self._select_topology_devices(
+                    devices, records, serial_port or ""
+                ),
+                what="device enumeration",
+                direction=direction,
+                timeout=remaining(),
+            )
+        except (AudioDeviceSelectionError, WindowsAudioTopologyError) as exc:
+            describe(exc)
             raise
         except AudioWorkerPoolSaturatedError as exc:
             if overrun is None:
@@ -2385,7 +2387,22 @@ class UsbAudioDriver:
             or config is not self._config
         ):
             raise AudioDriverLifecycleError("USB audio selection context changed.")
+        # A refusal kept as one direction's side (MOR-6241) is raised later by
+        # that direction's start, outside this method: it carries the same
+        # facts a refusal raised here does.
+        for side in (selected.rx, selected.tx):
+            if isinstance(side, Exception):
+                describe(side)
         self._selected_rx, self._selected_tx = selected.found
+        # The direction this start needs raises its own refusal here; the
+        # other direction's stays a side and never stops it.
+        if direction == "duplex":
+            selected.device("rx")
+            selected.device("tx")
+        elif direction == "tx":
+            selected.device("tx")
+        else:
+            selected.device("rx")
         return selected
 
     def _select_topology_devices(
@@ -2430,24 +2447,46 @@ class UsbAudioDriver:
                 _mapped_device(devices, mapping.tx_index, "tx"),
             )
         candidates = [d for d in devices if _name_score(d.name) < 99]
-        for direction in ("rx", "tx"):
-            identities = {
-                ("uid", d.platform_uid) if d.platform_uid else ("index", d.index)
+
+        def identity(device: UsbAudioDevice) -> tuple[str, object]:
+            # The UID where the OS gives one, the index otherwise.
+            return (
+                ("uid", device.platform_uid)
+                if device.platform_uid
+                else ("index", device.index)
+            )
+
+        def by_name(
+            direction: AudioDirection,
+        ) -> UsbAudioDevice | SelectionRefusal:
+            """The English name fallback, one direction on its own (MOR-6241)."""
+            supporting = [
+                d
                 for d in candidates
                 if (d.supports_rx if direction == "rx" else d.supports_tx)
-            }
-            if len(identities) != 1:
-                from ._usb_pairing import _candidates
+            ]
+            identities = {identity(d) for d in supporting}
+            if len(identities) == 1:
+                wanted = next(iter(identities))
+                return _auto_pick(
+                    [d for d in supporting if identity(d) == wanted],
+                    direction=direction,
+                )
+            if not identities:
+                return _no_device(direction)
+            from ._usb_pairing import _candidates
 
-                snapshot = _snapshot_from_records(
-                    records, _read_portaudio_enumeration(sd_module)
-                )
-                raise AudioTopologyUnavailableError(
-                    "Windows USB audio selection is ambiguous or unavailable; "
-                    "select explicit RX/TX devices for the serial radio.",
-                    candidates=_candidates(snapshot, None, {}, include_unmatched=True),
-                )
-        return _select_usb_audio_devices(candidates, rx_device=None, tx_device=None)
+            snapshot = _snapshot_from_records(
+                records, _read_portaudio_enumeration(sd_module)
+            )
+            return AudioTopologyUnavailableError(
+                "Windows USB audio selection is ambiguous or unavailable; "
+                "select explicit RX/TX devices for the serial radio.",
+                candidates=_candidates(snapshot, None, {}, include_unmatched=True),
+                missing_direction=direction,
+            )
+
+        return UsbAudioSelection(by_name("rx"), by_name("tx"))
 
     def list_devices(self) -> list[UsbAudioDevice]:
         """List normalized devices from the active audio backend."""

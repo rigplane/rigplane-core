@@ -423,7 +423,8 @@ def pair(
     when it is proven to be the radio's codec (MOR-6241): the profile declares
     its VID:PID, or the OS itself says its card has both directions. A webcam
     or a microphone on the same hub is never taken; without proof the refusal
-    is the one made before.
+    is the one made before. A one-direction codec is not taken while the
+    serial port itself is ambiguous (MOR-6241): that deferred refusal stands.
     """
     nodes = {node.id.casefold(): node for node in snapshot.usb}
     hub: UsbNode | None = None
@@ -550,7 +551,7 @@ def pair(
         node for key, node in devices.items() if listed(key) == {"capture", "render"}
     ]
     one_way: Flow | None = None
-    if not codecs:
+    if not codecs and serial_refusal is None:
         declared = {
             owner.casefold(): set(flows) for owner, flows in snapshot.card_directions
         }

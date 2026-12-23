@@ -4,9 +4,13 @@ Synthetic devices on the three desktop systems, profiles from the rig files
 and the Linux lists customers reported; not hardware-verified.
 """
 
+import asyncio
+import logging
+from types import SimpleNamespace
+
 import pytest
 
-from rigplane.audio import _usb_raw_linux, usb_driver
+from rigplane.audio import _usb_raw_linux, _usb_raw_windows, usb_driver
 from rigplane.audio._portaudio_enum import (
     HostApiRecord,
     PortAudioDeviceRecord,
@@ -14,10 +18,13 @@ from rigplane.audio._portaudio_enum import (
     read_portaudio_enumeration,
 )
 from rigplane.audio._usb_adapt_linux import adapt_linux
+from rigplane.audio._usb_pairing import PairOk, PairRefused, pair
 from rigplane.audio._usb_raw_linux import RawLinux
+from rigplane.audio._usb_raw_windows import RawWindows
 from rigplane.audio.backend import AudioDeviceId, AudioDeviceInfo, FakeAudioBackend
 from rigplane.audio.usb_driver import (
     AudioDeviceSelectionError,
+    AudioTopologyUnavailableError,
     UsbAudioDriver,
     classify_audio_start_failure,
     select_usb_audio_devices,
@@ -198,7 +205,7 @@ def _records(listing):
 
 def _raw(identity, cards):
     """One radio hub: its serial device and each (owner, VID, PID, name, pcm) card."""
-    serial = next(iter(identity.serial_functions), None)
+    serial = next(iter(identity.serial_functions), None) if identity else None
     usb = [
         {
             "path": "root",
@@ -265,8 +272,9 @@ def _raw(identity, cards):
     )
 
 
-def _linux(monkeypatch, listing, profile, cards):
-    identity = get_radio_profile(profile).usb_identity
+def _linux_topology(monkeypatch, listing, profile, cards):
+    """The synthetic Linux lists behind the real reader and driver: its backend."""
+    identity = get_radio_profile(profile).usb_identity if profile else None
     enumeration = PortAudioEnumeration(
         (HostApiRecord(0, "ALSA", len(listing), 5, 5),), _records(listing), 0, True
     )
@@ -277,12 +285,17 @@ def _linux(monkeypatch, listing, profile, cards):
     monkeypatch.setattr(
         usb_driver, "_read_portaudio_enumeration", lambda _: enumeration
     )
-    backend = FakeAudioBackend(
+    return FakeAudioBackend(
         [
             _info(index, name, 2 if "capture" in d else 0, 2 if "render" in d else 0)
             for d, _, index, name in listing
         ]
     )
+
+
+def _linux(monkeypatch, listing, profile, cards):
+    backend = _linux_topology(monkeypatch, listing, profile, cards)
+    identity = get_radio_profile(profile).usb_identity
     driver = UsbAudioDriver(backend=backend, serial_port=PORT, usb_identity=identity)
     return driver, backend
 
@@ -464,3 +477,380 @@ def test_linux_reader_reports_the_card_s_own_directions(tmp_path, monkeypatch):
     assert adapt_linux(raw, enumeration).card_directions == (
         (codecs[0], ("capture", "render")),
     )
+
+
+# --- 6. Windows with no device tree: the name fallback, per direction ------
+
+
+def _windows_names(monkeypatch, devices):
+    """Windows whose device tree cannot be read, so devices go by name."""
+    enumeration = PortAudioEnumeration(
+        (HostApiRecord(0, "MME", len(devices), -1, -1),),
+        tuple(
+            PortAudioDeviceRecord(
+                int(info.id),
+                info.name,
+                0,
+                info.input_channels,
+                info.output_channels,
+                48000.0,
+                0.01,
+                0.01,
+                0.1,
+                0.1,
+            )
+            for info in devices
+        ),
+        0,
+        True,
+    )
+    _standalone(monkeypatch, "Windows")
+    monkeypatch.setattr(
+        _usb_raw_windows,
+        "read_raw_windows",
+        lambda timeout_s: RawWindows("cfgmgr32", ()),
+    )
+    monkeypatch.setattr(
+        usb_driver, "_read_portaudio_enumeration", lambda _: enumeration
+    )
+    return FakeAudioBackend(devices)
+
+
+PLAYBACK = _info(8, "USB Audio CODEC", 0, 2)
+OTHER_PLAYBACK = _info(9, "Speakers (USB Audio Codec)", 0, 2)
+
+
+@pytest.mark.parametrize(
+    "devices,tx_reason",
+    [
+        ([CODEC_RX], "no_tx_device"),
+        ([CODEC_RX, PLAYBACK, OTHER_PLAYBACK], "unavailable"),
+    ],
+    ids=["capture only", "two playback devices"],
+)
+async def test_windows_name_fallback_refuses_transmit_alone(
+    monkeypatch, devices, tx_reason
+):
+    """Synthetic names with no Windows device tree; not hardware-verified."""
+    backend = _windows_names(monkeypatch, devices)
+    driver = UsbAudioDriver(backend=backend, serial_port="COM3")
+    try:
+        await driver.start_rx(lambda _frame: None)
+        assert driver.selected_rx_device.index == 7
+        assert len(backend.rx_streams) == 1
+        with pytest.raises(AudioDeviceSelectionError) as raised:
+            await driver.start_tx()
+        assert _reason(raised.value) == (tx_reason, "tx")
+        if tx_reason == "unavailable":
+            # Several are listed and none can be chosen: the refusal made
+            # before, with what is listed, for this direction only.
+            assert isinstance(raised.value, AudioTopologyUnavailableError)
+            assert (
+                classify_audio_start_failure(raised.value).reason
+                == "usb_topology_unavailable"
+            )
+            assert {
+                (candidate.portaudio_index, candidate.direction)
+                for candidate in raised.value.candidates
+            } >= {(8, "render"), (9, "render")}
+        else:
+            assert raised.value.candidates == ()
+        assert driver.rx_running and not driver.tx_running
+        assert driver.selected_tx_device is None
+        assert not (backend.tx_streams or backend.duplex_streams)
+    finally:
+        await driver.stop_tx()
+        await driver.stop_rx()
+
+
+async def test_windows_name_fallback_starts_transmit_without_a_capture_device(
+    monkeypatch,
+):
+    """Synthetic playback-only listing; not hardware-verified."""
+    backend = _windows_names(monkeypatch, [PLAYBACK])
+    driver = UsbAudioDriver(backend=backend, serial_port="COM3")
+    try:
+        await driver.start_tx()
+        assert driver.selected_tx_device.index == 8
+        assert len(backend.tx_streams) == 1
+        with pytest.raises(AudioDeviceSelectionError) as raised:
+            await driver.start_rx(lambda _frame: None)
+        assert _reason(raised.value) == ("no_rx_device", "rx")
+        assert driver.tx_running and not driver.rx_running
+    finally:
+        await driver.stop_tx()
+        await driver.stop_rx()
+
+
+# --- 7. The pairing rule: a full codec wins, guesses are not made ----------
+
+WEBCAM_CARD = ("webcam", "046D", "0825", "USB Video Device", CAPTURE_ONLY)
+CODEC_RX_ONLY = ("capture", True, 3, "USB Audio Device: - (hw:1,0)")
+IC705_LISTING = (CODEC_RX_ONLY,) + L2[1:]
+"""The IC-705's card listing capture only, beside a computer's own devices."""
+
+
+def _declared(profile):
+    function = next(iter(get_radio_profile(profile).usb_identity.audio_codec))
+    return function.vid, function.pid
+
+
+def _paired(profile, cards, listing):
+    identity = get_radio_profile(profile).usb_identity if profile else None
+    enumeration = PortAudioEnumeration(
+        (HostApiRecord(0, "ALSA", len(listing), 5, 5),), _records(listing), 0, True
+    )
+    return pair(adapt_linux(_raw(identity, cards), enumeration), PORT, identity)
+
+
+def test_a_codec_with_both_directions_wins_over_a_one_direction_device():
+    """Synthetic FTX-1 beside a webcam; not hardware-verified."""
+    result = _paired(
+        "FTX-1",
+        [_codec("FTX-1", "USB Audio Device", BOTH), WEBCAM_CARD],
+        (
+            ("capture+render", True, 5, "USB Audio Device: - (hw:1,0)"),
+            ("capture", True, 3, "USB Video Device: - (hw:2,0)"),
+        ),
+    )
+    assert isinstance(result, PairOk), result
+    assert (result.rx_index, result.tx_index) == (5, 5)
+
+
+def test_two_one_direction_codecs_are_ambiguous():
+    """Synthetic codec listed twice, receive only; not hardware-verified."""
+    vid, pid = _declared("FTX-1")
+    result = _paired(
+        "FTX-1",
+        [
+            ("one", vid, pid, "USB Audio Device", CAPTURE_ONLY),
+            ("two", vid, pid, "USB Audio Device", CAPTURE_ONLY),
+        ],
+        (
+            ("capture", True, 5, "USB Audio Device: - (hw:1,0)"),
+            ("capture", True, 6, "USB Audio Device: - (hw:2,0)"),
+        ),
+    )
+    assert isinstance(result, PairRefused), result
+    assert result.reason == "codec_ambiguous"
+
+
+# (what the card declares, what PortAudio lists, the refusal or None)
+SERIAL_AMBIGUOUS = [
+    (BOTH, "capture", "serial_ambiguous"),
+    (BOTH, "capture+render", None),
+]
+
+
+@pytest.mark.parametrize("declares,listed,refused", SERIAL_AMBIGUOUS)
+def test_an_ambiguous_serial_port_takes_no_one_direction_codec(
+    declares, listed, refused
+):
+    """Synthetic second serial device and no profile; not hardware-verified."""
+    raw = _raw(None, [("codec", "1234", "5678", "USB Audio CODEC", declares)])
+    usb, ports, sound = (
+        list(raw.usb_devices),
+        list(raw.serial_devices),
+        list(raw.audio_devices),
+    )
+    usb.append(
+        {
+            "path": "serial2",
+            "parent": "hub",
+            "devpath": "9",
+            "is_hub": False,
+            "vendor_id": "0403",
+            "product_id": "6001",
+        }
+    )
+    ports.append(
+        {"device": "/dev/ttyUSB1", "usb_device": "serial2", "path": "serial2:1.0"}
+    )
+    listing = ((listed, True, 3, "USB Audio CODEC: - (hw:1,0)"),) + L2[1:]
+    enumeration = PortAudioEnumeration(
+        (HostApiRecord(0, "ALSA", len(listing), 5, 5),),
+        _records(listing),
+        0,
+        True,
+    )
+    snapshot = adapt_linux(
+        RawLinux(tuple(usb), tuple(ports), tuple(sound), None, ()), enumeration
+    )
+    result = pair(snapshot, PORT, None)
+    if refused is None:
+        # A codec listing both directions is proven on its own (MOR-5708).
+        assert isinstance(result, PairOk), result
+        assert (result.rx_index, result.tx_index) == (3, 3)
+    else:
+        # The one-direction codec proves nothing while the port is
+        # ambiguous: the refusal made before stands.
+        assert isinstance(result, PairRefused), result
+        assert result.reason == refused
+
+
+# --- 8. Over the real audio WebSocket ---------------------------------------
+
+
+async def test_web_socket_tells_a_refused_transmit_and_keeps_receive(
+    monkeypatch, caplog
+):
+    """Real server, radio and driver on synthetic Linux lists; not hardware-verified."""
+    import json
+
+    from test_icom7610_serial_radio import _FakeSerialCivLink
+    from test_web_server import (
+        _close_ws,
+        _ws_connect,
+        _ws_recv_frame,
+        _ws_send_text,
+    )
+
+    from rigplane.backends.ic705 import Ic705SerialRadio
+    from rigplane.core.types import AudioCodec
+    from rigplane.web.protocol import (
+        AUDIO_CODEC_PCM16,
+        AUDIO_HEADER_SIZE,
+        MSG_TYPE_AUDIO_RX,
+    )
+    from rigplane.web.server import WebConfig, WebServer
+    from rigplane.ws import WS_OP_BINARY, WS_OP_TEXT
+
+    vid, pid = _declared("IC-705")
+    backend = _linux_topology(
+        monkeypatch,
+        IC705_LISTING,
+        "IC-705",
+        [("codec", vid, pid, "USB Audio Device", CAPTURE_ONLY)],
+    )
+    monkeypatch.setattr(usb_driver, "PortAudioBackend", lambda: backend)
+    # The enumeration is the synthetic one above, whoever asks for it.
+    monkeypatch.setattr(
+        usb_driver, "_extract_sounddevice_module", lambda _backend: None
+    )
+    radio = Ic705SerialRadio(
+        device=PORT,
+        profile=get_radio_profile("IC-705"),
+        audio_codec=AudioCodec.PCM_1CH_16BIT,
+        civ_link=_FakeSerialCivLink(model_id=0xA4),
+        _enumerate_serial_ports_fn=lambda: [],
+    )
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writer = None
+    try:
+        await radio.connect()
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer, _ = await _ws_connect("127.0.0.1", server.port, "/api/v1/audio")
+
+        async def receive():
+            async with asyncio.timeout(5):
+                return await _ws_recv_frame(reader)
+
+        async def text_of(kind):
+            while True:
+                opcode, payload = await receive()
+                if opcode == WS_OP_TEXT:
+                    message = json.loads(payload)
+                    if message["type"] == kind:
+                        return message
+
+        async def rx_block():
+            while True:
+                opcode, payload = await receive()
+                if opcode == WS_OP_BINARY:
+                    return payload
+
+        await _ws_send_text(
+            writer,
+            json.dumps(
+                {
+                    "type": "audio_start",
+                    "direction": "rx",
+                    "preferred_rx_codec": "pcm16",
+                }
+            ),
+        )
+        await text_of("audio_format")
+        assert len(backend.rx_streams) == 1 and backend.rx_streams[0].running
+        pcm = b"\x01\x00" * 960
+        backend.rx_streams[0].inject_frame(pcm)
+        first = await rx_block()
+        assert first[:2] == bytes([MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16])
+        assert first[AUDIO_HEADER_SIZE:] == pcm
+
+        # The radio lists no playback device: transmit is refused, and the
+        # refusal reaches this client on the socket it is receiving on.
+        await _ws_send_text(
+            writer, json.dumps({"type": "audio_start", "direction": "tx"})
+        )
+        assert await text_of("error") == {
+            "type": "error",
+            "message": "audio_start: TX audio failed to start: other",
+            "reason": "no_tx_device",
+        }
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "rigplane.web.handlers.audio"
+            and record.levelno == logging.WARNING
+        ]
+        assert warnings == [
+            "audio: TX start refused — the radio's transmit audio device was "
+            "not found (reason=no_tx_device)"
+        ]
+        assert not (backend.tx_streams or backend.duplex_streams)
+        assert radio.audio_session.tx_demand == 0
+
+        # The socket stays open and receive goes on.
+        assert not writer.is_closing()
+        backend.rx_streams[0].inject_frame(pcm)
+        second = await rx_block()
+        assert second[AUDIO_HEADER_SIZE:] == pcm
+    finally:
+        try:
+            if writer is not None:
+                await _close_ws(writer)
+        finally:
+            try:
+                await server.stop()
+            finally:
+                await radio.disconnect()
+
+
+# --- 9. The public resolver refuses a codec that lists one direction --------
+
+
+def test_public_resolver_refuses_a_codec_listing_one_direction(monkeypatch):
+    """Synthetic IC-705 card, receive only; not hardware-verified."""
+    from dataclasses import asdict
+
+    from rigplane.audio import _usb_raw_linux, _usb_resolve
+    from rigplane.audio._usb_pairing import WindowsAudioTopologyError
+    from rigplane.usb_audio_resolve import resolve_audio_for_serial_port
+
+    vid, pid = _declared("IC-705")
+    identity = get_radio_profile("IC-705").usb_identity
+    raw = _raw(identity, [("codec", vid, pid, "USB Audio Device", CAPTURE_ONLY)])
+    records = [asdict(record) for record in _records(IC705_LISTING)]
+    sd = SimpleNamespace(
+        query_devices=lambda: records,
+        query_hostapis=lambda: [
+            {
+                "name": "ALSA",
+                "devices": list(range(len(records))),
+                "default_input_device": 5,
+                "default_output_device": 5,
+            }
+        ],
+    )
+    # The resolver reads the tree itself; it is not the driver's reader.
+    monkeypatch.setattr(_usb_resolve.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(_usb_raw_linux, "read_raw_linux", lambda **_: raw)
+    with pytest.raises(WindowsAudioTopologyError) as raised:
+        resolve_audio_for_serial_port(
+            PORT, sounddevice_module=sd, usb_identity=identity
+        )
+    assert raised.value.reason == "endpoint_names"
+    assert raised.value.refusal.wire_reason == "usb_topology_unavailable"
+    assert raised.value.refusal.pairing_check == "no_unique_same_host_api_pair"
