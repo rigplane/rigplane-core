@@ -1,13 +1,19 @@
 /**
  * MOR-6208: UiButton — variants, states and accessible names (spec §4).
  * default/primary/quiet/danger, icon (square, labelled), chosen, busy
- * (label kept, no second press, wait indicator beside it), disabled
+ * (label kept, full colour, no second press, wait indicator beside it), disabled
  * (dimmed, still under the pointer so its title shows), keyboard focus.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mount, unmount, flushSync, createRawSnippet } from 'svelte';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve as resolvePath } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import UiButton from '../UiButton.svelte';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const sveltePath = resolvePath(here, '..', 'UiButton.svelte');
 
 type Variant = 'default' | 'primary' | 'quiet' | 'danger';
 
@@ -70,6 +76,31 @@ describe('UiButton', () => {
     el.click();
     el.click();
     expect(onclick).not.toHaveBeenCalled();
+  });
+
+  it('disabled dims the button but busy keeps full colour', () => {
+    // jsdom does not inject the mounted component's scoped `<style>` block,
+    // but a plain `<style>` tag IS matched by jsdom's CSSOM — so inject the
+    // REAL `<style>` block off disk (precedent: ModePanel.isolated.test.ts).
+    // A deleted rule or a wrong selector in UiButton.svelte changes what
+    // gets injected here too, so this fails on the old
+    // `[aria-disabled='true'] { opacity: ... }` rule, which dimmed busy too.
+    const source = readFileSync(sveltePath, 'utf8');
+    const style = source.match(/<style>([\s\S]*)<\/style>/);
+    expect(style, 'UiButton.svelte must carry its <style> block').not.toBeNull();
+    const styleEl = document.createElement('style');
+    styleEl.textContent = style![1];
+    document.head.appendChild(styleEl);
+    try {
+      const disabled = setup({ disabled: true }, 'Tune');
+      const busy = setup({ busy: true }, 'Saving');
+      expect(getComputedStyle(button(disabled.target)).opacity).toBe('0.45');
+      expect(getComputedStyle(button(busy.target)).opacity).not.toBe('0.45');
+      unmount(disabled.component);
+      unmount(busy.component);
+    } finally {
+      styleEl.remove();
+    }
   });
 
   it('disabled dims the button, ignores clicks, but keeps it under the pointer', () => {

@@ -32,7 +32,7 @@ const COLOR_TOKENS: Record<string, { dark: string; light: string }> = {
   '--ui-hover': { dark: '#2e3644', light: '#eaf1f2' },
   '--ui-line': { dark: '#3b4454', light: '#d7dee5' },
   '--ui-line-thin': { dark: '#313948', light: '#e4e9ee' },
-  '--ui-edge': { dark: '#667285', light: '#aab6c1' },
+  '--ui-edge': { dark: '#667285', light: '#7d8996' },
   '--ui-text': { dark: '#eef3f6', light: '#151b22' },
   '--ui-text-soft': { dark: '#b6c1ca', light: '#53606c' },
   '--ui-accent': { dark: '#88c0d0', light: '#0f6f62' },

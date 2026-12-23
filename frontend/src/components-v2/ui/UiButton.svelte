@@ -58,6 +58,7 @@
   class:is-icon={icon}
   class:is-chosen={chosen}
   class:is-busy={busy}
+  class:is-disabled={disabled}
   aria-label={icon ? label : undefined}
   aria-pressed={chosen ? 'true' : undefined}
   aria-disabled={inert ? 'true' : undefined}
@@ -135,8 +136,11 @@
   }
 
   .ui-button[aria-disabled='true'] {
-    opacity: 0.45;
     cursor: default;
+  }
+
+  .ui-button.is-disabled {
+    opacity: 0.45;
   }
 
   .ui-button[aria-disabled='true']:hover {
