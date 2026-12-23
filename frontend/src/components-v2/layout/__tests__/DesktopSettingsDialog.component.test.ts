@@ -96,9 +96,18 @@ function pageTitle(): string | null {
 }
 
 function cardHeadings(): string[] {
-  return [...target.querySelectorAll('.st-card-title, .sp-card-title')].map(
-    (heading) => heading.textContent?.trim() ?? '',
-  );
+  // One page at a time: hidden (kept-mounted) pages are still in the DOM,
+  // but their headings are not on screen.
+  return [...target.querySelectorAll('.st-card-title, .sp-card-title')]
+    .filter((heading) => !(heading as HTMLElement).closest('[hidden]'))
+    .map((heading) => heading.textContent?.trim() ?? '');
+}
+
+function stubMatchMedia(matches: boolean): void {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches, media: query,
+    addEventListener: () => {}, removeEventListener: () => {},
+  }));
 }
 
 beforeEach(() => {
@@ -127,6 +136,20 @@ describe('DesktopSettingsDialog (MOR-6325)', () => {
     // The shared dialog names itself through its heading, not an aria-label.
     expect(dialog?.querySelector('h1')?.textContent).toBe('RigPlane / Settings');
     expect(target.querySelector('[data-testid="ui-dialog-close"]')).not.toBeNull();
+  });
+
+  it('places the decorative RigPlane mark before the brand name in the dialog heading', () => {
+    open();
+
+    const dialog = target.querySelector('[role="dialog"]')!;
+    const heading = dialog.querySelector('h1')!;
+    const brand = heading.querySelector('.st-brand-name');
+    const mark = brand?.previousElementSibling;
+    expect(mark?.classList.contains('st-brand-mark')).toBe(true);
+    expect(mark?.getAttribute('aria-hidden')).toBe('true');
+    expect(brand?.textContent).toBe('RigPlane');
+    expect(document.getElementById(dialog.getAttribute('aria-labelledby') ?? '')).toBe(heading);
+    expect(heading.textContent).toBe('RigPlane / Settings');
   });
 
   it('the menu lists Transmit then Appearance and tuning, the first one chosen', () => {
@@ -266,6 +289,139 @@ describe('DesktopSettingsDialog (MOR-6325)', () => {
     flushSync();
     await tick();
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it('switching sections keeps every visited page mounted, hidden and inert', async () => {
+    open();
+
+    // Only the opening page is mounted at first.
+    expect(target.querySelector('[data-testid="settings-page-transmit"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="settings-page-appearance"]')).toBeNull();
+
+    menuButtons()[1].click();
+    flushSync();
+    await tick();
+
+    const transmit = target.querySelector('[data-testid="settings-page-transmit"]')!;
+    const appearance = target.querySelector('[data-testid="settings-page-appearance"]')!;
+    // The Transmit page is still mounted (its state survives), but hidden:
+    // out of the tab order and out of the accessibility tree.
+    expect(transmit.hasAttribute('hidden')).toBe(true);
+    expect(transmit.hasAttribute('inert')).toBe(true);
+    expect(appearance.hasAttribute('hidden')).toBe(false);
+    expect(appearance.hasAttribute('inert')).toBe(false);
+
+    menuButtons()[0].click();
+    flushSync();
+    await tick();
+
+    expect(target.querySelector('[data-testid="settings-page-transmit"]')).toBe(transmit);
+    expect(transmit.hasAttribute('hidden')).toBe(false);
+    expect(transmit.hasAttribute('inert')).toBe(false);
+    expect(appearance.hasAttribute('hidden')).toBe(true);
+    expect(appearance.hasAttribute('inert')).toBe(true);
+  });
+
+  it('a pasted workspace draft survives switching sections', async () => {
+    open({ initialSection: 'appearance' });
+
+    const draft = '{"theme":"gruvbox-dark"';
+    const textarea = target.querySelector('[data-testid="workspace-import-textarea"]') as HTMLTextAreaElement;
+    textarea.value = draft;
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    menuButtons()[0].click();
+    flushSync();
+    await tick();
+    menuButtons()[1].click();
+    flushSync();
+    await tick();
+
+    expect(
+      (target.querySelector('[data-testid="workspace-import-textarea"]') as HTMLTextAreaElement).value,
+    ).toBe(draft);
+  });
+
+  it('a workspace reset and its Undo survive switching sections', async () => {
+    open({ initialSection: 'appearance' });
+
+    (target.querySelector('[data-testid="workspace-reset-button"]') as HTMLButtonElement).click();
+    flushSync();
+    await tick();
+    expect(target.querySelector('[data-testid="workspace-undo-button"]')).not.toBeNull();
+
+    menuButtons()[0].click();
+    flushSync();
+    await tick();
+    menuButtons()[1].click();
+    flushSync();
+    await tick();
+
+    expect(target.querySelector('[data-testid="workspace-undo-button"]')).not.toBeNull();
+  });
+
+  it('a pending region request keeps its guard, a refused one its error', async () => {
+    let refusePost!: (ok: boolean) => void;
+    const postGate = new Promise<boolean>((resolve) => { refusePost = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: { method?: string }) => {
+      if (init?.method === 'POST') {
+        const ok = await postGate;
+        return { ok, json: async () => ({}) } as Response;
+      }
+      return { ok: true, json: async () => bandPlanGoldens.config.US } as Response;
+    }));
+    open({ initialSection: 'appearance' });
+
+    await vi.waitFor(() => {
+      const options = [...(target.querySelector('[data-testid="spectrum-pref-region"]') as HTMLSelectElement).options];
+      expect(options.map((option) => option.value)).toContain('IARU-R1');
+    });
+    flushSync();
+
+    const region = target.querySelector('[data-testid="spectrum-pref-region"]') as HTMLSelectElement;
+    region.value = 'IARU-R1';
+    region.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    await tick();
+    // One change at a time: the guarded select refuses input while it waits.
+    expect(region.getAttribute('aria-disabled')).toBe('true');
+
+    // The pending request survives a section round-trip: same node, still guarded.
+    menuButtons()[0].click();
+    flushSync();
+    await tick();
+    menuButtons()[1].click();
+    flushSync();
+    await tick();
+    const kept = target.querySelector('[data-testid="spectrum-pref-region"]');
+    expect(kept).toBe(region);
+    expect((kept as HTMLSelectElement).getAttribute('aria-disabled')).toBe('true');
+
+    // The server refuses: the error stays on the row, across sections too.
+    refusePost(false);
+    await vi.waitFor(() => {
+      expect(target.querySelector('[data-testid="spectrum-pref-region-error"]')).not.toBeNull();
+    });
+    flushSync();
+    menuButtons()[0].click();
+    flushSync();
+    await tick();
+    menuButtons()[1].click();
+    flushSync();
+    await tick();
+    expect(target.querySelector('[data-testid="spectrum-pref-region-error"]')).not.toBeNull();
+  });
+
+  it('narrow mode renders the picker before the page and activates the one-column style', () => {
+    stubMatchMedia(true);
+    open();
+
+    const layout = target.querySelector('[data-testid="settings-dialog"]')!;
+    expect(layout.querySelector('[data-testid="settings-menu"]')).toBeNull();
+    expect(layout.firstElementChild?.querySelector('[data-testid="settings-section-button"]')).toBeTruthy();
+    expect(layout.lastElementChild?.getAttribute('data-testid')).toBe('settings-page');
+    expect(layout.classList.contains('is-narrow')).toBe(true);
   });
 
   it('the tx-audio intent lands on the Transmit page with focus there', async () => {

@@ -17,6 +17,8 @@
     open: boolean;
     /** Window title; also the accessible name. */
     title: string;
+    /** Optional content before the title in the heading. */
+    mark?: Snippet;
     /** 606px transfer width instead of 556px. */
     wide?: boolean;
     /** 920px settings width instead of 556px (MOR-6325: menu + page). */
@@ -33,6 +35,7 @@
   let {
     open,
     title,
+    mark,
     wide = false,
     xwide = false,
     closeLabel,
@@ -178,7 +181,7 @@
       bind:this={panel}
     >
       <header class="ui-header">
-        <h1 id={titleId}>{title}</h1>
+        <h1 id={titleId}>{@render mark?.()}{title}</h1>
         {#if meta}<span class="ui-meta">{@render meta()}</span>{/if}
         <UiButton
           icon

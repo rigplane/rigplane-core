@@ -21,6 +21,8 @@
   import UiButton from '../ui/UiButton.svelte';
   import UiTextField from '../ui/UiTextField.svelte';
 
+  const uid = $props.id();
+
   let pasteText = $state('');
   let rejections = $state<readonly WorkspaceRejection[] | null>(null);
   /** The file picked through our button; the native control stays hidden. */
@@ -98,8 +100,10 @@
   </div>
 
   <div class="ws-io-full">
-    <span class="ws-io-title">{t('core.settings.workspace.importPasteLabel')}</span>
-    <textarea class="ui-focus-ring" rows="4" bind:value={pasteText} data-testid="workspace-import-textarea"></textarea>
+    <!-- MOR-6325 review: the caption labels the paste box, so the textarea
+         keeps its accessible name without repeating visible text. -->
+    <label class="ws-io-title" for={`${uid}-workspace-paste`}>{t('core.settings.workspace.importPasteLabel')}</label>
+    <textarea class="ui-focus-ring" id={`${uid}-workspace-paste`} rows="4" bind:value={pasteText} data-testid="workspace-import-textarea"></textarea>
     <div class="ws-io-import-button">
       <UiButton testid="workspace-import-button" onclick={handlePasteImport}>
         {#snippet children()}{t('core.settings.workspace.importButton')}{/snippet}

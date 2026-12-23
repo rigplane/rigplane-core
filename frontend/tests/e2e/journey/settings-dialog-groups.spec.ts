@@ -39,6 +39,12 @@ for (const width of [1280, 660]) {
 
       const sectionButton = settings.getByTestId('settings-section-button');
       await expect(sectionButton).toContainText('Transmit', { timeout: 5_000 });
+      const pickerBox = await sectionButton.boundingBox();
+      const pageBox = await settings.getByTestId('settings-page').boundingBox();
+      expect(pickerBox).not.toBeNull();
+      expect(pageBox).not.toBeNull();
+      expect(pickerBox!.x).toBeCloseTo(pageBox!.x, 0);
+      expect(pickerBox!.y + pickerBox!.height).toBeLessThan(pageBox!.y);
       await sectionButton.click({ timeout: 5_000 });
       await settings
         .getByRole('menuitem', { name: 'Appearance and tuning', exact: true })
@@ -46,6 +52,8 @@ for (const width of [1280, 660]) {
     }
     await expect(title).toHaveText('Appearance and tuning', { timeout: 5_000 });
     await expect(settings.getByTestId('settings-page-appearance')).toBeVisible({ timeout: 5_000 });
+    await expect(settings.getByTestId('workspace-import-textarea'))
+      .toHaveAccessibleName('Or paste workspace JSON', { timeout: 5_000 });
     await settings.getByRole('button', { name: 'Close', exact: true }).click({ timeout: 5_000 });
 
     // Standard adjusts mic gain in a popover. The shared TX LEVELS dialog's

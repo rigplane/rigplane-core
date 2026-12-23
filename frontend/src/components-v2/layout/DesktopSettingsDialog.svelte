@@ -72,9 +72,16 @@
     );
   }
 
-  let section = $state<SettingsSection>(
-    initialSection === 'radio' && !hasRadioControls ? 'transmit' : initialSection,
-  );
+  const startSection: SettingsSection =
+    initialSection === 'radio' && !hasRadioControls ? 'transmit' : initialSection;
+  let section = $state<SettingsSection>(startSection);
+  /**
+   * MOR-6325 review: every visited page stays mounted (a pasted workspace
+   * draft, a reset with its Undo, a pending band-plan request with its guard
+   * and its error all survive a section switch) and only hides. A hidden
+   * page is inert: out of the tab order and out of the accessibility tree.
+   */
+  let visited = $state<SettingsSection[]>([startSection]);
   const NarrowIcon = $derived(SECTION_ICONS[section]);
   // The menu moves above the page on a narrow dialog, as the program does.
   let narrow = $state(false);
@@ -82,7 +89,6 @@
   let menuButton: HTMLElement | undefined = $state();
   let pageTitle: HTMLElement | undefined = $state();
 
-  const title = $derived(`RigPlane / ${t('core.settings.dialogLabel')}`);
   const menuItems = $derived(
     SECTION_IDS.map((id) => ({ id, label: sectionLabel(id) })),
   );
@@ -114,6 +120,7 @@
 
   function choose(next: SettingsSection): void {
     section = next;
+    if (!visited.includes(next)) visited = [...visited, next];
     menuOpen = false;
     pageTitle?.focus({ preventScroll: true });
     // Nearest, not start: the dialog header (title + close) scrolls with the
@@ -123,8 +130,13 @@
   }
 </script>
 
-<UiDialog open xwide title={title} {returnFocus} {onClose}>
-  <div class="st-dialog" data-testid="settings-dialog">
+<UiDialog open xwide title={t('core.settings.dialogLabel')} {returnFocus} {onClose}>
+  {#snippet mark()}
+    <span class="st-brand-mark" aria-hidden="true"></span><span class="st-brand-name">RigPlane</span>{' / '}
+  {/snippet}
+  <!-- MOR-6325 review: in narrow mode the picker sits above the page in one
+       column, not in a 232px first column. -->
+  <div class="st-dialog" class:is-narrow={narrow} data-testid="settings-dialog">
     {#if narrow}
       <div class="st-menu-narrow">
         <UiButton
@@ -171,25 +183,33 @@
         data-testid="settings-page-title"
         bind:this={pageTitle}
       >{sectionLabel(section)}</h2>
-      {#if section === 'transmit'}
+      {#if visited.includes('transmit')}
         <section
           class="st-cards"
           id="settings-tx-audio"
           data-testid="settings-page-transmit"
           aria-label={sectionLabel('transmit')}
+          hidden={section !== 'transmit'}
+          {...(section !== 'transmit' ? { inert: true } : {})}
         >
           <section class="st-card" aria-labelledby="settings-card-mic">
             <h3 class="st-card-title" id="settings-card-mic">{t('core.txMic.processing.label')}</h3>
             <TxMicProcessingControl bare />
           </section>
-          <section class="st-card" aria-labelledby="settings-card-tx-input">
+          <section class="st-card" data-testid="settings-card-tx-input" aria-labelledby="settings-card-tx-input">
             <h3 class="st-card-title" id="settings-card-tx-input">{t('core.txMic.inputDevice.label')}</h3>
             <TxInputDeviceControl bare />
             <p class="st-hint">{t('core.settings.transmit.levelsHint')}</p>
           </section>
         </section>
-      {:else if section === 'appearance'}
-        <div class="st-cards" data-testid="settings-page-appearance">
+      {/if}
+      {#if visited.includes('appearance')}
+        <div
+          class="st-cards"
+          data-testid="settings-page-appearance"
+          hidden={section !== 'appearance'}
+          {...(section !== 'appearance' ? { inert: true } : {})}
+        >
           {#if showLanguage}
             <section class="st-card" aria-labelledby="settings-card-language">
               <h3 class="st-card-title" id="settings-card-language">{t('core.settings.language.label')}</h3>
@@ -203,8 +223,14 @@
           </section>
           <SpectrumPreferences />
         </div>
-      {:else}
-        <div class="st-cards" data-testid="settings-page-radio">
+      {/if}
+      {#if visited.includes('radio')}
+        <div
+          class="st-cards"
+          data-testid="settings-page-radio"
+          hidden={section !== 'radio'}
+          {...(section !== 'radio' ? { inert: true } : {})}
+        >
           {@render radioControls?.()}
         </div>
       {/if}
@@ -213,11 +239,35 @@
 </UiDialog>
 
 <style>
+  .st-brand-mark {
+    display: inline-block;
+    width: 20px;
+    height: 20px;
+    margin-inline-end: 8px;
+    vertical-align: middle;
+    background-color: currentColor;
+    mask: url('/brand/mark-mono.svg') center / contain no-repeat;
+  }
+
+  .st-brand-name {
+    color: var(--ui-accent);
+  }
+
   .st-dialog {
     display: grid;
     grid-template-columns: 232px minmax(0, 1fr);
     gap: var(--ui-pad);
     min-width: 0;
+  }
+
+  .st-dialog.is-narrow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Kept-mounted pages hide instead of unmounting; the author display wins
+     over the UA [hidden] rule, so this restates it. */
+  .st-cards[hidden] {
+    display: none;
   }
 
   .st-menu {

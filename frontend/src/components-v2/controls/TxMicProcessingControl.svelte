@@ -82,6 +82,20 @@
     letter-spacing: 0.08em;
     color: var(--v2-text-dim);
   }
+  /* The default (phone TX sheet) rows: 32px, gapped, with the small dim
+     help. MOR-6325 review: the bare dialog variant below must override these,
+     never replace them. */
+  .tx-mic-processing-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+  }
+  .tx-mic-processing-help {
+    margin: 4px 0 0;
+    color: var(--v2-text-dim);
+    font-size: 11px;
+  }
   /* MOR-6325 bare: the dialog card carries the heading; the choices are rows
      of the card (one row each, separated by lines), the help a padded block.
      The phone TX sheet keeps the default above. */

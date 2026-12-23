@@ -130,6 +130,15 @@ describe('WorkspaceImportExport (MOR-1080)', () => {
     unmount(component);
   });
 
+  it('the paste box carries the caption as its accessible name', () => {
+    const { target, component } = setup();
+
+    const textarea = target.querySelector<HTMLTextAreaElement>('[data-testid="workspace-import-textarea"]');
+    expect(Array.from(textarea?.labels ?? [], (label) => label.textContent?.trim()))
+      .toEqual(['Or paste workspace JSON']);
+    unmount(component);
+  });
+
   it('exports the current workspace verbatim via a download', async () => {
     setTheme('nord', true);
     const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob://test');
