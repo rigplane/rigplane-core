@@ -18,7 +18,6 @@
     disabled?: boolean;
     title?: string;
     id?: string;
-    onEnter?: () => void;
     onchange?: (value: string) => void;
   }
 
@@ -36,7 +35,6 @@
     disabled = false,
     title,
     id = autoId,
-    onEnter,
     onchange,
   }: Props = $props();
 
@@ -59,9 +57,6 @@
         clear();
       }
       return;
-    }
-    if (event.key === 'Enter' && !event.isComposing) {
-      onEnter?.();
     }
   }
 
@@ -148,7 +143,8 @@
     width: 100%;
     min-width: 0;
     height: var(--ui-field-height);
-    padding: 6px 10px;
+    padding-block: 6px;
+    padding-inline: 10px;
     border: 1px solid var(--ui-edge);
     border-radius: var(--ui-radius);
     background: var(--ui-field);
@@ -192,13 +188,6 @@
   .ui-leading {
     position: absolute;
     left: 10px;
-    width: 17px;
-    height: 17px;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.7;
-    stroke-linecap: round;
-    stroke-linejoin: round;
     color: var(--ui-text-soft);
     pointer-events: none;
   }
@@ -229,6 +218,7 @@
     outline-offset: -2px;
   }
 
+  .ui-leading,
   .ui-clear svg {
     width: 17px;
     height: 17px;
@@ -249,16 +239,8 @@
 
   @media (hover: none), (pointer: coarse) {
     .ui-control input {
-      padding: 6px 7px;
+      padding-inline: 7px;
       font-size: 16px;
-    }
-
-    .ui-control.has-search input {
-      padding-inline-start: 34px;
-    }
-
-    .ui-control.has-clear-space input {
-      padding-inline-end: 34px;
     }
   }
 </style>

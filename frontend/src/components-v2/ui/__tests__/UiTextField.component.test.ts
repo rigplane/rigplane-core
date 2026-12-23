@@ -131,12 +131,4 @@ describe('UiTextField', () => {
     expect(el.hasAttribute('disabled')).toBe(false);
   });
 
-  it('calls onEnter on Enter', () => {
-    const onEnter = vi.fn();
-    const { target } = setup({ ariaLabel: 'Name', value: 'abc', onEnter });
-    input(target).dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
-    );
-    expect(onEnter).toHaveBeenCalledTimes(1);
-  });
 });

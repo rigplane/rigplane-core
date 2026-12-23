@@ -1,7 +1,7 @@
 /**
  * MOR-6208: UiSelect — native select styled as a field (spec §2).
  * Label association, option list, value binding, disabled (still under
- * the pointer), invalid + error text, accessible name.
+ * the pointer), accessible name.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mount, flushSync, tick } from 'svelte';
@@ -66,15 +66,6 @@ describe('UiSelect', () => {
     );
     expect(blocked).toBe(true);
     expect(el.value).toBe('fm');
-  });
-
-  it('marks invalid selects with an error message', () => {
-    const { target } = setup({ label: 'Mode', invalid: true, error: 'Pick a mode.' });
-    const el = select(target);
-    expect(el.getAttribute('aria-invalid')).toBe('true');
-    const error = target.querySelector('[data-testid="ui-select-error"]');
-    expect(error?.getAttribute('role')).toBe('alert');
-    expect(error?.textContent).toBe('Pick a mode.');
   });
 
   it('falls back to ariaLabel without a visible label', () => {

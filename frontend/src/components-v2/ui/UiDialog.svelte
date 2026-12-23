@@ -2,7 +2,13 @@
   import type { Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import UiButton from './UiButton.svelte';
-  import { fieldClaimsEscape, isBackdropClick, queryFocusable, trapTab } from './dialog-behaviour';
+  import {
+    fieldClaimsEscape,
+    isBackdropClick,
+    queryFocusable,
+    snapshotOpener,
+    trapTab,
+  } from './dialog-behaviour';
 
   interface Props {
     open: boolean;
@@ -34,9 +40,7 @@
 
   $effect(() => {
     if (!open) return;
-    const opener: HTMLElement | null =
-      returnFocus ??
-      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const opener = snapshotOpener(returnFocus);
     queueMicrotask(() => {
       // `a?.focus() ?? b` would still run b (focus() returns undefined), so
       // pick the target first: first body control, else the header Close.
@@ -52,17 +56,13 @@
     };
   });
 
-  function requestClose(): void {
-    onClose();
-  }
-
   function handleKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
       // A non-empty marked field clears first; the next Esc closes.
       if (fieldClaimsEscape(event.target)) return;
       event.preventDefault();
       event.stopPropagation();
-      requestClose();
+      onClose();
       return;
     }
     if (trapTab(panel!, event)) {
@@ -80,7 +80,7 @@
       if (fieldClaimsEscape(event.target)) return;
       event.preventDefault();
       event.stopPropagation();
-      requestClose();
+      onClose();
     } else if (event.key === 'Tab') {
       event.preventDefault();
       event.stopPropagation();
@@ -89,7 +89,7 @@
   }
 
   function handleBackdrop(event: MouseEvent): void {
-    if (isBackdropClick(event)) requestClose();
+    if (isBackdropClick(event)) onClose();
   }
 </script>
 
@@ -122,7 +122,7 @@
           label={closeText}
           title={closeText}
           testid="ui-dialog-close"
-          onclick={requestClose}
+          onclick={onClose}
         >
           {#snippet children()}<span aria-hidden="true" class="ui-cross">×</span>{/snippet}
         </UiButton>

@@ -12,8 +12,6 @@
     options: UiSelectOption[];
     /** Guarded (aria-disabled), never native disabled: stays under the pointer so its title shows. */
     disabled?: boolean;
-    invalid?: boolean;
-    error?: string;
     title?: string;
     id?: string;
     onchange?: (value: string) => void;
@@ -26,15 +24,12 @@
     ariaLabel,
     options,
     disabled = false,
-    invalid = false,
-    error = '',
     title,
     id = autoId,
     onchange,
   }: Props = $props();
 
   const name = $derived(label ?? ariaLabel ?? '');
-  const errorId = $derived(`${id}-error`);
 
   function handleChange(event: Event): void {
     value = (event.target as HTMLSelectElement).value;
@@ -61,8 +56,6 @@
     onmousedown={guard}
     onkeydown={guard}
     aria-label={name}
-    aria-invalid={invalid ? 'true' : undefined}
-    aria-describedby={invalid && error ? errorId : undefined}
     aria-disabled={disabled ? 'true' : undefined}
     {title}
   >
@@ -70,14 +63,6 @@
       <option value={option.value}>{option.label}</option>
     {/each}
   </select>
-  {#if invalid && error}<p
-    class="ui-error"
-    id={errorId}
-    data-testid="ui-select-error"
-    role="alert"
-  >
-    {error}
-  </p>{/if}
 </div>
 
 <style>
@@ -109,10 +94,6 @@
     cursor: pointer;
   }
 
-  .ui-select select[aria-invalid='true'] {
-    border-color: var(--ui-danger);
-  }
-
   .ui-select select[aria-disabled='true'] {
     opacity: 0.45;
     cursor: default;
@@ -121,14 +102,6 @@
   .ui-select select:focus-visible {
     outline: 2px solid var(--ui-accent);
     outline-offset: -2px;
-  }
-
-  .ui-error {
-    margin: 0;
-    color: var(--ui-danger);
-    font-size: 13px;
-    line-height: 1.4;
-    overflow-wrap: anywhere;
   }
 
   @media (hover: none), (pointer: coarse) {
