@@ -72,4 +72,14 @@ describe('UiSelect', () => {
     const { target } = setup({ ariaLabel: 'Sort order' });
     expect(select(target).getAttribute('aria-label')).toBe('Sort order');
   });
+
+  it('stays a native select: popup and keyboard are never custom', () => {
+    const { target } = setup({ label: 'Mode' });
+    const el = select(target);
+    expect(el.tagName).toBe('SELECT');
+    // A custom listbox would carry the listbox role; the native popup does not.
+    expect(el.getAttribute('role')).toBeNull();
+    // The native popup content is the bound option list.
+    expect([...el.options].map((o) => o.value)).toEqual(['fm', 'usb', 'cw']);
+  });
 });

@@ -83,15 +83,28 @@
   .ui-select select {
     width: 100%;
     min-width: 0;
+    /* The token is the total height (spec: 36px desktop, 44px touch):
+       say so explicitly instead of relying on the app-wide reset. The
+       native control is styled as a field in every engine (the popup
+       and keyboard stay native); the chevron is drawn by the field. */
+    box-sizing: border-box;
     height: var(--ui-field-height);
-    padding: 6px 10px;
+    padding: 6px 28px 6px 10px;
     border: 1px solid var(--ui-edge);
     border-radius: var(--ui-radius);
-    background: var(--ui-field);
+    background-color: var(--ui-field);
+    background-image:
+      linear-gradient(45deg, transparent 50%, currentColor 50%),
+      linear-gradient(135deg, currentColor 50%, transparent 50%);
+    background-position: calc(100% - 17px) 50%, calc(100% - 12px) 50%;
+    background-size: 5px 5px;
+    background-repeat: no-repeat;
     color: var(--ui-text);
     font: inherit;
     font-size: 14px;
     cursor: pointer;
+    appearance: none;
+    -webkit-appearance: none;
   }
 
   .ui-select select[aria-disabled='true'] {
@@ -106,7 +119,7 @@
 
   @media (hover: none), (pointer: coarse) {
     .ui-select select {
-      padding: 6px 7px;
+      padding: 6px 28px 6px 7px;
       font-size: 16px;
     }
   }
