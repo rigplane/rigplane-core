@@ -133,6 +133,13 @@ describe('UiDialog', () => {
     expect(panel(target)!.contains(document.activeElement)).toBe(true);
   });
 
+  it('focuses the first body control on open, not the header Close', async () => {
+    const { target } = setup();
+    await tick();
+    const first = target.querySelector('.ui-body button')!;
+    expect(document.activeElement).toBe(first);
+  });
+
   it('returns focus to the opener on close', async () => {
     const opener = document.createElement('button');
     opener.textContent = 'Open';

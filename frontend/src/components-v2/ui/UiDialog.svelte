@@ -38,12 +38,14 @@
       returnFocus ??
       (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     queueMicrotask(() => {
-      panel
-        ?.querySelector<HTMLElement>(
+      // `a?.focus() ?? b` would still run b (focus() returns undefined), so
+      // pick the target first: first body control, else the header Close.
+      const target =
+        panel?.querySelector<HTMLElement>(
           '.ui-body input:not([disabled]), .ui-body select:not([disabled]), ' +
             '.ui-body textarea:not([disabled]), .ui-body button:not([disabled])',
-        )
-        ?.focus() ?? panel?.querySelector<HTMLElement>('button')?.focus();
+        ) ?? panel?.querySelector<HTMLElement>('button');
+      target?.focus();
     });
     return () => {
       queueMicrotask(() => opener?.focus());
@@ -186,7 +188,7 @@
 
   .ui-body {
     display: grid;
-    gap: 18px;
+    gap: var(--ui-gap-section);
     padding: var(--ui-pad);
     overflow-wrap: anywhere;
   }
