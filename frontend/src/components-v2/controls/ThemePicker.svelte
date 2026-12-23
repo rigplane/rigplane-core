@@ -264,7 +264,8 @@
   .vfo-theme-buttons {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    /* MOR-6245: neighbouring chips keep the 10 px button gap. */
+    gap: 10px;
   }
 
   .vfo-theme-btn {
