@@ -59,11 +59,14 @@ describe('UiButton', () => {
     expect(el.getAttribute('aria-pressed')).toBe('true');
   });
 
-  it('busy keeps its label, refuses a second press, shows the wait indicator', () => {
+  it('busy keeps its label, refuses a second press, renders no inner spinner', () => {
+    // Spec §4: busy keeps the label and the width; the common wait
+    // indicator (MOR-6140) is placed beside the button by the caller.
     const { target, onclick } = setup({ busy: true }, 'Saving');
     const el = button(target);
     expect(el.textContent).toContain('Saving');
-    expect(el.querySelector('[data-testid="ui-button-wait"]')).not.toBeNull();
+    expect(el.getAttribute('aria-busy')).toBe('true');
+    expect(el.childElementCount).toBe(1);
     el.click();
     el.click();
     expect(onclick).not.toHaveBeenCalled();

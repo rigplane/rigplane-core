@@ -8,7 +8,9 @@
     icon?: boolean;
     /** Pressed/toggled look. */
     chosen?: boolean;
-    /** Working: keeps the label, refuses a second press, shows the wait indicator. */
+    /** Working: keeps the label and the width, refuses a second press. The
+     * common wait indicator (MOR-6140) is placed beside the button by the
+     * caller, so the width never changes. */
     busy?: boolean;
     /** Dimmed; stays under the pointer (aria-disabled, never native disabled) so its title shows. */
     disabled?: boolean;
@@ -62,11 +64,7 @@
   aria-busy={busy ? 'true' : undefined}
   title={title ?? (icon ? label : undefined)}
   onclick={handleClick}
->{@render children?.()}{#if busy}<span
-    class="ui-wait"
-    data-testid="ui-button-wait"
-    aria-hidden="true"
-  ></span>{/if}</button>
+>{@render children?.()}</button>
 
 <style>
   .ui-button {
@@ -161,28 +159,6 @@
   .ui-button:focus-visible {
     outline: 2px solid var(--ui-accent);
     outline-offset: -2px;
-  }
-
-  .ui-wait {
-    width: 13px;
-    height: 13px;
-    flex: none;
-    border-radius: 50%;
-    border: 2px solid currentColor;
-    border-top-color: transparent;
-    animation: ui-spin 0.8s linear infinite;
-  }
-
-  @keyframes ui-spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .ui-wait {
-      animation: none;
-    }
   }
 
   @media (hover: none), (pointer: coarse) {
