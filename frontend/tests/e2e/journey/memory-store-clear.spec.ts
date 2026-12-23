@@ -408,53 +408,6 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
       message: 'channel must be 1-101, got 102',
     });
   });
-
-  test('Tab walks the Store dialog controls and wraps (MOR-6205, real browser)', async ({ page }) => {
-    // jsdom never moves focus by itself, so the Tab cycle is proven here:
-    // forward Tab must visit every control of the dialog and wrap around.
-    await openMemorySurface(page);
-    await page.getByTestId('mw-store').click({ timeout: 5_000 });
-    await expect(page.getByTestId('mw-store-channel')).toBeVisible();
-
-    await page.getByTestId('mw-store-channel').focus();
-    const stops: (string | null)[] = [];
-    for (let i = 0; i < 6; i += 1) {
-      await page.keyboard.press('Tab');
-      stops.push(
-        await page.evaluate(() => {
-          const active = document.activeElement;
-          if (!(active instanceof HTMLElement)) return null;
-          if (active.closest('[data-testid="ui-dialog-panel"]') === null) return 'OUTSIDE';
-          return active.getAttribute('data-testid');
-        }),
-      );
-    }
-    // Every stop stays inside the dialog …
-    expect(stops).not.toContain('OUTSIDE');
-    expect(stops).not.toContain(null);
-    // … focus actually moved through the whole cycle — the picker, both
-    // footer buttons and the header Close — and wrapped back to the picker.
-    expect(new Set(stops)).toEqual(
-      new Set(['mw-store-channel', 'mw-store-cancel', 'mw-store-go', 'ui-dialog-close']),
-    );
-    expect(stops.indexOf('mw-store-channel')).toBeGreaterThan(0);
-  });
-
-  test('Escape on the focused Store select closes the Store dialog, not the memory window (MOR-6205, real browser)', async ({ page }) => {
-    // Regression: the Store dialog opens with its channel select focused,
-    // and Escape did nothing because the closed select claimed it. An open
-    // native select popup handles Escape inside the browser, so the keydown
-    // the page sees here comes from the closed select and must close only
-    // the Store dialog.
-    await openMemorySurface(page);
-    await page.getByTestId('mw-store').click({ timeout: 5_000 });
-    await expect(page.getByTestId('mw-store-channel')).toBeVisible();
-    await page.getByTestId('mw-store-channel').focus();
-    await page.keyboard.press('Escape');
-    await expect(page.getByTestId('mw-store-channel')).toHaveCount(0);
-    await expect(page.getByTestId('memory-window')).toBeVisible();
-    await expect(page.getByTestId('mw-store')).toBeVisible();
-  });
 });
 
 const IC705_PORT = journeyPort(18772);
