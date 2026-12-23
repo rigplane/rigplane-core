@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+// @ts-expect-error -- Svelte does not publish types for its reactive test harness.
+import { proxy } from 'svelte/internal/client';
 import MemoryWindow, { type MemoryWindowRadio } from '../MemoryWindow.svelte';
 import { MemoryBookController, type MemoryBookStatus } from '../../lib/runtime/memory-list.svelte';
 import { MEMORY_STORAGE_KEY } from '../memory-channels';
@@ -36,6 +38,7 @@ function radioOf(overrides: Partial<MemoryWindowRadio> = {}, fields?: MemoryFiel
     readable: true,
     numberSelect: null,
     book: new MemoryBookController(fetchPage),
+    live: true,
     onTune: vi.fn(() => true),
     onTuneNumber: vi.fn(() => true),
     ...overrides,
@@ -314,6 +317,53 @@ describe('MemoryWindow — the radio place', () => {
 
     expect(root.querySelector('[data-testid="mw-readonly"]')?.textContent).toBe('Read only');
     expect(root.querySelector('[data-testid="mw-row-radio/0/0"] button')?.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('rows of a lost connection are view-only: no recall, read-only note (MOR-6204)', async () => {
+    // The wiring marks the place live: false when the connection the book
+    // was read on is lost — a recall could hit a station of the radio now
+    // on the wire, which the kept rows no longer describe.
+    const radio = radioOf({ live: false });
+    const root = render({ radio });
+    await ready(radio.book);
+
+    const button = root.querySelector('[data-testid="mw-row-radio/0/0"] button') as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    expect(button.hasAttribute('disabled')).toBe(true);
+    button.click();
+    expect(radio.onTune).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-readonly"]')).not.toBeNull();
+  });
+
+  it('a radio identity change under the open window resets the place, group filter and search (MOR-6204)', async () => {
+    const first = radioOf();
+    const props = proxy({ radio: first, local: { onTune: vi.fn(() => true) }, onClose: vi.fn() });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(MemoryWindow, { target, props });
+    flushSync();
+    mounted.push(() => { unmount(component); target.remove(); });
+    await ready(first.book);
+
+    // Choose a group and type a search: both belong to the old radio.
+    (target.querySelector('[data-testid="mw-group-1"]') as HTMLElement).click();
+    const input = target.querySelector('.mw-find input') as HTMLInputElement;
+    input.value = 'pine';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(target.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull(); // search spans groups
+
+    // A reconnect to another radio of the same layout rebuilds the place.
+    const second = radioOf({ name: 'IC-705' }); // same model and layout, new authority
+    props.radio = { ...second, name: 'IC-7100' };
+    flushSync();
+    await ready(second.book);
+
+    // The stale filter is gone: the whole new book shows, unfiltered.
+    expect(target.querySelector('.mw-find input') as HTMLInputElement).toHaveProperty('value', '');
+    expect(target.querySelector('[data-testid="mw-group-all"]')?.classList.contains('is-chosen')).toBe(true);
+    expect(target.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="mw-row-radio/1/0"]')).not.toBeNull();
   });
 
   it('closing the window pauses the read and keeps the rows (MOR-6204)', async () => {

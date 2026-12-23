@@ -22,6 +22,14 @@
     /** Channel bounds when the radio selects by number; null when it cannot. */
     numberSelect: { first: number; last: number } | null;
     book: MemoryBookController;
+    /**
+     * MOR-6204: false while the connection the book was read on is lost —
+     * the rows stay visible but are view-only: a recall could hit a station
+     * of the radio now on the wire, which this list no longer describes. A
+     * new authority (provider generation / control session) starts a fresh
+     * read instead.
+     */
+    live: boolean;
     /** Recall a listed channel (the existing `onRecallListed`). */
     onTune: (group: number, channel: number) => boolean;
     /** Select a channel by number (the existing `onRecall`). */
@@ -71,15 +79,33 @@
   let { radio, local, rx = null, vfo = null, onClose }: MemoryWindowProps = $props();
 
   type Place = 'radio' | 'local';
-  // Read once, deliberately: the initial place is chosen at mount and the
-  // prop is not expected to change under an open window.
-  const hasRadioPlace = untrack(() => radio !== null && (radio.readable || radio.numberSelect !== null));
-  let place = $state<Place>(hasRadioPlace ? 'radio' : 'local');
+  let hasRadioPlace = $derived(radio !== null && (radio.readable || radio.numberSelect !== null));
+  // The initial place is chosen at mount; a radio identity change under the
+  // open window resets it (the identity effect below).
+  let place = $state<Place>(untrack(() => hasRadioPlace) ? 'radio' : 'local');
   let groupFilter = $state<number | 'all'>('all');
   let sort = $state<MemoryColumnId>('number');
   let dir = $state<1 | -1>(1);
   let query = $state('');
   let rootEl: HTMLElement | undefined = $state();
+
+  // MOR-6204: the radio identity can change UNDER the open window — a
+  // reconnect to another radio of the same layout rebuilds the place. The
+  // chosen place, group filter and search belong to the old identity, so
+  // they reset here: a stale group filter would hide the new radio's rows.
+  let radioIdentity = $derived(
+    radio === null ? 'none'
+      : [radio.name, radio.readable, radio.numberSelect?.first ?? '', radio.numberSelect?.last ?? ''].join('|'),
+  );
+  let lastRadioIdentity = untrack(() => radioIdentity);
+  $effect(() => {
+    const identity = radioIdentity;
+    if (identity === lastRadioIdentity) return;
+    lastRadioIdentity = identity;
+    place = untrack(() => hasRadioPlace) ? 'radio' : 'local';
+    groupFilter = 'all';
+    query = '';
+  });
 
   // The local catalogue lives in the browser under the shared storage key;
   // the window reads it through the one owner module, no second storage.
@@ -98,7 +124,8 @@
 
   let radioRows = $derived(
     radio?.readable
-      ? radio.book.entries.map((entry) => rowFromEntry(entry, radio.book.recall))
+      // MOR-6204: a book whose connection is lost renders view-only rows.
+      ? radio.book.entries.map((entry) => rowFromEntry(entry, radio.book.recall && radio.live))
         .filter((row): row is MemoryRow => row !== null)
       : [],
   );
@@ -170,10 +197,15 @@
   function tune(row: MemoryRow): void {
     if (!row.tunable) return;
     if (place === 'radio') {
-      radio?.onTune(row.group, row.channel);
+      // A view-only book (its connection lost) never recalls.
+      if (radio?.live) radio.onTune(row.group, row.channel);
     } else if (row.frequencyHz !== null) {
       local.onTune(row.frequencyHz, row.mode);
     }
+  }
+
+  function tuneNumber(channel: number): boolean {
+    return radio?.live === true && radio.onTuneNumber(channel);
   }
 
   function handleClose(): void {
@@ -316,7 +348,7 @@
     <MemoryNumberGrid
       first={radio.numberSelect.first}
       last={radio.numberSelect.last}
-      onTune={radio.onTuneNumber}
+      onTune={tuneNumber}
     />
   {:else}
     <div class="mw-layout">
@@ -420,8 +452,9 @@
         {t('core.memory.window.reading')} {book?.readSlots ?? 0} / {book?.totalSlots ?? 0}
       </span>
     {/if}
-    {#if place === 'radio' && book?.status === 'ready' && !book?.recall}
-      <!-- The profile cannot recall: the list is a reference, rows stay untunable. -->
+    {#if place === 'radio' && book?.status === 'ready' && radio && (!book?.recall || !radio.live)}
+      <!-- The profile cannot recall — or the book's connection is lost, so
+           the rows are view-only: the list is a reference either way. -->
       <span class="mw-soft" data-testid="mw-readonly">{t('core.memory.window.readOnly')}</span>
     {/if}
     {#if !numberGrid}

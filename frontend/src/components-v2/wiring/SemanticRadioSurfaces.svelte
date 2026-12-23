@@ -766,7 +766,18 @@
   let memoryRadioKey: string | null = null;
   $effect(() => {
     const caps = runtime.caps;
-    if (!caps) return; // connection lost: keep the rows, the read errors out
+    // The component-level reactive session mirror (kept by the
+    // `subscribeControlSession` handler below), not a one-shot getter.
+    const session = controlSession;
+    // MOR-6204: the book and its recall callback belong to ONE authority —
+    // the connection's provider generation and control-session epoch. While
+    // the connection is lost the place stays sticky: the rows keep showing
+    // but turn view-only (live: false), so a recall cannot hit a station of
+    // the radio now on the wire, which the kept list no longer describes.
+    if (!caps || session.state !== 'connected') {
+      if (memoryRadio !== null && memoryRadio.live) memoryRadio = { ...memoryRadio, live: false };
+      return;
+    }
     const memory = caps.memory;
     const readable = memoryReadable;
     let numberSelect: MemoryWindowRadio['numberSelect'] = null;
@@ -783,8 +794,13 @@
       memoryRadio = null;
       return;
     }
+    // A NEW authority — another provider generation or control session, also
+    // another radio of the same layout — drops the book and starts a fresh
+    // read; the old rows never serve the new connection.
     const key = [
       caps.model,
+      String(caps.providerGeneration),
+      String(session.epoch),
       memory?.addressing ?? '',
       memory?.firstGroup ?? '',
       memory?.lastGroup ?? '',
@@ -800,6 +816,7 @@
       readable,
       numberSelect,
       book: memoryBook,
+      live: true,
       onTune: memoryHandlers.onRecallListed,
       onTuneNumber: memoryHandlers.onRecall,
     };

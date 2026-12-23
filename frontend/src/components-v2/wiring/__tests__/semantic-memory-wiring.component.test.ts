@@ -621,3 +621,53 @@ describe('the Memory button opens the window in the shared dialog', () => {
     expect(document.activeElement).toBe(focusables[0]);
   });
 });
+
+it('a reconnect to another radio of the same layout starts a fresh read; rows of the lost connection are view-only (MOR-6204)', async () => {
+  // The read book is keyed to ONE authority — the provider generation and
+  // the control-session epoch. Reconnecting to another radio of the same
+  // model and memory layout must not serve the old rows to the new
+  // connection, and a recall must never hit a station the kept list no
+  // longer describes.
+  const page: MemoryPageDto = {
+    addressing: 'group_channel', group: 0,
+    groups: { first: 0, last: 0 }, channels: { first: 0, last: 0 }, recall: true,
+    entries: [{ group: 0, channel: 0, empty: false, name: 'TEST RPT', frequencyHz: 146_940_000, mode: 'FM' }],
+  };
+  const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => page } as Response));
+  vi.stubGlobal('fetch', fetchMock);
+  const caps: Capabilities = {
+    ...liveCaps(), model: 'IC-705', receivers: 1, vfoScheme: 'ab', capabilities: ['memory_read'],
+  };
+  useState(liveState(), caps);
+  renderHosted();
+  const dialog = openMemory();
+  const testid = 'mw-row-radio/0/0';
+  await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the stored row');
+  const recallOf = () => dialog.querySelector<HTMLButtonElement>(`[data-testid="${testid}"] button`);
+  expect(recallOf()?.disabled).toBe(false);
+
+  // The control session drops: the kept rows stay visible but turn
+  // view-only — recall is impossible while the list describes a radio that
+  // may no longer be on the wire.
+  h.session = { state: 'disconnected', epoch: 1 };
+  h.sessionSubscriber?.(h.session);
+  flushSync();
+  expect(recallOf()?.disabled).toBe(true);
+
+  // A new authority — same model and memory layout, new provider generation
+  // and session epoch — drops the book at once and reads again.
+  const requestsBefore = fetchMock.mock.calls.length;
+  useState(
+    { ...liveState(), providerGeneration: 1 } as ServerState,
+    { ...caps, providerGeneration: 1 },
+  );
+  h.session = { state: 'connected', epoch: 2 };
+  h.sessionSubscriber?.(h.session);
+  flushSync();
+  // The old rows are gone at once, not served to the new connection…
+  expect(dialog.querySelector(`[data-testid="${testid}"]`)).toBeNull();
+  // …and the fresh read brings the new authority's rows, recallable again.
+  await untilSettled(() => dialog.querySelector(`[data-testid="${testid}"]`) !== null, 'the fresh read');
+  expect(fetchMock.mock.calls.length).toBeGreaterThan(requestsBefore);
+  expect(recallOf()?.disabled).toBe(false);
+});
