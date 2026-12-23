@@ -1244,6 +1244,17 @@ class CivRuntime:
         self._host._civ_epoch = self._host._civ_request_tracker.advance_generation(
             ConnectionError(f"CI-V generation advanced: {reason}")
         )
+        # MOR-6189: the debt of the reads the replaced session still owed
+        # ends here, where every session change of every Icom path passes:
+        # LAN connect and soft reconnect, serial connect and reopen,
+        # watchdog, teardown.
+        if self._ptt_ledger is not None and (dropped := self._ptt_ledger.drop_owed()):
+            logger.info(
+                "CI-V generation advanced (%s): %d PTT read reply(s) the ended "
+                "session still owed dropped",
+                reason,
+                dropped,
+            )
         self._host._state_store.begin_provider_generation()
         session = getattr(self._host, "_control_scope_session", None)
         if isinstance(session, ScopeSession):
@@ -2267,12 +2278,15 @@ class CivRuntime:
         record_response: Callable[[], None] | None = None,
     ) -> None:
         """Route one parsed CI-V frame into command/scope event paths."""
-        if is_directed_ptt_reply(frame, self._host._radio_addr):
-            # Owed-reply accounting is generation-independent (a stale-generation
-            # answer still settles its debt); liveness below is not.
-            self._ptt_reply_ledger.note_reply(frame)
         if generation != self._host._civ_epoch:
+            # MOR-6189: a frame of a replaced CI-V session settles nothing.
+            # The ledger forgot that session's debt when the generation
+            # advanced (``advance_generation``), so this answer has no debt
+            # left to pay -- and taken here it would pay the oldest read of
+            # the NEW session, a stale "PTT off" answer confirming a release.
             return
+        if is_directed_ptt_reply(frame, self._host._radio_addr):
+            self._ptt_reply_ledger.note_reply(frame)
         if frame.from_addr != self._host._radio_addr:
             return
         if frame.to_addr not in (CONTROLLER_ADDR, 0x00):

@@ -89,7 +89,10 @@ async def test_retired_pump_cannot_stamp_liveness_or_readiness(
         assert radio._civ_recovering
         assert runtime._soft_recovery_epoch == radio._civ_epoch
         assert radio.last_valid_frame_monotonic is None
-        assert owed.answered_by is not None
+        # MOR-6189: the debt ended with its session at the generation
+        # advance, and the retired pump's answer pays no read after it.
+        assert owed.answered_by is None
+        assert runtime._ptt_reply_ledger.owed_count == 0
     finally:
         await runtime.stop_pump()
         radio._civ_transport = None
