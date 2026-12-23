@@ -793,8 +793,14 @@ async def test_watchdog_recovering_surfaces_in_runtime_payload(
         # Drive virtual time past the liveness timeout; the watchdog loop
         # rides loop timers, so this is what fires it — no wall wait.
         await virtual_clock.elapse(_WD_TIMEOUT + _WD_INTERVAL)
+        # The REPORTED state, not the internal one: on a loaded machine the
+        # repair's close/re-open can finish before this poll runs, and the
+        # internal state has already left RECOVERING (A2, the CI failure).
+        # ``reported_state`` — what the runtime payload below publishes —
+        # stays RECOVERING until the first NEW frame, and none is injected
+        # before then, so this wait cannot be overtaken.
         assert await await_until(
-            lambda: session.state is AudioSessionState.RECOVERING
+            lambda: session.reported_state is AudioSessionState.RECOVERING
         ), "watchdog never surfaced the silent RX death"
 
         host, port = _addr(server)

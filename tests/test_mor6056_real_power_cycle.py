@@ -855,7 +855,12 @@ async def test_power_cycle_held_web_listener_recovers(clock, monkeypatch, person
 
         # 08:23:50 — a browser listener joins five minutes later and gets
         # the live blocks; the first listener still gets every block once.
-        await clock.elapse(_LATE_LISTENER_DELAY_S)
+        # The pump, never a raw clock.elapse: the capture is silent here,
+        # so the silence watchdog fires and the repair's stream.stop()
+        # runs in a REAL PortAudio pool worker — a raw elapse burns the
+        # 8 virtual seconds of its deadline before the worker ran once
+        # (A2, the CI failure on a loaded machine).
+        await pump.elapse(_LATE_LISTENER_DELAY_S, "the five quiet minutes")
         late_reader, late_writer = await _ws_audio_start(server, pump)
         writers.append(late_writer)
         await _inject(backend, pump, 3)
