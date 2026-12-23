@@ -132,12 +132,16 @@ def _observe(server, path, value) -> None:
 
 
 async def _record(
-    server, subscribe: dict, pcm: bytes | tuple[bytes, ...] | None
+    server, subscribe: dict, pcm: bytes | tuple[bytes, ...]
 ) -> tuple[list[dict], bytes]:
     """One real socket session: the grant(s) and the last binary frame.
 
     Feed one buffer or one frame-producing chunk at a time at the RX tap.
-    ``None`` leaves the feed to the audio bus.
+
+    One buffer makes several FFT frames. The hub sends the first at once and
+    the newest a frame interval (50 ms) later, so on the real clock a slow
+    host can send both before the test looks. Every feed in this file runs on
+    a virtual clock, which holds the second frame until the test moves time.
     """
     socket = _Socket()
     handler = ScopeHandler(socket, server)
@@ -155,9 +159,9 @@ async def _record(
             # First 16384 chunk at decimation 25 (window 163, first_end 167, period 64, 648 outputs) completes 8 windows (due 167..615); each later 1600-sample hop is 64 outputs = 1 window, and the hub pacer delivers the first chunk's immediate + paced latest (2) plus 1 per later chunk, so binary = len(chunks) + 1.
             assert len(socket.binary) == len(pcm) + 1
         else:
-            if pcm is not None:
+            async with VirtualClock.on_running_loop():
                 server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
-            await await_until(lambda: len(socket.binary) == 1)
+                await await_until(lambda: len(socket.binary) == 1)
         return [json.loads(text) for text in socket.text], socket.binary[-1]
     finally:
         await socket.incoming.put(None)
@@ -512,10 +516,11 @@ async def test_stereo_pcm_selects_main_before_the_fft() -> None:
         await await_until(lambda: len(socket.text) == 1)
         broadcaster = server._audio_broadcaster
         assert broadcaster._channels == 2
-        broadcaster._radio.audio_bus._on_opus_packet(
-            AudioPacket(ident=0x80, send_seq=1, data=_stereo_pcm((2125, 2295)))
-        )
-        await await_until(lambda: len(socket.binary) == 1)
+        async with VirtualClock.on_running_loop():
+            broadcaster._radio.audio_bus._on_opus_packet(
+                AudioPacket(ident=0x80, send_seq=1, data=_stereo_pcm((2125, 2295)))
+            )
+            await await_until(lambda: len(socket.binary) == 1)
     finally:
         await socket.incoming.put(None)
         await task
@@ -680,8 +685,9 @@ async def test_cw_tone_at_the_pitch_is_centred_in_the_follow_window() -> None:
         subscribe = {**SUBSCRIBE, "view": {"follow": "vfo", "spanHz": 625}}
         await socket.incoming.put(json.dumps(subscribe))
         await await_until(lambda: len(socket.text) == 1)
-        server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
-        await await_until(lambda: len(socket.binary) == 1)
+        async with VirtualClock.on_running_loop():
+            server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
+            await await_until(lambda: len(socket.binary) == 1)
     finally:
         await socket.incoming.put(None)
         await task
@@ -715,16 +721,21 @@ async def test_retune_moves_the_follow_window_without_a_new_subscription() -> No
         await await_until(lambda: handler in server._scope_handlers)
         await socket.incoming.put(json.dumps(SUBSCRIBE))
         await await_until(lambda: len(socket.text) == 1)
-        server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
-        await await_until(lambda: len(socket.binary) == 1)
-        _seed_audio_facts(
-            server, mode="USB", frequency=TUNED_HZ + 5000, width=FILTER_HZ
-        )
-        server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
-        await await_until(lambda: len(socket.binary) == 2)
-        first, second = (decode_scope_frame_v2(wire) for wire in socket.binary)
-        assert (first.view_start_hz, first.view_end_hz) == (14_100_000, 14_124_000)
-        assert (second.view_start_hz, second.view_end_hz) == (14_105_000, 14_129_000)
+        async with VirtualClock.on_running_loop() as clock:
+            server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
+            await await_until(lambda: len(socket.binary) == 1)
+            _seed_audio_facts(
+                server, mode="USB", frequency=TUNED_HZ + 5000, width=FILTER_HZ
+            )
+            server._audio_broadcaster.taps(STAGE_RX_POST_DSP).feed(pcm)
+            await clock.elapse(0.06)
+            await await_until(lambda: len(socket.binary) == 2)
+            first, second = (decode_scope_frame_v2(wire) for wire in socket.binary)
+            assert (first.view_start_hz, first.view_end_hz) == (14_100_000, 14_124_000)
+            assert (second.view_start_hz, second.view_end_hz) == (
+                14_105_000,
+                14_129_000,
+            )
     finally:
         await socket.incoming.put(None)
         await task

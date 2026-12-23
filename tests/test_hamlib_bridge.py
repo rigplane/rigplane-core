@@ -153,6 +153,8 @@ def test_rigctld_argv(radio: FakeRawPipeRadio) -> None:
         "3078",
         "-r",
         "127.0.0.1:50123",
+        "-T",
+        "127.0.0.1",
         "-t",
         "4599",
         "-c",
