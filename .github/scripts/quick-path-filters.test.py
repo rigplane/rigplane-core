@@ -459,6 +459,67 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                 {"core": True, "frontend": False, "ci": False, "docs": False},
             )
 
+    def test_merge_checkout_lists_only_the_pr_files(self) -> None:
+        # A branch behind main must not inherit main's files: the merge
+        # commit's first parent is the base tip, so HEAD^1..HEAD is exactly
+        # what the PR would add.
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch) / "repo"
+            (repo / "src" / "rigplane").mkdir(parents=True)
+            (repo / "frontend" / "tests" / "e2e").mkdir(parents=True)
+
+            def git(*args: str) -> str:
+                completed = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return completed.stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "ci@example.invalid")
+            git("config", "user.name", "ci")
+            (repo / "src" / "rigplane" / "x.py").write_text("base", encoding="utf-8")
+            (repo / "frontend" / "tests" / "e2e" / "a.spec.ts").write_text(
+                "base", encoding="utf-8"
+            )
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            branch_point = git("rev-parse", "HEAD")
+            (repo / "src" / "rigplane" / "x.py").write_text("main", encoding="utf-8")
+            git("commit", "-qam", "main moves on")
+            main_tip = git("rev-parse", "HEAD")
+            git("checkout", "-qb", "pr", branch_point)
+            (repo / "frontend" / "tests" / "e2e" / "a.spec.ts").write_text(
+                "pr", encoding="utf-8"
+            )
+            git("commit", "-qam", "pr change")
+            pr_head = git("rev-parse", "HEAD")
+            git("checkout", "-qb", "merge", main_tip)
+            git("merge", "--no-ff", "--no-commit", "pr")
+            git("commit", "-qm", "merge")
+            merge = git("rev-parse", "HEAD")
+
+            base, head = CLASSIFIER.merge_checkout_endpoints(repo, expect_head=pr_head)
+            self.assertEqual((base, head), (main_tip, merge))
+            paths = CLASSIFIER.changed_paths(repo, base=base, head=head)
+            self.assertEqual(paths, ["frontend/tests/e2e/a.spec.ts"])
+            self.assertEqual(
+                CLASSIFIER.classify(paths),
+                {"core": False, "frontend": True, "ci": False, "docs": False},
+            )
+            # The old two-dot diff of the event SHAs leaks main's file in.
+            old = CLASSIFIER.changed_paths(repo, base=main_tip, head=pr_head)
+            self.assertIn("src/rigplane/x.py", old)
+
+            git("checkout", "-q", "pr")
+            with self.assertRaises(CLASSIFIER.ClassificationError):
+                CLASSIFIER.merge_checkout_endpoints(repo, expect_head=pr_head)
+            git("checkout", "-q", "merge")
+            with self.assertRaises(CLASSIFIER.ClassificationError):
+                CLASSIFIER.merge_checkout_endpoints(repo, expect_head="0" * 40)
+
     def test_frontend_input_paths_select_frontend_checks(self) -> None:
         # Payloads the frontend parses are produced here; a change must run
         # the frontend checks even though no frontend/ file changed.
@@ -1347,16 +1408,21 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("\n  pull_request:\n", gate)
         self.assertNotIn("\n    branches:", gate)
 
-        # quick.yml's merge_group trigger (main's merge queue) is untouched,
-        # and its diff base is the event's own base branch, so a release PR
-        # is classified against release/<major>.<minor>.x, not main.
+        # quick.yml's merge_group trigger (main's merge queue) is untouched.
+        # A pull_request run classifies the checkout merge commit itself, so
+        # a release PR is classified against release/<major>.<minor>.x (the
+        # merge commit's first parent), not main; merge_group runs still
+        # classify merge_group base_sha..head_sha.
         quick = QUICK_YML.read_text(encoding="utf-8")
         self.assertIn("\n  merge_group:\n    types: [checks_requested]\n", quick)
+        self.assertEqual(quick.count("--merge-checkout --expect-head"), 2)
+        self.assertNotIn("github.event.pull_request.base.sha", quick)
         self.assertIn(
-            "QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha"
-            " || github.event.merge_group.base_sha || github.event.before }}",
+            "QUICK_BASE_SHA: ${{ github.event.merge_group.base_sha"
+            " || github.event.before }}",
             quick,
         )
+        self.assertIn('--base "$QUICK_BASE_SHA" --head "$QUICK_HEAD_SHA"', quick)
         # The citation/link baselines shrink against the merge base of the
         # event's own base and head SHAs, never against main.
         citation = DOC_CITATION_YML.read_text(encoding="utf-8")

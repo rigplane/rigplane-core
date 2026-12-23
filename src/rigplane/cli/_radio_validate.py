@@ -184,7 +184,11 @@ def run(args: argparse.Namespace) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
         gen_provider = "native" if provider == "both" else provider
-        template = _validate._generate_template(args, profile, gen_provider)
+        try:
+            template = _validate._generate_template(args, profile, gen_provider)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         text = json.dumps(template.to_dict(), indent=2)
         Path(args.write_template).write_text(text + "\n", encoding="utf-8")
         print(f"Template written to: {args.write_template}", file=sys.stderr)

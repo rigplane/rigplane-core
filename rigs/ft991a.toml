@@ -12,8 +12,8 @@ id = "yaesu_ft991a"
 model = "FT-991A"
 # Hamlib RIG_MODEL_FT991 = 1035 (Hamlib yaesu/ft991.c groups the FT-991A
 # under the FT-991 rig id; the value is from Hamlib, not the CAT manual).
-# Declared explicitly: the loader default (2028, RIG_MODEL_FTX1) would
-# otherwise make this radio report as an FTX-1 through rigctld dump_state.
+# Declared explicitly: a profile without it loads None (MOR-6242), and
+# rigctld dump_state would report this radio as Hamlib's Dummy model.
 hamlib_model_id = 1035
 receiver_count = 1
 transceiver_count = 1
