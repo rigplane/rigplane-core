@@ -24,6 +24,8 @@
 [radio]
 id = "lab599_tx500"
 model = "TX-500"
+# Hamlib RIG_MODEL_TX500 (`rigctl -l` of Hamlib 4.7.2).
+hamlib_model_id = 2050
 receiver_count = 1
 has_lan = false
 has_wifi = false

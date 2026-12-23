@@ -96,12 +96,13 @@ class TestIc7610DumpStateSnapshot:
 
 
 class TestYaesuDumpStateSnapshot:
-    """Pin the current Yaesu (FTX-1) dump_state output.
+    """Pin the current Yaesu dump_state output.
 
     Note: ``YaesuRouting.dump_state`` substitutes line index 1 with
     ``radio.hamlib_model_id`` at runtime. The raw ``_YAESU_DUMP_STATE``
-    constant carries the FTX-1 default (2028); per-radio overrides are
-    tested in ``test_rigctld_handler.py``.
+    constant carries Hamlib's Dummy model (1) as the placeholder for a
+    radio whose profile declares no model id (MOR-6242); per-radio
+    overrides are tested in ``test_rigctld_handler.py``.
     """
 
     def test_matches_golden(self) -> None:
@@ -117,9 +118,13 @@ class TestYaesuDumpStateSnapshot:
         """Same Hamlib-positional-parser concern as IC-7610."""
         assert len(_YAESU_DUMP_STATE) == 25
 
-    def test_default_rig_model_is_ftx1(self) -> None:
-        """Line 1 — default RIG_MODEL_FTX1 = 2028; overridden via TOML."""
-        assert _YAESU_DUMP_STATE[1] == "2028"
+    def test_default_rig_model_is_hamlib_dummy(self) -> None:
+        """Line 1 — placeholder RIG_MODEL_DUMMY = 1; overridden via TOML.
+
+        A radio with no declared ``hamlib_model_id`` must never announce
+        another rig's number (MOR-6242).
+        """
+        assert _YAESU_DUMP_STATE[1] == "1"
 
     def test_max_rit_is_9999(self) -> None:
         """Line 13 — Yaesu CAT supports ±9.999 kHz RIT (Icom is 0)."""

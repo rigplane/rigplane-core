@@ -155,8 +155,9 @@ def test_ft991a_declares_the_narrow_read_the_variant_requires():
 
 def test_ft991a_declares_the_hamlib_ft991_model_id():
     # Hamlib groups the FT-991A under RIG_MODEL_FT991 = 1035
-    # (yaesu/ft991.c); without it the loader default (2028, RIG_MODEL_FTX1)
-    # would make rigctld dump_state report this radio as an FTX-1.
+    # (yaesu/ft991.c). Since MOR-6242 a profile without the field loads
+    # None and rigctld dump_state reports Hamlib's Dummy model (1) for it —
+    # without this declaration the FT-991A would announce itself as Dummy.
     config = load_rig(RIG)
     assert config.hamlib_model_id == 1035
     assert config.to_profile().hamlib_model_id == 1035
@@ -164,15 +165,17 @@ def test_ft991a_declares_the_hamlib_ft991_model_id():
 
 def test_ft991a_reports_its_hamlib_model_through_dump_state():
     # MOR-4433 P2: rigctld dump_state substitutes line 1 from the radio's
-    # TOML id (closes #441). The FT-991A reports 1035 (RIG_MODEL_FT991),
-    # not the 2028 FTX-1 default; the FTX-1 keeps reporting 2028.
+    # TOML id (closes #441). The FT-991A reports 1035 (RIG_MODEL_FT991);
+    # the FTX-1 reports 1051 (RIG_MODEL_FTX1) — its TOML wrongly declared
+    # 2028 (the Kenwood TS-480) until MOR-6242.
     from rigplane.rigctld.routing import YaesuRouting
 
     ft991a = YaesuCatRadio("/dev/null", profile=load_rig(RIG))
     assert ft991a.hamlib_model_id == 1035
     assert YaesuRouting(ft991a, 100.0).dump_state()[1] == "1035"
     ftx1 = YaesuCatRadio("/dev/null", profile=load_rig(ROOT / "rigs/ftx1.toml"))
-    assert YaesuRouting(ftx1, 100.0).dump_state()[1] == "2028"
+    assert ftx1.hamlib_model_id == 1051
+    assert YaesuRouting(ftx1, 100.0).dump_state()[1] == "1051"
 
 
 def test_ft991a_polls_tx_target_through_ft_tx_func():

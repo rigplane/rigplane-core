@@ -5334,10 +5334,10 @@ async def test_yaesu_dump_state(
 ) -> None:
     # Rig model now comes from the radio's TOML config via
     # `hamlib_model_id` (closes #441) — mock it explicitly.
-    yaesu_radio.hamlib_model_id = 2028
+    yaesu_radio.hamlib_model_id = 1051  # RIG_MODEL_FTX1
     resp = await yaesu_handler.execute(get_cmd("dump_state"))
     assert resp.ok
-    assert resp.values[1] == "2028"  # Yaesu rig model (from TOML config)
+    assert resp.values[1] == "1051"  # Yaesu rig model (from TOML config)
 
 
 @pytest.mark.asyncio
@@ -5345,7 +5345,7 @@ async def test_yaesu_dump_state_declares_tone_tsql_func_bits(
     yaesu_handler: RigctldHandler, yaesu_radio: AsyncMock
 ) -> None:
     """has_get_func / has_set_func carry RIG_FUNC_TONE(0x10) | TSQL(0x20)."""
-    yaesu_radio.hamlib_model_id = 2028
+    yaesu_radio.hamlib_model_id = 1051
     resp = await yaesu_handler.execute(get_cmd("dump_state"))
     assert resp.ok
     assert resp.values[19] == "0x00051A3E"  # has_get_func
@@ -5360,6 +5360,18 @@ async def test_yaesu_dump_state_honors_toml_model_id(
     resp = await yaesu_handler.execute(get_cmd("dump_state"))
     assert resp.ok
     assert resp.values[1] == "1042"
+
+
+async def test_yaesu_dump_state_without_declared_model_reports_hamlib_dummy(
+    yaesu_handler: RigctldHandler, yaesu_radio: AsyncMock
+) -> None:
+    """MOR-6242: a radio whose profile declares no ``hamlib_model_id``
+    reports 1 (RIG_MODEL_DUMMY) in dump_state line 1 — the Hamlib protocol
+    needs some integer there, and Dummy never impersonates another rig."""
+    yaesu_radio.hamlib_model_id = None
+    resp = await yaesu_handler.execute(get_cmd("dump_state"))
+    assert resp.ok
+    assert resp.values[1] == "1"
 
 
 @pytest.mark.asyncio

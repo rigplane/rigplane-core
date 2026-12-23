@@ -3943,6 +3943,60 @@ class TestAgcDomainDeclaredOrCapabilityAbsent:
             assert rig.agc_modes is None
 
 
+# ── Hamlib model id, golden per shipped profile (MOR-6242) ─────────────
+# The Hamlib rig_model integer is profile data: a rig either declares its
+# own ``[radio].hamlib_model_id`` in the TOML or it has none (``None``).
+# The loader never invents a number — the pre-MOR-6242 default made every
+# profile without the field report 2028, and rigs/ftx1.toml itself wrongly
+# declared 2028 (the Kenwood TS-480) instead of 1051 (RIG_MODEL_FTX1), so
+# an FTX-1 was announced to rigctld clients as a TS-480. Values below were
+# checked against `rigctl -l` of Hamlib 4.7.2.
+
+_HAMLIB_MODEL_ID_BY_TOML = {
+    "ft991a.toml": 1035,  # RIG_MODEL_FT991 (Hamlib groups the FT-991A under it)
+    "ftx1.toml": 1051,  # RIG_MODEL_FTX1
+    "g7250.toml": None,  # no Hamlib entry
+    "ic705.toml": 3085,  # RIG_MODEL_IC705
+    "ic7300.toml": 3073,  # RIG_MODEL_IC7300
+    "ic7300mk2.toml": 3094,  # RIG_MODEL_IC7300MK2
+    "ic7610.toml": 3078,  # RIG_MODEL_IC7610
+    "ic905.toml": 3090,  # RIG_MODEL_IC905
+    "ic9700.toml": 3081,  # RIG_MODEL_IC9700
+    "tx500.toml": 2050,  # RIG_MODEL_TX500
+    "x6100.toml": 3087,  # RIG_MODEL_X6100
+    "x6200.toml": 3091,  # RIG_MODEL_X6200
+}
+
+
+class TestHamlibModelId:
+    """MOR-6242: the Hamlib rig_model integer is declared data, never a default."""
+
+    def test_every_shipped_profile_is_classified(self):
+        """The golden table covers exactly the shipped TOMLs, so a new
+        profile fails here until its author classifies it (id or None)."""
+        assert {p.name for p in _SHIPPED_RIG_TOMLS} == set(_HAMLIB_MODEL_ID_BY_TOML)
+
+    @pytest.mark.parametrize("toml_path", _SHIPPED_RIG_TOMLS, ids=lambda p: p.stem)
+    def test_loads_only_the_declared_id(self, toml_path):
+        """The loaded value equals the TOML's own declaration — a profile
+        without the field loads ``None``, never an invented number."""
+        expected = _HAMLIB_MODEL_ID_BY_TOML[toml_path.name]
+        raw = tomllib.loads(toml_path.read_text())
+        if expected is None:
+            assert "hamlib_model_id" not in raw["radio"], toml_path.name
+        else:
+            # The number must come from the TOML itself, not a loader default.
+            assert raw["radio"].get("hamlib_model_id") == expected, toml_path.name
+        config = load_rig(toml_path)
+        assert config.hamlib_model_id == expected
+        assert config.to_profile().hamlib_model_id == expected
+
+    def test_profile_without_the_field_loads_none(self, tmp_path):
+        rig = load_rig(_write_toml(tmp_path, _MINIMAL_TOML))
+        assert rig.hamlib_model_id is None
+        assert rig.to_profile().hamlib_model_id is None
+
+
 # ── Preamp domain declaration, table-driven over every shipped profile ───
 # (MOR-1523, mirrors MOR-1522's AGC table above). Reuses _SHIPPED_RIG_TOMLS.
 
