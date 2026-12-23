@@ -116,6 +116,13 @@ describe('UiMenu', () => {
     opener.remove();
   });
 
+  it('keeps the full text of long labels', () => {
+    const long = 'A very long channel label that must wrap instead of clipping';
+    const { target } = setup({ items: [{ id: 'long', label: long }] });
+    expect(rows(target)).toHaveLength(1);
+    expect(rows(target)[0].textContent).toContain(long);
+  });
+
   it('clicking outside the list closes the menu', () => {
     const { target, onClose } = setup();
     target.querySelector('[data-testid="ui-menu-layer"]')!.dispatchEvent(

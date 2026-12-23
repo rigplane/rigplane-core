@@ -164,6 +164,22 @@ describe('UiDialog', () => {
     );
   });
 
+  it('renders the optional meta text beside the title, left of Close', () => {
+    const { target } = setup({ meta: body('444.825 000 FM') });
+    const header = target.querySelector('.ui-header')!;
+    const meta = header.querySelector('.ui-meta')!;
+    expect(meta.textContent).toContain('444.825 000 FM');
+    const title = header.querySelector('h1')!;
+    const close = header.querySelector('[data-testid="ui-dialog-close"]')!;
+    expect(title.compareDocumentPosition(meta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(meta.compareDocumentPosition(close) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('renders no meta slot by default', () => {
+    const { target } = setup();
+    expect(target.querySelector('.ui-meta')).toBeNull();
+  });
+
   it('wide dialogs take the transfer width', () => {
     const { target } = setup({ wide: true });
     expect(panel(target)!.classList.contains('is-wide')).toBe(true);

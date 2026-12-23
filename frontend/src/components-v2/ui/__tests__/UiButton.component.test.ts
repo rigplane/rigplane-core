@@ -1,7 +1,7 @@
 /**
  * MOR-6208: UiButton — variants, states and accessible names (spec §4).
  * default/primary/quiet/danger, icon (square, labelled), chosen, busy
- * (label kept, no second press, wait indicator beside it), disabled
+ * (label kept, full colour, no second press, wait indicator beside it), disabled
  * (dimmed, still under the pointer so its title shows), keyboard focus.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
@@ -70,6 +70,21 @@ describe('UiButton', () => {
     el.click();
     el.click();
     expect(onclick).not.toHaveBeenCalled();
+  });
+
+  it('disabled dims the button but busy keeps full colour', () => {
+    // The dimming rule targets only the disabled marker class, so busy
+    // (which blocks a second press without dimming) must not carry it.
+    const disabled = setup({ disabled: true }, 'Tune');
+    const busy = setup({ busy: true }, 'Saving');
+    try {
+      expect(button(disabled.target).classList.contains('is-disabled')).toBe(true);
+      expect(button(busy.target).classList.contains('is-disabled')).toBe(false);
+      expect(button(busy.target).classList.contains('is-busy')).toBe(true);
+    } finally {
+      unmount(disabled.component);
+      unmount(busy.component);
+    }
   });
 
   it('disabled dims the button, ignores clicks, but keeps it under the pointer', () => {
