@@ -421,6 +421,7 @@
   "core.memory.window.inRadio": "В радио · {model}",
   "core.memory.window.inRigPlane": "В RigPlane",
   "core.memory.window.loadError": "Не удалось прочитать каналы.",
+  "core.memory.window.noChannels": "Нет каналов",
   "core.memory.window.noMatches": "Ничего не найдено",
   "core.memory.window.numberGridWhy": "По этому подключению можно настроиться по номеру, но нельзя прочитать данные каналов.",
   "core.memory.window.partial": "Частично",

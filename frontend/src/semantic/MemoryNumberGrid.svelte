@@ -74,6 +74,8 @@
 
 <style>
   .mw-numbers {
+    /* Fills the window, so the footer stays at the bottom (MOR-6204). */
+    flex: 1;
     overflow: auto;
     min-height: 0;
     padding: 14px var(--ui-pad) 24px;

@@ -421,6 +421,7 @@
   "core.memory.window.inRadio": "In radio · {model}",
   "core.memory.window.inRigPlane": "In RigPlane",
   "core.memory.window.loadError": "The channels could not be read.",
+  "core.memory.window.noChannels": "No channels",
   "core.memory.window.noMatches": "No matches",
   "core.memory.window.numberGridWhy": "This connection can tune by number but cannot read channel details.",
   "core.memory.window.partial": "Partial",

@@ -470,6 +470,11 @@
               <p class="mw-empty" data-testid="mw-reading">
                 {t('core.memory.window.reading')} {book?.readSlots ?? 0} / {book?.totalSlots ?? 0}
               </p>
+            {:else if rows.length === 0 && query === '' && groupFilter === 'all'}
+              <!-- A fully read book (or an empty catalogue) with no channels
+                   at all says "No channels" — "No matches" is the answer of a
+                   search or a filter (MOR-6204). -->
+              <p class="mw-empty" data-testid="mw-no-channels">{t('core.memory.window.noChannels')}</p>
             {:else}
               <p class="mw-empty" data-testid="mw-empty">{t('core.memory.window.noMatches')}</p>
             {/if}
@@ -544,6 +549,9 @@
     color: var(--ui-text);
     box-shadow: var(--ui-shadow);
     overflow: hidden;
+    /* The approved look: the whole window — tabs included — is the UI font;
+       monospace stays only on the desktop frequency column (MOR-6204). */
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
     font-size: 14px;
     line-height: 1.4;
   }

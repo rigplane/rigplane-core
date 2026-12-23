@@ -423,6 +423,36 @@ describe('MemoryWindow — the radio place', () => {
     expect(root.querySelector('[data-testid="mw-lost"]')).toBeNull();
   });
 
+  it('a fully read book with no channels says "No channels", never "No matches" (MOR-6204)', async () => {
+    // Every slot the radio reports is empty: the read completes with no rows.
+    const book = new MemoryBookController(vi.fn(async () => ({
+      addressing: 'group_channel' as const,
+      group: 0,
+      groups: { first: 0, last: 0 },
+      channels: { first: 0, last: 1 },
+      recall: true,
+      fields: FIELDS,
+      entries: [
+        { group: 0, channel: 0, empty: true, status: 'empty' as const },
+        { group: 0, channel: 1, empty: true, status: 'empty' as const },
+      ],
+    })));
+    const radio = radioOf({ book });
+    const root = render({ radio });
+    await untilStatus(book, 'ready');
+
+    expect(root.querySelector('[data-testid="mw-no-channels"]')?.textContent).toBe('No channels');
+    expect(root.querySelector('[data-testid="mw-empty"]')).toBeNull();
+
+    // A search over that empty book is a search: "No matches" again.
+    const input = root.querySelector('.mw-find input') as HTMLInputElement;
+    input.value = 'zzz';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-no-channels"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-empty"]')?.textContent).toBe('No matches');
+  });
+
   it('a radio identity change under the open window resets the place, group filter and search (MOR-6204)', async () => {
     const first = radioOf();
     const props = proxy({ radio: first, local: { onTune: vi.fn(() => true) }, onClose: vi.fn() });
@@ -641,6 +671,13 @@ describe('MemoryWindow — the RigPlane place', () => {
     expect(root.querySelector('[data-testid="mw-place-radio"]')).toBeNull();
     expect(root.querySelector('.mw-place-label')?.textContent).toBe('In RigPlane');
     expect(root.querySelector('[data-testid="mw-row-local/1"]')?.classList.contains('is-observed')).toBe(true);
+  });
+
+  it('an empty local catalogue says "No channels", never "No matches" (MOR-6204)', () => {
+    const root = render({ radio: null });
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-no-channels"]')?.textContent).toBe('No channels');
+    expect(root.querySelector('[data-testid="mw-empty"]')).toBeNull();
   });
 });
 

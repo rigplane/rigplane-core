@@ -185,7 +185,7 @@
   .frequency-entry-dialog.wide .content {
     display: flex;
     flex-direction: column;
-    height: min(86dvh, 980px);
+    height: min(92dvh, 980px);
     padding: 0;
   }
   /* MOR-6204: on the phone the window fills the screen below the chrome. */

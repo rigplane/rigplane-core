@@ -448,6 +448,7 @@
   "core.memory.window.inRadio": "無線機 · {model}",
   "core.memory.window.inRigPlane": "RigPlane 内",
   "core.memory.window.loadError": "チャンネルを読み取れませんでした。",
+  "core.memory.window.noChannels": "チャンネルがありません",
   "core.memory.window.noMatches": "一致するものがありません",
   "core.memory.window.numberGridWhy": "この接続では番号で選局できますが、チャンネルの内容は読み取れません。",
   "core.memory.window.partial": "部分的",
