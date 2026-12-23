@@ -631,6 +631,76 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         ):
             self.assertIn(f"${{{{ needs.{result} }}}}", aggregator)
 
+    def test_cancelled_runs_start_no_quick_job(self) -> None:
+        # Core #5416: `cancel-in-progress` cancels a superseded run, but on
+        # cancel GitHub re-evaluates every queued job's condition and still
+        # starts the ones that stay true. With `always()` the superseded
+        # head's long jobs kept starting, the run stayed open until they had
+        # finished, and the successor sat `pending` with no jobs at all (run
+        # 51172875870 was still starting e2e legs 26 minutes after its
+        # successor 51174043024 was created, and the `quick` aggregator of
+        # cancelled run 51172661928 reported success). `!cancelled()` is the
+        # same condition in every run that is not cancelled, a failed or
+        # timed-out earlier job included, and drops the job only when the run
+        # is cancelled. The dropped job reports `cancelled`, which is not a
+        # pass for the required `quick` context; a `skipped` job would be.
+        # Step-level `always()` is not affected: it keeps the failure records
+        # of a killed leg and stays pinned by
+        # test_big_artifacts_are_stored_for_a_failed_leg_for_one_day.
+        quick = QUICK_YML.read_text(encoding="utf-8")
+        self.assertIn(
+            "concurrency:\n"
+            "  group: tests-quick-${{ github.workflow }}-${{ github.ref }}\n"
+            "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n",
+            quick,
+        )
+        body = quick.split("\njobs:\n", 1)[1]
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
+        selected = (
+            "needs.classify.outputs.docs != 'true' && "
+            "needs.classify.outputs.reuse != 'true' && "
+            "(github.event_name == 'merge_group' || "
+            "github.event.pull_request.draft == false)"
+        )
+        frontend = selected + " && needs.classify.outputs.frontend == 'true'"
+        expected = {
+            "quick-frontend": frontend,
+            "quick-frontend-e2e": frontend,
+            "quick-python": selected + " && (needs.classify.outputs.core == 'true' || "
+            "needs.classify.outputs.ci == 'true' || "
+            "needs.classify.outputs.web == 'true')",
+            "quick-python-tests": selected
+            + " && needs.classify.outputs.core == 'true'",
+            "quick": selected,
+            # No status function, so the implicit success() already drops it.
+            "shadow-mapped-upload": None,
+        }
+        self.assertEqual(set(jobs), {*expected, "classify"})
+        for name, block in jobs.items():
+            with self.subTest(job=name):
+                lines = block.splitlines()
+                condition = ""
+                for index, line in enumerate(lines):
+                    if not line.startswith("    if: "):
+                        continue
+                    head = line[len("    if: ") :]
+                    parts = [head]
+                    if head == ">-":
+                        # One folded expression: GitHub joins the indented
+                        # continuation lines with spaces.
+                        parts = []
+                        for later in lines[index + 1 :]:
+                            if not later.startswith("      "):
+                                break
+                            parts.append(later.strip())
+                    condition = " ".join(parts)
+                    break
+                self.assertNotIn("always()", condition)
+                if expected.get(name) is None:
+                    self.assertNotIn("cancelled()", condition)
+                    continue
+                self.assertEqual(condition, "!cancelled() && " + expected[name])
+
     def test_sharded_tiers_are_pinned_to_the_workflow_constants(self) -> None:
         # MOR-4373: the matrix lists are literal, so this pin ties them to the
         # single workflow-level constant each; the quick-v2 observer's expected
