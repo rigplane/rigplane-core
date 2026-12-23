@@ -5,9 +5,12 @@
   import {
     fieldClaimsEscape,
     isBackdropClick,
+    pushModalDialog,
     queryFocusable,
+    queryForceOffControl,
     snapshotOpener,
     trapTab,
+    type ModalSeat,
   } from './dialog-behaviour';
 
   interface Props {
@@ -41,6 +44,19 @@
   const closeText = $derived(closeLabel ?? t('common.action.close'));
   let panel: HTMLElement | undefined = $state();
 
+  // MOR-6204: the TOPMOST dialog owns Tab and Escape — this dialog can sit
+  // on top of another one (the Memory window's name dialog over the
+  // window's frame), and a covered dialog's handlers must stand down.
+  let modalSeat: ModalSeat | null = null;
+  $effect(() => {
+    if (!open) return;
+    modalSeat = pushModalDialog();
+    return () => {
+      modalSeat?.release();
+      modalSeat = null;
+    };
+  });
+
   $effect(() => {
     if (!open) return;
     const opener = snapshotOpener(returnFocus);
@@ -60,6 +76,8 @@
   });
 
   function handleKeydown(event: KeyboardEvent): void {
+    // A dialog stacked on top of this one owns the keyboard (MOR-6204).
+    if (modalSeat !== null && !modalSeat.isTopmost()) return;
     if (event.key === 'Escape') {
       // A non-empty marked field clears first; the next Esc closes.
       if (fieldClaimsEscape(event.target)) return;
@@ -68,7 +86,9 @@
       onClose();
       return;
     }
-    if (trapTab(panel!, event)) {
+    // MOR-6204 SAFETY: the Tab cycle includes the global force-off UNKEY
+    // when it is shown — the one allowed step outside the panel.
+    if (trapTab(panel!, event, undefined, queryForceOffControl())) {
       event.preventDefault();
       event.stopPropagation();
     }
@@ -79,6 +99,29 @@
   // inside (same contract as FrequencyEntryDialog).
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (!open || !panel || panel.contains(event.target as Node)) return;
+    // A dialog stacked on top of this one owns the keyboard (MOR-6204).
+    if (modalSeat !== null && !modalSeat.isTopmost()) return;
+    // MOR-6204 SAFETY: a key that started on the global force-off UNKEY is
+    // never swallowed INTO the dialog — but it must not leak past it to the
+    // layout shortcuts either. Only Enter/Space (the button's own
+    // activation — never cancelled) and Tab (the step back into the cycle)
+    // live; every other key is cancelled right here.
+    if (event.target instanceof HTMLElement && event.target.closest('[data-tx-force-off]')) {
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        event.stopPropagation();
+        const nodes = queryFocusable(panel);
+        (event.shiftKey ? nodes[nodes.length - 1] : nodes[0])?.focus();
+      } else if (event.key === 'Enter' || event.key === ' ') {
+        // Stop the leak to the shortcuts only: the default button
+        // activation (UNKEY fires) must survive.
+        event.stopPropagation();
+      } else {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      return;
+    }
     if (event.key === 'Escape') {
       if (fieldClaimsEscape(event.target)) return;
       event.preventDefault();
@@ -88,7 +131,19 @@
       event.preventDefault();
       event.stopPropagation();
       queryFocusable(panel)[0]?.focus();
+    } else {
+      // MOR-6204: the dialog is modal — any other key starting outside the
+      // panel is swallowed before the window-level radio shortcuts see it.
+      event.preventDefault();
+      event.stopPropagation();
     }
+  }
+
+  // MOR-6204: a key that started anywhere inside the dialog and was not
+  // claimed by a control inside it must not bubble on to the window-level
+  // shortcut handler — the modal dialog owns the keyboard while it is open.
+  function swallowBubbledKey(event: KeyboardEvent): void {
+    event.stopPropagation();
   }
 
   function handleBackdrop(event: MouseEvent): void {
@@ -106,6 +161,7 @@
     role="presentation"
     onclick={handleBackdrop}
     onkeydowncapture={handleKeydown}
+    onkeydown={swallowBubbledKey}
   >
     <div
       class="ui-dialog"

@@ -83,6 +83,52 @@ export function trapTab(
   return true;
 }
 
+/**
+ * MOR-6204: the TOPMOST modal dialog owns Tab and Escape. Two dialogs can
+ * cover the layout at once — the Memory window's name dialog sits on top of
+ * the window's own dialog frame — and every dialog's window-level key
+ * handler would otherwise act on the same keypress: Tab hijacked into the
+ * covered dialog's cycle, Escape closing the whole window instead of the
+ * name dialog. Each open dialog registers here; a covered dialog leaves
+ * every key to the one on top.
+ */
+const modalStack: object[] = [];
+
+export interface ModalSeat {
+  /** True while this dialog is the topmost open modal. */
+  isTopmost(): boolean;
+  /** Idempotent release (a close racing the component's unmount). */
+  release(): void;
+}
+
+/** Registers one open modal dialog on top of the stack. */
+export function pushModalDialog(): ModalSeat {
+  const token = {};
+  modalStack.push(token);
+  let released = false;
+  return {
+    isTopmost: () => modalStack[modalStack.length - 1] === token,
+    release: () => {
+      if (released) return;
+      released = true;
+      const index = modalStack.indexOf(token);
+      if (index !== -1) modalStack.splice(index, 1);
+    },
+  };
+}
+
+/**
+ * MOR-6204 SAFETY: the global force-off UNKEY (`data-tx-force-off`,
+ * AppGlobalHost) lives outside every dialog panel but must stay reachable
+ * while a dialog is modal — a dialog must never cost the operator the
+ * ability to unkey. It joins the dialog's Tab cycle as the one allowed
+ * step outside the panel.
+ */
+export function queryForceOffControl(): HTMLElement[] {
+  const control = document.querySelector<HTMLElement>('[data-tx-force-off]');
+  return control === null ? [] : [control];
+}
+
 /** Remember who holds focus so the dialog can hand it back on close. */
 export function snapshotOpener(explicit: HTMLElement | null = null): HTMLElement | null {
   if (explicit) return explicit;

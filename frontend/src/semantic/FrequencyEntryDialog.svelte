@@ -3,8 +3,11 @@
   import {
     fieldClaimsEscape,
     isBackdropClick,
+    pushModalDialog,
     queryFocusable,
+    queryForceOffControl,
     trapTab,
+    type ModalSeat,
   } from '../components-v2/ui/dialog-behaviour';
   import { modalDialogOpened } from '../components-v2/ui/modal-count.svelte';
 
@@ -60,25 +63,30 @@
     return modalDialogOpened();
   });
 
+  // MOR-6204: the TOPMOST dialog owns Tab and Escape. A second dialog can
+  // open on top of this one (the Memory window's name dialog): while it is
+  // open, every key handler below leaves the keyboard to it.
+  let modalSeat: ModalSeat | null = null;
+  $effect(() => {
+    if (!open) return;
+    modalSeat = pushModalDialog();
+    return () => {
+      modalSeat?.release();
+      modalSeat = null;
+    };
+  });
+
   function requestClose(event?: Event): void {
     event?.preventDefault();
     event?.stopPropagation();
     onclose?.();
   }
 
-  /**
-   * MOR-6204 SAFETY: the global force-off UNKEY (`data-tx-force-off`,
-   * AppGlobalHost) lives outside the panel but must stay reachable while
-   * this dialog is modal — the Memory window must never cost the operator
-   * the ability to unkey. It joins the Tab cycle as the one allowed step
-   * outside the panel.
-   */
-  const forceOffControl = (): HTMLElement[] => {
-    const control = document.querySelector<HTMLElement>('[data-tx-force-off]');
-    return control === null ? [] : [control];
-  };
+  const forceOffControl = queryForceOffControl;
 
   function handleKeydown(event: KeyboardEvent): void {
+    // A dialog stacked on top of this one owns the keyboard (MOR-6204).
+    if (modalSeat !== null && !modalSeat.isTopmost()) return;
     if (event.key === 'Escape') {
       // A marked field with text claims this keypress and clears itself.
       if (!fieldClaimsEscape(event.target)) requestClose(event);
@@ -99,6 +107,8 @@
   // shortcut (VFO arrows, V, F1/F2…) must never reach the radio behind it.
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (!open || panel?.contains(event.target as Node)) return;
+    // A dialog stacked on top of this one owns the keyboard (MOR-6204).
+    if (modalSeat !== null && !modalSeat.isTopmost()) return;
     // MOR-6204 SAFETY: a key that started on the global force-off UNKEY is
     // never swallowed INTO the dialog — but with the window open during a
     // latched transmit the UNKEY holds focus, and a key that leaks past it

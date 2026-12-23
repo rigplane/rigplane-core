@@ -3,6 +3,7 @@ import { flushSync, mount, unmount } from 'svelte';
 // @ts-expect-error -- Svelte does not publish types for its reactive test harness.
 import { proxy } from 'svelte/internal/client';
 import MemoryWindow, { type MemoryWindowRadio } from '../MemoryWindow.svelte';
+import MemoryFrameHarness from './MemoryFrameHarness.svelte';
 import { MemoryBookController, type MemoryBookStatus } from '../../lib/runtime/memory-list.svelte';
 import { MEMORY_STORAGE_KEY } from '../memory-channels';
 import type { MemoryField, MemoryPageDto } from '../../lib/types/memory-list';
@@ -970,6 +971,139 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     expect(root.querySelector('[data-testid^="mw-rename-"]')).toBeNull();
     expect(root.querySelector('[data-testid^="mw-delete-"]')).toBeNull();
     expect(root.querySelector('[data-testid="mw-save"]')).toBeNull();
+  });
+});
+
+describe('MemoryWindow — the name dialog stacked on the window frame (MOR-6204)', () => {
+  // The wiring mounts the Memory window INSIDE its own dialog frame
+  // (FrequencyEntryDialog), and the name dialog sits on top of both. These
+  // tests mount the two dialogs together: the TOPMOST one must own Tab and
+  // Escape — Esc closes only the name dialog, and Tab cycles only its
+  // controls plus the global force-off UNKEY.
+  function renderFramed(props: Record<string, unknown> = {}) {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const onClose = vi.fn();
+    const onFrameClose = vi.fn();
+    const component = mount(MemoryFrameHarness, {
+      target,
+      props: {
+        radio: null,
+        local: { onTune: vi.fn(() => true) },
+        vfo: { frequencyHz: 145_500_000, mode: 'FM' },
+        onClose,
+        onFrameClose,
+        ...props,
+      },
+    });
+    flushSync();
+    mounted.push(() => { unmount(component); target.remove(); });
+    return { target, onClose, onFrameClose };
+  }
+
+  function mountUnkey(): HTMLElement {
+    const unkey = document.createElement('button');
+    unkey.setAttribute('data-tx-force-off', '');
+    unkey.textContent = 'UNKEY';
+    document.body.appendChild(unkey);
+    mounted.push(() => { unkey.remove(); });
+    return unkey;
+  }
+
+  async function openNameDialog(target: HTMLElement): Promise<HTMLElement> {
+    (target.querySelector('[data-testid="mw-empty-save"]') as HTMLElement).click();
+    flushSync();
+    await Promise.resolve(); // the dialog's initial-focus microtask
+    const dialog = target.querySelector('[data-testid="ui-dialog-panel"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    return dialog;
+  }
+
+  it('Esc belongs to the name dialog: a filled field clears first, then only the name dialog closes', async () => {
+    const { target, onClose, onFrameClose } = renderFramed();
+    await Promise.resolve();
+    await openNameDialog(target);
+
+    const input = target.querySelector('.mw-name-dialog input') as HTMLInputElement;
+    input.value = 'Tuesday Net';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    // Keys typed in the name field never reach a window-level radio shortcut.
+    const shortcut = vi.fn();
+    window.addEventListener('keydown', shortcut);
+    try {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true, cancelable: true }));
+      expect(shortcut).not.toHaveBeenCalled();
+
+      // Esc with text clears the field first (as elsewhere) — nothing closes.
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      flushSync();
+      expect(input.value).toBe('');
+      expect(target.querySelector('[data-testid="ui-dialog-panel"]')).not.toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(onFrameClose).not.toHaveBeenCalled();
+
+      // The next Esc closes ONLY the name dialog; the window stays open.
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      flushSync();
+      expect(target.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
+      expect(target.querySelector('[data-testid="memory-window"]')).not.toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(onFrameClose).not.toHaveBeenCalled();
+      expect(shortcut).not.toHaveBeenCalled();
+
+      // With the name dialog gone the window's frame owns Esc again.
+      await Promise.resolve(); // the focus-restore microtask
+      const opener = target.querySelector('[data-testid="mw-empty-save"]') as HTMLElement;
+      opener.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      expect(onFrameClose).toHaveBeenCalledTimes(1);
+      expect(shortcut).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', shortcut);
+    }
+  });
+
+  it('Tab cycles the name dialog plus the global UNKEY — never the covered window (MOR-6204 SAFETY)', async () => {
+    const unkey = mountUnkey();
+    const { target } = renderFramed();
+    await Promise.resolve();
+    const dialog = await openNameDialog(target);
+
+    // Tab from the last control steps OUT — onto exactly the force-off
+    // UNKEY, the one allowed step outside the topmost dialog.
+    const save = target.querySelector('[data-testid="mw-name-save"]') as HTMLElement;
+    save.focus();
+    save.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(unkey);
+
+    // Tab on the UNKEY steps back into the name dialog's own cycle.
+    unkey.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Shift+Tab from the first control reaches the UNKEY backwards — never
+    // a control of the covered window behind the dialog.
+    const first = dialog.querySelector('[data-testid="ui-dialog-close"]') as HTMLElement;
+    first.focus();
+    first.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(unkey);
+
+    // Enter and Space on the UNKEY keep working: never cancelled, never
+    // closing a dialog, never leaking to the layout shortcuts.
+    const shortcut = vi.fn();
+    window.addEventListener('keydown', shortcut);
+    try {
+      for (const key of ['Enter', ' ']) {
+        const press = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+        unkey.dispatchEvent(press);
+        expect(press.defaultPrevented).toBe(false);
+        expect(shortcut).not.toHaveBeenCalled();
+      }
+    } finally {
+      window.removeEventListener('keydown', shortcut);
+    }
+    expect(target.querySelector('[data-testid="ui-dialog-panel"]')).not.toBeNull();
+    expect(target.querySelector('[data-testid="memory-window"]')).not.toBeNull();
   });
 });
 

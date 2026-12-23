@@ -732,6 +732,7 @@
     <div class="mw-name-dialog" onkeydown={handleNameKeydown}>
       <UiTextField
         bind:value={nameDraft}
+        clearable
         label={t('core.memory.window.column.name')}
       />
     </div>
