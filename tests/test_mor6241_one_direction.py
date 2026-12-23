@@ -520,68 +520,7 @@ def _windows_names(monkeypatch, devices):
 
 PLAYBACK = _info(8, "USB Audio CODEC", 0, 2)
 OTHER_PLAYBACK = _info(9, "Speakers (USB Audio Codec)", 0, 2)
-
-
-@pytest.mark.parametrize(
-    "devices,tx_reason",
-    [
-        ([CODEC_RX], "no_tx_device"),
-        ([CODEC_RX, PLAYBACK, OTHER_PLAYBACK], "unavailable"),
-    ],
-    ids=["capture only", "two playback devices"],
-)
-async def test_windows_name_fallback_refuses_transmit_alone(
-    monkeypatch, devices, tx_reason
-):
-    """Synthetic names with no Windows device tree; not hardware-verified."""
-    backend = _windows_names(monkeypatch, devices)
-    driver = UsbAudioDriver(backend=backend, serial_port="COM3")
-    try:
-        await driver.start_rx(lambda _frame: None)
-        assert driver.selected_rx_device.index == 7
-        assert len(backend.rx_streams) == 1
-        with pytest.raises(AudioDeviceSelectionError) as raised:
-            await driver.start_tx()
-        assert _reason(raised.value) == (tx_reason, "tx")
-        if tx_reason == "unavailable":
-            # Several are listed and none can be chosen: the refusal made
-            # before, with what is listed, for this direction only.
-            assert isinstance(raised.value, AudioTopologyUnavailableError)
-            assert (
-                classify_audio_start_failure(raised.value).reason
-                == "usb_topology_unavailable"
-            )
-            assert {
-                (candidate.portaudio_index, candidate.direction)
-                for candidate in raised.value.candidates
-            } >= {(8, "render"), (9, "render")}
-        else:
-            assert raised.value.candidates == ()
-        assert driver.rx_running and not driver.tx_running
-        assert driver.selected_tx_device is None
-        assert not (backend.tx_streams or backend.duplex_streams)
-    finally:
-        await driver.stop_tx()
-        await driver.stop_rx()
-
-
-async def test_windows_name_fallback_starts_transmit_without_a_capture_device(
-    monkeypatch,
-):
-    """Synthetic playback-only listing; not hardware-verified."""
-    backend = _windows_names(monkeypatch, [PLAYBACK])
-    driver = UsbAudioDriver(backend=backend, serial_port="COM3")
-    try:
-        await driver.start_tx()
-        assert driver.selected_tx_device.index == 8
-        assert len(backend.tx_streams) == 1
-        with pytest.raises(AudioDeviceSelectionError) as raised:
-            await driver.start_rx(lambda _frame: None)
-        assert _reason(raised.value) == ("no_rx_device", "rx")
-        assert driver.tx_running and not driver.rx_running
-    finally:
-        await driver.stop_tx()
-        await driver.stop_rx()
+OTHER_CAPTURE = _info(9, "Microphone (USB Audio CODEC)", 2, 0)
 
 
 CODEC_UID = "{0.0.0.00000000}.{1usbcodec}"
@@ -730,6 +669,12 @@ async def test_web_socket_tells_a_refused_transmit_and_keeps_receive(
 
     from rigplane.backends.ic705 import Ic705SerialRadio
     from rigplane.core.types import AudioCodec
+    from rigplane.web.handlers.audio import AudioHandler
+
+    # The native Opus library may or may not be present on the machine
+    # running this test: force the missing-decoder branch so the warnings
+    # below are deterministic on every host.
+    monkeypatch.setattr(AudioHandler, "_ensure_tx_transcoder", lambda self: False)
     from rigplane.web.protocol import (
         AUDIO_CODEC_PCM16,
         AUDIO_HEADER_SIZE,
@@ -812,13 +757,16 @@ async def test_web_socket_tells_a_refused_transmit_and_keeps_receive(
             "message": "audio_start: TX audio failed to start: other",
             "reason": "no_tx_device",
         }
-        warnings = [
+        # Count only the refusal lines: the missing-decoder warning is
+        # right too, so it must not fail this test.
+        refusals = [
             record.getMessage()
             for record in caplog.records
             if record.name == "rigplane.web.handlers.audio"
             and record.levelno == logging.WARNING
+            and "TX start refused" in record.getMessage()
         ]
-        assert warnings == [
+        assert refusals == [
             "audio: TX start refused — the radio's transmit audio device was "
             "not found (reason=no_tx_device)"
         ]
@@ -923,22 +871,52 @@ def test_device_with_both_directions_saved_for_one_serves_both():
 # --- 11. The Windows name fallback needs both directions named (round 4) ------
 
 
+# Without a USB tree each direction must name exactly one device: the
+# fallback refuses with the reason and the candidates made before.
+_LONE_DIRECTION_CASES = {
+    "capture only": ([CODEC_RX], {(7, "capture")}),
+    "playback only": ([PLAYBACK], {(8, "render")}),
+    "two playback devices": (
+        [PLAYBACK, OTHER_PLAYBACK],
+        {(8, "render"), (9, "render")},
+    ),
+    "two capture devices": (
+        [CODEC_RX, OTHER_CAPTURE],
+        {(7, "capture"), (9, "capture")},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_LONE_DIRECTION_CASES))
+@pytest.mark.parametrize("direction", ["rx", "tx"])
 async def test_windows_name_fallback_lone_playback_refuses_both_directions(
-    monkeypatch,
+    monkeypatch, case, direction
 ):
-    """Synthetic lone playback with no Windows device tree; not hardware-verified."""
-    backend = _windows_names(monkeypatch, [PLAYBACK])
+    """Synthetic names with no Windows device tree; not hardware-verified.
+
+    No case names exactly one device per direction, so a start of either
+    direction refuses with the reason and the candidates made before.
+    """
+    devices, wanted = _LONE_DIRECTION_CASES[case]
+    backend = _windows_names(monkeypatch, devices)
     driver = UsbAudioDriver(backend=backend, serial_port="COM3")
     try:
-        with pytest.raises(AudioTopologyUnavailableError) as raised_tx:
-            await driver.start_tx()
-        assert classify_audio_start_failure(raised_tx.value).reason == (
+        with pytest.raises(AudioTopologyUnavailableError) as raised:
+            if direction == "rx":
+                await driver.start_rx(lambda _frame: None)
+            else:
+                await driver.start_tx()
+        assert classify_audio_start_failure(raised.value).reason == (
             "usb_topology_unavailable"
         )
-        with pytest.raises(AudioTopologyUnavailableError):
-            await driver.start_rx(lambda _frame: None)
+        assert {
+            (candidate.portaudio_index, candidate.direction)
+            for candidate in raised.value.candidates
+        } == wanted
         assert driver.selected_rx_device is None
         assert driver.selected_tx_device is None
+        assert not driver.rx_running and not driver.tx_running
+        assert not (backend.rx_streams or backend.tx_streams or backend.duplex_streams)
     finally:
         await driver.stop_tx()
         await driver.stop_rx()
