@@ -27,6 +27,7 @@ import {
 import {
   MEMORY_CSV_COLUMNS,
   MEMORY_CSV_FIELD_COLUMNS,
+  parseDtcsPolarity,
   validateMappingKeys,
   type MemoryCsvCanonicalColumn,
 } from './mapping';
@@ -373,19 +374,11 @@ function parseRow(line: number, cells: string[], access: RowAccess): MemoryCsvRo
   let dtcsPolarity: number | null = null;
   const rawPolarity = access.cell(cells, 'dtcsPolarity').trim();
   if (rawPolarity !== '') {
-    if (rawPolarity.toLowerCase() === 'nn') {
-      // 'NN' is the only polarity spelling settled by the documentation (the
-      // program-written example file). Any other N/R pair is not verified.
-      dtcsPolarity = 0;
-    } else if (/^[nrNR]{2}$/.test(rawPolarity)) {
-      return fail({
-        code: 'unsupported-value',
-        column: access.display('dtcsPolarity'),
-        value: rawPolarity,
-      });
-    } else {
+    const polarity = parseDtcsPolarity(rawPolarity);
+    if (polarity === null) {
       return fail({ code: 'bad-format', column: access.display('dtcsPolarity'), value: rawPolarity });
     }
+    dtcsPolarity = polarity;
   }
 
   const channel: MemoryCsvChannel = {

@@ -26,6 +26,13 @@
  *   never becomes a default.
  * - Columns with no channel field (`Skip`, `Power`, `Comment`, …) are
  *   reported per row when non-blank, ignored when blank.
+ *
+ * Rules that come from elsewhere:
+ *
+ * - `DtcsPolarity` is `NN`, `NR`, `RN` or `RR` (transmit letter first). Each
+ *   maps to the radio's CI-V polarity byte and back (`mapping.ts` names the
+ *   source). A byte that is none of the four is reported as dropped on
+ *   export, never written as `NN`.
  */
 export type {
   MemoryCsvChannel,

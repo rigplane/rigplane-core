@@ -148,6 +148,45 @@ describe('exportMemoryCsv', () => {
     const line = result.csv.split('\n')[1];
     expect(line?.split(',').slice(5, 13)).toEqual(['DTCS', '', '', '023', 'NN', '', '', 'FM']);
   });
+
+  it.each([
+    [0, 'NN'],
+    [1, 'NR'],
+    [16, 'RN'],
+    [17, 'RR'],
+  ])('writes polarity byte %i as %s with no note', (dtcsPolarity, spelling) => {
+    const result = exportMemoryCsv([{ ...dtcsSimplex(), dtcsPolarity }]);
+    expect(result.csv.split('\n')[1]?.split(',')[9]).toBe(spelling);
+    expect(result.rows[0]).toMatchObject({ ok: true, error: null });
+    expect(result.rows[0]?.notes).toEqual([]);
+  });
+
+  it.each([2, 3, 15, 18, 255, -1])(
+    'never writes polarity byte %i, which is not one of the four, as NN: the cell is blank and the loss is reported',
+    (dtcsPolarity) => {
+      const result = exportMemoryCsv([{ ...dtcsSimplex(), dtcsPolarity }]);
+      expect(result.csv.split('\n')[1]?.split(',')[9]).toBe('');
+      expect(result.rows[0]).toMatchObject({ ok: true, error: null });
+      expect(result.rows[0]?.notes).toEqual([
+        {
+          row: 0,
+          column: 'DtcsPolarity',
+          field: 'dtcsPolarity',
+          code: 'value-dropped',
+          from: String(dtcsPolarity),
+          to: null,
+        },
+      ]);
+    },
+  );
+
+  it('still fails a polarity that is not an integer', () => {
+    const result = exportMemoryCsv([{ ...dtcsSimplex(), dtcsPolarity: 1.5 }]);
+    expect(result.rows[0]).toMatchObject({
+      ok: false,
+      error: { code: 'bad-format', column: 'DtcsPolarity', value: '1.5' },
+    });
+  });
 });
 
 describe('importMemoryCsv', () => {
@@ -337,6 +376,54 @@ describe('importMemoryCsv', () => {
     expect(importMemoryCsv(text).channels[0]?.offsetHz).toBeNull();
   });
 
+  it('reads all four DTCS polarities into the radio polarity byte, transmit letter first', () => {
+    const row = (location: number, polarity: string): string =>
+      `${location},Polarity ${polarity},433.200000,,0.000000,DTCS,,,023,${polarity},,,FM,,,,,,,,`;
+    const text = [HEADER, row(1, 'NN'), row(2, 'NR'), row(3, 'RN'), row(4, 'RR')].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.fileError).toBeNull();
+    expect(result.rows.map((row) => row.ok)).toEqual([true, true, true, true]);
+    expect(result.channels.map((channel) => channel.dtcsPolarity)).toEqual([0, 1, 16, 17]);
+    expect(result.channels.map((channel) => channel.dtcsCode)).toEqual([23, 23, 23, 23]);
+    expect(result.channels.map((channel) => channel.toneMode)).toEqual(['dtcs', 'dtcs', 'dtcs', 'dtcs']);
+  });
+
+  it('reads a DTCS polarity regardless of letter case', () => {
+    const text = [
+      HEADER,
+      '1,Lower,433.200000,,0.000000,DTCS,,,023,nr,,,FM,,,,,,,,',
+      '2,Mixed,433.200000,,0.000000,DTCS,,,023,rN,,,FM,,,,,,,,',
+    ].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.rows.map((row) => row.ok)).toEqual([true, true]);
+    expect(result.channels.map((channel) => channel.dtcsPolarity)).toEqual([1, 16]);
+  });
+
+  it('still fails a polarity cell that is not one of the four spellings', () => {
+    const row = (location: number, polarity: string): string =>
+      `${location},Bad ${polarity},433.200000,,0.000000,DTCS,,,023,${polarity},,,FM,,,,,,,,`;
+    const text = [HEADER, row(1, 'FF'), row(2, 'NNN'), row(3, 'N'), row(4, '01')].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.channels).toEqual([]);
+    expect(result.rows.map((row) => row.error)).toEqual([
+      { code: 'bad-format', column: 'DtcsPolarity', value: 'FF' },
+      { code: 'bad-format', column: 'DtcsPolarity', value: 'NNN' },
+      { code: 'bad-format', column: 'DtcsPolarity', value: 'N' },
+      { code: 'bad-format', column: 'DtcsPolarity', value: '01' },
+    ]);
+  });
+
+  it('reads the DTCS polarity byte through an explicit column mapping too', () => {
+    const text = '2;Testville RPT;433.200000;RR\n';
+    const result = importMemoryCsv(text, {
+      mapping: { 0: 'channel', 1: 'name', 2: 'frequencyHz', 3: 'dtcsPolarity' },
+      hasHeader: false,
+    });
+    expect(result.fileError).toBeNull();
+    expect(result.rows).toHaveLength(1);
+    expect(result.channels[0]?.dtcsPolarity).toBe(17);
+  });
+
   it('caps file size and row count', () => {
     const big = `${HEADER}\n${'1,x,1.000000,,,,,,,,,,,,,,,,,,\n'.repeat(11_000)}`;
     const rows = importMemoryCsv(big);
@@ -383,5 +470,36 @@ describe('round trip', () => {
     const imported = importMemoryCsv(exported.csv);
     expect(imported.fileError).toBeNull();
     expect(imported.channels).toEqual(channels);
+  });
+
+  it('keeps each of the four DTCS polarity bytes through export and back', () => {
+    const channels = [0, 1, 16, 17].map((dtcsPolarity, at) => ({
+      ...dtcsSimplex(),
+      channel: at + 1,
+      name: `Polarity ${dtcsPolarity}`,
+      dtcsPolarity,
+    }));
+    const exported = exportMemoryCsv(channels);
+    expect(exported.rows.map((row) => row.ok)).toEqual([true, true, true, true]);
+    expect(exported.rows.flatMap((row) => row.notes)).toEqual([]);
+    expect(exported.csv.split('\n').slice(1).map((line) => line.split(',')[9])).toEqual([
+      'NN',
+      'NR',
+      'RN',
+      'RR',
+    ]);
+    const imported = importMemoryCsv(exported.csv);
+    expect(imported.fileError).toBeNull();
+    expect(imported.channels).toEqual(channels);
+  });
+
+  it('reports a polarity byte outside the four as a loss instead of turning it into NN', () => {
+    const channels = [{ ...dtcsSimplex(), dtcsPolarity: 3 }];
+    const exported = exportMemoryCsv(channels);
+    expect(exported.rows[0]?.notes).toEqual([
+      { row: 0, column: 'DtcsPolarity', field: 'dtcsPolarity', code: 'value-dropped', from: '3', to: null },
+    ]);
+    const imported = importMemoryCsv(exported.csv);
+    expect(imported.channels).toEqual([{ ...dtcsSimplex(), dtcsPolarity: null }]);
   });
 });

@@ -110,6 +110,38 @@ export const MEMORY_CSV_MAPPABLE_FIELDS: ReadonlySet<string> = new Set<string>([
   'dtcsPolarity',
 ]);
 
+/**
+ * DTCS polarity: the CSV's two-letter spelling against the radio's polarity
+ * byte (`MemoryEntryDto.dtcsPolarity`). The first letter is transmit, the
+ * second receive; N is Normal, R is Reverse.
+ *
+ * The byte is the first data byte of the Icom CI-V command "DTCS code and
+ * polarity setting" (`1B 02`): transmit polarity in the high nibble, receive
+ * polarity in the low nibble, 0 = Normal and 1 = Reverse in each. Source:
+ * IC-705 CI-V Reference Guide (2020), p. 21; the IC-9700 CI-V Reference
+ * Guide, p. 19, draws the same byte. So NN = 0x00, NR = 0x01, RN = 0x10,
+ * RR = 0x11. This matches the backend, which already documents 0 as "NN".
+ *
+ * One table for both directions: import and export cannot disagree.
+ */
+const DTCS_POLARITIES: ReadonlyArray<readonly [spelling: string, byte: number]> = [
+  ['NN', 0x00],
+  ['NR', 0x01],
+  ['RN', 0x10],
+  ['RR', 0x11],
+];
+
+/** The polarity byte for a CSV spelling (any letter case), or null when it is not one of the four. */
+export function parseDtcsPolarity(raw: string): number | null {
+  const key = raw.toUpperCase();
+  return DTCS_POLARITIES.find(([spelling]) => spelling === key)?.[1] ?? null;
+}
+
+/** The CSV spelling for a polarity byte, or null when the byte is not one of the four. */
+export function formatDtcsPolarity(byte: number): string | null {
+  return DTCS_POLARITIES.find(([, value]) => value === byte)?.[0] ?? null;
+}
+
 /** Runtime validation for a caller-supplied mapping (untrusted across the model boundary). */
 export function validateMappingKeys(mapping: Record<number, string>): 'ok' | 'mapping-invalid' {
   for (const [key, target] of Object.entries(mapping)) {

@@ -17,7 +17,7 @@ import {
   quoteField,
   stripControlChars,
 } from './table';
-import { MEMORY_CSV_COLUMNS } from './mapping';
+import { formatDtcsPolarity, MEMORY_CSV_COLUMNS } from './mapping';
 
 export interface MemoryCsvExportOptions {
   /**
@@ -220,16 +220,20 @@ function exportRow(
     if (!Number.isInteger(channel.dtcsPolarity)) {
       return fail({ code: 'bad-format', column: 'DtcsPolarity', value: String(channel.dtcsPolarity) });
     }
-    polarityCell = 'NN';
-    if (channel.dtcsPolarity !== 0) {
+    const spelling = formatDtcsPolarity(channel.dtcsPolarity);
+    if (spelling === null) {
+      // A byte that is not one of the four polarities is never written as a
+      // default: the cell stays blank and the loss is reported.
       notes.push({
         row: index,
         column: 'DtcsPolarity',
         field: 'dtcsPolarity',
-        code: 'value-changed',
+        code: 'value-dropped',
         from: String(channel.dtcsPolarity),
-        to: 'NN',
+        to: null,
       });
+    } else {
+      polarityCell = spelling;
     }
   }
 
