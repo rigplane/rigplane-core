@@ -361,13 +361,20 @@ def _write_homebrew_tool(
     directory.mkdir(parents=True, exist_ok=True)
     lines = ["#!/bin/sh"]
     if args_file is not None:
-        lines.append(f'echo "$0" > "{args_file}.argv0"')
-        lines.append(f'echo "$@" > "{args_file}"')
+        # NUL-terminated so argument boundaries survive; the rename publishes
+        # the whole record at once.
+        lines.append(f'printf \'%s\\000\' "$0" "$@" > "{args_file}.part"')
+        lines.append(f'/bin/mv "{args_file}.part" "{args_file}"')
     lines.append(body)
     path = directory / name
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+def _recorded_argv(args_file: Path) -> list[str]:
+    """The fake's own path followed by its arguments, boundaries intact."""
+    return args_file.read_text(encoding="utf-8").split("\0")[:-1]
 
 
 def _pin_homebrew_fallback(monkeypatch, tmp_path: Path, homebrew: Path) -> None:
@@ -390,6 +397,7 @@ def test_cli_convert_writes_draft_from_homebrew_rigctl(
     """
     from cli_main_harness import run_main
 
+    monkeypatch.setattr("logging.basicConfig", lambda **_kwargs: None)
     homebrew = tmp_path / "homebrew" / "bin"
     args_file = tmp_path / "rigctl-args.txt"
     _write_homebrew_tool(
@@ -406,7 +414,7 @@ def test_cli_convert_writes_draft_from_homebrew_rigctl(
     assert "hamlib_model_id = 2028" in text
     assert '"USB"' in text
     assert '"CW-R"' in text
-    assert args_file.read_text(encoding="utf-8").strip() == "-m 2028 --dump-caps"
+    assert _recorded_argv(args_file)[1:] == ["-m", "2028", "--dump-caps"]
 
 
 class _FakeCivRadio:
@@ -449,6 +457,9 @@ class _FakeHamlibCheckRadio:
     async def get_freq(self, *args: object) -> int:
         return 14_074_000
 
+    async def get_s_meter(self, *args: object) -> int:
+        return 57
+
 
 def test_cli_validate_hamlib_spawns_fallback_rigctld(
     monkeypatch, tmp_path: Path, capsys
@@ -464,6 +475,10 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
 
     from rigplane.backends.config import RigctldBackendConfig
     from rigplane.cli import _validate
+    from rigplane.testing.timing import await_until
+    from rigplane.validation.schema import CheckStatus, validate_artifact_dict
+
+    monkeypatch.setattr("logging.basicConfig", lambda **_kwargs: None)
 
     homebrew = tmp_path / "homebrew" / "bin"
     args_file = tmp_path / "rigctld-args.txt"
@@ -484,6 +499,9 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
     monkeypatch.setattr("rigplane.backends.factory.create_radio", fake_create_radio)
 
     async def fake_tcp_ready(host: str, port: int, *, timeout: float = 10.0) -> bool:
+        await await_until(
+            args_file.exists, timeout=10.0, description="the fake rigctld's record"
+        )
         return True
 
     monkeypatch.setattr(_validate, "_await_tcp_ready", fake_tcp_ready)
@@ -515,14 +533,14 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
     payload = json.loads(run.stdout)
     assert payload["mode"] == "hardware"
     assert payload["metadata"]["provider"] == "hamlib"
-    assert rigctl_args_file.read_text(encoding="utf-8").strip() == (
-        "-m 3091 --dump-caps"
-    )
-    launched = Path(f"{args_file}.argv0").read_text(encoding="utf-8").strip()
+    artifact = validate_artifact_dict(payload)
+    checks = {c.check_id: c for level in artifact.levels for c in level.checks}
+    assert checks["meters.read"].status is CheckStatus.PASS, checks["meters.read"]
+    assert _recorded_argv(rigctl_args_file)[1:] == ["-m", "3091", "--dump-caps"]
+    launched, *arguments = _recorded_argv(args_file)
     assert launched == str(expected_rigctld)
     assert Path(launched).is_absolute()
-    parts = args_file.read_text(encoding="utf-8").strip().split()
-    assert "-m" in parts and "3091" in parts
-    assert "-r" in parts and parts[parts.index("-r") + 1].startswith("127.0.0.1:")
-    assert "-t" in parts
-    assert "-C" in parts
+    flags = dict(zip(arguments[::2], arguments[1::2], strict=True))
+    assert sorted(flags) == ["-C", "-c", "-m", "-r", "-t"]
+    assert flags["-m"] == "3091"
+    assert flags["-r"].startswith("127.0.0.1:")
