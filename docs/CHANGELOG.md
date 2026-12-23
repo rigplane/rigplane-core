@@ -15,7 +15,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Changing the mode of a radio used through Hamlib no longer breaks the connection. (MOR-5466)
 - The RF panorama draws the overlap for unequal Twin PBT settings, centres Yaesu CW-U/CW-L, RTTY-U/RTTY-L and C4FM on the dial, and places DATA-L below it. Positive IF shift and PBT offsets move the passband toward lower RF frequencies in lower-side modes. (MOR-5986)
-- A panorama widened past the radio's own span gets that width back when the page reconnects after a gap, unless the span was changed on the radio or another viewer came back first. (MOR-6126)
 
 ## [3.6.8] - 2026-12-22
 
