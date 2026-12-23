@@ -1160,18 +1160,24 @@ class RigctldClientRadio:
         """
         return not self._ptt_read_demoted and not self._ptt_read_refused
 
-    def _demote_ptt_read_after_timeout(self) -> None:
-        """Latch the medium-lane transmit-state read off (MOR-4456).
+    def _demote_ptt_read_after_timeout(self, cause: str = "timed out") -> None:
+        """Latch the transmit-state read off (MOR-4456).
 
-        Called once, on the first unanswered ``t``: further medium cycles
-        publish PTT as unknown without sending ``t``. Idempotent, so the
-        single named warning below fires exactly once per radio object.
-        Solicited reads (:meth:`get_ptt`, :meth:`read_transmit_state`)
-        still ask — only the poll cycle stops asking — with one B3/#4607
-        exception: the managed-TX unkey verification read
-        (:meth:`actuate`) is skipped while the read is not answerable
-        (demoted here, or the most recent ``t`` refused) and settles
-        from the ``T 0`` answer instead.
+        Called once, on the first ``t`` that went unanswered: further
+        medium cycles publish PTT as unknown without sending ``t``.
+        Idempotent, so the single named warning below fires exactly once
+        per radio object. Two readers stop asking while demoted — the
+        managed-TX unkey verification read (:meth:`actuate`, B3/#4607)
+        settles from the ``T 0`` answer instead, and the provider
+        publication's probe (:meth:`read_transmit_state`, MOR-6174)
+        returns its failure form. :meth:`get_ptt` still asks.
+
+        *cause* names how the answer failed to come: ``"timed out"`` for a
+        read that ran out the transport timeout, ``"attempt cancelled"``
+        for one the managed-TX effect lane cancelled at its own deadline
+        before that (MOR-6174: the lane's deadline is shorter than the
+        transport timeout, so on a rigctld silent on ``t`` the cancellation
+        is the only outcome the verification read ever gets).
         """
         if self._ptt_read_demoted:
             return
@@ -1181,7 +1187,7 @@ class RigctldClientRadio:
             "cause %s; further 't' reads are skipped for the life of this client",
             FieldPath.global_("tx_state", "ptt"),
             "t",
-            "timed out",
+            cause,
         )
 
     async def get_ptt(self) -> bool:
@@ -1194,6 +1200,7 @@ class RigctldClientRadio:
         *,
         is_current: Callable[[], bool] | None = None,
         urgent: bool = False,
+        unanswered_cancel_demotes: bool = False,
     ) -> bool:
         # MOR-4456 #4607: every ``t`` outcome lands here — the poll-cycle
         # read (via ``get_ptt``), the solicited probes and the managed
@@ -1207,6 +1214,20 @@ class RigctldClientRadio:
                 is_current=is_current,
                 urgent=urgent,
             )
+        except asyncio.CancelledError:
+            # MOR-6174: a cancelled read has no timeout of its own to
+            # demote on. The transport says whether ``t`` was actually
+            # sent and left unanswered; the fact is consumed here whatever
+            # this caller decides, so it never outlives the read that made
+            # it. Only the unkey verification read (the lane cancels it at
+            # its attempt deadline, before the transport timeout) treats
+            # that silence as a timeout. A cancellation that found no
+            # ``t`` in flight — a shutdown, a read cancelled before it was
+            # sent, the poll cycle stopped mid-read — demotes nothing.
+            unanswered = self._transport.take_unanswered_read("t")
+            if unanswered and unanswered_cancel_demotes:
+                self._demote_ptt_read_after_timeout(cause="attempt cancelled")
+            raise
         except RigctldCommandError:
             # An ``RPRT`` refusal: an answer, not silence — polling keeps
             # asking every cycle, but the unkey verification skips the
@@ -1281,11 +1302,22 @@ class RigctldClientRadio:
         # rig answers. A failed or unanswered ``T 0`` keeps today's path
         # (the write raises before this line, the lane normalizes to
         # UNCERTAIN, the release stays owed) — never a silent success.
+        # MOR-6174: this read is cancelled, not timed out, on a rigctld
+        # silent on ``t`` — the lane's attempt deadline is the shorter
+        # bound — and the cancelled exchange retires the socket. That
+        # cancellation is this read's "unanswered", so it latches the
+        # demotion (``_read_ptt``): the retry that follows the reconnect
+        # sends ``T 0`` and settles on ``RPRT 0`` instead of asking the
+        # same silent ``t`` and retiring socket after socket.
         await self._set_ptt(False, is_current=is_current, urgent=True)
         if not self._ptt_read_answerable:
             return ActuationResult.ACCEPTED
         try:
-            transmitting = await self._read_ptt(is_current=is_current, urgent=True)
+            transmitting = await self._read_ptt(
+                is_current=is_current,
+                urgent=True,
+                unanswered_cancel_demotes=True,
+            )
         except Exception:
             return ActuationResult.UNCERTAIN
         return (
@@ -1298,7 +1330,18 @@ class RigctldClientRadio:
         It adapts :meth:`get_ptt`; ``verified_readback`` remains ``False``
         because the rigctld ``t`` reply carries no proof that the value came
         from a fresh physical-radio read. Errors return a ``failure`` tag.
+
+        MOR-6174: once the read is demoted, this probe honours it like the
+        poll cycle and the unkey verification do — it returns the timeout
+        failure form without sending ``t``. Every provider publication
+        (``connect()`` and the poller's reconnect both end in
+        ``_publish_managed_tx_command_path``) runs this probe, so asking
+        again there retired writer after writer on a rigctld silent on
+        ``t`` and left ``transmit_on`` refused. Only an explicit
+        ``connect()`` retires the demotion (MOR-4456), before this runs.
         """
+        if self._ptt_read_demoted:
+            return TxStateReading(value=None, failure="timeout")
         try:
             value = await self.get_ptt()
         except (asyncio.TimeoutError, RadioTimeoutError):
@@ -1318,10 +1361,10 @@ class RigctldClientRadio:
             # The probe timeout also latches the medium-lane demotion, so
             # the first poll cycle does not ask ``t`` again (a second
             # unanswered request whose timeout would retire the provider
-            # the probe just published). This solicited read itself still
-            # asks; only the poll cycle and (B3/#4607) the managed-TX
-            # unkey verification stop asking while unanswerable
-            # (demoted, or the most recent ``t`` refused).
+            # the probe just published). From then on this probe honours
+            # the demotion too (MOR-6174, see the docstring); only the
+            # poll cycle and (B3/#4607) the managed-TX unkey verification
+            # also stop asking while the most recent ``t`` was refused.
             if not self._intentional_disconnect and not self._transport.connected:
                 try:
                     await self._transport.connect()

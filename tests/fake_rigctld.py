@@ -54,6 +54,9 @@ class FakeRigctldBehavior:
     disconnect_commands: set[str] = field(default_factory=set)
     malformed_responses: dict[str, bytes] = field(default_factory=dict)
     unsupported_commands: set[str] = field(default_factory=set)
+    # Accept the command and never answer it, keeping the connection: a
+    # rigctld busy with its rig (silent ``t`` after a restart).
+    silent_commands: set[str] = field(default_factory=set)
     extra_lines: dict[str, bytes] = field(default_factory=dict)
     # Send an ``extra_lines`` line as its own write, this long before the
     # reply behind it: a reply split across TCP segments (a bridge, a slow link).
@@ -169,6 +172,9 @@ class FakeRigctldServer:
 
                 if _matches(self.behavior.disconnect_commands, line, key):
                     break
+
+                if _matches(self.behavior.silent_commands, line, key):
+                    continue
 
                 delay = _lookup_delay(self.behavior, line, key)
                 if delay > 0:

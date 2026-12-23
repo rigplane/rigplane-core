@@ -79,6 +79,11 @@ class RigctldTransport:
         self._lifecycle_lock = asyncio.Lock()
         self._provider_generation_advance: Callable[[], int] | None = None
         self._connection_retired = True
+        # MOR-6174: the command whose answer line was still outstanding when
+        # its reader was cancelled (set in ``_read_line``, consumed through
+        # ``take_unanswered_read``). Exchanges are serialized, so one value
+        # is enough; nothing but the cancelled reader's own caller reads it.
+        self._unanswered_read: str | None = None
         self._fresh_read_provenance = fresh_read_provenance
         self.last_valid_frame_monotonic: float | None = None
 
@@ -137,6 +142,17 @@ class RigctldTransport:
             pass
         if self._writer is writer:
             self._writer = None
+
+    def take_unanswered_read(self, command: str) -> bool:
+        """Whether *command* was sent and its answer never came before a cancel.
+
+        True once per unanswered read: the fact is consumed here, so a later
+        cancellation of the same command cannot pick it up.
+        """
+        if self._unanswered_read != command:
+            return False
+        self._unanswered_read = None
+        return True
 
     def _retire_connection(
         self,
@@ -443,6 +459,12 @@ class RigctldTransport:
             raise RadioConnectionError("External rigctld connection is closed.")
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=self.timeout)
+        except asyncio.CancelledError:
+            # Cancelled with this command's answer still outstanding. The
+            # exchange retires the socket on the way out; whether the
+            # silence means anything is the caller's decision (MOR-6174).
+            self._unanswered_read = command
+            raise
         except TimeoutError as exc:
             await self._close_connection(reader, writer)
             raise RadioTimeoutError(
