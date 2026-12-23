@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
+import type { ServerState } from '$lib/types/state';
+import stateWireGoldens from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import type { ManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
 
 const h = vi.hoisted(() => ({ tx: null as ManagedAppTxController | null }));
@@ -202,51 +204,85 @@ describe('MOR-2333 App routing restoration reaches mounted controls', () => {
     expect(startRx).not.toHaveBeenCalled();
   });
 
-  it('shows one listening switch, confirmed states and localized refusal reasons', async () => {
+  it('moves RNN to DSP, follows the routed mode and offers sliders only with provider support', async () => {
+    const { setRadioState } = await import('$lib/stores/radio.svelte');
+    const { RX_NOISE_SUPPRESSION_STORAGE_KEY } = await import('$lib/audio/rx-noise-suppression');
     vi.stubGlobal('AudioContext', undefined);
     cleanup = await runtime.bootstrap();
-    renderSemantic();
-    audioManager.startRx();
-    const socket = FakeWebSocket.instances[0]!;
-    socket.open();
-    svelte.flushSync();
-    const switches = [...target.querySelectorAll<HTMLInputElement>('input[role="switch"]')]
-      .filter((input) => input.labels?.[0]?.textContent?.includes('RNNoise'));
-    expect(switches).toHaveLength(1);
-    const noise = switches[0]!;
-    const statusId = noise.getAttribute('aria-describedby')!.split(' ')[1]!;
-    const status = () => document.getElementById(statusId)!.textContent?.trim();
-    const ack = (supported: boolean, applied: boolean, error: string | null, sampleRate = 48000) => {
-      socket.onmessage?.({ data: JSON.stringify({
-        type: 'audio_format', sample_rate: sampleRate,
-        rx_noise_suppression: { supported, applied, error },
-      }) });
+    const caps = {
+      ...dualCaps, modes: ['USB', 'FM', 'CW'],
+      modeFamilies: { voice: ['USB', 'FM'], cw: ['CW'] },
+      capabilities: [...dualCaps.capabilities, 'rx_noise_suppression'],
+    };
+    setCapabilities(caps);
+    const fixture = stateWireGoldens['IC-7610'].allObserved.data as unknown as ServerState;
+    let revision = fixture.revision;
+    const publish = (mode: string | null, dataMode: number | null = 0) => {
+      revision += 1;
+      expect(setRadioState({
+        ...fixture, providerGeneration: 1, revision, stateRevision: revision,
+        observationSeq: revision, sub: { ...fixture.sub, mode, dataMode },
+      })).toBe(true);
       svelte.flushSync();
     };
-    ack(true, false, null);
-    expect(noise.checked).toBe(false);
-    expect(status()).toBe('Noise reduction is off.');
-    noise.click();
+    publish('CW');
+    audioManager.setAudioConfig({ focus: 'sub' });
+    renderSemantic();
+
+    // The title's first line says what the key is; the state is the second line.
+    const about = 'Neural-network noise reduction for voice. Removes music, CW and digital signals.';
+    const rnn = target.querySelector<HTMLButtonElement>('[data-testid="dsp-surface"] button[title$="Voice only: SSB, AM, FM"]')!;
+    expect(rnn.title).toBe(`${about}\nVoice only: SSB, AM, FM`);
+    const settings = () => target.querySelector<HTMLButtonElement>('button[aria-label="RNN settings"]');
+    expect(el('monitor')).not.toBeNull();
+    expect(el('monitor').parentElement?.querySelector('input[role="switch"]')).toBeNull();
+    expect(rnn.disabled).toBe(true);
+    // A provider without settings gets the key alone.
+    expect(settings()).toBeNull();
+
+    publish('FM');
+    expect(rnn.disabled).toBe(false);
+    expect(rnn.title).toBe(`${about}\nTurn on LIVE to hear it.`);
+    rnn.click();
     svelte.flushSync();
-    expect(status()).toContain('Waiting');
-    ack(true, true, null);
-    expect(status()).toBe('Noise reduction is on.');
-    audioManager.setAudioConfig({ focus: 'main', split_stereo: true });
-    expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify({
-      type: 'audio_config', focus: 'main', split_stereo: true, rx_noise_suppression: true,
-    }));
-    ack(true, false, 'provider_error');
-    expect(status()).toContain('support report');
-    ack(true, false, 'sample_rate_unsupported', 44100);
-    expect(status()).toContain('44.1 kHz');
-    ack(true, false, 'future_error');
-    expect(status()).toBe('Unknown noise reduction status.');
-    noise.click();
-    ack(true, false, 'codec_unsupported');
-    expect(noise.disabled).toBe(true);
-    expect(status()).toContain('compressed (Opus)');
-    ack(false, false, 'unavailable');
-    expect(noise.disabled).toBe(true);
-    expect(status()).toBe('Not included in this build.');
+    expect(localStorage.getItem(RX_NOISE_SUPPRESSION_STORAGE_KEY)).toBe('true');
+    publish(null);
+    expect(rnn.disabled).toBe(true);
+    expect(rnn.title).toBe(`${about}\nVoice only: SSB, AM, FM`);
+    expect(rnn.getAttribute('aria-pressed')).toBe('true');
+    publish('USB', 1);
+    expect(rnn.disabled).toBe(true);
+    publish('USB');
+    expect(rnn.disabled).toBe(false);
+
+    setCapabilities({ ...caps, capabilities: [...caps.capabilities, 'rx_noise_suppression_settings'] });
+    svelte.flushSync();
+    settings()!.click();
+    svelte.flushSync();
+    const popup = () => document.getElementById(settings()!.getAttribute('aria-controls')!)!;
+    const slider = (label: string) => popup().querySelector(`[aria-label="${label}"]`)!;
+    expect(slider('Strength').getAttribute('aria-valuenow')).toBe('100');
+    expect(slider('Pause suppression').getAttribute('aria-valuenow')).toBe('0');
+    // The box holds the two sliders and no hint text.
+    expect(popup().textContent).not.toContain('Turn on LIVE');
+    expect(popup().textContent).not.toContain('Neural-network');
+    publish('CW');
+    expect(slider('Strength').getAttribute('aria-disabled')).toBe('true');
+
+    // A stream that cannot be processed disables the key before it was ever
+    // pressed: the title's second line says why. Binding last: it replaces the
+    // audio manager's binding for the rest of this file.
+    publish('USB');
+    const { bindRxNoiseSuppression } = await import('$lib/audio/rx-noise-suppression');
+    bindRxNoiseSuppression(() => {}, () => {})({
+      requested: false, pending: false, active: true, storageFailed: false,
+      supported: true, applied: false, error: 'codec_unsupported', sampleRate: null, channels: null,
+      settings: { strength: 100, pauseSuppression: 0 },
+    });
+    svelte.flushSync();
+    expect(rnn.disabled).toBe(true);
+    expect(rnn.title).toBe(
+      `${about}\nThis radio sends compressed (Opus) audio. Noise reduction cannot be applied.`,
+    );
   });
 });

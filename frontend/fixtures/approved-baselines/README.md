@@ -11,7 +11,17 @@ regeneration run 51218699803 (`visual.yml` with `regenerate=true`) on branch
 starts 300 Hz above the dial instead of at it. Only this PNG and the manifest
 were copied.
 
-## Linux re-pin provenance — 2026-12-21 MOR-5917 RX noise reduction
+## Linux re-pin provenance — 2026-12-22 MOR-6132 noise reduction moves to the DSP panel
+
+The `unified-instrument` and `panadapter-first` PNGs at both desktop and
+1100×800 sizes, and `manifest.json`, come from Linux run
+[51180069646](https://github.com/rigplane/rigplane-core/actions/runs/51180069646)
+(`visual.yml` with `regenerate=true`) on branch `codex/MOR-6132-rnn` at
+`78bcec72ee6712573d97733e6df45e8d76963cb5`. The four captures no longer show
+the **Noise reduction (RNNoise)** switch and its text in **RX AUDIO**, and the
+panels below move up. No other approved PNG was regenerated.
+
+## Linux re-pin provenance — 2026-12-21 MOR-5917 RX noise reduction (superseded)
 
 Commit `d68a43ee5` copied the `unified-instrument` and `panadapter-first` PNGs
 at both desktop and 1100×800 sizes from Linux run

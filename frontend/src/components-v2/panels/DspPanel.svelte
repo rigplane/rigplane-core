@@ -29,6 +29,7 @@
     HBarIssuedStatusSnapshot,
   } from '../controls/value-control/skin';
   import { t } from '$lib/i18n';
+  import RnnControl from './RnnControl.svelte';
 
   const handlers = getDspHandlers();
   let p = $derived(deriveDspProps());
@@ -499,6 +500,7 @@
       {/if}
     {/if}
 
+    <RnnControl position={computeModalStyle} />
     {#if showAgcTime}
       <div class="dsp-btn-wrap" bind:this={agcAnchorEl}>
         <HardwareButton
