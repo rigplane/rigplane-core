@@ -114,6 +114,21 @@ describe('FrequencyEntryDialog', () => {
     unmount(component);
   });
 
+  it('drops the frame header for a window that brings its own (MOR-6204)', () => {
+    const onclose = vi.fn();
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, title: 'Memory', hideHeader: true, onclose, children: content },
+    });
+    flushSync();
+    const dialog = target.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog.querySelector('header')).toBeNull();
+    expect(dialog.getAttribute('aria-label')).toBe('Memory');
+    expect(dialog.getAttribute('aria-labelledby')).toBeNull();
+    target.querySelector<HTMLElement>('[data-testid="frequency-entry-dialog-backdrop"]')?.click();
+    expect(onclose).toHaveBeenCalledOnce();
+    unmount(component);
+  });
+
   it('keeps the frequency-entry heading and close label by default', () => {
     const component = mount(FrequencyEntryDialog, {
       target, props: { open: true, targetLabel: 'VFO A', children: content },

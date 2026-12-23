@@ -14,6 +14,9 @@
      *  queries follow the dialog width, so 480px would pin the phone layout
      *  on every screen. Frequency entry keeps the narrow default. */
     wide?: boolean;
+    /** MOR-6204: the Memory window brings its own header (title + close),
+     *  so the frame drops its duplicate and is labelled by that title. */
+    hideHeader?: boolean;
     /** The heading; defaults to the frequency-entry wording (MOR-4220: Memory reuses the dialog). */
     title?: string;
     closeLabel?: string;
@@ -25,7 +28,7 @@
 
   let {
     open, targetLabel = '', wide = false, title, closeLabel = 'Close frequency entry', returnFocus = null, status,
-    onclose, children,
+    hideHeader = false, onclose, children,
   }: Props = $props();
   const titleId = $props.id();
   let panel: HTMLElement | undefined = $state();
@@ -92,12 +95,15 @@
   <div class="frequency-entry-backdrop" data-testid="frequency-entry-dialog-backdrop" role="presentation"
     onclick={handleBackdrop} onkeydowncapture={handleKeydown}>
     <div class="frequency-entry-dialog" class:wide data-testid="frequency-entry-dialog-panel"
-      role="dialog" aria-modal="true" aria-labelledby={titleId} tabindex="-1" bind:this={panel}>
-      <header>
-        <h2 id={titleId}>{title ?? `Set frequency — ${targetLabel}`}</h2>
-        <button type="button" class="close" aria-label={closeLabel}
-          onclick={requestClose}>×</button>
-      </header>
+      role="dialog" aria-modal="true" aria-labelledby={hideHeader ? undefined : titleId}
+      aria-label={hideHeader ? title : undefined} tabindex="-1" bind:this={panel}>
+      {#if !hideHeader}
+        <header>
+          <h2 id={titleId}>{title ?? `Set frequency — ${targetLabel}`}</h2>
+          <button type="button" class="close" aria-label={closeLabel}
+            onclick={requestClose}>×</button>
+        </header>
+      {/if}
       <div class="content">{@render children()}</div>
       {#if status}<p class="status" role="status">{status}</p>{/if}
     </div>

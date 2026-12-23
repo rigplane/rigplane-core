@@ -554,7 +554,8 @@ describe('the Memory button opens the window in the shared dialog', () => {
     await Promise.resolve();
     expect(button.getAttribute('aria-expanded')).toBe('true');
     expect(dialog.getAttribute('aria-modal')).toBe('true');
-    expect(dialog.querySelector('h2')?.textContent).toBe('Memory');
+    expect(dialog.querySelector('h1')?.textContent).toBe('Memory');
+    expect(dialog.querySelectorAll('h1, h2')).toHaveLength(1);
     expect(dialog.contains(document.activeElement)).toBe(true);
 
     (document.activeElement as HTMLElement).dispatchEvent(

@@ -2101,7 +2101,7 @@
     open={isMemoryWindowOpen()}
     wide
     title={t('core.memory.open')}
-    closeLabel={t('common.action.close')}
+    hideHeader
     onclose={closeMemoryWindow}
   >
     {#snippet children()}
