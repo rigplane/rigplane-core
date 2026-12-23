@@ -27,6 +27,10 @@ _ClaimKey: TypeAlias = tuple[EffectToken, _Operation]
 _Slot: TypeAlias = str | AbortOperation
 _Clock: TypeAlias = Callable[[], float]
 _PoisonGeneration: TypeAlias = Callable[[int], Awaitable[None]]
+#: Settlement errors of an attempt that may never have left for the radio.
+ATTEMPT_EXPIRED_ERROR = "attempt deadline expired"
+STALE_BEFORE_DISPATCH_ERROR = "stale before dispatch"
+
 _ON_OPERATIONS = frozenset({ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON})
 _ON_SLOT = "on"
 _FORCE_SLOT = "force_receive"
@@ -318,7 +322,7 @@ class ManagedTxEffectLane:
     async def _actuate(self, claim: _Claim) -> _Outcome:
         async with self._lock:
             if not self._is_current(claim):
-                return _Outcome(ActuationResult.REJECTED, "stale before dispatch")
+                return _Outcome(ActuationResult.REJECTED, STALE_BEFORE_DISPATCH_ERROR)
             claim.started = True
             cancellation = AttemptCancellation()
             context_token = attempt_cancellation.set(cancellation)
@@ -352,7 +356,7 @@ class ManagedTxEffectLane:
                     type(self._actuator).__name__,
                     self._clock() - dispatched_at,
                 )
-            return _Outcome(ActuationResult.UNCERTAIN, "attempt deadline expired", True)
+            return _Outcome(ActuationResult.UNCERTAIN, ATTEMPT_EXPIRED_ERROR, True)
         try:
             result = provider.result()
             if not isinstance(result, ActuationResult):

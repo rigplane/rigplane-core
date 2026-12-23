@@ -398,9 +398,10 @@ describe('antenna switching is gated while the transmitter is not provably idle'
       ...RECEIVING, phase: 'failed', fault: 'not-eligible',
     };
     expect(antennaSwitchBlocks(base(), refused)).toEqual([]);
-    // The reason the shared predicate gives is a FAULT, not a busy
-    // transmitter — which is why the filter above drops it.
-    expect(keyBlockedReasons(base(), refused)).toContain('tx-fault');
+    // MOR-6189: a latched fault no longer names a KEY block at all — the
+    // server admits the next key there — so the shared predicate returns
+    // no reason here rather than the `tx-fault` the filter used to drop.
+    expect(keyBlockedReasons(base(), refused)).toEqual([]);
     expect(keyBlockedReasons(base(), refused)).not.toContain('tx-busy');
   });
 

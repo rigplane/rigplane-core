@@ -588,11 +588,14 @@ describe('key intent gating', () => {
     expect(audioOnly).toBe(plain);
   });
 
+  // MOR-6189: the two former rows here — 'a release in flight'
+  // (`releasing`) and 'an unresolved fault' (`failed`) — are the owed /
+  // unconfirmed release states in which the server admits the next key;
+  // they now fail OPEN and are pinned, through the real wire documents, in
+  // `tx-release-key-boundary.component.test.ts`.
   it.each([
     ['audio start pending', snap({ phase: 'audio-start-pending' }), 'tx-busy'],
     ['an active server session', snap({ phase: 'active', txRisk: 'confirmed-on', radioTx: 'on' }), 'tx-busy'],
-    ['a release in flight', snap({ phase: 'releasing', txRisk: 'uncertain' }), 'tx-busy'],
-    ['an unresolved fault', snap({ phase: 'failed', fault: 'not-eligible' }), 'tx-fault'],
   ] as const)('%s: the canonical server projection fail-closes Key and reports the reason', (_name, tx, reason) => {
     const onRequestKey = vi.fn();
     withSurface(topologyFixtures['1/single'], tx, (s) => {
@@ -676,23 +679,30 @@ describe('key intent gating', () => {
       });
     });
 
-  // The classification above is per-code, not a blanket amnesty: an
-  // unknown fault still blocks with the generic sentence.
-  it('an unknown fault still blocks the key with the generic sentence', () => {
+  // The classification above is per-code, but MOR-6189 removes the BLOCK,
+  // not the report: a fault this surface has never heard of must still
+  // reach the operator as its raw code — it just never blocks the key,
+  // because the server admits the next key in every one of these states.
+  it('an unknown fault still reads as its raw code and never blocks the key', () => {
     const unknown = snap({ phase: 'failed', fault: 'future_refusal' });
-    expect(keyBlockedReasons(topologyFixtures['1/single'], unknown)).toContain('tx-fault');
+    expect(keyBlockedReasons(topologyFixtures['1/single'], unknown)).not.toContain('tx-fault');
     withSurface(topologyFixtures['1/single'], unknown, (s) => {
-      expect(s.reasons()).toContain('tx-fault');
-      expect(target.querySelector('[data-testid="rx-tx-blocked"]')?.textContent)
-        .toContain(t('core.rxTx.blocked.fault'));
+      expect(s.key().disabled).toBe(false);
+      expect(s.reasons()).not.toContain('tx-fault');
+      const fault = target.querySelector('[data-testid="rx-tx-fault"]') as HTMLElement;
+      expect(fault.textContent).toContain('future_refusal');
     });
   });
 
   it.each([
-    ['on', 'transmitting', 'TX', 'radio-transmitting', true],
-    ['unknown', 'unknown', '', 'rf-state-unknown', false],
-  ] as const)('idle managed RX with observed %s emits TRANSMIT and retains RF diagnostics', async (
-    observedPtt, rf, label, reason, showsReason,
+    // MOR-6189: a radio that reports transmit with no key of ours is the
+    // one idle-phase state in which the ONE key rule keeps the key
+    // unavailable (reason `radio-transmitting`); an RF reading that is
+    // merely unknown, with no debt and no key outstanding, admits the key.
+    ['on', 'transmitting', 'TX', 'radio-transmitting', true, false],
+    ['unknown', 'unknown', '', 'rf-state-unknown', false, true],
+  ] as const)('idle managed RX with observed %s keeps its RF diagnostics and gates the key by the ONE rule', async (
+    observedPtt, rf, label, reason, showsReason, keyEnabled,
   ) => {
     const tx = projectManagedTx({
       schemaVersion: 1, sampledAt: '2026-09-05T00:00:00Z',
@@ -720,9 +730,14 @@ describe('key intent gating', () => {
       expect(s.root().querySelector('[data-testid="rx-tx-rf-label"]')?.textContent).toBe(label);
       expect(s.state().textContent).not.toContain('READY');
       expect(s.reasons().includes(reason)).toBe(showsReason);
-      expect(s.key().disabled).toBe(false);
+      expect(s.key().disabled).toBe(!keyEnabled);
       s.key().click();
-      await vi.waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith('transmit_on'));
+      flushSync();
+      if (keyEnabled) {
+        await vi.waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith('transmit_on'));
+      } else {
+        expect(submit).not.toHaveBeenCalled();
+      }
       expect(s.unkey().disabled).toBe(false);
     } finally { s.dispose(); controller.dispose(); }
   });

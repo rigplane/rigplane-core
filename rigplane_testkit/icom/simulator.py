@@ -88,11 +88,13 @@ _DROP_NOTICE_DELAY_S = 0.1
 # answers discovery and pings for ~0.02 s before going dark.
 _POWER_OFF_NOTICE_WINDOW_S = 0.02
 
-# Default accelerated keepalive hold (D7). The IC-7610 holds a dead client's
-# session for 83.4-85.9 s (MOR-3391, fresh logins from separate ports); the fast
-# suite uses ~0.5 s so a dropped session frees quickly. A near-real value
-# (~45-60 s) can be passed for the one slow timing test.
-_DEFAULT_KEEPALIVE_HOLD_S = 0.5
+# Default keepalive hold: the recorded IC-7610 dead-session hold, 83.4-85.9 s
+# (MOR-3391, fresh logins from separate ports; MOR-6272). It was an
+# accelerated 0.5 s — one control ping period — so a live, pinging client
+# lost its session on ordinary ping jitter and its next 60 s token renewal
+# was rejected. Tests that need a fast turnover pass an explicit
+# keepalive_hold_s.
+_DEFAULT_KEEPALIVE_HOLD_S = 85.0
 
 # Retransmit-request cadence while a CI-V sequence gap is open: a round
 # (the request sent twice) follows a client tracked packet only when the

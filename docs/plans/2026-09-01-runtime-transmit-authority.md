@@ -221,8 +221,11 @@ PTT_UP invalidates only its matching ON attempt and retains `PTT_RELEASE`; it
 does not perform the global registry cancellation. Explicit ForceOff always
 upgrades that plan to `FORCE_RELEASE`.
 
-Retry is non-spinning and bounded per attempt, with no retry-count ceiling
-while the runtime lives. Provider replacement reuses the authority and retries
+Retry is non-spinning and bounded per attempt. Amended by MOR-6189
+(2026-12-22): the repeats end after 5 s of a radio that answers reads without an
+attempt being confirmed (`notice=release_unconfirmed`, not a failed state); a silent radio is
+retried with no ceiling while the runtime lives. A release owed never refuses the
+next key: a missing confirmation does not block transmit. Provider replacement reuses the authority and retries
 debt against the replacement. Graceful shutdown begins ForceOff and keeps the
 authority alive through its shutdown drain; process/host death ends the
 guarantee. This is runtime-lifetime durability, not disk persistence, and it

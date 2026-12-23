@@ -1612,6 +1612,14 @@
     color: var(--v2-text-dim, #888);
   }
 
+  /* MOR-6245: the Transmit section's microphone controls sat flush (0 px of
+     content clearance) against the section card's side edges; the sibling
+     sections pad their content the same 8 px. Scoped to the Settings window:
+     the phone TX settings sheet mounts its own #settings-tx-audio copy. */
+  .settings-modal :global(#settings-tx-audio) {
+    padding: 0 8px;
+  }
+
   /* The per-panel disabled reason stays hidden until a control inside that
      panel actually reports a disabled state — same pattern as the TX input
      device picker's per-cause paragraphs, lifted to the group level because

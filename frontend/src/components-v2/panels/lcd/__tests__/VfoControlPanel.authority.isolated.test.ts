@@ -63,16 +63,22 @@ const blockedCases: readonly Readonly<{
   tx: Parameters<typeof keyBlockedReasons>[1];
 }>[] = [
   { name: 'unknown target', expected: 'tx-target-unknown', view: { ...allowed.view, txTarget: { status: 'unknown' } } as typeof allowed.view, tx: allowed.tx },
-  { name: 'fault', expected: 'tx-fault', view: allowed.view, tx: { ...allowed.tx, fault: 'fault' } as typeof allowed.tx },
   { name: 'non-idle phase', expected: 'tx-busy', view: allowed.view, tx: { ...allowed.tx, phase: 'key-confirm-pending' } as typeof allowed.tx },
-  // MOR-1906: RF doubt is not a lease. Both rows still block the TUNE carrier
-  // exactly as before — only the reason the operator is given changed, from
-  // "a TX session is already in progress" to what the authority actually knows
-  // about the RF state.
-  { name: 'TX risk', expected: 'rf-state-unknown', view: allowed.view, tx: { ...allowed.tx, txRisk: 'uncertain' } as typeof allowed.tx },
   { name: 'confirmed TX risk', expected: 'radio-transmitting', view: allowed.view, tx: { ...allowed.tx, txRisk: 'confirmed-on' } as typeof allowed.tx },
   { name: 'radio TX on', expected: 'radio-transmitting', view: allowed.view, tx: { ...allowed.tx, radioTx: 'on' } as typeof allowed.tx },
-  { name: 'radio TX unknown', expected: 'rf-state-unknown', view: allowed.view, tx: { ...allowed.tx, radioTx: 'unknown' } as typeof allowed.tx },
+];
+
+/* MOR-6189: an owed or unconfirmed release never blocks a key — and TUNE is
+ * a key-class control reading the same ONE rule. The states below used to
+ * sit in `blockedCases` (`tx-fault`, twice `rf-state-unknown`); the server
+ * admits the next key in every one of them, so the TUNE carrier must fire. */
+const admittedCases: readonly Readonly<{
+  name: string;
+  tx: Parameters<typeof keyBlockedReasons>[1];
+}>[] = [
+  { name: 'a latched fault', tx: { ...allowed.tx, phase: 'failed', intent: null, fault: 'fault' } as typeof allowed.tx },
+  { name: 'an owed release (uncertain TX risk)', tx: { ...allowed.tx, txRisk: 'uncertain' } as typeof allowed.tx },
+  { name: 'an unobserved RF state', tx: { ...allowed.tx, radioTx: 'unknown' } as typeof allowed.tx },
 ];
 
 /* Accessible name of a node: everything except `aria-hidden` subtrees.
@@ -164,6 +170,15 @@ describe('VfoControlPanel authority boundary', () => {
     button('TUNE').click();
     expect(bindings.read).toHaveBeenCalledOnce();
     expect(bindings.tx.onAtuTune).not.toHaveBeenCalled();
+  });
+
+  it.each(admittedCases)('emits exactly one TUNE callback despite $name (MOR-6189)', ({ tx }) => {
+    mountPanel();
+    expect(keyBlockedReasons(allowed.view, tx)).toEqual([]);
+    bindings.read.mockReturnValue({ view: allowed.view, tx });
+    button('TUNE').click();
+    expect(bindings.read).toHaveBeenCalledOnce();
+    expect(bindings.tx.onAtuTune).toHaveBeenCalledOnce();
   });
 
   /* MOR-5396 (owner, 2026-12-07: the app does not limit transmit, only the

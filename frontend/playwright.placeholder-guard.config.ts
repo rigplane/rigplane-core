@@ -13,8 +13,8 @@ import { defineConfig } from '@playwright/test';
  * and the `offenders.json` ratchet.
  *
  * No screenshots, one worker, the already-provisioned Chromium (the same
- * MOR1090_CHROMIUM escape hatch as the other configs). Wired into
- * `quick.yml`'s frontend leg as the blocking
+ * MOR1090_CHROMIUM escape hatch as the other configs). Wired into the
+ * `ui-guards` leg of `quick-frontend-e2e` as the blocking
  * `npm run test:e2e:placeholder-guard` step, after the capture step.
  */
 const PORT = Number(process.env.RP_PLACEHOLDER_GUARD_PORT ?? '5601');
