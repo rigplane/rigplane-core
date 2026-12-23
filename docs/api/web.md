@@ -1481,9 +1481,10 @@ around it (`override_ambiguous`, `override_not_found`, `no_rx_device`,
 (`src/rigplane/audio/usb_driver.py: classify_audio_start_failure`). One more
 value names a known cause behind the `device_in_use` category:
 `card_held_not_listed` (MOR-6256) — on Linux the radio's sound card is held by
-another program or by the computer's sound system, so the OS never listed it;
-what looked like `no_codec`, `override_not_found` or a missing direction is
-the held card instead. Receivers
+another program or by the computer's sound system, so PortAudio (which opens
+each card to read its capabilities and silently leaves a held one out) never
+listed it; what looked like `no_codec`, `override_not_found` or a missing
+direction is the held card instead. Receivers
 keep a value they do not know. `detail.candidates` is the list the refusal
 itself offered, or one taken after the failure through the on-demand candidate
 listing of `GET /api/v1/audio/candidates`. It is `null` when no list was taken
@@ -1503,7 +1504,8 @@ schema version remains 1.
 When the refusal is one direction's own (MOR-6241), `detail` also carries
 `missingDirection`, `"rx"` or `"tx"`: the direction whose device is missing. It
 is present for `no_rx_device`, `no_tx_device`, `override_not_found`,
-`topology_mismatch` and `card_held_not_listed`, and absent for every other
+`topology_mismatch`, and for `card_held_not_listed` only when the refusal it
+replaced carried one; it is absent for every other
 reason. It names no device. Receive and transmit select
 their device each on its own: a receive start asks only for a capture device, a
 transmit start only for a playback device, and each is refused with its own
@@ -1552,7 +1554,10 @@ this OS, or found no active session; it is never guessed); keep a value you do
 not know. `holderInfo.exe` is the holder's executable file name and
 `holderInfo.pid` its process id, present only when a session was resolved — never
 a path, never a user name. `holder` keeps its meaning: the same file name, for
-receivers that read only it.
+receivers that read only it. The held-card refusal
+(`card_held_not_listed`, MOR-6256) is the one `device_in_use` without any of
+this: the card was never opened, so there is no `endpoint`, no `mode`, no
+`osError` and no `holder` — Core knows neither the device nor the program.
 
 Unlike the rest of `detail`, this local API (Core to the Pro app) carries the
 endpoint's name and index on purpose: the Pro app shows the name to the user,

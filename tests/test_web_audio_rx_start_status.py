@@ -31,6 +31,7 @@ from rigplane.audio.backend import (
 from rigplane.audio.usb_driver import (
     AudioCaptureOpenTimeoutError,
     AudioDeviceAmbiguousError,
+    AudioDeviceHeldCardError,
     AudioDeviceSelectionError,
     AudioFormatUnsupportedError,
     AudioTopologyUnavailableError,
@@ -378,9 +379,8 @@ async def test_held_card_refusal_carries_the_detail_reason_and_no_name():
 
     class _HeldCardRadio(RefusingRadio):
         async def start_rx(self, callback, *, jitter_depth=None):
-            raise AudioDeviceBusyError(
+            raise AudioDeviceHeldCardError(
                 "The radio's sound card is in use and was not listed.",
-                detail_reason="card_held_not_listed",
                 missing_direction="rx",
             )
 

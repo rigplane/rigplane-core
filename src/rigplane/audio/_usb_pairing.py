@@ -140,7 +140,7 @@ class PairRefused:
     evidence: tuple[str, ...]
     pairing_check: PairingCheckFailure | None = None
     unlisted_card: str | None = None
-    """MOR-6256: on ``no_codec``, the one proven card the OS did not list."""
+    # MOR-6256: on ``no_codec``, the one proven card PortAudio did not list.
 
 
 class WindowsAudioTopologyError(RuntimeError):
@@ -550,12 +550,17 @@ def pair(
         }
 
     declared = {o.casefold(): set(f) for o, f in snapshot.card_directions}
+    codec_ids = {(f.vid, f.pid) for f in getattr(identity, "audio_codec", ()) or ()}
 
-    def proven(key: str, node: UsbNode) -> bool:
-        """The MOR-6241 proof that a device is the radio's codec."""
-        codec = identity.audio_codec if identity else ()
-        ids = {(f.vid, f.pid) for f in codec or ()}
-        return declared.get(key) == {"capture", "render"} or (node.vid, node.pid) in ids
+    def proven(key: str, node: UsbNode, unlisted: bool = False) -> bool:
+        """The MOR-6241 proof that a device is the radio's codec; with
+        ``unlisted`` (MOR-6256: the card is not listed at all) a declared
+        codec VID:PID is the only proof, the card's own two directions
+        count only without a declaration."""
+        both = declared.get(key) == {"capture", "render"}
+        if unlisted and codec_ids:
+            return (node.vid, node.pid) in codec_ids
+        return both or (node.vid, node.pid) in codec_ids
 
     codecs = [
         node for key, node in devices.items() if listed(key) == {"capture", "render"}
@@ -586,11 +591,13 @@ def pair(
     if not codecs:
         if serial_refusal is not None:
             return serial_refusal
-        refusal = refuse("no_codec", "no_usb_owner_for_both_flows_in_hub")
         # MOR-6256: PortAudio drops a card another program holds, so the one
         # proven card that is not listed at all is named on the refusal for
         # the held/not-held verdict; two possible cards give no verdict.
-        dropped = [n for k, n in devices.items() if not listed(k) and proven(k, n)]
+        dropped = [
+            n for k, n in devices.items() if not listed(k) and proven(k, n, True)
+        ]
+        refusal = refuse("no_codec", "no_usb_owner_for_both_flows_in_hub")
         if len(dropped) == 1:
             refusal = replace(refusal, unlisted_card=dropped[0].id)
         return refusal
