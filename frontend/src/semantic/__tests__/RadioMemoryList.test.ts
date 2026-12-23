@@ -58,6 +58,23 @@ describe('RadioMemoryList', () => {
     expect(root.querySelector('[data-testid="radio-memories-status"]')?.textContent).toContain('1 stored');
   });
 
+  it('an unreadable entry without a frequency neither crashes nor counts as stored or free', () => {
+    // A2 (new Core, older window): a slot the radio answered but that cannot
+    // be decoded carries no frequency. The window must not crash on it, must
+    // not list it as stored, and must not offer it as a free slot for Store
+    // (RadioMemoryList has no Store affordance; the stored list is the only
+    // place a slot can be picked up from, so staying out of it is the offer
+    // refused). A legacy entry without `status` still derives it from `empty`.
+    const unreadable = { group: 0, channel: 6, empty: false, status: 'unreadable' } as MemoryEntryDto;
+    const unknown = { group: 0, channel: 8, empty: false, status: 'bogus' } as unknown as MemoryEntryDto;
+    const legacy: MemoryEntryDto = { group: 0, channel: 7, empty: false, name: 'OLD', frequencyHz: 145_500_000, mode: 'FM' };
+    const root = render({ entries: [stored, empty, unreadable, unknown, legacy] });
+    expect(root.querySelector('[data-testid="radio-memory-6"]')).toBeNull();
+    expect(root.querySelector('[data-testid="radio-memory-8"]')).toBeNull();
+    expect(root.querySelector('[data-testid="radio-memory-7"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="radio-memories-status"]')?.textContent).toContain('2 stored');
+  });
+
   it('tells a DATA channel from a voice channel of the same mode', () => {
     const root = render({ entries: [stored, { ...stored, channel: 6, dataMode: true }] });
     expect(root.querySelector('[data-testid="radio-memory-4"] .rm-mode')?.textContent).toBe('FM');

@@ -913,11 +913,15 @@ class MemoryEntry:
     DTCS polarity byte, the split flag and the second (TX/split) block.
     ``tx_block`` is ``None`` where the radio's record has no second block
     (an empty slot, or a backend without one, e.g. the FTX-1).
+    ``unreadable`` (MOR-6209) marks a slot the radio answered but whose
+    record cannot be decoded: it carries only its address, with
+    ``empty`` false.
     """
 
     group: int
     channel: int
     empty: bool = False
+    unreadable: bool = False
     frequency_hz: int | None = None
     mode: str | None = None
     data_mode: bool = False

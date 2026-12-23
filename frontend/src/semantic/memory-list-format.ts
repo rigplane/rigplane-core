@@ -1,4 +1,18 @@
-import type { MemoryEntryDto } from '../lib/types/memory-list';
+import type { MemoryEntryDto, MemorySlotStatus } from '../lib/types/memory-list';
+
+/**
+ * One slot's read state (MOR-6209): the server's `status` when present, the
+ * `empty` flag for older servers that send none, and `unreadable` for a
+ * status the window does not know. Only `stored` entries render as rows,
+ * so an unreadable slot is never offered as a free slot for Store.
+ */
+export function slotStatus(entry: MemoryEntryDto): MemorySlotStatus {
+  if (entry.status === 'stored' || entry.status === 'empty' || entry.status === 'unreadable') {
+    return entry.status;
+  }
+  if (entry.status !== undefined) return 'unreadable';
+  return entry.empty ? 'empty' : 'stored';
+}
 
 /** Short repeater text for one stored channel: shift and offset, e.g. `+0.600`. */
 export function formatShift(entry: MemoryEntryDto): string {

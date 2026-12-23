@@ -25,11 +25,11 @@
 
 <script lang="ts">
   import { formatFrequencyString } from '../components-v2/display/frequency-format';
-  import { formatShift, formatTone } from './memory-list-format';
+  import { formatShift, formatTone, slotStatus } from './memory-list-format';
 
   let { status, error, entries, group, groups, recall, hasMore = false, onGroupChange, onReload, onLoadMore, onRecall }: RadioMemoryListProps = $props();
 
-  let stored = $derived(entries.filter((entry) => !entry.empty));
+  let stored = $derived(entries.filter((entry) => slotStatus(entry) === 'stored'));
   let hasGroups = $derived(groups !== null && groups.last > groups.first);
   let recalled = $state<number | null>(null);
 

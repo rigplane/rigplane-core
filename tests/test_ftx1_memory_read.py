@@ -73,7 +73,8 @@ async def test_empty_memory_page_does_not_prime_reconnect_after_one_poll_timeout
     status, body = await _get(radio, "/api/v1/memories?group=0&start=25&count=5")
     assert status == 200
     assert body["entries"] == [
-        {"group": 0, "channel": channel, "empty": True} for channel in range(25, 30)
+        {"group": 0, "channel": channel, "empty": True, "status": "empty"}
+        for channel in range(25, 30)
     ]
 
     poller = YaesuCatPoller(radio)
@@ -184,18 +185,25 @@ def _mr(chan: str = "00025", mode: str = "4", tone: str = "2", shift: str = "0")
 
 
 @pytest.mark.asyncio
+async def test_an_answer_for_another_channel_is_a_command_error() -> None:
+    radio = _radio({"MR00025;": _mr(chan="00026"), "MT00025;": _MT_25})
+    with pytest.raises(CommandError, match="another memory channel"):
+        await radio.read_memory_entries(0, [25])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "answer",
     [
-        _mr(chan="00026"),  # another channel
         _mr(tone="9"),  # unknown MR tone code
         _mr(mode="J"),  # a mode letter the profile does not assign
     ],
 )
-async def test_an_unreadable_answer_is_a_command_error(answer: str) -> None:
+async def test_an_undecodable_answer_is_an_unreadable_entry(answer: str) -> None:
     radio = _radio({"MR00025;": answer, "MT00025;": _MT_25})
-    with pytest.raises(CommandError, match="unreadable memory channel 25"):
-        await radio.read_memory_entries(0, [25])
+    assert await radio.read_memory_entries(0, [25]) == [
+        MemoryEntry(group=0, channel=25, unreadable=True)
+    ]
 
 
 @pytest.mark.asyncio
@@ -253,13 +261,13 @@ async def test_the_memories_endpoint_lists_an_ftx1(
         146_940_000,
         "tone",
     )
-    assert empty == {"group": 0, "channel": 26, "empty": True}
+    assert empty == {"group": 0, "channel": 26, "empty": True, "status": "empty"}
 
 
 @pytest.mark.asyncio
 async def test_the_tag_must_belong_to_the_channel_that_was_asked_for() -> None:
     radio = _radio({"MR00025;": _MR_25, "MT00025;": "MT00026OTHER RPT   "})
-    with pytest.raises(CommandError, match="MT answered channel '00026' for 25"):
+    with pytest.raises(CommandError, match="another memory channel"):
         await radio.read_memory_entries(0, [25])
 
 
@@ -267,18 +275,18 @@ async def test_the_tag_must_belong_to_the_channel_that_was_asked_for() -> None:
 @pytest.mark.parametrize("failing", ["MR00025;", "MT00025;"])
 @pytest.mark.parametrize(
     "failure",
-    [CatTimeoutError("no reply"), CatGarbledFrameError("garbled"), "truncated"],
+    [CatTimeoutError("no reply"), CatGarbledFrameError("garbled")],
 )
-async def test_transport_and_parse_failures_become_command_errors(
-    failing: str, failure: Exception | str
+async def test_a_transport_failure_becomes_a_command_error(
+    failing: str, failure: Exception
 ) -> None:
+    # A timeout or a garbled frame is link noise, not an answer: the request
+    # fails, the slot does not become unreadable.
     radio = _radio({"MR00025;": _MR_25, "MT00025;": _MT_25})
     answers = {"MR00025;": _MR_25, "MT00025;": _MT_25}
 
     async def query(command: str, **_: object) -> str:
         if command == failing:
-            if isinstance(failure, str):
-                return failure  # a truncated answer: the parser refuses it
             raise failure
         return answers[command]
 
@@ -288,7 +296,42 @@ async def test_transport_and_parse_failures_become_command_errors(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["MR00025;", "MT00025;"])
+async def test_a_parse_failure_becomes_an_unreadable_entry(failing: str) -> None:
+    radio = _radio({"MR00025;": _MR_25, "MT00025;": _MT_25})
+    answers = {"MR00025;": _MR_25, "MT00025;": _MT_25}
+
+    async def query(command: str, **_: object) -> str:
+        if command == failing:
+            return "truncated"  # the parser refuses it
+        return answers[command]
+
+    radio._transport.query = AsyncMock(spec=YaesuCatTransport.query, side_effect=query)
+    assert await radio.read_memory_entries(0, [25]) == [
+        MemoryEntry(group=0, channel=25, unreadable=True)
+    ]
+
+
+@pytest.mark.asyncio
 async def test_the_endpoint_answers_a_radio_failure_with_a_read_error() -> None:
-    radio = _radio({"MR00025;": "MR00025", "MT00025;": _MT_25})
+    radio = _radio({"MR00025;": _mr(chan="00026"), "MT00025;": _MT_25})
     status, body = await _get(radio, "/api/v1/memories?group=0&start=25&count=1")
     assert (status, body["error"]) == (502, "memory_read_failed")
+
+
+@pytest.mark.asyncio
+async def test_the_endpoint_serves_an_undecodable_channel_as_unreadable() -> None:
+    radio = _radio({"MR00025;": "MR00025", "MT00025;": _MT_25})
+    status, body = await _get(radio, "/api/v1/memories?group=0&start=25&count=1")
+    assert status == 200
+    assert body["entries"] == [
+        {"group": 0, "channel": 25, "empty": False, "status": "unreadable"}
+    ]
+    assert body["fields"] == [
+        "name",
+        "frequency",
+        "mode",
+        "dataMode",
+        "duplex",
+        "toneMode",
+    ]
