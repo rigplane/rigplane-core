@@ -1953,7 +1953,7 @@ The closed producer vocabulary is
 | Code | Meaning |
 |------|---------|
 | `tx_held_by_other` | The refused admission identifies another TX holder. |
-| `release_in_progress` | A previous transmission still owes a release. |
+| `release_in_progress` | Kept for older servers; not sent since 3.6.9 (MOR-6189). |
 | `authority_unavailable` | Managed transmit authority is unavailable. |
 | `read_only` | The server is in read-only mode. |
 | `controller_refused` | Controller currency or remote-mode policy refused the request. |

@@ -29,6 +29,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationResult,
     ActuationSettled,
     EffectToken,
+    RELEASE_UNCONFIRMED_LAST_ERROR,
     ForceOff,
     ManagedTxEffect,
     ManagedTxEvent,
@@ -42,6 +43,7 @@ from rigplane.runtime.managed_tx_state import (
     PttUp,
     RADIO_NOT_TRANSMITTING_LAST_ERROR,
     TX_STATE_UNKNOWN_LAST_ERROR,
+    ReleaseGivenUp,
     RetryForceReceive,
     TransmitOn,
     reduce_managed_tx,
@@ -178,6 +180,11 @@ TX_SUBMISSION_BUDGET_S: float = 0.25
 #: and the UI already renders a non-null one as the TX fault.
 TOT_EXPIRED_LAST_ERROR = "tot_expired"
 
+#: MOR-6189: how long a radio that answers reads is sent PTT-off without any
+#: attempt being confirmed before the repeats end. A silent radio does not
+#: spend it: it is retried until it answers (MOR-2860).
+RELEASE_CONFIRM_BOUND_S: float = 5.0
+
 #: Delay after an accepted key before the accepted-but-silent verdict reads
 #: the existing readback (MOR-5433). Long enough for the regular TX-state
 #: observation (Yaesu polls PTT at 5 Hz; Icom answers 0x1C and transceive
@@ -274,6 +281,10 @@ class ManagedTxAuthority:
         # every TX start; it never blocks force_off.
         self._radio_tx = radio_tx
         self._idle_since = float("-inf")
+        # MOR-6189: the last repeat of the owed release, and since when the
+        # radio has answered between repeats.
+        self._release_retried_at: float | None = None
+        self._release_answering_since: float | None = None
         self._scheduler_task = asyncio.create_task(self._scheduler())
 
     def bind_controller(self, controller: ControllerAuthority) -> None:
@@ -1520,6 +1531,9 @@ class ManagedTxAuthority:
         self._state = transition.state
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
+        # A new stop, a new key and a finished release each start the bound over.
+        if isinstance(event, ForceOff) or not self._release_is_owed_locked():
+            self._release_retried_at = self._release_answering_since = None
         if (
             changed
             and isinstance(event, (PttDown, TransmitOn))
@@ -1643,9 +1657,18 @@ class ManagedTxAuthority:
                 generation = self._provider_generation
                 self._retry_due = None
                 if generation is not None and self._release_is_retryable_locked():
-                    transition = self._reduce_locked(
-                        RetryForceReceive(generation, self._attempt_id_locked())
-                    )
+                    if self._release_bound_spent_locked(now):
+                        logger.warning(
+                            "managed TX release not confirmed in %.0f s of an "
+                            "answering radio: PTT-off is no longer repeated (%s)",
+                            RELEASE_CONFIRM_BOUND_S,
+                            RELEASE_UNCONFIRMED_LAST_ERROR,
+                        )
+                        self._reduce_locked(ReleaseGivenUp())
+                    else:
+                        transition = self._reduce_locked(
+                            RetryForceReceive(generation, self._attempt_id_locked())
+                        )
             elif (
                 self._not_transmitting_due is not None
                 and self._not_transmitting_due <= now
@@ -1678,6 +1701,27 @@ class ManagedTxAuthority:
             if item is not None
         ]
         return min(due, default=None)
+
+    def _release_is_owed_locked(self) -> bool:
+        return (
+            self._state.intent.kind is ManagedTxIntentKind.RX
+            and self._state.release_required
+        )
+
+    def _release_bound_spent_locked(self, now: float) -> bool:
+        """Whether the radio has answered for the whole bound, unconfirmed."""
+        previous, self._release_retried_at = self._release_retried_at, now
+        answered = previous is not None and any(
+            probe(previous)
+            for name in ("radio_tx_since", "radio_rx_since")
+            if callable(probe := getattr(self._radio_tx, name, None))
+        )
+        if not answered:
+            self._release_answering_since = None
+            return False
+        if self._release_answering_since is None:
+            self._release_answering_since = previous
+        return now - self._release_answering_since >= RELEASE_CONFIRM_BOUND_S
 
     def _release_is_retryable_locked(self) -> bool:
         return (

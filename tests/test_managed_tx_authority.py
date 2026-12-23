@@ -173,6 +173,7 @@ def authority(
     *,
     generation: int | None = 7,
     seconds: float | None = 10.0,
+    radio_tx: "_Answering | None" = None,
 ) -> tuple[
     ManagedTxAuthority, FakeClock, FakeWakeup, FakeConfigStore, FakeFence, FakeLane
 ]:
@@ -188,8 +189,120 @@ def authority(
         wakeup=wakeup,
         attempt_timeout_seconds=1.0,
         retry_delay_seconds=2.0,
+        radio_tx=radio_tx,
     )
     return managed, clock, wakeup, store, fence, lane
+
+
+@dataclass
+class _Answering:
+    """A radio that keeps reporting transmit (``answers``) or says nothing."""
+
+    answers: bool
+
+    def radio_tx_since(self, since: float) -> bool:
+        return self.answers
+
+    def radio_rx_since(self, since: float) -> bool:
+        return False
+
+
+async def _retry_ticks(clock: FakeClock, wakeup: FakeWakeup, count: int) -> None:
+    for _ in range(count):
+        revision = wakeup.revision
+        clock.now += 2
+        wakeup.wake()
+        await wakeup.wait_after(revision)
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+
+def _force_receives(lane: FakeLane) -> int:
+    return sum(e.operation is ActuationOperation.FORCE_RECEIVE for e in lane.effects)
+
+
+async def _owed_release(
+    probe: _Answering,
+) -> tuple[ManagedTxAuthority, FakeClock, FakeWakeup, FakeLane]:
+    """A key and its release, no attempt of which is ever confirmed."""
+    managed, clock, wakeup, _, _, lane = authority(seconds=None, radio_tx=probe)
+    lane.results.append(ActuationResult.ACCEPTED)
+    lane.results.extend([ActuationResult.UNCERTAIN] * 60)
+    # Silent until the over has ended: a radio reporting TX before the key
+    # refuses the key (MOR-3537).
+    answers, probe.answers = probe.answers, False
+    assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+    assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+    probe.answers = answers
+    return managed, clock, wakeup, lane
+
+
+@pytest.mark.asyncio
+async def test_release_repeats_end_when_an_answering_radio_never_confirms() -> None:
+    probe = _Answering(True)
+    managed, clock, wakeup, lane = await _owed_release(probe)
+    await _retry_ticks(clock, wakeup, 10)
+    state = (await managed.snapshot()).state
+    assert not state.release_required
+    assert state.last_error == "release_unconfirmed"
+    sent = _force_receives(lane)
+    # The release itself and the repeats of 5 s at one per 2 s.
+    assert 2 <= sent <= 4
+    await _retry_ticks(clock, wakeup, 5)
+    assert _force_receives(lane) == sent
+    lane.results.clear()
+    probe.answers = False  # the radio is in receive
+    assert await managed.ptt_down("next") is ManagedTxOutcome.ACCEPTED
+    await managed.force_off()
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_release_is_repeated_without_limit_while_the_radio_is_silent() -> None:
+    """MOR-2860: the bound is spent only by a radio that answers."""
+    probe = _Answering(False)
+    managed, clock, wakeup, lane = await _owed_release(probe)
+    await _retry_ticks(clock, wakeup, 30)
+    assert (await managed.snapshot()).state.release_required
+    assert _force_receives(lane) == 31
+    probe.answers = True
+    await _retry_ticks(clock, wakeup, 2)
+    # It answers again: the release is sent again before the bound can pass.
+    assert (await managed.snapshot()).state.release_required
+    assert _force_receives(lane) == 33
+    await _retry_ticks(clock, wakeup, 4)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_a_new_stop_starts_the_release_bound_over() -> None:
+    managed, clock, wakeup, lane = await _owed_release(_Answering(True))
+    await _retry_ticks(clock, wakeup, 2)
+    assert (await managed.snapshot()).state.release_required
+    await managed.force_off()
+    sent = _force_receives(lane)
+    await _retry_ticks(clock, wakeup, 2)
+    assert (await managed.snapshot()).state.release_required
+    assert _force_receives(lane) == sent + 2
+    await _retry_ticks(clock, wakeup, 8)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_a_key_over_an_unconfirmed_release_ends_its_repeats() -> None:
+    managed, clock, wakeup, _, _, lane = authority(seconds=None)
+    lane.results.append(ActuationResult.UNCERTAIN)
+    await managed.force_off()
+    assert (await managed.snapshot()).state.release_required
+    assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+    sent = _force_receives(lane)
+    await _retry_ticks(clock, wakeup, 5)
+    assert _force_receives(lane) == sent
+    assert (await managed.snapshot()).state.intent == ManagedTxIntent.ptt("owner")
+    await managed.force_off()
+    await managed.close()
 
 
 def _assert_force_off_precedes_provider_io(
