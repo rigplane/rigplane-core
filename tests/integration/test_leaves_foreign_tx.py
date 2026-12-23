@@ -196,6 +196,8 @@ async def test_stopping_remote_audio_leaves_the_operators_transmission_alone(
         await asyncio.sleep(_SETTLE_S)
         # A lost lease or a radio-link recovery in the window would write too.
         assert not beat.done(), beat.exception()
+        state = stack.web._controller.status()  # noqa: SLF001
+        assert (state["state"], state["generation"]) == ("held", grant["generation"])
         assert _provider(stack) == provider
         _expect_left_alone(stack, since)
     finally:
