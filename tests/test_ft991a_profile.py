@@ -167,15 +167,33 @@ def test_ft991a_reports_its_hamlib_model_through_dump_state():
     # MOR-4433 P2: rigctld dump_state substitutes line 1 from the radio's
     # TOML id (closes #441). The FT-991A reports 1035 (RIG_MODEL_FT991);
     # the FTX-1 reports 1051 (RIG_MODEL_FTX1) — its TOML wrongly declared
-    # 2028 (the Kenwood TS-480) until MOR-6242.
+    # 2028 (the Kenwood TS-480) until MOR-6242. The id reaches YaesuRouting
+    # as a typed constructor argument from the radio (MOR-6242 review).
     from rigplane.rigctld.routing import YaesuRouting
 
     ft991a = YaesuCatRadio("/dev/null", profile=load_rig(RIG))
     assert ft991a.hamlib_model_id == 1035
-    assert YaesuRouting(ft991a, 100.0).dump_state()[1] == "1035"
+    routing = YaesuRouting(ft991a, 100.0, hamlib_model_id=ft991a.hamlib_model_id)
+    assert routing.dump_state()[1] == "1035"
     ftx1 = YaesuCatRadio("/dev/null", profile=load_rig(ROOT / "rigs/ftx1.toml"))
     assert ftx1.hamlib_model_id == 1051
-    assert YaesuRouting(ftx1, 100.0).dump_state()[1] == "1051"
+    routing = YaesuRouting(ftx1, 100.0, hamlib_model_id=ftx1.hamlib_model_id)
+    assert routing.dump_state()[1] == "1051"
+
+
+def test_dump_state_reports_hamlib_dummy_when_the_profile_omits_the_id():
+    # MOR-6242 review: a real RigConfig parsed from a shipped TOML with only
+    # the id omitted loads ``hamlib_model_id=None``, and dump_state reports
+    # Hamlib's Dummy model (1) — never an invented or drifted number.
+    from dataclasses import replace
+
+    from rigplane.rigctld.routing import YaesuRouting
+
+    config = replace(load_rig(RIG), hamlib_model_id=None)
+    radio = YaesuCatRadio("/dev/null", profile=config)
+    assert radio.hamlib_model_id is None
+    routing = YaesuRouting(radio, 100.0, hamlib_model_id=radio.hamlib_model_id)
+    assert routing.dump_state()[1] == "1"
 
 
 def test_ft991a_polls_tx_target_through_ft_tx_func():
@@ -308,7 +326,7 @@ async def test_rigctld_split_routes_through_the_vfo_level_api(radio):
     # transmitter-bank API: FT3;/FT2; on the wire, FT1/FT0 answers.
     from rigplane.rigctld.routing import YaesuRouting
 
-    routing = YaesuRouting(radio, 100.0)
+    routing = YaesuRouting(radio, 100.0, hamlib_model_id=radio.hamlib_model_id)
     assert (await routing.set_func("SPLIT", True)).ok
     assert (await routing.set_func("SPLIT", False)).ok
     assert [c.args[0] for c in radio._transport.write.call_args_list] == [

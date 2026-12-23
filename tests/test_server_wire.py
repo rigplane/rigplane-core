@@ -15,6 +15,7 @@ server's _handle_client loop, so wire tests for it are omitted.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -338,6 +339,81 @@ class TestDumpStateWire:
 
         data = await _read(r)
         assert data == self._EXPECTED_DUMP_STATE
+
+
+# ---------------------------------------------------------------------------
+# Yaesu dump_state over TCP (MOR-6242 review)
+# ---------------------------------------------------------------------------
+
+
+def _yaesu_wire_radio(profile: str, *, omit_model_id: bool) -> "YaesuCatRadio":
+    """A Yaesu backend from a parsed profile on faked hardware.
+
+    The profile TOML is parsed for real (``load_rig``); only the transport
+    is faked — connected, with a query that answers the CAT reject marker
+    for anything the acquisition scheduler happens to ask. ``omit_model_id``
+    drops just the Hamlib id from the parsed config — the MOR-6242 shape:
+    ``hamlib_model_id=None``, never an invented number.
+    """
+    from dataclasses import replace
+
+    from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+    from rigplane.profiles.rig_loader import load_rig
+
+    rigs_dir = Path(__file__).resolve().parents[1] / "rigs"
+    config = load_rig(rigs_dir / profile)
+    if omit_model_id:
+        config = replace(config, hamlib_model_id=None)
+    radio = YaesuCatRadio("/dev/null", profile=config)
+    radio._transport._connected = True
+    radio._transport.query = AsyncMock(side_effect=lambda *a, **kw: "?;")
+    return radio
+
+
+class TestYaesuDumpStateWire:
+    """``\\dump_state`` over TCP with real Yaesu backends (parsed profiles).
+
+    Asserts line two of the wire reply — the Hamlib rig_model integer the
+    Yaesu routing substitutes from the profile's ``hamlib_model_id``.
+    """
+
+    @pytest.mark.parametrize(
+        ("profile", "omit_model_id", "expected_model_line"),
+        [
+            ("ftx1.toml", True, "1"),  # omitted id → RIG_MODEL_DUMMY
+            ("ftx1.toml", False, "1051"),  # RIG_MODEL_FTX1
+            ("ft991a.toml", False, "1035"),  # RIG_MODEL_FT991
+        ],
+    )
+    async def test_dump_state_reports_the_profiles_hamlib_model(
+        self, profile: str, omit_model_id: bool, expected_model_line: str
+    ) -> None:
+        from rigplane.rigctld.handler import RigctldHandler
+
+        radio = _yaesu_wire_radio(profile, omit_model_id=omit_model_id)
+        cfg = RigctldConfig(
+            host="127.0.0.1",
+            port=0,
+            client_timeout=2.0,
+            command_timeout=1.0,
+            cache_ttl=0.0,
+        )
+        handler = RigctldHandler(radio, cfg)
+        srv = RigctldServer(radio, cfg, _handler=handler)
+        async with srv:
+            r, w = await _connect(srv)
+            w.write(b"\\dump_state\n")
+            await w.drain()
+
+            data = await _read(r)
+            await _close(w)
+
+        lines = data.decode("ascii").splitlines()
+        # Hamlib clients parse dump_state positionally (rigctl_parse.c):
+        # line 0 is the protocol version, line 1 the rig_model integer.
+        assert lines[0] == "1"
+        assert lines[1] == expected_model_line
+        assert lines[-1] == "done"
 
 
 # ---------------------------------------------------------------------------

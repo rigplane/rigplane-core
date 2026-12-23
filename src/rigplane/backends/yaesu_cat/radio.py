@@ -5150,4 +5150,4 @@ class YaesuCatRadio:
         """
         from ...rigctld.routing import YaesuRouting  # noqa: TID251
 
-        return YaesuRouting(self, max_power_w)
+        return YaesuRouting(self, max_power_w, hamlib_model_id=self.hamlib_model_id)

@@ -4007,10 +4007,16 @@ def yaesu_radio() -> AsyncMock:
     :class:`YaesuRouting` so the handler's routing dispatch works
     end-to-end (``AsyncMock(spec=…)`` would otherwise return a bare
     MagicMock with non-awaitable ``get_level``/``get_func`` methods).
+    ``YaesuRouting`` captures the typed ``hamlib_model_id`` when the
+    handler is constructed, so dump_state tests set
+    ``yaesu_radio.hamlib_model_id`` BEFORE building their handler.
     """
     mock = AsyncMock(spec=_FakeYaesuRadio)
     mock.backend_id = "yaesu_cat"
-    mock.rigctld_routing = lambda max_power_w=100.0: YaesuRouting(mock, max_power_w)
+    mock.hamlib_model_id = None
+    mock.rigctld_routing = lambda max_power_w=100.0: YaesuRouting(
+        mock, max_power_w, hamlib_model_id=mock.hamlib_model_id
+    )
     return mock
 
 
@@ -4444,7 +4450,10 @@ def domain_yaesu_radio() -> AsyncMock:
     mock.snap_control_display = real.snap_control_display
     mock.decode_control_raw = real.decode_control_raw
     mock.control_display_bounds = real.control_display_bounds
-    mock.rigctld_routing = lambda max_power_w=100.0: YaesuRouting(mock, max_power_w)
+    mock.hamlib_model_id = None
+    mock.rigctld_routing = lambda max_power_w=100.0: YaesuRouting(
+        mock, max_power_w, hamlib_model_id=mock.hamlib_model_id
+    )
     return mock
 
 
@@ -5221,7 +5230,9 @@ async def test_yaesu_routing_ignores_vfo_for_nb_nr_and_levels(
 
     live_getter = getattr(yaesu_radio, getter)
     live_getter.return_value = raw
-    routing = YaesuRouting(yaesu_radio, 100.0)
+    routing = YaesuRouting(
+        yaesu_radio, 100.0, hamlib_model_id=yaesu_radio.hamlib_model_id
+    )
     resp = await getattr(routing, f"get_{kind}")(name, vfo="VFOB")
     assert resp.ok
     assert resp.values == expected
@@ -5330,46 +5341,51 @@ async def test_yaesu_set_func_unknown_returns_einval(
 
 @pytest.mark.asyncio
 async def test_yaesu_dump_state(
-    yaesu_handler: RigctldHandler, yaesu_radio: AsyncMock
+    yaesu_radio: AsyncMock, config: RigctldConfig
 ) -> None:
-    # Rig model now comes from the radio's TOML config via
-    # `hamlib_model_id` (closes #441) — mock it explicitly.
+    # Rig model comes from the radio's TOML config via `hamlib_model_id`
+    # (closes #441), captured typed at handler construction — set it before
+    # building the handler.
     yaesu_radio.hamlib_model_id = 1051  # RIG_MODEL_FTX1
-    resp = await yaesu_handler.execute(get_cmd("dump_state"))
+    handler = RigctldHandler(yaesu_radio, config)
+    resp = await handler.execute(get_cmd("dump_state"))
     assert resp.ok
     assert resp.values[1] == "1051"  # Yaesu rig model (from TOML config)
 
 
 @pytest.mark.asyncio
 async def test_yaesu_dump_state_declares_tone_tsql_func_bits(
-    yaesu_handler: RigctldHandler, yaesu_radio: AsyncMock
+    yaesu_radio: AsyncMock, config: RigctldConfig
 ) -> None:
     """has_get_func / has_set_func carry RIG_FUNC_TONE(0x10) | TSQL(0x20)."""
     yaesu_radio.hamlib_model_id = 1051
-    resp = await yaesu_handler.execute(get_cmd("dump_state"))
+    handler = RigctldHandler(yaesu_radio, config)
+    resp = await handler.execute(get_cmd("dump_state"))
     assert resp.ok
     assert resp.values[19] == "0x00051A3E"  # has_get_func
     assert resp.values[20] == "0x00051A3E"  # has_set_func
 
 
 async def test_yaesu_dump_state_honors_toml_model_id(
-    yaesu_handler: RigctldHandler, yaesu_radio: AsyncMock
+    yaesu_radio: AsyncMock, config: RigctldConfig
 ) -> None:
     """Non-default rig model from TOML appears in dump_state (closes #441)."""
     yaesu_radio.hamlib_model_id = 1042  # RIG_MODEL_FTDX101D (example)
-    resp = await yaesu_handler.execute(get_cmd("dump_state"))
+    handler = RigctldHandler(yaesu_radio, config)
+    resp = await handler.execute(get_cmd("dump_state"))
     assert resp.ok
     assert resp.values[1] == "1042"
 
 
 async def test_yaesu_dump_state_without_declared_model_reports_hamlib_dummy(
-    yaesu_handler: RigctldHandler, yaesu_radio: AsyncMock
+    yaesu_radio: AsyncMock, config: RigctldConfig
 ) -> None:
     """MOR-6242: a radio whose profile declares no ``hamlib_model_id``
     reports 1 (RIG_MODEL_DUMMY) in dump_state line 1 — the Hamlib protocol
     needs some integer there, and Dummy never impersonates another rig."""
     yaesu_radio.hamlib_model_id = None
-    resp = await yaesu_handler.execute(get_cmd("dump_state"))
+    handler = RigctldHandler(yaesu_radio, config)
+    resp = await handler.execute(get_cmd("dump_state"))
     assert resp.ok
     assert resp.values[1] == "1"
 
@@ -6002,7 +6018,10 @@ def _yaesu_handler(get_attenuator_value: bool) -> RigctldHandler:
     radio.backend_id = "yaesu_cat"
     radio.capabilities = set()
     radio.get_attenuator = AsyncMock(return_value=get_attenuator_value)
-    radio.rigctld_routing = lambda max_power_w=100.0: YaesuRouting(radio, max_power_w)
+    radio.hamlib_model_id = None
+    radio.rigctld_routing = lambda max_power_w=100.0: YaesuRouting(
+        radio, max_power_w, hamlib_model_id=radio.hamlib_model_id
+    )
     return RigctldHandler(radio, RigctldConfig())
 
 

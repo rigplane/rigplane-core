@@ -3962,7 +3962,7 @@ _HAMLIB_MODEL_ID_BY_TOML = {
     "ic7610.toml": 3078,  # RIG_MODEL_IC7610
     "ic905.toml": 3090,  # RIG_MODEL_IC905
     "ic9700.toml": 3081,  # RIG_MODEL_IC9700
-    "tx500.toml": 2050,  # RIG_MODEL_TX500
+    "tx500.toml": 2050,  # RIG_MODEL_LAB599_TX500
     "x6100.toml": 3087,  # RIG_MODEL_X6100
     "x6200.toml": 3091,  # RIG_MODEL_X6200
 }

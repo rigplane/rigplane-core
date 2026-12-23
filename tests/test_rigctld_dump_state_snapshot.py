@@ -98,8 +98,9 @@ class TestIc7610DumpStateSnapshot:
 class TestYaesuDumpStateSnapshot:
     """Pin the current Yaesu dump_state output.
 
-    Note: ``YaesuRouting.dump_state`` substitutes line index 1 with
-    ``radio.hamlib_model_id`` at runtime. The raw ``_YAESU_DUMP_STATE``
+    Note: ``YaesuRouting.dump_state`` substitutes line index 1 with the
+    ``hamlib_model_id`` passed (typed) to its constructor by
+    ``YaesuCatRadio.rigctld_routing``. The raw ``_YAESU_DUMP_STATE``
     constant carries Hamlib's Dummy model (1) as the placeholder for a
     radio whose profile declares no model id (MOR-6242); per-radio
     overrides are tested in ``test_rigctld_handler.py``.
