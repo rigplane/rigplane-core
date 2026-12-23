@@ -1,0 +1,248 @@
+"""A TURN refusal for one ICE peer address must leave the relay usable."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import struct
+from collections import Counter
+from contextlib import AsyncExitStack
+from typing import Any
+
+import pytest
+
+ice = pytest.importorskip("aioice.ice", reason="needs the [webrtc] extra")
+stun = pytest.importorskip("aioice.stun")
+turn = pytest.importorskip("aioice.turn")
+
+from rigplane.web.transport.ice_gathering import (  # noqa: E402
+    apply_ice_gathering_policy,
+    install_ice_gathering_policy,
+)
+
+_Address = tuple[str, int]
+_LOOPBACK = ("127.0.0.1", 0)
+_PRIVATE_PEER = ("10.0.0.7", 5000)
+_REALM = "test-realm"
+_NONCE = b"test-nonce"
+_KEY = turn.make_integrity_key("user", _REALM, "pw")
+
+
+class _RelaySocket(asyncio.DatagramProtocol):
+    def __init__(self, server: _TurnResponder) -> None:
+        self.server = server
+        self.transport: asyncio.DatagramTransport
+        self.client: _Address | None = None
+        self.channels: dict[int, _Address] = {}
+
+    def datagram_received(self, data: bytes, addr: _Address) -> None:
+        for channel, peer in self.channels.items():
+            if addr == peer:
+                assert self.client is not None
+                packet = struct.pack("!HH", channel, len(data)) + data
+                self.server.transport.sendto(packet, self.client)
+                return
+
+
+class _TurnResponder(asyncio.DatagramProtocol):
+    def __init__(self) -> None:
+        self.transport: asyncio.DatagramTransport
+        self.available: list[_RelaySocket] = []
+        self.allocations: dict[_Address, _RelaySocket] = {}
+        self.refused: Counter[tuple[_Address, _Address]] = Counter()
+        self.accepted: set[_Address] = set()
+        self.refusal_sent = asyncio.Event()
+        self.deleted = asyncio.Event()
+
+    def datagram_received(self, data: bytes, addr: _Address) -> None:
+        if turn.is_channel_data(data):
+            channel, length = struct.unpack_from("!HH", data)
+            relay = self.allocations[addr]
+            peer = relay.channels[channel]
+            assert peer[0] == _LOOPBACK[0]
+            relay.transport.sendto(data[4 : 4 + length], peer)
+            return
+
+        request = stun.parse_message(data)
+        attrs = request.attributes
+        method = request.message_method
+        response_class = stun.Class.RESPONSE
+        response_attrs: dict[str, Any] = {}
+        authenticated = "USERNAME" in attrs
+        if authenticated:
+            assert request.check_message_integrity(_KEY)
+        refused = False
+        sign = authenticated
+
+        if method == stun.Method.ALLOCATE:
+            if authenticated:
+                relay = self.allocations.get(addr)
+                if relay is None:
+                    relay = self.available.pop()
+                    relay.client = addr
+                    self.allocations[addr] = relay
+                response_attrs = {
+                    "XOR-MAPPED-ADDRESS": addr,
+                    "XOR-RELAYED-ADDRESS": relay.transport.get_extra_info("sockname"),
+                    "LIFETIME": 600,
+                }
+            else:
+                response_class = stun.Class.ERROR
+                response_attrs = {
+                    "ERROR-CODE": (401, "Unauthorized"),
+                    "REALM": _REALM,
+                    "NONCE": _NONCE,
+                }
+        elif method == stun.Method.CHANNEL_BIND:
+            assert authenticated
+            peer = attrs["XOR-PEER-ADDRESS"]
+            refused = peer[0].startswith("10.")
+            if refused:
+                self.refused[addr, peer] += 1
+                response_class = stun.Class.ERROR
+                # As captured from the real relay: empty reason, no NONCE, no REALM.
+                response_attrs = {"ERROR-CODE": (401, "")}
+                sign = False
+            else:
+                self.allocations[addr].channels[attrs["CHANNEL-NUMBER"]] = peer
+                self.accepted.add(peer)
+        else:
+            assert method == stun.Method.REFRESH and authenticated
+            lifetime = attrs["LIFETIME"]
+            response_attrs = {"LIFETIME": lifetime}
+            if lifetime == 0:
+                self.allocations.pop(addr).transport.close()
+                self.deleted.set()
+
+        response = stun.Message(
+            method, response_class, request.transaction_id, response_attrs
+        )
+        if sign:
+            response.add_message_integrity(_KEY)
+        self.transport.sendto(bytes(response), addr)
+        if refused:
+            self.refusal_sent.set()
+
+    async def assert_no_deletion(self) -> None:
+        await self.deleted.wait()
+        pytest.fail(f"TURN allocation deleted before teardown, refusals={self.refused}")
+
+
+def _private_candidate() -> Any:
+    return ice.Candidate(
+        foundation="private-host",
+        component=1,
+        transport="udp",
+        priority=2130706431,
+        host=_PRIVATE_PEER[0],
+        port=_PRIVATE_PEER[1],
+        type="host",
+    )
+
+
+async def _dial(refused: str) -> tuple[Counter[tuple[_Address, _Address]], list[Any]]:
+    """Connect two relay-only peers; ``refused`` names who sees the private one."""
+    install_ice_gathering_policy()
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    server = _TurnResponder()
+    try:
+        async with AsyncExitStack() as cleanup, asyncio.timeout(10):
+            server.transport, _ = await loop.create_datagram_endpoint(
+                lambda: server, local_addr=_LOOPBACK
+            )
+            cleanup.callback(server.transport.close)
+            for _ in range(2):
+                relay = _RelaySocket(server)
+                relay.transport, _ = await loop.create_datagram_endpoint(
+                    lambda: relay, local_addr=_LOOPBACK
+                )
+                cleanup.callback(relay.transport.close)
+                server.available.append(relay)
+
+            peers = []
+            for controlling in (True, False):
+                connection = ice.Connection(
+                    ice_controlling=controlling,
+                    transport_policy=ice.TransportPolicy.RELAY,
+                    turn_server=server.transport.get_extra_info("sockname"),
+                    turn_username="user",
+                    turn_password="pw",
+                )
+                cleanup.push_async_callback(connection.close)
+                peers.append(connection)
+            offerer, answerer = peers
+            with apply_ice_gathering_policy():
+                async with asyncio.TaskGroup() as gather:
+                    gather.create_task(offerer.gather_candidates())
+                    gather.create_task(answerer.gather_candidates())
+            (offerer_relay,) = offerer.local_candidates
+            (answerer_relay,) = answerer.local_candidates
+            assert offerer_relay.type == answerer_relay.type == "relay"
+            assert _private_candidate().priority > answerer_relay.priority
+
+            sees_private = {
+                "answerer": [answerer],
+                "offerer": [offerer],
+                "both": [offerer, answerer],
+            }[refused]
+            for connection in sees_private:
+                await connection.add_remote_candidate(_private_candidate())
+            for local, remote, candidate in (
+                (offerer, answerer, answerer_relay),
+                (answerer, offerer, offerer_relay),
+            ):
+                local.remote_username = remote.local_username
+                local.remote_password = remote.local_password
+                await local.add_remote_candidate(candidate)
+                await local.add_remote_candidate(None)
+
+            async with asyncio.TaskGroup() as checks:
+                deletion = checks.create_task(server.assert_no_deletion())
+                first = checks.create_task(sees_private[0].connect())
+                second_peer = offerer if sees_private[0] is answerer else answerer
+                # An incoming check from the second peer can win nomination.
+                # With one side refused, start it only after that 401 is sent.
+                if refused != "both":
+                    await server.refusal_sent.wait()
+                await second_peer.connect()
+                await first
+                await offerer.send(b"through both relays")
+                assert await answerer.recv() == b"through both relays"
+                await answerer.send(b"and back")
+                assert await offerer.recv() == b"and back"
+                assert not server.deleted.is_set()
+                deletion.cancel()
+
+            assert server.accepted == {
+                (offerer_relay.host, offerer_relay.port),
+                (answerer_relay.host, answerer_relay.port),
+            }
+            assert len(server.refused) == len(sees_private), server.refused
+        next_turn = loop.create_future()
+        loop.call_soon(next_turn.set_result, None)
+        await next_turn
+        gc.collect()
+    finally:
+        loop.set_exception_handler(previous_handler)
+    return server.refused, unhandled
+
+
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("refused", ["answerer", "offerer", "both"])
+async def test_relay_connects_after_private_peer_refusal(refused: str) -> None:
+    await _dial(refused)
+
+
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("refused", ["answerer", "offerer", "both"])
+async def test_refused_peer_is_not_looped_and_leaves_no_task_error(
+    refused: str,
+) -> None:
+    attempts, unhandled = await _dial(refused)
+    assert all(
+        peer == _PRIVATE_PEER and count <= 2 for (_, peer), count in attempts.items()
+    ), attempts
+    assert not unhandled, unhandled
