@@ -24,6 +24,7 @@ import { getFieldStatus, isFieldAvailable, isFieldFreshlyObserved } from '$lib/s
 import { runtime } from '../frontend-runtime';
 import { consumePendingFocus, setPendingFocus } from '$lib/radio/pending-focus';
 import { getModeFilter } from '$lib/radio/mode-filter-memory';
+import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { t } from '$lib/i18n';
 import type { MemoryTagLeave } from '../../../primitives/memory-tag/memory-tag';
 import { relativeVfoIdentityUnknown, resolveFilterModeConfig, singleReadoutAbSelection } from '../props/panel-props';
@@ -2052,7 +2053,9 @@ export function dispatchKeyboardRadioAction({ action, params }: KeyboardRadioAct
       return true;
     }
     case 'cycle_preamp': {
-      const next = keyboardCycle(context.caps.preValues, rx?.preamp);
+      // MOR-6247: cycle the steps of the band group this receiver is tuned
+      // in, never the radio-wide catalog.
+      const next = keyboardCycle(preampChoicesFor(context.caps, rx?.freqHz).values, rx?.preamp);
       if (has('preamp') && keyboardReceiverField(context, 'preamp') && next !== null) makeRfFrontEndHandlers().onPreChange(next);
       return true;
     }

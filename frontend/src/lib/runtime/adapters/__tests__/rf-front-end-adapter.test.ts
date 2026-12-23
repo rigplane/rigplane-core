@@ -492,3 +492,23 @@ describe('rfFrontEnd PREAMP/DIGI-SEL mutex (MOR-479, MOR-1293)', () => {
     expect(preampMutexReason(view)).toEqual({ field: 'rfFrontEnd.preamp', code: 'mutually-exclusive-control' });
   });
 });
+
+describe('preamp band groups on the live view model (MOR-6247)', () => {
+  const grouped = caps({
+    capabilities: ['preamp'],
+    preValues: [0, 1, 2],
+    preLabels: { '0': 'IPO', '1': 'AMP1', '2': 'AMP2' },
+    preBandGroups: [
+      { group: 0, minHz: 0, maxHz: 88_000_000, values: [0, 1, 2], labels: { '0': 'IPO', '1': 'AMP1', '2': 'AMP2' } },
+      { group: 2, minHz: 400_000_000, maxHz: 470_000_001, values: [0, 1], labels: { '0': 'OFF', '1': 'ON' } },
+    ],
+  });
+  const tunedTo = (freqHz: number) => model(bareState({ main: { ...bareState().main, freqHz } }), grouped);
+
+  it('offers the steps of the tuned band and follows a band change', () => {
+    expect(tunedTo(14_074_000).rfFrontEnd!.preValues).toEqual([0, 1, 2]);
+    expect(tunedTo(444_450_000).rfFrontEnd!.preValues).toEqual([0, 1]);
+    expect(tunedTo(444_450_000).rfFrontEnd!.preLabels).toEqual({ '0': 'OFF', '1': 'ON' });
+    expect(tunedTo(14_074_000).rfFrontEnd!.preValues).toEqual([0, 1, 2]);
+  });
+});

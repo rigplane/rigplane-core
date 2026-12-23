@@ -198,6 +198,24 @@ manual = "FTX-1 CAT Operation Reference Manual (2508-C), PA command, p. 21"
 note = "shortwave first amplifier"
 
 [[row]]
+control = "preamp"
+side = "none"
+direction = "set"
+value = "VHF AMP on (P1 1; 0 off, 1 on)"
+frame = "PA11;"
+manual = "FTX-1 CAT Operation Reference Manual (2508-C), PA command, p. 21"
+note = "band group P1=1: one stage, off/on (MOR-6247)"
+
+[[row]]
+control = "preamp"
+side = "none"
+direction = "set"
+value = "UHF AMP on (P1 2; 0 off, 1 on)"
+frame = "PA21;"
+manual = "FTX-1 CAT Operation Reference Manual (2508-C), PA command, p. 21"
+note = "band group P1=2: one stage, off/on (MOR-6247)"
+
+[[row]]
 control = "attenuator"
 side = "none"
 direction = "set"
