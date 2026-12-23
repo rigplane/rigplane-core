@@ -923,6 +923,7 @@ class TurnAllocationError(ConnectionError):
 @dataclass
 class _TurnAllocation:
     on_failure: Callable[[TurnFailureReason], None] | None
+    connection: Any
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     sends: set[asyncio.Task[Any]] = field(default_factory=set)
     connection_lost: asyncio.Event = field(default_factory=asyncio.Event)
@@ -934,8 +935,26 @@ class _TurnAllocation:
 _turn_failure_handler: contextvars.ContextVar[
     Callable[[TurnFailureReason], None] | None
 ] = contextvars.ContextVar("rigplane_turn_failure_handler", default=None)
+_turn_ice_connection: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
+    "rigplane_turn_ice_connection", default=None
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _uses_turn_allocation(connection: Any, client: Any) -> bool:
+    """Check aioice's live pairs for the ICE protocol attached to this relay."""
+    if connection is None:
+        return False
+    try:
+        receiver = client.receiver
+        return receiver is not None and any(
+            pair.protocol is receiver and pair.local_candidate.type == "relay"
+            for pair in connection._nominated.values()
+        )
+    except Exception:
+        # If aioice's internal nomination state is unavailable, log only.
+        return False
 
 
 def _refresh_turn_auth(client: Any, turn: Any, response: Any) -> bool:
@@ -1104,13 +1123,20 @@ def install_ice_gathering_policy() -> None:
     async def _bounded_component_candidates(
         self: Any, component: int, addresses: list[str], timeout: int = 5
     ) -> Any:
-        active = _active_policy.get()
-        if active is None:
-            return await original_component(self, component, addresses, timeout=timeout)
-        bound = min(float(timeout), GATHER_TIMEOUT_S)
-        return await _await_component(
-            _policy_component_candidates(self, component, addresses, bound)
-        )
+        # Both gather paths create the TURN client in a child task, which
+        # inherits this connection along with the failure handler.
+        token = _turn_ice_connection.set(self)
+        try:
+            if _active_policy.get() is None:
+                return await original_component(
+                    self, component, addresses, timeout=timeout
+                )
+            bound = min(float(timeout), GATHER_TIMEOUT_S)
+            return await _await_component(
+                _policy_component_candidates(self, component, addresses, bound)
+            )
+        finally:
+            _turn_ice_connection.reset(token)
 
     async def _policy_component_candidates(
         self: Any, component: int, addresses: list[str], bound: float
@@ -1194,7 +1220,9 @@ def install_ice_gathering_policy() -> None:
 
     async def _connect_turn(self: Any) -> Any:
         setattr(
-            self, _TURN_ALLOCATION_ATTR, _TurnAllocation(_turn_failure_handler.get())
+            self,
+            _TURN_ALLOCATION_ATTR,
+            _TurnAllocation(_turn_failure_handler.get(), _turn_ice_connection.get()),
         )
         return await original_connect(self)
 
@@ -1313,7 +1341,9 @@ def install_ice_gathering_policy() -> None:
             extra={"reason": failure, "method": method, "error_code": error_code},
         )
         _start_turn_close(client, allocation)
-        if allocation.on_failure is not None:
+        if allocation.on_failure is not None and _uses_turn_allocation(
+            allocation.connection, client
+        ):
             allocation.on_failure(failure)
         if request.message_method == aioice_stun.Method.REFRESH:
             # Stock refresh() closes the socket on a transaction error.
