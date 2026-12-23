@@ -265,6 +265,45 @@ async def test_hamlib_provider_rejects_non_civ(monkeypatch: Any) -> None:
     )
 
 
+async def test_hamlib_provider_refuses_profile_without_hamlib_model(
+    monkeypatch: Any,
+) -> None:
+    """MOR-6242: a profile declaring no hamlib_model_id (G7250 — no Hamlib
+    entry) is refused with a clear artifact error BEFORE the bridge is
+    constructed, instead of launching rigctld with an invented number."""
+    _FakeBridge.instances.clear()
+    template = _identify_template(profile_id="xiegu_g7250")
+    safety = OperatorSafetyBlock()
+
+    # G7250 is CI-V, so it passes the protocol refusal and reaches the
+    # hamlib-model check.
+    civ_config = RigctldBackendConfig(host="127.0.0.1", port=4532, model="G7250")
+
+    async def fake_build_backend_config(_args: Any) -> Any:
+        return civ_config
+
+    monkeypatch.setattr("rigplane.cli._build_backend_config", fake_build_backend_config)
+    monkeypatch.setattr("rigplane.hamlib_bridge.HamlibBridge", _FakeBridge)
+    monkeypatch.setattr(_validate, "_emit_artifact", lambda artifact, args: None)
+
+    exit_code, artifact = await _validate._run_hardware_hamlib(
+        _base_args(model="G7250"), template, safety
+    )
+
+    assert exit_code == 3
+    assert _FakeBridge.instances == []  # nothing was started
+    assert artifact.metadata["provider"] == "hamlib"
+    assert "hamlib_model_id" not in artifact.metadata
+    checks = [c for level in artifact.levels for c in level.checks]
+    assert any(
+        c.status.value == "fail"
+        and c.failure_domain is not None
+        and c.failure_domain.value == "transport"
+        and "no Hamlib model" in (c.error or "")
+        for c in checks
+    ), [c.error for c in checks]
+
+
 def test_compare_artifacts_diffs_status() -> None:
     def _artifact_dict(freq_status: str, mode_status: str) -> dict[str, Any]:
         return {
@@ -698,6 +737,26 @@ def test_cli_genb_dry_run_degraded_caps_warns(monkeypatch: Any, capsys: Any) -> 
     captured = capsys.readouterr()
     assert "Warning" in captured.err
     assert "dump_caps unavailable" in captured.err or "N/A" in captured.err
+
+
+def test_cli_genb_refuses_profile_without_hamlib_model(
+    monkeypatch: Any, capsys: Any
+) -> None:
+    """MOR-6242: --provider hamlib for a profile with no hamlib_model_id
+    (G7250) stops with a clear message before any dump_caps lookup."""
+    caps_calls: list[Any] = []
+    monkeypatch.setattr(
+        "rigplane.backends.hamlib_models.load_hamlib_caps",
+        lambda model_id: caps_calls.append(model_id),
+    )
+    monkeypatch.setattr(_validate, "_emit_artifact", lambda artifact, args: None)
+
+    args = _make_dry_run_args(model="G7250")
+    rc = _validate.run(args)
+
+    assert rc == 2
+    assert caps_calls == []  # never reached
+    assert "no Hamlib model" in capsys.readouterr().err
 
 
 def test_cli_genb_native_provider_unchanged(monkeypatch: Any) -> None:
@@ -1157,3 +1216,29 @@ async def test_hamlib_provider_bridge_client_config_refusal_is_distinct(
     assert "native radio backend" not in err
     check = artifact.levels[0].checks[0]
     assert "timeout must be > 0" in (check.error or "")
+
+
+def test_radio_validate_write_template_refuses_radio_unknown_to_hamlib(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """The shipped command reports the missing id instead of a traceback (MOR-6242)."""
+    from cli_main_harness import run_main
+
+    out = tmp_path / "g7250.json"
+
+    run = run_main(
+        [
+            "radio-validate",
+            "G7250",
+            "--provider",
+            "hamlib",
+            "--write-template",
+            str(out),
+        ],
+        monkeypatch,
+        capsys,
+    )
+
+    assert run.exit_code == 2
+    assert "no [radio].hamlib_model_id" in run.stderr
+    assert not out.exists()

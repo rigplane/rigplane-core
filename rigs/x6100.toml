@@ -36,6 +36,8 @@
 id = "xiegu_x6100"
 model = "X6100"
 civ_addr = 0x70
+# Hamlib RIG_MODEL_X6100 (`rigctl -l` of Hamlib 4.7.2).
+hamlib_model_id = 3087
 receiver_count = 1
 has_lan = false
 has_wifi = true

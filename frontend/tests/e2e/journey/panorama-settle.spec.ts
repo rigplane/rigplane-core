@@ -12,6 +12,10 @@ import { parseScopeWriteReceipt } from './panorama-receipt';
 import { expectPanoramaSettled, watchPanoramaErrors } from './panorama-guards';
 import { tuningBurstProblems } from './tuning-burst';
 
+// Every test starts its own server and page, so `--shard` may cut inside this
+// file. The config keeps workers: 1, so nothing runs concurrently.
+test.describe.configure({ mode: 'parallel' });
+
 // The tune command's parameters as the producer declares them.
 type SetFreqParams = Extract<RadioIntent, { name: 'set_freq' }>['params'];
 
