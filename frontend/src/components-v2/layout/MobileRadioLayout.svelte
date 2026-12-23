@@ -39,7 +39,7 @@
   import KeyboardHandler from './KeyboardHandler.svelte';
   import SemanticRadioSurfaces from '../wiring/SemanticRadioSurfaces.svelte';
   import type { VfoFactKind } from '../../semantic/VfoIndicatorRow.svelte';
-  import { txClaim } from '../../semantic/rx-tx-surface';
+  import { isReleaseUnconfirmedNotice, txClaim } from '../../semantic/rx-tx-surface';
   import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
   import type { InstrumentComposition } from '../wiring/instrument-composition';
   import MobileChipBar from './mobile-chip-bar.svelte';
@@ -524,6 +524,12 @@
   // only once the readback says on, the unconfirmed mark where the radio
   // declares no TX readback.
   let pttFabClaim = $derived(txClaim(txState));
+  // MOR-6189: the repeats of our PTT-off ended and the radio still reports
+  // transmit. The release is no longer owed, so portrait must add UNKEY here
+  // or it would offer no way to send the release again.
+  let releaseGivenUpOnAir = $derived(
+    pttFabClaim === 'on-air' && isReleaseUnconfirmedNotice(txState.notice),
+  );
 
   // ── TX indicator color: the information channel (managed RF state, then
   // where the frequency sits against the listed ranges) ──
@@ -1182,7 +1188,7 @@
          Both buttons attach the layout's one `pttHold`; the FAB adds
          its press guard. Server authority owns TX. PTT stays large
          (72 px) and under the thumb (MOR-2816). -->
-    {#if pttFabClaim === 'owed'}
+    {#if pttFabClaim === 'owed' || releaseGivenUpOnAir}
       <!-- MOR-6189: a release that is only owed or unconfirmed — the
            radio does NOT report transmit — never takes PTT away (the
            product owner's rule: an unconfirmed release never blocks

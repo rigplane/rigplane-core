@@ -18,6 +18,7 @@ export type ManagedAppTxServerSnapshot = Readonly<{
   txReadback?: 'supported' | 'unsupported';
   releaseRequired?: boolean;
   lastError?: string | null;
+  notice?: string | null;
   lastActuation?: Readonly<{
     operation: 'ptt_on' | 'transmit_on' | 'force_receive';
     result: 'accepted' | 'rejected' | 'uncertain';
@@ -40,6 +41,7 @@ const copyInput = (input: ManagedAppTxServerSnapshot): ManagedAppTxServerSnapsho
   txReadback: input.txReadback ?? 'supported',
   releaseRequired: input.releaseRequired ?? false,
   lastError: input.lastError ?? null,
+  notice: input.notice ?? null,
   lastActuation: input.lastActuation ?? null,
   remainingMs: input.remainingMs ?? null,
   configuredSeconds: input.configuredSeconds ?? null,
@@ -58,6 +60,7 @@ const documentFrom = (input: ManagedAppTxServerSnapshot): ManagedTransmitDocumen
       intent,
       releaseRequired: input.releaseRequired ?? false,
       lastError: input.lastError ?? null,
+      notice: input.notice ?? null,
       txReadback: input.txReadback ?? 'supported',
       lastActuation: input.lastActuation ? { ...input.lastActuation } : null,
       abortErrors: [],

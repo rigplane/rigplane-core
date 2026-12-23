@@ -1878,6 +1878,22 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });
 
+  // MOR-6189: once the repeats end the release is no longer owed. A radio
+  // that still reports TX must keep an UNKEY in portrait; a transmission
+  // without that notice stays as before.
+  it('portrait adds UNKEY beside PTT after a given-up release while the radio still reports TX (MOR-6189)', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: false, notice: 'release_unconfirmed' });
+    const t = mountMobile();
+    expect(fabEl(t)).not.toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-strip-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: false });
+    flushSync();
+    expect(t.querySelector('[data-testid="ptt-strip-unkey"]')).toBeNull();
+  });
+
   // MOR-6189: the readback saying RX does not make the owed release a
   // PTT blocker either — a positive RX observation with the release still
   // owed is the same 'owed' claim, so PTT stays and UNKEY rides along.
