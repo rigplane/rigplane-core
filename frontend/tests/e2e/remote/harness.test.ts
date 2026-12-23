@@ -10,6 +10,7 @@ import {
   parseRelayedAnswer,
   parseSimState,
   unkeyLatencyMs,
+  describeUnsettledUnkey,
   type SimState,
 } from './station';
 
@@ -159,6 +160,54 @@ describe('unkeyLatencyMs: the unkey that answers this press/release', () => {
       released,
     );
     expect(latency).toBeCloseTo(600, 3);
+  });
+});
+
+describe('describeUnsettledUnkey: what the simulator saw when a release never settled', () => {
+  const pressed = 100_000;
+  const released = 101_000;
+
+  it('says the simulator is still keyed', () => {
+    const why = describeUnsettledUnkey(state(true, [[100.05, true]]), pressed, released);
+    expect(why).toBe(
+      'still keyed; press at -1000 ms, release at 0 ms, PTT transitions (ms): on -950',
+    );
+  });
+
+  it('says the transmission was cut before the release', () => {
+    const why = describeUnsettledUnkey(
+      state(false, [[100.05, true], [100.4, false]]),
+      pressed,
+      released,
+    );
+    expect(why).toContain('was unkeyed before the release;');
+    expect(why).toContain('on -950, off -600');
+  });
+
+  it('does not blame an earlier transmission on this press', () => {
+    const why = describeUnsettledUnkey(
+      state(false, [[97, true], [98, false]]),
+      pressed,
+      released,
+    );
+    expect(why).toContain('was not keyed between the press and the release;');
+  });
+
+  it('keeps the side of the release and says what it left out', () => {
+    const journal: [number, boolean][] = Array.from({ length: 11 }, (_, i) => [
+      90 + i * 0.1,
+      i % 2 === 0,
+    ]);
+    journal.push([100.9996, false]);
+    const why = describeUnsettledUnkey(state(false, journal), pressed, released);
+    expect(why).toContain('(ms): 2 older omitted, ');
+    expect(why.endsWith('off -1')).toBe(true);
+  });
+
+  it('says this press never keyed the simulator', () => {
+    const why = describeUnsettledUnkey(state(false, []), pressed, released);
+    expect(why).toContain('was not keyed between the press and the release;');
+    expect(why).toContain('PTT transitions (ms): none');
   });
 });
 
