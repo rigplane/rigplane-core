@@ -471,9 +471,11 @@ it('acquires IC-705 radio memories only with memory_read, renders them, and reca
     expect(url.pathname).toBe('/api/v1/memories');
     requests.push(url);
     const group = Number(url.searchParams.get('group') ?? 0);
+    // The server serializes EVERY slot of the range — an empty group is a
+    // page of `empty: true` slots, never a page with no entries (MOR-6204).
     const entries = group === 0
       ? golden.entries.filter((entry) => entry.channel <= 4).map((entry) => ({ ...entry, group }))
-      : [];
+      : [0, 1, 2, 3, 4].map((channel) => ({ group, channel, empty: true, status: 'empty' as const }));
     const page: MemoryPageDto = {
       ...golden, group, groups: { first: 0, last: 1 },
       channels: { first: 0, last: 4 }, entries,

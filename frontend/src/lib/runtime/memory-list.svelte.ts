@@ -160,18 +160,24 @@ export class MemoryBookController {
         const request = this.#queue[0];
         const page = await this.#fetchPage({ ...request, count: PAGE_SIZE }, abort.signal);
         if (!current()) return;
-        this.#queue.shift();
         if (request.group !== undefined && page.group !== request.group) {
-          // The server answered for another group: the requested group has no
-          // page here. Skip its rows and move past the requested group, so a
-          // fake that repeats one page cannot loop forever (MOR-6204).
+          // MOR-6204: the server answered for ANOTHER group — this group
+          // stays unread. Fail with Retry (the request stays at the queue
+          // head) instead of ending "ready" with its slots hidden.
           this.#recordSpans(page);
-          this.#readGroups.add(request.group);
-          this.#enqueueNextGroup(request.group);
-          continue;
+          this.#fail(`the page answered group ${page.group}, not group ${request.group}`);
+          return;
         }
+        if (page.entries.length === 0) {
+          // MOR-6204: an empty page leaves the requested slots unread —
+          // fail with Retry; unread slots are never a completed read.
+          this.#recordSpans(page);
+          this.#fail('the page carried no channels');
+          return;
+        }
+        this.#queue.shift();
         this.#acceptPage(page);
-        this.#enqueueRest(page, request);
+        if (!this.#enqueueRest(page, request)) return;
       }
       this.partial = false; // a completed read is complete again
       this.#refreshing = false;
@@ -259,16 +265,28 @@ export class MemoryBookController {
     }
   }
 
-  #enqueueRest(page: MemoryPageDto, request: { group?: number; start?: number }): void {
-    const last = page.entries.at(-1)?.channel;
-    if (last !== undefined && last < page.channels.last) {
-      // A stale page that does not advance past the requested start would ask
-      // for the same page forever: end the group instead (MOR-6204).
+  /** Fails the read on a bad page; the request to retry stays at the head. */
+  #fail(message: string): void {
+    this.status = 'error';
+    this.partial = this.entries.length > 0;
+    this.error = message;
+  }
+
+  /** Queues what follows an accepted page; false when the page failed the read. */
+  #enqueueRest(page: MemoryPageDto, request: { group?: number; start?: number }): boolean {
+    const last = page.entries.at(-1)!.channel; // the caller rejected empty pages
+    if (last < page.channels.last) {
       const requestedStart = request.start ?? page.channels.first;
       if (last + 1 > requestedStart) {
         this.#queue.push({ group: page.group, start: last + 1 });
-        return;
+        return true;
       }
+      // MOR-6204: a page that does not advance past the requested start
+      // would ask for itself forever — fail with Retry (the same page is
+      // re-requested) instead of ending "ready" with the rest unread.
+      this.#queue.unshift(request);
+      this.#fail('the page did not advance');
+      return false;
     }
     // The group is done — also when a continuation came back empty. Move to
     // the next group exactly once; the queue never holds more than one
@@ -285,5 +303,6 @@ export class MemoryBookController {
     }
     this.#readGroups.add(page.group);
     this.#enqueueNextGroup(page.group);
+    return true;
   }
 }

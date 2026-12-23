@@ -138,20 +138,24 @@ describe('MemoryBookController', () => {
     expect(book.error).toBe('lost');
   });
 
-  it('an empty continuation ends the group once — no group is read twice', async () => {
+  it('an empty page fails the read with Retry — unread slots never end as ready (MOR-6204)', async () => {
     // A sparse group: the radio reports channels 1..16 but answers only for
-    // 1..8; the continuation page comes back empty.
+    // 1..8; the continuation page comes back empty. Channels 9..16 are
+    // UNREAD: the read must fail with Retry, not end "ready" with the slots
+    // hidden. When the radio recovers, Retry re-asks the failed page.
+    let emptyOnce = true;
     const fetchPage = vi.fn(async (request: Request): Promise<MemoryPageDto> => {
       const group = request.group ?? 0;
       const start = request.start ?? 1;
-      if (start > (group === 0 ? 8 : 3)) {
+      if (start > (group === 0 ? 8 : 3) && !(group === 0 && !emptyOnce)) {
         return {
           addressing: 'group_channel', group, groups: { first: 0, last: 1 },
           channels: { first: 1, last: group === 0 ? 16 : 3 }, recall: true, entries: [],
         };
       }
+      const last = group === 0 ? (emptyOnce ? 8 : 16) : 3;
       const entries: MemoryEntryDto[] = Array.from(
-        { length: group === 0 ? Math.min(8 - start + 1, 25) : 3 - start + 1 },
+        { length: last - start + 1 },
         (_, i) => ({ group, channel: start + i, empty: false, name: `G${group}C${start + i}` }),
       );
       return {
@@ -161,18 +165,26 @@ describe('MemoryBookController', () => {
     });
     const book = new MemoryBookController(fetchPage);
     book.load();
-    await untilStatus(book, 'ready');
+    await untilStatus(book, 'error');
 
-    const group1Calls = fetchPage.mock.calls.filter(([request]) => request.group === 1);
-    expect(group1Calls).toHaveLength(1);
-    expect(book.entries.filter((entry) => entry.group === 1)).toHaveLength(3);
+    // The failed read keeps the rows it read, marked partial, with Retry.
+    expect(book.partial).toBe(true);
     expect(book.entries.filter((entry) => entry.group === 0)).toHaveLength(8);
+
+    emptyOnce = false;
+    book.retry();
+    await untilStatus(book, 'ready');
+    // Retry re-asked the failed page first, then finished the book once.
+    expect(fetchPage.mock.calls.filter(([request]) => request.group === 1)).toHaveLength(1);
+    expect(book.entries.filter((entry) => entry.group === 0)).toHaveLength(16);
+    expect(book.entries.filter((entry) => entry.group === 1)).toHaveLength(3);
+    expect(book.partial).toBe(false);
   });
 
-  it('a page that never advances past the requested start ends the read instead of looping', async () => {
-    // A fake that answers every request with the same first page: without the
-    // no-advance guard the loader asks for the next page forever. The fake
-    // throws past a small bound, so the old code fails here instead of
+  it('a wrong-group page fails the read with Retry instead of skipping the group (MOR-6204)', async () => {
+    // A fake that answers every request with the same first page: group 1
+    // would stay unread, and ending "ready" would hide its slots. The fake
+    // throws past a small bound, so a looping loader fails here instead of
     // hanging (and eating the heap) like the component suite did.
     const stuck: MemoryPageDto = {
       addressing: 'group_channel', group: 0, groups: { first: 0, last: 1 },
@@ -191,11 +203,50 @@ describe('MemoryBookController', () => {
     });
     const book = new MemoryBookController(fetchPage);
     book.load();
-    await untilStatus(book, 'ready');
+    await untilStatus(book, 'error');
 
-    // The first page, then one attempt at the next group — then the read ends.
-    expect(fetchPage).toHaveBeenCalledTimes(2);
+    // The first page read group 0; group 1's page answered group 0 — failed,
+    // partial (the read rows stay), and Retry re-asks group 1.
+    expect(book.partial).toBe(true);
     expect(book.entries).toHaveLength(3);
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+    book.retry();
+    await untilStatus(book, 'error');
+    expect(fetchPage).toHaveBeenCalledTimes(3);
+    expect(fetchPage.mock.calls[2][0]).toEqual({ group: 1, count: 25 });
+  });
+
+  it('a page that does not advance fails the read with Retry instead of looping (MOR-6204)', async () => {
+    // A stale page that repeats the first page for the continuation
+    // request: channels past 24 stay unread, so the read fails with Retry —
+    // never "ready", and never an infinite same-page loop either.
+    const first: MemoryPageDto = {
+      addressing: 'group_channel', group: 0, groups: { first: 0, last: 0 },
+      channels: { first: 0, last: 60 }, recall: true,
+      entries: Array.from({ length: 25 }, (_, i) => ({
+        group: 0, channel: i, empty: false, name: `C${i}`,
+      })),
+    };
+    let calls = 0;
+    const fetchPage = vi.fn(async (): Promise<MemoryPageDto> => {
+      calls += 1;
+      if (calls > 10) throw new Error('runaway: the loader asked past the bound');
+      return first;
+    });
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await untilStatus(book, 'error');
+
+    expect(book.partial).toBe(true);
+    expect(book.entries).toHaveLength(25);
+    // Retry re-requests the SAME page (the continuation), never a fresh read.
+    book.retry();
+    await untilStatus(book, 'error');
+    expect(fetchPage.mock.calls.map(([request]) => request)).toEqual([
+      { count: 25 },
+      { group: 0, start: 25, count: 25 },
+      { group: 0, start: 25, count: 25 },
+    ]);
   });
 
   it('pause stops the asking and keeps the rows; resume continues from the page it stopped on (MOR-6204)', async () => {

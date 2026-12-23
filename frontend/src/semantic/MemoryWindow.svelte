@@ -411,9 +411,11 @@
             </div>
           </div>
         {:else}
-          {#if book?.status === 'loading' && visible.length === 0}
+          {#if (book?.status === 'loading' || book?.status === 'paused' || book?.status === 'idle') && visible.length === 0}
             <!-- An unread group or a search over a book still being read says
-                 so — with progress — never "nothing found" (MOR-6204). -->
+                 so — with progress — never "nothing found" (MOR-6204). The
+                 same holds while the read is paused or not started yet:
+                 unread slots are never "no matches". -->
             <p class="mw-empty" data-testid="mw-reading">
               {t('core.memory.window.reading')} {book?.readSlots ?? 0} / {book?.totalSlots ?? 0}
             </p>
