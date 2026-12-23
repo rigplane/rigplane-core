@@ -5,6 +5,7 @@ import {
 } from '$lib/radio/filter-controls';
 import { modeHasTwinPbt, relativeVfoIdentityUnknown, resolveFilterModeConfig } from '$lib/runtime/props/panel-props';
 import { flattenBands } from '$lib/radio/band-plan';
+import type { PassbandShift } from '$lib/radio/passband';
 import type { ScopeGeometry } from '$lib/runtime/scope-frame';
 import { qualifyDisplayObservation, qualifyRadioDisplayObservation } from './display-observation';
 import { derivePresentationCapabilities, type ReceiverId } from './presentation-capabilities';
@@ -20,7 +21,9 @@ export interface ScopePassbandTuple {
   readonly frequencyHz: number;
   readonly mode: string;
   readonly widthHz: number;
+  /** Scalar shift readback, averaged for twin PBT. */
   readonly shiftHz: number;
+  readonly shift: PassbandShift;
   readonly frameMode: number;
   readonly startHz: number;
   readonly endHz: number;
@@ -315,11 +318,13 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   );
   const innerHz = !native && pbtMechanism && validScale && inner !== undefined ? toHz(inner) : null;
   const outerHz = !native && pbtMechanism && validScale && outer !== undefined ? toHz(outer) : null;
-  const shiftHz = native ? shift : shiftKnownZero ? 0
-    : innerHz !== null && outerHz !== null ? deriveIfShift(innerHz, outerHz) : undefined;
+  const passbandShift: PassbandShift | null = native
+    ? typeof shift === 'number' && Number.isFinite(shift) ? { kind: 'if-shift', hz: shift } : null
+    : shiftKnownZero ? { kind: 'none' }
+      : innerHz !== null && outerHz !== null ? { kind: 'twin-pbt', innerHz, outerHz } : null;
   if (invalid || !positive(frequency) || !positive(width) || !mode || !caps.modes?.some((m) => modeName(m) === mode)
     || !integer(filter) || filter === 0 || !caps.filters.includes(`FIL${filter}`)
-    || (has('data_mode') && !integer(data)) || typeof shiftHz !== 'number' || !Number.isFinite(shiftHz)) {
+    || (has('data_mode') && !integer(data)) || passbandShift === null) {
     result.reason = 'invalid-observation'; return result;
   }
   if (!session || session.state !== 'connected' || !integer(session.epoch) || session.epoch === 0) return result;
@@ -341,7 +346,9 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   // Pixel presence distinguishes the grant from actual frame evidence.
   result.placeholder = !geometry.hasPixels && facts.lastFrameHasPixels;
   result.silent = geometry.hasPixels && geometry.freshness !== 'fresh';
-  const tuple = Object.freeze({ frequencyHz: frequency, mode, widthHz: width, shiftHz,
+  const shiftHz = passbandShift.kind === 'twin-pbt' ? deriveIfShift(passbandShift.innerHz, passbandShift.outerHz)
+    : passbandShift.kind === 'if-shift' ? passbandShift.hz : 0;
+  const tuple = Object.freeze({ frequencyHz: frequency, mode, widthHz: width, shiftHz, shift: Object.freeze(passbandShift),
     frameMode: geometry.mode, startHz: geometry.view.startHz, endHz: geometry.view.endHz });  // A held-stale value carrying provider-confirmed readback is still an
   // authoritative radio fact.  IC-7610 polling intervals intentionally exceed
   // some field max-age windows, so requiring every passband leaf to be fresh in
@@ -367,11 +374,9 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
     strict: frequencyAligned && !!strict && strict.receiver === receiver && strict.frequencyHz === frequency
       && modeName(strict.mode ?? undefined) === mode && strict.filter === `FIL${filter}`
       && strict.filterWidthHz === width
-      // Modes WITH twin PBT keep the exact two-derivation equality. In the
-      // known-zero cases (mode without twin PBT; a radio with no shift
-      // mechanism at all, MOR-5172) the authority structurally has no shift
-      // reading, so null is the expected value there — not a loosening.
-      && (shiftKnownZero ? strict.ifShiftHz === null : strict.ifShiftHz === shiftHz)
+      && (passbandShift.kind === 'twin-pbt'
+        ? strict.pbtInnerHz === passbandShift.innerHz && strict.pbtOuterHz === passbandShift.outerHz
+        : strict.ifShiftHz === (passbandShift.kind === 'none' ? null : passbandShift.hz))
       && (!has('data_mode') || strict.dataMode === data),
   };
   return result;

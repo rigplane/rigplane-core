@@ -1258,6 +1258,89 @@ class TestRecallThroughTheControlHandler:
 
 
 # ---------------------------------------------------------------------------
+# MOR-5724: the frame the page's Recall click sends.
+#
+# ``tests/fixtures/memory-recall-click-wire.json`` is read by both sides of
+# the seam that shipped broken: the page's Recall sent ``{channel}``, which
+# the server treats as the select a Store writes through, and no test
+# compared the frames the page sends with the frames the server needs. The
+# vitest file ``semantic-memory-wiring.component.test.ts`` clicks Recall for
+# every row of the fixture and requires the page to send exactly
+# ``request``; the tests below send that same ``request`` over the control
+# WebSocket of a real WebServer and require the radio to receive exactly
+# ``wire``: the channel select and then the switch to the Memory mode, and
+# nothing else (no memory-to-VFO copy behind it).
+# ---------------------------------------------------------------------------
+
+_RECALL_CLICK_WIRE = _REPO / "tests" / "fixtures" / "memory-recall-click-wire.json"
+
+
+def _recall_clicks(backend: str) -> list[dict[str, Any]]:
+    """The fixture's Recall clicks on one backend family."""
+    document = json.loads(_RECALL_CLICK_WIRE.read_text())
+    clicks = [click for click in document["clicks"] if click["backend"] == backend]
+    assert clicks, f"{_RECALL_CLICK_WIRE.name} names no {backend} click"
+    return clicks
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "click", _recall_clicks("icom_civ"), ids=lambda click: click["id"]
+)
+async def test_recall_click_frame_puts_an_icom_radio_on_the_channel(
+    click: dict[str, Any], virtual_clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = _recall_web_stack(click["model"], virtual_clock, monkeypatch, count=1)
+    async with stack as (web, transport, entries, consumer):
+        frames = [bytes.fromhex(frame) for frame in click["wire"]]
+        _ack_each(transport, len(frames), click["civ_address"])
+        request = click["request"]
+        request_task = asyncio.create_task(
+            _request(web, "ws", request["name"], request["params"])
+        )
+        status, result = await _await_request(request_task, "the recall to complete")
+        await consumer
+
+    assert status is None
+    assert result["ok"] is True
+    assert result["result"] == click["result"]
+    assert [entry.command for entry in entries] == [
+        SetMemoryMode(click["channel"], click["group"])
+    ]
+    assert [packet[CIV_HEADER_SIZE:] for packet in transport.sent_packets] == frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "click", _recall_clicks("yaesu_cat"), ids=lambda click: click["id"]
+)
+async def test_recall_click_frame_puts_a_yaesu_radio_on_the_channel(
+    click: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    radio, cat = _ftx1_mode_readback(b"VM011;", monkeypatch)
+    async with _ftx1_web_peer(radio) as (web, entries, consumer):
+        request = click["request"]
+        request_task = asyncio.create_task(
+            _request(web, "ws", request["name"], request["params"])
+        )
+        status, result = await _await_request(request_task, "the recall to complete")
+        await await_until(
+            lambda: consumer.done(), description="the recall consumer to finish"
+        )
+        await consumer
+
+    assert status is None
+    assert result["ok"] is True
+    assert result["result"] == click["result"]
+    assert [entry.command for entry in entries] == [
+        SetMemoryMode(click["channel"], click["group"])
+    ]
+    assert cat.written == [frame.encode("ascii") for frame in click["wire"]]
+
+
+# ---------------------------------------------------------------------------
 # MOR-5759 A2: the VFO/memory tuning state (source, channel, channel name).
 #
 # The reply shapes are the real radios': the FTX-1 answers per the profile's

@@ -239,8 +239,8 @@ async function readTrace(page: Page, frames: ReturnType<typeof watchScopeFrames>
 
   const start = frames.length;
   await page.evaluate(() => { window.waterfallTraceSamples.length = 0; });
-  await expect.poll(() => frames.slice(start).filter(frame => frame.pixels).length).toBeGreaterThanOrEqual(count);
-  await expect.poll(() => page.evaluate(() => window.waterfallTraceSamples.length)).toBeGreaterThanOrEqual(count);
+  await expect.poll(() => frames.slice(start).filter(frame => frame.pixels).length, { timeout: 0 }).toBeGreaterThanOrEqual(count);
+  await expect.poll(() => page.evaluate(() => window.waterfallTraceSamples.length), { timeout: 0 }).toBeGreaterThanOrEqual(count);
   return page.evaluate(size => window.waterfallTraceSamples.slice(-size), count);
 }
 
@@ -281,7 +281,9 @@ async function watchWaterfall(page: Page) {
 }
 
 // Capture only while checking pixels; a request is fulfilled by a subsequent real draw.
-async function expectWaterfallPixel(page: Page, kind: 'floor' | 'center', expected: string, options?: { not?: boolean; timeout?: number }) {
+// The wait ends on what the page draws, not on a clock: a page that stalls past the controller lease
+// reconnects and draws the expected pixel seconds late (MOR-5999). The test timeout bounds a page that never does.
+async function expectWaterfallPixel(page: Page, kind: 'floor' | 'center', expected: string, options?: { not?: boolean }) {
   const request = await page.evaluate(() => {
     const id = ++window.waterfallCaptureSerial;
     window.waterfallCaptureRequest = id;
@@ -296,7 +298,7 @@ async function expectWaterfallPixel(page: Page, kind: 'floor' | 'center', expect
       const matches = kind === 'floor' ? value === expected : value.includes(expected);
       return negate ? !matches : matches;
     }, { selector: WATERFALL_CANVAS, request, kind, expected, negate: !!options?.not }),
-    { timeout: options?.timeout }).toBe(true);
+    { message: `Waterfall ${kind} pixel ${options?.not ? 'other than ' : ''}${expected}`, timeout: 0 }).toBe(true);
   } finally {
     await page.evaluate(id => {
       if (window.waterfallCaptureRequest === id) window.waterfallCaptureRequest = 0;
@@ -463,7 +465,7 @@ for (const portrait of [false, true]) {
         await afterPaintedRows(page);
         await expectWaterfallPixel(page, 'floor', DARK, { not: true });
         await afterPaintedRows(page);
-        await expectWaterfallPixel(page, 'floor', DARK, { timeout: 22_000 });
+        await expectWaterfallPixel(page, 'floor', DARK);
         await expectWaterfallPixel(page, 'center', CARRIER_AT_WHITE);
         expect(writes()).toEqual([10]);
         return;

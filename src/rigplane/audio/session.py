@@ -352,6 +352,14 @@ class AudioSession:
         return self._state
 
     @property
+    def rx_repair_running(self) -> bool:
+        """Whether the session's receive-audio repair task is in flight
+        (MOR-6056). False on a radio without the repair loop (no
+        :class:`~rigplane.audio.rx_repair.RxRepairRadio`)."""
+        repair = self._rx_repair
+        return repair is not None and repair.running
+
+    @property
     def reported_state(self) -> AudioSessionState:
         """The state events, snapshots and the runtime payload show (MOR-6056).
 

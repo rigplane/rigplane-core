@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 import aiohttp
@@ -108,36 +109,51 @@ async def test_cold_poll_enables_web_mode_filter_and_readback(model: str) -> Non
 
 
 async def _poll_active_and_check_sink(stack: soak_driver._SimulatorStack) -> None:
+    """One active-receiver poll, then: the reply retires the sink of a read that has left.
+
+    A reply belongs to the oldest SENT read (MOR-4384), not to the first sink
+    registered. On a loaded host an earlier read's late reply can arrive while
+    ours is registered and not yet sent, and ours can expire before its own
+    reply is looked at (MOR-6072).
+    """
     radio = stack.radio
     tracker = radio._civ_request_tracker
     loop = asyncio.get_running_loop()
-    retired: asyncio.Future[tuple[int | None, bool]] = loop.create_future()
+    # (token, retired) of the sink a reply was for; None when no read was open for it.
+    outcome: asyncio.Future[tuple[int, bool] | None] = loop.create_future()
 
     def observe_reply(raw: bytes) -> None:
         frame = parse_civ_frame(raw)
         if frame.command != 0x07 or frame.data not in (b"\xd2\x00", b"\xd2\x01"):
             return
-        token = next(
-            (
-                waiter.token
-                for waiter in tracker._ack_waiters
-                if waiter.future is None
-                and waiter.generation == tracker.generation
-                and (key := waiter.response_key) is not None
-                and key.command == 0x07
-                and key.data_prefix == b"\xd2"
-            ),
-            None,
-        )
+        reply = outcome
+        if reply.done():
+            return
+        # Routing drops a sink older than the answer window before it resolves,
+        # so this reply cannot be what retires one.
+        oldest = time.monotonic() - radio._civ_get_timeout
+        sinks = [
+            waiter
+            for waiter in tracker._ack_waiters
+            if waiter.future is None
+            and waiter.generation == tracker.generation
+            and (key := waiter.response_key) is not None
+            and key.command == 0x07
+            and key.data_prefix == b"\xd2"
+            and (waiter.sent_monotonic or waiter.created_monotonic) > oldest
+        ]
+        sent = [waiter for waiter in sinks if waiter.sent_monotonic is not None]
+        if not sent:
+            # With a read still to leave, its own reply follows; else ask again.
+            if not sinks:
+                reply.set_result(None)
+            return
+        token = min(sent, key=lambda waiter: waiter.sent_order).token
 
         def after_route() -> None:
-            if not retired.done():
-                retired.set_result(
-                    (
-                        token,
-                        all(waiter.token != token for waiter in tracker._ack_waiters),
-                    )
-                )
+            if not reply.done():
+                retired = all(waiter.token != token for waiter in tracker._ack_waiters)
+                reply.set_result((token, retired))
 
         loop.call_soon(after_route)
 
@@ -149,17 +165,22 @@ async def _poll_active_and_check_sink(stack: soak_driver._SimulatorStack) -> Non
             if query.command == 0x07 and query.data == b"\xd2"
         )
         assert stack.web._radio_poller is not None
+        # Also fails a poll that registers no keyed sink at all: it never settles.
         async with asyncio.timeout(10):
             while True:
+                outcome = loop.create_future()
                 try:
                     await stack.web._radio_poller._send_one_state_query(query)
                 except BackgroundSendDropped:
                     await asyncio.sleep(0.01)
-                else:
+                    continue
+                # A read can be lost after it was queued: ask again once its
+                # answer window has passed.
+                await asyncio.wait({outcome}, timeout=radio._civ_get_timeout)
+                if outcome.done() and (settled := outcome.result()) is not None:
                     break
-            token, removed = await retired
-        assert token is not None, "active poll reply had no keyed response sink"
-        assert removed, "active poll reply left its response sink pending"
+        _, retired = settled
+        assert retired, "active poll reply left its response sink pending"
     finally:
         subscription.close()
 

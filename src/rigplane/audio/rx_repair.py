@@ -136,6 +136,12 @@ class RxSilenceRepair:
         # logs only when the reason CHANGES, never on every tick.
         self._offer_refusal_reason: str | None = None
 
+    @property
+    def running(self) -> bool:
+        """Whether a repair task is in flight: it exists and is not done."""
+        task = self._audio_silence_repair_task
+        return task is not None and not task.done()
+
     def handle_session_event(self, reason: str) -> None:
         """React to an :class:`AudioSession` liveness event (MOR-3401).
 
