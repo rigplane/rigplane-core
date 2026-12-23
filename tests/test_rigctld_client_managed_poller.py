@@ -274,28 +274,29 @@ async def test_transmit_recovers_after_rigctld_restart(tmp_path):
         await poller.start()
         try:
             await await_until(
-                lambda: composition.authority.snapshot_nowait().provider_generation
-                is not None,
+                lambda: (
+                    composition.authority.snapshot_nowait().provider_generation
+                    is not None
+                ),
                 timeout=10.0,
                 description="the initial managed-TX provider",
             )
+            before = composition.authority.snapshot_nowait().provider_generation
             # Restart the daemon on the same port: the drop retires the
             # provider, the poller reopens the socket by itself.
             await fake.stop()
             replacement = FakeRigctldServer(host=host, port=port)
             await replacement.start()
             try:
+                # The old provider is still published until the poller notices
+                # the drop, so wait for a different one, not for any.
                 await await_until(
-                    lambda: radio.connected,
+                    lambda: (
+                        composition.authority.snapshot_nowait().provider_generation
+                        not in (None, before)
+                    ),
                     timeout=10.0,
-                    description="the poller to reconnect",
-                )
-                await await_until(
-                    lambda: composition.authority.snapshot_nowait()
-                    .provider_generation
-                    is not None,
-                    timeout=10.0,
-                    description="the managed-TX provider to return",
+                    description="a new managed-TX provider after the restart",
                 )
                 submission = await composition.authority.submit_transmit_on()
                 await submission.wait_settlement()
@@ -306,6 +307,12 @@ async def test_transmit_recovers_after_rigctld_restart(tmp_path):
                 assert release.outcome is ManagedTxOutcome.ACCEPTED
                 assert "T 0" in replacement.commands_seen
             finally:
+                # Shutdown sends a release of its own, so the daemon has to
+                # outlive it: a release with no daemon is retried until the
+                # operator forces the quit.
+                await poller.stop()
+                await composition.shutdown(asyncio.Event())
+                await radio.disconnect()
                 await replacement.stop()
         finally:
             await poller.stop()

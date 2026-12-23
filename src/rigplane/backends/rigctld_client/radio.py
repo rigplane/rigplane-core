@@ -252,9 +252,7 @@ class RigctldClientObservationPoller:
         try:
             await self._radio._publish_managed_tx_command_path()
         except Exception:
-            logger.warning(
-                "rigctld-client managed TX re-arm failed", exc_info=True
-            )
+            logger.warning("rigctld-client managed TX re-arm failed", exc_info=True)
 
     async def _poll_medium(self) -> None:
         from .observations import RigctldClientObservationAdapter
