@@ -362,6 +362,107 @@ async def test_running_lan_radio_returns_to_ready_after_udp_blackhole_blocks_rec
     assert run.sim.login_count > initial_logins, run.diagnostic()
 
 
+@pytest.mark.parametrize("radio_model", ["IC-705"])
+async def test_waiting_get_freq_leaves_login_to_resident_reconnect_loop(
+    running_radio: _RunningRadio, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = running_radio
+    radio = run.radio
+    runtime = radio._civ_runtime
+    phase = radio._control_phase
+    release_started = asyncio.Event()
+    command_waiting = asyncio.Event()
+    resume_command = asyncio.Event()
+    discovery_started = asyncio.Event()
+    radio_returned = asyncio.Event()
+    reconnect_discoveries = 0
+    initial_logins = run.sim.login_count
+    release = phase.release
+    wait_for_recovery = runtime._wait_for_civ_transport_recovery
+    discover = transport.IcomTransport._discover
+
+    async def release_with_waiting_command() -> None:
+        if asyncio.current_task() is runtime._reconnect_task:
+            release_started.set()
+            await command_waiting.wait()
+        await release()
+
+    async def read_during_release() -> int:
+        await release_started.wait()
+        return await radio.get_freq(bypass_cache=True)
+
+    async def wait_during_handoff(timeout: float | None = None) -> None:
+        if asyncio.current_task() is command:
+            command_waiting.set()
+            await resume_command.wait()
+        await wait_for_recovery(timeout=timeout)
+
+    async def observe_discovery(ctrl: transport.IcomTransport) -> None:
+        nonlocal reconnect_discoveries
+        loop_task = radio._reconnect_task
+        if (
+            ctrl is radio._ctrl_transport
+            and loop_task is not None
+            and not loop_task.done()
+        ):
+            reconnect_discoveries += 1
+            if reconnect_discoveries == 1:
+                discovery_started.set()
+                await radio_returned.wait()
+        await discover(ctrl)
+
+    monkeypatch.setattr(phase, "release", release_with_waiting_command)
+    monkeypatch.setattr(
+        runtime, "_wait_for_civ_transport_recovery", wait_during_handoff
+    )
+    monkeypatch.setattr(transport.IcomTransport, "_discover", observe_discovery)
+    command = asyncio.create_task(read_during_release())
+    try:
+        run.sim.fault_plan = FaultPlan(
+            control_to_client=FaultRule(drop_probability=1.0),
+            civ_to_client=FaultRule(drop_probability=1.0),
+        )
+        assert runtime.request_recovery_now("LAN session lost")
+        await run.clock.elapse_until(
+            discovery_started.is_set,
+            limit=90.0,
+            description="lifecycle exhaustion and resident control discovery",
+        )
+        assert any(
+            reason == session_lifecycle.LifecycleErrorReason.RECOVERY_EXHAUSTED.value
+            for _, _, reason, _ in run.lifecycle
+        ), run.diagnostic()
+        assert command_waiting.is_set() and not command.done()
+        loop_task = radio._reconnect_task
+        assert loop_task is not None and not loop_task.done()
+
+        # The command sees an open control socket while the loop owns login.
+        resume_command.set()
+        await run.clock.elapse(0)
+        assert runtime._fast_reconnect_task is None, "get_freq started a second login"
+        assert not command.done()
+
+        restored_hz = run.frequency + 1_000
+        run.sim.set_frequency(restored_hz)
+        run.sim.fault_plan = None
+        radio_returned.set()
+        await run.clock.elapse_until(
+            lambda: loop_task.done() and command.done(),
+            limit=12.0,
+            description="resident reconnect and waiting frequency read",
+        )
+        loop_task.result()
+        assert command.result() == restored_hz
+        assert radio.connected and radio.radio_ready
+        assert reconnect_discoveries == 1
+        assert run.sim.login_count == initial_logins + 1
+    finally:
+        command.cancel()
+        command_waiting.set()
+        radio_returned.set()
+        await asyncio.gather(command, return_exceptions=True)
+
+
 @dataclass
 class _TokenReplies(FaultRule):
     accepted: int = 0

@@ -4856,10 +4856,12 @@ class CivRuntime:
             )
 
     def _handoff_in_progress(self) -> bool:
-        """The data watchdog's detached recovery still owes the lifecycle its
-        recovery (``_watchdog_recover``): it is live and no lifecycle recovery
-        is running yet.
+        """The host reconnect loop is running, or the data watchdog is about
+        to hand recovery to the lifecycle.
         """
+        host_reconnect = getattr(self._host, "_reconnect_task", None)
+        if host_reconnect is not None and not host_reconnect.done():
+            return True
         live = self._reconnect_task
         if live is None or live.done():
             return False
