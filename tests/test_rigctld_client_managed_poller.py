@@ -843,6 +843,111 @@ async def test_shutdown_drains_keyed_radio_after_poller_reconnect(
                 await replacement.stop()
 
 
+@pytest.mark.timeout(60)
+async def test_yaesu_shutdown_drains_keyed_radio_after_poller_reconnect(
+    tmp_path, monkeypatch
+):
+    from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+    from rigplane_testkit.yaesu import FakeCatRadio
+    from test_yaesu_audio import FakeAudioDriver
+
+    signals: list = []
+    monkeypatch.setattr(
+        web_server,
+        "_install_shutdown_signal_handlers",
+        lambda _loop, handler: signals.append(handler),
+    )
+    old = FakeCatRadio()
+    replacement = FakeCatRadio()
+    await old.start()
+    radio = YaesuCatRadio(old.device_url, profile="ftx1", audio_driver=FakeAudioDriver())
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+    reconnect_started = asyncio.Event()
+    allow_reconnect = asyncio.Event()
+    reconnect = radio._transport.reconnect
+
+    async def gated_reconnect():
+        reconnect_started.set()
+        await allow_reconnect.wait()
+        await reconnect()
+
+    monkeypatch.setattr(radio._transport, "reconnect", gated_reconnect)
+
+    async def serve():
+        await server.serve_forever(
+            on_shutdown_signal=backstop.arm,
+            on_tx_release=backstop.protect,
+            before_cancel_all=backstop.wait_for_releases,
+        )
+
+    serving = None
+    backstop = None
+    session = None
+    try:
+        await radio.connect()
+        prepare_managed_tx_observation_generation(server)
+        await composition.bind_state_store(server.command_state_store)
+        attach_managed_tx_composition(server, composition)
+        serving = asyncio.create_task(serve())
+        backstop = cli._ShutdownBackstop(serving, bound_s=60)
+        session = cli._ManagedTxRadioSession(radio, composition, backstop)
+        await await_until(
+            lambda: bool(signals)
+            and composition.authority.snapshot_nowait().provider_generation is not None,
+            timeout=_RECOVER_S,
+            description="serving Yaesu with a provider",
+        )
+        _assert_accepted(*await _command(server.port, "transmit_on"), "transmit_on")
+        await await_until(lambda: old.ptt, timeout=_RECOVER_S, description="Yaesu keyed")
+        assert "TX1;" in old.commands
+        await old.stop()
+        await asyncio.wait_for(reconnect_started.wait(), timeout=_RECOVER_S)
+        await await_until(
+            lambda: composition.authority.snapshot_nowait().provider_generation is None,
+            timeout=_RECOVER_S,
+            description="Yaesu provider disconnected",
+        )
+        signals[0]()
+        await await_until(
+            lambda: composition._shutdown_task is not None,
+            timeout=_RECOVER_S,
+            description="Yaesu shutdown under way",
+        )
+        assert composition.release_required
+        commands_before_refusal = old.commands
+        status, refused = await _command(server.port, "transmit_on")
+        assert status == 409
+        assert refused["result"] == "rejected"
+        assert old.commands == commands_before_refusal
+        await replacement.start()
+        replacement._ptt = True  # The same radio remained keyed across link loss.
+        radio._transport._device = replacement.device_url
+        allow_reconnect.set()
+        await asyncio.wait_for(serving, timeout=_RECOVER_S)
+        result = await asyncio.wait_for(
+            composition.shutdown(asyncio.Event()), timeout=_RECOVER_S
+        )
+        assert result is ShutdownResult.DRAINED
+        assert not replacement.ptt
+        assert "TX0;" in replacement.commands
+        assert "TX1;" not in replacement.commands
+    finally:
+        allow_reconnect.set()
+        if serving is not None and not serving.done():
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
+        if backstop is not None:
+            backstop.disarm()
+        if session is not None:
+            await session.shutdown()
+        await server.stop()
+        await radio.disconnect()
+        await replacement.stop()
+        await old.stop()
+
+
 async def test_unmanaged_provider_ptt_and_connection_binding_lifecycle():
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
