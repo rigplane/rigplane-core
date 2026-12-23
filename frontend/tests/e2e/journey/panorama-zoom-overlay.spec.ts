@@ -5,6 +5,7 @@ import { expectFollowWindowOnVfo, settlePassband, watchScopeFrames } from './pan
 import { expectPanoramaClean, watchPanoramaErrors } from './panorama-guards';
 import { readScopeWriteReceipts } from './panorama-receipt';
 import { openPanorama } from './panorama-ready';
+import { addReadPixelsWhenReady } from './gpu-readback';
 
 /**
  * MOR-4386: the panorama zoom cluster ([-] [+] over [S] [B], bottom-right of
@@ -80,11 +81,6 @@ async function watchRetainedCarrier(page: Page) {
     const gl = WebGL2RenderingContext.prototype;
     const uploads = new WeakMap<WebGL2RenderingContext, number>();
     const pendingPaint = new WeakMap<WebGL2RenderingContext, WaterfallFrame>();
-    // A blocking readPixels waits for every queued GPU command: on a slow, software-rendered page
-    // that held the main thread for 20 s, the controller heartbeat stopped, the server dropped the
-    // session and the reconnect lost the zoom (MOR-5976). Read into a buffer and collect it once
-    // the GPU is done, one read at a time.
-    const reading = new WeakSet<WebGL2RenderingContext>();
     const upload = gl.texSubImage2D;
     const draw = gl.drawArrays;
     gl.texSubImage2D = function (this: WebGL2RenderingContext, ...args: unknown[]) {
@@ -100,29 +96,11 @@ async function watchRetainedCarrier(page: Page) {
       const canvas = this.canvas;
       if (!root().zoomCarrier || !(canvas instanceof HTMLCanvasElement) || !canvas.closest('.waterfall-history')) return;
       const { drawingBufferWidth: width, drawingBufferHeight: height } = this;
-      if (reading.has(this)) return;
-      reading.add(this);
-      const buffer = this.createBuffer();
-      this.bindBuffer(this.PIXEL_PACK_BUFFER, buffer);
-      this.bufferData(this.PIXEL_PACK_BUFFER, width * height * 4, this.STREAM_READ);
-      this.readPixels(0, 0, width, height, this.RGBA, this.UNSIGNED_BYTE, 0);
-      this.bindBuffer(this.PIXEL_PACK_BUFFER, null);
-      const sync = this.fenceSync(this.SYNC_GPU_COMMANDS_COMPLETE, 0)!;
-      this.flush();
       // What the canvas holds at this draw: a retained row's upload number stays the same as
       // its age increases, and the frame is the one uploaded last.
       const newest = uploads.get(this) ?? 0;
       const frame = pendingPaint.get(this);
-      pendingPaint.delete(this);
-      const collect = () => {
-        if (this.clientWaitSync(sync, 0, 0) === this.TIMEOUT_EXPIRED) { setTimeout(collect, 50); return; }
-        this.deleteSync(sync);
-        const pixels = new Uint8Array(width * height * 4);
-        this.bindBuffer(this.PIXEL_PACK_BUFFER, buffer);
-        this.getBufferSubData(this.PIXEL_PACK_BUFFER, 0, pixels);
-        this.bindBuffer(this.PIXEL_PACK_BUFFER, null);
-        this.deleteBuffer(buffer);
-        reading.delete(this);
+      const started = window.readPixelsWhenReady(this, 0, 0, width, height, pixels => {
         const rows: CarrierRow[] = [];
         for (let y = height - 1; y >= 0; y--) {
           let first = -1;
@@ -145,10 +123,11 @@ async function watchRetainedCarrier(page: Page) {
             }));
           }
         }
-      };
-      setTimeout(collect, 0);
+      });
+      if (started) pendingPaint.delete(this);
     };
   }
+  await addReadPixelsWhenReady(page);
   await page.addInitScript(`(${install.toString()})(${parseCurrentScopeFrame.toString()});`);
 }
 

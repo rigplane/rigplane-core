@@ -8,6 +8,7 @@ import { DEFAULT_WORKSPACE } from '../../../src/presentation/workspace/contract'
 import { openPanorama } from './panorama-ready';
 import { watchScopeFrames } from './panorama-passband-probe';
 import { journeyPort, startJourneyServer } from './server-process';
+import { addReadPixelsWhenReady } from './gpu-readback';
 
 const PORT = journeyPort(18983);
 // The simulator's ripple band flips every three sweeps: fourteen sweeps cover two full cycles and stay quick on a slow runner.
@@ -257,6 +258,7 @@ function floorStep(samples: TraceSample[]): number {
 }
 
 async function watchWaterfall(page: Page) {
+  await addReadPixelsWhenReady(page);
   await page.addInitScript(() => {
     window.waterfallCaptureRequest = 0;
     window.waterfallCaptureSerial = 0;
@@ -270,12 +272,12 @@ async function watchWaterfall(page: Page) {
       const request = window.waterfallCaptureRequest;
       if (!request) return;
       const width = this.drawingBufferWidth;
-      const row = new Uint8Array(width * 4);
-      this.readPixels(0, this.drawingBufferHeight - 1, width, 1, this.RGBA, this.UNSIGNED_BYTE, row);
-      const colors = Array.from({ length: width }, (_, x) => row.subarray(x * 4, x * 4 + 4).join(','));
-      canvas.dataset.floorPixel = colors[Math.floor(width / 4)];
-      canvas.dataset.centerPixels = JSON.stringify([...new Set(colors.slice(Math.floor(width * 0.4), Math.ceil(width * 0.6)))]);
-      canvas.dataset.captureRequest = String(request);
+      window.readPixelsWhenReady(this, 0, this.drawingBufferHeight - 1, width, 1, row => {
+        const colors = Array.from({ length: width }, (_, x) => row.subarray(x * 4, x * 4 + 4).join(','));
+        canvas.dataset.floorPixel = colors[Math.floor(width / 4)];
+        canvas.dataset.centerPixels = JSON.stringify([...new Set(colors.slice(Math.floor(width * 0.4), Math.ceil(width * 0.6)))]);
+        canvas.dataset.captureRequest = String(request);
+      });
     };
   });
 }
