@@ -1,24 +1,23 @@
 /**
- * MOR-4299 (beta report, item 3) — the phone layout exposes the EXISTING
- * memory surface.
+ * MOR-6204 — the phone layout exposes the new Memory window.
  *
- * The desktop hosts the semantic Memory instrument (`instruments.memory` →
- * MemoryListHost + MemoryListController + `getMemoryHandlers().fetchPage`)
- * UNCONDITIONALLY — `memory_read` gates only the radio's own stored-channel
- * LIST inside the surface (`memoryReadable` in SemanticRadioSurfaces),
- * while the memory channels (store/recall/clear) work on every radio. The
- * fix mounts the same instrument behind a MEMORY chip on every radio
+ * The desktop hosts the semantic Memory instrument (`instruments.memory`,
+ * the opener for the one Memory window) UNCONDITIONALLY — `memory_read`
+ * gates only the radio place inside the window (`memoryReadable` in
+ * SemanticRadioSurfaces), while the local catalogue works on every radio.
+ * The chip mounts the same instrument behind a MEMORY chip on every radio
  * (explicit `allowBare`, the MOR-2895 SCOPE-tab precedent: the mobile
  * manifest declares no `memory` zone). These tests pin, through the REAL
  * MobileRadioLayout:
  *   1. a radio WITHOUT `memory_read` (the reporter's IC-7300 shape) still
  *      shows the MEMORY chip; the Memory button opens the shared dialog
- *      with the channel surface, and no `/api/v1/memories` fetch happens;
- *   2. a radio WITH `memory_read` additionally loads the first page through
- *      the REAL handler seam (panel-commands `makeMemoryHandlers().fetchPage`
- *      → `runtime.fetchMemoryPage` → `http-client`), replaying the golden
- *      page `tests/fixtures/ic705-memory-page.json`. The Python half of
- *      that seam is pinned against the same golden page by
+ *      with the window, and no `/api/v1/memories` fetch happens;
+ *   2. a radio WITH `memory_read` loads the book through the REAL handler
+ *      seam once the window opens (panel-commands
+ *      `makeMemoryHandlers().fetchPage` → `runtime.fetchMemoryPage` →
+ *      http-client), replaying the golden page
+ *      `tests/fixtures/ic705-memory-page.json`. The Python half of that
+ *      seam is pinned against the same golden page by
  *      `tests/test_memory_list_api.py::test_memories_endpoint_serves_a_page_with_the_profile_bounds`.
  *
  * Harness doctrine: the radio/connection/capabilities stores, the runtime
@@ -121,6 +120,7 @@ import { setCapabilities, clearCapabilities } from '$lib/stores/capabilities.sve
 import { setRadioPowerOn } from '$lib/stores/connection.svelte';
 import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
 import { resetMemoryStepForTests } from '$lib/runtime/commands/panel-commands';
+import { closeMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
 import { resetCommandLifecycle } from '$lib/stores/commands.svelte';
 import { persistMemoryChannels } from '../../../semantic/memory-channels';
 import { mobileLayout } from '../../../presentation/layouts/declarations';
@@ -172,6 +172,7 @@ async function settleList(): Promise<void> {
 
 beforeEach(() => {
   components = [];
+  closeMemoryWindow();
   setViewport(false);
   tx = new ManagedAppTxHarness();
   txHost.current = tx.controller;
@@ -192,8 +193,8 @@ afterEach(() => {
   localStorage.clear();
 });
 
-describe('MOR-4299 item 3 — the memory surface is reachable in the phone layout', () => {
-  it('a radio WITHOUT memory_read (the reporter’s IC-7300 shape) still gets the MEMORY chip; the dialog shows the channel surface and no radio list is fetched', async () => {
+describe('MOR-6204 — the Memory window is reachable in the phone layout', () => {
+  it('a radio WITHOUT memory_read (the reporter’s IC-7300 shape) still gets the MEMORY chip; the window opens and no radio list is fetched', async () => {
     // IC-7300: rigs/ic7300.toml declares no `memory_read` (the 1A 00 read
     // reply is undocumented), but the desktop still mounts the Memory
     // instrument unconditionally — so the phone must too.
@@ -208,8 +209,6 @@ describe('MOR-4299 item 3 — the memory surface is reachable in the phone layou
     chip!.click();
     flushSync();
     await settleList();
-    // No memory_read: the radio-side list stays unfetched…
-    expect(fetchMock).not.toHaveBeenCalled();
 
     const open = host.querySelector<HTMLButtonElement>('[data-testid="memory-open"]');
     expect(open, 'the shared Memory button of the desktop memory wiring').not.toBeNull();
@@ -217,14 +216,17 @@ describe('MOR-4299 item 3 — the memory surface is reachable in the phone layou
     flushSync();
     const dialog = host.querySelector('[role="dialog"]');
     expect(dialog, 'the shared memory dialog').not.toBeNull();
-    // …while the channel surface itself works on every radio.
-    expect(dialog!.querySelector('[data-testid="memory-surface"]')).not.toBeNull();
-    expect(dialog!.querySelector('[data-testid="memory-channel-5-recall"]')).not.toBeNull();
-    expect(dialog!.querySelector('[data-testid="radio-memories"]')).toBeNull();
+    // No memory_read: the radio-side list stays unfetched…
     expect(fetchMock).not.toHaveBeenCalled();
+    // …while the catalogue channel is right there in the window: this radio
+    // has no memory features at all, so the window opens on the RigPlane
+    // place with no tabs.
+    expect(dialog!.querySelector('[data-testid="memory-window"]')).not.toBeNull();
+    expect(dialog!.querySelector('[data-testid="mw-row-local/5"]')).not.toBeNull();
+    expect(dialog!.querySelector('[data-testid="mw-place-local"]')).toBeNull();
   });
 
-  it('a memory_read radio additionally loads the first radio-memory page through the real handler seam', async () => {
+  it('a memory_read radio loads the book through the real handler seam once the window opens', async () => {
     setCapabilities(capsWith(['memory_read']));
     const requests: URL[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -239,13 +241,9 @@ describe('MOR-4299 item 3 — the memory surface is reachable in the phone layou
     expect(chip, 'the MEMORY chip on a memory_read radio').toBeDefined();
     chip!.click();
     flushSync();
-
-    // Selecting the chip mounts the shared MemoryListHost, whose controller
-    // fetches the first page via getMemoryHandlers().fetchPage →
-    // runtime.fetchMemoryPage → http-client (the desktop's exact path).
-    await vi.waitFor(() => expect(requests.length).toBe(1));
-    expect(Object.fromEntries(requests[0].searchParams)).toEqual({ count: '25' });
+    // The book loads only for the open window, not for the chip alone.
     await settleList();
+    expect(requests).toHaveLength(0);
 
     const open = host.querySelector<HTMLButtonElement>('[data-testid="memory-open"]');
     expect(open, 'the shared Memory button of the desktop memory wiring').not.toBeNull();
@@ -253,7 +251,15 @@ describe('MOR-4299 item 3 — the memory surface is reachable in the phone layou
     flushSync();
     const dialog = host.querySelector('[role="dialog"]');
     expect(dialog, 'the shared memory dialog').not.toBeNull();
-    expect(dialog!.querySelector('[data-testid="radio-memory-4"]')).not.toBeNull();
+    // The first request names the default group and the page size; the window
+    // then reads on through the same seam (panel-commands
+    // `makeMemoryHandlers().fetchPage` → `runtime.fetchMemoryPage` →
+    // http-client — the desktop's exact path).
+    await vi.waitFor(() => expect(requests.length).toBeGreaterThan(0));
+    expect(Object.fromEntries(requests[0].searchParams)).toEqual({ count: '25' });
+    await vi.waitFor(() => expect(
+      dialog!.querySelector('[data-testid="mw-row-radio/0/4"]'),
+    ).not.toBeNull());
   });
 });
 

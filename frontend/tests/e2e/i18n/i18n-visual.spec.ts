@@ -95,8 +95,8 @@ const VIEWPORTS: ViewportSpec[] = [
  * cannot honestly apply there.
  */
 const GLOSSARY_TOKENS_DESKTOP = ['MAIN', 'SUB', 'USB', 'LSB', 'RTTY'];
-/** Rendered by the memory surface, which lives in the memory dialog (MOR-4220). */
-const GLOSSARY_TOKENS_MEMORY_DIALOG = ['VFO'];
+/** Rendered by the Memory window, which lives in the memory dialog (MOR-6204). */
+const GLOSSARY_TOKENS_MEMORY_DIALOG = ['Memory'];
 
 /**
  * Characters that can only come from the `qps-ploc` transform in

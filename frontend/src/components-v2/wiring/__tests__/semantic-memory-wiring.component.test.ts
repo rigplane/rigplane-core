@@ -1,36 +1,36 @@
 /**
- * MOR-2425 (Memory lane, phase B2) — the semantic Memory surface wired into
+ * MOR-6204 (Memory window) — the new window wired into
  * `SemanticRadioSurfaces` and mounted on the `desktop-v2` zone.
  *
  * Unlike every other family in this file's siblings, `memory` carries no
- * MOR-1262 RadioViewModel group: its local catalogue is browser-side
- * (`MemorySurface.svelte`'s own header), so the surface
- * mounts unconditionally and `facts`/handlers come from
- * `deriveMemoryPanelProps()` / `getMemoryHandlers()` — the SAME
- * panel-adapters singleton the legacy `MemoryPanel.svelte` already uses, not
+ * MOR-1262 RadioViewModel group: the window's radio place is fed from
+ * observed runtime state and its local place from the browser catalogue,
+ * tuned through the SAME panel-adapters singleton the old panel used, not
  * a second instance.
  *
  * This file proves what only the composed tree can prove:
- *   (a) desktop-v2 mounts exactly one semantic Memory surface, inside the
- *       declared `memory` zone, with zero legacy `MemoryPanel` twins.
- *   (b) recall dispatches the real `panel-commands.ts` intent, per channel.
- *   (c) when the REAL adapter reports `vfoIdentityKnown: false`, the store
- *       affordance is disabled and a forced click dispatches nothing (the
- *       handler-level guard itself is pinned in `MemorySurface.test.ts`).
- *   (d) the surface unmounts on a layout that declares no `memory` zone, and
- *       remounts exactly once switching back.
- *   (e) radio-list acquisition, group selection and recall use the real
- *       controller, HTTP client and memory intent handlers. The shared reply
- *       is checked by tests/test_memory_list_api.py::
+ *   (a) desktop-v2 mounts exactly one Memory button, inside the declared
+ *       `memory` zone, with zero sidebar twins.
+ *   (b) tuning a catalogue channel sets the VFO frequency and mode through
+ *       the real command path, per channel.
+ *   (d) the button unmounts on a layout that declares no `memory` zone (the
+ *       sidebar opener takes over there), and remounts exactly once
+ *       switching back.
+ *   (e) radio-book acquisition and recall use the real controller, HTTP
+ *       client and memory intent handlers. The shared reply is checked by
+ *       tests/test_memory_list_api.py::
  *       test_memories_endpoint_serves_a_page_with_the_profile_bounds.
- *   (f) MOR-4220: the zone shows a Memory button, not the list; the list
- *       opens in the shared dialog (keyboard, Escape, backdrop), and a
- *       recall from the dialog reaches the real command path.
- *   (g) MOR-5724: a Recall from either panel sends the frame the server
+ *   (f) the zone shows a Memory button, not the list; the window opens in
+ *       the shared dialog (keyboard, Escape, backdrop), and a recall from
+ *       the dialog reaches the real command path.
+ *   (g) MOR-5724: a Recall from a radio row sends the frame the server
  *       recalls with. The frame comes from `tests/fixtures/memory-recall-
  *       click-wire.json`, which `tests/test_memory_recall.py` sends through
  *       the real WebServer to the radio and checks against the bytes on the
- *       wire — the same row, read by both sides of that seam.
+ *       wire — the same row, read by both sides of that seam. Store, Clear
+ *       and the catalogue recall have no UI in this release (list, names,
+ *       search and Recall only), so only the radio-list clicks run here;
+ *       the handler-level frames stay pinned in the panel-commands tests.
  *
  * Isolated pool by name (`*.component.test.ts`), per the MOR-1272 doctrine.
  */
@@ -129,6 +129,7 @@ vi.mock('$lib/runtime/adapters/mod-input-tx-guard.svelte', () => ({
 }));
 
 import { sendCommand } from '$lib/transport/ws-client';
+import { closeMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
 import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
 import { setCapabilities } from '$lib/stores/capabilities.svelte';
 import { persistMemoryChannels } from '../../../semantic/memory-channels';
@@ -184,23 +185,6 @@ const liveCaps = (): Capabilities => ({
   webrtc: { available: false, enabled: false }, txBands: [], scopeSource: null, audioFftAvailable: false,
 } as unknown as Capabilities);
 
-/**
- * A single-receiver `ab`-scheme radio with `vfoReadback: 'selected_unselected'`
- * and NO `main.activeSlot` observation — one of the shapes
- * `relativeVfoIdentityUnknown()` reports true for (`panel-props.ts`), which
- * is what `MemorySurface.svelte`'s `facts.vfoIdentityKnown` gate reads.
- */
-function relativeIdentityUnknownState(): ServerState {
-  return { active: 'MAIN', main: { freqHz: 7_100_000, mode: 'LSB' }, fieldStatus: {} } as unknown as ServerState;
-}
-const relativeIdentityUnknownCaps = (): Capabilities => ({
-  model: 'fixture', scope: false, audio: false, tx: true,
-  capabilities: [], receivers: 1, vfoScheme: 'ab', vfoReadback: 'selected_unselected', freqRanges: [],
-  modes: ['LSB'], filters: [],
-  audioConfig: { sampleRate: 48000, channels: 1, codecs: ['pcm16'] },
-  webrtc: { available: false, enabled: false }, txBands: [], scopeSource: null, audioFftAvailable: false,
-} as unknown as Capabilities);
-
 let target: HTMLDivElement;
 let component: ReturnType<typeof mount> | null = null;
 let txHarness: ManagedAppTxHarness;
@@ -211,15 +195,6 @@ function useState(state: ServerState, caps: Capabilities): void {
   resetRadioState();
   setRadioState(state);
   setCapabilities(caps);
-}
-
-/**
- * Sets the runtime-mock facts (`deriveMemoryPanelProps` reads
- * `runtime.state`/`runtime.caps`).
- */
-function useFacts(state: ServerState, caps: Capabilities): void {
-  h.state = state;
-  h.caps = caps;
 }
 
 /** Mounts the REAL `RadioLayout` behind a reactive `skinId`, with a resolved
@@ -258,6 +233,7 @@ function openMemory(): HTMLElement {
 }
 
 beforeEach(() => {
+  closeMemoryWindow();
   txHarness = new ManagedAppTxHarness();
   h.txController = txHarness.controller;
   h.session = { state: 'connected', epoch: 1 };
@@ -278,39 +254,39 @@ afterEach(() => {
 
 /* ── (a) MOUNTING — desktop-v2 zone, zero legacy twins ─────────── */
 
-describe('the memory surface mounts on the declared desktop-v2 zone', () => {
-  it('renders exactly one Memory button inside the memory zone, the list in its dialog, and zero legacy panels', () => {
+describe('the memory button mounts on the declared desktop-v2 zone', () => {
+  it('renders exactly one Memory button inside the memory zone, the window in its dialog, and zero sidebar panels', () => {
     useState(liveState(), liveCaps());
     renderHosted();
     const host = q('[data-zone-id="memory"]');
     expect(host).not.toBeNull();
     expect(host!.querySelectorAll('[data-testid="memory-open"]')).toHaveLength(1);
-    // MOR-4220: the list is not on the page until the button opens it.
-    expect(qAll('[data-testid="memory-surface"]')).toHaveLength(0);
+    // The window is not on the page until the button opens it.
+    expect(qAll('[data-testid="memory-window"]')).toHaveLength(0);
     openMemory();
-    expect(host!.querySelector('[role="dialog"] [data-testid="memory-surface"]')).not.toBeNull();
-    expect(qAll('[data-testid="memory-surface"]')).toHaveLength(1);
+    expect(qAll('[data-testid="memory-window"]')).toHaveLength(1);
     expect(qAll('[data-panel-id="memory"]')).toHaveLength(0);
   });
 });
 
-/* ── (b) RECALL — the real command-authority intent, per channel ── */
+/* ── (b) TUNE — the real absolute VFO/mode intents, per channel ── */
 
-describe('recall dispatches the real memory-to-vfo intent, per channel', () => {
+describe('tuning a catalogue channel sets the VFO through the real intents, per channel', () => {
   // `liveCaps()` publishes no `memory` section (a radio without the fact, or
-  // an older server), so these are the frames that case keeps (MOR-5724).
-  it.each([5, 9])('channel %d: recalling it sends set_memory_mode + memory_to_vfo exactly once', (ch) => {
+  // an older server), so the window opens on the RigPlane place: a row tunes
+  // the VFO straight to its frequency and mode.
+  it.each([5, 9])('channel %d: tuning it sends set_freq + set_mode exactly once', (ch) => {
     useState(liveState(), liveCaps());
     persistMemoryChannels(new Map([[ch, { freq: 14_074_000, mode: 'USB', name: '' }]]));
     renderHosted();
-    openMemory();
-    const recall = q<HTMLElement>(`[data-testid="memory-channel-${ch}-recall"]`);
-    expect(recall).not.toBeNull();
-    press(recall!);
+    const dialog = openMemory();
+    const row = dialog.querySelector(`[data-testid="mw-row-local/${ch}"]`);
+    expect(row, `the catalogue row`).not.toBeNull();
+    press(row!.querySelector('button')!);
     flushSync();
     expect(commands()).toEqual([
-      { name: 'set_memory_mode', params: { channel: ch } },
-      { name: 'memory_to_vfo', params: { channel: ch } },
+      { name: 'set_freq', params: { freq: 14_074_000, receiver: 0 } },
+      { name: 'set_mode', params: { mode: 'USB', receiver: 0 } },
     ]);
   });
 });
@@ -363,58 +339,32 @@ function stubMemories(click: RecallClick): void {
 }
 
 describe('Recall sends the frame the server recalls with (MOR-5724)', () => {
-  // Each row is one Recall click on one radio and one panel. The page must
-  // send exactly `request`: `tests/test_memory_recall.py` sends that same
-  // request through the real WebServer and gets `wire` on the radio's wire,
-  // so a `{channel}`-only frame here is a recall the radio never receives.
-  it.each(recallClicks)('$id: the Recall click sends the recall, and nothing else', async (click) => {
-    const listed = click.panel === 'radio-list';
-    if (listed) stubMemories(click);
-    useState(liveState(), recallCaps(click.model, listed ? ['memory_read'] : []));
-    persistMemoryChannels(new Map([[click.channel, { freq: 14_074_000, mode: 'USB', name: '' }]]));
-    renderHosted();
-    await settleList();
-    openMemory();
-    const testid = listed ? `radio-memory-${click.channel}-recall` : `memory-channel-${click.channel}-recall`;
-    const recall = q<HTMLButtonElement>(`[data-testid="${testid}"]`);
-    expect(recall, `${click.id}: the Recall button`).not.toBeNull();
-    expect(recall!.disabled).toBe(false);
-    press(recall!);
-    flushSync();
-    expect(commands(), click.id).toEqual([click.request]);
-  });
-
-  it('a radio whose profile declares no recall (IC-9700) keeps the select + memory-to-VFO frames: nothing asks for a recall the server refuses', () => {
-    useState(liveState(), recallCaps('IC-9700'));
-    persistMemoryChannels(new Map([[12, { freq: 14_074_000, mode: 'USB', name: '' }]]));
-    renderHosted();
-    openMemory();
-    const recall = q<HTMLElement>('[data-testid="memory-channel-12-recall"]');
-    expect(recall).not.toBeNull();
-    press(recall!);
-    flushSync();
-    expect(commands()).toEqual([
-      { name: 'set_memory_mode', params: { channel: 12 } },
-      { name: 'memory_to_vfo', params: { channel: 12 } },
-    ]);
-  });
-
-  it('Store still sends the plain channel select on a radio that can recall: only Recall carries `recall`', () => {
-    useState(liveState(), recallCaps('IC-7610'));
-    renderHosted();
-    openMemory();
-    press(q<HTMLElement>('[data-testid="memory-store-toggle"]')!);
-    flushSync();
-    press(q<HTMLElement>('[data-testid="memory-store-confirm"]')!);
-    flushSync();
-    // The bar opens on the first empty channel (1). The memory step's
-    // `{channel, group}` frame is pinned the same way over these goldens in
-    // mor5860-memory-step.isolated.test.ts.
-    expect(commands()).toEqual([
-      { name: 'set_memory_mode', params: { channel: 1 } },
-      { name: 'memory_write', params: {} },
-    ]);
-  });
+  // Each row is one Recall click on one radio's own list. The page must send
+  // exactly `request`: `tests/test_memory_recall.py` sends that same request
+  // through the real WebServer and gets `wire` on the radio's wire, so a
+  // `{channel}`-only frame here is a recall the radio never receives. The
+  // catalogue clicks have no UI in this release (Recall from a radio row
+  // only), so only the radio-list clicks run here.
+  it.each(recallClicks.filter((click) => click.panel === 'radio-list'))(
+    '$id: the Recall click sends the recall, and nothing else',
+    async (click) => {
+      stubMemories(click);
+      useState(liveState(), recallCaps(click.model, ['memory_read']));
+      renderHosted();
+      const dialog = openMemory();
+      const testid = `mw-row-radio/${click.group}/${click.channel}`;
+      await vi.waitFor(() => expect(
+        dialog.querySelector(`[data-testid="${testid}"]`),
+        `${click.id}: the radio row`,
+      ).not.toBeNull());
+      const recall = dialog.querySelector(`[data-testid="${testid}"] button`);
+      expect(recall, `${click.id}: the Recall button`).not.toBeNull();
+      expect((recall as HTMLButtonElement).disabled).toBe(false);
+      press(recall as HTMLElement);
+      flushSync();
+      expect(commands(), click.id).toEqual([click.request]);
+    },
+  );
 });
 
 it('makes no memories requests in a hosted layout without a memory zone, even with memory_read', async () => {
@@ -426,12 +376,11 @@ it('makes no memories requests in a hosted layout without a memory zone, even wi
   await settleList();
 
   expect(q('[data-zone-id="memory"]')).toBeNull();
-  expect(q('[data-testid="memory-surface"]')).toBeNull();
-  expect(q('[data-testid="radio-memories"]')).toBeNull();
+  expect(q('[data-testid="memory-window"]')).toBeNull();
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
-it('cancels in-flight memories requests when the hosted memory surface unmounts and acquires again on remount', async () => {
+it('fetches nothing until the window opens, refetches on reopen, and cancels the in-flight page on unmount', async () => {
   const signals: (AbortSignal | null | undefined)[] = [];
   const replies: ((response: Response) => void)[] = [];
   const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
@@ -441,25 +390,25 @@ it('cancels in-flight memories requests when the hosted memory surface unmounts 
   vi.stubGlobal('fetch', fetchMock);
   useState(liveState(), { ...liveCaps(), capabilities: ['memory_read'] });
 
-  const props = renderHosted();
-  expect(fetchMock).toHaveBeenCalledTimes(1);
-  expect(signals[0]?.aborted).toBe(false);
+  renderHosted();
+  await settleList();
+  // Mounted but closed: the book does not read.
+  expect(fetchMock).toHaveBeenCalledTimes(0);
 
-  props.skinId = 'sdr-test';
+  openMemory();
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  expect(signals[0]?.aborted).toBe(false);
+  expect(q('[data-testid="mw-reading"]') ?? q('[data-testid="mw-progress"]')).not.toBeNull();
+
+  // Closing stops the read without another request; reopening reads again.
+  press(q<HTMLElement>('[data-testid="mw-close"]')!);
   flushSync();
-  expect(q('[data-testid="memory-surface"]')).toBeNull();
-  expect(signals[0]?.aborted).toBe(true);
-  replies[0]({ ok: true, status: 200, json: async () => ic705MemoryPage } as Response);
   await settleList();
   expect(fetchMock).toHaveBeenCalledTimes(1);
-
-  props.skinId = 'desktop-v2';
-  flushSync();
-  expect(fetchMock).toHaveBeenCalledTimes(2);
   openMemory();
-  expect(q('[data-testid="radio-memories-status"]')?.dataset.status).toBe('loading');
-  expect(signals[1]?.aborted).toBe(false);
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 
+  // Unmounting mid-flight aborts the page; its late reply reads nothing.
   await unmount(component!);
   component = null;
   expect(signals[1]?.aborted).toBe(true);
@@ -468,23 +417,23 @@ it('cancels in-flight memories requests when the hosted memory surface unmounts 
   expect(fetchMock).toHaveBeenCalledTimes(2);
 });
 
-it('acquires IC-705 radio memories only with memory_read, renders them, selects a group and recalls its channel', async () => {
+it('acquires IC-705 radio memories only with memory_read, renders them, and recalls a channel', async () => {
+  // A small two-group book out of the golden page: group 0 carries the
+  // golden's stored TEST RPT channel, group 1 is empty. The window reads
+  // the whole book itself — no group chooser, no Reload, no More.
   const golden = ic705MemoryPage as MemoryPageDto;
   const requests: URL[] = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), 'http://localhost');
     expect(url.pathname).toBe('/api/v1/memories');
     requests.push(url);
-    const group = Number(url.searchParams.get('group') ?? golden.group);
-    const start = Number(url.searchParams.get('start') ?? golden.channels.first);
-    const count = Number(url.searchParams.get('count') ?? 25);
+    const group = Number(url.searchParams.get('group') ?? 0);
+    const entries = group === 0
+      ? golden.entries.filter((entry) => entry.channel <= 4).map((entry) => ({ ...entry, group }))
+      : [];
     const page: MemoryPageDto = {
-      ...golden, group,
-      entries: Array.from({ length: Math.min(count, golden.channels.last - start + 1) }, (_, offset) => {
-        const channel = start + offset;
-        if (channel === 29) return { ...golden.entries.find((entry) => entry.channel === 4)!, channel, group, name: 'MORE RPT' };
-        return { ...(golden.entries.find((entry) => entry.channel === channel) ?? { channel, empty: true }), group };
-      }),
+      ...golden, group, groups: { first: 0, last: 1 },
+      channels: { first: 0, last: 4 }, entries,
     };
     return { ok: true, status: 200, json: async () => page } as Response;
   });
@@ -497,133 +446,56 @@ it('acquires IC-705 radio memories only with memory_read, renders them, selects 
   renderHosted();
   await settleList();
   expect(fetchMock).not.toHaveBeenCalled();
-  openMemory();
-  expect(q('[data-testid="radio-memories"]')).toBeNull();
+  const dialog = openMemory();
+  // Without memory_read (and without a `memory` section here) the radio has
+  // no features the window can show: the RigPlane place, no radio place.
+  expect(dialog.querySelector('[data-testid="mw-place-radio"]')).toBeNull();
+  expect(fetchMock).not.toHaveBeenCalled();
   await unmount(component!);
   component = null;
   target.remove();
 
   useState(liveState(), { ...caps, capabilities: ['memory_read'] });
   renderHosted();
-  expect(fetchMock).toHaveBeenCalledTimes(1);
+  await settleList();
+  // Mounted but closed: the book does not read.
+  expect(fetchMock).not.toHaveBeenCalled();
+  const dialog2 = openMemory();
+  await vi.waitFor(() => expect(requests.length).toBeGreaterThan(0));
   expect(Object.fromEntries(requests[0].searchParams)).toEqual({ count: '25' });
-  await settleList();
-  expect(requests.map((url) => Object.fromEntries(url.searchParams))).toEqual([
+  // The whole small book reads itself: group 0, then the empty group 1.
+  await vi.waitFor(() => expect(requests.map((url) => Object.fromEntries(url.searchParams))).toEqual([
     { count: '25' },
-  ]);
-  // MOR-4220: the list loads with the page, as before; the dialog shows it.
-  expect(q('[data-testid="radio-memories"]')).toBeNull();
-  openMemory();
-  expect(q('[data-testid="radio-memories-status"]')?.dataset.status).toBe('ready');
-  const row = q('[data-testid="radio-memory-4"]');
-  expect(row).not.toBeNull();
-  expect(row!.querySelector('.rm-name')?.textContent).toBe('TEST RPT');
-  expect(row!.querySelector('.rm-freq')?.textContent).toBe('146.940.000');
-  expect(row!.querySelector('.rm-mode')?.textContent).toBe('FM');
+    { group: '1', count: '25' },
+  ]));
+  const testid = 'mw-row-radio/0/4';
+  await vi.waitFor(() => expect(dialog2.querySelector(`[data-testid="${testid}"]`)).not.toBeNull());
+  const row = dialog2.querySelector(`[data-testid="${testid}"]`);
+  expect(row?.textContent).toContain('TEST RPT');
+  expect(row?.textContent).toContain('146.940.000');
+  expect(row?.textContent).toContain('FM');
   expect(commands()).toEqual([]);
 
-  const more = () => q<HTMLButtonElement>('[data-testid="radio-memories-more"]');
-  expect(more()).not.toBeNull();
-  expect(more()!.disabled).toBe(false);
-  expect(q('[data-testid="radio-memory-29"]')).toBeNull();
-  press(more()!);
+  const recall = row!.querySelector('button');
+  expect(recall, 'the Recall button').not.toBeNull();
+  expect((recall as HTMLButtonElement).disabled).toBe(false);
+  press(recall as HTMLElement);
   flushSync();
-  expect(fetchMock).toHaveBeenCalledTimes(2);
-  expect(Object.fromEntries(requests[1].searchParams)).toEqual({ group: '0', start: '25', count: '25' });
-  expect(more()!.disabled).toBe(true);
-  await settleList();
-  expect(fetchMock).toHaveBeenCalledTimes(2);
-  expect(q('[data-testid="radio-memory-4"]')?.textContent).toContain('TEST RPT');
-  expect(q('[data-testid="radio-memory-29"]')?.textContent).toContain('MORE RPT');
-  expect(more()!.disabled).toBe(false);
-
-  press(more()!);
-  flushSync();
-  await settleList();
-  expect(fetchMock).toHaveBeenCalledTimes(3);
-  expect(Object.fromEntries(requests[2].searchParams)).toEqual({ group: '0', start: '50', count: '25' });
-  expect(more()).not.toBeNull();
-  press(more()!);
-  flushSync();
-  await settleList();
-  expect(fetchMock).toHaveBeenCalledTimes(4);
-  expect(Object.fromEntries(requests[3].searchParams)).toEqual({ group: '0', start: '75', count: '25' });
-  expect(more()).toBeNull();
-
-  const chooser = q<HTMLInputElement>('[data-testid="radio-memories-group"]');
-  expect(chooser).not.toBeNull();
-  expect([chooser!.min, chooser!.max, chooser!.value]).toEqual(['0', '99', '0']);
-  press(chooser!);
-  chooser!.value = '7';
-  chooser!.dispatchEvent(new Event('change', { bubbles: true }));
-  flushSync();
-  expect(Object.fromEntries(requests[4].searchParams)).toEqual({ group: '7', count: '25' });
-  await settleList();
-  expect(requests.slice(4).map((url) => Object.fromEntries(url.searchParams))).toEqual([
-    { group: '7', count: '25' },
-  ]);
-  expect(q('[data-testid="radio-memory-29"]')).toBeNull();
-  expect(more()).not.toBeNull();
-  expect(chooser!.value).toBe('7');
-  expect(q('[data-testid="radio-memories-status"]')?.dataset.status).toBe('ready');
-  expect(q('[data-testid="radio-memory-4"]')?.textContent).toContain('TEST RPT');
-  expect(commands()).toEqual([]);
-  const recall = q<HTMLButtonElement>('[data-testid="radio-memory-4-recall"]');
-  expect(recall).not.toBeNull();
-  expect(recall!.disabled).toBe(false);
-  press(recall!);
-  flushSync();
-  expect(commands()).toEqual([{ name: 'set_memory_mode', params: { group: 7, channel: 4 } }]);
-  expect(q('[data-testid="radio-memory-4"]')?.classList.contains('selected')).toBe(true);
-
-  const reload = q<HTMLButtonElement>('[data-testid="radio-memories-reload"]');
-  expect(reload).not.toBeNull();
-  expect(reload!.disabled).toBe(false);
-  press(reload!);
-  flushSync();
-  expect(Object.fromEntries(requests[5].searchParams)).toEqual({ group: '7', count: '25' });
-  await settleList();
-  expect(requests).toHaveLength(6);
-  expect(chooser!.value).toBe('7');
-  expect(q('[data-testid="radio-memories-status"]')?.dataset.status).toBe('ready');
-  expect(q('[data-testid="radio-memory-4"]')?.textContent).toContain('TEST RPT');
-  expect(commands()).toEqual([{ name: 'set_memory_mode', params: { group: 7, channel: 4 } }]);
-});
-
-/* ── (c) STORE refused under the WRONG-VFO doctrine ────────────── */
-
-describe('store is refused end to end when vfoIdentityKnown is false', () => {
-  it('never dispatches a command, even bypassing the disabled store button', () => {
-    useState(liveState(), liveCaps());
-    useFacts(relativeIdentityUnknownState(), relativeIdentityUnknownCaps());
-    renderHosted();
-    openMemory();
-    const toggle = q<HTMLElement>('[data-testid="memory-store-toggle"]');
-    expect(toggle).not.toBeNull();
-    expect(toggle!.hasAttribute('disabled')).toBe(true);
-    // Bypass `disabled` with a real bubbling click, same as the phase A
-    // surface unit test's `forceClick` precedent: the refusal must be a
-    // handler-level guard, not merely an attribute.
-    press(toggle!);
-    flushSync();
-    const confirm = q<HTMLElement>('[data-testid="memory-store-confirm"]');
-    expect(confirm, 'store bar opened despite the disabled toggle').not.toBeNull();
-    press(confirm!);
-    flushSync();
-    expect(commands()).toEqual([]);
-  });
+  // These caps publish no `memory` section, so the recall keeps the older
+  // select shape (MOR-5724 keeps the `recall` frames for the cases above).
+  expect(commands()).toEqual([{ name: 'set_memory_mode', params: { channel: 4, group: 0 } }]);
 });
 
 /* ── (d) MOUNT LIFECYCLE across a layout that declares no memory zone ── */
 
-describe('the surface unmounts on a layout that declares no memory zone, and remounts once', () => {
+describe('the button unmounts on a layout that declares no memory zone, and remounts once', () => {
   // `sdrTestLayout` declares no `memory` zone (only `desktop-v2` does), so
   // `declared.has('memory')` is false there and the MOR-1364 suppression
-  // channel's own rule applies: the legacy twin is NOT suppressed on a
+  // channel's own rule applies: the sidebar opener is NOT suppressed on a
   // layout that never declared the zone (the same rule every other
   // MOR-1364 family follows — e.g. `cwKeyer`'s legacy panel reappears on an
-  // undeclaring layout too). The legacy `MemoryPanel` reappearing here is
-  // therefore the CORRECT behaviour, not a residual double-presentation.
+  // undeclaring layout too). The sidebar opener showing here is therefore
+  // the CORRECT behaviour, not a residual double-presentation.
   it('desktop-v2 -> sdr-test -> desktop-v2', () => {
     useState(liveState(), liveCaps());
     const props = renderHosted();
@@ -632,7 +504,7 @@ describe('the surface unmounts on a layout that declares no memory zone, and rem
 
     props.skinId = 'sdr-test';
     flushSync();
-    expect(qAll('[data-testid="memory-open"]')).toHaveLength(0);
+    expect(qAll('[data-testid="memory-open"]')).toHaveLength(1);
     expect(qAll('[data-panel-id="memory"]')).toHaveLength(1);
 
     props.skinId = 'desktop-v2';
@@ -644,7 +516,7 @@ describe('the surface unmounts on a layout that declares no memory zone, and rem
 
 /* ── (f) MOR-4220: the memory list opens in a dialog ────────────── */
 
-describe('the Memory button opens the memory list in the shared dialog', () => {
+describe('the Memory button opens the window in the shared dialog', () => {
   it('opens on click, moves focus inside, and Escape closes it and returns focus to the button', async () => {
     useState(liveState(), liveCaps());
     renderHosted();
@@ -666,7 +538,7 @@ describe('the Memory button opens the memory list in the shared dialog', () => {
     flushSync();
     await Promise.resolve();
     expect(q('[role="dialog"]')).toBeNull();
-    expect(qAll('[data-testid="memory-surface"]')).toHaveLength(0);
+    expect(qAll('[data-testid="memory-window"]')).toHaveLength(0);
     expect(button.getAttribute('aria-expanded')).toBe('false');
     expect(document.activeElement).toBe(button);
   });
@@ -675,7 +547,7 @@ describe('the Memory button opens the memory list in the shared dialog', () => {
     useState(liveState(), liveCaps());
     renderHosted();
     const dialog = openMemory();
-    press(dialog.querySelector<HTMLElement>('[data-testid="memory-surface"]')!);
+    press(dialog.querySelector<HTMLElement>('[data-testid="memory-window"]')!);
     flushSync();
     expect(q('[role="dialog"]')).not.toBeNull();
     press(q<HTMLElement>('[data-testid="frequency-entry-dialog-backdrop"]')!);

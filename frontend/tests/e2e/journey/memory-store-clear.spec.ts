@@ -2,22 +2,29 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import { journeyPort, startJourneyServer, type JourneyServerHandle } from './server-process';
 
 /**
- * MOR-3644: the panel memory Store/Clear path end-to-end through the real
- * WebServer into a simulator radio — browser UI click -> makeMemoryHandlers()
- * (frontend/src/lib/runtime/commands/panel-commands.ts) -> WebSocket
- * (set_memory_mode / memory_write / memory_clear) -> server handler
- * (src/rigplane/web/handlers/control.py _enqueue_rc_memory) -> command queue
- * drain -> the fake's MemoryCapable surface. Every radio here is simulated
- * (tests/e2e/memory_journey_web_server.py, MemoryJourneyRadio); nothing in
- * this spec can touch hardware. The fake stands in for the real Icom
- * backend's memory surface (src/rigplane/runtime/radio.py IcomRadio:
+ * MOR-3644: the memory Store/Clear path end-to-end through the real
+ * WebServer into a simulator radio — browser UI click or raw control socket
+ * -> WebSocket (set_memory_mode / memory_write / memory_clear) -> server
+ * handler (src/rigplane/web/handlers/control.py _enqueue_rc_memory) ->
+ * command queue drain -> the fake's MemoryCapable surface. Every radio here
+ * is simulated (tests/e2e/memory_journey_web_server.py, MemoryJourneyRadio);
+ * nothing in this spec can touch hardware. The fake stands in for the real
+ * Icom backend's memory surface (src/rigplane/runtime/radio.py IcomRadio:
  * set_memory_mode / memory_write / memory_to_vfo / memory_clear /
  * read_memory_entries — CI-V 0x08 select, 0x09 write-VFO-to-memory, 0x0A
  * memory-to-VFO, the profile-declared clear, the 1A 00 read).
  *
+ * MOR-6204: the new Memory window lists, searches and recalls only — Store,
+ * Clear, save, edit and import have no UI in this release. Where the old
+ * panel clicked, this spec now seeds and clears over a raw control socket
+ * (the same frame names and params the panel sent, asserted on the reply
+ * and on the listing readback); where the new window recalls, the UI click
+ * still crosses the seam and the frames are still asserted on the page's
+ * own socket.
+ *
  * Behaviour pins this spec owns (all simulated):
  *
- * - The UI Store path dispatches set_memory_mode{channel} and then
+ * - The Store path dispatches set_memory_mode{channel} and then
  *   memory_write{} — the radio-side CI-V 0x09 "write the current VFO into
  *   the selected memory channel", NOT set_memory_contents. memory_write is
  *   deliberately NOT layout-gated: no host-built channel record crosses the
@@ -27,27 +34,25 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  *   still Stores, while Clear — which DOES send a host-encoded clear frame
  *   whose form the layout declares — is refused memory_write_unverified.
  *
- * - The panel never sends a memory group. On a channel-addressed radio
- *   (IC-7610) the server defaults the omitted group to 0 and the clear
- *   proceeds; on a group-addressed radio (IC-705) the same
- *   memory_clear{channel} frame is refused with "a group/band is required
- *   to address a memory channel on this radio" — the IC-705 scenario pins
- *   both the refusal and the grouped form (memory_clear{channel, group:0})
- *   that does clear.
+ * - The raw Store/Clear path never sends a memory group. On a
+ *   channel-addressed radio (IC-7610) the server defaults the omitted group
+ *   to 0 and the clear proceeds; on a group-addressed radio (IC-705) the
+ *   same memory_clear{channel} frame is refused with "a group/band is
+ *   required to address a memory channel on this radio" — the IC-705
+ *   scenario pins both the refusal and the grouped form
+ *   (memory_clear{channel, group:0}) that does clear.
  *
- * - The panel refuses an out-of-range channel (its own 1-99 catalogue
- *   bound) before anything reaches the WebSocket, and the server holds the
- *   profile bound (IC-7610: 1-101) one seam deeper, before enqueue.
+ * - The server holds the profile bound (IC-7610: 1-101) before enqueue.
  *
- * - MOR-4220: the memory list is not on the page; the zone's Memory button
- *   opens it in a dialog, which a modal backdrop covers the rest of the page
- *   with, so the steps that tune the VFO close it first (Escape). A recall
- *   from either panel inside the dialog (the channel row's >>VFO on the
- *   IC-7610, the radio's own RECALL on the IC-705) crosses the same seam:
- *   set_memory_mode{channel[, group], recall: true} -> server -> the
- *   simulator, whose operating frequency and mode become the stored
- *   channel's (MOR-5724: on a profile that declares recall the panel sends
- *   the recall itself, with no memory_to_vfo behind it).
+ * - The memory list is not on the page; the zone's Memory button opens it
+ *   in a dialog, which a modal backdrop covers the rest of the page with,
+ *   so the steps that tune the VFO close it first (Escape). A recall from
+ *   the new window (the number-grid slot on the IC-7610, the radio row on
+ *   the IC-705) crosses the same seam: set_memory_mode{channel[, group],
+ *   recall: true} -> server -> the simulator, whose operating frequency and
+ *   mode become the stored channel's (MOR-5724: on a profile that declares
+ *   recall the handlers send the recall itself, with no memory_to_vfo
+ *   behind it).
  */
 
 interface WsCommandRecord {
@@ -144,14 +149,6 @@ async function sentMemoryCommands(page: Page): Promise<Array<{ name: string; par
   return (await sentCommands(page, MEMORY_COMMANDS)).map(({ name, params }) => ({ name, params }));
 }
 
-/** Error responses the server has sent to the page so far, in arrival order. */
-async function receivedRefusals(page: Page): Promise<WsRefusalRecord[]> {
-  return page.evaluate(() => {
-    const win = window as Window & { __WS_REFUSALS__?: WsRefusalRecord[] };
-    return win.__WS_REFUSALS__ ?? [];
-  });
-}
-
 /** Ids of the ok responses the server has sent to the page so far, in arrival order. */
 async function receivedAcks(page: Page): Promise<string[]> {
   return page.evaluate(() => {
@@ -242,29 +239,37 @@ async function tuneViaEntry(page: Page, mhz: string): Promise<void> {
   await page.getByTestId('band-entry-set').click();
 }
 
-/** MOR-4220: open the memory dialog from the zone's Memory button. */
+/** Open the memory dialog from the zone's Memory button. */
 async function openMemory(page: Page): Promise<Locator> {
   await page.getByTestId('memory-open').click();
-  const surface = page.getByRole('dialog', { name: 'Memory' }).getByTestId('memory-surface');
-  await expect(surface).toBeVisible();
-  return surface;
+  const memoryWindow = page.getByRole('dialog', { name: 'Memory' }).getByTestId('memory-window');
+  await expect(memoryWindow).toBeVisible();
+  return memoryWindow;
 }
 
 /** Escape closes the memory dialog and hands the page back. */
 async function closeMemory(page: Page): Promise<void> {
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog', { name: 'Memory' })).toHaveCount(0);
-  await expect(page.getByTestId('memory-surface')).toHaveCount(0);
+  await expect(page.getByTestId('memory-window')).toHaveCount(0);
 }
 
 async function openMemorySurface(page: Page) {
   await installWebSocketInterceptor(page);
   await page.goto('/?ui=v2', { waitUntil: 'domcontentloaded' });
   await expect(page.locator('[role="status"][title="Control WebSocket: connected"]')).toBeVisible();
-  // The list is not inline any more: only the Memory button is on the page.
+  // The window is not inline: only the Memory button is on the page.
   await expect(page.getByTestId('memory-open')).toBeVisible();
-  await expect(page.getByTestId('memory-surface')).toHaveCount(0);
+  await expect(page.getByTestId('memory-window')).toHaveCount(0);
   return openMemory(page);
+}
+
+/** MOR-6204: Store and Clear have no UI in this release, so the spec seeds
+ *  and clears over a raw control socket — the same frame names and params
+ *  the old panel sent. */
+async function storeVfoToChannel(page: Page, channel: number): Promise<void> {
+  expect(await sendRawCommand(page, 'set_memory_mode', { channel })).toMatchObject({ ok: true });
+  expect(await sendRawCommand(page, 'memory_write', {})).toMatchObject({ ok: true });
 }
 
 const MEMORY_SCRIPT = 'tests/e2e/memory_journey_web_server.py';
@@ -313,7 +318,7 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
   });
 
   test('store writes the VFO to the channel, recall reads it back, clear empties it', async ({ page }) => {
-    const surface = await openMemorySurface(page);
+    await openMemorySurface(page);
     const readout = page.locator('.receiver-instrument [data-vfo-freq]').first();
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
     // The IC-7610 profile declares no memory_read capability: the listing
@@ -321,38 +326,28 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     const listing = await page.request.get('/api/v1/memories?group=0&start=1&count=1');
     expect(listing.status()).toBe(404);
 
-    // Store the active VFO (14.074.000 USB) into empty channel 1: the panel
-    // dispatches set_memory_mode{channel:1} then memory_write{} — the
-    // radio-side write-VFO-to-memory, not a host-built record.
-    await surface.getByTestId('memory-store-toggle').click();
-    await surface.locator('.store-input').fill('1');
-    await surface.getByTestId('memory-store-confirm').click();
-    await expect.poll(() => sentMemoryCommands(page)).toEqual([
-      { name: 'set_memory_mode', params: { channel: 1 } },
-      { name: 'memory_write', params: {} },
-    ]);
-    // Visible result: the local catalogue row shows the stored channel.
-    await expect(surface.getByTestId('memory-channel-1-freq')).toHaveText('14.074.000');
-    await expect(surface.getByTestId('memory-count')).toHaveText('1/99');
+    // Store the active VFO (14.074.000 USB) into empty channel 1 over the
+    // raw socket (MOR-6204: no Store UI in this release):
+    // set_memory_mode{channel:1} then memory_write{} — the radio-side
+    // write-VFO-to-memory, not a host-built record.
+    await storeVfoToChannel(page, 1);
 
-    // Change BOTH frequency and mode, then recall channel 1 through the
-    // panel: the simulator's stored contents come back through the real
-    // seam (set_freq/set_mode inside the fake) into /api/v1/state and the
-    // DOM. The mode leg makes the recall's set_mode load-bearing — a
-    // frequency-only recall would pass with mode restoration dropped.
+    // Change BOTH frequency and mode, then recall channel 1 from the new
+    // window's number grid: the simulator's stored contents come back
+    // through the real seam (set_freq/set_mode inside the fake) into
+    // /api/v1/state and the DOM. The mode leg makes the recall's set_mode
+    // load-bearing — a frequency-only recall would pass with mode
+    // restoration dropped.
     const modeKey = (name: string) => page.locator(`[data-testid="standard-mode-${name}"]`).getByRole('radio');
-    await closeMemory(page);
     await tuneViaEntry(page, '7.100');
     await modeKey('LSB').click();
     await expectServerMain(page, { freqHz: 7_100_000, mode: 'LSB' });
-    await openMemory(page);
-    await surface.getByTestId('memory-channel-1-recall').click();
-    // MOR-5724: the IC-7610 profile declares recall, so the panel sends the
-    // recall itself and no memory_to_vfo behind it; the server answers once
-    // the radio has gone to the channel.
+    const memoryWindow = await openMemory(page);
+    await memoryWindow.getByTestId('mw-slot-1').click();
+    // MOR-5724: the IC-7610 profile declares recall, so the recall itself
+    // goes out and no memory_to_vfo behind it; the server answers once the
+    // radio has gone to the channel.
     await expect.poll(() => sentMemoryCommands(page)).toEqual([
-      { name: 'set_memory_mode', params: { channel: 1 } },
-      { name: 'memory_write', params: {} },
       { name: 'set_memory_mode', params: { channel: 1, recall: true } },
     ]);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
@@ -360,24 +355,13 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expectReadoutHz(readout, 14_074_000);
     await expect(modeKey('USB')).toHaveAttribute('aria-checked', 'true');
 
-    // Clear channel 1 through the panel's two-step CLR. The panel sends no
-    // group; on this channel-addressed radio the server defaults it to 0.
+    // Clear channel 1 over the raw socket (MOR-6204: no Clear UI in this
+    // release). No group is sent; on this channel-addressed radio the
+    // server defaults it to 0. The verified write layout admits the clear.
     await tuneViaEntry(page, '7.100');
     await expectServerMain(page, { freqHz: 7_100_000, mode: 'USB' });
-    await openMemory(page);
-    await surface.getByTestId('memory-channel-1-clear').click();
-    await surface.locator('[data-channel="1"]').getByRole('button', { name: 'Yes' }).click();
-    await expect.poll(async () => (await sentCommands(page, ['memory_clear'])).map(({ params }) => params))
-      .toEqual([{ channel: 1 }]);
-    // The verified write layout admitted the clear: its own id was acked,
-    // not refused.
-    const [clearCommand] = await sentCommands(page, ['memory_clear']);
-    await expect.poll(async () => (await receivedAcks(page)).includes(clearCommand.id)).toBe(true);
-    expect((await receivedRefusals(page)).filter((refusal) => refusal.id === clearCommand.id)).toEqual([]);
-
-    // Visible result: the row is gone from the local catalogue.
-    await expect(surface.getByTestId('memory-channel-1')).toHaveCount(0);
-    await expect(surface.getByTestId('memory-count')).toHaveText('0/99');
+    const clear = await sendRawCommand(page, 'memory_clear', { channel: 1 });
+    expect(clear).toMatchObject({ ok: true, result: { channel: 1 } });
 
     // Read back empty. The probe (recall of the cleared channel) no-ops on
     // the simulator, so its execution is proven by a FIFO WITNESS instead
@@ -396,23 +380,11 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expectServerMain(page, { freqHz: 7_100_000, mode: 'LSB' });
   });
 
-  test('an out-of-range channel is refused before the wire', async ({ page }) => {
-    const surface = await openMemorySurface(page);
+  test('an out-of-range channel is refused before enqueue', async ({ page }) => {
+    await openMemorySurface(page);
 
-    // The panel's own catalogue bound is 1-99 (MAX_MEMORY_CHANNELS): typing
-    // 100 into the store bar makes onStore refuse the dispatch, so nothing
-    // reaches the WebSocket and no refusal comes back.
-    await surface.getByTestId('memory-store-toggle').click();
-    await surface.locator('.store-input').fill('100');
-    await surface.getByTestId('memory-store-confirm').click();
-    // Absence assertion: give any (mis-)dispatch a moment to land, then pin.
-    await page.waitForTimeout(500);
-    expect(await sentCommands(page, MEMORY_COMMANDS)).toEqual([]);
-    // The store bar stays open — the refused click did not complete a store.
-    await expect(surface.getByTestId('memory-store-confirm')).toBeVisible();
-    await expect(surface.getByTestId('memory-count')).toHaveText('0/99');
-
-    // One seam deeper the server holds the profile bound: the IC-7610 admits
+    // MOR-6204: the panel's 1-99 bound left with the Store UI. One seam
+    // deeper the server still holds the profile bound: the IC-7610 admits
     // channels 1-101, so 102 is refused before anything is enqueued.
     const reply = await sendRawCommand(page, 'memory_clear', { channel: 102 });
     expect(reply).toMatchObject({
@@ -436,21 +408,14 @@ test.describe('memory seam, IC-705 simulator (group-addressed, verified write la
     await server?.kill();
   });
 
-  test('store reads back through the listing API; the panel clear is refused for want of a group', async ({ page }) => {
-    const surface = await openMemorySurface(page);
+  test('store reads back through the listing API; the group-less clear is refused for want of a group', async ({ page }) => {
+    await openMemorySurface(page);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
 
-    // Store channel 5 through the panel. The handler sends
-    // set_memory_mode{channel:5} — note the ABSENT group: the panel has no
-    // group to send, and the channel-only select is admitted (1-101).
-    await surface.getByTestId('memory-store-toggle').click();
-    await surface.locator('.store-input').fill('5');
-    await surface.getByTestId('memory-store-confirm').click();
-    await expect.poll(() => sentMemoryCommands(page)).toEqual([
-      { name: 'set_memory_mode', params: { channel: 5 } },
-      { name: 'memory_write', params: {} },
-    ]);
-    await expect(surface.getByTestId('memory-channel-5-freq')).toHaveText('14.074.000');
+    // Store channel 5 over the raw socket (MOR-6204: no Store UI in this
+    // release): set_memory_mode{channel:5} — note the ABSENT group — then
+    // memory_write{}. The channel-only select is admitted (1-101).
+    await storeVfoToChannel(page, 5);
 
     // The simulated radio-side write landed: this profile declares
     // memory_read, so the listing API reads the stored channel back.
@@ -462,27 +427,17 @@ test.describe('memory seam, IC-705 simulator (group-addressed, verified write la
       mode: 'USB',
     });
 
-    // Clear through the panel: the same group-less frame the Store path
-    // sends is refused here — the IC-705's memory is group-addressed, and
-    // the server never defaults a group on such a radio (a channel-only
-    // clear would silently hit group 0).
-    await surface.getByTestId('memory-channel-5-clear').click();
-    await surface.locator('[data-channel="5"]').getByRole('button', { name: 'Yes' }).click();
-    await expect.poll(async () => (await sentCommands(page, ['memory_clear'])).map(({ params }) => params))
-      .toEqual([{ channel: 5 }]);
-    const [clearCommand] = await sentCommands(page, ['memory_clear']);
-    await expect
-      .poll(async () => (await receivedRefusals(page)).filter((refusal) => refusal.id === clearCommand.id))
-      .toEqual([{
-        id: clearCommand.id,
-        error: 'command_failed',
-        message: 'a group/band is required to address a memory channel on this radio',
-      }]);
-    // The refusal is visible in the UI, not a silent failure.
-    await expect(page.locator('.toast.error')).toContainText('group/band is required');
-    // The local catalogue dropped the row on dispatch (it never waits for
-    // the server), while the refusal kept the simulator's channel intact.
-    await expect(surface.getByTestId('memory-channel-5')).toHaveCount(0);
+    // Clear without a group: the same group-less frame the Store path sends
+    // is refused here — the IC-705's memory is group-addressed, and the
+    // server never defaults a group on such a radio (a channel-only clear
+    // would silently hit group 0).
+    const refused = await sendRawCommand(page, 'memory_clear', { channel: 5 });
+    expect(refused).toMatchObject({
+      ok: false,
+      error: 'command_failed',
+      message: 'a group/band is required to address a memory channel on this radio',
+    });
+    // The refusal kept the simulator's channel intact.
     await expect.poll(() => readMemoryEntry(page, 5)).toMatchObject({ channel: 5, empty: false });
 
     // A client that does send the group clears the channel for real.
@@ -508,32 +463,31 @@ test.describe('memory seam, IC-705 simulator: recall from the memory dialog', ()
   });
 
   test('RECALL in the dialog puts the radio on the listed channel', async ({ page }) => {
-    const surface = await openMemorySurface(page);
+    await openMemorySurface(page);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
 
     // A stored channel to recall: 14.074.000 USB into group 0 channel 5.
-    await surface.getByTestId('memory-store-toggle').click();
-    await surface.locator('.store-input').fill('5');
-    await surface.getByTestId('memory-store-confirm').click();
+    await storeVfoToChannel(page, 5);
     await expect.poll(() => readMemoryEntry(page, 5)).toMatchObject({ channel: 5, empty: false });
 
     // Move the VFO away on a control socket of its own; the dialog stays open.
     expect(await sendRawCommand(page, 'set_freq', { freq: 7_100_000, receiver: 0 })).toMatchObject({ ok: true });
     expect(await sendRawCommand(page, 'set_mode', { mode: 'LSB', receiver: 0 })).toMatchObject({ ok: true });
     await expectServerMain(page, { freqHz: 7_100_000, mode: 'LSB' });
-    const dialogSurface = surface;
 
-    // The radio's own list, reloaded, shows the channel; RECALL sends the
-    // grouped recall through the WebSocket to the server and the simulator.
-    await dialogSurface.getByTestId('radio-memories-reload').click();
-    const recall = dialogSurface.getByTestId('radio-memory-5-recall');
+    // The radio's own list, read by the new window, shows the channel;
+    // RECALL sends the grouped recall through the WebSocket to the server
+    // and the simulator.
+    const memoryWindow = await openMemory(page);
+    const recall = memoryWindow.getByTestId('mw-row-radio/0/5').getByRole('button');
     await expect(recall).toBeEnabled();
     await recall.click();
     // MOR-5724: the profile declares recall, so the recall carries `recall`
-    // and its reply is the radio's outcome, not an enqueue ACK.
+    // and its reply is the radio's outcome, not an enqueue ACK. (The store
+    // pair went over the raw socket above, so the page saw only the recall.)
     await expect.poll(async () => (await sentCommands(page, ['set_memory_mode'])).map(({ params }) => params))
-      .toEqual([{ channel: 5 }, { channel: 5, group: 0, recall: true }]);
-    const recallCommand = (await sentCommands(page, ['set_memory_mode']))[1];
+      .toEqual([{ channel: 5, group: 0, recall: true }]);
+    const recallCommand = (await sentCommands(page, ['set_memory_mode']))[0];
     await expect.poll(async () => (await receivedAcks(page)).includes(recallCommand.id)).toBe(true);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
@@ -558,21 +512,30 @@ test.describe('memory dialog at a narrow width', () => {
     await installWebSocketInterceptor(page);
     await page.goto('/?ui=v2', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('[role="status"][title="Control WebSocket: connected"]')).toBeVisible();
+    // Seed enough stored channels that the rows overflow the dialog body.
+    // (MOR-6204: no show-empty checkbox any more — the window lists only
+    // what the radio reports.)
+    for (let channel = 10; channel < 25; channel += 1) {
+      await storeVfoToChannel(page, channel);
+    }
     await page.getByTestId('memory-open').scrollIntoViewIfNeeded();
-    const surface = await openMemory(page);
-    await surface.locator('.show-empty input').check();  // all 99 rows: taller than the screen
-    const box = await page.getByRole('dialog', { name: 'Memory' }).boundingBox();
+    const memoryWindow = await openMemory(page);
+    await expect(memoryWindow.getByTestId('mw-row-radio/0/10')).toBeVisible();
+    const dialog = page.getByRole('dialog', { name: 'Memory' });
+    const box = await dialog.boundingBox();
     expect(box).not.toBeNull();
     expect(box!.x).toBeGreaterThanOrEqual(0);
     expect(box!.x + box!.width).toBeLessThanOrEqual(NARROW.width);
     expect(box!.y).toBeGreaterThanOrEqual(0);
     expect(box!.y + box!.height).toBeLessThanOrEqual(NARROW.height);
-    // The 99 rows scroll inside the dialog, not the page behind it.
-    const scrolls = await page.getByRole('dialog', { name: 'Memory' })
-      .evaluate((node) => node.scrollHeight > node.clientHeight);
+    // The rows scroll inside the dialog body, not the page behind it.
+    const scrolls = await dialog.getByTestId('memory-window')
+      .evaluate((node) => {
+        const rows = node.querySelector('.mw-rows');
+        return rows !== null && rows.scrollHeight > rows.clientHeight;
+      });
     expect(scrolls).toBe(true);
-    await expect(page.getByRole('dialog', { name: 'Memory' }).getByRole('button', { name: 'Close' }))
-      .toBeInViewport();
+    await expect(memoryWindow.getByTestId('mw-close')).toBeInViewport();
     await closeMemory(page);
   });
 });
@@ -591,24 +554,15 @@ test.describe('memory seam, FTX-1 simulator (no verified write layout)', () => {
   });
 
   test('store is admitted (memory_write is not layout-gated); clear is refused memory_write_unverified', async ({ page }) => {
-    const surface = await openMemorySurface(page);
+    await openMemorySurface(page);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
 
-    // Store channel 3: admitted even though the FTX-1 profile declares no
+    // Store channel 3 over the raw socket (MOR-6204: no Store UI in this
+    // release): admitted even though the FTX-1 profile declares no
     // [memory].write_layout — memory_write is the radio-side
     // write-VFO-to-memory (the radio encodes its own record; nothing
     // host-built crosses the wire), so the layout gate does not apply to it.
-    await surface.getByTestId('memory-store-toggle').click();
-    await surface.locator('.store-input').fill('3');
-    await surface.getByTestId('memory-store-confirm').click();
-    await expect.poll(() => sentMemoryCommands(page)).toEqual([
-      { name: 'set_memory_mode', params: { channel: 3 } },
-      { name: 'memory_write', params: {} },
-    ]);
-    await expect(surface.getByTestId('memory-channel-3-freq')).toHaveText('14.074.000');
-    // Neither store frame was refused.
-    const storeIds = new Set((await sentCommands(page, ['set_memory_mode', 'memory_write'])).map(({ id }) => id));
-    expect((await receivedRefusals(page)).filter((refusal) => storeIds.has(refusal.id))).toEqual([]);
+    await storeVfoToChannel(page, 3);
     await expect.poll(() => readMemoryEntry(page, 3)).toMatchObject({
       channel: 3,
       empty: false,
@@ -616,24 +570,16 @@ test.describe('memory seam, FTX-1 simulator (no verified write layout)', () => {
       mode: 'USB',
     });
 
-    // Clear through the panel: the host-encoded clear frame's form comes
+    // Clear over the raw socket: the host-encoded clear frame's form comes
     // from the write layout this profile does not declare, so the server
     // refuses before anything is enqueued — with the stable reason code.
-    await surface.getByTestId('memory-channel-3-clear').click();
-    await surface.locator('[data-channel="3"]').getByRole('button', { name: 'Yes' }).click();
-    await expect.poll(async () => (await sentCommands(page, ['memory_clear'])).map(({ params }) => params))
-      .toEqual([{ channel: 3 }]);
-    const [clearCommand] = await sentCommands(page, ['memory_clear']);
-    await expect
-      .poll(async () => (await receivedRefusals(page)).filter((refusal) => refusal.id === clearCommand.id))
-      .toEqual([{
-        id: clearCommand.id,
-        error: 'memory_write_unverified',
-        message: 'FTX-1 has no verified memory write layout: memory contents '
-          + 'writes and clears are refused (declare [memory].write_layout in the profile)',
-      }]);
-    // The refusal is visible in the UI, not a silent failure.
-    await expect(page.locator('.toast.error')).toContainText('no verified memory write layout');
+    const refused = await sendRawCommand(page, 'memory_clear', { channel: 3 });
+    expect(refused).toMatchObject({
+      ok: false,
+      error: 'memory_write_unverified',
+      message: 'FTX-1 has no verified memory write layout: memory contents '
+        + 'writes and clears are refused (declare [memory].write_layout in the profile)',
+    });
     // And the simulated channel survived: the refusal never reached it.
     await expect.poll(() => readMemoryEntry(page, 3)).toMatchObject({ channel: 3, empty: false });
   });

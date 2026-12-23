@@ -1,107 +1,17 @@
-import { untrack } from 'svelte';
 import type { MemoryAddressing } from '$lib/types/capabilities';
 import type { MemoryEntryDto, MemoryField, MemoryPageDto } from '$lib/types/memory-list';
 
 const PAGE_SIZE = 25;
 
-export type MemoryListStatus = 'idle' | 'loading' | 'ready' | 'error';
 type FetchPage = (request: { group?: number; start?: number; count?: number }, signal?: AbortSignal) => Promise<MemoryPageDto>;
-
-/**
- * The radio's stored memory channels, read page by page (MOR-3627). Read-only:
- * nothing here writes to the radio; a newer `load` cancels the one in flight.
- */
-export class MemoryListController {
-  status = $state<MemoryListStatus>('idle');
-  error = $state<string | null>(null);
-  group = $state<number | null>(null);
-  groups = $state<{ first: number; last: number } | null>(null);
-  recall = $state(false);
-  entries = $state<MemoryEntryDto[]>([]);
-  #next = $state<number | null>(null);
-  #abort: AbortController | null = null;
-  readonly #fetchPage: FetchPage;
-
-  constructor(fetchPage: FetchPage) {
-    this.#fetchPage = fetchPage;
-  }
-
-  get hasMore(): boolean {
-    return this.#next !== null;
-  }
-
-  load(group?: number): Promise<void> {
-    this.entries = [];
-    this.#next = null;
-    this.group = group ?? null; // the selection survives a failed first page; omitted = the default
-    return this.#loadPage({ group, count: PAGE_SIZE });
-  }
-
-  async loadMore(): Promise<void> {
-    if (this.status === 'loading' || this.#next === null) return;
-    await this.#loadPage({ group: this.group ?? undefined, start: this.#next, count: PAGE_SIZE });
-  }
-
-  async #loadPage(request: Parameters<FetchPage>[0]): Promise<void> {
-    this.#abort?.abort();
-    const abort = new AbortController();
-    this.#abort = abort;
-    const current = () => this.#abort === abort && !abort.signal.aborted;
-    this.status = 'loading';
-    this.error = null;
-    try {
-      const page = await this.#fetchPage(request, abort.signal);
-      if (!current()) return;
-      this.group = page.group;
-      this.groups = page.groups;
-      this.recall = page.recall;
-      this.entries = [...this.entries, ...page.entries];
-      const last = page.entries.at(-1)?.channel;
-      // A stale page that does not advance past the requested start would ask
-      // for the same page forever: stop instead (MOR-6204).
-      const requestedStart = request.start ?? page.channels.first;
-      this.#next = last !== undefined && last < page.channels.last && last + 1 > requestedStart
-        ? last + 1
-        : null;
-      this.status = 'ready';
-    } catch (error) {
-      if (!current()) return;
-      this.status = 'error';
-      this.error = error instanceof Error ? error.message : String(error);
-    }
-  }
-
-  reset(): void {
-    this.#abort?.abort();
-    this.#abort = null;
-    this.status = 'idle';
-    this.error = null;
-    this.entries = [];
-    this.#next = null;
-    this.group = null;
-    this.groups = null;
-    this.recall = false;
-  }
-}
-
-/**
- * Loads the list while `isReadable()` holds and cancels it when the host
- * component is destroyed or the radio stops being listable. Call in a component.
- */
-export function trackMemoryList(controller: MemoryListController, isReadable: () => boolean): void {
-  $effect(() => {
-    if (isReadable()) void untrack(() => controller.load());
-    return () => untrack(() => controller.reset());
-  });
-}
 
 export type MemoryBookStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 /**
  * The whole memory book of the radio, read for the new Memory window
  * (MOR-6203): every group, page by page, at most PAGE_SIZE channels per
- * request, rows appended as they arrive. Read-only, like
- * `MemoryListController` above — nothing here writes to the radio.
+ * request, rows appended as they arrive. Read-only — nothing here writes to
+ * the radio.
  * `reset()` stops the asking; a failed request keeps the rows already read
  * (`partial`) and `retry()` resumes from the failed page.
  */
@@ -198,8 +108,19 @@ export class MemoryBookController {
 
   #acceptPage(page: MemoryPageDto): void {
     this.#recordSpans(page);
-    this.entries = [...this.entries, ...page.entries];
-    this.readSlots += page.entries.length;
+    // A stale page can repeat rows the book already holds (a fake that
+    // ignores `start` answers the continuation with the same page): the
+    // window keys rows by group/channel, so a repeated row would crash the
+    // render — keep the first copy (MOR-6204).
+    const seen = new Set(this.entries.map((entry) => `${entry.group}/${entry.channel}`));
+    const fresh = page.entries.filter((entry) => {
+      const key = `${entry.group}/${entry.channel}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    this.entries = [...this.entries, ...fresh];
+    this.readSlots += fresh.length;
   }
 
   #recordSpans(page: MemoryPageDto): void {
