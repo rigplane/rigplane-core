@@ -1551,15 +1551,15 @@ class ModeCatalogCapable(Protocol):
     MOR-6175. A profile-backed radio publishes ``profile.modes``; a backend
     that serves with no profile states its own list here, read from the
     radio itself -- the external rigctld client asks the daemon ``M ?``
-    once per connection. The names are the backend's own, exactly what it
-    accepts back: never mapped, never re-cased, and no per-model table
-    behind them. The list is empty whenever the backend knows none (not
-    connected, or the daemon named nothing).
+    once after an explicit connect. The names are the backend's own, exactly
+    what it accepts back: never mapped, never re-cased, and no per-model
+    table behind them. The list is empty while the backend knows none, and
+    stays while the connection is away.
     """
 
     @property
     def provider_modes(self) -> tuple[str, ...]:
-        """The mode names the backend accepts on the open connection."""
+        """The mode names the backend accepts."""
         ...
 
 
