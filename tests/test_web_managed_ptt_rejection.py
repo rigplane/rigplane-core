@@ -737,19 +737,12 @@ async def test_ws_rekey_during_an_unconfirmed_release_is_admitted(
         await _release(stack.authority)
 
 
-async def test_ws_key_down_during_force_release_debt_says_it_is_releasing(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """MOR-5576: startup/link-loss debt keeps the release-specific refusal.
+async def test_ws_key_down_during_a_force_release_debt_is_taken() -> None:
+    """MOR-6189: a missing confirmation never blocks the next key.
 
-    Only an ordinary release admits a rapid re-key; a FORCE_RELEASE
-    debt still refuses with release_in_progress, and the queued
-    WebSocket path keeps the release-specific message instead of the
-    generic authority-unavailable one. The full envelope is pinned
-    against the shared wire fixture through the live queue.
+    The queued WebSocket key is pressed while the forced release is still on
+    its way to the radio.
     """
-    from rigplane.diagnostics._logging import _DIAGNOSTIC_FORMATTER
-
     stack = _QueueStack()
     gate: asyncio.Event | None = None
     unkey: ManagedTxSubmission | None = None
@@ -760,22 +753,12 @@ async def test_ws_key_down_during_force_release_debt_says_it_is_releasing(
         assert state.intent.kind is ManagedTxIntentKind.RX
         assert state.release_plan is ReleasePlan.FORCE_RELEASE
         ws = SimpleNamespace(outbound_progress=0, send_text=AsyncMock())
-        refused = await _ws_command(
-            stack, stack.handler("b", ws=ws), ws, "refusal-1", "ptt_on"
+        answer = await _ws_command(
+            stack, stack.handler("b", ws=ws), ws, "early-1", "ptt_on"
         )
-        assert refused == WIRE["wsReleasing"]
-        records = [
-            record
-            for record in caplog.records
-            if record.name == "rigplane.web.handlers.control"
-            and record.getMessage().startswith("control: command 'ptt_on' failed:")
-        ]
-        assert len(records) == 1
-        line = _DIAGNOSTIC_FORMATTER.format(records[0])
-        assert line.endswith(
-            f"control: command 'ptt_on' failed: {refused['message']}"
-            f" code={refused['code']}"
-        )
+        assert answer["ok"] is True
+        state = (await stack.authority.snapshot()).state
+        assert state.intent.kind is ManagedTxIntentKind.PTT
     finally:
         if gate is not None:
             gate.set()

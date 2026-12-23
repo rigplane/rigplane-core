@@ -338,15 +338,22 @@ describe('VOX arming obeys the two-level gate (safety note ii)', () => {
 
 // ── 4. ATU TUNE — safety note (i), a transmit-causing action ───────────────
 
-/** Every way the server projection reports a blocked key intent. (The band
- *  table is not one of them any more — MOR-5396.) */
+/** MOR-6189: the ONE key rule — TUNE is a key-class control reading the same
+ *  rule, so only these server projections still block it: a held
+ *  transmission of ours, or a radio that reports transmit. (The band table
+ *  is not one of them any more — MOR-5396.) */
 const BLOCKING: readonly (readonly [string, Partial<TxAuthoritySnapshot>])[] = [
-  ['a fault is latched', { fault: 'on-timeout' }],
   ['a lease is in progress', { phase: 'key-confirm-pending' }],
   ['the radio is already transmitting', { radioTx: 'on' }],
+  ['TX risk is confirmed-on', { txRisk: 'confirmed-on' }],
+];
+/** MOR-6189: an owed or unconfirmed release — and any latched fault or RF
+ *  doubt without a held key — never blocks a key-class control: the server
+ *  admits the next key in all of these states. */
+const ADMITTED: readonly (readonly [string, Partial<TxAuthoritySnapshot>])[] = [
+  ['a fault is latched', { fault: 'on-timeout' }],
   ['the RF state is unknown', { radioTx: 'unknown' }],
   ['TX risk is uncertain', { txRisk: 'uncertain' }],
-  ['TX risk is confirmed-on', { txRisk: 'confirmed-on' }],
 ];
 const visibleTuneReasons = (view: RadioViewModel, tx: TxAuthoritySnapshot) =>
   keyBlockedReasons(view, tx).filter((code) => code !== 'rf-state-unknown');
@@ -370,6 +377,25 @@ describe('ATU TUNE is gated by the server TX projection, exactly like the key in
       expect(s.tune()!.disabled).toBe(true);
       expect(s.tuneReasons()).toEqual(visibleTuneReasons(view, tx));
     });
+  });
+
+  // MOR-6189: the counterpart — these projections admit the next key, so
+  // TUNE stays live and fires. Kill-mutation: a fault/RF-doubt clause back
+  // in `keyBlockedReasons` (the pre-MOR-6189 `tx-fault` /
+  // `rf-state-unknown` rows).
+  it.each(ADMITTED)('offers TUNE and emits its intent while %s (MOR-6189)', (_label, over) => {
+    const onAtuTune = vi.fn();
+    const view = base();
+    const tx = snap(over);
+    expect(keyBlockedReasons(view, tx)).toEqual([]);
+    withSurface(view, tx, (s) => {
+      expect(s.tune()!.disabled).toBe(false);
+      expect(s.tune()!.title).toBe('');
+      expect(s.tuneReasons()).toEqual([]);
+      s.tune()!.click();
+      flushSync();
+      expect(onAtuTune).toHaveBeenCalledOnce();
+    }, { onAtuTune });
   });
 
   // The view-model half of the same predicate: an unknown TX target with a
@@ -475,7 +501,7 @@ describe('TUNE carries its own disabled reason (MOR-1481)', () => {
   // entirely) instead of every code `keyBlockedReasons` returns.
   it('joins multiple simultaneous TX-authority reasons on TUNE\'s title', () => {
     const view = base();
-    const tx = snap({ fault: 'on-timeout', radioTx: 'on' });
+    const tx = snap({ phase: 'key-confirm-pending', radioTx: 'on' });
     const reasons = keyBlockedReasons(view, tx);
     expect(reasons.length).toBeGreaterThan(1);
     withSurface(view, tx, (s) => {
@@ -500,7 +526,7 @@ describe('TUNE carries its own disabled reason (MOR-1481)', () => {
   // moot, so its reason wins even while a TX-authority block also applies.
   it('prefers the ATU-unobserved reason over a TX-authority block when both apply', () => {
     const view = withField(base(), 'atu', { unknown: true });
-    const tx = snap({ fault: 'on-timeout' });
+    const tx = snap({ radioTx: 'on' });
     withSurface(view, tx, (s) => {
       expect(s.tune()!.title).toBe('Not yet observed');
     });
@@ -510,11 +536,11 @@ describe('TUNE carries its own disabled reason (MOR-1481)', () => {
   // `title` about how many reasons apply — a screen reader reading a second,
   // TX-authority-block reason the visible title never mentions would
   // contradict the "never both" doctrine above. Both `keyBlockedReasons`
-  // (fault latched) AND the ATU-unobserved gate apply simultaneously here,
-  // so this is the actual "both" case, not a vacuous one.
+  // (radio transmitting) AND the ATU-unobserved gate apply simultaneously
+  // here, so this is the actual "both" case, not a vacuous one.
   it('points aria-describedby at exactly the ATU reason, never both, when a TX-authority block also applies', () => {
     const view = withField(base(), 'atu', { unknown: true });
-    const tx = snap({ fault: 'on-timeout' });
+    const tx = snap({ radioTx: 'on' });
     expect(keyBlockedReasons(view, tx).length).toBeGreaterThan(0);
     withSurface(view, tx, (s) => {
       const tune = s.tune()!;
@@ -544,7 +570,7 @@ describe('the surface exposes TUNE\'s blocked reasons to assistive tech (MOR-135
   // the reasons reachable only as visible `<li data-reason>` list items.
   it('describes the section with the joined blocked reasons while a TX-authority block applies', () => {
     const view = base();
-    const tx = snap({ fault: 'on-timeout' });
+    const tx = snap({ radioTx: 'on' });
     const expected = visibleTuneReasons(view, tx)
       .map((code) => blockedLabel(code)).join('; ');
     expect(expected.length).toBeGreaterThan(0);
@@ -564,7 +590,7 @@ describe('the surface exposes TUNE\'s blocked reasons to assistive tech (MOR-135
   // the blocked list follows, or it announces a TUNE the radio cannot have.
   it('carries no aria-describedby when the ATU is structurally absent, even while a block applies', () => {
     const view = withField(base(), 'atu', { availability: { structural: false, operational: false } });
-    const tx = snap({ fault: 'on-timeout' });
+    const tx = snap({ radioTx: 'on' });
     expect(keyBlockedReasons(view, tx).length).toBeGreaterThan(0);
     withSurface(view, tx, (s) => {
       expect(s.root()!.hasAttribute('aria-describedby')).toBe(false);

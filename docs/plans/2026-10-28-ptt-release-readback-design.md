@@ -342,6 +342,10 @@ their assertions describe coverage, not a passing CI, hardware or failing-first 
 - Verified read-back reports sampled state. External keying after the sample is outside its causal window; the settle
   checks observe unexplained replies/session changes, not continuous RF state. Continued loss or overlap can leave
   release owed indefinitely. MOR-3537's observed-TX backstop (§5 D5) does not erase these limits.
+- MOR-6189 accepted residual (adviser, 2026-12-22): after a session change a false confirmation needs a late
+  answer of the ended session, a lost PTT-off, a poll sent inside the quarantine whose own answer outlasts the
+  whole transmission, and a missing answer to the release read, all together (MOR-6217).
+
 
 ## 10. Implementation delivery split
 

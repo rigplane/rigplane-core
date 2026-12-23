@@ -850,15 +850,6 @@ async def test_yaesu_unconfirmable_readback_is_one_bounded_submission(
         state = (await composition.authority.snapshot()).state
         assert state.intent.kind is ManagedTxIntentKind.RX
         assert state.release_required
-        # A client TX ON is refused while that release debt is owed
-        # (review P1-1): the debt window closes only on a confirmed
-        # force_receive readback, and until then keying over the
-        # possibly still-keyed rig must be impossible.
-        refused = await composition.authority.submit_transmit_on()
-        assert refused.outcome is ManagedTxOutcome.REJECTED
-        refused_state = refused.transition.state
-        assert refused_state.intent.kind is ManagedTxIntentKind.RX
-        assert refused_state.release_required
         composition.validate_state_store(store)
         records = _startup_unkey_log_records(caplog)
         assert len(records) == 1
@@ -866,6 +857,10 @@ async def test_yaesu_unconfirmable_readback_is_one_bounded_submission(
         assert "release stays owed" in message
         assert "may still be transmitting" in message
         assert records[0].levelno == logging.WARNING
+        # MOR-6189: the release was sent; its missing confirmation does not
+        # block the operator's own key.
+        taken = await composition.authority.submit_transmit_on()
+        assert taken.outcome is ManagedTxOutcome.ACCEPTED
     finally:
         result = await _shutdown_terminated(composition)
     assert result is ShutdownResult.TERMINATED

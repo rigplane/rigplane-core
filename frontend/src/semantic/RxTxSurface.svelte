@@ -19,7 +19,8 @@
   import { createPttHold } from '../components-v2/wiring/managed-tx-gesture';
   import type { RadioViewModel } from './radio-view-model';
   import {
-    RF_LABEL, RF_MARK, SESSION_LABEL, blockedLabel, faultMessage, keyBlockedReasons, nextSurfaceId,
+    RF_LABEL, RF_MARK, SESSION_LABEL, blockedLabel, faultMessage, keyBlockedReasons,
+    keyUnavailable as keyUnavailableByRule, nextSurfaceId,
     rfState, rfUnconfirmedLabel, targetUnknownMessage, txClaim, txDisabledReasons, txSessionState,
     unconfirmedTxLabel, viewBlockedLabel,
     type RfState, type TxAuthoritySnapshot,
@@ -82,12 +83,13 @@
     ...blocked.map((code) => blockedLabel(code)),
     ...viewBlocked.map((item) => viewBlockedLabel(item)),
   ].join('; '));
-  // Canonical server state may refuse a new ON before the request reaches
-  // admission. Keep that fail-closed affordance separate from view-model
+  // MOR-6189: the ONE key rule (`keyUnavailable` in `rx-tx-surface.ts`,
+  // the same rule `keyBlockedReasons` speaks) — the server admits the next
+  // key while a release is only owed or unconfirmed, so only staleness, a
+  // held transmission, or a radio that reports transmit keeps the key
+  // unavailable. Keep that fail-closed affordance separate from view-model
   // permit/target hints, which remain advisory and server-owned.
-  let keyUnavailable = $derived(
-    tx.fresh === false || tx.phase !== 'idle',
-  );
+  let keyUnavailable = $derived(keyUnavailableByRule(tx));
   // Input ownership only; displayed TX state remains the server projection.
   let held = $state(false);
   // Retain the matching release synchronously, independent of render batches.
