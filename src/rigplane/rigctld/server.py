@@ -71,7 +71,12 @@ from ..startup_checks import (
 )
 from . import audit as _audit  # noqa: TID251
 from .circuit_breaker import CircuitBreaker, CircuitState  # noqa: TID251
-from .contract import ClientSession, HamlibError, RigctldConfig  # noqa: TID251
+from .contract import (  # noqa: TID251
+    ClientSession,
+    HamlibError,
+    RigctldConfig,
+    is_ptt_off,
+)
 from .protocol import ArgumentCountError  # noqa: TID251
 from .routing import resolved_radio_profile  # noqa: TID251
 from .utils import get_mode_reader  # noqa: TID251
@@ -280,21 +285,16 @@ class RigctldServer:
             return cast(Coroutine[Any, Any, Any], execute(cmd, **kwargs))
         return cast(Coroutine[Any, Any, Any], execute(cmd))
 
-    def _is_ptt_off(self, cmd: Any) -> bool:
-        """``T 0`` / ``\\set_ptt 0`` — the release of transmit.
-
-        Parsed the way the handler parses it (``int`` of the argument), so the
-        two never disagree about which command is an unkey.
-        """
+    @staticmethod
+    def _is_ptt_key(cmd: Any) -> bool:
+        """``T 1`` — any ``set_ptt`` that keys (``bool`` of the ``int`` the
+        handler executes), as opposed to :func:`is_ptt_off`."""
         if cmd.long_cmd != "set_ptt" or not cmd.args:
             return False
         try:
-            return int(cmd.args[0]) == 0
+            return bool(int(cmd.args[0]))
         except ValueError:
             return False
-
-    def _is_managed_off(self, cmd: Any) -> bool:
-        return self._managed_tx_authority is not None and self._is_ptt_off(cmd)
 
     def _is_managed_ptt(self, cmd: Any) -> bool:
         return bool(
@@ -1225,6 +1225,17 @@ class RigctldServer:
         previous_retirement: asyncio.Future[None] = loop.create_future()
         previous_retirement.set_result(None)
         response_tasks: set[asyncio.Task[None]] = set()
+        # MOR-1814: the response tasks that release transmit. Every other
+        # reply is cancelled when the client goes away — nobody is left to
+        # read it — but an unkey cancelled before its write leaves the rig
+        # keyed, so these run to their result and the socket closes after.
+        unkey_responses: set[asyncio.Task[None]] = set()
+        # The execution of the connection's latest key. A managed key that
+        # has not run yet is revoked by its unkey (``ManagedPttTracker``);
+        # nothing revokes an unmanaged one, so there an unkey waits for the
+        # key rather than overtake it — an unkey that passed a pending key
+        # would be followed onto the air by that key.
+        last_key_execution: asyncio.Future[None] | None = None
         ptt_submissions: set[asyncio.Task[Any]] = set()
         ptt_tracker = ManagedPttTracker()
         graceful_quit = False
@@ -1239,6 +1250,7 @@ class RigctldServer:
 
         def response_task_done(task: asyncio.Task[None]) -> None:
             response_tasks.discard(task)
+            unkey_responses.discard(task)
             error = None if task.cancelled() else task.exception()
             if error is not None:
                 logger.debug("client #%d response task failed: %s", client_id, error)
@@ -1264,10 +1276,15 @@ class RigctldServer:
             ptt_submission: asyncio.Task[Any] | None = None,
             ptt_ready: asyncio.Future[None] | None = None,
         ) -> None:
-            nonlocal previous_execution, previous_retirement
+            nonlocal previous_execution, previous_retirement, last_key_execution
             execution = loop.create_future()
             retirement = loop.create_future()
             predecessor_retirement = previous_retirement
+            unkey = cmd is not None and is_ptt_off(cmd)
+            if cmd is not None and self._is_ptt_key(cmd):
+                last_key_execution = execution
+            waits_for_key = unkey and self._managed_tx_authority is None
+            key_barrier = last_key_execution if waits_for_key else None
             if ptt_submission is not None:
                 ptt_submissions.add(ptt_submission)
                 ptt_submission.add_done_callback(submission_done)
@@ -1293,14 +1310,45 @@ class RigctldServer:
                     retirement=retirement,
                     ptt_submission=ptt_submission,
                     ptt_ready=ptt_ready,
+                    key_barrier=key_barrier,
                     wire_protocol=wire_protocol,
                 )
             )
             task.add_done_callback(settle_unstarted)
             response_tasks.add(task)
+            if unkey:
+                unkey_responses.add(task)
             task.add_done_callback(response_task_done)
             previous_execution = execution
             previous_retirement = retirement
+
+        async def refuse_at_capacity() -> None:
+            """Close a connection whose every response slot is pending.
+
+            MOR-1814: the connection goes exactly as before, but not before
+            every release of transmit the transport has already delivered
+            behind the refused line is scheduled. Only lines already in the
+            reader are examined — nothing here waits for the wire — and every
+            other delivered line is dropped with the connection, as before.
+            """
+            logger.warning("client #%d response capacity reached", client_id)
+            while True:
+                try:
+                    raw = await self._read_delivered_line(
+                        reader, proto=proto, wire_protocol=wire_protocol
+                    )
+                except ValueError:
+                    return  # malformed framing back there; closing anyway
+                if raw is None:
+                    return
+                if not raw and wire_protocol is None:
+                    continue  # skip blank lines, as the main loop does
+                try:
+                    buffered = proto.parse_line(raw, session)
+                except Exception:
+                    continue  # dropped with the connection, like its leader
+                if is_ptt_off(buffered):
+                    schedule_response(buffered)
 
         try:
             while True:
@@ -1351,9 +1399,7 @@ class RigctldServer:
                 except ValueError as exc:
                     logger.debug("client #%d unknown/bad command: %s", client_id, exc)
                     if at_capacity:
-                        logger.warning(
-                            "client #%d response capacity reached", client_id
-                        )
+                        await refuse_at_capacity()
                         break
                     error = (
                         HamlibError.EINVAL
@@ -1365,9 +1411,7 @@ class RigctldServer:
                 except Exception as exc:
                     logger.warning("client #%d parse error: %s", client_id, exc)
                     if at_capacity:
-                        logger.warning(
-                            "client #%d response capacity reached", client_id
-                        )
+                        await refuse_at_capacity()
                         break
                     schedule_response(None, immediate_error=HamlibError.EPROTO)
                     continue
@@ -1378,18 +1422,19 @@ class RigctldServer:
                     graceful_quit = True
                     break
 
-                # MOR-1814: the release of transmit is never throttled or
-                # refused by this server. That holds with or without a
-                # managed TX authority — the standalone ``rigplane serve``
-                # binds none, and there ``T 0`` used to be answered
-                # ``RPRT -6`` under ``--rate-limit`` and to close the
-                # connection at response capacity. The unkey takes no
-                # rate-limit slot either. Only the queue jump in
-                # ``_execute_and_retire_client_command`` (``_is_managed_off``)
-                # stays bound to managed TX.
-                ptt_off = self._is_ptt_off(cmd)
+                # MOR-1814: the release of transmit is never throttled,
+                # delayed or dropped by this server, with or without a managed
+                # TX authority — the standalone ``rigplane serve`` binds none,
+                # and there ``T 0`` used to be answered ``RPRT -6`` under
+                # ``--rate-limit``, to wait behind the connection's earlier
+                # commands, and to die with the connection at response
+                # capacity or on a disconnect. The unkey takes no rate-limit
+                # slot; the queue jump is in
+                # ``_execute_and_retire_client_command`` and the survival of
+                # the client's departure in this coroutine's ``finally``.
+                ptt_off = is_ptt_off(cmd)
                 if at_capacity and not ptt_off:
-                    logger.warning("client #%d response capacity reached", client_id)
+                    await refuse_at_capacity()
                     break
 
                 # ── rate limit ───────────────────────────────────────
@@ -1466,7 +1511,12 @@ class RigctldServer:
                 self._command_queue.unregister_session(session_id)
             tasks = tuple(response_tasks | ptt_submissions)
             if not graceful_quit:
-                for task in tuple(response_tasks):
+                # MOR-1814: the release of transmit is the one reply a
+                # departing client does not take back. Every other pending
+                # reply is dropped with the connection; an unkey runs to its
+                # result (bounded by ``command_timeout`` like any command)
+                # and the retirement below closes the socket after it.
+                for task in tuple(response_tasks - unkey_responses):
                     if not task.done():
                         task.cancel()
             # The retirement below must survive the cancellation ``stop()``
@@ -1538,6 +1588,7 @@ class RigctldServer:
         retirement: asyncio.Future[None],
         ptt_submission: asyncio.Task[Any] | None,
         ptt_ready: asyncio.Future[None] | None,
+        key_barrier: asyncio.Future[None] | None = None,
         wire_protocol: Any = None,
     ) -> None:
         """Execute one received line, then retire its reply in wire order."""
@@ -1551,11 +1602,19 @@ class RigctldServer:
                     out = proto.format_error(immediate_error)
                 else:
                     assert cmd is not None
-                    managed_off = self._is_managed_off(cmd)
+                    # MOR-1814: the release of transmit jumps the queue of
+                    # the connection's earlier commands — with a managed TX
+                    # authority as before, and now without one too. It waits
+                    # for one thing only: the key ahead of it that has not
+                    # run yet (``key_barrier``, unmanaged connections). The
+                    # reply still takes its wire turn below.
+                    unkey = is_ptt_off(cmd)
                     handler_task: asyncio.Task[Any] | None = None
                     try:
-                        if not managed_off:
+                        if not unkey:
                             await asyncio.shield(predecessor_execution)
+                        elif key_barrier is not None:
+                            await asyncio.shield(key_barrier)
 
                         def dispatch(inner: Any) -> Coroutine[Any, Any, Any]:
                             return self._handler_execute_call(
@@ -1680,6 +1739,32 @@ class RigctldServer:
                 f"(max {self._config.max_line_length})"
             )
         return stripped
+
+    async def _read_delivered_line(
+        self, reader: asyncio.StreamReader, *, proto: Any, wire_protocol: Any
+    ) -> bytes | None:
+        """One command line the transport has already delivered, or ``None``.
+
+        MOR-1814: lets ``_handle_client`` look behind a line it refuses at
+        response capacity without waiting for the wire. The read gets one
+        bare loop turn: a line already in the reader completes inside
+        ``readline`` without suspending; anything else parks its reader,
+        which is cancelled at once — cancelling a parked ``readline`` is
+        what the idle timeout already does to its own read — and ``None`` is
+        answered. EOF is ``None`` too; the caller is closing the connection
+        either way.
+        """
+        pending = asyncio.ensure_future(
+            self._readline(reader, separator=proto.separator)
+            if wire_protocol is not None
+            else self._readline(reader)
+        )
+        await asyncio.sleep(0)
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            return None
+        return pending.result()
 
 
 # ---------------------------------------------------------------------------

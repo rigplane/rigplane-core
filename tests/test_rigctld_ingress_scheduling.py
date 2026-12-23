@@ -16,6 +16,7 @@ from rigplane.rigctld import protocol
 from rigplane.rigctld.contract import HamlibError, RigctldConfig, RigctldResponse
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.server import _MAX_PENDING_CLIENT_RESPONSES, RigctldServer
+from rigplane.testing.timing import await_until
 
 _WAIT_TIMEOUT = 2.0
 _FREQUENCY = 14_074_000
@@ -113,18 +114,62 @@ async def _replies(rig: SimpleNamespace, count: int) -> list[bytes]:
         await asyncio.wait_for(rig.reader.readline(), _WAIT_TIMEOUT)
         for _ in range(count)
     ]
-async def test_pipelined_unmanaged_off_is_read_without_overtaking_frequency() -> None:
+async def test_pipelined_unmanaged_off_overtakes_held_frequency() -> None:
+    """MOR-1814: the release of transmit does not wait behind the connection's
+    earlier commands. Only the radio write jumps: both lines are still read in
+    wire order and both replies keep it."""
     async with _connected() as rig:
         rig.writer.write(f"F {_FREQUENCY}\nT 0\n".encode())
         await rig.writer.drain()
         await asyncio.wait_for(rig.radio.entered.wait(), _WAIT_TIMEOUT)
-        while len(rig.lines) < 2:
-            await asyncio.sleep(0)
+        await await_until(
+            lambda: rig.radio.calls == ["F-enter", "T-0"],
+            timeout=_WAIT_TIMEOUT,
+            description="the unkey written while the frequency is still held",
+        )
         assert rig.lines == [f"F {_FREQUENCY}".encode(), b"T 0"]
-        assert rig.radio.calls == ["F-enter"]
         rig.radio.release.set()
         assert await _replies(rig, 2) == [b"RPRT 0\n", b"RPRT 0\n"]
-        assert rig.radio.calls == ["F-enter", "F-finish", "T-0"]
+        assert rig.radio.calls == ["F-enter", "T-0", "F-finish"]
+async def test_off_never_overtakes_an_earlier_key_of_the_same_connection() -> None:
+    """``F``, ``T 1``, ``T 0`` pipelined: the unkey may pass the frequency,
+    never the key ahead of it — overtaking it would let that key follow the
+    release onto the air, with no ``T 0`` left to take it off."""
+    async with _connected() as rig:
+        original = rig.server._execute_and_retire_client_command
+        unkey_admitted = asyncio.Event()
+        async def observed(**kwargs):
+            cmd = kwargs["cmd"]
+            if cmd is not None and cmd.long_cmd == "set_ptt" and cmd.args == ("0",):
+                unkey_admitted.set()
+            return await original(**kwargs)
+
+        rig.server._execute_and_retire_client_command = observed  # type: ignore[method-assign]
+        rig.writer.write(f"F {_FREQUENCY}\nT 1\nT 0\n".encode())
+        await rig.writer.drain()
+        await asyncio.wait_for(rig.radio.entered.wait(), _WAIT_TIMEOUT)
+        await asyncio.wait_for(unkey_admitted.wait(), _WAIT_TIMEOUT)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert rig.radio.calls == ["F-enter"]
+        rig.radio.release.set()
+        assert await _replies(rig, 3) == [b"RPRT 0\n"] * 3
+        assert rig.radio.calls == ["F-enter", "F-finish", "T-1", "T-0"]
+async def test_disconnect_drops_the_earlier_command_but_not_the_off() -> None:
+    """A client that sends ``F`` and ``T 0`` and goes away leaves the rig
+    unkeyed: ``F`` dies with the connection as every other command does, the
+    release still runs to the radio and answers before the socket closes."""
+    async with _connected() as rig:
+        rig.writer.write(b"T 1\n")
+        await rig.writer.drain()
+        assert await _replies(rig, 1) == [b"RPRT 0\n"]
+        rig.writer.write(f"F {_FREQUENCY}\nT 0\n".encode())
+        rig.writer.write_eof()
+        await rig.writer.drain()
+        await asyncio.wait_for(rig.radio.entered.wait(), _WAIT_TIMEOUT)
+        assert await _replies(rig, 1) == [b"RPRT 0\n"]
+        assert await asyncio.wait_for(rig.reader.readline(), _WAIT_TIMEOUT) == b""
+        assert rig.radio.calls == ["T-1", "F-enter", "T-0"]
 async def test_frequency_provider_failure_is_not_an_enqueue_ack() -> None:
     async with _connected(_Radio(fail=True)) as rig:
         rig.writer.write(f"F {_FREQUENCY}\nT 0\n".encode())
@@ -202,8 +247,11 @@ class _TimedHandler:
         await asyncio.sleep(0.15)
         return RigctldResponse()
 async def test_command_timeout_starts_after_predecessor_finishes() -> None:
+    """The per-command clock starts once the predecessor is done (MOR-1814
+    moved this pin from ``T 0``, which no longer waits, to a command that
+    still does)."""
     async with _connected(handler=_TimedHandler(), command_timeout=0.25) as rig:
-        rig.writer.write(f"F {_FREQUENCY}\nT 0\n".encode())
+        rig.writer.write(f"F {_FREQUENCY}\nT 1\n".encode())
         await rig.writer.drain()
         assert await _replies(rig, 2) == [b"RPRT 0\n", b"RPRT 0\n"]
 async def test_quit_retires_an_already_admitted_response() -> None:

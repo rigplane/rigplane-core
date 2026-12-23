@@ -532,7 +532,9 @@ class TestPin4TheUnkeyIsOneSided:
 
 class TestPin5ReadOnlyAnswersEaccess:
     """A read-only rigctld server refuses every *set* command with EACCESS,
-    ahead of dispatch, and answers every *get* normally.
+    ahead of dispatch, and answers every *get* normally — with one exception
+    since MOR-1814: the release of transmit (``T 0``) is written, and its row
+    is right below.
 
     The predicate is the static ``CommandDef.is_set`` flag, not TX state and
     not the interlock — which is exactly why deleting the interlock seats must
@@ -540,7 +542,7 @@ class TestPin5ReadOnlyAnswersEaccess:
     """
 
     @pytest.mark.parametrize(
-        "wire", [b"F 14074000", b"M USB 2400", b"T 1", b"T 0"], ids=lambda w: w.decode()
+        "wire", [b"F 14074000", b"M USB 2400", b"T 1"], ids=lambda w: w.decode()
     )
     async def test_a_set_command_is_refused_with_eaccess_before_dispatch(
         self, wire: bytes
@@ -561,6 +563,24 @@ class TestPin5ReadOnlyAnswersEaccess:
         radio.set_freq.assert_not_awaited()
         radio.set_mode.assert_not_awaited()
         radio.set_ptt.assert_not_awaited()
+
+    async def test_the_release_of_transmit_is_not_refused_by_read_only(self) -> None:
+        """MOR-1814 (owner rule: the release of transmit is never blocked).
+
+        ``T 0`` is the one set command read-only lets through: refusing it
+        keyed nobody's transmitter back off. MUTATION: drop the ``is_ptt_off``
+        exemption from the read-only gate -> this test goes red.
+        """
+        handler, radio, _routing = _rigctld_handler(
+            _ptt_store(True), config=RigctldConfig(read_only=True)
+        )
+        command = parse_line(b"T 0")
+
+        response = await handler.execute(command)
+
+        assert response.ok
+        assert format_response(command, response, ClientSession()) == b"RPRT 0\n"
+        radio.set_ptt.assert_awaited_once_with(False)
 
     async def test_a_get_command_is_unaffected_by_read_only(self) -> None:
         """The discriminator: read-only refuses writes, not reads."""

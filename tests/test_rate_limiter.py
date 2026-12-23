@@ -489,6 +489,21 @@ def _unmanaged_server(
     return server, radio
 
 
+def _observe_reads(srv: RigctldServer) -> list[bytes]:
+    """Record every line the server reads, in order."""
+    read_lines: list[bytes] = []
+    readline = srv._readline
+
+    async def observed(reader: asyncio.StreamReader) -> bytes | None:
+        raw = await readline(reader)
+        if raw:
+            read_lines.append(raw)
+        return raw
+
+    srv._readline = observed  # type: ignore[method-assign]
+    return read_lines
+
+
 class TestPttOffIsNeverThrottled:
     @pytest.mark.timeout(30)
     async def test_t0_reaches_the_radio_inside_a_full_window(
@@ -538,21 +553,12 @@ class TestPttOffIsNeverThrottled:
         """A connection whose every response slot is pending still unkeys.
 
         Any other command at that point closes the connection instead of
-        queueing a reply; the unkey is taken and executed once the pending
-        replies drain.
+        queueing a reply. The unkey is written to the radio at once; its
+        reply waits for its wire turn like every reply.
         """
         handler = _BlockedHandler()
         srv, _radio = _unmanaged_server(handler, None, virtual_clock)
-        read_lines: list[bytes] = []
-        readline = srv._readline
-
-        async def observed(reader: asyncio.StreamReader) -> bytes | None:
-            raw = await readline(reader)
-            if raw:
-                read_lines.append(raw)
-            return raw
-
-        srv._readline = observed  # type: ignore[method-assign]
+        read_lines = _observe_reads(srv)
         async with srv:
             r, w = await _connect(srv)
             w.write(b"f\n" * _MAX_PENDING_CLIENT_RESPONSES)
@@ -568,6 +574,13 @@ class TestPttOffIsNeverThrottled:
                 timeout=5.0,
                 description="the unkey line",
             )
+            # The reads are serialised by the predecessor barrier: one is in
+            # the handler, the others wait. The unkey passes them all.
+            assert await await_until(
+                lambda: handler.executed[-1:] == ["set_ptt"],
+                timeout=5.0,
+                description="the unkey written while every read is still parked",
+            )
             handler.release.set()
             replies = [
                 await _reply_line(r, f"reply #{i}")
@@ -576,7 +589,39 @@ class TestPttOffIsNeverThrottled:
             assert replies == [b"14074000\n"] * _MAX_PENDING_CLIENT_RESPONSES + [
                 b"RPRT 0\n"
             ]
-            assert handler.executed == ["get_freq"] * _MAX_PENDING_CLIENT_RESPONSES + [
-                "set_ptt"
-            ]
+            assert handler.executed[:2] == ["get_freq", "set_ptt"]
+            assert handler.executed[2:] == ["get_freq"] * (
+                _MAX_PENDING_CLIENT_RESPONSES - 1
+            )
             await _close(w)
+
+    @pytest.mark.timeout(30)
+    async def test_capacity_close_still_takes_the_off_buffered_behind_the_refused_line(
+        self, virtual_clock: VirtualClock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """``f`` then ``T 0`` arrive behind a full queue, in one write.
+
+        The ``f`` is refused with the connection, exactly as before; the
+        release already delivered behind it is taken on the way out instead of
+        dying unread in the socket buffer.
+        """
+        handler = _BlockedHandler()
+        srv, _radio = _unmanaged_server(handler, None, virtual_clock)
+        read_lines = _observe_reads(srv)
+        async with srv:
+            r, w = await _connect(srv)
+            w.write(b"f\n" * _MAX_PENDING_CLIENT_RESPONSES)
+            await w.drain()
+            await await_until(
+                lambda: len(read_lines) == _MAX_PENDING_CLIENT_RESPONSES,
+                timeout=5.0,
+                description="the pending reads",
+            )
+            w.write(b"f\nT 0\n")
+            await w.drain()
+            assert await _reply_line(r, "the unkey reply") == b"RPRT 0\n"
+            assert await _reply_line(r, "the close") == b""
+            # Everything else died with the connection: the read that was in
+            # the handler and the 63 still waiting behind it wrote no reply.
+            assert handler.executed == ["get_freq", "set_ptt"]
+        assert "response capacity reached" in caplog.text
