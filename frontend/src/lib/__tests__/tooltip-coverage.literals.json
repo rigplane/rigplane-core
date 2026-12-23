@@ -17,6 +17,16 @@
       "reason": "Untranslated tooltip string"
     }
   },
+  "../../components-v2/panels/CwPanel.svelte": {
+    "APF only works in CW/CW-R": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Twin Peak Filter only works in RTTY/RTTY-R": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
   "../../components-v2/panels/DspPanel.svelte": {
     "AGC Time — click for settings": {
       "count": 1,
@@ -53,6 +63,20 @@
       "reason": "Untranslated tooltip string"
     },
     "Store VFO to this channel": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "VFO identity is unknown": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../components-v2/panels/lcd/AmberMemoryStrip.svelte": {
+    "MHz": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Return to": {
       "count": 1,
       "reason": "Untranslated tooltip string"
     }
@@ -112,6 +136,10 @@
       "count": 1,
       "reason": "Untranslated tooltip string"
     },
+    "Scope mode:": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
     "Scope settings": {
       "count": 1,
       "reason": "Untranslated tooltip string"
@@ -133,6 +161,24 @@
       "reason": "Untranslated tooltip string"
     },
     "Switch scope receiver": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    }
+  },
+  "../../semantic/DspInstrumentHost.svelte": {
+    "Close": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "Open": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "settings": {
+      "count": 1,
+      "reason": "Untranslated tooltip string"
+    },
+    "— click to toggle; hold for settings": {
       "count": 1,
       "reason": "Untranslated tooltip string"
     }

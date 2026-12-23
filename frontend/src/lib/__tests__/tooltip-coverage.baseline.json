@@ -5,6 +5,12 @@
       "reason": "Power-on button without tooltip"
     }
   },
+  "../../components-v2/controls/BandSelector.svelte": {
+    "HardwareButton {band.name}": {
+      "count": 1,
+      "reason": "Band key with shortcut-only title"
+    }
+  },
   "../../components-v2/controls/CollapsiblePanel.svelte": {
     "button aria-label=\"Drag to reorder\"": {
       "count": 1,
@@ -230,15 +236,7 @@
     }
   },
   "../../components-v2/panels/CwPanel.svelte": {
-    "HardwareButton APF": {
-      "count": 1,
-      "reason": "CW control without tooltip"
-    },
     "HardwareButton AUTO TUNE": {
-      "count": 1,
-      "reason": "CW control without tooltip"
-    },
-    "HardwareButton TPF": {
       "count": 1,
       "reason": "CW control without tooltip"
     },
@@ -433,6 +431,12 @@
     "button data-testid=\"mod-input-set-lan\"": {
       "count": 1,
       "reason": "Set-LAN remedy button without tooltip"
+    }
+  },
+  "../../components-v2/panels/ModePanel.svelte": {
+    "HardwareButton {mode}": {
+      "count": 1,
+      "reason": "Mode key with shortcut-only title"
     }
   },
   "../../components-v2/panels/RfFrontEnd.svelte": {
@@ -745,6 +749,10 @@
     "button {t('core.overlay.scopeSwitchToCtr')}": {
       "count": 1,
       "reason": "Spectrum trace control without tooltip"
+    },
+    "div aria-label=\"Resize spectrum and waterfall\"": {
+      "count": 1,
+      "reason": "Spectrum resize handle without tooltip"
     }
   },
   "../../components/spectrum/SpectrumToolbar.svelte": {
@@ -797,10 +805,6 @@
       "reason": "Spectrum toolbar control without tooltip"
     },
     "button data-testid=\"scope-auto-floor-toggle-mobile\"": {
-      "count": 1,
-      "reason": "Spectrum toolbar control without tooltip"
-    },
-    "button onclick={cycleStep}": {
       "count": 1,
       "reason": "Spectrum toolbar control without tooltip"
     },
@@ -859,6 +863,40 @@
     "button data-testid=\"cw-keyer-auto-tune\"": {
       "count": 1,
       "reason": "CW keyer control without tooltip"
+    },
+    "button data-testid=\"cw-keyer-reverse-paddle\"": {
+      "count": 1,
+      "reason": "CW keyer control with disabled-reason-only title"
+    },
+    "button data-testid={`cw-keyer-break-in-${decode ?? String(choice.value)}`}": {
+      "count": 1,
+      "reason": "CW keyer control with disabled-reason-only title"
+    },
+    "input value={breakInDelayView.displayed ?? (hasBreakInDelayFeedback ? undefined : min)}": {
+      "count": 1,
+      "reason": "CW keyer control with disabled-reason-only title"
+    }
+  },
+  "../../semantic/DspInstrumentHost.svelte": {
+    "ControlButton ariaLabel={isAuto && dsp?.agcMode.autoSelectedSpeed ? `${option.label} ${dsp.agcMode.autoSelectedSpeed}` : option.label}": {
+      "count": 1,
+      "reason": "DSP AGC key with disabled-reason-only title"
+    },
+    "button data-testid=\"dsp-compact-autoNotch\"": {
+      "count": 1,
+      "reason": "DSP toggle with disabled-reason-only title"
+    },
+    "button data-testid={`dsp-${field}`}": {
+      "count": 1,
+      "reason": "DSP toggle with disabled-reason-only title"
+    },
+    "button data-testid={`dsp-${mode}Notch`}": {
+      "count": 1,
+      "reason": "DSP toggle with disabled-reason-only title"
+    },
+    "button data-testid={`dsp-notchMode-${mode}`}": {
+      "count": 1,
+      "reason": "DSP toggle with disabled-reason-only title"
     }
   },
   "../../semantic/DspScalarHost.svelte": {
@@ -881,12 +919,50 @@
       "reason": "DSP surface control without tooltip"
     }
   },
+  "../../semantic/FilterInstrumentHost.svelte": {
+    "HardwareButton {choice.label ?? (choice.value === 0 ? 'OFF' : `D${choice.value}`)}": {
+      "count": 1,
+      "reason": "Filter choice with reason-or-shortcut-only title"
+    },
+    "HardwareButton {choice}": {
+      "count": 1,
+      "reason": "Filter choice with reason-or-shortcut-only title"
+    },
+    "button data-testid={`filter-data-mode-${choice.value}`}": {
+      "count": 1,
+      "reason": "Filter choice with reason-or-shortcut-only title"
+    },
+    "button data-testid={`filter-mode-${choice}`}": {
+      "count": 1,
+      "reason": "Filter choice with reason-or-shortcut-only title"
+    },
+    "button data-testid={`filter-select-${index + 1}`}": {
+      "count": 1,
+      "reason": "Filter choice with reason-or-shortcut-only title"
+    },
+    "button data-testid={`filter-shape-${value}`}": {
+      "count": 1,
+      "reason": "Filter choice with reason-or-shortcut-only title"
+    },
+    "select data-testid=\"mod-input-select\"": {
+      "count": 1,
+      "reason": "Modulation input selector with disabled-reason-only title"
+    }
+  },
   "../../semantic/FilterSurface.svelte": {
+    "button data-testid=\"filter-narrow\"": {
+      "count": 1,
+      "reason": "Filter surface control without tooltip"
+    },
     "button data-testid=\"filter-pbt-reset\"": {
       "count": 1,
       "reason": "Filter surface control without tooltip"
     },
     "input value={filterWidthView.displayed ?? numberOf(modeFilter.filterWidth, 0)}": {
+      "count": 1,
+      "reason": "Filter surface control without tooltip"
+    },
+    "input value={row.view.draft ?? pendingTarget ?? numberOf(filterPassband[field], min)}": {
       "count": 1,
       "reason": "Filter surface control without tooltip"
     }
@@ -918,6 +994,14 @@
       "count": 1,
       "reason": "Composite attenuator control without title"
     },
+    "ValueControl {label}": {
+      "count": 1,
+      "reason": "RF front-end control with reason-or-shortcut-only title"
+    },
+    "button data-testid={`rf-front-end-${field}`}": {
+      "count": 1,
+      "reason": "RF front-end choice key without tooltip"
+    },
     "button data-testid={`rf-front-end-attenuator-${value}`}": {
       "count": 1,
       "reason": "RF front-end choice key without tooltip"
@@ -931,9 +1015,21 @@
     "button data-testid=\"ritxit-clear\"": {
       "count": 1,
       "reason": "Clear key with shortcut-only title"
+    },
+    "button data-testid={`ritxit-${kind}-toggle`}": {
+      "count": 1,
+      "reason": "RIT/XIT toggle with disabled-reason-only title"
     }
   },
   "../../semantic/RitXitScanSurface.svelte": {
+    "ValueControl label=\"Offset\"": {
+      "count": 1,
+      "reason": "RIT/XIT control with disabled-reason-only title"
+    },
+    "button data-testid=\"scan-toggle\"": {
+      "count": 1,
+      "reason": "RIT/XIT toggle with disabled-reason-only title"
+    },
     "button data-testid={`scan-resume-0x${hex(value)}`}": {
       "count": 1,
       "reason": "Scan option key without tooltip"
@@ -960,6 +1056,10 @@
       "count": 1,
       "reason": "RX audio control without tooltip"
     },
+    "button data-testid=\"rx-audio-split-toggle\"": {
+      "count": 1,
+      "reason": "RX audio control without tooltip"
+    },
     "button data-testid={`rx-audio-focus-${focus}`}": {
       "count": 1,
       "reason": "RX audio control without tooltip"
@@ -969,6 +1069,10 @@
       "reason": "RX audio control without tooltip"
     },
     "button data-testid={`rx-audio-split-${label}`}": {
+      "count": 1,
+      "reason": "RX audio control without tooltip"
+    },
+    "select data-testid=\"rx-audio-mod-select\"": {
       "count": 1,
       "reason": "RX audio control without tooltip"
     }
@@ -984,6 +1088,14 @@
     }
   },
   "../../semantic/ScopeControlsSurface.svelte": {
+    "ScopeFlatKey label=\"HOLD\"": {
+      "count": 1,
+      "reason": "Scope key with disabled-reason-only title"
+    },
+    "ScopeFlatKey {label}": {
+      "count": 2,
+      "reason": "Scope key with disabled-reason-only title"
+    },
     "button data-testid=\"scope-overflow-span-ctr\"": {
       "count": 1,
       "reason": "Scope mode switch key without tooltip"
@@ -1003,6 +1115,52 @@
     "ValueControl {label}": {
       "count": 1,
       "reason": "TX auxiliary scalar without tooltip"
+    }
+  },
+  "../../semantic/VfoOperationGroup.svelte": {
+    "HardwareButton ariaLabel={atuValue(functions.tuner) === null ? 'Tuner' : `Tuner: ${tunerStateWord(functions.tuner)}`}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
+    },
+    "HardwareButton ariaLabel={switchLabel('Lock', lock)}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
+    },
+    "HardwareButton ariaLabel={switchLabel('VOX', vox)}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
+    },
+    "HardwareButton ariaLabel={switchLabel(t('core.vfo.dualWatch.label'), projection.dualWatch.reading)}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
+    },
+    "HardwareButton ariaLabel={switchLabel(t('core.vfo.split.label'), projection.split.reading)}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
+    },
+    "HardwareButton ariaLabel={vfoEqualLabel(scheme)}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
+    },
+    "HardwareButton ariaLabel={vfoSwapLabel(scheme)}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
+    },
+    "button aria-label={switchLabel(t('core.vfo.dualWatch.label'), projection.dualWatch.reading)}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
+    },
+    "button aria-label={switchLabel(t('core.vfo.split.label'), projection.split.reading)}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
+    },
+    "button aria-label={vfoEqualLabel(scheme)}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
+    },
+    "button aria-label={vfoSwapLabel(scheme)}": {
+      "count": 1,
+      "reason": "VFO operation key with disabled-reason-only title"
     }
   },
   "../../semantic/VfoSurface.svelte": {

@@ -34,6 +34,10 @@
     }
   },
   "../../components-v2/layout/RadioLayout.svelte": {
+    "a {t('core.settings.txAudio.openLink')}": {
+      "count": 1,
+      "reason": "Settings link: the visible label names the destination"
+    },
     "button aria-label={t('common.action.close')}": {
       "count": 1,
       "reason": "Plain x close button"
@@ -80,12 +84,20 @@
     }
   },
   "../../components-v2/panels/TxPanel.svelte": {
+    "a {t('core.settings.txAudio.openLink')}": {
+      "count": 1,
+      "reason": "Settings link: the visible label names the destination"
+    },
     "button aria-label={t('common.action.close')}": {
       "count": 1,
       "reason": "Plain x close button"
     }
   },
   "../../components/spectrum/BandPlanOverlay.svelte": {
+    "a {popupSegment.url}": {
+      "count": 1,
+      "reason": "Popup link: the visible text is the link address"
+    },
     "button ✕": {
       "count": 1,
       "reason": "Plain x close button"
