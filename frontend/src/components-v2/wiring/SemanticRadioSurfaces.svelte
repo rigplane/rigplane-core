@@ -755,10 +755,18 @@
    * Null when the radio has no memory features at all. The number grid covers
    * a channel-addressed radio the listing cannot read; its bounds stay inside
    * the 1-99 range the `onRecall` number intent actually serves.
+   *
+   * The place is STICKY across a connection drop: `runtime.caps` going null
+   * keeps the last radio place and its half-read book, so the window holds
+   * its rows and reports the failure instead of vanishing (MOR-6204). A NEW
+   * radio (or a connection whose memory layout differs) drops the book.
    */
-  let memoryRadio = $derived.by<MemoryWindowRadio | null>(() => {
+  let memoryRadio = $state<MemoryWindowRadio | null>(null);
+  /** Effect-internal identity of the radio the book belongs to; not reactive. */
+  let memoryRadioKey: string | null = null;
+  $effect(() => {
     const caps = runtime.caps;
-    if (!caps) return null;
+    if (!caps) return; // connection lost: keep the rows, the read errors out
     const memory = caps.memory;
     const readable = memoryReadable;
     let numberSelect: MemoryWindowRadio['numberSelect'] = null;
@@ -767,8 +775,27 @@
       const last = Math.min(99, memory.lastChannel);
       if (first <= last) numberSelect = { first, last };
     }
-    if (!readable && numberSelect === null) return null;
-    return {
+    if (!readable && numberSelect === null) {
+      if (memoryRadioKey !== null) {
+        memoryBook.reset();
+        memoryRadioKey = null;
+      }
+      memoryRadio = null;
+      return;
+    }
+    const key = [
+      caps.model,
+      memory?.addressing ?? '',
+      memory?.firstGroup ?? '',
+      memory?.lastGroup ?? '',
+      memory?.firstChannel ?? '',
+      memory?.lastChannel ?? '',
+    ].join('|');
+    if (key !== memoryRadioKey) {
+      memoryBook.reset(); // a radio or connection change drops the book
+      memoryRadioKey = key;
+    }
+    memoryRadio = {
       name: caps.model,
       readable,
       numberSelect,

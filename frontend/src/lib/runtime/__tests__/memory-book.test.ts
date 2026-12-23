@@ -198,6 +198,51 @@ describe('MemoryBookController', () => {
     expect(book.entries).toHaveLength(3);
   });
 
+  it('pause stops the asking and keeps the rows; resume continues from the page it stopped on (MOR-6204)', async () => {
+    let release: (() => void) | undefined;
+    let blocked = true;
+    const fetchPage = vi.fn((request: Request): Promise<MemoryPageDto> => {
+      if (request.group === 1 && blocked) {
+        return new Promise<MemoryPageDto>((resolve) => {
+          release = () => resolve(pageOf(1, 0, 25, 3, 1));
+        });
+      }
+      return Promise.resolve(pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, 3, 1));
+    });
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    // Group 0 arrives; the read stops on group 1's hanging page.
+    for (let turn = 0; turn < 1_000 && fetchPage.mock.calls.length < 2; turn++) await Promise.resolve();
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+    expect(book.status).toBe('loading');
+
+    book.pause();
+    blocked = false;
+    release?.(); // the in-flight page resolves late and is fenced off
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(book.status).toBe('paused');
+    expect(book.entries).toHaveLength(4); // group 0 kept
+    expect(fetchPage).toHaveBeenCalledTimes(2); // nothing new is asked while paused
+
+    book.resume();
+    await untilStatus(book, 'ready');
+    expect(book.entries).toHaveLength(8);
+    expect(fetchPage).toHaveBeenCalledTimes(3); // the paused page was re-asked
+    expect(book.readSlots).toBe(8);
+  });
+
+  it('the chosen group is read first, then the rest wraps around (MOR-6204)', async () => {
+    const fetchPage = fetchOf(3, 3, FIELDS); // groups 0..3, channels 0..3
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    book.prioritize(2);
+    await untilStatus(book, 'ready');
+
+    expect(fetchPage.mock.calls.map(([request]) => request.group ?? 0)).toEqual([0, 2, 3, 1]);
+    expect(book.entries).toHaveLength(16);
+  });
+
   it('load restarts from the beginning and cancels the run in flight', async () => {
     const fetchPage = fetchOf(3, 0);
     const book = new MemoryBookController(fetchPage);

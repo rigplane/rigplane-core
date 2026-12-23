@@ -124,7 +124,9 @@ describe('MemoryWindow — the radio place', () => {
 
   it('the RX mark follows the observed channel, never the clicked row', async () => {
     const radio = radioOf();
-    const root = render({ radio, rx: { group: null, channel: 0 } });
+    // Both groups hold a channel 0: only a group-qualified report identifies
+    // the row (MOR-6204 — a group-less report marks nothing here).
+    const root = render({ radio, rx: { group: 0, channel: 0 } });
     await ready(radio.book);
 
     const observed = root.querySelector('[data-testid="mw-row-radio/0/0"]');
@@ -163,6 +165,36 @@ describe('MemoryWindow — the radio place', () => {
     expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).toBeNull();
     expect(root.querySelector('[data-testid="mw-row-radio/1/2"]')).not.toBeNull();
     expect(root.querySelector('[data-testid="mw-count"]')?.textContent).toBe('1 / 2');
+  });
+
+  it('an unread group or a search over a half-read book says it is still reading (MOR-6204)', async () => {
+    // Group 0 arrives; group 1's page hangs, so the read never completes.
+    const book = new MemoryBookController(vi.fn((request: { group?: number; start?: number; count?: number }) => {
+      if (request.group === 1) return new Promise<MemoryPageDto>(() => {});
+      return Promise.resolve(pageOf(0, request.start ?? 0, request.count ?? 25, FIELDS));
+    }));
+    const prioritize = vi.spyOn(book, 'prioritize');
+    const radio = radioOf({ book });
+    const root = render({ radio });
+    for (let turn = 0; turn < 1_000 && book.entries.length === 0; turn++) await Promise.resolve();
+    flushSync();
+    expect(book.status).toBe('loading');
+
+    // Choosing the unread group asks the book to read it first and says so.
+    (root.querySelector('[data-testid="mw-group-1"]') as HTMLElement).click();
+    flushSync();
+    expect(prioritize).toHaveBeenCalledWith(1);
+    expect(root.querySelector('[data-testid="mw-reading"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-empty"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-reading"]')?.textContent).toContain('Reading');
+
+    // A search the half-read book cannot answer says the same.
+    const input = root.querySelector('.mw-find input') as HTMLInputElement;
+    input.value = 'zzz';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-reading"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-empty"]')).toBeNull();
   });
 
   it('sorts by a clicked column header and toggles the direction', async () => {
@@ -233,7 +265,7 @@ describe('MemoryWindow — the radio place', () => {
     expect(root.querySelector('[data-testid="mw-row-radio/0/0"] button')?.hasAttribute('disabled')).toBe(true);
   });
 
-  it('closing the window stops the asking and reports the close', async () => {
+  it('closing the window pauses the read and keeps the rows (MOR-6204)', async () => {
     const radio = radioOf();
     const onClose = vi.fn();
     const root = render({ radio, onClose });
@@ -241,8 +273,8 @@ describe('MemoryWindow — the radio place', () => {
 
     (root.querySelector('[data-testid="mw-close"]') as HTMLElement).click();
     expect(onClose).toHaveBeenCalledTimes(1);
-    expect(radio.book.status).toBe('idle');
-    expect(radio.book.entries).toHaveLength(0);
+    expect(radio.book.status).toBe('ready'); // a finished read stays finished
+    expect(radio.book.entries).toHaveLength(6); // the rows survive the close
   });
 
   it('Escape closes the window, and clears a non-empty search first', async () => {

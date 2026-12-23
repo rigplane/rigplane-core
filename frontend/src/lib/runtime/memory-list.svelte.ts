@@ -5,15 +5,18 @@ const PAGE_SIZE = 25;
 
 type FetchPage = (request: { group?: number; start?: number; count?: number }, signal?: AbortSignal) => Promise<MemoryPageDto>;
 
-export type MemoryBookStatus = 'idle' | 'loading' | 'ready' | 'error';
+export type MemoryBookStatus = 'idle' | 'loading' | 'paused' | 'ready' | 'error';
 
 /**
  * The whole memory book of the radio, read for the new Memory window
  * (MOR-6203): every group, page by page, at most PAGE_SIZE channels per
  * request, rows appended as they arrive. Read-only — nothing here writes to
  * the radio.
- * `reset()` stops the asking; a failed request keeps the rows already read
- * (`partial`) and `retry()` resumes from the failed page.
+ * `reset()` stops the asking and drops the rows (a radio or connection
+ * change); `pause()` stops the asking but KEEPS the rows, so the window can
+ * close and reopen where the read stopped (MOR-6204). A failed request keeps
+ * the rows already read (`partial`) and `retry()` resumes from the failed
+ * page. `prioritize()` moves a chosen group to the front of the read.
  */
 export class MemoryBookController {
   status = $state<MemoryBookStatus>('idle');
@@ -32,6 +35,10 @@ export class MemoryBookController {
   #abort: AbortController | null = null;
   /** Pending requests; the head is the page in flight or the failed page. */
   #queue: Array<{ group?: number; start?: number }> = [];
+  /** Groups whose read finished; drives the wrap-around and `prioritize`. */
+  #readGroups = new Set<number>();
+  /** The group the operator asked to read first (MOR-6204). */
+  #pendingGroup: number | null = null;
   readonly #fetchPage: FetchPage;
 
   constructor(fetchPage: FetchPage) {
@@ -48,6 +55,8 @@ export class MemoryBookController {
     this.totalSlots = 0;
     this.partial = false;
     this.error = null;
+    this.#readGroups.clear();
+    this.#pendingGroup = null;
     this.#queue = [{}]; // the first page names the default group and the spans
     void this.#run();
   }
@@ -58,10 +67,39 @@ export class MemoryBookController {
     void this.#run();
   }
 
+  /**
+   * MOR-6204: the window closes — stop asking but keep the rows and the
+   * queue, so a reopen continues where the read stopped.
+   */
+  pause(): void {
+    if (this.status !== 'loading') return;
+    this.#abort?.abort();
+    this.#abort = null;
+    this.status = 'paused';
+  }
+
+  /** Continues a paused read from the page it stopped on. */
+  resume(): void {
+    if (this.status !== 'paused') return;
+    void this.#run();
+  }
+
+  /**
+   * MOR-6204: the operator chose a group — read that group next, then the
+   * rest. A group already read is listed and needs no priority.
+   */
+  prioritize(group: number): void {
+    if (this.#readGroups.has(group)) return;
+    if (this.status !== 'loading' && this.status !== 'paused' && this.status !== 'error') return;
+    this.#pendingGroup = group;
+  }
+
   reset(): void {
     this.#abort?.abort();
     this.#abort = null;
     this.#queue = [];
+    this.#readGroups.clear();
+    this.#pendingGroup = null;
     this.status = 'idle';
     this.error = null;
     this.partial = false;
@@ -90,7 +128,8 @@ export class MemoryBookController {
           // page here. Skip its rows and move past the requested group, so a
           // fake that repeats one page cannot loop forever (MOR-6204).
           this.#recordSpans(page);
-          this.#advancePast(request.group, page);
+          this.#readGroups.add(request.group);
+          this.#enqueueNextGroup(request.group);
           continue;
         }
         this.#acceptPage(page);
@@ -134,9 +173,33 @@ export class MemoryBookController {
       * (page.channels.last - page.channels.first + 1);
   }
 
-  #advancePast(group: number, page: MemoryPageDto): void {
-    if (group < page.groups.last) {
-      this.#queue.push({ group: group + 1 });
+  /**
+   * The next group to read after `after`: the operator's chosen group first
+   * (MOR-6204), then the unread groups in order, wrapping around to the ones
+   * a priority jump skipped. Null when every group was read.
+   */
+  #enqueueNextGroup(after: number): void {
+    const bounds = this.groups;
+    if (bounds === null) return;
+    if (this.#pendingGroup !== null) {
+      const chosen = this.#pendingGroup;
+      this.#pendingGroup = null;
+      if (!this.#readGroups.has(chosen)) {
+        this.#queue.push({ group: chosen });
+        return;
+      }
+    }
+    for (let group = after + 1; group <= bounds.last; group += 1) {
+      if (!this.#readGroups.has(group)) {
+        this.#queue.push({ group });
+        return;
+      }
+    }
+    for (let group = bounds.first; group <= after; group += 1) {
+      if (!this.#readGroups.has(group)) {
+        this.#queue.push({ group });
+        return;
+      }
     }
   }
 
@@ -154,6 +217,7 @@ export class MemoryBookController {
     // The group is done — also when a continuation came back empty. Move to
     // the next group exactly once; the queue never holds more than one
     // group's pages, so nothing can be enqueued twice.
-    this.#advancePast(page.group, page);
+    this.#readGroups.add(page.group);
+    this.#enqueueNextGroup(page.group);
   }
 }

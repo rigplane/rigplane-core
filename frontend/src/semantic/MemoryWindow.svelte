@@ -84,12 +84,16 @@
   // the window reads it through the one owner module, no second storage.
   const localChannels = loadMemoryChannels();
 
-  // Start the radio read when the radio place shows a readable book; the
-  // read stops when the window closes (handleClose) or unmounts (onDestroy).
+  // Start the radio read when the radio place shows a readable book. Closing
+  // the window PAUSES the read (handleClose) — the rows stay and a reopen
+  // continues where it stopped (MOR-6204); a radio or connection change is
+  // what drops the book (the wiring resets it there).
   $effect(() => {
-    if (place === 'radio' && radio?.readable && radio.book.status === 'idle') radio.book.load();
+    if (place !== 'radio' || !radio?.readable) return;
+    if (radio.book.status === 'idle') radio.book.load();
+    else if (radio.book.status === 'paused') radio.book.resume();
   });
-  onDestroy(() => radio?.book.reset());
+  onDestroy(() => radio?.book.pause());
 
   let radioRows = $derived(
     radio?.readable
@@ -155,6 +159,8 @@
 
   function handleGroupSelect(value: string): void {
     groupFilter = value === 'all' ? 'all' : Number(value);
+    // The operator chose a group: read THAT group first (MOR-6204).
+    if (groupFilter !== 'all') radio?.book.prioritize(groupFilter);
   }
 
   function tune(row: MemoryRow): void {
@@ -167,7 +173,7 @@
   }
 
   function handleClose(): void {
-    radio?.book.reset(); // closing the window stops the asking
+    radio?.book.pause(); // closing the window stops the asking, keeps the rows
     onClose();
   }
 
@@ -355,8 +361,12 @@
             </div>
           </div>
         {:else}
-          {#if book?.status === 'loading' && (book?.entries.length ?? 0) === 0}
-            <p class="mw-empty" data-testid="mw-reading">{t('core.memory.window.reading')}</p>
+          {#if book?.status === 'loading' && visible.length === 0}
+            <!-- An unread group or a search over a book still being read says
+                 so — with progress — never "nothing found" (MOR-6204). -->
+            <p class="mw-empty" data-testid="mw-reading">
+              {t('core.memory.window.reading')} {book?.readSlots ?? 0} / {book?.totalSlots ?? 0}
+            </p>
           {:else if visible.length === 0}
             <p class="mw-empty" data-testid="mw-empty">{t('core.memory.window.noMatches')}</p>
           {:else}
