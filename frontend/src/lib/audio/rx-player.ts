@@ -81,10 +81,11 @@ const STALL_CEILING_MARGIN_SEC = 0.25;
 // card running faster than the system clock eats the ~36 ms playback margin
 // until every chunk lands too late and is dropped while the AudioContext
 // still reports "running". One suspend()+resume() renewal rebuilds the
-// margin (a 60-110 ms gap). Interval derivation: 36 ms margin / 100 ppm
-// worst-case drift = 360 s to silence, halved for headroom → 180 s. Only
-// WebKitGTK renews; every other engine behaves byte for byte as before.
-const WEBKITGTK_RENEWAL_INTERVAL_MS = 180_000;
+// margin (a 60-110 ms gap). Interval derivation: the smallest margin
+// measured after a renewal is 23 ms; at +100 ppm worst-case drift that
+// lasts 230 s; halved for headroom (≈115 s) → 120 s. Only WebKitGTK
+// renews; every other engine behaves byte for byte as before.
+const WEBKITGTK_RENEWAL_INTERVAL_MS = 120_000;
 // The first renewal runs a few seconds after the first scheduled chunk, so a
 // player that never starts playing is never suspended.
 const WEBKITGTK_FIRST_RENEWAL_MS = 3_000;
@@ -216,6 +217,13 @@ export class RxPlayer {
   private _scheduledSrcs: ScheduledSource[] = [];
   private _playback = emptyPlayback();
   private _resumeAttempt = 0;
+  // One resume() in flight per context, consulted only by the callers that
+  // pass coalesce=true (the WebKitGTK renewal and the reconnect nudge in
+  // start(), MOR-6243): they must never stack a second resume() on top of
+  // one already in flight. The legacy retry paths (focus regain, dropped
+  // frame) keep their unconditional re-attempt. Cleared when the promise
+  // settles and on stop().
+  private _resumeInFlight: AudioContext | null = null;
   // WebKitGTK context renewal (MOR-6243): start() sets _renewalEngine for
   // WebKitGTK on Linux; the chained timer is armed on the first scheduled
   // chunk (playback actually started) and cleared by stop().
@@ -317,7 +325,7 @@ export class RxPlayer {
     if (this.ctx) {
       // A restart (audio_start, reconnect) is not a stall: the stream paused.
       this._lastScheduleAt = null;
-      this._resume();
+      this._resume(true);
       return;
     }
     const Ctx = globalThis.AudioContext ?? (globalThis as any).webkitAudioContext;
@@ -355,6 +363,7 @@ export class RxPlayer {
 
   stop(): void {
     this._resumeAttempt++;
+    this._resumeInFlight = null;
     this._renewalEngine = false;
     this._renewalStarted = false;
     if (this._renewalTimer !== null) {
@@ -413,32 +422,45 @@ export class RxPlayer {
     };
   }
 
-  /** Best-effort resume of a suspended context. Safe to call repeatedly. */
-  private _resume(): void {
-    if (this.ctx && this.ctx.state === 'suspended') {
-      const context = this.ctx;
-      const attempt = ++this._resumeAttempt;
-      this._playback.resumeOutcome = 'pending';
+  /** Best-effort resume of a suspended context. Safe to call repeatedly.
+   *  With ``coalesce`` a call is skipped while another resume() is still in
+   *  flight for this context — used by the WebKitGTK renewal and the
+   *  reconnect nudge so a renewal and a reconnect never have two resumes in
+   *  flight (MOR-6243). */
+  private _resume(coalesce = false): void {
+    if (!this.ctx || this.ctx.state !== 'suspended') return;
+    if (coalesce && this._resumeInFlight === this.ctx) return;
+    const context = this.ctx;
+    const attempt = ++this._resumeAttempt;
+    this._resumeInFlight = context;
+    this._playback.resumeOutcome = 'pending';
+    this._playback.lastResumeError = null;
+    context.resume().then(() => {
+      if (this._resumeInFlight === context) this._resumeInFlight = null;
+      if (this.ctx !== context || this._resumeAttempt !== attempt) return;
+      this._playback.resumeOutcome = 'resolved';
       this._playback.lastResumeError = null;
-      context.resume().then(() => {
-        if (this.ctx !== context || this._resumeAttempt !== attempt) return;
-        this._playback.resumeOutcome = 'resolved';
-        this._playback.lastResumeError = null;
-      }, (error: unknown) => {
-        if (this.ctx !== context || this._resumeAttempt !== attempt) return;
-        const name = error && typeof error === 'object' && 'name' in error ? error.name : null;
-        this._playback.resumeOutcome = 'rejected';
-        this._playback.lastResumeError = typeof name === 'string' && RESUME_ERROR_NAMES.has(name)
-          ? name : 'UnknownError';
-      });
-    }
+    }, (error: unknown) => {
+      if (this._resumeInFlight === context) this._resumeInFlight = null;
+      if (this.ctx !== context || this._resumeAttempt !== attempt) return;
+      const name = error && typeof error === 'object' && 'name' in error ? error.name : null;
+      this._playback.resumeOutcome = 'rejected';
+      this._playback.lastResumeError = typeof name === 'string' && RESUME_ERROR_NAMES.has(name)
+        ? name : 'UnknownError';
+    });
   }
 
   /** One WebKitGTK renewal (MOR-6243): suspend()+resume() rebuilds the
    *  playback margin the system-clock pacing eats. The resume goes through
    *  _resume() — the same path start()/focus recovery use — so a rejected
    *  resume lands in the existing resume-failure reporting and a renewal
-   *  never leaves the context suspended. */
+   *  never leaves the context suspended. While the context is suspended its
+   *  clock stands still but decoded chunks keep landing on the frozen
+   *  timeline, so every renewal would add its gap to the scheduled queue;
+   *  the backlog trim (the hidden-window path) pulls the queue back to its
+   *  priming target afterwards so renewals do not add up. While the window
+   *  is hidden the background latency is irrelevant and the wide background
+   *  bounds are deliberate (MOR-3965), so the backlog is left alone. */
   private async _renewContext(): Promise<void> {
     const context = this.ctx;
     if (!context) return;
@@ -446,7 +468,10 @@ export class RxPlayer {
       try { await context.suspend(); } catch { /* resume below either way */ }
     }
     if (this.ctx !== context) return;  // stop() ran while suspended
-    this._resume();
+    this._resume(true);
+    if (typeof document === 'undefined' || !document.hidden) {
+      this._trimToBounds(this._floorSec);
+    }
     this._armRenewal(WEBKITGTK_RENEWAL_INTERVAL_MS);
   }
 
@@ -782,14 +807,20 @@ export class RxPlayer {
 
   /** Stop not-yet-started sources beyond the foreground jitter ceiling and
    *  pull nextPlayTime back to the kept tail (MOR-3965): returning to the
-   *  foreground must not leave seconds of delayed audio queued. Whole
-   *  buffers only — a source that already started keeps playing, so there
-   *  is no click. Trimmed frames count as dropped: they were scheduled and
-   *  are audibly skipped, so the audio_stats uplink must see them. */
+   *  foreground must not leave seconds of delayed audio queued. */
   private _trimToForegroundBounds(): void {
+    this._trimToBounds(this._ceilingSec);
+  }
+
+  /** Stop not-yet-started sources ending beyond `limitSec` past now and
+   *  pull nextPlayTime back to the kept tail. Whole buffers only — a source
+   *  that already started keeps playing, so there is no click. Trimmed
+   *  frames count as dropped: they were scheduled and are audibly skipped,
+   *  so the audio_stats uplink must see them. */
+  private _trimToBounds(limitSec: number): void {
     if (!this.ctx || this._scheduledSrcs.length === 0) return;
     const now = this.ctx.currentTime;
-    const limit = now + this._ceilingSec;
+    const limit = now + limitSec;
     let stopped = 0;
     let tailEnd = 0;
     const kept: ScheduledSource[] = [];
