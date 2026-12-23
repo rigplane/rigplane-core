@@ -799,6 +799,25 @@ async def test_watchdog_recovering_surfaces_in_runtime_payload(
         assert runtime["audioSession"]["lastEvent"]["reason"] == "rx_silent"
         assert runtime["audioBus"]["enabled"] is True
 
+        # MOR-6056: the repair closes the dead capture and opens a fresh
+        # one. A frame injected into the capture it is just closing is
+        # lost, so wait for the repair's open — the fake's stream count,
+        # the list ``inject_rx`` takes the newest entry of — by event,
+        # driving the loop's timers on the virtual clock meanwhile.
+        streams_before = len(rig.backend.rx_streams)
+
+        def fresh_capture_running() -> bool:
+            streams = rig.backend.rx_streams
+            return len(streams) > streams_before and streams[-1].running
+
+        for _ in range(100):
+            if await await_until(fresh_capture_running, timeout=0.2):
+                break
+            await virtual_clock.elapse(_WD_INTERVAL)
+        else:
+            raise AssertionError("the repair never opened a fresh capture")
+        assert fresh_capture_running()
+
         # One resumed frame stamps a fresh heartbeat; one more watchdog
         # period observes it → the session returns to its demand-derived
         # state. A single inject plus a single elapse is exact: the
