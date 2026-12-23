@@ -15,8 +15,7 @@
   import TxPanel from '../panels/TxPanel.svelte';
   import CwPanel from '../panels/CwPanel.svelte';
   import CollapsiblePanel from '../controls/CollapsiblePanel.svelte';
-  import { t } from '$lib/i18n';
-  import { openMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
+  import MemoryOpenButton from '../controls/MemoryOpenButton.svelte';
   import { createDragReorder } from '$lib/drag-reorder.svelte';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
   import type { PanelDragOwner } from '../wiring/instrument-composition';
@@ -166,10 +165,9 @@
 
   {#if drag.order.includes('memory') && !declared.has('memory')}
     <CollapsiblePanel title="MEMORY" panelId="memory" draggable onDragStart={drag.handleDragStart} style={drag.dragStyle('memory')}>
-      <!-- MOR-6204: the panel no longer lists channels — it opens the one Memory window. -->
-      <button type="button" class="memory-open-panel" data-testid="memory-open" onclick={openMemoryWindow}>
-        {t('core.memory.open')}
-      </button>
+      <!-- MOR-6204: the panel no longer lists channels — it opens the one
+           Memory window through the shared opener. -->
+      <MemoryOpenButton />
     </CollapsiblePanel>
   {/if}
 
@@ -224,23 +222,5 @@
   .reset-order-btn:hover {
     color: var(--v2-collapsible-header-text, #ccc);
     border-color: var(--v2-collapsible-header-text, #ccc);
-  }
-
-  /* MOR-6204: the MEMORY panel only opens the window now. */
-  .memory-open-panel {
-    width: 100%;
-    padding: 6px 10px;
-    border: 1px solid var(--v2-border, #444);
-    border-radius: 3px;
-    background: transparent;
-    color: var(--v2-text-primary, #eee);
-    font-family: 'Roboto Mono', monospace;
-    font-size: 11px;
-    cursor: pointer;
-  }
-
-  .memory-open-panel:hover {
-    border-color: var(--v2-accent-cyan, #00d4ff);
-    color: var(--v2-accent-cyan, #00d4ff);
   }
 </style>

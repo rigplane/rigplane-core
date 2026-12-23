@@ -284,6 +284,9 @@ describe('the memory button mounts on the declared desktop-v2 zone', () => {
     const button = host!.querySelector<HTMLButtonElement>('[data-testid="memory-open"]')!;
     expect(button.classList.contains('ui-button')).toBe(true);
     expect(button.textContent?.trim()).toBe('Memory');
+    // MOR-6204: the same padded seat both sidebar MEMORY panels use — the
+    // opener is never glued to the panel heading or the left edge.
+    expect(button.closest('.memory-open-panel'), 'the shared padded opener seat').not.toBeNull();
     // The window is not on the page until the button opens it.
     expect(qAll('[data-testid="memory-window"]')).toHaveLength(0);
     openMemory();

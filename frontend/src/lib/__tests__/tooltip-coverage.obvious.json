@@ -19,12 +19,6 @@
       "reason": "Plain x close button"
     }
   },
-  "../../components-v2/layout/LeftSidebar.svelte": {
-    "button data-testid=\"memory-open\"": {
-      "count": 1,
-      "reason": "Opens the Memory window; the visible label names the destination"
-    }
-  },
   "../../components-v2/layout/MobileRadioLayout.svelte": {
     "HardwareButton {d === 0 ? 'OFF' : `D${d}`}": {
       "count": 1,
@@ -47,12 +41,6 @@
     "button aria-label={t('common.action.close')}": {
       "count": 1,
       "reason": "Plain x close button"
-    }
-  },
-  "../../components-v2/layout/RightSidebar.svelte": {
-    "button data-testid=\"memory-open\"": {
-      "count": 1,
-      "reason": "Opens the Memory window; the visible label names the destination"
     }
   },
   "../../components-v2/layout/StatusBar.svelte": {

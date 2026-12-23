@@ -1,17 +1,19 @@
 /**
- * MOR-6204 — the phone layout exposes the new Memory window.
+ * MOR-6204 — the phone layout's MEMORY chip opens the Memory window
+ * directly. The chip is a dialog chip: selecting it never changes the
+ * selected tab (there is no memory page any more), so closing the window
+ * leaves the operator on the previous tab, and focus returns to the chip
+ * that opened the window.
  *
- * The desktop hosts the semantic Memory instrument (`instruments.memory`,
- * the opener for the one Memory window) UNCONDITIONALLY — `memory_read`
- * gates only the radio place inside the window (`memoryReadable` in
- * SemanticRadioSurfaces), while the local catalogue works on every radio.
- * The chip mounts the same instrument behind a MEMORY chip on every radio
- * (explicit `allowBare`, the MOR-2895 SCOPE-tab precedent: the mobile
- * manifest declares no `memory` zone). These tests pin, through the REAL
- * MobileRadioLayout:
+ * The desktop hosts the semantic Memory instrument UNCONDITIONALLY —
+ * `memory_read` gates only the radio place inside the window
+ * (`memoryReadable` in SemanticRadioSurfaces), while the local catalogue
+ * works on every radio. The chip opens the same window on every radio.
+ * These tests pin, through the REAL MobileRadioLayout:
  *   1. a radio WITHOUT `memory_read` (the reporter's IC-7300 shape) still
- *      shows the MEMORY chip; the Memory button opens the shared dialog
- *      with the window, and no `/api/v1/memories` fetch happens;
+ *      shows the MEMORY chip; selecting it opens the shared dialog directly,
+ *      the previous tab stays selected, no `/api/v1/memories` fetch happens,
+ *      and closing the window returns focus to the chip;
  *   2. a radio WITH `memory_read` loads the book through the REAL handler
  *      seam once the window opens (panel-commands
  *      `makeMemoryHandlers().fetchPage` → `runtime.fetchMemoryPage` →
@@ -212,11 +214,10 @@ afterEach(() => {
   localStorage.clear();
 });
 
-describe('MOR-6204 — the Memory window is reachable in the phone layout', () => {
-  it('a radio WITHOUT memory_read (the reporter’s IC-7300 shape) still gets the MEMORY chip; the window opens and no radio list is fetched', async () => {
+describe('MOR-6204 — the phone MEMORY chip opens the window directly', () => {
+  it('a radio WITHOUT memory_read (the reporter’s IC-7300 shape): the chip opens the window, the tab never changes, focus returns to the chip', async () => {
     // IC-7300: rigs/ic7300.toml declares no `memory_read` (the 1A 00 read
-    // reply is undocumented), but the desktop still mounts the Memory
-    // instrument unconditionally — so the phone must too.
+    // reply is undocumented), but the window still opens on every radio.
     setCapabilities(capsWith());
     persistMemoryChannels(new Map([[5, { freq: 14_074_000, mode: 'USB', name: '' }]]));
     const fetchMock = vi.fn();
@@ -225,16 +226,22 @@ describe('MOR-6204 — the Memory window is reachable in the phone layout', () =
 
     const chip = chipByLabel(host, 'MEMORY');
     expect(chip, 'the MEMORY chip on a radio without memory_read (the desktop rule)').toBeDefined();
+    // A dialog chip, not a tab: never selected, no panel it controls.
+    expect(chip!.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(chip!.getAttribute('aria-selected')).toBeNull();
+    expect(chip!.getAttribute('aria-controls')).toBeNull();
     chip!.click();
     flushSync();
     await settleList();
 
-    const open = host.querySelector<HTMLButtonElement>('[data-testid="memory-open"]');
-    expect(open, 'the shared Memory button of the desktop memory wiring').not.toBeNull();
-    open!.click();
-    flushSync();
+    // The window opened directly — no intermediate page, no opener button.
     const dialog = host.querySelector('[role="dialog"]');
-    expect(dialog, 'the shared memory dialog').not.toBeNull();
+    expect(dialog, 'the chip opens the shared memory dialog directly').not.toBeNull();
+    expect(host.querySelector('[data-testid="memory-open"]'), 'the dead memory page is gone').toBeNull();
+    expect(host.querySelector('#m-chip-panel-memory')).toBeNull();
+    // …and the previous tab is still the selected one.
+    const essentials = chipByLabel(host, 'ESSENTIALS');
+    expect(essentials?.getAttribute('aria-selected'), 'the selected tab does not change').toBe('true');
     // No memory_read: the radio-side list stays unfetched…
     expect(fetchMock).not.toHaveBeenCalled();
     // …while the catalogue channel is right there in the window: this radio
@@ -243,9 +250,16 @@ describe('MOR-6204 — the Memory window is reachable in the phone layout', () =
     expect(dialog!.querySelector('[data-testid="memory-window"]')).not.toBeNull();
     expect(dialog!.querySelector('[data-testid="mw-row-local/5"]')).not.toBeNull();
     expect(dialog!.querySelector('[data-testid="mw-place-local"]')).toBeNull();
+
+    // Closing the window returns focus to the chip that opened it.
+    closeMemoryWindow();
+    flushSync();
+    await settleList();
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.activeElement, 'focus returns to the MEMORY chip').toBe(chip);
   });
 
-  it('a memory_read radio loads the book through the real handler seam once the window opens', async () => {
+  it('a memory_read radio loads the book through the real handler seam once the chip opens the window', async () => {
     setCapabilities(capsWith(['memory_read']));
     const requests: URL[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -256,17 +270,13 @@ describe('MOR-6204 — the Memory window is reachable in the phone layout', () =
     }));
     const host = mountMobileWithAppPlan();
 
-    const chip = chipByLabel(host, 'MEMORY');
-    expect(chip, 'the MEMORY chip on a memory_read radio').toBeDefined();
-    chip!.click();
-    flushSync();
-    // The book loads only for the open window, not for the chip alone.
+    // The book loads only for the open window, not for the bar alone.
     await settleList();
     expect(requests).toHaveLength(0);
 
-    const open = host.querySelector<HTMLButtonElement>('[data-testid="memory-open"]');
-    expect(open, 'the shared Memory button of the desktop memory wiring').not.toBeNull();
-    open!.click();
+    const chip = chipByLabel(host, 'MEMORY');
+    expect(chip, 'the MEMORY chip on a memory_read radio').toBeDefined();
+    chip!.click();
     flushSync();
     const dialog = host.querySelector('[role="dialog"]');
     expect(dialog, 'the shared memory dialog').not.toBeNull();

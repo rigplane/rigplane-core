@@ -154,7 +154,7 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
     "button class=\"lcd-btn\"": notTx("Receive dual-watch selection."),
   },
   "../../components-v2/wiring/SemanticRadioSurfaces.svelte": {
-    "UiButton onclick={() => openMemoryWindow()}": notTx("Opens the memory browser; sends no radio command."),
+    "MemoryOpenButton (no identity)": notTx("Opens the memory browser; sends no radio command."),
   },
   "../../semantic/AntennaInstrumentHost.svelte": {
     "ControlInstrumentRendererHost seat={rxAntSeat}": notTx("Receive-only antenna selection."),
@@ -231,6 +231,7 @@ const NON_OPERATION_HOSTS: Record<string, { count: number; reason: string }> = {
   "../../components-v2/controls/InstallPrompt.svelte": notTx("Installs/dismisses the local app prompt.", 2),
   "../../components-v2/controls/LanguageSelector.svelte": notTx("Selects the local UI locale.", 1),
   "../../components-v2/controls/ManagedTotStatusControl.svelte": notTx("Opens the timeout editor; Save owns the operation marker.", 2),
+  "../../components-v2/controls/MemoryOpenButton.svelte": notTx("Opens the memory browser; sends no radio command.", 1),
   "../../components-v2/controls/SegmentedButton.svelte": notTx("Generic renderer; operation markers belong to its callers.", 1),
   "../../components-v2/controls/SpectrumPreferences.svelte": notTx("Edits the browser-kept spectrum, 3D and tuning-step preferences; the band-plan region row writes the server's band plan config, never a radio command.", 6),
   "../../components-v2/controls/StatusBadge.svelte": notTx("Generic renderer; operation markers belong to its callers.", 1),

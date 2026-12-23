@@ -43,9 +43,9 @@
   import { getCommandLifecycle } from '$lib/stores/commands.svelte';
   import { getScopeSource, hasCapability } from '$lib/stores/capabilities.svelte';
   import { MemoryBookController } from '$lib/runtime/memory-list.svelte';
-  import UiButton from '../ui/UiButton.svelte';
+  import MemoryOpenButton from '../controls/MemoryOpenButton.svelte';
   import {
-    closeMemoryWindow, isMemoryWindowOpen, openMemoryWindow,
+    closeMemoryWindow, isMemoryWindowOpen,
   } from '$lib/runtime/memory-window-state.svelte';
   import { presentationResources, runtime } from '$lib/runtime';
   import * as componentKitActivation from '../../component-kits/activation';
@@ -2906,14 +2906,10 @@
   {#snippet memorySurface()}
     <!-- MOR-6204: the window opens from this button; the dialog itself lives
          at the composition root below, so the sidebar panels and the phone
-         chip open the same window and its single book. The shared UiButton
-         (never a bare grey button) with the translated label. -->
-    <UiButton
-      testid="memory-open"
-      haspopupDialog
-      expanded={isMemoryWindowOpen()}
-      onclick={() => openMemoryWindow()}
-    >{#snippet children()}{t('core.memory.open')}{/snippet}</UiButton>
+         chip open the same window and its single book. The ONE shared
+         opener (never a bare grey button), the same control the sidebar
+         MEMORY panels mount, with the same inner spacing. -->
+    <MemoryOpenButton />
   {/snippet}
 
   {#snippet repeaterSurface()}
