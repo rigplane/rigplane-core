@@ -417,6 +417,31 @@ it('fetches nothing until the window opens, refetches on reopen, and cancels the
   expect(fetchMock).toHaveBeenCalledTimes(2);
 });
 
+it('closing the host closes the window: a remount starts closed and reads nothing', async () => {
+  // MOR-6204: the open state is module-shared, so destroying the host with
+  // the window open must close it — the next mount must not show it open
+  // and read the radio at once.
+  const fetchMock = vi.fn().mockRejectedValue(new Error('Unexpected memories request'));
+  vi.stubGlobal('fetch', fetchMock);
+  useState(liveState(), { ...liveCaps(), capabilities: ['memory_read'] });
+
+  renderHosted();
+  await settleList();
+  openMemory();
+  expect(q('[data-testid="memory-window"]')).not.toBeNull();
+
+  await unmount(component!);
+  component = null;
+  // The first mount's read is expected; the remount must not add one.
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  fetchMock.mockClear();
+
+  renderHosted();
+  await settleList();
+  expect(q('[data-testid="memory-window"]')).toBeNull();
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
 it('acquires IC-705 radio memories only with memory_read, renders them, and recalls a channel', async () => {
   // A small two-group book out of the golden page: group 0 carries the
   // golden's stored TEST RPT channel, group 1 is empty. The window reads
@@ -472,7 +497,7 @@ it('acquires IC-705 radio memories only with memory_read, renders them, and reca
   await vi.waitFor(() => expect(dialog2.querySelector(`[data-testid="${testid}"]`)).not.toBeNull());
   const row = dialog2.querySelector(`[data-testid="${testid}"]`);
   expect(row?.textContent).toContain('TEST RPT');
-  expect(row?.textContent).toContain('146.940.000');
+  expect(row?.textContent).toContain('146.940 000');
   expect(row?.textContent).toContain('FM');
   expect(commands()).toEqual([]);
 

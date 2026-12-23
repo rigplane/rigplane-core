@@ -895,6 +895,10 @@
   onDestroy(() => {
     stopWatchingTx();
     // Presentation replacement does not alter canonical server TX intent.
+    // MOR-6204: the window's open state is module-shared, so a destroyed
+    // host closes it — otherwise the next mount shows it open and reads
+    // the radio at once.
+    closeMemoryWindow();
   });
 
   let rxAudioSnapshot = $derived({
