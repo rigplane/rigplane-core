@@ -371,7 +371,7 @@ describe('MOR-2355 central default scope source', { timeout: LAYOUT_MOUNT_TIMEOU
     expect(rendered[1]).toBe(latest!.pixels);
     expect(rendered.slice(2, 4)).toEqual([640, 240]);
     expect(rendered[4]).toMatchObject({ spanHz: 12000, sampleSpanHz: 12000, centerHz: 6000,
-      showRfOverlays: false, tuneHz: 0, passbandHz: 0, sampleOffset: 0,
+      showRfOverlays: false, tuneHz: 0, sampleOffset: 0,
       sampleWindow: { start: 0.5, end: 1 }, sampleAmplitudeMax: 160 });
     expect(render.mock.calls.at(-1)![1].buffer).toBe(input.data);
     expect(render.mock.calls.at(-1)![1].byteOffset).toBe(56 + 'audio_fft'.length);

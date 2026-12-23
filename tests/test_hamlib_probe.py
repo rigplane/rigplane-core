@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -15,7 +16,7 @@ from rigplane.discovery import (
     rank_hamlib_probe,
 )
 
-_ALLOWED_PROBE_COMMANDS = {r"\get_info", "f", "m"}
+_ALLOWED_PROBE_COMMANDS = {r"\get_info", "f", "m", r"\dump_state"}
 _FORBIDDEN_PROBE_COMMANDS = {
     "t",
     "T",
@@ -26,7 +27,6 @@ _FORBIDDEN_PROBE_COMMANDS = {
     "U",
     "S",
     "w",
-    r"\dump_state",
 }
 
 
@@ -49,7 +49,7 @@ def test_disabled_probe_options_do_no_io() -> None:
     assert result == []
 
 
-async def test_successful_probe_ranks_exact_identity_high_and_uses_read_only_commands() -> (
+async def test_successful_probe_ranks_hint_identity_medium_without_reported_number() -> (
     None
 ):
     catalog = _catalog(
@@ -66,14 +66,15 @@ async def test_successful_probe_ranks_exact_identity_high_and_uses_read_only_com
 
     assert len(results) == 1
     candidate = results[0].candidates[0]
-    assert candidate.confidence == "high"
+    assert candidate.confidence == "medium"
     assert candidate.suggested_backend == "hamlib"
     assert candidate.suggested_model == "3073 Icom IC-7610"
-    assert candidate.safe_next_action == "read_only_probe_confirmed"
+    assert candidate.safe_next_action == "confirm_model"
     assert {record.operation for record in results[0].audit} == {
         "read_info",
         "read_frequency",
         "read_mode",
+        "read_model",
     }
     assert set(server.commands_seen) <= _ALLOWED_PROBE_COMMANDS
     assert not (set(server.commands_seen) & _FORBIDDEN_PROBE_COMMANDS)
@@ -99,6 +100,52 @@ def test_ranking_returns_multiple_confirmation_candidates_when_ambiguous() -> No
     ]
     assert {candidate.confidence for candidate in candidates} == {"medium"}
     assert {candidate.safe_next_action for candidate in candidates} == {"confirm_model"}
+
+
+def test_ranking_full_name_match_is_medium_without_reported_number() -> None:
+    """Text alone never confirms: only the reported number does."""
+    catalog = _catalog(
+        HamlibModelMetadata(model_id=3073, name="Icom IC-7300"),
+    )
+
+    candidates = rank_hamlib_probe(
+        target=HamlibProbeTarget(host="radio.local", port=4532),
+        catalog=catalog,
+        info_text="Icom IC-7300 (rigplane)",
+        frequency_readable=True,
+        mode_readable=True,
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0].confidence == "medium"
+    assert candidates[0].suggested_model == "3073 Icom IC-7300"
+    assert candidates[0].safe_next_action == "confirm_model"
+
+
+@pytest.mark.parametrize(
+    ("model_id", "model_name", "info_text"),
+    [
+        (3073, "Icom IC-7300", "Icom IC-7300MK2 (rigplane)"),
+        (2036, "Kenwood TS-590S", "Kenwood TS-590SG"),
+        (1045, "Yaesu FT-450", "Yaesu FT-450D"),
+    ],
+)
+def test_ranking_full_name_match_rejects_longer_model_names(
+    model_id: int, model_name: str, info_text: str
+) -> None:
+    """A longer model name sharing a prefix must not confirm the shorter entry."""
+    catalog = _catalog(HamlibModelMetadata(model_id=model_id, name=model_name))
+
+    candidates = rank_hamlib_probe(
+        target=HamlibProbeTarget(host="radio.local", port=4532),
+        catalog=catalog,
+        info_text=info_text,
+        frequency_readable=True,
+        mode_readable=True,
+    )
+
+    assert candidates
+    assert all(candidate.confidence != "high" for candidate in candidates)
 
 
 def test_ranking_degrades_to_low_when_catalog_is_unavailable() -> None:
@@ -207,7 +254,13 @@ async def test_probe_bounds_concurrency_and_serializes_same_target() -> None:
             )
             self.connected = True
 
-        async def query(self, command: str, *, response_lines: int) -> list[str]:
+        async def query(
+            self,
+            command: str,
+            *,
+            response_lines: int,
+            require_trailing_newline: bool = False,
+        ) -> list[str]:
             commands.append(command)
             await asyncio.sleep(0.01)
             if command == r"\get_info":
@@ -216,6 +269,8 @@ async def test_probe_bounds_concurrency_and_serializes_same_target() -> None:
                 return ["14074000"]
             if command == "m":
                 return ["USB", "2400"]
+            if command == r"\dump_state":
+                return ["1", "3073"]
             raise AssertionError(f"unexpected command {command}")
 
         async def close(self) -> None:
@@ -245,3 +300,425 @@ async def test_probe_bounds_concurrency_and_serializes_same_target() -> None:
     assert max_total <= 2
     assert max_by_target[("target-a.example", 4532)] == 1
     assert set(commands) <= _ALLOWED_PROBE_COMMANDS
+
+
+async def test_probe_identifies_dummy_from_dump_state_model_number() -> None:
+    """``rigctld -m 1`` shape: ``\\get_info`` names nothing, line 2 is ``1``."""
+    catalog = _catalog(
+        HamlibModelMetadata(model_id=1, name="Hamlib Dummy"),
+        HamlibModelMetadata(model_id=6, name="Hamlib Dummy No VFO"),
+    )
+    state = FakeRigctldState(info="Nothing much (dummy)", dump_state_model_id=1)
+
+    async with FakeRigctldServer(state=state) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=catalog,
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model == "1 Hamlib Dummy"
+    assert candidate.confidence == "high"
+    assert candidate.safe_next_action == "read_only_probe_confirmed"
+    # The reported number adds no ``observedIdentity`` key.
+    assert set(candidate.observed_identity) == {
+        "rigctld_endpoint",
+        "rigctld_info",
+        "frequency",
+        "mode",
+    }
+    assert {record.operation for record in results[0].audit} == {
+        "read_info",
+        "read_frequency",
+        "read_mode",
+        "read_model",
+    }
+    assert {record.status for record in results[0].audit} == {"ok"}
+    # The multi-line reply goes last, so its unread tail dies with the
+    # connection instead of shifting a later command.
+    assert server.commands_seen == [r"\get_info", "f", "m", r"\dump_state"]
+    assert set(server.commands_seen) <= _ALLOWED_PROBE_COMMANDS
+    assert not (set(server.commands_seen) & _FORBIDDEN_PROBE_COMMANDS)
+
+
+@pytest.mark.parametrize(
+    ("model_id", "name", "info"),
+    [
+        (2037, "Kenwood TS-590SG", "Generic serial CAT device"),
+        (1036, "Yaesu FT-891", "USB serial port"),
+    ],
+)
+async def test_probe_identifies_radio_from_dump_state_when_info_names_nothing(
+    model_id: int, name: str, info: str
+) -> None:
+    catalog = _catalog(HamlibModelMetadata(model_id=model_id, name=name))
+    state = FakeRigctldState(info=info, dump_state_model_id=model_id)
+
+    async with FakeRigctldServer(state=state) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=catalog,
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model == f"{model_id} {name}"
+    assert candidate.confidence == "high"
+    assert candidate.safe_next_action == "read_only_probe_confirmed"
+    assert server.commands_seen[-1] == r"\dump_state"
+
+
+async def test_probe_refused_dump_state_behaves_as_before() -> None:
+    """An endpoint refusing ``\\dump_state`` ranks exactly as it used to."""
+    catalog = _catalog(
+        HamlibModelMetadata(model_id=1, name="Hamlib Dummy"),
+        HamlibModelMetadata(model_id=6, name="Hamlib Dummy No VFO"),
+    )
+    state = FakeRigctldState(info="Nothing much (dummy)")
+
+    async with FakeRigctldServer(state=state) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=catalog,
+        )
+
+    assert len(results) == 1
+    # The free text only shares the "dummy" token, so both models stay
+    # medium-confidence confirmation candidates, as before the change.
+    assert [candidate.suggested_model for candidate in results[0].candidates] == [
+        "1 Hamlib Dummy",
+        "6 Hamlib Dummy No VFO",
+    ]
+    assert {candidate.confidence for candidate in results[0].candidates} == {"medium"}
+    assert {record.status for record in results[0].audit} >= {"unsupported"}
+    assert {
+        record.operation
+        for record in results[0].audit
+        if record.status == "unsupported"
+    } == {"read_model"}
+
+
+async def test_probe_malformed_dump_state_model_number_is_ignored() -> None:
+    catalog = _catalog(HamlibModelMetadata(model_id=3078, name="Icom IC-7610"))
+    behavior = FakeRigctldBehavior(
+        malformed_responses={r"\dump_state": b"1\nnot-a-number\n"}
+    )
+    state = FakeRigctldState(info="Model 3078 Icom IC-7610")
+
+    async with FakeRigctldServer(state=state, behavior=behavior) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=catalog,
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model == "3078 Icom IC-7610"
+    assert candidate.confidence == "medium"
+    assert candidate.safe_next_action == "confirm_model"
+    assert {(record.operation, record.status) for record in results[0].audit} >= {
+        ("read_model", "malformed")
+    }
+
+
+async def test_probe_malformed_dump_state_protocol_version_is_ignored() -> None:
+    """Line 1 must be an integer too: a non-integer first line is no header."""
+    catalog = _catalog(HamlibModelMetadata(model_id=3078, name="Icom IC-7610"))
+    behavior = FakeRigctldBehavior(malformed_responses={r"\dump_state": b"one\n3078\n"})
+    state = FakeRigctldState(info="Model 3078 Icom IC-7610")
+
+    async with FakeRigctldServer(state=state, behavior=behavior) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=catalog,
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model == "3078 Icom IC-7610"
+    assert candidate.confidence == "medium"
+    assert candidate.safe_next_action == "confirm_model"
+    assert {(record.operation, record.status) for record in results[0].audit} >= {
+        ("read_model", "malformed")
+    }
+
+
+@pytest.mark.parametrize("fragment", [b"1\n20", b"1\n2037"])
+async def test_probe_ignores_dump_state_number_cut_off_by_eof(fragment: bytes) -> None:
+    """A number line that never got its newline is not a reported number."""
+    catalog = _catalog(HamlibModelMetadata(model_id=2037, name="Kenwood TS-590SG"))
+    behavior = FakeRigctldBehavior(partial_replies={r"\dump_state": fragment})
+    state = FakeRigctldState(info="None")
+
+    async with FakeRigctldServer(state=state, behavior=behavior) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=catalog,
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model is None
+    assert candidate.confidence != "high"
+    assert not any(
+        record.operation == "read_model" and record.status == "ok"
+        for record in results[0].audit
+    )
+
+
+async def test_probe_reads_dump_state_header_without_waiting_for_the_tail() -> None:
+    """Two complete header lines are enough; the rest of the reply never comes."""
+    catalog = _catalog(HamlibModelMetadata(model_id=2037, name="Kenwood TS-590SG"))
+    behavior = FakeRigctldBehavior(malformed_responses={r"\dump_state": b"1\n2037\n"})
+    state = FakeRigctldState(info="None")
+
+    async with FakeRigctldServer(state=state, behavior=behavior) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=catalog,
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model == "2037 Kenwood TS-590SG"
+    assert candidate.confidence == "high"
+    assert candidate.safe_next_action == "read_only_probe_confirmed"
+    assert {(record.operation, record.status) for record in results[0].audit} >= {
+        ("read_model", "ok")
+    }
+
+
+async def test_probe_unknown_dump_state_number_matches_nothing() -> None:
+    catalog = _catalog(HamlibModelMetadata(model_id=3078, name="Icom IC-7610"))
+    state = FakeRigctldState(info="Model 3078 Icom IC-7610", dump_state_model_id=9999)
+
+    async with FakeRigctldServer(state=state) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=catalog,
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model == "3078 Icom IC-7610"
+    assert candidate.confidence == "medium"
+    assert candidate.safe_next_action == "confirm_model"
+    assert all(item.kind != "rigctld_dump_state" for item in candidate.evidence)
+
+
+@pytest.mark.parametrize(
+    ("mode", "readable"),
+    [
+        ("USB", True),
+        ("C4FM", True),
+        ("FM-D", True),
+        ("DATA_U", True),
+        ("3", False),
+        ("1USB", False),
+    ],
+)
+async def test_probe_mode_read_needs_a_mode_name(mode: str, readable: bool) -> None:
+    """``m`` must answer with a mode name; a number alone is not one."""
+    catalog = _catalog(HamlibModelMetadata(model_id=2037, name="Kenwood TS-590SG"))
+    state = FakeRigctldState(mode=mode, info="None", dump_state_model_id=2037)
+
+    async with FakeRigctldServer(state=state) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=catalog,
+        )
+
+    audit = {(record.operation, record.status) for record in results[0].audit}
+    assert (("read_mode", "ok") in audit) is readable
+    candidate = results[0].candidates[0]
+    assert (candidate.confidence == "high") is readable
+
+
+_RECORDED_RIGCTLD_CASES = [
+    (1, "Dummy", "4_6_2"),
+    (1, "Dummy", "4_7_2"),
+    (2037, "TS-590SG", "4_6_2"),
+    (2037, "TS-590SG", "4_7_2"),
+    (1036, "FT-891", "4_6_2"),
+    (1036, "FT-891", "4_7_2"),
+]
+
+
+def _recorded_catalog() -> HamlibModelCatalog:
+    return _catalog(
+        HamlibModelMetadata(model_id=1, name="Dummy"),
+        HamlibModelMetadata(model_id=2037, name="TS-590SG"),
+        HamlibModelMetadata(model_id=1036, name="FT-891"),
+    )
+
+
+def _recorded_rigctld_state(model_id: int, hamlib_version: str) -> FakeRigctldState:
+    """Replay a real ``rigctld`` recording for *model_id* and Hamlib version.
+
+    The ``\\get_info`` fixture carries the reply line; the ``\\dump_state``
+    fixture is served byte for byte instead of the hand-written block.
+    """
+    fixture_dir = Path(__file__).parent / "fixtures"
+    info = (
+        (fixture_dir / f"rigctld_get_info_{model_id}_{hamlib_version}.txt")
+        .read_text(encoding="ascii")
+        .splitlines()[0]
+    )
+    dump_raw = (
+        fixture_dir / f"rigctld_dump_state_{model_id}_{hamlib_version}.txt"
+    ).read_bytes()
+    return FakeRigctldState(info=info, dump_state_raw=dump_raw)
+
+
+@pytest.mark.parametrize(
+    ("model_id", "model_name", "hamlib_version"), _RECORDED_RIGCTLD_CASES
+)
+async def test_probe_replays_recorded_rigctld_replies(
+    model_id: int, model_name: str, hamlib_version: str
+) -> None:
+    """Every recording identifies one ``high`` candidate by reported number."""
+    async with FakeRigctldServer(
+        state=_recorded_rigctld_state(model_id, hamlib_version)
+    ) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=_recorded_catalog(),
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model == f"{model_id} {model_name}"
+    assert candidate.confidence == "high"
+    assert candidate.safe_next_action == "read_only_probe_confirmed"
+    assert server.commands_seen[-1] == r"\dump_state"
+
+
+async def test_probe_refused_get_info_with_number_present_is_high() -> None:
+    """A reported number with readable frequency and mode confirms alone."""
+    behavior = FakeRigctldBehavior(unsupported_commands={r"\get_info"})
+    state = _recorded_rigctld_state(2037, "4_7_2")
+
+    async with FakeRigctldServer(state=state, behavior=behavior) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=_recorded_catalog(),
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model == "2037 TS-590SG"
+    assert candidate.confidence == "high"
+    assert candidate.safe_next_action == "read_only_probe_confirmed"
+
+
+async def test_probe_unusable_number_and_anonymous_info_is_unchanged() -> None:
+    """No usable number and a ``\\get_info`` naming nothing: as before."""
+    state = FakeRigctldState(info="None")
+
+    async with FakeRigctldServer(state=state) as server:
+        results = await probe_hamlib_rigctld_targets(
+            [HamlibProbeTarget(host=server.host, port=server.port)],
+            options=ProbeOptions(enabled=True, command_timeout=0.5),
+            catalog=_recorded_catalog(),
+        )
+
+    assert len(results) == 1
+    assert len(results[0].candidates) == 1
+    candidate = results[0].candidates[0]
+    assert candidate.suggested_model is None
+    assert candidate.confidence == "medium"
+    assert candidate.safe_next_action == "confirm_model"
+
+
+def test_rank_hint_disagreeing_with_reported_number_keeps_both_manual() -> None:
+    """A hint naming another model than the reported number confirms nothing.
+
+    Both stay candidates for the operator, the hinted one first.
+    """
+    catalog = _catalog(
+        HamlibModelMetadata(model_id=3073, name="Icom IC-7300"),
+        HamlibModelMetadata(model_id=2037, name="Kenwood TS-590SG"),
+    )
+
+    candidates = rank_hamlib_probe(
+        target=HamlibProbeTarget(host="127.0.0.1", port=4532, model_id=3073),
+        catalog=catalog,
+        frequency_readable=True,
+        mode_readable=True,
+        dump_state_model_id=2037,
+    )
+
+    assert [candidate.suggested_model for candidate in candidates] == [
+        "3073 Icom IC-7300",
+        "2037 Kenwood TS-590SG",
+    ]
+    assert {candidate.confidence for candidate in candidates} == {"medium"}
+    assert {candidate.safe_next_action for candidate in candidates} == {"confirm_model"}
+    for candidate in candidates:
+        mismatch = [
+            item for item in candidate.evidence if item.kind == "rigctld_dump_state"
+        ]
+        # A plain status: the raw reported number stays out of the payload.
+        assert [(item.status, item.detail) for item in mismatch] == [("mismatch", None)]
+
+
+def test_rank_hint_with_unlisted_reported_number_is_not_high() -> None:
+    """A hint alone never confirms, even with a reported number."""
+    catalog = _catalog(HamlibModelMetadata(model_id=3073, name="Icom IC-7300"))
+
+    candidates = rank_hamlib_probe(
+        target=HamlibProbeTarget(host="127.0.0.1", port=4532, model_id=3073),
+        catalog=catalog,
+        frequency_readable=True,
+        mode_readable=True,
+        dump_state_model_id=9999,
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0].suggested_model == "3073 Icom IC-7300"
+    assert candidates[0].confidence == "medium"
+    assert candidates[0].safe_next_action == "confirm_model"
+    assert any(
+        item.kind == "rigctld_dump_state" and item.status == "mismatch"
+        for item in candidates[0].evidence
+    )
+
+
+def test_rank_hint_without_reported_number_is_not_high() -> None:
+    """A selected model id with no reported number stays ``medium``."""
+    catalog = _catalog(
+        HamlibModelMetadata(model_id=3073, name="Icom IC-7300"),
+    )
+
+    candidates = rank_hamlib_probe(
+        target=HamlibProbeTarget(host="127.0.0.1", port=4532, model_id=3073),
+        catalog=catalog,
+        frequency_readable=True,
+        mode_readable=True,
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0].suggested_model == "3073 Icom IC-7300"
+    assert candidates[0].confidence == "medium"
+    assert candidates[0].safe_next_action == "confirm_model"

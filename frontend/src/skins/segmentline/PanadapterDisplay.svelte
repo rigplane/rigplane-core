@@ -1,18 +1,17 @@
 <script lang="ts">
   import type { PeerSplitDisplayModel } from '../../semantic/radio-display-model';
+  import type { ScopePassbandDisplay } from '$lib/runtime/adapters/scope-passband-display';
   import type { ScopeStream } from '$lib/runtime/scope-stream';
   import LcdAfFft from './LcdAfFft.svelte';
   import LcdFilterScope from './LcdFilterScope.svelte';
   import LcdFrequencyReadout from './LcdFrequencyReadout.svelte';
   import LcdLinearSMeter from './LcdLinearSMeter.svelte';
   import MemoryTag from '../../primitives/memory-tag/MemoryTag.svelte';
-  import LcdRfPanadapter, {
-    type LcdRfPanadapterPassband,
-  } from './LcdRfPanadapter.svelte';
+  import LcdRfPanadapter from './LcdRfPanadapter.svelte';
   import { stateText, telemetryText, telemetryDescription } from './lcd-display-helpers';
 
   interface Props {
-    model: PeerSplitDisplayModel;
+    model: PeerSplitDisplayModel & { readonly rfPassband?: ScopePassbandDisplay };
     scopeStream?: ScopeStream | null;
     audioScopeStream?: ScopeStream | null;
   }
@@ -20,19 +19,14 @@
   let { model, scopeStream = null, audioScopeStream = null }: Props = $props();
 
   const activeReceiver = $derived(model.activeReceiver);
-  const activeCarrierHz = $derived(
-    activeReceiver?.frequency.state === 'known' ? activeReceiver.frequency.value : undefined,
+  const rfPassband = $derived(model.rfPassband);
+  const activePassband = $derived(
+    rfPassband?.state === 'current' || rfPassband?.state === 'stale' ? rfPassband.tuple : undefined,
   );
-  const activePassband: LcdRfPanadapterPassband | undefined = $derived.by(() => {
-    if (activeReceiver?.mode.state !== 'known'
-      || activeReceiver.bandwidthHz.state !== 'known'
-      || activeReceiver.ifShiftHz.state !== 'known') return undefined;
-    return {
-      mode: activeReceiver.mode.value,
-      widthHz: activeReceiver.bandwidthHz.value,
-      shiftHz: activeReceiver.ifShiftHz.value,
-    };
-  });
+  const activeCarrierHz = $derived(
+    activePassband?.frequencyHz
+      ?? (activeReceiver?.frequency.state === 'known' ? activeReceiver.frequency.value : undefined),
+  );
   const telemetryItems = $derived([
     { label: 'VD', field: model.telemetry.drainVoltage },
     { label: 'ID', field: model.telemetry.drainCurrent },

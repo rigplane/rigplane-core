@@ -62,10 +62,10 @@ the earlier rules only; it does not implement these two additions.
 
 The trusted base classifier predicts whether substantive `quick` must run. Workflow-level success with that job skipped
 is unknown/failure. The legacy run has six job groups: `classify`, the build-tier halves `quick-frontend` and `quick-python`,
-each half's sharded matrix tier (`quick-frontend-e2e (visual|journey-1..3)` and `quick-python-tests`, MOR-4373),
+each half's sharded matrix tier (`quick-frontend-e2e (visual|journey-1..7)` and `quick-python-tests`, MOR-4373),
 and the `quick` aggregator on the light pool. Each tier appears either as its full leg set (each leg once, on its assigned
 pool) or as the single skipped entry a job-level-skipped matrix collapses to. The journey legs use the MOR-4685
-`--shard=i/n` split. The Python tier runs six duration-balanced shards as `quick-python-tests (1)`–`(6)` on Python 3.11
+`--shard=i/n` split, sharded 7 ways with a port stride of 400 and duration-balancing test-count weights (`QUICK_JOURNEY_SHARD_WEIGHTS`). The Python tier runs six duration-balanced shards as `quick-python-tests (1)`–`(6)` on Python 3.11
 (MOR-5314) and runs shard 1 of the same partition on the release validate interpreters as
 `quick-python-tests (1-py3.12)` and `(1-py3.13)` (MOR-5174).
 A base `frontend` route requires

@@ -35,10 +35,10 @@ describe('MOR-4272 static layers and reused buffers', () => {
     for (let i = 0; i < 1000; i++) r.render(ctx, pixels, 400, 160, defaultSpectrumOptions);
     expect(allocated()).toBe(0);
   });
-  it('reuses spectrum labels, grid and passband until geometry or backing scale changes', () => {
+  it('reuses spectrum labels and grid until geometry or backing scale changes', () => {
     const { ctx, labels, measure, draw } = contexts(); const r = new SpectrumRenderer();
     const pixels = new Uint8Array(100).fill(40);
-    const options = { ...defaultSpectrumOptions, spanHz: 100_000, centerHz: 14_050_000, passbandHz: 2400, mode: 'USB' };
+    const options = { ...defaultSpectrumOptions, spanHz: 100_000, centerHz: 14_050_000 };
     r.render(ctx, pixels, 400, 160, options);
     const measured = measure.mock.calls.length, labelled = labels.mock.calls.length;
     expect(measured).toBeGreaterThan(0);
@@ -56,7 +56,9 @@ describe('MOR-4272 static layers and reused buffers', () => {
   it('keeps the audio trapezoid, labels and gradient cached between geometry changes', () => {
     const { ctx, labels, gradient, draw } = contexts(); const rs = new AudioSpectrumRendererState();
     const state: SpectrumState = { pixels: new Uint8Array(100).fill(80), bandwidth: 12000,
-      filterWidth: 2400, filterWidthMax: 4000, ifShift: 0, pbtInner: 128, pbtOuter: 128,
+      filterWidth: 2400,
+      projection: { zero: 0, perHz: 1 / 12000, spanHz: 12000 },
+      passband: { lowHz: 600, highHz: 3000, position: 'observed' },
       manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128 };
     renderAudioSpectrum(ctx, 400, 160, state, rs);
     const labelled = labels.mock.calls.length, gradients = gradient.mock.calls.length;
@@ -66,15 +68,17 @@ describe('MOR-4272 static layers and reused buffers', () => {
     expect(gradient).toHaveBeenCalledTimes(gradients);
     expect(draw).toHaveBeenCalled();
     expect(allocated()).toBe(0);
-    renderAudioSpectrum(ctx, 400, 160, { ...state, ifShift: 200 }, rs);
+    renderAudioSpectrum(ctx, 400, 160, { ...state,
+      passband: { lowHz: 800, highHz: 3200, position: 'observed' } }, rs);
     expect(labels.mock.calls.length).toBeGreaterThan(labelled);
+    expect(gradient).toHaveBeenCalledTimes(gradients + 1);
   });
 });
 
 it('invalidates the audio gradient on a geometry change without pixels', () => {
   const { ctx, gradient } = contexts(); const rs = new AudioSpectrumRendererState();
   const state: SpectrumState = { pixels: new Uint8Array(100).fill(80), bandwidth: 12000,
-    filterWidth: 2400, filterWidthMax: 4000, ifShift: 0, pbtInner: 128, pbtOuter: 128,
+    filterWidth: 2400,
     manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128 };
   renderAudioSpectrum(ctx, 400, 160, state, rs);
   ctx.canvas.height = 320;

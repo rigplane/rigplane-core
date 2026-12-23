@@ -1,9 +1,9 @@
 {
   "ticket": "MOR-1090",
-  "generatedAt": "2026-12-23T04:58:15.240Z",
-  "commit": "69f6b96d998f60080a8eb93b4e1325194f5f0fcf",
-  "commitShort": "69f6b96d",
-  "branch": "codex/mor-6189-release-bound",
+  "generatedAt": "2026-12-23T01:31:16.074Z",
+  "commit": "37e690ab74dee8456a641edccc562101b598dd43",
+  "commitShort": "37e690ab",
+  "branch": "codex/mor5986-passband-stack",
   "platform": "linux-arm64",
   "node": "v20.20.2",
   "playwright": "1.58.2",

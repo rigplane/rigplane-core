@@ -95,14 +95,20 @@ env:
   # release-interpreter legs use the same Python shard count. The quick-v2
   # observer pins the leg names.
   QUICK_PYTHON_SHARDS: "6"
-  QUICK_FRONTEND_E2E_LEGS: "visual journey-1 journey-2 journey-3"
+  QUICK_FRONTEND_E2E_LEGS: "visual journey-1 journey-2 journey-3 journey-4 journey-5 journey-6 journey-7"
   # MOR-4685: the journey leg is itself sharded `playwright --shard=i/n`
   # (the timeout evidence: Core #4765 run 45210645465 cut the leg at 53 of 77
   # tests after 22m32s). Every journey-N leg shifts all journey server ports
-  # by (N - 1) * 4000 via JOURNEY_PORT_OFFSET so shard legs sharing one CI
-  # host (MOR-2830) cannot collide; the stride exceeds the whole journey
-  # port range (18766..22346).
-  QUICK_JOURNEY_SHARDS: "3"
+  # by (N - 1) * 400 via JOURNEY_PORT_OFFSET so shard legs sharing one CI
+  # host (MOR-2830) cannot collide. The base ports sit in two windows,
+  # 18766..19165 and 22210..22609, each no wider than the stride, so shifted
+  # legs stay disjoint for up to 8 legs and stay below the Linux ephemeral
+  # range (32768+) and full.yml's 12000 offset.
+  QUICK_JOURNEY_SHARDS: "7"
+  # Tests per shard, balanced by the per-test durations of runs 51236090478
+  # and 51234310248 (about 200-255 s each); they only move the cut points,
+  # so a new test always lands in some shard. Rebalance when one leg grows.
+  QUICK_JOURNEY_SHARD_WEIGHTS: "19:14:13:8:10:12:26"
 
 jobs:
   classify:
@@ -343,8 +349,9 @@ jobs:
   # pytest matrix); the quick-v2 observer accepts both shapes. The leg ports
   # are pairwise distinct so parallel legs on one CI host (MOR-2830) cannot
   # collide: visual 4173/5199/5599/5601/18765, journey (MOR-4685)
-  # every port shifted by (shard - 1) * 4000 from the 18766..22346 base
-  # range (webServers 18766/18767 and the per-spec fakes alike).
+  # every port shifted by (shard - 1) * 400 from the 18766..19165 and
+  # 22210..22609 base windows (webServers 18766/18767 and the per-spec
+  # fakes alike).
   quick-frontend-e2e:
     needs: classify
     # Draft pushes are development checkpoints, not immutable review heads.
@@ -389,7 +396,7 @@ jobs:
         # quick-path-filters.test.py; the journey-N suffixes are pinned to
         # env.QUICK_JOURNEY_SHARDS by the same test.
         # CI audit MOR-5301: fold guards into visual, saving ~350 runner-min/day.
-        group: [visual, journey-1, journey-2, journey-3]
+        group: [visual, journey-1, journey-2, journey-3, journey-4, journey-5, journey-6, journey-7]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.
@@ -550,10 +557,12 @@ jobs:
       # fullyParallel: false) because the scenarios are stateful; only the
       # test list is partitioned. Shard legs can share one CI host
       # (MOR-2830), so every leg shifts ALL journey server ports (the two
-      # config webServers and the per-spec fakes) by (shard - 1) * 4000 via
-      # JOURNEY_PORT_OFFSET — the stride exceeds the whole journey port
-      # range 18766..22346, so shard ranges stay disjoint and the serial
-      # config's port discipline survives parallel legs.
+      # config webServers and the per-spec fakes) by (shard - 1) * 400 via
+      # JOURNEY_PORT_OFFSET — the base ports sit in two windows,
+      # 18766..19165 and 22210..22609, each no wider than the stride, so
+      # shifted legs stay disjoint for up to 8 legs and the serial config's
+      # port discipline survives parallel legs. PWTEST_SHARD_WEIGHTS sizes
+      # the shards by test count from QUICK_JOURNEY_SHARD_WEIGHTS.
       - name: Frontend operator-journey fake-server E2E
         if: startsWith(matrix.group, 'journey')
         working-directory: frontend
@@ -561,7 +570,8 @@ jobs:
         run: |
           shard="${{ matrix.group }}"
           shard="${shard#journey-}"
-          export JOURNEY_PORT_OFFSET=$(( (shard - 1) * 4000 ))
+          export JOURNEY_PORT_OFFSET=$(( (shard - 1) * 400 ))
+          export PWTEST_SHARD_WEIGHTS="$QUICK_JOURNEY_SHARD_WEIGHTS"
           npx playwright test -c ./playwright.journey.config.ts --shard "$shard/$QUICK_JOURNEY_SHARDS"
 
       - name: Upload operator-journey E2E report on failure

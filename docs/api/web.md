@@ -205,6 +205,23 @@ within `1..50` — returning `None` for anything outside it. The strict
 parse still defaults absent keys the way Core accepts them; a gateway
 that requires a key applies a deliberately stricter policy on top.
 
+### Memory list entries (MOR-6209)
+
+`GET /api/v1/memories` answers one page of the radio's stored channels
+(`src/rigplane/web/memory_api.py: MemoryPagePayload`). Every entry carries
+`status`: `stored` is a decoded record, `empty` is the radio's own "nothing
+here" answer for that address, and `unreadable` is a slot the radio answered
+but whose record cannot be decoded — it carries only its address, with
+`empty` false, and the rest of the page is still read. The page carries
+`fields`: what a stored record of this radio carries, so the window hides
+the columns whose names are absent (an Icom record without shift or DTCS, a
+Yaesu record with a tone mode but no tone values). A client treats a
+`status` it does not know as `unreadable`, skips a `fields` name it does
+not know, and never offers an unreadable slot as a free slot. Older servers
+send neither key: the window then derives the status from `empty` and shows
+the columns that carry values
+(`frontend/src/lib/types/memory-list.ts: MemoryEntryDto, MemoryPageDto`).
+
 ### Keepalive
 
 The `/api/v1/ws` and `/api/v1/scope` routes answer a JSON
