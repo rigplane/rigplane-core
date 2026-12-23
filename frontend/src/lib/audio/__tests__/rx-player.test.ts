@@ -1162,6 +1162,8 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
     'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15';
   const MACOS_WKWEBVIEW_UA =
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)';
+  const CHROME_UA =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
   function stubUserAgent(ua: string): void {
     Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => ua });
@@ -1332,31 +1334,19 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
     p.stop();
   });
 
-  it('never has two resumes in flight when the server reconnects during a renewal', async () => {
-    stubUserAgent(WEBKITGTK_UA);
-    // A resume blocked on autoplay activation stays pending until released.
-    let resolveResume!: () => void;
-    ctx.resume = vi.fn().mockImplementation(() => new Promise<void>((resolve) => {
-      resolveResume = () => { ctx.state = 'running'; resolve(); };
-    }));
-    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
-    await vi.advanceTimersByTimeAsync(3_000);   // renewal suspends, resume pending
-    expect(ctx.suspend).toHaveBeenCalledTimes(1);
-    expect(ctx.resume).toHaveBeenCalledTimes(1);
-    // Server reconnect mid-gap: AudioManager re-invokes start() as a resume
-    // nudge. It must coalesce into the pending resume, not stack a second.
+  it('re-invokes resume() from start() even while an earlier resume() is still pending (Chrome)', () => {
+    // MOR-6243 P1 regression: in Chrome a resume() without a user gesture can
+    // stay pending for good; the LIVE press re-invokes start() inside a
+    // gesture and MUST issue a fresh resume() — coalescing the second call
+    // into the pending one leaves the context silent.
+    stubUserAgent(CHROME_UA);
+    ctx.state = 'suspended';
+    ctx.resume = vi.fn().mockImplementation(() => new Promise<void>(() => {}));   // never settles
+    const p = new RxPlayer();
     p.start();
     expect(ctx.resume).toHaveBeenCalledTimes(1);
-    resolveResume();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(ctx.state).toBe('running');
-    expect(p.stats().playback.resumeOutcome).toBe('resolved');
-    // Once the pending resume settles, the retry path works again.
-    ctx.state = 'suspended';
-    p.feed(pcm16(480));
+    p.start();   // the gesture nudge: a second resume() must go out
     expect(ctx.resume).toHaveBeenCalledTimes(2);
-    resolveResume();
-    await vi.advanceTimersByTimeAsync(0);
     p.stop();
   });
 

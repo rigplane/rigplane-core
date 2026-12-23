@@ -217,13 +217,6 @@ export class RxPlayer {
   private _scheduledSrcs: ScheduledSource[] = [];
   private _playback = emptyPlayback();
   private _resumeAttempt = 0;
-  // One resume() in flight per context, consulted only by the callers that
-  // pass coalesce=true (the WebKitGTK renewal and the reconnect nudge in
-  // start(), MOR-6243): they must never stack a second resume() on top of
-  // one already in flight. The legacy retry paths (focus regain, dropped
-  // frame) keep their unconditional re-attempt. Cleared when the promise
-  // settles and on stop().
-  private _resumeInFlight: AudioContext | null = null;
   // WebKitGTK context renewal (MOR-6243): start() sets _renewalEngine for
   // WebKitGTK on Linux; the chained timer is armed on the first scheduled
   // chunk (playback actually started) and cleared by stop().
@@ -325,7 +318,7 @@ export class RxPlayer {
     if (this.ctx) {
       // A restart (audio_start, reconnect) is not a stall: the stream paused.
       this._lastScheduleAt = null;
-      this._resume(true);
+      this._resume();
       return;
     }
     const Ctx = globalThis.AudioContext ?? (globalThis as any).webkitAudioContext;
@@ -363,7 +356,6 @@ export class RxPlayer {
 
   stop(): void {
     this._resumeAttempt++;
-    this._resumeInFlight = null;
     this._renewalEngine = false;
     this._renewalStarted = false;
     if (this._renewalTimer !== null) {
@@ -422,32 +414,25 @@ export class RxPlayer {
     };
   }
 
-  /** Best-effort resume of a suspended context. Safe to call repeatedly.
-   *  With ``coalesce`` a call is skipped while another resume() is still in
-   *  flight for this context — used by the WebKitGTK renewal and the
-   *  reconnect nudge so a renewal and a reconnect never have two resumes in
-   *  flight (MOR-6243). */
-  private _resume(coalesce = false): void {
-    if (!this.ctx || this.ctx.state !== 'suspended') return;
-    if (coalesce && this._resumeInFlight === this.ctx) return;
-    const context = this.ctx;
-    const attempt = ++this._resumeAttempt;
-    this._resumeInFlight = context;
-    this._playback.resumeOutcome = 'pending';
-    this._playback.lastResumeError = null;
-    context.resume().then(() => {
-      if (this._resumeInFlight === context) this._resumeInFlight = null;
-      if (this.ctx !== context || this._resumeAttempt !== attempt) return;
-      this._playback.resumeOutcome = 'resolved';
+  /** Best-effort resume of a suspended context. Safe to call repeatedly. */
+  private _resume(): void {
+    if (this.ctx && this.ctx.state === 'suspended') {
+      const context = this.ctx;
+      const attempt = ++this._resumeAttempt;
+      this._playback.resumeOutcome = 'pending';
       this._playback.lastResumeError = null;
-    }, (error: unknown) => {
-      if (this._resumeInFlight === context) this._resumeInFlight = null;
-      if (this.ctx !== context || this._resumeAttempt !== attempt) return;
-      const name = error && typeof error === 'object' && 'name' in error ? error.name : null;
-      this._playback.resumeOutcome = 'rejected';
-      this._playback.lastResumeError = typeof name === 'string' && RESUME_ERROR_NAMES.has(name)
-        ? name : 'UnknownError';
-    });
+      context.resume().then(() => {
+        if (this.ctx !== context || this._resumeAttempt !== attempt) return;
+        this._playback.resumeOutcome = 'resolved';
+        this._playback.lastResumeError = null;
+      }, (error: unknown) => {
+        if (this.ctx !== context || this._resumeAttempt !== attempt) return;
+        const name = error && typeof error === 'object' && 'name' in error ? error.name : null;
+        this._playback.resumeOutcome = 'rejected';
+        this._playback.lastResumeError = typeof name === 'string' && RESUME_ERROR_NAMES.has(name)
+          ? name : 'UnknownError';
+      });
+    }
   }
 
   /** One WebKitGTK renewal (MOR-6243): suspend()+resume() rebuilds the
@@ -468,7 +453,7 @@ export class RxPlayer {
       try { await context.suspend(); } catch { /* resume below either way */ }
     }
     if (this.ctx !== context) return;  // stop() ran while suspended
-    this._resume(true);
+    this._resume();
     if (typeof document === 'undefined' || !document.hidden) {
       this._trimToBounds(this._floorSec);
     }
