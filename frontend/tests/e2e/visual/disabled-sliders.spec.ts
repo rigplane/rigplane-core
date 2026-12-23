@@ -305,6 +305,9 @@ for (const id of CASES) {
 test.describe('touch', () => {
   test.use({ hasTouch: true });
 
+  /** Moves in one swipe: enough for the browser to see a drag, not a flick. */
+  const SWIPE_STEPS = 12;
+
   /** A tap near the right end of the track, then a finger swipe from it, up
    *  and to the left. `tapped` runs between the two. Answers a reader of how
    *  far the panel has scrolled: the scroll can land after the gesture. */
@@ -319,11 +322,16 @@ test.describe('touch', () => {
     await page.touchscreen.tap(x, y);
     await frame(page);
     await tapped();
+    // Real touch events, not `Input.synthesizeScrollGesture`: that one sends
+    // no touchmove and scrolls nothing in headless Chromium on Linux.
     const session = await page.context().newCDPSession(page);
-    await session.send('Input.synthesizeScrollGesture', {
-      x: Math.round(x), y: Math.round(y), xDistance: -80, yDistance: -120,
-      gestureSourceType: 'touch',
-    });
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+    for (let step = 1; step <= SWIPE_STEPS; step += 1) {
+      const point = { x: x - (80 * step) / SWIPE_STEPS, y: y - (120 * step) / SWIPE_STEPS };
+      await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [point] });
+      await frame(page);
+    }
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await frame(page);
     return async () => (await panel.evaluate((element) => element.scrollTop)) - before;
   }
