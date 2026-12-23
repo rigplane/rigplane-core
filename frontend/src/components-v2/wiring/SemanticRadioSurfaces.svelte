@@ -76,8 +76,8 @@
     getModeArmed, getAgcArmed, getAttenuatorArmed,
     getFilterShapeControlFeedback,
     deriveMemoryPanelProps, getMemoryHandlers,
+    requestRadioClear, requestRadioStore,
   } from '$lib/runtime/adapters/panel-adapters';
-  import { requestRadioClear, requestRadioStore } from '$lib/runtime/commands/panel-commands';
   import { rfPowerScale, singleReadoutAbSelection, toRitXitProps } from '$lib/runtime/props/panel-props';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
   import {
