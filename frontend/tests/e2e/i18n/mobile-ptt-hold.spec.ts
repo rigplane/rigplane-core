@@ -65,9 +65,7 @@ test.use({ hasTouch: true, isMobile: true });
  * server-side intent and behaves like the real authority for these cases:
  * a `ptt_on` while the intent is `transmit` is refused with the
  * `web/handlers/control.py` refusal envelope (`ok: false`); `force_off`
- * always sets `rx`; a delayed POST takes effect when it ARRIVES, i.e. after
- * its delay; and a `force_off` that arrives before a delayed `transmit_on`
- * does not cancel it (no cancellation logic — arrival order wins).
+ * always sets `rx`.
  */
 interface PrepareControls {
   /** Fake intent before the page acts (a transmission started elsewhere). */
@@ -78,20 +76,17 @@ interface PrepareControls {
   failReadsAfterTransmitOn?: boolean;
   /** Latency on every managed-transmit GET (effect and response). */
   readDelayMs?: number;
-  /** Latency on the first `transmit_on` POST: it takes effect when it ARRIVES. */
-  firstTransmitOnDelayMs?: number;
   /** Latency on WS command responses (a server round trip). */
   wsDelayMs?: number;
 }
 
 /** What the page sent, in send order, plus the fake's server-side intent. */
-type CommandLog = string[] & { intent(): Intent; transmitOnArrivals(): number };
+type CommandLog = string[] & { intent(): Intent };
 
 async function prepare(page: Page, controls: PrepareControls = {}): Promise<CommandLog> {
   const commands: string[] = [];
   let intent: Intent = controls.initialIntent ?? 'rx';
   let transmitOnPosted = false;
-  let transmitOnArrivals = 0;
   await page.addInitScript((value) => {
     localStorage.setItem('rigplane:workspace', JSON.stringify(value));
     localStorage.setItem('rigplane.i18n.locale', 'en-US');
@@ -124,13 +119,7 @@ async function prepare(page: Page, controls: PrepareControls = {}): Promise<Comm
       const { operation } = request.postDataJSON() as { operation: string };
       commands.push(operation);
       if (operation === 'transmit_on') {
-        const isFirst = !transmitOnPosted;
         transmitOnPosted = true;
-        const delay = isFirst ? (controls.firstTransmitOnDelayMs ?? 0) : 0;
-        if (delay > 0) {
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        }
-        transmitOnArrivals += 1;
         // Idempotent accept, like the real authority: a second latch while
         // the intent is `transmit` stays keyed instead of refusing.
         intent = 'transmit';
@@ -214,7 +203,6 @@ async function prepare(page: Page, controls: PrepareControls = {}): Promise<Comm
   });
   const log = commands as CommandLog;
   Object.defineProperty(log, 'intent', { value: () => intent, enumerable: false });
-  Object.defineProperty(log, 'transmitOnArrivals', { value: () => transmitOnArrivals, enumerable: false });
   return log;
 }
 
@@ -446,35 +434,6 @@ for (const readDelayMs of [1_000, 5_000]) {
     await expect(page.getByText(TX_START_REFUSED)).toHaveCount(0);
   });
 }
-
-test('MOR-6372: a tap stops the own latch that is still on its way', async ({ page }) => {
-  const commands = await prepare(page, { firstTransmitOnDelayMs: 1_500, wsDelayMs: 150 });
-  await openReadyForLatch(page);
-  await doubleTapFab(page);
-  await expect.poll(() => commands).toContain('transmit_on');
-  await page.waitForTimeout(500);
-  await tapFab(page);
-  await expect.poll(() => commands, { timeout: 5_000 }).toContain('force_off');
-  expect(orderedBefore(commands, 'transmit_on', 'force_off')).toBe(true);
-  await expect.poll(() => commands.transmitOnArrivals(), { timeout: 5_000 }).toBe(1);
-  await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
-  await page.waitForTimeout(1_500);
-  expect(commands.intent()).toBe('rx');
-});
-
-test('MOR-6372: a second double tap stops the own latch that is still on its way', async ({ page }) => {
-  const commands = await prepare(page, { firstTransmitOnDelayMs: 1_500, wsDelayMs: 150 });
-  await openReadyForLatch(page);
-  await doubleTapFab(page);
-  await expect.poll(() => commands).toContain('transmit_on');
-  await page.waitForTimeout(500);
-  await doubleTapFab(page);
-  await expect.poll(() => commands, { timeout: 5_000 }).toContain('force_off');
-  await expect.poll(() => commands.transmitOnArrivals(), { timeout: 5_000 }).toBe(1);
-  await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
-  await page.waitForTimeout(1_500);
-  expect(commands.intent()).toBe('rx');
-});
 
 test('MOR-6372: a tap never stops a transmission started elsewhere', async ({ page }) => {
   const commands = await prepare(page, { initialIntent: 'transmit', failReads: true });

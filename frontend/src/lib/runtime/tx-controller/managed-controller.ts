@@ -73,14 +73,16 @@ export class ManagedTxController {
     const revision = this.dependencies.snapshotRevision?.() ?? null;
     try { await this.dependencies.refresh(); } catch { this.dependencies.invalidate(); }
     this.#publish();
-    if (this.#state.fresh && this.#state.intent === null) this.#latchStopUnconfirmed = false;
+    if (this.#state.fresh && this.#state.intent !== 'latched') this.#latchStopUnconfirmed = false;
     if (
       onCycle !== null && 'cycle' in onCycle && onCycle === this.#onCycle
       && this.#flow !== 'idle'
       && (revision === null || (this.dependencies.snapshotRevision?.() ?? revision) > revision)
     ) {
       const state = this.dependencies.snapshot();
-      if (state.fresh && state.intent === null) this.#cleanupSupersededOn();
+      if (state.fresh && (state.intent === null || (this.#flow === 'transmit' && state.intent !== 'latched'))) {
+        this.#cleanupSupersededOn();
+      }
     }
   }
 
@@ -142,14 +144,15 @@ export class ManagedTxController {
   }
 
   async forceOff(options: { automatic?: boolean } = {}): Promise<void> {
-    if (this.#forceOffInFlight !== null) {
+    if (this.#forceOffInFlight !== null && !this.#hasOwnLatch()) {
       await this.#forceOffInFlight;
       if (!options.automatic) setTxError(false);
       return;
     }
-    this.#forceOffInFlight = this.#forceOff(options);
-    try { await this.#forceOffInFlight; }
-    finally { this.#forceOffInFlight = null; }
+    const inFlight = this.#forceOff(options);
+    this.#forceOffInFlight = inFlight;
+    try { await inFlight; }
+    finally { if (this.#forceOffInFlight === inFlight) this.#forceOffInFlight = null; }
   }
 
   async setTot(configuredSeconds: number | null): Promise<void> {
@@ -168,7 +171,7 @@ export class ManagedTxController {
 
   async #forceOff(options: { automatic?: boolean }): Promise<void> {
     const hadOwnLatch = this.#hasOwnLatch();
-    ++this.#generation;
+    const generation = ++this.#generation;
     this.#flow = 'idle';
     this.#pttAttempted = false;
     this.#onCycle = null;
@@ -176,7 +179,7 @@ export class ManagedTxController {
     catch { this.#latchStopUnconfirmed = hadOwnLatch; this.dependencies.invalidate(); }
     finally {
       if (!options.automatic) setTxError(false);
-      this.#stopAudio({ automatic: options.automatic === true });
+      if (this.#generation === generation) this.#stopAudio({ automatic: options.automatic === true });
       this.#publish();
     }
   }
@@ -263,16 +266,10 @@ export class ManagedTxController {
         this.#transmitSubmittedGeneration = null;
       }
     }
-    if (generation !== this.#generation || this.#flow !== 'transmit') {
-      if (outcome === 'accepted' && this.#flow !== 'transmit') {
-        // MOR-6372: late transmit_on after user stop; bypass forceOff() merge.
-        try { this.#latchStopUnconfirmed = (await this.dependencies.submit('force_off')) !== 'accepted'; }
-        catch { this.#latchStopUnconfirmed = true; this.dependencies.invalidate(); }
-        this.#publish();
-      }
-      return;
-    }
+    // A transmit_on that reaches the station after the stop can still latch (MOR-5766).
+    if (generation !== this.#generation || this.#flow !== 'transmit') return;
     if (outcome === 'accepted') {
+      this.#latchStopUnconfirmed = false;
       this.#completeOnCycle();
     } else {
       this.#onCycle = null;

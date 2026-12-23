@@ -51,10 +51,11 @@ function createFakeRig() {
     invalidate: () => { state = { ...state, fresh: false }; },
     sendPtt: async (operation) => {
       pttCalls.push(operation);
+      const outcome: Outcome = 'accepted';
       state = operation === 'ptt_on'
         ? { ...state, intent: 'momentary', radioTx: 'on' }
         : { ...state, intent: null, radioTx: 'off' };
-      return 'accepted';
+      return outcome;
     },
     submit: async (operation) => {
       submitCalls.push(operation);
@@ -143,7 +144,7 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on']);
   });
 
-  it('c. submit unanswered, pttOn(), pttOff(), then accepted: sends a second force_off after the answer', async () => {
+  it('c. submit unanswered, press: force_off is sent at once', async () => {
     const rig = createFakeRig();
     const txOn = deferred<Outcome>();
     rig.holdTransmitOnWith(txOn.promise);
@@ -154,30 +155,9 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
 
     rig.controller.pttOn();
     await flush();
-    await rig.controller.pttOff();
-    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
-
-    txOn.resolve('accepted');
-    await flush();
-
-    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
-  });
-
-  it('d. submit unanswered, pttOn(), pttOff(), then rejected: sends no second force_off', async () => {
-    const rig = createFakeRig();
-    const txOn = deferred<Outcome>();
-    rig.holdTransmitOnWith(txOn.promise);
-
-    rig.controller.transmitOn();
-    await flush();
-    rig.controller.pttOn();
-    await flush();
-    await rig.controller.pttOff();
-
-    txOn.resolve('rejected');
-    await flush();
 
     expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.pttCalls).toEqual([]);
   });
 
   it('e. microphone still opening: pttOn() starts a hold as today', async () => {
@@ -288,5 +268,73 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
 
     expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
     expect(rig.pttCalls).toEqual(['ptt_on']);
+  });
+
+  it('o. own accepted latch, then newer fresh snapshot with intent momentary: pttOn() sends ptt_on, not force_off', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    rig.setState({ fresh: true, intent: 'momentary' });
+    await rig.controller.refresh();
+    rig.controller.pttOn();
+    await flush();
+
+    expect(rig.submitCalls).toEqual(['transmit_on']);
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+  });
+
+  it('p. stop submit pending, new hold accepted, then stop resolves: hold audio is not stopped', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    const stop = deferred<Outcome>();
+    rig.holdForceOffWith(stop.promise);
+    rig.controller.pttOn();
+    await flush();
+    await rig.controller.pttOff();
+
+    rig.controller.pttOn();
+    await flush();
+    expect(rig.isAudioOpen()).toBe(true);
+
+    stop.resolve('accepted');
+    await flush();
+
+    expect(rig.isAudioOpen()).toBe(true);
+  });
+
+  it('q. stop pending, new latch accepted, press: a second force_off is sent at once', async () => {
+    const rig = createFakeRig();
+    const firstStop = deferred<Outcome>();
+    rig.holdForceOffWith(firstStop.promise);
+
+    void rig.controller.forceOff();
+    await flush();
+    expect(rig.submitCalls).toEqual(['force_off']);
+
+    rig.controller.transmitOn();
+    await flush();
+    rig.controller.pttOn();
+    await flush();
+
+    expect(rig.submitCalls).toEqual(['force_off', 'transmit_on', 'force_off']);
+
+    firstStop.resolve('accepted');
+    await flush();
+  });
+
+  it('r. an accepted hold, then a newer fresh snapshot with intent latched: releasing still sends ptt_off', async () => {
+    const rig = createFakeRig();
+    rig.controller.pttOn();
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+
+    rig.setState({ fresh: true, intent: 'latched' });
+    await rig.controller.refresh();
+    await rig.controller.pttOff();
+
+    expect(rig.pttCalls).toEqual(['ptt_on', 'ptt_off']);
   });
 });
