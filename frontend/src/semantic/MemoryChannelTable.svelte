@@ -19,13 +19,21 @@
     groupLabel: (group: number) => string;
     onSort: (column: MemoryColumnId) => void;
     onTune: (row: MemoryRow) => void;
+    /**
+     * MOR-6204: row actions of the local catalogue (rename / delete). Both
+     * or neither — a place without them renders no action cell at all. The
+     * radio place never passes them: its channels are the radio's own.
+     */
+    onRename?: (row: MemoryRow) => void;
+    onDelete?: (row: MemoryRow) => void;
   }
 </script>
 
 <script lang="ts">
   import { t } from '$lib/i18n';
+  import UiButton from '../components-v2/ui/UiButton.svelte';
 
-  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune }: MemoryChannelTableProps = $props();
+  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune, onRename, onDelete }: MemoryChannelTableProps = $props();
 
   const COL_WIDTH: Record<MemoryColumnId, string> = {
     number: '3.75rem',
@@ -48,6 +56,7 @@
   };
 
   let template = $derived(columns.map((column) => COL_WIDTH[column]).join(' '));
+  let hasActions = $derived(onRename !== undefined && onDelete !== undefined);
 
   function label(row: MemoryRow): string {
     // One spoken description per row, the picture's aria-label shape.
@@ -65,7 +74,7 @@
 </script>
 
 <div class="mw-table" role="table" aria-label={t('core.memory.open')}>
-  <div class="mw-head" role="row" style:--mw-cols={template}>
+  <div class="mw-head" role="row" class:has-actions={hasActions} style:--mw-cols={template}>
     {#each columns as column (column)}
       <button
         type="button"
@@ -84,6 +93,12 @@
         {/if}
       </button>
     {/each}
+    {#if hasActions}
+      <!-- MOR-6204: the header keeps the same trailing space the row actions
+           take, so every column header sits over its own column. A plain
+           span, never a button — the row actions are the only controls. -->
+      <span class="mw-head-space" aria-hidden="true" data-testid="mw-head-space"></span>
+    {/if}
   </div>
   <div class="mw-rows" role="rowgroup">
     {#each rows as row (row.key)}
@@ -98,7 +113,7 @@
           </div>
         </div>
       {:else}
-        <div class="mw-line" class:is-observed={observed} role="row" data-testid="mw-row-{row.key}">
+        <div class="mw-line" class:is-observed={observed} class:has-actions={hasActions} role="row" data-testid="mw-row-{row.key}">
           <button
             type="button"
             class="mw-face ui-focus-ring"
@@ -133,6 +148,29 @@
             </span>
             {#if columns.includes('group')}<span class="mw-group">{groupLabel(row.group)}</span>{/if}
           </button>
+          {#if hasActions}
+            <!-- MOR-6204: the local catalogue's row actions sit OUTSIDE the
+                 tune face — a button inside a button is not valid HTML, and
+                 the face stays a single "tune" target. -->
+            <span class="mw-actions">
+              <UiButton
+                icon
+                label={t('core.memory.window.rename')}
+                testid="mw-rename-{row.key}"
+                onclick={() => onRename?.(row)}
+              >
+                {#snippet children()}<svg viewBox="0 0 24 24" aria-hidden="true" class="mw-action-icon"><path d="M4 20h4l11-11-4-4L4 16v4zM13.5 6.5l4 4" /></svg>{/snippet}
+              </UiButton>
+              <UiButton
+                icon
+                label={t('core.memory.window.delete')}
+                testid="mw-delete-{row.key}"
+                onclick={() => onDelete?.(row)}
+              >
+                {#snippet children()}<svg viewBox="0 0 24 24" aria-hidden="true" class="mw-action-icon"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" /></svg>{/snippet}
+              </UiButton>
+            </span>
+          {/if}
         </div>
       {/if}
     {/each}
@@ -145,6 +183,17 @@
     flex-direction: column;
     min-height: 0;
     flex: 1;
+    /* MOR-6204: the trailing space the row actions take — header and rows
+       share it, so the columns stay aligned. Mirrors the two icon buttons
+       (UiButton.is-icon), their 4px gap and the 8px right padding. */
+    --mw-actions-w: calc(2 * var(--ui-icon-button) + 12px);
+  }
+
+  /* UiButton.is-icon grows to 44px on touch; the shared space follows. */
+  @media (hover: none), (pointer: coarse) {
+    .mw-table {
+      --mw-actions-w: 100px;
+    }
   }
 
   .mw-head {
@@ -155,6 +204,11 @@
     grid-template-columns: var(--mw-cols);
     background: var(--ui-surface-soft);
     border-bottom: 1px solid var(--ui-line);
+  }
+
+  /* With row actions the header carries the same extra trailing column. */
+  .mw-head.has-actions {
+    grid-template-columns: var(--mw-cols) var(--mw-actions-w);
   }
 
   .mw-col {
@@ -200,6 +254,41 @@
 
   .mw-line {
     border-bottom: 1px solid var(--ui-line-thin);
+  }
+
+  /* MOR-6204: with row actions the line is a flex row — the tune face keeps
+     all free width, the actions their own. */
+  .mw-line.has-actions {
+    display: flex;
+    align-items: center;
+  }
+
+  .mw-line.has-actions .mw-face {
+    width: auto;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .mw-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    flex: none;
+    /* The fixed shared width: exactly what the header reserves. */
+    box-sizing: border-box;
+    width: var(--mw-actions-w);
+    padding-right: 8px;
+  }
+
+  .mw-action-icon {
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
 
   .mw-line:hover {
