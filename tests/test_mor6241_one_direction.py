@@ -6,6 +6,7 @@ and the Linux lists customers reported; not hardware-verified.
 
 import asyncio
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -580,6 +581,27 @@ async def test_windows_name_fallback_starts_transmit_without_a_capture_device(
     finally:
         await driver.stop_tx()
         await driver.stop_rx()
+
+
+CODEC_UID = "{0.0.0.00000000}.{1usbcodec}"
+ONE_UID = (CODEC_RX, PLAYBACK, _info(10, "USB Audio CODEC", 2, 2))
+"""One UID listed as a capture-only, a playback-only and a both-directions record."""
+
+
+def test_windows_name_fallback_takes_the_both_directions_record(monkeypatch):
+    """Synthetic one UID listed three ways; not hardware-verified.
+
+    Both directions name one device, so the answer is the one made before:
+    the record carrying both directions is taken for both, not the
+    capture-only one for receive and the playback-only one for transmit.
+    """
+    listed = tuple(replace(info, platform_uid=CODEC_UID) for info in ONE_UID)
+    backend = _windows_names(monkeypatch, listed)
+    driver = UsbAudioDriver(backend=backend, serial_port="COM3")
+    rx, tx = UsbAudioDriver._select_topology_devices(
+        driver, [_usb(info) for info in listed], RawWindows("cfgmgr32", ()), "COM3"
+    )
+    assert (rx.index, tx.index) == (10, 10)
 
 
 # --- 7. The pairing rule: a full codec wins, guesses are not made ----------

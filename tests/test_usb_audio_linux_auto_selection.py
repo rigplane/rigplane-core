@@ -1,7 +1,8 @@
 """Synthetic Linux USB driver selection; not hardware-verified."""
 
-import pytest
 from dataclasses import replace
+
+import pytest
 from test_usb_pairing_linux import LINUX_PORT, _inject_linux
 
 from rigplane.audio.usb_driver import (

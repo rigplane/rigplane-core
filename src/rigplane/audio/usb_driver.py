@@ -1432,6 +1432,11 @@ class UsbAudioSelection:
             None if isinstance(tx, Exception) else tx,
         )
 
+    def __iter__(self) -> Iterator[UsbAudioDevice]:
+        """The strict pair: both devices, or the first missing side's refusal."""
+        yield self.device("rx")
+        yield self.device("tx")
+
 
 def _select_usb_audio_devices(
     devices: list[UsbAudioDevice],
@@ -2397,12 +2402,9 @@ class UsbAudioDriver:
         # The direction this start needs raises its own refusal here; the
         # other direction's stays a side and never stops it.
         if direction == "duplex":
-            selected.device("rx")
-            selected.device("tx")
-        elif direction == "tx":
-            selected.device("tx")
-        else:
-            selected.device("rx")
+            # Both sides are needed: the strict pair raises the first missing one.
+            return UsbAudioSelection(*selected)
+        selected.device("tx" if direction == "tx" else "rx")
         return selected
 
     def _select_topology_devices(
@@ -2486,7 +2488,12 @@ class UsbAudioDriver:
                 missing_direction=direction,
             )
 
-        return UsbAudioSelection(by_name("rx"), by_name("tx"))
+        rx, tx = by_name("rx"), by_name("tx")
+        if not isinstance(rx, Exception) and not isinstance(tx, Exception):
+            # Both directions name one device: the answer made before, where a
+            # device carrying both directions is taken for both.
+            return _select_usb_audio_devices(candidates, rx_device=None, tx_device=None)
+        return UsbAudioSelection(rx, tx)
 
     def list_devices(self) -> list[UsbAudioDevice]:
         """List normalized devices from the active audio backend."""
@@ -3451,9 +3458,12 @@ class UsbAudioDriver:
         """
         await self._close_owned_stream("_duplex_stream", direction="duplex")
         if selected is None:
-            selection = await self._select_devices_bounded(direction="duplex")
-            selected = selection.device("rx"), selection.device("tx")
-        selected_rx, selected_tx = selected
+            # The strict pair: both devices, or the first missing side's refusal.
+            selected_rx, selected_tx = await self._select_devices_bounded(
+                direction="duplex"
+            )
+        else:
+            selected_rx, selected_tx = selected
         if selected_rx.index != selected_tx.index:
             raise AudioDriverLifecycleError(
                 "Duplex stream requires RX and TX on the SAME device "
