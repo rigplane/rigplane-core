@@ -514,10 +514,10 @@ class TestPttOffIsNeverThrottled:
             await _close(w)
 
     @pytest.mark.timeout(30)
-    async def test_t0_takes_no_slot_from_the_window(
+    async def test_t0_takes_a_slot_from_the_window(
         self, virtual_clock: VirtualClock
     ) -> None:
-        """An unkey leaves the window as it found it: no rate limit applies to it."""
+        """An unkey is never refused, but it counts in the window like every command."""
         srv, radio = _unmanaged_server(None, 1, virtual_clock)
         async with srv:
             r, w = await _connect(srv)
@@ -525,10 +525,11 @@ class TestPttOffIsNeverThrottled:
             await w.drain()
             assert await _reply_line(r, "the unkey reply") == b"RPRT 0\n"
             assert radio.calls == ["T-0"]
-            # The slot the unkey did not take is still the next command's.
+            # The unkey took the window's only slot, so the next ordinary
+            # command in the same window is refused, as on main.
             w.write(b"\\chk_vfo\n")
             await w.drain()
-            assert await _reply_line(r, "the next command") == b"0\n"
+            assert await _reply_line(r, "the next command") == b"RPRT -6\n"
             await _close(w)
 
     @pytest.mark.timeout(30)

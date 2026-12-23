@@ -1378,13 +1378,13 @@ class RigctldServer:
                     graceful_quit = True
                     break
 
-                # MOR-1814: the release of transmit is never throttled or
-                # refused by this server. That holds with or without a
-                # managed TX authority — the standalone ``rigplane serve``
-                # binds none, and there ``T 0`` used to be answered
-                # ``RPRT -6`` under ``--rate-limit`` and to close the
-                # connection at response capacity. The unkey takes no
-                # rate-limit slot either. Only the queue jump in
+                # MOR-1814: the release of transmit is never refused by
+                # this gate. That holds with or without a managed TX
+                # authority — the standalone ``rigplane serve`` binds
+                # none, and there ``T 0`` used to be answered ``RPRT -6``
+                # under ``--rate-limit`` and to close the connection at
+                # response capacity. The unkey counts in the window like
+                # every command. Only the queue jump in
                 # ``_execute_and_retire_client_command`` (``_is_managed_off``)
                 # stays bound to managed TX.
                 ptt_off = self._is_ptt_off(cmd)
@@ -1393,7 +1393,7 @@ class RigctldServer:
                     break
 
                 # ── rate limit ───────────────────────────────────────
-                if not ptt_off and not self._check_rate_limit(client_id):
+                if not self._check_rate_limit(client_id) and not ptt_off:
                     logger.warning(
                         "client #%d rate limited (limit=%.1f cmds/sec)",
                         client_id,
