@@ -2500,3 +2500,34 @@ async def test_rigctld_unreadable_masks_keep_declaring_the_controls() -> None:
             } <= radio.capabilities
         finally:
             await radio.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["FT-991A", "IC-7300"])
+async def test_ptt_off_reaches_daemon_while_radio_not_ready(model: str) -> None:
+    """MOR-6327: our own PTT release is still sent while ``radio_ready`` is false."""
+    from rigplane.backends.rigctld_client.observations import (
+        RigctldClientObservationAdapter,
+    )
+
+    behavior = FakeRigctldBehavior(malformed_responses={"f": b"RPRT -5\n"})
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, model=model)
+        await radio.connect()
+        try:
+            adapter = RigctldClientObservationAdapter(radio)
+            for _ in range(3):
+                with pytest.raises(CommandError):
+                    await adapter.read_freq()
+            assert radio.serial_no_reply is True
+            assert radio.radio_ready is False
+            server.commands_seen.clear()
+            result = await radio.actuate(
+                EffectToken(7, 3, "off"),
+                ActuationOperation.FORCE_RECEIVE,
+                is_current=lambda: True,
+            )
+            assert result is ActuationResult.ACCEPTED
+            assert "T 0" in server.commands_seen
+        finally:
+            await radio.disconnect()
