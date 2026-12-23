@@ -23,6 +23,7 @@ server). Every wait is an :func:`await_until` on a real event.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,7 +59,8 @@ from rigplane.web.web_startup import (
     attach_managed_tx_composition,
     prepare_managed_tx_observation_generation,
 )
-from testkit.test_sim_cw_text_entry_points import _ws_command
+from test_serial_backend_smoke import _ws_connect, _ws_recv_frame
+from testkit.test_sim_cw_text_entry_points import _ws_send_text
 from testkit.test_sim_ftx1_send_cw_text import _request
 
 _RIGS = Path(__file__).parents[1] / "rigs"
@@ -69,6 +71,22 @@ _MEASURED = ("AM", "CW", "USB", "LSB", "RTTY", "FM", "WFM", "CWR", "RTTYR")
 
 _FREQ = "receiver.main.active.freq_mode.freq_hz"
 _REFUSED_FILTER = "SetFilter is not supported by external rigctld"
+
+
+async def _ws_send_command(reader, writer, name: str, params: dict) -> None:
+    """Send one command on an open socket and wait for its acknowledgement."""
+    command_id = f"mor6175-{name}"
+    await _ws_send_text(
+        writer,
+        json.dumps({"type": "cmd", "id": command_id, "name": name, "params": params}),
+    )
+    for _ in range(200):
+        _op, payload = await _ws_recv_frame(reader)
+        message = json.loads(payload.decode("utf-8"))
+        if message.get("type") == "response" and message.get("id") == command_id:
+            assert message["ok"] is True, message
+            return
+    raise AssertionError(f"no response to {command_id}")
 
 
 def _mode_writes(fake: FakeRigctldServer) -> list[str]:
@@ -521,23 +539,27 @@ async def test_the_web_control_handlers_put_no_filter_number_on_the_wire() -> No
             )
             assert _mode_writes(fake) == ["M LSB -1"]
 
-            response = await _ws_command(
-                web.port, "set_mode", {"mode": "CW", "filter": 1}
-            )
-            assert response["ok"] is True, response
-            response = await _ws_command(web.port, "set_filter", {"filter": "FIL3"})
-            assert response["ok"] is True, response
-            assert await await_until(
-                lambda: _mode_writes(fake) == ["M LSB -1", "M CW -1"],
-                timeout=10.0,
-                description="WebSocket mode command reaching rigctld",
-            )
-
-            assert await await_until(
-                lambda: len(_failed_messages(web)) == 2,
-                timeout=10.0,
-                description="both refused set_filter commands ending their lifecycle",
-            )
+            # One open socket, as a browser holds it: closing it cancels the
+            # commands still queued for its session.
+            reader, writer = await _ws_connect("127.0.0.1", web.port, "/api/v1/ws")
+            try:
+                await _ws_send_command(
+                    reader, writer, "set_mode", {"mode": "CW", "filter": 1}
+                )
+                await await_until(
+                    lambda: _mode_writes(fake) == ["M LSB -1", "M CW -1"],
+                    timeout=10.0,
+                    description="WebSocket mode command reaching rigctld",
+                )
+                await _ws_send_command(reader, writer, "set_filter", {"filter": "FIL3"})
+                await await_until(
+                    lambda: len(_failed_messages(web)) == 2,
+                    timeout=10.0,
+                    description="both refused set_filter commands ending their lifecycle",
+                )
+            finally:
+                writer.close()
+            assert _mode_writes(fake) == ["M LSB -1", "M CW -1"]
             assert _failed_messages(web) == [_REFUSED_FILTER, _REFUSED_FILTER]
             # Nothing moved the passband: the daemon kept 2400 Hz throughout.
             assert (fake.state.mode, fake.state.passband_hz) == ("CW", 2400)
