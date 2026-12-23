@@ -832,6 +832,16 @@
       const page = await memoryHandlers.fetchPage({ group, start: channel, count: 1 });
       return page.entries[0] ?? null;
     };
+    // MOR-6205: the Store dialog's probe of a slot the book does not know
+    // (a number-grid channel, or a group or page not read yet) — the
+    // read-back slot read for a grouped radio, the same single read
+    // without a group for a channel-addressed one (the server defaults it
+    // to the profile's first group).
+    const probeSlot = async (group: number | null, channel: number) => {
+      if (group !== null) return readSlot(group, channel);
+      const page = await memoryHandlers.fetchPage({ start: channel, count: 1 });
+      return page.entries[0] ?? null;
+    };
     memoryRadio = {
       name: caps.model,
       readable,
@@ -843,6 +853,7 @@
       canStore,
       canClear,
       onStore: (request) => requestRadioStore(request, readSlot, readable),
+      onProbeSlot: probeSlot,
       onClear: (request) => requestRadioClear(request, readSlot, readable),
     };
   });

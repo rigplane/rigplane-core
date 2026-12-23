@@ -18,6 +18,7 @@
     RadioMemoryResult,
     RadioStoreRequest,
   } from '../lib/runtime/commands/panel-commands';
+  import type { MemoryEntryDto } from '../lib/types/memory-list';
 
   export interface MemoryWindowRadio {
     /** Radio model for the place tab ("In radio · IC-705"). */
@@ -54,6 +55,13 @@
      * the read-back verdict for the window to report and apply to the row.
      */
     onStore?: (request: RadioStoreRequest) => Promise<RadioMemoryResult>;
+    /**
+     * MOR-6205: read the one chosen slot right before a Store whose state
+     * the book does not know (a number-grid channel, or a group or page
+     * not read yet). Resolves the entry, or null when the radio cannot
+     * report it; rejects when the read itself fails.
+     */
+    onProbeSlot?: (group: number | null, channel: number) => Promise<MemoryEntryDto | null>;
     /** MOR-6205: clear the chosen slot; resolves like `onStore`. */
     onClear?: (request: RadioClearRequest) => Promise<RadioMemoryResult>;
   }
@@ -436,7 +444,9 @@
   );
 
   type StoreConfirm = {
-    status: 'stored' | 'unreadable';
+    /** `unknown`: the probe read failed or the radio cannot report the
+     *  slot — the question says so honestly (MOR-6205). */
+    status: 'stored' | 'unreadable' | 'unknown';
     name: string;
     frequencyHz: number | null;
     mode: string;
@@ -544,12 +554,19 @@
     storeDialog = { ...storeDialog, channel: Number(value) };
   }
 
+  /** While the one-channel probe runs, the Store button must not send twice. */
+  let storeProbing = $state(false);
+
   /** The Store press: a known-occupied slot asks once (the unreadable
    *  question says its content cannot be read) — the press answering that
-   *  question sends; an empty or unknown slot is stored without a question. */
-  function confirmStoreDialog(): void {
+   *  question sends; a known-empty slot is stored without a question. A
+   *  slot the book does not know (a number-grid channel, or a group or
+   *  page not read yet) is read first: occupied asks, empty writes, and a
+   *  failed read asks the honest cannot-tell question — nothing is written
+   *  before the answer. */
+  async function confirmStoreDialog(): Promise<void> {
     const dialog = storeDialog;
-    if (dialog === null || radio === null) return;
+    if (dialog === null || radio === null || storeProbing) return;
     if (dialog.confirm !== null) {
       void sendStore(dialog);
       return;
@@ -559,22 +576,56 @@
         (candidate) => candidate.group === dialog.group && candidate.channel === dialog.channel,
       );
       if (entry !== undefined) {
-        const status = slotStatus(entry);
-        if (status === 'stored' || status === 'unreadable') {
-          storeDialog = {
-            ...dialog,
-            confirm: {
-              status,
-              name: entry.name?.trim() ? (entry.name as string) : '',
-              frequencyHz: entry.frequencyHz ?? null,
-              mode: entry.mode ?? '',
-            },
-          };
+        if (slotStatus(entry) === 'empty') {
+          void sendStore(dialog);
           return;
         }
+        storeDialog = {
+          ...dialog,
+          confirm: {
+            status: slotStatus(entry) === 'stored' ? 'stored' : 'unreadable',
+            name: entry.name?.trim() ? (entry.name as string) : '',
+            frequencyHz: entry.frequencyHz ?? null,
+            mode: entry.mode ?? '',
+          },
+        };
+        return;
       }
     }
-    void sendStore(dialog);
+    // Unknown to the book: read that one channel before the write.
+    const probe = radio.onProbeSlot;
+    if (probe === undefined) {
+      void sendStore(dialog);
+      return;
+    }
+    storeProbing = true;
+    let probed: MemoryEntryDto | null = null;
+    let failed = false;
+    try {
+      probed = await probe(dialog.group, dialog.channel);
+    } catch {
+      failed = true;
+    }
+    storeProbing = false;
+    if (storeDialog !== dialog) return; // closed or re-picked while the read ran
+    if (failed || probed === null) {
+      storeDialog = { ...dialog, confirm: { status: 'unknown', name: '', frequencyHz: null, mode: '' } };
+      return;
+    }
+    const status = slotStatus(probed);
+    if (status === 'empty') {
+      void sendStore(dialog);
+      return;
+    }
+    storeDialog = {
+      ...dialog,
+      confirm: {
+        status: status === 'stored' ? 'stored' : 'unreadable',
+        name: probed.name?.trim() ? (probed.name as string) : '',
+        frequencyHz: probed.frequencyHz ?? null,
+        mode: probed.mode ?? '',
+      },
+    };
   }
 
   async function sendStore(dialog: StoreDialogState): Promise<void> {
@@ -680,6 +731,9 @@
     const dialog = storeDialog;
     if (dialog?.confirm == null) return null;
     const slot = slotLabel(dialog.group, dialog.channel);
+    if (dialog.confirm.status === 'unknown') {
+      return t('core.memory.window.storeConfirmCannotTell', { slot });
+    }
     if (dialog.confirm.status === 'unreadable') {
       return t('core.memory.window.storeConfirmUnknown', {
         slot,
@@ -1153,8 +1207,9 @@
 
 <!-- MOR-6205: Store into the radio — the group and channel the write goes
      to. A known-occupied slot swaps the pickers for one question (the
-     unreadable question says its content cannot be read); an empty or
-     unknown slot is stored on the Store press, no second question. -->
+     unreadable question says its content cannot be read); an unknown slot
+     is read first, and a failed read asks the honest cannot-tell question.
+     Only an empty slot is stored on the Store press, no second question. -->
 <div class="mw-dialog-host">
 <UiDialog
   open={storeDialog !== null}
@@ -1199,6 +1254,7 @@
     <UiButton
       variant="primary"
       testid="mw-store-go"
+      disabled={storeProbing}
       onclick={confirmStoreDialog}
     >{#snippet children()}{t('core.memory.window.store')}{/snippet}</UiButton>
   {/snippet}

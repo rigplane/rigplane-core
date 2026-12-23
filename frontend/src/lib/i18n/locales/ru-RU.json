@@ -452,6 +452,7 @@
   "core.memory.window.sortBy": "Упорядочить каналы: {column}",
   "core.memory.window.store": "Сохранить",
   "core.memory.window.storeButton": "Сохранить…",
+  "core.memory.window.storeConfirmCannotTell": "RigPlane не может определить, занят ли этот канал. Сохранение заменит его содержимое.",
   "core.memory.window.storeConfirmOverwrite": "{slot} — канал занят: {name} · {frequency} {mode}. Всё равно сохранить?",
   "core.memory.window.storeConfirmOverwriteUnnamed": "{slot} — канал занят: {frequency} {mode}. Всё равно сохранить?",
   "core.memory.window.storeConfirmUnknown": "{slot} — радио не сообщает, что записано в этом канале. Сохранить {frequency} {mode}?",

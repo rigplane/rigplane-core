@@ -452,6 +452,7 @@
   "core.memory.window.sortBy": "Sort channels by {column}",
   "core.memory.window.store": "Store",
   "core.memory.window.storeButton": "Store…",
+  "core.memory.window.storeConfirmCannotTell": "RigPlane cannot tell whether this channel is in use. Storing replaces what is there.",
   "core.memory.window.storeConfirmOverwrite": "{slot} already holds {name} · {frequency} {mode}. Store anyway?",
   "core.memory.window.storeConfirmOverwriteUnnamed": "{slot} already holds {frequency} {mode}. Store anyway?",
   "core.memory.window.storeConfirmUnknown": "The radio cannot report what {slot} holds. Store {frequency} {mode} anyway?",

@@ -1451,13 +1451,16 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Cleared Group 0 · 00.');
   });
 
-  it('the number grid lists bare numbers and stores without a question', async () => {
+  it('the number grid lists bare numbers and probes the unknown channel', async () => {
     const onStore = vi.fn(async () => ({
       outcome: 'sent' as const, group: null, channel: 2,
       entry: null, frequencyHz: 145_250_000, mode: 'FM', message: null,
     }));
+    const probe = vi.fn(async () => (
+      { group: 0, channel: 2, empty: true, status: 'empty' } as const
+    ));
     const radio = radioOf({
-      readable: false, numberSelect: { first: 1, last: 3 }, canStore: true, onStore,
+      readable: false, numberSelect: { first: 1, last: 3 }, canStore: true, onStore, onProbeSlot: probe,
     });
     const root = render({ radio, vfo: VFO });
 
@@ -1469,12 +1472,144 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
     await settle();
 
-    // Unknown contents: stored without a question.
+    // The probe read the channel first; empty writes without a question.
+    expect(probe).toHaveBeenCalledExactlyOnceWith(null, 2);
     expect(root.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
     expect(onStore).toHaveBeenCalledExactlyOnceWith({
       group: null, channel: 2, frequencyHz: 145_250_000, mode: 'FM',
     });
     expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Sent to 02.');
+  });
+
+  it('an occupied number-grid channel asks before anything is written', async () => {
+    const onStore = vi.fn(async () => ({
+      outcome: 'sent' as const, group: null, channel: 2,
+      entry: null, frequencyHz: 145_250_000, mode: 'FM', message: null,
+    }));
+    const probe = vi.fn(async () => ({
+      group: 0, channel: 2, empty: false, status: 'stored' as const,
+      name: 'Pine Ridge', frequencyHz: 145_250_000, mode: 'FM',
+    }));
+    const radio = radioOf({
+      readable: false, numberSelect: { first: 1, last: 3 }, canStore: true, onStore, onProbeSlot: probe,
+    });
+    const root = render({ radio, vfo: VFO });
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '2');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    // The question — not a send.
+    expect(onStore).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-store-ask"]')?.textContent).toContain('Pine Ridge');
+    // The one question answered: the write goes out.
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+    expect(onStore).toHaveBeenCalledExactlyOnceWith({
+      group: null, channel: 2, frequencyHz: 145_250_000, mode: 'FM',
+    });
+  });
+
+  it('a failed probe asks the honest cannot-tell question', async () => {
+    const onStore = vi.fn(async () => ({
+      outcome: 'sent' as const, group: null, channel: 2,
+      entry: null, frequencyHz: 145_250_000, mode: 'FM', message: null,
+    }));
+    const probe = vi.fn(async (): Promise<null> => {
+      throw new Error('fetchMemoryPage: 404');
+    });
+    const radio = radioOf({
+      readable: false, numberSelect: { first: 1, last: 3 }, canStore: true, onStore, onProbeSlot: probe,
+    });
+    const root = render({ radio, vfo: VFO });
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '2');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(onStore).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-store-ask"]')?.textContent)
+      .toContain('cannot tell whether this channel is in use');
+    // The honest question answered: the write goes out.
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+    expect(onStore).toHaveBeenCalledExactlyOnceWith({
+      group: null, channel: 2, frequencyHz: 145_250_000, mode: 'FM',
+    });
+  });
+
+  it('nothing is written while the probe runs, and the Store press sends once', async () => {
+    const onStore = vi.fn(async () => ({
+      outcome: 'sent' as const, group: null, channel: 2,
+      entry: null, frequencyHz: 145_250_000, mode: 'FM', message: null,
+    }));
+    let resolveProbe!: (entry: { group: 0; channel: 2; empty: true; status: 'empty' }) => void;
+    const probe = vi.fn(() => new Promise<{ group: 0; channel: 2; empty: true; status: 'empty' }>(
+      (resolve) => { resolveProbe = resolve; },
+    ));
+    const radio = radioOf({
+      readable: false, numberSelect: { first: 1, last: 3 }, canStore: true, onStore, onProbeSlot: probe,
+    });
+    const root = render({ radio, vfo: VFO });
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '2');
+    const go = root.querySelector('[data-testid="mw-store-go"]') as HTMLButtonElement;
+    go.click();
+    flushSync();
+    // While the read runs the button is held and a second press sends nothing.
+    expect(go.getAttribute('aria-disabled')).toBe('true');
+    go.click();
+    flushSync();
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(onStore).not.toHaveBeenCalled();
+    resolveProbe({ group: 0, channel: 2, empty: true, status: 'empty' });
+    await settle();
+    // The empty probe answer writes once, without a question.
+    expect(root.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
+    expect(onStore).toHaveBeenCalledTimes(1);
+  });
+
+  it('an unread group on a readable radio is probed before the write', async () => {
+    // Group 1's page never arrives: the book knows group 0 and the spans,
+    // but group 1 stays unread — the slot the dialog names for it.
+    const groupOnePending = vi.fn(async (request: { group?: number; start?: number; count?: number }) => {
+      if (request.group === 1) return new Promise<MemoryPageDto>(() => {});
+      return pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, FIELDS);
+    });
+    const probe = vi.fn(async () => ({
+      group: 1, channel: 0, empty: false, status: 'stored' as const,
+      name: 'Group One', frequencyHz: 145_250_000, mode: 'FM',
+    }));
+    const radio = writeRadio({
+      book: new MemoryBookController(groupOnePending), onProbeSlot: probe,
+    });
+    const root = render({ radio, vfo: VFO });
+    for (let turn = 0; turn < 1_000 && radio.book.entries.length < 3; turn++) {
+      await Promise.resolve();
+    }
+    flushSync();
+    expect(radio.book.entries).toHaveLength(3);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-group'), '1');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(probe).toHaveBeenCalledExactlyOnceWith(1, 0);
+    expect(radio.onStore).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-store-ask"]')?.textContent).toContain('Group One');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+    expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
+      group: 1, channel: 0, frequencyHz: 145_250_000, mode: 'FM',
+    });
   });
 
   it('a refused write is shown, not silent', async () => {

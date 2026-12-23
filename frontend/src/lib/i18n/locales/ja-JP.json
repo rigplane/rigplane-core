@@ -479,6 +479,7 @@
   "core.memory.window.sortBy": "{column}で並べ替え",
   "core.memory.window.store": "保存",
   "core.memory.window.storeButton": "保存…",
+  "core.memory.window.storeConfirmCannotTell": "RigPlaneはこのチャンネルが使用中かどうかを判別できません。保存すると上書きされます。",
   "core.memory.window.storeConfirmOverwrite": "{slot}にはすでに{name}・{frequency} {mode}が保存されています。上書きしますか?",
   "core.memory.window.storeConfirmOverwriteUnnamed": "{slot}にはすでに{frequency} {mode}が保存されています。上書きしますか?",
   "core.memory.window.storeConfirmUnknown": "{slot}の内容を読み取れません。{frequency} {mode}を保存しますか?",
