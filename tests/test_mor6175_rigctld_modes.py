@@ -22,6 +22,7 @@ server). Every wait is an :func:`await_until` on a real event.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +34,7 @@ import pytest
 import rigplane.core.radio_protocol as canonical_radio_protocol
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
 from rigplane.backends.rigctld_client import RigctldClientRadio
+from rigplane.cli import _ManagedTxRadioSession
 from rigplane.core.command_service import (
     CommandExecutionResult,
     CommandService,
@@ -44,9 +46,18 @@ from rigplane.rig_loader import load_rig
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.protocol import parse_line
+from rigplane.runtime.managed_tx_composition import (
+    ManagedTxComposition,
+    install_managed_tx_composition,
+)
+from rigplane.runtime.managed_tx_state import ManagedTxOutcome
 from rigplane.runtime._poller_types import CommandQueue, SetFilter, SetMode
 from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.web_startup import (
+    attach_managed_tx_composition,
+    prepare_managed_tx_observation_generation,
+)
 from testkit.test_sim_cw_text_entry_points import _ws_command
 from testkit.test_sim_ftx1_send_cw_text import _request
 
@@ -554,3 +565,53 @@ async def test_the_bundled_rigctld_server_puts_no_filter_number_on_the_wire(
             await radio.disconnect()
         assert _mode_writes(fake) == [f"M {mode} -1"]
         assert (fake.state.mode, fake.state.passband_hz) == (mode, 2400)
+
+
+@pytest.mark.parametrize(
+    "behavior",
+    [
+        FakeRigctldBehavior(command_delays={"M ?": 30.0}),
+        FakeRigctldBehavior(disconnect_commands={"M ?"}),
+    ],
+    ids=["silent", "drops-the-connection"],
+)
+async def test_a_mode_list_read_that_costs_the_connection_does_not_cost_transmit(
+    tmp_path: Path, behavior: FakeRigctldBehavior
+) -> None:
+    """The mode list is optional; transmit is not. The production session,
+    composition and poller against a daemon that never answers ``M ?``."""
+    async with FakeRigctldServer(behavior=behavior) as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=2.0)
+        composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+        install_managed_tx_composition(radio, composition)
+        await _ManagedTxRadioSession(radio, composition).__aenter__()
+        server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        prepare_managed_tx_observation_generation(server)
+        await composition.bind_state_store(server.command_state_store)
+        attach_managed_tx_composition(server, composition)
+        poller = radio.create_observation_poller(
+            callback=lambda _: None, command_queue=server.command_queue
+        )
+        poller.bind_managed_tx_authority(composition.authority)
+        poller.bind_provider_generation(
+            capture=lambda: server.command_state_store.provider_generation
+        )
+        try:
+            await poller.start()
+            await await_until(
+                lambda: radio.connected and "f" in fake.commands_seen,
+                timeout=20.0,
+                description="the poll loop running on an open connection",
+            )
+            outcome = await composition.authority.ptt_down("press")
+            assert outcome is ManagedTxOutcome.ACCEPTED
+            await await_until(
+                lambda: fake.state.ptt == 1,
+                timeout=20.0,
+                description="the daemon keyed",
+            )
+            assert fake.commands_seen.count("M ?") == 1
+        finally:
+            await composition.shutdown(asyncio.Event())
+            await poller.stop()
+            await radio.disconnect()
