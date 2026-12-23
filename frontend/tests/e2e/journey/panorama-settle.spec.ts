@@ -23,8 +23,8 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
   for (const zoom of [false, true, 'span'] as const) {
     test(`${model}: ${zoom === 'span' ? 'span arrows and keyboard' : zoom ? 'zoom then drag' : 'one drag'} settles subscriptions and WebKit renderer work`, async ({ page }, info) => {
       // MOR-6239: about 18 s of this row are fixed observation windows, so a 2x
-      // slower host reaches the 60 s default. Every check has its own limit or
-      // is a readiness wait; the whole-test cap only ends a stuck run.
+      // slower host reaches the 60 s default. Checks have their own limits (the
+      // first paint too, below); the whole-test cap only ends a stuck run.
       test.setTimeout(120_000);
       const evidence = info.outputPath('radio.jsonl');
       const port = journeyPort(Number(process.env.PANORAMA_PORT ?? 18845) + index);
@@ -108,7 +108,10 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
             parseScopeWriteReceipt);
         };
         await installSampler(page);
-        await openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`);
+        // MOR-6239: the 60 s cap used to bound the first paint by accident, so
+        // under 120 s it keeps a bound of its own.
+        await test.step('open the page and paint the first panorama', () =>
+          openPanorama(page, `http://127.0.0.1:${port}/?ui=v2`), { timeout: 40_000 });
         await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(10);
         const area = page.locator('.spectrum-area').first();
         const marker = page.locator('.waterfall-content .tune-line');
