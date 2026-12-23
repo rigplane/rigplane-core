@@ -3711,6 +3711,27 @@ class ControlHandler:
             q.recall_queued.set()
         await asyncio.wait_for(completion, timeout=_COMMAND_BATCH_STEP_TIMEOUT)
 
+    async def _confirm_memory_command(
+        self, command: MemoryWrite | MemoryClear, q: _CommandMetadataQueue
+    ) -> None:
+        """MOR-6205: ok-after-drain for the window's write path.
+
+        The Memory window reads the slot back right after the write, so
+        the ok reply must mean the radio took the command — not merely
+        that it was enqueued (the HTTP read bypasses the queue and would
+        otherwise race the drain). A refused or unanswered write answers
+        the failure instead of ok-then-silence. Non-WebSocket ingress
+        keeps the enqueue reply.
+        """
+        if q.source != "websocket":
+            q.put(command)
+            return
+        from ..server import _COMMAND_BATCH_STEP_TIMEOUT  # noqa: TID251
+
+        completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        q.put_ordered(command, future=completion)
+        await asyncio.wait_for(completion, timeout=_COMMAND_BATCH_STEP_TIMEOUT)
+
     async def _enqueue_rc_memory(
         self,
         name: str,
@@ -3745,6 +3766,7 @@ class ControlHandler:
                     return {"source": source}
                 if "channel" not in params:
                     raise ValueError("channel is required when source is absent")
+                has_group = "group" in params
                 recall = params.get("recall", False)
                 if not isinstance(recall, bool):
                     raise ValueError("recall must be a boolean")
@@ -3757,7 +3779,6 @@ class ControlHandler:
                         "command set_memory_mode is not supported by this radio "
                         "(missing MemoryCapable)"
                     )
-                has_group = "group" in params
                 if has_group or recall:
                     for field in ("group", "channel") if has_group else ("channel",):
                         value = params[field]
@@ -3782,7 +3803,13 @@ class ControlHandler:
                     )
                 if not isinstance(memory, MemoryProfile):
                     raise ValueError("this radio's memory has no groups")
-                if not memory.recall:
+                # MOR-6205: an explicit ``recall: false`` with a group is a
+                # SELECT for Store — the group and channel the window chose,
+                # without recalling (no tuning change). It needs the profile
+                # section for bounds, not recall support; the backend
+                # selects without the bare 08. A grouped address without an
+                # explicit recall keeps its pinned meaning — a recall.
+                if not memory.recall and "recall" not in params:
                     raise ValueError("this radio's profile does not support recall")
                 group = (
                     _int_param(params["group"], "group")
@@ -3799,8 +3826,12 @@ class ControlHandler:
                         f"channel must be {memory.first_channel}-"
                         f"{memory.last_channel}, got {channel}"
                     )
+                # An omitted recall with a group keeps its pinned recall
+                # meaning; only an explicit ``recall: false`` selects
+                # (MOR-6205).
+                select = has_group and params.get("recall", True) is False
                 await self._queue_memory_selection(
-                    SetMemoryMode(channel, group), q, confirm=recall
+                    SetMemoryMode(channel, group, recall=not select), q, confirm=True
                 )
                 return {"group": group, "channel": channel}
             case "memory_write":
@@ -3809,7 +3840,7 @@ class ControlHandler:
                         "command memory_write is not supported by this radio "
                         "(missing MemoryCapable)"
                     )
-                q.put(MemoryWrite())
+                await self._confirm_memory_command(MemoryWrite(), q)
                 return {}
             case "memory_to_vfo":
                 if not isinstance(radio, MemoryCapable):
@@ -3836,7 +3867,7 @@ class ControlHandler:
                 admit_memory_write(getattr(radio, "profile", None))
                 memory = _verified_write_memory(radio)
                 group, channel = _strict_memory_address(params, memory)
-                q.put(MemoryClear(channel, group))
+                await self._confirm_memory_command(MemoryClear(channel, group), q)
                 return {"channel": channel}
             case "set_memory_contents":
                 if not isinstance(radio, MemoryCapable):

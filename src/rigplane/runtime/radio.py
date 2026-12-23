@@ -233,6 +233,7 @@ from rigplane.commands.command_map import CommandMap
 from rigplane.commands.memory import _encode_memory_address
 from rigplane.profiles import (
     CwTextUnsupportedError,
+    MemoryProfile,
     RadioProfile,
     admit_cw_text,
     admit_memory_write,
@@ -6226,7 +6227,46 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             "See IC-7610 CI-V Reference Manual page 4."
         )
 
-    async def set_memory_mode(self, channel: int, group: int | None = None) -> None:
+    async def _select_memory_slot(self, memory: MemoryProfile, group: int, channel: int) -> None:
+        """Name the grouped slot a later ``memory_write`` stores into (MOR-6205).
+
+        The group frame (``08 A0``, ``group_channel`` only — IC-705) and the
+        channel frame (``08`` + channel), never the bare ``08`` that would
+        put the radio on the channel: the radio stays in VFO. Bounds come
+        from the profile; ``channel`` addressing pins the group to
+        ``first_group``. The store's own read-back reports where the write
+        landed — on ``band_channel`` (IC-9700) no CI-V group select exists,
+        so the channel rides alone and the bank follows the radio.
+        """
+        if not memory.first_group <= group <= memory.last_group:
+            raise ValueError(f"memory group out of range: {group}")
+        if not memory.first_channel <= channel <= memory.last_channel:
+            raise ValueError(f"memory channel out of range: {channel}")
+        if memory.addressing == "channel":
+            if group != memory.first_group:
+                raise ValueError(f"memory group must be {memory.first_group}, got {group}")
+        elif memory.addressing == "group_channel" and not self.supports_command(
+            "set_memory_group"
+        ):
+            raise CommandError(
+                f"{self._profile.model} cannot address a memory group over CI-V"
+            )
+        async with memory_slot_operation(self):
+            if memory.addressing == "group_channel":
+                await self._send_fire_and_forget(
+                    self._commands.build_memory_group_set(
+                        memory, group, to_addr=self._radio_addr
+                    )
+                )
+            await self._send_fire_and_forget(
+                self._commands.build_memory_mode_set(
+                    channel, to_addr=self._radio_addr, memory=memory
+                )
+            )
+
+    async def set_memory_mode(
+        self, channel: int, group: int | None = None, *, recall: bool = True
+    ) -> None:
         """Select a memory channel (1-101 on the IC-7610).
 
         With ``group`` this recalls a channel (MOR-3627, MOR-4219) on a
@@ -6241,6 +6281,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         A channel-addressed profile has the single group ``first_group``. It
         writes no memory contents and sends no transmit-start command; the
         operating frequency and mode become the stored channel's.
+
+        With ``recall=False`` (MOR-6205) this only SELECTS the grouped slot
+        for a later Store: the group and channel frames without the bare
+        ``08``, so the radio stays in VFO and a later ``memory_write``
+        lands in the chosen slot instead of whatever group the radio has
+        selected. A grouped select needs the profile's ``[memory]``
+        section; on ``band_channel`` (IC-9700) no group-select command is
+        declared, so the select carries the channel alone and the read-back
+        after the write reports where it landed.
         """
         if isinstance(channel, TuningSource):
             if group is not None:
@@ -6258,8 +6307,13 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 )
             return
         memory = self._profile.memory
-        if memory is None or not memory.recall:
+        if memory is None:
+            raise CommandError(f"{self._profile.model} declares no memory groups")
+        if recall and not memory.recall:
             raise CommandError(f"{self._profile.model} does not support memory recall")
+        if not recall:
+            await self._select_memory_slot(memory, group, channel)
+            return
         self._check_connected()
         frames: list[bytes] = []
         if memory.addressing == "group_channel":

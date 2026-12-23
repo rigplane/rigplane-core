@@ -1423,8 +1423,8 @@ class YaesuCatPoller:
             case SetApf(mode=mode, receiver=rx):
                 await radio.set_audio_peak_filter(mode, receiver=rx)
 
-            case SetMemoryMode(channel=channel, group=group):
-                await radio.set_memory_mode(channel, group)
+            case SetMemoryMode(channel=channel, group=group, recall=recall):
+                await radio.set_memory_mode(channel, group, recall=recall)
 
             # ── IC-7610-specific (not applicable) ──
             case SetIpPlus() | SetTwinPeak() | SetDigiSel():

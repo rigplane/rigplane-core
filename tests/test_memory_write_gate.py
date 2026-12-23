@@ -338,8 +338,10 @@ class TestHandlerWriteGate:
 
         handler, queue = self._handler(model)
         mem = replace(_mem(), group=group, frequency_hz=frequency_hz)
+        # MOR-6205: HTTP ingress keeps the enqueue reply; the WebSocket
+        # ok-after-drain is pinned below.
         result = await handler._enqueue_command(
-            "memory_clear", {"channel": 5, "group": group}
+            "memory_clear", {"channel": 5, "group": group}, source="http"
         )
         assert result == {"channel": 5}
         assert queue.drain() == [MemoryClear(5, group)]
@@ -350,7 +352,9 @@ class TestHandlerWriteGate:
     @pytest.mark.asyncio
     async def test_ic7610_memory_clear_still_enqueues(self) -> None:
         handler, queue = self._handler("IC-7610")
-        result = await handler._enqueue_command("memory_clear", {"channel": 10})
+        # MOR-6205: HTTP ingress keeps the enqueue reply; the WebSocket
+        # ok-after-drain is pinned below.
+        result = await handler._enqueue_command("memory_clear", {"channel": 10}, source="http")
         assert result == {"channel": 10}
         from rigplane.web.radio_poller import MemoryClear
 
@@ -1273,3 +1277,167 @@ async def test_http_memory_write_refuses_invalid_dtcs_fields(
     assert match in body["message"]
     assert web.command_queue.pending_count == 0
     assert transport.sent_packets == []
+
+
+# ---------------------------------------------------------------------------
+# MOR-6205: the grouped select and the ok-after-drain write path
+# ---------------------------------------------------------------------------
+
+
+class TestGroupedSelectAndConfirmedWrite:
+    """The Memory window's write path through the dispatch arm.
+
+    Store is ``set_memory_mode`` with an explicit ``recall: false`` (the
+    group and channel the window chose, no tuning change) followed by
+    ``memory_write``; Clear is ``memory_clear``. Every WebSocket reply
+    answers after the radio drained the command, so the window's read-back
+    cannot race the write. HTTP ingress keeps the enqueue reply.
+    """
+
+    def _handler(self, model: str) -> tuple[Any, Any]:
+        return TestHandlerWriteGate()._handler(model)
+
+    @pytest.mark.asyncio
+    async def test_explicit_no_recall_selects_without_recall_support(self) -> None:
+        from rigplane.web.radio_poller import SetMemoryMode
+
+        # IC-9700: band_channel, recall = false — the select is admitted
+        # without recall support.
+        handler, queue = self._handler("IC-9700")
+        result = await handler._enqueue_command(
+            "set_memory_mode", {"channel": 5, "group": 2, "recall": False}, source="http"
+        )
+        assert result == {"group": 2, "channel": 5}
+        assert queue.drain() == [SetMemoryMode(5, 2, recall=False)]
+
+    @pytest.mark.asyncio
+    async def test_grouped_select_names_the_window_slot(self) -> None:
+        from rigplane.web.radio_poller import SetMemoryMode
+
+        handler, queue = self._handler("IC-705")
+        result = await handler._enqueue_command(
+            "set_memory_mode", {"channel": 5, "group": 7, "recall": False}, source="http"
+        )
+        assert result == {"group": 7, "channel": 5}
+        assert queue.drain() == [SetMemoryMode(5, 7, recall=False)]
+
+    @pytest.mark.asyncio
+    async def test_bare_grouped_address_still_recalls(self) -> None:
+        from rigplane.web.radio_poller import SetMemoryMode
+
+        # No explicit recall: the pinned recall meaning is unchanged.
+        handler, queue = self._handler("IC-705")
+        result = await handler._enqueue_command(
+            "set_memory_mode", {"channel": 5, "group": 7}, source="http"
+        )
+        assert result == {"group": 7, "channel": 5}
+        assert queue.drain() == [SetMemoryMode(5, 7)]
+
+    @pytest.mark.asyncio
+    async def test_select_without_a_memory_section_is_refused(self) -> None:
+        from rigplane.web.radio_poller import SetMemoryMode
+
+        # IC-905 declares no [memory] section: the channel-only Store form
+        # stays open, but a grouped select has no bounds to check against.
+        handler, queue = self._handler("IC-905")
+        result = await handler._enqueue_command("set_memory_mode", {"channel": 5}, source="http")
+        assert result == {"channel": 5}
+        assert queue.drain() == [SetMemoryMode(5)]
+        with pytest.raises(ValueError, match="no groups"):
+            await handler._enqueue_command(
+                "set_memory_mode", {"channel": 5, "group": 0, "recall": False}, source="http"
+            )
+        assert queue.drain() == []
+
+    @pytest.mark.asyncio
+    async def test_select_holds_the_profile_bounds(self) -> None:
+        handler, queue = self._handler("IC-7610")
+        with pytest.raises(ValueError, match="group must be 0-0, got 1"):
+            await handler._enqueue_command(
+                "set_memory_mode", {"channel": 5, "group": 1, "recall": False}, source="http"
+            )
+        assert queue.drain() == []
+
+    async def _drain_one(self, queue: Any) -> Any:
+        for _ in range(1_000):
+            entry = queue.take_entry()
+            if entry is not None:
+                return entry
+            await asyncio.sleep(0)
+        raise AssertionError("the command never reached the queue")
+
+    @pytest.mark.asyncio
+    async def test_websocket_select_answers_after_drain(self) -> None:
+        from rigplane.web.radio_poller import SetMemoryMode
+
+        handler, queue = self._handler("IC-705")
+        task = asyncio.create_task(
+            handler._enqueue_command(
+                "set_memory_mode", {"channel": 5, "group": 7, "recall": False}
+            )
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.command == SetMemoryMode(5, 7, recall=False)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {"group": 7, "channel": 5}
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_websocket_write_answers_after_drain(self) -> None:
+        from rigplane.web.radio_poller import MemoryWrite
+
+        handler, queue = self._handler("IC-7610")
+        task = asyncio.create_task(handler._enqueue_command("memory_write", {}))
+        try:
+            entry = await self._drain_one(queue)
+            assert isinstance(entry.command, MemoryWrite)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {}
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_websocket_write_failure_reaches_the_client(self) -> None:
+        handler, queue = self._handler("IC-7610")
+        task = asyncio.create_task(handler._enqueue_command("memory_write", {}))
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.future is not None
+            entry.future.set_exception(CommandError("the radio refused the write"))
+            with pytest.raises(CommandError, match="refused the write"):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_websocket_clear_answers_after_drain(self) -> None:
+        from rigplane.web.radio_poller import MemoryClear
+
+        handler, queue = self._handler("IC-705")
+        task = asyncio.create_task(
+            handler._enqueue_command("memory_clear", {"channel": 5, "group": 0})
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.command == MemoryClear(5, 0)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {"channel": 5}
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_http_write_keeps_the_enqueue_reply(self) -> None:
+        from rigplane.web.radio_poller import MemoryWrite
+
+        handler, queue = self._handler("IC-7610")
+        assert await handler._enqueue_command("memory_write", {}, source="http") == {}
+        assert queue.drain() == [MemoryWrite()]

@@ -3201,12 +3201,12 @@ class RadioPoller:
                         await radio.set_rx_antenna_ant1(on)
                     else:
                         await radio.set_rx_antenna_ant2(on)
-            case SetMemoryMode(channel=channel, group=group):
+            case SetMemoryMode(channel=channel, group=group, recall=recall):
                 if isinstance(radio, MemoryCapable):
                     if group is None:
                         await radio.set_memory_mode(channel)
                     else:
-                        await radio.set_memory_mode(channel, group=group)
+                        await radio.set_memory_mode(channel, group=group, recall=recall)
             case MemoryWrite():
                 if isinstance(radio, MemoryCapable):
                     await radio.memory_write()

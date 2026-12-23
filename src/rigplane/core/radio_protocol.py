@@ -2456,8 +2456,15 @@ class MemoryCapable(Protocol):
     radios) do not support GET variants for these commands.
     """
 
-    async def set_memory_mode(self, channel: int, group: int | None = None) -> None:
-        """Select a memory channel (1-101); with ``group``, a listed one (profile-bounded)."""
+    async def set_memory_mode(
+        self, channel: int, group: int | None = None, *, recall: bool = True
+    ) -> None:
+        """Select a memory channel (1-101); with ``group``, a listed one (profile-bounded).
+
+        ``recall=False`` (MOR-6205) names the grouped slot a later
+        ``memory_write`` stores into without putting the radio on the
+        channel; ``True`` keeps the recall.
+        """
         ...
 
     async def memory_write(self) -> None:

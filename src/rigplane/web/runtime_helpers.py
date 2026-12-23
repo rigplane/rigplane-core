@@ -22,7 +22,7 @@ from ..core.state_store import (
 )
 from ..core.radio_protocol import RadioIdentityStatus, ReplyObservable
 from ..core.tx_target import TxTarget, tx_target_from_dict, validate_tx_target
-from ..profiles import RadioProfile, resolve_radio_profile
+from ..profiles import RadioProfile, admit_memory_write, resolve_radio_profile
 from ..core.radio_owned_modes import ModeWriteEvidence, project_radio_owned_modes
 from ..radio_protocol import (
     AudioCapable,
@@ -50,6 +50,7 @@ __all__ = [
     "primary_receiver_snapshot_ids",
     "VFO_CAPABILITY_TAGS",
     "projected_af_level_sub_tag",
+    "projected_memory_write_tags",
     "projected_runtime_capabilities",
     "projected_tuning_source_tag",
     "projected_receiver_control_tags",
@@ -739,6 +740,7 @@ def projected_runtime_capabilities(
         | projected_af_level_sub_tag(radio, caps)
         | projected_tuning_source_tag(radio)
         | projected_receiver_control_tags(radio)
+        | projected_memory_write_tags(radio)
     )
 
 
@@ -777,6 +779,35 @@ def projected_tuning_source_tag(radio: "Radio | None") -> frozenset[str]:
         return frozenset()
     admitted = supports("select_tuning_source") is True
     return frozenset({"select_tuning_source"}) if admitted else frozenset()
+
+
+def projected_memory_write_tags(radio: "Radio | None") -> frozenset[str]:
+    """Return the channel-write tags this radio admits (MOR-6205): the
+    Memory window's Store and Clear.
+
+    ``memory_write`` is ``set_memory_mode`` (the select, carrying the
+    group on a grouped radio) plus ``memory_write`` — the old window's
+    Store path. ``memory_clear`` additionally passes the profile's write
+    layout gate — the same :func:`~rigplane.profiles.admit_memory_write`
+    check ``memory_clear`` makes before it queues anything
+    (``web/handlers/control.py: _enqueue_rc_memory``), so the tag and the
+    command cannot disagree. No observed reading enters the answer.
+    """
+    if not isinstance(radio, MemoryCapable):
+        return frozenset()
+    supports = getattr(radio, "supports_command", None)
+    if not callable(supports):
+        return frozenset()
+    if supports("set_memory_mode") is not True or supports("memory_write") is not True:
+        return frozenset()
+    tags = {"memory_write"}
+    if supports("memory_clear") is not True:
+        return frozenset(tags)
+    try:
+        admit_memory_write(getattr(radio, "profile", None))
+    except Exception:
+        return frozenset(tags)
+    return frozenset(tags | {"memory_clear"})
 
 
 # Per-receiver control tags (MOR-2588) and the declared field path each one
