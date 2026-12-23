@@ -90,6 +90,7 @@ from .contract import (  # noqa: TID251
     RigctldCommand,
     RigctldConfig,
     RigctldResponse,
+    is_ptt_off,
     profile_mode_table,
 )
 from .utils import get_mode_reader  # noqa: TID251
@@ -104,6 +105,7 @@ from .routing import (  # noqa: TID251
     _format_raw_scaled_float,
     _format_strength,
     create_routing,
+    rated_max_power_w,
 )
 
 __all__ = ["RigctldHandler"]
@@ -986,7 +988,12 @@ class RigctldHandler:
         self._key_down_backstop_task: asyncio.Task[None] | None = None
         self._key_down_backstop_token: int = 0
         self._key_down_backstop_session: str | None = None
-        self._routing = create_routing(radio, getattr(config, "max_power_w", 100.0))
+        # MOR-1814: one rated maximum for every RF-power conversion this
+        # seat makes — ``l``/``L RFPOWER`` on a watts-native backend,
+        # ``\power2mW`` and ``\mW2power`` — read once from the radio's
+        # resolved profile, never assumed.
+        self._rated_max_power_w = rated_max_power_w(radio)
+        self._routing = create_routing(radio, self._rated_max_power_w)
         profile = getattr(radio, "profile", None)
         mode_profile = profile if isinstance(profile, RadioProfile) else None
         self._combined_data_mode = bool(
@@ -1305,7 +1312,12 @@ class RigctldHandler:
 
         * ``link_down`` (``Radio.connected is False``): reads and writes
           are both refused. Nothing can be delivered, and no cached
-          mirror may answer for the radio.
+          mirror may answer for the radio. The release of transmit
+          (``T 0``) is the one exception (MOR-1814): it is attempted
+          anyway and the radio's own result is reported — a backend that
+          is really gone refuses the write before the wire (``EIO``), one
+          that takes it answers ``RPRT 0`` — because a refusal here can
+          never unkey anything.
         * ``state_stale``: commands that may answer from cache are refused
           unless their declared live-read method is available. A cached
           read must not return values the radio may no longer hold.
@@ -1328,6 +1340,8 @@ class RigctldHandler:
             if self._link_loss_reason_logged is not None:
                 logger.info("rigctld link_lost cleared: radio answers again")
                 self._link_loss_reason_logged = None
+            return None
+        if reason == "link_down" and is_ptt_off(cmd):
             return None
         if reason == "state_stale" and cmd.is_set:
             return None
@@ -1712,6 +1726,12 @@ class RigctldHandler:
         ready_token = _RIGCTLD_PTT_READY.set(ptt_ready)
         # Read-only gate
         try:
+            # MOR-1814: the release of transmit is refused by no gate of this
+            # seat. ``--read-only`` and a down link used to answer it
+            # ``EACCESS`` / ``ETIMEOUT`` without one attempt on the radio,
+            # which stranded a keyed transmitter behind a refusal. It takes
+            # the normal path and the reply is the write's real result.
+            release = is_ptt_off(cmd)
             # MOR-4157: link_down refuses reads and writes; state_stale
             # refuses only cache-answered reads (writes must reach the
             # radio). Both before any controller seat is taken.
@@ -1725,9 +1745,7 @@ class RigctldHandler:
                 # ``safety_off`` is the unkey exemption: the typed ``T 0``
                 # and a raw frame that ends a transmission (PTT off,
                 # voice TX memory stop) need no controller seat.
-                safety_off = (
-                    cmd.long_cmd == "set_ptt" and cmd.args and cmd.args[0] == "0"
-                ) or (
+                safety_off = release or (
                     cmd.long_cmd == "send_raw"
                     and _is_raw_transmission_end_args(cmd.args)
                 )
@@ -1736,7 +1754,11 @@ class RigctldHandler:
                         controller.capture()
                     except ControllerError:
                         return _err(HamlibError.EACCESS)
-            if self._config.read_only and (cmd.is_set or cmd.long_cmd == "send_raw"):
+            if (
+                self._config.read_only
+                and (cmd.is_set or cmd.long_cmd == "send_raw")
+                and not release
+            ):
                 logger.debug("read-only: rejecting command %s", cmd.long_cmd)
                 return _err(HamlibError.EACCESS)
 
@@ -3734,10 +3756,11 @@ class RigctldHandler:
     # Power conversion (WSJT-X needs these)
     # ------------------------------------------------------------------
 
-    _MAX_POWER_W: int = 100  # IC-7610 max power
-
     async def _cmd_power2mw(self, cmd: RigctldCommand) -> RigctldResponse:
         """Convert normalized power (0.0-1.0) to milliwatts.
+
+        A fraction of the radio's rated maximum (``self._rated_max_power_w``),
+        the same scale ``RFPOWER`` is read and written on.
 
         Args from rigctl: power_float freq mode (freq/mode ignored).
         """
@@ -3747,11 +3770,13 @@ class RigctldHandler:
             power = float(cmd.args[0])
         except ValueError:
             return _err(HamlibError.EINVAL)
-        mw = int(power * self._MAX_POWER_W * 1000)
+        mw = int(power * self._rated_max_power_w * 1000)
         return RigctldResponse(values=[str(mw)])
 
     async def _cmd_mw2power(self, cmd: RigctldCommand) -> RigctldResponse:
         """Convert milliwatts to normalized power (0.0-1.0).
+
+        The inverse of :meth:`_cmd_power2mw`, on the same rated maximum.
 
         Args from rigctl: mw freq mode (freq/mode ignored).
         """
@@ -3761,7 +3786,7 @@ class RigctldHandler:
             mw = float(cmd.args[0])
         except ValueError:
             return _err(HamlibError.EINVAL)
-        power = mw / (self._MAX_POWER_W * 1000)
+        power = mw / (self._rated_max_power_w * 1000)
         return RigctldResponse(values=[f"{power:.6f}"])
 
     async def _cmd_get_lock_mode(self, cmd: RigctldCommand) -> RigctldResponse:

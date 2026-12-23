@@ -188,6 +188,12 @@ function sitePolicy(attributes, identity) {
 
 function isLocalGain(file, kind, attributes) {
   const normalizedFile = posix.normalize(file.replaceAll('\\', '/'));
+  // The RNN sliders are a listening preference this browser keeps; nothing is sent to a radio (MOR-6132).
+  if (normalizedFile === 'src/components-v2/panels/RnnControl.svelte') {
+    const setting = attributes.get('value')?.text;
+    return kind === 'ValueControl' && (setting === '$rxNoiseSuppression.settings.strength'
+      || setting === '$rxNoiseSuppression.settings.pauseSuppression');
+  }
   if (kind !== 'input') return false;
   const label = attributes.get('aria-label')?.value;
   const labelText = attributes.get('aria-label')?.text;
