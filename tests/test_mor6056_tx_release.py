@@ -294,3 +294,133 @@ async def test_second_listener_joining_mid_transmission_cuts_nothing(
             termination = asyncio.Event()
             termination.set()
             await pump.finish(composition.shutdown(termination), "composition shutdown")
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_joined_listener_hears_the_stream_resuming_by_itself(
+    clock, monkeypatch, tmp_path, personality
+):
+    """A2, completion 1: the join-only listener is STARTED on the spot
+    when the bus still has a stream.
+
+    The bridge transmits (the TX lease held, PTT keyed through the
+    production managed-transmit path) while the session sits in
+    RECOVERING on a silent capture; a browser tab opens at that moment
+    and only joins the held demand. The capture then resumes BY ITSELF
+    during the transmission — frames come back on the SAME stream,
+    ``_check_liveness_locked`` ends the episode and no repair round
+    runs. BOTH listeners must get the block: the joined listener's
+    inner subscription was started at the join (the bus registration
+    alone — no device open, no stop). Before the completion only a
+    later repair round started it, so this listener stayed silent for
+    ever while the first one heard the radio.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, backend, pump = rig.radio, rig.backend, rig.pump
+    session = radio.audio_session
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    await composition.bind_state_store(StateStore())
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        if rig.poller is not None:
+            await pump.finish(
+                composition.transport_ready(radio._transport._writer),
+                "the composition told the live transport",
+            )
+        await _inject(backend, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        # The bridge transmits: the lease held, PTT keyed.
+        lease = await pump.finish(session.acquire_tx("wsjt-x"), "the bridge lease")
+        on = await pump.finish(
+            composition.authority.submit_ptt(True, "test-owner"), "PTT pressed"
+        )
+        await pump.finish(on.wait_settlement(), "PTT pressed settled")
+        await pump.wait_for(
+            lambda: radio.rx_repair_transmitting() or None,
+            description="the transmission seen",
+            timeout=60.0,
+        )
+
+        # The capture goes silent: RECOVERING, the repair parked on the
+        # transmission. The stream itself is still there.
+        await pump.wait_for(
+            lambda: (session.state is AudioSessionState.RECOVERING) or None,
+            description="the silence seen",
+            timeout=60.0,
+        )
+        assert session.bus.rx_active
+
+        opens_before = backend.open_attempts
+        stops: list[str] = []
+        real_stop_tx = rig.driver.stop_tx
+        real_stop_rx = rig.driver.stop_rx
+
+        async def counted_stop_tx(*args, **kwargs):
+            stops.append("tx")
+            await real_stop_tx(*args, **kwargs)
+
+        async def counted_stop_rx(*args, **kwargs):
+            stops.append("rx")
+            await real_stop_rx(*args, **kwargs)
+
+        monkeypatch.setattr(rig.driver, "stop_tx", counted_stop_tx)
+        monkeypatch.setattr(rig.driver, "stop_rx", counted_stop_rx)
+
+        # The browser tab opens: it only joins the held demand — and the
+        # bus still having a stream, the join STARTS its inner
+        # subscription (the bus registration alone: no open, no stop).
+        sub2 = await pump.finish(session.subscribe_rx("browser"), "the second listener")
+        assert session.rx_demand == 2
+        assert session.state is AudioSessionState.RECOVERING
+        assert sub2._inner.active
+        assert stops == [], stops
+        assert backend.open_attempts == opens_before, (
+            f"{backend.open_attempts - opens_before} device opens by the join"
+        )
+
+        # The capture resumes BY ITSELF during the transmission: frames
+        # come back on the SAME stream, the liveness check ends the
+        # episode — still no repair round, no open, no stop.
+        capture = _newest_running_capture(backend)
+        capture.inject_frame(_block(2))
+        await pump.elapse(0.05, "block 2 delivery")
+        await pump.wait_for(
+            lambda: (session.reported_state is AudioSessionState.RX_TX) or None,
+            description="the episode over on the resumed frames",
+            timeout=60.0,
+        )
+        assert stops == [], stops
+        assert backend.open_attempts == opens_before, (
+            f"{backend.open_attempts - opens_before} device opens by the resume"
+        )
+
+        # BOTH listeners get the block.
+        await _expect_block(reader, pump, 2)
+        packet = await pump.finish(sub2.get(), "the second listener's frame")
+        assert packet is not None
+
+        off = await pump.finish(
+            composition.authority.submit_ptt(False, "test-owner"), "PTT released"
+        )
+        await pump.finish(off.wait_settlement(), "PTT release settled")
+        await pump.finish(sub2.release(), "the second listener leaves")
+        await pump.finish(lease.release(), "the bridge lease released")
+    finally:
+        try:
+            await _teardown(rig, server, writers, stop, keepalive)
+        finally:
+            termination = asyncio.Event()
+            termination.set()
+            await pump.finish(composition.shutdown(termination), "composition shutdown")

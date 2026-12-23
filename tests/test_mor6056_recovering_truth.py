@@ -990,3 +990,82 @@ async def test_power_cycle_during_the_list_wait_repairs(
         await _expect_block(reader, pump, 2)
     finally:
         await _teardown(rig, server, writers, stop, keepalive)
+
+
+class _RepairableLanRadio(LanLikeRadio):
+    """``LanLikeRadio`` plus the ``RxRepairRadio`` surface — and WITHOUT
+    the typed ``DeadAudioCaptureClosable`` close (a network radio): the
+    repair's first-round yield to a just re-armed session must not act
+    on it; its path stays as it was."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.link_up = True
+        self.transmitting = False
+        self.teardowns = 0
+        self.rebuilds = 0
+        self.failed = 0
+        self._admission = asyncio.Lock()
+
+    def rx_repair_link_up(self) -> bool:
+        return self.link_up
+
+    def rx_repair_connection_generation(self) -> tuple[int, int]:
+        return (0, 0)
+
+    def rx_repair_transmitting(self) -> bool:
+        return self.transmitting
+
+    async def rx_repair_teardown_transport(self) -> None:
+        self.teardowns += 1
+
+    async def rx_repair_rebuild_transport(self) -> None:
+        self.rebuilds += 1
+
+    def rx_repair_tx_admission(self) -> asyncio.Lock:
+        return self._admission
+
+    def rx_repair_report_failed(self) -> None:
+        self.failed += 1
+
+    async def rx_repair_wait_device_list(self) -> None:
+        return None
+
+
+async def test_repair_round_does_not_yield_without_the_typed_close() -> None:
+    """A2, completion 2: the first-round yield is the USB capture's.
+
+    The same race as ``test_repair_round_yields_to_a_just_rearmed_session``
+    — the reconnect tail won the lock, re-armed the held demand and left
+    the session in RX_ONLY inside the startup window — but on a radio
+    WITHOUT the typed dead-capture surface (a network radio). The round
+    does NOT yield to the fresh arm: it runs its teardown, the path it
+    always had. Without the typed gate the yield acted on every radio.
+    """
+    radio = _RepairableLanRadio()
+    radio.link_up = False  # the outage: every repair offer is refused
+    clock = _ManualClock()
+    session = _clocked_session(radio, clock)
+    sub = await session.subscribe_rx("listener")
+    clock.advance(2 * _TIMEOUT)
+    assert await await_until(lambda: session.state is AudioSessionState.RECOVERING)
+    repair = session._rx_repair
+    assert repair is not None
+
+    # The link returns; the watchdog's per-tick offer starts the repair
+    # task, and the reconnect tail wins the race for the session lock: it
+    # re-arms the held demand, leaving the session in RX_ONLY inside the
+    # startup window, still REPORTING RECOVERING.
+    radio.link_up = True
+    async with session._lock:
+        repair.offer_repair()
+        task = repair._audio_silence_repair_task
+        assert task is not None
+        await session._reestablish_locked()  # the reconnect tail
+        assert session.state is AudioSessionState.RX_ONLY
+        assert session.reported_state is AudioSessionState.RECOVERING
+
+    # No typed surface: the round does not yield — it runs its teardown.
+    assert await await_until(lambda: radio.teardowns > 0 or None)
+    await repair.cancel()
+    await sub.release()
