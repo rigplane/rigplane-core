@@ -366,6 +366,40 @@ describe('MemoryWindow — the radio place', () => {
     expect(target.querySelector('[data-testid="mw-row-radio/1/0"]')).not.toBeNull();
   });
 
+  it('a reopen reads the ready book again in the background, keeping the rows (MOR-6204)', async () => {
+    // Channels changed on the radio's front panel must appear on reopen:
+    // the window refreshes a fully read book instead of serving it forever.
+    const fetchPage = vi.fn(async (request: { group?: number; start?: number; count?: number }) =>
+      pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, FIELDS));
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await untilStatus(book, 'ready');
+    const callsBefore = fetchPage.mock.calls.length;
+
+    const radio = radioOf({ book });
+    const root = render({ radio });
+    // The background re-read starts, and the shown rows never blank.
+    expect(book.status).toBe('loading');
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull();
+    await untilStatus(book, 'ready');
+    expect(fetchPage.mock.calls.length).toBeGreaterThan(callsBefore);
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull();
+  });
+
+  it('a read finishing under an open window does not read again (MOR-6204)', async () => {
+    const fetchPage = vi.fn(async (request: { group?: number; start?: number; count?: number }) =>
+      pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, FIELDS));
+    const book = new MemoryBookController(fetchPage);
+    const radio = radioOf({ book });
+    render({ radio });
+    await untilStatus(book, 'ready');
+    // The first read finished while the window was open: no refresh loop.
+    const callsAfterRead = fetchPage.mock.calls.length;
+    for (let turn = 0; turn < 20; turn += 1) { await Promise.resolve(); flushSync(); }
+    expect(fetchPage.mock.calls.length).toBe(callsAfterRead);
+    expect(book.status).toBe('ready');
+  });
+
   it('closing the window pauses the read and keeps the rows (MOR-6204)', async () => {
     const radio = radioOf();
     const onClose = vi.fn();

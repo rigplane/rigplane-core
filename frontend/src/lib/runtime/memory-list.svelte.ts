@@ -39,6 +39,16 @@ export class MemoryBookController {
   #readGroups = new Set<number>();
   /** The group the operator asked to read first (MOR-6204). */
   #pendingGroup: number | null = null;
+  /**
+   * MOR-6204: true while a `refresh()` re-read runs — the shown rows stay
+   * until each page replaces them, so channels changed on the radio's own
+   * front panel appear without the list ever blanking.
+   */
+  #refreshing = false;
+  /** Keys the current refresh pass re-read in `#refreshGroup` so far. */
+  #refreshSeen = new Set<string>();
+  /** The group the current refresh pass is re-reading. */
+  #refreshGroup: number | null = null;
   readonly #fetchPage: FetchPage;
 
   constructor(fetchPage: FetchPage) {
@@ -47,6 +57,7 @@ export class MemoryBookController {
 
   load(): void {
     this.#abort?.abort();
+    this.#refreshing = false;
     this.entries = [];
     this.fields = undefined;
     this.recall = false;
@@ -85,6 +96,32 @@ export class MemoryBookController {
   }
 
   /**
+   * MOR-6204: a fully read list is read AGAIN in the background — channels
+   * changed on the radio's own front panel must appear on reopen. The shown
+   * rows stay until each page replaces them (upsert by group/channel, and a
+   * group whose re-read finished drops the rows the radio no longer
+   * reports); closing still stops the asking through `pause()`. A paused
+   * first read simply continues instead.
+   */
+  refresh(): void {
+    if (this.status === 'paused' && this.#queue.length > 0) {
+      this.resume();
+      return;
+    }
+    if (this.status !== 'ready') return;
+    this.#abort?.abort();
+    this.error = null;
+    this.#refreshing = true;
+    this.#refreshSeen.clear();
+    this.#refreshGroup = null;
+    this.#readGroups.clear();
+    this.#pendingGroup = null;
+    this.readSlots = 0;
+    this.#queue = [{}];
+    void this.#run();
+  }
+
+  /**
    * MOR-6204: the operator chose a group — read that group next, then the
    * rest. A group already read is listed and needs no priority.
    */
@@ -100,6 +137,7 @@ export class MemoryBookController {
     this.#queue = [];
     this.#readGroups.clear();
     this.#pendingGroup = null;
+    this.#refreshing = false;
     this.status = 'idle';
     this.error = null;
     this.partial = false;
@@ -136,6 +174,7 @@ export class MemoryBookController {
         this.#enqueueRest(page, request);
       }
       this.partial = false; // a completed read is complete again
+      this.#refreshing = false;
       this.status = 'ready';
     } catch (error) {
       if (!current()) return;
@@ -147,6 +186,23 @@ export class MemoryBookController {
 
   #acceptPage(page: MemoryPageDto): void {
     this.#recordSpans(page);
+    if (this.#refreshing) {
+      // A background re-read REPLACES the page's rows: the shown rows stay
+      // until their page arrives, then the radio's fresh answer wins.
+      if (this.#refreshGroup !== page.group) {
+        this.#refreshGroup = page.group;
+        this.#refreshSeen.clear();
+      }
+      const byKey = new Map(this.entries.map((entry) => [`${entry.group}/${entry.channel}`, entry]));
+      for (const entry of page.entries) {
+        const key = `${entry.group}/${entry.channel}`;
+        byKey.set(key, entry);
+        this.#refreshSeen.add(key);
+      }
+      this.entries = [...byKey.values()];
+      this.readSlots += page.entries.length;
+      return;
+    }
     // A stale page can repeat rows the book already holds (a fake that
     // ignores `start` answers the continuation with the same page): the
     // window keys rows by group/channel, so a repeated row would crash the
@@ -217,6 +273,16 @@ export class MemoryBookController {
     // The group is done — also when a continuation came back empty. Move to
     // the next group exactly once; the queue never holds more than one
     // group's pages, so nothing can be enqueued twice.
+    if (this.#refreshing && this.#refreshGroup === page.group) {
+      // A re-read group replaces the old rows wholesale: channels the radio
+      // no longer reports (cleared on its front panel) disappear here.
+      const seen = this.#refreshSeen;
+      this.entries = this.entries.filter(
+        (entry) => entry.group !== page.group || seen.has(`${entry.group}/${entry.channel}`),
+      );
+      this.#refreshSeen.clear();
+      this.#refreshGroup = null;
+    }
     this.#readGroups.add(page.group);
     this.#enqueueNextGroup(page.group);
   }

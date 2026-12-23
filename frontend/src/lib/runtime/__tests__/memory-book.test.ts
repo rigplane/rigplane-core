@@ -255,3 +255,79 @@ describe('MemoryBookController', () => {
     expect(book.readSlots).toBe(4);
   });
 });
+
+describe('MemoryBookController — the background re-read (MOR-6204)', () => {
+  /** A fake radio whose front-panel content the test can change between reads. */
+  function frontPanel(channelsLast: number, groupsLast: number) {
+    let stored = new Map<string, { name: string; frequencyHz: number }>();
+    let last = channelsLast;
+    const fetchPage = vi.fn(async (request: { group?: number; start?: number; count?: number }) => {
+      const group = request.group ?? 0;
+      const start = request.start ?? 0;
+      const count = request.count ?? 25;
+      const entries = [];
+      for (let channel = start; channel <= Math.min(start + count - 1, last); channel += 1) {
+        const hit = stored.get(`${group}/${channel}`);
+        entries.push(hit === undefined
+          ? { group, channel, empty: true }
+          : { group, channel, empty: false, name: hit.name, frequencyHz: hit.frequencyHz, mode: 'FM' });
+      }
+      return {
+        addressing: 'group_channel', group,
+        groups: { first: 0, last: groupsLast }, channels: { first: 0, last },
+        recall: true, entries,
+      } as MemoryPageDto;
+    });
+    return {
+      fetchPage,
+      store: (group: number, channel: number, name: string) =>
+        stored.set(`${group}/${channel}`, { name, frequencyHz: 146_000_000 + channel * 1000 }),
+      clear: (group: number, channel: number) => stored.delete(`${group}/${channel}`),
+      shrink: (next: number) => { last = next; },
+    };
+  }
+
+  it('refresh keeps the rows until each page replaces them, then shows front-panel changes', async () => {
+    const radio = frontPanel(30, 0);
+    radio.store(0, 2, 'CH2');
+    radio.store(0, 4, 'CH4');
+    radio.store(0, 30, 'CH30');
+    const book = new MemoryBookController(radio.fetchPage);
+    book.load();
+    await untilStatus(book, 'ready');
+    const firstReadCalls = radio.fetchPage.mock.calls.length;
+
+    // The operator edits channels on the radio's own front panel.
+    radio.store(0, 2, 'RENAMED');
+    radio.clear(0, 4);
+    radio.shrink(29); // channel 30 is gone from the radio entirely
+
+    book.refresh();
+    // The read restarts WITHOUT blanking the list.
+    expect(book.status).toBe('loading');
+    expect(book.entries.length).toBeGreaterThan(0);
+    expect(book.entries.find((entry) => entry.channel === 2)?.name).toBe('CH2');
+    await untilStatus(book, 'ready');
+
+    expect(radio.fetchPage.mock.calls.length).toBeGreaterThan(firstReadCalls);
+    expect(book.entries.find((entry) => entry.channel === 2)?.name).toBe('RENAMED');
+    expect(book.entries.find((entry) => entry.channel === 4)?.empty).toBe(true);
+    expect(book.entries.some((entry) => entry.channel === 30)).toBe(false);
+    expect(book.partial).toBe(false);
+  });
+
+  it('a paused mid-refresh continues through resume', async () => {
+    const radio = frontPanel(60, 0);
+    radio.store(0, 0, 'CH0');
+    const book = new MemoryBookController(radio.fetchPage);
+    book.load();
+    await untilStatus(book, 'ready');
+    book.refresh();
+    book.pause();
+    expect(book.status).toBe('paused');
+    const callsAtPause = radio.fetchPage.mock.calls.length;
+    book.refresh(); // a paused read continues, never restarts from scratch
+    await untilStatus(book, 'ready');
+    expect(radio.fetchPage.mock.calls.length).toBeGreaterThan(callsAtPause);
+  });
+});
