@@ -6,6 +6,10 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
 import { parseScopeWriteReceipt, type ScopeWriteReceipt } from './panorama-receipt';
 import { expectPanoramaSettled, watchPanoramaErrors } from './panorama-guards';
 
+// Every test starts its own server and page, so `--shard` may cut inside this
+// file. The config keeps workers: 1, so nothing runs concurrently.
+test.describe.configure({ mode: 'parallel' });
+
 /**
  * MOR-4532: the panel's follow width is a REQUEST, not a width. While the
  * newest request is not settled by a grant, the display and the SPAN step
