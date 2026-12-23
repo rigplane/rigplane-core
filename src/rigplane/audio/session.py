@@ -189,17 +189,19 @@ class RxSubscription:
 
 
 class TxLease:
-    """Refcounted TX demand handle; ``push`` forwards to the radio."""
+    """Refcounted TX demand handle; ``push`` forwards to the radio.
+
+    ``never_waits`` is a public attribute, False by default: when True
+    (the browser's lease) its frames are dropped instead of waiting
+    while the session lock is held; with the lock free they converge.
+    """
 
     def __init__(self, session: AudioSession, owner: str) -> None:
         self._session = session
         self.owner = owner
         self._released = False
         self._pending = False  # taken beside a held lock; leg unconfirmed
-        # The caller drops its frames instead of waiting only while the
-        # session lock is held (a restore runs under it); with the lock
-        # free its pushes converge like any other lease's.
-        self._never_waits = False
+        self.never_waits: bool = False
 
     @property
     def released(self) -> bool:
@@ -251,11 +253,11 @@ class TxLease:
             # transmission.
             restoring = session._restoring()
             first_of_episode = restoring and session._note_tx_audio_while_restoring(
-                self.owner
+                self.owner, self.never_waits
             )
             # A pending lease's frame never waits for the lock.
             drops = restoring and (
-                (self._never_waits and session._lock.locked())
+                (self.never_waits and session._lock.locked())
                 or (not first_of_episode and session._dead_capture_closable())
             )
             if self._pending or drops:
@@ -544,9 +546,7 @@ class AudioSession:
                 self._emit("rx_reopened")
             return sub
 
-    async def acquire_tx(
-        self, owner: str = "", *, never_waits: bool = False
-    ) -> TxLease:
+    async def acquire_tx(self, owner: str = "") -> TxLease:
         """Add TX demand; arms TX in the transport-declared order.
 
         A held lease IS TX demand. On a full-duplex ("rx_first") transport
@@ -560,7 +560,6 @@ class AudioSession:
         a repair round never waits for it: it registers and returns.
         """
         lease = TxLease(self, owner)
-        lease._never_waits = never_waits
         if self._restoring() and self._lock.locked():
             self._tx_leases.append(lease)
             lease._pending = self._tx_unsettled = True
@@ -658,7 +657,9 @@ class AudioSession:
             and self._monotonic() - self._rx_armed_at < self._rx_liveness_timeout
         )
 
-    def _note_tx_audio_while_restoring(self, owner: str) -> bool:
+    def _note_tx_audio_while_restoring(
+        self, owner: str, never_waits: bool = False
+    ) -> bool:
         """Note a :meth:`TxLease.push` while the sound is being restored;
         True when it is the FIRST push of the episode (MOR-6056).
 
@@ -676,6 +677,9 @@ class AudioSession:
         if self._tx_audio_while_restoring_noted:
             return False
         self._tx_audio_while_restoring_noted = True
+        # A first frame dropped beside the held lock leaves the demand
+        # unsettled, so the holder applies it once on its way out.
+        self._tx_unsettled |= never_waits and self._lock.locked()
         logger.warning(
             "event=tx_audio_while_restoring owner=%s transmit sound from this "
             "source arrived while the receive audio is being restored: the "

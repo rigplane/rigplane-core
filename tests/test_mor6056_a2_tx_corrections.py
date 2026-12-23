@@ -19,7 +19,10 @@ from test_mor6056_tx_during_repair import (
     _lan_recovering,
     _listening,
     _lock_holder,
+    _long_backoff,
+    _mic_on_the_output,
     _no_lock,
+    _released,
     _real_lan_radio,
     _refuse_opens,
 )
@@ -30,6 +33,47 @@ from rigplane.audio.session import AudioSession, AudioSessionState
 from rigplane.testing.timing import await_until, virtual_clock
 
 _FRAME = b"\x27\x10" * 960
+_FRAME_2 = b"\x27\x11" * 960
+
+
+def _count_output_opens(rig, monkeypatch) -> list[str]:
+    """Every open of the radio codec's output side, by kind."""
+    opens: list[str] = []
+    backend = rig.backend
+    for kind in ("open_tx", "open_duplex"):
+        original = getattr(backend, kind)
+
+        def counted(device, _kind=kind, _original=original, **kwargs):
+            opens.append(_kind)
+            return _original(device, **kwargs)
+
+        monkeypatch.setattr(backend, kind, counted)
+    return opens
+
+
+async def _browser_lease_beside_a_holder(clock, monkeypatch, personality):
+    """A real rig restoring, a held browser lease, a holder on the lock,
+    the leg closed beside it and the output refusing to open."""
+    rig = await _listening(clock, monkeypatch, personality)
+    rig.refused = _refuse_opens(rig, monkeypatch)
+    session, pump = rig.session, rig.pump
+    _long_backoff(monkeypatch, session._rx_repair, 600.0)
+    await _dead_capture(rig, "one")
+    await _no_lock(rig)
+    lease = await pump.finish(session.acquire_tx("web"), "the press")
+    lease.never_waits = True
+    assert rig.driver.tx_running
+    opens = _count_output_opens(rig, monkeypatch)
+    holder, entered, gate = _lock_holder(session)
+    await pump.wait_for(lambda: entered.is_set() or None, "the holder in")
+    await pump.finish(session._radio.stop_tx(), "the round closing the leg")
+    assert not rig.driver.tx_running
+    rig.refused.update(("open_tx", "open_duplex"))
+    started = clock()
+    await pump.finish(lease.push(_FRAME), "the first frame of the episode")
+    assert clock() - started < 1.0, "the first frame waited for the lock"
+    assert not rig.driver.tx_running and opens == [], opens
+    return rig, lease, holder, gate, opens
 
 
 class _RepairUsbRadio(_ClosableUsbRadio):
@@ -227,7 +271,8 @@ async def test_lan_leg_lost_while_restoring_lock_free(drop, failed):
     frames while the lock is held or not, and whether the restoration
     has already failed or is still running."""
     radio, session, sub = await _lan_recovering()
-    lease = await session.acquire_tx("web", never_waits=drop)
+    lease = await session.acquire_tx("web")
+    lease.never_waits = drop
     assert radio.state == "transmitting"
     try:
         if failed:
@@ -252,7 +297,8 @@ async def test_real_lan_failed_reestablish_then_frames(monkeypatch, drop):
     radio, session, clock = await _real_lan_radio(monkeypatch)
     try:
         sub = await session.subscribe_rx("web")
-        lease = await session.acquire_tx("web", never_waits=drop)
+        lease = await session.acquire_tx("web")
+        lease.never_waits = drop
         assert radio._audio_stream.state is AudioState.TRANSMITTING
 
         async def boom(*args, **kwargs):
@@ -287,7 +333,8 @@ async def test_failed_listener_arm_after_failed_restore_next_frame_recovers(
     session.mark_rx_restore_failed()
     await sub.release()
     assert session.state is AudioSessionState.IDLE
-    lease = await session.acquire_tx("tx-only", never_waits=drop)
+    lease = await session.acquire_tx("tx-only")
+    lease.never_waits = drop
     try:
         await lease.push(_FRAME)
         assert radio.state == "transmitting"
@@ -306,6 +353,68 @@ async def test_failed_listener_arm_after_failed_restore_next_frame_recovers(
     finally:
         with contextlib.suppress(Exception):
             await lease.release()
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_first_dropped_browser_frame_settles_when_the_round_ends(
+    clock, monkeypatch, personality
+):
+    """The first frame of the episode is dropped beside the held lock;
+    the device is back when the round ends, so the holder brings the
+    leg up on its way out — no new press — and later frames reach the
+    driver. The repair round has failed (its output could not open)
+    and the control port stayed up throughout."""
+    from test_mor6056_tx_during_repair import _close
+
+    rig, lease, holder, gate, opens = await _browser_lease_beside_a_holder(
+        clock, monkeypatch, personality
+    )
+    try:
+        rig.refused.clear()  # the device is back when the round ends
+        gate.set()
+        await rig.pump.wait_for(lambda: holder.done() or None, "the holder out")
+        assert rig.driver.tx_running, "the leg did not come up on the way out"
+        assert opens, "the holder made no attempt on the way out"
+        await _mic_on_the_output(rig, lease, _FRAME_2)
+        await rig.pump.finish(lease.release(), "the release")
+        await _released(rig)
+    finally:
+        gate.set()
+        await asyncio.gather(holder, return_exceptions=True)
+        await _close(rig)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_first_dropped_browser_frame_settles_exactly_once(
+    clock, monkeypatch, personality
+):
+    """The device stays away: the holder's raise on the way out fails
+    too, and frames arriving every 20 ms make no second attempt before
+    the release — the output opens stop after the one settling."""
+    from test_mor6056_tx_during_repair import _close
+
+    rig, lease, holder, gate, opens = await _browser_lease_beside_a_holder(
+        clock, monkeypatch, personality
+    )
+    try:
+        gate.set()
+        await rig.pump.wait_for(lambda: holder.done() or None, "the holder out")
+        assert not rig.driver.tx_running and not lease.released
+        settled_opens = list(opens)
+        assert settled_opens, "the holder made no attempt on the way out"
+        for _ in range(10):
+            await rig.pump.finish(lease.push(_FRAME), "a later frame")
+            await rig.pump.elapse(0.02, "the next frame in 20 ms")
+        assert opens == settled_opens, opens
+        assert not rig.driver.tx_running and not lease.released
+    finally:
+        gate.set()
+        await asyncio.gather(holder, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            await rig.pump.finish(lease.release(), "the release")
+        await _close(rig)
 
 
 async def _round_setup():
