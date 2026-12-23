@@ -663,12 +663,17 @@ class _RuntimeTaskAdapter:
         so a count taken then is below the healthy one.
         """
         radio = getattr(self._stack, "radio", None)
-        repair = getattr(radio, "_audio_silence_repair_task", None)
-        if repair is not None and not repair.done():
+        if radio is None:
+            return False
+        # The stored session, never radio.audio_session: the property
+        # creates one lazily, and reading must not (MOR-6056).
+        session = getattr(radio, "_audio_session", None)
+        if session is None:
+            return False
+        if session.rx_repair_running:
             return True
         # Still RECOVERING: a rebuild may have run and ended between two counts.
-        session = getattr(radio, "_audio_session", None)
-        return getattr(session, "state", None) is AudioSessionState.RECOVERING
+        return session.state is AudioSessionState.RECOVERING
 
     def owned_fd_count(self, skip_ports: frozenset[int] | None = None) -> int | None:
         """The owned-socket FD count; None when it cannot be measured."""

@@ -782,14 +782,25 @@ async def test_watchdog_recovering_surfaces_in_runtime_payload(
     try:
         await bridge.start()
         assert session.state is AudioSessionState.RX_ONLY
+        # Counted BEFORE the silence starts: under load the repair may have
+        # opened its fresh capture by the time the runtime payload below has
+        # been read, and a count taken after that waits for a second open
+        # that never comes.
+        streams_before = len(rig.backend.rx_streams)
 
         # No RX frame ever arrives — the silent-death shape (AUHAL -50
         # class): the watchdog must surface RECOVERING, not stay silent.
         # Drive virtual time past the liveness timeout; the watchdog loop
         # rides loop timers, so this is what fires it — no wall wait.
         await virtual_clock.elapse(_WD_TIMEOUT + _WD_INTERVAL)
+        # The REPORTED state, not the internal one: on a loaded machine the
+        # repair's close/re-open can finish before this poll runs, and the
+        # internal state has already left RECOVERING (A2, the CI failure).
+        # ``reported_state`` — what the runtime payload below publishes —
+        # stays RECOVERING until the first NEW frame, and none is injected
+        # before then, so this wait cannot be overtaken.
         assert await await_until(
-            lambda: session.state is AudioSessionState.RECOVERING
+            lambda: session.reported_state is AudioSessionState.RECOVERING
         ), "watchdog never surfaced the silent RX death"
 
         host, port = _addr(server)
@@ -798,6 +809,31 @@ async def test_watchdog_recovering_surfaces_in_runtime_payload(
         assert runtime["audioSession"]["state"] == "recovering"
         assert runtime["audioSession"]["lastEvent"]["reason"] == "rx_silent"
         assert runtime["audioBus"]["enabled"] is True
+
+        # MOR-6056: the repair closes the dead capture and opens a fresh
+        # one. A frame injected into the capture it is just closing is
+        # lost, so wait for the repair's open — a running capture beyond
+        # ``streams_before``, the fake's newest stream, the one
+        # ``inject_rx`` feeds — by event, driving the loop's timers on the
+        # virtual clock meanwhile. Running is not enough: the repair starts
+        # the fresh capture before the session re-arms its consumer on it
+        # (the state leaves RECOVERING only then), and a frame injected in
+        # that gap is drained, not delivered.
+        def fresh_capture_running() -> bool:
+            streams = rig.backend.rx_streams
+            return (
+                session.state is AudioSessionState.RX_ONLY
+                and len(streams) > streams_before
+                and streams[-1].running
+            )
+
+        for _ in range(100):
+            if await await_until(fresh_capture_running, timeout=0.2):
+                break
+            await virtual_clock.elapse(_WD_INTERVAL)
+        else:
+            raise AssertionError("the repair never opened a fresh capture")
+        assert fresh_capture_running()
 
         # One resumed frame stamps a fresh heartbeat; one more watchdog
         # period observes it → the session returns to its demand-derived

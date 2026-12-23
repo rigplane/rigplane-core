@@ -2217,7 +2217,7 @@ async def test_adapter_reports_the_radios_audio_rebuild() -> None:
     session = radio.audio_session
     assert not adapter.audio_rebuilding()
 
-    repair = radio._start_audio_silence_repair()
+    repair = session._rx_repair._start_audio_silence_repair()
     assert adapter.audio_rebuilding()
     await repair
     assert not adapter.audio_rebuilding()
