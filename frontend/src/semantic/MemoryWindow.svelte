@@ -400,6 +400,10 @@
         {t('core.memory.window.reading')} {book?.readSlots ?? 0} / {book?.totalSlots ?? 0}
       </span>
     {/if}
+    {#if place === 'radio' && book?.status === 'ready' && !book?.recall}
+      <!-- The profile cannot recall: the list is a reference, rows stay untunable. -->
+      <span class="mw-soft" data-testid="mw-readonly">{t('core.memory.window.readOnly')}</span>
+    {/if}
     {#if !numberGrid}
       <span class="mw-count" data-testid="mw-count">
         {#if book?.partial}{t('core.memory.window.partial')} · {/if}{shownStored} / {storedTotal}
@@ -614,6 +618,10 @@
 
   .mw-progress {
     font-variant-numeric: tabular-nums;
+  }
+
+  .mw-soft {
+    color: var(--ui-text-soft);
   }
 
   .mw-count {

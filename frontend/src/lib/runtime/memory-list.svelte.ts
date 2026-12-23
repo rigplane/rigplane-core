@@ -57,7 +57,12 @@ export class MemoryListController {
       this.recall = page.recall;
       this.entries = [...this.entries, ...page.entries];
       const last = page.entries.at(-1)?.channel;
-      this.#next = last !== undefined && last < page.channels.last ? last + 1 : null;
+      // A stale page that does not advance past the requested start would ask
+      // for the same page forever: stop instead (MOR-6204).
+      const requestedStart = request.start ?? page.channels.first;
+      this.#next = last !== undefined && last < page.channels.last && last + 1 > requestedStart
+        ? last + 1
+        : null;
       this.status = 'ready';
     } catch (error) {
       if (!current()) return;
@@ -169,9 +174,17 @@ export class MemoryBookController {
         const request = this.#queue[0];
         const page = await this.#fetchPage({ ...request, count: PAGE_SIZE }, abort.signal);
         if (!current()) return;
-        this.#acceptPage(page);
         this.#queue.shift();
-        this.#enqueueRest(page);
+        if (request.group !== undefined && page.group !== request.group) {
+          // The server answered for another group: the requested group has no
+          // page here. Skip its rows and move past the requested group, so a
+          // fake that repeats one page cannot loop forever (MOR-6204).
+          this.#recordSpans(page);
+          this.#advancePast(request.group, page);
+          continue;
+        }
+        this.#acceptPage(page);
+        this.#enqueueRest(page, request);
       }
       this.partial = false; // a completed read is complete again
       this.status = 'ready';
@@ -184,29 +197,42 @@ export class MemoryBookController {
   }
 
   #acceptPage(page: MemoryPageDto): void {
+    this.#recordSpans(page);
+    this.entries = [...this.entries, ...page.entries];
+    this.readSlots += page.entries.length;
+  }
+
+  #recordSpans(page: MemoryPageDto): void {
     this.addressing = page.addressing;
     this.groups = page.groups;
     this.recall = page.recall;
     if (page.fields !== undefined) this.fields = page.fields;
-    this.entries = [...this.entries, ...page.entries];
-    this.readSlots += page.entries.length;
     // The span is uniform across groups on the shipped profiles (the record
     // layout is per radio), so the last page's spans size the whole book.
     this.totalSlots = (page.groups.last - page.groups.first + 1)
       * (page.channels.last - page.channels.first + 1);
   }
 
-  #enqueueRest(page: MemoryPageDto): void {
+  #advancePast(group: number, page: MemoryPageDto): void {
+    if (group < page.groups.last) {
+      this.#queue.push({ group: group + 1 });
+    }
+  }
+
+  #enqueueRest(page: MemoryPageDto, request: { group?: number; start?: number }): void {
     const last = page.entries.at(-1)?.channel;
     if (last !== undefined && last < page.channels.last) {
-      this.#queue.push({ group: page.group, start: last + 1 });
-      return;
+      // A stale page that does not advance past the requested start would ask
+      // for the same page forever: end the group instead (MOR-6204).
+      const requestedStart = request.start ?? page.channels.first;
+      if (last + 1 > requestedStart) {
+        this.#queue.push({ group: page.group, start: last + 1 });
+        return;
+      }
     }
     // The group is done — also when a continuation came back empty. Move to
     // the next group exactly once; the queue never holds more than one
     // group's pages, so nothing can be enqueued twice.
-    if (page.group < page.groups.last) {
-      this.#queue.push({ group: page.group + 1 });
-    }
+    this.#advancePast(page.group, page);
   }
 }

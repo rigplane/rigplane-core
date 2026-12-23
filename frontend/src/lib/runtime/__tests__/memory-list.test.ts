@@ -113,6 +113,19 @@ describe('MemoryListController', () => {
     expect(list.error).toBeNull();
   });
 
+  it('a continuation that does not advance past the requested start ends the list', async () => {
+    // The server answers the continuation with the same first page: without
+    // the no-advance guard every loadMore would ask for it again (MOR-6204).
+    const first = pageOf(0, 2);
+    const fetchPage = vi.fn(async () => first);
+    const list = new MemoryListController(fetchPage);
+    await list.load();
+    expect(list.hasMore).toBe(true);
+    await list.loadMore();
+    expect(list.hasMore).toBe(false);
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+  });
+
   it('has no more pages after an empty page', async () => {
     const fetchPage = vi.fn(async () => pageOf(0, 0));
     const list = new MemoryListController(fetchPage);

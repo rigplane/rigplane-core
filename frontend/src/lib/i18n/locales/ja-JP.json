@@ -449,6 +449,7 @@
   "core.memory.window.noMatches": "一致するものがありません",
   "core.memory.window.numberGridWhy": "この接続では番号で選局できますが、チャンネルの内容は読み取れません。",
   "core.memory.window.partial": "部分的",
+  "core.memory.window.readOnly": "読み取り専用",
   "core.memory.window.reading": "読み込み…",
   "core.memory.window.search": "チャンネルを検索",
   "core.memory.window.searchPlaceholder": "名前または周波数",

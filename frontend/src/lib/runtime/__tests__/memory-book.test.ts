@@ -130,7 +130,7 @@ describe('MemoryBookController', () => {
   it('an empty continuation ends the group once — no group is read twice', async () => {
     // A sparse group: the radio reports channels 1..16 but answers only for
     // 1..8; the continuation page comes back empty.
-    const fetchPage = vi.fn(async (request: Request) => {
+    const fetchPage = vi.fn(async (request: Request): Promise<MemoryPageDto> => {
       const group = request.group ?? 0;
       const start = request.start ?? 1;
       if (start > (group === 0 ? 8 : 3)) {
@@ -156,6 +156,35 @@ describe('MemoryBookController', () => {
     expect(group1Calls).toHaveLength(1);
     expect(book.entries.filter((entry) => entry.group === 1)).toHaveLength(3);
     expect(book.entries.filter((entry) => entry.group === 0)).toHaveLength(8);
+  });
+
+  it('a page that never advances past the requested start ends the read instead of looping', async () => {
+    // A fake that answers every request with the same first page: without the
+    // no-advance guard the loader asks for the next page forever. The fake
+    // throws past a small bound, so the old code fails here instead of
+    // hanging (and eating the heap) like the component suite did.
+    const stuck: MemoryPageDto = {
+      addressing: 'group_channel', group: 0, groups: { first: 0, last: 1 },
+      channels: { first: 0, last: 2 }, recall: true,
+      entries: [
+        { group: 0, channel: 0, empty: false, name: 'A' },
+        { group: 0, channel: 1, empty: true },
+        { group: 0, channel: 2, empty: false, name: 'B' },
+      ],
+    };
+    let calls = 0;
+    const fetchPage = vi.fn(async (): Promise<MemoryPageDto> => {
+      calls += 1;
+      if (calls > 10) throw new Error('runaway: the loader asked past the bound');
+      return stuck;
+    });
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await vi.waitFor(() => expect(book.status).toBe('ready'));
+
+    // The first page, then one attempt at the next group — then the read ends.
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+    expect(book.entries).toHaveLength(3);
   });
 
   it('load restarts from the beginning and cancels the run in flight', async () => {

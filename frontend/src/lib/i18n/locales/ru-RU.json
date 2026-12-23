@@ -422,6 +422,7 @@
   "core.memory.window.noMatches": "Ничего не найдено",
   "core.memory.window.numberGridWhy": "По этому подключению можно настроиться по номеру, но нельзя прочитать данные каналов.",
   "core.memory.window.partial": "Частично",
+  "core.memory.window.readOnly": "Только чтение",
   "core.memory.window.reading": "Чтение…",
   "core.memory.window.search": "Поиск каналов",
   "core.memory.window.searchPlaceholder": "Имя или частота",

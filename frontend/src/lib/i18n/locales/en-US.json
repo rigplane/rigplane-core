@@ -422,6 +422,7 @@
   "core.memory.window.noMatches": "No matches",
   "core.memory.window.numberGridWhy": "This connection can tune by number but cannot read channel details.",
   "core.memory.window.partial": "Partial",
+  "core.memory.window.readOnly": "Read only",
   "core.memory.window.reading": "Reading…",
   "core.memory.window.search": "Search channels",
   "core.memory.window.searchPlaceholder": "Name or frequency",

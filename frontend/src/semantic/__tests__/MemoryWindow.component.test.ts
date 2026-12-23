@@ -213,6 +213,17 @@ describe('MemoryWindow — the radio place', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('a radio that cannot recall shows the read-only note and untunable rows', async () => {
+    const book = new MemoryBookController(vi.fn(async () => ({ ...pageOf(0, 0, 25, FIELDS), recall: false })));
+    const radio = radioOf({ book });
+    const root = render({ radio });
+    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    flushSync();
+
+    expect(root.querySelector('[data-testid="mw-readonly"]')?.textContent).toBe('Read only');
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"] button')?.hasAttribute('disabled')).toBe(true);
+  });
+
   it('closing the window stops the asking and reports the close', async () => {
     const radio = radioOf();
     const onClose = vi.fn();
