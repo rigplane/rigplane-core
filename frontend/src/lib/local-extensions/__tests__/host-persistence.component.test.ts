@@ -238,4 +238,60 @@ describe('local extension panels keep their place and content (MOR-6341)', () =>
     (window as LocalExtensionHostWindow).rigplaneExtensionHost!.setKeyboardScope('alpha');
     expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
   });
+
+  it('shows after Restore the text an extension received while collapsed', async () => {
+    await start();
+    const host = (window as LocalExtensionHostWindow).rigplaneExtensionHost as LocalExtensionHostApiV3;
+    // Like a decoder console: its live feed writes into the DOM it rendered and
+    // stops for good once the render is disposed.
+    let receive: (text: string) => void = () => {};
+    const render = vi.fn<LocalExtensionRegistration['render']>((node) => {
+      const transcript = document.createElement('pre');
+      node.append(transcript);
+      let disposed = false;
+      receive = (text) => { if (!disposed) transcript.textContent += text; };
+      return () => { disposed = true; };
+    });
+    host.register({ id: 'alpha', render });
+    await vi.waitFor(() => expect(render).toHaveBeenCalled());
+    receive('CQ CQ ');
+
+    headerButton('alpha', 'Collapse alpha').click();
+    flushSync();
+    receive('DE K1ABC ');
+    document.querySelector<HTMLButtonElement>('button[aria-label="Restore alpha"]')!.click();
+    flushSync();
+
+    expect(container('alpha').querySelector('pre')!.textContent).toBe('CQ CQ DE K1ABC ');
+    expect(render).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the keyboard scope again on focus after Restore', async () => {
+    await start();
+    resetLocalExtensionKeyboardScope();
+    const host = (window as LocalExtensionHostWindow).rigplaneExtensionHost as LocalExtensionHostApiV3;
+    let field: HTMLInputElement | undefined;
+    let ask: () => void = () => {};
+    const render = vi.fn<LocalExtensionRegistration['render']>((node, api) => {
+      field = document.createElement('input');
+      ask = () => api.setKeyboardScope('alpha');
+      field.addEventListener('focus', () => ask());
+      field.addEventListener('blur', () => api.setKeyboardScope(null));
+      node.append(field);
+    });
+    host.register({ id: 'alpha', render });
+    await vi.waitFor(() => expect(render).toHaveBeenCalled());
+    field!.focus();
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
+
+    headerButton('alpha', 'Collapse alpha').click();
+    flushSync();
+    ask();
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+
+    document.querySelector<HTMLButtonElement>('button[aria-label="Restore alpha"]')!.click();
+    flushSync();
+    field!.focus();
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
+  });
 });
