@@ -15,6 +15,7 @@
   import { onMount, type Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import { readHostDeclaration } from '$lib/local-extensions/host-ui';
+  import { List, Mic, SlidersHorizontal } from 'lucide-svelte';
   import UiDialog from '../ui/UiDialog.svelte';
   import UiButton from '../ui/UiButton.svelte';
   import UiMenu from '../ui/UiMenu.svelte';
@@ -27,6 +28,9 @@
   import type { SkinId } from '../../skins/registry';
 
   export type SettingsSection = 'transmit' | 'appearance' | 'radio';
+
+  /** Section menu icons, as in the program's Settings window (MOR-6325 mock). */
+  const SECTION_ICONS = { transmit: Mic, appearance: SlidersHorizontal, radio: List } as const;
 
   interface Props {
     skinId?: SkinId;
@@ -71,6 +75,7 @@
   let section = $state<SettingsSection>(
     initialSection === 'radio' && !hasRadioControls ? 'transmit' : initialSection,
   );
+  const NarrowIcon = $derived(SECTION_ICONS[section]);
   // The menu moves above the page on a narrow dialog, as the program does.
   let narrow = $state(false);
   let menuOpen = $state(false);
@@ -111,7 +116,10 @@
     section = next;
     menuOpen = false;
     pageTitle?.focus({ preventScroll: true });
-    pageTitle?.scrollIntoView?.({ block: 'start' });
+    // Nearest, not start: the dialog header (title + close) scrolls with the
+    // panel, so a start-aligned jump would push it out of view on short
+    // viewports. Nearest leaves an already-visible title alone.
+    pageTitle?.scrollIntoView?.({ block: 'nearest' });
   }
 </script>
 
@@ -128,7 +136,7 @@
             menuOpen = true;
           }}
         >
-          {#snippet children()}<span>{sectionLabel(section)}</span><span aria-hidden="true">▾</span>{/snippet}
+          {#snippet children()}<NarrowIcon size={16} strokeWidth={2} aria-hidden="true" /><span>{sectionLabel(section)}</span><span aria-hidden="true">▾</span>{/snippet}
         </UiButton>
         <UiMenu
           open={menuOpen}
@@ -152,7 +160,7 @@
             aria-current={section === id ? 'true' : undefined}
             data-testid={`settings-section-${id}`}
             onclick={() => choose(id)}
-          >{sectionLabel(id)}</button>
+          >{#if id === 'transmit'}<Mic size={16} strokeWidth={2} aria-hidden="true" />{:else if id === 'appearance'}<SlidersHorizontal size={16} strokeWidth={2} aria-hidden="true" />{:else}<List size={16} strokeWidth={2} aria-hidden="true" />{/if}<span>{sectionLabel(id)}</span></button>
         {/each}
       </nav>
     {/if}
@@ -222,6 +230,7 @@
   .st-menu-item {
     display: flex;
     align-items: center;
+    gap: 10px;
     width: 100%;
     min-height: 40px;
     padding: 8px 12px;
@@ -245,6 +254,10 @@
     background: var(--ui-selected);
     color: var(--ui-accent);
     font-weight: 650;
+  }
+
+  .st-menu-item :global(svg) {
+    flex: none;
   }
 
   .st-menu-separator {
