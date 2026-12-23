@@ -474,9 +474,7 @@ def rank_hamlib_probe(
             and dump_state_model_id in catalog.models
             and frequency_readable
             and mode_readable
-            and (
-                target.model_id is None or target.model_id == dump_state_model_id
-            )
+            and (target.model_id is None or target.model_id == dump_state_model_id)
         )
         confidence: Confidence = "high" if number_confirms else "medium"
         return [
@@ -650,8 +648,7 @@ def _ranking_evidence(
                     kind="rigctld_dump_state",
                     status="mismatch",
                     detail=(
-                        f"reported {dump_state_model_id}, "
-                        f"selected {target.model_id}"
+                        f"reported {dump_state_model_id}, selected {target.model_id}"
                     ),
                 )
             )

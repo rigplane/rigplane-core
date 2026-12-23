@@ -411,16 +411,14 @@ async def test_probe_malformed_dump_state_model_number_is_ignored() -> None:
     assert candidate.suggested_model == "3073 Icom IC-7610"
     assert candidate.confidence == "medium"
     assert candidate.safe_next_action == "confirm_model"
-    assert {
-        (record.operation, record.status) for record in results[0].audit
-    } >= {("read_model", "malformed")}
+    assert {(record.operation, record.status) for record in results[0].audit} >= {
+        ("read_model", "malformed")
+    }
 
 
 async def test_probe_unknown_dump_state_number_matches_nothing() -> None:
     catalog = _catalog(HamlibModelMetadata(model_id=3073, name="Icom IC-7610"))
-    state = FakeRigctldState(
-        info="Model 3073 Icom IC-7610", dump_state_model_id=9999
-    )
+    state = FakeRigctldState(info="Model 3073 Icom IC-7610", dump_state_model_id=9999)
 
     async with FakeRigctldServer(state=state) as server:
         results = await probe_hamlib_rigctld_targets(
