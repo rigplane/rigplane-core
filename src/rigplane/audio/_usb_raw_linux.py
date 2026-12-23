@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 
 from ._usb_reader_failure import UsbReaderFailure
 
@@ -32,6 +32,47 @@ class RawLinux:
 
 def _read_asound_cards() -> str:
     return Path("/proc/asound/cards").read_text(encoding="utf-8")
+
+
+_OWNER_PID = re.compile(r"^owner_pid:\s*(\d+)\s*$", re.MULTILINE)
+
+
+def alsa_direction_held(
+    row: dict[str, Any],
+    flow: Literal["capture", "render"],
+    *,
+    sysfs_root: str = "/sys",
+    proc_root: str = "/proc",
+) -> bool | None:
+    """Whether one direction of the ALSA card a tree sound row names is held now.
+
+    ``True`` held, ``False`` free, ``None`` unknown (MOR-6256). Held = at
+    least one ``sub*/status`` file exists and none reads ``closed``; a
+    missing or unreadable file is ``None``. A holder whose ``owner_pid`` is
+    one of this process's own threads (``/proc/self/task``) is not a holder.
+    The card number may be stale (the USB tree is cached for minutes): when
+    ``/sys/class/sound/card<N>/device`` no longer resolves to the row's path
+    the answer is ``None``. Read at the moment of the failure; nothing is
+    stored in :class:`RawLinux` or the snapshot.
+    """
+    try:
+        number = int(str(row.get("device", "")).removeprefix("card"))
+        root = Path(sysfs_root)
+        node = (root / "class/sound" / f"card{number}" / "device").resolve(strict=True)
+        if "/sys/" + node.relative_to(root.resolve()).as_posix() != row.get("path"):
+            return None
+        suffix = "p" if flow == "render" else "c"
+        pcm = Path(proc_root) / f"asound/card{number}/pcm0{suffix}"
+        own = {t.name for t in (Path(proc_root) / "self/task").iterdir()}
+        texts = [s.read_text(encoding="utf-8") for s in sorted(pcm.glob("sub*/status"))]
+    except Exception:
+        return None
+    held = sum(
+        text.strip().partition("\n")[0].strip() != "closed"
+        and ((m := _OWNER_PID.search(text)) is None or m.group(1) not in own)
+        for text in texts
+    )
+    return 0 < held == len(texts) if texts else None
 
 
 def read_raw_linux(sysfs_root: str = "/sys", timeout_s: float = 5.0) -> RawLinux:

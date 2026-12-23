@@ -369,6 +369,49 @@ async def test_in_use_refusal_names_the_holder_in_frame_and_status(holder, expec
         await broadcaster._stop_relay()
 
 
+async def test_held_card_refusal_carries_the_detail_reason_and_no_name():
+    """MOR-6256: a start refused by the held card sends the client
+    ``reason: "device_in_use"`` with ``detailReason: "card_held_not_listed"``,
+    no ``holder`` and no device or program name in the frame; a plain busy
+    error sends a frame without ``detailReason``. Fails on main (the frame
+    carried no ``detailReason``)."""
+
+    class _HeldCardRadio(RefusingRadio):
+        async def start_rx(self, callback, *, jitter_depth=None):
+            raise AudioDeviceBusyError(
+                "The radio's sound card is in use and was not listed.",
+                detail_reason="card_held_not_listed",
+                missing_direction="rx",
+            )
+
+    radio = _HeldCardRadio()
+    server = WebServer(radio, WebConfig(radio_model="IC-7610"))
+    broadcaster = server._audio_broadcaster
+    try:
+        ws = _make_ws()
+        await broadcaster.subscribe(ws=ws)
+        assert json.loads(ws.send_text.await_args[0][0]) == {
+            "type": "error",
+            "message": "audio_start: RX audio failed to start: device_in_use",
+            "reason": "device_in_use",
+            "detailReason": "card_held_not_listed",
+        }
+    finally:
+        await broadcaster._stop_relay()
+
+    server, _radio, broadcaster = await _busy_station(None)
+    try:
+        ws = _make_ws()
+        await broadcaster.subscribe(ws=ws)
+        assert json.loads(ws.send_text.await_args[0][0]) == {
+            "type": "error",
+            "message": "audio_start: RX audio failed to start: device_in_use",
+            "reason": "device_in_use",
+        }
+    finally:
+        await broadcaster._stop_relay()
+
+
 # ---------------------------------------------------------------------------
 # MOR-5389: the detail names the internal reason, and lists what the OS offers
 # ---------------------------------------------------------------------------

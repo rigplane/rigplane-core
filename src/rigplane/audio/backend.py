@@ -930,6 +930,9 @@ class AudioBusyFacts:
     holder: HolderInfo
 
 
+_BusyDetailReason = Literal["device_in_use", "card_held_not_listed"]
+
+
 class AudioDeviceBusyError(RuntimeError):
     """Another program holds the codec (MOR-4030).
 
@@ -938,7 +941,11 @@ class AudioDeviceBusyError(RuntimeError):
     program's executable name when it could be found, never a path.
     ``facts`` (:class:`AudioBusyFacts`, MOR-5628) says which endpoint, in
     which mode, with which raw error and who holds it; ``None`` for a refusal
-    raised without them.
+    raised without them. ``detail_reason`` (MOR-6256) names a known cause
+    behind the in-use category (a held Linux card the OS never listed),
+    ``"device_in_use"`` when none does; ``missing_direction`` is the
+    direction such a refusal belongs to, ``None`` for the Windows open
+    refusals.
     """
 
     def __init__(
@@ -948,11 +955,15 @@ class AudioDeviceBusyError(RuntimeError):
         device_index: int | None = None,
         holder: str | None = None,
         facts: AudioBusyFacts | None = None,
+        detail_reason: _BusyDetailReason = "device_in_use",
+        missing_direction: Literal["rx", "tx"] | None = None,
     ) -> None:
         super().__init__(message)
         self.device_index = device_index
         self.holder = holder
         self.facts = facts
+        self.detail_reason = detail_reason
+        self.missing_direction = missing_direction
 
 
 # How PortAudio reports a codec another program holds exclusively. The real

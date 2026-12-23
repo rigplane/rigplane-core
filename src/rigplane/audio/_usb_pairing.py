@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from rigplane.audio._portaudio_enum import (
@@ -139,6 +139,8 @@ class PairRefused:
     candidates: tuple[AudioCandidate, ...]
     evidence: tuple[str, ...]
     pairing_check: PairingCheckFailure | None = None
+    unlisted_card: str | None = None
+    """MOR-6256: on ``no_codec``, the one proven card the OS did not list."""
 
 
 class WindowsAudioTopologyError(RuntimeError):
@@ -547,26 +549,24 @@ def pair(
             if endpoint.owner.casefold() == key
         }
 
+    declared = {o.casefold(): set(f) for o, f in snapshot.card_directions}
+
+    def proven(key: str, node: UsbNode) -> bool:
+        """The MOR-6241 proof that a device is the radio's codec."""
+        codec = identity.audio_codec if identity else ()
+        ids = {(f.vid, f.pid) for f in codec or ()}
+        return declared.get(key) == {"capture", "render"} or (node.vid, node.pid) in ids
+
     codecs = [
         node for key, node in devices.items() if listed(key) == {"capture", "render"}
     ]
     one_way: Flow | None = None
     if not codecs and serial_refusal is None:
-        declared = {
-            owner.casefold(): set(flows) for owner, flows in snapshot.card_directions
-        }
         for key, node in devices.items():
             flows = listed(key)
             if len(flows) != 1:
                 continue
-            if (
-                identity
-                and identity.audio_codec
-                and any(
-                    (function.vid, function.pid) == (node.vid, node.pid)
-                    for function in identity.audio_codec
-                )
-            ) or declared.get(key, set()) == {"capture", "render"}:
+            if proven(key, node):
                 codecs.append(node)
                 one_way = next(iter(flows))
         if (
@@ -584,9 +584,16 @@ def pair(
             # only proof, so a second such card on the hub leaves no choice.
             return refuse("codec_ambiguous")
     if not codecs:
-        return serial_refusal or refuse(
-            "no_codec", "no_usb_owner_for_both_flows_in_hub"
-        )
+        if serial_refusal is not None:
+            return serial_refusal
+        refusal = refuse("no_codec", "no_usb_owner_for_both_flows_in_hub")
+        # MOR-6256: PortAudio drops a card another program holds, so the one
+        # proven card that is not listed at all is named on the refusal for
+        # the held/not-held verdict; two possible cards give no verdict.
+        dropped = [n for k, n in devices.items() if not listed(k) and proven(k, n)]
+        if len(dropped) == 1:
+            refusal = replace(refusal, unlisted_card=dropped[0].id)
+        return refusal
     if len(codecs) != 1:
         return serial_refusal or refuse("codec_ambiguous")
     codec = codecs[0]
