@@ -292,6 +292,7 @@ def test_cli_discover_hamlib_candidates_from_homebrew(
         "rigplane.discovery.discover_serial_radios", AsyncMock(return_value=[])
     )
 
+    _patient_hamlib_tools(monkeypatch)
     run = run_main(
         ["--json", "discover", "--serial-only", "--hamlib-candidates"],
         monkeypatch,
@@ -377,6 +378,18 @@ def _recorded_argv(args_file: Path) -> list[str]:
     return args_file.read_text(encoding="utf-8").split("\0")[:-1]
 
 
+def _patient_hamlib_tools(monkeypatch) -> None:
+    """Keep the real loaders, with a timeout a loaded CI machine can meet.
+
+    The fakes are shell scripts; the loaders' 2 s default is for a local
+    binary and expired under load, which turned a launch into a degraded
+    result.
+    """
+    for loader in (load_hamlib_caps, load_hamlib_model_catalog):
+        first, _timeout = loader.__defaults__
+        monkeypatch.setattr(loader, "__defaults__", (first, 60.0))
+
+
 def _pin_homebrew_fallback(monkeypatch, tmp_path: Path, homebrew: Path) -> None:
     """Pin platform/PATH/prefixes so only ``homebrew`` can supply Hamlib."""
     empty_bin = tmp_path / "empty-bin"
@@ -404,6 +417,7 @@ def test_cli_convert_writes_draft_from_homebrew_rigctl(
         homebrew, "rigctl", f'exec /bin/cat "{_DUMP_CAPS_FIXTURE}"', args_file
     )
     _pin_homebrew_fallback(monkeypatch, tmp_path, homebrew)
+    _patient_hamlib_tools(monkeypatch)
 
     out = tmp_path / "ts480.draft.toml"
     run = run_main(["convert", "2028", "--draft-out", str(out)], monkeypatch, capsys)
@@ -490,6 +504,7 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
         homebrew, "rigctl", f'exec /bin/cat "{_DUMP_CAPS_FIXTURE}"', rigctl_args_file
     )
     _pin_homebrew_fallback(monkeypatch, tmp_path, homebrew)
+    _patient_hamlib_tools(monkeypatch)
 
     def fake_create_radio(config: object) -> object:
         if isinstance(config, RigctldBackendConfig):
