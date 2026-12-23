@@ -72,6 +72,10 @@
   // runs in the window's capture phase, ahead of the global shortcuts, so
   // the Escape that closes the dialog is not also a shortcut (Escape is
   // bound to "clear RIT/XIT" by default).
+  //
+  // MOR-6204: any OTHER key that starts outside the panel while the dialog
+  // is open is swallowed the same way — the dialog is modal, so a main-screen
+  // shortcut (VFO arrows, V, F1/F2…) must never reach the radio behind it.
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (!open || panel?.contains(event.target as Node)) return;
     if (event.key === 'Escape') {
@@ -80,7 +84,17 @@
       event.preventDefault();
       event.stopPropagation();
       initialFocus()?.focus();
+    } else {
+      event.preventDefault();
+      event.stopPropagation();
     }
+  }
+
+  // MOR-6204: a key that started anywhere inside the dialog and was not
+  // claimed by a control inside it must not bubble on to the window-level
+  // shortcut handler — the modal window owns the keyboard while it is open.
+  function swallowBubbledKey(event: KeyboardEvent): void {
+    event.stopPropagation();
   }
 
   function handleBackdrop(event: MouseEvent): void {
@@ -93,7 +107,7 @@
 {#if open}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div class="frequency-entry-backdrop" data-testid="frequency-entry-dialog-backdrop" role="presentation"
-    onclick={handleBackdrop} onkeydowncapture={handleKeydown}>
+    onclick={handleBackdrop} onkeydowncapture={handleKeydown} onkeydown={swallowBubbledKey}>
     <div class="frequency-entry-dialog" class:wide data-testid="frequency-entry-dialog-panel"
       role="dialog" aria-modal="true" aria-labelledby={hideHeader ? undefined : titleId}
       aria-label={hideHeader ? title : undefined} tabindex="-1" bind:this={panel}>

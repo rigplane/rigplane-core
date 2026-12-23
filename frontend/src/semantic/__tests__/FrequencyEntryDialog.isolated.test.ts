@@ -114,6 +114,42 @@ describe('FrequencyEntryDialog', () => {
     unmount(component);
   });
 
+  it('keeps main-screen shortcuts from firing through the open dialog (MOR-6204)', async () => {
+    const onclose = vi.fn();
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, title: 'Memory', hideHeader: true, onclose, children: content },
+    });
+    flushSync();
+    await Promise.resolve();
+    const shortcut = vi.fn();
+    window.addEventListener('keydown', shortcut);
+
+    // A key pressed on a control inside the dialog (VFO arrows, V, F1…)
+    // never reaches the window-level shortcut handler.
+    const input = target.querySelector<HTMLElement>('[data-dialog-input]')!;
+    const arrow = new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true });
+    input.dispatchEvent(arrow);
+    expect(shortcut).not.toHaveBeenCalled();
+    expect(arrow.defaultPrevented).toBe(false); // the control's own key still works
+
+    // Clicking the window title drops focus to <body>; a key pressed there is
+    // swallowed as well — the modal dialog owns the keyboard while open.
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    const keyV = new KeyboardEvent('keydown', { key: 'v', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(keyV);
+    expect(shortcut).not.toHaveBeenCalled();
+    expect(keyV.defaultPrevented).toBe(true);
+    expect(onclose).not.toHaveBeenCalled();
+
+    // Escape and Tab keep their dialog behaviour.
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(onclose).toHaveBeenCalledOnce();
+    expect(shortcut).not.toHaveBeenCalled();
+    window.removeEventListener('keydown', shortcut);
+    unmount(component);
+  });
+
   it('drops the frame header for a window that brings its own (MOR-6204)', () => {
     const onclose = vi.fn();
     const component = mount(FrequencyEntryDialog, {
