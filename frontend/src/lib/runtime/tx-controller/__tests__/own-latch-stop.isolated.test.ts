@@ -500,4 +500,68 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
     expect(rig.pttCalls).toEqual([]);
   });
+
+  it('z1. own latch, press and release with first stop unanswered, first accepted, fresh RX, new hold accepted, second stop resolves: audio stays open', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    const firstStop = deferred<Outcome>();
+    rig.holdForceOffWith(firstStop.promise);
+    rig.controller.pttOn();
+    await flush();
+
+    const secondStop = deferred<Outcome>();
+    rig.holdForceOffWith(secondStop.promise);
+    await rig.controller.pttOff();
+
+    firstStop.resolve('accepted');
+    await flush();
+
+    rig.setState({ fresh: true, intent: null });
+    await rig.controller.refresh();
+
+    rig.controller.pttOn();
+    await flush();
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+    expect(rig.isAudioOpen()).toBe(true);
+
+    secondStop.resolve('accepted');
+    await flush();
+
+    expect(rig.isAudioOpen()).toBe(true);
+  });
+
+  it('z2. stop of latch A unanswered, fresh RX, latch B accepted, stop of B unanswered, A accepted, B throws: next press sends force_off', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    const stopA = deferred<Outcome>();
+    rig.holdForceOffWith(stopA.promise);
+    void rig.controller.forceOff();
+    await flush();
+
+    rig.setState({ fresh: true, intent: null });
+    await rig.controller.refresh();
+
+    rig.controller.transmitOn();
+    await flush();
+
+    const stopB = deferred<Outcome>();
+    rig.holdForceOffWith(stopB.promise);
+    void rig.controller.forceOff();
+    await flush();
+
+    stopA.resolve('accepted');
+    await flush();
+    stopB.reject(new Error('network'));
+    await flush();
+
+    rig.controller.pttOn();
+    await flush();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'transmit_on', 'force_off', 'force_off']);
+    expect(rig.pttCalls).toEqual([]);
+  });
 });

@@ -43,10 +43,9 @@ export class ManagedTxController {
   #pttAttempted = false;
   #stopPress = false;
   #latchStopUnconfirmed = false;
-  #transmitSubmittedGeneration: number | null = null;
+  #latchGeneration: number | null = null;
   #onCycle: OnCycle = null;
   #onCycleSerial = 0;
-  #endedLatchCycle: number | null = null;
   #audioPreparation: Promise<boolean> | null = null;
   #audioNeedsCleanup = false;
   #forceOffInFlight: Promise<void> | null = null;
@@ -84,7 +83,7 @@ export class ManagedTxController {
       if (state.fresh && state.intent === null) {
         this.#cleanupSupersededOn();
       } else if (state.fresh && this.#flow === 'transmit' && state.intent === 'momentary') {
-        this.#endedLatchCycle = onCycle.cycle;
+        this.#latchGeneration = null;
       }
     }
   }
@@ -177,19 +176,20 @@ export class ManagedTxController {
 
   async #forceOff(options: { automatic?: boolean }): Promise<void> {
     if (this.#hasOwnLatch() && !options.automatic) this.#latchStopUnconfirmed = true;
-    ++this.#generation;
+    const generation = ++this.#generation;
+    const latch = this.#latchGeneration;
     this.#flow = 'idle';
     this.#pttAttempted = false;
     this.#onCycle = null;
     try {
-      if (await this.dependencies.submit('force_off') === 'accepted') {
+      if (await this.dependencies.submit('force_off') === 'accepted' && latch === this.#latchGeneration) {
         this.#latchStopUnconfirmed = false;
       }
     }
     catch { this.dependencies.invalidate(); }
     finally {
       if (!options.automatic) setTxError(false);
-      this.#stopAudio({ automatic: options.automatic === true });
+      if (generation === this.#generation) this.#stopAudio({ automatic: options.automatic === true });
       this.#publish();
     }
   }
@@ -268,14 +268,9 @@ export class ManagedTxController {
     }
     let outcome: Outcome;
     let failure: unknown;
-    this.#transmitSubmittedGeneration = generation;
+    this.#latchGeneration = generation;
     try { outcome = await this.dependencies.submit('transmit_on'); }
     catch (error) { outcome = 'rejected'; failure = error; }
-    finally {
-      if (this.#transmitSubmittedGeneration === generation) {
-        this.#transmitSubmittedGeneration = null;
-      }
-    }
     // A transmit_on that reaches the station after the stop can still latch (MOR-5766).
     if (generation !== this.#generation || this.#flow !== 'transmit') return;
     if (outcome === 'accepted') {
@@ -292,12 +287,7 @@ export class ManagedTxController {
   }
 
   #hasOwnLatch(): boolean {
-    return this.#latchStopUnconfirmed
-      || (this.#flow === 'transmit'
-        && (this.#transmitSubmittedGeneration === this.#generation
-          || (this.#onCycle !== null
-            && 'cycle' in this.#onCycle
-            && this.#onCycle.cycle !== this.#endedLatchCycle)));
+    return this.#latchStopUnconfirmed || (this.#flow === 'transmit' && this.#latchGeneration === this.#generation);
   }
 
   #completeOnCycle(): void {
