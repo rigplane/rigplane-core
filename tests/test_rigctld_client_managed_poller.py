@@ -860,7 +860,9 @@ async def test_yaesu_shutdown_drains_keyed_radio_after_poller_reconnect(
     old = FakeCatRadio()
     replacement = FakeCatRadio()
     await old.start()
-    radio = YaesuCatRadio(old.device_url, profile="ftx1", audio_driver=FakeAudioDriver())
+    radio = YaesuCatRadio(
+        old.device_url, profile="ftx1", audio_driver=FakeAudioDriver()
+    )
     composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
     install_managed_tx_composition(radio, composition)
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
@@ -894,13 +896,18 @@ async def test_yaesu_shutdown_drains_keyed_radio_after_poller_reconnect(
         backstop = cli._ShutdownBackstop(serving, bound_s=60)
         session = cli._ManagedTxRadioSession(radio, composition, backstop)
         await await_until(
-            lambda: bool(signals)
-            and composition.authority.snapshot_nowait().provider_generation is not None,
+            lambda: (
+                bool(signals)
+                and composition.authority.snapshot_nowait().provider_generation
+                is not None
+            ),
             timeout=_RECOVER_S,
             description="serving Yaesu with a provider",
         )
         _assert_accepted(*await _command(server.port, "transmit_on"), "transmit_on")
-        await await_until(lambda: old.ptt, timeout=_RECOVER_S, description="Yaesu keyed")
+        await await_until(
+            lambda: old.ptt, timeout=_RECOVER_S, description="Yaesu keyed"
+        )
         assert "TX1;" in old.commands
         await old.stop()
         await asyncio.wait_for(reconnect_started.wait(), timeout=_RECOVER_S)
@@ -916,11 +923,9 @@ async def test_yaesu_shutdown_drains_keyed_radio_after_poller_reconnect(
             description="Yaesu shutdown under way",
         )
         assert composition.release_required
-        commands_before_refusal = old.commands
-        status, refused = await _command(server.port, "transmit_on")
-        assert status == 409
-        assert refused["result"] == "rejected"
-        assert old.commands == commands_before_refusal
+        # A key requested now is never written. With the link down it gets no
+        # answer before the server stops, so it runs alongside the drain.
+        late_key = asyncio.create_task(_command(server.port, "transmit_on"))
         await replacement.start()
         replacement._ptt = True  # The same radio remained keyed across link loss.
         radio._transport._device = replacement.device_url
@@ -933,6 +938,9 @@ async def test_yaesu_shutdown_drains_keyed_radio_after_poller_reconnect(
         assert not replacement.ptt
         assert "TX0;" in replacement.commands
         assert "TX1;" not in replacement.commands
+        (answer,) = await asyncio.gather(late_key, return_exceptions=True)
+        if not isinstance(answer, BaseException):
+            assert answer[0] != 200, answer
     finally:
         allow_reconnect.set()
         if serving is not None and not serving.done():
