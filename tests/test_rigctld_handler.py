@@ -5340,9 +5340,7 @@ async def test_yaesu_set_func_unknown_returns_einval(
 
 
 @pytest.mark.asyncio
-async def test_yaesu_dump_state(
-    yaesu_radio: AsyncMock, config: RigctldConfig
-) -> None:
+async def test_yaesu_dump_state(yaesu_radio: AsyncMock, config: RigctldConfig) -> None:
     # Rig model comes from the radio's TOML config via `hamlib_model_id`
     # (closes #441), captured typed at handler construction — set it before
     # building the handler.

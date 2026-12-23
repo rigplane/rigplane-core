@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import pytest
@@ -33,6 +34,9 @@ from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
 from rigplane.testing.timing import await_until
 from rigplane.types import Mode
+
+if TYPE_CHECKING:
+    from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -346,7 +350,7 @@ class TestDumpStateWire:
 # ---------------------------------------------------------------------------
 
 
-def _yaesu_wire_radio(profile: str, *, omit_model_id: bool) -> "YaesuCatRadio":
+def _yaesu_wire_radio(profile: str, *, omit_model_id: bool) -> YaesuCatRadio:
     """A Yaesu backend from a parsed profile on faked hardware.
 
     The profile TOML is parsed for real (``load_rig``); only the transport
