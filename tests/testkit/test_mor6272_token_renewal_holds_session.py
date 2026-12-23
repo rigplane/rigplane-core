@@ -37,7 +37,7 @@ from rigplane.runtime import (
 )
 from rigplane.runtime._connection_state import RadioConnectionState
 from rigplane.runtime.radio import IcomRadio
-from rigplane.testing.timing import VirtualClock, await_until_released
+from rigplane.testing.timing import VirtualClock, await_until, await_until_released
 from rigplane_testkit.icom import MockIcomRadio, simulator
 from testkit.ic7610_fakes import ic7610_lan_fake
 
@@ -148,6 +148,13 @@ async def test_live_session_survives_three_token_renewals(held_radio) -> None:
     # answer is at least as fresh as the last send.
     sent = phase._renewal_sent_at
     assert sent is not None, "no token renewal was sent in three minutes"
+    # The last renewal may have left during the last step: its reply is still
+    # on the socket, so wait for it with the clock held.
+    await await_until(
+        lambda: (phase._renewal_answered_at or -1.0) >= sent,
+        timeout=60.0,
+        description="the answer to the last token renewal",
+    )
     assert sent - started_at >= 2 * phase.TOKEN_RENEWAL_INTERVAL, (
         f"fewer than two renewal intervals elapsed (sent_at={sent - started_at:.1f}s)"
     )

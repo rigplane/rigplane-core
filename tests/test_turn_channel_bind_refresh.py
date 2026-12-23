@@ -823,6 +823,7 @@ async def test_turn_pop_move_ends_correlated_session(
                 lambda: send_tasks and all(task.done() for task in send_tasks),
                 description="the TURN channel bound",
             )
+            assert clients[0].peer_to_channel, "no TURN channel bound"
         double.move_pop(code, refresh=refresh)
         if refresh:
             await virtual_clock.elapse(500)
