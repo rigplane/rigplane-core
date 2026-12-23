@@ -466,8 +466,9 @@ async def test_a_free_or_unknown_card_keeps_todays_refusal(monkeypatch, tmp_path
     """The card is free, its status is missing, it is held by THIS process
     (changed from the owner_pid check of the third pass: ours is an open
     handle under /proc/self/fd — fails on the old head, which read a
-    thread id), or the cached card number now belongs to another device
-    (guards for unchanged behaviour, passing on main)."""
+    thread id), or its status reads held but the cached card number now
+    belongs to another device, so the verdict stays unknown (guards for
+    unchanged behaviour, passing on main)."""
     target_of = (
         (lambda owner: "/sys/bus/usb/devices/9-9:1.0")
         if case == "stale"
@@ -486,6 +487,8 @@ async def test_a_free_or_unknown_card_keeps_todays_refusal(monkeypatch, tmp_path
     elif case == "own-handle":
         _hold(procroot, 1, "c", HELD)
         (procroot / "self/fd/7").symlink_to("/dev/snd/pcmC1D0c")
+    elif case == "stale":
+        _hold(procroot, 1, "c", HELD)
     with pytest.raises(WindowsAudioTopologyError) as raised:
         await driver.start_rx(lambda _frame: None)
     assert raised.value.refusal.reason == "no_codec"
