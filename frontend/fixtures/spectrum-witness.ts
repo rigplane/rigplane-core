@@ -30,6 +30,7 @@ import '../src/app.css';
 import '../src/components-v2/theme/index';
 import SpectrumPanel from '../src/components/spectrum/SpectrumPanel.svelte';
 import { ScopeStream } from '../src/lib/runtime/scope-stream';
+import type { ScopePassbandDisplay } from '../src/lib/runtime/adapters/scope-passband-display';
 import type { ScopeMessageSource } from '../src/lib/runtime/scope-stream';
 import type { ScopeSubscription } from '../src/lib/runtime/scope-view';
 import { runtime } from '../src/lib/runtime/frontend-runtime';
@@ -269,11 +270,12 @@ const REGION = Object.freeze({
       mode: 'USB',
       widthHz: 2_400,
       shiftHz: 0,
+      shift: Object.freeze({ kind: 'twin-pbt' as const, innerHz: 0, outerHz: 0 }),
       frameMode: FRAME_MODE,
       startHz: START_HZ,
       endHz: END_HZ,
     }),
-  }),
+  }) satisfies ScopePassbandDisplay,
   demanded: true,
   setDemand: () => {},
 });

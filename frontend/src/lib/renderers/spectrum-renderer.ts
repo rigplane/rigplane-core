@@ -4,6 +4,7 @@
 
 import { TRACE_ATTACK, TRACE_DECAY } from '../../components-v2/panels/audio-scope/audio-spectrum-renderer';
 import { getPassbandGeometry } from '../../components/spectrum/passband-geometry';
+import { getLegacyPassbandEdgesHz, type PassbandEdges } from '$lib/radio/passband';
 import { isRadioOwnedWindowScope } from '../../components/spectrum/spectrum-logic';
 import { ADAPTIVE_LEVELS, trackLevels, type LevelState } from './noise-floor';
 
@@ -112,6 +113,7 @@ export interface SpectrumOptions {
   lineWidth: number;
   // Passband overlay
   tuneHz: number;     // current tuned frequency (0 = hide)
+  passband?: PassbandEdges | null;
   passbandHz: number; // filter passband width in Hz (0 = hide)
   passbandShiftHz: number; // IF/PBT-derived passband offset from carrier
   mode: string;       // current mode (USB/LSB/CW/AM/FM) — affects passband placement
@@ -271,6 +273,8 @@ function staticChanged(state: SpectrumPaintState, ctx: CanvasRenderingContext2D,
   if (!old || state.width !== width || state.height !== height
     || state.backingW !== ctx.canvas.width || state.backingH !== ctx.canvas.height
     || old.coverage?.startHz !== options.coverage?.startHz || old.coverage?.endHz !== options.coverage?.endHz
+    || old.passband?.lowHz !== options.passband?.lowHz || old.passband?.highHz !== options.passband?.highHz
+    || (old.passband === undefined) !== (options.passband === undefined)
     || !sameHatchRanges(old.hatchRanges, options.hatchRanges)) return true;
   for (const key of STATIC_KEYS) if (!Object.is(old[key], options[key])) return true;
   return false;
@@ -420,29 +424,28 @@ function drawSpectrumOverlay(ctx: CanvasRenderingContext2D, width: number, heigh
       ? clamp(((tuneHz - startHz) / spanHz) * width, 0, width)
       : width / 2;
 
-    // Draw passband rectangle
-    if (passbandHz > 0) {
-      const geometry = getPassbandGeometry(options.mode ?? '', passbandHz, passbandShiftHz, spanHz, width, tunePx);
+    const edges = options.passband === undefined
+      ? getLegacyPassbandEdgesHz(options.mode ?? '', passbandHz, passbandShiftHz) : options.passband;
+    const geometry = getPassbandGeometry(edges, spanHz, width, tunePx);
 
-      if (geometry && geometry.widthPx > 0) {
-        const pbLeft = geometry.leftPx;
-        const pbRight = geometry.rightPx;
+    if (geometry && geometry.widthPx > 0) {
+      const pbLeft = geometry.leftPx;
+      const pbRight = geometry.rightPx;
 
-        ctx.fillStyle = options.passbandFillColor;
-        ctx.fillRect(pbLeft, 0, pbRight - pbLeft, height);
+      ctx.fillStyle = options.passbandFillColor;
+      ctx.fillRect(pbLeft, 0, pbRight - pbLeft, height);
 
-        // Passband edges
-        ctx.strokeStyle = options.passbandEdgeColor;
-        ctx.lineWidth = 1;
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath();
-        ctx.moveTo(pbLeft, 0);
-        ctx.lineTo(pbLeft, height);
-        ctx.moveTo(pbRight, 0);
-        ctx.lineTo(pbRight, height);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
+      // Passband edges
+      ctx.strokeStyle = options.passbandEdgeColor;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(pbLeft, 0);
+      ctx.lineTo(pbLeft, height);
+      ctx.moveTo(pbRight, 0);
+      ctx.lineTo(pbRight, height);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
 
     if (options.showTuneIndicator !== false) {
