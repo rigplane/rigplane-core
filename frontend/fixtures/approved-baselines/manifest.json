@@ -1,9 +1,9 @@
 {
   "ticket": "MOR-1090",
-  "generatedAt": "2026-12-22T22:02:05.491Z",
-  "commit": "78bcec72ee6712573d97733e6df45e8d76963cb5",
-  "commitShort": "78bcec72",
-  "branch": "codex/MOR-6132-rnn",
+  "generatedAt": "2026-12-23T04:58:15.240Z",
+  "commit": "69f6b96d998f60080a8eb93b4e1325194f5f0fcf",
+  "commitShort": "69f6b96d",
+  "branch": "codex/mor-6189-release-bound",
   "platform": "linux-arm64",
   "node": "v20.20.2",
   "playwright": "1.58.2",
