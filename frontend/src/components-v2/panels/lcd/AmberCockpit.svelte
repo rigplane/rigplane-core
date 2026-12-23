@@ -11,6 +11,7 @@
     toTxProps, toRitXitProps, toVfoOpsProps, toMeterProps,
     toDspProps, toFilterProps, formatPreLabel, memoryChannelTag,
   } from '$lib/runtime/props/panel-props';
+  import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
   import AmberFrequency from './AmberFrequency.svelte';
   import MemoryTag from '../../../primitives/memory-tag/MemoryTag.svelte';
   import { activeTuneReceiver } from '../../wiring/dual-receiver-strips';
@@ -289,8 +290,9 @@
         // IPO/AMP1) instead of hardcoding that Yaesu vocabulary for every
         // radio — most Icom profiles declare no preamp labels at all, so
         // this falls back to `formatPreLabel`'s generic OFF/P{n}, matching
-        // `toRfFrontEndProps`'s `preOptions` for the same radios.
-        label: formatPreLabel(rxState?.preamp ?? 0, caps?.preLabels ?? {}),
+        // `toRfFrontEndProps`'s `preOptions` for the same radios. MOR-6247:
+        // resolved for this receiver's tuned frequency, like `preOptions`.
+        label: formatPreLabel(rxState?.preamp ?? 0, preampChoicesFor(caps, rxState?.freqHz).labels),
         active: true,
       }] : []),
       ...(hasCap('digisel') && rxAvailable(rxKey, 'digisel') ? [{

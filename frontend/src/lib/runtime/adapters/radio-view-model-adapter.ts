@@ -46,6 +46,7 @@ import { refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-
 import { getFieldAvailability, getFieldAvailabilityMessage, isFieldAvailable, isFieldFreshlyObserved } from '$lib/state/field-status';
 import { modInputStateKey } from '$lib/radio/mod-input';
 import { flattenBands, findActiveBand, receiverInRepeaterBand } from '$lib/radio/band-plan';
+import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { shiftFromDirection } from '$lib/radio/repeater-transitions';
 import { getFrequencyPermit, type TxPermit } from '$lib/utils/tx-permit';
 import {
@@ -1069,8 +1070,11 @@ function deriveDsp(
  * reading.
  *
  * `preValues`/`attValues` are the capability-derived choice sets
- * (`Capabilities.preValues`/`.attValues`, verbatim) — see
- * `RfFrontEndViewModel`'s doc comment. Deliberately `?? []`, never the
+ * (`Capabilities.preValues`/`.attValues`) — see
+ * `RfFrontEndViewModel`'s doc comment. On a radio with preamp band groups
+ * (MOR-6247) `preValues`/`preLabels` are those of the group holding the
+ * active receiver's tuned frequency (`preampChoicesFor`), so they follow a
+ * band change with the live state. Deliberately `?? []`, never the
  * shipped panel's `[0, 1, 2]`/`[0, 6, 12, 18]` presentation-only
  * UI-convenience fallback (the IC-7610's actual ATT ladder is 16 × 3 dB
  * steps per `rigs/ic7610.toml`; X6200 lesson: no radio-specific tables in
@@ -1098,11 +1102,14 @@ function deriveRfFrontEnd(
   const onSub = state?.active === 'SUB';
   const rx = onSub ? state?.sub : state?.main;
   const base = onSub ? 'sub.' : 'main.';
+  // MOR-6247: the steps of the band group holding the active receiver's
+  // tuned frequency; the radio-wide catalog on every other radio.
+  const preChoices = preampChoicesFor(caps, rx?.freqHz);
 
   return {
     preamp: txAuxField(hasPreCap, topFieldAvailable(state, `${base}preamp`), numOrUndef(rx?.preamp), fieldMessage(state, `${base}preamp`)),
-    preValues: caps.preValues ?? [],
-    ...(caps.preLabels && Object.keys(caps.preLabels).length > 0 ? { preLabels: caps.preLabels } : {}),
+    preValues: preChoices.values,
+    ...(Object.keys(preChoices.labels).length > 0 ? { preLabels: preChoices.labels } : {}),
     attenuator: txAuxField(hasAttCap, topFieldAvailable(state, `${base}att`), numOrUndef(rx?.att), fieldMessage(state, `${base}att`)),
     attValues: caps.attValues ?? [],
     rfGain: txAuxField(hasRfGainCap, topFieldAvailable(state, `${base}rfGain`), numOrUndef(rx?.rfGain), fieldMessage(state, `${base}rfGain`)),

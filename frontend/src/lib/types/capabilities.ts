@@ -260,6 +260,20 @@ export interface BreakInChoice {
   label: string;
 }
 
+/** One band group of a preamp command whose first digit is the band
+ *  (MOR-6247). */
+export interface PreampBandGroup {
+  /** The digit the radio's preamp command carries for this group. */
+  group: number;
+  /** The tuning range the group serves, as `[minHz, maxHz)`. */
+  minHz: number;
+  maxHz: number;
+  /** The steps this group accepts, out of the radio-wide `preValues`. */
+  values: number[];
+  /** Labels by `String(step)`; `{}` when the profile declares none. */
+  labels: Record<string, string>;
+}
+
 export interface Capabilities {
   [extension: string]: unknown;
   model: string;
@@ -315,6 +329,13 @@ export interface Capabilities {
   attLabels?: Record<string, string>;  // Attenuator labels (e.g. {"0":"OFF","6":"6dB"})
   preValues?: number[];   // Preamp levels: 0 = off, 1 = P1, 2 = P2, etc.
   preLabels?: Record<string, string>;  // Preamp labels (e.g. {"0":"OFF","1":"P1","2":"P2"})
+  /** One band group of a preamp command whose first digit is the band
+   *  (MOR-6247, `[[preamp.band_groups]]`). `[minHz, maxHz)` is the tuning
+   *  range the group serves; `values`/`labels` are the steps it accepts.
+   *  The entry holding the receiver's tuned frequency names the offered
+   *  steps (see `lib/radio/preamp-band-groups.ts`); `preValues`/`preLabels`
+   *  stay the radio-wide domain. `[]` on every other radio. */
+  preBandGroups?: PreampBandGroup[];
   agcModes?: number[];    // AGC mode values (e.g. [1,2,3] = FAST/MID/SLOW)
   agcLabels?: Record<string, string>;  // AGC mode labels (e.g. {"1":"FAST","2":"MID","3":"SLOW"})
   scanTypeValues?: number[];    // Profile-declared scan start types

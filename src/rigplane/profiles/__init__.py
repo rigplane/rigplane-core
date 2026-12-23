@@ -45,6 +45,7 @@ from rigplane.core.types import (
     ToneSquelchType,
 )
 from rigplane.core.usb_identity import UsbAudioIdentity
+from rigplane.profiles.control_domain import PreampBandGroup, preamp_band_group
 
 __all__ = [
     "SELECTED_VFO_READ_FALLBACK_PAIRS",
@@ -55,6 +56,7 @@ __all__ = [
     "VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS",
     "VfoReadback",
     "VfoReadbackByTransport",
+    "PreampBandGroup",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
     "CwTextSpec",
@@ -764,6 +766,10 @@ class RadioProfile:
     att_labels: dict[str, str] | None = None
     pre_values: tuple[int, ...] | None = None
     pre_labels: dict[str, str] | None = None
+    # MOR-6247: ``[[preamp.band_groups]]`` — the preamp command's band
+    # groups with their tuning ranges and steps. Empty on every profile
+    # whose preamp command carries no band digit (or a fixed one).
+    pre_band_groups: tuple[PreampBandGroup, ...] = ()
     agc_modes: tuple[int, ...] | None = None
     agc_labels: dict[str, str] | None = None
     agc_readback_modes: tuple[int, ...] | None = None
@@ -1183,6 +1189,14 @@ class RadioProfile:
             if rule is not None:
                 return rule
         return None
+
+    def resolve_pre_band_group(self, freq_hz: int) -> PreampBandGroup | None:
+        """The preamp band group whose range holds *freq_hz* (MOR-6247).
+
+        ``None`` when the profile declares no groups or no group holds
+        the frequency; callers that need a digit refuse in that case.
+        """
+        return preamp_band_group(self.pre_band_groups, freq_hz)
 
     def resolve_filter_first_code(
         self, rule: FilterWidthRule | None, *, narrow: bool = False

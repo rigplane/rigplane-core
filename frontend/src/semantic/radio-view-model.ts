@@ -683,10 +683,13 @@ export type RfFrontEndField<T> = TxAuxField<T>;
  * the choice sets below, both copied verbatim from `toRfFrontEndProps`.
  *
  * `preValues`/`attValues` are the capability-derived preamp-level and
- * attenuator-dB choice sets (`Capabilities.preValues`/`.attValues`,
- * verbatim) — plain lists, not field-wrapped, same reasoning as `dsp`'s
- * `agcModes`: a choice set is a structural fact about the radio MODEL, not a
- * live reading that can itself go stale. Per the X6200 lesson, these are
+ * attenuator-dB choice sets (`Capabilities.preValues`/`.attValues`) —
+ * plain lists, not field-wrapped, same reasoning as `dsp`'s `agcModes`: a
+ * choice set is a structural fact about the radio MODEL, not a live reading
+ * that can itself go stale. One exception: on a radio with preamp band
+ * groups (MOR-6247, `Capabilities.preBandGroups`) `preValues`/`preLabels`
+ * are those of the group holding the active receiver's tuned frequency, so
+ * they follow a band change. Per the X6200 lesson, these are
  * read from the `caps` ARGUMENT only — never a radio-specific fallback table
  * (the shipped panel's own `[0, 6, 12, 18]`/`[0, 1, 2]` UI-convenience
  * defaults are presentation, not a fact — the IC-7610's actual ATT ladder
@@ -711,8 +714,9 @@ export type RfFrontEndField<T> = TxAuxField<T>;
 export interface RfFrontEndViewModel {
   preamp: RfFrontEndField<number>;
   preValues: readonly number[];
-  /** `Capabilities.preLabels` verbatim, keyed by `String(level)`; absent when
-   *  the profile declares none. */
+  /** Preamp labels keyed by `String(level)` — `Capabilities.preLabels`, or
+   *  the matched band group's on a radio with preamp band groups (MOR-6247);
+   *  absent when the profile declares none. */
   preLabels?: Readonly<Record<string, string>>;
   attenuator: RfFrontEndField<number>;
   attValues: readonly number[];

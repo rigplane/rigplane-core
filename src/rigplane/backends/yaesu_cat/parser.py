@@ -129,6 +129,10 @@ _PLACEHOLDER_REGEX: dict[str, tuple[str, Any]] = {
     "sign": (r"(?P<sign>[+\-])", str),
     "value": (r"(?P<value>.)", str),
     "value:02d": (r"(?P<value>\d{2})", int),
+    # MOR-6247: the single band-group digit a command echoes as P1 (the
+    # FTX-1 PA read answers ``PA10;`` to ``PA1;``). ``band:02d`` below is
+    # the two-digit BS band code, a different field.
+    "band": (r"(?P<band>.)", str),
     "vfo": (r"(?P<vfo>.)", str),
     "band:02d": (r"(?P<band>\d{2})", int),
     "wpm:03d": (r"(?P<wpm>\d{3})", int),

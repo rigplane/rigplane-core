@@ -1019,6 +1019,35 @@ describe('A11 — batch-A projections do not fabricate defaults (MOR-1409)', () 
         { value: 1, label: 'P1' },
       ]);
     });
+
+    it('offers only the steps of the band group holding the tuned frequency (MOR-6247)', () => {
+      // rigs/ftx1.toml [[preamp.band_groups]]: HF/50 MHz keeps IPO/AMP1/AMP2,
+      // VHF and UHF are off/on. The capabilities are fetched once per
+      // session; the live frequency alone moves the offered steps.
+      const caps = {
+        capabilities: ['preamp'],
+        preValues: [0, 1, 2],
+        preLabels: { 0: 'IPO', 1: 'AMP1', 2: 'AMP2' },
+        preBandGroups: [
+          { group: 0, minHz: 0, maxHz: 88_000_000, values: [0, 1, 2], labels: { 0: 'IPO', 1: 'AMP1', 2: 'AMP2' } },
+          { group: 1, minHz: 88_000_000, maxHz: 400_000_000, values: [0, 1], labels: { 0: 'OFF', 1: 'ON' } },
+          { group: 2, minHz: 400_000_000, maxHz: 470_000_000, values: [0, 1], labels: { 0: 'OFF', 1: 'ON' } },
+        ],
+      } as any;
+      const hf = { ...makeState(), main: { ...makeState().main, freqHz: 14_074_000 } };
+      const uhf = { ...makeState(), main: { ...makeState().main, freqHz: 444_000_000, preamp: 1 } };
+      expect(toRfFrontEndProps(hf, caps).preOptions).toEqual([
+        { value: 0, label: 'IPO' },
+        { value: 1, label: 'AMP1' },
+        { value: 2, label: 'AMP2' },
+      ]);
+      expect(toRfFrontEndProps(uhf, caps).preOptions).toEqual([
+        { value: 0, label: 'OFF' },
+        { value: 1, label: 'ON' },
+      ]);
+      // A radio without band groups keeps its radio-wide catalog.
+      expect(toRfFrontEndProps(uhf, { ...caps, preBandGroups: [] }).preValues).toEqual([0, 1, 2]);
+    });
   });
 });
 
