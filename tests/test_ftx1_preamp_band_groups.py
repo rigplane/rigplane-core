@@ -287,7 +287,7 @@ async def test_set_preamp_writes_the_tuned_receivers_band_group(
     radio._transport.query = AsyncMock(return_value=f"FA{freq_hz:09d}")  # noqa: SLF001
     radio._transport.write = AsyncMock()  # noqa: SLF001
     await radio.set_preamp(level)
-    radio._transport.write.assert_called_once_with(line)  # noqa: SLF001
+    assert radio._transport.write.call_args_list == [call(line)]  # noqa: SLF001
 
 
 @pytest.mark.parametrize("freq_hz", [_VHF, _UHF])
@@ -339,7 +339,7 @@ async def test_the_tuned_receiver_picks_the_group() -> None:
     )
     radio._transport.write = AsyncMock()  # noqa: SLF001
     await radio.set_preamp(1, receiver=1)
-    radio._transport.write.assert_called_once_with("PA21;")  # noqa: SLF001
+    assert radio._transport.write.call_args_list == [call("PA21;")]  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------------

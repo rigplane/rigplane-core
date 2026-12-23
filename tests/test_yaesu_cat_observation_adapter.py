@@ -5139,13 +5139,18 @@ async def test_preamp_cannot_bypass_a_withheld_frequency_read(
     adapter = YaesuObservationAdapter.from_radio(radio, clock=lambda: 0.0)
     await radio._transport.connect()
     try:
-        for _ in range(5):
+        for attempt in range(5):
             assert await adapter._safe_read(
                 "main.freq",
                 lambda: radio.read_freq(0),
                 paths=(freq,),
                 contain_timeout=True,
             ) == (False, None)
+            if attempt == 2:
+                # The readiness gate opens the path's retry window.
+                assert not scheduler.startup_read_retry_exhausted(
+                    freq, attempts=3, initial_budget=3, now=0.0
+                )
         assert scheduler.declared_read_deferred((freq,), now=0.0)
         fa_sends = wire.count("FA;")
         assert fa_sends >= 3
