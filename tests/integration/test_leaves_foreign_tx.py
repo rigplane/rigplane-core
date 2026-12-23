@@ -85,6 +85,11 @@ def _ptt_off_writes(stack: _Stack, since: float) -> list[tuple[float, bool]]:
     return [w for w in stack.sim.ptt_set_writes if w[0] > since and not w[1]]
 
 
+def _provider(stack: _Stack) -> int | None:
+    """The radio session managed TX writes to; a recovery changes it."""
+    return stack.composition.authority.snapshot_nowait().provider_generation
+
+
 def _expect_left_alone(stack: _Stack, since: float) -> None:
     offs = _ptt_off_writes(stack, since)
     if offs:
@@ -99,13 +104,13 @@ async def _reconnect(stack: _Stack) -> None:
     without ever giving it the chance.
     """
     token = stack.sim.token
-    before = stack.composition.authority.snapshot_nowait().provider_generation
+    before = _provider(stack)
     assert before is not None
     stack.sim.drop_session(at=0.05, notice=True)
     await _wait_recovered(stack.sim, stack.radio, token, _BUDGETS["drop_notice"])
     end = time.monotonic() + _GATE_TIMEOUT_S
     while True:
-        now = stack.composition.authority.snapshot_nowait().provider_generation
+        now = _provider(stack)
         if now is not None and now != before:
             return
         assert time.monotonic() < end, "managed TX did not re-arm after the reconnect"
@@ -136,6 +141,8 @@ async def test_a_reconnect_still_releases_our_own_transmission(
         await _reconnect(stack)
         await _wait_ptt(stack.sim, False, _LEASE_BUDGET_S)
         await _wait_released(stack.composition)
+        # Still answered: the release was not the control socket going down.
+        await client.command("still-connected", "no_such_command")
     finally:
         await client.close()
 
@@ -157,21 +164,26 @@ async def test_stopping_remote_audio_leaves_the_operators_transmission_alone(
     control = _WsKeyClient("127.0.0.1", stack.web.port, key)
     await control.connect()
     audio = _WsKeyClient("127.0.0.1", stack.web.port, key, path="/api/v1/audio")
-    await audio.connect()
 
-    async def hold(seconds: float) -> None:
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
+    async def keep_the_lease() -> None:
+        while True:
             await control.heartbeat()
             await asyncio.sleep(0.5)
 
+    beat = asyncio.create_task(keep_the_lease())
     try:
+        await audio.connect()
         await audio.send({"type": "audio_start", "direction": "tx"})
         await audio._until(lambda m: m.get("type") == "audio_tx_format")  # noqa: SLF001
-        await hold(2.0)
+        await asyncio.sleep(2.0)
+        provider = _provider(stack)
+        keyed_at = time.monotonic()
         _front_panel_key(stack)
-        await hold(2.0)
-        # The claim must still be there, or the stop has nothing to release.
+        await asyncio.sleep(2.0)
+        # Nothing has touched the transmission yet, and the claim is there,
+        # or the stop has nothing to release.
+        assert stack.sim._ptt_state  # noqa: SLF001
+        assert not _ptt_off_writes(stack, keyed_at)
         assert stack.web._controller._audio is not None  # noqa: SLF001
         since = time.monotonic()
         await audio.send({"type": "audio_stop", "direction": "tx"})
@@ -181,8 +193,13 @@ async def test_stopping_remote_audio_leaves_the_operators_transmission_alone(
         await audio.send({"type": "audio_config", "rx_noise_suppression": "no"})
         await audio._until(lambda m: m.get("code") == "invalid_type")  # noqa: SLF001
         assert stack.web._controller._audio is None  # noqa: SLF001
-        await hold(_SETTLE_S)
+        await asyncio.sleep(_SETTLE_S)
+        # A lost lease or a radio-link recovery in the window would write too.
+        assert not beat.done(), beat.exception()
+        assert _provider(stack) == provider
         _expect_left_alone(stack, since)
     finally:
+        beat.cancel()
+        await asyncio.gather(beat, return_exceptions=True)
         await audio.close()
         await control.close()
