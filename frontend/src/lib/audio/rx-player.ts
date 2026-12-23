@@ -81,11 +81,11 @@ const STALL_CEILING_MARGIN_SEC = 0.25;
 // card running faster than the system clock eats the ~36 ms playback margin
 // until every chunk lands too late and is dropped while the AudioContext
 // still reports "running". One suspend()+resume() renewal rebuilds the
-// margin (a 60-110 ms gap). Interval derivation: the smallest margin
-// measured after a renewal is 23 ms; at +100 ppm worst-case drift that
-// lasts 230 s; halved for headroom (≈115 s) → 120 s. Only WebKitGTK
-// renews; every other engine behaves byte for byte as before.
-const WEBKITGTK_RENEWAL_INTERVAL_MS = 120_000;
+// margin (a gap of up to about 132 ms). Interval derivation: the smallest
+// margin measured after a renewal is 23 ms, the usual is 48 ms; 300 s
+// covers a sound card 75 ppm fast at 23 ms and 160 ppm fast at 48 ms.
+// Only WebKitGTK renews; every other engine behaves byte for byte as before.
+export const WEBKITGTK_RENEWAL_INTERVAL_MS = 300_000;
 // The first renewal runs a few seconds after the first scheduled chunk, so a
 // player that never starts playing is never suspended.
 const WEBKITGTK_FIRST_RENEWAL_MS = 3_000;

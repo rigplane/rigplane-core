@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
-  RX_AF_LEVEL_MAX, RX_MAKEUP_GAIN_MAX, RxPlayer, afLevelToRxGain, softLimitCurve,
+  RX_AF_LEVEL_MAX, RX_MAKEUP_GAIN_MAX, RxPlayer, WEBKITGTK_RENEWAL_INTERVAL_MS, afLevelToRxGain, softLimitCurve,
 } from '../rx-player';
 import { AUDIO_HEADER_SIZE, MSG_TYPE_RX, CODEC_OPUS, CODEC_PCM16, SAMPLE_RATE, FRAME_DURATION_MS } from '../constants';
 
@@ -1154,7 +1154,7 @@ describe('RxPlayer mono routing (MOR-239)', () => {
 });
 
 // WebKitGTK AudioContext renewal (MOR-6243): one suspend()+resume() soon
-// after playback starts, then every 120 s; only on WebKitGTK, only while
+// after playback starts, then every 300 s; only on WebKitGTK, only while
 // playing, never after stop(). The engine is stubbed via navigator.userAgent
 // (own property; delete restores the prototype getter).
 describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
@@ -1185,7 +1185,7 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
     delete (navigator as any).userAgent;
   });
 
-  it('renews soon after playback starts and then every 120 s', async () => {
+  it('renews soon after playback starts and then every 300 s', async () => {
     stubUserAgent(WEBKITGTK_UA);
     const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
     await vi.advanceTimersByTimeAsync(2_999);
@@ -1194,7 +1194,7 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
     expect(ctx.suspend).toHaveBeenCalledTimes(1);
     expect(ctx.resume).toHaveBeenCalledTimes(1);
     expect(p.stats().playback.resumeOutcome).toBe('resolved');
-    await vi.advanceTimersByTimeAsync(119_999);
+    await vi.advanceTimersByTimeAsync(WEBKITGTK_RENEWAL_INTERVAL_MS - 1);
     expect(ctx.suspend).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(ctx.suspend).toHaveBeenCalledTimes(2);
@@ -1261,7 +1261,7 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
     for (let i = 0; i < 6; i++) feedChunk();
     for (let renewal = 1; renewal <= 10; renewal++) {
       const gapClock = ctx.currentTime;
-      await vi.advanceTimersByTimeAsync(renewal === 1 ? 3_000 : 120_000);
+      await vi.advanceTimersByTimeAsync(renewal === 1 ? 3_000 : WEBKITGTK_RENEWAL_INTERVAL_MS);
       expect(ctx.suspend).toHaveBeenCalledTimes(renewal);
       expect(ctx.state).toBe('suspended');   // the renewal is in its gap
       // Chunks arriving during the gap: the decode output path schedules
@@ -1323,9 +1323,9 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
     gapResolvers.shift()!();
     await vi.advanceTimersByTimeAsync(0);
     expect(ctx2.state).toBe('running');
-    // The only live timer fires 120 s later — no early extra renewal armed
+    // The only live timer fires 300 s later — no early extra renewal armed
     // by the late continuation of the chain killed by stop().
-    await vi.advanceTimersByTimeAsync(119_999);
+    await vi.advanceTimersByTimeAsync(WEBKITGTK_RENEWAL_INTERVAL_MS - 1);
     expect(ctx2.suspend).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(ctx2.suspend).toHaveBeenCalledTimes(2);
@@ -1343,11 +1343,11 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
     const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
     await vi.advanceTimersByTimeAsync(3_000);
     expect(ctx.suspend).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(119_999);
+    await vi.advanceTimersByTimeAsync(WEBKITGTK_RENEWAL_INTERVAL_MS - 1);
     expect(ctx.suspend).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(ctx.suspend).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(120_000);
+    await vi.advanceTimersByTimeAsync(WEBKITGTK_RENEWAL_INTERVAL_MS);
     expect(ctx.suspend).toHaveBeenCalledTimes(3);
     p.stop();
   });
