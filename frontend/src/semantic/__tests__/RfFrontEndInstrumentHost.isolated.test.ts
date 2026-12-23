@@ -903,11 +903,11 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
    */
   it('shows the profile-supplied availability message under a greyed control (MOR-5710)', () => {
     const view = rfAvailability(finiteBase(), 'attenuator', {
-      structural: true, operational: false, message: 'Not available above 60 MHz',
+      structural: true, operational: false, message: 'Not available above 75 MHz',
     });
     const r = renderFinite(view);
     const note = r.el('attenuator-mutex-reason');
-    expect(note?.textContent).toBe('Not available above 60 MHz');
+    expect(note?.textContent).toBe('Not available above 75 MHz');
     // The same described-by channel a coded reason uses names the note.
     expect(r.el('attenuator')!.getAttribute('aria-describedby')).toContain(note!.id);
   });
@@ -940,7 +940,7 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
       expect(choices().length).toBeGreaterThan(0);
       expect([...choices()].every(button => button.disabled)).toBe(true);
       const note = r.el('attenuator-mutex-reason');
-      expect(note?.textContent).toBe('Not available above 60 MHz');
+      expect(note?.textContent).toBe('Not available above 75 MHz');
       expect(note?.classList.contains('rf-front-end-reason')).toBe(true);
       expect(r.el('attenuator')!.getAttribute('aria-describedby')).toContain(note!.id);
 
@@ -951,7 +951,7 @@ describe('RfFrontEndInstrumentHost finite handles (MOR-2425 RF-B)', () => {
       expect([...choices()].every(button => !button.disabled)).toBe(true);
       expect(r.el('attenuator-mutex-reason')).toBeNull();
       expect(r.el('attenuator')!.hasAttribute('aria-describedby')).toBe(false);
-      expect(target.textContent).not.toContain('Not available above 60 MHz');
+      expect(target.textContent).not.toContain('Not available above 75 MHz');
     } finally {
       disconnect();
       resetRadioState();

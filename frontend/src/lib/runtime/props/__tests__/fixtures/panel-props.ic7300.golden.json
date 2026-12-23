@@ -269,7 +269,8 @@
       "step": 5,
       "origin": 300
     },
-    "keySpeedDomain": null
+    "keySpeedDomain": null,
+    "breakInDelaySteps": null
   },
   "toMeterProps": {
     "sValue": 0,

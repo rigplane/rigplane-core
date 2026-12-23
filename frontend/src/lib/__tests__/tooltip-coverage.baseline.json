@@ -854,7 +854,7 @@
       "count": 1,
       "reason": "CW keyer control with disabled-reason-only title"
     },
-    "input value={breakInDelayView.displayed ?? (hasBreakInDelayFeedback ? undefined : min)}": {
+    "input value={delaySliderValue(breakInDelayView.displayed) ?? (hasBreakInDelayFeedback ? undefined : min)}": {
       "count": 1,
       "reason": "CW keyer control with disabled-reason-only title"
     }

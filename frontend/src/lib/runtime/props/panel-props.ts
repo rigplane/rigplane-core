@@ -21,6 +21,7 @@ import {
   measuredPbtRawToHz,
   nrRawToDisplay,
   projectNrLevel,
+  controlDisplaySteps,
   resolveControlContract,
 } from '$lib/radio/filter-controls';
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
@@ -1266,6 +1267,12 @@ export interface CwProps {
    * usable — `CwPanel.svelte` keeps its own 6/48/1 constants for that case.
    */
   keySpeedDomain: ControlDisplayDomain | null;
+  /**
+   * The delays, in ms, that the profile's `controls.break_in_delay` entry
+   * lists (MOR-6253), or null when it publishes none; `CwPanel.svelte` then
+   * keeps the 0..255 percent slider.
+   */
+  breakInDelaySteps: number[] | null;
 }
 
 export function toCwProps(
@@ -1310,6 +1317,7 @@ export function toCwProps(
       && caps?.audioFftAvailable === true,
     cwPitchDomain: controlDisplayDomain(caps?.controls?.cw_pitch, 5),
     keySpeedDomain: controlDisplayDomain(caps?.controls?.key_speed, 1),
+    breakInDelaySteps: controlDisplaySteps(caps, 'break_in_delay'),
   };
 }
 
