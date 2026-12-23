@@ -58,12 +58,15 @@
   // MOR-6204 SAFETY: the fixed force-off UNKEY shows as before (a retained
   // release claim) and additionally ONLY while a modal dialog (the Memory
   // window's dialog) covers the layout and the radio transmits — the dialog's
-  // backdrop covers the desktop UNKEY button then. A normal transmit on the
-  // desktop or phone with no dialog open adds no button.
+  // backdrop covers the desktop UNKEY button then. The outstanding "keying"
+  // state counts too: a latch PTT pressed just before the window opened, not
+  // yet confirmed by the radio, must still leave an UNKEY above the dialog.
+  // A normal transmit on the desktop or phone with no dialog open adds no
+  // button.
   let modalCoversLayout = $derived(modalDialogOpen());
   let showForceOff = $derived(
     (retainedClaim && (claim === 'owed' || claim === 'owed-on-air'))
-      || (modalCoversLayout && txIndication !== null),
+      || (modalCoversLayout && (txIndication !== null || claim === 'keying')),
   );
 
   // MOR-1240: while powered off, the overlay's top edge follows the

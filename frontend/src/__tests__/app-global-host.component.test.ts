@@ -634,6 +634,43 @@ describe('AppGlobalHost — authoritative TX source', () => {
     }
   });
 
+  // MOR-6204 SAFETY: a latch PTT pressed just before the Memory window
+  // opened is still "keying" — our key outstanding, the readback not on
+  // yet, the last observation receive. That state lights no lamp and the
+  // desktop UNKEY sits under the dialog's backdrop, so the global force-off
+  // UNKEY shows for it too.
+  it('shows the force-off UNKEY under a modal dialog while the key is still unconfirmed (keying)', () => {
+    emitTx({ intent: 'ptt', observedPtt: 'off' }); // keying: no TX claim yet
+    const dialog = mountModalDialog();
+    flushSync();
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()).toBeNull(); // the keying state never lights the lamp
+      const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]');
+      expect(unkey).not.toBeNull();
+      expect(unkey?.hasAttribute('data-tx-force-off')).toBe(true);
+      unkey!.click();
+      expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    } finally {
+      unmount(instance);
+      unmount(dialog);
+      flushSync();
+    }
+  });
+
+  // MOR-6204 SAFETY: with no dialog open the unconfirmed key changes
+  // nothing — the desktop UNKEY is uncovered, so no extra fixed button.
+  it('adds no force-off UNKEY for an unconfirmed key while no dialog is open', () => {
+    emitTx({ intent: 'ptt', observedPtt: 'off' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()).toBeNull();
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
   // MOR-6204 SAFETY: plain receive has nothing to unkey — no force-off
   // control, and never a way to KEY.
   it('shows no force-off UNKEY while receiving', () => {
