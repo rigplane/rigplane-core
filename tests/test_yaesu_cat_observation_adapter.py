@@ -5094,6 +5094,75 @@ async def test_filter_width_cannot_bypass_exhausted_mode_read_budget(
 
 
 @pytest.mark.asyncio
+async def test_preamp_cannot_bypass_a_withheld_frequency_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6247: on a profile with preamp band groups the preamp read nests
+    an ``FA;`` (the PA band digit is the band group of the tuned
+    frequency). While the scheduler withholds the frequency path, the slow
+    lane must not slip that read past the deferral: the MOR-507 rule the
+    width's mode read follows above. Production path: the real FTX-1
+    backend on the CAT simulator, with ``FA;`` alone silent."""
+    loaded = load_rig(_FTX1_RIG)
+    assert loaded.state_acquisition is not None
+    scheduler = AcquisitionScheduler(profile=loaded.state_acquisition)
+    radio = YaesuCatRadio("/dev/fixture", profile=loaded)
+    radio._acquisition_scheduler = scheduler
+    radio._critical_read_timeouts = {}
+    fake = YaesuCatSerialFake.from_profile(_ROOT, _FTX1_SIM, rig_path=_FTX1_RIG)
+    wire: list[str] = []
+    handle = fake.model.handle_with_outcome
+
+    def logged(line: str) -> Any:
+        wire.append(line)
+        return (None, Ok()) if line == "FA;" else handle(line)
+
+    monkeypatch.setattr(fake.model, "handle_with_outcome", logged)
+
+    async def open_port(*args: Any, **kwargs: Any) -> Any:
+        return await fake.open_serial_connection()
+
+    monkeypatch.setattr(
+        "rigplane.backends.yaesu_cat.transport.open_serial_port", open_port
+    )
+    query = radio._transport.query
+
+    async def short_silent_query(command: str, **kwargs: Any) -> str:
+        if command == "FA;":
+            kwargs["timeout"] = 0.05
+        return await query(command, **kwargs)
+
+    monkeypatch.setattr(radio._transport, "query", short_silent_query)
+    freq = FieldPath.active("main", "freq_mode", "freq_hz")
+    preamp = FieldPath.receiver("main", "operator_controls", "preamp")
+    scheduler.begin_startup_read_retry(initial_budget=3, initial=0)
+    adapter = YaesuObservationAdapter.from_radio(radio, clock=lambda: 0.0)
+    await radio._transport.connect()
+    try:
+        for attempt in range(5):
+            assert await adapter._safe_read(
+                "main.freq",
+                lambda: radio.read_freq(0),
+                paths=(freq,),
+                contain_timeout=True,
+            ) == (False, None)
+            if attempt == 2:
+                # The readiness gate opens the path's retry window.
+                assert not scheduler.startup_read_retry_exhausted(
+                    freq, attempts=3, initial_budget=3, now=0.0
+                )
+        assert scheduler.declared_read_deferred((freq,), now=0.0)
+        fa_sends = wire.count("FA;")
+        assert fa_sends >= 3
+        observations = await adapter.poll_slow_controls()
+    finally:
+        await radio._transport.close()
+    # The slow lane sent no FA of its own: the preamp read waited.
+    assert wire.count("FA;") == fa_sends
+    assert not any(item.path == preamp for item in observations)
+
+
+@pytest.mark.asyncio
 async def test_mor4828_invalid_shift_skips_field_but_publishes_siblings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

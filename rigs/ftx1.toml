@@ -1010,6 +1010,45 @@ values = [0, 1, 2]
 "1" = "AMP1"
 "2" = "AMP2"
 
+# MOR-6247: the PA command's P1 is the BAND GROUP of the tuned frequency,
+# not a receiver (FTX-1 CAT OM 2508-C, PA):
+#   P1 0  HF/50 MHz   P2 0 IPO, 1 AMP1, 2 AMP2
+#   P1 1  VHF          P2 0 off, 1 on
+#   P1 2  UHF          P2 0 off, 1 on
+# The radio keeps one setting per group and answers each group's own value
+# at any tuned frequency (owner bench report, MOR-6247: at 444 MHz `PA0;`
+# -> `PA00;`, `PA1;` -> `PA10;`, `PA2;` -> `PA21;`). The backend picks the
+# group from the MAIN receiver's tuned frequency for every read and write;
+# no caller chooses it. Ranges are [min_hz, max_hz). Their edges come from
+# the receive coverage declared under [freq_ranges] below (MOR-3782: the
+# WFM range opens at 88 MHz, the UHF receive segment runs 400-470 MHz), so
+# the groups tile the whole tuning range. The manual names the groups only
+# as HF/50 MHz, VHF and UHF: the 0/1 edge at 88 MHz is derived, not read
+# from the PA section (the nearest ham band edge is 4 m's top at
+# 70.5 MHz, 17.5 MHz away), and 4 m is served by group 0. Neither is
+# verified on the radio. `values`/`labels` above stay the radio-wide
+# domain (every group's steps); each group below narrows it.
+[[preamp.band_groups]]
+group = 0
+min_hz = 0
+max_hz = 88_000_000
+values = [0, 1, 2]
+labels = { "0" = "IPO", "1" = "AMP1", "2" = "AMP2" }
+
+[[preamp.band_groups]]
+group = 1
+min_hz = 88_000_000
+max_hz = 400_000_000
+values = [0, 1]
+labels = { "0" = "OFF", "1" = "ON" }
+
+[[preamp.band_groups]]
+group = 2
+min_hz = 400_000_000
+max_hz = 470_000_001
+values = [0, 1]
+labels = { "0" = "OFF", "1" = "ON" }
+
 [controls.attenuator]
 style = "selector"
 
@@ -1533,7 +1572,9 @@ set_squelch_sub    = { cat = { write = "SQ1{level:03d};" } }
 # ── RF Front End ──
 get_attenuator = { cat = { read = "RA0;", parse = "RA0{state};" } }
 set_attenuator = { cat = { write = "RA0{state};" } }
-get_preamp     = { cat = { read = "PA0;", parse = "PA0{value};" } }
+# MOR-6247: PA P1 is the band group of the tuned frequency (see
+# [preamp.band_groups]); the backend fills {band} and the radio echoes it.
+get_preamp     = { cat = { read = "PA{band};", parse = "PA{band}{value};" } }
 set_preamp     = { cat = { write = "PA{band}{value};" } }
 
 # ── DSP / Noise ──

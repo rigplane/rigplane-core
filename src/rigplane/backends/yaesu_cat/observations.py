@@ -312,7 +312,7 @@ class YaesuObservationRadio(Protocol):
 
     async def read_attenuator(self, receiver: int = 0) -> bool: ...
 
-    async def read_preamp(self, band: int = 0) -> int: ...
+    async def read_preamp(self, receiver: int = 0) -> int: ...
 
     async def read_agc(self, receiver: int = 0) -> int: ...
 
@@ -1156,7 +1156,7 @@ class YaesuObservationAdapter:
                 )
         # RF front-end + AGC (MOR-443). ATT/preamp gate on their runtime
         # capabilities (matching the legacy poller's ``attenuator`` /
-        # ``preamp`` gates) and stay MAIN-only (no RA1/PA1 form); AGC has
+        # ``preamp`` gates) and are read for MAIN; AGC has
         # no FTX-1 capability tag and is polled unconditionally (gated by
         # policy only), mirroring the legacy poller. The SUB AGC read
         # (MOR-2511) answers SUB's own value in single receive (bench
@@ -1181,7 +1181,21 @@ class YaesuObservationAdapter:
                         _MAIN_ATT, int(value), native_id="read_attenuator"
                     )
                 )
-        if self._has_runtime_capability("preamp") and self._can_poll(_MAIN_PREAMP):
+        # PA's P1 is the band group of the tuned frequency, not a receiver
+        # digit: the radio resolves it inside ``read_preamp`` from a fresh
+        # frequency read (MOR-6247), so this lane needs no frequency of its
+        # own — but on such a profile that nested read is an unaccounted
+        # FA, so it waits while the scheduler withholds the frequency path,
+        # exactly as a table-index width waits for a withheld mode read
+        # (MOR-507). A profile without groups sends no FA and is ungated.
+        if (
+            self._has_runtime_capability("preamp")
+            and self._can_poll(_MAIN_PREAMP)
+            and (
+                not self.radio.profile.pre_band_groups
+                or not self._declared_read_deferred((_MAIN_FREQ,))
+            )
+        ):
             ok, value = await self._safe_read(
                 "main.preamp",
                 lambda: self.radio.read_preamp(0),

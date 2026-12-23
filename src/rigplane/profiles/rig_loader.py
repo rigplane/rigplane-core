@@ -51,6 +51,7 @@ from rigplane.core.types import (
 from rigplane.core.usb_identity import UsbAudioIdentity, UsbFunctionId
 from rigplane.commands.command_map import CommandMap, ReverseCommandIndex
 from rigplane.profiles.control_domain import (
+    PreampBandGroup,
     _on_control_lattice,
     _public_decimal,
     validate_control_raw_value,
@@ -897,6 +898,7 @@ class RigConfig:
     att_labels: dict[str, str] | None
     pre_values: tuple[int, ...] | None
     pre_labels: dict[str, str] | None
+    pre_band_groups: tuple[PreampBandGroup, ...]
     agc_modes: tuple[int, ...] | None
     agc_labels: dict[str, str] | None
     agc_readback_modes: tuple[int, ...] | None
@@ -1230,6 +1232,7 @@ class RigConfig:
             att_labels=self.att_labels,
             pre_values=self.pre_values,
             pre_labels=self.pre_labels,
+            pre_band_groups=self.pre_band_groups,
             agc_modes=self.agc_modes,
             agc_labels=self.agc_labels,
             agc_readback_modes=self.agc_readback_modes,
@@ -1965,6 +1968,97 @@ def _parse_enumerated_domain(
                     f"{filename}: {section}.{labels_key} values must be non-empty strings"
                 )
     return values, labels
+
+
+def _parse_pre_band_groups(
+    filename: str,
+    raw_groups: Any,
+    pre_values: tuple[int, ...] | None,
+) -> tuple[PreampBandGroup, ...]:
+    """Parse ``[[preamp.band_groups]]`` (MOR-6247).
+
+    Each group is one band the preamp command addresses by its first
+    digit: the digit (``group``), the tuning range it serves
+    (``[min_hz, max_hz)``) and its own ``values``/``labels`` domain.
+    Rejects a malformed row, a digit or a range shared by two groups
+    (either would make the digit ambiguous for one frequency), a group
+    declared without the radio-wide ``[preamp] values``, and a group step
+    outside that radio-wide domain, which the consumers without a tuned
+    frequency still use. An undeclared section is the group-less preamp
+    of every other profile.
+    """
+    if not isinstance(raw_groups, list):
+        raise RigLoadError(f"{filename}: [preamp].band_groups must be a list of tables")
+    groups: list[PreampBandGroup] = []
+    for index, raw in enumerate(raw_groups):
+        section = f"[preamp.band_groups[{index}]]"
+        if not isinstance(raw, dict):
+            raise RigLoadError(f"{filename}: {section} must be a table")
+        _reject_unknown_keys(
+            filename,
+            section,
+            raw,
+            frozenset({"group", "min_hz", "max_hz", "values", "labels"}),
+        )
+        digit = raw.get("group")
+        if isinstance(digit, bool) or not isinstance(digit, int) or not 0 <= digit <= 9:
+            raise RigLoadError(
+                f"{filename}: {section}.group must be an integer 0-9 (one wire digit)"
+            )
+        min_hz, max_hz = raw.get("min_hz"), raw.get("max_hz")
+        if (
+            any(
+                isinstance(bound, bool) or not isinstance(bound, int)
+                for bound in (min_hz, max_hz)
+            )
+            or min_hz < 0
+            or min_hz >= max_hz
+        ):
+            raise RigLoadError(
+                f"{filename}: {section}.min_hz/max_hz must be integers "
+                "with 0 <= min_hz < max_hz"
+            )
+        values, labels = _parse_enumerated_domain(
+            filename,
+            section,
+            {key: raw[key] for key in ("values", "labels") if key in raw},
+            require_complete_labels=True,
+        )
+        if values is None:
+            raise RigLoadError(
+                f"{filename}: {section}.values must be a non-empty list of integers"
+            )
+        if pre_values is None:
+            raise RigLoadError(
+                f"{filename}: {section} needs the radio-wide [preamp] values"
+            )
+        outside = sorted(set(values) - set(pre_values))
+        if outside:
+            raise RigLoadError(
+                f"{filename}: {section}.values {outside} are outside "
+                f"[preamp] values {sorted(pre_values)}"
+            )
+        groups.append(
+            PreampBandGroup(
+                group=digit,
+                min_hz=min_hz,
+                max_hz=max_hz,
+                values=values,
+                labels=labels,
+            )
+        )
+    if len({item.group for item in groups}) != len(groups):
+        raise RigLoadError(
+            f"{filename}: [preamp.band_groups] group digits must be unique"
+        )
+    ordered = sorted(groups, key=lambda item: item.min_hz)
+    for earlier, later in zip(ordered, ordered[1:]):
+        if earlier.max_hz > later.min_hz:
+            raise RigLoadError(
+                f"{filename}: [preamp.band_groups] groups {earlier.group} and "
+                f"{later.group} both cover {max(later.min_hz, earlier.min_hz)} Hz"
+            )
+    return tuple(groups)
 
 
 def _strict_policy_bool(
@@ -4194,6 +4288,9 @@ def load_rig(path: Path) -> RigConfig:
     pre_section = data.get("preamp", {})
     pre_values = tuple(pre_section["values"]) if "values" in pre_section else None
     pre_labels = dict(pre_section["labels"]) if "labels" in pre_section else None
+    pre_band_groups = _parse_pre_band_groups(
+        filename, pre_section.get("band_groups", []), pre_values
+    )
 
     agc_section = data.get("agc", {})
     if agc_section:
@@ -4870,6 +4967,7 @@ def load_rig(path: Path) -> RigConfig:
         att_labels=att_labels,
         pre_values=pre_values,
         pre_labels=pre_labels,
+        pre_band_groups=pre_band_groups,
         agc_modes=agc_modes,
         agc_labels=agc_labels,
         agc_readback_modes=agc_readback_modes,

@@ -1251,14 +1251,17 @@ def test_ft991a_omits_contour_and_squelch_from_v1():
 
 
 @pytest.mark.asyncio
-async def test_preamp_write_fixes_p1_at_zero_with_nonzero_band(radio):
-    # Manual PDF p.13: PA P1 is 0 fixed, P2 selects IPO/AMP1/AMP2. The
-    # backend still passes band, but the template ignores it: a nonzero
-    # band must not reach the wire (PA11; would address no P1 on record).
-    await radio.set_preamp(1, band=1)
+async def test_preamp_write_keeps_p1_at_zero_without_reading_the_frequency(radio):
+    # Manual PDF p.13: PA P1 is 0 fixed, P2 selects IPO/AMP1/AMP2. This
+    # profile declares no [[preamp.band_groups]], so the band digit of
+    # MOR-6247 is the template's fixed 0 and no FA; precedes the write: the
+    # per-band preamp was shown on the FTX-1 only, and this radio keeps its
+    # one PA0 form in both directions.
+    await radio.set_preamp(1)
     await radio.set_preamp(2)
     writes = [c.args[0] for c in radio._transport.write.call_args_list]
     assert writes == ["PA01;", "PA02;"]
+    radio._transport.query.assert_not_called()
 
 
 @pytest.mark.asyncio

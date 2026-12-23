@@ -848,13 +848,22 @@ async def test_set_attenuator_bool_false_coerced_to_int(connected_radio):
 
 @pytest.mark.asyncio
 async def test_get_preamp(connected_radio):
-    connected_radio._transport.query = AsyncMock(return_value="PA01")
+    """MOR-6247: the PA band digit is the group of the tuned frequency, so
+    the read is ``FA;`` then ``PA0;`` on HF. (VHF/UHF and the group's own
+    steps: tests/test_ftx1_preamp_band_groups.py.)"""
+    connected_radio._transport.query = AsyncMock(
+        side_effect=lambda command: {"FA;": "FA014074000", "PA0;": "PA01"}[command]
+    )
     assert await connected_radio.get_preamp() == 1
-    connected_radio._transport.query.assert_called_once_with("PA0;")
+    assert connected_radio._transport.query.call_args_list == [
+        call("FA;"),
+        call("PA0;"),
+    ]
 
 
 @pytest.mark.asyncio
 async def test_set_preamp(connected_radio):
+    connected_radio._transport.query = AsyncMock(return_value="FA014074000")
     connected_radio._transport.write = AsyncMock()
     await connected_radio.set_preamp(2)
     connected_radio._transport.write.assert_called_once_with("PA02;")

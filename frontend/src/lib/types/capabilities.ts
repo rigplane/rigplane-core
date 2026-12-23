@@ -260,6 +260,20 @@ export interface BreakInChoice {
   label: string;
 }
 
+/** One band group of a preamp command whose first digit is the band
+ *  (MOR-6247). */
+export interface PreampBandGroup {
+  /** The digit the radio's preamp command carries for this group. */
+  group: number;
+  /** The tuning range the group serves, as `[minHz, maxHz)`. */
+  minHz: number;
+  maxHz: number;
+  /** The steps this group accepts, out of the radio-wide `preValues`. */
+  values: number[];
+  /** Labels by `String(step)`; `{}` when the profile declares none. */
+  labels: Record<string, string>;
+}
+
 export interface Capabilities {
   [extension: string]: unknown;
   model: string;
@@ -315,6 +329,13 @@ export interface Capabilities {
   attLabels?: Record<string, string>;  // Attenuator labels (e.g. {"0":"OFF","6":"6dB"})
   preValues?: number[];   // Preamp levels: 0 = off, 1 = P1, 2 = P2, etc.
   preLabels?: Record<string, string>;  // Preamp labels (e.g. {"0":"OFF","1":"P1","2":"P2"})
+  /** One band group of a preamp command whose first digit is the band
+   *  (MOR-6247, `[[preamp.band_groups]]`). `[minHz, maxHz)` is the tuning
+   *  range the group serves; `values`/`labels` are the steps it accepts.
+   *  The entry holding the receiver's tuned frequency names the offered
+   *  steps (see `lib/radio/preamp-band-groups.ts`); `preValues`/`preLabels`
+   *  stay the radio-wide domain. `[]` on every other radio. */
+  preBandGroups?: PreampBandGroup[];
   agcModes?: number[];    // AGC mode values (e.g. [1,2,3] = FAST/MID/SLOW)
   agcLabels?: Record<string, string>;  // AGC mode labels (e.g. {"1":"FAST","2":"MID","3":"SLOW"})
   scanTypeValues?: number[];    // Profile-declared scan start types
@@ -717,6 +738,23 @@ export function validateCapabilities(value: unknown): Capabilities {
       if (!Array.isArray(raw[field])) invalid(`$.${field}`, 'an array');
       raw[field].forEach((entry, index) => requireInteger(entry, `$.${field}[${index}]`));
     }
+  }
+  if ('preBandGroups' in raw) {
+    if (!Array.isArray(raw.preBandGroups)) invalid('$.preBandGroups', 'an array');
+    raw.preBandGroups.forEach((value, index) => {
+      const path = `$.preBandGroups[${index}]`;
+      const row = requireRecord(value, path);
+      requireInteger(row.group, `${path}.group`);
+      if ((row.group as number) < 0) invalid(`${path}.group`, 'a non-negative integer');
+      requireInteger(row.minHz, `${path}.minHz`);
+      if ((row.minHz as number) < 0) invalid(`${path}.minHz`, 'a non-negative integer');
+      requireInteger(row.maxHz, `${path}.maxHz`, true);
+      if ((row.minHz as number) >= (row.maxHz as number)) invalid(path, 'minHz < maxHz');
+      if (!Array.isArray(row.values)) invalid(`${path}.values`, 'an array');
+      row.values.forEach((entry, i) => requireInteger(entry, `${path}.values[${i}]`));
+      const labels = requireRecord(row.labels, `${path}.labels`);
+      for (const [key, label] of Object.entries(labels)) requireString(label, `${path}.labels.${key}`);
+    });
   }
   if ('span_choices_hz' in raw) {
     const choices = raw.span_choices_hz;

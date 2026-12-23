@@ -100,6 +100,8 @@ def test_initial_state_comes_from_the_sim_profile() -> None:
         ("GT01;", "GT0;", "GT01;"),
         ("GT14;", "GT1;", "GT14;"),
         ("PA01;", "PA0;", "PA01;"),
+        ("PA11;", "PA1;", "PA11;"),
+        ("PA21;", "PA2;", "PA21;"),
     ],
 )
 def test_set_then_read_round_trip(set_line: str, read_line: str, reply: str) -> None:
@@ -116,7 +118,9 @@ def test_boundary_values() -> None:
         "AG0256;",  # above the 0-255 level range
         "NL0011;",  # above the 000-010 NB range
         "GT05;",  # 5/6 are AUTO-speed readbacks, not settable
-        "PA03;",  # preamp is 0-2
+        "PA03;",  # HF/50 MHz preamp is 0-2
+        "PA12;",  # VHF preamp is off/on (0-1)
+        "PA22;",  # UHF preamp is off/on (0-1)
         "MD0G;",  # not an FTX-1 mode code
         "FA01407400;",  # 8 digits
         "FA0140740000;",  # 10 digits
@@ -278,9 +282,7 @@ def test_unmodelled_requests_are_counted_and_reported_to_the_callback() -> None:
     assert not [r for r in model.engine.trace if r.kind == "marker"]
 
 
-@pytest.mark.parametrize(
-    "line", ["PS0;", "PS1;", "PA10;", "PA11;", "PA12;", "PA20;", "PA21;", "PA22;"]
-)
+@pytest.mark.parametrize("line", ["PS0;", "PS1;"])
 def test_unimplemented_forms_are_counted_without_touching_the_engine(line: str) -> None:
     seen: list[str] = []
     model = _model(on_not_modelled=seen.append)
@@ -297,7 +299,7 @@ def test_unimplemented_forms_are_counted_without_touching_the_engine(line: str) 
     assert model.handle("FA;") == "FA007000000;"
 
 
-@pytest.mark.parametrize("line", ["PS0;", "PS1;", "PA11;", "PA21;"])
+@pytest.mark.parametrize("line", ["PS0;", "PS1;"])
 @pytest.mark.parametrize("reply", [None, "?;", "data"])
 def test_recorded_answers_win_over_unimplemented_forms(
     line: str, reply: str | None
@@ -325,9 +327,10 @@ def test_recorded_answers_win_over_unimplemented_forms(
         "PA13;",
         "PA23;",
         "PA31;",
+        "PA32;",
+        "PA3;",
+        "PA9;",
         "PA111;",
-        "PA1;",
-        "PA2;",
         "ID0840;",
         "SM0000;",
         "SM1255;",
@@ -578,8 +581,64 @@ def test_selector_domain_is_enforced_by_the_engine_on_every_write() -> None:
     assert not isinstance(outcome, Ok)
     outcome = model.engine.apply(SetSelector(0, "preamp", 3))  # domain 0-2
     assert not isinstance(outcome, Ok)
+    # MOR-6247: the VHF/UHF groups are their own selectors, off/on only.
+    outcome = model.engine.apply(SetSelector(0, "preamp_band1", 2))
+    assert not isinstance(outcome, Ok)
     assert model.handle("GT0;") == "GT00;"
     assert model.handle("PA0;") == "PA00;"
+
+
+def test_preamp_answers_per_band_group_whatever_the_radio_is_tuned_to() -> None:
+    # FTX-1 CAT OM 2508-C, PA: P1 is the band group and P2 the step. The
+    # radio keeps one setting per group and answers the group the request
+    # names, not the one the radio is tuned in (owner bench report,
+    # MOR-6247: at 444 MHz PA0;->PA00;, PA1;->PA10;, PA2;->PA21;). The sim
+    # profile starts MAIN on 2 m, so PA0; below is asked from VHF.
+    model = _model()
+    assert model.handle("FA;") == "FA147225000;"
+    assert [model.handle(line) for line in ("PA0;", "PA1;", "PA2;")] == [
+        "PA00;",
+        "PA10;",
+        "PA20;",
+    ]
+    assert model.handle("PA21;") is None
+    assert model.handle("PA02;") is None
+    assert model.handle("PA0;") == "PA02;"  # HF/50 MHz keeps three steps
+    assert model.handle("PA1;") == "PA10;"  # the other groups are untouched
+    assert model.handle("PA2;") == "PA21;"
+
+
+def test_preamp_refuses_a_step_the_group_lacks_and_an_undeclared_group() -> None:
+    # VHF and UHF are off/on; a third group digit is declared by no rig.
+    model = _model()
+    for line in ("PA12;", "PA22;", "PA3;", "PA9;", "PA30;", "PA31;"):
+        assert model.handle_with_outcome(line) == ("?;", Refused("native_refusal")), (
+            line
+        )
+    assert model.handle("PA0;") == "PA00;"
+    assert model.handle("PA1;") == "PA10;"
+    assert model.handle("PA2;") == "PA20;"
+
+
+def test_preamp_without_band_groups_keeps_the_single_pa0_form() -> None:
+    # rigs/ft991a.toml pins PA P1 at 0 and declares no band groups: the
+    # preamp is the one ``preamp`` selector and every other P1 is refused.
+    rig = load_rig(ROOT / "rigs" / "ft991a.toml")
+    profile = load_sim_profile(
+        ROOT / "rigplane_testkit" / "sim" / "profiles" / "ft991a.toml",
+        root=ROOT,
+        rig_path=ROOT / "rigs" / "ft991a.toml",
+    )
+    model = YaesuCatModel(
+        build_ftx1_engine(profile, rig, clock=ManualClock(), seed=7),
+        identity=rig.expected_identity_ids[0],
+    )
+    assert model.handle("PA01;") is None
+    assert model.handle("PA0;") == "PA01;"
+    for line in ("PA1;", "PA10;", "PA21;"):
+        assert model.handle_with_outcome(line) == ("?;", Refused("native_refusal")), (
+            line
+        )
 
 
 def test_model_imports_only_the_allowed_modules() -> None:

@@ -50,3 +50,7 @@ class UsbSnapshot:
     portaudio: PortAudioEnumeration
     unavailable: tuple[Unavailable, ...]
     serial_devices: tuple[str, ...] = ()
+    card_directions: tuple[tuple[str, tuple[Flow, ...]], ...] = ()
+    """The directions the OS itself says a sound card has, by the USB device
+    id that owns the card. Empty where the OS does not say (not the same as
+    a card without a direction)."""

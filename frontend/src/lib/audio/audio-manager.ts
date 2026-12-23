@@ -78,6 +78,10 @@ const AUDIO_STATS_INTERVAL_MS = 1500;
 // TX_FAILURE_TOAST_CODES; a string reason here is a server refusal path and
 // keeps the generic txAudioStopped behaviour.
 const SERVER_TX_REFUSAL = 'audio_start: TX audio unavailable';
+// MOR-6241: the station computer lists no playback device for the radio, so
+// the server refused the transmit start alone; receive on the same socket
+// goes on.
+const SERVER_TX_DEVICE_REFUSAL_PREFIX = 'audio_start: TX audio failed to start:';
 const SERVER_RX_REFUSAL_PREFIX = 'audio_start: RX audio failed to start:';
 // The publishable RX-start failure categories (src/rigplane/audio/
 // usb_driver.py: audio_start_failure_reason) that mean the radio's USB
@@ -102,6 +106,14 @@ interface RxFailureAdvice {
 const STATION_DEVICE_NEEDED: RxFailureAdvice = {
   text: 'The radio\'s audio devices could not be paired automatically. The station\'s audio device has to be chosen on the station computer — whoever runs the station can do it in its audio device settings.',
   code: 'rxAudioStationDeviceNeeded',
+};
+
+/** MOR-6241: the station computer lists no playback device for the radio, so
+ *  the transmit start was refused; receive is not affected. The English
+ *  fallback text and the toast code (`core.toast.txAudioStationDeviceMissing`). */
+const TX_STATION_DEVICE_MISSING: RxFailureAdvice = {
+  text: 'The radio\'s transmit sound device was not found on the station computer. Close programs that use the radio\'s sound card, or choose the device in the audio settings there, then try again.',
+  code: 'txAudioStationDeviceMissing',
 };
 
 // MOR-5389: the publishable RX-start failure categories whose advice is one
@@ -1031,6 +1043,11 @@ class AudioManager {
           && (msg.message === 'controller_audio_busy' || msg.message === 'controller_invalid'))) {
         this._failTxAudio(msg.message);
       } else if (typeof msg.message === 'string'
+        && msg.message.startsWith(SERVER_TX_DEVICE_REFUSAL_PREFIX)) {
+        // MOR-6241: the server refused this transmit start alone (no playback
+        // device for the radio on the station computer). Receive is untouched.
+        this._failTxAudio(msg.message);
+      } else if (typeof msg.message === 'string'
         && msg.message.startsWith(SERVER_RX_REFUSAL_PREFIX) && this._rxEnabled) {
         // End only failed RX demand; keep concurrent TX and allow an explicit
         // retry. Do not expose backend/native details in operator banners.
@@ -1193,10 +1210,15 @@ class AudioManager {
     this.txAdmission?.resolve(reason);
     console.error(`[audio-ws] TX audio failed, stopping TX audio: ${reason}`);
     if (typeof failure === 'string') {
+      // MOR-6241: the station lists no playback device for the radio — its
+      // own advice, not "the transmission ended early".
+      const stationDeviceMissing = failure.startsWith(SERVER_TX_DEVICE_REFUSAL_PREFIX);
       this._operatorNotifier?.(
         'error',
-        `TX audio failed: ${reason}`,
-        failure === SERVER_TX_REFUSAL ? 'txAudioServerUnavailable' : 'txAudioStopped',
+        stationDeviceMissing ? TX_STATION_DEVICE_MISSING.text : `TX audio failed: ${reason}`,
+        failure === SERVER_TX_REFUSAL ? 'txAudioServerUnavailable'
+          : stationDeviceMissing ? TX_STATION_DEVICE_MISSING.code
+            : 'txAudioStopped',
       );
     } else {
       this._operatorNotifier?.(

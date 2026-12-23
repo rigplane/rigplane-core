@@ -538,11 +538,14 @@ class AudioStartFailureDetailPublic(_Strict):
     taken). ``pairingCheck`` can give a more specific cause for a pairing
     refusal. On ``device_in_use`` only, MOR-5628 adds the endpoint that was
     opened (with its PortAudio device name), the modes, the raw error and
-    who holds it; see ``api_contract.AudioStartFailureDetailRecord``."""
+    who holds it; see ``api_contract.AudioStartFailureDetailRecord``.
+    ``missingDirection`` (MOR-6241) is the direction whose device is
+    missing when the refusal is one direction's own."""
 
     reason: str
     candidates: list[AudioCandidateSummaryPublic] | None
     pairingCheck: str = Field(default=None)
+    missingDirection: Literal["rx", "tx"] = Field(default=None)
     treeReadCause: Literal[
         "native_pending", "powershell_fallback", "pool_saturated"
     ] = Field(default=None)

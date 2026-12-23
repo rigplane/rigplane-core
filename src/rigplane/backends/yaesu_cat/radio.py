@@ -43,6 +43,7 @@ from ...exceptions import (
 )
 from ...exceptions import ConnectionError as RadioConnectionError
 from ...profiles.control_domain import (
+    PreampBandGroup,
     control_display_band,
     decode_control_domain,
     encode_control_domain,
@@ -2993,35 +2994,79 @@ class YaesuCatRadio:
         """
         await self.set_attenuator(1 if db > 0 else 0, receiver=receiver)
 
-    async def read_preamp(self, band: int = 0) -> int:
-        """Read preamp setting (0–2) without mutating legacy state.
+    async def _preamp_band_group(self, receiver: int) -> PreampBandGroup:
+        """The preamp band group of *receiver*'s tuned frequency (MOR-6247).
 
-        Args:
-            band: 0 = HF/50 MHz (PA0). Sub-band variants not yet supported.
-        """
-        result = await self._query("get_preamp")
-        return int(result["value"])
-
-    async def get_preamp(self, band: int = 0) -> int:
-        """Get preamp setting (0–2).
-
-        Args:
-            band: 0 = HF/50 MHz (PA0). Sub-band variants not yet supported.
-        """
-        return await self.read_preamp(band)
-
-    async def set_preamp(self, level: int, receiver: int = 0, *, band: int = 0) -> None:
-        """Set preamp setting.
-
-        Args:
-            level: Preamp level, must be one of the profile's declared
-                ``[preamp] values`` (e.g. FTX-1 declares 0/1/2 = IPO/AMP1/AMP2).
-            receiver: Ignored (FTX-1 single preamp path). Present for protocol compat.
-            band: 0 = HF/50 MHz, 1 = VHF, 2 = UHF.
+        On a profile declaring ``[[preamp.band_groups]]`` the preamp
+        command's first digit is the band group, so the tuned frequency
+        is read fresh from the radio — never taken from the legacy
+        ``self._state`` mirror, which the observation adapter does not
+        write and which can therefore be stale (the MOR-507 rule for the
+        filter-width mode). The one resolver serves the poll, ``get`` and
+        ``set``; a caller never chooses the group.
 
         Raises:
-            CommandError: If ``level`` is not in the profile's declared
-                preamp domain (MOR-1523, mirrors MOR-1522's AGC fix).
+            CommandError: No declared group covers the tuned frequency.
+                Nothing is sent in that case.
+        """
+        freq_hz = await self.read_freq(receiver)
+        band_group = self.profile.resolve_pre_band_group(freq_hz)
+        if band_group is None:
+            raise CommandError(
+                f"No preamp band group covers {freq_hz} Hz on {self._config.model!r}"
+            )
+        return band_group
+
+    async def read_preamp(self, receiver: int = 0) -> int:
+        """Read the preamp step without mutating legacy state.
+
+        On a profile without ``[[preamp.band_groups]]`` the profile's
+        fixed read form goes out as before and *receiver* selects nothing
+        (FT-991A: ``PA0;``). On a profile with groups the read addresses
+        the group of *receiver*'s tuned frequency (MOR-6247).
+
+        Raises:
+            CatReplyValidationError: The radio echoed another band group
+                than the one asked for.
+        """
+        if not self.profile.pre_band_groups:
+            result = await self._query("get_preamp")
+            return int(result["value"])
+        band_group = await self._preamp_band_group(receiver)
+        result = await self._query("get_preamp", band=band_group.group)
+        if result["band"] != str(band_group.group):
+            raise CatReplyValidationError(
+                "preamp band group mismatch: requested "
+                f"{band_group.group}, received {result['band']}"
+            )
+        return int(result["value"])
+
+    async def get_preamp(self, receiver: int = 0) -> int:
+        """Get the preamp step of *receiver*'s band group (see read_preamp)."""
+        return await self.read_preamp(receiver)
+
+    async def set_preamp(self, level: int, receiver: int = 0) -> None:
+        """Set the preamp step of *receiver*'s band group.
+
+        On a profile without ``[[preamp.band_groups]]`` the band digit is
+        the profile's fixed one (FT-991A: ``PA0{value};``). On a profile
+        with groups the write addresses the group of *receiver*'s tuned
+        frequency and must be one of that group's steps (MOR-6247): a step
+        the group does not have is refused here and never sent to another
+        group.
+
+        Args:
+            level: Preamp step; must be one of the profile's declared
+                ``[preamp] values`` and, with band groups, of the current
+                group's own ``values``.
+            receiver: The receiver whose tuned frequency picks the band
+                group.
+
+        Raises:
+            CommandError: ``level`` is outside the radio-wide
+                ``[preamp] values`` (checked before any CAT I/O), or
+                outside the current group's steps, or no group covers the
+                tuned frequency.
         """
         pre_values = self._config.pre_values
         if pre_values is not None and level not in pre_values:
@@ -3029,6 +3074,17 @@ class YaesuCatRadio:
                 f"Preamp level must be one of {sorted(pre_values)} for "
                 f"{self._config.model!r}, got {level}"
             )
+        band = 0
+        if self.profile.pre_band_groups:
+            band_group = await self._preamp_band_group(receiver)
+            if level not in band_group.values:
+                raise CommandError(
+                    f"Preamp level must be one of {sorted(band_group.values)} "
+                    f"for {self._config.model!r} on band group "
+                    f"{band_group.group} ({band_group.min_hz}-"
+                    f"{band_group.max_hz} Hz), got {level}"
+                )
+            band = band_group.group
         await self._write("set_preamp", band=str(band), value=str(level))
 
     # -- D3: DSP (NB/NR/Notch) ----------------------------------------------

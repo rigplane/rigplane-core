@@ -663,7 +663,8 @@ async def test_cached_tree_does_not_select_missing_endpoint(monkeypatch, virtual
     tree = usb_driver.classify_audio_start_failure(raised.value).tree_overrun
     assert tree == usb_driver.UsbTreeOverrun("native_pending", 125, "last_good", 125)
     assert driver.selected_rx_device is None
-    assert driver.selected_tx_device is None
+    # MOR-6241: the playback device the cached tree named is still found.
+    assert driver.selected_tx_device.index == 5
 
 
 @virtual_clock
@@ -1240,15 +1241,41 @@ def test_windows_public_resolver_uses_shared_rule_for_cmedia_shape(
 
 @pytest.mark.parametrize("index", [1, 5])
 async def test_driver_refuses_pair_indices_missing_from_backend(monkeypatch, index):
-    from rigplane.audio.usb_driver import AudioDeviceSelectionError, UsbAudioDriver
+    """MOR-6241: only the direction whose pair index is gone refuses; the
+    other one starts. Index 1 is the pair's capture device, 5 its playback."""
+    from rigplane.audio.usb_driver import (
+        AudioDeviceSelectionError,
+        UsbAudioDriver,
+        classify_audio_start_failure,
+    )
 
     backend, _ = _inject_windows(monkeypatch, _w1_session())
     devices = [device for device in backend.list_devices() if int(device.id) != index]
     monkeypatch.setattr(backend, "list_devices", lambda: devices)
     driver = UsbAudioDriver(backend=backend, serial_port="COM3")
-    with pytest.raises(AudioDeviceSelectionError, match="enumerated audio devices"):
-        await driver.start_rx(lambda _frame: None)
-    assert not backend.rx_streams
+    missing = "rx" if index == 1 else "tx"
+    try:
+        if missing == "tx":
+            # Only the playback device is gone: receive starts all the same.
+            await driver.start_rx(lambda _frame: None)
+        with pytest.raises(
+            AudioDeviceSelectionError, match="enumerated audio devices"
+        ) as raised:
+            if missing == "rx":
+                await driver.start_rx(lambda _frame: None)
+            else:
+                await driver.start_tx()
+        detail = classify_audio_start_failure(raised.value)
+        assert (detail.detail_reason, detail.missing_direction) == (
+            "topology_mismatch",
+            missing,
+        )
+        assert len(backend.rx_streams) == (0 if missing == "rx" else 1)
+        assert not backend.tx_streams
+        assert not driver.tx_running
+    finally:
+        await driver.stop_tx()
+        await driver.stop_rx()
 
 
 @pytest.mark.parametrize(
