@@ -3,7 +3,6 @@
   import { onDestroy, onMount, type Snippet } from 'svelte';
   import { t } from '$lib/i18n';
   import { RX_AF_LEVEL_MAX } from '$lib/audio/rx-player';
-  import RxAudioPanel from '../components-v2/panels/RxAudioPanel.svelte';
   import { LAN_MOD_INPUT_SOURCE } from '$lib/radio/mod-input';
   import { toRadioViewModel } from '$lib/runtime/adapters/radio-view-model-adapter';
   import { ValueControl } from '../components-v2/controls/value-control';
@@ -559,9 +558,6 @@
          zone's tab order is unchanged (MOR-1069/MOR-1304 mounting canon). -->
     {#if linkLost}
       <p class="rx-audio-row" data-testid="rx-audio-link">{LINK_LOST_TEXT}</p>
-    {/if}
-    {#if liveOffered}
-      <RxAudioPanel listeningOnly />
     {/if}
   {/if}
 {/snippet}

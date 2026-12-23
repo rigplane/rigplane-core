@@ -1036,9 +1036,9 @@ describe('the txAux surface mounts only when the view model carries the group', 
     // MOR-1347: zone-less direct mount keeps rx-tx last, after rx-audio.
     // MOR-2438: the idle READY session span is absent; the hidden status row
     // retains only its RF mark/label contract and occupies no layout space.
-    // MOR-5917: this fixture offers LIVE audio, so the monitor choices are
-    // followed by the listening switch, its hint and its status.
-    + 'section div button button button div label input span span '
+    // MOR-6132: the monitor choices are no longer followed by a listening
+    // switch; noise reduction is a key in the DSP panel.
+    + 'section div button button button '
     // MOR-4829: AF's unavailable explanation adds one sr-only span after its slider.
     + 'label span div div div div div div span output div button button button output div button button output section p span span p div button button ul';
 

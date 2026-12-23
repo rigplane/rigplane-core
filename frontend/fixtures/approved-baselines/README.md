@@ -2,7 +2,17 @@
 
 Tracked, reviewed screenshots compared by `npm run test:e2e:visual` (`playwright.visual.config.ts`, whose `testDir` runs every `*.spec.ts` under `tests/e2e/visual/`): `visual-baselines.spec.ts` for a representative slice of the MOR-1070/1085 fixture matrix, `gallery-baselines.spec.ts` (MOR-2219) for the `gallery-*` rows below, which preserve individual instrument looks rendered on the `?demo=control-buttons` page, and `spectrum-baselines.spec.ts` for the `spectrum-panel--managed-frame` row. Distinct from `frontend/fixtures-baselines/` (gitignored capture OUTPUT from `capture.mjs`/`capture-ptt.mjs`) — this directory is the APPROVED, committed comparison target.
 
-## Linux re-pin provenance — 2026-12-21 MOR-5917 RX noise reduction
+## Linux re-pin provenance — 2026-12-22 MOR-6132 noise reduction moves to the DSP panel
+
+The `unified-instrument` and `panadapter-first` PNGs at both desktop and
+1100×800 sizes, and `manifest.json`, come from Linux run
+[51180069646](https://github.com/rigplane/rigplane-core/actions/runs/51180069646)
+(`visual.yml` with `regenerate=true`) on branch `codex/MOR-6132-rnn` at
+`78bcec72ee6712573d97733e6df45e8d76963cb5`. The four captures no longer show
+the **Noise reduction (RNNoise)** switch and its text in **RX AUDIO**, and the
+panels below move up. No other approved PNG was regenerated.
+
+## Linux re-pin provenance — 2026-12-21 MOR-5917 RX noise reduction (superseded)
 
 Commit `d68a43ee5` copied the `unified-instrument` and `panadapter-first` PNGs
 at both desktop and 1100×800 sizes from Linux run
