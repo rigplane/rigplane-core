@@ -446,13 +446,16 @@ class RigctldTransport:
         lines behind it have arrived. The connection then sits exactly
         at the next command, as after any other read.
 
-        A refusal, an unreadable line, a non-integer version line, or a
-        block longer than :data:`_DUMP_STATE_LINES_MAX` retires the
-        connection: mid-block there is no line a later command could
-        sync to. Any integer version parses -- older daemons report
-        ``0`` with the same fields -- so a capability read never costs
-        a working link. Callers apply the usual read tolerance (a daemon
-        that cannot answer must not break connecting or control).
+        The read never costs the connection, whatever the peer answers
+        (a short block, garbage, a refusal, silence): an unreadable or
+        incomplete reply raises :class:`CommandError` and leaves the
+        socket open, so control and transmit release keep their link.
+        A buffered tail is discarded by the next command's stale drain;
+        a tail arriving later is indistinguishable from any late daemon
+        line and surfaces through the ordinary per-command read errors.
+        Any integer version parses -- older daemons report ``0`` with
+        the same fields. Callers apply the usual read tolerance (a
+        daemon that cannot answer must not break connecting or control).
         """
         command = r"\dump_state"
         async with self._exchange() as (reader, writer):
@@ -462,11 +465,20 @@ class RigctldTransport:
             for _ in range(_DUMP_STATE_LINES_MAX):
                 try:
                     line = await self._read_line(
-                        command, reader, writer, require_trailing_newline=True
+                        command,
+                        reader,
+                        writer,
+                        require_trailing_newline=True,
+                        close_on_error=False,
                     )
-                except (CommandError, ValueError) as exc:
-                    # Unreadable or overlong: the rest of the reply is unknown.
-                    await self._close_connection(reader, writer)
+                except (
+                    CommandError,
+                    RadioConnectionError,
+                    RadioTimeoutError,
+                    ValueError,
+                ) as exc:
+                    # Unreadable or incomplete: the rest of the reply is
+                    # unknown, but the link stays up for the next command.
                     raise CommandError(
                         f"External rigctld returned an unreadable reply to {command!r}."
                     ) from exc
@@ -482,7 +494,6 @@ class RigctldTransport:
                     )
                 lines.append(line)
                 if len(lines) == 1 and not _INTEGER_LINE.fullmatch(line.strip()):
-                    await self._close_connection(reader, writer)
                     raise CommandError(
                         f"External rigctld returned malformed dump_state "
                         f"version line {line!r}."
@@ -493,9 +504,9 @@ class RigctldTransport:
                 ):
                     return DumpStateBlock(lines=tuple(lines), preamp_index=preamp_index)
             # No complete block behind a whole page of lines: the reply has
-            # no end the next command could be synced to, so the connection
-            # goes.
-            await self._close_connection(reader, writer)
+            # no end the next command could be synced to, but the link
+            # stays up all the same -- the caller treats the block as
+            # unreadable and the next command re-syncs with its stale drain.
             raise CommandError(
                 f"External rigctld returned more than {_DUMP_STATE_LINES_MAX} "
                 f"lines for query {command!r} without completing its "
@@ -677,7 +688,15 @@ class RigctldTransport:
         writer: asyncio.StreamWriter | None,
         *,
         require_trailing_newline: bool = False,
+        close_on_error: bool = True,
     ) -> str:
+        """Read one reply line, retiring the connection on failure by default.
+
+        With ``close_on_error=False`` a timeout, a transport error, or a
+        closed peer raises without retiring: the caller keeps the link
+        (``query_dump_state`` reads a block with no closing line, so an
+        incomplete reply must not cost the connection its control path).
+        """
         if reader is None:
             raise RadioConnectionError("External rigctld connection is closed.")
         try:
@@ -689,19 +708,22 @@ class RigctldTransport:
             self._unanswered_read = command
             raise
         except TimeoutError as exc:
-            await self._close_connection(reader, writer)
+            if close_on_error:
+                await self._close_connection(reader, writer)
             raise RadioTimeoutError(
                 f"External rigctld command {command!r} timed out after "
                 f"{self.timeout:.3g}s."
             ) from exc
         except OSError as exc:
-            await self._close_connection(reader, writer)
+            if close_on_error:
+                await self._close_connection(reader, writer)
             raise RadioConnectionError(
                 f"Connection to external rigctld at {self.host}:{self.port} "
                 f"failed while reading response to {command!r}: {exc}"
             ) from exc
         if raw == b"" or (require_trailing_newline and not raw.endswith(b"\n")):
-            await self._close_connection(reader, writer)
+            if close_on_error:
+                await self._close_connection(reader, writer)
             raise RadioConnectionError(
                 f"External rigctld at {self.host}:{self.port} closed the "
                 f"connection while handling {command!r}."

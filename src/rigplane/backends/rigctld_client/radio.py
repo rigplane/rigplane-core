@@ -89,6 +89,14 @@ _SUPPORTED_COMMANDS = {
 #: width in Hz, and no passband is 1..3 Hz wide.
 _FILTER_NUMBER_MAX = 3
 
+#: MOR-6232. The preamp shape served before the daemon list was read: a
+#: daemon that refuses ``\dump_state`` outright (no capability block at
+#: all, e.g. an older or minimal rigctld) keeps this legacy two-step
+#: list, so control keeps working as it did before the list was read.
+#: A daemon that answers the block -- short, empty, or garbled -- is
+#: taken at its word instead: with no list only level 0 is allowed.
+_LEGACY_PREAMP_DB_VALUES: tuple[int, ...] = (10, 20)
+
 
 @dataclass(frozen=True, slots=True)
 class _ReadbackCorrelation:
@@ -1603,10 +1611,15 @@ class RigctldClientRadio:
 
         MOR-6232. ``\\dump_state`` is read-only: rigctld answers it from
         its own capability block and touches nothing on the radio. Like
-        the mode list it waits while a transmit release is owed. No
-        answer, a refusal, or an unparsable block leaves the values as
-        they were (an empty list then allows only level 0); a lost
-        connection is healed by the ordinary reconnect.
+        the mode list it waits while a transmit release is owed. The
+        block read never costs the main connection -- whatever the peer
+        answers, control and transmit release keep their link -- and the
+        wait is bounded by the transport's own read timeout. No answer
+        or an unparsable block leaves the values as they were (an empty
+        list then allows only level 0); a daemon that refuses the
+        command outright keeps the legacy list instead. A lost
+        connection is healed by the ordinary reconnect. Transports
+        without the capability read (test doubles) are simply skipped.
         """
         composition = getattr(self, "_managed_tx_composition", None)
         if (
@@ -1617,9 +1630,19 @@ class RigctldClientRadio:
         ):
             return
         self._preamp_lists_asked = True
+        query_dump_state = getattr(self._transport, "query_dump_state", None)
+        if query_dump_state is None:
+            return
         try:
-            block = await self._transport.query_dump_state()
+            block = await query_dump_state()
             values = parse_dump_state_preamp_values(block)
+        except RigctldCommandError as exc:
+            # The daemon refuses the command: no capability block to take
+            # at its word, so the legacy list stands (a wrong value fails
+            # loud at the daemon with RPRT -1, as before MOR-6232).
+            logger.info("rigctld-client preamp list refused: %s", exc)
+            self._preamp_db_values = _LEGACY_PREAMP_DB_VALUES
+            return
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
             logger.info("rigctld-client preamp list unavailable: %s", exc)
             return

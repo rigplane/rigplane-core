@@ -51,7 +51,9 @@
     "tx": true,
     "txBands": null,
     "preValues": [
-      0
+      0,
+      1,
+      2
     ],
     "vfoScheme": "single",
     "webrtc": {
