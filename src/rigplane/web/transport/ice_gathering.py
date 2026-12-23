@@ -920,12 +920,17 @@ class TurnAllocationError(ConnectionError):
         self.reason = reason
 
 
+class _TurnPeerRefused(Exception):
+    pass
+
+
 @dataclass
 class _TurnAllocation:
     on_failure: Callable[[TurnFailureReason], None] | None
     connection: Any
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     sends: set[asyncio.Task[Any]] = field(default_factory=set)
+    refused_peers: set[tuple[str, int]] = field(default_factory=set)
     connection_lost: asyncio.Event = field(default_factory=asyncio.Event)
     close_task: asyncio.Task[None] | None = None
     deadline: float = 0.0
@@ -963,14 +968,21 @@ def _log_selected_pair(connection: Any) -> None:
         logger.info("webrtc.ice.selected local=%s remote=%s", local, remote)
 
 
-def _uses_turn_allocation(connection: Any, client: Any) -> bool:
-    """Check aioice's live pairs for the ICE protocol attached to this relay."""
+def _uses_turn_allocation(
+    connection: Any, client: Any, peer: tuple[str, int] | None = None
+) -> bool:
+    """Check aioice's live pairs for this relay, optionally for a specific peer."""
     if connection is None:
         return False
     try:
         receiver = client.receiver
         return receiver is not None and any(
-            pair.protocol is receiver and pair.local_candidate.type == "relay"
+            pair.protocol is receiver
+            and (
+                pair.local_candidate.type == "relay"
+                if peer is None
+                else pair.remote_addr == peer
+            )
             for pair in _nominated_pairs(connection).values()
         )
     except Exception:
@@ -1274,13 +1286,15 @@ def install_ice_gathering_policy() -> None:
         if allocation is None:
             await original_send_data(self, data, addr)
             return
-        if allocation.close_task is not None:
+        if allocation.close_task is not None or addr in allocation.refused_peers:
             return
         task = asyncio.current_task()
         assert task is not None
         allocation.sends.add(task)
         try:
             await original_send_data(self, data, addr)
+        except _TurnPeerRefused:
+            pass
         finally:
             allocation.sends.discard(task)
 
@@ -1340,6 +1354,13 @@ def install_ice_gathering_policy() -> None:
     async def _locked_turn_request(
         client: Any, request: Any, allocation: _TurnAllocation
     ) -> Any:
+        peer = (
+            request.attributes["XOR-PEER-ADDRESS"]
+            if request.message_method == aioice_stun.Method.CHANNEL_BIND
+            else None
+        )
+        if peer in allocation.refused_peers:
+            raise _TurnPeerRefused
         method = request.message_method.name
         failure: TurnFailureReason = TURN_ALLOCATION_LOST
         error_code = None
@@ -1362,8 +1383,24 @@ def install_ice_gathering_policy() -> None:
                 return await client.request(request)
         except aioice_stun.TransactionFailed as exc:
             error_code = exc.response.error_code
-            if error_code not in _TURN_LOSS_ERRORS:
-                raise
+            if peer is None:
+                if error_code not in _TURN_LOSS_ERRORS:
+                    raise
+            elif error_code != 437 and not _uses_turn_allocation(
+                allocation.connection, client, peer
+            ):
+                # One ICE candidate's refusal; 437 is about the allocation itself.
+                allocation.refused_peers.add(peer)
+                waiters = client.peer_connect_waiters.get(peer)
+                if waiters is not None:
+                    # aioice forwards the exception to every waiter, including cancelled ones.
+                    waiters[:] = [waiter for waiter in waiters if not waiter.done()]
+                logger.warning(
+                    "webrtc.turn.peer_refused method=%s error_code=%s",
+                    method,
+                    error_code,
+                )
+                raise _TurnPeerRefused from None
             if retrying and error_code == 401:
                 failure = TURN_CREDENTIALS_EXPIRED
         except (aioice_stun.TransactionError, OSError):

@@ -25,6 +25,7 @@ _LOOPBACK = ("127.0.0.1", 0)
 _PRIVATE_PEER = ("10.0.0.7", 5000)
 _REALM = "test-realm"
 _NONCE = b"test-nonce"
+_NEXT_NONCE = b"next-nonce"
 _KEY = turn.make_integrity_key("user", _REALM, "pw")
 
 
@@ -45,14 +46,16 @@ class _RelaySocket(asyncio.DatagramProtocol):
 
 
 class _TurnResponder(asyncio.DatagramProtocol):
-    def __init__(self) -> None:
+    def __init__(self, challenge_private: bool) -> None:
         self.transport: asyncio.DatagramTransport
         self.available: list[_RelaySocket] = []
         self.allocations: dict[_Address, _RelaySocket] = {}
         self.refused: Counter[tuple[_Address, _Address]] = Counter()
         self.accepted: set[_Address] = set()
         self.refusal_sent = asyncio.Event()
+        self.bind_accepted = asyncio.Event()
         self.deleted = asyncio.Event()
+        self.challenge_private = challenge_private
 
     def datagram_received(self, data: bytes, addr: _Address) -> None:
         if turn.is_channel_data(data):
@@ -102,7 +105,12 @@ class _TurnResponder(asyncio.DatagramProtocol):
                 response_class = stun.Class.ERROR
                 # As captured from the real relay: empty reason, no NONCE, no REALM.
                 response_attrs = {"ERROR-CODE": (401, "")}
-                sign = False
+                if self.challenge_private and self.refused[addr, peer] == 1:
+                    response_attrs.update(NONCE=_NEXT_NONCE, REALM=_REALM)
+                else:
+                    if self.challenge_private:
+                        assert attrs["NONCE"] == _NEXT_NONCE
+                    sign = False
             else:
                 self.allocations[addr].channels[attrs["CHANNEL-NUMBER"]] = peer
                 self.accepted.add(peer)
@@ -120,8 +128,10 @@ class _TurnResponder(asyncio.DatagramProtocol):
         if sign:
             response.add_message_integrity(_KEY)
         self.transport.sendto(bytes(response), addr)
-        if refused:
+        if refused and "NONCE" not in response_attrs:
             self.refusal_sent.set()
+        if method == stun.Method.CHANNEL_BIND and not refused:
+            self.bind_accepted.set()
 
     async def assert_no_deletion(self) -> None:
         await self.deleted.wait()
@@ -140,14 +150,16 @@ def _private_candidate() -> Any:
     )
 
 
-async def _dial(refused: str) -> tuple[Counter[tuple[_Address, _Address]], list[Any]]:
+async def _dial(
+    refused: str, *, challenge_private: bool = False
+) -> tuple[Counter[tuple[_Address, _Address]], list[Any]]:
     """Connect two relay-only peers; ``refused`` names who sees the private one."""
     install_ice_gathering_policy()
     loop = asyncio.get_running_loop()
     unhandled: list[dict[str, Any]] = []
     previous_handler = loop.get_exception_handler()
     loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
-    server = _TurnResponder()
+    server = _TurnResponder(challenge_private)
     try:
         async with AsyncExitStack() as cleanup, asyncio.timeout(10):
             server.transport, _ = await loop.create_datagram_endpoint(
@@ -190,6 +202,24 @@ async def _dial(refused: str) -> tuple[Counter[tuple[_Address, _Address]], list[
             }[refused]
             for connection in sees_private:
                 await connection.add_remote_candidate(_private_candidate())
+            public_addr = None
+            if challenge_private:
+                public_socket, _ = await loop.create_datagram_endpoint(
+                    asyncio.DatagramProtocol, local_addr=_LOOPBACK
+                )
+                cleanup.callback(public_socket.close)
+                public_addr = public_socket.get_extra_info("sockname")
+                await sees_private[0].add_remote_candidate(
+                    ice.Candidate(
+                        foundation="public-peer",
+                        component=1,
+                        transport="udp",
+                        priority=_private_candidate().priority - 1,
+                        host=public_addr[0],
+                        port=public_addr[1],
+                        type="srflx",
+                    )
+                )
             for local, remote, candidate in (
                 (offerer, answerer, answerer_relay),
                 (answerer, offerer, offerer_relay),
@@ -207,6 +237,9 @@ async def _dial(refused: str) -> tuple[Counter[tuple[_Address, _Address]], list[
                 # With one side refused, start it only after that 401 is sent.
                 if refused != "both":
                     await server.refusal_sent.wait()
+                if public_addr is not None:
+                    await server.bind_accepted.wait()
+                    assert public_addr in server.accepted
                 await second_peer.connect()
                 await first
                 await offerer.send(b"through both relays")
@@ -216,10 +249,13 @@ async def _dial(refused: str) -> tuple[Counter[tuple[_Address, _Address]], list[
                 assert not server.deleted.is_set()
                 deletion.cancel()
 
-            assert server.accepted == {
+            expected = {
                 (offerer_relay.host, offerer_relay.port),
                 (answerer_relay.host, answerer_relay.port),
             }
+            if public_addr is not None:
+                expected.add(public_addr)
+            assert server.accepted == expected
             assert len(server.refused) == len(sees_private), server.refused
         next_turn = loop.create_future()
         loop.call_soon(next_turn.set_result, None)
@@ -234,6 +270,15 @@ async def _dial(refused: str) -> tuple[Counter[tuple[_Address, _Address]], list[
 @pytest.mark.parametrize("refused", ["answerer", "offerer", "both"])
 async def test_relay_connects_after_private_peer_refusal(refused: str) -> None:
     await _dial(refused)
+
+
+@pytest.mark.timeout(15)
+async def test_relay_connects_after_private_peer_refusal_on_nonce_retry() -> None:
+    attempts, unhandled = await _dial("offerer", challenge_private=True)
+    assert [(peer, count) for (_, peer), count in attempts.items()] == [
+        (_PRIVATE_PEER, 2)
+    ]
+    assert not unhandled, unhandled
 
 
 @pytest.mark.timeout(15)
