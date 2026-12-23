@@ -116,6 +116,11 @@ async def _read_all(reader: asyncio.StreamReader, *, timeout: float = 1.0) -> by
         return b""
 
 
+async def _read_eof(reader: asyncio.StreamReader) -> None:
+    """The server closed the connection; a socket left open fails the row."""
+    assert await asyncio.wait_for(reader.read(4096), timeout=5.0) == b""
+
+
 class _ContractPrewarmRadio:
     def __init__(self, mode: str, data_mode: bool = False) -> None:
         self.mode = mode
@@ -1966,8 +1971,7 @@ class TestQuit:
         w.write(b"q\n")
         await w.drain()
 
-        data = await _read_all(r)
-        assert data == b""  # server closed the connection
+        await _read_eof(r)  # server closed the connection
         await _close(w)
 
     async def test_quit_decrements_client_count(
@@ -1976,9 +1980,10 @@ class TestQuit:
         proto.parse_line.return_value = RigctldCommand("q", "quit")
 
         r, w = await _connect(server)
+        await await_until(lambda: server._client_count == 1)
         w.write(b"q\n")
         await w.drain()
-        await _read_all(r)
+        await _read_eof(r)
 
         await await_until(lambda: server._client_count == 0)
         await _close(w)
@@ -2203,8 +2208,7 @@ class TestMaxClients:
 
         # One extra — should be rejected.
         r_extra, w_extra = await _connect(server)
-        data = await _read_all(r_extra)
-        assert data == b""  # immediate EOF
+        await _read_eof(r_extra)  # rejected: closed by the server
 
         for r, w in connections:
             await _close(w)
@@ -2220,7 +2224,7 @@ class TestMaxClients:
 
         w.write(b"q\n")
         await w.drain()
-        await _read_all(r)
+        await _read_eof(r)
 
         await await_until(lambda: server._client_count == 0)
         await _close(w)
@@ -2304,13 +2308,14 @@ class TestGracefulShutdown:
         await srv.start()
 
         r, w = await _connect(srv)
-        await await_until(lambda: srv._client_count == 1)
+        # A reply proves the client's handler is running, not only registered.
+        w.write(b"f\n")
+        await w.drain()
+        assert await asyncio.wait_for(r.read(4096), timeout=5.0)
 
         await srv.stop()
 
-        # Client should receive EOF after server stops.
-        data = await _read_all(r)
-        assert data == b""
+        await _read_eof(r)  # the stop closed the connection
         await _close(w)
 
     async def test_stop_cancels_all_tasks(
