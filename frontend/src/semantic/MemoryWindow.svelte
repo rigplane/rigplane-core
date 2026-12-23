@@ -688,10 +688,12 @@
   }
 
   /** The read-back entry replaces its row (a cleared slot drops it); the
-   *  notice says plainly what happened — never silence. */
+   *  notice says plainly what happened — never silence. On a radio without
+   *  a list (the number grid) the entry stays out of the book: the grid is
+   *  what it is, and the next Store reads the channel again (MOR-6205). */
   function applyWriteResult(result: RadioMemoryResult, slot: string): void {
     const entry = result.entry;
-    if (entry !== null) {
+    if (entry !== null && radio?.readable === true) {
       const book = radio?.book;
       if (book !== undefined) {
         const key = `${entry.group}/${entry.channel}`;
@@ -944,8 +946,9 @@
       </div>
     {/if}
     {#if place === 'radio' && showClearPicker}
-      <!-- MOR-6205: the number grid's channels cannot be read back, so both
-           the target and the question live in one dialog. -->
+      <!-- MOR-6205: the number grid names no slot, so both the target and
+           the question live in one dialog; the read-back after it lands in
+           the notice, never in the book. -->
       <div class="mw-write">
         <UiButton
           testid="mw-clear-open"

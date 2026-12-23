@@ -98,14 +98,13 @@ describe('MOR-6205 requestRadioStore', () => {
     const result = await requestRadioStore(
       { group: 0, channel: 5, frequencyHz: FREQ, mode: 'LSB' },
       async () => stored(0, 5),
-      true,
     );
     expect(result).toMatchObject({ outcome: 'refused', message: 'core.memory.window.writeStale' });
     expect(h.calls).toHaveLength(0);
   });
 
   it('sends the grouped select without recall, then the write (readable radio)', async () => {
-    const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5), true);
+    const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5));
     await Promise.resolve();
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
       { name: 'set_memory_mode', params: { channel: 5, group: 0, recall: false } },
@@ -120,9 +119,9 @@ describe('MOR-6205 requestRadioStore', () => {
     await expect(promise).resolves.toMatchObject({ outcome: 'stored', group: 0, channel: 5 });
   });
 
-  it('sends the explicit no-recall select on a channel-listed radio and only reports what was sent', async () => {
+  it('reads back a channel-listed slot after the write and reports the store', async () => {
     const readSlot = vi.fn(async () => stored(0, 5));
-    const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot, false);
+    const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
     await Promise.resolve();
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
       { name: 'set_memory_mode', params: { channel: 5, recall: false } },
@@ -131,12 +130,62 @@ describe('MOR-6205 requestRadioStore', () => {
     await untilCalls(2);
     expect(h.calls.map(({ name }) => name)).toEqual(['set_memory_mode', 'memory_write']);
     ackPending(1);
+    await expect(promise).resolves.toMatchObject({ outcome: 'stored', group: null, channel: 5 });
+    expect(readSlot).toHaveBeenCalledExactlyOnceWith(null, 5);
+  });
+
+  it('reports a mismatch read back on a channel-listed slot', async () => {
+    const promise = requestRadioStore(
+      { group: null, channel: 5, frequencyHz: FREQ, mode: MODE },
+      async () => stored(0, 5, 7_100_000, 'LSB'),
+    );
+    await Promise.resolve();
+    ackPending(0);
+    await untilCalls(2);
+    ackPending(1);
+    const result = await promise;
+    expect(result.outcome).toBe('mismatch');
+    expect(result.entry).toMatchObject({ frequencyHz: 7_100_000, mode: 'LSB' });
+  });
+
+  it('reports an empty read-back on a channel-listed slot as not stored', async () => {
+    const empty: MemoryEntryDto = { group: 0, channel: 5, empty: true, status: 'empty' };
+    const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => empty);
+    await Promise.resolve();
+    ackPending(0);
+    await untilCalls(2);
+    ackPending(1);
+    const result = await promise;
+    expect(result.outcome).toBe('not-stored');
+    expect(result.entry).toEqual(empty);
+  });
+
+  it('says only what was sent when the server has no memory listing (404)', async () => {
+    const readSlot = vi.fn(async (): Promise<MemoryEntryDto | null> => {
+      throw new Error('fetchMemoryPage: 404');
+    });
+    const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
+    await Promise.resolve();
+    ackPending(0);
+    await untilCalls(2);
+    ackPending(1);
     await expect(promise).resolves.toMatchObject({ outcome: 'sent', entry: null });
-    expect(readSlot).not.toHaveBeenCalled();
+  });
+
+  it('reports a non-404 read failure as unread, not sent', async () => {
+    const readSlot = vi.fn(async (): Promise<MemoryEntryDto | null> => {
+      throw new Error('fetchMemoryPage: 503');
+    });
+    const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
+    await Promise.resolve();
+    ackPending(0);
+    await untilCalls(2);
+    ackPending(1);
+    await expect(promise).resolves.toMatchObject({ outcome: 'unread' });
   });
 
   it('reports a refused select and never sends the write', async () => {
-    const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5), true);
+    const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5));
     await Promise.resolve();
     failPending(0, 'the radio refused the select');
     await expect(promise).resolves.toMatchObject({ outcome: 'refused', message: 'the radio refused the select' });
@@ -144,7 +193,7 @@ describe('MOR-6205 requestRadioStore', () => {
   });
 
   it('reports a refused select on a channel-listed radio and never sends the write', async () => {
-    const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5), false);
+    const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5));
     await Promise.resolve();
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
       { name: 'set_memory_mode', params: { channel: 5, recall: false } },
@@ -156,7 +205,7 @@ describe('MOR-6205 requestRadioStore', () => {
 
   it('reports a refused write and never reads back', async () => {
     const readSlot = vi.fn(async () => stored(0, 5));
-    const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot, true);
+    const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
     await Promise.resolve();
     ackPending(0);
     await untilCalls(2);
@@ -167,7 +216,7 @@ describe('MOR-6205 requestRadioStore', () => {
 
   it('reports an empty slot as not stored', async () => {
     const empty: MemoryEntryDto = { group: 0, channel: 6, empty: true, status: 'empty' };
-    const promise = requestRadioStore({ group: 0, channel: 6, frequencyHz: FREQ, mode: MODE }, async () => empty, true);
+    const promise = requestRadioStore({ group: 0, channel: 6, frequencyHz: FREQ, mode: MODE }, async () => empty);
     await Promise.resolve();
     ackPending(0);
     await untilCalls(2);
@@ -181,7 +230,6 @@ describe('MOR-6205 requestRadioStore', () => {
     const promise = requestRadioStore(
       { group: 0, channel: 5, frequencyHz: FREQ, mode: MODE },
       async () => stored(0, 5, 7_100_000, 'LSB'),
-      true,
     );
     await Promise.resolve();
     ackPending(0);
@@ -199,7 +247,6 @@ describe('MOR-6205 requestRadioStore', () => {
     const promise = requestRadioStore(
       { group: 0, channel: 7, frequencyHz: FREQ, mode: MODE },
       entry === null ? async () => { throw new Error('no route'); } : async () => entry,
-      true,
     );
     await Promise.resolve();
     ackPending(0);
@@ -210,7 +257,7 @@ describe('MOR-6205 requestRadioStore', () => {
 
   it('reads an older server entry without a status', async () => {
     const legacy: MemoryEntryDto = { group: 0, channel: 5, empty: false, frequencyHz: FREQ, mode: MODE };
-    const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => legacy, true);
+    const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => legacy);
     await Promise.resolve();
     ackPending(0);
     await untilCalls(2);
@@ -225,7 +272,7 @@ describe('MOR-6205 requestRadioClear', () => {
 
   it('clears the chosen group and channel, then reports the emptied slot', async () => {
     const empty: MemoryEntryDto = { group: 0, channel: 5, empty: true, status: 'empty' };
-    const promise = requestRadioClear({ group: 0, channel: 5 }, async () => empty, true);
+    const promise = requestRadioClear({ group: 0, channel: 5 }, async () => empty);
     await Promise.resolve();
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
       { name: 'memory_clear', params: { channel: 5, group: 0 } },
@@ -237,26 +284,55 @@ describe('MOR-6205 requestRadioClear', () => {
   });
 
   it('reports a channel the radio kept as still stored', async () => {
-    const promise = requestRadioClear({ group: 0, channel: 5 }, async () => stored(0, 5), true);
+    const promise = requestRadioClear({ group: 0, channel: 5 }, async () => stored(0, 5));
     await Promise.resolve();
     ackPending(0);
     await expect(promise).resolves.toMatchObject({ outcome: 'still-stored' });
   });
 
-  it('sends the bare clear on a channel-listed radio and only reports what was sent', async () => {
-    const readSlot = vi.fn(async () => null);
-    const promise = requestRadioClear({ group: null, channel: 5 }, readSlot, false);
+  it('reads back a channel-listed slot after the bare clear and reports it cleared', async () => {
+    const readSlot = vi.fn(async (): Promise<MemoryEntryDto | null> => ({
+      group: 0, channel: 5, empty: true, status: 'empty',
+    }));
+    const promise = requestRadioClear({ group: null, channel: 5 }, readSlot);
     await Promise.resolve();
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
       { name: 'memory_clear', params: { channel: 5 } },
     ]);
     ackPending(0);
+    await expect(promise).resolves.toMatchObject({ outcome: 'cleared' });
+    expect(readSlot).toHaveBeenCalledExactlyOnceWith(null, 5);
+  });
+
+  it('reports a still-stored channel-listed slot after the bare clear', async () => {
+    const promise = requestRadioClear({ group: null, channel: 5 }, async () => stored(0, 5));
+    await Promise.resolve();
+    ackPending(0);
+    await expect(promise).resolves.toMatchObject({ outcome: 'still-stored' });
+  });
+
+  it('says only what was sent when the server has no memory listing (404)', async () => {
+    const readSlot = vi.fn(async (): Promise<MemoryEntryDto | null> => {
+      throw new Error('fetchMemoryPage: 404');
+    });
+    const promise = requestRadioClear({ group: null, channel: 5 }, readSlot);
+    await Promise.resolve();
+    ackPending(0);
     await expect(promise).resolves.toMatchObject({ outcome: 'sent', entry: null });
-    expect(readSlot).not.toHaveBeenCalled();
+  });
+
+  it('reports a non-404 read failure after the clear as unread, not sent', async () => {
+    const readSlot = vi.fn(async (): Promise<MemoryEntryDto | null> => {
+      throw new Error('fetchMemoryPage: 500');
+    });
+    const promise = requestRadioClear({ group: null, channel: 5 }, readSlot);
+    await Promise.resolve();
+    ackPending(0);
+    await expect(promise).resolves.toMatchObject({ outcome: 'unread' });
   });
 
   it('reports a refused clear with the server message', async () => {
-    const promise = requestRadioClear({ group: 0, channel: 5 }, async () => null, true);
+    const promise = requestRadioClear({ group: 0, channel: 5 }, async () => null);
     await Promise.resolve();
     failPending(0, 'a group/band is required to address a memory channel on this radio');
     await expect(promise).resolves.toMatchObject({

@@ -1481,6 +1481,98 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Sent to 02.');
   });
 
+  it('a number-grid store reports the read-back but leaves the book alone', async () => {
+    const onStore = vi.fn(async () => ({
+      outcome: 'stored' as const,
+      group: null,
+      channel: 2,
+      entry: {
+        group: 0, channel: 2, empty: false, status: 'stored' as const,
+        frequencyHz: 145_250_000, mode: 'FM',
+      },
+      frequencyHz: 145_250_000,
+      mode: 'FM',
+      message: null,
+    }));
+    const probe = vi.fn(async () => (
+      { group: 0, channel: 2, empty: true, status: 'empty' } as const
+    ));
+    const radio = radioOf({
+      readable: false, numberSelect: { first: 1, last: 3 }, canStore: true, onStore, onProbeSlot: probe,
+    });
+    const root = render({ radio, vfo: VFO });
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '2');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    // The empty probe answer writes without a question, and the read-back
+    // names the stored slot — but the grid never gains a row: the entry
+    // stays out of the unread book.
+    expect(root.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Stored in 02.');
+    expect(radio.book.entries).toHaveLength(0);
+  });
+
+  it('a number-grid store reports a read-back that disagrees', async () => {
+    const onStore = vi.fn(async () => ({
+      outcome: 'mismatch' as const,
+      group: null,
+      channel: 2,
+      entry: {
+        group: 0, channel: 2, empty: false, status: 'stored' as const,
+        frequencyHz: 7_100_000, mode: 'LSB',
+      },
+      frequencyHz: 145_250_000,
+      mode: 'FM',
+      message: null,
+    }));
+    const probe = vi.fn(async () => (
+      { group: 0, channel: 2, empty: true, status: 'empty' } as const
+    ));
+    const radio = radioOf({
+      readable: false, numberSelect: { first: 1, last: 3 }, canStore: true, onStore, onProbeSlot: probe,
+    });
+    const root = render({ radio, vfo: VFO });
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '2');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('not what was sent');
+    expect(radio.book.entries).toHaveLength(0);
+  });
+
+  it('a number-grid clear reports the read-back but leaves the book alone', async () => {
+    const onClear = vi.fn(async () => ({
+      outcome: 'cleared' as const,
+      group: null,
+      channel: 2,
+      entry: { group: 0, channel: 2, empty: true, status: 'empty' as const },
+      frequencyHz: null,
+      mode: null,
+      message: null,
+    }));
+    const radio = radioOf({
+      readable: false, numberSelect: { first: 1, last: 3 }, canClear: true, onClear,
+    });
+    const root = render({ radio, vfo: VFO });
+
+    (root.querySelector('[data-testid="mw-clear-open"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-clear-channel'), '2');
+    (root.querySelector('[data-testid="mw-clear-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(onClear).toHaveBeenCalledExactlyOnceWith({ group: null, channel: 2 });
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Cleared 02.');
+    expect(radio.book.entries).toHaveLength(0);
+  });
+
   it('an occupied number-grid channel asks before anything is written', async () => {
     const onStore = vi.fn(async () => ({
       outcome: 'sent' as const, group: null, channel: 2,

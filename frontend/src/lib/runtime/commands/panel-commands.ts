@@ -411,8 +411,16 @@ export interface RadioStoreRequest extends RadioMemorySlot {
 
 export type RadioClearRequest = RadioMemorySlot;
 
-/** One read-back attempt the window supplies (its book's fetchPage for the slot). */
-export type ReadMemorySlot = (group: number, channel: number) => Promise<MemoryEntryDto | null>;
+/**
+ * One read-back attempt the window supplies (its book's fetchPage for the slot).
+ * `group: null` is a channel-addressed radio (IC-7300 and others with the
+ * write record): the server defaults it to the profile's first group — the
+ * same single read the pre-write probe makes (MOR-6205).
+ */
+export type ReadMemorySlot = (
+  group: number | null,
+  channel: number,
+) => Promise<MemoryEntryDto | null>;
 
 export type RadioMemoryOutcome =
   | 'stored' | 'not-stored' | 'mismatch'
@@ -460,17 +468,31 @@ function awaitCommandAck(id: string, originalEpoch: number): Promise<{ ok: boole
 }
 
 /**
+ * Whether the read-back failed because the radio cannot be read at all
+ * (MOR-6205): the server answers the single read with 404 "no memory
+ * listing" (`web/server.py: _serve_memories`). `fetchMemoryPage`
+ * (transport/http-client.ts) throws `fetchMemoryPage: <status>` on any
+ * non-2xx answer, so a 404 in that shape is that answer — every other
+ * status, and every other failure, is a failed read-back, never "sent".
+ */
+function isNoMemoryListing(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /fetchMemoryPage:\s*404\b/.test(message);
+}
+
+/**
  * Store the CURRENT frequency and mode into the chosen slot (MOR-6205) and
- * read it back where the radio can report it. The select names the slot
- * without recalling (`recall: false`, with the group the window chose on a
- * grouped radio), then `memory_write`. A refused or failed command resolves `refused` with the
- * message — never a throw, never silence. On a radio the program cannot
- * read back the verdict is only what was sent (`sent`).
+ * read it back: the same single-channel read on every radio, grouped or
+ * channel-addressed. The select names the slot without recalling
+ * (`recall: false`, with the group the window chose on a grouped radio),
+ * then `memory_write`. A refused or failed command resolves `refused` with the
+ * message — never a throw, never silence. A radio that cannot be read at
+ * all (the server answers the single read with 404 "no memory listing")
+ * keeps today's "sent" message.
  */
 export async function requestRadioStore(
   request: RadioStoreRequest,
   readSlot: ReadMemorySlot,
-  readable: boolean,
 ): Promise<RadioMemoryResult> {
   const base = {
     group: request.group,
@@ -507,12 +529,14 @@ export async function requestRadioStore(
   }
   const written = await awaitCommandAck(writeLifecycle.id, writeLifecycle.originalEpoch);
   if (!written.ok) return { ...base, outcome: 'refused', message: written.message };
-  if (!readable || request.group === null) return { ...base, outcome: 'sent' };
   let entry: MemoryEntryDto | null = null;
   try {
     entry = await readSlot(request.group, request.channel);
-  } catch {
-    entry = null;
+  } catch (error) {
+    // A radio that cannot be read at all keeps today's "sent" message; a
+    // failed read anywhere else is an unread read-back.
+    if (isNoMemoryListing(error)) return { ...base, outcome: 'sent' };
+    return { ...base, outcome: 'unread' };
   }
   if (!entry) return { ...base, outcome: 'unread' };
   // The view-side twin is `slotStatus` (memory-list-format.ts): unknown
@@ -532,16 +556,15 @@ export async function requestRadioStore(
 }
 
 /**
- * Clear the chosen slot (MOR-6205) and read it back where the radio can
- * report it. `memory_clear` carries the group the window chose on a grouped
- * radio (the server refuses a group-less clear there) and the bare channel
- * elsewhere — the old window's verb. Same `refused`/`sent` contract as
- * `requestRadioStore`.
+ * Clear the chosen slot (MOR-6205) and read it back: the same
+ * single-channel read as the Store path, on every radio. `memory_clear`
+ * carries the group the window chose on a grouped radio (the server
+ * refuses a group-less clear there) and the bare channel elsewhere — the
+ * old window's verb. Same `refused`/`sent` contract as `requestRadioStore`.
  */
 export async function requestRadioClear(
   request: RadioClearRequest,
   readSlot: ReadMemorySlot,
-  readable: boolean,
 ): Promise<RadioMemoryResult> {
   const base = {
     group: request.group,
@@ -566,12 +589,14 @@ export async function requestRadioClear(
     return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
   }
   if (!cleared.ok) return { ...base, outcome: 'refused', message: cleared.message };
-  if (!readable || request.group === null) return { ...base, outcome: 'sent' };
   let entry: MemoryEntryDto | null = null;
   try {
     entry = await readSlot(request.group, request.channel);
-  } catch {
-    entry = null;
+  } catch (error) {
+    // A radio that cannot be read at all keeps today's "sent" message; a
+    // failed read anywhere else is an unread read-back.
+    if (isNoMemoryListing(error)) return { ...base, outcome: 'sent' };
+    return { ...base, outcome: 'unread' };
   }
   if (!entry) return { ...base, outcome: 'unread' };
   const status = entry.status === 'stored' || entry.status === 'empty' || entry.status === 'unreadable'

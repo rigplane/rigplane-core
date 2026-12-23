@@ -825,23 +825,22 @@
       memoryBook.reset(); // a radio or connection change drops the book
       memoryRadioKey = key;
     }
-    // MOR-6205: the Store/Clear verdicts resolve after the read-back of
-    // the chosen slot (fetchPage for that group and channel) — or `null`
-    // for a radio the program cannot read back.
-    const readSlot = async (group: number, channel: number) => {
-      const page = await memoryHandlers.fetchPage({ group, start: channel, count: 1 });
+    // MOR-6205: the Store/Clear read-back of the chosen slot — the same
+    // single-channel read the pre-write probe makes (the server defaults a
+    // group-less read to the profile's first group). A channel-addressed
+    // radio without a list reads back exactly like a grouped one; a radio
+    // the server cannot read at all (404 "no memory listing") keeps the
+    // "sent" verdict instead (panel-commands).
+    const readSlot = async (group: number | null, channel: number) => {
+      const page = group !== null
+        ? await memoryHandlers.fetchPage({ group, start: channel, count: 1 })
+        : await memoryHandlers.fetchPage({ start: channel, count: 1 });
       return page.entries[0] ?? null;
     };
     // MOR-6205: the Store dialog's probe of a slot the book does not know
-    // (a number-grid channel, or a group or page not read yet) — the
-    // read-back slot read for a grouped radio, the same single read
-    // without a group for a channel-addressed one (the server defaults it
-    // to the profile's first group).
-    const probeSlot = async (group: number | null, channel: number) => {
-      if (group !== null) return readSlot(group, channel);
-      const page = await memoryHandlers.fetchPage({ start: channel, count: 1 });
-      return page.entries[0] ?? null;
-    };
+    // (a number-grid channel, or a group or page not read yet) — the same
+    // single read as the read-back above.
+    const probeSlot = async (group: number | null, channel: number) => readSlot(group, channel);
     memoryRadio = {
       name: caps.model,
       readable,
@@ -852,9 +851,9 @@
       onTuneNumber: memoryHandlers.onRecall,
       canStore,
       canClear,
-      onStore: (request) => requestRadioStore(request, readSlot, readable),
+      onStore: (request) => requestRadioStore(request, readSlot),
       onProbeSlot: probeSlot,
-      onClear: (request) => requestRadioClear(request, readSlot, readable),
+      onClear: (request) => requestRadioClear(request, readSlot),
     };
   });
   /** The radio's observed memory channel; the group is unreported, never guessed. */
