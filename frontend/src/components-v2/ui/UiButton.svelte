@@ -165,6 +165,11 @@
     outline-offset: -2px;
   }
 
+  .ui-button.is-primary:focus-visible {
+    outline: 2px solid var(--ui-accent);
+    outline-offset: 2px;
+  }
+
   @media (hover: none), (pointer: coarse) {
     .ui-button {
       padding: 6px 9px;

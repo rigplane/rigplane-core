@@ -135,6 +135,21 @@ describe('UiButton', () => {
     expect(el.getAttribute('title')).toBe('Channel actions: tune, edit');
   });
 
+  it('primary draws the focus ring outside, every other button inside', () => {
+    // MOR-6208 ruling: primary keeps the same colour and width but moves
+    // the ring outside (offset 2px); everything else keeps -2px.
+    const source = readFileSync(sveltePath, 'utf8');
+    const style = source.match(/<style>([\s\S]*)<\/style>/);
+    expect(style, 'UiButton.svelte must carry its <style> block').not.toBeNull();
+    const css = style![1];
+    expect(css).toMatch(
+      /\.ui-button:focus-visible\s*\{\s*outline:\s*2px solid var\(--ui-accent\);\s*outline-offset:\s*-2px;\s*\}/,
+    );
+    expect(css).toMatch(
+      /\.ui-button\.is-primary:focus-visible\s*\{\s*outline:\s*2px solid var\(--ui-accent\);\s*outline-offset:\s*2px;\s*\}/,
+    );
+  });
+
   it('is a plain button by default', () => {
     const { target } = setup({}, 'Delete');
     expect(button(target).type).toBe('button');

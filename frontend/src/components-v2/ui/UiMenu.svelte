@@ -128,7 +128,7 @@
   }
 
   .ui-menu {
-    width: min(310px, 100%);
+    width: min(310px, 100vw - 24px);
     padding: 8px;
     border: 1px solid var(--ui-line);
     border-radius: var(--ui-radius-window);
@@ -142,7 +142,7 @@
     align-items: center;
     gap: var(--ui-gap);
     width: 100%;
-    height: 40px;
+    min-height: 40px;
     padding: 0 10px;
     border: 0;
     border-radius: var(--ui-radius);
@@ -151,8 +151,6 @@
     font-size: 14px;
     font-weight: 500;
     line-height: 1.25;
-    white-space: nowrap;
-    overflow: hidden;
     cursor: pointer;
   }
 
@@ -190,7 +188,12 @@
 
   .ui-caption {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
+  }
+
+  @media (hover: none), (pointer: coarse) {
+    .ui-row {
+      min-height: 44px;
+    }
   }
 </style>

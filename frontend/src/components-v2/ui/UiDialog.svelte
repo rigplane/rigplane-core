@@ -21,6 +21,8 @@
     onClose: () => void;
     children: Snippet;
     footer?: Snippet;
+    /** Optional small meta text beside the title (e.g. "444.825 000 FM"). */
+    meta?: Snippet;
   }
 
   let {
@@ -32,6 +34,7 @@
     onClose,
     children,
     footer,
+    meta,
   }: Props = $props();
 
   const titleId = $props.id();
@@ -116,6 +119,7 @@
     >
       <header class="ui-header">
         <h1 id={titleId}>{title}</h1>
+        {#if meta}<span class="ui-meta">{@render meta()}</span>{/if}
         <UiButton
           variant="quiet"
           icon
@@ -179,6 +183,12 @@
     font-size: 19px;
     font-weight: 650;
     overflow-wrap: anywhere;
+  }
+
+  .ui-meta {
+    margin-right: auto;
+    color: var(--ui-text-soft);
+    font-size: 13px;
   }
 
   .ui-cross {

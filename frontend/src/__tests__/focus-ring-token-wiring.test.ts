@@ -218,6 +218,7 @@ describe('MOR-2522: no focus frames', () => {
 
     const offenders: string[] = [];
     const uiRingHolders = new Set<string>();
+    const primaryRingHolders = new Set<string>();
     for (const file of walk(FRONTEND_SRC)) {
       const path = relative(FRONTEND_SRC, file);
       for (const rule of rules(styles(file))) {
@@ -233,10 +234,21 @@ describe('MOR-2522: no focus frames', () => {
           outline?.[1].trim() === '2px solid var(--ui-accent)' &&
           offset?.[1].trim() === '-2px';
         if (uiRing) uiRingHolders.add(path);
-        if (outline && outline[1].trim() !== 'none' && !forcedColors && !uiRing) {
+        // MOR-6208 ruling: the filled (primary) button draws the same ring
+        // outside itself. Allowed only here — UiButton only, a focus
+        // selector naming .is-primary, the exact approved outline and
+        // offset — nowhere else, in no other form.
+        const primaryRing =
+          path === 'components-v2/ui/UiButton.svelte' &&
+          /:focus-visible/.test(rule.selector) &&
+          /\.is-primary/.test(rule.selector) &&
+          outline?.[1].trim() === '2px solid var(--ui-accent)' &&
+          offset?.[1].trim() === '2px';
+        if (primaryRing) primaryRingHolders.add(path);
+        if (outline && outline[1].trim() !== 'none' && !forcedColors && !uiRing && !primaryRing) {
           offenders.push(`${path}: ${rule.selector} declares outline ${outline[1].trim()}`);
         }
-        if (offset && !forcedColors && !uiRing) {
+        if (offset && !forcedColors && !uiRing && !primaryRing) {
           offenders.push(`${path}: ${rule.selector} declares outline-offset`);
         }
         // No kept owner paints a border or a background under a focus
@@ -269,6 +281,12 @@ describe('MOR-2522: no focus frames', () => {
       'components-v2/ui/UiMenu.svelte',
       'components-v2/ui/UiSelect.svelte',
       'components-v2/ui/UiTextField.svelte',
+    ]);
+
+    // The MOR-6208 primary exemption is a pin too: the outside ring must
+    // exist on the primary button only, in exactly this form.
+    expect([...primaryRingHolders].sort()).toEqual([
+      'components-v2/ui/UiButton.svelte',
     ]);
 
     const readers = walk(FRONTEND_SRC)
