@@ -120,12 +120,12 @@ describe('MOR-6205 requestRadioStore', () => {
     await expect(promise).resolves.toMatchObject({ outcome: 'stored', group: 0, channel: 5 });
   });
 
-  it('sends the bare select on a channel-listed radio and only reports what was sent', async () => {
+  it('sends the explicit no-recall select on a channel-listed radio and only reports what was sent', async () => {
     const readSlot = vi.fn(async () => stored(0, 5));
     const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot, false);
     await Promise.resolve();
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
-      { name: 'set_memory_mode', params: { channel: 5 } },
+      { name: 'set_memory_mode', params: { channel: 5, recall: false } },
     ]);
     ackPending(0);
     await untilCalls(2);
@@ -138,6 +138,17 @@ describe('MOR-6205 requestRadioStore', () => {
   it('reports a refused select and never sends the write', async () => {
     const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5), true);
     await Promise.resolve();
+    failPending(0, 'the radio refused the select');
+    await expect(promise).resolves.toMatchObject({ outcome: 'refused', message: 'the radio refused the select' });
+    expect(h.calls.map(({ name }) => name)).toEqual(['set_memory_mode']);
+  });
+
+  it('reports a refused select on a channel-listed radio and never sends the write', async () => {
+    const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5), false);
+    await Promise.resolve();
+    expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
+      { name: 'set_memory_mode', params: { channel: 5, recall: false } },
+    ]);
     failPending(0, 'the radio refused the select');
     await expect(promise).resolves.toMatchObject({ outcome: 'refused', message: 'the radio refused the select' });
     expect(h.calls.map(({ name }) => name)).toEqual(['set_memory_mode']);

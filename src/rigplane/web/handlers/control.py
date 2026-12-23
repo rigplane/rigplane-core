@@ -3792,7 +3792,18 @@ class ControlHandler:
                 if not has_group and not recall:
                     if not 1 <= channel <= 101:
                         raise ValueError(f"channel must be 1-101, got {channel}")
-                    q.put(SetMemoryMode(channel))
+                    if "recall" not in params:
+                        # The bare ``{channel}`` verb: the old window and
+                        # other clients send it; it only enqueues.
+                        q.put(SetMemoryMode(channel))
+                        return {"channel": channel}
+                    # An explicit ``recall: false`` without a group selects
+                    # the same slot the same way, but the reply answers
+                    # after the radio drains it: a refused select stops the
+                    # window's Store before ``memory_write`` (MOR-6205).
+                    await self._queue_memory_selection(
+                        SetMemoryMode(channel), q, confirm=True
+                    )
                     return {"channel": channel}
                 memory = getattr(getattr(radio, "profile", None), "memory", None)
                 if recall and (
@@ -3827,11 +3838,14 @@ class ControlHandler:
                         f"{memory.last_channel}, got {channel}"
                     )
                 # An omitted recall with a group keeps its pinned recall
-                # meaning; only an explicit ``recall: false`` selects
-                # (MOR-6205).
+                # meaning and answers at once; an explicit recall and the
+                # new select (``recall: false`` with a group) answer after
+                # the radio drains them (MOR-6205).
                 select = has_group and params.get("recall", True) is False
                 await self._queue_memory_selection(
-                    SetMemoryMode(channel, group, recall=not select), q, confirm=True
+                    SetMemoryMode(channel, group, recall=not select),
+                    q,
+                    confirm="recall" in params,
                 )
                 return {"group": group, "channel": channel}
             case "memory_write":

@@ -434,11 +434,9 @@ export interface RadioMemoryResult {
 
 /**
  * Settles when the lifecycle leaves `pending`: true on `acknowledged`.
- * `memory_write`, `memory_clear` and the grouped select are ok-after-drain
+ * `memory_write`, `memory_clear` and the window's select are ok-after-drain
  * (control.py: `_confirm_memory_command`, `_queue_memory_selection`), so an
- * ack means the radio took the command. The bare channel select answers at
- * enqueue instead — its ack only proves ORDER (the write behind it rides an
- * ordered segment and drains after it), so the WRITE's ack below is the
+ * ack means the radio took the command. The WRITE's ack below is still the
  * gate the read-back waits on, never the select's. Any other terminal state
  * (refused, cancelled, timed-out, superseded) is a failure with the
  * lifecycle's message; the store retires records a few seconds after they
@@ -463,10 +461,9 @@ function awaitCommandAck(id: string, originalEpoch: number): Promise<{ ok: boole
 
 /**
  * Store the CURRENT frequency and mode into the chosen slot (MOR-6205) and
- * read it back where the radio can report it. The old window's verbs, with
- * the group the window chose: the select names the slot without recalling
- * (`recall: false` on a grouped radio, the bare select elsewhere), then
- * `memory_write`. A refused or failed command resolves `refused` with the
+ * read it back where the radio can report it. The select names the slot
+ * without recalling (`recall: false`, with the group the window chose on a
+ * grouped radio), then `memory_write`. A refused or failed command resolves `refused` with the
  * message — never a throw, never silence. On a radio the program cannot
  * read back the verdict is only what was sent (`sent`).
  */
@@ -495,7 +492,7 @@ export async function requestRadioStore(
   let selectLifecycle: CommandLifecycle;
   try {
     selectLifecycle = request.group === null
-      ? dispatchRadioIntent({ name: 'set_memory_mode', params: { channel: request.channel } })
+      ? dispatchRadioIntent({ name: 'set_memory_mode', params: { channel: request.channel, recall: false } })
       : dispatchRadioIntent({ name: 'set_memory_mode', params: { channel: request.channel, group: request.group, recall: false } });
   } catch (error) {
     return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };

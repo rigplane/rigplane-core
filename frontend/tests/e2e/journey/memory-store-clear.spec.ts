@@ -240,7 +240,7 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expect
       .poll(() => sentMemoryCommands(page))
       .toEqual([
-        { name: 'set_memory_mode', params: { channel: 3 } },
+        { name: 'set_memory_mode', params: { channel: 3, recall: false } },
         { name: 'memory_write', params: {} },
       ]);
     // The Store select never puts the radio on the channel.

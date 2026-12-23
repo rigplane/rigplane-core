@@ -1399,6 +1399,62 @@ class TestGroupedSelectAndConfirmedWrite:
                 task.cancel()
 
     @pytest.mark.asyncio
+    async def test_ungrouped_explicit_no_recall_answers_after_drain(self) -> None:
+        from rigplane.web.radio_poller import SetMemoryMode
+
+        # No groups on the channel-addressed IC-7610: the window's select
+        # is ``{channel, recall: false}`` — the same single frame as the
+        # bare form, answered after the radio drains it.
+        handler, queue = self._handler("IC-7610")
+        task = asyncio.create_task(
+            handler._enqueue_command(
+                "set_memory_mode", {"channel": 5, "recall": False}
+            )
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.command == SetMemoryMode(5)
+            assert entry.future is not None
+            entry.future.set_result(None)
+            assert await asyncio.wait_for(task, timeout=5) == {"channel": 5}
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_ungrouped_refused_select_answers_an_error(self) -> None:
+        handler, queue = self._handler("IC-7610")
+        task = asyncio.create_task(
+            handler._enqueue_command(
+                "set_memory_mode", {"channel": 5, "recall": False}
+            )
+        )
+        try:
+            entry = await self._drain_one(queue)
+            assert entry.future is not None
+            entry.future.set_exception(CommandError("the radio refused the select"))
+            with pytest.raises(CommandError, match="refused the select"):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            if not task.done():
+                task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_bare_channel_only_select_still_only_enqueues(self) -> None:
+        from rigplane.web.radio_poller import SetMemoryMode
+
+        # ``{channel}`` alone is the old window's verb: it only enqueues,
+        # with no future to wait on — unchanged by the window's explicit
+        # ``recall: false``.
+        handler, queue = self._handler("IC-7610")
+        assert await handler._enqueue_command("set_memory_mode", {"channel": 5}) == {
+            "channel": 5
+        }
+        entry = await self._drain_one(queue)
+        assert entry.command == SetMemoryMode(5)
+        assert entry.future is None
+
+    @pytest.mark.asyncio
     async def test_websocket_write_answers_after_drain(self) -> None:
         from rigplane.web.radio_poller import MemoryWrite
 
