@@ -298,9 +298,7 @@ class RigctldTransport:
                 lines.append(line)
         return lines
 
-    async def query_choices(
-        self, command: str, *, expected_writer: object | None = None
-    ) -> list[str] | None:
+    async def query_choices(self, command: str) -> list[str]:
         """Send a ``?`` query and return the choice lines the daemon names.
 
         Hamlib answers such a query the way it answers the set command the
@@ -316,13 +314,10 @@ class RigctldTransport:
         arrive in a segment of its own, and a late leftover line would be
         read as that command's answer.
 
-        ``None`` means *expected_writer* was no longer the connection, so
-        nothing was sent. A reply that cannot be read to its complete status
-        line costs the connection.
+        A reply that cannot be read to its complete status line costs the
+        connection.
         """
         async with self._exchange() as (reader, writer):
-            if expected_writer is not None and writer is not expected_writer:
-                return None
             await self._drain_stale(command, reader, writer)
             await self._write_line(command, reader, writer)
             lines: list[str] = []
@@ -331,10 +326,12 @@ class RigctldTransport:
                     line = await self._read_line(
                         command, reader, writer, require_trailing_newline=True
                     )
-                except CommandError:
-                    # Unreadable choices: the rest of the reply is unknown.
+                except (CommandError, ValueError) as exc:
+                    # Unreadable or overlong: the rest of the reply is unknown.
                     await self._close_connection(reader, writer)
-                    raise
+                    raise CommandError(
+                        f"External rigctld returned an unreadable reply to {command!r}."
+                    ) from exc
                 if line.startswith("RPRT "):
                     code = _parse_rprt(line, command)
                     if code != 0:
@@ -540,11 +537,6 @@ class RigctldTransport:
             raise RadioTimeoutError(
                 f"External rigctld command {command!r} timed out after "
                 f"{self.timeout:.3g}s."
-            ) from exc
-        except ValueError as exc:
-            await self._close_connection(reader, writer)
-            raise CommandError(
-                f"External rigctld returned an overlong response to {command!r}."
             ) from exc
         except OSError as exc:
             await self._close_connection(reader, writer)

@@ -1414,7 +1414,6 @@ async def test_radio_core_frequency_mode_ptt_and_vfo() -> None:
 
     assert server.commands_seen == [
         "v",
-        "M ?",
         "f",
         "F 7050000",
         "f",
@@ -1449,8 +1448,7 @@ async def test_set_mode_without_width_sends_nochange_passband() -> None:
         finally:
             await radio.disconnect()
 
-    # MOR-6175: the connect also read the daemon's mode list once.
-    assert server.commands_seen == ["v", "M ?", "m", "M LSB -1", "m"]
+    assert server.commands_seen == ["v", "m", "M LSB -1", "m"]
 
 
 async def test_capabilities_report_the_filter_width_an_answering_daemon_reads() -> None:
@@ -1569,11 +1567,8 @@ async def test_failed_core_setters_leave_radio_state_unchanged() -> None:
         finally:
             await radio.disconnect()
 
-    # ``M`` in the unsupported set refuses the connect-time ``M ?`` too
-    # (MOR-6175): an empty mode list, and the connect still succeeds.
     assert server.commands_seen == [
         "v",
-        "M ?",
         "f",
         "m",
         "t",

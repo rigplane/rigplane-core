@@ -3,7 +3,8 @@
 A radio used through an external rigctld has no RigPlane profile, so the
 capabilities document carried no mode list and the browser drew no mode
 buttons. The client now asks the daemon ``M ?`` -- read-only, answered by
-rigctld from its own mode table -- once per connection and states the list
+rigctld from its own mode table -- once after an explicit connect, as one
+ordinary read of the poll cycle, and states the list
 through :class:`ModeCatalogCapable`; the web capabilities take ``modes``
 from it when no profile resolves.
 
@@ -24,7 +25,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -113,6 +113,15 @@ async def _modes(port: int, route: str = "/api/v1/capabilities") -> list[str]:
     return document["modes"]
 
 
+async def _listed(radio: RigctldClientRadio) -> None:
+    """Wait for the running poll loop to have read the mode list."""
+    await await_until(
+        lambda: radio.provider_modes != (),
+        timeout=10.0,
+        description="the poll loop reading the daemon's mode list",
+    )
+
+
 class _QueuedExecutor:
     """The web layer's own enqueue: it records the command, the queue writes."""
 
@@ -126,26 +135,40 @@ class _QueuedExecutor:
 # ---------------------------------------------------------------------------
 
 
-async def test_connect_reads_the_mode_list_once_and_keeps_the_daemon_tokens() -> None:
-    """``M ?`` is asked once per connection and its tokens are kept exactly as
-    the daemon named them. The query is a read, and the ``RPRT`` status that
-    closes its reply is consumed with it, so the next command is answered in
-    step instead of by that leftover line."""
+async def _poll_once(radio: RigctldClientRadio, observed: list[Any] | None = None):
+    """One production medium cycle -- where the mode list is read. A closed
+    connection is reopened first, by the poller's own recovery."""
+    batch: list[Any] = [] if observed is None else observed
+    poller = radio.create_observation_poller(callback=batch.extend)
+    await poller._reconnect_transport()  # noqa: SLF001
+    await poller._poll_medium()  # noqa: SLF001
+    return poller
+
+
+async def test_the_first_poll_reads_the_mode_list_once_and_keeps_the_daemon_tokens() -> (
+    None
+):
+    """``M ?`` is one ordinary read of the poll cycle: asked once after an
+    explicit connect, its tokens kept exactly as the daemon named them. The
+    ``RPRT`` status that closes its reply is consumed with it, so the next
+    command is answered in step."""
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
         try:
             assert isinstance(radio, ModeCatalogCapable)
+            assert radio.provider_modes == ()
+            assert "M ?" not in fake.commands_seen
+
+            await _poll_once(radio)
             assert provider_mode_catalog(radio) == _MEASURED
             assert radio.provider_modes == _MEASURED
-            assert fake.commands_seen.count("M ?") == 1
             # Read-only: the radio's mode and passband are as they were.
             assert (fake.state.mode, fake.state.passband_hz) == ("USB", 2400)
-
-            # The reply's closing status did not stay behind: both reads are
-            # answered in step, and the list is not asked for again.
             assert await radio.get_freq() == 14_074_000
             assert await radio.get_mode() == ("USB", 2400)
+
+            await _poll_once(radio)
             assert fake.commands_seen.count("M ?") == 1
 
             # A listed token goes back to the daemon as it was named: no
@@ -156,7 +179,7 @@ async def test_connect_reads_the_mode_list_once_and_keeps_the_daemon_tokens() ->
         finally:
             await radio.disconnect()
 
-    # The last list stays while disconnected.
+    # The list stays while disconnected.
     assert radio.provider_modes == _MEASURED
 
 
@@ -201,199 +224,137 @@ _DAEMON_FAILURES: dict[str, Any] = {
 }
 
 
-@pytest.mark.parametrize("failure", sorted(_DAEMON_FAILURES))
-async def test_a_failed_mode_list_is_empty_and_the_radio_still_connects(
+@pytest.mark.parametrize("failure", sorted([*_DAEMON_FAILURES, "silent"]))
+async def test_no_answer_or_a_refusal_leaves_the_list_empty_and_is_not_repeated(
     failure: str,
 ) -> None:
-    """A refusal, a malformed reply or a dropped connection gives an empty
-    list. Connect never fails on it, a surviving connection is answered in
-    step, and -- none of these being a timeout -- the next connection asks
-    again and gets the list once the daemon answers."""
-    behavior: FakeRigctldBehavior = _DAEMON_FAILURES[failure]()
+    """The radio keeps polling without the list, the client's own reconnect
+    does not ask again, and the operator's explicit connect does."""
+    behavior: FakeRigctldBehavior = (
+        FakeRigctldBehavior(command_delays={"M ?": 30.0})
+        if failure == "silent"
+        else _DAEMON_FAILURES[failure]()
+    )
     async with FakeRigctldServer(behavior=behavior) as fake:
-        radio = RigctldClientRadio(host=fake.host, port=fake.port)
+        radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=0.5)
         await radio.connect()
         try:
+            await _poll_once(radio)
             assert radio.provider_modes == ()
             assert fake.commands_seen.count("M ?") == 1
-            assert radio.connected
-            assert await radio.get_freq() == 14_074_000
 
-            # The daemon is fine from here; the next connection asks again.
+            observed: list[Any] = []
+            await _poll_once(radio, observed)
+            assert any(
+                str(item.path) == _FREQ and item.value == 14_074_000
+                for item in observed
+            )
+            assert fake.commands_seen.count("M ?") == 1
+
+            behavior.command_delays.clear()
             behavior.unsupported_commands.clear()
             behavior.malformed_responses.clear()
             behavior.disconnect_commands.clear()
             await radio.disconnect()
-            assert radio.provider_modes == ()
             await radio.connect()
+            await _poll_once(radio)
             assert radio.provider_modes == _MEASURED
             assert fake.commands_seen.count("M ?") == 2
         finally:
             await radio.disconnect()
 
 
-async def test_a_silent_mode_list_is_asked_once_and_polling_recovers(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A timeout is the one failure the client's own recovery must not repeat.
-
-    The transport retires a connection on an unanswered read. Asking again
-    on that reconnect would retire it too, forever, and nothing else would
-    ever be polled. So after one silent ``M ?`` the recovery reopens and
-    polls without the list, the demotion says so once, and only the
-    operator's explicit connect asks again -- the transmit-state read's
-    rule."""
-    async with FakeRigctldServer(
-        behavior=FakeRigctldBehavior(command_delays={"M ?": 30.0})
-    ) as fake:
-        radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=0.5)
-        backend_logger = "rigplane.backends.rigctld_client.radio"
-        with caplog.at_level("WARNING", logger=backend_logger):
-            await radio.connect()  # never raises
-            try:
-                assert radio.provider_modes == ()
-                # The failed read is followed by an immediate reopen.
-                assert radio.connected
-                assert fake.commands_seen.count("M ?") == 1
-
-                # The poll loop's own recovery reopens the transport.
-                observed: list[Any] = []
-                poller = radio.create_observation_poller(callback=observed.extend)
-                await poller._reconnect_transport()  # noqa: SLF001
-                assert radio.connected
-                await poller._poll_medium()  # noqa: SLF001
-                assert any(
-                    str(item.path) == _FREQ and item.value == 14_074_000
-                    for item in observed
-                )
-                # Not asked again on that reconnect: it would have retired it.
-                assert fake.commands_seen.count("M ?") == 1
-                assert radio.provider_modes == ()
-
-                # The operator's explicit connect asks again, and with the
-                # daemon answering by now the list arrives.
-                fake.behavior.command_delays.clear()
-                await radio.disconnect()
-                await radio.connect()
-                assert fake.commands_seen.count("M ?") == 2
-                assert radio.provider_modes == _MEASURED
-            finally:
-                await radio.disconnect()
-
-        demotions = [
-            record.getMessage()
-            for record in caplog.records
-            if record.levelno == logging.WARNING
-            and "mode list read demoted" in record.getMessage()
-        ]
-        assert len(demotions) == 1, [record.getMessage() for record in caplog.records]
-        assert "M ?" in demotions[0]
-
-
-async def test_a_reconnect_reads_the_list_again_and_replaces_the_old_one() -> None:
-    """The last list stays while the connection is gone, so a page that asks
-    in between keeps its mode buttons. The poll loop's own recovery reads the
-    new connection's list and replaces it, and so does the operator's
-    explicit reconnect."""
+async def test_the_clients_own_reconnect_keeps_the_list_and_connect_asks_again() -> (
+    None
+):
+    """The same address is the same daemon: a reconnect by the client neither
+    asks again nor forgets. An explicit connect asks, and the answer
+    replaces the list."""
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
         try:
-            assert radio.provider_modes == _MEASURED
-
-            # The daemon now offers other modes, and the link drops.
+            await _poll_once(radio)
             fake.state.modes = ("LSB", "USB", "CW")
             await radio._transport.close()  # noqa: SLF001
+            await _poll_once(radio)
             assert radio.provider_modes == _MEASURED
-
-            observed: list[Any] = []
-            poller = radio.create_observation_poller(callback=observed.extend)
-            await poller._reconnect_transport()  # noqa: SLF001
-            # Recovery sends nothing optional: the poll cycle asks.
             assert fake.commands_seen.count("M ?") == 1
-            await poller._poll_medium()  # noqa: SLF001
-            assert radio.provider_modes == ("LSB", "USB", "CW")
-            assert any(str(item.path) == _FREQ for item in observed)
 
-            # The operator's disconnect/connect reads it too.
-            fake.state.modes = ("FM",)
             await radio.disconnect()
-            assert radio.provider_modes == ("LSB", "USB", "CW")
             await radio.connect()
-            assert radio.provider_modes == ("FM",)
-            assert fake.commands_seen.count("M ?") == 3
+            await _poll_once(radio)
+            assert radio.provider_modes == ("LSB", "USB", "CW")
+            assert fake.commands_seen.count("M ?") == 2
         finally:
             await radio.disconnect()
 
 
-@pytest.mark.parametrize("failure", sorted([*_DAEMON_FAILURES, "silent"]))
-async def test_a_new_connection_without_a_list_empties_the_old_one(
-    failure: str,
+async def test_the_mode_list_waits_for_a_stop_and_for_a_queued_command(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A new connection that refuses ``M ?``, answers it wrongly or stays
-    silent may belong to another radio: no list from before survives."""
-    async with FakeRigctldServer() as fake:
-        radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=0.5)
-        await radio.connect()
-        try:
-            assert radio.provider_modes == _MEASURED
-
-            if failure == "silent":
-                fake.behavior.command_delays["M ?"] = 30.0
-            else:
-                broken: FakeRigctldBehavior = _DAEMON_FAILURES[failure]()
-                fake.behavior.unsupported_commands |= broken.unsupported_commands
-                fake.behavior.malformed_responses.update(broken.malformed_responses)
-                fake.behavior.disconnect_commands |= broken.disconnect_commands
-            await radio._transport.close()  # noqa: SLF001
-            poller = radio.create_observation_poller(callback=lambda _batch: None)
-            await poller._reconnect_transport()  # noqa: SLF001
-            await poller._poll_medium()  # noqa: SLF001
-
-            assert radio.provider_modes == ()
-        finally:
-            await radio.disconnect()
-
-
-async def test_an_operator_disconnect_during_the_mode_read_stays_disconnected(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The operator's own disconnect cuts a pending ``M ?``. The read must
-    not reopen the connection, empty the list or demote itself over it."""
+    """A stopping poller asks nothing more, and a command still queued when
+    the cycle ends goes first."""
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
         try:
-            poller = radio.create_observation_poller(callback=lambda _batch: None)
-            fake.behavior.command_delays["M ?"] = 1.0
-            await radio._transport.close()  # noqa: SLF001
-            await poller._reconnect_transport()  # noqa: SLF001
-            cycle = asyncio.ensure_future(poller._poll_medium())  # noqa: SLF001
+            queue = CommandQueue()
+            poller = radio.create_observation_poller(
+                callback=lambda _batch: None, command_queue=queue
+            )
+            poller._stop_requested = True  # noqa: SLF001
+            await poller._poll_medium()  # noqa: SLF001
+            assert "M ?" not in fake.commands_seen
+
+            poller._stop_requested = False  # noqa: SLF001
+
+            async def nothing_drained() -> tuple[()]:
+                return ()
+
+            queue.put(SetMode("LSB", receiver=0))
+            monkeypatch.setattr(poller, "_drain_commands", nothing_drained)
+            await poller._poll_medium()  # noqa: SLF001
+            assert "M ?" not in fake.commands_seen
+        finally:
+            await radio.disconnect()
+
+
+async def test_an_operator_disconnect_during_the_mode_read_stays_disconnected() -> None:
+    """The operator's own disconnect cuts a pending ``M ?``; nothing reopens
+    the connection over it."""
+    async with FakeRigctldServer(
+        behavior=FakeRigctldBehavior(command_delays={"M ?": 1.0})
+    ) as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port)
+        await radio.connect()
+        try:
+            cycle = asyncio.ensure_future(_poll_once(radio))
             await await_until(
-                lambda: fake.commands_seen.count("M ?") == 2,
+                lambda: "M ?" in fake.commands_seen,
                 timeout=10.0,
                 description="the poll cycle asking for the mode list",
             )
-            with caplog.at_level("WARNING"):
-                await radio.disconnect()
-                await cycle
+            await radio.disconnect()
+            await cycle
 
             assert not radio.connected
-            assert radio.provider_modes == _MEASURED
-            assert "mode list read demoted" not in caplog.text
+            assert radio.provider_modes == ()
         finally:
             await radio.disconnect()
 
 
 async def test_a_mode_list_cut_off_before_its_status_line_ends_is_no_list() -> None:
     """``RPRT 0`` without its newline, then a closed socket, is a truncated
-    reply: nothing is published and the client is on a working connection."""
+    reply: nothing is published and the ordinary reconnect heals the socket."""
     behavior = FakeRigctldBehavior(partial_replies={"M ?": b"USB CW\nRPRT 0"})
     async with FakeRigctldServer(behavior=behavior) as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
         try:
+            await _poll_once(radio)
             assert radio.provider_modes == ()
+            await _poll_once(radio)
             assert radio.connected
             assert await radio.get_freq() == 14_074_000
         finally:
@@ -410,7 +371,6 @@ async def test_an_unreadable_vfo_reply_still_costs_no_connection() -> None:
         try:
             writer = radio._transport._writer  # noqa: SLF001
             assert writer is not None
-            assert radio.provider_modes == _MEASURED
             assert await radio.get_freq() == 14_074_000
             assert radio._transport._writer is writer  # noqa: SLF001
         finally:
@@ -431,6 +391,7 @@ async def test_the_web_capabilities_carry_the_daemon_modes_for_a_rigctld_radio()
         web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
         try:
             await web.start()
+            await _listed(radio)
             assert await _modes(web.port) == list(fake.state.modes)
             await radio.set_mode("D-STAR")
             assert "M D-STAR -1" in fake.commands_seen
@@ -455,10 +416,10 @@ async def test_a_radio_with_a_profile_keeps_serving_the_profile_modes() -> None:
         radio = RigctldClientRadio(host=fake.host, port=fake.port, model=profile.model)
         await radio.connect()
         try:
-            assert radio.provider_modes == _MEASURED
             web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
             try:
                 await web.start()
+                await _listed(radio)
                 assert await _modes(web.port) == list(profile.modes)
                 assert await _modes(web.port, "/api/v1/info") == list(profile.modes)
             finally:
@@ -470,14 +431,15 @@ async def test_a_radio_with_a_profile_keeps_serving_the_profile_modes() -> None:
 async def test_the_web_capabilities_follow_the_daemon_through_a_reconnect() -> None:
     """The browser refetches the capabilities document when the provider
     epoch changes, which losing the connection is. That request can arrive
-    while nothing is connected: it gets the last list, so the mode buttons
-    stay, and the new connection's answer replaces it."""
+    while nothing is connected: it gets the list, so the mode buttons stay.
+    The operator's explicit connect reads it anew."""
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
         web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
         try:
             await web.start()
+            await _listed(radio)
             assert await _modes(web.port) == list(_MEASURED)
 
             status, body = await _request(web.port, "POST", "/api/v1/radio/disconnect")
@@ -487,10 +449,10 @@ async def test_the_web_capabilities_follow_the_daemon_through_a_reconnect() -> N
             fake.state.modes = ("LSB", "USB", "CW")
             status, body = await _request(web.port, "POST", "/api/v1/radio/connect")
             assert status == 200, body
-            assert await await_until(
-                lambda: fake.commands_seen.count("M ?") == 2,
+            await await_until(
+                lambda: radio.provider_modes == ("LSB", "USB", "CW"),
                 timeout=10.0,
-                description="the reconnect reading the daemon's new mode list",
+                description="the poll cycle reading the daemon's new mode list",
             )
             assert await _modes(web.port) == ["LSB", "USB", "CW"]
         finally:
@@ -637,6 +599,7 @@ async def test_the_web_control_handlers_put_no_filter_number_on_the_wire() -> No
             # commands still queued for its session.
             reader, writer = await _ws_connect("127.0.0.1", web.port, "/api/v1/ws")
             try:
+                await _listed(radio)
                 offered = (await _modes(web.port))[1]  # not the current mode
                 assert offered == "CW"
                 await _ws_send_command(
@@ -735,9 +698,13 @@ async def test_a_mode_list_read_that_costs_the_connection_does_not_cost_transmit
         try:
             await poller.start()
             await await_until(
-                lambda: radio.connected and "f" in fake.commands_seen,
+                lambda: (
+                    radio.connected
+                    and "M ?" in fake.commands_seen
+                    and "f" in fake.commands_seen[fake.commands_seen.index("M ?") :]
+                ),
                 timeout=20.0,
-                description="the poll loop running on an open connection",
+                description="the poll loop running again after the lost read",
             )
             outcome = await composition.authority.ptt_down("press")
             assert outcome is ManagedTxOutcome.ACCEPTED
@@ -747,6 +714,55 @@ async def test_a_mode_list_read_that_costs_the_connection_does_not_cost_transmit
                 description="the daemon keyed",
             )
             assert fake.commands_seen.count("M ?") == 1
+        finally:
+            await composition.shutdown(asyncio.Event())
+            await poller.stop()
+            await radio.disconnect()
+
+
+async def test_the_mode_list_is_not_asked_while_a_release_is_owed(
+    tmp_path: Path,
+) -> None:
+    """While transmit owes a release (the radio is keyed, or an unkey is still
+    to be delivered) the poll cycle asks nothing optional."""
+    async with FakeRigctldServer() as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=2.0)
+        composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+        install_managed_tx_composition(radio, composition)
+        await _ManagedTxRadioSession(radio, composition).__aenter__()
+        server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        prepare_managed_tx_observation_generation(server)
+        await composition.bind_state_store(server.command_state_store)
+        attach_managed_tx_composition(server, composition)
+        poller = radio.create_observation_poller(
+            callback=lambda _: None, command_queue=server.command_queue
+        )
+        poller.bind_managed_tx_authority(composition.authority)
+        poller.bind_provider_generation(
+            capture=lambda: server.command_state_store.provider_generation
+        )
+        try:
+            await poller.start()
+            await _listed(radio)
+            outcome = await composition.authority.ptt_down("press")
+            assert outcome is ManagedTxOutcome.ACCEPTED
+            assert composition.release_required
+
+            radio._modes_asked = False  # noqa: SLF001  (as a new connect would)
+            cycles = fake.commands_seen.count("f") + 3
+            await await_until(
+                lambda: fake.commands_seen.count("f") >= cycles,
+                timeout=20.0,
+                description="three poll cycles while keyed",
+            )
+            assert fake.commands_seen.count("M ?") == 1
+
+            await composition.authority.ptt_up("press")
+            await await_until(
+                lambda: fake.commands_seen.count("M ?") == 2,
+                timeout=20.0,
+                description="the list asked once nothing is owed",
+            )
         finally:
             await composition.shutdown(asyncio.Event())
             await poller.stop()

@@ -229,12 +229,11 @@ class RigctldClientObservationPoller:
         without this the next cycle would fail in ``_write_line`` without
         ever querying rigctld again: one timeout ended polling for good.
         Reuse the transport's own ``connect()`` — the same open path
-        startup uses — rather than a
-        second reconnect mechanism; both loops may race here, and its
-        lifecycle lock plus the ``connected`` short-circuit make that safe.
-        A reopened socket then re-arms the managed-TX provider through the
-        same shared step ``connect()`` ends with (MOR-6174).
-        An *intentional* disconnect
+        startup uses — rather than a second reconnect mechanism; both
+        loops may race here, and its lifecycle lock plus the ``connected``
+        short-circuit make that safe. A reopened socket then re-arms the
+        managed-TX provider through the same shared step ``connect()``
+        ends with (MOR-6174). An *intentional* disconnect
         (``RigctldClientRadio.disconnect``, e.g. the operator's
         ``/api/v1/radio/disconnect``) is never undone here: the radio's
         ``_intentional_disconnect`` flag — the IcomRadio idiom — makes
@@ -356,9 +355,11 @@ class RigctldClientObservationPoller:
                 self._stamp_provider_generation(observations, provider_generation)
             )
         )
-        # MOR-6175: a connection opened by any recovery road names its modes
-        # here, after what that road owed and this cycle's own reads.
-        await self._radio._refresh_modes()  # noqa: SLF001
+        # MOR-6175: the mode list is one ordinary read, made when the link
+        # is up and nothing is owed -- never ahead of a queued command.
+        queue = self._command_queue
+        if not (self._stop_requested or (queue is not None and queue.has_commands)):
+            await self._radio._read_modes_once()  # noqa: SLF001
 
     async def _poll_slow(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -880,18 +881,12 @@ class RigctldClientRadio:
         # not sticky: any answered ``t`` clears it, so the managed unkey
         # verification returns to the read as soon as the rig answers.
         self._ptt_read_refused = False
-        # MOR-6175: the modes the daemon last named with ``M ?``, and the
-        # transport writer the latest read was asked on. The writer is the
-        # connection's identity (the same one the poller's connection
-        # generation uses): every new connection reads the list again.
+        # MOR-6175: the modes the daemon named with ``M ?``, and whether it
+        # was asked since the last explicit ``connect()``. The client's own
+        # reconnect neither asks again nor forgets the list: the same
+        # address is the same daemon.
         self._modes: tuple[str, ...] = ()
-        self._modes_writer: object | None = None
-        # The mode-list read demoted itself after its first unanswered
-        # ``M ?`` -- the transmit-state read's demotion idiom above. That
-        # timeout retired the connection; asking again on the reconnect
-        # would retire that one too, forever, and nothing else would ever
-        # be polled. Only an explicit ``connect()`` asks again.
-        self._mode_list_demoted = False
+        self._modes_asked = False
         # The same intentional-disconnect idiom as IcomRadio: set by
         # disconnect(), cleared by connect(), checked by the poller's
         # reconnect so an operator's disconnect is never undone.
@@ -935,17 +930,11 @@ class RigctldClientRadio:
         # answerability, one reset.
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
-        # MOR-6175: the same rule for the mode list. The operator asked
-        # back in, so the daemon is asked again; the client's own recovery
-        # never touches this latch.
-        self._mode_list_demoted = False
+        # MOR-6175: the operator asked back in, so the next poll cycle asks
+        # the daemon for its mode list again.
+        self._modes_asked = False
         await self._probe_vfo_support()
         await self._publish_managed_tx_command_path()
-        await self._refresh_modes()
-        if not self._transport.connected and not self._intentional_disconnect:
-            # The mode-list read cost the connection: reopen and re-arm.
-            await self._transport.connect()
-            await self._publish_managed_tx_command_path()
 
     async def _publish_managed_tx_command_path(self) -> None:
         """Publish the live command path to the managed-TX composition.
@@ -1020,14 +1009,11 @@ class RigctldClientRadio:
 
     @property
     def provider_modes(self) -> tuple[str, ...]:
-        """The modes the daemon last named.
+        """The modes the daemon named.
 
-        MOR-6175. Read with ``M ?`` once per connection and kept exactly
-        as the daemon named them: the tokens ``m`` answers and ``M <token>
-        -1`` accepts back. Empty until the daemon first answered. The last
-        list stays while disconnected, so a page that asks in between keeps
-        its mode buttons; a new connection replaces it with its own answer,
-        or empties it when the daemon refuses or stays silent there.
+        MOR-6175. Read with ``M ?`` and kept exactly as the daemon named
+        them: the tokens ``m`` answers and ``M <token> -1`` accepts back.
+        Empty until the daemon answered; kept while disconnected.
         """
         return self._modes
 
@@ -1556,38 +1542,27 @@ class RigctldClientRadio:
         else:
             self._vfo_supported = True
 
-    async def _refresh_modes(self) -> None:
-        """Read the daemon's mode list for the connection that is open now.
+    async def _read_modes_once(self) -> None:
+        """Ask the daemon for its mode list, once per explicit connect.
 
         MOR-6175. ``M ?`` is read-only: rigctld answers it from its own
-        mode table and touches nothing on the radio. Asked once per
-        connection, by :meth:`connect` and by the medium poll cycle -- never
-        by a recovery road, so a reconnect sends what it owes (an unkey)
-        first. The outcome replaces the previous list: the daemon's answer,
-        or empty when it refuses or stays silent. A read that cost the
-        connection demotes itself until an explicit :meth:`connect`.
+        mode table and touches nothing on the radio. It waits while a
+        transmit release is owed. No answer or a refusal leaves the list as
+        it was; a lost connection is healed by the ordinary reconnect.
         """
-        transport = self._transport
-        if self._mode_list_demoted or not transport.connected:
+        composition = getattr(self, "_managed_tx_composition", None)
+        if (
+            self._modes_asked
+            or self._intentional_disconnect
+            or not self._transport.connected
+            or (composition is not None and composition.release_required)
+        ):
             return
-        writer = getattr(transport, "_writer", None)
-        if writer is None or writer is self._modes_writer:
-            return
-        # Claimed before the read: two callers on one connection ask once.
-        self._modes_writer = writer
+        self._modes_asked = True
         try:
-            lines = await transport.query_choices("M ?", expected_writer=writer)
-            if lines is None:
-                return  # the connection changed before anything was asked
-            self._modes = _decode_mode_list(lines)
+            self._modes = _decode_mode_list(await self._transport.query_choices("M ?"))
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
-            if self._intentional_disconnect:
-                return  # the operator's own disconnect cut the read
             logger.info("rigctld-client mode list unavailable: %s", exc)
-            self._modes = ()
-            if not transport.connected:
-                self._mode_list_demoted = True
-                logger.warning("rigctld-client mode list read demoted: %s", exc)
 
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
