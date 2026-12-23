@@ -163,11 +163,15 @@
     const dialog = nameDialog;
     if (dialog === null) return;
     const name = nameDraft.trim();
+    // MOR-6204: every write applies to the list as it is NOW, freshly
+    // loaded through the owner module — a second browser tab may have
+    // written the shared key since this window mounted, and writing the
+    // mount-time list back whole would erase its entries.
     if (dialog.kind === 'save') {
       if (!canSave || vfo === null) return;
-      const channel = lowestFreeChannel(localChannels);
+      const next = loadMemoryChannels();
+      const channel = lowestFreeChannel(next);
       if (channel === null) return;
-      const next = new Map(localChannels);
       // An unnamed channel is named by its frequency — never stored blank.
       next.set(channel, {
         freq: vfo.frequencyHz,
@@ -177,9 +181,9 @@
       persistMemoryChannels(next);
       localChannels = next;
     } else {
-      const entry = localChannels.get(dialog.channel);
+      const next = loadMemoryChannels();
+      const entry = next.get(dialog.channel);
       if (entry === undefined || name === '') return;
-      const next = new Map(localChannels);
       next.set(dialog.channel, { ...entry, name });
       persistMemoryChannels(next);
       localChannels = next;
@@ -188,9 +192,10 @@
   }
 
   function deleteLocal(row: MemoryRow): void {
-    const entry = localChannels.get(row.channel);
+    // Fresh load, same reason as confirmNameDialog (MOR-6204).
+    const next = loadMemoryChannels();
+    const entry = next.get(row.channel);
     if (entry === undefined) return;
-    const next = new Map(localChannels);
     next.delete(row.channel);
     persistMemoryChannels(next);
     localChannels = next;
@@ -202,7 +207,8 @@
   function undoDelete(): void {
     const deleted = lastDeleted;
     if (deleted === null) return;
-    const next = new Map(localChannels);
+    // Fresh load, same reason as confirmNameDialog (MOR-6204).
+    const next = loadMemoryChannels();
     // The old number wins; a channel saved since took it → the first gap.
     const channel = next.has(deleted.channel) ? lowestFreeChannel(next) : deleted.channel;
     if (channel === null) return;

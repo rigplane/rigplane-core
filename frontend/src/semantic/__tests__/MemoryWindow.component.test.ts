@@ -833,6 +833,65 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
   });
 
+  it("a save merges onto the list as it is NOW — a second tab's entries survive (MOR-6204)", () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      2: { freq: 14_275_000, mode: 'USB', name: 'Breakfast' },
+    }));
+    const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
+
+    // A second browser tab writes the shared key AFTER this window mounted.
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      2: { freq: 14_275_000, mode: 'USB', name: 'Breakfast' },
+      3: { freq: 433_500_000, mode: 'FM', name: 'Other Tab' },
+    }));
+
+    (root.querySelector('[data-testid="mw-save"]') as HTMLElement).click();
+    flushSync();
+    typeName(root, 'Simplex');
+    (root.querySelector('[data-testid="mw-name-save"]') as HTMLElement).click();
+    flushSync();
+
+    // The other tab's channel 3 is not erased; the save takes channel 1,
+    // and the window shows the merged list.
+    const stored = storedChannels();
+    expect(stored['1']).toEqual({ freq: 145_500_000, mode: 'FM', name: 'Simplex' });
+    expect(stored['2']).toEqual({ freq: 14_275_000, mode: 'USB', name: 'Breakfast' });
+    expect(stored['3']).toEqual({ freq: 433_500_000, mode: 'FM', name: 'Other Tab' });
+    expect(root.querySelector('[data-testid="mw-row-local/3"]')?.textContent).toContain('Other Tab');
+  });
+
+  it('rename, delete and undo merge onto the list as it is NOW (MOR-6204)', () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+    }));
+    const root = render({ radio: null, vfo: { frequencyHz: 146_520_000, mode: 'FM' } });
+
+    // A second tab adds a channel after this window mounted.
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+      2: { freq: 433_500_000, mode: 'FM', name: 'Other Tab' },
+    }));
+
+    // Rename keeps the other tab's channel.
+    (root.querySelector('[data-testid="mw-rename-local/1"]') as HTMLElement).click();
+    flushSync();
+    typeName(root, 'Tuesday Net');
+    (root.querySelector('[data-testid="mw-name-save"]') as HTMLElement).click();
+    flushSync();
+    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'Tuesday Net' });
+    expect(storedChannels()['2']).toEqual({ freq: 433_500_000, mode: 'FM', name: 'Other Tab' });
+
+    // Delete keeps it too — and undo restores onto the fresh list.
+    (root.querySelector('[data-testid="mw-delete-local/1"]') as HTMLElement).click();
+    flushSync();
+    expect(storedChannels()['1']).toBeUndefined();
+    expect(storedChannels()['2']).toEqual({ freq: 433_500_000, mode: 'FM', name: 'Other Tab' });
+    (root.querySelector('[data-testid="mw-undo-delete"]') as HTMLElement).click();
+    flushSync();
+    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'Tuesday Net' });
+    expect(storedChannels()['2']).toEqual({ freq: 433_500_000, mode: 'FM', name: 'Other Tab' });
+  });
+
   it('is disabled with the reason visible when the list is full', () => {
     const full: Record<string, { freq: number; mode: string; name: string }> = {};
     for (let channel = 1; channel <= 99; channel += 1) {
