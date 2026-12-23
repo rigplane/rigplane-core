@@ -655,12 +655,6 @@
       "reason": "Frequency entry readout without tooltip"
     }
   },
-  "../../components-v2/wiring/SemanticRadioSurfaces.svelte": {
-    "button data-testid=\"memory-open\"": {
-      "count": 1,
-      "reason": "Memory browser opener without tooltip"
-    }
-  },
   "../../components/shared/Toast.svelte": {
     "button aria-label={t('core.toast.dismiss')}": {
       "count": 1,

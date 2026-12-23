@@ -154,7 +154,7 @@ const NOT_TX: Record<string, Record<string, { count: number; reason: string }>> 
     "button class=\"lcd-btn\"": notTx("Receive dual-watch selection."),
   },
   "../../components-v2/wiring/SemanticRadioSurfaces.svelte": {
-    "button data-testid=\"memory-open\"": notTx("Opens the memory browser; sends no radio command."),
+    "UiButton onclick={() => openMemoryWindow()}": notTx("Opens the memory browser; sends no radio command."),
   },
   "../../semantic/AntennaInstrumentHost.svelte": {
     "ControlInstrumentRendererHost seat={rxAntSeat}": notTx("Receive-only antenna selection."),
