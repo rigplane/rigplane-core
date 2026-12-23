@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from ...exceptions import TimeoutError as RadioTimeoutError
 
 _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
+_MODE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 
 @dataclass(frozen=True)
@@ -296,7 +298,9 @@ class RigctldTransport:
                 lines.append(line)
         return lines
 
-    async def query_choices(self, command: str) -> list[str]:
+    async def query_choices(
+        self, command: str, *, expected_writer: object | None = None
+    ) -> list[str]:
         """Send a ``?`` query and return the choice lines the daemon names.
 
         Hamlib answers such a query the way it answers the set command the
@@ -313,6 +317,10 @@ class RigctldTransport:
         read as that command's answer.
         """
         async with self._exchange() as (reader, writer):
+            if expected_writer is not None and writer is not expected_writer:
+                raise RadioConnectionError(
+                    "External rigctld connection changed before query."
+                )
             await self._drain_stale(command, reader, writer)
             await self._write_line(command, reader, writer)
             lines: list[str] = []
@@ -524,6 +532,11 @@ class RigctldTransport:
                 f"External rigctld command {command!r} timed out after "
                 f"{self.timeout:.3g}s."
             ) from exc
+        except ValueError as exc:
+            await self._close_connection(reader, writer)
+            raise CommandError(
+                f"External rigctld returned an overlong response to {command!r}."
+            ) from exc
         except OSError as exc:
             await self._close_connection(reader, writer)
             raise RadioConnectionError(
@@ -539,6 +552,7 @@ class RigctldTransport:
         try:
             return raw.decode("ascii").rstrip("\r\n")
         except UnicodeDecodeError as exc:
+            await self._close_connection(reader, writer)
             raise CommandError(
                 f"External rigctld returned non-ASCII response to {command!r}."
             ) from exc

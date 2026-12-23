@@ -463,7 +463,7 @@ class RigctldWire(Path):
     async def query_decoded(self, command, *, decode, **kwargs):
         return decode(["0" if command == "t" else "VFOA"])
 
-    async def query_choices(self, command):
+    async def query_choices(self, command, *, expected_writer=None):
         # MOR-6175: the connect reads the daemon's mode list; this wire
         # answers it with the bare status of a daemon that names none.
         assert self.connected

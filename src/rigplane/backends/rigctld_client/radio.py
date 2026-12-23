@@ -41,7 +41,7 @@ from ...runtime.managed_tx_state import (
     ActuationResult,
     EffectToken,
 )
-from .transport import RigctldCommandError, RigctldTransport
+from .transport import _MODE_NAME, RigctldCommandError, RigctldTransport
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
@@ -1576,15 +1576,8 @@ class RigctldClientRadio:
         a reconnect reads the list again and :attr:`provider_modes` never
         serves one read on a retired connection.
 
-        Nothing here may fail a connect or the cycle that reopened the
-        transport. A refusal, a malformed list or a dropped connection
-        leaves it empty and the next connection asks again. A timeout also
-        retired the connection -- the transport's rule for an unanswered
-        read -- so the client's own recovery must not ask again on the
-        reconnect: that would retire it too, forever, and nothing else
-        would ever be polled. After one silent ``M ?`` the list stays
-        unasked until the next explicit :meth:`connect`, the transmit-state
-        read's demotion idiom.
+        If the read retires the connection, demote it until an explicit
+        connect and reopen the transport for the caller.
         """
         transport = self._transport
         if self._mode_list_demoted or not transport.connected:
@@ -1596,18 +1589,21 @@ class RigctldClientRadio:
         # ask once, and the previous list is gone before the new read.
         self._modes, self._modes_writer = (), writer
         try:
-            self._modes = _decode_mode_list(await transport.query_choices("M ?"))
-        except RadioTimeoutError:
-            self._mode_list_demoted = True
-            logger.warning(
-                "rigctld-client mode list read demoted: command %s cause %s; "
-                "'M ?' is not asked again until the next explicit connect, "
-                "the radio's modes stay unlisted",
-                "M ?",
-                "timed out",
+            modes = _decode_mode_list(
+                await transport.query_choices("M ?", expected_writer=writer)
             )
-        except (CommandError, RadioConnectionError) as exc:
+            if (
+                transport.connected
+                and transport._writer is writer
+                and self._modes_writer is writer
+            ):
+                self._modes = modes
+        except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
             logger.info("rigctld-client mode list unavailable: %s", exc)
+        if not transport.connected:
+            self._mode_list_demoted = True
+            logger.warning("rigctld-client mode list read demoted: M ? disconnected")
+            await transport.connect()
 
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
@@ -1656,7 +1652,7 @@ def _decode_mode_list(lines: list[str]) -> tuple[str, ...]:
     it must not become a button that sends that token to the radio.
     """
     modes = tuple(token for line in lines for token in line.split())
-    if not all(token[0].isalpha() and token.isalnum() for token in modes):
+    if not all(_MODE_NAME.fullmatch(token) for token in modes):
         raise CommandError(
             f"External rigctld returned a malformed mode list: {lines!r}."
         )

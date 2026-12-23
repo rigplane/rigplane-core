@@ -172,6 +172,12 @@ _DAEMON_FAILURES: dict[str, Any] = {
     "not-tokens": lambda: FakeRigctldBehavior(
         malformed_responses={"M ?": b"AM, CW\nRPRT 0\n"}
     ),
+    "non-ascii": lambda: FakeRigctldBehavior(
+        malformed_responses={"M ?": b"\xff\nRPRT 0\n"}
+    ),
+    "overlong": lambda: FakeRigctldBehavior(
+        malformed_responses={"M ?": b"A" * 70000 + b"\nRPRT 0\n"}
+    ),
     # The daemon closes the socket on the query.
     "dropped": lambda: FakeRigctldBehavior(disconnect_commands={"M ?"}),
 }
@@ -192,12 +198,8 @@ async def test_a_failed_mode_list_is_empty_and_the_radio_still_connects(
         try:
             assert radio.provider_modes == ()
             assert fake.commands_seen.count("M ?") == 1
-            if behavior.disconnect_commands:
-                # The transport's rule for a connection lost mid-read.
-                assert not radio.connected
-            else:
-                assert radio.connected
-                assert await radio.get_freq() == 14_074_000
+            assert radio.connected
+            assert await radio.get_freq() == 14_074_000
 
             # The daemon is fine from here; the next connection asks again.
             behavior.unsupported_commands.clear()
@@ -232,8 +234,8 @@ async def test_a_silent_mode_list_is_asked_once_and_polling_recovers(
             await radio.connect()  # never raises
             try:
                 assert radio.provider_modes == ()
-                # The transport's rule for an unanswered read.
-                assert not radio.connected
+                # The failed read is followed by an immediate reopen.
+                assert radio.connected
                 assert fake.commands_seen.count("M ?") == 1
 
                 # The poll loop's own recovery reopens the transport.
@@ -312,12 +314,15 @@ async def test_the_web_capabilities_carry_the_daemon_modes_for_a_rigctld_radio()
     document as it was."""
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
+        fake.state.modes = ("USB", "FM-D", "AM-D", "D-STAR")
         await radio.connect()
         web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
         try:
             await web.start()
-            assert await _modes(web.port) == list(_MEASURED)
-            assert await _modes(web.port, "/api/v1/info") == list(_MEASURED)
+            assert await _modes(web.port) == list(fake.state.modes)
+            await radio.set_mode("D-STAR")
+            assert "M D-STAR -1" in fake.commands_seen
+            assert await _modes(web.port, "/api/v1/info") == list(fake.state.modes)
             status, payload = await _request(web.port, "GET", "/api/v1/capabilities")
             assert status == 200, payload
             assert payload["model"] == "External rigctld"
@@ -486,7 +491,6 @@ async def test_the_web_control_handlers_put_no_filter_number_on_the_wire() -> No
         web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
         try:
             await web.start()
-            drain = web._state_poller._drain_commands  # noqa: SLF001
 
             status, result = await _request(
                 web.port,
@@ -523,8 +527,11 @@ async def test_the_web_control_handlers_put_no_filter_number_on_the_wire() -> No
             assert response["ok"] is True, response
             response = await _ws_command(web.port, "set_filter", {"filter": "FIL3"})
             assert response["ok"] is True, response
-            await drain()
-            assert _mode_writes(fake) == ["M LSB -1", "M CW -1"]
+            assert await await_until(
+                lambda: _mode_writes(fake) == ["M LSB -1", "M CW -1"],
+                timeout=10.0,
+                description="WebSocket mode command reaching rigctld",
+            )
 
             assert await await_until(
                 lambda: len(_failed_messages(web)) == 2,
