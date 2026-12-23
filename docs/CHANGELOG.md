@@ -27,9 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Linux: receive audio no longer fades out after a long time in the app window. You may hear a very short gap every five minutes. (PipeWire; PulseAudio is not covered) (MOR-6243)
+- Linux with PipeWire: receive audio in the app window no longer goes silent for good after a long time. You may hear a very short gap every five minutes. PulseAudio is not covered yet. (MOR-6243)
 - Linux: when another program holds the radio's sound card, RigPlane says so and what to close, instead of asking for a sound device that is not in the list. (MOR-6256)
-- Receive audio of a USB radio comes back by itself after the radio was switched off and on. While it is being restored the page says "Restoring RX audio…", and if it cannot be restored it says so and offers Retry. On phones these lines no longer move the controls. (MOR-6056)
+- Receive audio of a USB radio comes back by itself after the radio was switched off and on. While it is being restored the page says "Restoring RX audio…", and if it cannot be restored it says so and offers Retry. On phones these lines no longer move the controls. Not yet covered: while the audio bridge for other programs (for example WSJT-X) is running. (MOR-6056)
 - USB radio audio: receive no longer needs a playback device and transmit no longer needs a capture device; each direction that cannot start gives its own reason. (MOR-6241)
 - Remote access: a relay server that refuses one request no longer ends a connection that does not use the relay. (MOR-6281)
 - Remote access: after the radio reconnected, requests from a remote page could keep failing with `controller_invalid` until a new session. (MOR-6168)
