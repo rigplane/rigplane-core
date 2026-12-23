@@ -32,6 +32,7 @@ import type {
   Capabilities, FilterModeConfig, FilterSegmentConfig, MemoryCapability,
 } from '$lib/types/capabilities';
 import type { ServerState } from '$lib/types/state';
+import type { MemoryEntryDto } from '$lib/types/memory-list';
 import { modInputCommand, modInputStateKey } from '$lib/radio/mod-input';
 import {
   mapIfShiftToPbt, measuredPbtHzToRaw, measuredPbtRawToHz, pbtRangeFromCaps,
@@ -45,7 +46,7 @@ import { adjustTuningStep, getTuningStep } from '$lib/stores/tuning.svelte';
 import {
   currentControlSessionEpoch, dispatchRadioIntent, isNormalizedLevel, notifyOperator,
 } from './radio-intents';
-import { getCommandLifecycle, getCommandLifecycles } from '$lib/stores/commands.svelte';
+import { getCommandLifecycle, getCommandLifecycles, type CommandLifecycle } from '$lib/stores/commands.svelte';
 import { messageFromReasonCode } from '$lib/i18n';
 import { stepRef, refRangeFromCaps } from '../../../components/spectrum/spectrum-toolbar-logic';
 import { requestWaterfallRefStep } from '../../../components/spectrum/waterfall-ref-step';
@@ -386,6 +387,202 @@ export function makeMemoryHandlers() {
 export function memoryTagLeave(): MemoryTagLeave | null {
   if (!hasCapability(TUNING_SOURCE_TAG)) return null;
   return { label: t('core.memory.returnToVfo'), run: makeMemoryHandlers().onReturnToVfo };
+}
+
+/* ── Radio memory writes (new Memory window, MOR-6205) ───────────── */
+
+/**
+ * A slot the window chose. `group: null` is a channel-listed radio (or a
+ * radio with no memory section at all, e.g. the IC-905): the bare select
+ * the old window sends. Any other radio carries the group the window
+ * chose, so the write lands in the chosen slot instead of whatever group
+ * the radio happens to have selected.
+ */
+export interface RadioMemorySlot {
+  group: number | null;
+  channel: number;
+}
+
+export interface RadioStoreRequest extends RadioMemorySlot {
+  /** The VFO reading the Store dialog showed; re-checked at send time. */
+  frequencyHz: number;
+  mode: string;
+}
+
+export type RadioClearRequest = RadioMemorySlot;
+
+/** One read-back attempt the window supplies (its book's fetchPage for the slot). */
+export type ReadMemorySlot = (group: number, channel: number) => Promise<MemoryEntryDto | null>;
+
+export type RadioMemoryOutcome =
+  | 'stored' | 'not-stored' | 'mismatch'
+  | 'cleared' | 'still-stored'
+  | 'unread' | 'sent' | 'refused';
+
+export interface RadioMemoryResult {
+  outcome: RadioMemoryOutcome;
+  group: number | null;
+  channel: number;
+  /** The read-back entry that settled it (readable radios); null otherwise. */
+  entry: MemoryEntryDto | null;
+  /** The compared VFO snapshot (Store); the window names it on mismatch. */
+  frequencyHz: number | null;
+  mode: string | null;
+  /** Refusal text for `refused`: the server's message, or the stale reading. */
+  message: string | null;
+}
+
+/**
+ * Settles when the lifecycle leaves `pending`: true on `acknowledged`.
+ * `memory_write`, `memory_clear` and the grouped select are ok-after-drain
+ * (control.py: `_confirm_memory_command`, `_queue_memory_selection`), so an
+ * ack means the radio took the command. The bare channel select answers at
+ * enqueue instead — its ack only proves ORDER (the write behind it rides an
+ * ordered segment and drains after it), so the WRITE's ack below is the
+ * gate the read-back waits on, never the select's. Any other terminal state
+ * (refused, cancelled, timed-out, superseded) is a failure with the
+ * lifecycle's message; the store retires records a few seconds after they
+ * settle, which also reads as a failure here (nothing left to wait on).
+ */
+function awaitCommandAck(id: string, originalEpoch: number): Promise<{ ok: boolean; message: string | null }> {
+  return new Promise((resolve) => {
+    const timer = setInterval(() => {
+      const current = getCommandLifecycle(id, originalEpoch);
+      if (!current) {
+        clearInterval(timer);
+        resolve({ ok: false, message: null });
+        return;
+      }
+      if (current.status === 'pending') return;
+      clearInterval(timer);
+      if (current.status === 'acknowledged') resolve({ ok: true, message: null });
+      else resolve({ ok: false, message: current.error ?? current.status });
+    }, 25);
+  });
+}
+
+/**
+ * Store the CURRENT frequency and mode into the chosen slot (MOR-6205) and
+ * read it back where the radio can report it. The old window's verbs, with
+ * the group the window chose: the select names the slot without recalling
+ * (`recall: false` on a grouped radio, the bare select elsewhere), then
+ * `memory_write`. A refused or failed command resolves `refused` with the
+ * message — never a throw, never silence. On a radio the program cannot
+ * read back the verdict is only what was sent (`sent`).
+ */
+export async function requestRadioStore(
+  request: RadioStoreRequest,
+  readSlot: ReadMemorySlot,
+  readable: boolean,
+): Promise<RadioMemoryResult> {
+  const base = {
+    group: request.group,
+    channel: request.channel,
+    entry: null as MemoryEntryDto | null,
+    frequencyHz: request.frequencyHz,
+    mode: request.mode,
+    message: null as string | null,
+  };
+  // The VFO may have moved since the dialog opened (the dial, another tab):
+  // store only what the dialog showed, never a reading nobody saw.
+  const snapshot = currentMemorySnapshot();
+  if (!snapshot || snapshot.frequencyHz === null || snapshot.mode === null
+    || snapshot.frequencyHz !== request.frequencyHz || snapshot.mode !== request.mode) {
+    return { ...base, outcome: 'refused', message: t('core.memory.window.writeStale') };
+  }
+  // Literal intents (`name:` first): the completeness ledger parses this
+  // file's source for them (panel-commands-completeness.test.ts).
+  let selectLifecycle: CommandLifecycle;
+  try {
+    selectLifecycle = request.group === null
+      ? dispatchRadioIntent({ name: 'set_memory_mode', params: { channel: request.channel } })
+      : dispatchRadioIntent({ name: 'set_memory_mode', params: { channel: request.channel, group: request.group, recall: false } });
+  } catch (error) {
+    return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
+  }
+  const select = await awaitCommandAck(selectLifecycle.id, selectLifecycle.originalEpoch);
+  if (!select.ok) return { ...base, outcome: 'refused', message: select.message };
+  let writeLifecycle: CommandLifecycle;
+  try {
+    writeLifecycle = dispatchRadioIntent({ name: 'memory_write', params: {} });
+  } catch (error) {
+    return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
+  }
+  const written = await awaitCommandAck(writeLifecycle.id, writeLifecycle.originalEpoch);
+  if (!written.ok) return { ...base, outcome: 'refused', message: written.message };
+  if (!readable || request.group === null) return { ...base, outcome: 'sent' };
+  let entry: MemoryEntryDto | null = null;
+  try {
+    entry = await readSlot(request.group, request.channel);
+  } catch {
+    entry = null;
+  }
+  if (!entry) return { ...base, outcome: 'unread' };
+  // The view-side twin is `slotStatus` (memory-list-format.ts): unknown
+  // statuses read as unreadable here too, so an undecodable record is never
+  // reported as stored. `lib/runtime` must not import from `semantic/`.
+  const status = entry.status === 'stored' || entry.status === 'empty' || entry.status === 'unreadable'
+    ? entry.status
+    : entry.status !== undefined ? 'unreadable' : entry.empty ? 'empty' : 'stored';
+  if (status === 'stored') {
+    if (entry.frequencyHz === request.frequencyHz && entry.mode === request.mode) {
+      return { ...base, outcome: 'stored', entry };
+    }
+    return { ...base, outcome: 'mismatch', entry };
+  }
+  if (status === 'empty') return { ...base, outcome: 'not-stored', entry };
+  return { ...base, outcome: 'unread', entry };
+}
+
+/**
+ * Clear the chosen slot (MOR-6205) and read it back where the radio can
+ * report it. `memory_clear` carries the group the window chose on a grouped
+ * radio (the server refuses a group-less clear there) and the bare channel
+ * elsewhere — the old window's verb. Same `refused`/`sent` contract as
+ * `requestRadioStore`.
+ */
+export async function requestRadioClear(
+  request: RadioClearRequest,
+  readSlot: ReadMemorySlot,
+  readable: boolean,
+): Promise<RadioMemoryResult> {
+  const base = {
+    group: request.group,
+    channel: request.channel,
+    entry: null as MemoryEntryDto | null,
+    frequencyHz: null as number | null,
+    mode: null as string | null,
+    message: null as string | null,
+  };
+  if (currentMemorySnapshot() === null) {
+    return { ...base, outcome: 'refused', message: t('core.memory.window.writeStale') };
+  }
+  // Literal intents (`name:` first): the completeness ledger parses this
+  // file's source for them (panel-commands-completeness.test.ts).
+  let cleared: { ok: boolean; message: string | null };
+  try {
+    const lifecycle = request.group === null
+      ? dispatchRadioIntent({ name: 'memory_clear', params: { channel: request.channel } })
+      : dispatchRadioIntent({ name: 'memory_clear', params: { channel: request.channel, group: request.group } });
+    cleared = await awaitCommandAck(lifecycle.id, lifecycle.originalEpoch);
+  } catch (error) {
+    return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
+  }
+  if (!cleared.ok) return { ...base, outcome: 'refused', message: cleared.message };
+  if (!readable || request.group === null) return { ...base, outcome: 'sent' };
+  let entry: MemoryEntryDto | null = null;
+  try {
+    entry = await readSlot(request.group, request.channel);
+  } catch {
+    entry = null;
+  }
+  if (!entry) return { ...base, outcome: 'unread' };
+  const status = entry.status === 'stored' || entry.status === 'empty' || entry.status === 'unreadable'
+    ? entry.status
+    : entry.status !== undefined ? 'unreadable' : entry.empty ? 'empty' : 'stored';
+  if (status === 'stored') return { ...base, outcome: 'still-stored', entry };
+  if (status === 'empty') return { ...base, outcome: 'cleared', entry };
+  return { ...base, outcome: 'unread', entry };
 }
 
 /* ── AGC Handlers ────────────────────────────────────────────────── */

@@ -9,7 +9,11 @@ type IntentSpec = { names: readonly string[]; params: Readonly<Record<string, Fi
 
 const intentSpecs = [
   { names: ['cw_auto_tune', 'memory_write', 'scan_stop', 'vfo_equalize', 'vfo_swap'], params: {} },
-  { names: ['memory_clear', 'memory_to_vfo'], params: { channel: 'integer' } },
+  // MOR-6205: a grouped radio clears the group AND the channel the window
+  // chose (the server refuses a group-less clear there); a channel-listed
+  // radio keeps the bare channel.
+  { names: ['memory_clear'], params: { channel: 'integer', group: 'integer?' } },
+  { names: ['memory_to_vfo'], params: { channel: 'integer' } },
   { names: ['set_memory_mode'], params: { channel: 'integer?', group: 'integer?', recall: 'boolean?', source: 'tuning-source?' } },
   { names: [
     'set_antenna_1', 'set_antenna_2', 'set_compressor', 'set_dial_lock', 'set_dual_watch',
