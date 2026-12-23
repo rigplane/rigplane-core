@@ -1980,35 +1980,29 @@ def _discover_hamlib(
 ) -> dict[str, Any]:
     """Run ``rigplane --json discover --serial-only --hamlib-validate`` for real.
 
-    ``main()`` reconfigures the root logger; the pytest process gets its own
-    handlers and level back afterwards.
+    ``main()`` would reconfigure the root logger with ``force=True`` (closing
+    the pytest process's own handlers), so ``logging.basicConfig`` is a no-op
+    here and the live handlers are never detached.
     """
     monkeypatch.setattr(
         "rigplane.discovery.discover_serial_radios", AsyncMock(return_value=[])
     )
-    root = logging.getLogger()
-    saved_handlers, saved_level = list(root.handlers), root.level
-    try:
-        run = run_main(
-            [
-                "--json",
-                "discover",
-                "--serial-only",
-                "--hamlib-validate",
-                "--rigctld-host",
-                server.host,
-                "--rigctld-port",
-                str(server.port),
-                *extra_args,
-            ],
-            monkeypatch,
-            capsys,
-        )
-    finally:
-        # Detached, not closed: the CLI console handler wraps this test's
-        # captured stderr.
-        root.handlers = saved_handlers
-        root.setLevel(saved_level)
+    monkeypatch.setattr(logging, "basicConfig", lambda *args, **kwargs: None)
+    run = run_main(
+        [
+            "--json",
+            "discover",
+            "--serial-only",
+            "--hamlib-validate",
+            "--rigctld-host",
+            server.host,
+            "--rigctld-port",
+            str(server.port),
+            *extra_args,
+        ],
+        monkeypatch,
+        capsys,
+    )
     assert run.exit_code == 0, run.stderr
     hamlib = json.loads(run.stdout)["hamlib"]
     assert isinstance(hamlib, dict)
@@ -2110,6 +2104,58 @@ def test_cmd_discover_hamlib_hint_disagreeing_with_reported_number_keeps_both(
         # A plain status; no evidence text carries the raw reported number.
         assert [item["status"] for item in mismatch] == ["mismatch"]
         assert all("detail" not in item for item in mismatch)
+
+
+def test_cmd_discover_hamlib_matching_hint_confirms_and_autoselects(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--hamlib-model-id`` naming the reported number confirms the endpoint."""
+    _use_recorded_hamlib_catalog(monkeypatch)
+    state = FakeRigctldState(
+        info="Generic serial CAT device", dump_state_model_id=3073
+    )
+    with _serving_rigctld(state) as server:
+        hamlib = _discover_hamlib(
+            monkeypatch, capsys, server, "--hamlib-model-id", "3073"
+        )
+
+    candidate = hamlib["candidates"][0]
+    assert len(hamlib["candidates"]) == 1
+    assert candidate["suggestedModel"] == "3073 Icom IC-7300"
+    assert candidate["confidence"] == "high"
+    assert candidate["safeNextAction"] == "read_only_probe_confirmed"
+    assert candidate["autoSelectable"] is True
+    assert hamlib["validation"]["status"] == "confirmed"
+    assert hamlib["summary"]["autoSelectableCount"] == 1
+
+
+def test_cmd_discover_hamlib_unlisted_hint_disagreement_stays_manual(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hint outside the catalog never confirms the reported number.
+
+    The same endpoint as the matching-hint case, but the hint names a model
+    id the catalog does not list. Ranking reaches the operator-hint agreement
+    check with a single candidate and withholds confirmation: without that
+    check the endpoint would read ``confirmed`` and auto-selectable.
+    """
+    _use_recorded_hamlib_catalog(monkeypatch)
+    state = FakeRigctldState(
+        info="Generic serial CAT device", dump_state_model_id=3073
+    )
+    with _serving_rigctld(state) as server:
+        hamlib = _discover_hamlib(
+            monkeypatch, capsys, server, "--hamlib-model-id", "99999"
+        )
+
+    candidate = hamlib["candidates"][0]
+    assert len(hamlib["candidates"]) == 1
+    assert candidate["suggestedModel"] == "3073 Icom IC-7300"
+    assert candidate["confidence"] == "medium"
+    assert candidate["safeNextAction"] == "confirm_model"
+    assert candidate["autoSelectable"] is False
+    assert hamlib["validation"]["status"] == "partial"
+    assert hamlib["summary"]["autoSelectableCount"] == 0
 
 
 @pytest.mark.parametrize(
