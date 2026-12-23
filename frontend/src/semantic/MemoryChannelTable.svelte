@@ -235,7 +235,11 @@
   }
 
   .mw-face:disabled {
-    cursor: default;
+    /* MOR-6204: an untunable row (a view-only book, a lost connection) is
+       visibly unavailable — dimmed with the not-allowed cursor — never a
+       control that silently does nothing. */
+    cursor: not-allowed;
+    opacity: 0.55;
   }
 
   .mw-num {

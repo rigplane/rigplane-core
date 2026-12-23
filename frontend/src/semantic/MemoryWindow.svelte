@@ -180,6 +180,11 @@
   let numberGrid = $derived(place === 'radio' && radio !== null && !radio.readable && radio.numberSelect !== null);
   let book = $derived(place === 'radio' ? radio?.book : undefined);
 
+  // MOR-6204: nothing fails silently — while the connection the book was
+  // read on is lost, the window says so in plain words (whatever the read
+  // state is) and every tune control is visibly unavailable, not just inert.
+  let lostConnection = $derived(place === 'radio' && radio !== null && !radio.live);
+
   function groupLabel(group: number): string {
     return t('core.memory.window.groupLabel', { number: group });
   }
@@ -356,10 +361,15 @@
     </div>
   {/if}
 
+  {#if lostConnection}
+    <p class="mw-notice" role="status" data-testid="mw-lost">{t('core.memory.window.connectionLost')}</p>
+  {/if}
+
   {#if numberGrid && radio?.numberSelect}
     <MemoryNumberGrid
       first={radio.numberSelect.first}
       last={radio.numberSelect.last}
+      disabled={lostConnection}
       onTune={tuneNumber}
     />
   {:else}
@@ -625,6 +635,18 @@
     padding: 40px var(--ui-pad);
     text-align: center;
     color: var(--ui-text-soft);
+  }
+
+  /* MOR-6204: the lost-connection sentence — plain words, full width, above
+     the kept rows so nothing reads as silently dead. */
+  .mw-notice {
+    margin: 0;
+    padding: 8px var(--ui-pad);
+    border-bottom: 1px solid var(--ui-line);
+    background: var(--ui-surface-soft);
+    color: var(--ui-danger);
+    font-size: 13px;
+    flex: none;
   }
 
   .mw-error {

@@ -413,6 +413,7 @@
   "core.memory.window.column.number": "№",
   "core.memory.window.column.shift": "Shift, kHz",
   "core.memory.window.column.tone": "Tone",
+  "core.memory.window.connectionLost": "The connection was lost — the list is view only.",
   "core.memory.window.groupLabel": "Group {number}",
   "core.memory.window.groups": "Groups",
   "core.memory.window.hintClick": "Click a channel to tune",

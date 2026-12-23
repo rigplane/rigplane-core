@@ -10,6 +10,8 @@
     /** Inclusive channel bounds from the profile's memory capability. */
     first: number;
     last: number;
+    /** MOR-6204: true while the connection is lost — slots are visibly off. */
+    disabled?: boolean;
     onTune: (channel: number) => boolean;
   }
 </script>
@@ -18,7 +20,7 @@
   import { t } from '$lib/i18n';
   import UiButton from '../components-v2/ui/UiButton.svelte';
 
-  let { first, last, onTune }: MemoryNumberGridProps = $props();
+  let { first, last, disabled = false, onTune }: MemoryNumberGridProps = $props();
 
   let whyOpen = $state(false);
 
@@ -63,6 +65,7 @@
         aria-label="{t('core.memory.window.tune')} · {String(channel).padStart(2, '0')}"
         title="{t('core.memory.window.tune')} · {String(channel).padStart(2, '0')}"
         data-testid="mw-slot-{channel}"
+        {disabled}
         onclick={() => onTune(channel)}
       >{String(channel).padStart(2, '0')}</button>
     {/each}
@@ -136,6 +139,17 @@
   .mw-slot:hover {
     background: var(--ui-hover);
     border-color: var(--ui-text-soft);
+  }
+
+  /* MOR-6204: a lost connection leaves the slots visibly off, not dead. */
+  .mw-slot:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .mw-slot:disabled:hover {
+    background: var(--ui-button);
+    border-color: var(--ui-edge);
   }
 
   @container (max-width: 710px) {

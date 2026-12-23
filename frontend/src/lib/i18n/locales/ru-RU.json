@@ -413,6 +413,7 @@
   "core.memory.window.column.number": "№",
   "core.memory.window.column.shift": "Сдвиг, кГц",
   "core.memory.window.column.tone": "Тон",
+  "core.memory.window.connectionLost": "Соединение потеряно — список только для просмотра.",
   "core.memory.window.groupLabel": "Группа {number}",
   "core.memory.window.groups": "Группы",
   "core.memory.window.hintClick": "Нажмите на канал, чтобы настроиться",

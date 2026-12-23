@@ -336,6 +336,37 @@ describe('MemoryWindow — the radio place', () => {
     expect(root.querySelector('[data-testid="mw-readonly"]')).not.toBeNull();
   });
 
+  it('a lost connection says so in plain words, also mid-read (MOR-6204)', async () => {
+    // The connection can drop while the book is still being read: the window
+    // must say what happened — never a silent, dead list.
+    const book = new MemoryBookController(vi.fn((request: { group?: number; start?: number; count?: number }) => {
+      if (request.group === 1) return new Promise<MemoryPageDto>(() => {});
+      return Promise.resolve(pageOf(0, request.start ?? 0, request.count ?? 25, FIELDS));
+    }));
+    const radio = radioOf({ book, live: false });
+    const root = render({ radio });
+    for (let turn = 0; turn < 1_000 && book.entries.length === 0; turn++) await Promise.resolve();
+    flushSync();
+    expect(book.status).toBe('loading');
+
+    const notice = root.querySelector('[data-testid="mw-lost"]');
+    expect(notice).not.toBeNull();
+    expect(notice?.textContent).toContain('connection was lost');
+    expect(notice?.getAttribute('role')).toBe('status');
+    // The kept rows are visibly unavailable, not just inert.
+    const button = root.querySelector('[data-testid="mw-row-radio/0/0"] button') as HTMLButtonElement;
+    expect(button.hasAttribute('disabled')).toBe(true);
+    button.click();
+    expect(radio.onTune).not.toHaveBeenCalled();
+  });
+
+  it('a live connection shows no lost-connection notice (MOR-6204)', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+    expect(root.querySelector('[data-testid="mw-lost"]')).toBeNull();
+  });
+
   it('a radio identity change under the open window resets the place, group filter and search (MOR-6204)', async () => {
     const first = radioOf();
     const props = proxy({ radio: first, local: { onTune: vi.fn(() => true) }, onClose: vi.fn() });
@@ -490,5 +521,16 @@ describe('MemoryWindow — the number grid', () => {
     flushSync();
     expect(tooltip.classList.contains('is-open')).toBe(true);
     expect(tooltip.textContent).toContain('tune by number');
+  });
+
+  it('a lost connection disables the number grid and says so (MOR-6204)', () => {
+    const radio = radioOf({ readable: false, numberSelect: { first: 1, last: 99 }, live: false });
+    const root = render({ radio });
+
+    expect(root.querySelector('[data-testid="mw-lost"]')?.textContent).toContain('connection was lost');
+    const slot = root.querySelector('[data-testid="mw-slot-5"]') as HTMLButtonElement;
+    expect(slot.hasAttribute('disabled')).toBe(true);
+    slot.click();
+    expect(radio.onTuneNumber).not.toHaveBeenCalled();
   });
 });

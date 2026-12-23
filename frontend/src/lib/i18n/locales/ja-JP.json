@@ -440,6 +440,7 @@
   "core.memory.window.column.number": "№",
   "core.memory.window.column.shift": "シフト, kHz",
   "core.memory.window.column.tone": "トーン",
+  "core.memory.window.connectionLost": "接続が切れました — リストは参照専用です。",
   "core.memory.window.groupLabel": "グループ {number}",
   "core.memory.window.groups": "グループ",
   "core.memory.window.hintClick": "チャンネルをクリックすると選局します",
