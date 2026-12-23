@@ -9,16 +9,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   audioScopeCarrier,
-  audioScopePassband,
   audioScopePassbandView,
   audioScopeToneMarkers,
   audioScopeWindow,
 } from '$lib/runtime/adapters/scope-adapter';
 import type { Capabilities } from '$lib/types/capabilities';
-import {
-  IC7300_STATE,
-  IC7300_CAPABILITIES,
-} from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
 import {
   FTX1_STATE,
   FTX1_CAPABILITIES,
@@ -26,7 +21,8 @@ import {
 import { G7250_CAPABILITIES, G7250_STATE } from '$lib/runtime/adapters/__tests__/fixtures/g7250-profile';
 import { AudioSpectrumRendererState, type SpectrumState } from '../audio-spectrum-renderer';
 import {
-  AXIS_H, AXIS_W, audioState, grantedFrame, renderOnce, TRACE_STYLE, windowMidRfHz, type Stroke, type Text,
+  IC7300_AUDIO_CAPS as IC7300_CAPABILITIES, IC7300_AUDIO_STATE as IC7300_STATE,
+  AXIS_H, AXIS_W, audioScopeOutline, audioState, grantedFrame, renderOnce, TRACE_STYLE, windowMidRfHz, type Stroke, type Text,
 } from './audio-scope-fixture';
 
 /** What the server publishes for the IC-7300's `[rtty]` row (MOR-5865): the
@@ -57,9 +53,9 @@ function drawnState(
     tonesHz: markers.map((marker) => marker.hz),
     state: {
       pixels: frame.pixels, bandwidth: frame.spanHz, projection: frame.projection,
-      filterWidth: 500, filterWidthMax: 3600, ifShift: 0, pbtInner: 128, pbtOuter: 128,
+      filterWidth: 500,
       manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128,
-      passband: audioScopePassband(state, caps), tones: markers,
+      passband: audioScopeOutline(state, caps), tones: markers,
     },
   };
 }
@@ -107,10 +103,9 @@ describe('audioScopeToneMarkers (MOR-5865)', () => {
     // The dial shows the mark tone (`dial`), and no side is assumed for an
     // RTTY name: nothing is mirrored.
     expect(audioScopeCarrier(state, IC7300_RTTY_CAPS)).toEqual({ carrierHz: state.main!.freqHz! - 2125, lower: false });
-    // R1/R4: no outline is invented, and the documented pair is a default,
-    // never a zoom: the window is the whole audio range whatever the filter
-    // width, so an operator's other mark tone stays in the data.
-    expect(audioScopePassband(state, IC7300_RTTY_CAPS)).toBeNull();
+    expect(audioScopeOutline(state, IC7300_RTTY_CAPS)).toEqual({
+      lowHz: 2125 - filterWidth / 2, highHz: 2125 + filterWidth / 2, position: 'convention',
+    });
     const window = audioScopeWindow(state, IC7300_RTTY_CAPS)!;
     expect([window.fromHz, window.toHz]).toEqual([0, 24000]);
     expect(audioScopePassbandView(state, IC7300_RTTY_CAPS)).toEqual({ follow: 'vfo', spanHz: 24000 });
@@ -128,7 +123,9 @@ describe('audioScopeToneMarkers (MOR-5865)', () => {
       expect(audioScopeCarrier(state, FTX1_RTTY_CAPS), mode).toEqual({
         carrierHz: state.main!.freqHz! - 2125, lower: false,
       });
-      expect(audioScopePassband(state, FTX1_RTTY_CAPS), mode).toBeNull();
+      expect(audioScopeOutline(state, FTX1_RTTY_CAPS), mode).toEqual({
+        lowHz: 1875, highHz: 2375, position: 'convention',
+      });
     }
   });
 
@@ -146,7 +143,7 @@ describe('audioScopeToneMarkers (MOR-5865)', () => {
     }
     const legacy = audioState(IC7300_STATE, { mode: 'RTTY', filterWidth: 500 });
     // R1: no guessed dial-centred crop either — the whole audio range, no outline.
-    expect(audioScopePassband(legacy, IC7300_CAPABILITIES)).toBeNull();
+    expect(audioScopeOutline(legacy, IC7300_CAPABILITIES)).toBeNull();
     expect(audioScopePassbandView(legacy, IC7300_CAPABILITIES)).toEqual({ follow: 'vfo', spanHz: 24000 });
     expect(audioScopeToneMarkers(legacy, null)).toBeNull();
   });

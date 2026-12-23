@@ -712,7 +712,7 @@ describe('coherent RF passband display', () => {
     edit(input, (s) => { s.main!.pbtInner = 140; });
     const { mode, widthHz, shift } = tuple(project(input));
     expect(shift).toEqual({ kind: 'twin-pbt', innerHz: 100, outerHz: 0 });
-    expect(getPassbandEdgesHz(mode, widthHz, shift)).toMatchObject({ lowHz: 100, highHz: 2400 });
+    expect(getPassbandEdgesHz(mode, widthHz, shift)).toMatchObject({ lowHz: 400, highHz: 2700 });
   });
   // MOR-2497 step 2: a width off the 50 Hz lattice has no PBT reading at all --
   // the measured model gives positions only at width/50 + 1 points, and 2410 Hz
@@ -1411,11 +1411,11 @@ describe.each([
     } });
     const passband = tuple(result);
     expect(getPassbandGeometry(getPassbandEdgesHz(passband.mode, passband.widthHz, passband.shift), 60_000, 500, 200))
-      .toEqual({ leftPx: 200, rightPx: 220, widthPx: 20 });
+      .toEqual({ leftPx: 202.5, rightPx: 222.5, widthPx: 20 });
   });
 
   it.each([
-    ['USB', 2400, 0, 2400], ['LSB', 2400, -2400, 0],
+    ['USB', 2400, 300, 2700], ['LSB', 2400, -2700, -300],
     ['CW', 500, -250, 250], ['AM', 6000, -3000, 3000],
   ] as const)('projects %s onto two receiver-independent windows', (mode, widthHz, leftHz, rightHz) => {
     const input = inputFor(mode, widthHz);

@@ -23,7 +23,7 @@ it('clears its actual pixels and smoothing at a null push even with a legacy dat
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context);
   const target = document.createElement('div'); document.body.append(target);
   const component = mount(AudioSpectrumCanvas, { target, props: { data: new Uint8Array(128).fill(160),
-    bandwidth: 48000, filterWidth: 2400, filterWidthMax: 2400, ifShift: 0,
+    bandwidth: 48000, filterWidth: 2400,
     onRegisterPush: callback => { push = callback; } } });
   const paint = () => { flushSync(); const callback = next; next = undefined; expect(callback).toBeTypeOf('function'); callback!(0); };
   try {
