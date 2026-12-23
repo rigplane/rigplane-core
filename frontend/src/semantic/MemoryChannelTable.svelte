@@ -123,9 +123,14 @@
               {#if observed}<em class="mw-rx">RX</em>{/if}
             </span>
             {#if columns.includes('frequency')}<span class="mw-freq">{row.frequencyText}</span>{/if}
-            {#if columns.includes('mode')}<span class="mw-mode">{row.mode}</span>{/if}
-            {#if columns.includes('tone')}<span class="mw-tone">{row.tone}</span>{/if}
-            {#if columns.includes('shift')}<span class="mw-shift">{row.shift}</span>{/if}
+            <!-- Mode/tone/shift share one tag row: on the desktop the wrapper
+                 is transparent to the grid, on the phone it is a flex row, so
+                 the mode badge can never overlap the tone (MOR-6204). -->
+            <span class="mw-tags">
+              {#if columns.includes('mode')}<span class="mw-mode">{row.mode}</span>{/if}
+              {#if columns.includes('tone')}<span class="mw-tone">{row.tone}</span>{/if}
+              {#if columns.includes('shift')}<span class="mw-shift">{row.shift}</span>{/if}
+            </span>
             {#if columns.includes('group')}<span class="mw-group">{groupLabel(row.group)}</span>{/if}
           </button>
         </div>
@@ -298,6 +303,12 @@
     font-size: 12px;
     font-weight: 600;
     color: var(--ui-text-soft);
+    white-space: nowrap;
+  }
+
+  /* Transparent wrapper: the tags stay direct grid items on the desktop. */
+  .mw-tags {
+    display: contents;
   }
 
   .mw-tone,
@@ -314,7 +325,7 @@
     }
 
     .mw-face {
-      grid-template-columns: 2.75rem minmax(0, 1fr) 6rem;
+      grid-template-columns: 2.75rem minmax(0, 1fr) auto;
       grid-template-rows: auto auto;
       gap: 3px 0;
       min-height: 55px;
@@ -345,6 +356,8 @@
       grid-column: 3;
       justify-self: end;
       font-size: 12px;
+      /* The phone uses the normal UI font, not the desktop's monospace. */
+      font-family: inherit;
     }
 
     .mw-group {
@@ -354,22 +367,23 @@
       font-size: 11px;
     }
 
+    /* One flex row for the tags: the mode badge gets its own width and can
+       never sit on top of the tone, however narrow the window (MOR-6204). */
+    .mw-tags {
+      grid-column: 3;
+      grid-row: 2;
+      display: flex;
+      align-items: baseline;
+      justify-content: flex-end;
+      gap: 10px;
+      min-width: 0;
+    }
+
     .mw-mode,
     .mw-tone,
     .mw-shift {
-      grid-column: 3;
-      grid-row: 2;
-      justify-self: end;
       font-size: 11px;
-    }
-
-    .mw-tone {
-      margin-right: 2.7rem;
       white-space: nowrap;
-    }
-
-    .mw-mode {
-      margin-right: 6rem;
     }
   }
 </style>

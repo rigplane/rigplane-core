@@ -144,15 +144,32 @@
     font-size: 22px; cursor: pointer; }
   .content { padding: 16px; }
   /* MOR-6204: the Memory window body — wide enough for the desktop rail and
-     table, with a bounded height so the channel rows scroll inside it. */
+     table, tall enough for about 15 full rows at 1200x900 (the approved
+     picture), with the channel rows scrolling inside it. */
   .frequency-entry-dialog.wide {
     width: min(1080px, 100%);
   }
   .frequency-entry-dialog.wide .content {
     display: flex;
     flex-direction: column;
-    height: min(72dvh, 760px);
+    height: min(86dvh, 980px);
     padding: 0;
+  }
+  /* MOR-6204: on the phone the window fills the screen below the chrome. */
+  @media (max-width: 710px) {
+    .frequency-entry-backdrop:has(.frequency-entry-dialog.wide) {
+      padding: 0;
+    }
+    .frequency-entry-dialog.wide {
+      width: 100%;
+      height: 100%;
+      max-height: none;
+      border: 0;
+      border-radius: 0;
+    }
+    .frequency-entry-dialog.wide .content {
+      height: 100%;
+    }
   }
   .status { margin: 0; padding: 0 16px 16px; color: var(--v2-text-muted, #aeb5c2); }
 </style>

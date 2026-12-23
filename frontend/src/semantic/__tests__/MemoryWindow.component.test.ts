@@ -239,6 +239,37 @@ describe('MemoryWindow — the radio place', () => {
     expect(root.querySelector('[data-testid="mw-sort-group"]')).not.toBeNull();
   });
 
+  it('a band-addressed radio (IC-9700 style) shows the group rail and column (MOR-6204)', async () => {
+    const book = new MemoryBookController(
+      vi.fn(async (request: { group?: number; start?: number; count?: number }) => ({
+        ...pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, FIELDS),
+        addressing: 'band_channel' as const,
+      })),
+    );
+    const radio = radioOf({ book });
+    const root = render({ radio });
+    await ready(book);
+
+    expect(root.querySelector('[data-testid="mw-group-0"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-group-1"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-sort-group"]')).not.toBeNull();
+    // In the "All channels" list the group of each row is visible, so two
+    // groups holding the same channel number stay distinguishable.
+    expect(root.querySelector('[data-testid="mw-row-radio/1/0"]')?.textContent).toContain('Group 1');
+  });
+
+  it('mode and tone share one tag row, so the badge cannot overlap the tone (MOR-6204)', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+
+    const tags = root.querySelector('[data-testid="mw-row-radio/0/0"] .mw-tags');
+    expect(tags).not.toBeNull();
+    expect(tags?.textContent).toContain('FM');
+    expect(tags?.textContent).toContain('T 100.0');
+    expect(tags?.textContent).toContain('−600');
+  });
+
   it('a failed page keeps the rows, marked partial, with Retry and Close', async () => {
     const radio = radioOf();
     // Fail the second group's page; the first group stays read.

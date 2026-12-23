@@ -107,8 +107,11 @@
   );
   let rows = $derived(place === 'radio' ? radioRows : localRows);
   let groups = $derived(place === 'radio' ? (radio?.book.groups ?? null) : null);
+  // group_channel and band_channel (IC-9700 style) both carry groups; a
+  // channel-addressed radio has none. The group column must show in the
+  // "All channels" list — two groups can hold the same channel number.
   let hasGroups = $derived(
-    place === 'radio' && radio?.book.addressing === 'group_channel'
+    place === 'radio' && radio !== null && radio.book.addressing !== 'channel'
       && groups !== null && groups.last > groups.first,
   );
   let columns = $derived<MemoryColumnId[]>(
@@ -530,6 +533,7 @@
     gap: 10px;
     width: 100%;
     height: 37px;
+    flex: none; /* the approved row height — never squashed by the list */
     padding: 0 10px;
     border: 0;
     border-radius: var(--ui-radius);
