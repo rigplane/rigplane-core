@@ -1000,7 +1000,9 @@ async def test_two_read_release_matrix(
             assert ledger.owed_count == 0 and ledger.orphan_count == 0
     if prior == "orphan":
         await inject()
-    if prior == "expired":
+    # MOR-6189: the reads a replaced session owed hold the next one for as
+    # long as their answers could still arrive.
+    if prior in ("expired", "generation"):
         assert script["ptt"]() is False
         # While the ledger ages, virtual time can outrun LAN watchdog keepalives.
         if not isinstance(radio._civ_transport, SerialCivTransport):

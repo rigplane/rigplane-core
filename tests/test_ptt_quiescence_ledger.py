@@ -196,12 +196,52 @@ def test_polling_keeps_a_lost_read_owed_until_its_session_ends():
         assert not ledger.eligible()
     assert ledger._owed[0] is not lost
 
+    newest_sent = ledger._owed[-1].dispatched_at
     assert ledger.drop_owed() == 1
-    assert ledger.eligible()
+    # Its answer could still arrive until its lifetime has passed.
+    assert not ledger.eligible()
+    assert ledger.quarantine_until == newest_sent + ledger.lifetime
     for _ in range(12):
         entry, paid = poll()
         assert paid is entry and entry.answered_by is not None
-        assert ledger.eligible()
+        assert ledger.eligible() is (now[0] >= newest_sent + ledger.lifetime)
+    assert ledger.eligible()
+
+
+def test_a_stray_answer_of_the_ended_session_costs_only_the_quarantine():
+    """MOR-6189: the end of the quarantine is fixed; polling does not move it.
+
+    A late answer either finds nothing owed or pays a newer poll, whose own
+    answer is then the orphan. Both leave the FIFO clean under polling.
+    """
+    now = [0.0]
+    ledger = PttReplyLedger(clock=lambda: now[0], answer_window=2)
+
+    def dispatch():
+        entry = ledger.note_dispatch(_request())
+        ledger.note_written(entry)
+        return entry
+
+    dispatch()
+    assert ledger.drop_owed() == 1
+    end = ledger.quarantine_until
+    assert end == ledger.lifetime
+
+    now[0] = 0.1
+    assert ledger.note_reply(_reply()) is None  # nothing owed: an orphan
+    assert ledger.quarantine_until == end
+
+    now[0] = 0.5
+    polled = dispatch()
+    assert ledger.note_reply(_reply()) is polled  # the stray pays it
+    assert ledger.note_reply(_reply()) is None  # its own answer: the orphan
+    for _ in range(12):
+        now[0] += 0.5
+        entry = dispatch()
+        assert ledger.note_reply(_reply()) is entry
+        assert ledger.quarantine_until == end
+        assert ledger.eligible() is (now[0] >= end)
+    assert ledger.eligible()
 
 
 @pytest.fixture
@@ -513,6 +553,18 @@ async def test_pump_replay_cache(radio, monkeypatch, variant):
         assert b.answered_by is not None
 
 
+async def _refused_at_once(radio) -> bool:
+    """Whether a confirming read is turned away without going to the wire."""
+    task = asyncio.create_task(radio.read_transmit_state())
+    for _ in range(100):
+        if task.done():
+            return task.result().failure == "not-quiescent"
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    return False
+
+
 async def test_a_replacement_session_takes_the_debt_of_the_one_it_ends(
     radio, monkeypatch, virtual_clock: VirtualClock
 ):
@@ -540,10 +592,13 @@ async def test_a_replacement_session_takes_the_debt_of_the_one_it_ends(
     assert (await radio.read_transmit_state()).failure == "not-quiescent"
 
     runtime.advance_generation("test replacement")
-    assert ledger.owed_count == 0 and ledger.eligible()
+    assert ledger.owed_count == 0
     for _ in range(3):
         entry = await poll()
-        assert entry.answered_by is not None and ledger.eligible()
+        assert entry.answered_by is not None
+    assert await _refused_at_once(radio)
+    await virtual_clock.elapse(ledger.lifetime)
+    assert ledger.eligible()
     task = asyncio.create_task(radio.read_transmit_state())
     try:
         while not ledger.owed_count:  # the release's read is on the wire
@@ -586,6 +641,44 @@ async def test_a_retired_sessions_late_answer_pays_no_read_of_the_new_one(
         assert not task.done()
         assert (await radio.read_transmit_state()).failure == "not-quiescent"
         # The new session answers for itself: the radio is keyed.
+        await _inject(radio, "tx_cat")
+        result = await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert result.verified_readback and result.value is True
+
+
+async def test_a_late_answer_on_a_kept_endpoint_cannot_confirm_a_release(
+    radio, monkeypatch, virtual_clock: VirtualClock
+):
+    """MOR-6189: a soft reconnect keeps the port, so the new pump can read it.
+
+    The ended session's read is still unanswered; its "PTT off" answer
+    arrives on the replacement session and carries the current generation.
+    No read is on the wire to be paid by it until the old one's lifetime
+    has passed.
+    """
+    monkeypatch.setattr(_civ_rx, "time", SimpleNamespace(monotonic=virtual_clock))
+    runtime = radio._civ_runtime
+    monkeypatch.setattr(runtime, "start_pump", lambda: None)
+    runtime._ptt_ledger = ledger = PttReplyLedger(clock=virtual_clock, answer_window=2)
+    raw = build_civ_frame(0x98, CONTROLLER_ADDR, 0x1C, sub=0)
+    await runtime.execute_civ_raw(raw, wait_response=False)
+
+    runtime.advance_generation("soft_reconnect")
+    assert await _refused_at_once(radio)
+    await _inject(radio, "rx")
+    assert ledger.owed_count == 0 and ledger.orphan_count == 1
+    # Past the orphan's own quarantine: the longer one still stands.
+    await virtual_clock.elapse(PTT_REPLY_QUIESCENCE_S + 0.1)
+    assert await _refused_at_once(radio)
+
+    await virtual_clock.elapse(ledger.lifetime)
+    task = asyncio.create_task(radio.read_transmit_state())
+    try:
+        while not ledger.owed_count:  # the release's read is on the wire
+            await asyncio.sleep(0)
         await _inject(radio, "tx_cat")
         result = await task
     finally:

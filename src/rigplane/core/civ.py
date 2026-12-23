@@ -97,12 +97,19 @@ class PttReplyLedger:
         """Forget every read still owed; return how many there were.
 
         MOR-6189: called when the CI-V session that dispatched them is
-        replaced. Their replies died with that session, so nothing can pay
-        them; left in place, every answer of the next session pays the
+        replaced. Left in place, every answer of the next session pays the
         oldest one instead of its own read, and a poller keeps the ledger
-        from ever emptying again. The orphan count is kept as it is: a
-        reader compares it across one read.
+        from ever emptying again. An answer of the ended session can still
+        arrive where the new one keeps the same endpoint, so no read is
+        trusted before the lifetime of the newest dropped one has passed.
+        The orphan count is kept as it is: a reader compares it across one
+        read.
         """
+        now = self._clock()
+        self._expire(now)
+        for entry in self._owed:
+            sent = now if entry.dispatched_at is None else entry.dispatched_at
+            self._quarantine_until = max(self._quarantine_until, sent + self._lifetime)
         dropped = len(self._owed)
         self._owed.clear()
         return dropped
@@ -117,7 +124,8 @@ class PttReplyLedger:
             entry.answered_by = frame
             return entry
         self._orphan_count += 1
-        self._quarantine_until = now + self._quiescence
+        # Never earlier than a quarantine already set (``drop_owed``).
+        self._quarantine_until = max(self._quarantine_until, now + self._quiescence)
         return None
 
     def eligible(self) -> bool:

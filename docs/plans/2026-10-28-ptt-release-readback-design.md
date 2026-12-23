@@ -131,9 +131,10 @@ The helper governs `src/rigplane/runtime/_civ_rx.py: CivRuntime._observation`, `
   is treated as pre-wire refusal and `discard` removes its retained debt. The wrapper's `finally` also calls
   `note_written` on that discarded object; it does not restore debt. Every other failure or cancellation stamps
   retained debt fail closed, since transmission may have occurred. No guessed-delivery rollback applies.
-- `CivRuntime._route_civ_frame` calls `note_reply` exactly once for every D1-valid frame, before generation-based
-  routing returns or tracker settlement. It first expires written entries, pops the oldest surviving entry and
-  stores `answered_by`. With no owed entry it increments ORPHAN and sets `quarantine_until=now+Q`.
+- `CivRuntime._route_civ_frame` calls `note_reply` exactly once for every D1-valid frame of the current pump
+  generation (MOR-6189), before tracker settlement. It first expires written entries, pops the oldest surviving
+  entry and stores `answered_by`. With no owed entry it increments ORPHAN and raises `quarantine_until` to at
+  least `now+Q`.
   Invalid/broadcast frames and ACK/NAK do not pay debt.
 - `PttReplyLedger._expire` removes written entries only strictly after `dispatched_at + answer_window + Q`;
   UNWRITTEN entries survive. `eligible` expires first and requires no debt plus `now >= quarantine_until`.
@@ -154,9 +155,9 @@ accounted before the generation check. Under continuous polling that never clear
 new session paid the oldest dead read instead of its own, the FIFO never emptied, an ambiguous unkey
 stayed UNCERTAIN and the authority repeated the release without end. On an unchanged session nothing is
 relaxed: a lost read stays owed until its own answer or expiry under L. What the amendment gives up is
-the wait for an answer of the replaced session that outlives the session itself; such an answer can only
-surface on the new session's wire (a new endpoint per LAN rebuild, a new serial transport and write
-queue per reopen), where the same-address residual of §3 E already applies. Retention covers reuse of
+the debt's place in the FIFO, not the wait: a soft reconnect keeps the local port, so an answer of the
+replaced session can still arrive on the new one. `drop_owed` therefore quarantines reads until the
+newest dropped read's lifetime L has passed, the same bound expiry already relies on. Retention covers reuse of
 one runtime, not process/new-runtime replacement (§9).
 
 ### D3. Reader ownership and RX settle window

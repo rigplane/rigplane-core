@@ -1244,11 +1244,10 @@ class CivRuntime:
         self._host._civ_epoch = self._host._civ_request_tracker.advance_generation(
             ConnectionError(f"CI-V generation advanced: {reason}")
         )
-        # MOR-6189: the reads the replaced session still owed are never
-        # answered (the tracker has just failed their waiters too). Their
-        # debt ends here, where every session change of every Icom path
-        # passes: LAN connect and soft reconnect, serial connect and
-        # reopen, watchdog, teardown.
+        # MOR-6189: the debt of the reads the replaced session still owed
+        # ends here, where every session change of every Icom path passes:
+        # LAN connect and soft reconnect, serial connect and reopen,
+        # watchdog, teardown.
         if self._ptt_ledger is not None and (dropped := self._ptt_ledger.drop_owed()):
             logger.info(
                 "CI-V generation advanced (%s): %d PTT read reply(s) the ended "
