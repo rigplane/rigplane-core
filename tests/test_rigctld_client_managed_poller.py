@@ -321,10 +321,10 @@ async def test_unkey_read_cancelled_unanswered_demotes_and_the_retry_settles():
             # The poller's own reopen. ``connect()`` is the operator's
             # explicit reconnect and retires the demotion by design.
             await radio._transport.connect()  # noqa: SLF001
-            asked = fake.commands_seen.count("t")
+            seen = len(fake.commands_seen)
             retry = await asyncio.wait_for(_unkey(radio, 2), timeout=5.0)
             assert retry is ActuationResult.ACCEPTED
-            assert fake.commands_seen[asked:] == ["T 0"]
+            assert fake.commands_seen[seen:] == ["T 0"]
         finally:
             await radio.disconnect()
 
@@ -504,12 +504,13 @@ async def test_transmit_recovers_after_rigctld_restart(tmp_path, silent_ptt_read
                 description="a new managed-TX provider after the restart",
             )
             # Receive state comes from the replacement.
+            frequency = FieldPath.active("main", "freq_mode", "freq_hz")
             await await_until(
-                lambda: (
-                    server.command_state_store.snapshot()
-                    .field(FieldPath.active("main", "freq_mode", "freq_hz"))
-                    .value
-                    == replacement.state.frequency_hz
+                # The store is empty until the replacement is first polled.
+                lambda: any(
+                    field.path == frequency
+                    and field.value == replacement.state.frequency_hz
+                    for field in server.command_state_store.snapshot().fields
                 ),
                 timeout=_RECOVER_S,
                 description="receive state from the replacement daemon",
