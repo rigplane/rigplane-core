@@ -462,7 +462,7 @@ describe('MOR-1409 A03a/A03b1 canonical receive-control intent handlers', () => 
 
     expect(exactCalls()).toEqual([
       ['set_freq', { freq: 5_357_000, receiver: 1 }],
-      ['set_band', { band: 5 }],
+      ['set_band', { band: 5, receiver: 1 }],
       ['set_freq', { freq: 7_074_000, receiver: 1 }],
       ['set_mode', { mode: 'CW', filter: 1, receiver: 1 }],
     ]);
