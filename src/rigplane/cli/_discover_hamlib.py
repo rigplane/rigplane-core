@@ -69,9 +69,7 @@ def print_hamlib_human(payload: dict[str, object]) -> None:
         if candidate.get("autoSelectable"):
             print("    Auto-selectable: yes")
 
-    validation = cast(
-        "HamlibValidationPayload | None", payload.get("validation")
-    )
+    validation = cast("HamlibValidationPayload | None", payload.get("validation"))
     if isinstance(validation, dict):
         print("  Read-only validation:")
         print(f"    Status: {validation['status']}")

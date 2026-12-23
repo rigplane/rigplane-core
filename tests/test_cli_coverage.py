@@ -2111,9 +2111,7 @@ def test_cmd_discover_hamlib_matching_hint_confirms_and_autoselects(
 ) -> None:
     """``--hamlib-model-id`` naming the reported number confirms the endpoint."""
     _use_recorded_hamlib_catalog(monkeypatch)
-    state = FakeRigctldState(
-        info="Generic serial CAT device", dump_state_model_id=3073
-    )
+    state = FakeRigctldState(info="Generic serial CAT device", dump_state_model_id=3073)
     with _serving_rigctld(state) as server:
         hamlib = _discover_hamlib(
             monkeypatch, capsys, server, "--hamlib-model-id", "3073"
@@ -2140,9 +2138,7 @@ def test_cmd_discover_hamlib_unlisted_hint_disagreement_stays_manual(
     check the endpoint would read ``confirmed`` and auto-selectable.
     """
     _use_recorded_hamlib_catalog(monkeypatch)
-    state = FakeRigctldState(
-        info="Generic serial CAT device", dump_state_model_id=3073
-    )
+    state = FakeRigctldState(info="Generic serial CAT device", dump_state_model_id=3073)
     with _serving_rigctld(state) as server:
         hamlib = _discover_hamlib(
             monkeypatch, capsys, server, "--hamlib-model-id", "99999"
