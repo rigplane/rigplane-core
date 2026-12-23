@@ -13,7 +13,7 @@
 import { t } from '$lib/i18n';
 import { BLOCKED_REASON_KEY } from '$lib/i18n/blocked-reasons';
 import type { DisabledReason, DisabledReasonCode, RadioViewModel, TxTargetViewModel } from './radio-view-model';
-import { FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES, NOT_TRANSMITTING_FAULT, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault, isNotTransmittingNotice, isUnknownTxStateNotice } from './rx-tx-codes';
+import { FAULT_REASON_CODES, KEY_BLOCKED_REASON_CODES, NOT_TRANSMITTING_FAULT, RELEASE_UNCONFIRMED_NOTICE, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault } from './rx-tx-codes';
 
 /**
  * The subset of the managed server projection this surface reads. `fault` stays `string | null`
@@ -158,7 +158,7 @@ export const targetUnknownMessage = (reason: TxTargetUnknownReason): string =>
  * `rx-tx-codes.ts` (MOR-2718) so the page guard's scan can import them;
  * re-exported here to keep this module's surface unchanged.
  */
-export { FAULT_REASON_CODES, NOT_TRANSMITTING_FAULT, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault, isNotTransmittingNotice, isUnknownTxStateNotice } from './rx-tx-codes';
+export { FAULT_REASON_CODES, NOT_TRANSMITTING_FAULT, UNKNOWN_TX_STATE_FAULT, isCompletedCutFault, isNotTransmittingNotice, isReleaseUnconfirmedNotice, isUnknownTxStateNotice } from './rx-tx-codes';
 export type TxIneligibilityReason = (typeof FAULT_REASON_CODES)[number];
 /**
  * Per-leg catalog keys. Same F4 doctrine as `TARGET_REASON_KEY` above: each
@@ -209,6 +209,11 @@ export function faultMessage(tx: TxAuthoritySnapshot): string {
   }
   if (tx.notice === UNKNOWN_TX_STATE_FAULT) {
     return t('core.toast.txStateUnknown');
+  }
+  // MOR-6189: the give-up notice — the authority stopped waiting for the
+  // release confirmation — gets its own sentence, never the raw code.
+  if (tx.notice === RELEASE_UNCONFIRMED_NOTICE) {
+    return t('core.toast.txReleaseUnconfirmed');
   }
   if (isCompletedCutFault(tx.fault)) {
     return t('core.toast.txTotExpired');
@@ -322,6 +327,31 @@ export function txClaim(tx: TxAuthoritySnapshot): ManagedTxClaim {
 export const unconfirmedTxLabel = (): string => t('core.rxTx.rf.unconfirmedTx');
 
 /**
+ * MOR-6189 — the ONE key-availability rule, used by every key control
+ * (RxTxSurface's PTT/latch key and, through `keyBlockedReasons` below,
+ * every TUNE gate). The key is unavailable exactly when:
+ *
+ * - the snapshot is stale (`fresh: false` — the control socket is down, so
+ *   no server truth backs a new key);
+ * - a transmission is running — our own key or latch is still held (the
+ *   `intentHeld` reading shared with `txClaim`, plus the
+ *   `audio-start-pending` start of a momentary press); or
+ * - the radio reports transmit (`readbackOn`, reason
+ *   `radio-transmitting`, as before).
+ *
+ * A release that is only owed or unconfirmed — the releasing phase, a
+ * failed release that still owes the release (`releaseRequired`), or an
+ * uncertain RF reading with no key of ours outstanding — is NOT in this
+ * list: the server admits the next key in all of those states, and a
+ * missing confirmation of a release must never block a key (the product
+ * owner's rule). The owed/unconfirmed warnings and lamps (`txClaim`) are
+ * unaffected; the antenna switch gate is a separate, stricter gate and
+ * keeps requiring a provably idle radio (`antennaSwitchBlocks`).
+ */
+export const keyUnavailable = (tx: TxAuthoritySnapshot): boolean =>
+  tx.fresh === false || intentHeld(tx) || tx.phase === 'audio-start-pending' || readbackOn(tx);
+
+/**
  * Reasons remain visible for operator context; the server performs admission
  * after this surface emits a typed intent.
  */
@@ -356,30 +386,21 @@ export function keyBlockedReasons(
   const targetUnsupported =
     view.txTarget.status === 'unknown' && view.txTarget.reason === 'unsupported';
   if (view.txTarget.status !== 'known' && !targetUnsupported) add('tx-target-unknown');
-  // MOR-1906. A 'failed' phase is a FAULT, not a session — and it blocks on the
-  // phase itself, not on `fault` being non-null, so the verdict cannot go
-  // missing should a future state ever reach 'failed' without a code.
-  // MOR-4978 round 4. A drained TOT cut (`tot_expired`, see
-  // `isCompletedCutFault` in `rx-tx-codes.ts`) is an informational
-  // completed-cut notice, not a blocking fault: the bench keyed a new
-  // over at once while `lastError` still named the cut. It must not
-  // appear in the key-blocked hint. MOR-5433: the accepted-but-silent
-  // notice (`isNotTransmittingNotice`) is the same kind of notice-only
-  // verdict — it must not block the next key either. Round 2: the
-  // unknown-TX-state notice (`isUnknownTxStateNotice`) is the same class.
-  if (!isCompletedCutFault(tx.fault) && !isNotTransmittingNotice(tx.fault) && !isUnknownTxStateNotice(tx.fault) && (tx.fault !== null || tx.phase === 'failed')) add('tx-fault');
-  if (tx.phase !== 'idle' && tx.phase !== 'failed') add('tx-busy');
-  /**
-   * MOR-1906. `txRisk` used to collapse into `tx-busy`, which renders as "a TX
-   * session is already in progress" — told to an operator on a demonstrably
-   * idle radio whose first PTT reading had simply not arrived yet. RF doubt is
-   * not a lease. These two lines are `rfState()` above, term for term, so the
-   * reason the key gives and the RF label the same surface prints can never
-   * disagree; the antenna gate's "not provably idle" set is unchanged, because
-   * both members were already in it.
-   */
-  if (tx.radioTx === 'on' || tx.txRisk === 'confirmed-on') add('radio-transmitting');
-  if (tx.radioTx === 'unknown' || tx.txRisk === 'uncertain') add('rf-state-unknown');
+  // MOR-6189: from here on the list is the ONE key rule (`keyUnavailable`
+  // above) spoken in the reason vocabulary — no second table. A release
+  // that is only owed or unconfirmed (the releasing phase, a failed
+  // release that still owes the release, an uncertain RF reading with no
+  // key of ours outstanding) never blocks the key: the server admits the
+  // next key in all of those states, and a missing confirmation of a
+  // release must never block one. A fault no longer names a block either —
+  // the fault line above still carries it, word for word.
+  // A stale projection keeps its fail-closed reading as `rf-state-unknown`:
+  // while the control socket is down the RF state is unverified, so the
+  // TUNE gate here stays closed exactly as it did when the stale snapshot
+  // projected `radioTx: 'unknown'`.
+  if (tx.fresh === false) add('rf-state-unknown');
+  if (intentHeld(tx) || tx.phase === 'audio-start-pending') add('tx-busy');
+  if (readbackOn(tx)) add('radio-transmitting');
   return reasons;
 }
 

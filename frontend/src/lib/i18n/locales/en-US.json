@@ -381,6 +381,7 @@
   "core.toast.txControllerRefused": "The controller refused this transmission request.",
   "core.toast.txRadioRefused": "The radio refused to transmit.",
   "core.toast.txRadioNotTransmitting": "The radio did not transmit on this frequency.",
+  "core.toast.txReleaseUnconfirmed": "The radio did not confirm the end of the transmission.",
   "core.toast.txStateUnknown": "TX state unknown, radio not answering.",
   "core.toast.txTotExpired": "Transmit stopped: the time-out timer was reached.",
   "core.toast.txAudioDeviceLost": "Microphone disconnected — TX audio stopped",
