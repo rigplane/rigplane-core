@@ -11,7 +11,12 @@
  *     desktop-v2 composing variant in skins/desktop-v2/semantic-controls.css,
  *     including its `--range-track-chrome` layer contract;
  *   - forced-colors system outlines (e.g. Highlight) inside
- *     `@media (forced-colors: active)`.
+ *     `@media (forced-colors: active)`;
+ *   - MOR-6181/MOR-6208 shared window elements (components-v2/ui/): the
+ *     spec's one approved focus frame, exactly
+ *     `outline: 2px solid var(--ui-accent); outline-offset: -2px` on
+ *     :focus-visible. The MOR-2522 no-frame ruling covers the main window
+ *     (the radio face); the shared windows spec pins this ring.
  *
  * The remaining describes are the round-2 restore: the protection for the
  * KEPT illumination that the guard rewrite had deleted. They pin the
@@ -212,17 +217,26 @@ describe('MOR-2522: no focus frames', () => {
     expect(app).toMatch(/:focus,\s*:focus-visible\s*\{\s*outline:\s*none;/);
 
     const offenders: string[] = [];
+    const uiRingHolders = new Set<string>();
     for (const file of walk(FRONTEND_SRC)) {
       const path = relative(FRONTEND_SRC, file);
       for (const rule of rules(styles(file))) {
         const branches = focusBranches(rule.selector);
         if (branches.length === 0) continue;
         const forcedColors = rule.media.some((header) => /forced-colors\s*:\s*active/.test(header));
+        // The shared window elements carry the spec's one approved focus
+        // frame; any other shape, or the same shape anywhere else, offends.
         const outline = rule.body.match(/(?:^|[;\n])\s*outline\s*:\s*([^;]+)/);
-        if (outline && outline[1].trim() !== 'none' && !forcedColors) {
+        const offset = rule.body.match(/\boutline-offset\s*:\s*([^;]+)/);
+        const uiRing =
+          path.startsWith('components-v2/ui/') &&
+          outline?.[1].trim() === '2px solid var(--ui-accent)' &&
+          offset?.[1].trim() === '-2px';
+        if (uiRing) uiRingHolders.add(path);
+        if (outline && outline[1].trim() !== 'none' && !forcedColors && !uiRing) {
           offenders.push(`${path}: ${rule.selector} declares outline ${outline[1].trim()}`);
         }
-        if (/\boutline-offset\s*:/.test(rule.body) && !forcedColors) {
+        if (offset && !forcedColors && !uiRing) {
           offenders.push(`${path}: ${rule.selector} declares outline-offset`);
         }
         // No kept owner paints a border or a background under a focus
@@ -246,6 +260,16 @@ describe('MOR-2522: no focus frames', () => {
       }
     }
     expect(offenders).toEqual([]);
+
+    // The exemption is a pin, not a silence: the spec's focus ring must be
+    // present in exactly these window elements, in its exact approved form.
+    expect([...uiRingHolders].sort()).toEqual([
+      'components-v2/ui/UiButton.svelte',
+      'components-v2/ui/UiCheckbox.svelte',
+      'components-v2/ui/UiMenu.svelte',
+      'components-v2/ui/UiSelect.svelte',
+      'components-v2/ui/UiTextField.svelte',
+    ]);
 
     const readers = walk(FRONTEND_SRC)
       .map((file) => ({ path: relative(FRONTEND_SRC, file), text: styles(file) }))
