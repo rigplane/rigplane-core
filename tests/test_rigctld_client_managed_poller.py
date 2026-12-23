@@ -37,6 +37,7 @@ from rigplane.exceptions import CommandError
 from rigplane.runtime._poller_types import CommandQueue, PttOff, PttOn
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_authority import ShutdownResult
 from rigplane.runtime.managed_tx_state import (
     ManagedTxEffect,
     ActuationOperation,
