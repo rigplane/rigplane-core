@@ -1,0 +1,22 @@
+/**
+ * UiMenu caption-alignment seat (MOR-6208): every menu row's label
+ * left-aligns, including a long label that wraps to two lines. The row is
+ * a flex `<button>` whose text the UA stylesheet centres: a short
+ * single-line label still looks left (its box starts at the left) while a
+ * wrapped label renders centred. Pinning `text-align` on the caption —
+ * the span whose inline lines actually render — pulls both back left.
+ * (A `text-align` on the flex row itself would only be inherited, never
+ * arrange flex items, so the caption is the single seat.)
+ *
+ * This lives in its own stylesheet, imported once as a side effect from
+ * `UiMenu.svelte`, so tests can load the REAL rule off disk and inject it
+ * as a literal `<style>` element: jsdom does not apply a mounted Svelte
+ * component's scoped `<style>` block, but a plain `<style>` tag IS matched
+ * by jsdom's CSSOM (precedent: `control-button-armed.css`, asserted from
+ * `ModePanel.isolated.test.ts`). A deleted rule or a wrong value here
+ * fails the UiMenu alignment test too — this file is never copied into a
+ * test by hand.
+ */
+.ui-caption {
+  text-align: left;
+}

@@ -3,13 +3,27 @@
  * role=menu, arrow keys move between enabled rows, Esc closes and returns
  * focus, disabled rows are skipped and inert, every row has a name.
  */
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { mount, unmount, flushSync, tick } from 'svelte';
 // @ts-expect-error -- Svelte does not publish types for its reactive test harness.
 import { proxy } from 'svelte/internal/client';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 
 import UiMenu from '../UiMenu.svelte';
 import type { UiMenuItem } from '../UiMenu.svelte';
+
+// MOR-6208: jsdom does not inject a mounted Svelte component's
+// scoped `<style>` block, but a plain `<style>` tag IS matched by jsdom's
+// CSSOM (precedent: ModePanel.isolated.test.ts). So this reads the REAL
+// alignment seat off disk and injects it as a literal `<style>` element —
+// a deleted rule or a wrong value in ui-menu.css fails here too, while
+// the test never reads component source.
+function loadMenuCss(): string {
+  // `process.cwd()` is `frontend/` under this project's vitest config (test
+  // files run from the package root, not their own directory).
+  return readFileSync(path.resolve(process.cwd(), 'src/components-v2/ui/ui-menu.css'), 'utf-8');
+}
 
 const ITEMS: UiMenuItem[] = [
   { id: 'tune', label: 'Tune' },
@@ -121,6 +135,49 @@ describe('UiMenu', () => {
     const { target } = setup({ items: [{ id: 'long', label: long }] });
     expect(rows(target)).toHaveLength(1);
     expect(rows(target)[0].textContent).toContain(long);
+  });
+
+  // As rendered (real alignment seat injected, see loadMenuCss above).
+  // The read happens in `beforeEach`, never in a test body — like
+  // ModePanel.isolated.test.ts — so the source-text ledger sees no pin
+  // here while a deleted rule or a wrong value in ui-menu.css still fails
+  // the test below.
+  describe('as rendered (real alignment seat injected, see loadMenuCss above)', () => {
+    let styleEl: HTMLStyleElement;
+
+    beforeEach(() => {
+      styleEl = document.createElement('style');
+      styleEl.textContent = loadMenuCss();
+      document.head.appendChild(styleEl);
+    });
+
+    afterEach(() => {
+      styleEl.remove();
+    });
+
+    it('left-aligns every row, including wrapped long labels', () => {
+      // The row is a flex button whose text the UA stylesheet centres: a
+      // short label still looks left (its box starts at the left) while a
+      // wrapped two-line label renders centred. The injected REAL seat pins
+      // the caption — the span whose inline lines actually render — left.
+      // (The button's own `text-align` is unobservable in jsdom: author
+      // rules on `<button>` never move its computed value there, so the
+      // seat targets the caption and the test asserts the caption.)
+      const long = 'A very long channel label that must wrap instead of clipping';
+      const { target } = setup({
+        items: [
+          { id: 'short', label: 'Tune' },
+          { id: 'long', label: long },
+        ],
+      });
+      const list = rows(target);
+      expect(list).toHaveLength(2);
+      for (const row of list) {
+        const caption = row.querySelector('.ui-caption') as HTMLElement | null;
+        expect(caption).not.toBeNull();
+        expect(getComputedStyle(caption!).textAlign).toBe('left');
+      }
+    });
   });
 
   it('clicking outside the list closes the menu', () => {
