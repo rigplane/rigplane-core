@@ -51,9 +51,10 @@ function fireResize(target: Element, width: number, height: number) {
   }
 }
 
-function fireIntersection(target: Element, isIntersecting: boolean) {
+function fireIntersection(target: Element, ...intersections: boolean[]) {
+  const entries = intersections.map(isIntersecting => ({ target, isIntersecting }));
   for (const observer of intersectionObservers) {
-    if (!observer.disconnected) observer.cb([{ target, isIntersecting }]);
+    if (!observer.disconnected) observer.cb(entries);
   }
 }
 
@@ -346,6 +347,22 @@ describe('CanvasSurface visibility', () => {
     fireIntersection(canvas, false);
     flushSync();
     expect(surface.visible).toBe(false);
+
+    detach();
+    destroy();
+  });
+
+  it.each([
+    ['visible', false, true],
+    ['hidden', true, false],
+  ] as const)('leaves the surface %s based on the last entry in a batch', (_state, older, newest) => {
+    const { surface, destroy } = createSurface({ stageScale: () => 1 });
+    const canvas = document.createElement('canvas');
+    const detach = surface.attach(canvas);
+
+    fireIntersection(canvas, older, newest);
+    flushSync();
+    expect(surface.visible).toBe(newest);
 
     detach();
     destroy();
