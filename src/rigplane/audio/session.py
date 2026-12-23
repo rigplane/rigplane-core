@@ -542,12 +542,24 @@ class AudioSession:
         USB transports keep deferring tx-only demand (their TX leg requires the
         co-armed duplex stream) — ``_desired()`` maps that demand shape to IDLE.
         A TX start failure unwinds the lease and re-raises.
+
+        MOR-6056 A2 (D2): a repair round holds the session lock through
+        its device work — a close, a device-list read and an open,
+        seconds each. A transmit demand never waits for it and does no
+        device work of its own beside a round: the lease counts as
+        demand at once, and the transmit leg comes up with the round or
+        with the first pushed frame (``_converge_for_push``). A transmit
+        device that is really gone is refused there, as before.
         """
+        lease = TxLease(self, owner)
+        repair = self._rx_repair
+        if self._restoring() and repair is not None and repair.running:
+            self._tx_leases.append(lease)
+            return lease
         async with self._lock:
-            lease = TxLease(self, owner)
             self._tx_leases.append(lease)
             try:
-                await self._apply()
+                await self._apply(tx_demand=True)
             except BaseException:
                 self._tx_leases.remove(lease)
                 lease._released = True
@@ -760,10 +772,16 @@ class AudioSession:
         return cast(_SetupOrder, order)
 
     async def _apply(
-        self, *, closing_rx: RxSubscription | None = None, recover: bool = False
+        self,
+        *,
+        closing_rx: RxSubscription | None = None,
+        recover: bool = False,
+        tx_demand: bool = False,
     ) -> None:
         try:
-            await self._converge(closing_rx=closing_rx, recover=recover)
+            await self._converge(
+                closing_rx=closing_rx, recover=recover, tx_demand=tx_demand
+            )
             if recover:
                 self._rx_armed_at = self._monotonic()
         finally:
@@ -777,6 +795,7 @@ class AudioSession:
         closing_rx: RxSubscription | None = None,
         recover: bool = False,
         tx_active: bool = False,
+        tx_demand: bool = False,
     ) -> None:
         """Drive the transport to ``_desired()``. Idempotent; the SOLE arming
         site for every edge (acquire, release, subscribe, push, mode-change,
@@ -847,7 +866,9 @@ class AudioSession:
         else:  # RX_TX
             # _enter_rx_tx owns its terminal state: it settles at RX_ONLY on a
             # deferred-arm TX failure (no demanding caller), else RX_TX.
-            await self._enter_rx_tx(order, recover=recover)
+            await self._enter_rx_tx(
+                order, recover=recover, tx_demand=tx_demand or tx_active
+            )
 
     async def _ensure_tx_live(self) -> None:
         """Idempotent ``start_tx`` against the OBSERVED transport TX leg."""
@@ -858,7 +879,9 @@ class AudioSession:
         except AudioAlreadyStartedError:
             logger.debug("audio-session: TX already live on converge", exc_info=True)
 
-    async def _enter_rx_tx(self, order: _SetupOrder, *, recover: bool = False) -> None:
+    async def _enter_rx_tx(
+        self, order: _SetupOrder, *, recover: bool = False, tx_demand: bool = False
+    ) -> None:
         # On the recover edge the bus rx_active flag is stale (transport was
         # rebuilt underneath it): treat RX as down and force a fresh re-arm,
         # so RX_TX recovery runs the clean from-scratch ordering.
@@ -926,7 +949,20 @@ class AudioSession:
             # the driver's device selection, and the descriptor derives
             # ``rx_first`` from that cold cache until the next device open,
             # while ``start_tx`` itself opens the one duplex stream.
-            if order == "rx_first" and not closed:
+            #
+            # MOR-6056 A2, one rule for every radio: a failed or missing
+            # RECEIVE leg never stops, delays or closes a transmit leg
+            # that can work by itself. While receive is being restored or
+            # its restoration failed (``_restoring``) a TRANSMIT edge
+            # (acquire, push, release) arms the transmit leg first on its
+            # own merits; a receive arm failing after it raises nothing
+            # and the leg stays up, receive reported exactly as before.
+            # A repair round keeps its raise (its attempt is spent) but
+            # closes no working output. Every other caller keeps the
+            # order and the raises of before.
+            restoring = self._restoring()
+            keep_tx = restoring and tx_demand
+            if order == "rx_first" and not closed and not keep_tx:
                 await arm_rx()
                 try:
                     await self._radio.start_tx()
@@ -951,7 +987,10 @@ class AudioSession:
                 try:
                     await arm_rx()
                 except BaseException:
-                    await self._disarm_tx()  # never leave TX without RX
+                    if not restoring:
+                        await self._disarm_tx()  # never leave TX without RX
+                    if keep_tx:
+                        return
                     raise
         elif order == "rx_first":  # RX_ONLY → RX_TX, RX already up
             await self._radio.start_tx()
