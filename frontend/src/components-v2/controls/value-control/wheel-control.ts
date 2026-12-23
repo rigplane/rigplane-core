@@ -22,13 +22,24 @@ export function wheelControl(node: HTMLElement, initial: WheelControl) {
   let lastTime = 0;
   let lastDirection = 0;
   const originalTitle = node.getAttribute('title');
+  const WHEEL_HINT = 'Click or press Enter to adjust with the wheel';
 
   function disarm() {
     armed = false;
     lastTime = 0;
     lastDirection = 0;
     node.dataset.wheelArmed = 'false';
-    node.title = [originalTitle, 'Click or press Enter to adjust with the wheel'].filter(Boolean).join(' · ');
+    syncIdleTitle();
+  }
+  // MOR-6188: the idle `title` carries the wheel hint only while the wheel
+  // can adjust the control. A non-editable control is under the pointer (its
+  // renderer wrapper's `title`, the disabled reason, is the tooltip to show),
+  // and a `title` on the inner element would win over the wrapper's.
+  function syncIdleTitle(): void {
+    const hint = options.view?.editable ? WHEEL_HINT : null;
+    const title = [originalTitle, hint].filter(Boolean).join(' · ');
+    if (title === '') node.removeAttribute('title');
+    else node.title = title;
   }
   function current() {
     const view = options.lease.view;
@@ -48,7 +59,18 @@ export function wheelControl(node: HTMLElement, initial: WheelControl) {
     node.title = 'Wheel adjustment active · Esc to finish';
   }
   function pointer(event: PointerEvent) {
-    if (event.button === 0 && event.isPrimary !== false) arm();
+    if (event.button !== 0 || event.isPrimary === false) return;
+    if (!current()) {
+      // MOR-6188: a disabled control is under the pointer now, so a press
+      // reaches it the way it reaches an editable one. Keep that press from
+      // focusing a control that cannot be adjusted: mouse focus used to be
+      // unreachable while the wrapper ignored pointer events, and a focused
+      // control swallows Enter and Space in `key` below even when `arm`
+      // refuses it.
+      event.preventDefault();
+      return;
+    }
+    arm();
   }
   function key(event: KeyboardEvent) {
     // MOR-2754: the Escape that ends a wheel adjustment is consumed here —
@@ -99,6 +121,8 @@ export function wheelControl(node: HTMLElement, initial: WheelControl) {
       options = next;
       syncArrowOwnership();
       if (!next.view?.editable || next.view.interactionEpoch !== epoch) disarm();
+      // MOR-6188: editable again and idle — the wheel hint returns to the title.
+      else if (!armed) syncIdleTitle();
       epoch = next.view?.interactionEpoch;
     },
     destroy() {

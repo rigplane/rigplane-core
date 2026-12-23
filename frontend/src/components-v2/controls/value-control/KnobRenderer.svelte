@@ -378,9 +378,12 @@
     font-size: 9px;
   }
 
+  /* MOR-6188: no `pointer-events: none` here — a disabled knob stays under
+   * the pointer so its `title` shows. The "Disabled sliders" note in
+   * value-control.css lists what keeps it looking and behaving as before. */
   .disabled {
     opacity: 0.4;
-    pointer-events: none;
+    user-select: none;
   }
 
   .sr-only {
@@ -392,7 +395,6 @@
     position: relative;
     width: var(--vc-knob-size);
     height: var(--vc-knob-size);
-    cursor: grab;
     outline: none;
     touch-action: none;
     /* MOR-2522: the focus/arming ring is a box-shadow, which follows this
@@ -401,7 +403,12 @@
     border-radius: 50%;
   }
 
-  .vc-knob-container:active {
+  /* MOR-6188: the grab cursors belong to an enabled knob only. */
+  .vc-knob:not(.disabled) .vc-knob-container {
+    cursor: grab;
+  }
+
+  .vc-knob:not(.disabled) .vc-knob-container:active {
     cursor: grabbing;
   }
 
