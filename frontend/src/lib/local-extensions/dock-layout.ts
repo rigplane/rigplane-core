@@ -391,18 +391,29 @@ export function layoutLocalExtensionPanels(
 ): Record<string, LocalExtensionPanelRect> {
   const rects: Record<string, LocalExtensionPanelRect> = {};
   const open = panels.filter((panel) => !panel.collapsed && panel.mode !== 'collapsed');
-  // Collapsed panels keep a full-size rect in their restore mode, alone.
+  // A collapsed panel keeps the rect Restore will give it, so nothing inside it
+  // is resized (and its scroll place survives).
   for (const panel of panels.filter((candidate) => candidate.collapsed || candidate.mode === 'collapsed')) {
     const mode = panel.mode === 'collapsed' ? DEFAULT_LOCAL_EXTENSION_DOCK_MODE : panel.mode;
-    Object.assign(rects, layoutLocalExtensionPanels([{ ...panel, mode, collapsed: false }], viewport));
+    const restored = panels.flatMap((candidate) => {
+      if (candidate === panel) return [{ ...panel, mode, collapsed: false }];
+      return open.includes(candidate) ? [candidate] : [];
+    });
+    rects[panel.id] = layoutLocalExtensionPanels(restored, viewport)[panel.id];
   }
 
   if (viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
     const width = Math.max(0, viewport.width - 2 * LOCAL_EXTENSION_SHEET_MARGIN);
     const total = Math.max(0, Math.min(420, Math.round(0.52 * viewport.height),
       viewport.height - 2 * LOCAL_EXTENSION_SHEET_MARGIN));
+    const gaps = LOCAL_EXTENSION_LAYOUT_GAP * (open.length - 1);
+    // At least 180px each while that fits; never more than the host holds, so
+    // the first panel's header stays on screen.
     const share = open.length > 0
-      ? Math.max(Math.min(180, total), Math.floor((total - LOCAL_EXTENSION_LAYOUT_GAP * (open.length - 1)) / open.length))
+      ? Math.min(
+        Math.max(Math.min(180, total), Math.floor((total - gaps) / open.length)),
+        Math.max(0, Math.floor((viewport.height - 2 * LOCAL_EXTENSION_SHEET_MARGIN - gaps) / open.length)),
+      )
       : 0;
     let y = viewport.height - LOCAL_EXTENSION_SHEET_MARGIN;
     for (const panel of [...open].reverse()) {
@@ -447,9 +458,16 @@ export function layoutLocalExtensionPanels(
 
   const floating = open.filter((panel) => panel.mode === 'floating');
   const unmoved = floating.filter((panel) => !panel.position);
-  const floatingSize = (panel: LocalExtensionLayoutPanel): LocalExtensionFloatingSize => panel.size
-    ? clampLocalExtensionSize(panel.size, viewport)
-    : defaultLocalExtensionSize(viewport, panel.preferredSize);
+  // The usable minimum size never pushes a panel out of a very small window.
+  const floatingSize = (panel: LocalExtensionLayoutPanel): LocalExtensionFloatingSize => {
+    const size = panel.size
+      ? clampLocalExtensionSize(panel.size, viewport)
+      : defaultLocalExtensionSize(viewport, panel.preferredSize);
+    return {
+      width: Math.min(size.width, Math.max(0, viewport.width - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN)),
+      height: Math.min(size.height, Math.max(0, viewport.height - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN)),
+    };
+  };
   for (const panel of floating) {
     const size = floatingSize(panel);
     if (!panel.position) continue;

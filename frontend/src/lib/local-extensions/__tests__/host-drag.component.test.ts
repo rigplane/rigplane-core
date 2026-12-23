@@ -142,7 +142,7 @@ describe('floating local extension panels can be dragged', () => {
     await start();
     panel('alpha').dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
     flushSync();
-    expect(panel('alpha').style.zIndex).toBe('3');
+    expect(panel('alpha').style.zIndex).toBe('4');
     panel('beta').dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
     flushSync();
     expect(Number(panel('beta').style.zIndex)).toBeGreaterThan(Number(panel('alpha').style.zIndex));

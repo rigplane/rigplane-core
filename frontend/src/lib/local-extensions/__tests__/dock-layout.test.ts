@@ -270,6 +270,34 @@ describe('layoutLocalExtensionPanels (MOR-6341)', () => {
     });
   });
 
+  it('never lets a floating panel outgrow a short host area', () => {
+    const rects = layoutLocalExtensionPanels([{ id: 'a', mode: 'floating' }], { width: 1280, height: 140 });
+    expect(rects.a).toEqual({ x: 708, y: 12, width: 560, height: 116 });
+  });
+
+  it('keeps every sheet panel inside a short narrow host', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'floating' },
+      { id: 'b', mode: 'floating' },
+    ], { width: 700, height: 346 });
+    expect(rects.a).toEqual({ x: 8, y: 8, width: 684, height: 161 });
+    expect(rects.b).toEqual({ x: 8, y: 177, width: 684, height: 161 });
+  });
+
+  it('gives a collapsed panel the rect Restore will give it', () => {
+    const viewport = { width: 1000, height: 800 };
+    const open = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right' },
+      { id: 'b', mode: 'dock-right' },
+    ], viewport);
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right', collapsed: true },
+      { id: 'b', mode: 'dock-right' },
+    ], viewport);
+    expect(rects.a).toEqual(open.a);
+    expect(rects.b.height).toBeGreaterThan(open.b.height);
+  });
+
   it('keeps a dragged floating panel at its clamped stored position', () => {
     const rects = layoutLocalExtensionPanels([
       { id: 'a', mode: 'floating', position: { x: 5000, y: 5000 } },

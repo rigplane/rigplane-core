@@ -129,8 +129,11 @@
   const RESIZE_EDGES = ['e', 's', 'se'] as const;
   const disposers = new Map<string, () => void>();
   const registrations = new Map<string, LocalExtensionRegistration>();
-  /** Extensions whose render ran; render is once per extension, dispose only on unload. */
-  const renderedOnce = new Set<string>();
+  /**
+   * Extensions whose render ran or is pending; render is once per registration,
+   * dispose only on unload. The value names the latest registration's render.
+   */
+  const renders = new Map<string, symbol>();
 
   function escapeCssIdentifier(value: string): string {
     if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
@@ -161,16 +164,21 @@
 
   async function renderExtension(extension: LocalExtensionRegistration): Promise<void> {
     // Render once per extension, the first time its panel is open.
-    if (renderedOnce.has(extension.id) || modeFor(extension.id) === 'collapsed') {
+    if (renders.has(extension.id) || modeFor(extension.id) === 'collapsed') {
       return;
     }
-    renderedOnce.add(extension.id);
+    const token = Symbol(extension.id);
+    renders.set(extension.id, token);
     await tick();
+    // Registered again meanwhile: that call renders, or two disposers would race.
+    if (renders.get(extension.id) !== token) {
+      return;
+    }
     const container = document.querySelector<HTMLElement>(
       `[data-local-extension-container="${escapeCssIdentifier(extension.id)}"]`,
     );
     if (!container) {
-      renderedOnce.delete(extension.id);
+      renders.delete(extension.id);
       return;
     }
 
@@ -194,10 +202,10 @@
       return;
     }
 
-    if (renderedOnce.has(extension.id)) {
+    if (renders.has(extension.id)) {
       // A re-registered extension is disposed and rendered fresh.
       disposeExtension(extension.id);
-      renderedOnce.delete(extension.id);
+      renders.delete(extension.id);
     }
     registrations.set(extension.id, extension);
     renderedExtensions = describeRegisteredExtensions();
@@ -281,7 +289,7 @@
     let style = `--lx-x:${rect.x}px;--lx-y:${rect.y}px;--lx-w:${rect.width}px;--lx-h:${rect.height}px;`;
     // The panel used last is on top; docked panels stay below floating ones.
     if (modeFor(id) === 'floating' && (frontOrder.includes(id) || freePositionFor(id) !== undefined)) {
-      style += `z-index:${frontOrder.indexOf(id) + 3};`;
+      style += `z-index:${frontOrder.indexOf(id) + 4};`;
     }
     return style;
   }
@@ -681,8 +689,18 @@
     pointer-events: auto;
   }
 
-  .local-extension-panel[data-local-extension-dock-mode='floating'] {
+  /* Side docks below the bottom dock, floating panels above both. */
+  .local-extension-panel[data-local-extension-dock-mode='dock-left'],
+  .local-extension-panel[data-local-extension-dock-mode='dock-right'] {
+    z-index: 1;
+  }
+
+  .local-extension-panel[data-local-extension-dock-mode='dock-bottom'] {
     z-index: 2;
+  }
+
+  .local-extension-panel[data-local-extension-dock-mode='floating'] {
+    z-index: 3;
   }
 
   /* Collapsed panels stay laid out so their content, scroll and tools survive. */

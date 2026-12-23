@@ -162,4 +162,18 @@ describe('local extension panels keep their place and content (MOR-6341)', () =>
     expect(panel('beta').dataset.localExtensionDockMode).toBe('floating');
     await vi.waitFor(() => expect(renderSpies.beta).toHaveBeenCalledTimes(1));
   });
+
+  it('renders once and disposes that render when registered twice in one turn', async () => {
+    await start();
+    const host = (window as LocalExtensionHostWindow).rigplaneExtensionHost as LocalExtensionHostApiV3;
+    renderSpies.alpha.mockClear();
+    disposeSpies.alpha.mockClear();
+    host.register({ id: 'alpha', render: renderSpies.alpha });
+    host.register({ id: 'alpha', render: renderSpies.alpha });
+    await vi.waitFor(() => expect(renderSpies.alpha).toHaveBeenCalled());
+    flushSync();
+    // The earlier render is disposed once; the two calls above render once.
+    expect(disposeSpies.alpha).toHaveBeenCalledTimes(1);
+    expect(renderSpies.alpha).toHaveBeenCalledTimes(1);
+  });
 });
