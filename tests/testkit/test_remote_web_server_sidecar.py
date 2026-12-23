@@ -167,7 +167,8 @@ def test_sidecar_serves_latency_clock_in_monotonic_time() -> None:
     # The simulator's own monotonic stamps, unconverted, and `now_s` on that clock.
     stamps = [stamp for stamp, _ in clock["ptt_transitions"]]
     assert stamps == [stamp for stamp, _ in sim.ptt_transitions]
-    assert clock["now_s"] >= stamps[-1]
+    # A wall-clock `now_s` would sit decades after these monotonic stamps.
+    assert stamps[-1] <= clock["now_s"] < stamps[-1] + 3600
 
 
 @pytest.mark.skipif(not webrtc_available(), reason="aiortc extra not installed")
