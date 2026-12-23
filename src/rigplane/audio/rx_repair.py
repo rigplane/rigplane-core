@@ -437,7 +437,7 @@ class RxSilenceRepair:
                         break
                     await asyncio.sleep(0.05)
                 try:
-                    async with self._session._lock:
+                    async with self._session._exclusive():
                         # MOR-6056: a reconnect tail that won the lock race
                         # has just re-armed the session itself — the state
                         # left RECOVERING and the arm is still inside the

@@ -195,6 +195,8 @@ class TxLease:
         self._session = session
         self.owner = owner
         self._released = False
+        #: Taken beside a held lock; its leg is not confirmed yet.
+        self._pending = False
 
     @property
     def released(self) -> bool:
@@ -248,7 +250,11 @@ class TxLease:
             first_of_episode = restoring and session._note_tx_audio_while_restoring(
                 self.owner
             )
-            if restoring and not first_of_episode and session._dead_capture_closable():
+            # A press beside a held lock (``_pending``) gets its leg from the
+            # holder: its frames never wait, or the release waits behind them.
+            if self._pending or (
+                restoring and not first_of_episode and session._dead_capture_closable()
+            ):
                 if not session._tx_leg_live():
                     return
             else:
@@ -320,6 +326,9 @@ class AudioSession:
             bus if bus is not None else getattr(radio, "audio_bus", None)
         ) or AudioBus(radio)
         self._lock = asyncio.Lock()
+        # MOR-6056: transmit demand changed beside a held lock; the holder
+        # applies it before it lets the lock go (``_exclusive``).
+        self._tx_unsettled = False
         self._state = AudioSessionState.IDLE
         self._rx_subs: list[RxSubscription] = []
         self._tx_leases: list[TxLease] = []
@@ -496,7 +505,7 @@ class AudioSession:
         subscription fully unwound (no leaked demand, no leaked bus
         subscription).
         """
-        async with self._lock:
+        async with self._exclusive():
             recover = self._state in (
                 AudioSessionState.RECOVERING,
                 AudioSessionState.FAILED,
@@ -543,28 +552,58 @@ class AudioSession:
         co-armed duplex stream) — ``_desired()`` maps that demand shape to IDLE.
         A TX start failure unwinds the lease and re-raises.
 
-        MOR-6056 A2 (D2): a repair round holds the session lock through
-        its device work — seconds each. Beside it (receive being restored,
-        the lock taken) a transmit demand never waits and does no device
-        work of its own: the lease counts as demand at once, and the leg
-        comes up with the round (``_reestablish_locked``) or with the
-        first pushed frame. In a round's backoff the lock is free: the
-        ordinary path runs, and a transmit device that is really gone is
-        refused, as before.
+        While receive is being restored a press never waits for the lock: a
+        repair round holds it through its device opens, seconds each. The
+        lease counts at once and the holder brings the leg up.
         """
         lease = TxLease(self, owner)
-        if self._restoring() and self._lock.locked():
+        if self._beside_restoration():
             self._tx_leases.append(lease)
+            lease._pending = self._tx_unsettled = True
             return lease
-        async with self._lock:
+        async with self._exclusive():
             self._tx_leases.append(lease)
             try:
-                await self._apply(tx_demand=True)
+                await self._apply()
             except BaseException:
                 self._tx_leases.remove(lease)
                 lease._released = True
                 raise
             return lease
+
+    @contextlib.asynccontextmanager
+    async def _exclusive(self) -> AsyncIterator[None]:
+        """The session lock, as every holder takes it (MOR-6056).
+
+        Transmit demand that changed beside the holder (``acquire_tx``,
+        ``_release_tx``) is applied before the lock is
+        free again, after a failed holder too: no leg stays without a lease,
+        and a press whose leg cannot open loses its lease, so that its next
+        frame raises. A cancelled holder opens no device; the next one, at
+        the latest the watchdog's tick, applies it.
+        """
+        async with self._lock:
+            try:
+                yield
+            finally:
+                task = asyncio.current_task()
+                while self._tx_unsettled and not (task and task.cancelling()):
+                    self._tx_unsettled = False
+                    try:
+                        await self._apply()
+                    except Exception:
+                        logger.warning(
+                            "audio-session: transmit demand not applied", exc_info=True
+                        )
+                        for lease in [x for x in self._tx_leases if x._pending]:
+                            self._tx_leases.remove(lease)
+                            lease._released = True
+                    for lease in self._tx_leases:
+                        lease._pending = False
+
+    def _beside_restoration(self) -> bool:
+        """Receive is being restored and somebody holds the lock."""
+        return self._restoring() and self._lock.locked()
 
     def _restoring(self) -> bool:
         """Whether the receive audio is being restored (MOR-6056): a
@@ -648,7 +687,7 @@ class AudioSession:
         fully-released session still hits the transport's own
         ``AudioNotStartedError`` rather than silently arming.
         """
-        async with self._lock:
+        async with self._exclusive():
             if self._tx_leases and not self._tx_leg_live():
                 await self._converge(tx_active=True)
                 # MOR-6056: the converge may have opened a new stream (an
@@ -662,7 +701,7 @@ class AudioSession:
                 await self._sync_watchdog()
 
     async def _release_rx(self, sub: RxSubscription) -> None:
-        async with self._lock:
+        async with self._exclusive():
             if sub not in self._rx_subs:
                 return
             self._rx_subs.remove(sub)
@@ -680,13 +719,14 @@ class AudioSession:
                 await sub._inner.aclose()
 
     async def _release_tx(self, lease: TxLease) -> None:
-        if self._restoring() and self._lock.locked() and lease in self._tx_leases:
-            # MOR-6056 A2: beside a round the release returns at once; the
-            # round takes the leg down under its lock before releasing it.
+        if lease._released:
+            return
+        if self._beside_restoration():
             self._tx_leases.remove(lease)
             lease._released = True
+            self._tx_unsettled = True
             return
-        async with self._lock:
+        async with self._exclusive():
             if lease not in self._tx_leases:
                 lease._released = True
                 return
@@ -778,16 +818,10 @@ class AudioSession:
         return cast(_SetupOrder, order)
 
     async def _apply(
-        self,
-        *,
-        closing_rx: RxSubscription | None = None,
-        recover: bool = False,
-        tx_demand: bool = False,
+        self, *, closing_rx: RxSubscription | None = None, recover: bool = False
     ) -> None:
         try:
-            await self._converge(
-                closing_rx=closing_rx, recover=recover, tx_demand=tx_demand
-            )
+            await self._converge(closing_rx=closing_rx, recover=recover)
             if recover:
                 self._rx_armed_at = self._monotonic()
         finally:
@@ -801,7 +835,6 @@ class AudioSession:
         closing_rx: RxSubscription | None = None,
         recover: bool = False,
         tx_active: bool = False,
-        tx_demand: bool = False,
     ) -> None:
         """Drive the transport to ``_desired()``. Idempotent; the SOLE arming
         site for every edge (acquire, release, subscribe, push, mode-change,
@@ -872,9 +905,7 @@ class AudioSession:
         else:  # RX_TX
             # _enter_rx_tx owns its terminal state: it settles at RX_ONLY on a
             # deferred-arm TX failure (no demanding caller), else RX_TX.
-            await self._enter_rx_tx(
-                order, recover=recover, tx_demand=tx_demand or tx_active
-            )
+            await self._enter_rx_tx(order, recover=recover)
 
     async def _ensure_tx_live(self) -> None:
         """Idempotent ``start_tx`` against the OBSERVED transport TX leg."""
@@ -885,14 +916,21 @@ class AudioSession:
         except AudioAlreadyStartedError:
             logger.debug("audio-session: TX already live on converge", exc_info=True)
 
-    async def _enter_rx_tx(
-        self, order: _SetupOrder, *, recover: bool = False, tx_demand: bool = False
-    ) -> None:
+    async def _enter_rx_tx(self, order: _SetupOrder, *, recover: bool = False) -> None:
         # On the recover edge the bus rx_active flag is stale (transport was
         # rebuilt underneath it): treat RX as down and force a fresh re-arm,
         # so RX_TX recovery runs the clean from-scratch ordering.
         rx_live = self._bus.rx_active and not recover
         arm_rx = self._rearm_rx if recover else self._arm_rx
+        # MOR-6056, one rule for every radio: a failed or missing RECEIVE leg
+        # never stops, delays or closes a transmit leg that can work by
+        # itself. While receive is being restored and no new listener asks,
+        # receive is the repair's: a transmit edge brings up its leg alone.
+        restoring = self._restoring()
+        newcomer = any(not sub._inner.active for sub in self._rx_subs)
+        if restoring and not (recover or rx_live or newcomer):
+            await self._ensure_tx_live()
+            return
         if recover:
             # MOR-6056: the FRAMES say whether the stream is live. A dead
             # duplex still reads as a live TX leg; closed FIRST, both legs,
@@ -903,7 +941,10 @@ class AudioSession:
             # temporary stream reading as restored sound. Nothing is closed
             # while frames are fresh; a radio without the typed close keeps
             # the path of today.
-            closed = await self._bus.close_dead_rx()
+            # A late listener closes nothing when only the transmit leg is up:
+            # that leg was opened after the capture died.
+            tx_alone = self._tx_leg_live() and not self._bus.rx_active
+            closed = not (newcomer and tx_alone) and await self._bus.close_dead_rx()
             if not closed and self._dead_capture_closable() and self._tx_leg_live():
                 # MOR-6056: nothing was closed because the frames are
                 # fresh, and the transmit leg is live — the stream under
@@ -940,29 +981,14 @@ class AudioSession:
             # stream is TRANSMITTING — drop TX, arm RX, then re-arm TX (the
             # same clean rx_first ordering used from IDLE). RX is brief-gap
             # free for the operator since no RX subscriber existed yet anyway.
-            #
-            # MOR-6056 A2: while receive is being restored "transmit up,
-            # receive down" is a normal state. While transmit demand is
-            # held — and for a listener on a USB capture, whose arm has
-            # nothing to open — no working leg is closed for receive.
-            # Elsewhere a failed arm puts the leg back, never leaves it closed.
-            keep = self._restoring() and (
-                bool(self._tx_leases) or self._dead_capture_closable()
-            )
-            if not keep:
+            # During a restoration a late listener only tries to join.
+            if not restoring:
                 await self._disarm_tx()
-            try:
-                await arm_rx()
-            except Exception:
-                if keep:
-                    return
-                with contextlib.suppress(Exception):
-                    if self._restoring():
-                        await self._ensure_tx_live()
-                raise
-            if keep:
+            await arm_rx()
+            if restoring:
                 self._rx_armed_at = self._monotonic()
-            await self._radio.start_tx()
+            else:
+                await self._radio.start_tx()
             self._state = AudioSessionState.RX_TX
             return
         if not tx_live and not rx_live:
@@ -975,17 +1001,7 @@ class AudioSession:
             # the driver's device selection, and the descriptor derives
             # ``rx_first`` from that cold cache until the next device open,
             # while ``start_tx`` itself opens the one duplex stream.
-            #
-            # MOR-6056 A2, one rule for every radio: a failed or missing
-            # RECEIVE leg never stops, delays or closes a transmit leg that
-            # can work by itself. While receive is being restored
-            # (``_restoring``) a TRANSMIT edge arms the leg first; a
-            # receive arm failing after it raises nothing and the leg
-            # stays up. A repair round keeps its raise but closes no
-            # working output; every other caller keeps the order of before.
-            restoring = self._restoring()
-            keep_tx = restoring and tx_demand
-            if order == "rx_first" and not closed and not keep_tx:
+            if order == "rx_first" and not closed:
                 await arm_rx()
                 try:
                     await self._radio.start_tx()
@@ -1004,8 +1020,6 @@ class AudioSession:
                         "audio-session: deferred TX arm failed — RX_ONLY",
                         exc_info=True,
                     )
-                    if tx_demand:
-                        raise  # the demanding caller is told (MOR-6056 A2)
                     await arm_rx()
                     self._state = AudioSessionState.RX_ONLY
                     return
@@ -1014,8 +1028,6 @@ class AudioSession:
                 except BaseException:
                     if not restoring:
                         await self._disarm_tx()  # never leave TX without RX
-                    if keep_tx:
-                        return
                     raise
         elif order == "rx_first":  # RX_ONLY → RX_TX, RX already up
             await self._radio.start_tx()
@@ -1105,25 +1117,13 @@ class AudioSession:
                 recovery caller can surface FAILED. Demand is preserved —
                 the next reconnect or demand edge retries.
         """
-        async with self._lock:
+        async with self._exclusive():
             await self._reestablish_locked()
 
     async def _reestablish_locked(self) -> None:
         self._recovering_from = None
         self._rx_resume_pending = bool(self._rx_subs)
-        wanted = self._desired(tx_active=True)
-        try:
-            await self._apply(recover=True)
-        finally:
-            # MOR-6056 A2: a transmit demand or release that came in while
-            # this lock was held (``acquire_tx`` / ``_release_tx`` beside a
-            # round) is applied here, under the same lock, before it is
-            # released — after a failed round too.
-            if self._desired(tx_active=True) != wanted or (
-                not self._tx_leases and self._tx_leg_live()
-            ):
-                with contextlib.suppress(Exception):
-                    await self._apply(tx_demand=True)
+        await self._apply(recover=True)
 
     # ── Health watchdog (MOR-581 — surface only, recovery is step 20) ────
 
@@ -1149,7 +1149,7 @@ class AudioSession:
         """Liveness loop — reads ONLY the bus heartbeat (MOR-564)."""
         while True:
             await asyncio.sleep(self._watchdog_interval)
-            async with self._lock:
+            async with self._exclusive():
                 self._check_liveness_locked()
 
     def _check_liveness_locked(self) -> None:

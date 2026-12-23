@@ -16,6 +16,7 @@ handler makes — ``audio_session.acquire_tx("web")`` — with its release.
 
 import asyncio
 import contextlib
+import functools
 import json
 import struct
 import sys
@@ -62,6 +63,7 @@ from rigplane.web.protocol import (
     MSG_TYPE_AUDIO_TX,
 )
 from rigplane.web.server import WebConfig, WebServer
+from rigplane.web.web_startup import attach_managed_tx_composition
 from rigplane.ws import WS_OP_TEXT
 
 _TX_START = json.dumps({"type": "audio_start", "direction": "tx"})
@@ -121,6 +123,11 @@ async def _listening(
         rig.composition = composition
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
     rig.server, rig.writers = server, []
+    if managed:
+        # What ``web_startup`` does in ``server.start()``, which this rig
+        # does not run: without it the TX gate has no authority and every
+        # microphone frame is turned away (``dropped_tx_gate_closed``).
+        attach_managed_tx_composition(server, rig.composition)
     rig.stop, rig.keepalive = None, None
     try:
         rig.stop, rig.keepalive = await _start_rig(rig, monkeypatch)
@@ -452,9 +459,9 @@ async def _on_the_output(rig, frame: bytes) -> None:
     assert rig.driver.tx_running, "the transmit leg is not up"
 
 
-async def _round_in_its_open(rig) -> None:
+async def _round_in_its_open(rig, read: float = 20.0) -> None:
     """A repair round holds the session lock inside a slow device open."""
-    rig.pump.read_duration = 20.0
+    rig.pump.read_duration = read
     rig.pump.slow = True
     await rig.pump.wait_for(
         lambda: (
@@ -639,28 +646,14 @@ async def test_a_release_and_press_over_the_socket_waits_for_no_round(
         await _close(rig)
 
 
-_LISTENER_XFAIL = (
-    "second round: a listener's recover converge still closes the transmit leg "
-    "(the dead-capture close and the frames verdict of its re-arm) — not fixed"
-)
-
-
 @virtual_clock(real_timeout_s=300)
 @pytest.mark.parametrize(
     ("personality", "who"),
     [
         ("yaesu", "second_owner"),
         ("icom", "second_owner"),
-        pytest.param(
-            "yaesu",
-            "listener",
-            marks=pytest.mark.xfail(strict=False, reason=_LISTENER_XFAIL),
-        ),
-        pytest.param(
-            "icom",
-            "listener",
-            marks=pytest.mark.xfail(strict=False, reason=_LISTENER_XFAIL),
-        ),
+        ("yaesu", "listener"),
+        ("icom", "listener"),
     ],
 )
 async def test_a_working_transmit_leg_is_not_closed_for_receive(
@@ -693,9 +686,14 @@ async def test_a_working_transmit_leg_is_not_closed_for_receive(
             assert rig.driver.tx_running
             await pump.finish(lease.release(), "release 1")
         else:
+            working = _newest_tx_stream(rig)
             with contextlib.suppress(RuntimeError):
                 await pump.finish(session.subscribe_rx("late"), "the late listener")
-            assert rig.driver.tx_running, "a listener closed the working leg"
+            # The SAME stream: closed and opened again is a cut transmission.
+            assert working.running, "a listener closed the working leg"
+            await pump.finish(lease.push(_MIC_FRAME_2), "the second sound")
+            assert _MIC_FRAME_2 in working.written_frames
+            await pump.finish(lease.release(), "release 1")
         await _released(rig)
     finally:
         await _close(rig)
@@ -917,7 +915,9 @@ async def test_d2_over_the_real_socket(clock, monkeypatch, personality):
     pump, session = rig.pump, rig.session
     try:
         rig.refused.add("open_rx")
-        await _round_in_its_open(rig)
+        # A 20 s list read is longer than the driver's own 10 s open
+        # deadline: no transmit device could open behind it.
+        await _round_in_its_open(rig, read=6.0)
         t0 = clock()
         await _ws_tx_start(rig.reader, rig.writer, pump)
         assert clock() - t0 < 1.0, "audio_tx_format waited for the repair round"
@@ -932,13 +932,6 @@ async def test_d2_over_the_real_socket(clock, monkeypatch, personality):
 
 @virtual_clock(real_timeout_s=300)
 @pytest.mark.parametrize("personality", ["yaesu", "icom"])
-@pytest.mark.xfail(
-    strict=False,
-    reason="second round: with the managed composition keyed through submit_ptt the "
-    "browser's microphone frames do not reach the radio's output in this rig "
-    "(audio_tx_format arrives; the drop point between the web TX gate and the "
-    "lease push was not found in the time left)",
-)
 async def test_microphone_frames_over_the_real_socket_reach_the_output(
     clock, monkeypatch, tmp_path, personality
 ):
@@ -1003,5 +996,139 @@ async def test_the_ptt_release_reaches_the_radio_during_a_round(
             assert any(w[4:-1] == b"\x1c\x00\x00" for w in writes), writes
         else:
             assert b"TX0;" in writes
+    finally:
+        await _close(rig)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_a_press_with_sound_beside_a_round(
+    clock, monkeypatch, tmp_path, personality
+):
+    """The whole press of a real user beside a round: PTT, ``audio_start``,
+    microphone frames at once, ``audio_stop``, the next press. A frame must
+    not hold the socket's reader behind the round, or the stop and the next
+    press wait with it; the sound is there once the round is over."""
+    rig = await _listening(
+        clock, monkeypatch, personality, managed=True, tmp_path=tmp_path
+    )
+    rig.refused = _refuse_opens(rig, monkeypatch)
+    pump, session = rig.pump, rig.session
+    try:
+        if rig.poller is not None:
+            await pump.finish(
+                rig.composition.transport_ready(radio_writer(rig)),
+                "the composition told the live transport",
+            )
+        rig.refused.add("open_rx")
+        await _round_in_its_open(rig, read=6.0)
+        await _press(rig)
+        t0 = clock()
+        await _ws_tx_start(rig.reader, rig.writer, pump)
+        _ws_tx_frame(rig.writer, 0, _MIC_FRAME)
+        await _ws_send_text(rig.writer, _TX_STOP)
+        await _ws_tx_start(rig.reader, rig.writer, pump)
+        assert clock() - t0 < 1.0, "a frame held the reader behind the round"
+        assert session._lock.locked(), "the round ended: not beside it"
+        _ws_tx_frame(rig.writer, 0, _MIC_FRAME)
+        await _no_lock(rig)
+        assert rig.driver.tx_running, "the round was over and the leg still down"
+        _ws_tx_frame(rig.writer, 1, _MIC_FRAME_2)
+        await _on_the_output(rig, _MIC_FRAME_2)
+        await _ws_send_text(rig.writer, _TX_STOP)
+        await _released(rig)
+        await _unpress(rig)
+    finally:
+        await _close(rig)
+
+
+def _gated(monkeypatch, target, name) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold ``target.name`` until the gate opens; ``(entered, gate)``."""
+    entered, gate = asyncio.Event(), asyncio.Event()
+    original = getattr(target, name)
+
+    @functools.wraps(original)
+    async def held(*args, **kwargs):
+        entered.set()
+        await gate.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, held)
+    return entered, gate
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+@pytest.mark.parametrize("edge", ["press", "release"])
+async def test_an_edge_beside_a_listener_is_applied(
+    clock, monkeypatch, personality, edge
+):
+    """The lock is not always a round's. A press, or a release, beside a
+    listener's subscribe that holds it: no lease without a leg, no leg
+    without a lease."""
+    rig = await _listening(clock, monkeypatch, personality)
+    rig.refused = _refuse_opens(rig, monkeypatch)
+    session, pump = rig.session, rig.pump
+    _long_backoff(monkeypatch, session._rx_repair, 60.0)
+    try:
+        rig.refused.add("open_rx")
+        await _dead_capture(rig, "one")
+        await _no_lock(rig)
+        lease = None
+        if edge == "release":
+            lease = await pump.finish(session.acquire_tx("web"), "the press")
+        rig.refused.clear()
+        entered, gate = _gated(monkeypatch, session._radio, "start_rx")
+        late = asyncio.create_task(session.subscribe_rx("late"))
+        await pump.wait_for(lambda: entered.is_set() or None, "the listener's open")
+        assert session._lock.locked()
+        if lease is None:
+            lease = await pump.finish(session.acquire_tx("web"), "the press")
+        else:
+            await pump.finish(lease.release(), "the release")
+        gate.set()
+        await pump.wait_for(lambda: late.done() or None, "the listener served")
+        await _no_lock(rig)
+        late.result()
+        assert rig.driver.tx_running is (edge == "press")
+        await pump.finish(lease.release(), "the last release")
+        await _released(rig)
+    finally:
+        await _close(rig)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+@pytest.mark.parametrize("ends", ["released", "refused"])
+async def test_a_press_beside_a_round_ends_while_its_leg_opens(
+    clock, monkeypatch, personality, ends
+):
+    """The round is over and the leg of the press beside it is being opened,
+    still under the lock. Released now: the leg goes down again. Refused by
+    the device: the press loses its lease, so its next frame raises and the
+    operator is told (``TX audio frames were dropped``)."""
+    rig = await _listening(clock, monkeypatch, personality)
+    rig.refused = _refuse_opens(rig, monkeypatch)
+    session, pump = rig.session, rig.pump
+    _long_backoff(monkeypatch, session._rx_repair, 60.0)
+    try:
+        rig.refused.add("open_rx")
+        in_round, end_round = _gated(monkeypatch, session, "_rearm_rx")
+        await pump.wait_for(lambda: in_round.is_set() or None, "the round", 120.0)
+        lease = await pump.finish(session.acquire_tx("web"), "the press")
+        entered, gate = _gated(monkeypatch, session._radio, "start_tx")
+        end_round.set()
+        await pump.wait_for(lambda: entered.is_set() or None, "the leg opening")
+        assert session._lock.locked()
+        if ends == "released":
+            await pump.finish(lease.release(), "the release")
+        else:
+            rig.refused.update(("open_tx", "open_duplex"))
+        gate.set()
+        await _no_lock(rig)
+        assert lease.released and not session.tx_demand
+        assert not rig.driver.tx_running, "a leg without a lease"
+        with pytest.raises(RuntimeError):
+            await pump.finish(lease.push(_MIC_FRAME), "a frame after the end")
     finally:
         await _close(rig)
