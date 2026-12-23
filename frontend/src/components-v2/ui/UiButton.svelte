@@ -186,7 +186,7 @@
 
     .ui-button.is-icon {
       width: 44px;
-      height: 34px;
+      height: 44px;
     }
   }
 </style>
