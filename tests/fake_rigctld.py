@@ -53,6 +53,9 @@ class FakeRigctldState:
     # Hamlib model number reported as line 2 of ``\dump_state``. ``None``
     # keeps the historical behavior: the endpoint refuses the command.
     dump_state_model_id: int | None = None
+    # Protocol version reported as line 1 of the generated ``\dump_state``
+    # block (MOR-6232: older daemons report ``"0"`` with the same fields).
+    dump_state_version: str = "1"
     # Raw ``\dump_state`` reply bytes replayed verbatim (for example recorded
     # from a real rigctld). Takes precedence over ``dump_state_model_id``.
     dump_state_raw: bytes | None = None
@@ -325,6 +328,7 @@ class FakeRigctldServer:
             return _dump_state_block(
                 self.state.dump_state_model_id,
                 self.state.preamp_db_values,
+                version=self.state.dump_state_version,
             )
 
         return _error(HamlibError.ENIMPL)
@@ -393,7 +397,9 @@ def _mode_list(modes: tuple[str, ...]) -> bytes:
 
 
 def _dump_state_block(
-    model_id: int, preamp_db_values: tuple[int, ...] = (10, 20)
+    model_id: int,
+    preamp_db_values: tuple[int, ...] = (10, 20),
+    version: str = "1",
 ) -> bytes:
     """Structural ``\\dump_state`` reply shape (Hamlib 4.6/4.7 ``rigctld``).
 
@@ -405,7 +411,7 @@ def _dump_state_block(
     """
     preamp_line = " ".join(str(value) for value in preamp_db_values)
     lines = [
-        "1",
+        version,
         str(model_id),
         "0",
         "150000.000000 1500000000.000000 0x1ff -1 -1 0x17e00007 0x1f",

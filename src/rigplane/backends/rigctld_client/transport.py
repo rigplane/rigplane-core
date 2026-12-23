@@ -57,32 +57,65 @@ _CHOICE_LINES_MAX = 64
 #: protocol and the connection goes, as for an overlong choice reply.
 _DUMP_STATE_LINES_MAX = 256
 
-#: ``\dump_state`` format this client parses. Line 1 of every recorded
-#: reply (Hamlib 4.6/4.7) and of the live 4.7.2 daemon is ``"1"``.
-_DUMP_STATE_FORMAT_VERSION = "1"
+#: Line 1 of a ``\dump_state`` reply is the integer protocol version the
+#: daemon reports. Every recorded reply (Hamlib 4.6/4.7) and the live
+#: 4.7.2 daemon say ``"1"``; older replies say ``"0"`` and carry the same
+#: fields up to the six mask lines. Any integer version parses: a
+#: capability read must never cost the connection its link.
+_INTEGER_LINE = re.compile(r"[0-9]+")
 
 #: Scalar lines between the filter section end and the preamp line
 #: (max_rit, max_xit, max_ifshift, announces) in every recorded reply.
 _DUMP_STATE_SCALARS_AFTER_FILTERS = 4
 
 #: Mask lines after the attenuator line (has_get/set_func,
-#: has_get/set_level, has_get/set_parm) that close the format-1 block.
+#: has_get/set_level, has_get/set_parm) that close the capability block.
 _DUMP_STATE_MASK_LINES_AFTER_LISTS = 6
 
 
 @dataclass(frozen=True, slots=True)
 class DumpStateBlock:
-    """A complete format-1 ``\\dump_state`` reply and its preamp position.
+    """A complete ``\\dump_state`` reply and its preamp position.
 
     The preamp list is the fixed-tail line before the attenuator list:
     four scalar lines after the filter section end, then preamp, then
-    attenuator (Hamlib 4.6/4.7; the recorded replies in
+    attenuator (the recorded replies in
     ``tests/fixtures/rigctld_dump_state_*`` pin every shape). The
-    attenuator line is ``lines[preamp_index + 1]`` by construction.
+    attenuator line is ``lines[preamp_index + 1]`` by construction
+    (MOR-3879): a documented position, with no code reading it.
     """
 
     lines: tuple[str, ...]
     preamp_index: int
+
+
+def parse_dump_state_preamp_values(block: DumpStateBlock) -> tuple[int, ...] | None:
+    """Return the preamp dB values of a capability block, in daemon order.
+
+    MOR-6232. RigPlane preamp level ``i`` selects ``values[i - 1]``;
+    level 0 is off. A bare ``0`` line is an empty list (a radio with no
+    such step); a blank line or any non-integer token is not a list.
+    """
+
+    if block.preamp_index < 0 or block.preamp_index + 1 >= len(block.lines):
+        return None
+    return _parse_dump_state_db_list(block.lines[block.preamp_index])
+
+
+def _parse_dump_state_db_list(line: str) -> tuple[int, ...] | None:
+    """Parse one ``\\dump_state`` preamp line into dB values."""
+    tokens = line.split()
+    if not tokens:
+        return None
+    values: list[int] = []
+    for token in tokens:
+        try:
+            value = int(token)
+        except ValueError:
+            return None
+        if value != 0:
+            values.append(value)
+    return tuple(values)
 
 
 def _dump_state_preamp_index(lines: list[str]) -> int | None:
@@ -404,7 +437,7 @@ class RigctldTransport:
             )
 
     async def query_dump_state(self) -> DumpStateBlock:
-        """Send ``\\dump_state`` and read the whole format-1 capability block.
+        """Send ``\\dump_state`` and read the whole capability block.
 
         Unlike every other rigctld reply the block carries no closing
         status line, so its length cannot be asked for up front: lines
@@ -413,11 +446,13 @@ class RigctldTransport:
         lines behind it have arrived. The connection then sits exactly
         at the next command, as after any other read.
 
-        A refusal, an unreadable line, an unknown format version, or a
+        A refusal, an unreadable line, a non-integer version line, or a
         block longer than :data:`_DUMP_STATE_LINES_MAX` retires the
         connection: mid-block there is no line a later command could
-        sync to. Callers apply the usual read tolerance (a daemon that
-        cannot answer must not break connecting or control).
+        sync to. Any integer version parses -- older daemons report
+        ``0`` with the same fields -- so a capability read never costs
+        a working link. Callers apply the usual read tolerance (a daemon
+        that cannot answer must not break connecting or control).
         """
         command = r"\dump_state"
         async with self._exchange() as (reader, writer):
@@ -446,11 +481,11 @@ class RigctldTransport:
                         f"External rigctld returned no capability block for {command!r}."
                     )
                 lines.append(line)
-                if len(lines) == 1 and line.strip() != _DUMP_STATE_FORMAT_VERSION:
+                if len(lines) == 1 and not _INTEGER_LINE.fullmatch(line.strip()):
                     await self._close_connection(reader, writer)
                     raise CommandError(
-                        f"External rigctld returned unsupported dump_state "
-                        f"format version {line!r}."
+                        f"External rigctld returned malformed dump_state "
+                        f"version line {line!r}."
                     )
                 preamp_index = _dump_state_preamp_index(lines)
                 if preamp_index is not None and len(lines) >= (

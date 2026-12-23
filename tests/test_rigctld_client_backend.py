@@ -1809,6 +1809,32 @@ async def test_rigctld_preamp_single_value_daemon_refuses_level_two() -> None:
             await radio.disconnect()
 
 
+async def test_rigctld_preamp_accepts_a_version_zero_dump_state() -> None:
+    """MOR-6232: an older daemon reporting version ``0`` keeps its link.
+
+    The capability read must not drop the connection over the version
+    line: the preamp values are read and the link stays usable for the
+    commands behind it.
+    """
+    state = FakeRigctldState(
+        dump_state_model_id=3073, preamp_db_values=(1, 2), dump_state_version="0"
+    )
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert radio.connected
+            assert radio.provider_preamp_values == (1, 2)
+
+            await radio.set_preamp(2)
+            assert await radio.get_preamp() == 2
+            assert await radio.get_freq() == 14_074_000
+        finally:
+            await radio.disconnect()
+
+    assert r"\dump_state" in server.commands_seen
+
+
 @pytest.mark.parametrize("refusal", ["unsupported", "silent"])
 async def test_rigctld_preamp_without_a_list_allows_only_off(refusal: str) -> None:
     """MOR-6232: a daemon that cannot answer ``\\dump_state`` must not

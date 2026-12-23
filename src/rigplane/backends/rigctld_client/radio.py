@@ -41,7 +41,12 @@ from ...runtime.managed_tx_state import (
     ActuationResult,
     EffectToken,
 )
-from .transport import _MODE_NAME, RigctldCommandError, RigctldTransport
+from .transport import (
+    _MODE_NAME,
+    RigctldCommandError,
+    RigctldTransport,
+    parse_dump_state_preamp_values,
+)
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
@@ -1613,15 +1618,13 @@ class RigctldClientRadio:
             return
         self._preamp_lists_asked = True
         try:
-            from ..hamlib_probe import parse_dump_state_level_lists
-
             block = await self._transport.query_dump_state()
-            lists = parse_dump_state_level_lists(block)
+            values = parse_dump_state_preamp_values(block)
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
             logger.info("rigctld-client preamp list unavailable: %s", exc)
             return
-        if lists is not None:
-            self._preamp_db_values = lists.preamp_db
+        if values is not None:
+            self._preamp_db_values = values
 
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
