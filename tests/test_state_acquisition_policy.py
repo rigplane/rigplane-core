@@ -2289,9 +2289,7 @@ def test_ftx1_att_availability_edge_is_75_mhz() -> None:
         acquisition, _snapshot(75000000), unavailable_reasons=reasons
     )
     assert resolved[att] is False
-    assert reasons[att] == UnavailableReason(
-        code="aboveFrequency", limit_hz=75000000
-    )
+    assert reasons[att] == UnavailableReason(code="aboveFrequency", limit_hz=75000000)
 
 
 def test_no_other_shipped_profile_declares_an_unavailable_reason() -> None:

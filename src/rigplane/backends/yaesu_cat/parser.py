@@ -143,10 +143,10 @@ _PLACEHOLDER_REGEX: dict[str, tuple[str, Any]] = {
     # reply parser accept the same shape.
     "code:02d": (r"(?P<code>\d{2})", int),
     "idx:02d": (r"(?P<idx>\d{2})", int),
-    # MOR-561: the FTX-1 answers ``SD;`` with a short ``SD09;`` (2-digit) form
-    # while the template is the canonical ``SD{delay:04d};`` (4-digit). Accept
-    # 2–4 digits so the QSK-delay read parses instead of warning every cycle.
-    # ``delay`` is FTX-1-only, so this does not affect any other radio.
+    # ``SD`` break-in delay. The FTX-1 reply is a two-digit code (MOR-6253);
+    # the FT-991A template is four digits and keeps the lenient 2-4 digit
+    # read (MOR-561).
+    "delay:02d": (r"(?P<delay>\d{2})", int),
     "delay:04d": (r"(?P<delay>\d{2,4})", int),
     "head": (r"(?P<head>.)", str),
     "watts:03d": (r"(?P<watts>\d{3})", int),

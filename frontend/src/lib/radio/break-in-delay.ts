@@ -56,17 +56,6 @@ export function breakInDelayRawForMs(domain: ControlDomain, ms: unknown): number
   }
 }
 
-/** Every table point in milliseconds, ascending — `[]` when unusable. */
-export function breakInDelayStepsMs(domain: ControlDomain): number[] {
-  const steps: number[] = [];
-  for (let raw = domain.raw_min; raw <= domain.raw_max; raw += domain.raw_step) {
-    const ms = breakInDelayMsForRaw(domain, raw);
-    if (ms === null) return [];
-    steps.push(ms);
-  }
-  return steps;
-}
-
 /** The readout text for table milliseconds — `''` keeps the unread slot empty. */
 export function breakInDelayMsText(ms: number | null): string {
   return ms === null ? '' : `${ms} ms`;
