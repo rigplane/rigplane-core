@@ -1161,6 +1161,7 @@ class YaesuCatPoller:
             SetAutoNotch,
             SetBand,
             SetBreakIn,
+            SetBreakInDelay,
             SetCompressor,
             SetCompressorLevel,
             SetCwPitch,
@@ -1373,6 +1374,8 @@ class YaesuCatPoller:
                 await radio.set_cw_pitch(value)
             case SetBreakIn(mode=mode):
                 await radio.set_break_in(mode)
+            case SetBreakInDelay(level=level):
+                await radio.set_break_in_delay(level)
 
             # ── TX Controls ──
             case SetCompressor(on=on):

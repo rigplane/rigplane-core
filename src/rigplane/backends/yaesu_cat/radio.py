@@ -3894,18 +3894,51 @@ class YaesuCatRadio:
 
         await self._local_tx_work.run(write)
 
+    def _break_in_delay_ms_from_code(self, code: int) -> int:
+        """Decode a CAT break-in delay code into ms via the profile domain.
+
+        A profile that publishes a ``break_in_delay`` domain lists which delay
+        each code stands for; without one the number on the wire is passed
+        through. Raises ``ValueError`` when a domain is published and the code
+        falls outside it.
+        """
+        domain = self._published_control_domain("break_in_delay")
+        if domain is None:
+            return code
+        display = decode_control_domain(domain, code)
+        if display is None:
+            raise ValueError(
+                f"break_in_delay code {code!r} is outside the profile's control domain"
+            )
+        return int(display)
+
     async def read_break_in_delay(self) -> int:
         """Read CW break-in delay in ms (30–3000) without mutating legacy state."""
         result = await self._query("get_break_in_delay")
-        return int(result["delay"])
+        return self._break_in_delay_ms_from_code(int(result["delay"]))
 
     async def get_break_in_delay(self) -> int:
         """Get CW break-in delay in milliseconds (30–3000)."""
         return await self.read_break_in_delay()
 
     async def set_break_in_delay(self, delay: int) -> None:
-        """Set CW break-in delay in milliseconds (30–3000)."""
-        await self._write("set_break_in_delay", delay=delay)
+        """Set CW break-in delay in milliseconds (30–3000).
+
+        With a published ``break_in_delay`` domain the value must be one of
+        its delays; any other raises ``ValueError`` before any CAT write.
+        Without a domain the number passes through unchanged.
+        """
+        domain = self._published_control_domain("break_in_delay")
+        if domain is None:
+            await self._write("set_break_in_delay", delay=delay)
+            return
+        code = encode_control_domain(domain, str(delay))
+        if code is None:
+            raise ValueError(
+                f"break_in_delay {delay!r} ms is not on the profile's control domain; "
+                "nothing was written"
+            )
+        await self._write("set_break_in_delay", delay=code)
 
     # -- D8: Clarifier (RIT/XIT) --------------------------------------------
 

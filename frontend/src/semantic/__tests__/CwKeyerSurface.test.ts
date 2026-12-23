@@ -51,6 +51,9 @@ import type {
   Availability, BreakInMode, CwKeyerField, CwKeyerViewModel, DisabledReason, RadioViewModel,
 } from '../radio-view-model';
 import { setLocale, getLocale } from '$lib/i18n';
+import { controlDisplaySteps } from '$lib/radio/filter-controls';
+import { exactDecimalInteger } from '$lib/types/exact-decimal';
+import type { Capabilities } from '$lib/types/capabilities';
 import type {
   ControlFeedbackPresentationInput, PresentationPhase,
 } from '../../primitives/control-feedback/control-feedback-presentation';
@@ -98,6 +101,7 @@ type Handlers = {
   onTwinPeakToggle?: () => void;
   onReversePaddleToggle?: () => void;
   breakInDelayFeedback?: Readonly<BreakInDelayFeedback>;
+  breakInDelaySteps?: readonly number[] | null;
   breakInChoices?: readonly BreakInChoice[];
   onAutoTune?: () => void;
 };
@@ -397,7 +401,7 @@ describe('the CW-keyer surface is NOT a key path (decomposition R9)', () => {
       'view', 'continuousHandles', 'showKeyerSpeed', 'showPitchHz', 'standard',
       'onBreakInMode', 'onLevelChange',
       'onApfOn', 'onTwinPeakToggle', 'onReversePaddleToggle', 'breakInDelayFeedback',
-      'breakInChoices', 'autoTuneAvailable', 'onAutoTune',
+      'breakInChoices', 'breakInDelaySteps', 'autoTuneAvailable', 'onAutoTune',
     ]);
   });
 
@@ -581,6 +585,25 @@ describe('Break-in Delay separates draft, submitted target and confirmed truth',
     }
   });
 
+  it('keeps the 0..255 slider and bare readout for a radio with no domain (Icom)', () => {
+    const r = render(base(), {
+      breakInDelayFeedback: feedback('idle', { confirmed: 64 }),
+      breakInDelaySteps: controlDisplaySteps(
+        { capabilities: ['cw', 'break_in'], receivers: 1, controls: {} } as unknown as Capabilities,
+        'break_in_delay',
+      ),
+    });
+    try {
+      const input = r.input('breakInDelay')!;
+      expect(input.min).toBe('0');
+      expect(input.max).toBe('255');
+      expect(input.value).toBe('64');
+      expect(input.getAttribute('aria-valuenow')).toBe('64');
+      expect(r.text('breakInDelay-value')).toContain('64');
+      expect(r.text('breakInDelay-value')).not.toContain('ms');
+    } finally { r.dispose(); }
+  });
+
   it('rounds and clamps a programmatic final candidate before dispatch', () => {
     const onLevelChange = vi.fn();
     const r = render(base(), { onLevelChange });
@@ -744,6 +767,87 @@ describe('Break-in Delay separates draft, submitted target and confirmed truth',
     expect(r.output().textContent).toContain('unavailable');
     expect(r.output().textContent).not.toContain('—');
     r.dispose();
+  });
+});
+
+/* ── MOR-6253 — the published break-in delay table ─────────── */
+
+describe('Break-in Delay follows the published table when the caps carry it', () => {
+  /** A published `controls.break_in_delay` lookup domain, in caps shape. */
+  const tableDomain = () => ({
+    mapping: 'lookup' as const,
+    raw_min: 0, raw_max: 33, raw_step: 1, raw_origin: 0,
+    display_min: exactDecimalInteger(30), display_max: exactDecimalInteger(3000),
+    display_step: exactDecimalInteger(10), display_origin: exactDecimalInteger(30),
+    display_unit: 'ms', quantization: 'reject' as const, restoration: 'exact' as const,
+    lookup: [
+      { raw: 0, display: exactDecimalInteger(30) },
+      { raw: 1, display: exactDecimalInteger(50) },
+      { raw: 2, display: exactDecimalInteger(100) },
+      { raw: 3, display: exactDecimalInteger(150) },
+      { raw: 4, display: exactDecimalInteger(200) },
+      { raw: 5, display: exactDecimalInteger(250) },
+      ...Array.from({ length: 28 }, (_, i) => ({
+        raw: 6 + i, display: exactDecimalInteger((6 + i - 3) * 100),
+      })),
+    ],
+  });
+
+  const tableSteps = () => controlDisplaySteps(
+    {
+      capabilities: ['cw', 'break_in'], receivers: 1,
+      controls: { break_in_delay: tableDomain() },
+    } as unknown as Capabilities,
+    'break_in_delay',
+  );
+
+  it('offers only the table codes on the slider and reads milliseconds', () => {
+    const r = render(base(), {
+      breakInDelaySteps: tableSteps(),
+      breakInDelayFeedback: feedback('idle', { confirmed: 200 }),
+    });
+    try {
+      const input = r.input('breakInDelay')!;
+      expect(input.min).toBe('0');
+      expect(input.max).toBe('33');
+      expect(input.value).toBe('4');
+      expect(input.getAttribute('aria-valuenow')).toBe('4');
+      expect(input.getAttribute('aria-valuetext')).toContain('200 ms');
+      expect(r.text('breakInDelay-value')).toContain('200 ms');
+    } finally { r.dispose(); }
+  });
+
+  it('dispatches table milliseconds, so the confirmed state equals the request', () => {
+    const onLevelChange = vi.fn();
+    const r = render(base(), {
+      onLevelChange,
+      breakInDelaySteps: tableSteps(),
+      breakInDelayFeedback: feedback('idle', { confirmed: 200 }),
+    });
+    try {
+      const input = r.input('breakInDelay')!;
+      input.value = '8';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+      expect(onLevelChange).not.toHaveBeenCalled();
+      expect(r.text('breakInDelay-value')).toContain('500 ms');
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(onLevelChange).toHaveBeenCalledExactlyOnceWith('breakInDelay', 500);
+    } finally { r.dispose(); }
+  });
+
+  it('renders the confirmed table value with its unit after confirmation', () => {
+    const r = render(base(), {
+      breakInDelaySteps: tableSteps(),
+      breakInDelayFeedback: feedback('confirmed', {
+        confirmed: 3000, requestedTarget: 3000,
+        transitionId: '[1,"command","confirmed"]', outcome: { phase: 'confirmed' },
+      }),
+    });
+    try {
+      expect(r.input('breakInDelay')!.value).toBe('33');
+      expect(r.text('breakInDelay-value')).toContain('3000 ms');
+    } finally { r.dispose(); }
   });
 });
 
