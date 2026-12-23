@@ -6,6 +6,11 @@
  *                                 ├─ [0] → mainGain → mainPanner ─┐
  *                                 └─ [1] → subGain  → subPanner  ─┴→ limiterIn → limiter → destination
  *
+ * Output tail (MOR-6243): on WebKitGTK, whose AudioContext.destination is
+ * silent, the limiter ends at a MediaStreamAudioDestinationNode played
+ * through an HTMLAudioElement instead (see audio-engine.ts); every other
+ * engine keeps the direct ctx.destination connection above.
+ *
  * - MAIN/SUB focus and stereo split are controlled via setFocus /
  *   setSplitStereo / setChannelGainDb (wired from AudioManager.setAudioConfig).
  * - For mono input (no dual-watch) the splitter's channel [1] is silent per
@@ -20,6 +25,7 @@ import {
   SAMPLE_RATE,
   parseRxHeader,
 } from './constants';
+import { isWebKitGtkEngine } from './audio-engine';
 
 export type RxAudioFocus = 'main' | 'sub' | 'both';
 
@@ -101,6 +107,14 @@ function dbToLinear(db: number): number {
   return Math.pow(10, db / 20);
 }
 
+/** Error name safe to report in playback diagnostics: the server accepts
+ *  only RESUME_ERROR_NAMES (web/handlers/audio.py bounds both the playback
+ *  keys and the error names), so anything else becomes 'UnknownError'. */
+function boundedResumeErrorName(error: unknown): string {
+  const name = error && typeof error === 'object' && 'name' in error ? error.name : null;
+  return typeof name === 'string' && RESUME_ERROR_NAMES.has(name) ? name : 'UnknownError';
+}
+
 /** Top of the browser RX AF level (LIVE monitor): 1 is unity gain, the range
  *  above it is makeup gain up to `RX_MAKEUP_GAIN_MAX` (MOR-4210). */
 export const RX_AF_LEVEL_MAX = 2;
@@ -161,6 +175,11 @@ export class RxPlayer {
   private splitter: ChannelSplitterNode | null = null;
   private limiterIn: GainNode | null = null;
   private limiter: WaveShaperNode | null = null;
+  // WebKitGTK output tail (MOR-6243, see audio-engine.ts): on that engine the
+  // limiter ends at this MediaStreamAudioDestinationNode, whose stream plays
+  // through this element; both are null on the direct ctx.destination path.
+  private mediaStreamDest: MediaStreamAudioDestinationNode | null = null;
+  private outputElement: HTMLAudioElement | null = null;
   private decoder: AudioDecoder | null = null;
   private nextPlayTime = 0;
   private opusTs = 0;
@@ -225,9 +244,15 @@ export class RxPlayer {
       preGain: finiteOrNull(this.preGain?.gain.value),
       mainGain: finiteOrNull(this.mainGain?.gain.value),
       subGain: finiteOrNull(this.subGain?.gain.value),
-      sinkSelection: this.ctx === null ? 'unavailable'
-        : typeof (this.ctx as AudioContext & { setSinkId?: unknown }).setSinkId === 'function'
-          ? 'supported' : 'unsupported',
+      // The live output path owns output-device selection: on the WebKitGTK
+      // element path (MOR-6243) setSinkId applies to the element, not the
+      // AudioContext whose destination is no longer connected.
+      sinkSelection: ((): 'unavailable' | 'supported' | 'unsupported' => {
+        const sinkTarget: unknown = this.outputElement ?? this.ctx;
+        if (sinkTarget === null) return 'unavailable';
+        return typeof (sinkTarget as { setSinkId?: unknown }).setSinkId === 'function'
+          ? 'supported' : 'unsupported';
+      })(),
     };
   }
 
@@ -298,6 +323,11 @@ export class RxPlayer {
       // A restart (audio_start, reconnect) is not a stall: the stream paused.
       this._lastScheduleAt = null;
       this._resume();
+      // Element path (MOR-6243): a rejected play() (autoplay policy) leaves
+      // the element paused; start() re-runs from the LIVE-button gesture or
+      // a reconnect nudge, so retry it here. An already playing element is
+      // left alone.
+      if (this.outputElement?.paused) this._playOutputElement(this.outputElement);
       return;
     }
     const Ctx = globalThis.AudioContext ?? (globalThis as any).webkitAudioContext;
@@ -323,11 +353,14 @@ export class RxPlayer {
     this.mainPanner.connect(this.limiterIn);
     this.subPanner.connect(this.limiterIn);
     this.limiterIn.connect(this.limiter);
-    this.limiter.connect(this.ctx.destination);
     this._applyGraphState();
     this.nextPlayTime = 0;
     this._attachResumeListeners();
     this._resume();
+    // Output tail after _resume(): on the WebKitGTK element path the play()
+    // outcome is the newer attempt and therefore the one the shared
+    // resumeOutcome/lastResumeError diagnostics report (MOR-6243).
+    this._connectOutput();
   }
 
   stop(): void {
@@ -338,6 +371,7 @@ export class RxPlayer {
     this.resetDecoder();
     this.lastCodec = null;
     this._detachResumeListeners();
+    this._releaseOutputElement();
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;
@@ -397,11 +431,92 @@ export class RxPlayer {
         this._playback.lastResumeError = null;
       }, (error: unknown) => {
         if (this.ctx !== context || this._resumeAttempt !== attempt) return;
-        const name = error && typeof error === 'object' && 'name' in error ? error.name : null;
         this._playback.resumeOutcome = 'rejected';
-        this._playback.lastResumeError = typeof name === 'string' && RESUME_ERROR_NAMES.has(name)
-          ? name : 'UnknownError';
+        this._playback.lastResumeError = boundedResumeErrorName(error);
       });
+    }
+  }
+
+  /** Connect the limiter to the output. Only on WebKitGTK (MOR-6243, see
+   *  audio-engine.ts) the graph ends at a MediaStreamAudioDestinationNode
+   *  whose stream plays through an HTMLAudioElement; every other engine keeps
+   *  today's direct ctx.destination connection and no element is created. */
+  private _connectOutput(): void {
+    if (!this.ctx || !this.limiter) return;
+    if (this._useElementOutput()) {
+      // Guarded: an engine missing the MediaStream destination API falls back
+      // to the direct connection rather than failing start().
+      if (typeof this.ctx.createMediaStreamDestination === 'function') {
+        this.mediaStreamDest = this.ctx.createMediaStreamDestination();
+        this.limiter.connect(this.mediaStreamDest);
+        const element = document.createElement('audio');
+        element.srcObject = this.mediaStreamDest.stream;
+        this.outputElement = element;
+        this._playOutputElement(element);
+        return;
+      }
+    }
+    this.limiter.connect(this.ctx.destination);
+  }
+
+  private _useElementOutput(): boolean {
+    if (typeof document === 'undefined') return false;
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    return isWebKitGtkEngine(ua);
+  }
+
+  /** Play the WebKitGTK output element and record the outcome through the
+   *  existing resumeOutcome/lastResumeError playback diagnostics, so a
+   *  rejected play() (autoplay policy) is visible to the user instead of
+   *  failing silently — the server bounds both the keys and the error names
+   *  (web/handlers/audio.py). */
+  private _playOutputElement(element: HTMLAudioElement): void {
+    const attempt = ++this._resumeAttempt;
+    this._playback.resumeOutcome = 'pending';
+    this._playback.lastResumeError = null;
+    let played: Promise<void>;
+    try {
+      played = Promise.resolve(element.play());
+    } catch (error: unknown) {
+      this._outputPlayRejected(element, attempt, error);
+      return;
+    }
+    played.then(() => {
+      if (this.outputElement !== element || this._resumeAttempt !== attempt) return;
+      this._playback.resumeOutcome = 'resolved';
+      this._playback.lastResumeError = null;
+    }, (error: unknown) => {
+      this._outputPlayRejected(element, attempt, error);
+    });
+  }
+
+  private _outputPlayRejected(element: HTMLAudioElement, attempt: number, error: unknown): void {
+    if (this.outputElement !== element || this._resumeAttempt !== attempt) return;
+    const name = boundedResumeErrorName(error);
+    this._playback.resumeOutcome = 'rejected';
+    this._playback.lastResumeError = name;
+    console.warn(
+      `RxPlayer: output element play() rejected (${name}) — audio is silent. ` +
+      'Audio needs a user gesture (click LIVE).',
+    );
+  }
+
+  /** Leave no sound behind on stop() (MOR-6243): pause the element, drop its
+   *  srcObject and stop the MediaStream tracks. The MediaStream destination
+   *  itself dies with the closed context. */
+  private _releaseOutputElement(): void {
+    const element = this.outputElement;
+    this.outputElement = null;
+    if (element) {
+      try { element.pause(); } catch { /* ok */ }
+      element.srcObject = null;
+    }
+    const dest = this.mediaStreamDest;
+    this.mediaStreamDest = null;
+    if (dest) {
+      for (const track of dest.stream.getTracks()) {
+        try { track.stop(); } catch { /* ok */ }
+      }
     }
   }
 

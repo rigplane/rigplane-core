@@ -11,6 +11,7 @@ beforeEach(() => {
   const splitters: any[] = [];
   const shapers: any[] = [];
   const srcs: any[] = [];
+  const mediaDests: any[] = [];
   ctx = {
     state: 'running', sampleRate: SAMPLE_RATE, currentTime: 0, destination: {},
     resume: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined),
@@ -39,8 +40,19 @@ beforeEach(() => {
       return { duration: n / sr, length: n, numberOfChannels: ch,
         getChannelData: (channel: number) => planes[channel] };
     }),
+    createMediaStreamDestination: vi.fn(() => {
+      const track = { stop: vi.fn() };
+      const dest = {
+        stream: { getTracks: () => [track] },
+        connect: vi.fn(), disconnect: vi.fn(),
+        _track: track,
+      };
+      mediaDests.push(dest);
+      return dest;
+    }),
     _lastSrc: null as any,
     _srcs: srcs,
+    _mediaDests: mediaDests,
     createBufferSource: vi.fn(function (this: any) {
       const src = {
         buffer: null, connect: vi.fn(), start: vi.fn(), stop: vi.fn(),
@@ -1149,6 +1161,202 @@ describe('RxPlayer mono routing (MOR-239)', () => {
     // MAIN channel must carry audible gain so mono lands on an output, not
     // only on the silenced SUB (channel 1) of the splitter.
     expect(mainGain.gain.value).toBeGreaterThan(0);
+    p.stop();
+  });
+});
+
+describe('RxPlayer WebKitGTK element output (MOR-6243)', () => {
+  // WebKitGTK 2.54.4 (GNOME runtime 50) plays AudioContext.destination
+  // silently; on that engine the graph must end at a
+  // MediaStreamAudioDestinationNode whose stream plays through an
+  // HTMLAudioElement (see audio-engine.ts).
+  const WEBKITGTK_UA =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15';
+  const MACOS_WKWEBVIEW_UA =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)';
+  const WINDOWS_WEBVIEW2_UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0';
+  const CHROME_LINUX_UA =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+  let created: any[];
+  let playOutcome: 'resolve' | 'reject';
+  let createSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    created = [];
+    playOutcome = 'resolve';
+    const realCreate = document.createElement.bind(document);
+    createSpy = vi.spyOn(document, 'createElement').mockImplementation(((tag: string, ...args: unknown[]) => {
+      if (tag.toLowerCase() === 'audio') {
+        const el: any = {
+          paused: true,
+          srcObject: null,
+          play: vi.fn(() => {
+            if (playOutcome === 'reject') {
+              return Promise.reject({ name: 'NotAllowedError', message: 'secret gesture detail' });
+            }
+            el.paused = false;
+            return Promise.resolve();
+          }),
+          pause: vi.fn(() => { el.paused = true; }),
+        };
+        created.push(el);
+        return el;
+      }
+      return (realCreate as any)(tag, ...args);
+    }) as any);
+  });
+  afterEach(() => {
+    createSpy.mockRestore();
+    vi.unstubAllGlobals();
+  });
+
+  function startWithUA(ua: string, diagnostic = false): RxPlayer {
+    vi.stubGlobal('navigator', { userAgent: ua });
+    const p = new RxPlayer(diagnostic);
+    p.start();
+    return p;
+  }
+
+  it('ends the graph at a media-stream destination and plays its stream through an element', async () => {
+    const p = startWithUA(WEBKITGTK_UA);
+    expect(ctx.createMediaStreamDestination).toHaveBeenCalledTimes(1);
+    const [shaper] = ctx._shapers;
+    const dest = ctx._mediaDests[0];
+    expect(shaper.connect).toHaveBeenCalledWith(dest);
+    expect(shaper.connect).not.toHaveBeenCalledWith(ctx.destination);
+    expect(created.length).toBe(1);
+    expect(created[0].srcObject).toBe(dest.stream);
+    expect(created[0].play).toHaveBeenCalledTimes(1);
+    await Promise.resolve(); await Promise.resolve();
+    expect(p.stats().playback).toMatchObject({ resumeOutcome: 'resolved', lastResumeError: null });
+    p.stop();
+  });
+
+  it.each([
+    ['macOS WKWebView', MACOS_WKWEBVIEW_UA],
+    ['Windows WebView2', WINDOWS_WEBVIEW2_UA],
+    ['Chrome on Linux', CHROME_LINUX_UA],
+  ])('keeps the direct ctx.destination path and creates no element on %s', (_name, ua) => {
+    const p = startWithUA(ua);
+    expect(ctx.createMediaStreamDestination).not.toHaveBeenCalled();
+    expect(created.length).toBe(0);
+    const [shaper] = ctx._shapers;
+    expect(shaper.connect).toHaveBeenCalledWith(ctx.destination);
+    p.stop();
+  });
+
+  it('stop() leaves no sound behind: pauses the element, drops srcObject, stops the tracks', () => {
+    const p = startWithUA(WEBKITGTK_UA);
+    const el = created[0];
+    const dest = ctx._mediaDests[0];
+    p.stop();
+    expect(el.pause).toHaveBeenCalledTimes(1);
+    expect(el.srcObject).toBeNull();
+    expect(dest._track.stop).toHaveBeenCalledTimes(1);
+    expect(ctx.close).toHaveBeenCalled();
+  });
+
+  it('restart after stop() builds a fresh destination and element and plays again', () => {
+    const p = startWithUA(WEBKITGTK_UA);
+    p.stop();
+    p.start();
+    expect(created.length).toBe(2);
+    expect(ctx._mediaDests.length).toBe(2);
+    expect(created[1].srcObject).toBe(ctx._mediaDests[1].stream);
+    expect(created[1].play).toHaveBeenCalledTimes(1);
+    p.stop();
+  });
+
+  it('a rejected play() is reported through resumeOutcome/lastResumeError, never silently', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      playOutcome = 'reject';
+      const p = startWithUA(WEBKITGTK_UA);
+      await Promise.resolve(); await Promise.resolve();
+      expect(p.stats().playback).toMatchObject({
+        resumeOutcome: 'rejected', lastResumeError: 'NotAllowedError',
+      });
+      expect(JSON.stringify(p.stats())).not.toContain('secret');
+      expect(warn).toHaveBeenCalled();
+      p.stop();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a start() nudge (audio_start / reconnect, no new click) retries a paused element', async () => {
+    playOutcome = 'reject';
+    const p = startWithUA(WEBKITGTK_UA);
+    await Promise.resolve(); await Promise.resolve();
+    expect(p.stats().playback.resumeOutcome).toBe('rejected');
+    expect(created[0].paused).toBe(true);
+    playOutcome = 'resolve';
+    p.start();
+    await Promise.resolve(); await Promise.resolve();
+    expect(created[0].play).toHaveBeenCalledTimes(2);
+    expect(p.stats().playback).toMatchObject({ resumeOutcome: 'resolved', lastResumeError: null });
+    p.stop();
+  });
+
+  it('a start() nudge does not re-play an element that is already playing', () => {
+    const p = startWithUA(WEBKITGTK_UA);
+    p.start();
+    expect(created.length).toBe(1);
+    expect(created[0].play).toHaveBeenCalledTimes(1);
+    p.stop();
+  });
+
+  it('flush() (reconnect) keeps the element playing and re-primes the schedule', () => {
+    const p = startWithUA(WEBKITGTK_UA);
+    ctx.currentTime = 0;
+    p.feed(pcm16(480));
+    p.flush();
+    expect(created[0].pause).not.toHaveBeenCalled();
+    expect(created[0].play).toHaveBeenCalledTimes(1);
+    ctx.currentTime = 5;
+    p.feed(pcm16(480));
+    expect(ctx._lastSrc.start).toHaveBeenCalled();
+    p.stop();
+  });
+
+  it('resume after suspension / page hidden-visible keeps one element and one play()', () => {
+    ctx.state = 'suspended';
+    const p = startWithUA(WEBKITGTK_UA);
+    ctx.state = 'running';
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(created.length).toBe(1);
+    expect(created[0].play).toHaveBeenCalledTimes(1);
+    p.stop();
+  });
+
+  it('keeps volume, mute and main/sub routing working with the element output', () => {
+    const p = startWithUA(WEBKITGTK_UA);
+    p.volume = 0;                       // muted
+    expect(ctx._gains[0].gain.value).toBe(0);
+    p.volume = 1.5;
+    expect(ctx._gains[0].gain.value).toBeGreaterThan(1);
+    p.setFocus('sub');
+    p.setSplitStereo(true);
+    const [_pre, mainG, subG] = ctx._gains;
+    const [mainP, subP] = ctx._panners;
+    expect(mainG.gain.value).toBe(0);
+    expect(subG.gain.value).toBe(1);
+    expect(mainP.pan.value).toBe(-1);
+    expect(subP.pan.value).toBe(+1);
+    p.stop();
+  });
+
+  it('reports sink-selection capability from the element, not the context', () => {
+    const p = startWithUA(WEBKITGTK_UA, true);
+    expect(p.diagnosticSnapshot()?.sinkSelection).toBe('unsupported');
+    // A capability on the AudioContext is not the live output path any more.
+    ctx.setSinkId = vi.fn();
+    expect(p.diagnosticSnapshot()?.sinkSelection).toBe('unsupported');
+    created[0].setSinkId = vi.fn();
+    expect(p.diagnosticSnapshot()?.sinkSelection).toBe('supported');
     p.stop();
   });
 });
