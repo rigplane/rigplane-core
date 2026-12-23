@@ -19,13 +19,21 @@
     groupLabel: (group: number) => string;
     onSort: (column: MemoryColumnId) => void;
     onTune: (row: MemoryRow) => void;
+    /**
+     * MOR-6204: row actions of the local catalogue (rename / delete). Both
+     * or neither — a place without them renders no action cell at all. The
+     * radio place never passes them: its channels are the radio's own.
+     */
+    onRename?: (row: MemoryRow) => void;
+    onDelete?: (row: MemoryRow) => void;
   }
 </script>
 
 <script lang="ts">
   import { t } from '$lib/i18n';
+  import UiButton from '../components-v2/ui/UiButton.svelte';
 
-  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune }: MemoryChannelTableProps = $props();
+  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune, onRename, onDelete }: MemoryChannelTableProps = $props();
 
   const COL_WIDTH: Record<MemoryColumnId, string> = {
     number: '3.75rem',
@@ -48,6 +56,7 @@
   };
 
   let template = $derived(columns.map((column) => COL_WIDTH[column]).join(' '));
+  let hasActions = $derived(onRename !== undefined && onDelete !== undefined);
 
   function label(row: MemoryRow): string {
     // One spoken description per row, the picture's aria-label shape.
@@ -98,7 +107,7 @@
           </div>
         </div>
       {:else}
-        <div class="mw-line" class:is-observed={observed} role="row" data-testid="mw-row-{row.key}">
+        <div class="mw-line" class:is-observed={observed} class:has-actions={hasActions} role="row" data-testid="mw-row-{row.key}">
           <button
             type="button"
             class="mw-face ui-focus-ring"
@@ -133,6 +142,29 @@
             </span>
             {#if columns.includes('group')}<span class="mw-group">{groupLabel(row.group)}</span>{/if}
           </button>
+          {#if hasActions}
+            <!-- MOR-6204: the local catalogue's row actions sit OUTSIDE the
+                 tune face — a button inside a button is not valid HTML, and
+                 the face stays a single "tune" target. -->
+            <span class="mw-actions">
+              <UiButton
+                icon
+                label={t('core.memory.window.rename')}
+                testid="mw-rename-{row.key}"
+                onclick={() => onRename?.(row)}
+              >
+                {#snippet children()}<svg viewBox="0 0 24 24" aria-hidden="true" class="mw-action-icon"><path d="M4 20h4l11-11-4-4L4 16v4zM13.5 6.5l4 4" /></svg>{/snippet}
+              </UiButton>
+              <UiButton
+                icon
+                label={t('core.memory.window.delete')}
+                testid="mw-delete-{row.key}"
+                onclick={() => onDelete?.(row)}
+              >
+                {#snippet children()}<svg viewBox="0 0 24 24" aria-hidden="true" class="mw-action-icon"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" /></svg>{/snippet}
+              </UiButton>
+            </span>
+          {/if}
         </div>
       {/if}
     {/each}
@@ -200,6 +232,37 @@
 
   .mw-line {
     border-bottom: 1px solid var(--ui-line-thin);
+  }
+
+  /* MOR-6204: with row actions the line is a flex row — the tune face keeps
+     all free width, the actions their own. */
+  .mw-line.has-actions {
+    display: flex;
+    align-items: center;
+  }
+
+  .mw-line.has-actions .mw-face {
+    width: auto;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .mw-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    padding-right: 8px;
+  }
+
+  .mw-action-icon {
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
 
   .mw-line:hover {

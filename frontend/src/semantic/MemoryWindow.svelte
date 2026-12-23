@@ -57,16 +57,23 @@
   import { onDestroy, untrack } from 'svelte';
   import { t } from '$lib/i18n';
   import UiButton from '../components-v2/ui/UiButton.svelte';
+  import UiDialog from '../components-v2/ui/UiDialog.svelte';
   import UiSelect, { type UiSelectOption } from '../components-v2/ui/UiSelect.svelte';
   import UiTextField from '../components-v2/ui/UiTextField.svelte';
   import { fieldClaimsEscape } from '../components-v2/ui/dialog-behaviour';
-  import { loadMemoryChannels } from './memory-channels';
+  import {
+    loadMemoryChannels,
+    persistMemoryChannels,
+    type MemoryEntry,
+  } from './memory-channels';
   import MemoryChannelTable from './MemoryChannelTable.svelte';
   import MemoryNumberGrid from './MemoryNumberGrid.svelte';
   import {
     columnsFor,
+    formatFrequencyText,
     groupCounts,
     localRow,
+    lowestFreeChannel,
     observedLocalKey,
     observedRadioKey,
     rowFromEntry,
@@ -109,8 +116,108 @@
   });
 
   // The local catalogue lives in the browser under the shared storage key;
-  // the window reads it through the one owner module, no second storage.
-  const localChannels = loadMemoryChannels();
+  // the window reads and writes it through the one owner module, no second
+  // storage. Reactive state: save/rename/delete re-render the rows. NOTHING
+  // here is ever sent to the radio — no command, no store, no clear.
+  let localChannels = $state(loadMemoryChannels());
+
+  // MOR-6204: the local place's actions. "Save frequency" stores the radio's
+  // CURRENT frequency and mode (also while the radio is in memory mode — the
+  // wiring's `vfo` prop follows the active receiver, not the tuning source).
+  // The name dialog serves both save (a new channel) and rename (an existing
+  // one); the deleted channel waits in the footer for one click to take back.
+  type NameDialog = { kind: 'save' } | { kind: 'rename'; channel: number };
+  let nameDialog = $state<NameDialog | null>(null);
+  let nameDraft = $state('');
+  let lastDeleted = $state<{ channel: number; entry: MemoryEntry } | null>(null);
+
+  /** The current frequency/mode are known — never a fabricated 0 Hz / ''. */
+  let saveFrequencyKnown = $derived(
+    vfo !== null && Number.isFinite(vfo.frequencyHz) && vfo.mode !== '',
+  );
+  let freeChannel = $derived(lowestFreeChannel(localChannels));
+  let canSave = $derived(saveFrequencyKnown && freeChannel !== null);
+  /** Why "Save frequency" is unavailable — a floating tooltip, never a block. */
+  let saveDisabledReason = $derived(
+    saveFrequencyKnown
+      ? (freeChannel === null ? t('core.memory.window.saveDisabledFull') : undefined)
+      : t('core.memory.window.saveDisabledUnknown'),
+  );
+
+  function openSaveDialog(): void {
+    if (!canSave || vfo === null) return;
+    nameDraft = '';
+    nameDialog = { kind: 'save' };
+  }
+
+  function openRenameDialog(row: MemoryRow): void {
+    nameDraft = row.name;
+    nameDialog = { kind: 'rename', channel: row.channel };
+  }
+
+  function closeNameDialog(): void {
+    nameDialog = null;
+  }
+
+  function confirmNameDialog(): void {
+    const dialog = nameDialog;
+    if (dialog === null) return;
+    const name = nameDraft.trim();
+    if (dialog.kind === 'save') {
+      if (!canSave || vfo === null) return;
+      const channel = lowestFreeChannel(localChannels);
+      if (channel === null) return;
+      const next = new Map(localChannels);
+      // An unnamed channel is named by its frequency — never stored blank.
+      next.set(channel, {
+        freq: vfo.frequencyHz,
+        mode: vfo.mode,
+        name: name || formatFrequencyText(vfo.frequencyHz),
+      });
+      persistMemoryChannels(next);
+      localChannels = next;
+    } else {
+      const entry = localChannels.get(dialog.channel);
+      if (entry === undefined || name === '') return;
+      const next = new Map(localChannels);
+      next.set(dialog.channel, { ...entry, name });
+      persistMemoryChannels(next);
+      localChannels = next;
+    }
+    nameDialog = null;
+  }
+
+  function deleteLocal(row: MemoryRow): void {
+    const entry = localChannels.get(row.channel);
+    if (entry === undefined) return;
+    const next = new Map(localChannels);
+    next.delete(row.channel);
+    persistMemoryChannels(next);
+    localChannels = next;
+    // No confirmation window — one click in the footer takes it back. A new
+    // delete replaces the previous undo (only the last one is offered).
+    lastDeleted = { channel: row.channel, entry };
+  }
+
+  function undoDelete(): void {
+    const deleted = lastDeleted;
+    if (deleted === null) return;
+    const next = new Map(localChannels);
+    // The old number wins; a channel saved since took it → the first gap.
+    const channel = next.has(deleted.channel) ? lowestFreeChannel(next) : deleted.channel;
+    if (channel === null) return;
+    next.set(channel, deleted.entry);
+    persistMemoryChannels(next);
+    localChannels = next;
+    lastDeleted = null;
+  }
+
+  /** Enter in the name field confirms; an invalid confirm is simply refused. */
+  function handleNameKeydown(event: KeyboardEvent): void {
+    if (event.key !== 'Enter' || event.isComposing || event.repeat) return;
+    event.preventDefault();
+    confirmNameDialog();
+  }
 
   // Start the radio read when the radio place shows a readable book. Closing
   // the window PAUSES the read (handleClose) — the rows stay; a radio or
@@ -377,6 +484,18 @@
     {:else}
       <strong class="mw-place-label">{t('core.memory.window.inRigPlane')}</strong>
     {/if}
+    {#if place === 'local'}
+      <!-- MOR-6204: "Save frequency" belongs to the local place; unavailable
+           it says WHY in a floating tooltip (unknown reading / full list). -->
+      <UiButton
+        testid="mw-save"
+        disabled={!canSave}
+        title={saveDisabledReason}
+        haspopupDialog
+        expanded={nameDialog?.kind === 'save'}
+        onclick={openSaveDialog}
+      >{#snippet children()}{t('core.memory.window.saveFrequency')}{/snippet}</UiButton>
+    {/if}
     {#if !numberGrid}
       <div class="mw-find">
         <UiTextField
@@ -486,8 +605,21 @@
             {:else if rows.length === 0 && query === '' && groupFilter === 'all'}
               <!-- A fully read book (or an empty catalogue) with no channels
                    at all says "No channels" — "No matches" is the answer of a
-                   search or a filter (MOR-6204). -->
-              <p class="mw-empty" data-testid="mw-no-channels">{t('core.memory.window.noChannels')}</p>
+                   search or a filter (MOR-6204). The empty LOCAL place adds
+                   the save button to the one short line — nothing else. -->
+              <div class="mw-empty" data-testid="mw-no-channels">
+                <p>{t('core.memory.window.noChannels')}</p>
+                {#if place === 'local'}
+                  <UiButton
+                    testid="mw-empty-save"
+                    disabled={!canSave}
+                    title={saveDisabledReason}
+                    haspopupDialog
+                    expanded={nameDialog?.kind === 'save'}
+                    onclick={openSaveDialog}
+                  >{#snippet children()}{t('core.memory.window.saveFrequency')}{/snippet}</UiButton>
+                {/if}
+              </div>
             {:else}
               <p class="mw-empty" data-testid="mw-empty">{t('core.memory.window.noMatches')}</p>
             {/if}
@@ -501,6 +633,8 @@
               {groupLabel}
               onSort={handleSort}
               onTune={tune}
+              onRename={place === 'local' ? openRenameDialog : undefined}
+              onDelete={place === 'local' ? deleteLocal : undefined}
             />
           {/if}
           {#if book?.status === 'error'}
@@ -523,6 +657,16 @@
   {/if}
 
   <footer class="mw-footer">
+    {#if lastDeleted}
+      <!-- MOR-6204: delete has no confirmation window — one click here takes
+           it back. A newer delete replaces the offered undo. -->
+      <span class="mw-undo" role="status" data-testid="mw-undo">
+        {t('core.memory.window.deleted', { name: lastDeleted.entry.name })}
+        <UiButton variant="quiet" testid="mw-undo-delete" onclick={undoDelete}>
+          {#snippet children()}{t('core.memory.window.undo')}{/snippet}
+        </UiButton>
+      </span>
+    {/if}
     {#if tuneHints}
       <span class="mw-hint mw-hint-click">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" /></svg>
@@ -551,6 +695,50 @@
     {/if}
   </footer>
 </section>
+
+<!-- MOR-6204: the name dialog of the local place — "Save frequency" and
+     rename share it (name field, Cancel, Save; Esc and the cross close). It
+     lives OUTSIDE the window section: the window's own keyboard map (Enter
+     tunes, typing searches) must never see the field's keys, and the global
+     radio shortcuts already ignore a focused input. The frequency/mode it
+     stores sits beside the title — the entry itself carries no number or
+     group controls: the list is local, the number is the lowest free one. -->
+<UiDialog
+  open={nameDialog !== null}
+  title={nameDialog?.kind === 'rename'
+    ? t('core.memory.window.renameTitle')
+    : t('core.memory.window.saveFrequency')}
+  onClose={closeNameDialog}
+>
+  {#snippet meta()}
+    {#if nameDialog?.kind === 'save' && vfo !== null && Number.isFinite(vfo.frequencyHz)}
+      {formatFrequencyText(vfo.frequencyHz)} {vfo.mode}
+    {:else if nameDialog?.kind === 'rename'}
+      {@const entry = localChannels.get(nameDialog.channel)}
+      {#if entry}{formatFrequencyText(entry.freq)} {entry.mode}{/if}
+    {/if}
+  {/snippet}
+  {#snippet children()}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="mw-name-dialog" onkeydown={handleNameKeydown}>
+      <UiTextField
+        bind:value={nameDraft}
+        label={t('core.memory.window.column.name')}
+      />
+    </div>
+  {/snippet}
+  {#snippet footer()}
+    <UiButton variant="quiet" testid="mw-name-cancel" onclick={closeNameDialog}>
+      {#snippet children()}{t('common.action.cancel')}{/snippet}
+    </UiButton>
+    <UiButton
+      variant="primary"
+      testid="mw-name-save"
+      disabled={nameDialog?.kind === 'rename' && nameDraft.trim() === ''}
+      onclick={confirmNameDialog}
+    >{#snippet children()}{t('common.action.save')}{/snippet}</UiButton>
+  {/snippet}
+</UiDialog>
 
 <style>
   .memory-window {
@@ -707,6 +895,22 @@
     padding: 40px var(--ui-pad);
     text-align: center;
     color: var(--ui-text-soft);
+  }
+
+  .mw-empty p {
+    margin: 0 0 14px;
+  }
+
+  .mw-undo {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .mw-name-dialog {
+    display: grid;
   }
 
   /* MOR-6204: the lost-connection sentence — plain words, full width, above

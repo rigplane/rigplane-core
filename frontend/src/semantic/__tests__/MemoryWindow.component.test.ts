@@ -453,7 +453,7 @@ describe('MemoryWindow — the radio place', () => {
     const root = render({ radio });
     await untilStatus(book, 'ready');
 
-    expect(root.querySelector('[data-testid="mw-no-channels"]')?.textContent).toBe('No channels');
+    expect(root.querySelector('[data-testid="mw-no-channels"]')?.textContent?.trim()).toBe('No channels');
     expect(root.querySelector('[data-testid="mw-empty"]')).toBeNull();
 
     // A search over that empty book is a search: "No matches" again.
@@ -739,8 +739,194 @@ describe('MemoryWindow — the RigPlane place', () => {
   it('an empty local catalogue says "No channels", never "No matches" (MOR-6204)', () => {
     const root = render({ radio: null });
     flushSync();
-    expect(root.querySelector('[data-testid="mw-no-channels"]')?.textContent).toBe('No channels');
+    expect(root.querySelector('[data-testid="mw-no-channels"]')?.textContent).toContain('No channels');
     expect(root.querySelector('[data-testid="mw-empty"]')).toBeNull();
+  });
+});
+
+describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)', () => {
+  function storedChannels(): Record<string, { freq: number; mode: string; name: string }> {
+    return JSON.parse(localStorage.getItem(MEMORY_STORAGE_KEY) ?? '{}');
+  }
+
+  function typeName(root: HTMLElement, name: string): void {
+    const input = root.querySelector('.mw-name-dialog input') as HTMLInputElement;
+    input.value = name;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+  }
+
+  it('saves the current frequency and mode at the lowest free number', () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      2: { freq: 14_275_000, mode: 'USB', name: 'Breakfast' },
+    }));
+    const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
+
+    (root.querySelector('[data-testid="mw-save"]') as HTMLElement).click();
+    flushSync();
+    const dialog = root.querySelector('[data-testid="ui-dialog-panel"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.querySelector('h1')?.textContent).toBe('Save frequency');
+    // The stored frequency/mode sit beside the title; no number/group controls.
+    expect(dialog?.textContent).toContain('145.500 000');
+    expect(dialog?.textContent).toContain('FM');
+    expect(dialog?.querySelector('select')).toBeNull();
+
+    typeName(root, 'Simplex');
+    (root.querySelector('[data-testid="mw-name-save"]') as HTMLElement).click();
+    flushSync();
+
+    // Channel 2 was taken: the new entry takes the lowest free number, 1.
+    expect(storedChannels()['1']).toEqual({ freq: 145_500_000, mode: 'FM', name: 'Simplex' });
+    expect(storedChannels()['2']).toEqual({ freq: 14_275_000, mode: 'USB', name: 'Breakfast' });
+    expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull(); // closed
+    expect(root.querySelector('[data-testid="mw-row-local/1"]')?.textContent).toContain('Simplex');
+  });
+
+  it('an unnamed save takes the frequency as the name, never a blank', () => {
+    const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
+    (root.querySelector('[data-testid="mw-save"]') as HTMLElement).click();
+    flushSync();
+    (root.querySelector('[data-testid="mw-name-save"]') as HTMLElement).click();
+    flushSync();
+    expect(storedChannels()['1']).toEqual({ freq: 145_500_000, mode: 'FM', name: '145.500 000' });
+  });
+
+  it('Cancel and Esc close the dialog without saving — and never close the window', () => {
+    const onClose = vi.fn();
+    const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' }, onClose });
+
+    (root.querySelector('[data-testid="mw-save"]') as HTMLElement).click();
+    flushSync();
+    typeName(root, 'Not stored');
+    (root.querySelector('[data-testid="mw-name-cancel"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
+    expect(storedChannels()).toEqual({});
+
+    (root.querySelector('[data-testid="mw-save"]') as HTMLElement).click();
+    flushSync();
+    const input = root.querySelector('.mw-name-dialog input') as HTMLInputElement;
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    flushSync();
+    expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled(); // the WINDOW stayed open
+    expect(storedChannels()).toEqual({});
+  });
+
+  it('is disabled with the reason visible when the frequency is unknown', () => {
+    const root = render({ radio: null }); // no vfo: the radio has not reported it
+    const button = root.querySelector('[data-testid="mw-save"]') as HTMLButtonElement;
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.title).toContain('has not reported its frequency');
+    button.click();
+    flushSync();
+    expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
+  });
+
+  it('is disabled with the reason visible when the list is full', () => {
+    const full: Record<string, { freq: number; mode: string; name: string }> = {};
+    for (let channel = 1; channel <= 99; channel += 1) {
+      full[String(channel)] = { freq: 145_000_000 + channel * 1_000, mode: 'FM', name: `Ch ${channel}` };
+    }
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(full));
+    const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
+    const button = root.querySelector('[data-testid="mw-save"]') as HTMLButtonElement;
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.title).toContain('full');
+    button.click();
+    flushSync();
+    expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
+  });
+
+  it('an empty local place is one short line and the save button — no explanation block', () => {
+    const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
+    const empty = root.querySelector('[data-testid="mw-no-channels"]');
+    expect(empty?.textContent).toContain('No channels');
+    const button = empty?.querySelector('[data-testid="mw-empty-save"]') as HTMLButtonElement;
+    expect(button.getAttribute('aria-disabled')).toBeNull();
+    // The empty-state button opens the same save dialog.
+    button.click();
+    flushSync();
+    expect(root.querySelector('[data-testid="ui-dialog-panel"]')).not.toBeNull();
+  });
+
+  it('renames an entry through the dialog — name field only, Enter saves', () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+    }));
+    const root = render({ radio: null, vfo: { frequencyHz: 146_520_000, mode: 'FM' } });
+
+    (root.querySelector('[data-testid="mw-rename-local/1"]') as HTMLElement).click();
+    flushSync();
+    const dialog = root.querySelector('[data-testid="ui-dialog-panel"]');
+    expect(dialog?.querySelector('h1')?.textContent).toBe('Rename channel');
+    const input = root.querySelector('.mw-name-dialog input') as HTMLInputElement;
+    expect(input.value).toBe('River Club'); // the current name, editable
+
+    input.value = 'Tuesday Net';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    flushSync();
+
+    // The frequency and mode are untouched; only the name changed.
+    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'Tuesday Net' });
+    expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-row-local/1"]')?.textContent).toContain('Tuesday Net');
+  });
+
+  it('deletes with no confirmation and takes it back with one click', () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+      2: { freq: 14_275_000, mode: 'USB', name: 'Breakfast' },
+    }));
+    const root = render({ radio: null, vfo: { frequencyHz: 146_520_000, mode: 'FM' } });
+
+    // One click deletes — no confirmation dialog appears.
+    (root.querySelector('[data-testid="mw-delete-local/1"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-row-local/1"]')).toBeNull();
+    expect(storedChannels()['1']).toBeUndefined();
+    expect(storedChannels()['2']).toBeDefined();
+
+    // The footer offers the undo; one click restores the same number.
+    expect(root.querySelector('[data-testid="mw-undo"]')?.textContent).toContain('Deleted: River Club');
+    (root.querySelector('[data-testid="mw-undo-delete"]') as HTMLElement).click();
+    flushSync();
+    expect(storedChannels()['1']).toEqual({ freq: 146_520_000, mode: 'FM', name: 'River Club' });
+    expect(root.querySelector('[data-testid="mw-row-local/1"]')?.textContent).toContain('River Club');
+    expect(root.querySelector('[data-testid="mw-undo"]')).toBeNull();
+  });
+
+  it('typing in the name field never tunes a channel and never reaches the search', () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+    }));
+    const local = { onTune: vi.fn(() => true) };
+    const root = render({ radio: null, local, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
+
+    (root.querySelector('[data-testid="mw-save"]') as HTMLElement).click();
+    flushSync();
+    const input = root.querySelector('.mw-name-dialog input') as HTMLInputElement;
+    input.value = 'x';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true, cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    flushSync();
+
+    expect(local.onTune).not.toHaveBeenCalled(); // Enter confirmed, never tuned
+    expect((root.querySelector('.mw-find input') as HTMLInputElement).value).toBe(''); // no search leak
+    expect(storedChannels()['2']).toEqual({ freq: 145_500_000, mode: 'FM', name: 'x' });
+  });
+
+  it('the radio place has no row actions: its channels are the radio\'s own', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+    expect(root.querySelector('[data-testid^="mw-rename-"]')).toBeNull();
+    expect(root.querySelector('[data-testid^="mw-delete-"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-save"]')).toBeNull();
   });
 });
 

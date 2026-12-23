@@ -10,7 +10,7 @@
  */
 import { formatFrequency } from '../components-v2/display/frequency-format';
 import type { MemoryEntryDto } from '../lib/types/memory-list';
-import type { MemoryEntry } from './memory-channels';
+import { MAX_MEMORY_CHANNELS, type MemoryEntry } from './memory-channels';
 import { formatTone, slotStatus } from './memory-list-format';
 
 export type MemoryColumnId = 'number' | 'name' | 'frequency' | 'mode' | 'tone' | 'shift' | 'group';
@@ -155,6 +155,18 @@ export function columnsFor(
     if (formatShiftKhz(entry)) carried.add('shift');
   }
   return ordered(carried, hasGroups);
+}
+
+/**
+ * MOR-6204: the lowest free channel number of the local catalogue — a saved
+ * frequency never asks the operator for a number, it takes the first gap.
+ * Null when the catalogue is full.
+ */
+export function lowestFreeChannel(channels: ReadonlyMap<number, MemoryEntry>): number | null {
+  for (let channel = 1; channel <= MAX_MEMORY_CHANNELS; channel += 1) {
+    if (!channels.has(channel)) return channel;
+  }
+  return null;
 }
 
 /** Stored-row count per group, for the group rail; unreadable is never counted. */
