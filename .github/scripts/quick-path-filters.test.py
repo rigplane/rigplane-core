@@ -459,6 +459,67 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                 {"core": True, "frontend": False, "ci": False, "docs": False},
             )
 
+    def test_merge_checkout_lists_only_the_pr_files(self) -> None:
+        # A branch behind main must not inherit main's files: the merge
+        # commit's first parent is the base tip, so HEAD^1..HEAD is exactly
+        # what the PR would add.
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch) / "repo"
+            (repo / "src" / "rigplane").mkdir(parents=True)
+            (repo / "frontend" / "tests" / "e2e").mkdir(parents=True)
+
+            def git(*args: str) -> str:
+                completed = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return completed.stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "ci@example.invalid")
+            git("config", "user.name", "ci")
+            (repo / "src" / "rigplane" / "x.py").write_text("base", encoding="utf-8")
+            (repo / "frontend" / "tests" / "e2e" / "a.spec.ts").write_text(
+                "base", encoding="utf-8"
+            )
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            branch_point = git("rev-parse", "HEAD")
+            (repo / "src" / "rigplane" / "x.py").write_text("main", encoding="utf-8")
+            git("commit", "-qam", "main moves on")
+            main_tip = git("rev-parse", "HEAD")
+            git("checkout", "-qb", "pr", branch_point)
+            (repo / "frontend" / "tests" / "e2e" / "a.spec.ts").write_text(
+                "pr", encoding="utf-8"
+            )
+            git("commit", "-qam", "pr change")
+            pr_head = git("rev-parse", "HEAD")
+            git("checkout", "-qb", "merge", main_tip)
+            git("merge", "--no-ff", "--no-commit", "pr")
+            git("commit", "-qm", "merge")
+            merge = git("rev-parse", "HEAD")
+
+            base, head = CLASSIFIER.merge_checkout_endpoints(repo, expect_head=pr_head)
+            self.assertEqual((base, head), (main_tip, merge))
+            paths = CLASSIFIER.changed_paths(repo, base=base, head=head)
+            self.assertEqual(paths, ["frontend/tests/e2e/a.spec.ts"])
+            self.assertEqual(
+                CLASSIFIER.classify(paths),
+                {"core": False, "frontend": True, "ci": False, "docs": False},
+            )
+            # The old two-dot diff of the event SHAs leaks main's file in.
+            old = CLASSIFIER.changed_paths(repo, base=main_tip, head=pr_head)
+            self.assertIn("src/rigplane/x.py", old)
+
+            git("checkout", "-q", "pr")
+            with self.assertRaises(CLASSIFIER.ClassificationError):
+                CLASSIFIER.merge_checkout_endpoints(repo, expect_head=pr_head)
+            git("checkout", "-q", "merge")
+            with self.assertRaises(CLASSIFIER.ClassificationError):
+                CLASSIFIER.merge_checkout_endpoints(repo, expect_head="0" * 40)
+
     def test_frontend_input_paths_select_frontend_checks(self) -> None:
         # Payloads the frontend parses are produced here; a change must run
         # the frontend checks even though no frontend/ file changed.
@@ -729,7 +790,8 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         assert legs is not None and group_matrix is not None
         self.assertEqual(
             legs.group(1).split(),
-            ["visual"] + [f"journey-{index}" for index in range(1, 8)],
+            ["visual", "ui-i18n", "ui-guards"]
+            + [f"journey-{index}" for index in range(1, 8)],
         )
         self.assertEqual(
             [value.strip() for value in group_matrix.group(1).split(",")],
@@ -835,7 +897,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("PYTHONPATH: ${{ github.workspace }}/.github/scripts", tests_job)
         self.assertIn("--maxprocesses 4", tests_job)
 
-    def test_relocated_guards_run_on_the_visual_leg(self) -> None:
+    def test_browser_guards_run_off_the_arm64_leg(self) -> None:
         quick = QUICK_YML.read_text(encoding="utf-8")
         body = quick.split("\njobs:\n", 1)[1]
         jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
@@ -843,22 +905,34 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         steps = re.split(r"(?m)(?=^      - )", steps_block)[1:]
         self.assertNotIn("'guards'", steps_block)
 
-        visual_condition = "matrix.group == 'visual'"
+        ui_guards_condition = "matrix.group == 'ui-guards'"
+        journey_1_condition = "matrix.group == 'journey-1'"
+        journey_condition = "startsWith(matrix.group, 'journey')"
         condition_pattern = r"(?m)^      (?:- |  )if: *(.*)$"
         ftx1_run = "        run: npx playwright test --project ftx1-rit"
-        for run in (
-            "        run: npm run test:e2e:placeholder-guard",
-            "        run: npm run test:e2e:chrome-top-inset",
-            ftx1_run,
+        for run, expected in (
+            ("        run: npm run test:e2e:placeholder-guard", ui_guards_condition),
+            ("        run: npm run test:e2e:chrome-top-inset", ui_guards_condition),
+            (ftx1_run, journey_1_condition),
         ):
-            matches = [step for step in steps if run in step.splitlines()]
-            self.assertEqual(len(matches), 1, run.strip())
+            with self.subTest(run=run.strip()):
+                matches = [step for step in steps if run in step.splitlines()]
+                self.assertEqual(len(matches), 1, run.strip())
+                (step,) = matches
+                self.assertEqual(
+                    re.findall(condition_pattern, step), [expected], run.strip()
+                )
+                self.assertNotRegex(
+                    step, r"(?mi)^      (?:- |  )continue-on-error: *true\b", run.strip()
+                )
+
+        capture_run = "        run: node frontend/fixtures/capture.mjs"
+        with self.subTest(run="fixture-harness capture"):
+            matches = [step for step in steps if capture_run in step.splitlines()]
+            self.assertEqual(len(matches), 1)
             (step,) = matches
             self.assertEqual(
-                re.findall(condition_pattern, step), [visual_condition], run.strip()
-            )
-            self.assertNotRegex(
-                step, r"(?mi)^      (?:- |  )continue-on-error: *true\b", run.strip()
+                re.findall(condition_pattern, step), [ui_guards_condition]
             )
 
         ftx1_index = next(
@@ -876,9 +950,45 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                     if re.search(rf"(?m)^      (?:- |  ){setup}", step)
                 ]
                 self.assertEqual(len(matches), 1)
-                self.assertIn(
-                    re.findall(condition_pattern, matches[0]), ([], [visual_condition])
+                self.assertEqual(
+                    re.findall(condition_pattern, matches[0]), [journey_condition]
                 )
+
+        pixel = re.search(r"^      PIXEL_TEST_TITLE: '(.+)'$", quick, re.M)
+        self.assertIsNotNone(pixel, "quick.yml must define PIXEL_TEST_TITLE")
+        assert pixel is not None
+        pixel_title = pixel.group(1)
+        visual_step = next(
+            step for step in steps if "        id: i18n-visual\n" in step
+        )
+        self.assertIn("matrix.group == 'visual'", visual_step)
+        self.assertIn('--grep "$PIXEL_TEST_TITLE"', visual_step)
+        ui_step = next(
+            step
+            for step in steps
+            if "Frontend i18n smoke without pixel comparisons" in step
+        )
+        self.assertIn("matrix.group == 'ui-i18n'", ui_step)
+        self.assertIn('--grep-invert "$PIXEL_TEST_TITLE"', ui_step)
+        screenshot_count = 0
+        specs = sorted(
+            (ROOT / "frontend" / "tests" / "e2e" / "i18n").glob("*.spec.ts")
+        )
+        for spec in specs:
+            lines = spec.read_text(encoding="utf-8").splitlines()
+            for index, line in enumerate(lines):
+                if "toHaveScreenshot(" not in line:
+                    continue
+                screenshot_count += 1
+                with self.subTest(spec=spec.name, line=index + 1):
+                    preceding = [
+                        candidate
+                        for candidate in lines[:index]
+                        if re.search(r"\btest\(", candidate)
+                    ]
+                    self.assertTrue(preceding, "no preceding test() call")
+                    self.assertIn(pixel_title, preceding[-1])
+        self.assertGreater(screenshot_count, 0, "expected at least one pixel test")
 
     def test_big_artifacts_are_stored_for_a_failed_leg_for_one_day(self) -> None:
         # MOR-4718 (owner rule: do not store big artifacts in GitHub): the
@@ -1347,16 +1457,21 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("\n  pull_request:\n", gate)
         self.assertNotIn("\n    branches:", gate)
 
-        # quick.yml's merge_group trigger (main's merge queue) is untouched,
-        # and its diff base is the event's own base branch, so a release PR
-        # is classified against release/<major>.<minor>.x, not main.
+        # quick.yml's merge_group trigger (main's merge queue) is untouched.
+        # A pull_request run classifies the checkout merge commit itself, so
+        # a release PR is classified against release/<major>.<minor>.x (the
+        # merge commit's first parent), not main; merge_group runs still
+        # classify merge_group base_sha..head_sha.
         quick = QUICK_YML.read_text(encoding="utf-8")
         self.assertIn("\n  merge_group:\n    types: [checks_requested]\n", quick)
+        self.assertEqual(quick.count("--merge-checkout --expect-head"), 2)
+        self.assertNotIn("github.event.pull_request.base.sha", quick)
         self.assertIn(
-            "QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha"
-            " || github.event.merge_group.base_sha || github.event.before }}",
+            "QUICK_BASE_SHA: ${{ github.event.merge_group.base_sha"
+            " || github.event.before }}",
             quick,
         )
+        self.assertIn('--base "$QUICK_BASE_SHA" --head "$QUICK_HEAD_SHA"', quick)
         # The citation/link baselines shrink against the merge base of the
         # event's own base and head SHAs, never against main.
         citation = DOC_CITATION_YML.read_text(encoding="utf-8")

@@ -39,7 +39,7 @@
   import KeyboardHandler from './KeyboardHandler.svelte';
   import SemanticRadioSurfaces from '../wiring/SemanticRadioSurfaces.svelte';
   import type { VfoFactKind } from '../../semantic/VfoIndicatorRow.svelte';
-  import { txClaim } from '../../semantic/rx-tx-surface';
+  import { isReleaseUnconfirmedNotice, txClaim } from '../../semantic/rx-tx-surface';
   import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
   import type { InstrumentComposition } from '../wiring/instrument-composition';
   import MobileChipBar from './mobile-chip-bar.svelte';
@@ -524,6 +524,12 @@
   // only once the readback says on, the unconfirmed mark where the radio
   // declares no TX readback.
   let pttFabClaim = $derived(txClaim(txState));
+  // MOR-6189: the repeats of our PTT-off ended and the radio still reports
+  // transmit. The release is no longer owed, so portrait must add UNKEY here
+  // or it would offer no way to send the release again.
+  let releaseGivenUpOnAir = $derived(
+    pttFabClaim === 'on-air' && isReleaseUnconfirmedNotice(txState.notice),
+  );
 
   // ── TX indicator color: the information channel (managed RF state, then
   // where the frequency sits against the listed ranges) ──
@@ -720,7 +726,13 @@
           title="Unkey transmitter"
           onclick={() => txCtl.forceOff()}
         >UNKEY</button>
-        {#if txCapable && !latched}
+        {#if txCapable && !latched && pttFabClaim !== 'owed-on-air'}
+          <!-- MOR-6189: a release that is only owed or unconfirmed (claim
+               'owed' — the radio does NOT report transmit) keeps PTT in
+               this row and working, with UNKEY beside it; only while the
+               radio itself REPORTS transmit (claim 'owed-on-air') does
+               UNKEY take PTT's place. The same ONE `txClaim` rule the
+               portrait control reads. -->
           <button
             class="m-ls-ptt"
             {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txHold.id }}
@@ -1174,14 +1186,35 @@
          Both buttons attach the layout's one `pttHold`; the FAB adds
          its press guard. Server authority owns TX. PTT stays large
          (72 px) and under the thumb (MOR-2816). -->
-    {#if pttFabClaim === 'owed' || pttFabClaim === 'owed-on-air'}
-      <!-- MOR-5456 (round 4): the same ONE claim that keeps the
-           possible-TX lamp lit — while a release is owed/unconfirmed
-           the portrait control offers UNKEY through the existing
-           forceOff path, never PTT. Tapping releases; it never keys,
-           and nothing new blocks transmit. MOR-5457: this branch reads
-           the shared claim alone, so a real socket close (which clears
-           the live capability view) cannot remove the release action. -->
+    {#if pttFabClaim === 'owed' || releaseGivenUpOnAir}
+      <!-- MOR-6189: a release that is only owed or unconfirmed — the
+           radio does NOT report transmit — never takes PTT away (the
+           product owner's rule: an unconfirmed release never blocks
+           transmit). The same ONE claim (`txClaim` in
+           semantic/rx-tx-surface.ts, the rule the possible-TX lamp
+           already reads) drives this: UNKEY is offered IN ADDITION, a
+           compact key in this same strip ahead of the FAB's reserved
+           place — no new row, nothing below moves, both stay under the
+           thumb. Ungated, as Unkey always is (MOR-5457: a real socket
+           close clears the live capability view and must not remove
+           the release action). Tapping releases through the existing
+           forceOff path; it never keys. -->
+      <button
+        type="button"
+        class="m-strip-unkey"
+        aria-label="Unkey transmitter"
+        title={t('core.mobile.tx.unkey')}
+        data-testid="ptt-strip-unkey"
+        onclick={() => txCtl.forceOff()}
+      >UNKEY</button>
+    {/if}
+    {#if pttFabClaim === 'owed-on-air'}
+      <!-- MOR-5456 (round 4), narrowed by MOR-6189: ONLY while the
+           radio itself REPORTS transmit does UNKEY take the FAB's own
+           72px place — never an idle PTT while the transmitter is
+           reported keyed. Tapping releases through the existing
+           forceOff path; it never keys, and nothing new blocks
+           transmit. Ungated, as above. -->
       <button
         type="button"
         class="m-portrait-unkey"
@@ -1319,7 +1352,9 @@
 
   .m-radio-power {
     min-height: 44px;
-    margin: 12px;
+    /* MOR-6245: 14 px below — the button sits directly above the setup
+       sheet's first section card. */
+    margin: 12px 12px 14px;
     color: var(--v2-text-primary, #fff);
     background: var(--v2-bg-input, #1a1a2e);
     border: 1px solid var(--v2-border, #2a2a3e);
@@ -1566,8 +1601,9 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  /* MOR-5456: the portrait UNKEY takes the FAB's own 72px place in the
-     tuning strip while a release is owed — same size, warning colours. */
+  /* MOR-5456 / MOR-6189: the portrait UNKEY takes the FAB's own 72px
+     place in the tuning strip only while the radio itself reports
+     transmit — same size, warning colours. */
   .m-portrait-unkey {
     width: 72px;
     height: 72px;
@@ -1579,6 +1615,33 @@
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.08em;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* MOR-6189: while a release is only owed (the radio does NOT report
+     transmit) UNKEY is offered IN ADDITION to PTT — a compact key inside
+     the one tuning strip, directly ahead of the FAB's reserved place.
+     No new row (nothing below moves), no overlap with PTT (a plain flex
+     sibling), both under the thumb, and the FAB keeps its exact place
+     and margins (the tuning keys give way before their 44px floor; this
+     key may shrink as the last resort, never the FAB). Warning colours,
+     as the FAB-place UNKEY. The portrait button floors give it the 16px
+     label and the 44px touch height every other phone key has. */
+  .m-strip-unkey {
+    flex: 0 1 auto;
+    min-width: 44px;
+    overflow: hidden;
+    align-self: center;
+    height: 44px;
+    padding: 0;
+    border-radius: 4px;
+    border: 2px solid #facc15;
+    background: rgba(250, 204, 21, 0.14);
+    color: #facc15;
+    font-family: 'Roboto Mono', monospace;
+    font-weight: 700;
+    letter-spacing: 0;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }
@@ -2260,6 +2323,20 @@
     border-radius: 0;
     border-left: none;
     border-right: none;
+  }
+
+  /* MOR-6245 — the setup sheet's ANTENNA section keeps the window's spacing
+     rules: 10 px between neighbouring buttons (ANT1/ANT2, ANT1/RX ANT and
+     the section heading above them) and 14 px from the last button to the
+     section below. Scoped to this sheet's panel: the same AntennaPanel in
+     the desktop sidebar keeps its own spacing. The attribute selector's
+     specificity beats the panel's scoped `.controls`/`.button-group`. */
+  :global(.collapsible-panel[data-panel-id='m-antenna'] .controls) {
+    gap: 10px;
+    padding: 10px 10px 14px;
+  }
+  :global(.collapsible-panel[data-panel-id='m-antenna'] .button-group) {
+    gap: 10px;
   }
 
   /* ── Mode grid (in modal) ── */

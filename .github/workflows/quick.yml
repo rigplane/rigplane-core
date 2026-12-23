@@ -12,8 +12,10 @@ on:
   # release/<major>.<minor>.x, which merge without a queue. A pull_request
   # workflow runs from the merge of the PR head into its base branch, so a
   # release branch only picks this trigger up once it carries this file
-  # (forward-merge from main). Classification and base comparisons use the
-  # event's own base (github.event.pull_request.base.sha), never main.
+  # (forward-merge from main). A pull_request run classifies the checkout
+  # merge commit itself (HEAD^1 is the base tip, so a release PR is still
+  # classified against its own base branch, never main); merge_group runs
+  # still classify merge_group base_sha..head_sha.
   pull_request:
     branches: [main, 'release/**']
     types: [opened, reopened, synchronize, ready_for_review]
@@ -95,7 +97,7 @@ env:
   # release-interpreter legs use the same Python shard count. The quick-v2
   # observer pins the leg names.
   QUICK_PYTHON_SHARDS: "6"
-  QUICK_FRONTEND_E2E_LEGS: "visual journey-1 journey-2 journey-3 journey-4 journey-5 journey-6 journey-7"
+  QUICK_FRONTEND_E2E_LEGS: "visual ui-i18n ui-guards journey-1 journey-2 journey-3 journey-4 journey-5 journey-6 journey-7"
   # MOR-4685: the journey leg is itself sharded `playwright --shard=i/n`
   # (the timeout evidence: Core #4765 run 45210645465 cut the leg at 53 of 77
   # tests after 22m32s). Every journey-N leg shifts all journey server ports
@@ -125,8 +127,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          # Pull-request merge checkouts include both parents at this depth.
-          # The classifier fetches an exact missing endpoint when necessary.
+          # Pull-request merge checkouts include both parents at this depth,
+          # which is what the pull_request classify mode reads. The
+          # merge_group base/head endpoints are fetched when missing.
           fetch-depth: 2
 
       - name: Set up Python
@@ -137,13 +140,16 @@ jobs:
       - name: Classify exact changed paths
         id: paths
         env:
-          QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          QUICK_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
           QUICK_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
-        run: >-
-          python3 .github/scripts/classify-quick-paths.py
-          --repo .
-          --base "$QUICK_BASE_SHA"
-          --head "$QUICK_HEAD_SHA"
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            python3 .github/scripts/classify-quick-paths.py \
+              --repo . --merge-checkout --expect-head "$QUICK_HEAD_SHA"
+          else
+            python3 .github/scripts/classify-quick-paths.py \
+              --repo . --base "$QUICK_BASE_SHA" --head "$QUICK_HEAD_SHA"
+          fi
 
       - name: Record mapped-test shadow (MOR-5324)
         id: shadow-mapped
@@ -151,11 +157,10 @@ jobs:
         continue-on-error: true
         timeout-minutes: 1
         env:
-          QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           QUICK_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           report=$(timeout 20s python3 -B .github/scripts/shadow_mapped_tests.py \
-            --repo . --base "$QUICK_BASE_SHA" --head "$QUICK_HEAD_SHA" \
+            --repo . --merge-checkout --expect-head "$QUICK_HEAD_SHA" \
             --event "$GITHUB_EVENT_NAME" \
             --summary-file "$GITHUB_STEP_SUMMARY")
           printf 'report=%s\n' "$report" >> "$GITHUB_OUTPUT"
@@ -337,21 +342,22 @@ jobs:
         run: npm run verify:component-kit-api
 
   # The Playwright tiers of the old quick-frontend (MOR-4373), sharded into
-  # parallel matrix legs on the same build pool. Every leg repeats its own
-  # npm ci + build + browser provisioning: the groups that serve pages need
-  # frontend/dist (the i18n preview, the FTX-1 RIT and journey fake servers),
-  # and there is no artifact hand-off between jobs. All legs also install
-  # uv + Python 3.11 + `uv sync --all-extras`
-  # because their Playwright configs start Python web servers through
-  # `uv run`. Deliberately no `name:` template: GitHub names the legs
-  # `quick-frontend-e2e (<leg>)`, and a job-level skip collapses the matrix
-  # to ONE entry named `quick-frontend-e2e` (verified for Pro's skipped
-  # pytest matrix); the quick-v2 observer accepts both shapes. The leg ports
-  # are pairwise distinct so parallel legs on one CI host (MOR-2830) cannot
-  # collide: visual 4173/5199/5599/5601/18765, journey (MOR-4685)
-  # every port shifted by (shard - 1) * 400 from the 18766..19165 and
-  # 22210..22609 base windows (webServers 18766/18767 and the per-spec
-  # fakes alike).
+  # parallel matrix legs. Every leg repeats its own npm ci + build +
+  # browser provisioning: the groups that serve pages need frontend/dist
+  # (the i18n preview, the fixture/guards servers, the FTX-1 RIT and
+  # journey fake servers), and there is no artifact hand-off between jobs.
+  # Only the journey legs install uv + Python 3.11 + `uv sync --all-extras`,
+  # because only their Playwright configs start Python web servers through
+  # `uv run` (the FTX-1 RIT fake rides journey-1). Deliberately no `name:`
+  # template: GitHub names the legs `quick-frontend-e2e (<leg>)`, and a
+  # job-level skip collapses the matrix to ONE entry named
+  # `quick-frontend-e2e` (verified for Pro's skipped pytest matrix); the
+  # quick-v2 observer accepts both shapes. The leg ports are pairwise
+  # distinct so parallel legs on one CI host (MOR-2830) cannot collide:
+  # visual 4173, ui-i18n 4174, ui-guards 5199/5599/5601, journey-1 also
+  # 18765 (FTX-1 RIT); journey (MOR-4685) every port shifted by
+  # (shard - 1) * 400 from the 18766..19165 and 22210..22609 base windows
+  # (webServers 18766/18767 and the per-spec fakes alike).
   quick-frontend-e2e:
     needs: classify
     # Draft pushes are development checkpoints, not immutable review heads.
@@ -366,13 +372,13 @@ jobs:
       (github.event_name == 'merge_group' ||
       github.event.pull_request.draft == false) &&
       needs.classify.outputs.frontend == 'true'
-    # The journey legs request the arch-neutral build set (owner
+    # Every leg but visual requests the arch-neutral build set (owner
     # direction 2026-11-20: any runner takes any test; both build pools carry
     # self-hosted,Linux,build). The visual leg alone keeps an architecture
-    # pin: its pixel comparisons (i18n visual smoke, fixture-harness capture)
-    # run against arm64 Linux Chromium renders, the same baseline
-    # architecture as the visual.yml pixel-diff job, so it must run on ARM64
-    # and must not regenerate baselines from an X64 render.
+    # pin: its pixel comparisons (the PIXEL_TEST_TITLE i18n tests) run
+    # against arm64 Linux Chromium renders, the same baseline architecture
+    # as the visual.yml pixel-diff job, so it must run on ARM64 and must
+    # not regenerate baselines from an X64 render.
     # The visual leg requests the ARM64 queue-arm64 lane for every event
     # (MOR-4097 lane, 2 slots: mm-queue-core-1, mini-server-queue-core-1).
     # On the build pool it starved: arch-neutral build jobs take the five
@@ -380,12 +386,12 @@ jobs:
     # the visual leg waited 19 minutes while the queue-arm64 slots sat idle
     # (CiJobQueuedTooLong, 2026-11-25). No arch-neutral job carries
     # queue-arm64, so the leg always finds an ARM64 slot there.
-    # Journey legs: merge groups request the reserved queue lane
+    # Non-visual legs: merge groups request the reserved queue lane
     # [self-hosted, Linux, queue]; pull-request runs keep the build pool.
     # runs-on-allowlist: matrix- and event-conditional pool — visual
     # [self-hosted, Linux, ARM64, queue-arm64] (arm64 pixel baselines);
-    # journey: merge_group [self-hosted, Linux, queue], other events
-    # [self-hosted, Linux, build].
+    # ui-i18n, ui-guards and journey: merge_group [self-hosted, Linux,
+    # queue], other events [self-hosted, Linux, build].
     runs-on: ${{ matrix.group == 'visual' && fromJSON('["self-hosted", "Linux", "ARM64", "queue-arm64"]') || (github.event_name == 'merge_group' && fromJSON('["self-hosted", "Linux", "queue"]') || fromJSON('["self-hosted", "Linux", "build"]')) }}
     # stopgap (MOR-4685): lower back to 25 when the journey shards (#4768, #4773) are merged
     timeout-minutes: 40
@@ -395,12 +401,16 @@ jobs:
         # Pinned equal to env.QUICK_FRONTEND_E2E_LEGS by
         # quick-path-filters.test.py; the journey-N suffixes are pinned to
         # env.QUICK_JOURNEY_SHARDS by the same test.
-        # CI audit MOR-5301: fold guards into visual, saving ~350 runner-min/day.
-        group: [visual, journey-1, journey-2, journey-3, journey-4, journey-5, journey-6, journey-7]
+        # CI audit MOR-5301 follow-up: the guards folded into visual now run
+        # on ui-guards off the ARM64 lane; only the pixel tests stay on visual.
+        group: [visual, ui-i18n, ui-guards, journey-1, journey-2, journey-3, journey-4, journey-5, journey-6, journey-7]
     # MOR-3778: presetting the variables Chromium's browser process adds at
     # startup removed a headless_shell SIGSEGV in getenv in a minimal-environment
     # loop test. Nothing in this repo reads them.
     env:
+      # The visual leg runs exactly the pixel tests with this title; ui-i18n
+      # runs everything else in the same spec files.
+      PIXEL_TEST_TITLE: 'activates from production dist'
       # Pin uv to the project's minimum Python for the legs that start
       # `uv run` web servers (MOR-590).
       UV_PYTHON: "3.11"
@@ -414,6 +424,7 @@ jobs:
           fetch-depth: 2
 
       - name: Install uv
+        if: startsWith(matrix.group, 'journey')
         uses: astral-sh/setup-uv@v8.1.0
         with:
           enable-cache: true
@@ -422,9 +433,11 @@ jobs:
             uv.lock
 
       - name: Set up Python 3.11
+        if: startsWith(matrix.group, 'journey')
         run: uv python install 3.11
 
       - name: Install dependencies
+        if: startsWith(matrix.group, 'journey')
         # --all-extras, same rationale as quick-python-tests: the fake web
         # servers import the full rigplane package set.
         run: uv sync --all-extras
@@ -458,7 +471,7 @@ jobs:
       - name: Frontend i18n visual smoke (RP-ML-006)
         id: i18n-visual
         if: matrix.group == 'visual'
-        run: npm run test:e2e:i18n
+        run: npm run test:e2e:i18n -- --grep "$PIXEL_TEST_TITLE"
         working-directory: frontend
 
       - name: Annotate production design-language visual result
@@ -479,6 +492,26 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+      # The rest of the i18n suite asserts behaviour, not pixels, so it runs
+      # on any build runner with its own preview port (4174).
+      - name: Frontend i18n smoke without pixel comparisons
+        if: matrix.group == 'ui-i18n'
+        working-directory: frontend
+        env:
+          RP_I18N_PREVIEW_PORT: '4174'
+        run: npm run test:e2e:i18n -- --grep-invert "$PIXEL_TEST_TITLE"
+
+      - name: Upload i18n smoke output on failure
+        if: failure() && matrix.group == 'ui-i18n'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: i18n-smoke-output-${{ matrix.group }}
+          path: frontend/tests/e2e/i18n/.output
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 3
+
       # MOR-1382 — wires the MOR-1070/1085/1087/1088 browser fixture-harness
       # capture (`frontend/fixtures/capture.mjs`) into this leg. Gated by the
       # SAME `needs.classify.outputs.frontend` path filter as the rest of the
@@ -494,11 +527,11 @@ jobs:
       # regression only.
       - name: Frontend fixture-harness capture
         id: capture
-        if: matrix.group == 'visual'
+        if: matrix.group == 'ui-guards'
         run: node frontend/fixtures/capture.mjs
 
       - name: Annotate fixture-harness capture result
-        if: always() && matrix.group == 'visual'
+        if: always() && matrix.group == 'ui-guards'
         run: |
           if [ "${{ steps.capture.outcome }}" = "failure" ]; then
             echo "::error::Fixture-harness capture FAILED — blocking since MOR-1386 gate promotion. See the Frontend fixture-harness capture step log."
@@ -510,7 +543,7 @@ jobs:
       # frontend path filter as the rest of this job. Runs after the browser
       # provisioning step so the already-provisioned Chromium serves it too.
       - name: Frontend placeholder-guard page scan (MOR-2677)
-        if: matrix.group == 'visual'
+        if: matrix.group == 'ui-guards'
         working-directory: frontend
         run: npm run test:e2e:placeholder-guard
 
@@ -519,16 +552,16 @@ jobs:
       # already-provisioned Chromium as the placeholder-guard scan above; the
       # unrelated harness-reach matrix in the same directory stays unwired.
       - name: Frontend page-chrome inset geometry (MOR-3845)
-        if: matrix.group == 'visual'
+        if: matrix.group == 'ui-guards'
         working-directory: frontend
         run: npm run test:e2e:chrome-top-inset
 
       # MOR-3275 — the FTX-1 RIT click -> wire -> fake server -> DOM scenario
       # (MOR-1732) against tests/e2e/ftx1_rit_web_server.py, which the
       # Playwright config starts through `uv run`. Serves the frontend/dist
-      # built above. Blocking.
+      # built above. Runs on journey-1 (needs uv; about 5 s). Blocking.
       - name: Frontend FTX-1 RIT fake-server E2E
-        if: matrix.group == 'visual'
+        if: matrix.group == 'journey-1'
         working-directory: frontend
         continue-on-error: false
         env:
@@ -536,7 +569,7 @@ jobs:
         run: npx playwright test --project ftx1-rit
 
       - name: Upload FTX-1 RIT E2E report on failure
-        if: failure() && matrix.group == 'visual'
+        if: failure() && matrix.group == 'journey-1'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:

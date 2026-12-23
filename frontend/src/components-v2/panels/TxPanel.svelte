@@ -233,6 +233,10 @@
   let starting = $derived(txState.phase === 'key-confirm-pending');
   let keyed = $derived(txState.phase === 'key-confirm-pending' || txState.phase === 'active');
   let latched = $derived(txState.fresh && txState.intent === 'latched');
+  // MOR-6189: an owed release (`releasing`) no longer marks the key
+  // disabled — the server admits the next key there, so the button never
+  // claims otherwise; the UNKEYING… label below stays as the owed-release
+  // lamp, exactly as before.
   let busy = $derived(txState.phase === 'releasing');
   // MOR-5433 round 2: the button follows the readback, not the command —
   // `TX` only once the readback says on, the keying wording while our key
@@ -328,7 +332,7 @@
       {...{ [CAPABILITY_ATTRIBUTE]: latched ? undefined : TRANSMIT_CAPABILITIES.txHold.id }}
       class:ptt-held={owned && !latched}
       class:ptt-latched={latched}
-      aria-disabled={starting || busy}
+      aria-disabled={starting}
       use:pttButton
     >
       {latched && claim === 'on-air' ? 'TX 🔒' : latched && claim === 'unconfirmed' ? 'TX… 🔒' : latched ? 'KEYING…' : starting ? 'MIC…' : keyed && claim === 'on-air' ? 'TX' : keyed ? (claim === 'unconfirmed' ? 'TX…' : 'MIC…') : busy ? 'UNKEYING…' : 'PTT'}

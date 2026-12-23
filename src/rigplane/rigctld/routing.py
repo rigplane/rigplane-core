@@ -219,7 +219,9 @@ def _receiver_for_vfo(vfo: str | None) -> int:
 
 _YAESU_DUMP_STATE: list[str] = [
     "0",  # protocol version
-    "2028",  # rig model — overridden per-radio from TOML by YaesuRouting.dump_state
+    # rig model — placeholder only: YaesuRouting.dump_state always
+    # substitutes it from the radio's TOML (or Dummy for no declared id).
+    "1",  # RIG_MODEL_DUMMY
     "1",  # ITU region
     "30000.000000 56000000.000000 0x1ff -1 -1 0x3 0xf",
     "0 0 0 0 0 0 0",
@@ -271,9 +273,21 @@ class YaesuRouting:
         "TSQL": FieldPath.receiver("main", "operator_toggles", "repeater_tsql"),
     }
 
-    def __init__(self, radio: "Radio", max_power_w: float) -> None:
+    def __init__(
+        self,
+        radio: "Radio",
+        max_power_w: float,
+        *,
+        hamlib_model_id: int | None,
+    ) -> None:
+        # ``hamlib_model_id`` is passed in explicitly by the producer
+        # (``YaesuCatRadio.rigctld_routing``), typed ``int | None`` end to
+        # end: the ``Radio`` protocol deliberately does not declare the
+        # field, and reading it here with ``getattr`` would silently report
+        # Dummy if producer and consumer ever drifted apart.
         self._radio = radio
         self._max_power_w = max_power_w
+        self._hamlib_model_id = hamlib_model_id
         self._state_observer: _StateObserver | None = None
 
     def set_state_observer(self, observer: _StateObserver | None) -> None:
@@ -649,10 +663,15 @@ class YaesuRouting:
 
     def dump_state(self) -> list[str]:
         state = list(_YAESU_DUMP_STATE)
-        # Substitute the rig model from the radio's TOML config (closes #441).
-        # Default 2028 (FTX-1) if the radio doesn't expose hamlib_model_id.
-        model_id = getattr(self._radio, "hamlib_model_id", 2028)
-        state[1] = str(int(model_id))
+        # Substitute the rig model from the radio's TOML config (closes #441),
+        # passed in typed at construction time. Hamlib's dump_state protocol
+        # requires SOME rig_model integer in line 2 — clients parse it
+        # positionally (rigctl_parse.c), and this repo's own rigctld client
+        # never reads it — so a radio whose profile declares no
+        # hamlib_model_id (MOR-6242: None, never an invented number) reports
+        # 1 = RIG_MODEL_DUMMY rather than another rig's id.
+        model_id = self._hamlib_model_id
+        state[1] = "1" if model_id is None else str(int(model_id))
         return state
 
     def get_info(self) -> str:

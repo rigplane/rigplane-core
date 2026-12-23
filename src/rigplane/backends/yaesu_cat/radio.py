@@ -1031,14 +1031,15 @@ class YaesuCatRadio:
         return str(self._config.model)
 
     @property
-    def hamlib_model_id(self) -> int:
-        """Hamlib rig_model integer (e.g. ``2028`` for RIG_MODEL_FTX1).
+    def hamlib_model_id(self) -> int | None:
+        """Hamlib rig_model integer (e.g. ``1051`` for RIG_MODEL_FTX1).
 
         Read from the rig's TOML ``[radio].hamlib_model_id`` field; used by
         the rigctld Yaesu ``dump_state`` response so external clients see the
-        correct model (closes #441).
+        correct model (closes #441). ``None`` when the profile declares none
+        (MOR-6242) — dump_state then reports Hamlib's Dummy model.
         """
-        return int(self._config.hamlib_model_id)
+        return self._config.hamlib_model_id
 
     @property
     def capabilities(self) -> set[str]:
@@ -5175,4 +5176,4 @@ class YaesuCatRadio:
         """
         from ...rigctld.routing import YaesuRouting  # noqa: TID251
 
-        return YaesuRouting(self, max_power_w)
+        return YaesuRouting(self, max_power_w, hamlib_model_id=self.hamlib_model_id)

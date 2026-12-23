@@ -15,6 +15,10 @@
  * The `webServer` block starts `vite preview` on port 4173 (vite's
  * default preview port) and tears it down after the run. Playwright
  * checks the process is healthy via the `baseURL` GET.
+ *
+ * `quick.yml` runs this suite's pixel tests ("activates from production
+ * dist") on the ARM64 `visual` leg and all other tests on the `ui-i18n`
+ * leg, on port 4174 via RP_I18N_PREVIEW_PORT.
  */
 
 import { defineConfig, devices } from '@playwright/test';

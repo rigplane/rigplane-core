@@ -10,6 +10,8 @@
 id = "icom_ic9700"
 model = "IC-9700"
 civ_addr = 0xA2
+# Hamlib RIG_MODEL_IC9700 (`rigctl -l` of Hamlib 4.7.2).
+hamlib_model_id = 3081
 default_baud = 115200  # Required for scope data over serial CI-V
 receiver_count = 2  # Dual receiver capable (unique to IC-9700)
 has_lan = true  # LAN-capable transceiver

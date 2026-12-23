@@ -353,12 +353,11 @@ def test_several_radios_without_tty_is_exit_2_listing(tmp_path, monkeypatch) -> 
 # --- P1-2: successful real-CLI runs WITHOUT --out (the Documents default) ---
 
 
-def test_default_save_cat_run_without_out(tmp_path, monkeypatch) -> None:
+def test_default_save_cat_run_without_out(tmp_path, monkeypatch, probe_day) -> None:
     # No --out: the dated Documents file is written and the full path is
     # printed; the folder stays closed (no terminal stdout in tests). The
     # serial fake verifies the selected device and a baud above the
     # profile default.
-    from datetime import datetime, timezone
     from functools import partial
 
     wire: list[bytes] = []
@@ -374,7 +373,7 @@ def test_default_save_cat_run_without_out(tmp_path, monkeypatch) -> None:
         wire=wire,
     )
     assert code == 0
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    stamp = probe_day
     matches = list((tmp_path / "Documents").glob(f"FTX-1-radio-probe-{stamp}.json"))
     assert len(matches) == 1
     saved = matches[0]
@@ -389,14 +388,15 @@ def test_default_save_cat_run_without_out(tmp_path, monkeypatch) -> None:
     assert document.radio.identity_reported.parsed == "0840"
 
 
-def test_default_save_civ_run_without_out_uses_suffix(tmp_path, monkeypatch) -> None:
+def test_default_save_civ_run_without_out_uses_suffix(
+    tmp_path, monkeypatch, probe_day
+) -> None:
     # No --out with the base name taken: both captures survive, the
     # closing line names the real (-2) path, and every CI-V frame on the
     # wire carries the discovered (non-profile) destination address.
-    from datetime import datetime, timezone
     from functools import partial
 
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    stamp = probe_day
     docs = tmp_path / "Documents"
     docs.mkdir(exist_ok=True)
     first = docs / f"IC-7300-radio-probe-{stamp}.json"
