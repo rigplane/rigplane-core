@@ -15,8 +15,9 @@ export type MemoryBookStatus = 'idle' | 'loading' | 'paused' | 'ready' | 'error'
  * `reset()` stops the asking and drops the rows (a radio or connection
  * change); `pause()` stops the asking but KEEPS the rows, so the window can
  * close and reopen where the read stopped (MOR-6204). A failed request keeps
- * the rows already read (`partial`) and `retry()` resumes from the failed
- * page. `prioritize()` moves a chosen group to the front of the read.
+ * the rows already read (`partial`), never blocks the groups after it, and
+ * `retry()` resumes from the failed pages. `prioritize()` moves a chosen
+ * group to the front of the read.
  */
 export class MemoryBookController {
   status = $state<MemoryBookStatus>('idle');
@@ -32,9 +33,18 @@ export class MemoryBookController {
   /** Slots read / slot span, for the progress line. */
   readSlots = $state(0);
   totalSlots = $state(0);
+  /**
+   * MOR-6204: the groups whose last page failed, in read order. One page
+   * that keeps failing never blocks the groups after it — the read moves on
+   * and `retry()` re-asks these. The window reads this to say "could not be
+   * read" for a failed group, never "nothing found".
+   */
+  failedGroups = $state<readonly number[]>([]);
   #abort: AbortController | null = null;
-  /** Pending requests; the head is the page in flight or the failed page. */
+  /** Pending requests; the head is the page in flight. */
   #queue: Array<{ group?: number; start?: number }> = [];
+  /** The failed requests `retry()` re-asks, in the order they failed. */
+  #failedRequests: Array<{ group?: number; start?: number }> = [];
   /** Groups whose read finished; drives the wrap-around and `prioritize`. */
   #readGroups = new Set<number>();
   /** The group the operator asked to read first (MOR-6204). */
@@ -68,6 +78,8 @@ export class MemoryBookController {
     this.error = null;
     this.#readGroups.clear();
     this.#pendingGroup = null;
+    this.#failedRequests = [];
+    this.failedGroups = [];
     this.#queue = [{}]; // the first page names the default group and the spans
     void this.#run();
   }
@@ -75,6 +87,10 @@ export class MemoryBookController {
   retry(): void {
     if (this.status !== 'error') return;
     this.error = null;
+    // The failed pages are re-asked first, then whatever was still queued.
+    this.#queue = [...this.#failedRequests, ...this.#queue];
+    this.#failedRequests = [];
+    this.failedGroups = [];
     void this.#run();
   }
 
@@ -116,6 +132,8 @@ export class MemoryBookController {
     this.#refreshGroup = null;
     this.#readGroups.clear();
     this.#pendingGroup = null;
+    this.#failedRequests = [];
+    this.failedGroups = [];
     this.readSlots = 0;
     this.#queue = [{}];
     void this.#run();
@@ -137,6 +155,8 @@ export class MemoryBookController {
     this.#queue = [];
     this.#readGroups.clear();
     this.#pendingGroup = null;
+    this.#failedRequests = [];
+    this.failedGroups = [];
     this.#refreshing = false;
     this.status = 'idle';
     this.error = null;
@@ -158,26 +178,46 @@ export class MemoryBookController {
     try {
       while (this.#queue.length > 0) {
         const request = this.#queue[0];
-        const page = await this.#fetchPage({ ...request, count: PAGE_SIZE }, abort.signal);
+        let page: MemoryPageDto;
+        try {
+          page = await this.#fetchPage({ ...request, count: PAGE_SIZE }, abort.signal);
+        } catch (error) {
+          if (!current()) return;
+          this.#queue.shift();
+          // MOR-6204: a page that keeps failing never blocks the groups
+          // after it — the failed request is remembered for Retry and the
+          // read moves on.
+          this.#failRequest(request, error instanceof Error ? error.message : String(error));
+          continue;
+        }
         if (!current()) return;
         if (request.group !== undefined && page.group !== request.group) {
           // MOR-6204: the server answered for ANOTHER group — this group
-          // stays unread. Fail with Retry (the request stays at the queue
-          // head) instead of ending "ready" with its slots hidden.
+          // stays unread. Fail with Retry (the request is re-asked) instead
+          // of ending "ready" with its slots hidden.
           this.#recordSpans(page);
-          this.#fail(`the page answered group ${page.group}, not group ${request.group}`);
-          return;
+          this.#queue.shift();
+          this.#failRequest(request, `the page answered group ${page.group}, not group ${request.group}`);
+          continue;
         }
         if (page.entries.length === 0) {
           // MOR-6204: an empty page leaves the requested slots unread —
           // fail with Retry; unread slots are never a completed read.
           this.#recordSpans(page);
-          this.#fail('the page carried no channels');
-          return;
+          this.#queue.shift();
+          this.#failRequest(request, 'the page carried no channels');
+          continue;
         }
         this.#queue.shift();
         this.#acceptPage(page);
-        if (!this.#enqueueRest(page, request)) return;
+        this.#enqueueRest(page, request);
+      }
+      if (this.#failedRequests.length > 0) {
+        // The read reached the end with failures outstanding: the failed
+        // groups stay marked and Retry re-asks them.
+        this.partial = this.entries.length > 0;
+        this.status = 'error';
+        return;
       }
       this.partial = false; // a completed read is complete again
       this.#refreshing = false;
@@ -265,28 +305,40 @@ export class MemoryBookController {
     }
   }
 
-  /** Fails the read on a bad page; the request to retry stays at the head. */
-  #fail(message: string): void {
-    this.status = 'error';
+  /**
+   * Fails one page and moves the read on (MOR-6204): the request is
+   * remembered for `retry()`, its group is marked failed for the window and
+   * handled for the wrap-around (a failing page is never re-asked on its
+   * own), and the groups after it are enqueued — one failing page never
+   * blocks them. The queue head must already be past this request.
+   */
+  #failRequest(request: { group?: number; start?: number }, message: string): void {
+    this.#failedRequests.push(request);
+    if (request.group !== undefined) {
+      this.#readGroups.add(request.group);
+      if (!this.failedGroups.includes(request.group)) {
+        this.failedGroups = [...this.failedGroups, request.group];
+      }
+      this.#enqueueNextGroup(request.group);
+    }
     this.partial = this.entries.length > 0;
     this.error = message;
   }
 
-  /** Queues what follows an accepted page; false when the page failed the read. */
-  #enqueueRest(page: MemoryPageDto, request: { group?: number; start?: number }): boolean {
+  /** Queues what follows an accepted page. */
+  #enqueueRest(page: MemoryPageDto, request: { group?: number; start?: number }): void {
     const last = page.entries.at(-1)!.channel; // the caller rejected empty pages
     if (last < page.channels.last) {
       const requestedStart = request.start ?? page.channels.first;
       if (last + 1 > requestedStart) {
         this.#queue.push({ group: page.group, start: last + 1 });
-        return true;
+        return;
       }
       // MOR-6204: a page that does not advance past the requested start
       // would ask for itself forever — fail with Retry (the same page is
       // re-requested) instead of ending "ready" with the rest unread.
-      this.#queue.unshift(request);
-      this.#fail('the page did not advance');
-      return false;
+      this.#failRequest(request, 'the page did not advance');
+      return;
     }
     // The group is done — also when a continuation came back empty. Move to
     // the next group exactly once; the queue never holds more than one
@@ -303,6 +355,5 @@ export class MemoryBookController {
     }
     this.#readGroups.add(page.group);
     this.#enqueueNextGroup(page.group);
-    return true;
   }
 }

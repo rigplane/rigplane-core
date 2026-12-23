@@ -138,6 +138,38 @@ describe('MemoryBookController', () => {
     expect(book.error).toBe('lost');
   });
 
+  it('a page that keeps failing does not block the groups after it (MOR-6204)', async () => {
+    // Group 1's page fails; groups 0 and 2 must still be read — the failed
+    // group is marked for Retry, not a wall across the book.
+    let failing = true;
+    const fetchPage = vi.fn(async (request: Request) => {
+      const group = request.group ?? 0;
+      if (group === 1 && failing) throw new Error('timeout');
+      return pageOf(group, request.start ?? 0, request.count ?? 25, 3, 2);
+    });
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await untilStatus(book, 'error');
+
+    expect(book.failedGroups).toEqual([1]);
+    expect(book.partial).toBe(true);
+    expect(book.error).toBe('timeout');
+    expect(book.entries.filter((entry) => entry.group === 0)).toHaveLength(4);
+    expect(book.entries.filter((entry) => entry.group === 2)).toHaveLength(4);
+    expect(book.entries.filter((entry) => entry.group === 1)).toHaveLength(0);
+
+    // Retry re-asks the failed group once the radio recovers.
+    failing = false;
+    book.retry();
+    await untilStatus(book, 'ready');
+    expect(book.failedGroups).toEqual([]);
+    expect(book.entries.filter((entry) => entry.group === 1)).toHaveLength(4);
+    expect(book.partial).toBe(false);
+    expect(book.error).toBeNull();
+    // Group 1 was asked exactly twice: the failed try and the retry.
+    expect(fetchPage.mock.calls.filter(([request]) => request.group === 1)).toHaveLength(2);
+  });
+
   it('an empty page fails the read with Retry — unread slots never end as ready (MOR-6204)', async () => {
     // A sparse group: the radio reports channels 1..16 but answers only for
     // 1..8; the continuation page comes back empty. Channels 9..16 are

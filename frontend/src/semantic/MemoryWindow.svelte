@@ -163,6 +163,12 @@
       dir,
     ),
   );
+  // MOR-6204: after a failed page, an unread group or a search says it could
+  // not be read — never "nothing found".
+  let failedHere = $derived(
+    book !== undefined && book.failedGroups.length > 0
+      && ((groupFilter !== 'all' && book.failedGroups.includes(groupFilter)) || query !== ''),
+  );
   let shownStored = $derived(visible.filter((row) => row.status === 'stored').length);
   let rxKey = $derived(
     place === 'radio'
@@ -406,10 +412,13 @@
         </nav>
       {/if}
       <div class="mw-content">
-        {#if book?.status === 'error' && (book?.entries.length ?? 0) === 0}
+        {#if book?.status === 'error' && visible.length === 0}
           <div class="mw-error" role="alert" data-testid="mw-error">
             <!-- Plain translated words, never the transport's raw message
-                 ("fetchMemoryPage: 504", "Failed to fetch") — MOR-6204. -->
+                 ("fetchMemoryPage: 504", "Failed to fetch") — MOR-6204. An
+                 unread group or a search after a failed page lands here too:
+                 it says the channels could not be read, never "nothing
+                 found". -->
             <span>{t('core.memory.window.loadError')}</span>
             <div class="mw-error-actions">
               <UiButton testid="mw-retry" onclick={() => book?.retry()}>
@@ -421,16 +430,22 @@
             </div>
           </div>
         {:else}
-          {#if (book?.status === 'loading' || book?.status === 'paused' || book?.status === 'idle') && visible.length === 0}
-            <!-- An unread group or a search over a book still being read says
-                 so — with progress — never "nothing found" (MOR-6204). The
-                 same holds while the read is paused or not started yet:
-                 unread slots are never "no matches". -->
-            <p class="mw-empty" data-testid="mw-reading">
-              {t('core.memory.window.reading')} {book?.readSlots ?? 0} / {book?.totalSlots ?? 0}
-            </p>
-          {:else if visible.length === 0}
-            <p class="mw-empty" data-testid="mw-empty">{t('core.memory.window.noMatches')}</p>
+          {#if visible.length === 0}
+            {#if failedHere}
+              <!-- A failed group — or a search a failed page cannot answer —
+                   says so while the rest of the book still reads (MOR-6204). -->
+              <p class="mw-empty" data-testid="mw-failed">{t('core.memory.window.loadError')}</p>
+            {:else if book?.status === 'loading' || book?.status === 'paused' || book?.status === 'idle'}
+              <!-- An unread group or a search over a book still being read says
+                   so — with progress — never "nothing found" (MOR-6204). The
+                   same holds while the read is paused or not started yet:
+                   unread slots are never "no matches". -->
+              <p class="mw-empty" data-testid="mw-reading">
+                {t('core.memory.window.reading')} {book?.readSlots ?? 0} / {book?.totalSlots ?? 0}
+              </p>
+            {:else}
+              <p class="mw-empty" data-testid="mw-empty">{t('core.memory.window.noMatches')}</p>
+            {/if}
           {:else}
             <MemoryChannelTable
               rows={visible}

@@ -309,6 +309,58 @@ describe('MemoryWindow — the radio place', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('a failed group and a search say "could not be read", never "nothing found" (MOR-6204)', async () => {
+    const book = new MemoryBookController(vi.fn(async (request: { group?: number; start?: number; count?: number }) => {
+      if ((request.group ?? 0) === 1) throw new Error('timeout');
+      return pageOf(0, request.start ?? 0, request.count ?? 25, FIELDS);
+    }));
+    const radio = radioOf({ book });
+    const root = render({ radio });
+    await untilStatus(book, 'error');
+
+    // Selecting the failed group says the channels could not be read — with
+    // Retry — never "nothing found".
+    (root.querySelector('[data-testid="mw-group-1"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-error"]')?.textContent).toContain('could not be read');
+    expect(root.querySelector('[data-testid="mw-retry"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-empty"]')).toBeNull();
+    expect(root.textContent).not.toContain('No matches');
+
+    // A search the failed page cannot answer says the same.
+    const input = root.querySelector('.mw-find input') as HTMLInputElement;
+    input.value = 'zzz';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-error"]')?.textContent).toContain('could not be read');
+    expect(root.querySelector('[data-testid="mw-empty"]')).toBeNull();
+  });
+
+  it('a group that failed mid-read says so while the groups after it still read (MOR-6204)', async () => {
+    // Group 1 fails; group 2 hangs. The failed group says "could not be
+    // read" while the read moves past it — never "nothing found", never a
+    // wall before group 2.
+    const book = new MemoryBookController(vi.fn((request: { group?: number; start?: number; count?: number }) => {
+      const group = request.group ?? 0;
+      if (group === 1) return Promise.reject(new Error('timeout'));
+      if (group === 2) return new Promise<MemoryPageDto>(() => {});
+      const page = pageOf(0, request.start ?? 0, request.count ?? 25, FIELDS);
+      return Promise.resolve({ ...page, groups: { first: 0, last: 2 } });
+    }));
+    const radio = radioOf({ book });
+    const root = render({ radio });
+    for (let turn = 0; turn < 1_000 && book.failedGroups.length === 0; turn++) await Promise.resolve();
+    flushSync();
+    expect(book.status).toBe('loading');
+    expect(book.failedGroups).toEqual([1]);
+
+    (root.querySelector('[data-testid="mw-group-1"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-failed"]')?.textContent).toContain('could not be read');
+    expect(root.querySelector('[data-testid="mw-empty"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-reading"]')).toBeNull();
+  });
+
   it('a radio that cannot recall shows the read-only note and untunable rows', async () => {
     const book = new MemoryBookController(vi.fn(async (request: { group?: number; start?: number; count?: number }) =>
       ({ ...pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, FIELDS), recall: false })));
