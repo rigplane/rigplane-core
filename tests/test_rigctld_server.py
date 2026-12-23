@@ -1951,6 +1951,12 @@ async def test_deferred_write_and_unkey_both_answer_immediately_on_one_connectio
 
 
 class TestQuit:
+    @pytest.fixture
+    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
+        # These rows count live clients: the shared 0.5 s idle timeout would drop
+        # them by itself, spoiling a count or satisfying it without the cause.
+        return replace(cfg, client_timeout=300.0)
+
     async def test_quit_closes_connection(
         self, server: RigctldServer, proto: MagicMock
     ) -> None:
@@ -1974,9 +1980,7 @@ class TestQuit:
         await w.drain()
         await _read_all(r)
 
-        # Give event loop a beat to run the done callback.
-        await asyncio.sleep(0.05)
-        assert server._client_count == 0
+        await await_until(lambda: server._client_count == 0)
         await _close(w)
 
 
@@ -2179,6 +2183,12 @@ class TestIdleTimeout:
 
 
 class TestMaxClients:
+    @pytest.fixture
+    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
+        # These rows count live clients: the shared 0.5 s idle timeout would drop
+        # them by itself, spoiling a count or satisfying it without the cause.
+        return replace(cfg, client_timeout=300.0)
+
     async def test_max_clients_enforced(
         self, server: RigctldServer, cfg: RigctldConfig
     ) -> None:
@@ -2189,8 +2199,7 @@ class TestMaxClients:
             r, w = await _connect(server)
             connections.append((r, w))
 
-        # Give event loop a beat so all connections are registered.
-        await asyncio.sleep(0.05)
+        await await_until(lambda: server._client_count == cfg.max_clients)
 
         # One extra — should be rejected.
         r_extra, w_extra = await _connect(server)
@@ -2207,15 +2216,13 @@ class TestMaxClients:
         proto.parse_line.return_value = RigctldCommand("q", "quit")
 
         r, w = await _connect(server)
-        await asyncio.sleep(0.05)
-        assert server._client_count == 1
+        await await_until(lambda: server._client_count == 1)
 
         w.write(b"q\n")
         await w.drain()
         await _read_all(r)
-        await asyncio.sleep(0.05)
 
-        assert server._client_count == 0
+        await await_until(lambda: server._client_count == 0)
         await _close(w)
 
 
@@ -2280,6 +2287,12 @@ class TestConcurrentClients:
 
 
 class TestGracefulShutdown:
+    @pytest.fixture
+    def cfg(self, cfg: RigctldConfig) -> RigctldConfig:
+        # These rows count live clients: the shared 0.5 s idle timeout would drop
+        # them by itself, spoiling a count or satisfying it without the cause.
+        return replace(cfg, client_timeout=300.0)
+
     async def test_stop_closes_active_clients(
         self,
         mock_radio: MagicMock,
@@ -2291,7 +2304,7 @@ class TestGracefulShutdown:
         await srv.start()
 
         r, w = await _connect(srv)
-        await asyncio.sleep(0.05)  # ensure task is running
+        await await_until(lambda: srv._client_count == 1)
 
         await srv.stop()
 
@@ -2311,12 +2324,10 @@ class TestGracefulShutdown:
         await srv.start()
 
         readers_writers = [await _connect(srv) for _ in range(2)]
-        await asyncio.sleep(0.05)
+        await await_until(lambda: srv._client_count == 2)
 
-        assert srv._client_count == 2
         await srv.stop()
-        # Allow done callbacks to fire after task cancellation
-        await asyncio.sleep(0.05)
+        # No wait: stop() returns only after each task's done callback has run.
         assert srv._client_count == 0
 
         for r, w in readers_writers:
