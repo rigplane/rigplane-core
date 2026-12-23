@@ -16,6 +16,7 @@ _SET_PTT = {"T", r"\set_ptt"}
 _GET_VFO = {"v", r"\get_vfo"}
 _SET_VFO = {"V", r"\set_vfo"}
 _GET_INFO = {r"\get_info"}
+_DUMP_STATE = {r"\dump_state"}
 _GET_LEVEL = {"l", r"\get_level"}
 _SET_LEVEL = {"L", r"\set_level"}
 _GET_FUNC = {"u", r"\get_func"}
@@ -33,6 +34,28 @@ class FakeRigctldState:
     ptt: int = 0
     vfo: str = "VFOA"
     info: str = "Fake rigctld"
+    # The modes ``M ?`` names, in the daemon's order. The default is what
+    # rigctld 4.7.2 answered for its ``dummy`` rig (measured 2026-12):
+    # one line of names closed by the ``RPRT 0`` that ends every
+    # set-command reply. Read-only, here as on the real daemon: the query
+    # changes nothing.
+    modes: tuple[str, ...] = (
+        "AM",
+        "CW",
+        "USB",
+        "LSB",
+        "RTTY",
+        "FM",
+        "WFM",
+        "CWR",
+        "RTTYR",
+    )
+    # Hamlib model number reported as line 2 of ``\dump_state``. ``None``
+    # keeps the historical behavior: the endpoint refuses the command.
+    dump_state_model_id: int | None = None
+    # Raw ``\dump_state`` reply bytes replayed verbatim (for example recorded
+    # from a real rigctld). Takes precedence over ``dump_state_model_id``.
+    dump_state_raw: bytes | None = None
     rf_gain: float = 0.5
     af: float = 0.3
     preamp_db: int = 0
@@ -54,6 +77,12 @@ class FakeRigctldBehavior:
     disconnect_commands: set[str] = field(default_factory=set)
     malformed_responses: dict[str, bytes] = field(default_factory=dict)
     unsupported_commands: set[str] = field(default_factory=set)
+    # Accept the command and never answer it, keeping the connection: a
+    # rigctld busy with its rig (silent ``t`` after a restart).
+    silent_commands: set[str] = field(default_factory=set)
+    # Reply bytes to send, then close the connection: a server that dies
+    # part-way through its reply.
+    partial_replies: dict[str, bytes] = field(default_factory=dict)
     extra_lines: dict[str, bytes] = field(default_factory=dict)
     # Send an ``extra_lines`` line as its own write, this long before the
     # reply behind it: a reply split across TCP segments (a bridge, a slow link).
@@ -170,6 +199,9 @@ class FakeRigctldServer:
                 if _matches(self.behavior.disconnect_commands, line, key):
                     break
 
+                if _matches(self.behavior.silent_commands, line, key):
+                    continue
+
                 delay = _lookup_delay(self.behavior, line, key)
                 if delay > 0:
                     await asyncio.sleep(delay)
@@ -178,6 +210,11 @@ class FakeRigctldServer:
                 if malformed is not None:
                     await _write_response(writer, malformed)
                     continue
+
+                partial = _lookup(self.behavior.partial_replies, line, key)
+                if partial is not None:
+                    await _write_response(writer, partial)
+                    break
 
                 if _matches(self.behavior.unsupported_commands, line, key):
                     await _write_response(writer, _error(HamlibError.ENIMPL))
@@ -228,10 +265,24 @@ class FakeRigctldServer:
         if key in _GET_MODE:
             return f"{self.state.mode}\n{self.state.passband_hz}\n".encode("ascii")
         if key in _SET_MODE:
-            if len(tokens) not in {2, 3}:
+            if tokens[1:] == ["?"]:
+                return _mode_list(self.state.modes)
+            # Like real rigctld, `M` takes exactly the mode and the
+            # passband: a bare `M <mode>` never answers (the daemon waits
+            # for the passband), so it must never succeed here either.
+            # Answer EINVAL instead of hanging: the failure is loud either
+            # way. A fourth token is rejected too: silently dropping it
+            # could hide a shifted reply on a real daemon.
+            if len(tokens) != 3:
+                return _error(HamlibError.EINVAL)
+            try:
+                passband_hz = int(tokens[2])
+            except ValueError:
                 return _error(HamlibError.EINVAL)
             self.state.mode = tokens[1].upper()
-            self.state.passband_hz = int(tokens[2]) if len(tokens) == 3 else 0
+            # -1 is RIG_PASSBAND_NOCHANGE: the passband is kept.
+            if passband_hz != -1:
+                self.state.passband_hz = passband_hz
             return _ok()
 
         if key in _GET_PTT:
@@ -261,6 +312,13 @@ class FakeRigctldServer:
 
         if key in _GET_INFO:
             return f"{self.state.info}\n".encode("ascii")
+
+        if key in _DUMP_STATE:
+            if self.state.dump_state_raw is not None:
+                return self.state.dump_state_raw
+            if self.state.dump_state_model_id is None:
+                return _error(HamlibError.ENIMPL)
+            return _dump_state_block(self.state.dump_state_model_id)
 
         return _error(HamlibError.ENIMPL)
 
@@ -320,6 +378,47 @@ class FakeRigctldServer:
             self.state.nr = int(tokens[2])
             return _ok()
         return _error(HamlibError.ENIMPL)
+
+
+def _mode_list(modes: tuple[str, ...]) -> bytes:
+    """A ``M ?`` reply: the names on one line, then the ``RPRT 0`` status."""
+    return (" ".join(modes) + "\n").encode("ascii") + _ok()
+
+
+def _dump_state_block(model_id: int) -> bytes:
+    """Realistic ``\\dump_state`` reply shape (Hamlib 4.7 ``rigctld``).
+
+    Only the first two lines and the trailing ``done`` follow the observed
+    wire shape: line 1 is the protocol version, line 2 the model number,
+    then a variable-length capability block closed by ``done`` (older
+    servers stop after the block without ``done``). The middle lines are
+    representative filler; the probe reads only the first two.
+    """
+    lines = [
+        "1",
+        str(model_id),
+        "0",
+        "0",
+        "0",
+        "0x0",
+        "2400",
+        "0",
+        "100000 30000000 0x2f -1 -1 0x0 0x0",
+        "0 0 0 0 0 0 0",
+        "0 0 0 0 0 0 0",
+        "0",
+        "0",
+        "144000000 148000000 0x70 -1 -1 0x0 0x0",
+        "430000000 440000000 0x70 -1 -1 0x0 0x0",
+        "0 0 0 0 0 0 0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "done",
+    ]
+    return ("\n".join(lines) + "\n").encode("ascii")
 
 
 def _command_key(line: str) -> str:

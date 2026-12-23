@@ -18,6 +18,7 @@ Adding a new radio = writing one TOML file, zero Python changes.
 | `has_lan`        | bool   | yes      | Whether the radio has a LAN (Ethernet) port     |
 | `has_wifi`       | bool   | yes      | Whether the radio has built-in WiFi             |
 | `default_baud`   | int    | no       | Default serial baud rate (e.g. `115200`). Used by CLI `--model` auto-config. |
+| `hamlib_model_id` | int   | no       | Hamlib `rig_model` integer for this radio, from `rigctl -l`. Used by `validate --provider hamlib` (rigctld `-m`) and the rigctld Yaesu `dump_state`. Omit it when Hamlib has no entry for the radio: the profile then loads `None` and Hamlib-consuming commands refuse the radio instead of inventing a number (MOR-6242). |
 
 ## `[protocol]` — Communication Protocol
 

@@ -13,7 +13,6 @@ Usage::
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from .managed_tx_composition import release_managed_tx_before_retirement
 import logging
 import os
@@ -231,6 +230,7 @@ from rigplane.core.tx_safety import (
 from rigplane.runtime.meter_cal import interpolate_swr
 from rigplane.commands.bound import BoundCommands
 from rigplane.commands.command_map import CommandMap
+from rigplane.commands.memory import _encode_memory_address
 from rigplane.profiles import (
     CwTextUnsupportedError,
     RadioProfile,
@@ -389,12 +389,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
     WATCHDOG_CHECK_INTERVAL = 0.5
     _WATCHDOG_HEALTH_LOG_INTERVAL = 30.0
 
-    # Audio-only silence repair (MOR-3401): rebuild the LAN audio transport
-    # when the existing ``rx_silent`` liveness signal fires while CI-V stays
-    # healthy. Bounded per silence episode, with these backoff delays between
-    # the attempts (1 s before attempt 2, 2 s before attempt 3).
-    _LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS: int = 3
-    _LAN_AUDIO_SILENCE_REPAIR_BACKOFF_S: tuple[float, ...] = (1.0, 2.0)
+    # Audio-only silence repair (MOR-3401): the loop, its attempt budget and
+    # backoff live in ``audio/rx_repair.py: RxSilenceRepair`` (MOR-6056),
+    # owned by the radio's AudioSession.
 
     # The identity read is information only (MOR-4382): when the radio does
     # not answer, it is asked again after these delays, then left alone.
@@ -645,29 +642,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._audio_bus: Any = None
         # AudioSession — lazy-initialized radio-owned singleton (MOR-579)
         self._audio_session: Any = None
-        # Single-flight audio-silence repair task (MOR-3401); None when idle.
-        self._audio_silence_repair_task: asyncio.Task[None] | None = None
-        # Spent silence-repair attempts in the current episode (MOR-3401):
-        # EVERY round consumes one, failed or successful — only real RX
-        # frames (or a new CI-V epoch) close the episode. Reset on
-        # ``rx_resumed`` and on a new connect.
-        self._audio_silence_repair_attempts: int = 0
-        # Silence-episode markers (MOR-3401 r3): the CI-V epoch the episode
-        # began in, the bus RX heartbeat then, and the heartbeat as of the
-        # last settled point (episode open or last task end). A later
-        # ``rx_silent`` opens a new episode only if frames arrived since
-        # the baseline settled or the epoch moved; a successful round never
-        # touches these. Measuring from the settled baseline (not from each
-        # attempt start) absorbs one buffered pre-death frame landing
-        # mid-task: it must neither stop the task nor reopen the episode.
-        self._audio_silence_repair_episode_epoch: int | None = None
-        self._audio_silence_repair_episode_start_heartbeat: float | None = None
-        self._audio_silence_repair_baseline_heartbeat: float | None = None
-        # Monotonic time the last repair-round teardown completed (MOR-3401
-        # r3): the teardown itself flushes jitter-buffered pre-death frames
-        # into the bus, so only heartbeats NEWER than this prove audio
-        # really flows again.
-        self._audio_silence_repair_teardown_completed: float | None = None
         self._scope_assembler: ScopeAssembler = ScopeAssembler()
         self._scope_callback: Callable[[ScopeFrame], Any] | None = None
         # MOR-2222: last scope-display mode published from the waveform
@@ -1467,74 +1441,22 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         return self._audio_session
 
     def _on_audio_session_event(self, event: Any) -> None:
-        """AudioSession listener: repair a LAN audio-only death (MOR-3401).
+        """AudioSession listener: hand the liveness event to the
+        session-owned repair loop
+        (``audio/rx_repair.py: RxSilenceRepair.handle_session_event``).
 
-        Schedules ONE bounded repair task per ``rx_silent`` episode, where
-        an episode is defined by REAL RX frames — not by call success. The
-        observable is the bus RX heartbeat
-        (``AudioBus.last_rx_frame_monotonic``, the same timestamp
-        ``AudioSession._check_liveness_locked`` reads): a later
-        ``rx_silent`` opens a NEW episode with a fresh budget only if an RX
-        frame arrived since the baseline settled (episode open or last task
-        end), or the CI-V epoch moved since the episode began; otherwise
-        it is the SAME episode and the attempt count continues. Measuring
-        from the settled baseline absorbs one buffered pre-death frame
-        landing mid-task. A round whose ``reestablish()`` succeeds
-        therefore never resets the budget, so a leg that re-arms but stays
-        frameless still caps
-        at 3 attempts with one FAILED instead of looping forever. A second
-        ``rx_silent`` while the task runs schedules nothing.
-        An explicit client ``rx_reopened`` starts a fresh episode too.
-        ``rx_resumed`` is itself frame-based so it still ends the episode,
-        but only once its repair task is done: a stray resumed edge (e.g. a
-        buffered frame landing mid-repair) must not fund an extra round.
-        Non-LAN backends never schedule: serial Icom inherits this listener
-        but owns USB audio (``backend_id`` ``"icom_serial"``), while Yaesu
-        and rigctld are separate classes outside this path entirely.
+        One path for every backend (MOR-6056): the loop's own refusals —
+        a spent budget, a dead link, a running task — decide, and only a
+        radio offering the typed USB-capture surface gets the per-tick
+        offer (``AudioSession._check_liveness_locked``), so a LAN radio
+        keeps its edge-triggered path without a ``backend_id`` check here.
         """
-        reason = event.reason
-        if reason in ("rx_resumed", "rx_reopened"):
-            task = self._audio_silence_repair_task
-            if task is None or task.done():
-                self._reset_audio_silence_repair_episode()
-            return
-        if reason != "rx_silent":
-            return
-        self._schedule_audio_silence_repair()
-
-    def _schedule_audio_silence_repair(self) -> None:
-        """Admit automatic repair against the existing episode and demand."""
-        if self.backend_id != "rigplane":
-            return
-        task = self._audio_silence_repair_task
-        if task is not None and not task.done():
-            return
-        heartbeat = self._silence_repair_rx_heartbeat()
-        frames_since_settled = (
-            heartbeat is not None
-            and heartbeat != self._audio_silence_repair_baseline_heartbeat
-        )
-        epoch_moved = self._civ_epoch != self._audio_silence_repair_episode_epoch
-        if (
-            self._audio_silence_repair_attempts == 0
-            or frames_since_settled
-            or epoch_moved
-        ):
-            self._audio_silence_repair_attempts = 0
-            self._audio_silence_repair_episode_epoch = self._civ_epoch
-            self._audio_silence_repair_episode_start_heartbeat = heartbeat
-            self._audio_silence_repair_baseline_heartbeat = heartbeat
-        if self._silence_repair_budget_spent():
-            return
-        if not self._silence_repair_episode_current(
-            self._civ_epoch,
-            self._owner_stop_epoch,
-        ):
-            return
-        self._start_audio_silence_repair()
+        session = self._audio_session
+        if session is not None and session._rx_repair is not None:
+            session._rx_repair.handle_session_event(event.reason)
 
     async def retry_audio(self, *, wait: bool = True) -> bool:
-        """Start or join the bounded LAN audio repair with live RX demand.
+        """Start or join the bounded audio repair with live RX demand.
 
         An explicit retry renews a spent episode; automatic repair rounds
         retain their existing cap. Concurrent calls join the same task.
@@ -1543,83 +1465,51 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         With ``wait=False``, return as soon as the task is accepted/joined.
 
         Returns True for an accepted/joined task, not proof of fresh audio.
-        Returns False without LAN RX demand on a connected control session,
+        Returns False without RX demand on a connected control session,
         or while PTT, managed transmit intent or recent TX frames are active.
         """
-        if self.backend_id != "rigplane" or not self._silence_repair_preconditions_ok(
-            self._civ_epoch, self._owner_stop_epoch
-        ):
-            return False
-        task = self._audio_silence_repair_task
-        if task is None or task.done():
-            self._reset_audio_silence_repair_episode()
-            task = self._start_audio_silence_repair()
-        if wait:
-            await asyncio.shield(task)
-        return True
-
-    def _reset_audio_silence_repair_episode(self) -> None:
-        self._audio_silence_repair_attempts = 0
-        self._audio_silence_repair_episode_epoch = self._civ_epoch
-        heartbeat = self._silence_repair_rx_heartbeat()
-        self._audio_silence_repair_episode_start_heartbeat = heartbeat
-        self._audio_silence_repair_baseline_heartbeat = heartbeat
-        self._audio_silence_repair_teardown_completed = None
-
-    def _start_audio_silence_repair(self) -> asyncio.Task[None]:
-        task = asyncio.get_running_loop().create_task(
-            self._run_audio_silence_repair(
-                civ_epoch=self._civ_epoch,
-                owner_stop_epoch=self._owner_stop_epoch,
-            ),
-            name="audio-silence-repair",
-        )
-        self._audio_silence_repair_task = task
-        return task
-
-    def _silence_repair_rx_heartbeat(self) -> float | None:
-        """Bus RX heartbeat: monotonic stamp of the last arrived RX frame.
-
-        The same observable ``AudioSession._check_liveness_locked`` reads
-        (``AudioBus.last_rx_frame_monotonic``); None when no frame ever
-        arrived or the session is gone.
-        """
         session = self._audio_session
-        if session is None:
-            return None
-        return session._bus.last_rx_frame_monotonic
-
-    def _silence_repair_silence_over(self) -> bool:
-        """RX frames resumed and are still flowing: stop without teardown.
-
-        Newer than the episode start is not enough — one buffered
-        pre-death frame landing mid-task must not stop the repair. Only a heartbeat
-        that is both newer than the last teardown completion and fresher
-        than the session's own silence definition
-        (``RX_LIVENESS_TIMEOUT_S``, the same threshold
-        ``AudioSession._check_liveness_locked`` applies) proves audio
-        really flows again.
-        """
-        from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
-
-        heartbeat = self._silence_repair_rx_heartbeat()
-        if heartbeat is None:
+        if session is None or session._rx_repair is None:
             return False
-        reference = self._audio_silence_repair_episode_start_heartbeat
-        completed = self._audio_silence_repair_teardown_completed
-        if completed is not None and (reference is None or completed > reference):
-            reference = completed
-        if reference is None or heartbeat <= reference:
-            return False
-        return asyncio.get_running_loop().time() - heartbeat < RX_LIVENESS_TIMEOUT_S
+        return await session._rx_repair.retry(wait=wait)
 
-    def _silence_repair_preconditions_ok(
-        self, civ_epoch: int, owner_stop_epoch: int
-    ) -> bool:
-        return (
-            self._silence_repair_episode_current(civ_epoch, owner_stop_epoch)
-            and not self._audio_repair_transmitting()
-        )
+    # ── RxRepairRadio: facts and actions for the session-owned loop ──────
+
+    def rx_repair_link_up(self) -> bool:
+        """RxRepairRadio: the radio link is up (CONNECTED)."""
+        return self._conn_state is RadioConnectionState.CONNECTED
+
+    def rx_repair_connection_generation(self) -> tuple[int, int]:
+        """RxRepairRadio: the ``(civ_epoch, owner_stop_epoch)`` generation."""
+        return (self._civ_epoch, self._owner_stop_epoch)
+
+    def rx_repair_transmitting(self) -> bool:
+        return self._audio_repair_transmitting()
+
+    async def rx_repair_teardown_transport(self) -> None:
+        await self._teardown_audio_transport()
+
+    async def rx_repair_rebuild_transport(self) -> None:
+        await self._ensure_audio_transport(reestablish=False)
+
+    def rx_repair_tx_admission(self) -> asyncio.Lock:
+        return self._audio_tx_admission_lock
+
+    def rx_repair_report_failed(self) -> None:
+        report = self._on_audio_recovery
+        if report is not None:
+            try:
+                report(AudioRecoveryState.FAILED)
+            except Exception:
+                logger.warning(
+                    "audio-silence repair FAILED report failed",
+                    exc_info=True,
+                )
+
+    async def rx_repair_wait_device_list(self) -> None:
+        """RxRepairRadio: a network radio has no OS USB device list to
+        wait for — return at once."""
+        return None
 
     def _audio_repair_transmitting(self) -> bool:
         from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
@@ -1647,177 +1537,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             last is not None
             and asyncio.get_running_loop().time() - last < RX_LIVENESS_TIMEOUT_S
         )
-
-    def _silence_repair_episode_current(
-        self, civ_epoch: int, owner_stop_epoch: int
-    ) -> bool:
-        """Whether the silence repair may (still) run for a trigger episode.
-
-        RX demand must still be held.
-        The radio must be CONNECTED (not RECONNECTING or mid soft-reconnect),
-        and the CI-V / owner-stop epochs must still name the trigger
-        generation — any reconnect or owner stop since then aborts.
-        """
-        session = self._audio_session
-        return bool(
-            session is not None
-            and session.rx_demand > 0
-            and self._conn_state is RadioConnectionState.CONNECTED
-            and self._civ_epoch == civ_epoch
-            and self._owner_stop_epoch == owner_stop_epoch
-        )
-
-    def _silence_repair_budget_spent(self) -> bool:
-        """This silence episode already used every repair attempt."""
-        attempts = self._audio_silence_repair_attempts
-        return attempts >= self._LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS
-
-    def _silence_repair_backoff_s(self) -> float:
-        """Backoff before the next retry (1 s, then 2 s)."""
-        backoff = self._LAN_AUDIO_SILENCE_REPAIR_BACKOFF_S
-        step = min(self._audio_silence_repair_attempts - 1, len(backoff) - 1)
-        return backoff[step]
-
-    async def _run_audio_silence_repair(
-        self, *, civ_epoch: int, owner_stop_epoch: int
-    ) -> None:
-        """Rebuild the LAN audio transport for one ``rx_silent`` episode.
-
-        Up to ``_LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS`` teardown → ensure →
-        reestablish rounds (the phase-1 positive-control path, serialized on
-        ``_audio_ensure_lock`` inside ``_ensure_audio_transport``), with the
-        ``_LAN_AUDIO_SILENCE_REPAIR_BACKOFF_S`` sleeps between rounds. Every
-        precondition is re-checked after each await. Every round consumes
-        one attempt. Re-establishing demand does NOT reset the budget:
-        only real RX frames (or a new CI-V epoch) close the episode, so a
-        leg that re-arms yet stays frameless
-        consumes the shared budget and retains the session's RX restoration
-        failure, also reporting FAILED through ``_on_audio_recovery``,
-        instead of looping with a fresh budget per
-        task. A successful final round observes frames for at most
-        ``RX_LIVENESS_TIMEOUT_S`` before reporting FAILED. Before every
-        round (after the backoff sleep) the task stops quietly when frames
-        have resumed and are still flowing: the
-        silence is over, nothing to tear down. Never raises — cancellation
-        from owner ``disconnect()`` propagates so the stop takes effect.
-        """
-        try:
-            while not self._silence_repair_budget_spent():
-                if self._audio_silence_repair_attempts:
-                    await asyncio.sleep(self._silence_repair_backoff_s())
-                while self._silence_repair_episode_current(civ_epoch, owner_stop_epoch):
-                    if self._silence_repair_silence_over():
-                        return
-                    if not self._audio_repair_transmitting():
-                        break
-                    await asyncio.sleep(0.05)
-                else:
-                    return
-                if self._silence_repair_silence_over():
-                    return
-                if not self._silence_repair_preconditions_ok(
-                    civ_epoch,
-                    owner_stop_epoch,
-                ):
-                    return
-                try:
-                    async with self._audio_session._lock:
-                        async with self._audio_tx_admission_lock:
-                            if not self._silence_repair_preconditions_ok(
-                                civ_epoch,
-                                owner_stop_epoch,
-                            ):
-                                continue
-                            await self._teardown_audio_transport()
-                            self._audio_silence_repair_teardown_completed = (
-                                asyncio.get_running_loop().time()
-                            )
-                            if not self._silence_repair_preconditions_ok(
-                                civ_epoch,
-                                owner_stop_epoch,
-                            ):
-                                continue
-                            await self._ensure_audio_transport(reestablish=False)
-                            if not self._silence_repair_preconditions_ok(
-                                civ_epoch,
-                                owner_stop_epoch,
-                            ):
-                                continue
-                            await self._audio_session._reestablish_locked()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "audio-silence repair attempt failed",
-                        exc_info=True,
-                    )
-                    self._audio_silence_repair_attempts += 1
-                    continue
-                self._audio_silence_repair_attempts += 1
-                if self._silence_repair_budget_spent():
-                    from rigplane.audio.session import RX_LIVENESS_TIMEOUT_S
-
-                    deadline = asyncio.get_running_loop().time() + RX_LIVENESS_TIMEOUT_S
-                    while self._silence_repair_episode_current(
-                        civ_epoch, owner_stop_epoch
-                    ):
-                        if self._silence_repair_silence_over():
-                            return
-                        if self._audio_repair_transmitting():
-                            await asyncio.sleep(0.05)
-                            continue
-                        remaining = deadline - asyncio.get_running_loop().time()
-                        if remaining <= 0:
-                            break
-                        await asyncio.sleep(min(0.05, remaining))
-                    else:
-                        return
-                break
-            if self._silence_repair_budget_spent():
-                while self._silence_repair_episode_current(civ_epoch, owner_stop_epoch):
-                    if self._silence_repair_silence_over():
-                        return
-                    if not self._audio_repair_transmitting():
-                        break
-                    await asyncio.sleep(0.05)
-                else:
-                    return
-                if (
-                    not self._silence_repair_preconditions_ok(
-                        civ_epoch, owner_stop_epoch
-                    )
-                    or self._silence_repair_silence_over()
-                ):
-                    return
-                self._audio_session.mark_rx_restore_failed()
-                report = self._on_audio_recovery
-                if report is not None:
-                    try:
-                        report(AudioRecoveryState.FAILED)
-                    except Exception:
-                        logger.warning(
-                            "audio-silence repair FAILED report failed",
-                            exc_info=True,
-                        )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("audio-silence repair task failed", exc_info=True)
-        finally:
-            # Settle the episode baseline: frames that arrived while this
-            # task ran (e.g. one buffered pre-death frame) must not reopen
-            # the episode later — only post-task frames do.
-            self._audio_silence_repair_baseline_heartbeat = (
-                self._silence_repair_rx_heartbeat()
-            )
-            if self._audio_silence_repair_task is asyncio.current_task():
-                self._audio_silence_repair_task = None
-                if (
-                    self._civ_epoch == civ_epoch
-                    and self._owner_stop_epoch == owner_stop_epoch
-                    and self._silence_repair_silence_over()
-                ):
-                    self._reset_audio_silence_repair_episode()
 
     @property
     def profile(self) -> RadioProfile:
@@ -1937,11 +1656,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 return
             # A new connect starts a fresh audio-silence episode (MOR-3401):
             # a repair budget exhausted on the old connection is forgotten.
-            self._audio_silence_repair_attempts = 0
-            self._audio_silence_repair_episode_epoch = None
-            self._audio_silence_repair_episode_start_heartbeat = None
-            self._audio_silence_repair_baseline_heartbeat = None
-            self._audio_silence_repair_teardown_completed = None
+            session = getattr(self, "_audio_session", None)
+            if session is not None and session._rx_repair is not None:
+                session._rx_repair.on_new_connection()
             self._reset_external_cat_session()
             # Per-attempt owner-stop epoch, captured before any await: the
             # tail below skips recovery when the owner tore the radio down
@@ -1998,12 +1715,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # An owner stop supersedes any audio-silence repair still in flight
         # (MOR-3401): cancel it first so a backoff sleep cannot fire another
         # attempt while the teardown below runs.
-        repair_task = self._audio_silence_repair_task
-        self._audio_silence_repair_task = None
-        if repair_task is not None and not repair_task.done():
-            repair_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await repair_task
+        session = getattr(self, "_audio_session", None)
+        if session is not None and session._rx_repair is not None:
+            await session._rx_repair.cancel()
         transport = self._civ_transport
         async with release_managed_tx_before_retirement(
             self,
@@ -6686,9 +6400,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         One read per channel at background priority, in order, so polls and
         PTT stay ahead of a sweep. ``group`` is the memory group (IC-705) or
         band code (IC-9700) per the profile's ``[memory]`` section; an empty
-        slot comes back as an empty entry. Raises :class:`CommandError` when
-        the profile declares no memory channels or the radio answers a
-        different slot than asked.
+        slot comes back as an empty entry. A slot the radio answered but
+        whose record cannot be decoded comes back ``unreadable`` and the
+        rest of the page is still read (MOR-6209). Raises
+        :class:`CommandError` when the profile declares no memory channels
+        or the radio answers a different slot than asked.
         """
         self._check_connected()
         memory = self._profile.memory
@@ -6716,9 +6432,22 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 try:
                     entry = parse_memory_entry(resp.data, memory)
                 except ValueError as exc:
-                    raise CommandError(
-                        f"unreadable memory slot {group}/{channel}: {exc}"
-                    ) from exc
+                    # The parser raises the same ValueError for a corrupt
+                    # record and for an address outside the profile: only a
+                    # reply that carries the requested slot's own address
+                    # proves the slot is unreadable (MOR-6209). Anything
+                    # else -- another slot, or no address at all -- fails
+                    # the request, as before.
+                    expected = _encode_memory_address(memory, group, channel)
+                    if resp.data[: len(expected)] != expected:
+                        raise CommandError(
+                            f"radio answered another memory slot "
+                            f"to a read of {group}/{channel}"
+                        ) from exc
+                    entries.append(
+                        MemoryEntry(group=group, channel=channel, unreadable=True)
+                    )
+                    continue
                 if (entry.group, entry.channel) != (group, channel):
                     raise CommandError(
                         f"radio answered memory slot {entry.group}/{entry.channel} "

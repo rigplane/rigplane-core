@@ -434,6 +434,14 @@ def _generate_template(
         from rigplane.backends.hamlib_models import load_hamlib_caps
         from rigplane.validation.registry import build_hamlib_template_from_capabilities
 
+        if profile.hamlib_model_id is None:
+            # MOR-6242: no number is ever invented for a radio Hamlib does
+            # not know.
+            raise ValueError(
+                f"{profile.model} has no Hamlib model (its profile declares "
+                f"no [radio].hamlib_model_id); the hamlib provider cannot "
+                f"build a template for it"
+            )
         caps = load_hamlib_caps(profile.hamlib_model_id)
         if caps.degraded_reason:
             print(
@@ -506,6 +514,16 @@ def run(args: argparse.Namespace) -> int:
             profile = get_radio_profile(args.model)
         except KeyError as exc:
             print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if provider in ("hamlib", "both") and profile.hamlib_model_id is None:
+            # MOR-6242: refuse before any dump_caps lookup or rigctld launch
+            # — a radio Hamlib does not know gets no invented model number.
+            print(
+                f"Error: {profile.model} has no Hamlib model (its profile "
+                f"declares no [radio].hamlib_model_id); "
+                f"--provider {provider} cannot run for it",
+                file=sys.stderr,
+            )
             return 2
         if provider in ("hamlib", "native"):
             template = _generate_template(args, profile, provider)
@@ -1083,6 +1101,22 @@ async def _run_hardware_hamlib(
         )
         artifact = _build_hamlib_artifact(
             template, levels, transport, safety, profile, profile.hamlib_model_id
+        )
+        return 3, artifact
+
+    if profile.hamlib_model_id is None:
+        # MOR-6242: refuse before any port is bound or rigctld launched — a
+        # radio Hamlib does not know gets no invented model number.
+        levels = _transport_failure_levels(
+            template,
+            ValueError(
+                f"{config.model} has no Hamlib model (its profile declares "
+                f"no [radio].hamlib_model_id); the Hamlib provider cannot "
+                f"start rigctld for it"
+            ),
+        )
+        artifact = _build_hamlib_artifact(
+            template, levels, transport, safety, profile, None
         )
         return 3, artifact
 

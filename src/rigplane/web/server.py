@@ -107,6 +107,7 @@ from ..runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     ControllerTicket,
+    without_controller_ticket,
 )
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_state import (
@@ -178,6 +179,7 @@ from .api_contract import (  # noqa: TID251
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
     MemoryCapability,
+    PreampBandGroup,
     UnappliedWritesCapability,
 )
 from .handlers.scope_summary import (  # noqa: TID251
@@ -204,8 +206,10 @@ from .handlers import (  # noqa: TID251
     ScopeHandler,
 )
 from .handlers.audio import (  # noqa: TID251
+    LISTENING_VOICE_MODES,
     ListeningPipelineFactory,
     browser_tx_audio_facts,
+    listening_settings_factory,
 )
 from .handlers.control import _consume_normalized_level_unit  # noqa: TID251
 from .handlers.rigctl import OpenRigctlChannel, RigctlChannelHandler  # noqa: TID251
@@ -257,6 +261,7 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    provider_mode_catalog,
     provider_state_vfo_scheme,
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
@@ -989,6 +994,28 @@ def _serialize_choices(
     return [{"value": value, "label": labels[str(value)]} for value in values]
 
 
+def _serialize_pre_band_groups(profile: "RadioProfile") -> list[PreampBandGroup]:
+    """Publish the preamp's band groups (MOR-6247), in declared order.
+
+    Returns one entry per ``[[preamp.band_groups]]`` row — the wire digit,
+    the ``[minHz, maxHz)`` tuning range it serves and its own steps and
+    labels — and ``[]`` for every profile whose preamp command carries no
+    band digit. The web UI picks the entry holding the tuned frequency, so
+    ``preValues``/``preLabels`` beside it stay the radio-wide domain that
+    served before any frequency is known.
+    """
+    return [
+        {
+            "group": band_group.group,
+            "minHz": band_group.min_hz,
+            "maxHz": band_group.max_hz,
+            "values": list(band_group.values),
+            "labels": dict(band_group.labels or {}),
+        }
+        for band_group in profile.pre_band_groups
+    ]
+
+
 def _serialize_tx_bands(profile: "RadioProfile") -> list[dict[str, object]] | None:
     """Publish the profile's transmit-permitted bands as ``txBands``.
 
@@ -1048,16 +1075,19 @@ def _provider_owned_capability_facts(
 
     Nothing here is fabricated from another radio's profile. The provider
     states the VFO shape of the state it reports
-    (``ProviderOwnedStateCapable.provider_vfo_scheme``), and the catalogs are
-    EMPTY because the provider declares none: "no band table" and "no mode
-    list", never an invented one. A reading the state carries (the mode the
+    (``ProviderOwnedStateCapable.provider_vfo_scheme``) and the modes its
+    radio accepts when it names them (``provider_mode_catalog``, MOR-6175:
+    the external rigctld client asks its daemon ``M ?``). The other catalogs
+    are EMPTY because the provider declares none: "no band table", never
+    an invented one. A reading the state carries (the mode the
     daemon answered) is shown regardless of the catalog; a catalog only says
     what can be chosen.
     """
+    modes = provider_mode_catalog(radio)
     return {
         **_provider_owned_topology(radio, caps),
         "freqRanges": [],
-        "modes": [],
+        "modes": [] if modes is None else list(modes),
         "modeFamilies": {},
         "filters": [],
         "txBands": None,
@@ -4630,6 +4660,11 @@ class WebServer:
 
         try:
             await stop_event.wait()
+            # MOR-6249: a release owed at shutdown needs the radio link, and
+            # stop() ends the pollers that bring a lost link back. Let the
+            # releases finish first, within their own bounds.
+            if before_cancel_all is not None:
+                await before_cancel_all()
         finally:
             # Shield stop() from CancelledError so server.close() always runs
             try:
@@ -4894,6 +4929,11 @@ class WebServer:
                         list(profile.pre_values) if profile.pre_values else None
                     ),
                     "preLabels": profile.pre_labels,
+                    **(
+                        {"preBandGroups": _serialize_pre_band_groups(profile)}
+                        if profile.pre_band_groups
+                        else {}
+                    ),
                     "agcModes": (
                         list(profile.agc_modes) if profile.agc_modes else None
                     ),
@@ -4930,6 +4970,14 @@ class WebServer:
                 capabilities["maxReceivers"] = topology["receivers"]
                 capabilities["vfoScheme"] = topology["vfoScheme"]
                 capabilities.pop("vfoReadback", None)
+        else:
+            # MOR-6175: no profile resolved, so the provider's own mode
+            # list is the catalog -- the same lookup ``/api/v1/capabilities``
+            # serves through ``_provider_owned_capability_facts``. A provider
+            # that names none keeps this document as it was: no ``modes``.
+            modes = provider_mode_catalog(self._radio)
+            if modes:
+                capabilities["modes"] = list(modes)
         body = json.dumps(
             {
                 # Backward-compatible legacy fields
@@ -5189,7 +5237,7 @@ class WebServer:
         rx_silent = bool(getattr(session, "rx_silent", False))
         return {
             "enabled": True,
-            "state": session.state.value,
+            "state": session.reported_state.value,
             "lastEvent": (
                 None
                 if event is None
@@ -5214,12 +5262,19 @@ class WebServer:
         if event is None:
             # No edge yet — synthesize so ``rxSilent`` still reaches the client.
             event = AudioSessionEvent(
-                state=session.state,
+                state=session.reported_state,
                 reason="snapshot",
                 leg="rx",
                 timestamp=time.monotonic(),
             )
-        return _audio_session_event_json(event, rx_silent=rx_silent)
+        payload = _audio_session_event_json(event, rx_silent=rx_silent)
+        # MOR-6056: the snapshot answers for NOW — the session's REPORTED
+        # state of this moment with the reason of the last event, never a
+        # state frozen inside an old edge (a re-arm that settled stays
+        # "recovering" until the first new frame; a session that left
+        # RECOVERING must not replay the stale line).
+        payload["state"] = session.reported_state.value
+        return payload
 
     def _runtime_connection_payload(self) -> dict[str, Any]:
         """Connection/reconnect status block for the runtime payload (MOR-594).
@@ -5821,6 +5876,11 @@ class WebServer:
                         list(profile.pre_values) if profile.pre_values else [0]
                     ),
                     "preLabels": profile.pre_labels if profile.pre_labels else {},
+                    **(
+                        {"preBandGroups": _serialize_pre_band_groups(profile)}
+                        if profile.pre_band_groups
+                        else {}
+                    ),
                     "agcModes": (list(profile.agc_modes) if profile.agc_modes else []),
                     "agcLabels": profile.agc_labels if profile.agc_labels else {},
                     "agcReadback": _serialize_agc_readback(profile),
@@ -5868,6 +5928,21 @@ class WebServer:
             else (),
         ).to_json()
         payload.update(self._get_meter_cal_payload())
+        factory = self._config.listening_pipeline_factory
+        if factory is not None and "audio" in caps:
+            tags = caps | {"rx_noise_suppression"}
+            if listening_settings_factory(factory) is not None:
+                tags.add("rx_noise_suppression_settings")
+            payload["capabilities"] = sorted(tags)
+            families = payload["modeFamilies"]
+            voice = [
+                mode
+                for mode in payload["modes"]
+                if mode in LISTENING_VOICE_MODES
+                and not any(mode in modes for modes in families.values())
+            ]
+            if voice:
+                families["voice"] = voice
         if self.command_state_store.provider_generation != snapshot.provider_generation:
             if _delivery_attempt + 1 < _DELIVERY_EPOCH_ATTEMPTS:
                 await self._serve_capabilities(
@@ -8307,12 +8382,15 @@ class WebServer:
         from .transport.webrtc_session import WebRtcSessionError  # noqa: TID251
 
         try:
-            result = await self._webrtc_session_manager().negotiate(
-                offer.sdp,
-                offer.type,
-                offer.ice_servers,
-                correlation_id=offer.correlation_id,
-            )
+            # The session outlives this request: negotiate without its
+            # ticket, so no session task ever starts with it.
+            with without_controller_ticket():
+                result = await self._webrtc_session_manager().negotiate(
+                    offer.sdp,
+                    offer.type,
+                    offer.ice_servers,
+                    correlation_id=offer.correlation_id,
+                )
         except WebRtcSessionError as exc:
             await self._webrtc_error(
                 writer, 400, "Bad Request", WebRtcRequestError("sdp_error", str(exc))
@@ -9164,9 +9242,8 @@ class WebServer:
             if ticket is None or kind == "api":
                 # No ambient session on the api channel — keyless or keyed:
                 # every request carries and validates its own key through
-                # the shared HTTP gate (the per-request credential, or the
-                # ordinary sessionless ticket, exactly like HTTP), so
-                # request tasks never inherit the attachment ticket.
+                # the shared HTTP gate (the session itself holds no
+                # ticket: ``negotiate`` drops the offer ticket).
                 await handler.run()
             else:
                 with self._controller.bind(ticket):

@@ -12,8 +12,8 @@ id = "yaesu_ft991a"
 model = "FT-991A"
 # Hamlib RIG_MODEL_FT991 = 1035 (Hamlib yaesu/ft991.c groups the FT-991A
 # under the FT-991 rig id; the value is from Hamlib, not the CAT manual).
-# Declared explicitly: the loader default (2028, RIG_MODEL_FTX1) would
-# otherwise make this radio report as an FTX-1 through rigctld dump_state.
+# Declared explicitly: a profile without it loads None (MOR-6242), and
+# rigctld dump_state would report this radio as Hamlib's Dummy model.
 hamlib_model_id = 1035
 receiver_count = 1
 transceiver_count = 1
@@ -876,7 +876,9 @@ get_attenuator = { cat = { read = "RA0;", parse = "RA0{state};" } }
 set_attenuator = { cat = { write = "RA0{state};" } }
 # PA (PDF p.13): P1 0 fixed, P2 0 IPO / 1 AMP1 / 2 AMP2. P1 is fixed at
 # the template level: the backend still passes band, but only {value}
-# reaches the wire, so set_preamp(1, band=1) writes PA01;, not PA11;.
+# reaches the wire, so a write is PA01;, never PA11;. No
+# [[preamp.band_groups]] here (MOR-6247): the per-band preamp is the
+# FTX-1's, so neither read nor write asks this radio for its frequency.
 get_preamp     = { cat = { read = "PA0;", parse = "PA0{value};" } }
 set_preamp     = { cat = { write = "PA0{value};" } }
 

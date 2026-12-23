@@ -1002,6 +1002,10 @@ class _TcpRigctldServer:
     _ANSWERS = {
         "f": ("14074000",),
         "m": ("USB", "2400"),
+        # MOR-6175: the connect reads the daemon's mode list. Like the
+        # real daemon, the names on one line closed by the ``RPRT`` status
+        # -- a bare ``0`` here would be a reply with no end.
+        "M ?": ("AM CW USB LSB RTTY FM WFM CWR RTTYR", "RPRT 0"),
         "v": ("VFOA",),
         "t": ("0",),
         "T 1": ("RPRT 0",),

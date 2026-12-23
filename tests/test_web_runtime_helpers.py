@@ -1844,9 +1844,9 @@ def test_field_status_reports_unavailable_after_the_freshness_tick_discards() ->
     assert status["availability"] == "unavailable"
 
 
-def test_ftx1_att_publishes_the_profile_unavailable_reason_above_60_mhz() -> None:
+def test_ftx1_att_publishes_the_profile_unavailable_reason_above_75_mhz() -> None:
     """MOR-5710: the greyed ATT control's status entry carries the profile's
-    own wording exactly while the 60 MHz bound excludes it — and NOT while
+    own wording exactly while the 75 MHz bound excludes it — and NOT while
     the `active` identity clause is the blocker (SUB selected)."""
 
     freq = FieldPath.active("main", "freq_mode", "freq_hz")
@@ -1859,7 +1859,7 @@ def test_ftx1_att_publishes_the_profile_unavailable_reason_above_60_mhz() -> Non
     assert status["availability"] == "unavailable"
     assert status["unavailableReason"] == {
         "code": "aboveFrequency",
-        "limitHz": 60000000,
+        "limitHz": 75000000,
     }
 
     store.apply(_observation(freq, 14_074_000, at=2.0))

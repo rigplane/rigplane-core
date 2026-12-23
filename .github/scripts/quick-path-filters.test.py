@@ -459,6 +459,67 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                 {"core": True, "frontend": False, "ci": False, "docs": False},
             )
 
+    def test_merge_checkout_lists_only_the_pr_files(self) -> None:
+        # A branch behind main must not inherit main's files: the merge
+        # commit's first parent is the base tip, so HEAD^1..HEAD is exactly
+        # what the PR would add.
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch) / "repo"
+            (repo / "src" / "rigplane").mkdir(parents=True)
+            (repo / "frontend" / "tests" / "e2e").mkdir(parents=True)
+
+            def git(*args: str) -> str:
+                completed = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return completed.stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "ci@example.invalid")
+            git("config", "user.name", "ci")
+            (repo / "src" / "rigplane" / "x.py").write_text("base", encoding="utf-8")
+            (repo / "frontend" / "tests" / "e2e" / "a.spec.ts").write_text(
+                "base", encoding="utf-8"
+            )
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            branch_point = git("rev-parse", "HEAD")
+            (repo / "src" / "rigplane" / "x.py").write_text("main", encoding="utf-8")
+            git("commit", "-qam", "main moves on")
+            main_tip = git("rev-parse", "HEAD")
+            git("checkout", "-qb", "pr", branch_point)
+            (repo / "frontend" / "tests" / "e2e" / "a.spec.ts").write_text(
+                "pr", encoding="utf-8"
+            )
+            git("commit", "-qam", "pr change")
+            pr_head = git("rev-parse", "HEAD")
+            git("checkout", "-qb", "merge", main_tip)
+            git("merge", "--no-ff", "--no-commit", "pr")
+            git("commit", "-qm", "merge")
+            merge = git("rev-parse", "HEAD")
+
+            base, head = CLASSIFIER.merge_checkout_endpoints(repo, expect_head=pr_head)
+            self.assertEqual((base, head), (main_tip, merge))
+            paths = CLASSIFIER.changed_paths(repo, base=base, head=head)
+            self.assertEqual(paths, ["frontend/tests/e2e/a.spec.ts"])
+            self.assertEqual(
+                CLASSIFIER.classify(paths),
+                {"core": False, "frontend": True, "ci": False, "docs": False},
+            )
+            # The old two-dot diff of the event SHAs leaks main's file in.
+            old = CLASSIFIER.changed_paths(repo, base=main_tip, head=pr_head)
+            self.assertIn("src/rigplane/x.py", old)
+
+            git("checkout", "-q", "pr")
+            with self.assertRaises(CLASSIFIER.ClassificationError):
+                CLASSIFIER.merge_checkout_endpoints(repo, expect_head=pr_head)
+            git("checkout", "-q", "merge")
+            with self.assertRaises(CLASSIFIER.ClassificationError):
+                CLASSIFIER.merge_checkout_endpoints(repo, expect_head="0" * 40)
+
     def test_frontend_input_paths_select_frontend_checks(self) -> None:
         # Payloads the frontend parses are produced here; a change must run
         # the frontend checks even though no frontend/ file changed.
@@ -528,7 +589,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             set(jobs),
             {
                 "classify",
-                "shadow-mapped-upload",
                 "quick-frontend",
                 "quick-frontend-e2e",
                 "quick-python",
@@ -631,6 +691,74 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         ):
             self.assertIn(f"${{{{ needs.{result} }}}}", aggregator)
 
+    def test_cancelled_runs_start_no_quick_job(self) -> None:
+        # Core #5416: `cancel-in-progress` cancels a superseded run, but on
+        # cancel GitHub re-evaluates every queued job's condition and still
+        # starts the ones that stay true. With `always()` the superseded
+        # head's long jobs kept starting, the run stayed open until they had
+        # finished, and the successor sat `pending` with no jobs at all (run
+        # 51172875870 was still starting e2e legs 26 minutes after its
+        # successor 51174043024 was created, and the `quick` aggregator of
+        # cancelled run 51172661928 reported success). `!cancelled()` is the
+        # same condition in every run that is not cancelled, a failed or
+        # timed-out earlier job included, and drops the job only when the run
+        # is cancelled. The dropped job reports `cancelled`, which is not a
+        # pass for the required `quick` context; a `skipped` job would be.
+        # Step-level `always()` is not affected: it keeps the failure records
+        # of a killed leg and stays pinned by
+        # test_big_artifacts_are_stored_for_a_failed_leg_for_one_day.
+        quick = QUICK_YML.read_text(encoding="utf-8")
+        self.assertIn(
+            "concurrency:\n"
+            "  group: tests-quick-${{ github.workflow }}-${{ github.ref }}\n"
+            "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n",
+            quick,
+        )
+        body = quick.split("\njobs:\n", 1)[1]
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
+        selected = (
+            "needs.classify.outputs.docs != 'true' && "
+            "needs.classify.outputs.reuse != 'true' && "
+            "(github.event_name == 'merge_group' || "
+            "github.event.pull_request.draft == false)"
+        )
+        frontend = selected + " && needs.classify.outputs.frontend == 'true'"
+        expected = {
+            "quick-frontend": frontend,
+            "quick-frontend-e2e": frontend,
+            "quick-python": selected + " && (needs.classify.outputs.core == 'true' || "
+            "needs.classify.outputs.ci == 'true' || "
+            "needs.classify.outputs.web == 'true')",
+            "quick-python-tests": selected
+            + " && needs.classify.outputs.core == 'true'",
+            "quick": selected,
+        }
+        self.assertEqual(set(jobs), {*expected, "classify"})
+        for name, block in jobs.items():
+            with self.subTest(job=name):
+                lines = block.splitlines()
+                condition = ""
+                for index, line in enumerate(lines):
+                    if not line.startswith("    if: "):
+                        continue
+                    head = line[len("    if: ") :]
+                    parts = [head]
+                    if head == ">-":
+                        # One folded expression: GitHub joins the indented
+                        # continuation lines with spaces.
+                        parts = []
+                        for later in lines[index + 1 :]:
+                            if not later.startswith("      "):
+                                break
+                            parts.append(later.strip())
+                    condition = " ".join(parts)
+                    break
+                self.assertNotIn("always()", condition)
+                if expected.get(name) is None:
+                    self.assertNotIn("cancelled()", condition)
+                    continue
+                self.assertEqual(condition, "!cancelled() && " + expected[name])
+
     def test_sharded_tiers_are_pinned_to_the_workflow_constants(self) -> None:
         # MOR-4373: the matrix lists are literal, so this pin ties them to the
         # single workflow-level constant each; the quick-v2 observer's expected
@@ -658,7 +786,9 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIsNotNone(group_matrix)
         assert legs is not None and group_matrix is not None
         self.assertEqual(
-            legs.group(1).split(), ["visual", "journey-1", "journey-2", "journey-3"]
+            legs.group(1).split(),
+            ["visual", "ui-i18n", "ui-guards"]
+            + [f"journey-{index}" for index in range(1, 8)],
         )
         self.assertEqual(
             [value.strip() for value in group_matrix.group(1).split(",")],
@@ -699,13 +829,57 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("worker-diagnostics-quick-${{ matrix.shard }}", tests_job)
         # MOR-4685: the journey legs shard Playwright the same way — the
         # shard index is stripped from the leg name and every leg shifts all
-        # journey server ports by (shard - 1) * 4000 so legs sharing one CI
-        # host cannot collide (the port range is 18766..22346, below the
-        # stride).
+        # journey server ports by (shard - 1) * 400 so legs sharing one CI
+        # host cannot collide. The base ports sit in two windows,
+        # 18766..19165 and 22210..22609, each no wider than the stride, so
+        # shifted legs stay disjoint for up to 8 legs; the port literals are
+        # pinned to those windows below.
         e2e_job = jobs["quick-frontend-e2e"]
         self.assertIn('--shard "$shard/$QUICK_JOURNEY_SHARDS"', e2e_job)
         self.assertIn('shard="${shard#journey-}"', e2e_job)
-        self.assertIn("export JOURNEY_PORT_OFFSET=$(( (shard - 1) * 4000 ))", e2e_job)
+        self.assertIn("export JOURNEY_PORT_OFFSET=$(( (shard - 1) * 400 ))", e2e_job)
+        # The shards are sized by test count from QUICK_JOURNEY_SHARD_WEIGHTS
+        # (balanced by per-test duration): one positive integer per shard,
+        # handed to Playwright as PWTEST_SHARD_WEIGHTS.
+        shard_count = int(journey_shards.group(1))
+        self.assertLessEqual(shard_count, 8)
+        weights = re.search(r'^  QUICK_JOURNEY_SHARD_WEIGHTS: "([\d:]+)"$', quick, re.M)
+        self.assertIsNotNone(
+            weights, "quick.yml must define QUICK_JOURNEY_SHARD_WEIGHTS"
+        )
+        assert weights is not None
+        weight_values = [int(weight) for weight in weights.group(1).split(":")]
+        self.assertEqual(len(weight_values), shard_count)
+        self.assertTrue(all(weight > 0 for weight in weight_values), weight_values)
+        self.assertIn(
+            'export PWTEST_SHARD_WEIGHTS="$QUICK_JOURNEY_SHARD_WEIGHTS"', e2e_job
+        )
+        # Every journey port literal sits in a base window, so the
+        # (shard - 1) * 400 shifts keep the legs disjoint.
+        journey_ports: set[int] = set()
+        port_sources = sorted(
+            (ROOT / "frontend" / "tests" / "e2e" / "journey").glob("*.ts")
+        ) + [
+            ROOT / "frontend" / "tests" / "e2e" / "remote" / "station.ts",
+            ROOT / "frontend" / "playwright.journey.config.ts",
+        ]
+        for path in port_sources:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if "port" not in line.lower():
+                    continue
+                journey_ports.update(
+                    int(value)
+                    for value in re.findall(r"(?<![\w.])\d{5}(?!\w)", line)
+                )
+        self.assertTrue(journey_ports)
+        self.assertEqual(
+            journey_ports,
+            {
+                port
+                for port in journey_ports
+                if 18766 <= port < 19166 or 22210 <= port < 22610
+            },
+        )
         # upload-artifact v7 rejects duplicate names, so every upload in the
         # sharded jobs carries its leg suffix.
         for job in ("quick-python-tests", "quick-frontend-e2e"):
@@ -720,7 +894,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("PYTHONPATH: ${{ github.workspace }}/.github/scripts", tests_job)
         self.assertIn("--maxprocesses 4", tests_job)
 
-    def test_relocated_guards_run_on_the_visual_leg(self) -> None:
+    def test_browser_guards_run_off_the_arm64_leg(self) -> None:
         quick = QUICK_YML.read_text(encoding="utf-8")
         body = quick.split("\njobs:\n", 1)[1]
         jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body))
@@ -728,22 +902,34 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         steps = re.split(r"(?m)(?=^      - )", steps_block)[1:]
         self.assertNotIn("'guards'", steps_block)
 
-        visual_condition = "matrix.group == 'visual'"
+        ui_guards_condition = "matrix.group == 'ui-guards'"
+        journey_1_condition = "matrix.group == 'journey-1'"
+        journey_condition = "startsWith(matrix.group, 'journey')"
         condition_pattern = r"(?m)^      (?:- |  )if: *(.*)$"
         ftx1_run = "        run: npx playwright test --project ftx1-rit"
-        for run in (
-            "        run: npm run test:e2e:placeholder-guard",
-            "        run: npm run test:e2e:chrome-top-inset",
-            ftx1_run,
+        for run, expected in (
+            ("        run: npm run test:e2e:placeholder-guard", ui_guards_condition),
+            ("        run: npm run test:e2e:chrome-top-inset", ui_guards_condition),
+            (ftx1_run, journey_1_condition),
         ):
-            matches = [step for step in steps if run in step.splitlines()]
-            self.assertEqual(len(matches), 1, run.strip())
+            with self.subTest(run=run.strip()):
+                matches = [step for step in steps if run in step.splitlines()]
+                self.assertEqual(len(matches), 1, run.strip())
+                (step,) = matches
+                self.assertEqual(
+                    re.findall(condition_pattern, step), [expected], run.strip()
+                )
+                self.assertNotRegex(
+                    step, r"(?mi)^      (?:- |  )continue-on-error: *true\b", run.strip()
+                )
+
+        capture_run = "        run: node frontend/fixtures/capture.mjs"
+        with self.subTest(run="fixture-harness capture"):
+            matches = [step for step in steps if capture_run in step.splitlines()]
+            self.assertEqual(len(matches), 1)
             (step,) = matches
             self.assertEqual(
-                re.findall(condition_pattern, step), [visual_condition], run.strip()
-            )
-            self.assertNotRegex(
-                step, r"(?mi)^      (?:- |  )continue-on-error: *true\b", run.strip()
+                re.findall(condition_pattern, step), [ui_guards_condition]
             )
 
         ftx1_index = next(
@@ -761,9 +947,45 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                     if re.search(rf"(?m)^      (?:- |  ){setup}", step)
                 ]
                 self.assertEqual(len(matches), 1)
-                self.assertIn(
-                    re.findall(condition_pattern, matches[0]), ([], [visual_condition])
+                self.assertEqual(
+                    re.findall(condition_pattern, matches[0]), [journey_condition]
                 )
+
+        pixel = re.search(r"^      PIXEL_TEST_TITLE: '(.+)'$", quick, re.M)
+        self.assertIsNotNone(pixel, "quick.yml must define PIXEL_TEST_TITLE")
+        assert pixel is not None
+        pixel_title = pixel.group(1)
+        visual_step = next(
+            step for step in steps if "        id: i18n-visual\n" in step
+        )
+        self.assertIn("matrix.group == 'visual'", visual_step)
+        self.assertIn('--grep "$PIXEL_TEST_TITLE"', visual_step)
+        ui_step = next(
+            step
+            for step in steps
+            if "Frontend i18n smoke without pixel comparisons" in step
+        )
+        self.assertIn("matrix.group == 'ui-i18n'", ui_step)
+        self.assertIn('--grep-invert "$PIXEL_TEST_TITLE"', ui_step)
+        screenshot_count = 0
+        specs = sorted(
+            (ROOT / "frontend" / "tests" / "e2e" / "i18n").glob("*.spec.ts")
+        )
+        for spec in specs:
+            lines = spec.read_text(encoding="utf-8").splitlines()
+            for index, line in enumerate(lines):
+                if "toHaveScreenshot(" not in line:
+                    continue
+                screenshot_count += 1
+                with self.subTest(spec=spec.name, line=index + 1):
+                    preceding = [
+                        candidate
+                        for candidate in lines[:index]
+                        if re.search(r"\btest\(", candidate)
+                    ]
+                    self.assertTrue(preceding, "no preceding test() call")
+                    self.assertIn(pixel_title, preceding[-1])
+        self.assertGreater(screenshot_count, 0, "expected at least one pixel test")
 
     def test_big_artifacts_are_stored_for_a_failed_leg_for_one_day(self) -> None:
         # MOR-4718 (owner rule: do not store big artifacts in GitHub): the
@@ -1232,16 +1454,21 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         self.assertIn("\n  pull_request:\n", gate)
         self.assertNotIn("\n    branches:", gate)
 
-        # quick.yml's merge_group trigger (main's merge queue) is untouched,
-        # and its diff base is the event's own base branch, so a release PR
-        # is classified against release/<major>.<minor>.x, not main.
+        # quick.yml's merge_group trigger (main's merge queue) is untouched.
+        # A pull_request run classifies the checkout merge commit itself, so
+        # a release PR is classified against release/<major>.<minor>.x (the
+        # merge commit's first parent), not main; merge_group runs still
+        # classify merge_group base_sha..head_sha.
         quick = QUICK_YML.read_text(encoding="utf-8")
         self.assertIn("\n  merge_group:\n    types: [checks_requested]\n", quick)
+        self.assertEqual(quick.count("--merge-checkout --expect-head"), 1)
+        self.assertNotIn("github.event.pull_request.base.sha", quick)
         self.assertIn(
-            "QUICK_BASE_SHA: ${{ github.event.pull_request.base.sha"
-            " || github.event.merge_group.base_sha || github.event.before }}",
+            "QUICK_BASE_SHA: ${{ github.event.merge_group.base_sha"
+            " || github.event.before }}",
             quick,
         )
+        self.assertIn('--base "$QUICK_BASE_SHA" --head "$QUICK_HEAD_SHA"', quick)
         # The citation/link baselines shrink against the merge base of the
         # event's own base and head SHAs, never against main.
         citation = DOC_CITATION_YML.read_text(encoding="utf-8")

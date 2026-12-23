@@ -261,7 +261,15 @@ async def test_documents_match_the_frontend_fixture(
         state_store_module.FreshnessClock, "now", lambda self: clock.now
     )
 
-    async with FakeRigctldServer() as fake:
+    async with FakeRigctldServer(
+        # MOR-6175: a daemon that answers ``M ?`` lends its mode list to
+        # this document, and tests/test_mor6175_rigctld_modes.py pins that
+        # server output through the real server. The committed fixture is
+        # the other real case -- a daemon that names no modes, the
+        # MOR-5718 scenario the frontend replays with ``modes: []`` -- so
+        # this daemon refuses the query.
+        behavior=FakeRigctldBehavior(unsupported_commands={"M ?"})
+    ) as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
         server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))

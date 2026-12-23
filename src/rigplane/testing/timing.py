@@ -70,6 +70,7 @@ import inspect
 import math
 import threading
 import time
+import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -449,8 +450,49 @@ async def _settle(loop: asyncio.AbstractEventLoop) -> None:
         if turn >= _SPIN_TURNS:
             _move_into_resolution(loop)
     raise AssertionError(
-        "the event loop never went quiet; a task is spinning on sleep(0)"
+        "the event loop never went quiet; a task is spinning on sleep(0)\n"
+        + _spinning_task_stacks()
     )
+
+
+def _spinning_task_stacks() -> str:
+    """Stacks of the tasks still pending when the loop never goes quiet.
+
+    Names the spinner instead of leaving the guess to the reader: the
+    assertion text carries each pending task's name, coroutine and the
+    frame it is parked at, so a product-code poll loop without a pause is
+    told apart from a test-side wait in one run (MOR-6056).
+    """
+    lines: list[str] = []
+    try:
+        tasks = [t for t in asyncio.all_tasks() if not t.done()]
+    except RuntimeError:
+        return ""
+    for task in tasks:
+        coro = task.get_coro()
+        lines.append(
+            f"--- pending task {task.get_name()!r} "
+            f"({getattr(coro, '__qualname__', coro)!r}):"
+        )
+        # Walk the await chain to the INNERMOST parked frame: a suspended
+        # task's stack shows only the outer coroutine, which names the
+        # loop, never the line it spins on.
+        inner = coro
+        seen = 0
+        while seen < 50:
+            nxt = getattr(inner, "cr_await", None) or getattr(
+                inner, "gi_yieldfrom", None
+            )
+            if nxt is None:
+                break
+            inner = nxt
+            seen += 1
+        frame = getattr(inner, "cr_frame", None) or getattr(inner, "gi_frame", None)
+        if frame is not None:
+            lines.extend(
+                f"    {line}" for line in traceback.format_stack(frame, limit=6)
+            )
+    return "\n".join(lines)
 
 
 @overload

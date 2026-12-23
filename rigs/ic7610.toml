@@ -10,6 +10,8 @@
 id = "icom_ic7610"
 model = "IC-7610"
 civ_addr = 0x98
+# Hamlib RIG_MODEL_IC7610 (`rigctl -l` of Hamlib 4.7.2).
+hamlib_model_id = 3078
 default_baud = 115200
 receiver_count = 2
 has_lan = true

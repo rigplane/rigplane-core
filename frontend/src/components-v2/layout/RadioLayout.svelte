@@ -677,6 +677,7 @@
     {#if dspInstruments.compactNr}<div class="dsp-finite-seat" data-field="nrActive">{@render dspInstruments.compactNr()}</div>{/if}
     {#if dspInstruments.compactManualNotch}<div class="dsp-finite-seat" data-field="manualNotch">{@render dspInstruments.compactManualNotch()}</div>{/if}
     {#if dspInstruments.compactAutoNotch}<div class="dsp-finite-seat" data-field="autoNotch">{@render dspInstruments.compactAutoNotch()}</div>{/if}
+    {#if dspInstruments.compactRnn}{@render dspInstruments.compactRnn()}{/if}
   </div>
 {/snippet}
 
@@ -1609,6 +1610,14 @@
     margin: 6px 8px;
     font-size: 10px;
     color: var(--v2-text-dim, #888);
+  }
+
+  /* MOR-6245: the Transmit section's microphone controls sat flush (0 px of
+     content clearance) against the section card's side edges; the sibling
+     sections pad their content the same 8 px. Scoped to the Settings window:
+     the phone TX settings sheet mounts its own #settings-tx-audio copy. */
+  .settings-modal :global(#settings-tx-audio) {
+    padding: 0 8px;
   }
 
   /* The per-panel disabled reason stays hidden until a control inside that

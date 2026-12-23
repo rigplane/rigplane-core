@@ -339,7 +339,7 @@ authentication entirely. Reconnect takes ~1 second.
 **Solutions:**
 1. Wait 30–60 seconds before reconnecting
 2. v0.8.0+ uses optimistic default ports — connects instantly even with `civ_port=0`
-3. If persistent: power-cycle the radio's network (Menu → Set → Network → LAN → Off/On)
+3. If persistent: turn the radio off and on again
 
 ## Retrying LAN Audio After Bounded Repair Fails
 
@@ -374,7 +374,7 @@ the control receive loop. Acceptance does not confirm delivered audio.
 
 Implementation: `core/radio_protocol.py: AudioRetryCapable`,
 `runtime/radio.py: CoreRadio.retry_audio`,
-`runtime/radio.py: CoreRadio._run_audio_silence_repair`, and
+`audio/rx_repair.py: RxSilenceRepair._run_audio_silence_repair`, and
 `audio/session.py: AudioSession.reestablish`. Regression coverage:
 `tests/test_audio_rebuild_demand.py: test_audio_cut_returns_with_one_retry_after_failed`.
 

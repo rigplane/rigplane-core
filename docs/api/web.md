@@ -205,6 +205,23 @@ within `1..50` — returning `None` for anything outside it. The strict
 parse still defaults absent keys the way Core accepts them; a gateway
 that requires a key applies a deliberately stricter policy on top.
 
+### Memory list entries (MOR-6209)
+
+`GET /api/v1/memories` answers one page of the radio's stored channels
+(`src/rigplane/web/memory_api.py: MemoryPagePayload`). Every entry carries
+`status`: `stored` is a decoded record, `empty` is the radio's own "nothing
+here" answer for that address, and `unreadable` is a slot the radio answered
+but whose record cannot be decoded — it carries only its address, with
+`empty` false, and the rest of the page is still read. The page carries
+`fields`: what a stored record of this radio carries, so the window hides
+the columns whose names are absent (an Icom record without shift or DTCS, a
+Yaesu record with a tone mode but no tone values). A client treats a
+`status` it does not know as `unreadable`, skips a `fields` name it does
+not know, and never offers an unreadable slot as a free slot. Older servers
+send neither key: the window then derives the status from `empty` and shows
+the columns that carry values
+(`frontend/src/lib/types/memory-list.ts: MemoryEntryDto, MemoryPageDto`).
+
 ### Keepalive
 
 The `/api/v1/ws` and `/api/v1/scope` routes answer a JSON
@@ -470,7 +487,7 @@ no radio is configured.
 
 Dispatcher and outage regression coverage is in
 `tests/test_audio_rebuild_demand.py: test_audio_cut_returns_with_one_retry_after_failed`
-and `tests/test_audio_rebuild_demand.py: test_web_audio_retry_refuses_when_no_lan_repair_applies`.
+and `tests/test_audio_rebuild_demand.py: test_web_audio_retry_refuses_when_repair_preconditions_missing`.
 Receive-loop coverage is in
 `tests/test_audio_rebuild_demand.py: test_control_run_receives_while_audio_retry_connect_is_pending`;
 TX refusal coverage is in
@@ -1401,7 +1418,7 @@ audio-only repair attempt, the same field carries `stage: rx_recovery`,
 re-arming alone does not clear it; fresh RX frames must resume. The retained
 fact and WARNING log event `rx_audio_restore_failed` do not require an embedder
 callback (`src/rigplane/audio/session.py: AudioSession.mark_rx_restore_failed`,
-`src/rigplane/runtime/radio.py: CoreRadio._run_audio_silence_repair`,
+`src/rigplane/audio/rx_repair.py: RxSilenceRepair._run_audio_silence_repair`,
 `src/rigplane/web/handlers/audio.py: AudioBroadcaster.rx_start_status`).
 Consumers should tolerate unfamiliar failure codes. Pairing refusals with candidates
 add this field to `failure`:
@@ -1475,6 +1492,15 @@ a support event may carry it (`src/rigplane/web/handlers/audio.py:
 audio_candidate_summary`). The `/api/v1/audio` error frame does not change: it
 carries the category, never the detail reason. This is an additive field; the
 schema version remains 1.
+
+When the refusal is one direction's own (MOR-6241), `detail` also carries
+`missingDirection`, `"rx"` or `"tx"`: the direction whose device is missing. It
+is present for `no_rx_device`, `no_tx_device`, `override_not_found` and
+`topology_mismatch`, and absent for every other reason. It names no device. Receive and transmit select
+their device each on its own: a receive start asks only for a capture device, a
+transmit start only for a playback device, and each is refused with its own
+reason when that device is missing while the other direction keeps running
+(`src/rigplane/audio/usb_driver.py: _select_usb_audio_devices`).
 
 On `device_in_use` only, `detail` also says what the refusal saw (MOR-5628):
 
@@ -1854,6 +1880,19 @@ unknown categories with the generic failure handling. Exception text
 is never sent, so the frame is safe to show a remote client (the one deliberate detail is `holder`, the executable file name of the program holding the radio's audio input, present only with `device_in_use` and only when it could be found); the same category
 appears under `audioReceive.failure.reason` in `GET /api/v1/info`.
 
+An `audio_start` with `direction: "tx"` that the device selection refuses for
+the transmit direction alone — the station computer lists no playback device
+for the radio (MOR-6241) — is answered on the same open socket with
+`{"type": "error", "message": "audio_start: TX audio failed to start: <category>", "reason": <detail reason>}`:
+`message` carries the publishable category (`other` for a missing device,
+`usb_topology_unavailable` when several are listed and none can be chosen)
+and `reason` the typed detail reason behind it (`no_tx_device`,
+`override_not_found`, `topology_mismatch`, `unavailable`), never exception
+text or a device name. It is decided by the refusal's type, not by text.
+The socket stays open and this client's receive goes on; the client ends
+only the transmit attempt. Every other transmit start failure keeps its
+earlier handling (the socket closes).
+
 ### `/api/v1/ws` command envelope
 
 ```json
@@ -1953,7 +1992,7 @@ The closed producer vocabulary is
 | Code | Meaning |
 |------|---------|
 | `tx_held_by_other` | The refused admission identifies another TX holder. |
-| `release_in_progress` | A previous transmission still owes a release. |
+| `release_in_progress` | Kept for older servers; not sent since 3.6.9 (MOR-6189). |
 | `authority_unavailable` | Managed transmit authority is unavailable. |
 | `read_only` | The server is in read-only mode. |
 | `controller_refused` | Controller currency or remote-mode policy refused the request. |

@@ -45,6 +45,7 @@ from rigplane.core.types import (
     ToneSquelchType,
 )
 from rigplane.core.usb_identity import UsbAudioIdentity
+from rigplane.profiles.control_domain import PreampBandGroup, preamp_band_group
 
 __all__ = [
     "SELECTED_VFO_READ_FALLBACK_PAIRS",
@@ -55,6 +56,7 @@ __all__ = [
     "VALID_TRANSPORT_FILTER_WIDTH_ENCODINGS",
     "VfoReadback",
     "VfoReadbackByTransport",
+    "PreampBandGroup",
     "selector_one_is_sub",
     "CwTextSendCancelledError",
     "CwTextSpec",
@@ -764,6 +766,10 @@ class RadioProfile:
     att_labels: dict[str, str] | None = None
     pre_values: tuple[int, ...] | None = None
     pre_labels: dict[str, str] | None = None
+    # MOR-6247: ``[[preamp.band_groups]]`` — the preamp command's band
+    # groups with their tuning ranges and steps. Empty on every profile
+    # whose preamp command carries no band digit (or a fixed one).
+    pre_band_groups: tuple[PreampBandGroup, ...] = field(default=(), kw_only=True)
     agc_modes: tuple[int, ...] | None = None
     agc_labels: dict[str, str] | None = None
     agc_readback_modes: tuple[int, ...] | None = None
@@ -816,9 +822,11 @@ class RadioProfile:
     # the unchanged 0x06 path for every rig that does not declare it.
     set_mode_via_selected: bool = False
     protocol_type: str = "civ"
-    # Hamlib rig_model integer (from rigs_list.h). Used by the validate
-    # ``--provider hamlib`` path to launch stock rigctld with ``-m <id>``.
-    hamlib_model_id: int = 2028
+    # Hamlib rig_model integer (from rigs_list.h), declared per rig TOML
+    # (``[radio].hamlib_model_id``). Used by the validate ``--provider
+    # hamlib`` path to launch stock rigctld with ``-m <id>``. ``None`` when
+    # the profile declares none — no number is ever invented (MOR-6242).
+    hamlib_model_id: int | None = None
     controls: dict[str, ControlSpec | ControlDomainSpec] | None = None
     meter_calibrations: dict[str, list[MeterCalibrationPoint]] | None = None
     meter_redlines: dict[str, int] | None = None
@@ -1183,6 +1191,14 @@ class RadioProfile:
             if rule is not None:
                 return rule
         return None
+
+    def resolve_pre_band_group(self, freq_hz: int) -> PreampBandGroup | None:
+        """The preamp band group whose range holds *freq_hz* (MOR-6247).
+
+        ``None`` when the profile declares no groups or no group holds
+        the frequency; callers that need a digit refuse in that case.
+        """
+        return preamp_band_group(self.pre_band_groups, freq_hz)
 
     def resolve_filter_first_code(
         self, rule: FilterWidthRule | None, *, narrow: bool = False

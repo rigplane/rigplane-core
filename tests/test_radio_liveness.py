@@ -725,7 +725,7 @@ async def test_rigctld_cancellation_clears_stamp_before_generation(
         )
         entered = asyncio.Event()
 
-        async def pending_read(*args: Any) -> str:
+        async def pending_read(*args: Any, **kwargs: Any) -> str:
             entered.set()
             await asyncio.Event().wait()
             raise AssertionError("unreachable")
@@ -1280,7 +1280,6 @@ async def test_civ_valid_scope_frame_stamps_liveness(
     "answer,reader",
     [
         (b"RA0Z;", "read_attenuator"),
-        (b"PA0Z;", "read_preamp"),
         (b"FTZ;", "get_tx_source"),
         (b"VSZ;", "read_vfo_select"),
     ],
@@ -1300,11 +1299,57 @@ async def test_cat_garbage_single_char_answer_preserves_stamp(
     assert cat_transport.last_valid_frame_monotonic == 1.0
 
 
+class _ClockSteppingReader(FakeStreamReader):
+    """Canned responses; the virtual clock moves once the second is served,
+    i.e. after the first reply was read and stamped."""
+
+    def __init__(self, responses: list[bytes], clock: VirtualClock) -> None:
+        super().__init__(responses)
+        self._clock = clock
+
+    async def readuntil(self, separator: bytes) -> bytes:
+        data = await super().readuntil(separator)
+        if self._index == 2:
+            self._clock.advance(1.0)
+        return data
+
+
+@pytest.mark.parametrize(
+    "answer,decoded",
+    [(b"PA0Z;", None), (b"PA02;", 2)],
+)
+async def test_cat_preamp_answer_after_the_frequency_read(
+    cat_transport: YaesuCatTransport,
+    answer: bytes,
+    decoded: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MOR-6247: the FTX-1 preamp read is ``FA;`` then ``PA{band};``, so the
+    PA answer is the second line on the wire. The FA reply stamps liveness
+    at 2.0 and the clock then moves to 3.0: a garbage PA reply is rejected
+    and leaves the 2.0 stamp, a valid one decodes and advances it."""
+    clock = VirtualClock(start=2.0)
+    clock.scope_to(monkeypatch, yaesu_cat_radio)
+    cat_transport._reader = _ClockSteppingReader(  # type: ignore[assignment]  # noqa: SLF001
+        [b"FA014074000;", answer], clock
+    )
+    cat_transport._writer = FakeStreamWriter()  # type: ignore[assignment]  # noqa: SLF001
+    radio = YaesuCatRadio("/dev/test")
+    radio._transport = cat_transport  # noqa: SLF001
+    cat_transport.last_valid_frame_monotonic = 1.0
+    if decoded is None:
+        with pytest.raises(ValueError):
+            await radio.read_preamp()
+        assert cat_transport.last_valid_frame_monotonic == 2.0
+    else:
+        assert await radio.read_preamp() == decoded
+        assert cat_transport.last_valid_frame_monotonic == 3.0
+
+
 @pytest.mark.parametrize(
     "answer,reader,expected",
     [
         (b"RA01;", "read_attenuator", True),
-        (b"PA02;", "read_preamp", 2),
         (b"FT1;", "get_tx_source", 1),
         (b"VS1;", "read_vfo_select", 1),
     ],

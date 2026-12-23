@@ -8,6 +8,7 @@ using :class:`YaesuCatTransport` for serial I/O and
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Mapping
@@ -42,6 +43,7 @@ from ...exceptions import (
 )
 from ...exceptions import ConnectionError as RadioConnectionError
 from ...profiles.control_domain import (
+    PreampBandGroup,
     control_display_band,
     decode_control_domain,
     encode_control_domain,
@@ -64,6 +66,7 @@ from ...runtime.managed_tx_state import (
     ActuationResult,
     EffectToken,
     ManagedTxActuationRefused,
+    ManagedTxIntentKind,
     ManagedTxRefusalReason,
 )
 from ...types import AudioCodec, BreakInMode, Mode, RepeaterShiftDirection
@@ -465,6 +468,15 @@ class YaesuCatRadio:
         # the audio re-establishment; the re-read completion consumes it,
         # any generation advance (``disconnect``, a new connect) drops it.
         self._audio_reestablish_generation: int | None = None
+        # MOR-6056: the transmit state the last successful observation read
+        # (:meth:`read_transmit_state`, the poller's PTT read) reported —
+        # ``True`` / ``False``, ``None`` (unknown) until the first read and
+        # after ``disconnect()``; a failed read keeps the last answer. A
+        # press on the radio itself (microphone, foot switch) goes through
+        # no command of ours, so ``_state.ptt`` — written by ``get_ptt`` /
+        # ``set_ptt`` only — never sees it; the repair's "transmitting"
+        # fact reads this instead.
+        self._observed_transmitting: bool | None = None
 
     # -- Lifecycle ----------------------------------------------------------
 
@@ -595,6 +607,14 @@ class YaesuCatRadio:
             self._connection_identity = None
             self._mode_write_evidence.reset()
             self._audio_reestablish_generation = None
+            self._observed_transmitting = None
+            # An owner stop supersedes any audio-silence repair still in
+            # flight (MOR-3401): cancel it first so a backoff sleep or a
+            # device-list wait cannot fire another attempt while the
+            # teardown below runs (the CoreRadio.disconnect twin).
+            session = self._audio_session
+            if session is not None and session._rx_repair is not None:
+                await session._rx_repair.cancel()
             await self._audio_driver.stop_rx()
             await self._audio_driver.stop_tx()
             async with self._serial_open_lock:
@@ -998,6 +1018,125 @@ class YaesuCatRadio:
         if stashed == generation:
             await self._reestablish_audio_after_connect(generation)
 
+    async def close_dead_audio_capture(self) -> None:
+        """Close the audio capture the frames proved dead (MOR-6056).
+
+        Called by the bus's frame-verdict re-arm
+        (``AudioBus.restart_rx(frames_decide=True)``) when an "already
+        started" answer meets no fresh frames — the repair round the
+        session's silence watchdog offers while RECOVERING, under the
+        session lock, never at a link edge by itself: a silent CAT says
+        nothing about a healthy capture. A powered-off radio takes its
+        USB audio codec with it; the driver still believes the stream
+        runs, so the restart would meet ``AudioAlreadyStartedError`` on
+        a dead stream and the PortAudio device re-scan would decline
+        while that stream stays open. Mirrors the Icom USB teardown
+        (``_IcomSerialRadioBase._stop_serial_audio_driver``), RX before
+        TX: ``UsbAudioDriver.stop_tx`` returns the device to plain receive
+        when an RX callback is still wired (``stop_rx`` unwires it first),
+        so TX first reopened plain receive on a dead device — a wasted
+        device open, and a frame of such a temporary stream could read as
+        sound. With RX stopped first both legs are down afterwards. The
+        identity generation deliberately does NOT move: this is not a new
+        connect, and the identity gate keeps its evidence.
+        """
+        driver = self._audio_driver
+        had_rx = bool(getattr(driver, "rx_running", False))
+        self._invalidate_usb_tree()
+        try:
+            await driver.stop_rx()
+        except Exception:
+            logger.debug(
+                "rigplane (%s): link-loss audio RX stop failed",
+                self.model,
+                exc_info=True,
+            )
+        try:
+            await driver.stop_tx()
+        except Exception:
+            logger.debug(
+                "rigplane (%s): link-loss audio TX stop failed",
+                self.model,
+                exc_info=True,
+            )
+        if had_rx:
+            logger.info(
+                "rigplane (%s): no new RX frame after the link return — "
+                "receive-audio capture closed",
+                self.model,
+            )
+
+    # -- RxRepairRadio: facts and actions for the session-owned loop -------
+
+    def rx_repair_link_up(self) -> bool:
+        """RxRepairRadio: the CAT link is up (port open, identity answered)."""
+        return self.connected
+
+    def rx_repair_connection_generation(self) -> tuple[int, int]:
+        """RxRepairRadio: ``_identity_generation`` covers both epochs —
+        every connect and every disconnect advances it."""
+        return (self._identity_generation, self._identity_generation)
+
+    def rx_repair_transmitting(self) -> bool:
+        """RxRepairRadio: reported PTT or managed transmit intent — the
+        radio TRANSMITS. Reported PTT is both facts: ``_state.ptt`` (the
+        solicited ``get_ptt``) and the last observation read
+        (:attr:`_observed_transmitting`) — a press on the radio itself
+        (microphone, foot switch) reaches only the second, and without it
+        the repair closed the shared stream under a transmission. The USB
+        audio driver's TX leg alone does not count: on macOS receive and
+        transmit share one duplex stream, and the WSJT-X bridge holds its
+        transmit lease the whole time it runs, so a leg that is merely open
+        says nothing about a transmission — read as "transmitting" it
+        parked the repair for ever. Pinned by ``tests/test_yaesu_rx_repair.py``."""
+        if self._state.ptt or self._observed_transmitting:
+            return True
+        composition = getattr(self, "_managed_tx_composition", None)
+        if composition is not None:
+            projection = composition.authority.snapshot_nowait()
+            if projection.state.intent.kind is not ManagedTxIntentKind.RX:
+                return True
+        return False
+
+    async def rx_repair_teardown_transport(self) -> None:
+        """RxRepairRadio: no network audio transport exists on this backend
+        — nothing to tear down."""
+
+    async def rx_repair_rebuild_transport(self) -> None:
+        """RxRepairRadio: nothing to rebuild; the re-arm goes through
+        ``bus.restart_rx`` in ``AudioSession._reestablish_locked``."""
+
+    def rx_repair_tx_admission(self) -> contextlib.AbstractAsyncContextManager[Any]:
+        """RxRepairRadio: no second taker exists on this backend — a TX
+        push never serializes against the repair round — so a lock would
+        protect nothing. ``nullcontext`` keeps the loop's shape without a
+        dead lock (MOR-6056)."""
+        return contextlib.nullcontext()
+
+    def rx_repair_report_failed(self) -> None:
+        """RxRepairRadio: this backend has no recovery-event channel; the
+        session-retained failure (``rx_restore_failed``) is the record the
+        web surface reads."""
+        logger.warning("rigplane (%s): receive audio could not be restored", self.model)
+
+    async def rx_repair_wait_device_list(self) -> None:
+        """RxRepairRadio: join the USB device-list read the driver runs
+        (``UsbAudioDriver.wait_usb_tree_read_idle``) — a serial USB radio
+        opens its codec against that list."""
+        await self._audio_driver.wait_usb_tree_read_idle()
+
+    async def retry_audio(self, *, wait: bool = True) -> bool:
+        """Start or join the bounded receive-audio repair with live RX demand.
+
+        Same contract as ``CoreRadio.retry_audio`` (the
+        :class:`~rigplane.core.radio_protocol.AudioRetryCapable` surface the
+        web ``audio_retry`` command calls).
+        """
+        session = self._audio_session
+        if session is None or session._rx_repair is None:
+            return False
+        return await session._rx_repair.retry(wait=wait)
+
     @property
     def backend_id(self) -> str:
         """Stable backend family identifier — ``"yaesu_cat"`` for Yaesu CAT."""
@@ -1031,14 +1170,15 @@ class YaesuCatRadio:
         return str(self._config.model)
 
     @property
-    def hamlib_model_id(self) -> int:
-        """Hamlib rig_model integer (e.g. ``2028`` for RIG_MODEL_FTX1).
+    def hamlib_model_id(self) -> int | None:
+        """Hamlib rig_model integer (e.g. ``1051`` for RIG_MODEL_FTX1).
 
         Read from the rig's TOML ``[radio].hamlib_model_id`` field; used by
         the rigctld Yaesu ``dump_state`` response so external clients see the
-        correct model (closes #441).
+        correct model (closes #441). ``None`` when the profile declares none
+        (MOR-6242) — dump_state then reports Hamlib's Dummy model.
         """
-        return int(self._config.hamlib_model_id)
+        return self._config.hamlib_model_id
 
     @property
     def capabilities(self) -> set[str]:
@@ -1181,7 +1321,23 @@ class YaesuCatRadio:
             from ...audio.session import AudioSession
 
             self._audio_session = AudioSession(self)
+            # MOR-6056: the repair loop is fed the session's liveness events
+            # the way PR 1 wires CoreRadio — a radio-side listener hands
+            # them to the shared RxSilenceRepair. Nothing in the session
+            # feeds the loop by itself, so a radio without this listener
+            # (Icom USB in this step) keeps the loop off.
+            self._audio_session.add_listener(self._on_audio_session_event)
         return self._audio_session
+
+    def _on_audio_session_event(self, event: Any) -> None:
+        """AudioSession listener: hand the liveness event to the
+        session-owned repair loop
+        (``audio/rx_repair.py: RxSilenceRepair.handle_session_event``) —
+        the CoreRadio wiring of PR 1, without a backend check: this class
+        IS the USB-audio radio the loop now serves (MOR-6056)."""
+        session = self._audio_session
+        if session is not None and session._rx_repair is not None:
+            session._rx_repair.handle_session_event(event.reason)
 
     # -- Neutral AudioTransport surface (MOR-532 epic, MOR-541) --------------
 
@@ -2553,17 +2709,28 @@ class YaesuCatRadio:
         try:
             token = await self.read_ptt_token()
         except (CatCommandRejected, CatParseError):
-            return TxStateReading(value=None, failure="read-error")
+            reading = TxStateReading(value=None, failure="read-error")
         except CatTimeoutError:
-            return TxStateReading(value=None, failure="timeout")
+            reading = TxStateReading(value=None, failure="timeout")
         except CatTransportError:
-            return TxStateReading(value=None, failure="transport")
-        return TxStateReading(
-            value=self._interpret_ptt_token(token),
-            attributed=self.profile.tx_policy.attribution(token),
-            source="yaesu_poll_response",
-            verified_readback=True,
-        )
+            reading = TxStateReading(value=None, failure="transport")
+        else:
+            reading = TxStateReading(
+                value=self._interpret_ptt_token(token),
+                attributed=self.profile.tx_policy.attribution(token),
+                source="yaesu_poll_response",
+                verified_readback=True,
+            )
+        # MOR-6056: keep the answer for ``rx_repair_transmitting``. A failed
+        # read changes nothing: one timeout while someone transmits with the
+        # microphone must not let the repair start in the middle of it (the
+        # repair needs the link up anyway, and the next successful read
+        # corrects the value). Only a successful read or ``disconnect()``
+        # changes it. ``_state.ptt`` is left alone on purpose: it stays the
+        # solicited ``get_ptt`` fact.
+        if reading.failure is None:
+            self._observed_transmitting = reading.value
+        return reading
 
     # -- S-meter ------------------------------------------------------------
 
@@ -2827,35 +2994,79 @@ class YaesuCatRadio:
         """
         await self.set_attenuator(1 if db > 0 else 0, receiver=receiver)
 
-    async def read_preamp(self, band: int = 0) -> int:
-        """Read preamp setting (0–2) without mutating legacy state.
+    async def _preamp_band_group(self, receiver: int) -> PreampBandGroup:
+        """The preamp band group of *receiver*'s tuned frequency (MOR-6247).
 
-        Args:
-            band: 0 = HF/50 MHz (PA0). Sub-band variants not yet supported.
-        """
-        result = await self._query("get_preamp")
-        return int(result["value"])
-
-    async def get_preamp(self, band: int = 0) -> int:
-        """Get preamp setting (0–2).
-
-        Args:
-            band: 0 = HF/50 MHz (PA0). Sub-band variants not yet supported.
-        """
-        return await self.read_preamp(band)
-
-    async def set_preamp(self, level: int, receiver: int = 0, *, band: int = 0) -> None:
-        """Set preamp setting.
-
-        Args:
-            level: Preamp level, must be one of the profile's declared
-                ``[preamp] values`` (e.g. FTX-1 declares 0/1/2 = IPO/AMP1/AMP2).
-            receiver: Ignored (FTX-1 single preamp path). Present for protocol compat.
-            band: 0 = HF/50 MHz, 1 = VHF, 2 = UHF.
+        On a profile declaring ``[[preamp.band_groups]]`` the preamp
+        command's first digit is the band group, so the tuned frequency
+        is read fresh from the radio — never taken from the legacy
+        ``self._state`` mirror, which the observation adapter does not
+        write and which can therefore be stale (the MOR-507 rule for the
+        filter-width mode). The one resolver serves the poll, ``get`` and
+        ``set``; a caller never chooses the group.
 
         Raises:
-            CommandError: If ``level`` is not in the profile's declared
-                preamp domain (MOR-1523, mirrors MOR-1522's AGC fix).
+            CommandError: No declared group covers the tuned frequency.
+                Nothing is sent in that case.
+        """
+        freq_hz = await self.read_freq(receiver)
+        band_group = self.profile.resolve_pre_band_group(freq_hz)
+        if band_group is None:
+            raise CommandError(
+                f"No preamp band group covers {freq_hz} Hz on {self._config.model!r}"
+            )
+        return band_group
+
+    async def read_preamp(self, receiver: int = 0) -> int:
+        """Read the preamp step without mutating legacy state.
+
+        On a profile without ``[[preamp.band_groups]]`` the profile's
+        fixed read form goes out as before and *receiver* selects nothing
+        (FT-991A: ``PA0;``). On a profile with groups the read addresses
+        the group of *receiver*'s tuned frequency (MOR-6247).
+
+        Raises:
+            CatReplyValidationError: The radio echoed another band group
+                than the one asked for.
+        """
+        if not self.profile.pre_band_groups:
+            result = await self._query("get_preamp")
+            return int(result["value"])
+        band_group = await self._preamp_band_group(receiver)
+        result = await self._query("get_preamp", band=band_group.group)
+        if result["band"] != str(band_group.group):
+            raise CatReplyValidationError(
+                "preamp band group mismatch: requested "
+                f"{band_group.group}, received {result['band']}"
+            )
+        return int(result["value"])
+
+    async def get_preamp(self, receiver: int = 0) -> int:
+        """Get the preamp step of *receiver*'s band group (see read_preamp)."""
+        return await self.read_preamp(receiver)
+
+    async def set_preamp(self, level: int, receiver: int = 0) -> None:
+        """Set the preamp step of *receiver*'s band group.
+
+        On a profile without ``[[preamp.band_groups]]`` the band digit is
+        the profile's fixed one (FT-991A: ``PA0{value};``). On a profile
+        with groups the write addresses the group of *receiver*'s tuned
+        frequency and must be one of that group's steps (MOR-6247): a step
+        the group does not have is refused here and never sent to another
+        group.
+
+        Args:
+            level: Preamp step; must be one of the profile's declared
+                ``[preamp] values`` and, with band groups, of the current
+                group's own ``values``.
+            receiver: The receiver whose tuned frequency picks the band
+                group.
+
+        Raises:
+            CommandError: ``level`` is outside the radio-wide
+                ``[preamp] values`` (checked before any CAT I/O), or
+                outside the current group's steps, or no group covers the
+                tuned frequency.
         """
         pre_values = self._config.pre_values
         if pre_values is not None and level not in pre_values:
@@ -2863,6 +3074,17 @@ class YaesuCatRadio:
                 f"Preamp level must be one of {sorted(pre_values)} for "
                 f"{self._config.model!r}, got {level}"
             )
+        band = 0
+        if self.profile.pre_band_groups:
+            band_group = await self._preamp_band_group(receiver)
+            if level not in band_group.values:
+                raise CommandError(
+                    f"Preamp level must be one of {sorted(band_group.values)} "
+                    f"for {self._config.model!r} on band group "
+                    f"{band_group.group} ({band_group.min_hz}-"
+                    f"{band_group.max_hz} Hz), got {level}"
+                )
+            band = band_group.group
         await self._write("set_preamp", band=str(band), value=str(level))
 
     # -- D3: DSP (NB/NR/Notch) ----------------------------------------------
@@ -3837,18 +4059,51 @@ class YaesuCatRadio:
 
         await self._local_tx_work.run(write)
 
+    def _break_in_delay_ms_from_code(self, code: int) -> int:
+        """Decode a CAT break-in delay code into ms via the profile domain.
+
+        A profile that publishes a ``break_in_delay`` domain lists which delay
+        each code stands for; without one the number on the wire is passed
+        through. Raises ``ValueError`` when a domain is published and the code
+        falls outside it.
+        """
+        domain = self._published_control_domain("break_in_delay")
+        if domain is None:
+            return code
+        display = decode_control_domain(domain, code)
+        if display is None:
+            raise ValueError(
+                f"break_in_delay code {code!r} is outside the profile's control domain"
+            )
+        return int(display)
+
     async def read_break_in_delay(self) -> int:
         """Read CW break-in delay in ms (30–3000) without mutating legacy state."""
         result = await self._query("get_break_in_delay")
-        return int(result["delay"])
+        return self._break_in_delay_ms_from_code(int(result["delay"]))
 
     async def get_break_in_delay(self) -> int:
         """Get CW break-in delay in milliseconds (30–3000)."""
         return await self.read_break_in_delay()
 
     async def set_break_in_delay(self, delay: int) -> None:
-        """Set CW break-in delay in milliseconds (30–3000)."""
-        await self._write("set_break_in_delay", delay=delay)
+        """Set CW break-in delay in milliseconds (30–3000).
+
+        With a published ``break_in_delay`` domain the value must be one of
+        its delays; any other raises ``ValueError`` before any CAT write.
+        Without a domain the number passes through unchanged.
+        """
+        domain = self._published_control_domain("break_in_delay")
+        if domain is None:
+            await self._write("set_break_in_delay", delay=delay)
+            return
+        code = encode_control_domain(domain, str(delay))
+        if code is None:
+            raise ValueError(
+                f"break_in_delay {delay!r} ms is not on the profile's control domain; "
+                "nothing was written"
+            )
+        await self._write("set_break_in_delay", delay=code)
 
     # -- D8: Clarifier (RIT/XIT) --------------------------------------------
 
@@ -4927,7 +5182,11 @@ class YaesuCatRadio:
         """Read stored channels with ``MR`` and ``MT`` without selecting them.
 
         An unprogrammed channel answers ``?;`` and comes back empty. The
-        radio's tone frequency, DCS code and offset are not in ``MR``.
+        radio's tone frequency, DCS code and offset are not in ``MR``. A
+        channel the radio answered but whose record cannot be decoded comes
+        back ``unreadable`` and the rest of the page is still read
+        (MOR-6209); a timeout or lost connection still fails the request,
+        as does a reply for another channel.
         """
         memory = self.profile.memory
         if memory is None:
@@ -4935,6 +5194,22 @@ class YaesuCatRadio:
         if group != memory.first_group:
             raise ValueError(f"memory group must be {memory.first_group}, got {group}")
         entries: list[MemoryEntry] = []
+
+        def unreadable(exc: CatParseError, verb: str, channel: int) -> MemoryEntry:
+            # (MOR-6209) Only the asked channel's own undecodable line proves
+            # the slot unreadable. A template mismatch carries the raw line
+            # (``CatReadParseError``): one with another channel's address, or
+            # none, fails the request like a reply for another channel. The
+            # unassigned-mode-letter error carries no line (the template
+            # already matched) and stays unreadable, as before.
+            if isinstance(exc, CatReadParseError) and not exc.response.startswith(
+                f"{verb}{channel:05d}"
+            ):
+                raise CommandError(
+                    f"radio answered another memory channel to a read of {channel}"
+                ) from exc
+            return MemoryEntry(group=group, channel=channel, unreadable=True)
+
         for channel in channels:
             if not memory.first_channel <= channel <= memory.last_channel:
                 raise ValueError(
@@ -4952,34 +5227,40 @@ class YaesuCatRadio:
                         MemoryEntry(group=group, channel=channel, empty=True)
                     )
                     continue
-                except (CatParseError, CatTransportError) as exc:
+                except CatTransportError as exc:
                     raise CommandError(
                         f"unreadable memory channel {channel}: {exc}"
                     ) from exc
+                except CatParseError as exc:
+                    entries.append(unreadable(exc, "MR", channel))
+                    continue
                 try:
                     mt = await self._query(
                         "get_memory_tag", chan=chan, expect_rejection=True
                     )
                 except CatCommandRejected:
                     mt = {"chan": chan, "tag": ""}
-                except (CatParseError, CatTransportError) as exc:
+                except CatTransportError as exc:
                     raise CommandError(
                         f"unreadable memory tag {channel}: {exc}"
                     ) from exc
+                except CatParseError as exc:
+                    entries.append(unreadable(exc, "MT", channel))
+                    continue
+                if mr["chan"] != chan or mt["chan"] != chan:
+                    raise CommandError(
+                        f"radio answered another memory channel to a read of {channel}"
+                    )
                 try:
-                    if mt["chan"] != chan:
-                        raise ValueError(
-                            f"MT answered channel {mt['chan']!r} for {channel}"
-                        )
                     entries.append(
                         memory_entry_from_cat(
                             channel, mr, mt["tag"], self._mode_name(mr["mode"])
                         )
                     )
-                except (ValueError, CatParseError) as exc:
-                    raise CommandError(
-                        f"unreadable memory channel {channel}: {exc}"
-                    ) from exc
+                except ValueError:
+                    entries.append(
+                        MemoryEntry(group=group, channel=channel, unreadable=True)
+                    )
         return entries
 
     async def select_tuning_source(self, source: TuningSource) -> None:
@@ -5149,4 +5430,4 @@ class YaesuCatRadio:
         """
         from ...rigctld.routing import YaesuRouting  # noqa: TID251
 
-        return YaesuRouting(self, max_power_w)
+        return YaesuRouting(self, max_power_w, hamlib_model_id=self.hamlib_model_id)

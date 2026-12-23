@@ -372,10 +372,8 @@ async def test_execute_identifying_label_is_saved_verbatim(tmp_path) -> None:
 
 
 async def test_execute_default_out_path_uses_documents_and_date(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, probe_day
 ) -> None:
-    from datetime import datetime, timezone
-
     monkeypatch.chdir(tmp_path)
     docs = tmp_path / "Documents"
     docs.mkdir()
@@ -396,7 +394,7 @@ async def test_execute_default_out_path_uses_documents_and_date(
         documents_dir=lambda: docs,
     )
     assert code == 0
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    stamp = probe_day
     matches = list(docs.glob(f"FT-991A-radio-probe-{stamp}.json"))
     assert len(matches) == 1
     assert not list(tmp_path.glob("*.json"))
@@ -585,17 +583,16 @@ async def test_execute_closes_writer_on_cancellation(tmp_path) -> None:
 
 
 async def test_execute_default_save_uses_exclusive_create_on_late_collision(
-    tmp_path,
+    tmp_path, probe_day
 ) -> None:
     # P1-1: a capture that appears between filename selection and the
     # save answer must not be truncated. The late file survives, the new
     # capture takes the next suffix, and the closing line names the real
     # path (the pre-save summary may still show the candidate).
-    from datetime import datetime, timezone
 
     docs = tmp_path / "Documents"
     docs.mkdir()
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    stamp = probe_day
     base_name = f"FT-991A-radio-probe-{stamp}.json"
 
     def ask(prompt: str) -> str:

@@ -269,7 +269,8 @@
       "step": 5,
       "origin": 300
     },
-    "keySpeedDomain": null
+    "keySpeedDomain": null,
+    "breakInDelaySteps": null
   },
   "toMeterProps": {
     "sValue": 0,
@@ -308,15 +309,6 @@
   },
   "toAudioSpectrumProps": {
     "filterWidth": "NaN",
-    "filterWidthMax": 3600,
-    "ifShift": 0,
-    "pbtInner": 128,
-    "pbtOuter": 128,
-    "pbtRange": {
-      "rawCenter": 128,
-      "displayMin": -1200,
-      "displayMax": 1200
-    },
     "manualNotch": false,
     "notchFreq": 0,
     "contour": 0,

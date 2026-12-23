@@ -9,13 +9,17 @@ import pytest
 
 from rigplane.core.exceptions import CommandError
 from rigplane.core.transport import IcomTransport
+from rigplane.runtime.controller_authority import ControllerError
 from rigplane.runtime.managed_tx_authority import (
     TOT_EXPIRED_LAST_ERROR,
     ManagedTxAuthority,
     ShutdownResult,
 )
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfig
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_effect_lane import (
+    ATTEMPT_EXPIRED_ERROR,
+    ManagedTxEffectLane,
+)
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import (
     AbortFailed,
@@ -116,6 +120,8 @@ class FakeLane:
         self.gates: deque[asyncio.Event | None] = deque()
         self.started: asyncio.Queue[ManagedTxEffect] = asyncio.Queue()
         self.log: FenceOrderLog = log if log is not None else []
+        #: The settlement error of the next attempts, when not the result's.
+        self.error: str | None = None
 
     def block_next(self) -> asyncio.Event:
         gate = asyncio.Event()
@@ -147,7 +153,7 @@ class FakeLane:
             token,
             effect.operation,
             result,
-            None if result is ActuationResult.ACCEPTED else result.value,
+            None if result is ActuationResult.ACCEPTED else self.error or result.value,
         )
 
     async def settle_abort(
@@ -173,6 +179,7 @@ def authority(
     *,
     generation: int | None = 7,
     seconds: float | None = 10.0,
+    radio_tx: "_Answering | None" = None,
 ) -> tuple[
     ManagedTxAuthority, FakeClock, FakeWakeup, FakeConfigStore, FakeFence, FakeLane
 ]:
@@ -188,8 +195,177 @@ def authority(
         wakeup=wakeup,
         attempt_timeout_seconds=1.0,
         retry_delay_seconds=2.0,
+        radio_tx=radio_tx,
     )
     return managed, clock, wakeup, store, fence, lane
+
+
+@dataclass
+class _Answering:
+    """A radio that reports transmit every ``period`` seconds while ``answers``.
+
+    The producer of these two legs is ``ManagedTxComposition``: a reading
+    counts when its observation time is newer than ``since``.
+    """
+
+    answers: bool
+    clock: FakeClock | None = None
+    period: float = 0.0
+    last: float = float("-inf")
+
+    def _read(self) -> None:
+        assert self.clock is not None
+        if self.answers and self.clock.now - self.last >= self.period:
+            self.last = self.clock.now
+
+    def radio_tx_since(self, since: float) -> bool:
+        self._read()
+        return self.last > since
+
+    def radio_rx_since(self, since: float) -> bool:
+        return False
+
+
+async def _retry_ticks(clock: FakeClock, wakeup: FakeWakeup, count: int) -> None:
+    for _ in range(count):
+        revision = wakeup.revision
+        clock.now += 2
+        wakeup.wake()
+        await wakeup.wait_after(revision)
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+
+def _force_receives(lane: FakeLane) -> int:
+    return sum(e.operation is ActuationOperation.FORCE_RECEIVE for e in lane.effects)
+
+
+async def _owed_release(
+    probe: _Answering,
+    error: str | None = None,
+) -> tuple[ManagedTxAuthority, FakeClock, FakeWakeup, FakeLane]:
+    """A key and its release, no attempt of which is ever confirmed."""
+    managed, clock, wakeup, _, _, lane = authority(seconds=None, radio_tx=probe)
+    probe.clock = clock
+    lane.error = error
+    lane.results.append(ActuationResult.ACCEPTED)
+    lane.results.extend([ActuationResult.UNCERTAIN] * 60)
+    # Silent until the over has ended: a radio reporting TX before the key
+    # refuses the key (MOR-3537).
+    answers, probe.answers = probe.answers, False
+    assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+    assert await managed.ptt_up("owner") is ManagedTxOutcome.ACCEPTED
+    probe.answers = answers
+    return managed, clock, wakeup, lane
+
+
+@pytest.mark.asyncio
+async def test_release_repeats_end_when_an_answering_radio_never_confirms() -> None:
+    probe = _Answering(True)
+    managed, clock, wakeup, lane = await _owed_release(probe)
+    await _retry_ticks(clock, wakeup, 10)
+    state = (await managed.snapshot()).state
+    assert not state.release_required
+    assert state.notice == "release_unconfirmed"
+    assert state.last_error is None
+    sent = _force_receives(lane)
+    # The release itself and the repeats until a reading 5 s after the first.
+    assert 3 <= sent <= 5
+    await _retry_ticks(clock, wakeup, 5)
+    assert _force_receives(lane) == sent
+    lane.results.clear()
+    probe.answers, probe.last = False, float("-inf")  # it reads receive now
+    assert await managed.ptt_down("next") is ManagedTxOutcome.ACCEPTED
+    assert (await managed.snapshot()).state.notice is None
+    await managed.force_off()
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_release_is_repeated_without_limit_while_the_radio_is_silent() -> None:
+    """MOR-2860: the bound is spent only by a radio that answers."""
+    probe = _Answering(False)
+    managed, clock, wakeup, lane = await _owed_release(probe)
+    await _retry_ticks(clock, wakeup, 30)
+    assert (await managed.snapshot()).state.release_required
+    assert _force_receives(lane) == 31
+    probe.answers = True
+    await _retry_ticks(clock, wakeup, 3)
+    # It answers again: the bound starts at the first answer, not before it.
+    assert (await managed.snapshot()).state.release_required
+    assert _force_receives(lane) == 34
+    await _retry_ticks(clock, wakeup, 3)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_a_radio_polled_less_often_than_the_repeats_still_ends_them() -> None:
+    """rigctld reads PTT every 2 s; a repeat tick without a new reading is not
+    silence."""
+    probe = _Answering(True, period=2.5)
+    managed, clock, wakeup, lane = await _owed_release(probe)
+    await _retry_ticks(clock, wakeup, 10)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_giving_up_does_not_admit_a_key_over_a_reported_transmission() -> None:
+    managed, clock, wakeup, lane = await _owed_release(_Answering(True))
+    await _retry_ticks(clock, wakeup, 10)
+    assert not (await managed.snapshot()).state.release_required
+    sent = len(lane.effects)
+    with pytest.raises(ControllerError, match="radio_tx_unowned"):
+        await managed.ptt_down("over-the-transmission")
+    assert len(lane.effects) == sent
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_the_bound_starts_only_once_a_release_reached_the_radio() -> None:
+    """An attempt that expired in the lane may never have been written."""
+    managed, clock, wakeup, lane = await _owed_release(
+        _Answering(True), error=ATTEMPT_EXPIRED_ERROR
+    )
+    await _retry_ticks(clock, wakeup, 10)
+    assert (await managed.snapshot()).state.release_required
+    lane.error = None
+    await _retry_ticks(clock, wakeup, 2)
+    assert (await managed.snapshot()).state.release_required
+    await _retry_ticks(clock, wakeup, 4)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_a_new_stop_starts_the_release_bound_over() -> None:
+    managed, clock, wakeup, lane = await _owed_release(_Answering(True))
+    await _retry_ticks(clock, wakeup, 2)
+    assert (await managed.snapshot()).state.release_required
+    await managed.force_off()
+    sent = _force_receives(lane)
+    await _retry_ticks(clock, wakeup, 2)
+    assert (await managed.snapshot()).state.release_required
+    assert _force_receives(lane) == sent + 2
+    await _retry_ticks(clock, wakeup, 8)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_a_missing_confirmation_alone_never_blocks_a_key() -> None:
+    managed, clock, wakeup, _, _, lane = authority(seconds=None)
+    lane.results.append(ActuationResult.UNCERTAIN)
+    await managed.force_off()
+    assert (await managed.snapshot()).state.release_required
+    assert await managed.ptt_down("owner") is ManagedTxOutcome.ACCEPTED
+    sent = _force_receives(lane)
+    await _retry_ticks(clock, wakeup, 5)
+    assert _force_receives(lane) == sent
+    assert (await managed.snapshot()).state.intent == ManagedTxIntent.ptt("owner")
+    await managed.force_off()
+    await managed.close()
 
 
 def _assert_force_off_precedes_provider_io(

@@ -878,9 +878,11 @@ async def release_radio(_connected_release_radio, virtual_clock, monkeypatch):
     runtime = radio._civ_runtime
     raw = build_civ_frame(radio._radio_addr, CONTROLLER_ADDR, 0x1C, sub=0)
 
-    async def inject(shape="rx"):
+    async def inject(shape="rx", generation=None):
         frame = parse_civ_frame(civ_transmit_state_reply(shape, radio._radio_addr))
-        await runtime._route_civ_frame(frame, generation=radio._civ_epoch)
+        await runtime._route_civ_frame(
+            frame, generation=radio._civ_epoch if generation is None else generation
+        )
         return frame
 
     async def start_read(wait_response=False):
@@ -928,7 +930,7 @@ async def release_radio(_connected_release_radio, virtual_clock, monkeypatch):
             ("A6-tx", None, "tx_cat", "uncertain"),
             ("A7-second-emission", None, "rx", "accepted"),
             ("A8-orphan", "orphan", "rx", "uncertain"),
-            ("A9-generation", "generation", "rx", "uncertain"),
+            ("A9-generation", "generation", "rx", "accepted"),
             ("A10-fb", None, "ack", "uncertain"),
             ("A10-fa", None, "refusal", "uncertain"),
             ("E0-single-reply-limit", None, "foreign", "accepted"),
@@ -963,7 +965,7 @@ async def test_two_read_release_matrix(
     runtime._ptt_ledger = ledger = PttReplyLedger(clock=virtual_clock, answer_window=2)
     answer_window = radio._civ_get_timeout + 0.001
 
-    blocked = prior not in (None, "expired", "cached")
+    blocked = prior not in (None, "expired", "cached", "generation")
     script["read"] = "silence"
     if prior not in (None, "orphan"):
         waiter = prior in ("unmapped", "broadcast", "refusal", "silence", "cached")
@@ -985,10 +987,22 @@ async def test_two_read_release_matrix(
         if prior == "sink":
             radio._civ_request_tracker.expire_ack_sinks(answer_window=0.0)
         if prior == "generation":
+            retired = radio._civ_epoch
             runtime.advance_generation("test replacement")
+            # Every session change restarts the pump on the new generation
+            # (``_control_phase.py: _connect_once``).
+            runtime.retire_pump()
+            runtime.start_pump()
+            # MOR-6189: A's debt ended with its session, and the retired
+            # pump's late answer neither pays a read of the new one nor
+            # counts as an orphan.
+            await inject("rx", generation=retired)
+            assert ledger.owed_count == 0 and ledger.orphan_count == 0
     if prior == "orphan":
         await inject()
-    if prior == "expired":
+    # MOR-6189: the reads a replaced session owed hold the next one for as
+    # long as their answers could still arrive.
+    if prior in ("expired", "generation"):
         assert script["ptt"]() is False
         # While the ledger ages, virtual time can outrun LAN watchdog keepalives.
         if not isinstance(radio._civ_transport, SerialCivTransport):

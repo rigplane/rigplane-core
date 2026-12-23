@@ -6,8 +6,10 @@
 [radio]
 id = "yaesu_ftx1"
 model = "FTX-1"
-# Hamlib rig_model integer (RIG_MODEL_FTX1). Used by rigctld dump_state.
-hamlib_model_id = 2028
+# Hamlib rig_model integer (RIG_MODEL_FTX1 = 1051, `rigctl -l` of Hamlib
+# 4.7.2; 2028 is the Kenwood TS-480, wrongly declared here until MOR-6242).
+# Used by rigctld dump_state.
+hamlib_model_id = 1051
 receiver_count = 2
 transceiver_count = 2
 has_lan = false
@@ -513,21 +515,23 @@ freshness_ttl_seconds = 2.0
 
 # Bench probe 2026-09-08: `RA0;` was refused (`?;`) with MAIN on 461.550 MHz
 # FM. `RA` has a fixed P1 and no SUB form, so band and mode could not be
-# separated in that session; the 60 MHz edge below is provisional until MAIN
-# is retuned to HF and the read repeated.
+# separated in that session.
+# Bench probe 2026-12-23, receive only, MAIN active: `RA0;` answers `RA00;`
+# at 70.2, 70.5, 72, 74, 74.5, 74.95 and 74.990 MHz and refuses it (`?;`) at
+# 75.000, 76, 90, 108 and 444.45 MHz — the edge is 75 MHz, not 60 MHz.
 # Stand 2026-09-24: `RA0;` was refused exactly while SUB was the active
 # receiver and answered while MAIN was active.
 [state_acquisition.field_policies."receiver.main.operator_controls.att"]
 cadence_seconds = 1.0
 freshness_ttl_seconds = 2.0
 available_when = [
-    { field = "receiver.main.active.freq_mode.freq_hz", max = 60000000 },
+    { field = "receiver.main.active.freq_mode.freq_hz", max = 74999999 },
     { field = "global.slow_state.active", equals = "MAIN" },
 ]
-# MOR-5710: served while the 60 MHz bound is what excludes the field, so the
+# MOR-5710: served while the 75 MHz bound is what excludes the field, so the
 # greyed ATT control can say why. Not served while the `active` clause is the
 # blocker (SUB active) — that story is `receiver-lacks-control`'s.
-unavailable_reason = { code = "aboveFrequency", limit_hz = 60000000 }
+unavailable_reason = { code = "aboveFrequency", limit_hz = 75000000 }
 
 [state_acquisition.field_policies."receiver.main.operator_controls.preamp"]
 cadence_seconds = 1.0
@@ -1008,6 +1012,45 @@ values = [0, 1, 2]
 "1" = "AMP1"
 "2" = "AMP2"
 
+# MOR-6247: the PA command's P1 is the BAND GROUP of the tuned frequency,
+# not a receiver (FTX-1 CAT OM 2508-C, PA):
+#   P1 0  HF/50 MHz   P2 0 IPO, 1 AMP1, 2 AMP2
+#   P1 1  VHF          P2 0 off, 1 on
+#   P1 2  UHF          P2 0 off, 1 on
+# The radio keeps one setting per group and answers each group's own value
+# at any tuned frequency (owner bench report, MOR-6247: at 444 MHz `PA0;`
+# -> `PA00;`, `PA1;` -> `PA10;`, `PA2;` -> `PA21;`). The backend picks the
+# group from the MAIN receiver's tuned frequency for every read and write;
+# no caller chooses it. Ranges are [min_hz, max_hz). Their edges come from
+# the receive coverage declared under [freq_ranges] below (MOR-3782: the
+# WFM range opens at 88 MHz, the UHF receive segment runs 400-470 MHz), so
+# the groups tile the whole tuning range. The manual names the groups only
+# as HF/50 MHz, VHF and UHF: the 0/1 edge at 88 MHz is derived, not read
+# from the PA section (the nearest ham band edge is 4 m's top at
+# 70.5 MHz, 17.5 MHz away), and 4 m is served by group 0. Neither is
+# verified on the radio. `values`/`labels` above stay the radio-wide
+# domain (every group's steps); each group below narrows it.
+[[preamp.band_groups]]
+group = 0
+min_hz = 0
+max_hz = 88_000_000
+values = [0, 1, 2]
+labels = { "0" = "IPO", "1" = "AMP1", "2" = "AMP2" }
+
+[[preamp.band_groups]]
+group = 1
+min_hz = 88_000_000
+max_hz = 400_000_000
+values = [0, 1]
+labels = { "0" = "OFF", "1" = "ON" }
+
+[[preamp.band_groups]]
+group = 2
+min_hz = 400_000_000
+max_hz = 470_000_001
+values = [0, 1]
+labels = { "0" = "OFF", "1" = "ON" }
+
 [controls.attenuator]
 style = "selector"
 
@@ -1107,6 +1150,61 @@ display_origin = 300
 display_unit = "Hz"
 quantization = "reject"
 restoration = "exact"
+
+# CW break-in delay (CAT `SD`, FTX-1 CAT manual FTX-1_CAT_OM_ENG_2508-C p.23):
+# the two-digit P1 is a code, not milliseconds — 00: 30, 01: 50, 02: 100,
+# 03: 150, 04: 200, 05: 250, 06..33 in 100 ms steps (ms = (code-3)*100) to
+# 3000 ms. Measured 2026-12-23: `SD;` answers `SD04;`, `SD05;` is accepted,
+# `SD0200;` (the old 4-digit write) is refused with `?;`.
+[controls.break_in_delay]
+mapping = "lookup"
+raw_min = 0
+raw_max = 33
+raw_step = 1
+raw_origin = 0
+display_min = 30
+display_max = 3000
+display_step = 10
+display_origin = 30
+display_unit = "ms"
+quantization = "reject"
+restoration = "exact"
+lookup = [
+  { raw = 0, display = 30 },
+  { raw = 1, display = 50 },
+  { raw = 2, display = 100 },
+  { raw = 3, display = 150 },
+  { raw = 4, display = 200 },
+  { raw = 5, display = 250 },
+  { raw = 6, display = 300 },
+  { raw = 7, display = 400 },
+  { raw = 8, display = 500 },
+  { raw = 9, display = 600 },
+  { raw = 10, display = 700 },
+  { raw = 11, display = 800 },
+  { raw = 12, display = 900 },
+  { raw = 13, display = 1000 },
+  { raw = 14, display = 1100 },
+  { raw = 15, display = 1200 },
+  { raw = 16, display = 1300 },
+  { raw = 17, display = 1400 },
+  { raw = 18, display = 1500 },
+  { raw = 19, display = 1600 },
+  { raw = 20, display = 1700 },
+  { raw = 21, display = 1800 },
+  { raw = 22, display = 1900 },
+  { raw = 23, display = 2000 },
+  { raw = 24, display = 2100 },
+  { raw = 25, display = 2200 },
+  { raw = 26, display = 2300 },
+  { raw = 27, display = 2400 },
+  { raw = 28, display = 2500 },
+  { raw = 29, display = 2600 },
+  { raw = 30, display = 2700 },
+  { raw = 31, display = 2800 },
+  { raw = 32, display = 2900 },
+  { raw = 33, display = 3000 },
+]
 
 # Speech processor (PL) level is 0-100 on the FTX-1 (CAT OM). Declared so the
 # range-aware level RMVR nudges inside the band instead of the 0-255 default
@@ -1531,7 +1629,9 @@ set_squelch_sub    = { cat = { write = "SQ1{level:03d};" } }
 # ── RF Front End ──
 get_attenuator = { cat = { read = "RA0;", parse = "RA0{state};" } }
 set_attenuator = { cat = { write = "RA0{state};" } }
-get_preamp     = { cat = { read = "PA0;", parse = "PA0{value};" } }
+# MOR-6247: PA P1 is the band group of the tuned frequency (see
+# [preamp.band_groups]); the backend fills {band} and the radio echoes it.
+get_preamp     = { cat = { read = "PA{band};", parse = "PA{band}{value};" } }
 set_preamp     = { cat = { write = "PA{band}{value};" } }
 
 # ── DSP / Noise ──
@@ -1608,8 +1708,8 @@ send_cw        = { cat = { write = "KY{type}{mem};" } }
 # KM KEYING MEMORY (CAT manual 2508-C printed p.17): channel 1-5, up to 50
 # characters. send_cw_text writes the text here, then plays it with send_cw.
 write_keyer_memory = { cat = { write = "KM{chan}{mem};" } }
-get_break_in_delay = { cat = { read = "SD;", parse = "SD{delay:04d};" } }
-set_break_in_delay = { cat = { write = "SD{delay:04d};" } }
+get_break_in_delay = { cat = { read = "SD;", parse = "SD{delay:02d};" } }
+set_break_in_delay = { cat = { write = "SD{delay:02d};" } }
 
 # ── Clarifier (RIT/XIT) ──
 get_clarifier  = { cat = { read = "CF000;", parse = "CF000{rx}{tx}{pad:03d};" } }

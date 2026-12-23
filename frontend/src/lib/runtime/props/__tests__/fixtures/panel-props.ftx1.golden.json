@@ -265,7 +265,8 @@
     "breakInChoices": [],
     "autoTuneAvailable": false,
     "cwPitchDomain": null,
-    "keySpeedDomain": null
+    "keySpeedDomain": null,
+    "breakInDelaySteps": null
   },
   "toMeterProps": {
     "sValue": -54,
@@ -304,10 +305,6 @@
   },
   "toAudioSpectrumProps": {
     "filterWidth": 3000,
-    "filterWidthMax": 4000,
-    "ifShift": 0,
-    "pbtInner": 128,
-    "pbtOuter": 128,
     "manualNotch": false,
     "notchFreq": 0,
     "contour": 0,

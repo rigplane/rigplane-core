@@ -90,6 +90,7 @@ from .contract import (  # noqa: TID251
     RigctldCommand,
     RigctldConfig,
     RigctldResponse,
+    is_ptt_off,
     profile_mode_table,
 )
 from .utils import get_mode_reader  # noqa: TID251
@@ -104,6 +105,7 @@ from .routing import (  # noqa: TID251
     _format_raw_scaled_float,
     _format_strength,
     create_routing,
+    rated_max_power_w,
 )
 
 __all__ = ["RigctldHandler"]
@@ -655,10 +657,27 @@ class _RigctldCommandExecutor:
                     )
                 )
                 and self.handler._has_canonical_state_store
-                and self.handler._resolve_rigctld_rf_state()
-                is not tx_interlock.RfState.RX
             ):
-                raise _RigctldCommandFailure(HamlibError.ERJCTED)
+                rf_state = self.handler._resolve_rigctld_rf_state()
+                if rf_state is tx_interlock.RfState.UNKNOWN and isinstance(
+                    classification.command, tx_commands.PttOn
+                ):
+                    # MOR-1810: transmit is not blocked by missing
+                    # confirmation. The PTT observation can be missing or
+                    # stale when a client keys — on the standalone server it
+                    # is periodically not fresh (MOR-1903/MOR-1929 track why)
+                    # — and refusing the key here answered ``RPRT -9``, which
+                    # a hamlib client reads as a hard rig-control failure: a
+                    # logger lost a transmit slot with nothing wrong. The key
+                    # goes out and the missing reading is logged. The
+                    # positive TX reading below still refuses, and so does
+                    # every other BLOCK family on UNKNOWN.
+                    logger.warning(
+                        "rigctld: PTT ON without a usable PTT/RF reading "
+                        "(missing or stale); keying anyway"
+                    )
+                elif rf_state is not tx_interlock.RfState.RX:
+                    raise _RigctldCommandFailure(HamlibError.ERJCTED)
         await self._wait_predecessor()
         if ticket is not None:
             ticket.authority.validate(ticket)
@@ -969,7 +988,12 @@ class RigctldHandler:
         self._key_down_backstop_task: asyncio.Task[None] | None = None
         self._key_down_backstop_token: int = 0
         self._key_down_backstop_session: str | None = None
-        self._routing = create_routing(radio, getattr(config, "max_power_w", 100.0))
+        # MOR-1814: one rated maximum for every RF-power conversion this
+        # seat makes — ``l``/``L RFPOWER`` on a watts-native backend,
+        # ``\power2mW`` and ``\mW2power`` — read once from the radio's
+        # resolved profile, never assumed.
+        self._rated_max_power_w = rated_max_power_w(radio)
+        self._routing = create_routing(radio, self._rated_max_power_w)
         profile = getattr(radio, "profile", None)
         mode_profile = profile if isinstance(profile, RadioProfile) else None
         self._combined_data_mode = bool(
@@ -1079,8 +1103,8 @@ class RigctldHandler:
           honestly report success. UNKNOWN below may not: it is a fault of
           unbounded duration, not a condition that resolves on its own.
         * **Unknown/stale RF truth** — truthful refusal, unchanged from
-          before this design and from what BLOCK-classified families still
-          do inside the executor.
+          before this design and from what the BLOCK-classified families
+          still do inside the executor (the key excepted, MOR-1810).
         """
         classification = _classify_rigctld_tx_intent(intent)
         if (
@@ -1288,7 +1312,12 @@ class RigctldHandler:
 
         * ``link_down`` (``Radio.connected is False``): reads and writes
           are both refused. Nothing can be delivered, and no cached
-          mirror may answer for the radio.
+          mirror may answer for the radio. The release of transmit
+          (``T 0``) is the one exception (MOR-1814): it is attempted
+          anyway and the radio's own result is reported — a backend that
+          is really gone refuses the write before the wire (``EIO``), one
+          that takes it answers ``RPRT 0`` — because a refusal here can
+          never unkey anything.
         * ``state_stale``: commands that may answer from cache are refused
           unless their declared live-read method is available. A cached
           read must not return values the radio may no longer hold.
@@ -1311,6 +1340,8 @@ class RigctldHandler:
             if self._link_loss_reason_logged is not None:
                 logger.info("rigctld link_lost cleared: radio answers again")
                 self._link_loss_reason_logged = None
+            return None
+        if reason == "link_down" and is_ptt_off(cmd):
             return None
         if reason == "state_stale" and cmd.is_set:
             return None
@@ -1695,6 +1726,12 @@ class RigctldHandler:
         ready_token = _RIGCTLD_PTT_READY.set(ptt_ready)
         # Read-only gate
         try:
+            # MOR-1814: the release of transmit is refused by no gate of this
+            # seat. ``--read-only`` and a down link used to answer it
+            # ``EACCESS`` / ``ETIMEOUT`` without one attempt on the radio,
+            # which stranded a keyed transmitter behind a refusal. It takes
+            # the normal path and the reply is the write's real result.
+            release = is_ptt_off(cmd)
             # MOR-4157: link_down refuses reads and writes; state_stale
             # refuses only cache-answered reads (writes must reach the
             # radio). Both before any controller seat is taken.
@@ -1708,9 +1745,7 @@ class RigctldHandler:
                 # ``safety_off`` is the unkey exemption: the typed ``T 0``
                 # and a raw frame that ends a transmission (PTT off,
                 # voice TX memory stop) need no controller seat.
-                safety_off = (
-                    cmd.long_cmd == "set_ptt" and cmd.args and cmd.args[0] == "0"
-                ) or (
+                safety_off = release or (
                     cmd.long_cmd == "send_raw"
                     and _is_raw_transmission_end_args(cmd.args)
                 )
@@ -1719,7 +1754,11 @@ class RigctldHandler:
                         controller.capture()
                     except ControllerError:
                         return _err(HamlibError.EACCESS)
-            if self._config.read_only and (cmd.is_set or cmd.long_cmd == "send_raw"):
+            if (
+                self._config.read_only
+                and (cmd.is_set or cmd.long_cmd == "send_raw")
+                and not release
+            ):
                 logger.debug("read-only: rejecting command %s", cmd.long_cmd)
                 return _err(HamlibError.EACCESS)
 
@@ -2339,21 +2378,22 @@ class RigctldHandler:
         what we started. RF truth decays, so that veto must latch when it is
         seen rather than be re-read at expiry.
 
-        ``UNKNOWN`` fires, and what earns that is decay **after a successful
-        arm** — not a rig that never had RF truth. ``PttOn`` is BLOCK-classified
-        (``_RigctldCommandExecutor.execute``), so against a canonical store the
-        key is already refused unless RF reads ``RX``: a rig with no PTT field
-        never reaches an arm at all. Two routes do reach it. The common one is
-        decay: the field we did observe goes STALE mid-over — polling stops,
+        ``UNKNOWN`` fires. Three routes reach it. Decay **after a successful
+        arm**: the field we did observe goes STALE mid-over — polling stops,
         the link degrades, the provider generation turns over — and the
-        resolver drops to ``UNKNOWN`` with the rig still keyed. The other is a
-        seat with no canonical store, where ``_has_canonical_state_store`` is
-        false, the BLOCK gate is skipped entirely, and a key is accepted at
-        ``rf=unknown`` and arms; not how the server wires this today, but the
-        branch is live. Voiding on either would discard the bound at precisely
-        the moment nothing else is watching. Still strictly safer
-        than the accepted precedent: MOR-1220 fires with no RF check whatever,
-        so this adds a veto and removes none.
+        resolver drops to ``UNKNOWN`` with the rig still keyed. Since
+        MOR-1810 a key is also *accepted* at ``rf=unknown``: a missing or
+        stale PTT reading no longer refuses ``PttOn`` (only a positive TX
+        reading does), so a rig whose PTT is never observed arms here
+        directly and, with no RX ever seen to void it, fires at the
+        deadline. The third is a seat with no canonical store, where
+        ``_has_canonical_state_store`` is false, the BLOCK gate is skipped
+        entirely, and a key is accepted at ``rf=unknown`` and arms; not how
+        the server wires this today, but the branch is live. Voiding on any
+        of these would discard the bound at precisely the moment nothing else
+        is watching. Still strictly safer than the accepted precedent:
+        MOR-1220 fires with no RF check whatever, so this adds a veto and
+        removes none.
 
         The write re-enters :meth:`_route_ptt`, byte-identical to a client
         ``T 0``, so a rig that somehow became managed in between stays the
@@ -3716,10 +3756,11 @@ class RigctldHandler:
     # Power conversion (WSJT-X needs these)
     # ------------------------------------------------------------------
 
-    _MAX_POWER_W: int = 100  # IC-7610 max power
-
     async def _cmd_power2mw(self, cmd: RigctldCommand) -> RigctldResponse:
         """Convert normalized power (0.0-1.0) to milliwatts.
+
+        A fraction of the radio's rated maximum (``self._rated_max_power_w``),
+        the same scale ``RFPOWER`` is read and written on.
 
         Args from rigctl: power_float freq mode (freq/mode ignored).
         """
@@ -3729,11 +3770,13 @@ class RigctldHandler:
             power = float(cmd.args[0])
         except ValueError:
             return _err(HamlibError.EINVAL)
-        mw = int(power * self._MAX_POWER_W * 1000)
+        mw = int(power * self._rated_max_power_w * 1000)
         return RigctldResponse(values=[str(mw)])
 
     async def _cmd_mw2power(self, cmd: RigctldCommand) -> RigctldResponse:
         """Convert milliwatts to normalized power (0.0-1.0).
+
+        The inverse of :meth:`_cmd_power2mw`, on the same rated maximum.
 
         Args from rigctl: mw freq mode (freq/mode ignored).
         """
@@ -3743,7 +3786,7 @@ class RigctldHandler:
             mw = float(cmd.args[0])
         except ValueError:
             return _err(HamlibError.EINVAL)
-        power = mw / (self._MAX_POWER_W * 1000)
+        power = mw / (self._rated_max_power_w * 1000)
         return RigctldResponse(values=[f"{power:.6f}"])
 
     async def _cmd_get_lock_mode(self, cmd: RigctldCommand) -> RigctldResponse:

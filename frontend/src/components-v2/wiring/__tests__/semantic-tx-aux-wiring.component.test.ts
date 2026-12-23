@@ -1036,9 +1036,9 @@ describe('the txAux surface mounts only when the view model carries the group', 
     // MOR-1347: zone-less direct mount keeps rx-tx last, after rx-audio.
     // MOR-2438: the idle READY session span is absent; the hidden status row
     // retains only its RF mark/label contract and occupies no layout space.
-    // MOR-5917: this fixture offers LIVE audio, so the monitor choices are
-    // followed by the listening switch, its hint and its status.
-    + 'section div button button button div label input span span '
+    // MOR-6132: the monitor choices are no longer followed by a listening
+    // switch; noise reduction is a key in the DSP panel.
+    + 'section div button button button '
     // MOR-4829: AF's unavailable explanation adds one sr-only span after its slider.
     + 'label span div div div div div div span output div button button button output div button button output section p span span p div button button ul';
 
@@ -1158,11 +1158,16 @@ describe('the txAux surface does not become a second key path', () => {
 // ── 3. ATU TUNE routes through the App-owned TX authority ──────────────────
 
 const BLOCKING: readonly (readonly [string, ManagedAppTxServerSnapshot])[] = [
-  ['a fault is reported', { intent: 'rx', observedPtt: 'off', lastError: 'on-timeout' }],
   ['PTT is active', { intent: 'ptt', observedPtt: 'on' }],
   ['TRANSMIT is active', { intent: 'transmit', observedPtt: 'on' }],
-  ['the RF state is unknown', { intent: 'rx', observedPtt: 'unknown' }],
   ['TRANSMIT is pending', { intent: 'transmit', observedPtt: 'off' }],
+];
+/** MOR-6189: an owed or unconfirmed release — and a latched fault or RF
+ *  doubt without a held key — never blocks a key-class control: the server
+ *  admits the next key in all of these states. */
+const ADMITTED: readonly (readonly [string, ManagedAppTxServerSnapshot])[] = [
+  ['a fault is reported', { intent: 'rx', observedPtt: 'off', lastError: 'on-timeout' }],
+  ['the RF state is unknown', { intent: 'rx', observedPtt: 'unknown' }],
 ];
 
 describe('ATU TUNE is gated by the live App TX authority', () => {
@@ -1185,6 +1190,20 @@ describe('ATU TUNE is gated by the live App TX authority', () => {
     tune.click();
     flushSync();
     expect(h.atuTune).not.toHaveBeenCalled();
+    expect(txHarness.trace()).toEqual([]);
+  });
+
+  // MOR-6189: the counterpart — the server admits the next key in these
+  // states, so TUNE stays live and fires. Kill-mutation: a fault/RF-doubt
+  // clause back in the shared predicate.
+  it.each(ADMITTED)('admits and fires TUNE while %s (MOR-6189)', (_label, over) => {
+    render();
+    push(over);
+    const tune = q<HTMLButtonElement>('[data-testid="tx-aux-atu-tune"]')!;
+    expect(tune.disabled).toBe(false);
+    tune.click();
+    flushSync();
+    expect(h.atuTune).toHaveBeenCalledOnce();
     expect(txHarness.trace()).toEqual([]);
   });
 

@@ -211,3 +211,31 @@ def test_candidate_pins_moving_ref(tmp_path: Path, monkeypatch, capsys) -> None:
     assert (
         capsys.readouterr().out.strip() == f"promotion proof: OK candidate={candidate}"
     )
+
+
+def test_git_arguments_have_no_braces(tmp_path: Path, monkeypatch) -> None:
+    """MSYS git on Windows expands braces in an argv built by a non-MSYS parent."""
+    repo, candidate = make_repo(tmp_path)
+    git(repo, "tag", "-a", "v3.6.5rc3", "-m", "candidate tag")
+    final = final_commit(repo)
+    git(repo, "tag", "-a", "v3.6.5", "-m", "final tag")
+    run = subprocess.run
+    argvs: list[list[str]] = []
+
+    def recording_run(argv, *args, **kwargs):
+        argvs.append([str(arg) for arg in argv])
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    checked = proof.check_candidate(repo, "v3.6.5rc3")
+    proven = proof.prove_promotion(repo, "v3.6.5rc3", "v3.6.5")
+    assert checked.ok, checked.violations
+    assert proven.ok, proven.violations
+    assert (checked.candidate_sha, proven.candidate_sha, proven.final_sha) == (
+        candidate,
+        candidate,
+        final,
+    )
+    assert any("rev-parse" in argv for argv in argvs), argvs
+    braces = [arg for argv in argvs for arg in argv if "{" in arg or "}" in arg]
+    assert not braces, argvs

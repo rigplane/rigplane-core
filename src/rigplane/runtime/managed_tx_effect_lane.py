@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -26,11 +27,27 @@ _ClaimKey: TypeAlias = tuple[EffectToken, _Operation]
 _Slot: TypeAlias = str | AbortOperation
 _Clock: TypeAlias = Callable[[], float]
 _PoisonGeneration: TypeAlias = Callable[[int], Awaitable[None]]
+#: Settlement errors of an attempt that may never have left for the radio.
+ATTEMPT_EXPIRED_ERROR = "attempt deadline expired"
+STALE_BEFORE_DISPATCH_ERROR = "stale before dispatch"
+
 _ON_OPERATIONS = frozenset({ActuationOperation.PTT_ON, ActuationOperation.TRANSMIT_ON})
 _ON_SLOT = "on"
 _FORCE_SLOT = "force_receive"
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class AttemptCancellation:
+    """Shared across child tasks, including asyncio.wait_for wrappers."""
+
+    deadline_expired: bool = False
+
+
+attempt_cancellation: contextvars.ContextVar[AttemptCancellation | None] = (
+    contextvars.ContextVar("managed_tx_attempt_cancellation", default=None)
+)
 
 
 @runtime_checkable
@@ -305,21 +322,28 @@ class ManagedTxEffectLane:
     async def _actuate(self, claim: _Claim) -> _Outcome:
         async with self._lock:
             if not self._is_current(claim):
-                return _Outcome(ActuationResult.REJECTED, "stale before dispatch")
+                return _Outcome(ActuationResult.REJECTED, STALE_BEFORE_DISPATCH_ERROR)
             claim.started = True
-            claim.provider = asyncio.create_task(
-                self._actuator.actuate(
-                    claim.token,
-                    claim.operation,
-                    is_current=lambda: self._is_current(claim),
+            cancellation = AttemptCancellation()
+            context_token = attempt_cancellation.set(cancellation)
+            try:
+                claim.provider = asyncio.create_task(
+                    self._actuator.actuate(
+                        claim.token,
+                        claim.operation,
+                        is_current=lambda: self._is_current(claim),
+                    )
                 )
-            )
+            finally:
+                attempt_cancellation.reset(context_token)
             provider = claim.provider
         dispatched_at = self._clock()
         done, _ = await asyncio.wait(
             (provider,), timeout=max(0.0, claim.deadline - dispatched_at)
         )
         if not done:
+            if not provider.cancelling():
+                cancellation.deadline_expired = True
             provider.cancel()
             provider.add_done_callback(self._harvest)
             if claim.operation is ActuationOperation.FORCE_RECEIVE:
@@ -332,7 +356,7 @@ class ManagedTxEffectLane:
                     type(self._actuator).__name__,
                     self._clock() - dispatched_at,
                 )
-            return _Outcome(ActuationResult.UNCERTAIN, "attempt deadline expired", True)
+            return _Outcome(ActuationResult.UNCERTAIN, ATTEMPT_EXPIRED_ERROR, True)
         try:
             result = provider.result()
             if not isinstance(result, ActuationResult):

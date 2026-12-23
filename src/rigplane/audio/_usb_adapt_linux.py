@@ -47,6 +47,7 @@ def adapt_linux(raw: RawLinux, portaudio: PortAudioEnumeration) -> UsbSnapshot:
         )
         unavailable.append(Unavailable(normalized, part + ":" + failure["reason"]))
     endpoints = []
+    card_directions: list[tuple[str, tuple[Flow, ...]]] = []
     for row in raw.audio_devices:
         name = row["name"]
         if not name:
@@ -56,6 +57,15 @@ def adapt_linux(raw: RawLinux, portaudio: PortAudioEnumeration) -> UsbSnapshot:
         name = f"{name} (hw:{card},0)"
         os_id = (row["usb_device"] or row["path"]) + ":pcm0"
         owner = row["usb_device"] or "opaque:" + os_id
+        # Captures recorded before MOR-6241 carry no ``pcm``: not known.
+        pcm_suffixes: tuple[tuple[Flow, str], ...] = (("capture", "c"), ("render", "p"))
+        flows: tuple[Flow, ...] = tuple(
+            flow
+            for flow, suffix in pcm_suffixes
+            if f"pcmC{card}D0{suffix}" in (row.get("pcm") or ())
+        )
+        if flows:
+            card_directions.append((owner, flows))
         records = [
             record
             for record in portaudio.devices
@@ -76,4 +86,5 @@ def adapt_linux(raw: RawLinux, portaudio: PortAudioEnumeration) -> UsbSnapshot:
         portaudio,
         tuple(unavailable),
         serial_devices=tuple(sorted({port.node for port in serial_ports if port.node})),
+        card_directions=tuple(card_directions),
     )

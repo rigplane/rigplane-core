@@ -32,7 +32,13 @@ from .contract import HamlibError, RigctldResponse  # noqa: TID251
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["RigctldRouting", "YaesuRouting", "create_routing"]
+__all__ = [
+    "RigctldRouting",
+    "YaesuRouting",
+    "create_routing",
+    "rated_max_power_w",
+    "resolved_radio_profile",
+]
 
 _StateObserver = Callable[[FieldPath, object], None]
 
@@ -213,7 +219,9 @@ def _receiver_for_vfo(vfo: str | None) -> int:
 
 _YAESU_DUMP_STATE: list[str] = [
     "0",  # protocol version
-    "2028",  # rig model — overridden per-radio from TOML by YaesuRouting.dump_state
+    # rig model — placeholder only: YaesuRouting.dump_state always
+    # substitutes it from the radio's TOML (or Dummy for no declared id).
+    "1",  # RIG_MODEL_DUMMY
     "1",  # ITU region
     "30000.000000 56000000.000000 0x1ff -1 -1 0x3 0xf",
     "0 0 0 0 0 0 0",
@@ -265,9 +273,21 @@ class YaesuRouting:
         "TSQL": FieldPath.receiver("main", "operator_toggles", "repeater_tsql"),
     }
 
-    def __init__(self, radio: "Radio", max_power_w: float) -> None:
+    def __init__(
+        self,
+        radio: "Radio",
+        max_power_w: float,
+        *,
+        hamlib_model_id: int | None,
+    ) -> None:
+        # ``hamlib_model_id`` is passed in explicitly by the producer
+        # (``YaesuCatRadio.rigctld_routing``), typed ``int | None`` end to
+        # end: the ``Radio`` protocol deliberately does not declare the
+        # field, and reading it here with ``getattr`` would silently report
+        # Dummy if producer and consumer ever drifted apart.
         self._radio = radio
         self._max_power_w = max_power_w
+        self._hamlib_model_id = hamlib_model_id
         self._state_observer: _StateObserver | None = None
 
     def set_state_observer(self, observer: _StateObserver | None) -> None:
@@ -643,10 +663,15 @@ class YaesuRouting:
 
     def dump_state(self) -> list[str]:
         state = list(_YAESU_DUMP_STATE)
-        # Substitute the rig model from the radio's TOML config (closes #441).
-        # Default 2028 (FTX-1) if the radio doesn't expose hamlib_model_id.
-        model_id = getattr(self._radio, "hamlib_model_id", 2028)
-        state[1] = str(int(model_id))
+        # Substitute the rig model from the radio's TOML config (closes #441),
+        # passed in typed at construction time. Hamlib's dump_state protocol
+        # requires SOME rig_model integer in line 2 — clients parse it
+        # positionally (rigctl_parse.c), and this repo's own rigctld client
+        # never reads it — so a radio whose profile declares no
+        # hamlib_model_id (MOR-6242: None, never an invented number) reports
+        # 1 = RIG_MODEL_DUMMY rather than another rig's id.
+        model_id = self._hamlib_model_id
+        state[1] = "1" if model_id is None else str(int(model_id))
         return state
 
     def get_info(self) -> str:
@@ -656,13 +681,70 @@ class YaesuRouting:
 
 
 # ---------------------------------------------------------------------------
+# Rated maximum TX power
+# ---------------------------------------------------------------------------
+
+# What :func:`rated_max_power_w` answers for a radio whose profile declares
+# no ``[power].max_watts`` — the answer this server gave before it consulted
+# profiles at all. Not a scaling assumption: every profile that declares a
+# rating is scaled by it.
+_UNRATED_PROFILE_POWER_W = 100.0
+
+
+def resolved_radio_profile(radio: object) -> Any | None:
+    """Return a radio's attached profile, else the one its model name resolves to.
+
+    ``None`` when neither identifies a radio (a test double, or a backend that
+    carries neither).
+    """
+    raw_profile = getattr(radio, "profile", None)
+    if raw_profile is not None:
+        return raw_profile
+
+    model = getattr(radio, "model", None)
+    if not isinstance(model, str):
+        return None
+
+    try:
+        from ..profiles import resolve_radio_profile  # noqa: PLC0415
+
+        return resolve_radio_profile(model=model)
+    except Exception:
+        logger.debug("rigctld: failed to resolve radio profile by model", exc_info=True)
+        return None
+
+
+def rated_max_power_w(radio: object) -> float:
+    """The radio's rated maximum TX power in watts — the one scale rigctld uses.
+
+    Read from ``[power].max_watts`` of the radio's resolved profile
+    (:func:`resolved_radio_profile`). Hamlib's ``RFPOWER`` is a fraction of
+    this maximum, so every conversion between that fraction and watts or
+    milliwatts goes through this one value: ``l`` / ``L RFPOWER`` on a
+    watts-native backend and ``\\power2mW`` / ``\\mW2power`` on every radio
+    answer consistently (MOR-1814: an IC-705 reported 100 W where its rating
+    is 10 W).
+
+    A profile that declares no rating keeps the answer this server always
+    gave, :data:`_UNRATED_PROFILE_POWER_W`. The alternatives are worse: an
+    error refuses a conversion this wire has always answered, and ``0`` would
+    make a client that scales its power by ``\\power2mW`` transmit at nothing
+    without a word. Such a profile needs its ``max_watts`` row.
+    """
+    watts = getattr(resolved_radio_profile(radio), "max_watts", None)
+    if isinstance(watts, (int, float)) and not isinstance(watts, bool) and watts > 0:
+        return float(watts)
+    return _UNRATED_PROFILE_POWER_W
+
+
+# ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
 
 
 def create_routing(
     radio: "Radio",
-    max_power_w: float = 100.0,
+    max_power_w: float,
 ) -> RigctldRouting | None:
     """Create a vendor-specific :class:`RigctldRouting` for ``radio``.
 
@@ -673,6 +755,10 @@ def create_routing(
     in the future). Radios that do not — Icom CI-V — return ``None``
     and the handler's built-in Icom routing is used as the default
     path.
+
+    ``max_power_w`` is the radio's rated maximum — callers pass
+    :func:`rated_max_power_w`, the one scale for RF power — and is
+    required: a default here would silently rate every radio the same.
     """
     from rigplane.core.radio_protocol import RigctldRoutable
 

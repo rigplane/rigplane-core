@@ -663,7 +663,8 @@ async def test_cached_tree_does_not_select_missing_endpoint(monkeypatch, virtual
     tree = usb_driver.classify_audio_start_failure(raised.value).tree_overrun
     assert tree == usb_driver.UsbTreeOverrun("native_pending", 125, "last_good", 125)
     assert driver.selected_rx_device is None
-    assert driver.selected_tx_device is None
+    # MOR-6241: the playback device the cached tree named is still found.
+    assert driver.selected_tx_device.index == 5
 
 
 @virtual_clock
@@ -854,6 +855,64 @@ async def test_warm_read_leaves_worker_capacity_for_foreground(monkeypatch):
         assert driver._last_good_tree is not None
     finally:
         await driver.stop_rx()
+
+
+async def test_idle_wait_join_survives_a_cancelled_waiter(monkeypatch):
+    """A waiter that leaves (cancelled: its client went away, a disconnect)
+    must not cancel the shared, still-queued topology read — the next waiter
+    joins the same read and gets its result (MOR-6056).
+
+    The read stays queued and never starts: the pool submit is replaced by a
+    plain Future. On the old join (``wait_for(wrap_future(...))``) the
+    cancellation of the first waiting task propagated into the shared pool
+    future and cancelled the read for everyone; this test then failed at
+    ``assert not queued.cancelled()``.
+    """
+    from concurrent.futures import Future
+
+    from rigplane.audio import usb_driver
+
+    backend, _ = _inject_windows(monkeypatch, _w1_session())
+    queued: Future = Future()  # queued in the pool, not started
+
+    monkeypatch.setattr(
+        usb_driver.bounded_portaudio_pool,
+        "submit_tracked_sync",
+        lambda fn, *, reserve_workers=0: queued,
+    )
+    driver = usb_driver.UsbAudioDriver(backend=backend, serial_port="COM3")
+    driver.warm_usb_tree()
+    flight = driver._usb_tree_read
+    assert flight is not None and not flight.future.done()
+
+    # Observe the join itself: both the old wait_for(wrap_future(...)) and
+    # the reused-waiter join reach asyncio.wrap_future when the waiter
+    # starts waiting on the shared read.
+    joined = asyncio.Event()
+    wrap_future = asyncio.wrap_future
+
+    def observed_wrap(cfut, *, loop=None):
+        if cfut is queued:
+            joined.set()
+        return wrap_future(cfut, loop=loop)
+
+    monkeypatch.setattr(asyncio, "wrap_future", observed_wrap)
+
+    first = asyncio.create_task(driver.wait_usb_tree_read_idle())
+    await await_until(joined.is_set)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    # The leaving waiter must not have cancelled the shared read.
+    assert not queued.cancelled()
+
+    second = asyncio.create_task(driver.wait_usb_tree_read_idle())
+    await asyncio.sleep(0)  # bare loop turn: let the second waiter join
+    queued.set_result(None)  # the queued read finally runs and finishes
+    await await_until(second.done)
+    second.result()  # raises if the join failed
+    read = driver._usb_tree_read
+    assert read is None or read.future.done()
 
 
 @pytest.mark.parametrize("failure", ["none", "empty", "exception"])
@@ -1182,15 +1241,41 @@ def test_windows_public_resolver_uses_shared_rule_for_cmedia_shape(
 
 @pytest.mark.parametrize("index", [1, 5])
 async def test_driver_refuses_pair_indices_missing_from_backend(monkeypatch, index):
-    from rigplane.audio.usb_driver import AudioDeviceSelectionError, UsbAudioDriver
+    """MOR-6241: only the direction whose pair index is gone refuses; the
+    other one starts. Index 1 is the pair's capture device, 5 its playback."""
+    from rigplane.audio.usb_driver import (
+        AudioDeviceSelectionError,
+        UsbAudioDriver,
+        classify_audio_start_failure,
+    )
 
     backend, _ = _inject_windows(monkeypatch, _w1_session())
     devices = [device for device in backend.list_devices() if int(device.id) != index]
     monkeypatch.setattr(backend, "list_devices", lambda: devices)
     driver = UsbAudioDriver(backend=backend, serial_port="COM3")
-    with pytest.raises(AudioDeviceSelectionError, match="enumerated audio devices"):
-        await driver.start_rx(lambda _frame: None)
-    assert not backend.rx_streams
+    missing = "rx" if index == 1 else "tx"
+    try:
+        if missing == "tx":
+            # Only the playback device is gone: receive starts all the same.
+            await driver.start_rx(lambda _frame: None)
+        with pytest.raises(
+            AudioDeviceSelectionError, match="enumerated audio devices"
+        ) as raised:
+            if missing == "rx":
+                await driver.start_rx(lambda _frame: None)
+            else:
+                await driver.start_tx()
+        detail = classify_audio_start_failure(raised.value)
+        assert (detail.detail_reason, detail.missing_direction) == (
+            "topology_mismatch",
+            missing,
+        )
+        assert len(backend.rx_streams) == (0 if missing == "rx" else 1)
+        assert not backend.tx_streams
+        assert not driver.tx_running
+    finally:
+        await driver.stop_tx()
+        await driver.stop_rx()
 
 
 @pytest.mark.parametrize(

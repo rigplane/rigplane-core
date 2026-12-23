@@ -35,16 +35,31 @@ export interface SimState {
   tx_audio_signal_frames: number;
 }
 
+/** The sidecar's `GET /sim/clock` payload (producer: SimLatencyClock in
+ * tests/e2e/remote_web_server.py), on the simulator's monotonic clock. */
+export interface SimLatencyClock {
+  now_s: number;
+  ptt_on: boolean;
+  /** The simulator's own PTT journal as [monotonic seconds, keyed]. */
+  ptt_transitions: [number, boolean][];
+}
+
 /** The producer's field types, as the sidecar serves them at
- * `GET /sim/contract` (the annotations of its SimSnapshot response and
- * SimFreqRequest request dataclasses). A change on either side makes the
- * parser/builder throw instead of mis-reading or mis-sending. */
+ * `GET /sim/contract` (the annotations of its SimSnapshot and
+ * SimLatencyClock responses and SimFreqRequest request dataclasses). A change
+ * on either side makes the parser/builder throw instead of mis-reading or
+ * mis-sending. */
 const SIM_CONTRACT: Record<string, Record<string, string>> = {
   SimSnapshot: {
     ptt_on: 'bool',
     freq_hz: 'int',
     ptt_transitions: 'tuple[tuple[float, bool], ...]',
     tx_audio_signal_frames: 'int',
+  },
+  SimLatencyClock: {
+    now_s: 'float',
+    ptt_on: 'bool',
+    ptt_transitions: 'tuple[tuple[float, bool], ...]',
   },
   SimFreqRequest: { hz: 'int' },
 };
@@ -71,33 +86,53 @@ export function buildFreqRequest(contract: unknown, hz: number): SimFreqRequest 
   return { hz };
 }
 
-/** Validate a sidecar response against the served contract. */
-export function parseSimState(contract: unknown, value: unknown): SimState {
-  assertContract(contract, 'SimSnapshot');
-  const fields = Object.keys(SIM_CONTRACT.SimSnapshot);
-  const bad = (why: string) => new Error(`sim state violates its contract (${why}): ${JSON.stringify(value)}`);
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw bad('not an object');
-  const record = value as Record<string, unknown>;
-  if (Object.keys(record).sort().join() !== fields.sort().join()) {
-    throw bad('keys');
-  }
-  if (typeof record.ptt_on !== 'boolean') throw bad('ptt_on');
-  if (!Number.isInteger(record.freq_hz)) throw bad('freq_hz');
-  if (!Number.isInteger(record.tx_audio_signal_frames)) throw bad('tx_audio_signal_frames');
-  const transitions = record.ptt_transitions;
-  if (
-    !Array.isArray(transitions) ||
-    !transitions.every(
+function isPttTransitions(value: unknown): value is [number, boolean][] {
+  return (
+    Array.isArray(value) &&
+    value.every(
       (row) =>
         Array.isArray(row) &&
         row.length === 2 &&
         typeof row[0] === 'number' &&
         typeof row[1] === 'boolean',
     )
-  ) {
-    throw bad('ptt_transitions');
+  );
+}
+
+function parseSimRecord(
+  contract: unknown,
+  name: string,
+  value: unknown,
+  label: string,
+): { record: Record<string, unknown>; bad: (why: string) => Error } {
+  assertContract(contract, name);
+  const fields = Object.keys(SIM_CONTRACT[name]);
+  const bad = (why: string) => new Error(`${label} violates its contract (${why}): ${JSON.stringify(value)}`);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw bad('not an object');
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).sort().join() !== fields.sort().join()) {
+    throw bad('keys');
   }
+  return { record, bad };
+}
+
+/** Validate a sidecar response against the served contract. */
+export function parseSimState(contract: unknown, value: unknown): SimState {
+  const { record, bad } = parseSimRecord(contract, 'SimSnapshot', value, 'sim state');
+  if (typeof record.ptt_on !== 'boolean') throw bad('ptt_on');
+  if (!Number.isInteger(record.freq_hz)) throw bad('freq_hz');
+  if (!Number.isInteger(record.tx_audio_signal_frames)) throw bad('tx_audio_signal_frames');
+  if (!isPttTransitions(record.ptt_transitions)) throw bad('ptt_transitions');
   return record as unknown as SimState;
+}
+
+/** Validate a `/sim/clock` response against the served contract. */
+export function parseSimLatencyClock(contract: unknown, value: unknown): SimLatencyClock {
+  const { record, bad } = parseSimRecord(contract, 'SimLatencyClock', value, 'sim latency clock');
+  if (typeof record.now_s !== 'number' || !Number.isFinite(record.now_s)) throw bad('now_s');
+  if (typeof record.ptt_on !== 'boolean') throw bad('ptt_on');
+  if (!isPttTransitions(record.ptt_transitions)) throw bad('ptt_transitions');
+  return record as unknown as SimLatencyClock;
 }
 
 function sortKeys(value: unknown): unknown {
@@ -146,6 +181,20 @@ export async function simState(): Promise<SimState> {
   return parseSimState(await contract, await response.json());
 }
 
+/** The simulator's PTT state, journal and current monotonic clock, from
+ * the sidecar (`GET /sim/clock`), validated against the served contract. */
+export async function simLatencyClock(): Promise<SimLatencyClock> {
+  const contract = servedSimContract();
+  const response = await fetch(`${SIM_ORIGIN}/sim/clock`);
+  if (!response.ok) throw new Error(`sidecar /sim/clock answered ${response.status}`);
+  return parseSimLatencyClock(await contract, await response.json());
+}
+
+/** The simulator's current monotonic clock in milliseconds. */
+export async function simNowMs(): Promise<number> {
+  return (await simLatencyClock()).now_s * 1000;
+}
+
 /** Change the frequency on the station side (silent; the radio's ~2 s
  * state-poll cadence carries it to the UI). */
 export async function setStationFrequency(hz: number): Promise<void> {
@@ -162,7 +211,7 @@ export async function setStationFrequency(hz: number): Promise<void> {
  * it must be OFF now, its last journal entry must be an OFF at or after the
  * release, and it must have been keyed between press and release. */
 export function unkeyLatencyMs(
-  state: SimState,
+  state: Pick<SimLatencyClock, 'ptt_on' | 'ptt_transitions'>,
   pressedAtMs: number,
   releasedAtMs: number,
 ): number | null {
@@ -175,6 +224,34 @@ export function unkeyLatencyMs(
   return keyedByThisPress ? last[0] * 1000 - releasedAtMs : null;
 }
 
+/** Why `unkeyLatencyMs` never settled, with the simulator's PTT journal in
+ * milliseconds relative to the release: a release that did not reach the
+ * simulator and a transmission cut before the release read differently. */
+export function describeUnsettledUnkey(
+  state: Pick<SimLatencyClock, 'ptt_on' | 'ptt_transitions'>,
+  pressedAtMs: number,
+  releasedAtMs: number,
+): string {
+  // floor, so that a transition just before the release never prints as 0.
+  const relative = (atMs: number) => Math.floor(atMs - releasedAtMs);
+  const keyedByThisPress = state.ptt_transitions.some(
+    ([at, keyed]) => keyed && at * 1000 >= pressedAtMs && at * 1000 <= releasedAtMs,
+  );
+  const reason = state.ptt_on
+    ? 'still keyed'
+    : keyedByThisPress
+      ? 'was unkeyed before the release'
+      : 'was not keyed between the press and the release';
+  const shown = state.ptt_transitions.slice(-10);
+  const omitted = state.ptt_transitions.length - shown.length;
+  const journal = shown.map(([at, keyed]) => `${keyed ? 'on' : 'off'} ${relative(at * 1000)}`);
+  if (omitted > 0) journal.unshift(`${omitted} older omitted`);
+  return (
+    `${reason}; press at ${relative(pressedAtMs)} ms, release at 0 ms, ` +
+    `PTT transitions (ms): ${journal.join(', ') || 'none'}`
+  );
+}
+
 /** Wait until the simulator has unkeyed for this press/release and return
  * the latency in ms; rejects if it does not within `timeoutMs`. */
 export async function simUnkeyLatencyMs(
@@ -182,12 +259,14 @@ export async function simUnkeyLatencyMs(
   releasedAtMs: number,
   timeoutMs = 10_000,
 ): Promise<number> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs;
   for (;;) {
-    const latency = unkeyLatencyMs(await simState(), pressedAtMs, releasedAtMs);
+    const clock = await simLatencyClock();
+    const latency = unkeyLatencyMs(clock, pressedAtMs, releasedAtMs);
     if (latency !== null) return latency;
-    if (Date.now() > deadline) {
-      throw new Error(`simulator did not unkey within ${timeoutMs} ms`);
+    if (performance.now() > deadline) {
+      const why = describeUnsettledUnkey(clock, pressedAtMs, releasedAtMs);
+      throw new Error(`simulator did not settle unkeyed within ${timeoutMs} ms: ${why}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }

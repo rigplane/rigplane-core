@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from ...exceptions import TimeoutError as RadioTimeoutError
 
 _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
+_MODE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,11 @@ _ERROR_HINTS = {
     -6: "protocol error",
     -8: "communication bus error",
 }
+
+#: Choice lines a ``?`` query may answer before its status line. rigctld
+#: names its modes on one line; a peer that keeps sending lines and no
+#: status has stopped speaking the protocol.
+_CHOICE_LINES_MAX = 64
 
 
 class RigctldCommandError(CommandError):
@@ -79,6 +86,11 @@ class RigctldTransport:
         self._lifecycle_lock = asyncio.Lock()
         self._provider_generation_advance: Callable[[], int] | None = None
         self._connection_retired = True
+        # MOR-6174: the command whose answer line was still outstanding when
+        # its reader was cancelled (set in ``_read_line``, consumed through
+        # ``take_unanswered_read``). Exchanges are serialized, so one value
+        # is enough; nothing but the cancelled reader's own caller reads it.
+        self._unanswered_read: str | None = None
         self._fresh_read_provenance = fresh_read_provenance
         self.last_valid_frame_monotonic: float | None = None
 
@@ -137,6 +149,17 @@ class RigctldTransport:
             pass
         if self._writer is writer:
             self._writer = None
+
+    def take_unanswered_read(self, command: str) -> bool:
+        """Whether *command* was sent and its answer never came before a cancel.
+
+        True once per unanswered read: the fact is consumed here, so a later
+        cancellation of the same command cannot pick it up.
+        """
+        if self._unanswered_read != command:
+            return False
+        self._unanswered_read = None
+        return True
 
     def _retire_connection(
         self,
@@ -220,6 +243,7 @@ class RigctldTransport:
         is_current: Callable[[], bool] | None = None,
         urgent: bool = False,
         _on_admitted: Callable[[object, float], None] | None = None,
+        require_trailing_newline: bool = False,
     ) -> list[str]:
         """Send a command and read a fixed number of response lines.
 
@@ -228,6 +252,10 @@ class RigctldTransport:
         admission tier and the currency guard is checked before the
         command bytes are sent. Ordinary reads leave both at their
         defaults.
+
+        With *require_trailing_newline*, a line counts only once its
+        newline has arrived: a last fragment the peer leaves unterminated
+        when it closes is a closed connection, not a shorter line.
         """
         if response_lines <= 0:
             raise ValueError("response_lines must be > 0")
@@ -253,7 +281,12 @@ class RigctldTransport:
             await self._write_line(command, reader, writer, is_current=guard)
             lines: list[str] = []
             for _ in range(response_lines):
-                line = await self._read_line(command, reader, writer)
+                line = await self._read_line(
+                    command,
+                    reader,
+                    writer,
+                    require_trailing_newline=require_trailing_newline,
+                )
                 if line.startswith("RPRT "):
                     code = _parse_rprt(line, command)
                     if code != 0:
@@ -264,6 +297,54 @@ class RigctldTransport:
                     )
                 lines.append(line)
         return lines
+
+    async def query_choices(self, command: str) -> list[str]:
+        """Send a ``?`` query and return the choice lines the daemon names.
+
+        Hamlib answers such a query the way it answers the set command the
+        query belongs to: zero or more choice lines closed by the
+        ``RPRT`` status that ends every set-command reply. ``M ?`` on
+        rigctld 4.7.2 answers ``AM CW USB LSB RTTY FM WFM CWR RTTYR`` and
+        then ``RPRT 0``.
+
+        A status where the choices would be is a refusal (raised like any
+        failed command) or, for ``RPRT 0``, a daemon that names nothing: an
+        empty list. The closing status is read here with the ordinary read
+        budget and never left for the next command's stale drain: it can
+        arrive in a segment of its own, and a late leftover line would be
+        read as that command's answer.
+
+        A reply that cannot be read to its complete status line costs the
+        connection.
+        """
+        async with self._exchange() as (reader, writer):
+            await self._drain_stale(command, reader, writer)
+            await self._write_line(command, reader, writer)
+            lines: list[str] = []
+            for _ in range(_CHOICE_LINES_MAX):
+                try:
+                    line = await self._read_line(
+                        command, reader, writer, require_trailing_newline=True
+                    )
+                except (CommandError, ValueError) as exc:
+                    # Unreadable or overlong: the rest of the reply is unknown.
+                    await self._close_connection(reader, writer)
+                    raise CommandError(
+                        f"External rigctld returned an unreadable reply to {command!r}."
+                    ) from exc
+                if line.startswith("RPRT "):
+                    code = _parse_rprt(line, command)
+                    if code != 0:
+                        _raise_rprt(command, code)
+                    return lines
+                lines.append(line)
+            # No status behind a whole page of lines: the reply has no end
+            # the next command could be synced to, so the connection goes.
+            await self._close_connection(reader, writer)
+            raise CommandError(
+                f"External rigctld returned more than {_CHOICE_LINES_MAX} lines "
+                f"for query {command!r} without a status line."
+            )
 
     async def query_decoded(
         self,
@@ -438,11 +519,19 @@ class RigctldTransport:
         command: str,
         reader: asyncio.StreamReader | None,
         writer: asyncio.StreamWriter | None,
+        *,
+        require_trailing_newline: bool = False,
     ) -> str:
         if reader is None:
             raise RadioConnectionError("External rigctld connection is closed.")
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=self.timeout)
+        except asyncio.CancelledError:
+            # Cancelled with this command's answer still outstanding. The
+            # exchange retires the socket on the way out; whether the
+            # silence means anything is the caller's decision (MOR-6174).
+            self._unanswered_read = command
+            raise
         except TimeoutError as exc:
             await self._close_connection(reader, writer)
             raise RadioTimeoutError(
@@ -455,7 +544,7 @@ class RigctldTransport:
                 f"Connection to external rigctld at {self.host}:{self.port} "
                 f"failed while reading response to {command!r}: {exc}"
             ) from exc
-        if raw == b"":
+        if raw == b"" or (require_trailing_newline and not raw.endswith(b"\n")):
             await self._close_connection(reader, writer)
             raise RadioConnectionError(
                 f"External rigctld at {self.host}:{self.port} closed the "

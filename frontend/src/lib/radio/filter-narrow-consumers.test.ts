@@ -17,7 +17,6 @@ import type { Capabilities, FilterModeConfig } from '$lib/types/capabilities';
 import type { FieldStatus, ServerState } from '$lib/types/state';
 import {
   resolveFilterModeConfig,
-  toAudioSpectrumProps,
   toFilterProps,
 } from '../runtime/props/panel-props';
 import { toRadioViewModel } from '../runtime/adapters/radio-view-model-adapter';
@@ -90,10 +89,6 @@ describe.each(cases)('narrow $case selects the $min-$max table', ({ case: narrow
     expect(props.filterConfig?.table).toEqual(table);
     expect(props.filterWidthMin).toBe(min);
     expect(props.filterWidthMax).toBe(max);
-  });
-
-  it('toAudioSpectrumProps caps the ceiling at the active table', () => {
-    expect(toAudioSpectrumProps(state, caps).filterWidthMax).toBe(max);
   });
 
   it('deriveModeFilter resolves the active configuration', () => {

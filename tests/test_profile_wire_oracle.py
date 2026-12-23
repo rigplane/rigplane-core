@@ -736,8 +736,9 @@ async def test_oracle_bytes_match_production(label: str, key: _Key) -> None:
 # - ``set_af_level`` / ``set_rf_gain`` / ``set_squelch`` and their
 #   ``_sub`` twins <- ``set_af_level`` / ``set_rf_gain`` /
 #   ``set_squelch`` with ``receiver`` 0 / 1;
-# - ``set_preamp`` <- ``set_preamp(level=1, band=0)`` (single path, the
-#   receiver argument is accepted but selects nothing);
+# - ``set_preamp`` <- ``set_preamp(level=1, band=<P1>)`` (single path; P1
+#   is the band group of the tuned frequency, MOR-6247: 0 HF/50 MHz,
+#   1 VHF, 2 UHF, picked by the backend and never by a caller);
 #   ``set_attenuator`` <- ``set_attenuator`` (single ``RA0`` path);
 # - ``set_agc`` / ``set_agc_sub`` <- ``set_agc(mode=1, receiver)``
 #   (FAST = 1); ``set_nb_level`` / ``set_nr_level`` and their ``_sub``
@@ -821,6 +822,12 @@ _FTX1_MAPPING: dict[_Key, _ProductionCall] = {
     ),
     ("preamp", "none", "set", "HF AMP1 (0 IPO, 1 AMP1, 2 AMP2)"): (
         _ProductionCall("set_preamp", {"band": "0", "value": "1"})
+    ),
+    ("preamp", "none", "set", "VHF AMP on (P1 1; 0 off, 1 on)"): (
+        _ProductionCall("set_preamp", {"band": "1", "value": "1"})
+    ),
+    ("preamp", "none", "set", "UHF AMP on (P1 2; 0 off, 1 on)"): (
+        _ProductionCall("set_preamp", {"band": "2", "value": "1"})
     ),
     ("attenuator", "none", "set", "ON (0 OFF, 1 ON)"): (
         _ProductionCall("set_attenuator", {"state": "1"})

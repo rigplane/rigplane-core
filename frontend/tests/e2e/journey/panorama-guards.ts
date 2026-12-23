@@ -39,3 +39,30 @@ export function expectPanoramaClean(watch: PanoramaErrorWatch): void {
     'console errors',
   ).toEqual([]);
 }
+
+/**
+ * A control session that lapses in the middle of a row (a page or host frozen
+ * past the 6 s controller lease) loses the input made while the page
+ * reconnects: commands are never replayed into a new session. The frequency is
+ * then short, and a bare frequency assertion would blame tuning. This reports
+ * the lost session instead. It changes only the failure text: a row whose
+ * frequency is right still passes.
+ */
+export function watchRadioFrequency(
+  page: Page,
+  port: number,
+): (expectedHz: number, timeoutMs?: number) => Promise<void> {
+  let drops = 0;
+  page.on('websocket', (socket) => {
+    if (new URL(socket.url()).pathname === '/api/v1/ws') socket.on('close', () => { drops += 1; });
+  });
+  return async (expectedHz, timeoutMs = 10_000) => {
+    await expect.poll(async () => {
+      const response = await page.request.get(`http://127.0.0.1:${port}/api/v1/state`);
+      const hz = ((await response.json()) as { main?: { freqHz?: number } }).main?.freqHz;
+      return hz !== expectedHz && drops > 0
+        ? `control session lost: /api/v1/ws closed ${drops}x mid-row, radio left at ${hz}`
+        : hz;
+    }, { timeout: timeoutMs }).toBe(expectedHz);
+  };
+}

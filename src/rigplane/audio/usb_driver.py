@@ -41,6 +41,7 @@ from ._usb_pairing import (
     AudioCandidateList,
     PairingCheckFailure,
     RefusalReason,
+    WindowsAudioTopologyError,
     candidate_stable_id,
     candidates_for_serial_port,
     same_endpoint_records,
@@ -131,6 +132,9 @@ _USB_NAME_PATTERNS: tuple[str, ...] = (
     "ftdi",
 )
 
+AudioDirection = Literal["rx", "tx"]
+"""A receive (``rx``) or transmit (``tx``) audio direction."""
+
 
 class AudioDeviceSelectionError(RuntimeError):
     """Raised when no suitable USB audio device can be selected.
@@ -138,11 +142,13 @@ class AudioDeviceSelectionError(RuntimeError):
     ``detail_reason`` is the internal reason :func:`classify_audio_start_failure`
     publishes for the refusal: a class default, or the value the raise site
     names. ``candidates`` are the devices the refusal offered for explicit
-    choice.
+    choice. ``missing_direction`` is the direction whose device is missing
+    behind the refusal when it is one direction's own (MOR-6241).
     """
 
     detail_reason: AudioStartFailureDetailReason = "unclassified"
     tree_overrun: UsbTreeOverrun | None = None
+    missing_direction: AudioDirection | None = None
 
     def __init__(
         self,
@@ -150,11 +156,13 @@ class AudioDeviceSelectionError(RuntimeError):
         *,
         candidates: tuple[AudioCandidate, ...] = (),
         detail_reason: AudioStartFailureDetailReason | None = None,
+        missing_direction: AudioDirection | None = None,
     ) -> None:
         super().__init__(message)
         self.candidates = candidates
         if detail_reason is not None:
             self.detail_reason = detail_reason
+        self.missing_direction = missing_direction
 
 
 class AudioDeviceAmbiguousError(AudioDeviceSelectionError):
@@ -285,6 +293,8 @@ class AudioStartFailureDetail:
     ``None`` for every other category and a refusal raised without them. It
     carries the endpoint's PortAudio name and the refusal's PortAudio error
     text: the local API publishes them (MOR-5628), and nothing else may.
+    ``missing_direction`` (MOR-6241) is the direction whose device is
+    missing when the refusal is one direction's own; ``None`` otherwise.
     """
 
     reason: AudioStartFailureReason
@@ -295,6 +305,7 @@ class AudioStartFailureDetail:
     pairing_check: PairingCheckFailure | None = None
     tree_overrun: UsbTreeOverrun | None = None
     busy: AudioBusyFacts | None = None
+    missing_direction: AudioDirection | None = None
 
 
 def _exception_chain(exc: BaseException) -> list[BaseException]:
@@ -415,6 +426,7 @@ def classify_audio_start_failure(exc: BaseException) -> AudioStartFailureDetail:
                 reason="usb_ambiguous",
                 detail_reason=error.detail_reason,
                 tree_overrun=error.tree_overrun,
+                missing_direction=error.missing_direction,
             )
         if isinstance(error, AudioTopologyUnavailableError):
             # The name fallback listed the devices when it refused.
@@ -425,6 +437,7 @@ def classify_audio_start_failure(exc: BaseException) -> AudioStartFailureDetail:
                 listed=error.candidates,
                 pairing_check=error.pairing_check,
                 tree_overrun=error.tree_overrun,
+                missing_direction=error.missing_direction,
             )
         for types, category, detail_reason in reasons:
             if isinstance(error, types):
@@ -444,6 +457,7 @@ def classify_audio_start_failure(exc: BaseException) -> AudioStartFailureDetail:
                 reason="other",
                 detail_reason=error.detail_reason,
                 tree_overrun=error.tree_overrun,
+                missing_direction=error.missing_direction,
             )
     return AudioStartFailureDetail(reason="other", detail_reason="unclassified")
 
@@ -1375,6 +1389,130 @@ def _auto_pick(
     return ranked[0]
 
 
+def _no_device(direction: AudioDirection) -> AudioDeviceSelectionError:
+    """A direction's own refusal: nothing is listed for it."""
+    return AudioDeviceSelectionError(
+        f"No suitable {direction.upper()} USB audio device was found.",
+        detail_reason="no_rx_device" if direction == "rx" else "no_tx_device",
+        missing_direction=direction,
+    )
+
+
+SelectionRefusal = AudioDeviceSelectionError | WindowsAudioTopologyError
+"""What a direction's selection refused with; its start raises it."""
+
+
+@dataclass(frozen=True, slots=True)
+class UsbAudioSelection:
+    """What device selection found for each direction (MOR-6241).
+
+    Each side is the device, or the refusal a start of that direction
+    raises. A start raises only the refusal of the direction it needs;
+    duplex needs both devices. Every selection path fills this one result:
+    saved or automatic devices without a topology, saved selectors against
+    a snapshot, and USB pairing.
+    """
+
+    rx: UsbAudioDevice | SelectionRefusal
+    tx: UsbAudioDevice | SelectionRefusal
+
+    def device(self, direction: AudioDirection) -> UsbAudioDevice:
+        """The device for *direction*, or that direction's own refusal raised."""
+        side = self.rx if direction == "rx" else self.tx
+        if isinstance(side, Exception):
+            raise side
+        return side
+
+    @property
+    def found(self) -> tuple[UsbAudioDevice | None, UsbAudioDevice | None]:
+        """Both sides as the selection cache keeps them: ``None`` where refused."""
+        rx, tx = self.rx, self.tx
+        return (
+            None if isinstance(rx, Exception) else rx,
+            None if isinstance(tx, Exception) else tx,
+        )
+
+    def __iter__(self) -> Iterator[UsbAudioDevice]:
+        """The strict pair: both devices, or the first missing side's refusal."""
+        yield self.device("rx")
+        yield self.device("tx")
+
+
+def _select_usb_audio_devices(
+    devices: list[UsbAudioDevice],
+    *,
+    rx_device: str | None,
+    tx_device: str | None,
+    snapshot: UsbSnapshot | None = None,
+    prefer_hostapi: str | None = None,
+) -> UsbAudioSelection:
+    """Select RX/TX devices, each direction on its own (MOR-6241).
+
+    A saved device that is listed is used whatever became of the other
+    direction. A saved device that is not listed refuses its own direction
+    with ``override_not_found`` and is never replaced by another. A
+    direction nothing is saved for takes the device saved for the other
+    direction and, when that one is not listed, refuses with it: no
+    stranger is picked in its place. A direction nothing is listed for
+    refuses with its own reason. Without saved devices, a device carrying
+    both directions is preferred.
+    """
+    rx_candidates = [dev for dev in devices if dev.supports_rx]
+    tx_candidates = [dev for dev in devices if dev.supports_tx]
+    duplex_candidates = [dev for dev in devices if dev.duplex]
+    plans: tuple[
+        tuple[
+            AudioDirection,
+            str | None,
+            list[UsbAudioDevice],
+            Callable[[UsbAudioDevice], bool],
+        ],
+        ...,
+    ] = (
+        ("rx", rx_device, rx_candidates, lambda dev: dev.supports_rx),
+        ("tx", tx_device, tx_candidates, lambda dev: dev.supports_tx),
+    )
+    found: dict[str, UsbAudioDevice] = {}
+    refusals: dict[str, AudioDeviceSelectionError] = {}
+
+    for direction, override, candidates, _ in plans:
+        if override is None:
+            continue
+        try:
+            found[direction] = _find_by_override(
+                candidates,
+                override=override,
+                direction=direction,
+                snapshot=snapshot,
+                prefer_hostapi=prefer_hostapi,
+            )
+        except AudioDeviceSelectionError as exc:
+            if exc.detail_reason == "override_not_found":
+                exc.missing_direction = direction
+            refusals[direction] = exc
+    for direction, _, candidates, _ in plans:
+        if not candidates and direction not in refusals:
+            refusals[direction] = _no_device(direction)
+    pick = _auto_pick(duplex_candidates, direction="rx") if duplex_candidates else None
+    for index, (direction, override, candidates, supports) in enumerate(plans):
+        other, other_override, _, _ = plans[1 - index]
+        if override is not None or direction in found or direction in refusals:
+            continue
+        if other_override is None:
+            found[direction] = pick or _auto_pick(candidates, direction=direction)
+        elif other in found and supports(found[other]):
+            found[direction] = found[other]
+        elif other in found:
+            found[direction] = _auto_pick(candidates, direction=direction)
+        else:
+            refusals[direction] = refusals[other]
+
+    def side(direction: str) -> UsbAudioDevice | AudioDeviceSelectionError:
+        return found[direction] if direction in found else refusals[direction]
+
+    return UsbAudioSelection(side("rx"), side("tx"))
+
+
 def select_usb_audio_devices(
     devices: list[UsbAudioDevice],
     *,
@@ -1385,84 +1523,43 @@ def select_usb_audio_devices(
 ) -> tuple[UsbAudioDevice, UsbAudioDevice]:
     """Select RX/TX devices deterministically with override precedence.
 
+    Strict: a direction without a device raises its refusal, RX before TX.
+    The per-direction result is :func:`_select_usb_audio_devices`.
+
     *prefer_hostapi* (MOR-4030) names the host API a stable ``<host API>|...``
     selector moves to when the same endpoint is listed there.
     """
-    rx_candidates = [dev for dev in devices if dev.supports_rx]
-    tx_candidates = [dev for dev in devices if dev.supports_tx]
-    duplex_candidates = [dev for dev in devices if dev.duplex]
+    selection = _select_usb_audio_devices(
+        devices,
+        rx_device=rx_device,
+        tx_device=tx_device,
+        snapshot=snapshot,
+        prefer_hostapi=prefer_hostapi,
+    )
+    return selection.device("rx"), selection.device("tx")
 
-    for candidates, override, direction in (
-        (rx_candidates, rx_device, "rx"),
-        (tx_candidates, tx_device, "tx"),
-    ):
-        if not candidates and override is not None and "|" in override:
-            _find_by_override(
-                candidates,
-                override=override,
-                direction=direction,
-                snapshot=snapshot,
-                prefer_hostapi=prefer_hostapi,
-            )
 
-    if not rx_candidates:
-        raise AudioDeviceSelectionError(
-            "No suitable RX USB audio device was found.", detail_reason="no_rx_device"
-        )
-    if not tx_candidates:
-        raise AudioDeviceSelectionError(
-            "No suitable TX USB audio device was found.", detail_reason="no_tx_device"
-        )
+def _mapped_device(
+    devices: list[UsbAudioDevice], index: int | None, direction: AudioDirection
+) -> UsbAudioDevice | AudioDeviceSelectionError:
+    """The enumerated device a pairing index names, or the direction's refusal.
 
-    if rx_device is None and tx_device is None and duplex_candidates:
-        selected = _auto_pick(duplex_candidates, direction="rx")
-        return selected, selected
-
-    selected_rx: UsbAudioDevice
-    selected_tx: UsbAudioDevice
-
-    if rx_device is not None:
-        selected_rx = _find_by_override(
-            rx_candidates,
-            override=rx_device,
-            direction="rx",
-            snapshot=snapshot,
-            prefer_hostapi=prefer_hostapi,
+    A pairing without an index for the direction (the OS lists only the
+    codec's other direction) is that direction's own refusal (MOR-6241). An
+    index naming no enumerated device with that direction is the topology
+    mismatch it always was — refused for that direction alone, so the other
+    one still starts.
+    """
+    if index is None:
+        return _no_device(direction)
+    device = next((dev for dev in devices if dev.index == index), None)
+    if device is None or not getattr(device, "supports_" + direction):
+        return AudioDeviceSelectionError(
+            "USB topology does not match enumerated audio devices.",
+            detail_reason="topology_mismatch",
+            missing_direction=direction,
         )
-    elif tx_device is not None:
-        selected_tx = _find_by_override(
-            tx_candidates,
-            override=tx_device,
-            direction="tx",
-            snapshot=snapshot,
-            prefer_hostapi=prefer_hostapi,
-        )
-        selected_rx = (
-            selected_tx
-            if selected_tx.supports_rx
-            else _auto_pick(rx_candidates, direction="rx")
-        )
-    else:
-        selected_rx = _auto_pick(rx_candidates, direction="rx")
-
-    if tx_device is not None:
-        selected_tx = _find_by_override(
-            tx_candidates,
-            override=tx_device,
-            direction="tx",
-            snapshot=snapshot,
-            prefer_hostapi=prefer_hostapi,
-        )
-    elif rx_device is not None and selected_rx.supports_tx:
-        selected_tx = selected_rx
-    else:
-        selected_tx = (
-            selected_rx
-            if selected_rx.supports_tx
-            else _auto_pick(tx_candidates, direction="tx")
-        )
-
-    return selected_rx, selected_tx
+    return device
 
 
 def _get_uid_map() -> dict[str, str]:
@@ -1653,6 +1750,8 @@ class UsbAudioTreeDriver(Protocol):
     def warm_usb_tree(self) -> None: ...
 
     def invalidate_usb_tree(self) -> None: ...
+
+    async def wait_usb_tree_read_idle(self) -> None: ...
 
 
 @dataclass(slots=True)
@@ -1960,17 +2059,14 @@ class UsbAudioDriver:
             -TX_HEALTH_RETIRED:
         ]
 
-    def _ensure_selected_devices(self) -> tuple[UsbAudioDevice, UsbAudioDevice]:
-        devices = _devices_from_backend(self._backend)
-
-        selected_rx, selected_tx = select_usb_audio_devices(
-            devices,
+    def _ensure_selected_devices(self) -> UsbAudioSelection:
+        selection = _select_usb_audio_devices(
+            _devices_from_backend(self._backend),
             rx_device=self._config.rx_device,
             tx_device=self._config.tx_device,
         )
-        self._selected_rx = selected_rx
-        self._selected_tx = selected_tx
-        return selected_rx, selected_tx
+        self._selected_rx, self._selected_tx = selection.found
+        return selection
 
     def _uses_usb_topology(self, system: str) -> bool:
         rx, tx = self._config.rx_device, self._config.tx_device
@@ -2071,6 +2167,41 @@ class UsbAudioDriver:
                 self._start_usb_tree_read(key, self._config, warm=True)
             except AudioWorkerPoolSaturatedError:
                 pass
+
+    async def wait_usb_tree_read_idle(self) -> None:
+        """Wait until no USB topology read is running (MOR-6056).
+
+        Joins the one shared read the driver already runs: it never starts
+        a read and never raises a read's error to the waiter. The join is
+        bounded by the reader's own limit
+        (``_USB_TOPOLOGY_READER_TIMEOUT_S``, the timeout every read is
+        started with): a read that outlives it — a worker that never comes
+        back — is left behind instead of re-joined, so the wait cannot
+        park the repair loop forever; the caller's next attempt then meets
+        the still-unready list on its own budget. A read that starts
+        after this returns is not waited on; the caller re-checks before
+        it acts. The join never cancels the shared read: the waiting task
+        timing out or being cancelled leaves the read running for the
+        other waiters.
+        """
+        while True:
+            with self._usb_tree_lock:
+                read = self._usb_tree_read
+                if read is None or read.future.done():
+                    return
+            try:
+                # Join through the read's own reused waiter (asyncio.wait,
+                # no cancel propagation): wait_for(wrap_future(...)) would
+                # cancel the shared pool future on timeout or when this
+                # waiting task is cancelled, killing the read for everyone.
+                await read.wait(_USB_TOPOLOGY_READER_TIMEOUT_S)
+            except Exception:
+                # The joined read failed (its error stays with the read)
+                # or outlived the reader's own limit: either way the wait
+                # is over — the caller re-checks and acts. A cancel of this
+                # waiting task itself (CancelledError, not caught) still
+                # propagates.
+                return
 
     def _usable_usb_tree(
         self,
@@ -2215,9 +2346,9 @@ class UsbAudioDriver:
             )
             return records, "device_tree_read_budget_exceeded", overrun
 
-    async def _select_devices_bounded(
-        self, *, direction: str
-    ) -> tuple[UsbAudioDevice, UsbAudioDevice]:
+    async def _select_devices_bounded(self, *, direction: str) -> UsbAudioSelection:
+        """Resolve both directions off the event loop; a start raises only its own side (MOR-6241)."""
+
         from ._usb_pairing import WindowsAudioTopologyError
 
         serial_port = self._serial_port
@@ -2255,16 +2386,9 @@ class UsbAudioDriver:
         records, read_check, overrun = await self._read_usb_tree_bounded(
             (system, serial_port, generation), config, topology_timeout
         )
-        try:
-            selected = await bounded_portaudio_pool.run_bounded(
-                lambda: self._select_topology_devices(
-                    devices, records, serial_port or ""
-                ),
-                what="device enumeration",
-                direction=direction,
-                timeout=remaining(),
-            )
-        except (AudioDeviceSelectionError, WindowsAudioTopologyError) as exc:
+
+        def describe(exc: Exception) -> None:
+            """Attach what is known about the tree read to a selection refusal."""
             if isinstance(exc, AudioTopologyUnavailableError):
                 exc.pairing_check = read_check
             elif (
@@ -2275,6 +2399,18 @@ class UsbAudioDriver:
             ):
                 exc.refusal = replace(exc.refusal, pairing_check=read_check)
             setattr(exc, "tree_overrun", overrun)
+
+        try:
+            selected = await bounded_portaudio_pool.run_bounded(
+                lambda: self._select_topology_devices(
+                    devices, records, serial_port or ""
+                ),
+                what="device enumeration",
+                direction=direction,
+                timeout=remaining(),
+            )
+        except (AudioDeviceSelectionError, WindowsAudioTopologyError) as exc:
+            describe(exc)
             raise
         except AudioWorkerPoolSaturatedError as exc:
             if overrun is None:
@@ -2293,7 +2429,19 @@ class UsbAudioDriver:
             or config is not self._config
         ):
             raise AudioDriverLifecycleError("USB audio selection context changed.")
-        self._selected_rx, self._selected_tx = selected
+        # A refusal kept as one direction's side (MOR-6241) is raised later by
+        # that direction's start, outside this method: it carries the same
+        # facts a refusal raised here does.
+        for side in (selected.rx, selected.tx):
+            if isinstance(side, Exception):
+                describe(side)
+        self._selected_rx, self._selected_tx = selected.found
+        # The direction this start needs raises its own refusal here; the
+        # other direction's stays a side and never stops it.
+        if direction == "duplex":
+            # Both sides are needed: the strict pair raises the first missing one.
+            return UsbAudioSelection(*selected)
+        selected.device("tx" if direction == "tx" else "rx")
         return selected
 
     def _select_topology_devices(
@@ -2301,7 +2449,7 @@ class UsbAudioDriver:
         devices: list[UsbAudioDevice],
         records: RawWindows | RawMacos | RawLinux,
         serial_port: str,
-    ) -> tuple[UsbAudioDevice, UsbAudioDevice]:
+    ) -> UsbAudioSelection:
         from ._usb_pairing import PairRefused, pair, pairing_refusal_error
 
         sd_module = _extract_sounddevice_module(self._backend)
@@ -2323,7 +2471,7 @@ class UsbAudioDriver:
                 else {}
             )
             if self._config.rx_device is not None or self._config.tx_device is not None:
-                return select_usb_audio_devices(
+                return _select_usb_audio_devices(
                     devices,
                     rx_device=self._config.rx_device,
                     tx_device=self._config.tx_device,
@@ -2333,14 +2481,10 @@ class UsbAudioDriver:
             mapping = pair(snapshot, serial_port, self._usb_identity, **prefer)
             if isinstance(mapping, PairRefused):
                 raise pairing_refusal_error(mapping)
-            rx = next((d for d in devices if d.index == mapping.rx_index), None)
-            tx = next((d for d in devices if d.index == mapping.tx_index), None)
-            if rx is None or tx is None or not rx.supports_rx or not tx.supports_tx:
-                raise AudioDeviceSelectionError(
-                    "USB topology does not match enumerated audio devices.",
-                    detail_reason="topology_mismatch",
-                )
-            return rx, tx
+            return UsbAudioSelection(
+                _mapped_device(devices, mapping.rx_index, "rx"),
+                _mapped_device(devices, mapping.tx_index, "tx"),
+            )
         candidates = [d for d in devices if _name_score(d.name) < 99]
         for direction in ("rx", "tx"):
             identities = {
@@ -2359,7 +2503,7 @@ class UsbAudioDriver:
                     "select explicit RX/TX devices for the serial radio.",
                     candidates=_candidates(snapshot, None, {}, include_unmatched=True),
                 )
-        return select_usb_audio_devices(candidates)
+        return _select_usb_audio_devices(candidates, rx_device=None, tx_device=None)
 
     def list_devices(self) -> list[UsbAudioDevice]:
         """List normalized devices from the active audio backend."""
@@ -2857,6 +3001,13 @@ class UsbAudioDriver:
                 logger.warning("usb-audio: device refresh failed", exc_info=True)
                 raise first from None
             if not refreshed or self._stop_epoch != epoch:
+                if not refreshed and self._stop_epoch == epoch:
+                    logger.info(
+                        "usb-audio: %s start failed (%s); the device re-scan "
+                        "was declined — a stream is open in the process",
+                        direction.upper(),
+                        first,
+                    )
                 raise first
             logger.info(
                 "usb-audio: %s start failed (%s); retrying after a device re-scan",
@@ -2994,7 +3145,7 @@ class UsbAudioDriver:
         await self._close_owned_stream("_rx_stream", direction="rx")
         if self._duplex_stream is not None and not self.tx_running:
             await self._close_owned_stream("_duplex_stream", direction="duplex")
-        selected_rx, _ = await self._select_devices_bounded(direction="rx")
+        selected_rx = (await self._select_devices_bounded(direction="rx")).device("rx")
         sr = self._config.sample_rate if sample_rate is None else sample_rate
         ch = self._config.channels if channels is None else channels
         fm = self._config.frame_ms if frame_ms is None else frame_ms
@@ -3133,9 +3284,18 @@ class UsbAudioDriver:
         is consulted — the decision never triggers on-loop enumeration,
         and a cold cache cannot silently take the two-stream path on an
         exclusive device.
+
+        MOR-6241: only the playback device is needed. With no capture
+        device there is no shared device, so the plain output stream is
+        right; with both, the exclusive policy below is unchanged.
         """
-        selected_rx, selected_tx = await self._select_devices_bounded(direction="tx")
-        if resolve_usb_duplex_mode(selected_rx, selected_tx) == "exclusive":
+        selection = await self._select_devices_bounded(direction="tx")
+        selected_tx = selection.device("tx")
+        selected_rx = selection.found[0]
+        if (
+            selected_rx is not None
+            and resolve_usb_duplex_mode(selected_rx, selected_tx) == "exclusive"
+        ):
             await self._start_tx_exclusive(
                 sample_rate=sample_rate,
                 channels=channels,
@@ -3315,8 +3475,12 @@ class UsbAudioDriver:
         """
         await self._close_owned_stream("_duplex_stream", direction="duplex")
         if selected is None:
-            selected = await self._select_devices_bounded(direction="duplex")
-        selected_rx, selected_tx = selected
+            # The strict pair: both devices, or the first missing side's refusal.
+            selected_rx, selected_tx = await self._select_devices_bounded(
+                direction="duplex"
+            )
+        else:
+            selected_rx, selected_tx = selected
         if selected_rx.index != selected_tx.index:
             raise AudioDriverLifecycleError(
                 "Duplex stream requires RX and TX on the SAME device "

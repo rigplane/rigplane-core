@@ -8,7 +8,10 @@ const harness = vi.hoisted(() => ({
   runs: new Map<string, (context: unknown, info: unknown) => Promise<void>>(),
 }));
 vi.mock('@playwright/test', () => ({ expect,
-  test: (name: string, run: (context: unknown, info: unknown) => Promise<void>) => { harness.runs.set(name, run); },
+  test: Object.assign(
+    (name: string, run: (context: unknown, info: unknown) => Promise<void>) => { harness.runs.set(name, run); },
+    { describe: { configure: () => {} }, setTimeout: () => {} },
+  ),
 }));
 vi.mock('../../../../tests/e2e/journey/server-process', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../../../tests/e2e/journey/server-process')>(),

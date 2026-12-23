@@ -4,18 +4,27 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import functools
 import json
 import logging
+import threading
 import types
 import wave
+from collections.abc import Iterator
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, get_args
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from cli_main_harness import run_main
+from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
 
 from _caps import FULL_ICOM_CAPS
 from rigplane.backends.config import LanBackendConfig, SerialBackendConfig
+from rigplane.backends.hamlib_probe import AuditOperation, SAFE_PROBE_OPERATIONS
 from rigplane.cli import (
     _apply_log_level,
     _build_parser,
@@ -35,7 +44,7 @@ from rigplane.cli import (
     main,
 )
 from rigplane.core.capabilities import CAP_ATTENUATOR
-from rigplane.discovery import RadioDiscoveryResult
+from rigplane.discovery import ProbeOptions, RadioDiscoveryResult
 from rigplane.profiles import get_radio_profile
 from rigplane.radio_protocol import (
     AdvancedControlCapable,
@@ -1872,9 +1881,10 @@ async def test_cmd_discover_hamlib_serial_candidate_json_and_human_output(
 
 
 @pytest.mark.asyncio
-async def test_cmd_discover_hamlib_validation_is_read_only_and_auto_selects_single_high(
+async def test_cmd_discover_hamlib_validation_without_reported_number_is_medium(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """A hint with no reported number never confirms: medium, not selectable."""
     from fake_rigctld import FakeRigctldServer, FakeRigctldState
     from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
 
@@ -1913,13 +1923,334 @@ async def test_cmd_discover_hamlib_validation_is_read_only_and_auto_selects_sing
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     hamlib = payload["hamlib"]
-    assert hamlib["validation"]["status"] == "confirmed"
+    assert hamlib["validation"]["status"] == "partial"
     assert hamlib["validation"]["frequencyReadable"] is True
     assert hamlib["validation"]["modeReadable"] is True
+    assert hamlib["summary"]["autoSelectableCount"] == 0
+    assert hamlib["candidates"][0]["confidence"] == "medium"
+    assert hamlib["candidates"][0]["autoSelectable"] is False
+    assert set(server.commands_seen) <= {r"\get_info", "f", "m", r"\dump_state"}
+
+
+def _use_recorded_hamlib_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the catalog loader's ``rigctld -l`` with the recorded 4.7.2 list."""
+    import subprocess
+
+    from rigplane.backends import hamlib_models
+
+    model_list = (
+        Path(__file__).parent / "fixtures" / "hamlib_rigctl_list_4_7_2.txt"
+    ).read_text(encoding="utf-8")
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert kwargs["shell"] is False
+        return subprocess.CompletedProcess(args, 0, stdout=model_list, stderr="")
+
+    monkeypatch.setattr("rigplane.backends.hamlib_models.subprocess.run", fake_run)
+    monkeypatch.setattr(hamlib_models, "_CATALOG_CACHE", {})
+
+
+@contextlib.contextmanager
+def _serving_rigctld(
+    state: FakeRigctldState, behavior: FakeRigctldBehavior | None = None
+) -> Iterator[FakeRigctldServer]:
+    """Serve a fake ``rigctld`` while ``run_main`` runs ``main()``.
+
+    ``main()`` blocks this thread in its own ``asyncio.run``, so the server
+    needs a loop of its own in a background thread.
+    """
+    server = FakeRigctldServer(state=state, behavior=behavior)
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        asyncio.run_coroutine_threadsafe(server.start(), loop).result(timeout=5)
+        yield server
+    finally:
+        asyncio.run_coroutine_threadsafe(server.stop(), loop).result(timeout=5)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+
+def _discover_hamlib(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    server: FakeRigctldServer,
+    *extra_args: str,
+) -> dict[str, Any]:
+    """Run ``rigplane --json discover --serial-only --hamlib-validate`` for real.
+
+    ``main()`` would reconfigure the root logger with ``force=True`` (closing
+    the pytest process's own handlers), so ``logging.basicConfig`` is a no-op
+    here and the live handlers are never detached.
+    """
+    monkeypatch.setattr(
+        "rigplane.discovery.discover_serial_radios", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(logging, "basicConfig", lambda *args, **kwargs: None)
+    # These rows test what the replies mean, not the probe's 0.25 s read
+    # deadline: a loaded host outran it although the fake does answer. Here
+    # the deadline only ends a stuck run.
+    monkeypatch.setattr(
+        "rigplane.discovery.ProbeOptions",
+        functools.partial(ProbeOptions, command_timeout=10.0, target_timeout=30.0),
+    )
+    run = run_main(
+        [
+            "--json",
+            "discover",
+            "--serial-only",
+            "--hamlib-validate",
+            "--rigctld-host",
+            server.host,
+            "--rigctld-port",
+            str(server.port),
+            *extra_args,
+        ],
+        monkeypatch,
+        capsys,
+    )
+    assert run.exit_code == 0, run.stderr
+    hamlib = json.loads(run.stdout)["hamlib"]
+    assert isinstance(hamlib, dict)
+    return hamlib
+
+
+def test_cmd_discover_hamlib_validation_confirms_reported_number_through_main(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end through ``rigplane.cli.main`` with the documented flags.
+
+    Only the catalog subprocess call is faked; parsing, probing, and the
+    validation payload all run for real. No model hint is passed, and the
+    endpoint names nothing in ``\\get_info``: the ``confirmed`` verdict rests
+    on the reported number 3073 alone.
+    """
+    _use_recorded_hamlib_catalog(monkeypatch)
+    state = FakeRigctldState(info="Generic serial CAT device", dump_state_model_id=3073)
+    with _serving_rigctld(state) as server:
+        hamlib = _discover_hamlib(monkeypatch, capsys, server)
+
+    candidate = hamlib["candidates"][0]
+    assert hamlib["validation"]["status"] == "confirmed"
+    assert candidate["suggestedModel"] == "3073 Icom IC-7300"
+    assert candidate["confidence"] == "high"
+    assert candidate["autoSelectable"] is True
+    # The reported number adds no ``observedIdentity`` key.
+    assert set(candidate["observedIdentity"]) == {
+        "rigctldEndpoint",
+        "rigctldInfo",
+        "frequency",
+        "mode",
+    }
+    # The public payload names operations from the producer's typed contract.
+    validation = hamlib["validation"]
+    assert validation["safeOperations"] == list(SAFE_PROBE_OPERATIONS)
+    assert {record["operation"] for record in validation["audit"]} <= set(
+        get_args(AuditOperation)
+    )
+    assert set(server.commands_seen) <= {r"\get_info", "f", "m", r"\dump_state"}
+
+
+def test_cmd_discover_hamlib_model_read_alone_is_partial_identity_evidence(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model read alone is identity evidence when ``\\get_info`` is refused."""
+    _use_recorded_hamlib_catalog(monkeypatch)
+    behavior = FakeRigctldBehavior(unsupported_commands={r"\get_info", "f", "m"})
+    with _serving_rigctld(
+        FakeRigctldState(info="None", dump_state_model_id=2037), behavior
+    ) as server:
+        hamlib = _discover_hamlib(monkeypatch, capsys, server)
+
+    validation = hamlib["validation"]
+    assert validation["status"] == "partial"
+    assert validation["identityEvidence"] == "available"
+    assert validation["frequencyReadable"] is False
+    assert validation["modeReadable"] is False
+    assert [
+        record["operation"]
+        for record in validation["audit"]
+        if record["status"] == "ok"
+    ] == ["read_model"]
+    assert hamlib["candidates"][0]["confidence"] == "medium"
+
+
+def test_cmd_discover_hamlib_hint_disagreeing_with_reported_number_keeps_both(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--hamlib-model-id`` naming another model than the reported number."""
+    _use_recorded_hamlib_catalog(monkeypatch)
+    state = FakeRigctldState(info="None", dump_state_model_id=2037)
+    with _serving_rigctld(state) as server:
+        hamlib = _discover_hamlib(
+            monkeypatch, capsys, server, "--hamlib-model-id", "3073"
+        )
+
+    candidates = hamlib["candidates"]
+    assert [candidate["suggestedModel"] for candidate in candidates] == [
+        "3073 Icom IC-7300",
+        "2037 Kenwood TS-590SG",
+    ]
+    assert {candidate["confidence"] for candidate in candidates} == {"medium"}
+    assert {candidate["safeNextAction"] for candidate in candidates} == {
+        "confirm_model"
+    }
+    assert {candidate["autoSelectable"] for candidate in candidates} == {False}
+    assert hamlib["summary"] == {
+        "candidateCount": 2,
+        "highConfidenceCount": 0,
+        "autoSelectableCount": 0,
+    }
+    for candidate in candidates:
+        mismatch = [
+            item
+            for item in candidate["evidence"]
+            if item["kind"] == "rigctld_dump_state"
+        ]
+        # A plain status; no evidence text carries the raw reported number.
+        assert [item["status"] for item in mismatch] == ["mismatch"]
+        assert all("detail" not in item for item in mismatch)
+
+
+def test_cmd_discover_hamlib_matching_hint_confirms_and_autoselects(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--hamlib-model-id`` naming the reported number confirms the endpoint."""
+    _use_recorded_hamlib_catalog(monkeypatch)
+    state = FakeRigctldState(info="Generic serial CAT device", dump_state_model_id=3073)
+    with _serving_rigctld(state) as server:
+        hamlib = _discover_hamlib(
+            monkeypatch, capsys, server, "--hamlib-model-id", "3073"
+        )
+
+    candidate = hamlib["candidates"][0]
+    assert len(hamlib["candidates"]) == 1
+    assert candidate["suggestedModel"] == "3073 Icom IC-7300"
+    assert candidate["confidence"] == "high"
+    assert candidate["safeNextAction"] == "read_only_probe_confirmed"
+    assert candidate["autoSelectable"] is True
+    assert hamlib["validation"]["status"] == "confirmed"
     assert hamlib["summary"]["autoSelectableCount"] == 1
-    assert hamlib["candidates"][0]["confidence"] == "high"
-    assert hamlib["candidates"][0]["autoSelectable"] is True
-    assert set(server.commands_seen) <= {r"\get_info", "f", "m"}
+
+
+def test_cmd_discover_hamlib_unlisted_hint_disagreement_stays_manual(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hint outside the catalog never confirms the reported number.
+
+    The same endpoint as the matching-hint case, but the hint names a model
+    id the catalog does not list. Ranking reaches the operator-hint agreement
+    check with a single candidate and withholds confirmation: without that
+    check the endpoint would read ``confirmed`` and auto-selectable.
+    """
+    _use_recorded_hamlib_catalog(monkeypatch)
+    state = FakeRigctldState(info="Generic serial CAT device", dump_state_model_id=3073)
+    with _serving_rigctld(state) as server:
+        hamlib = _discover_hamlib(
+            monkeypatch, capsys, server, "--hamlib-model-id", "99999"
+        )
+
+    candidate = hamlib["candidates"][0]
+    assert len(hamlib["candidates"]) == 1
+    assert candidate["suggestedModel"] == "3073 Icom IC-7300"
+    assert candidate["confidence"] == "medium"
+    assert candidate["safeNextAction"] == "confirm_model"
+    assert candidate["autoSelectable"] is False
+    assert hamlib["validation"]["status"] == "partial"
+    assert hamlib["summary"]["autoSelectableCount"] == 0
+
+
+@pytest.mark.parametrize(
+    ("command", "reply", "unreadable"),
+    [
+        ("f", None, "frequencyReadable"),
+        ("m", None, "modeReadable"),
+        ("m", b"3\n2400\n", "modeReadable"),
+    ],
+    ids=["f-refused", "m-refused", "m-numeric"],
+)
+def test_cmd_discover_hamlib_required_read_failing_stays_unconfirmed(
+    command: str,
+    reply: bytes | None,
+    unreadable: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A known model number confirms nothing while ``f`` or ``m`` does not read."""
+    _use_recorded_hamlib_catalog(monkeypatch)
+    behavior = (
+        FakeRigctldBehavior(unsupported_commands={command})
+        if reply is None
+        else FakeRigctldBehavior(malformed_responses={command: reply})
+    )
+    state = FakeRigctldState(info="None", dump_state_model_id=3073)
+    with _serving_rigctld(state, behavior) as server:
+        hamlib = _discover_hamlib(monkeypatch, capsys, server)
+
+    candidate = hamlib["candidates"][0]
+    assert candidate["suggestedModel"] == "3073 Icom IC-7300"
+    assert candidate["confidence"] == "medium"
+    assert candidate["autoSelectable"] is False
+    assert hamlib["summary"]["autoSelectableCount"] == 0
+    assert hamlib["validation"][unreadable] is False
+    assert hamlib["validation"]["status"] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_cmd_discover_hamlib_validation_audit_shows_failed_read_model(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Without a usable number the validation payload still says why.
+
+    The CLI and the web server share ``build_hamlib_discovery_payload``,
+    whose ``validation.audit`` carries the failed ``read_model`` record.
+    """
+    from fake_rigctld import FakeRigctldServer, FakeRigctldState
+    from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
+
+    catalog = HamlibModelCatalog(
+        models={
+            1: HamlibModelMetadata(model_id=1, name="Dummy"),
+            2037: HamlibModelMetadata(model_id=2037, name="TS-590SG"),
+            1036: HamlibModelMetadata(model_id=1036, name="FT-891"),
+        },
+        source_tool="rigctld",
+    )
+    async with FakeRigctldServer(state=FakeRigctldState(info="None")) as server:
+        args = SimpleNamespace(
+            serial_only=True,
+            lan_only=False,
+            timeout=0.1,
+            json=True,
+            hamlib_candidates=False,
+            hamlib_validate=True,
+            rigctld_host=server.host,
+            rigctld_port=server.port,
+            hamlib_model_id=None,
+        )
+        with (
+            patch(
+                "rigplane.discovery.discover_serial_radios",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "rigplane.backends.hamlib_models.load_hamlib_model_catalog",
+                return_value=catalog,
+            ),
+        ):
+            rc = await _cmd_discover(None, args)
+
+    assert rc == 0
+    hamlib = json.loads(capsys.readouterr().out)["hamlib"]
+    read_model_records = [
+        record
+        for record in hamlib["validation"]["audit"]
+        if record["operation"] == "read_model"
+    ]
+    assert len(read_model_records) == 1
+    assert read_model_records[0]["status"] != "ok"
 
 
 @pytest.mark.asyncio
@@ -1973,7 +2304,7 @@ async def test_cmd_discover_hamlib_validation_keeps_ambiguous_candidates_manual(
     assert {candidate["autoSelectable"] for candidate in hamlib["candidates"]} == {
         False
     }
-    assert set(server.commands_seen) <= {r"\get_info", "f", "m"}
+    assert set(server.commands_seen) <= {r"\get_info", "f", "m", r"\dump_state"}
 
 
 def test_main_branches(monkeypatch, capsys: pytest.CaptureFixture[str]) -> None:

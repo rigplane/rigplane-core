@@ -6,6 +6,7 @@ branch `codex/MOR-3818-ptt-release-activation`.
 This documentation revision runs no tests or builds, establishes no hardware validation, and does not change
 recorded acceptance decisions.
 PR sizes and stacking below are user-supplied delivery facts, separate from source inspection.
+Amended 2026-12-22 (MOR-6189) in §5 D2, §7 A9 and §8: the CI-V session change ends the owed-reply debt.
 
 ## 1. Summary
 
@@ -130,9 +131,10 @@ The helper governs `src/rigplane/runtime/_civ_rx.py: CivRuntime._observation`, `
   is treated as pre-wire refusal and `discard` removes its retained debt. The wrapper's `finally` also calls
   `note_written` on that discarded object; it does not restore debt. Every other failure or cancellation stamps
   retained debt fail closed, since transmission may have occurred. No guessed-delivery rollback applies.
-- `CivRuntime._route_civ_frame` calls `note_reply` exactly once for every D1-valid frame, before generation-based
-  routing returns or tracker settlement. It first expires written entries, pops the oldest surviving entry and
-  stores `answered_by`. With no owed entry it increments ORPHAN and sets `quarantine_until=now+Q`.
+- `CivRuntime._route_civ_frame` calls `note_reply` exactly once for every D1-valid frame of the current pump
+  generation (MOR-6189), before tracker settlement. It first expires written entries, pops the oldest surviving
+  entry and stores `answered_by`. With no owed entry it increments ORPHAN and raises `quarantine_until` to at
+  least `now+Q`.
   Invalid/broadcast frames and ACK/NAK do not pay debt.
 - `PttReplyLedger._expire` removes written entries only strictly after `dispatched_at + answer_window + Q`;
   UNWRITTEN entries survive. `eligible` expires first and requires no debt plus `now >= quarantine_until`.
@@ -142,10 +144,21 @@ Timeout, NAK, invalid completion, sink removal and caller return do not pay debt
 removal. This separation is exercised by `tests/test_ptt_quiescence_ledger.py:
 test_poll_debt_outlives_waiters_and_sinks`, including actual `wait_response=False` and `expect="none"` paths.
 
-`src/rigplane/runtime/_civ_rx.py: CivRuntime.advance_generation`, `CivRuntime.retire_managed_tx_port` and
-`CivRuntime.stop_pump` do not reset the ledger/cache. `_route_civ_frame` accounts even stale-generation valid traffic
-before rejecting it for current waiter/state settlement. A replacement pump's generation is not a wire request ID.
-Retention covers reuse of one runtime, not process/new-runtime replacement (§9).
+`src/rigplane/runtime/_civ_rx.py: CivRuntime.stop_pump` does not reset the ledger, and nothing resets the
+packet cache. A replacement pump's generation is not a wire request ID.
+
+**Amended by MOR-6189 (2026-12-22): the session change ends the debt.** `CivRuntime.advance_generation`
+forgets every read the replaced session still owed (`PttReplyLedger.drop_owed`), and `_route_civ_frame`
+accounts a D1-valid frame only when its pump generation is current: a stale-generation answer neither
+pays debt nor counts as an orphan. Before, the debt was retained and stale-generation traffic was
+accounted before the generation check. Under continuous polling that never cleared: each answer of the
+new session paid the oldest dead read instead of its own, the FIFO never emptied, an ambiguous unkey
+stayed UNCERTAIN and the authority repeated the release without end. On an unchanged session nothing is
+relaxed: a lost read stays owed until its own answer or expiry under L. What the amendment gives up is
+the debt's place in the FIFO, not the wait: a soft reconnect keeps the local port, so an answer of the
+replaced session can still arrive on the new one. `drop_owed` therefore quarantines reads until the
+newest dropped read's lifetime L has passed, the same bound expiry already relies on. Retention covers reuse of
+one runtime, not process/new-runtime replacement (§9).
 
 ### D3. Reader ownership and RX settle window
 
@@ -261,7 +274,7 @@ not test execution. Existing coverage is indexed in §8.
 | A6 | Empty FIFO, no quarantine, own valid B answer | RX ACCEPTED after settle; TX UNCERTAIN |
 | A7 | Extra valid emission after B's answer | Cached LAN twin drops; otherwise no debt means ORPHAN; RX fails if seen before settling ends |
 | A8 | Valid orphan before B's final dispatch guard | No B send; Q quarantine |
-| A9 | Generation/transport changes while A owed | Debt retained; old valid arrival accounts before generation rejection |
+| A9 | Generation/transport changes while A owed | A's debt ends with its session (MOR-6189); a stale-generation arrival accounts nothing; B is dispatched on the new session |
 | A10 | Late unkey FB/FA while B waits | Neither pays data debt; cannot verify RX |
 | E checks | Orphan before dispatch or unexplained extra reply before settle ends | B refused or RX unverifiable-provenance |
 | E0 residual | Lone foreign E0 reply pays B; own reply silent through settle | May ACCEPT; same-address attribution remains limited |
@@ -284,7 +297,9 @@ their assertions describe coverage, not a passing CI, hardware or failing-first 
   cancellation, foreign request exclusion, queue/pacing guards, and invocation ownership.
 - Its `test_pump_replay_cache` covers zero, scope traffic, echo, boundary, after-Q, mixed packets, restart, changed
   headers, sparse sequence progression and beyond-lifetime delivery. The serial variant verifies cache bypass.
-  `test_reconnect_retains_debt_and_stale_generation_accounting` checks retained debt and stale-generation accounting;
+  `test_polling_keeps_a_lost_read_owed_until_its_session_ends`, `test_a_replacement_session_takes_the_debt_of_the_one_it_ends` and
+  `test_a_retired_sessions_late_answer_pays_no_read_of_the_new_one` check the MOR-6189 rule: a lost read stays owed on an
+  unchanged session, the generation advance drops it, and a stale-generation answer pays nothing;
   `test_reader_settle_checks_receive_pump_and_session` checks clean settle, extra orphan, epoch and transport changes.
 - `tests/test_icom_managed_tx_actuator.py: release_radio`, `test_two_read_release_matrix` cover IC-7610 LAN,
   IC-7610 serial and IC-7300 serial with production actuation. Cached A3b/A3c rows run only on LAN. The matrix includes
@@ -327,6 +342,10 @@ their assertions describe coverage, not a passing CI, hardware or failing-first 
 - Verified read-back reports sampled state. External keying after the sample is outside its causal window; the settle
   checks observe unexplained replies/session changes, not continuous RF state. Continued loss or overlap can leave
   release owed indefinitely. MOR-3537's observed-TX backstop (§5 D5) does not erase these limits.
+- MOR-6189 accepted residual (adviser, 2026-12-22): after a session change a false confirmation needs a late
+  answer of the ended session, a lost PTT-off, a poll sent inside the quarantine whose own answer outlasts the
+  whole transmission, and a missing answer to the release read, all together (MOR-6217).
+
 
 ## 10. Implementation delivery split
 

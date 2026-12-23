@@ -6,7 +6,69 @@ the immutable built-dist i18n suite. They are not fixture-harness captures.
 `scripts/i18n-preview-server.mjs`, while the test stubs only the backend at the
 page boundary and opens `/`.
 
-## Linux re-pin provenance (current — 2026-09-27, MOR-2674 TOT readouts unlit)
+## Linux re-pin provenance (current — 2026-12-23, FieldLine dark after MOR-6132)
+
+FieldLine dark re-pinned from `main` at
+`cb0ec10c550ad5760205e26204f725a2c850ce5c`. core#5422 (MOR-6132) removed the
+RX AUDIO "Noise reduction (RNNoise)" switch and re-pinned the other three
+images. This one still showed the removed switch and passed in CI, because the
+difference stayed within `maxDiffPixelRatio: 0.001` (1024 px); it failed on a
+macOS host, where font rendering adds enough pixels.
+
+Capture: an isolated container from the Linux ARM64 runner image
+`rigplane-ci-build-core-arm64-runner:5810e5138560` (image ID
+`sha256:0b9809097dae2dbbfe1cb347cb5ba995c833551e09f2f287613ecf50bd35cbdf`),
+Node v20.20.2, `--update-snapshots=all`. The other three fresh captures were
+byte-identical to the committed images. Old to new FieldLine dark: 4394 pixels
+(max channel difference > 8), all in the RX AUDIO corner (x 1048-1264,
+y 557-630).
+
+| Scene | Disposition | SHA-256 |
+| --- | --- | --- |
+| FieldLine × dark | re-pinned; inspected and accepted | `2216c7688c7819d91552a5c2140198daa6a7f3547f7d58f373374109e789bd7b` |
+| StudioLine × dark, StudioLine × light, FieldLine × light | unchanged, byte-identical | — |
+
+## Linux re-pin provenance (superseded — 2026-12-22, MOR-6132 RX AUDIO corner)
+
+Re-pinned from CI: source head `405566a07c13477acba945b93c3c50f635fbe601`
+(checked out as merge `2c98313` into `740309450cf9`),
+[Tests (quick) #51200417570](https://github.com/rigplane/rigplane-core/actions/runs/51200417570)
+job `158141994530`, the i18n end-to-end step (`playwright.i18n.config.ts`); the
+`actual.png` attachments of that run, copied byte-for-byte. The run reported 168
+passed and 3 failed, the three rows below. In each diff only the RX AUDIO corner
+differs: the noise reduction switch is gone from the panel, AF LEVEL shows
+again, and its knob is whole at the end of the track.
+
+| Scene | Disposition | SHA-256 |
+| --- | --- | --- |
+| StudioLine dark | compared-fail (1,228 px); inspected and accepted | `a4e8d0d062537d20f2e81314967676015b557566f649bcf11f4845ba773e390d` |
+| StudioLine light | compared-fail (2,164 px); inspected and accepted | `1ebcd4a3efebdc337cfe14e3807f1d491f517ce62d26638aff29e13d192eca0f` |
+| FieldLine light | compared-fail (1,970 px); inspected and accepted | `e4572c4fc1f57b4fd743fb4429c8eb1e053bf2e9f955a4baa0cfef2d53618cd8` |
+
+## Linux re-pin provenance (superseded — 2026-12-22, MOR-6133 FieldLine dark)
+
+FieldLine dark re-pinned at source head
+`c27b4e33ffbaf5b8c86563cb39526c9b5c9fb308`. core#5388 (MOR-5917) added the
+RX AUDIO "Noise reduction (RNNoise)" switch and re-pinned the other three
+images. This one was left because its comparison still passed: at
+`threshold: 0.2` the old image differed by 995 pixels, and
+`maxDiffPixelRatio: 0.001` allows 1024. On a Linux x64 host, where the
+panorama row's MORE / SRC / full-screen controls also render 1–2 px apart from
+this image, the same stale baseline failed with 1354 pixels.
+
+Capture: an isolated container from the Linux ARM64 runner image
+`rigplane-ci-build-core-arm64-runner:5810e5138560` (image ID
+`sha256:0b9809097dae2dbbfe1cb347cb5ba995c833551e09f2f287613ecf50bd35cbdf`),
+Node v20.20.2. This was not a GitHub Actions capture: the CI comparison passed,
+so there was no artifact. In that container the other three committed images
+compared with `maxDiffPixels: 0` (0 differing pixels at `threshold: 0.2`).
+
+| Scene | Disposition | SHA-256 |
+| --- | --- | --- |
+| FieldLine × dark | compared-pass after re-pin | `f36d90f7f93acc04063bbc9d48373e610cb34d8cc4f28e361ad32e94b4aba2ce` |
+| StudioLine × dark, StudioLine × light, FieldLine × light | compared-pass, unchanged | — |
+
+## Linux re-pin provenance (superseded — 2026-09-27, MOR-2674 TOT readouts unlit)
 
 StudioLine dark and FieldLine dark re-pinned at source head
 `b6bc91d8abf49d446e75dcb4e6b966f32c79bea7` (PR 3749). The MOR-2674 change
@@ -692,10 +754,10 @@ production-root comparisons below.
 
 | File | Workspace/theme case | SHA-256 |
 | --- | --- | --- |
-| `studioline--dark--production-root.png` | clean StudioLine × dark | `975bd1ff1f10cc17e8d3c88a6cb06254ee40107964e442ed8ca3311f02f04112` |
-| `studioline--light--production-root.png` | persisted StudioLine × light | `64cec1ec15ae409b66ec3df895fbbdd9286a6bc1932211030fde49420dd3b52b` |
-| `fieldline--dark--production-root.png` | persisted FieldLine × dark | `2e3237952bc2df2c817e558c7446eee101cd9921f1b121f6395799c939d0ff21` |
-| `fieldline--light--production-root.png` | persisted FieldLine × light | `a8ed46ce0351dd686792eb687948241af8921916cc896646c7d6eaa888b8802e` |
+| `studioline--dark--production-root.png` | clean StudioLine × dark | `a4e8d0d062537d20f2e81314967676015b557566f649bcf11f4845ba773e390d` |
+| `studioline--light--production-root.png` | persisted StudioLine × light | `1ebcd4a3efebdc337cfe14e3807f1d491f517ce62d26638aff29e13d192eca0f` |
+| `fieldline--dark--production-root.png` | persisted FieldLine × dark | `f36d90f7f93acc04063bbc9d48373e610cb34d8cc4f28e361ad32e94b4aba2ce` |
+| `fieldline--light--production-root.png` | persisted FieldLine × light | `e4572c4fc1f57b4fd743fb4429c8eb1e053bf2e9f955a4baa0cfef2d53618cd8` |
 
 All images are RGB PNGs at 1280×800. Changes to any expected image require a
 new reviewed Linux re-pin with the same provenance record; macOS/local output

@@ -1821,26 +1821,55 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });
 
-  // MOR-5456 (round 4): while a release is owed/unconfirmed, the portrait
-  // control is UNKEY through the existing forceOff path — not PTT. The
-  // same ONE claim ('owed') that keeps the global lamp lit drives this;
-  // tapping releases and never keys, and no new transmit block appears.
-  it('portrait offers UNKEY instead of PTT while a release is still owed', () => {
+  // MOR-6189 (replaces the MOR-5456 round 4 behaviour): a release that is
+  // only owed or unconfirmed — the radio does NOT report transmit — never
+  // takes PTT away (the product owner's rule: an unconfirmed release never
+  // blocks transmit). The same ONE claim ('owed') that keeps the possible-TX
+  // lamp lit drives this: the portrait strip keeps the FAB in its reserved
+  // place and working, and offers UNKEY IN ADDITION through the same
+  // forceOff path — no new row, nothing pushed down.
+  it('portrait keeps PTT and offers UNKEY in addition while a release is only owed (MOR-6189)', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
     const t = mountMobile();
-    expect(t.querySelector('.ptt-fab')).toBeNull();
-    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    const fab = fabEl(t);
+    expect(fab).not.toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-strip-unkey"]')!;
     expect(unkey).not.toBeNull();
     expect(unkey.textContent).toContain('UNKEY');
     expect(unkey.disabled).toBe(false);
+    // Both live in the one fixed tuning strip: no new row, and PTT never
+    // left its reserved place.
+    const strip = t.querySelector<HTMLElement>('.m-tuning-strip')!;
+    expect(strip.contains(fab)).toBe(true);
+    expect(strip.contains(unkey)).toBe(true);
+    // The FAB-place UNKEY belongs to the reported-transmit state only.
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    // PTT keys (a full press cycle)…
+    fabPress(t);
+    expect(tx.trace()).toEqual([{ transport: 'ws', operation: 'ptt_on' }]);
+    fabRelease(t);
+    vi.advanceTimersByTime(GESTURE_WINDOW_MS);
+    expect(tx.trace()).toEqual([
+      { transport: 'ws', operation: 'ptt_on' },
+      { transport: 'ws', operation: 'ptt_off' },
+    ]);
+    // …and UNKEY still releases, never keys.
     unkey.click();
-    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    expect(tx.trace()).toEqual([
+      { transport: 'ws', operation: 'ptt_on' },
+      { transport: 'ws', operation: 'ptt_off' },
+      { transport: 'http', operation: 'force_off' },
+    ]);
   });
 
-  it('portrait offers UNKEY after a failed release while the readback still says TX', () => {
+  // MOR-6189: ONLY while the radio itself REPORTS transmit (claim
+  // 'owed-on-air') does UNKEY take the FAB's place — exactly one UNKEY,
+  // and no PTT while the transmitter is reported keyed.
+  it('portrait offers UNKEY in PTT\'s place after a failed release while the readback still says TX', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
     const t = mountMobile();
     expect(t.querySelector('.ptt-fab')).toBeNull();
+    expect(t.querySelector('[data-testid="ptt-strip-unkey"]')).toBeNull();
     const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
     expect(unkey).not.toBeNull();
     expect(unkey.textContent).toContain('UNKEY');
@@ -1849,11 +1878,31 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });
 
-  it('portrait offers UNKEY after a failed release while the readback says RX, until RX is verified', () => {
+  // MOR-6189: once the repeats end the release is no longer owed. A radio
+  // that still reports TX must keep an UNKEY in portrait; a transmission
+  // without that notice stays as before.
+  it('portrait adds UNKEY beside PTT after a given-up release while the radio still reports TX (MOR-6189)', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: false, notice: 'release_unconfirmed' });
+    const t = mountMobile();
+    expect(fabEl(t)).not.toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-strip-unkey"]')!;
+    expect(unkey).not.toBeNull();
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: false });
+    flushSync();
+    expect(t.querySelector('[data-testid="ptt-strip-unkey"]')).toBeNull();
+  });
+
+  // MOR-6189: the readback saying RX does not make the owed release a
+  // PTT blocker either — a positive RX observation with the release still
+  // owed is the same 'owed' claim, so PTT stays and UNKEY rides along.
+  it('portrait keeps PTT and offers UNKEY in addition after a failed release while the readback says RX (MOR-6189)', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: true, lastError: 'release failed' });
     const t = mountMobile();
-    expect(t.querySelector('.ptt-fab')).toBeNull();
-    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(fabEl(t)).not.toBeNull();
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-strip-unkey"]')!;
     expect(unkey).not.toBeNull();
     unkey.click();
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
@@ -1862,22 +1911,26 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
   // MOR-5457 producer-to-render: the control socket drops while the
   // server reconnects the radio mid-release. The portrait UNKEY rides
   // the same retained claim — it stays offered through the gap, still
-  // only ever releases, and PTT returns only on verified RX.
+  // only ever releases. MOR-6189: the retained claim reads 'owed' (the
+  // observation is unverified, so the radio no longer REPORTS transmit),
+  // which means PTT stays up and working through the gap too; UNKEY
+  // leaves only on verified RX.
   it('portrait keeps UNKEY through a reconnect while a release is owed, until RX is verified', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
     const t = mountMobile();
     expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).not.toBeNull();
     tx.emitStale();
     flushSync();
-    expect(t.querySelector('.ptt-fab')).toBeNull();
-    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    expect(t.querySelector('.ptt-fab')).not.toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-strip-unkey"]')!;
     expect(unkey).not.toBeNull();
     expect(unkey.disabled).toBe(false);
     unkey.click();
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
     flushSync();
-    expect(t.querySelector('[data-testid="ptt-fab-unkey"]')).toBeNull();
+    expect(t.querySelector('[data-testid="ptt-strip-unkey"]')).toBeNull();
     expect(t.querySelector('.ptt-fab')).not.toBeNull();
   });
 
@@ -1925,12 +1978,50 @@ describe('mobile PTT via the App TX controller (MOR-1012)', () => {
     expect(fab.textContent).toContain('TX LOCK');
   });
 
-  it('portrait offers UNKEY while the release is in flight (releasing)', () => {
+  // MOR-6189: an in-flight release (the releasing phase) is the same
+  // 'owed' claim — PTT stays and keys, UNKEY rides along and releases.
+  it('portrait keeps PTT and offers UNKEY in addition while the release is in flight (releasing) (MOR-6189)', () => {
     tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true });
     const t = mountMobile();
-    expect(t.querySelector('.ptt-fab')).toBeNull();
-    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-fab-unkey"]')!;
+    expect(fabEl(t)).not.toBeNull();
+    const unkey = t.querySelector<HTMLButtonElement>('[data-testid="ptt-strip-unkey"]')!;
     expect(unkey).not.toBeNull();
+    unkey.click();
+    expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+  });
+
+  // MOR-6189: the landscape row reads the same ONE claim. A release that
+  // is only owed keeps the strip PTT in the row and working, with UNKEY
+  // beside it; only a release whose readback still says TX lets UNKEY
+  // take PTT's place.
+  it('landscape keeps PTT and offers UNKEY in addition while a release is only owed (MOR-6189)', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'unknown', releaseRequired: true, lastError: 'release failed' });
+    const t = mountLandscape();
+    const ptt = stripEl(t);
+    expect(ptt).not.toBeNull();
+    const unkey = landscapeUnkeyEl(t);
+    expect(unkey).not.toBeNull();
+    // PTT keys…
+    pointer(ptt, 'pointerdown');
+    expect(tx.trace()).toEqual([{ transport: 'ws', operation: 'ptt_on' }]);
+    pointer(ptt, 'pointerup');
+    vi.advanceTimersByTime(GESTURE_WINDOW_MS);
+    // …and UNKEY releases, never keys.
+    unkey.click();
+    expect(tx.trace()).toEqual([
+      { transport: 'ws', operation: 'ptt_on' },
+      { transport: 'ws', operation: 'ptt_off' },
+      { transport: 'http', operation: 'force_off' },
+    ]);
+  });
+
+  it('landscape offers UNKEY in PTT\'s place only while the readback still says TX (MOR-6189)', () => {
+    tx.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+    const t = mountLandscape();
+    expect(t.querySelector('.m-ls-ptt')).toBeNull();
+    const unkey = landscapeUnkeyEl(t);
+    expect(unkey).not.toBeNull();
+    expect(unkey.disabled).toBe(false);
     unkey.click();
     expect(tx.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
   });

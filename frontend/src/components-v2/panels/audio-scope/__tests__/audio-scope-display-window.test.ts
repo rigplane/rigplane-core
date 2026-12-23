@@ -16,10 +16,9 @@ import {
 import { loadAudioPassbandReplay } from '$lib/runtime/__tests__/scope-wire-fixture';
 import type { Capabilities } from '$lib/types/capabilities';
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
-import { IC7300_CAPABILITIES, IC7300_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ic7300-profile';
 import { FTX1_CAPABILITIES, FTX1_STATE } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 import { AudioSpectrumRendererState, audioAxisTraceSample, renderAudioSpectrum, type SpectrumState } from '../audio-spectrum-renderer';
-import { AXIS_H, audioState, geometryOver, grantedFrame, TRACE_STYLE, windowMidRfHz, type Stroke } from './audio-scope-fixture';
+import { IC7300_AUDIO_CAPS as IC7300_CAPABILITIES, IC7300_AUDIO_STATE as IC7300_STATE, AXIS_H, audioState, geometryOver, grantedFrame, TRACE_STYLE, windowMidRfHz, type Stroke } from './audio-scope-fixture';
 
 /** The IC-7300 and IC-7610 `[rtty]` row: mark 2125, shift 170, the dial on mark. */
 const RTTY_CAPS: Capabilities = { ...IC7300_CAPABILITIES, rttyTones: { markHz: 2125, shiftHz: 170, dial: 'mark' } };
@@ -45,9 +44,11 @@ describe('audioScopeDisplayWindow (MOR-5865 R7)', () => {
     expect(audioScopePassbandView(state, caps)).toEqual({ follow: 'vfo', spanHz: 24000 });
   });
 
-  it.each(['USB', 'LSB', 'RTTY', 'DATA-U'] as const)('%s keeps the whole audio frame when edges are unknown', (mode) => {
+  it.each(['USB', 'LSB', 'RTTY', 'DATA-U'] as const)('%s keeps the whole audio frame with or without an outline', (mode) => {
     const state = audioState(IC7300_STATE, { mode, filterWidth: 2400 });
-    expect(audioScopeWindow(state, IC7300_CAPABILITIES)?.outline).toBeNull();
+    const caps = mode === 'DATA-U' ? FTX1_CAPABILITIES : IC7300_CAPABILITIES;
+    const radio = mode === 'DATA-U' ? audioState(FTX1_STATE, { mode, filterWidth: 2400 }) : state;
+    expect(audioScopeWindow(radio, caps)?.outline?.position).toBe(mode === 'RTTY' ? undefined : 'convention');
     expect(audioScopeDisplayWindow(state, IC7300_CAPABILITIES)).toEqual(mode === 'LSB' ? { fromHz: 4000, toHz: 0 } : { fromHz: 0, toHz: 4000 });
   });
 
@@ -73,7 +74,7 @@ describe('audioScopeDisplayWindow (MOR-5865 R7)', () => {
       const window = audioScopeWindow(state, caps)!;
       const shown = audioScopeDisplayWindow(state, caps)!;
       // 4050 + 500/8 = 4112.5, the frame's own upper edge: the outline is whole on the canvas.
-      expect(window.outline).toEqual({ lowHz: 3550, highHz: 4050 });
+      expect(window.outline).toEqual({ lowHz: 3550, highHz: 4050, position: 'observed' });
       expect(shown).toEqual(lower ? { fromHz: 4112.5, toHz: 3487.5 } : { fromHz: 3487.5, toHz: 4112.5 });
       expect(Math.max(shown.fromHz, shown.toHz)).toBeGreaterThan(4000);
     });
@@ -126,8 +127,8 @@ function traceAt(pixels: Uint8Array, projection: SpectrumState['projection'], di
     }, { get: (target, key) => key in target ? Reflect.get(target, key) : () => {} }) as unknown as CanvasRenderingContext2D;
     recordCanvasLayers(ctx);
     renderAudioSpectrum(ctx, width, AXIS_H, {
-      pixels, bandwidth: 24000, projection, display, filterWidth: 250, filterWidthMax: 3600, ifShift: 0,
-      pbtInner: 128, pbtOuter: 128, manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128,
+      pixels, bandwidth: 24000, projection, display, filterWidth: 250,
+      manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128,
     }, rs);
     points = strokes.find((stroke) => stroke.style === TRACE_STYLE)!.points;
   }
@@ -256,10 +257,10 @@ describe('the window follows the observed filter width (MOR-5865)', () => {
   });
 
   it('FTX-1 USB, 4 kHz filter, 1.2 kHz IF shift: the 4.5 kHz tone the filter passes is inside the window, at its own frequency', () => {
-    // The passband a 1.2 kHz shift moves a 4 kHz filter to ends at 5.2 kHz. SSB
-    // draws no outline, so the window stayed 0..4 kHz while the server sent the
-    // whole audio range: the tone was on the wire and off the canvas.
-    const state = audioState(FTX1_STATE, { mode: 'USB', filterWidth: 4000 });
+    const state = audioState(FTX1_STATE, { mode: 'USB', filterWidth: 4000, ifShift: 1200 });
+    expect(audioScopeWindow(state, FTX1_CAPABILITIES)?.outline).toEqual({
+      lowHz: 700, highHz: 4700, position: 'convention',
+    });
     const display = audioScopeDisplayWindow(state, FTX1_CAPABILITIES)!;
     expect([display.fromHz, display.toHz]).toEqual([0, 6000]);
     const { projection, pixels } = grantedFrame(state, FTX1_CAPABILITIES, windowMidRfHz(state, FTX1_CAPABILITIES), 4500);
@@ -274,11 +275,13 @@ describe('the window follows the observed filter width (MOR-5865)', () => {
   });
 });
 
-describe('unknown edges do not crop by width', () => {
+describe('convention edges do not crop by width', () => {
   it.each(['USB', 'LSB', 'RTTY', 'AM'] as const)('%s keeps the full frame at any width', (mode) => {
     for (const filterWidth of [null, 2400, 4000]) {
       const state = audioState(FTX1_STATE, { mode, filterWidth });
-      expect(audioScopeWindow(state, FTX1_CAPABILITIES)?.outline).toBeNull();
+      const window = audioScopeWindow(state, FTX1_CAPABILITIES)!;
+      expect(window.outline?.position).toBe(filterWidth === null || mode === 'RTTY' ? undefined : 'convention');
+      expect(window.cropped).toBe(false);
       const top = Math.max(4000, (filterWidth ?? 0) * 1.5);
       expect(audioScopeDisplayWindow(state, FTX1_CAPABILITIES)).toEqual(
         mode === 'AM' ? null : mode === 'LSB' ? { fromHz: top, toHz: 0 } : { fromHz: 0, toHz: top },

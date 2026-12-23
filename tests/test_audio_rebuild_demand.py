@@ -179,7 +179,7 @@ async def demanded_radio(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[IcomR
     try:
         yield radio
     finally:
-        task = radio._audio_silence_repair_task
+        task = radio.audio_session._rx_repair._audio_silence_repair_task
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -189,6 +189,17 @@ async def demanded_radio(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[IcomR
             await sub.release()
         await radio._teardown_audio_transport()
         await radio.disconnect()
+
+
+async def _elapse_session_silence(clock: VirtualClock, session: AudioSession) -> None:
+    """Run timers until the session's own subtraction reaches the threshold.
+
+    ``clock.elapse(RX_LIVENESS_TIMEOUT_S)`` is not that moment: for some start
+    times ``(start + 3.0) - start`` is just under 3.0 and RX is not yet silent.
+    """
+    heartbeat = session.bus.last_rx_frame_monotonic
+    assert heartbeat is not None
+    await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
 
 
 @pytest.mark.parametrize("reference", [1.0 - 2**-52, 1022.082370445, 1030.082370445])
@@ -253,7 +264,7 @@ async def test_client_reopen_after_failed_repair_delivers_and_renews_episode(
         patch.setattr(IcomTransport, "connect", offline)
         advance_rx_silence(decision_clock)
         session._check_liveness_locked()
-        task = radio._audio_silence_repair_task
+        task = radio.audio_session._rx_repair._audio_silence_repair_task
         assert task is not None
         async with VirtualClock.on_running_loop() as clock:
             await clock.elapse(4.0)
@@ -261,7 +272,7 @@ async def test_client_reopen_after_failed_repair_delivers_and_renews_episode(
         await task
 
     assert recovery == [AudioRecoveryState.FAILED]
-    assert radio._audio_silence_repair_attempts == 3
+    assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 3
     assert radio._audio_stream is None
     assert session.state is AudioSessionState.RECOVERING
     assert session.bus.rx_active
@@ -273,8 +284,8 @@ async def test_client_reopen_after_failed_repair_delivers_and_renews_episode(
     assert reopened._inner.active
     assert session.rx_demand == 2
     assert session.state is AudioSessionState.RX_ONLY
-    assert radio._audio_silence_repair_attempts == 0
-    assert radio._audio_silence_repair_task is None
+    assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
+    assert radio.audio_session._rx_repair._audio_silence_repair_task is None
     stream = radio._audio_stream
     transport = radio._audio_transport
     assert stream is not None and stream.state is AudioState.RECEIVING
@@ -288,7 +299,7 @@ async def test_client_reopen_after_failed_repair_delivers_and_renews_episode(
 
     advance_rx_silence(decision_clock)
     session._check_liveness_locked()
-    next_episode = radio._audio_silence_repair_task
+    next_episode = radio.audio_session._rx_repair._audio_silence_repair_task
     assert next_episode is not None
     next_episode.cancel()
     await asyncio.gather(next_episode, return_exceptions=True)
@@ -361,11 +372,9 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
         monkeypatch.setattr(session, "_reestablish_locked", record_reestablish)
         try:
             await initial_transport.disconnect()
-            heartbeat = session.bus.last_rx_frame_monotonic
-            assert heartbeat is not None
-            await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
+            await _elapse_session_silence(clock, session)
             session._check_liveness_locked()
-            repair = radio._audio_silence_repair_task
+            repair = radio.audio_session._rx_repair._audio_silence_repair_task
             assert repair is not None
             await clock.elapse(cut_seconds - RX_LIVENESS_TIMEOUT_S)
             assert link_up.is_set()
@@ -379,14 +388,16 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
                 assert failed_after[0][0] == 3
                 assert failed_after[0][1] == pytest.approx(36.0, abs=1e-6)
                 assert attempts == pytest.approx([3.0, 14.0, 26.0], abs=1e-6)
-                assert radio._audio_silence_repair_attempts == 3
+                assert (
+                    radio.audio_session._rx_repair._audio_silence_repair_attempts == 3
+                )
                 assert radio._audio_transport is None
                 assert reestablished == []
                 # A restored link alone does not fund background retries.
                 session._check_liveness_locked()
                 await clock.elapse(1.0)
                 assert len(attempts) == 3
-                assert radio._audio_silence_repair_task is None
+                assert radio.audio_session._rx_repair._audio_silence_repair_task is None
                 assert isinstance(radio, AudioRetryCapable)
                 if retry_ingress == "python":
                     assert await radio.retry_audio()
@@ -397,12 +408,15 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
                     assert await await_until(
                         lambda: (
                             len(reestablished) == 1
-                            and radio._audio_silence_repair_task is None
+                            and radio.audio_session._rx_repair._audio_silence_repair_task
+                            is None
                         ),
                         timeout=2.0,
                     )
                 assert len(attempts) == 4
-                assert radio._audio_silence_repair_attempts == 1
+                assert (
+                    radio.audio_session._rx_repair._audio_silence_repair_attempts == 1
+                )
             else:
                 assert len(attempts) == 1
                 assert recovery == []
@@ -424,19 +438,17 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
             assert packet is not None and packet.data == b"after-cut"
             assert session.bus.last_rx_frame_monotonic == clock()
             session._check_liveness_locked()
-            assert radio._audio_silence_repair_attempts == 0
-            assert radio._audio_silence_repair_task is None
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
+            assert radio.audio_session._rx_repair._audio_silence_repair_task is None
             assert session.last_event is not None
             assert session.last_event.reason == "rx_resumed"
 
             # A subsequent silence starts a new episode with all three attempts.
-            heartbeat = session.bus.last_rx_frame_monotonic
-            assert heartbeat is not None
-            await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
+            await _elapse_session_silence(clock, session)
             session._check_liveness_locked()
-            next_episode = radio._audio_silence_repair_task
+            next_episode = radio.audio_session._rx_repair._audio_silence_repair_task
             assert next_episode is not None
-            assert radio._audio_silence_repair_attempts == 0
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
             next_episode.cancel()
             await asyncio.gather(next_episode, return_exceptions=True)
         finally:
@@ -507,7 +519,7 @@ async def test_failed_client_reopen_preserves_demand_and_spent_budget(
     held = await session.subscribe_rx("held")
     await radio._teardown_audio_transport()
     session._state = AudioSessionState.RECOVERING
-    radio._audio_silence_repair_attempts = 3
+    radio.audio_session._rx_repair._audio_silence_repair_attempts = 3
 
     async def offline(*args, **kwargs) -> None:
         raise OSError("audio UDP unavailable")
@@ -521,8 +533,8 @@ async def test_failed_client_reopen_preserves_demand_and_spent_budget(
     assert session._rx_subs == [held]
     assert held._inner.active
     assert session.state is AudioSessionState.RECOVERING
-    assert radio._audio_silence_repair_attempts == 3
-    assert radio._audio_silence_repair_task is None
+    assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 3
+    assert radio.audio_session._rx_repair._audio_silence_repair_task is None
 
 
 @pytest.mark.asyncio
@@ -550,7 +562,7 @@ async def test_explicit_audio_retry_joins_active_repair_and_survives_caller_canc
     assert isinstance(decision_clock, ManualClock)
     advance_rx_silence(decision_clock)
     session._check_liveness_locked()
-    repair = radio._audio_silence_repair_task
+    repair = radio.audio_session._rx_repair._audio_silence_repair_task
     assert repair is not None
     await asyncio.wait_for(started.wait(), timeout=2.0)
 
@@ -570,12 +582,12 @@ async def test_explicit_audio_retry_joins_active_repair_and_survives_caller_canc
         with pytest.raises(asyncio.CancelledError):
             await first
         assert not repair.done()
-        assert radio._audio_silence_repair_task is repair
+        assert radio.audio_session._rx_repair._audio_silence_repair_task is repair
         resume.set()
         assert await asyncio.wait_for(second, timeout=2.0)
         assert repair.done()
         assert calls == [1]
-        assert radio._audio_silence_repair_attempts == 1
+        assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 1
         transport = radio._audio_transport
         assert transport is not None
         transport._handle_packet(_make_audio_bytes(b"joined-retry", send_seq=1))
@@ -597,7 +609,7 @@ async def test_explicit_audio_retry_while_still_offline_caps_new_episode(
     radio = demanded_radio
     session = radio.audio_session
     held = await session.subscribe_rx("held")
-    radio._audio_silence_repair_attempts = 3
+    radio.audio_session._rx_repair._audio_silence_repair_attempts = 3
     recovery: list[AudioRecoveryState] = []
     radio._on_audio_recovery = recovery.append
     calls: list[int] = []
@@ -613,17 +625,16 @@ async def test_explicit_audio_retry_while_still_offline_caps_new_episode(
     assert retry.done() and await retry
     assert calls == [1, 1, 1]
     assert recovery == [AudioRecoveryState.FAILED]
-    assert radio._audio_silence_repair_attempts == 3
-    assert radio._audio_silence_repair_task is None
+    assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 3
+    assert radio.audio_session._rx_repair._audio_silence_repair_task is None
     assert session._rx_subs == [held]
     assert held._inner.active
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unavailable", ["no_demand", "owner_stopped", "non_lan"])
+@pytest.mark.parametrize("unavailable", ["no_demand", "owner_stopped"])
 async def test_explicit_audio_retry_requires_existing_repair_preconditions(
     demanded_radio: IcomRadio,
-    monkeypatch: pytest.MonkeyPatch,
     unavailable: str,
 ) -> None:
     radio = demanded_radio
@@ -631,20 +642,17 @@ async def test_explicit_audio_retry_requires_existing_repair_preconditions(
         await radio.audio_session.subscribe_rx("held")
     if unavailable == "owner_stopped":
         radio._connected = False
-    elif unavailable == "non_lan":
-        monkeypatch.setattr(type(radio), "backend_id", "icom_serial")
     transport = radio._audio_transport
     assert not await radio.retry_audio()
-    assert radio._audio_silence_repair_task is None
+    assert radio.audio_session._rx_repair._audio_silence_repair_task is None
     assert radio._audio_transport is transport
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ingress", ["websocket", "http"])
-@pytest.mark.parametrize("unavailable", ["no_demand", "owner_stopped", "non_lan"])
-async def test_web_audio_retry_refuses_when_no_lan_repair_applies(
+@pytest.mark.parametrize("unavailable", ["no_demand", "owner_stopped"])
+async def test_web_audio_retry_refuses_when_repair_preconditions_missing(
     demanded_radio: IcomRadio,
-    monkeypatch: pytest.MonkeyPatch,
     ingress: str,
     unavailable: str,
 ) -> None:
@@ -653,15 +661,13 @@ async def test_web_audio_retry_refuses_when_no_lan_repair_applies(
         await radio.audio_session.subscribe_rx("held")
     if unavailable == "owner_stopped":
         radio._connected = False
-    elif unavailable == "non_lan":
-        monkeypatch.setattr(type(radio), "backend_id", "icom_serial")
     transport = radio._audio_transport
 
     assert await _request_audio_retry(radio, ingress, receiver=1) == {
         "accepted": False,
         "reason": "not_applicable",
     }
-    assert radio._audio_silence_repair_task is None
+    assert radio.audio_session._rx_repair._audio_silence_repair_task is None
     assert radio._audio_transport is transport
 
 
@@ -701,7 +707,8 @@ async def test_explicit_audio_retry_does_not_rearm_after_owner_epoch_moves(
     async with VirtualClock.on_running_loop() as clock:
         retry = asyncio.create_task(radio.retry_audio())
         assert await await_until(
-            lambda: radio._audio_silence_repair_attempts == 1, timeout=2.0
+            lambda: radio.audio_session._rx_repair._audio_silence_repair_attempts == 1,
+            timeout=2.0,
         )
         await clock.elapse(3.0)
         assert retry.done() and await retry
@@ -709,7 +716,7 @@ async def test_explicit_audio_retry_does_not_rearm_after_owner_epoch_moves(
     assert calls[0]._udp_transport is None
     assert radio._audio_transport is None
     assert radio._audio_stream is None
-    assert radio._audio_silence_repair_task is None
+    assert radio.audio_session._rx_repair._audio_silence_repair_task is None
 
 
 @pytest.mark.asyncio
@@ -772,7 +779,7 @@ async def test_control_run_receives_while_audio_retry_connect_is_pending(
         assert isinstance(clock, ManualClock)
         advance_rx_silence(clock)
         radio.audio_session._check_liveness_locked()
-        existing_repair = radio._audio_silence_repair_task
+        existing_repair = radio.audio_session._rx_repair._audio_silence_repair_task
         assert existing_repair is not None
     with controller.bind(ticket):
         receiver = asyncio.create_task(handler.run())
@@ -781,7 +788,7 @@ async def test_control_run_receives_while_audio_retry_connect_is_pending(
             {"type": "cmd", "id": "retry", "name": "audio_retry", "params": {}}
         )
         assert await await_until(connecting.is_set, timeout=2.0)
-        repair = radio._audio_silence_repair_task
+        repair = radio.audio_session._rx_repair._audio_silence_repair_task
         assert repair is not None and not repair.done()
         if join_active:
             assert repair is existing_repair
@@ -814,7 +821,7 @@ async def test_control_run_receives_while_audio_retry_connect_is_pending(
         assert retry["ok"] is True and retry["result"] == {"accepted": True}
         assert not release_connect.is_set()
         assert not repair.done()
-        assert radio._audio_silence_repair_task is repair
+        assert radio.audio_session._rx_repair._audio_silence_repair_task is repair
         release_connect.set()
         assert await await_until(repair.done, timeout=2.0)
         await repair
@@ -857,17 +864,21 @@ async def test_direct_tx_release_resumes_silence_repair_with_existing_budget(
     assert await sub.get(timeout=2.0) is not None
     await radio.start_tx()
     if spent_budget:
-        radio._audio_silence_repair_attempts = radio._LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS
-        radio._audio_silence_repair_episode_epoch = radio._civ_epoch
-        radio._audio_silence_repair_baseline_heartbeat = (
+        radio.audio_session._rx_repair._audio_silence_repair_attempts = (
+            radio.audio_session._rx_repair._LAN_AUDIO_SILENCE_REPAIR_ATTEMPTS
+        )
+        radio.audio_session._rx_repair._audio_silence_repair_episode_epoch = (
+            radio._civ_epoch
+        )
+        radio.audio_session._rx_repair._audio_silence_repair_baseline_heartbeat = (
             session.bus.last_rx_frame_monotonic
         )
     try:
-        await clock.elapse(RX_LIVENESS_TIMEOUT_S)
+        await _elapse_session_silence(clock, session)
         await radio.push_tx(b"active-direct-transmission")
         session._check_liveness_locked()
         assert session.state is AudioSessionState.RECOVERING
-        deferred = radio._audio_silence_repair_task
+        deferred = radio.audio_session._rx_repair._audio_silence_repair_task
         assert (deferred is None) is spent_budget
         assert not await radio.retry_audio()
         assert radio._audio_transport is transport
@@ -886,14 +897,16 @@ async def test_direct_tx_release_resumes_silence_repair_with_existing_budget(
             assert await await_until(deferred.done, timeout=2.0)
             await deferred
 
-        repair = radio._audio_silence_repair_task
+        repair = radio.audio_session._rx_repair._audio_silence_repair_task
         if spent_budget or frames_resumed:
             assert repair is None
-            assert radio._audio_silence_repair_attempts == (0 if frames_resumed else 3)
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == (
+                0 if frames_resumed else 3
+            )
             assert radio._audio_transport is transport
             return
         assert repair is None
-        assert radio._audio_silence_repair_attempts == 1
+        assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 1
         assert session.rx_demand == 1
         assert reader.done()
         rebuilt = radio._audio_transport
@@ -903,7 +916,7 @@ async def test_direct_tx_release_resumes_silence_repair_with_existing_budget(
         assert packet is not None and packet.data == b"after-tx-silence"
         assert session.state is AudioSessionState.RX_ONLY
         session._check_liveness_locked()
-        assert radio._audio_silence_repair_attempts == 0
+        assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
     finally:
         await radio.stop_tx()
 
@@ -931,14 +944,14 @@ async def test_tx_rebuild_after_spent_repair_rearms_held_rx(
         assert isinstance(clock, ManualClock)
         advance_rx_silence(clock)
         session._check_liveness_locked()
-        repair = radio._audio_silence_repair_task
+        repair = radio.audio_session._rx_repair._audio_silence_repair_task
         assert repair is not None
         async with VirtualClock.on_running_loop() as virtual:
             await virtual.elapse(4.0)
         assert repair.done()
         await repair
     assert recovery == [AudioRecoveryState.FAILED]
-    assert radio._audio_silence_repair_attempts == 3
+    assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 3
     assert radio._audio_stream is None
     assert session.bus.rx_active
     lease = None
@@ -1020,7 +1033,7 @@ async def test_audio_retry_teardown_serializes_session_tx_admission(
         return None
 
     assert await radio.retry_audio(wait=False)
-    repair = radio._audio_silence_repair_task
+    repair = radio.audio_session._rx_repair._audio_silence_repair_task
     assert repair is not None
     tx_task: asyncio.Task[TxLease | None] | None = None
     try:
@@ -1124,7 +1137,7 @@ async def test_audio_retry_waiting_for_direct_tx_admission_preserves_started_tx(
     try:
         await asyncio.wait_for(starting.wait(), timeout=2.0)
         assert await radio.retry_audio(wait=False)
-        repair = radio._audio_silence_repair_task
+        repair = radio.audio_session._rx_repair._audio_silence_repair_task
         assert repair is not None
         assert await await_until(session._lock.locked, timeout=2.0)
         assert not repair.done()
@@ -1135,7 +1148,7 @@ async def test_audio_retry_waiting_for_direct_tx_admission_preserves_started_tx(
         resume.set()
         await asyncio.wait_for(tx_task, timeout=2.0)
         assert not repair.done()
-        assert radio._audio_silence_repair_attempts == 0
+        assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
         assert radio._audio_stream is stream
         assert radio._audio_transport is transport
         assert stream.state is AudioState.TRANSMITTING
@@ -1192,7 +1205,7 @@ async def test_audio_retry_refuses_transmitting_without_replacing_reader(
                 "accepted": False,
                 "reason": "not_applicable",
             }
-        assert radio._audio_silence_repair_task is None
+        assert radio.audio_session._rx_repair._audio_silence_repair_task is None
         assert radio._audio_stream is stream
         assert radio._audio_transport is transport
         assert stream._rx_task is reader and not reader.done()
@@ -1222,18 +1235,18 @@ def _idle_repair_state(radio, session, clock, trigger) -> str:
     the task ended early (episode no longer current, silence over), is still
     parked (on a lock or a sleep) or never started.
     """
-    task = radio._audio_silence_repair_task
+    task = radio.audio_session._rx_repair._audio_silence_repair_task
     triggered, civ_epoch, owner_stop_epoch = trigger
     stack = io.StringIO()
     if task is not None:
         task.print_stack(file=stack)
     return (
-        f"repair state: attempts={radio._audio_silence_repair_attempts} "
+        f"repair state: attempts={radio.audio_session._rx_repair._audio_silence_repair_attempts} "
         f"task={task!r} conn_state={radio._conn_state} "
         f"civ_epoch={radio._civ_epoch} owner_stop_epoch={radio._owner_stop_epoch} "
         f"rx_demand={session.rx_demand} tx_demand={session.tx_demand} "
         f"transmitting={radio._audio_repair_transmitting()} "
-        f"silence_over={radio._silence_repair_silence_over()} "
+        f"silence_over={radio.audio_session._rx_repair._silence_repair_silence_over()} "
         f"session_lock={session._lock.locked()} "
         f"tx_admission_lock={radio._audio_tx_admission_lock.locked()} "
         f"ensure_lock={radio._audio_ensure_lock.locked()} "
@@ -1268,7 +1281,7 @@ async def test_idle_bridge_repair_waits_for_transmission_to_end(
         assert reader is not None
         transport._handle_packet(_make_audio_bytes(b"before-key", send_seq=1))
         assert await sub.get(timeout=2.0) is not None
-        await clock.elapse(RX_LIVENESS_TIMEOUT_S)
+        await _elapse_session_silence(clock, session)
 
         def observe_ptt(value: ObservedPtt) -> None:
             monkeypatch.setattr(
@@ -1300,12 +1313,12 @@ async def test_idle_bridge_repair_waits_for_transmission_to_end(
         try:
             session._check_liveness_locked()
             trigger = (
-                radio._audio_silence_repair_task,
+                radio.audio_session._rx_repair._audio_silence_repair_task,
                 radio._civ_epoch,
                 radio._owner_stop_epoch,
             )
             await clock.elapse(0.5)
-            assert radio._audio_silence_repair_attempts == 0
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
             assert radio._audio_transport is transport
             assert stream._rx_task is reader and not reader.done()
             assert not await radio.retry_audio()
@@ -1320,8 +1333,10 @@ async def test_idle_bridge_repair_waits_for_transmission_to_end(
             try:
                 await await_until(
                     lambda: (
-                        radio._audio_silence_repair_attempts == 1
-                        and radio._audio_silence_repair_task is None
+                        radio.audio_session._rx_repair._audio_silence_repair_attempts
+                        == 1
+                        and radio.audio_session._rx_repair._audio_silence_repair_task
+                        is None
                     ),
                     timeout=2.0,
                 )
@@ -1337,7 +1352,7 @@ async def test_idle_bridge_repair_waits_for_transmission_to_end(
             packet = await sub.get(timeout=2.0)
             assert packet is not None and packet.data == b"after-unkey"
             session._check_liveness_locked()
-            assert radio._audio_silence_repair_attempts == 0
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
             assert session.state is AudioSessionState.RX_TX
             assert session.last_event is not None
             assert session.last_event.reason == "rx_resumed"
@@ -1373,13 +1388,13 @@ async def test_audio_retry_waits_for_inflight_tx_frame_before_replacing_stream(
     async with radio._audio_tx_admission_lock:
         push = asyncio.create_task(radio.push_tx(b"inflight-frame"))
         assert await radio.retry_audio(wait=False)
-    repair = radio._audio_silence_repair_task
+    repair = radio.audio_session._rx_repair._audio_silence_repair_task
     assert repair is not None
     try:
         await asyncio.wait_for(sending.wait(), timeout=2.0)
         assert radio._audio_transport is transport
         assert radio._audio_stream is stream
-        assert radio._audio_silence_repair_attempts == 0
+        assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
         assert not repair.done()
         finish.set()
         await asyncio.wait_for(push, timeout=2.0)
@@ -1416,7 +1431,7 @@ async def test_real_frames_during_retry_close_episode_when_task_settles(
         await session.acquire_tx("idle-two-way-bridge")
         monkeypatch.setattr(session, "_reestablish_locked", gated_reestablish)
         assert await radio.retry_audio(wait=False)
-        repair = radio._audio_silence_repair_task
+        repair = radio.audio_session._rx_repair._audio_silence_repair_task
         assert repair is not None
         try:
             await asyncio.wait_for(armed.wait(), timeout=2.0)
@@ -1429,8 +1444,8 @@ async def test_real_frames_during_retry_close_episode_when_task_settles(
             assert not repair.done()
             finish.set()
             await asyncio.wait_for(asyncio.shield(repair), timeout=2.0)
-            assert radio._audio_silence_repair_task is None
-            assert radio._audio_silence_repair_attempts == 0
+            assert radio.audio_session._rx_repair._audio_silence_repair_task is None
+            assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
             assert session.state is AudioSessionState.RX_TX
         finally:
             finish.set()
@@ -1527,7 +1542,7 @@ async def test_ptt_does_not_wait_for_blocked_audio_ensure(
 
     key_task: asyncio.Task[None] | None = None
     assert await radio.retry_audio(wait=False)
-    repair = radio._audio_silence_repair_task
+    repair = radio.audio_session._rx_repair._audio_silence_repair_task
     assert repair is not None
     try:
         await clock.elapse(0)
@@ -1613,7 +1628,7 @@ async def test_audio_repair_backs_off_at_next_check_after_key_on(
     monkeypatch.setattr(radio, "_ensure_audio_transport", ensure)
     monkeypatch.setattr(session, "_reestablish_locked", reestablish)
     assert await radio.retry_audio(wait=False)
-    repair = radio._audio_silence_repair_task
+    repair = radio.audio_session._rx_repair._audio_silence_repair_task
     assert repair is not None
     try:
         await clock.elapse(0)
@@ -1637,7 +1652,7 @@ async def test_audio_repair_backs_off_at_next_check_after_key_on(
             ["teardown"] if blocked_phase == "teardown" else ["teardown", "ensure"]
         )
         assert not repair.done()
-        assert radio._audio_silence_repair_attempts == 0
+        assert radio.audio_session._rx_repair._audio_silence_repair_attempts == 0
     finally:
         finish.set()
         repair.cancel()

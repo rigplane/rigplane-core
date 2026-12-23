@@ -44,10 +44,11 @@ default_baud = 115200
 # Discovery maps these reply bytes back to this profile (data-driven,
 # backends/discovery.py: resolve_civ_radio_identity).
 xiegu_model_id = 0x7250
-# No hamlib_model_id: no Hamlib rig_model integer is pinned for the G7250
-# (unverified whether upstream Hamlib lists one); the rigctld Yaesu
-# dump_state path that consumes this field is not used by this CI-V
-# profile.
+# No hamlib_model_id: Hamlib has no rig_model entry for the G7250
+# (`rigctl -l` of Hamlib 4.7.2). Since MOR-6242 an undeclared id loads as
+# None: `validate --provider hamlib` and `convert` refuse this radio
+# instead of inventing a number. The rigctld Yaesu dump_state path that
+# consumes this field is not used by this CI-V profile.
 
 [protocol]
 type = "civ"

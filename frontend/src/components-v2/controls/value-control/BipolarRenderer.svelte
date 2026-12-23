@@ -203,6 +203,7 @@
   class="vc-bipolar"
   class:compact
   class:disabled={!view.editable}
+  class:vc-inert={!view.editable}
   class:hardware={variant === 'hardware'}
   class:hw-illum={variant === 'hardware-illuminated'}
   bind:this={containerEl}
@@ -346,7 +347,6 @@
 
   .disabled {
     opacity: 0.4;
-    pointer-events: none;
   }
 
   .vc-track-container {
@@ -438,7 +438,7 @@
   .vc-thumb {
     position: absolute;
     left: var(--vc-current);
-    transform: translateX(-50%);
+    transform: translateX(calc(-1 * var(--vc-current)));
     width: var(--vc-thumb-size, 10px);
     height: var(--vc-thumb-size, 10px);
     border-radius: 2px;
@@ -544,7 +544,7 @@
     position: absolute;
     left: var(--vc-current);
     top: 50%;
-    transform: translate(-50%, -50%);
+    transform: translate(calc(-1 * var(--vc-current)), -50%);
     width: var(--vc-illum-thumb-width);
     height: var(--vc-illum-thumb-height);
     border-radius: 3px;
@@ -693,7 +693,7 @@
     position: absolute;
     left: var(--vc-current);
     top: 50%;
-    transform: translate(-50%, -50%);
+    transform: translate(calc(-1 * var(--vc-current)), -50%);
     width: var(--vc-illum-thumb-width);
     height: var(--vc-illum-thumb-height);
     border-radius: 3px;

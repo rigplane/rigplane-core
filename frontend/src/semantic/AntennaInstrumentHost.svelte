@@ -61,6 +61,17 @@
   ): readonly AntennaSwitchBlock[] {
     const blocks: AntennaSwitchBlock[] = keyBlockedReasons(view, tx)
       .filter((reason) => RF_MUST_BE_IDLE.includes(reason));
+    // MOR-6189: this gate is STRICTER than the key rule on purpose — it
+    // opens only for a provably idle radio (MOR-2691). The key rule no
+    // longer names an owed or unconfirmed release, or any other RF doubt,
+    // as key-blocking (the server admits the next key there), but a relay
+    // moved under a transmitter that may still be live is a hazard the
+    // admission rule says nothing about. So every RF doubt keeps this
+    // gate closed — exactly as before, when `keyBlockedReasons` itself
+    // still carried `rf-state-unknown` for these readings.
+    if ((tx.radioTx === 'unknown' || tx.txRisk === 'uncertain') && !blocks.includes('rf-state-unknown')) {
+      blocks.push('rf-state-unknown');
+    }
     if (!tunerIdle(view)) blocks.push('tuner-not-ready');
     return blocks;
   }

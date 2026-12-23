@@ -19,7 +19,35 @@ only this PNG and the manifest were copied. The new capture also picks up two
 older `main` changes that stayed under the comparator's limit: no numeric dB
 scale while AUTO levels are on (MOR-5868), and the opaque top bar.
 
-## Linux re-pin provenance — 2026-12-21 MOR-5917 RX noise reduction
+## Linux re-pin provenance — 2026-12-22 MOR-6189 key stays enabled on a fault
+
+Two PNGs come from the Linux regeneration run
+[51250764426](https://github.com/rigplane/rigplane-core/actions/runs/51250764426)
+(`visual.yml` with `regenerate=true`) at `69f6b96d998f60080a8eb93b4e1325194f5f0fcf`.
+Copied: `tx-phase-fault--desktop`, `tx-phase-fault--desktop--fieldline`. In both
+the Key transmitter button is now enabled and the line "an unresolved TX fault is
+blocking the key" is gone. The other captures were left as committed.
+
+## Linux re-pin provenance — 2026-12-22 MOR-5986 SSB passband centre (spectrum witness)
+
+`spectrum-panel--managed-frame.png` and `manifest.json` come from the Linux
+regeneration run 51218699803 (`visual.yml` with `regenerate=true`) on branch
+`codex/mor5986-passband-stack` at
+`37e690ab74dee8456a641edccc562101b598dd43`. In the capture the USB passband
+starts 300 Hz above the dial instead of at it. Only this PNG and the manifest
+were copied.
+
+## Linux re-pin provenance — 2026-12-22 MOR-6132 noise reduction moves to the DSP panel
+
+The `unified-instrument` and `panadapter-first` PNGs at both desktop and
+1100×800 sizes, and `manifest.json`, come from Linux run
+[51180069646](https://github.com/rigplane/rigplane-core/actions/runs/51180069646)
+(`visual.yml` with `regenerate=true`) on branch `codex/MOR-6132-rnn` at
+`78bcec72ee6712573d97733e6df45e8d76963cb5`. The four captures no longer show
+the **Noise reduction (RNNoise)** switch and its text in **RX AUDIO**, and the
+panels below move up. No other approved PNG was regenerated.
+
+## Linux re-pin provenance — 2026-12-21 MOR-5917 RX noise reduction (superseded)
 
 Commit `d68a43ee5` copied the `unified-instrument` and `panadapter-first` PNGs
 at both desktop and 1100×800 sizes from Linux run
@@ -33,7 +61,7 @@ or latched audio failure. The September PNGs from `48bf52d988` showed a red
 `disconnected` dot whenever the audio socket was absent. MOR-3753 (#4338,
 `15ff2da1a0`) changed that idle state to dim on `main` before MOR-5917.
 
-## Linux re-pin provenance — 2026-12-18 MOR-5868 adaptive 2D spectrum trace (current)
+## Linux re-pin provenance — 2026-12-18 MOR-5868 adaptive 2D spectrum trace (superseded for the spectrum witness)
 
 Intentional re-pin of the spectrum witness for MOR-5868: the 2D trace uses the
 same black and white points as the waterfall while AUTO levels are on, so the

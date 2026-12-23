@@ -2,16 +2,24 @@
 
 import asyncio
 
-from fake_rigctld import FakeRigctldServer
+from collections.abc import Awaitable
+
+from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
 from rigplane.backends.rigctld_client.radio import RigctldClientRadio
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
+from rigplane.web import server as web_server
 from rigplane.web.server import WebConfig, WebServer
 from rigplane.web.web_startup import (
     attach_managed_tx_composition,
     prepare_managed_tx_observation_generation,
+)
+from rigplane.testing.timing import (
+    VirtualClock,
+    await_until,
+    await_until_released,
 )
 
 
@@ -21,6 +29,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from rigplane import cli
 from rigplane.backends.rigctld_client import radio as provider_module
 from rigplane.core.command_dispatch import (
     enqueue_command_intent,
@@ -28,7 +37,17 @@ from rigplane.core.command_dispatch import (
 )
 from rigplane.exceptions import CommandError
 from rigplane.runtime._poller_types import CommandQueue, PttOff, PttOn
-from rigplane.runtime.managed_tx_state import ManagedTxOutcome
+from rigplane.core.state_pipeline_contracts import FieldPath
+from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_authority import ShutdownResult
+from rigplane.runtime.managed_tx_state import (
+    ManagedTxEffect,
+    ActuationOperation,
+    ActuationResult,
+    EffectToken,
+    ManagedTxOutcome,
+)
+from integration.test_tx_under_fault_matrix import _http_json
 
 
 async def test_external_provider_managed_web_startup(tmp_path):
@@ -233,6 +252,708 @@ async def test_managed_legacy_on_denied_and_off_reachable(managed):
     await off
     assert "T 1" not in rig.fake.commands_seen
     assert "T 0" in rig.fake.commands_seen
+
+
+_COMMAND_PATH = "/api/v1/managed-transmit/command"
+# Production's transport timeout. Longer than the authority's attempt deadline
+# (``ATTEMPT_TIMEOUT_S``, 3 s), which is what makes the managed-TX effect lane
+# cancel a read that rigctld never answers before the transport times out.
+_TRANSPORT_TIMEOUT_S = 5.0
+_RECOVER_S = 30.0
+_STOP_S = 10.0
+
+
+async def _command(port: int, operation: str) -> tuple[int, dict]:
+    return await _http_json(port, "POST", _COMMAND_PATH, {"operation": operation})
+
+
+def _assert_accepted(status: int, body: dict, operation: str) -> None:
+    assert (status, body) == (
+        202,
+        {"ok": True, "operation": operation, "result": "accepted"},
+    )
+
+
+def _unkey(radio: RigctldClientRadio, attempt: int) -> Awaitable[ActuationResult]:
+    """One managed unkey straight at the actuator, as the effect lane dispatches it."""
+    return radio.actuate(
+        EffectToken(
+            provider_generation=1, effect_epoch=attempt, attempt_id=f"m6174-{attempt}"
+        ),
+        ActuationOperation.FORCE_RECEIVE,
+        is_current=lambda: True,
+    )
+
+
+async def _shutdown(composition: ManagedTxComposition) -> None:
+    """Bounded composition shutdown: a release that cannot drain must not hang the test."""
+    termination = asyncio.Event()
+    try:
+        await asyncio.wait_for(composition.shutdown(termination), timeout=_STOP_S)
+    except TimeoutError:
+        termination.set()
+        await asyncio.wait_for(composition.shutdown(termination), timeout=_STOP_S)
+
+
+@pytest.mark.timeout(60)
+async def test_unkey_read_cancelled_unanswered_demotes_and_the_retry_settles():
+    """MOR-6174: an unkey verification read cancelled unanswered is a timeout.
+
+    rigctld silent on ``t``, transport timeout longer than the managed-TX
+    attempt deadline (the production defaults). The effect lane cancels the
+    read at its deadline; the cancelled exchange retires the socket. The
+    cancellation must latch the transmit-state demotion, so the retry that
+    follows the reconnect sends ``T 0`` and settles on ``RPRT 0``. Without
+    the latch every retry asks the same silent ``t`` and retires the
+    socket again. Fails on code that demotes only on a raised timeout.
+    """
+    behavior = FakeRigctldBehavior(silent_commands={"t"})
+    async with FakeRigctldServer(behavior=behavior) as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=60.0)
+        try:
+            await radio.connect()
+            asked = fake.commands_seen.count("t")
+            # The lane's own deadline, long before the transport timeout: only
+            # this phase runs on virtual time.
+            async with VirtualClock.on_running_loop() as clock:
+                lane = ManagedTxEffectLane(radio, clock=clock)
+                unkey = asyncio.create_task(
+                    lane.settle(
+                        ManagedTxEffect(
+                            ActuationOperation.FORCE_RECEIVE,
+                            EffectToken(1, 1, "deadline"),
+                        ),
+                        deadline_monotonic=clock.now + 30,
+                    )
+                )
+                # The transport's own stale-byte drain sits on a loop timer.
+                await await_until_released(
+                    lambda: fake.commands_seen.count("t") > asked,
+                    clock,
+                    step=0.01,
+                    timeout=10.0,
+                    description="the unkey verification read reaching rigctld",
+                )
+                await clock.elapse(31)
+                await unkey
+            assert radio._ptt_read_demoted  # noqa: SLF001
+            assert fake.commands_seen[-1] == "t"
+            assert not radio.connected
+
+            # The poller's own reopen. ``connect()`` is the operator's
+            # explicit reconnect and retires the demotion by design.
+            await radio._transport.connect()  # noqa: SLF001
+            seen = len(fake.commands_seen)
+            retry = await asyncio.wait_for(_unkey(radio, 2), timeout=5.0)
+            assert retry is ActuationResult.ACCEPTED
+            assert fake.commands_seen[seen:] == ["T 0"]
+        finally:
+            await radio.disconnect()
+
+
+async def test_unkey_cancelled_during_unanswered_read_does_not_demote():
+    async with FakeRigctldServer(
+        behavior=FakeRigctldBehavior(silent_commands={"t"})
+    ) as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=60.0)
+        try:
+            await radio.connect()
+            unkey = asyncio.create_task(_unkey(radio, 1))
+            await await_until(
+                lambda: "t" in fake.commands_seen,
+                timeout=10.0,
+                description="unanswered verification read",
+            )
+            unkey.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await unkey
+            assert not radio.connected
+            assert not radio._ptt_read_demoted  # noqa: SLF001
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.timeout(60)
+async def test_unkey_cancelled_before_its_read_demotes_nothing():
+    """MOR-6174: only an unanswered read demotes, not any cancellation.
+
+    The same unkey cancelled while ``T 0`` itself is unanswered: no ``t`` was
+    ever asked, so nothing is known about the transmit-state read and the
+    latch stays off. A shutdown's cancellation takes the same path.
+    """
+    behavior = FakeRigctldBehavior(command_delays={"T 0": 60.0})
+    async with FakeRigctldServer(behavior=behavior) as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=60.0)
+        try:
+            await radio.connect()
+            unkey = asyncio.create_task(_unkey(radio, 1))
+            await await_until(
+                lambda: "T 0" in fake.commands_seen,
+                timeout=10.0,
+                description="the unkey reaching rigctld",
+            )
+            unkey.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await unkey
+            assert "t" not in fake.commands_seen
+            assert not radio._ptt_read_demoted  # noqa: SLF001
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.parametrize("entry", ["poller-reconnect", "connect"])
+@pytest.mark.timeout(60)
+async def test_provider_publication_honours_the_demotion_latch(
+    tmp_path, entry, monkeypatch
+):
+    """MOR-6174: the publication probe honours the transmit-state demotion.
+
+    Every provider publication ends in ``read_transmit_state``: the poller's
+    reconnect and the explicit ``connect()`` both reach it through
+    ``_publish_managed_tx_command_path``. With the read demoted the probe
+    returns its failure form without sending ``t``. Asking again on a rigctld
+    silent on ``t`` cost a full transport timeout per publication and retired
+    the writer the publication stood on, so ``transmit_on`` stayed refused.
+    """
+    behavior = FakeRigctldBehavior(silent_commands={"t"})
+    async with FakeRigctldServer(behavior=behavior) as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=0.5)
+        composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+        install_managed_tx_composition(radio, composition)
+        server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        prepare_managed_tx_observation_generation(server)
+        await composition.bind_state_store(server.command_state_store)
+        attach_managed_tx_composition(server, composition)
+
+        def generation():
+            return composition.authority.snapshot_nowait().provider_generation
+
+        # As the poller binds it in production: a retired socket advances
+        # the store's provider generation, which retires the provider.
+        radio.bind_provider_generation(
+            advance=server.command_state_store.begin_provider_generation
+        )
+        try:
+            # The first probe meets the silent ``t``, times out, reopens
+            # the socket and demotes: the state a restart finds.
+            await radio.connect()
+            assert radio._ptt_read_demoted  # noqa: SLF001
+            assert generation() is not None
+            await radio._transport.close()  # noqa: SLF001
+            asked = fake.commands_seen.count("t")
+            if entry == "poller-reconnect":
+                await radio._transport.connect()  # noqa: SLF001
+                await radio._publish_managed_tx_command_path()  # noqa: SLF001
+            else:
+                # An explicit connect retires the demotion by design
+                # (MOR-4456). The latch is set again between that reset and
+                # the publication, as it is when a replayed release's
+                # verification read is cancelled during a reconnect.
+                probe = radio._probe_vfo_support  # noqa: SLF001
+
+                async def probe_then_latch() -> None:
+                    await probe()
+                    radio._demote_ptt_read_after_timeout(  # noqa: SLF001
+                        cause="attempt cancelled"
+                    )
+
+                monkeypatch.setattr(radio, "_probe_vfo_support", probe_then_latch)
+                await radio.connect()
+            assert radio._ptt_read_demoted  # noqa: SLF001
+            assert fake.commands_seen.count("t") == asked
+            assert generation() is not None
+        finally:
+            await _shutdown(composition)
+            await radio.disconnect()
+
+
+@pytest.mark.parametrize(
+    "silent_ptt_read", [False, True], ids=["answering-t", "silent-t"]
+)
+@pytest.mark.timeout(120)
+async def test_transmit_recovers_after_rigctld_restart(tmp_path, silent_ptt_read):
+    """MOR-6174: a rigctld restart must not wedge managed transmit.
+
+    Through the real API: the WebServer owns the poller as production does,
+    and keying and releasing go through ``POST
+    /api/v1/managed-transmit/command``. A release submitted during the
+    outage is kept for the provider's return. Once the daemon is back,
+    receive state, an accepted key and an accepted release must all come
+    back without the operator reconnecting, and the release held through
+    the outage must reach the new daemon.
+
+    With the daemon back but silent on ``t`` (its rig not ready yet), the
+    replayed release's verification read is cancelled by the effect lane
+    before the transport timeout. That cancellation has to latch the
+    transmit-state demotion, or every reconnect replays the same unanswered
+    ``t``, retires the socket and leaves the release owed for good. The
+    publication probe then has to honour the latch, or the next publication
+    asks the silent ``t`` again.
+    """
+    silent = {"t"} if silent_ptt_read else set()
+    async with FakeRigctldServer() as fake:
+        host, port = fake.host, fake.port
+        radio = RigctldClientRadio(host=host, port=port, timeout=_TRANSPORT_TIMEOUT_S)
+        composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+        install_managed_tx_composition(radio, composition)
+        await radio.connect()
+        server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        prepare_managed_tx_observation_generation(server)
+        await composition.bind_state_store(server.command_state_store)
+        attach_managed_tx_composition(server, composition)
+        authority = composition.authority
+
+        def generation():
+            return authority.snapshot_nowait().provider_generation
+
+        def release_owed():
+            return authority.snapshot_nowait().state.release_required
+
+        def replacement_daemon() -> FakeRigctldServer:
+            """A daemon started on the old one's port, silent on ``t`` or not."""
+            return FakeRigctldServer(
+                host=host,
+                port=port,
+                behavior=FakeRigctldBehavior(silent_commands=silent),
+            )
+
+        replacement = None
+        try:
+            await asyncio.wait_for(server.start(), timeout=60.0)
+            await await_until(
+                lambda: generation() is not None,
+                timeout=_RECOVER_S,
+                description="the initial managed-TX provider",
+            )
+
+            # --- First restart, with a release submitted during the outage ---
+            before = generation()
+            await fake.stop()
+            await await_until(
+                lambda: not radio.connected and generation() is None,
+                timeout=_RECOVER_S,
+                description="the poller noticing the drop",
+            )
+            status, body = await _command(server.port, "force_off")
+            assert (status, body) == (
+                202,
+                {"ok": True, "operation": "force_off", "result": "pending"},
+            )
+            replacement = replacement_daemon()
+            await replacement.start()
+            # The old provider is gone; wait for a different one, not for any.
+            await await_until(
+                lambda: generation() not in (None, before),
+                timeout=_RECOVER_S,
+                description="a new managed-TX provider after the restart",
+            )
+            # Receive state comes from the replacement.
+            frequency = FieldPath.active("main", "freq_mode", "freq_hz")
+            await await_until(
+                # The store is empty until the replacement is first polled.
+                lambda: any(
+                    field.path == frequency
+                    and field.value == replacement.state.frequency_hz
+                    for field in server.command_state_store.snapshot().fields
+                ),
+                timeout=_RECOVER_S,
+                description="receive state from the replacement daemon",
+            )
+            # The release held through the outage settles on the new daemon.
+            await await_until(
+                lambda: not release_owed(),
+                timeout=_RECOVER_S,
+                description="the release held through the outage settling",
+            )
+            assert "T 0" in replacement.commands_seen
+            assert "T 1" not in replacement.commands_seen
+            status, body = await _command(server.port, "transmit_on")
+            _assert_accepted(status, body, "transmit_on")
+            await await_until(
+                lambda: "T 1" in replacement.commands_seen,
+                timeout=_RECOVER_S,
+                description="the key reaching the replacement daemon",
+            )
+            status, body = await _command(server.port, "force_off")
+            _assert_accepted(status, body, "force_off")
+            await await_until(
+                lambda: not release_owed(),
+                timeout=_RECOVER_S,
+                description="the release settling",
+            )
+            assert replacement.commands_seen.count("T 0") >= 2
+
+            # --- Second restart: nothing owed, so the publication probes PTT ---
+            settled = generation()
+            await replacement.stop()
+            second = replacement_daemon()
+            replacement = second
+            await second.start()
+            await await_until(
+                lambda: generation() not in (None, settled),
+                timeout=_RECOVER_S,
+                description="a new managed-TX provider after the second restart",
+            )
+            # The probe asks ``t`` only while the read is not demoted.
+            assert ("t" in second.commands_seen) is (not silent_ptt_read)
+            status, body = await _command(server.port, "transmit_on")
+            _assert_accepted(status, body, "transmit_on")
+            await await_until(
+                lambda: "T 1" in second.commands_seen,
+                timeout=_RECOVER_S,
+                description="the key reaching the second replacement daemon",
+            )
+            status, body = await _command(server.port, "force_off")
+            _assert_accepted(status, body, "force_off")
+            await await_until(
+                lambda: not release_owed(),
+                timeout=_RECOVER_S,
+                description="the release settling on the second replacement daemon",
+            )
+        finally:
+            # Bounded, and each step in its own ``finally``: a regression
+            # fails the test instead of hanging CI.
+            try:
+                await asyncio.wait_for(server.stop(), timeout=_STOP_S)
+            finally:
+                try:
+                    # Shutdown sends a release of its own, so the daemon
+                    # outlives it; a release that cannot drain is terminated.
+                    await _shutdown(composition)
+                finally:
+                    try:
+                        await asyncio.wait_for(radio.disconnect(), timeout=_STOP_S)
+                    finally:
+                        for daemon in (replacement, fake):
+                            if daemon is not None:
+                                await daemon.stop()
+
+
+class _TrackedRigctld(FakeRigctldServer):
+    """Record the socket handling each PTT write while it is still open."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.ptt_writers = []
+
+    def _response_for(self, line, key):
+        if line in ("T 0", "T 1"):
+            self.ptt_writers.append((line, tuple(self._writers)))
+        return super()._response_for(line, key)
+
+
+@pytest.mark.timeout(60)
+async def test_clean_restart_silent_ptt_read_recovers_receive_and_transmit(tmp_path):
+    async with FakeRigctldServer() as fake:
+        host, port = fake.host, fake.port
+        radio = RigctldClientRadio(host=host, port=port, timeout=0.5)
+        composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+        install_managed_tx_composition(radio, composition)
+        await radio.connect()
+        server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        prepare_managed_tx_observation_generation(server)
+        await composition.bind_state_store(server.command_state_store)
+        attach_managed_tx_composition(server, composition)
+        replacement = None
+        try:
+            await server.start()
+            await await_until(
+                lambda: (
+                    composition.authority.snapshot_nowait().provider_generation
+                    is not None
+                ),
+                timeout=_RECOVER_S,
+                description="initial provider",
+            )
+            assert not radio._ptt_read_demoted
+            assert not composition.release_required
+            before = composition.authority.snapshot_nowait().provider_generation
+            await fake.stop()
+            await await_until(
+                lambda: (
+                    not radio.connected
+                    and composition.authority.snapshot_nowait().provider_generation
+                    is None
+                ),
+                timeout=_RECOVER_S,
+                description="provider disconnected",
+            )
+            assert not radio._ptt_read_demoted
+            replacement = _TrackedRigctld(
+                host=host,
+                port=port,
+                behavior=FakeRigctldBehavior(silent_commands={"t"}),
+            )
+            replacement.state.frequency_hz = 14_123_000
+            await replacement.start()
+            await await_until(
+                lambda: (
+                    composition.authority.snapshot_nowait().provider_generation
+                    not in (None, before)
+                ),
+                timeout=_RECOVER_S,
+                description="replacement provider",
+            )
+            frequency = FieldPath.active("main", "freq_mode", "freq_hz")
+            await await_until(
+                lambda: any(
+                    field.path == frequency and field.value == 14_123_000
+                    for field in server.command_state_store.snapshot().fields
+                ),
+                timeout=_RECOVER_S,
+                description="replacement receive state",
+            )
+            status, state = await _http_json(server.port, "GET", "/api/v1/state")
+            assert status == 200 and state["main"]["freqHz"] == 14_123_000
+            assert "t" in replacement.commands_seen
+            _assert_accepted(*await _command(server.port, "transmit_on"), "transmit_on")
+            await await_until(
+                lambda: replacement.state.ptt == 1,
+                timeout=_RECOVER_S,
+                description="replacement keyed",
+            )
+            _assert_accepted(*await _command(server.port, "force_off"), "force_off")
+            await await_until(
+                lambda: not composition.release_required and replacement.state.ptt == 0,
+                timeout=_RECOVER_S,
+                description="replacement released",
+            )
+            writes = [
+                (line, writers)
+                for line, writers in replacement.ptt_writers
+                if line in ("T 1", "T 0")
+            ]
+            on_index = next(i for i, (line, _) in enumerate(writes) if line == "T 1")
+            off_index = next(
+                i
+                for i, (line, _) in enumerate(writes)
+                if i > on_index and line == "T 0"
+            )
+            assert len(writes[on_index][1]) == 1
+            assert writes[on_index][1] == writes[off_index][1]
+        finally:
+            try:
+                await _shutdown(composition)
+            finally:
+                try:
+                    await asyncio.wait_for(server.stop(), timeout=_STOP_S)
+                finally:
+                    await radio.disconnect()
+                    if replacement is not None:
+                        await replacement.stop()
+
+
+@pytest.mark.timeout(60)
+async def test_shutdown_drains_keyed_radio_after_poller_reconnect(
+    tmp_path, monkeypatch
+):
+    """The order the CLI closes in: the signal starts the drain, then
+    ``serve_forever`` stops the server -- and with it the only poller that
+    can bring the lost link back."""
+    signals: list = []
+    monkeypatch.setattr(
+        web_server,
+        "_install_shutdown_signal_handlers",
+        lambda _loop, handler: signals.append(handler),
+    )
+    async with FakeRigctldServer() as fake:
+        host, port = fake.host, fake.port
+        radio = RigctldClientRadio(host=host, port=port, timeout=_TRANSPORT_TIMEOUT_S)
+        composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+        install_managed_tx_composition(radio, composition)
+        server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+
+        async def serve() -> None:
+            await server.serve_forever(
+                on_shutdown_signal=backstop.arm,
+                on_tx_release=backstop.protect,
+                before_cancel_all=backstop.wait_for_releases,
+            )
+
+        replacement = None
+        serving = None
+        backstop = None
+        session = None
+        try:
+            await radio.connect()
+            prepare_managed_tx_observation_generation(server)
+            await composition.bind_state_store(server.command_state_store)
+            attach_managed_tx_composition(server, composition)
+            serving = asyncio.create_task(serve())
+            backstop = cli._ShutdownBackstop(serving, bound_s=60)
+            session = cli._ManagedTxRadioSession(radio, composition, backstop)
+            await await_until(
+                lambda: (
+                    bool(signals)
+                    and composition.authority.snapshot_nowait().provider_generation
+                    is not None
+                ),
+                timeout=_RECOVER_S,
+                description="serving with a provider",
+            )
+            _assert_accepted(*await _command(server.port, "transmit_on"), "transmit_on")
+            await await_until(
+                lambda: fake.state.ptt == 1,
+                timeout=_RECOVER_S,
+                description="radio keyed",
+            )
+            await fake.stop()
+            await await_until(
+                lambda: (
+                    not radio.connected
+                    and composition.authority.snapshot_nowait().provider_generation
+                    is None
+                ),
+                timeout=_RECOVER_S,
+                description="provider disconnected",
+            )
+            assert fake.state.ptt == 1
+            signals[0]()
+            await await_until(
+                lambda: composition._shutdown_task is not None,
+                timeout=_RECOVER_S,
+                description="shutdown under way",
+            )
+            assert composition.release_required
+            replacement = _TrackedRigctld(host=host, port=port, state=fake.state)
+            await replacement.start()
+            await await_until(
+                lambda: serving.done(),
+                timeout=_RECOVER_S,
+                description="server stopped",
+            )
+            result = await asyncio.wait_for(
+                composition.shutdown(asyncio.Event()), timeout=_RECOVER_S
+            )
+            assert result is ShutdownResult.DRAINED
+            assert replacement.state.ptt == 0
+            assert "T 0" in replacement.commands_seen
+            assert "T 1" not in replacement.commands_seen
+        finally:
+            if serving is not None and not serving.done():
+                serving.cancel()
+                await asyncio.gather(serving, return_exceptions=True)
+            if backstop is not None:
+                backstop.disarm()
+            if session is not None:
+                await session.shutdown()
+            await server.stop()
+            await radio.disconnect()
+            if replacement is not None:
+                await replacement.stop()
+
+
+@pytest.mark.timeout(60)
+async def test_yaesu_shutdown_drains_keyed_radio_after_poller_reconnect(
+    tmp_path, monkeypatch
+):
+    from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+    from rigplane_testkit.yaesu import FakeCatRadio
+    from test_yaesu_audio import FakeAudioDriver
+
+    signals: list = []
+    monkeypatch.setattr(
+        web_server,
+        "_install_shutdown_signal_handlers",
+        lambda _loop, handler: signals.append(handler),
+    )
+    old = FakeCatRadio()
+    replacement = FakeCatRadio()
+    await old.start()
+    radio = YaesuCatRadio(
+        old.device_url, profile="ftx1", audio_driver=FakeAudioDriver()
+    )
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "tx.json")
+    install_managed_tx_composition(radio, composition)
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+    reconnect_started = asyncio.Event()
+    allow_reconnect = asyncio.Event()
+    reconnect = radio._transport.reconnect
+
+    async def gated_reconnect():
+        reconnect_started.set()
+        await allow_reconnect.wait()
+        await reconnect()
+
+    monkeypatch.setattr(radio._transport, "reconnect", gated_reconnect)
+
+    async def serve():
+        await server.serve_forever(
+            on_shutdown_signal=backstop.arm,
+            on_tx_release=backstop.protect,
+            before_cancel_all=backstop.wait_for_releases,
+        )
+
+    serving = None
+    backstop = None
+    session = None
+    try:
+        await radio.connect()
+        prepare_managed_tx_observation_generation(server)
+        await composition.bind_state_store(server.command_state_store)
+        attach_managed_tx_composition(server, composition)
+        serving = asyncio.create_task(serve())
+        backstop = cli._ShutdownBackstop(serving, bound_s=60)
+        session = cli._ManagedTxRadioSession(radio, composition, backstop)
+        await await_until(
+            lambda: (
+                bool(signals)
+                and composition.authority.snapshot_nowait().provider_generation
+                is not None
+            ),
+            timeout=_RECOVER_S,
+            description="serving Yaesu with a provider",
+        )
+        _assert_accepted(*await _command(server.port, "transmit_on"), "transmit_on")
+        await await_until(
+            lambda: old.ptt, timeout=_RECOVER_S, description="Yaesu keyed"
+        )
+        assert "TX1;" in old.commands
+        await old.stop()
+        await asyncio.wait_for(reconnect_started.wait(), timeout=_RECOVER_S)
+        await await_until(
+            lambda: composition.authority.snapshot_nowait().provider_generation is None,
+            timeout=_RECOVER_S,
+            description="Yaesu provider disconnected",
+        )
+        signals[0]()
+        await await_until(
+            lambda: composition._shutdown_task is not None,
+            timeout=_RECOVER_S,
+            description="Yaesu shutdown under way",
+        )
+        assert composition.release_required
+        # A key requested now is never written. With the link down it gets no
+        # answer before the server stops, so it runs alongside the drain.
+        late_key = asyncio.create_task(_command(server.port, "transmit_on"))
+        await replacement.start()
+        replacement._ptt = True  # The same radio remained keyed across link loss.
+        radio._transport._device = replacement.device_url
+        allow_reconnect.set()
+        await asyncio.wait_for(serving, timeout=_RECOVER_S)
+        result = await asyncio.wait_for(
+            composition.shutdown(asyncio.Event()), timeout=_RECOVER_S
+        )
+        assert result is ShutdownResult.DRAINED
+        assert not replacement.ptt
+        assert "TX0;" in replacement.commands
+        assert "TX1;" not in replacement.commands
+        (answer,) = await asyncio.gather(late_key, return_exceptions=True)
+        if not isinstance(answer, BaseException):
+            assert answer[0] != 200, answer
+    finally:
+        allow_reconnect.set()
+        if serving is not None and not serving.done():
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
+        if backstop is not None:
+            backstop.disarm()
+        if session is not None:
+            await session.shutdown()
+        await server.stop()
+        await radio.disconnect()
+        await replacement.stop()
+        await old.stop()
 
 
 async def test_unmanaged_provider_ptt_and_connection_binding_lifecycle():

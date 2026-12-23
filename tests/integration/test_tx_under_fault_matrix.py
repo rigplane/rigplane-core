@@ -309,6 +309,14 @@ class _RigctldKeyClient:
         line = await asyncio.wait_for(self._reader.readline(), timeout=10.0)
         return line.strip() == b"RPRT 0"
 
+    async def unkey(self) -> bool:
+        """``T 0`` from this connection: the reply says whether it was taken."""
+        assert self._writer is not None and self._reader is not None
+        self._writer.write(b"T 0\n")
+        await self._writer.drain()
+        line = await asyncio.wait_for(self._reader.readline(), timeout=10.0)
+        return line.strip() == b"RPRT 0"
+
     async def close(self) -> None:
         if self._writer is not None:
             self._writer.close()

@@ -34,13 +34,14 @@ from ...runtime._poller_types import (
     validate_command_queue_entry_currency,
 )
 from ...runtime.callable_support import supports_explicit_callable
+from ...runtime.managed_tx_effect_lane import attempt_cancellation
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
     ActuationResult,
     EffectToken,
 )
-from .transport import RigctldCommandError, RigctldTransport
+from .transport import _MODE_NAME, RigctldCommandError, RigctldTransport
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
@@ -74,6 +75,14 @@ _SUPPORTED_COMMANDS = {
     "get_nr",
     "set_nr",
 }
+
+#: MOR-6175/MOR-6176. The largest value ``set_mode``'s ``filter_width``
+#: carries as a filter NUMBER: the :class:`Radio` protocol says "1-3 on
+#: Icom, varies by vendor", and the senders on that meaning -- the web
+#: ``set_mode`` with a recalled filter, the presets, the bundled rigctld
+#: server's own conversion -- all send 1-3. This daemon's ``M`` takes a
+#: width in Hz, and no passband is 1..3 Hz wide.
+_FILTER_NUMBER_MAX = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +231,9 @@ class RigctldClientObservationPoller:
         Reuse the transport's own ``connect()`` — the same open path
         startup uses — rather than a second reconnect mechanism; both
         loops may race here, and its lifecycle lock plus the ``connected``
-        short-circuit make that safe. An *intentional* disconnect
+        short-circuit make that safe. A reopened socket then re-arms the
+        managed-TX provider through the same shared step ``connect()``
+        ends with (MOR-6174). An *intentional* disconnect
         (``RigctldClientRadio.disconnect``, e.g. the operator's
         ``/api/v1/radio/disconnect``) is never undone here: the radio's
         ``_intentional_disconnect`` flag — the IcomRadio idiom — makes
@@ -239,6 +250,18 @@ class RigctldClientObservationPoller:
             await transport.connect()
         except Exception:
             logger.warning("rigctld-client transport reconnect failed", exc_info=True)
+            return
+        # MOR-6174: a reconnected socket is a new command path, so it
+        # re-arms the managed-TX provider exactly like ``connect()``
+        # does — no second mechanism. Without this the authority stays
+        # provider-less and every ``transmit_on`` is refused with
+        # ``authority_unavailable`` until the operator reconnects, while
+        # a release (``force_off``) never needs the provider and keeps
+        # working throughout.
+        try:
+            await self._radio._publish_managed_tx_command_path()
+        except Exception:
+            logger.warning("rigctld-client managed TX re-arm failed", exc_info=True)
 
     async def _poll_medium(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -332,6 +355,12 @@ class RigctldClientObservationPoller:
                 self._stamp_provider_generation(observations, provider_generation)
             )
         )
+        # MOR-6175: the mode list, if connect() has not read it: one
+        # ordinary read, made when the link is up and nothing is owed --
+        # never ahead of a queued command.
+        queue = self._command_queue
+        if not (self._stop_requested or (queue is not None and queue.has_commands)):
+            await self._radio._read_modes_once()  # noqa: SLF001
 
     async def _poll_slow(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -853,6 +882,12 @@ class RigctldClientRadio:
         # not sticky: any answered ``t`` clears it, so the managed unkey
         # verification returns to the read as soon as the rig answers.
         self._ptt_read_refused = False
+        # MOR-6175: the modes the daemon named with ``M ?``, and whether it
+        # was asked since the last explicit ``connect()``. The client's own
+        # reconnect neither asks again nor forgets the list: the same
+        # address is the same daemon.
+        self._modes: tuple[str, ...] = ()
+        self._modes_asked = False
         # The same intentional-disconnect idiom as IcomRadio: set by
         # disconnect(), cleared by connect(), checked by the poller's
         # reconnect so an operator's disconnect is never undone.
@@ -896,18 +931,38 @@ class RigctldClientRadio:
         # answerability, one reset.
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
+        # MOR-6175: the operator asked back in, so the daemon is asked for
+        # its mode list again.
+        self._modes_asked = False
         await self._probe_vfo_support()
+        await self._publish_managed_tx_command_path()
+        # A page fetches the capabilities once per connection epoch, so the
+        # list must be there before connect() returns, not one poll later.
+        await self._read_modes_once()
+
+    async def _publish_managed_tx_command_path(self) -> None:
+        """Publish the live command path to the managed-TX composition.
+
+        The one post-connect step shared by the explicit ``connect()``
+        and the poller's own ``_reconnect_transport``: the authority
+        admits a key only for a published provider standing on this
+        writer, so a reconnected socket without this call leaves
+        ``transmit_on`` refused with ``authority_unavailable`` while
+        receive already works. The writer is re-read after the call —
+        a racing reconnect may have replaced it meanwhile.
+        """
         composition = getattr(self, "_managed_tx_composition", None)
         writer = getattr(self._transport, "_writer", None)
-        if composition is not None and writer is not None and self.connected:
-            await composition.transport_ready(writer)
-            current_writer = getattr(self._transport, "_writer", None)
-            if (
-                current_writer is not None
-                and current_writer is not writer
-                and self.connected
-            ):
-                await composition.transport_ready(current_writer)
+        if composition is None or writer is None or not self.connected:
+            return
+        await composition.transport_ready(writer)
+        current_writer = getattr(self._transport, "_writer", None)
+        if (
+            current_writer is not None
+            and current_writer is not writer
+            and self.connected
+        ):
+            await composition.transport_ready(current_writer)
 
     async def disconnect(self) -> None:
         async with release_managed_tx_before_retirement(
@@ -955,6 +1010,16 @@ class RigctldClientRadio:
         return build_external_rigctld_acquisition_profile(
             vfo_supported=self._vfo_supported
         )
+
+    @property
+    def provider_modes(self) -> tuple[str, ...]:
+        """The modes the daemon named.
+
+        MOR-6175. Read with ``M ?`` and kept exactly as the daemon named
+        them: the tokens ``m`` answers and ``M <token> -1`` accepts back.
+        Empty until the daemon answered; kept while disconnected.
+        """
+        return self._modes
 
     @property
     def provider_vfo_scheme(self) -> str:
@@ -1091,11 +1156,33 @@ class RigctldClientRadio:
         normalized = mode.strip().upper()
         if not normalized:
             raise ValueError("mode must be non-empty")
-        command = f"M {normalized}"
-        if filter_width is not None:
+        if filter_width is not None and 1 <= filter_width <= _FILTER_NUMBER_MAX:
+            # MOR-6175/MOR-6176: a filter NUMBER -- the meaning the Radio
+            # protocol gives ``filter_width`` ("1-3 on Icom") and every
+            # command path carries: the web ``set_mode`` with its recalled
+            # filter and the presets, the command queue, the bundled
+            # rigctld server's own passband-to-filter conversion. This
+            # daemon takes a width in Hz here, and no passband is 1..3 Hz
+            # wide, so the number never goes on the wire as one. The mode
+            # changes and the passband is kept, exactly as with no width.
+            logger.debug(
+                "rigctld-client: filter number %d is not a passband in Hz; "
+                "keeping the width for %s",
+                filter_width,
+                normalized,
+            )
+            filter_width = None
+        if filter_width is None:
+            # Hamlib's `M` takes the passband as a required second
+            # argument: a bare `M <MODE>` makes rigctld wait for the
+            # passband, so the next command is swallowed as the
+            # passband and every later answer shifts. -1 is
+            # RIG_PASSBAND_NOCHANGE ("keep the passband").
+            command = f"M {normalized} -1"
+        else:
             if filter_width < 0:
                 raise ValueError("filter_width must be >= 0")
-            command = f"{command} {int(filter_width)}"
+            command = f"M {normalized} {int(filter_width)}"
         await self._transport.command(command)
 
     async def get_data_mode(self) -> bool:
@@ -1126,18 +1213,24 @@ class RigctldClientRadio:
         """
         return not self._ptt_read_demoted and not self._ptt_read_refused
 
-    def _demote_ptt_read_after_timeout(self) -> None:
-        """Latch the medium-lane transmit-state read off (MOR-4456).
+    def _demote_ptt_read_after_timeout(self, cause: str = "timed out") -> None:
+        """Latch the transmit-state read off (MOR-4456).
 
-        Called once, on the first unanswered ``t``: further medium cycles
-        publish PTT as unknown without sending ``t``. Idempotent, so the
-        single named warning below fires exactly once per radio object.
-        Solicited reads (:meth:`get_ptt`, :meth:`read_transmit_state`)
-        still ask — only the poll cycle stops asking — with one B3/#4607
-        exception: the managed-TX unkey verification read
-        (:meth:`actuate`) is skipped while the read is not answerable
-        (demoted here, or the most recent ``t`` refused) and settles
-        from the ``T 0`` answer instead.
+        Called once, on the first ``t`` that went unanswered: further
+        medium cycles publish PTT as unknown without sending ``t``.
+        Idempotent, so the single named warning below fires exactly once
+        per radio object. Two readers stop asking while demoted — the
+        managed-TX unkey verification read (:meth:`actuate`, B3/#4607)
+        settles from the ``T 0`` answer instead, and the provider
+        publication's probe (:meth:`read_transmit_state`, MOR-6174)
+        returns its failure form. :meth:`get_ptt` still asks.
+
+        *cause* names how the answer failed to come: ``"timed out"`` for a
+        read that ran out the transport timeout, ``"attempt cancelled"``
+        for one the managed-TX effect lane cancelled at its own deadline
+        before that (MOR-6174: the lane's deadline is shorter than the
+        transport timeout, so on a rigctld silent on ``t`` the cancellation
+        is the only outcome the verification read ever gets).
         """
         if self._ptt_read_demoted:
             return
@@ -1147,7 +1240,7 @@ class RigctldClientRadio:
             "cause %s; further 't' reads are skipped for the life of this client",
             FieldPath.global_("tx_state", "ptt"),
             "t",
-            "timed out",
+            cause,
         )
 
     async def get_ptt(self) -> bool:
@@ -1160,6 +1253,7 @@ class RigctldClientRadio:
         *,
         is_current: Callable[[], bool] | None = None,
         urgent: bool = False,
+        unanswered_cancel_demotes: bool = False,
     ) -> bool:
         # MOR-4456 #4607: every ``t`` outcome lands here — the poll-cycle
         # read (via ``get_ptt``), the solicited probes and the managed
@@ -1173,6 +1267,26 @@ class RigctldClientRadio:
                 is_current=is_current,
                 urgent=urgent,
             )
+        except asyncio.CancelledError:
+            # MOR-6174: a cancelled read has no timeout of its own to
+            # demote on. The transport says whether ``t`` was actually
+            # sent and left unanswered; the fact is consumed here whatever
+            # this caller decides, so it never outlives the read that made
+            # it. Only the unkey verification read (the lane cancels it at
+            # its attempt deadline, before the transport timeout) treats
+            # that silence as a timeout. A cancellation that found no
+            # ``t`` in flight — a shutdown, a read cancelled before it was
+            # sent, the poll cycle stopped mid-read — demotes nothing.
+            unanswered = self._transport.take_unanswered_read("t")
+            cancellation = attempt_cancellation.get()
+            if (
+                unanswered
+                and unanswered_cancel_demotes
+                and cancellation is not None
+                and cancellation.deadline_expired
+            ):
+                self._demote_ptt_read_after_timeout(cause="attempt cancelled")
+            raise
         except RigctldCommandError:
             # An ``RPRT`` refusal: an answer, not silence — polling keeps
             # asking every cycle, but the unkey verification skips the
@@ -1247,11 +1361,22 @@ class RigctldClientRadio:
         # rig answers. A failed or unanswered ``T 0`` keeps today's path
         # (the write raises before this line, the lane normalizes to
         # UNCERTAIN, the release stays owed) — never a silent success.
+        # MOR-6174: this read is cancelled, not timed out, on a rigctld
+        # silent on ``t`` — the lane's attempt deadline is the shorter
+        # bound — and the cancelled exchange retires the socket. That
+        # cancellation is this read's "unanswered", so it latches the
+        # demotion (``_read_ptt``): the retry that follows the reconnect
+        # sends ``T 0`` and settles on ``RPRT 0`` instead of asking the
+        # same silent ``t`` and retiring socket after socket.
         await self._set_ptt(False, is_current=is_current, urgent=True)
         if not self._ptt_read_answerable:
             return ActuationResult.ACCEPTED
         try:
-            transmitting = await self._read_ptt(is_current=is_current, urgent=True)
+            transmitting = await self._read_ptt(
+                is_current=is_current,
+                urgent=True,
+                unanswered_cancel_demotes=True,
+            )
         except Exception:
             return ActuationResult.UNCERTAIN
         return (
@@ -1264,7 +1389,18 @@ class RigctldClientRadio:
         It adapts :meth:`get_ptt`; ``verified_readback`` remains ``False``
         because the rigctld ``t`` reply carries no proof that the value came
         from a fresh physical-radio read. Errors return a ``failure`` tag.
+
+        MOR-6174: once the read is demoted, this probe honours it like the
+        poll cycle and the unkey verification do — it returns the timeout
+        failure form without sending ``t``. Every provider publication
+        (``connect()`` and the poller's reconnect both end in
+        ``_publish_managed_tx_command_path``) runs this probe, so asking
+        again there retired writer after writer on a rigctld silent on
+        ``t`` and left ``transmit_on`` refused. Only an explicit
+        ``connect()`` retires the demotion (MOR-4456), before this runs.
         """
+        if self._ptt_read_demoted:
+            return TxStateReading(value=None, failure="timeout")
         try:
             value = await self.get_ptt()
         except (asyncio.TimeoutError, RadioTimeoutError):
@@ -1284,10 +1420,10 @@ class RigctldClientRadio:
             # The probe timeout also latches the medium-lane demotion, so
             # the first poll cycle does not ask ``t`` again (a second
             # unanswered request whose timeout would retire the provider
-            # the probe just published). This solicited read itself still
-            # asks; only the poll cycle and (B3/#4607) the managed-TX
-            # unkey verification stop asking while unanswerable
-            # (demoted, or the most recent ``t`` refused).
+            # the probe just published). From then on this probe honours
+            # the demotion too (MOR-6174, see the docstring); only the
+            # poll cycle and (B3/#4607) the managed-TX unkey verification
+            # also stop asking while the most recent ``t`` was refused.
             if not self._intentional_disconnect and not self._transport.connected:
                 try:
                     await self._transport.connect()
@@ -1410,6 +1546,28 @@ class RigctldClientRadio:
         else:
             self._vfo_supported = True
 
+    async def _read_modes_once(self) -> None:
+        """Ask the daemon for its mode list, once per explicit connect.
+
+        MOR-6175. ``M ?`` is read-only: rigctld answers it from its own
+        mode table and touches nothing on the radio. It waits while a
+        transmit release is owed. No answer or a refusal leaves the list as
+        it was; a lost connection is healed by the ordinary reconnect.
+        """
+        composition = getattr(self, "_managed_tx_composition", None)
+        if (
+            self._modes_asked
+            or self._intentional_disconnect
+            or not self._transport.connected
+            or (composition is not None and composition.release_required)
+        ):
+            return
+        self._modes_asked = True
+        try:
+            self._modes = _decode_mode_list(await self._transport.query_choices("M ?"))
+        except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
+            logger.info("rigctld-client mode list unavailable: %s", exc)
+
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
         if receiver != 0:
@@ -1445,6 +1603,23 @@ def _decode_mode(lines: list[str]) -> tuple[str, int]:
             f"External rigctld returned malformed passband: {passband!r}."
         ) from exc
     return mode, passband_hz
+
+
+def _decode_mode_list(lines: list[str]) -> tuple[str, ...]:
+    """The tokens of a ``M ?`` reply, kept exactly as the daemon named them.
+
+    MOR-6175. They are what ``m`` answers and what ``M <token> -1`` accepts
+    back, so nothing is mapped or re-cased. A token that is not a plain
+    name is not a mode: the daemon's answer is not a mode list (Hamlib's
+    names are letters and digits, e.g. ``CWR``, ``PKTLSB``, ``P25``), and
+    it must not become a button that sends that token to the radio.
+    """
+    modes = tuple(token for line in lines for token in line.split())
+    if not all(_MODE_NAME.fullmatch(token) for token in modes):
+        raise CommandError(
+            f"External rigctld returned a malformed mode list: {lines!r}."
+        )
+    return modes
 
 
 def _decode_ptt(lines: list[str]) -> bool:

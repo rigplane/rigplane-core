@@ -16,6 +16,9 @@ expected_ids = ["94"]
 id = "icom_ic7300"
 model = "IC-7300"
 civ_addr = 0x94
+# Hamlib RIG_MODEL_IC7300 (`rigctl -l` of Hamlib 4.7.2); used by
+# `validate --provider hamlib` to launch stock rigctld with `-m`.
+hamlib_model_id = 3073
 default_baud = 115200  # Required for scope data over serial CI-V
 receiver_count = 1
 has_lan = false

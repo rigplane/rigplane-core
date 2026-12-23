@@ -66,6 +66,7 @@ from rigplane.web.radio_poller import (
     ResetFilterWidth,
     SelectVfo,
     SetBand,
+    SetBreakInDelay,
     SetCwPitch,
     SetFreq,
     SetMode,
@@ -134,6 +135,95 @@ async def _managed_reconnect_path(tmp_path: Path):
     )
     poller.bind_managed_tx_authority(composition.authority)
     return radio, poller, store, composition, actuator
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_yaesu_reconnect_during_shutdown_drains_release_on_new_wire(
+    tmp_path: Path,
+) -> None:
+    from test_managed_tx_production_fake_wire import _YaesuActuator
+    from rigplane.runtime.managed_tx_authority import ShutdownResult
+
+    radio = YaesuCatRadio("/dev/null", profile="ftx1", audio_driver=MagicMock())
+    termination = asyncio.Event()
+    transport = radio._transport
+    old_writer = SimpleNamespace(close=MagicMock(), wait_closed=AsyncMock())
+    transport._writer = old_writer
+    transport._connected = True
+    new_writer = SimpleNamespace(close=MagicMock(), wait_closed=AsyncMock())
+    wire = _YaesuActuator()
+    wire.release_on.set()
+    writes = []
+
+    async def write(command, *, is_current, **params):
+        if command == "set_ptt" and is_current():
+            writes.append((transport._writer, params["state"]))
+        await wire._write(command, is_current=is_current, **params)
+
+    radio._write = write
+    radio.read_ptt = wire.read_ptt
+    composition = ManagedTxComposition(radio, config_path=tmp_path / "native.json")
+    install_managed_tx_composition(radio, composition)
+    store = StateStore()
+    await composition.transport_ready(old_writer)
+    await composition.bind_state_store(store)
+    poller = radio.create_observation_poller(callback=lambda observations: None)
+    poller.bind_provider_generation(
+        capture=lambda: store.provider_generation,
+        advance=store.begin_provider_generation,
+    )
+    poller.bind_managed_tx_authority(composition.authority)
+    reconnect_started = asyncio.Event()
+    allow_reconnect = asyncio.Event()
+    shutdown_started = asyncio.Event()
+    original_close_ingress = composition.authority.close_ingress_for_shutdown
+
+    def close_ingress():
+        original_close_ingress()
+        shutdown_started.set()
+
+    composition.authority.close_ingress_for_shutdown = close_ingress
+
+    async def reconnect():
+        transport._connected = False
+        reconnect_started.set()
+        await allow_reconnect.wait()
+        transport._writer = new_writer
+        transport._connected = True
+
+    transport._maybe_reconnect_needed = lambda: True
+    transport.reconnect = AsyncMock(side_effect=reconnect)
+    reconnect_task = None
+    shutdown = None
+    try:
+        keyed = await composition.authority.submit_ptt(True, "owner")
+        assert keyed.outcome is ManagedTxOutcome.ACCEPTED
+        await keyed.wait_settlement()
+        assert writes == [(old_writer, "1")]
+        reconnect_task = asyncio.create_task(poller._try_reconnect())
+        await reconnect_started.wait()
+        assert composition.release_required
+        shutdown = asyncio.create_task(composition.shutdown(termination))
+        await shutdown_started.wait()
+        assert not shutdown.done()
+        allow_reconnect.set()
+        await reconnect_task
+        assert await shutdown is ShutdownResult.DRAINED
+        assert [
+            (writer, state) for writer, state in writes if writer is new_writer
+        ] == [(new_writer, "0")]
+        assert not new_writer.close.called
+        new_writer.close()
+    finally:
+        allow_reconnect.set()
+        termination.set()
+        if reconnect_task is not None:
+            await asyncio.gather(reconnect_task, return_exceptions=True)
+        if shutdown is not None:
+            await asyncio.gather(shutdown, return_exceptions=True)
+        else:
+            await composition.shutdown(termination)
 
 
 @pytest.mark.asyncio
@@ -3428,6 +3518,31 @@ async def test_ftx1_queued_cw_pitch_rejects_out_of_range_without_cat_write(
     assert isinstance(error, ValueError)
     assert "300-1050" in str(error)
     radio._transport.write.assert_not_awaited()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delay_ms", "expected_frame"),
+    [(30, "SD00;"), (500, "SD08;"), (3000, "SD33;")],
+)
+async def test_ftx1_queued_break_in_delay_reaches_the_radio_as_its_code(
+    delay_ms: int,
+    expected_frame: str,
+) -> None:
+    """MOR-6253: the web path must dispatch the delay, not report it unsupported."""
+    radio = YaesuCatRadio("/dev/null", profile="ftx1", audio_driver=MagicMock())
+    radio._transport._connected = True  # noqa: SLF001
+    radio._transport.write = AsyncMock()  # noqa: SLF001
+    queue = CommandQueue()
+    poller = YaesuCatPoller(radio, command_queue=queue)
+    _set_fresh_ptt_observation(poller, active=False)
+    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    queue.put_ordered(SetBreakInDelay(delay_ms), future=future)
+
+    await poller._drain_commands()  # noqa: SLF001
+
+    assert future.result() is None
+    assert radio._transport.write.await_args_list == [mock_call(expected_frame)]  # noqa: SLF001
 
 
 @pytest.mark.asyncio

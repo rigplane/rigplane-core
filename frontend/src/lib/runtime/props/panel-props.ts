@@ -20,12 +20,13 @@ import {
   measuredPbtDisplayDomain,
   measuredPbtRawToHz,
   nrRawToDisplay,
-  pbtRangeFromCaps,
   projectNrLevel,
+  controlDisplaySteps,
   resolveControlContract,
 } from '$lib/radio/filter-controls';
-import type { NrLevelProjection, ControlDisplayDomain, PbtRange } from '$lib/radio/filter-controls';
+import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
 import { decodeControlDomain, encodeControlDomain } from '$lib/radio/control-domain';
+import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { isFieldAvailable, isFieldFreshlyObserved, isFieldRead } from '$lib/state/field-status';
 import { finiteValue } from '../../../primitives/reading-text';
 import { FULL_RF_POWER_SCALE, type RfPowerScale } from '../../../primitives/scalar/value-control-core';
@@ -404,8 +405,10 @@ export function toRfFrontEndProps(
   // (declared [0, 1], no P.AMP2 stage) would otherwise get an invented
   // option it can't honor. Mirrors `toAgcProps`'s `agcModes: caps?.agcModes
   // ?? []` (MOR-1523 R1: this was the last un-converted twin of that fix).
-  const preValues = caps?.preValues ?? [];
-  const preLabels = caps?.preLabels ?? {};
+  // MOR-6247: a radio whose preamp command addresses a band group offers
+  // only the steps of the group holding the active receiver's tuned
+  // frequency; every other radio keeps the radio-wide catalog.
+  const { values: preValues, labels: preLabels } = preampChoicesFor(caps, rx?.freqHz);
   const rfGainAvailable = activeFieldShown(state, 'rfGain');
   const squelchAvailable = activeFieldShown(state, 'squelch');
   const attAvailable = activeFieldShown(state, 'att');
@@ -1264,6 +1267,12 @@ export interface CwProps {
    * usable — `CwPanel.svelte` keeps its own 6/48/1 constants for that case.
    */
   keySpeedDomain: ControlDisplayDomain | null;
+  /**
+   * The delays, in ms, that the profile's `controls.break_in_delay` entry
+   * lists (MOR-6253), or null when it publishes none; `CwPanel.svelte` then
+   * keeps the 0..255 percent slider.
+   */
+  breakInDelaySteps: number[] | null;
 }
 
 export function toCwProps(
@@ -1308,6 +1317,7 @@ export function toCwProps(
       && caps?.audioFftAvailable === true,
     cwPitchDomain: controlDisplayDomain(caps?.controls?.cw_pitch, 5),
     keySpeedDomain: controlDisplayDomain(caps?.controls?.key_speed, 1),
+    breakInDelaySteps: controlDisplaySteps(caps, 'break_in_delay'),
   };
 }
 
@@ -1512,24 +1522,6 @@ export function toScanProps(state: ServerState | null): ScanProps {
 
 export interface AudioSpectrumProps {
   filterWidth: number;
-  filterWidthMax: number;
-  /** Native IF-shift in Hz when the active profile exposes that control.
-   *  Non-finite means the structural fact has not been observed. */
-  ifShift: number;
-  pbtInner: number;
-  pbtOuter: number;
-  /** The radio's published PBT raw↔Hz range (`controls.pbt_inner` through
-   *  `pbtRangeFromCaps`, MOR-1284 F1), present only when the radio declares
-   *  a usable one — absent, not null, otherwise. The renderer converts
-   *  `pbtInner`/`pbtOuter` through this range only; without one it draws no
-   *  PBT overlay rather than fall back to the capabilities store. */
-  pbtRange?: PbtRange;
-  /** The current mode's twin-PBT lattice step (`filterConfig[mode].pbtStepHz`,
-   *  #3519), present only when the resolved mode config declares one — absent
-   *  means the mode has no twin PBT (FM) or the payload predates the field,
-   *  and the renderer then has no honest raw→Hz conversion rather than
-   *  assuming 50 Hz. */
-  pbtStepHz?: number;
   manualNotch: boolean;
   notchFreq: number;
   /** The manual-notch control's published display domain, present only
@@ -1546,17 +1538,7 @@ export function toAudioSpectrumProps(
   caps: Capabilities | null,
 ): AudioSpectrumProps {
   const rx = state ? activeRx(state) : null;
-  // MOR-2513: null mode/dataMode (unobserved) resolves no config.
-  // MOR-4434: same narrow-selected table as `toFilterProps` — the spectrum
-  // ceiling follows the active table, freshly observed only (stale is
-  // unknown, like the backend's admission read).
-  const narrow = activeFreshNarrow(state, rx?.narrow);
-  const filterConfig = resolveFilterModeConfig(caps, rx?.mode ?? undefined, rx?.dataMode ?? undefined, narrow);
-  const filterWidthMax = filterConfig?.table?.length
-    ? filterConfig.table[filterConfig.table.length - 1]
-    : (filterConfig?.maxHz ?? caps?.filterWidthMax ?? 4000);
   const { notchFreq, notchFreqDomain } = manualNotchReading(state, caps);
-  const pbtRange = pbtRangeFromCaps(caps);
 
   return {
     // MOR-1409 A12: twin of `toFilterProps.filterWidth` above — same fix,
@@ -1565,12 +1547,6 @@ export function toAudioSpectrumProps(
     // path is a numeric/animation consumer (comparison-safe), not
     // string-formatted.
     filterWidth: rx?.filterWidth ?? Number.NaN,
-    filterWidthMax,
-    ifShift: hasCap(caps, 'if_shift') ? (rx?.ifShift ?? Number.NaN) : 0,
-    pbtInner: rx?.pbtInner ?? 128,
-    pbtOuter: rx?.pbtOuter ?? 128,
-    ...(pbtRange !== undefined ? { pbtRange } : {}),
-    ...(filterConfig?.pbtStepHz !== undefined ? { pbtStepHz: filterConfig.pbtStepHz } : {}),
     manualNotch: rx?.manualNotch ?? false,
     // notchFilter (MOR-1548): reclassified receiver-scoped.
     notchFreq,

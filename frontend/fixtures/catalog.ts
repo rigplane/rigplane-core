@@ -776,12 +776,12 @@ const CORE_FIXTURES: readonly (Fixture & { expect: Expectation })[] = [
   },
   {
     id: 'tx-phase-fault',
-    what: 'TX fault — session fault and fault line shown; server recovery note renders and unkey stays live.',
+    what: 'TX fault — session fault and fault line shown; server recovery note renders; key and unkey stay live (MOR-6189).',
     state: () => withMeters(mainSubState('MAIN')), caps: mainSubCaps,
     tx: tx({ phase: 'failed', radioTx: 'unknown', txRisk: 'uncertain', fault: 'audio-failed' }),
     // MOR-1355: `mainSubCaps` carries txAux evidence, no plan supplied.
     expect: mainSubExpect({
-      keyDisabled: true, rfLabel: 'TX', sessionLabel: 'fault',
+      keyDisabled: false, rfLabel: 'TX', sessionLabel: 'fault',
       faultResetPresent: false, zonelessControls: TX_AUX_ZONELESS_CONTROLS,
     }),
   },
@@ -853,7 +853,7 @@ const CORE_FIXTURES: readonly (Fixture & { expect: Expectation })[] = [
     // inside `rx-tx`, never zone-less) is UNCHANGED; the 13 txAux controls
     // are a separate, honestly-disclosed zone-less class alongside it.
     expect: mainSubExpect({
-      keyDisabled: true, rfLabel: 'TX', sessionLabel: 'fault',
+      keyDisabled: false, rfLabel: 'TX', sessionLabel: 'fault',
       faultResetPresent: false, modInputWarningPresent: true,
       zonelessControls: TX_AUX_ZONELESS_CONTROLS,
     }),

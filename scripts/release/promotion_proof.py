@@ -41,9 +41,9 @@ def _git(repo: str, *args: str) -> tuple[int, bytes, str]:
 
 
 def _resolve_commit(repo: str, rev: str, side: str) -> tuple[str | None, str | None]:
-    code, out, _ = _git(
-        repo, "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}"
-    )
+    # ``^0`` is the brace-free synonym of ``^{commit}`` (same tag peeling): MSYS git on
+    # Windows expands braces in an argv built by a non-MSYS parent (MOR-6142).
+    code, out, _ = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{rev}^0")
     sha = out.decode("ascii", errors="replace").strip()
     if code or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
         return None, f"rc: cannot resolve {side} revision in {repo}"

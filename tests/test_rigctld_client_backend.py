@@ -1414,6 +1414,7 @@ async def test_radio_core_frequency_mode_ptt_and_vfo() -> None:
 
     assert server.commands_seen == [
         "v",
+        "M ?",
         "f",
         "F 7050000",
         "f",
@@ -1427,6 +1428,29 @@ async def test_radio_core_frequency_mode_ptt_and_vfo() -> None:
         "V VFOB",
         "v",
     ]
+
+
+async def test_set_mode_without_width_sends_nochange_passband() -> None:
+    """MOR-5466: setting a mode with no width sends ``M <MODE> -1``.
+
+    A bare ``M <MODE>`` makes real rigctld wait for the passband, so the
+    next command is swallowed as the passband and every later answer
+    shifts. ``-1`` is RIG_PASSBAND_NOCHANGE: the daemon answers
+    ``RPRT 0`` and the following ``m`` read returns the new mode with
+    the kept width.
+    """
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert await radio.get_mode() == ("USB", 2400)
+            await radio.set_mode("LSB")
+            assert await radio.get_mode() == ("LSB", 2400)
+        finally:
+            await radio.disconnect()
+
+    # MOR-6175: the connect also read the daemon's mode list once.
+    assert server.commands_seen == ["v", "M ?", "m", "M LSB -1", "m"]
 
 
 async def test_capabilities_report_the_filter_width_an_answering_daemon_reads() -> None:
@@ -1545,8 +1569,11 @@ async def test_failed_core_setters_leave_radio_state_unchanged() -> None:
         finally:
             await radio.disconnect()
 
+    # ``M`` in the unsupported set refuses the connect-time ``M ?`` too
+    # (MOR-6175): an empty mode list, and the connect still succeeds.
     assert server.commands_seen == [
         "v",
+        "M ?",
         "f",
         "m",
         "t",

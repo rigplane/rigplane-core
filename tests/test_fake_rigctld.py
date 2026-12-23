@@ -134,6 +134,64 @@ async def test_rigctld_owned_frequency_mode_ptt_and_vfo_happy_paths(
 
 
 @pytest.mark.timeout(30)
+async def test_rigctld_owned_set_mode_without_passband_is_rejected(
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-5466: like real rigctld, the fake never accepts ``M`` with a
+    missing passband as a success (the real daemon waits for the
+    passband instead of answering). ``-1`` keeps the passband."""
+    async with FakeRigctldServer() as server:
+        reader, writer = await _connect(server)
+        try:
+            await _send_line(writer, "M LSB")
+            assert await _read_lines(reader, 1) == ["RPRT -1"]
+            await _send_line(writer, "m")
+            assert await _read_lines(reader, 2) == ["USB", "2400"]
+
+            await _send_line(writer, "M LSB -1")
+            assert await _read_lines(reader, 1) == ["RPRT 0"]
+            await _send_line(writer, "m")
+            assert await _read_lines(reader, 2) == ["LSB", "2400"]
+        finally:
+            await _close(writer)
+
+
+@pytest.mark.timeout(30)
+async def test_rigctld_owned_set_mode_with_extra_token_is_rejected(
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-5466: ``M`` with a fourth token answers ``RPRT -1`` and keeps
+    the mode and the passband, so a shifted reply cannot hide behind a
+    silently dropped token."""
+    async with FakeRigctldServer() as server:
+        reader, writer = await _connect(server)
+        try:
+            await _send_line(writer, "M LSB 1800 extra")
+            assert await _read_lines(reader, 1) == ["RPRT -1"]
+            await _send_line(writer, "m")
+            assert await _read_lines(reader, 2) == ["USB", "2400"]
+        finally:
+            await _close(writer)
+
+
+@pytest.mark.timeout(30)
+async def test_rigctld_owned_set_mode_with_bad_passband_is_rejected(
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-5466: ``M`` with a non-numeric passband answers ``RPRT -1`` and
+    keeps the mode and the passband."""
+    async with FakeRigctldServer() as server:
+        reader, writer = await _connect(server)
+        try:
+            await _send_line(writer, "M LSB bad")
+            assert await _read_lines(reader, 1) == ["RPRT -1"]
+            await _send_line(writer, "m")
+            assert await _read_lines(reader, 2) == ["USB", "2400"]
+        finally:
+            await _close(writer)
+
+
+@pytest.mark.timeout(30)
 async def test_rigctld_owned_unsupported_command_returns_enimpl(
     virtual_clock: VirtualClock,
 ) -> None:
@@ -157,6 +215,33 @@ async def test_rigctld_owned_disconnect_closes_socket_without_response(
         try:
             await _send_line(writer, "f")
             assert await _read_eof(reader, "the disconnect EOF") == b""
+        finally:
+            await _close(writer)
+
+
+@pytest.mark.timeout(30)
+async def test_rigctld_owned_silent_command_is_recorded_and_never_answered(
+    virtual_clock: VirtualClock,
+) -> None:
+    """A silent ``t`` reaches the simulator, gets no reply, and the socket stays usable."""
+    behavior = FakeRigctldBehavior(silent_commands={"t"})
+
+    async with FakeRigctldServer(behavior=behavior) as server:
+        reader, writer = await _connect(server)
+        try:
+            await _send_line(writer, "t")
+            await await_until(
+                lambda: server.commands_seen == ["t"],
+                timeout=10.0,
+                description="the silent t reaching the simulator",
+            )
+            # The proof that nothing came back: the next command's reply is
+            # the very next line on the socket.
+            await _send_line(writer, "f")
+            assert await _read_lines(reader, 1) == [str(server.state.frequency_hz)]
+            await _send_line(writer, "T 0")
+            assert await _read_lines(reader, 1) == ["RPRT 0"]
+            assert server.commands_seen == ["t", "f", "T 0"]
         finally:
             await _close(writer)
 

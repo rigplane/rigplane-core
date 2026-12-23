@@ -26,6 +26,14 @@
     },
     {
       "rig": "yaesu_ftx1",
+      "control": "break_in_delay",
+      "domain": {"display_max":"3000","display_min":"30","display_origin":"30","display_step":"10","display_unit":"ms","lookup":[{"display":"30","raw":0},{"display":"50","raw":1},{"display":"100","raw":2},{"display":"150","raw":3},{"display":"200","raw":4},{"display":"250","raw":5},{"display":"300","raw":6},{"display":"400","raw":7},{"display":"500","raw":8},{"display":"600","raw":9},{"display":"700","raw":10},{"display":"800","raw":11},{"display":"900","raw":12},{"display":"1000","raw":13},{"display":"1100","raw":14},{"display":"1200","raw":15},{"display":"1300","raw":16},{"display":"1400","raw":17},{"display":"1500","raw":18},{"display":"1600","raw":19},{"display":"1700","raw":20},{"display":"1800","raw":21},{"display":"1900","raw":22},{"display":"2000","raw":23},{"display":"2100","raw":24},{"display":"2200","raw":25},{"display":"2300","raw":26},{"display":"2400","raw":27},{"display":"2500","raw":28},{"display":"2600","raw":29},{"display":"2700","raw":30},{"display":"2800","raw":31},{"display":"2900","raw":32},{"display":"3000","raw":33}],"mapping":"lookup","quantization":"reject","raw_max":33,"raw_min":0,"raw_origin":0,"raw_step":1,"restoration":"exact"},
+      "decode": [[0,"30"],[8,"500"],[16,"1300"],[25,"2200"],[33,"3000"]],
+      "encode": [["30",0],["500",8],["1300",16],["2200",25],["3000",33],["35",null],["3010",null]],
+      "quantize": [["nearest_ties_down","35","30"],["nearest_ties_down","32.5","30"],["nearest_ties_up","35","40"],["nearest_ties_up","32.5","30"],["floor","35","30"],["floor","32.5","30"],["ceil","35","40"],["ceil","32.5","40"],["reject","35",null],["reject","32.5",null],["reject","30","30"]]
+    },
+    {
+      "rig": "yaesu_ftx1",
       "control": "cw_pitch",
       "domain": {"display_max":"1050","display_min":"300","display_origin":"300","display_step":"10","display_unit":"Hz","mapping":"identity","quantization":"reject","raw_max":1050,"raw_min":300,"raw_origin":300,"raw_step":10,"restoration":"exact"},
       "decode": [[300,"300"],[490,"490"],[680,"680"],[860,"860"],[1050,"1050"]],

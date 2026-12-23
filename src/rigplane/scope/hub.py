@@ -18,6 +18,7 @@ from .models import (
     RenderRequest,
     RequestState,
     Resolution,
+    ResumableScopeSource,
     ScopeDemand,
     ScopeLevels,
     ScopeSample,
@@ -404,6 +405,14 @@ class ScopeHub:
                 source.plugin.coverage_for(request.view, request.receiver),
             )
         )
+        if (
+            not apply_width
+            and request.max_fps > 0
+            and isinstance(source.plugin, ResumableScopeSource)
+        ):
+            # Only a context-only web subscription (the requestSeq
+            # path) may consume a remembered span resume.
+            await source.plugin.resume_view(request.view, request.receiver)
         caps = source.plugin.capabilities()
         native_width = caps.native_width_for(request.receiver)
         return HubSubscription(

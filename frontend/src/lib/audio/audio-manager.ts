@@ -12,8 +12,10 @@ import { RxPlayer, type RxAudioFocus, type RxPlaybackDiagnostics } from './rx-pl
 import { TxMic, type TxCaptureFailure, type TxCaptureFailureCode, type TxCodec, type TxInputFacts } from './tx-mic';
 import { SAMPLE_RATE, TX_PCM_SAMPLE_RATES } from './constants';
 import {
-  bindRxNoiseSuppression, RX_NOISE_SUPPRESSION_STORAGE_KEY,
-  type RxNoiseSuppressionAck, type RxNoiseSuppressionState,
+  bindRxNoiseSuppression, DEFAULT_RX_NOISE_SUPPRESSION_SETTINGS, noiseSuppressionPercent,
+  RX_NOISE_SUPPRESSION_STORAGE_KEY, RX_NOISE_SUPPRESSION_SETTINGS_STORAGE_KEY,
+  RX_NOISE_SUPPRESSION_SETTINGS_TAG, RX_NOISE_SUPPRESSION_TAG,
+  type RxNoiseSuppressionAck, type RxNoiseSuppressionSettings, type RxNoiseSuppressionState,
 } from './rx-noise-suppression';
 import { setAudioConnected } from '../stores/connection.svelte';
 import { setRxEnabled, setTxEnabled, setTxCodecFallback, setRxError, setTxError } from '../stores/audio.svelte';
@@ -76,6 +78,10 @@ const AUDIO_STATS_INTERVAL_MS = 1500;
 // TX_FAILURE_TOAST_CODES; a string reason here is a server refusal path and
 // keeps the generic txAudioStopped behaviour.
 const SERVER_TX_REFUSAL = 'audio_start: TX audio unavailable';
+// MOR-6241: the station computer lists no playback device for the radio, so
+// the server refused the transmit start alone; receive on the same socket
+// goes on.
+const SERVER_TX_DEVICE_REFUSAL_PREFIX = 'audio_start: TX audio failed to start:';
 const SERVER_RX_REFUSAL_PREFIX = 'audio_start: RX audio failed to start:';
 // The publishable RX-start failure categories (src/rigplane/audio/
 // usb_driver.py: audio_start_failure_reason) that mean the radio's USB
@@ -100,6 +106,14 @@ interface RxFailureAdvice {
 const STATION_DEVICE_NEEDED: RxFailureAdvice = {
   text: 'The radio\'s audio devices could not be paired automatically. The station\'s audio device has to be chosen on the station computer — whoever runs the station can do it in its audio device settings.',
   code: 'rxAudioStationDeviceNeeded',
+};
+
+/** MOR-6241: the station computer lists no playback device for the radio, so
+ *  the transmit start was refused; receive is not affected. The English
+ *  fallback text and the toast code (`core.toast.txAudioStationDeviceMissing`). */
+const TX_STATION_DEVICE_MISSING: RxFailureAdvice = {
+  text: 'The radio\'s transmit sound device was not found on the station computer. Close programs that use the radio\'s sound card, or choose the device in the audio settings there, then try again.',
+  code: 'txAudioStationDeviceMissing',
 };
 
 // MOR-5389: the publishable RX-start failure categories whose advice is one
@@ -313,6 +327,7 @@ class AudioManager {
   private rxStartGeneration = 0;
   private rxSocketEpoch = 0;
   private rxNoiseRequested = false;
+  private rxNoiseSettings = DEFAULT_RX_NOISE_SUPPRESSION_SETTINGS;
   private rxNoiseStorageFailed = false;
   private rxNoiseAck: RxNoiseSuppressionAck | null = null;
   private txAdmission: {
@@ -329,6 +344,11 @@ class AudioManager {
   constructor() {
     try {
       this.rxNoiseRequested = localStorage.getItem(RX_NOISE_SUPPRESSION_STORAGE_KEY) === 'true';
+      const saved = JSON.parse(localStorage.getItem(RX_NOISE_SUPPRESSION_SETTINGS_STORAGE_KEY) ?? 'null');
+      this.rxNoiseSettings = {
+        strength: noiseSuppressionPercent(saved?.strength, this.rxNoiseSettings.strength),
+        pauseSuppression: noiseSuppressionPercent(saved?.pauseSuppression, this.rxNoiseSettings.pauseSuppression),
+      };
     } catch {
       this.rxNoiseStorageFailed = true;
     }
@@ -414,24 +434,54 @@ class AudioManager {
       supported: ack?.supported ?? null,
       error: ack?.error ?? null,
       sampleRate: ack?.sampleRate ?? null,
+      channels: ack?.channels ?? null,
       storageFailed: this.rxNoiseStorageFailed,
+      settings: this.rxNoiseSettings,
     };
   }
 
   setRxNoiseSuppression(requested: boolean): void {
     if (requested === this.rxNoiseRequested) return;
     this.rxNoiseRequested = requested;
+    this.rxNoiseAck = null;
+    this.updateRxNoiseSuppression(RX_NOISE_SUPPRESSION_STORAGE_KEY, String(requested));
+  }
+
+  setRxNoiseSuppressionSettings(settings: Partial<RxNoiseSuppressionSettings>): void {
+    const current = this.rxNoiseSettings;
+    const strength = noiseSuppressionPercent(settings.strength, current.strength);
+    const pauseSuppression = noiseSuppressionPercent(settings.pauseSuppression, current.pauseSuppression);
+    if (strength === current.strength && pauseSuppression === current.pauseSuppression) return;
+    this.rxNoiseSettings = { strength, pauseSuppression };
+    this.updateRxNoiseSuppression(
+      RX_NOISE_SUPPRESSION_SETTINGS_STORAGE_KEY, JSON.stringify(this.rxNoiseSettings),
+    );
+  }
+
+  private updateRxNoiseSuppression(storageKey: string, value: string): void {
     try {
-      localStorage.setItem(RX_NOISE_SUPPRESSION_STORAGE_KEY, String(requested));
+      localStorage.setItem(storageKey, value);
       this.rxNoiseStorageFailed = false;
     } catch {
       this.rxNoiseStorageFailed = true;
     }
-    this.rxNoiseAck = null;
     if (this.ws?.state === 'open' && this.canConfigureRx()) {
-      this.ws.send(JSON.stringify({ type: 'audio_config', rx_noise_suppression: requested }));
+      this.ws.send(JSON.stringify({ type: 'audio_config', ...this.rxNoiseRequest() }));
     }
     this.notify();
+  }
+
+  private rxNoiseRequest() {
+    const tags = getCapabilities()?.capabilities;
+    return {
+      rx_noise_suppression: this.rxNoiseRequested,
+      ...(tags?.includes(RX_NOISE_SUPPRESSION_SETTINGS_TAG) ? {
+        rx_noise_suppression_settings: {
+          strength: this.rxNoiseSettings.strength,
+          pause_suppression: this.rxNoiseSettings.pauseSuppression,
+        },
+      } : {}),
+    };
   }
 
   private canConfigureRx(): boolean {
@@ -447,7 +497,9 @@ class AudioManager {
       direction: 'rx',
       preferred_rx_codec: preferredRxCodec(),
       client_id: this.clientId,
-      rx_noise_suppression: this.rxNoiseRequested,
+      ...this.rxNoiseRequest(),
+      ...(getCapabilities()?.capabilities.includes(RX_NOISE_SUPPRESSION_TAG)
+        ? { focus: this.rxPlayer.focus } : {}),
     }));
   }
 
@@ -566,7 +618,7 @@ class AudioManager {
       type: 'audio_config',
       focus: this.rxPlayer.focus,
       split_stereo: this.rxPlayer.splitStereo,
-      rx_noise_suppression: this.rxNoiseRequested,
+      ...this.rxNoiseRequest(),
     }));
     this._audioConfigPending = false;
   }
@@ -977,7 +1029,7 @@ class AudioManager {
   private _handleServerMessage(raw: string): void {
     let msg: {
       type?: unknown; codec?: unknown; opus_decode?: unknown;
-      sample_rate?: unknown; message?: unknown; reason?: unknown;
+      sample_rate?: unknown; channels?: unknown; message?: unknown; reason?: unknown;
       rx_noise_suppression?: { supported?: unknown; applied?: unknown; error?: unknown } | null;
     };
     try {
@@ -989,6 +1041,11 @@ class AudioManager {
       if (msg.message === SERVER_TX_REFUSAL
         || (this.controller?.remote()
           && (msg.message === 'controller_audio_busy' || msg.message === 'controller_invalid'))) {
+        this._failTxAudio(msg.message);
+      } else if (typeof msg.message === 'string'
+        && msg.message.startsWith(SERVER_TX_DEVICE_REFUSAL_PREFIX)) {
+        // MOR-6241: the server refused this transmit start alone (no playback
+        // device for the radio on the station computer). Receive is untouched.
         this._failTxAudio(msg.message);
       } else if (typeof msg.message === 'string'
         && msg.message.startsWith(SERVER_RX_REFUSAL_PREFIX) && this._rxEnabled) {
@@ -1055,6 +1112,8 @@ class AudioManager {
         error: error ?? (supported === null ? 'unavailable' : null),
         sampleRate: typeof msg.sample_rate === 'number' && Number.isFinite(msg.sample_rate)
           && msg.sample_rate > 0 ? msg.sample_rate : null,
+        channels: typeof msg.channels === 'number' && Number.isInteger(msg.channels)
+          && msg.channels > 0 ? msg.channels : null,
       };
       this.notify();
       return;
@@ -1151,10 +1210,15 @@ class AudioManager {
     this.txAdmission?.resolve(reason);
     console.error(`[audio-ws] TX audio failed, stopping TX audio: ${reason}`);
     if (typeof failure === 'string') {
+      // MOR-6241: the station lists no playback device for the radio — its
+      // own advice, not "the transmission ended early".
+      const stationDeviceMissing = failure.startsWith(SERVER_TX_DEVICE_REFUSAL_PREFIX);
       this._operatorNotifier?.(
         'error',
-        `TX audio failed: ${reason}`,
-        failure === SERVER_TX_REFUSAL ? 'txAudioServerUnavailable' : 'txAudioStopped',
+        stationDeviceMissing ? TX_STATION_DEVICE_MISSING.text : `TX audio failed: ${reason}`,
+        failure === SERVER_TX_REFUSAL ? 'txAudioServerUnavailable'
+          : stationDeviceMissing ? TX_STATION_DEVICE_MISSING.code
+            : 'txAudioStopped',
       );
     } else {
       this._operatorNotifier?.(
@@ -1355,8 +1419,9 @@ class AudioManager {
 
 export const audioManager = new AudioManager();
 
-const publishRxNoiseSuppression = bindRxNoiseSuppression((requested) => {
-  audioManager.setRxNoiseSuppression(requested);
-});
+const publishRxNoiseSuppression = bindRxNoiseSuppression(
+  (requested) => audioManager.setRxNoiseSuppression(requested),
+  (settings) => audioManager.setRxNoiseSuppressionSettings(settings),
+);
 publishRxNoiseSuppression(audioManager.getRxNoiseSuppression());
 audioManager.onChange(() => publishRxNoiseSuppression(audioManager.getRxNoiseSuppression()));
