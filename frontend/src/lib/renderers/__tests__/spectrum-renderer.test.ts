@@ -133,7 +133,7 @@ describe('renderSpectrum', () => {
   it('requires explicit edges to draw a passband', () => {
     const { ctx, log } = createMockCtx();
     renderSpectrum(ctx, data50(), 800, 400, opts({
-      spanHz: 1e6, centerHz: 14_074_000, passbandHz: 2400, mode: 'USB',
+      spanHz: 1e6, centerHz: 14_074_000, passband: null,
     }));
     expect(log.setLineDash.length).toBe(0);
   });
@@ -1023,7 +1023,7 @@ it('can hide only the carrier marker while retaining RF geometry and labels', ()
 // background (the trace gap leaves them blank, never hatched).
 describe('canvas hatch ranges (MOR-4451)', () => {
   const hatchOpts = (o: Partial<SpectrumOptions> = {}): SpectrumOptions => opts({
-    spanHz: 100_000, centerHz: 14_250_000, scopeMode: 0, passbandHz: 0, ...o,
+    spanHz: 100_000, centerHz: 14_250_000, scopeMode: 0, ...o,
   });
   // The overlay fill paints one full-canvas fillRect through the clip; the
   // background never paints one (bgColor stays transparent) and the trace

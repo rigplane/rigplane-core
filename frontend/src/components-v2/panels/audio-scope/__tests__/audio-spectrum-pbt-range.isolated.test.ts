@@ -11,8 +11,7 @@ import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixtu
 function renderAudioSpectrum(ctx: CanvasRenderingContext2D, width: number, height: number, state: SpectrumState, rs = new AudioSpectrumRendererState()) {
   recordCanvasLayers(ctx); return rawRenderAudioSpectrum(ctx, width, height, state, rs);
 }
-import { audioScopePassband } from '$lib/runtime/adapters/scope-adapter';
-import { audioState, IC7300_AUDIO_CAPS, IC7300_AUDIO_STATE } from './audio-scope-fixture';
+import { audioScopeOutline, audioState, IC7300_AUDIO_CAPS, IC7300_AUDIO_STATE } from './audio-scope-fixture';
 import { setCapabilities } from '$lib/stores/capabilities.svelte';
 
 function caps(overrides: Partial<Capabilities> = {}): Capabilities {
@@ -74,10 +73,6 @@ function baseState(overrides: Partial<SpectrumState> = {}): SpectrumState {
     pixels: null,
     bandwidth: 3600,
     filterWidth: 2400,
-    filterWidthMax: 3600,
-    ifShift: 0,
-    pbtInner: 128,
-    pbtOuter: 128,
     manualNotch: false,
     notchFreq: 128,
     contour: 0,
@@ -93,7 +88,7 @@ describe('audio passband never reads PBT metadata from the capabilities store (M
   it('draws the measured overlap regardless of the store’s PBT scale', () => {
     setCapabilities(STORE_CAPS);
     const { ctx, strokes } = mockCtxWithStrokes();
-    const passband = audioScopePassband(state, IC7300_AUDIO_CAPS);
+    const passband = audioScopeOutline(state, IC7300_AUDIO_CAPS);
     renderAudioSpectrum(ctx, 400, 160, baseState({ projection, passband }));
     const outlines = strokes.filter((stroke) => stroke.style === PLAIN_STROKE);
     expect(outlines).toHaveLength(1);
@@ -105,7 +100,7 @@ describe('audio passband never reads PBT metadata from the capabilities store (M
   it('draws no outline when the explicit capabilities omit the range even if the store has it', () => {
     setCapabilities(STORE_CAPS);
     const { ctx, strokes } = mockCtxWithStrokes();
-    const passband = audioScopePassband(state, { ...IC7300_AUDIO_CAPS, controls: undefined });
+    const passband = audioScopeOutline(state, { ...IC7300_AUDIO_CAPS, controls: undefined });
     expect(passband).toBeNull();
     renderAudioSpectrum(ctx, 400, 160, baseState({ projection, passband }));
     expect(strokes.some((stroke) => stroke.style === PLAIN_STROKE)).toBe(false);

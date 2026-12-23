@@ -1,5 +1,5 @@
 /** Draw the FFT on its audio axis and overlay the adapter's passband. */
-import type { ControlDisplayDomain, PbtRange } from '$lib/radio/filter-controls';
+import type { ControlDisplayDomain } from '$lib/radio/filter-controls';
 import type { PassbandEdges } from '$lib/radio/passband';
 
 import type { ScopeAudioProjection } from '$lib/runtime/scope-frame';
@@ -13,13 +13,6 @@ export interface SpectrumState {
   bandwidth: number;
   /** Filter passband width in Hz */
   filterWidth: number;
-  // Forwarded by AudioSpectrumCanvas. Geometry comes from passband.
-  filterWidthMax: number;
-  ifShift: number;
-  pbtInner: number;
-  pbtOuter: number;
-  pbtRange?: PbtRange;
-  pbtStepHz?: number;
   /** Manual notch active */
   manualNotch: boolean;
   /** Manual notch frequency (0-255 raw, or display units when `notchFreqDomain` is present) */

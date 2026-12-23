@@ -1455,11 +1455,9 @@
     panoramaShiftHz: viewportShiftHz,
     geometryKey: spectrumGeometryKey,
     tuneHz,
-    passbandHz: tuneVisible ? passbandHz : 0,
     passband: tuneVisible ? passbandEdges : null,
     adaptiveLevels,
     refLevel: adaptiveLevels ? waterfallRefLevel : refLevel,
-    mode: rxMode,
     scopeMode: proportionalIndicator ? 1 : scopeMode,
   });
 

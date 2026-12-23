@@ -85,8 +85,6 @@
     onSurfaceChange={(facts) => { surfaceFacts = facts; }}
     bandwidth={fftBandwidth}
     filterWidth={p.filterWidth}
-    filterWidthMax={p.filterWidthMax}
-    ifShift={p.ifShift}
     manualNotch={p.manualNotch}
     notchFreq={p.notchFreq}
     notchFreqDomain={p.notchFreqDomain}

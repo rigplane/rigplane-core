@@ -17,8 +17,7 @@ import {
   FTX1_STATE,
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 
-import { audioScopePassband } from '$lib/runtime/adapters/scope-adapter';
-import { audioState, IC7300_AUDIO_CAPS, IC7300_AUDIO_STATE } from './audio-scope-fixture';
+import { audioScopeOutline, audioState, IC7300_AUDIO_CAPS, IC7300_AUDIO_STATE } from './audio-scope-fixture';
 
 describe('sampleAudioAxis', () => {
   it('interpolates an 800-column 100 Hz wire frame monotonically when enlarged', () => {
@@ -79,10 +78,6 @@ describe('renderAudioSpectrum', () => {
     pixels: new Uint8Array(100).fill(40),
     bandwidth: 3600,
     filterWidth: 2400,
-    filterWidthMax: 3600,
-    ifShift: 0,
-    pbtInner: 128,
-    pbtOuter: 128,
     manualNotch: false,
     notchFreq: 128,
     contour: 0,
@@ -286,7 +281,7 @@ describe('renderAudioSpectrum', () => {
   });
 
   it('handles narrow filter', () => {
-    const state = { ...baseState, filterWidth: 200, filterWidthMax: 3600 };
+    const state = { ...baseState, filterWidth: 200 };
     expect(() => renderAudioSpectrum(mockCtx(), 400, 160, state)).not.toThrow();
   });
 
@@ -536,7 +531,7 @@ describe('renderAudioSpectrum', () => {
 
     function pbtOutline(mode: string, caps = IC7300_AUDIO_CAPS) {
       const state = audioState(IC7300_AUDIO_STATE, { mode, filterWidth: 2400, pbtInner: 200, pbtOuter: 56 });
-      return outlineEdges(audioScopePassband(state, caps));
+      return outlineEdges(audioScopeOutline(state, caps));
     }
 
     it('draws the measured SSB overlap', () => {
@@ -558,7 +553,7 @@ describe('renderAudioSpectrum', () => {
     describe('FTX-1 native IF-shift passband placement (MOR-2534)', () => {
       function plainEdges(filterWidth: number | null, ifShift: number | null) {
         const state = audioState(FTX1_STATE, { mode: 'AM', filterWidth, ifShift });
-        return outlineEdges(audioScopePassband(state, FTX1_CAPABILITIES));
+        return outlineEdges(audioScopeOutline(state, FTX1_CAPABILITIES));
       }
 
       it('places width 3000 edges around the live +200 Hz IF-shift centre', () => {

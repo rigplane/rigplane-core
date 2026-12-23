@@ -1,7 +1,6 @@
 /** MOR-5865 and MOR-5986: audio tones and the shared outline use the same axis. */
 import { describe, expect, it } from 'vitest';
 import type { SpectrumState } from '../audio-spectrum-renderer';
-import { audioScopePassband } from '$lib/runtime/adapters/scope-adapter';
 import { toAudioSpectrumProps } from '$lib/runtime/props/panel-props';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { ScopeAudioProjection } from '$lib/runtime/scope-frame';
@@ -11,7 +10,7 @@ import {
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 import {
   IC7300_AUDIO_CAPS as IC7300_CAPABILITIES, IC7300_AUDIO_STATE as IC7300_STATE,
-  AXIS_H, AXIS_W, audioState, grantedFrame, hasOutline, labelHz, passbandEdge, renderOnce, ticks, tracePeakX, TRACE_STYLE,
+  AXIS_H, AXIS_W, audioScopeOutline, audioState, grantedFrame, hasOutline, labelHz, passbandEdge, renderOnce, ticks, tracePeakX, TRACE_STYLE,
   type AudioStatePatch,
 } from './audio-scope-fixture';
 
@@ -30,7 +29,7 @@ function draw(
   const radio = audioState(station.state, patch);
   const caps = station.caps as Capabilities;
   const { spanHz, projection, pixels } = grantedFrame(radio, caps, rfMidHz, toneHz);
-  const state: SpectrumState = { pixels, bandwidth: spanHz, projection, passband: audioScopePassband(radio, caps), ...toAudioSpectrumProps(radio, caps) };
+  const state: SpectrumState = { pixels, bandwidth: spanHz, projection, passband: audioScopeOutline(radio, caps), ...toAudioSpectrumProps(radio, caps) };
   const { strokes, texts } = renderOnce(size[0], size[1], state);
   return { strokes, texts, projection: projection as ScopeAudioProjection, width: size[0], height: size[1] };
 }

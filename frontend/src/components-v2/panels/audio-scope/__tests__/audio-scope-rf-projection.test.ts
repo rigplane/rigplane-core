@@ -2,8 +2,8 @@ import { FTX1_CAPABILITIES, FTX1_STATE } from '$lib/runtime/adapters/__tests__/f
 import { webglFixture } from '$lib/renderers/__tests__/webgl-fixture';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { audioScopeGoldenNames, loadAudioScopeGolden } from '$lib/runtime/__tests__/scope-wire-fixture';
-import { audioScopePassband, audioScopeWindow, ingressScopeFrame } from '$lib/runtime/adapters/scope-adapter';
-import { IC7300_AUDIO_CAPS as IC7300_CAPABILITIES, IC7300_AUDIO_STATE as IC7300_STATE, audioState } from './audio-scope-fixture';
+import { audioScopeWindow, ingressScopeFrame } from '$lib/runtime/adapters/scope-adapter';
+import { IC7300_AUDIO_CAPS as IC7300_CAPABILITIES, IC7300_AUDIO_STATE as IC7300_STATE, audioScopeOutline, audioState } from './audio-scope-fixture';
 import { renderAudioSpectrum as rawRenderAudioSpectrum, AudioSpectrumRendererState, type SpectrumState } from '../audio-spectrum-renderer';
 import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixture';
 function renderAudioSpectrum(ctx: CanvasRenderingContext2D, width: number, height: number, state: SpectrumState, rs = new AudioSpectrumRendererState()) {
@@ -53,12 +53,11 @@ describe.each(audioScopeGoldenNames)('actual PCM → hub RF frame %s', name => {
     mode: expected.input.mode, filterWidth: expected.input.filterWidthHz, cwPitch: expected.input.cwPitchHz,
   });
   const window = audioScopeWindow(radio, caps)!;
-  const passband = audioScopePassband(radio, caps);
+  const passband = audioScopeOutline(radio, caps);
   const rfOf = (hz: number) => facts.carrierOffsetHz + sign * hz;
   const rendererState: SpectrumState = {
     pixels: frame.pixels, bandwidth: rfSpan, projection, filterWidth: expected.input.filterWidthHz,
-    filterWidthMax: expected.input.filterWidthHz, ifShift: 0,
-    pbtInner: 128, pbtOuter: 128, manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128, passband,
+    manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128, passband,
   };
 
   it('is the window the shared function derives from the radio state (the server mapping is its twin)', () => {

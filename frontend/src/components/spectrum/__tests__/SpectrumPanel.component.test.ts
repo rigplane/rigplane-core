@@ -2416,7 +2416,7 @@ describe('SpectrumPanel component', () => {
     emitFrame({ mode: 1 }); flushSync(); await flushWaterfallPaint();
     expect(target.querySelector<HTMLElement>('.waterfall-content .tune-line')!.style.left).toBe('25%');
     expect(spectrumRendererHarness.lastOptions).toMatchObject({
-      spanHz: 100_000, tuneHz: 14_025_000, scopeMode: 1, panoramaShiftHz: 0, passbandHz: 3_000 });
+      spanHz: 100_000, tuneHz: 14_025_000, scopeMode: 1, panoramaShiftHz: 0 });
     // The passband-geometry mock projects symmetrically as passbandHz/100
     // around the carrier percent; the real LSB left-of-carrier geometry is
     // pinned by the panorama-zoom-fix E2E on the real module.
@@ -3543,7 +3543,7 @@ describe('SpectrumPanel Observation authority and final-gesture intents', () => 
     expect(target.querySelector('.passband-overlay')).toBeNull();
     expect(target.querySelector('.passband-resize-zone')).toBeNull();
     await vi.waitFor(() => expect(spectrumRendererHarness.render).toHaveBeenCalled());
-    expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: 100_000, sampleSpanHz: 100_000, showTuneIndicator: false, tuneHz: 0, passbandHz: 0 });
+    expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: 100_000, sampleSpanHz: 100_000, showTuneIndicator: false, tuneHz: 0 });
     expect(spectrumRendererHarness.render.mock.calls.at(-1)?.[1]).toHaveLength(475);
   });
 
@@ -3554,7 +3554,7 @@ describe('SpectrumPanel Observation authority and final-gesture intents', () => 
     expect(target.querySelector('.tune-line')).toBeNull();
     expect(target.querySelector('.passband-overlay')).toBeNull();
     await vi.waitFor(() => expect(spectrumRendererHarness.render).toHaveBeenCalled());
-    expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: 100_000, sampleSpanHz: 100_000, showTuneIndicator: false, tuneHz: 0, passbandHz: 0 });
+    expect(spectrumRendererHarness.lastOptions).toMatchObject({ spanHz: 100_000, sampleSpanHz: 100_000, showTuneIndicator: false, tuneHz: 0 });
   });
 
   // MOR-4214: the radio-owned window follows the OBSERVED scope-control
@@ -4312,20 +4312,16 @@ it('hides the unmanaged passband during frame silence even with current radio co
     emitFrame();
     await vi.advanceTimersByTimeAsync(499);
     expect(overlay()).not.toBeNull();
-    expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
 
     await vi.advanceTimersByTimeAsync(1);
     flushSync();
     expect(target.querySelector('.scope-waiting-dot')).not.toBeNull();
     expect(overlay()).toBeNull();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(spectrumRendererHarness.lastOptions.passbandHz).toBe(0);
 
     emitFrame({ sequence: 2 });
     await vi.advanceTimersByTimeAsync(1);
     expect(target.querySelector('.scope-waiting-dot')).toBeNull();
     expect(overlay()).not.toBeNull();
-    expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
   } finally { vi.useRealTimers(); }
 });
 
@@ -4579,7 +4575,7 @@ describe('managed scope projection (MOR-2367)', () => {
 
       await vi.waitFor(() => expect(spectrumRendererHarness.lastOptions).toMatchObject({
         spanHz: endHz - startHz, centerHz: (startHz + endHz) / 2, panoramaShiftHz: 0,
-        scopeMode: 1, showTuneIndicator: true, tuneHz, passbandHz: 0,
+        scopeMode: 1, showTuneIndicator: true, tuneHz,
       }));
       const line = target.querySelector<HTMLElement>('.waterfall-content .tune-line');
       expect(line).not.toBeNull();
@@ -4590,7 +4586,7 @@ describe('managed scope projection (MOR-2367)', () => {
       flushSync();
       expect(target.querySelector('.waterfall-content .tune-line')).toBeNull();
       await vi.waitFor(() => expect(spectrumRendererHarness.lastOptions).toMatchObject({
-        showTuneIndicator: false, tuneHz: 0, passbandHz: 0,
+        showTuneIndicator: false, tuneHz: 0,
       }));
     });
 
@@ -4675,8 +4671,6 @@ describe('managed scope projection (MOR-2367)', () => {
         expect(history.style.visibility).toBe('visible');
         expect(push).toHaveBeenCalledTimes(1);
         expect(target.querySelector('.passband-overlay')).toBeNull();
-        await vi.advanceTimersByTimeAsync(1);
-        expect(spectrumRendererHarness.lastOptions.passbandHz).toBe(0);
 
         const { spectrum, waterfall } = prepareGeometry(target);
         pointer(spectrum, 'pointerdown', 80, 100);
@@ -4700,7 +4694,6 @@ describe('managed scope projection (MOR-2367)', () => {
         expect(history.style.visibility).toBe('visible');
         expect(push).toHaveBeenCalledTimes(2);
         expect(target.querySelector('.passband-overlay')).not.toBeNull();
-        expect(spectrumRendererHarness.lastOptions.passbandHz).toBeGreaterThan(0);
         expect(push.mock.lastCall?.[0][0]).toBe(88);
         expect(spectrumRendererHarness.render.mock.lastCall?.[1][0]).toBe(88);
         pointer(canvas, 'pointerup', 84, 150);
@@ -5137,7 +5130,7 @@ describe('managed scope projection (MOR-2367)', () => {
     expect(target.querySelector<HTMLElement>('.passband-overlay')!.style.left).toBe('38%');
     expect(target.querySelector<HTMLElement>('.passband-overlay')!.style.width).toBe('24%');
     await vi.waitFor(() => expect(spectrumRendererHarness.lastOptions).toMatchObject({
-      tuneHz: 14_051_000, scopeMode: 0, passbandHz: 2400,
+      tuneHz: 14_051_000, scopeMode: 0,
     }));
     await vi.waitFor(() => expect(spectrumRendererHarness.lastOptions.panoramaShiftHz).toBe(1_000));
     pointer(window, 'pointerup', 89, 130);

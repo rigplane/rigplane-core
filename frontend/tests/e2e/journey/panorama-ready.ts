@@ -107,8 +107,8 @@ export interface StaticAxisWork {
  * to the passband-state changes the animation frames in the same interval
  * consumed. `spectrum-renderer.ts` repaints its cached static layer (the
  * frequency axis, `end.labels`) only when a static key changed, and a
- * frame-unavailable suspension and its restore each change `tuneHz` /
- * `passbandHz` / `showTuneIndicator` — so each explains exactly one axis
+ * frame-unavailable suspension and its restore change `tuneHz` or
+ * `showTuneIndicator` — so each explains exactly one axis
  * redraw, painted inside the frame that consumed it, and nothing else does.
  * A redraw is the paints of one animation frame. It is explained only when
  * it is exactly one axis redraw, painted by the same animation frame that

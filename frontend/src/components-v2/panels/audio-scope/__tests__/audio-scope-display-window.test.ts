@@ -127,8 +127,8 @@ function traceAt(pixels: Uint8Array, projection: SpectrumState['projection'], di
     }, { get: (target, key) => key in target ? Reflect.get(target, key) : () => {} }) as unknown as CanvasRenderingContext2D;
     recordCanvasLayers(ctx);
     renderAudioSpectrum(ctx, width, AXIS_H, {
-      pixels, bandwidth: 24000, projection, display, filterWidth: 250, filterWidthMax: 3600, ifShift: 0,
-      pbtInner: 128, pbtOuter: 128, manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128,
+      pixels, bandwidth: 24000, projection, display, filterWidth: 250,
+      manualNotch: false, notchFreq: 128, contour: 0, contourFreq: 128,
     }, rs);
     points = strokes.find((stroke) => stroke.style === TRACE_STYLE)!.points;
   }

@@ -12,7 +12,6 @@ import { parseCurrentScopeFrame } from '$lib/runtime/scope-frame';
 import {
   audioScopeCarrier,
   audioScopeDisplayWindow,
-  audioScopePassband,
   audioScopePassbandView,
   audioScopeProjection,
   audioScopeToneMarkers,
@@ -26,7 +25,7 @@ import {
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 import {
   IC7300_AUDIO_CAPS as IC7300_CAPABILITIES, IC7300_AUDIO_STATE as IC7300_STATE,
-  AXIS_H, AXIS_W, audioState, geometryOver, grantedFrame, hasOutline, passbandEdge, renderOnce, tracePeakX,
+  AXIS_H, AXIS_W, audioScopeOutline, audioState, geometryOver, grantedFrame, hasOutline, passbandEdge, renderOnce, tracePeakX,
 } from './audio-scope-fixture';
 
 /** The IC-7300 and IC-7610 `[rtty]` row: mark 2125, shift 170, the dial on mark. */
@@ -94,7 +93,7 @@ describe('audioScopePassbandView (MOR-4604, MOR-5865)', () => {
 });
 
 /** The shared passband expressed in audio Hz. */
-describe('audioScopePassband (MOR-5865)', () => {
+describe('audio scope outline (MOR-5865)', () => {
   const STATIONS = [
     // `reverseLower`: whether the reverse CW name mirrors the axis. `CW-R`
     // says only "the other side than normal" and the normal side is not
@@ -107,7 +106,7 @@ describe('audioScopePassband (MOR-5865)', () => {
     for (const [mode, lower] of [[cw, false], [cwReverse, reverseLower]] as const) {
       const state = audioState(base, { mode, filterWidth: 500, cwPitch: 600 });
       // The audio edges are the same on both sides: audio pitch is audio pitch.
-      expect(audioScopePassband(state, caps), `${mode} passband`).toEqual({ lowHz: 350, highHz: 850, position: 'observed' });
+      expect(audioScopeOutline(state, caps), `${mode} passband`).toEqual({ lowHz: 350, highHz: 850, position: 'observed' });
       expect(audioScopeCarrier(state, caps)?.lower, `${mode} sideband`).toBe(lower);
       const window = audioScopeWindow(state, caps)!;
       expect([window.fromHz, window.toHz], `${mode} window`).toEqual([287.5, 912.5]);
@@ -127,7 +126,7 @@ describe('audioScopePassband (MOR-5865)', () => {
     const caps = mode.startsWith('DATA-') ? FTX1_CAPABILITIES : IC7300_CAPABILITIES;
     const state = audioState(mode.startsWith('DATA-') ? FTX1_STATE : IC7300_STATE, { mode, filterWidth });
     const outline = edges && { lowHz: edges[0], highHz: edges[1], position: 'convention' };
-    expect(audioScopePassband(state, caps)).toEqual(outline);
+    expect(audioScopeOutline(state, caps)).toEqual(outline);
     if (outline && fromHz >= 0) {
       expect(getPassbandEdgesHz(mode, filterWidth, { kind: 'none' })).toMatchObject(lower
         ? { lowHz: 0 - outline.highHz, highHz: 0 - outline.lowHz }
@@ -148,14 +147,14 @@ describe('audioScopePassband (MOR-5865)', () => {
     const state = audioState(IC7300_STATE, { mode, filterWidth: width, pbtInner: 200, pbtOuter: 56 });
     const rf = getPassbandEdgesHz(mode, width, { kind: 'twin-pbt',
       innerHz: measuredPbtRawToHz(200, width, 50)!, outerHz: measuredPbtRawToHz(56, width, 50)! })!;
-    expect(audioScopePassband(state, IC7300_CAPABILITIES)).toEqual({
+    expect(audioScopeOutline(state, IC7300_CAPABILITIES)).toEqual({
       lowHz: mode === 'LSB' ? -rf.highHz : rf.lowHz,
       highHz: mode === 'LSB' ? -rf.lowHz : rf.highHz,
       position: 'convention',
     });
-    expect(audioScopePassband(state, IC7300_CAPABILITIES)).toMatchObject({ lowHz: 1000, highHz: 2000 });
+    expect(audioScopeOutline(state, IC7300_CAPABILITIES)).toMatchObject({ lowHz: 1000, highHz: 2000 });
     expect(audioScopePassbandView(state, IC7300_CAPABILITIES)).toEqual(SIDEBAND_RANGE);
-    expect(audioScopePassband(audioState(state, { pbtOuter: null }), IC7300_CAPABILITIES)).toBeNull();
+    expect(audioScopeOutline(audioState(state, { pbtOuter: null }), IC7300_CAPABILITIES)).toBeNull();
   });
 
   it('keeps all four CW wire window values with a native shift', () => {
@@ -164,12 +163,12 @@ describe('audioScopePassband (MOR-5865)', () => {
       fromHz: 487.5, toHz: 1112.5, spanHz: 625, carrierOffsetHz: 800, lower: true,
       outline: { lowHz: 550, highHz: 1050, position: 'observed' },
     });
-    expect(audioScopePassband(audioState(state, { ifShift: null }), FTX1_CAPABILITIES)).toBeNull();
+    expect(audioScopeOutline(audioState(state, { ifShift: null }), FTX1_CAPABILITIES)).toBeNull();
   });
 
   it('clips a filter wider than twice the pitch at the carrier, where the audio starts', () => {
     // IC-7300 CW: a 3600 Hz filter at a 600 Hz pitch passes audio 0..2400 Hz.
-    expect(audioScopePassband(audioState(IC7300_STATE, { mode: 'CW', filterWidth: 3600, cwPitch: 600 }), IC7300_CAPABILITIES))
+    expect(audioScopeOutline(audioState(IC7300_STATE, { mode: 'CW', filterWidth: 3600, cwPitch: 600 }), IC7300_CAPABILITIES))
       .toEqual({ lowHz: 0, highHz: 2400, position: 'observed' });
   });
 
@@ -177,23 +176,23 @@ describe('audioScopePassband (MOR-5865)', () => {
     // The IC-7300 capture never observed cwPitch: nothing is guessed (R1, R3).
     const state = audioState(IC7300_STATE, { mode: 'CW', filterWidth: 500 });
     expect(audioScopeCarrier(state, IC7300_CAPABILITIES)).toEqual({ carrierHz: 14188000, lower: false });
-    expect(audioScopePassband(state, IC7300_CAPABILITIES)).toBeNull();
+    expect(audioScopeOutline(state, IC7300_CAPABILITIES)).toBeNull();
     expect(audioScopePassbandView(state, IC7300_CAPABILITIES)).toEqual(SIDEBAND_RANGE);
   });
 
   it('is unknown while the filter width or the carrier is unread', () => {
-    expect(audioScopePassband(audioState(IC7300_STATE, { mode: 'CW', cwPitch: 600 }), IC7300_CAPABILITIES)).toBeNull();
+    expect(audioScopeOutline(audioState(IC7300_STATE, { mode: 'CW', cwPitch: 600 }), IC7300_CAPABILITIES)).toBeNull();
     const unreadPitch = audioState(FTX1_STATE, { mode: 'CW-U', filterWidth: 500, cwPitch: null });
-    expect(audioScopePassband(unreadPitch, FTX1_CAPABILITIES)).toBeNull();
+    expect(audioScopeOutline(unreadPitch, FTX1_CAPABILITIES)).toBeNull();
     // A sided CW name without its pitch has no window at all: the server refuses the frame too.
     expect(audioScopeWindow(unreadPitch, FTX1_CAPABILITIES)).toBeNull();
-    expect(audioScopePassband(null, IC7300_CAPABILITIES)).toBeNull();
+    expect(audioScopeOutline(null, IC7300_CAPABILITIES)).toBeNull();
     expect(audioScopeWindow(null, IC7300_CAPABILITIES)).toBeNull();
   });
 
   it.each(STATIONS)('%s: the granted window is the CW passband plus a 1/8 margin per side', (_name, base, caps, cw) => {
     const state = audioState(base, { mode: cw, filterWidth: 500, cwPitch: 600 });
-    const passband = audioScopePassband(state, caps)!;
+    const passband = audioScopeOutline(state, caps)!;
     const { projection } = grantedFrame(state, caps, 0, null);
     const edges = [passband.lowHz, passband.highHz]
       .map((hz) => projection.zero + hz * projection.perHz).sort((a, b) => a - b);
@@ -232,7 +231,7 @@ describe('audioScopePassband (MOR-5865)', () => {
     const state = audioState(base, { mode: cw, filterWidth: 500, cwPitch: 600 });
     const { spanHz, projection, pixels } = grantedFrame(state, caps, 0, 600);
     const { strokes } = renderOnce(AXIS_W, AXIS_H, {
-      pixels, bandwidth: spanHz, projection, passband: audioScopePassband(state, caps), ...toAudioSpectrumProps(state, caps),
+      pixels, bandwidth: spanHz, projection, passband: audioScopeOutline(state, caps), ...toAudioSpectrumProps(state, caps),
     });
     const edge = passbandEdge(strokes);
     expect(edge.bl).toBeCloseTo(AXIS_W * 0.1, 1);
@@ -247,7 +246,7 @@ describe('audioScopeWindow fallbacks and the outline gate (MOR-5865)', () => {
     const lower = mode === 'LSB';
     const { spanHz, projection, pixels } = grantedFrame(state, IC7300_CAPABILITIES, lower ? -12000 : 12000, 12000);
     const { strokes } = renderOnce(AXIS_W, AXIS_H, {
-      ...toAudioSpectrumProps(state, IC7300_CAPABILITIES), pixels, bandwidth: spanHz, projection, passband: audioScopePassband(state, IC7300_CAPABILITIES),
+      ...toAudioSpectrumProps(state, IC7300_CAPABILITIES), pixels, bandwidth: spanHz, projection, passband: audioScopeOutline(state, IC7300_CAPABILITIES),
     });
     expect(hasOutline(strokes)).toBe(mode === 'USB' || mode === 'LSB');
     expect(tracePeakX(strokes)).toBeCloseTo(AXIS_W / 2, -1);
@@ -288,7 +287,7 @@ describe('audioScopeWindow fallbacks and the outline gate (MOR-5865)', () => {
     // the framed receiver's own fact, not the active receiver's control state.
     const props = toAudioSpectrumProps(state, IC7300_CAPABILITIES);
     const { strokes } = renderOnce(AXIS_W, AXIS_H, {
-      pixels, bandwidth: spanHz, projection, passband: audioScopePassband(state, IC7300_CAPABILITIES),
+      pixels, bandwidth: spanHz, projection, passband: audioScopeOutline(state, IC7300_CAPABILITIES),
       ...props, filterWidth: Number.NaN,
     });
     const edge = passbandEdge(strokes);

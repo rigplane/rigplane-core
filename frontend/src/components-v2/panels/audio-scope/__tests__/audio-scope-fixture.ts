@@ -70,6 +70,10 @@ export function audioState(base: ServerState, patch: AudioStatePatch): ServerSta
   return state;
 }
 
+export function audioScopeOutline(state: ServerState | null, caps: Capabilities | null) {
+  return audioScopeWindow(state, caps)?.outline ?? null;
+}
+
 export function geometryOver(view: { startHz: number; endHz: number }): ScopeGeometry {
   return {
     source: 'audio_fft', sourceId: 'audio_fft', receiver: null, mode: 0, width: 200,

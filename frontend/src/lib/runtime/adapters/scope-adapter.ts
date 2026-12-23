@@ -341,11 +341,6 @@ export function audioScopeCarrier(
   return window === null ? null : { carrierHz: state!.main!.freqHz! + window.carrierOffsetHz, lower: window.lower };
 }
 
-/** The primary receiver's audio outline, or null while its inputs are unavailable. */
-export function audioScopePassband(state: ServerState | null, caps: Capabilities | null): AudioScopeWindow['outline'] {
-  return audioScopeWindow(state, caps)?.outline ?? null;
-}
-
 /** MOR-5865: a tone the Audio Scope marks on its axis — the CW pitch, or RTTY mark and space. */
 export interface AudioToneMarker {
   readonly id: 'cw' | 'rtty-mark' | 'rtty-space';

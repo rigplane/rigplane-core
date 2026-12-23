@@ -114,8 +114,6 @@ export interface SpectrumOptions {
   // Passband overlay
   tuneHz: number;     // current tuned frequency (0 = hide)
   passband?: PassbandEdges | null;
-  passbandHz: number; // filter passband width in Hz
-  mode: string;       // current receive mode
   scopeMode: number;  // 0=CTR, 1=FIX, 2=SCROLL-C, 3=SCROLL-F
   // MOR-2464: viewport center minus sample-window center, Hz. Positive
   // shifts the sampled content left; positions outside stay blank.
@@ -132,8 +130,6 @@ export const defaultSpectrumOptions: SpectrumOptions = {
   centerHz: 0,
   lineWidth: 1.2,
   tuneHz: 0,
-  passbandHz: 0,
-  mode: '',
   scopeMode: 0,
   panoramaShiftHz: 0,
   geometryKey: '',
