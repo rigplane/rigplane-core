@@ -1,0 +1,141 @@
+import { describe, expect, it, vi } from 'vitest';
+import { MemoryBookController } from '../memory-list.svelte';
+import type { MemoryEntryDto, MemoryField, MemoryPageDto } from '$lib/types/memory-list';
+
+const FIELDS: MemoryField[] = ['name', 'frequency', 'mode', 'toneMode', 'tone', 'duplex', 'offset'];
+
+function pageOf(
+  group: number,
+  start: number,
+  count: number,
+  channelsLast: number,
+  groupsLast: number,
+  fields?: MemoryField[],
+): MemoryPageDto {
+  const entries: MemoryEntryDto[] = [];
+  for (let channel = start; channel <= Math.min(start + count - 1, channelsLast); channel += 1) {
+    entries.push(channel % 2 === 0
+      ? { group, channel, empty: false, name: `CH${channel}`, frequencyHz: 146_000_000 + channel * 1000, mode: 'FM' }
+      : { group, channel, empty: true });
+  }
+  return {
+    addressing: 'group_channel',
+    group,
+    groups: { first: 0, last: groupsLast },
+    channels: { first: 0, last: channelsLast },
+    recall: true,
+    fields,
+    entries,
+  };
+}
+
+type Request = { group?: number; start?: number; count?: number };
+
+function fetchOf(channelsLast: number, groupsLast: number, fields?: MemoryField[]) {
+  return vi.fn(async (request: Request) =>
+    pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, channelsLast, groupsLast, fields));
+}
+
+describe('MemoryBookController', () => {
+  it('reads every group page by page, at most 25 channels per request', async () => {
+    const fetchPage = fetchOf(60, 1, FIELDS);
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await vi.waitFor(() => expect(book.status).toBe('ready'));
+
+    expect(fetchPage.mock.calls.map(([request]) => request)).toEqual([
+      { count: 25 },
+      { group: 0, start: 25, count: 25 },
+      { group: 0, start: 50, count: 25 },
+      { group: 1, count: 25 },
+      { group: 1, start: 25, count: 25 },
+      { group: 1, start: 50, count: 25 },
+    ]);
+    expect(book.entries).toHaveLength(122);
+    expect(book.fields).toEqual(FIELDS);
+    expect(book.groups).toEqual({ first: 0, last: 1 });
+    expect(book.recall).toBe(true);
+    expect(book.readSlots).toBe(122);
+    expect(book.totalSlots).toBe(122);
+    expect(book.partial).toBe(false);
+  });
+
+  it('reads a single-group book for a channel-addressed radio', async () => {
+    const fetchPage = fetchOf(3, 0);
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await vi.waitFor(() => expect(book.status).toBe('ready'));
+
+    expect(fetchPage.mock.calls.map(([request]) => request)).toEqual([{ count: 25 }]);
+    expect(book.entries).toHaveLength(4);
+    expect(book.groups).toEqual({ first: 0, last: 0 });
+  });
+
+  it('reset stops the asking: no further request goes out and late pages are fenced', async () => {
+    let release: ((page: MemoryPageDto) => void) | undefined;
+    const fetchPage = vi.fn((request: Request) => {
+      if (request.start === undefined && request.group === undefined) {
+        return new Promise<MemoryPageDto>((resolve) => { release = resolve; });
+      }
+      return Promise.resolve(pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, 60, 1));
+    });
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    book.reset();
+    release?.(pageOf(0, 0, 25, 60, 1));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(book.status).toBe('idle');
+    expect(book.entries).toHaveLength(0);
+  });
+
+  it('a failed page keeps the rows already read as partial, and retry resumes from it', async () => {
+    const fetchPage = fetchOf(30, 0);
+    fetchPage.mockImplementationOnce((request: Request) =>
+      Promise.resolve(pageOf(0, request.start ?? 0, request.count ?? 25, 30, 0)));
+    fetchPage.mockImplementationOnce(() => Promise.reject(new Error('timeout')));
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await vi.waitFor(() => expect(book.status).toBe('error'));
+
+    expect(book.error).toBe('timeout');
+    expect(book.partial).toBe(true);
+    expect(book.entries).toHaveLength(25);
+
+    book.retry();
+    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    expect(fetchPage.mock.calls.map(([request]) => request)).toEqual([
+      { count: 25 },
+      { group: 0, start: 25, count: 25 },
+      { group: 0, start: 25, count: 25 },
+    ]);
+    expect(book.entries).toHaveLength(31);
+    expect(book.partial).toBe(false);
+    expect(book.error).toBeNull();
+  });
+
+  it('a failed first page leaves no rows and no partial mark', async () => {
+    const fetchPage = vi.fn(async () => { throw new Error('lost'); });
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await vi.waitFor(() => expect(book.status).toBe('error'));
+
+    expect(book.partial).toBe(false);
+    expect(book.entries).toHaveLength(0);
+    expect(book.error).toBe('lost');
+  });
+
+  it('load restarts from the beginning and cancels the run in flight', async () => {
+    const fetchPage = fetchOf(3, 0);
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    book.load();
+    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+    expect(book.entries).toHaveLength(4);
+    expect(book.readSlots).toBe(4);
+  });
+});

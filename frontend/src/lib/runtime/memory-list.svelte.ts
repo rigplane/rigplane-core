@@ -1,5 +1,6 @@
 import { untrack } from 'svelte';
-import type { MemoryEntryDto, MemoryPageDto } from '$lib/types/memory-list';
+import type { MemoryAddressing } from '$lib/types/capabilities';
+import type { MemoryEntryDto, MemoryField, MemoryPageDto } from '$lib/types/memory-list';
 
 const PAGE_SIZE = 25;
 
@@ -87,4 +88,122 @@ export function trackMemoryList(controller: MemoryListController, isReadable: ()
     if (isReadable()) void untrack(() => controller.load());
     return () => untrack(() => controller.reset());
   });
+}
+
+export type MemoryBookStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+/**
+ * The whole memory book of the radio, read for the new Memory window
+ * (MOR-6203): every group, page by page, at most PAGE_SIZE channels per
+ * request, rows appended as they arrive. Read-only, like
+ * `MemoryListController` above — nothing here writes to the radio.
+ * `reset()` stops the asking; a failed request keeps the rows already read
+ * (`partial`) and `retry()` resumes from the failed page.
+ */
+export class MemoryBookController {
+  status = $state<MemoryBookStatus>('idle');
+  error = $state<string | null>(null);
+  /** The read stopped on a failed request and keeps the rows already read. */
+  partial = $state(false);
+  entries = $state<MemoryEntryDto[]>([]);
+  /** The record layout of THIS radio (MOR-6209); undefined on an older server. */
+  fields = $state<readonly MemoryField[] | undefined>(undefined);
+  addressing = $state<MemoryAddressing>('channel');
+  recall = $state(false);
+  groups = $state<{ first: number; last: number } | null>(null);
+  /** Slots read / slot span, for the progress line. */
+  readSlots = $state(0);
+  totalSlots = $state(0);
+  #abort: AbortController | null = null;
+  /** Pending requests; the head is the page in flight or the failed page. */
+  #queue: Array<{ group?: number; start?: number }> = [];
+  readonly #fetchPage: FetchPage;
+
+  constructor(fetchPage: FetchPage) {
+    this.#fetchPage = fetchPage;
+  }
+
+  load(): void {
+    this.#abort?.abort();
+    this.entries = [];
+    this.fields = undefined;
+    this.recall = false;
+    this.groups = null;
+    this.readSlots = 0;
+    this.totalSlots = 0;
+    this.partial = false;
+    this.error = null;
+    this.#queue = [{}]; // the first page names the default group and the spans
+    void this.#run();
+  }
+
+  retry(): void {
+    if (this.status !== 'error') return;
+    this.error = null;
+    void this.#run();
+  }
+
+  reset(): void {
+    this.#abort?.abort();
+    this.#abort = null;
+    this.#queue = [];
+    this.status = 'idle';
+    this.error = null;
+    this.partial = false;
+    this.entries = [];
+    this.fields = undefined;
+    this.recall = false;
+    this.groups = null;
+    this.readSlots = 0;
+    this.totalSlots = 0;
+  }
+
+  async #run(): Promise<void> {
+    this.#abort?.abort();
+    const abort = new AbortController();
+    this.#abort = abort;
+    const current = () => this.#abort === abort && !abort.signal.aborted;
+    this.status = 'loading';
+    try {
+      while (this.#queue.length > 0) {
+        const request = this.#queue[0];
+        const page = await this.#fetchPage({ ...request, count: PAGE_SIZE }, abort.signal);
+        if (!current()) return;
+        this.#acceptPage(page);
+        this.#queue.shift();
+        this.#enqueueRest(page);
+      }
+      this.partial = false; // a completed read is complete again
+      this.status = 'ready';
+    } catch (error) {
+      if (!current()) return;
+      this.status = 'error';
+      this.partial = this.entries.length > 0;
+      this.error = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  #acceptPage(page: MemoryPageDto): void {
+    this.addressing = page.addressing;
+    this.groups = page.groups;
+    this.recall = page.recall;
+    if (page.fields !== undefined) this.fields = page.fields;
+    this.entries = [...this.entries, ...page.entries];
+    this.readSlots += page.entries.length;
+    // The span is uniform across groups on the shipped profiles (the record
+    // layout is per radio), so the last page's spans size the whole book.
+    this.totalSlots = (page.groups.last - page.groups.first + 1)
+      * (page.channels.last - page.channels.first + 1);
+  }
+
+  #enqueueRest(page: MemoryPageDto): void {
+    const last = page.entries.at(-1)?.channel;
+    if (last !== undefined && last < page.channels.last) {
+      this.#queue.push({ group: page.group, start: last + 1 });
+      return;
+    }
+    for (let group = page.group + 1; group <= page.groups.last; group += 1) {
+      this.#queue.push({ group });
+    }
+  }
 }
