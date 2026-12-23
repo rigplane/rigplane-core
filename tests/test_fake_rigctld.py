@@ -12,7 +12,7 @@ import asyncio
 
 import pytest
 
-from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
+from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
 from rigplane.testing.timing import VirtualClock, await_until
 
 
@@ -152,6 +152,87 @@ async def test_rigctld_owned_set_mode_without_passband_is_rejected(
             assert await _read_lines(reader, 1) == ["RPRT 0"]
             await _send_line(writer, "m")
             assert await _read_lines(reader, 2) == ["LSB", "2400"]
+        finally:
+            await _close(writer)
+
+
+@pytest.mark.timeout(30)
+async def test_rigctld_owned_mode_list_matches_the_measured_rigctld_reply(
+    virtual_clock: VirtualClock,
+) -> None:
+    """MOR-6175: ``M ?`` is answered as rigctld 4.7.2 answered it for its
+    ``dummy`` rig -- the names on one line, then ``RPRT 0`` -- and it is a
+    read: the mode and the passband are exactly as they were."""
+    async with FakeRigctldServer(
+        state=FakeRigctldState(mode="LSB", passband_hz=1800)
+    ) as server:
+        reader, writer = await _connect(server)
+        try:
+            await _send_line(writer, "M ?")
+            assert await _read_lines(reader, 2) == [
+                "AM CW USB LSB RTTY FM WFM CWR RTTYR",
+                "RPRT 0",
+            ]
+            await _send_line(writer, "m")
+            assert await _read_lines(reader, 2) == ["LSB", "1800"]
+        finally:
+            await _close(writer)
+
+    assert server.commands_seen == ["M ?", "m"]
+    assert server.state.modes == (
+        "AM",
+        "CW",
+        "USB",
+        "LSB",
+        "RTTY",
+        "FM",
+        "WFM",
+        "CWR",
+        "RTTYR",
+    )
+
+
+@pytest.mark.timeout(30)
+async def test_rigctld_owned_mode_list_follows_the_scripted_state(
+    virtual_clock: VirtualClock,
+) -> None:
+    """A test scripts what the daemon offers; the reply carries exactly
+    those names, in that order, the way a reconnect to another daemon
+    would answer differently."""
+    async with FakeRigctldServer(
+        state=FakeRigctldState(modes=("LSB", "USB", "PKTLSB"))
+    ) as server:
+        reader, writer = await _connect(server)
+        try:
+            await _send_line(writer, "M ?")
+            assert await _read_lines(reader, 2) == ["LSB USB PKTLSB", "RPRT 0"]
+        finally:
+            await _close(writer)
+
+
+@pytest.mark.timeout(30)
+async def test_rigctld_owned_mode_list_refusal_can_be_scripted(
+    virtual_clock: VirtualClock,
+) -> None:
+    """A daemon that refuses the query answers the refusal alone, both by
+    the command key and by the whole line."""
+    behavior = FakeRigctldBehavior(unsupported_commands={"M ?"})
+
+    async with FakeRigctldServer(behavior=behavior) as server:
+        reader, writer = await _connect(server)
+        try:
+            await _send_line(writer, "M ?")
+            assert await _read_lines(reader, 1) == ["RPRT -4"]
+        finally:
+            await _close(writer)
+
+    behavior = FakeRigctldBehavior(unsupported_commands={"M"})
+
+    async with FakeRigctldServer(behavior=behavior) as server:
+        reader, writer = await _connect(server)
+        try:
+            await _send_line(writer, "M ?")
+            assert await _read_lines(reader, 1) == ["RPRT -4"]
         finally:
             await _close(writer)
 

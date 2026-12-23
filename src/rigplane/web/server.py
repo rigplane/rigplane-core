@@ -260,6 +260,7 @@ from ..core.reconnect_attempts import (  # noqa: TID251
 from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
+    provider_mode_catalog,
     provider_state_vfo_scheme,
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
@@ -1051,16 +1052,19 @@ def _provider_owned_capability_facts(
 
     Nothing here is fabricated from another radio's profile. The provider
     states the VFO shape of the state it reports
-    (``ProviderOwnedStateCapable.provider_vfo_scheme``), and the catalogs are
-    EMPTY because the provider declares none: "no band table" and "no mode
-    list", never an invented one. A reading the state carries (the mode the
+    (``ProviderOwnedStateCapable.provider_vfo_scheme``) and the modes its
+    radio accepts when it names them (``provider_mode_catalog``, MOR-6175:
+    the external rigctld client asks its daemon ``M ?``). The other catalogs
+    are EMPTY because the provider declares none: "no band table", never
+    an invented one. A reading the state carries (the mode the
     daemon answered) is shown regardless of the catalog; a catalog only says
     what can be chosen.
     """
+    modes = provider_mode_catalog(radio)
     return {
         **_provider_owned_topology(radio, caps),
         "freqRanges": [],
-        "modes": [],
+        "modes": [] if modes is None else list(modes),
         "modeFamilies": {},
         "filters": [],
         "txBands": None,
@@ -4933,6 +4937,14 @@ class WebServer:
                 capabilities["maxReceivers"] = topology["receivers"]
                 capabilities["vfoScheme"] = topology["vfoScheme"]
                 capabilities.pop("vfoReadback", None)
+        else:
+            # MOR-6175: no profile resolved, so the provider's own mode
+            # list is the catalog -- the same lookup ``/api/v1/capabilities``
+            # serves through ``_provider_owned_capability_facts``. A provider
+            # that names none keeps this document as it was: no ``modes``.
+            modes = provider_mode_catalog(self._radio)
+            if modes:
+                capabilities["modes"] = list(modes)
         body = json.dumps(
             {
                 # Backward-compatible legacy fields

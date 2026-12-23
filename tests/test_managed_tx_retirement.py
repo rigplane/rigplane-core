@@ -463,6 +463,12 @@ class RigctldWire(Path):
     async def query_decoded(self, command, *, decode, **kwargs):
         return decode(["0" if command == "t" else "VFOA"])
 
+    async def query_choices(self, command):
+        # MOR-6175: the connect reads the daemon's mode list; this wire
+        # answers it with the bare status of a daemon that names none.
+        assert self.connected
+        return []
+
 
 async def production_backend(tmp_path, kind, *, preconnected=False):
     from rigplane.cli import _ManagedTxRadioSession
@@ -736,7 +742,9 @@ async def test_rigctld_reconnect_publishes_writer_reopened_by_startup_ptt_timeou
         generation = store.provider_generation
         await radio.connect()
         assert timed_out.closed
-        assert timed_out.writes == [b"v\n", b"t\n"]
+        # ``M ?`` is the connect-time mode-list read (MOR-6175); this wire
+        # answers it with the bare status of a daemon that names none.
+        assert timed_out.writes == [b"v\n", b"M ?\n", b"t\n"]
         assert store.provider_generation == generation + 1
         assert radio.connected and radio._transport._writer is reopened
         assert composition.command_path_identity is reopened

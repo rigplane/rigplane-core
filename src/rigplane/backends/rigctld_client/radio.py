@@ -75,6 +75,14 @@ _SUPPORTED_COMMANDS = {
     "set_nr",
 }
 
+#: MOR-6175/MOR-6176. The largest value ``set_mode``'s ``filter_width``
+#: carries as a filter NUMBER: the :class:`Radio` protocol says "1-3 on
+#: Icom, varies by vendor", and the senders on that meaning -- the web
+#: ``set_mode`` with a recalled filter, the presets, the bundled rigctld
+#: server's own conversion -- all send 1-3. This daemon's ``M`` takes a
+#: width in Hz, and no passband is 1..3 Hz wide.
+_FILTER_NUMBER_MAX = 3
+
 
 @dataclass(frozen=True, slots=True)
 class _ReadbackCorrelation:
@@ -220,9 +228,11 @@ class RigctldClientObservationPoller:
         without this the next cycle would fail in ``_write_line`` without
         ever querying rigctld again: one timeout ended polling for good.
         Reuse the transport's own ``connect()`` — the same open path
-        startup uses — rather than a second reconnect mechanism; both
-        loops may race here, and its lifecycle lock plus the ``connected``
-        short-circuit make that safe. An *intentional* disconnect
+        startup uses, through the radio's ``_reopen_transport`` so the new
+        connection also reads its mode list (MOR-6175) — rather than a
+        second reconnect mechanism; both loops may race here, and its
+        lifecycle lock plus the ``connected`` short-circuit make that safe.
+        An *intentional* disconnect
         (``RigctldClientRadio.disconnect``, e.g. the operator's
         ``/api/v1/radio/disconnect``) is never undone here: the radio's
         ``_intentional_disconnect`` flag — the IcomRadio idiom — makes
@@ -236,7 +246,7 @@ class RigctldClientObservationPoller:
         if transport.connected:
             return
         try:
-            await transport.connect()
+            await self._radio._reopen_transport()  # noqa: SLF001
         except Exception:
             logger.warning("rigctld-client transport reconnect failed", exc_info=True)
 
@@ -853,6 +863,19 @@ class RigctldClientRadio:
         # not sticky: any answered ``t`` clears it, so the managed unkey
         # verification returns to the read as soon as the rig answers.
         self._ptt_read_refused = False
+        # MOR-6175: the modes the daemon named with ``M ?`` on the
+        # connection that is open now, and the transport writer they were
+        # read on. The writer is the connection's identity (the same one
+        # the poller's connection generation uses): a retired connection
+        # never serves its list, and every new connection reads its own.
+        self._modes: tuple[str, ...] = ()
+        self._modes_writer: object | None = None
+        # The mode-list read demoted itself after its first unanswered
+        # ``M ?`` -- the transmit-state read's demotion idiom above. That
+        # timeout retired the connection; asking again on the reconnect
+        # would retire that one too, forever, and nothing else would ever
+        # be polled. Only an explicit ``connect()`` asks again.
+        self._mode_list_demoted = False
         # The same intentional-disconnect idiom as IcomRadio: set by
         # disconnect(), cleared by connect(), checked by the poller's
         # reconnect so an operator's disconnect is never undone.
@@ -896,7 +919,12 @@ class RigctldClientRadio:
         # answerability, one reset.
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
+        # MOR-6175: the same rule for the mode list. The operator asked
+        # back in, so the daemon is asked again; the client's own recovery
+        # (``_reopen_transport``) never touches this latch.
+        self._mode_list_demoted = False
         await self._probe_vfo_support()
+        await self._refresh_modes()
         composition = getattr(self, "_managed_tx_composition", None)
         writer = getattr(self._transport, "_writer", None)
         if composition is not None and writer is not None and self.connected:
@@ -955,6 +983,23 @@ class RigctldClientRadio:
         return build_external_rigctld_acquisition_profile(
             vfo_supported=self._vfo_supported
         )
+
+    @property
+    def provider_modes(self) -> tuple[str, ...]:
+        """The modes the daemon named for the connection that is open now.
+
+        MOR-6175. Read with ``M ?`` once per connection and kept exactly
+        as the daemon named them: the tokens ``m`` answers and ``M <token>
+        -1`` accepts back. Empty until the daemon answered on this
+        connection, and empty again the moment the connection is gone --
+        a list read on a retired connection is never served.
+        """
+        transport = self._transport
+        if not transport.connected:
+            return ()
+        if getattr(transport, "_writer", None) is not self._modes_writer:
+            return ()
+        return self._modes
 
     @property
     def provider_vfo_scheme(self) -> str:
@@ -1091,6 +1136,22 @@ class RigctldClientRadio:
         normalized = mode.strip().upper()
         if not normalized:
             raise ValueError("mode must be non-empty")
+        if filter_width is not None and 1 <= filter_width <= _FILTER_NUMBER_MAX:
+            # MOR-6175/MOR-6176: a filter NUMBER -- the meaning the Radio
+            # protocol gives ``filter_width`` ("1-3 on Icom") and every
+            # command path carries: the web ``set_mode`` with its recalled
+            # filter and the presets, the command queue, the bundled
+            # rigctld server's own passband-to-filter conversion. This
+            # daemon takes a width in Hz here, and no passband is 1..3 Hz
+            # wide, so the number never goes on the wire as one. The mode
+            # changes and the passband is kept, exactly as with no width.
+            logger.debug(
+                "rigctld-client: filter number %d is not a passband in Hz; "
+                "keeping the width for %s",
+                filter_width,
+                normalized,
+            )
+            filter_width = None
         if filter_width is None:
             # Hamlib's `M` takes the passband as a required second
             # argument: a bare `M <MODE>` makes rigctld wait for the
@@ -1296,7 +1357,7 @@ class RigctldClientRadio:
             # (demoted, or the most recent ``t`` refused).
             if not self._intentional_disconnect and not self._transport.connected:
                 try:
-                    await self._transport.connect()
+                    await self._reopen_transport()
                 except Exception:
                     logger.warning(
                         "rigctld-client transport reconnect failed", exc_info=True
@@ -1416,6 +1477,60 @@ class RigctldClientRadio:
         else:
             self._vfo_supported = True
 
+    async def _reopen_transport(self) -> None:
+        """Open the transport and read what the new connection says about itself.
+
+        MOR-6175. The one road every reopen takes besides the first
+        :meth:`connect`: the poller's own recovery and the transmit-state
+        probe's heal both come here, so each connection reads its mode list
+        exactly once (:meth:`_refresh_modes` is idempotent per connection,
+        so the callers that race on one connection still ask once).
+        """
+        await self._transport.connect()
+        await self._refresh_modes()
+
+    async def _refresh_modes(self) -> None:
+        """Read the daemon's mode list for the connection that is open now.
+
+        MOR-6175. ``M ?`` is read-only: rigctld answers it from its own
+        mode table and touches nothing on the radio. The reply belongs to
+        the transport writer it was read on (the connection's identity), so
+        a reconnect reads the list again and :attr:`provider_modes` never
+        serves one read on a retired connection.
+
+        Nothing here may fail a connect or the cycle that reopened the
+        transport. A refusal, a malformed list or a dropped connection
+        leaves it empty and the next connection asks again. A timeout also
+        retired the connection -- the transport's rule for an unanswered
+        read -- so the client's own recovery must not ask again on the
+        reconnect: that would retire it too, forever, and nothing else
+        would ever be polled. After one silent ``M ?`` the list stays
+        unasked until the next explicit :meth:`connect`, the transmit-state
+        read's demotion idiom.
+        """
+        transport = self._transport
+        if self._mode_list_demoted or not transport.connected:
+            return
+        writer = getattr(transport, "_writer", None)
+        if writer is None or writer is self._modes_writer:
+            return
+        # Claimed before the read: two reopeners racing on one connection
+        # ask once, and the previous list is gone before the new read.
+        self._modes, self._modes_writer = (), writer
+        try:
+            self._modes = _decode_mode_list(await transport.query_choices("M ?"))
+        except RadioTimeoutError:
+            self._mode_list_demoted = True
+            logger.warning(
+                "rigctld-client mode list read demoted: command %s cause %s; "
+                "'M ?' is not asked again until the next explicit connect, "
+                "the radio's modes stay unlisted",
+                "M ?",
+                "timed out",
+            )
+        except (CommandError, RadioConnectionError) as exc:
+            logger.info("rigctld-client mode list unavailable: %s", exc)
+
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
         if receiver != 0:
@@ -1451,6 +1566,23 @@ def _decode_mode(lines: list[str]) -> tuple[str, int]:
             f"External rigctld returned malformed passband: {passband!r}."
         ) from exc
     return mode, passband_hz
+
+
+def _decode_mode_list(lines: list[str]) -> tuple[str, ...]:
+    """The tokens of a ``M ?`` reply, kept exactly as the daemon named them.
+
+    MOR-6175. They are what ``m`` answers and what ``M <token> -1`` accepts
+    back, so nothing is mapped or re-cased. A token that is not a plain
+    name is not a mode: the daemon's answer is not a mode list (Hamlib's
+    names are letters and digits, e.g. ``CWR``, ``PKTLSB``, ``P25``), and
+    it must not become a button that sends that token to the radio.
+    """
+    modes = tuple(token for line in lines for token in line.split())
+    if not all(token[0].isalpha() and token.isalnum() for token in modes):
+        raise CommandError(
+            f"External rigctld returned a malformed mode list: {lines!r}."
+        )
+    return modes
 
 
 def _decode_ptt(lines: list[str]) -> bool:

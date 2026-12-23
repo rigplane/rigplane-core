@@ -44,6 +44,11 @@ _ERROR_HINTS = {
     -8: "communication bus error",
 }
 
+#: Choice lines a ``?`` query may answer before its status line. rigctld
+#: names its modes on one line; a peer that keeps sending lines and no
+#: status has stopped speaking the protocol.
+_CHOICE_LINES_MAX = 64
+
 
 class RigctldCommandError(CommandError):
     """A nonzero ``RPRT`` result from external ``rigctld``."""
@@ -274,6 +279,42 @@ class RigctldTransport:
                     )
                 lines.append(line)
         return lines
+
+    async def query_choices(self, command: str) -> list[str]:
+        """Send a ``?`` query and return the choice lines the daemon names.
+
+        Hamlib answers such a query the way it answers the set command the
+        query belongs to: zero or more choice lines closed by the
+        ``RPRT`` status that ends every set-command reply. ``M ?`` on
+        rigctld 4.7.2 answers ``AM CW USB LSB RTTY FM WFM CWR RTTYR`` and
+        then ``RPRT 0``.
+
+        A status where the choices would be is a refusal (raised like any
+        failed command) or, for ``RPRT 0``, a daemon that names nothing: an
+        empty list. The closing status is read here with the ordinary read
+        budget and never left for the next command's stale drain: it can
+        arrive in a segment of its own, and a late leftover line would be
+        read as that command's answer.
+        """
+        async with self._exchange() as (reader, writer):
+            await self._drain_stale(command, reader, writer)
+            await self._write_line(command, reader, writer)
+            lines: list[str] = []
+            for _ in range(_CHOICE_LINES_MAX):
+                line = await self._read_line(command, reader, writer)
+                if line.startswith("RPRT "):
+                    code = _parse_rprt(line, command)
+                    if code != 0:
+                        _raise_rprt(command, code)
+                    return lines
+                lines.append(line)
+            # No status behind a whole page of lines: the reply has no end
+            # the next command could be synced to, so the connection goes.
+            await self._close_connection(reader, writer)
+            raise CommandError(
+                f"External rigctld returned more than {_CHOICE_LINES_MAX} lines "
+                f"for query {command!r} without a status line."
+            )
 
     async def query_decoded(
         self,

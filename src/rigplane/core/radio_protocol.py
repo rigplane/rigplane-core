@@ -138,6 +138,7 @@ __all__ = [
     "UsbAudioTreeWarmupCapable",
     "ProviderOwnedStateCapable",
     "ProviderAcquisitionProfileCapable",
+    "ModeCatalogCapable",
     "MemoryCapable",
     "MemoryReadCapable",
     "RadioIdentity",
@@ -1513,12 +1514,52 @@ def provider_state_vfo_scheme(radio: object) -> str | None:
     return stated
 
 
+def provider_mode_catalog(radio: object) -> tuple[str, ...] | None:
+    """The modes a provider-owned backend names for its own radio, or ``None``.
+
+    MOR-6175. The mode-list twin of :func:`provider_state_vfo_scheme`: one
+    typed lookup that answers for every radio class. ``None`` -- a radio
+    that states no list, which is every profile-backed backend and every
+    test double -- leaves the web layer serving the profile's catalog.
+    The list is stated through :attr:`ModeCatalogCapable.provider_modes`
+    and held to its contract by ``isinstance``, never by truthiness: an
+    empty tuple is a provider that names no modes and is served as such.
+    """
+    if getattr_static(radio, "provider_modes", None) is None:
+        return None
+    stated: object = cast(ModeCatalogCapable, radio).provider_modes
+    if not isinstance(stated, tuple) or not all(
+        isinstance(mode, str) for mode in stated
+    ):
+        return None
+    return stated
+
+
 @runtime_checkable
 class ProviderAcquisitionProfileCapable(Protocol):
     """Backend supplies the acquisition contract for its own reads."""
 
     def provider_acquisition_profile(self) -> RadioAcquisitionProfile:
         """Return the acquisition contract implemented by this provider."""
+        ...
+
+
+@runtime_checkable
+class ModeCatalogCapable(Protocol):
+    """A provider-owned backend names the modes its radio accepts.
+
+    MOR-6175. A profile-backed radio publishes ``profile.modes``; a backend
+    that serves with no profile states its own list here, read from the
+    radio itself -- the external rigctld client asks the daemon ``M ?``
+    once per connection. The names are the backend's own, exactly what it
+    accepts back: never mapped, never re-cased, and no per-model table
+    behind them. The list is empty whenever the backend knows none (not
+    connected, or the daemon named nothing).
+    """
+
+    @property
+    def provider_modes(self) -> tuple[str, ...]:
+        """The mode names the backend accepts on the open connection."""
         ...
 
 
