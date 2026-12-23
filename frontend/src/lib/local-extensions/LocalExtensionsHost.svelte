@@ -722,7 +722,9 @@
     pointer-events: auto;
   }
 
-  /* Side docks below the bottom dock, floating panels above both. */
+  /* Side docks below the bottom dock. A floating panel nobody has moved or used
+     stays below both, so it never hides a dock's buttons; used or moved it gets
+     an inline z-index above them. */
   .local-extension-panel[data-local-extension-dock-mode='dock-left'],
   .local-extension-panel[data-local-extension-dock-mode='dock-right'] {
     z-index: 1;
@@ -733,7 +735,7 @@
   }
 
   .local-extension-panel[data-local-extension-dock-mode='floating'] {
-    z-index: 3;
+    z-index: 0;
   }
 
   /* Collapsed panels stay laid out so their content, scroll and tools survive. */

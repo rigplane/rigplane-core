@@ -209,9 +209,10 @@ describe('layoutLocalExtensionPanels (MOR-6341)', () => {
       { id: 'bottom', mode: 'dock-bottom' },
     ], wide);
 
-    expect(rects.float).toEqual({ x: 868, y: 288, width: 560, height: 600 });
-    expect(rects.right).toEqual({ x: 988, y: 12, width: 440, height: 876 });
-    expect(rects.left).toEqual({ x: 12, y: 12, width: 440, height: 876 });
+    // Too little room is left for the floating panel: it starts left of the right dock.
+    expect(rects.float).toEqual({ x: 420, y: 12, width: 560, height: 600 });
+    expect(rects.right).toEqual({ x: 988, y: 12, width: 440, height: 508 });
+    expect(rects.left).toEqual({ x: 12, y: 12, width: 440, height: 508 });
     expect(rects.bottom).toEqual({ x: 12, y: 528, width: 1416, height: 360 });
   });
 
@@ -309,6 +310,20 @@ describe('layoutLocalExtensionPanels (MOR-6341)', () => {
       expect(rects[id].y + rects[id].height).toBeLessThanOrEqual(rects.d.y - 8);
       expect(rects[id].height).toBeGreaterThan(40);
     }
+  });
+
+  it('keeps a never-moved floating panel clear of the docks', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'float', mode: 'floating' },
+      { id: 'bottom', mode: 'dock-bottom' },
+    ], { width: 1600, height: 1000 });
+    expect(rects.float.y + rects.float.height).toBeLessThanOrEqual(rects.bottom.y - 8);
+
+    const beside = layoutLocalExtensionPanels([
+      { id: 'float', mode: 'floating' },
+      { id: 'right', mode: 'dock-right' },
+    ], { width: 1600, height: 1000 });
+    expect(beside.float.x + beside.float.width).toBeLessThanOrEqual(beside.right.x - 8);
   });
 
   it('keeps a dragged floating panel at its clamped stored position', () => {

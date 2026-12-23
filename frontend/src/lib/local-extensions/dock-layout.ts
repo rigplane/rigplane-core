@@ -432,12 +432,22 @@ export function layoutLocalExtensionPanels(
   const sideHeight = viewport.height - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN
     - (dockedBottom.length > 0 ? bottomHeight + LOCAL_EXTENSION_LAYOUT_GAP : 0);
 
+  const width = Math.min(LOCAL_EXTENSION_DOCK_SIDE_MAX_WIDTH,
+    Math.round(LOCAL_EXTENSION_DOCK_SIDE_WIDTH_RATIO * viewport.width),
+    Math.max(0, viewport.width - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN));
+  // Never-moved floating panels start in the area the docks leave free.
+  const free = {
+    right: viewport.width - LOCAL_EXTENSION_LAYOUT_MARGIN,
+    bottom: viewport.height - LOCAL_EXTENSION_LAYOUT_MARGIN
+      - (dockedBottom.length > 0 ? bottomHeight + LOCAL_EXTENSION_LAYOUT_GAP : 0),
+    left: LOCAL_EXTENSION_LAYOUT_MARGIN,
+  };
+
   for (const side of ['dock-left', 'dock-right'] as const) {
     const docked = open.filter((panel) => panel.mode === side);
     if (docked.length === 0) continue;
-    const width = Math.min(LOCAL_EXTENSION_DOCK_SIDE_MAX_WIDTH,
-      Math.round(LOCAL_EXTENSION_DOCK_SIDE_WIDTH_RATIO * viewport.width),
-      Math.max(0, viewport.width - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN));
+    if (side === 'dock-left') free.left += width + LOCAL_EXTENSION_LAYOUT_GAP;
+    else free.right -= width + LOCAL_EXTENSION_LAYOUT_GAP;
     const x = side === 'dock-left' ? LOCAL_EXTENSION_LAYOUT_MARGIN
       : viewport.width - LOCAL_EXTENSION_LAYOUT_MARGIN - width;
     const share = Math.max(0,
@@ -479,13 +489,13 @@ export function layoutLocalExtensionPanels(
     rects[panel.id] = { ...clampLocalExtensionPosition(panel.position, viewport, size.width), ...size };
   }
   const sizes = unmoved.map(floatingSize);
-  const apart = placeApart(sizes, viewport);
+  const apart = placeApart(sizes, free);
   unmoved.forEach((panel, index) => {
     const size = sizes[index];
     const offset = (unmoved.length - 1 - index) * LOCAL_EXTENSION_FLOATING_CASCADE_STEP;
     const spot = apart ? apart[index] : {
-      x: Math.max(LOCAL_EXTENSION_LAYOUT_MARGIN, viewport.width - LOCAL_EXTENSION_LAYOUT_MARGIN - size.width - offset),
-      y: Math.max(LOCAL_EXTENSION_LAYOUT_MARGIN, viewport.height - LOCAL_EXTENSION_LAYOUT_MARGIN - size.height - offset),
+      x: Math.max(LOCAL_EXTENSION_LAYOUT_MARGIN, free.right - size.width - offset),
+      y: Math.max(LOCAL_EXTENSION_LAYOUT_MARGIN, free.bottom - size.height - offset),
     };
     rects[panel.id] = { ...spot, ...size };
   });
@@ -494,28 +504,29 @@ export function layoutLocalExtensionPanels(
 
 /**
  * Top-left corners that keep panels from covering each other: upwards from the
- * bottom right, then another column to the left. Null when they do not all fit.
+ * bottom right of the free area, then another column to the left. Null when
+ * they do not all fit.
  */
 function placeApart(
   sizes: LocalExtensionFloatingSize[],
-  viewport: LocalExtensionViewport,
+  area: { left: number; right: number; bottom: number },
 ): LocalExtensionFloatingPosition[] | null {
   const spots: LocalExtensionFloatingPosition[] = [];
-  let right = viewport.width - LOCAL_EXTENSION_LAYOUT_MARGIN;
-  let bottom = viewport.height - LOCAL_EXTENSION_LAYOUT_MARGIN;
+  let right = area.right;
+  let bottom = area.bottom;
   let columnWidth = 0;
   for (let index = sizes.length - 1; index >= 0; index -= 1) {
     const { width, height } = sizes[index];
     if (columnWidth > 0 && bottom - height < LOCAL_EXTENSION_LAYOUT_MARGIN) {
       right -= columnWidth + LOCAL_EXTENSION_LAYOUT_GAP;
-      bottom = viewport.height - LOCAL_EXTENSION_LAYOUT_MARGIN;
+      bottom = area.bottom;
       columnWidth = 0;
     }
     spots[index] = { x: right - width, y: bottom - height };
     bottom -= height + LOCAL_EXTENSION_LAYOUT_GAP;
     columnWidth = Math.max(columnWidth, width);
   }
-  return spots.every((spot) => spot.x >= LOCAL_EXTENSION_LAYOUT_MARGIN && spot.y >= LOCAL_EXTENSION_LAYOUT_MARGIN)
+  return spots.every((spot) => spot.x >= area.left && spot.y >= LOCAL_EXTENSION_LAYOUT_MARGIN)
     ? spots
     : null;
 }
