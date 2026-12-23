@@ -60,9 +60,38 @@ function admitted(command: string): Intent | null {
 
 test.use({ hasTouch: true, isMobile: true });
 
-async function prepare(page: Page) {
+/**
+ * MOR-6372 step 1: optional fake-server controls. The fake keeps one
+ * server-side intent and behaves like the real authority for these cases:
+ * a `ptt_on` while the intent is `transmit` is refused with the
+ * `web/handlers/control.py` refusal envelope (`ok: false`); `force_off`
+ * always sets `rx`; a delayed POST takes effect when it ARRIVES, i.e. after
+ * its delay; and a `force_off` that arrives before a delayed `transmit_on`
+ * does not cancel it (no cancellation logic — arrival order wins).
+ */
+interface PrepareControls {
+  /** Fake intent before the page acts (a transmission started elsewhere). */
+  initialIntent?: Intent;
+  /** Every GET /api/v1/managed-transmit fails. */
+  failReads?: boolean;
+  /** GETs fail once the page's `transmit_on` POST reaches the fake. */
+  failReadsAfterTransmitOn?: boolean;
+  /** Latency on every managed-transmit GET (effect and response). */
+  readDelayMs?: number;
+  /** Latency on the first `transmit_on` POST: it takes effect when it ARRIVES. */
+  firstTransmitOnDelayMs?: number;
+  /** Latency on WS command responses (a server round trip). */
+  wsDelayMs?: number;
+}
+
+/** What the page sent, in send order, plus the fake's server-side intent. */
+type CommandLog = string[] & { intent(): Intent; transmitOnArrivals(): number };
+
+async function prepare(page: Page, controls: PrepareControls = {}): Promise<CommandLog> {
   const commands: string[] = [];
-  let intent: Intent = 'rx';
+  let intent: Intent = controls.initialIntent ?? 'rx';
+  let transmitOnPosted = false;
+  let transmitOnArrivals = 0;
   await page.addInitScript((value) => {
     localStorage.setItem('rigplane:workspace', JSON.stringify(value));
     localStorage.setItem('rigplane.i18n.locale', 'en-US');
@@ -94,14 +123,46 @@ async function prepare(page: Page) {
     if (request.method() === 'POST' && pathname === '/api/v1/managed-transmit/command') {
       const { operation } = request.postDataJSON() as { operation: string };
       commands.push(operation);
+      if (operation === 'transmit_on') {
+        const isFirst = !transmitOnPosted;
+        transmitOnPosted = true;
+        const delay = isFirst ? (controls.firstTransmitOnDelayMs ?? 0) : 0;
+        if (delay > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+        transmitOnArrivals += 1;
+        // Idempotent accept, like the real authority: a second latch while
+        // the intent is `transmit` stays keyed instead of refusing.
+        intent = 'transmit';
+        await route.fulfill({
+          status: 202,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, operation, result: 'accepted' }),
+        });
+        return;
+      }
       intent = admitted(operation) ?? intent;
-      await route.fulfill({ status: 202, contentType: 'application/json', body: '{}' });
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({ ok: true, operation, result: 'accepted' }),
+      });
       return;
     }
     if (request.method() !== 'GET') {
       if (pathname === '/api/v1/controller') return fulfillControllerRoute(route);
       await route.fulfill({ status: 404, contentType: 'application/json', body: '{}' });
       return;
+    }
+    if (pathname === '/api/v1/managed-transmit') {
+      const readDelay = controls.readDelayMs ?? 0;
+      if (readDelay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, readDelay));
+      }
+      if (controls.failReads === true || (controls.failReadsAfterTransmitOn === true && transmitOnPosted)) {
+        await route.fulfill({ status: 500, contentType: 'application/json', body: '{}' });
+        return;
+      }
     }
     const responses: Record<string, unknown> = {
       '/api/v1/state': state,
@@ -128,14 +189,33 @@ async function prepare(page: Page) {
       }
       if (frame.type !== 'cmd' || !frame.id || !frame.name) return;
       commands.push(frame.name);
+      const wsDelay = controls.wsDelayMs ?? 0;
+      if (frame.name === 'ptt_on' && intent === 'transmit') {
+        const refusal = JSON.stringify({
+          type: 'response',
+          id: frame.id,
+          ok: false,
+          error: 'radio_nak',
+          message: 'another client is transmitting',
+          code: 'tx_held_by_other',
+        });
+        if (wsDelay > 0) setTimeout(() => socket.send(refusal), wsDelay);
+        else socket.send(refusal);
+        return;
+      }
       intent = admitted(frame.name) ?? intent;
-      setTimeout(() => socket.send(JSON.stringify({ type: 'response', id: frame.id, ok: true, result: {} })), 0);
+      const reply = JSON.stringify({ type: 'response', id: frame.id, ok: true, result: {} });
+      if (wsDelay > 0) setTimeout(() => socket.send(reply), wsDelay);
+      else setTimeout(() => socket.send(reply), 0);
     });
     if (pathname === '/api/v1/ws') {
       socket.send(JSON.stringify({ type: 'state_update', data: { ...state, type: 'full', data: state } }));
     }
   });
-  return commands;
+  const log = commands as CommandLog;
+  Object.defineProperty(log, 'intent', { value: () => intent, enumerable: false });
+  Object.defineProperty(log, 'transmitOnArrivals', { value: () => transmitOnArrivals, enumerable: false });
+  return log;
 }
 
 async function open(page: Page, viewport: { width: number; height: number }) {
@@ -283,4 +363,166 @@ test('the page becoming hidden ends a held FAB press before the finger lifts', a
   await finger.lift();
   await settle(page);
   expect(commands).toEqual(['ptt_on', 'ptt_off']);
+});
+
+// ── MOR-6372 step 1: the page's own latch must end on PTT ──
+// A press on PTT while this page's own latch is on its way or on sends the
+// stop, also with stale or missing data. A transmission this page did not
+// start is not touched. Step 2 builds the product side; these tests pin the
+// contract. Assertions read the fake's server-side intent ("radio is keyed
+// or not") and the commands in send order, not only button classes.
+
+/** "The station could not start transmission." must never appear here. */
+const TX_START_REFUSED = 'The station could not start transmission.';
+
+async function sendFabTaps(page: Page, holdsMs: number[], gapMs = 60) {
+  const box = await page.locator('.ptt-fab').boundingBox();
+  expect(box).not.toBeNull();
+  const x = box!.x + box!.width / 2;
+  const y = box!.y + box!.height / 2;
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    for (let i = 0; i < holdsMs.length; i += 1) {
+      if (i > 0) await page.waitForTimeout(gapMs);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+      await page.waitForTimeout(holdsMs[i]);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    }
+  } finally {
+    await cdp.detach();
+  }
+}
+
+/** One tap: 120 ms hold past the FAB's 50 ms press guard, then lift. */
+async function tapFab(page: Page, holdMs = 120) {
+  await sendFabTaps(page, [holdMs]);
+}
+
+/** Two 120 ms taps with a 60 ms gap inside the gesture's double-tap window. */
+async function doubleTapFab(page: Page) {
+  await sendFabTaps(page, [120, 120], 60);
+}
+
+async function openReadyForLatch(page: Page) {
+  const firstRead = page.waitForResponse(
+    (response) => response.url().includes('/api/v1/managed-transmit') && response.request().method() === 'GET',
+  );
+  await open(page, PORTRAIT);
+  await firstRead;
+  await settle(page);
+}
+
+function orderedBefore(commands: string[], first: string, second: string): boolean {
+  return commands.includes(first) && commands.includes(second)
+    && commands.indexOf(first) < commands.indexOf(second);
+}
+
+test('MOR-6372: a tap ends the own latch even when the readback is gone', async ({ page }) => {
+  const commands = await prepare(page, { failReadsAfterTransmitOn: true, wsDelayMs: 150 });
+  await openReadyForLatch(page);
+  await doubleTapFab(page);
+  await expect.poll(() => commands).toContain('transmit_on');
+  // A second later the readback is stale; one tap must still stop the latch.
+  await page.waitForTimeout(1000);
+  await tapFab(page);
+  await expect.poll(() => commands, { timeout: 3_000 }).toContain('force_off');
+  expect(orderedBefore(commands, 'transmit_on', 'force_off')).toBe(true);
+  await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
+  await expect(page.getByText(TX_START_REFUSED)).toHaveCount(0);
+});
+
+for (const readDelayMs of [1_000, 5_000]) {
+  test(`MOR-6372: a tap ends the own latch while the readback is ${readDelayMs} ms slow`, async ({ page }) => {
+    test.setTimeout(60_000);
+    const commands = await prepare(page, { readDelayMs, wsDelayMs: 150 });
+    await openReadyForLatch(page);
+    await doubleTapFab(page);
+    await expect.poll(() => commands).toContain('transmit_on');
+    await page.waitForTimeout(600);
+    await tapFab(page);
+    await expect.poll(() => commands, { timeout: 3_000 }).toContain('force_off');
+    expect(orderedBefore(commands, 'transmit_on', 'force_off')).toBe(true);
+    await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
+    await expect(page.getByText(TX_START_REFUSED)).toHaveCount(0);
+  });
+}
+
+test('MOR-6372: a tap stops the own latch that is still on its way', async ({ page }) => {
+  const commands = await prepare(page, { firstTransmitOnDelayMs: 1_500, wsDelayMs: 150 });
+  await openReadyForLatch(page);
+  await doubleTapFab(page);
+  await expect.poll(() => commands).toContain('transmit_on');
+  await page.waitForTimeout(500);
+  await tapFab(page);
+  await expect.poll(() => commands, { timeout: 5_000 }).toContain('force_off');
+  expect(orderedBefore(commands, 'transmit_on', 'force_off')).toBe(true);
+  await expect.poll(() => commands.transmitOnArrivals(), { timeout: 5_000 }).toBe(1);
+  await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
+  await page.waitForTimeout(1_500);
+  expect(commands.intent()).toBe('rx');
+});
+
+test('MOR-6372: a second double tap stops the own latch that is still on its way', async ({ page }) => {
+  const commands = await prepare(page, { firstTransmitOnDelayMs: 1_500, wsDelayMs: 150 });
+  await openReadyForLatch(page);
+  await doubleTapFab(page);
+  await expect.poll(() => commands).toContain('transmit_on');
+  await page.waitForTimeout(500);
+  await doubleTapFab(page);
+  await expect.poll(() => commands, { timeout: 5_000 }).toContain('force_off');
+  await expect.poll(() => commands.transmitOnArrivals(), { timeout: 5_000 }).toBe(1);
+  await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
+  await page.waitForTimeout(1_500);
+  expect(commands.intent()).toBe('rx');
+});
+
+test('MOR-6372: a tap never stops a transmission started elsewhere', async ({ page }) => {
+  const commands = await prepare(page, { initialIntent: 'transmit', failReads: true });
+  await open(page, PORTRAIT);
+  await tapFab(page);
+  await settle(page);
+  expect(commands).not.toContain('force_off');
+  expect(commands).not.toContain('transmit_on');
+  expect(commands.intent()).toBe('transmit');
+});
+
+test('MOR-6372: double tap latches, one tap stops, quick tap stays idle', async ({ page }) => {
+  const commands = await prepare(page, { wsDelayMs: 150 });
+  await openReadyForLatch(page);
+  // Below the 50 ms press guard a tap sends nothing and ends unkeyed.
+  const quick = await Finger.down(page, page.locator('.ptt-fab'));
+  await page.waitForTimeout(15);
+  await quick.lift();
+  await settle(page);
+  expect(commands).toEqual([]);
+  expect(commands.intent()).toBe('rx');
+
+  await doubleTapFab(page);
+  await expect.poll(() => commands).toContain('transmit_on');
+  await expect.poll(() => commands.intent()).toBe('transmit');
+
+  await tapFab(page);
+  await expect.poll(() => commands).toContain('force_off');
+  expect(orderedBefore(commands, 'transmit_on', 'force_off')).toBe(true);
+  await expect.poll(() => commands.intent()).toBe('rx');
+  await expect(page.getByText(TX_START_REFUSED)).toHaveCount(0);
+});
+
+test('MOR-6372: space on the focused PTT ends the own latch with failed reads', async ({ page }) => {
+  const commands = await prepare(page, { failReadsAfterTransmitOn: true, wsDelayMs: 150 });
+  await openReadyForLatch(page);
+  const button = page.locator('.ptt-fab');
+  await button.focus();
+  await page.keyboard.press('Space');
+  await page.waitForTimeout(80);
+  await page.keyboard.press('Space');
+  await expect.poll(() => commands).toContain('transmit_on');
+  await expect.poll(() => commands.intent()).toBe('transmit');
+  // The readback is stale now; one more press must still stop the latch.
+  await page.waitForTimeout(1000);
+  await page.keyboard.press('Space');
+  await expect.poll(() => commands, { timeout: 3_000 }).toContain('force_off');
+  expect(orderedBefore(commands, 'transmit_on', 'force_off')).toBe(true);
+  await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
+  await expect(page.getByText(TX_START_REFUSED)).toHaveCount(0);
 });

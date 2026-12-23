@@ -43,7 +43,15 @@ export async function refreshManagedTransmit(
   if (refresh !== refreshRevision || !contextIsCurrent(invalidationAtStart)) return;
   receiveManagedTransmitSnapshot(value);
 }
-export async function submitManagedTransmit(operation: 'transmit_on' | 'force_off', client = new ManagedTransmitClient()): Promise<'accepted' | 'rejected'> { const outcome = await client.command(operation); await refreshManagedTransmit(client); return outcome; }
+export async function submitManagedTransmit(
+  operation: 'transmit_on' | 'force_off',
+  client = new ManagedTransmitClient(),
+): Promise<'accepted' | 'rejected'> {
+  const outcome = await client.command(operation);
+  const refresh = refreshManagedTransmit(client);
+  if (operation === 'force_off') await refresh;
+  return outcome;
+}
 export async function setManagedTransmitTot(
   configuredSeconds: number | null,
   client: Pick<ManagedTransmitClient, 'setTot'> = new ManagedTransmitClient(),

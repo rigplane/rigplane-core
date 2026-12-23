@@ -213,4 +213,22 @@ describe('managed transmit store', () => {
     expect(store.managedTransmitAppliedRevision()).toBe(1);
     expect(store.managedTransmitSnapshot()?.sampledAt).toBe('2026-09-04T00:00:00Z');
   });
+
+  it("resolves submitManagedTransmit('transmit_on') while the refresh read is still pending", async () => {
+    const store = await import('../managed-transmit.svelte');
+    let resolveRead!: (value: ManagedTransmitDocument) => void;
+    const client = {
+      command: vi.fn(async () => 'accepted' as const),
+      snapshot: vi.fn(() => new Promise<ManagedTransmitDocument>((resolve) => { resolveRead = resolve; })),
+    } as unknown as import('$lib/transport/managed-transmit-client').ManagedTransmitClient;
+
+    const outcome = await store.submitManagedTransmit('transmit_on', client);
+
+    expect(outcome).toBe('accepted');
+    expect(client.command).toHaveBeenCalledExactlyOnceWith('transmit_on');
+    expect(client.snapshot).toHaveBeenCalledTimes(1);
+    resolveRead(document(180, '2026-09-04T00:00:01Z'));
+    await Promise.resolve();
+    expect(store.managedTransmitIsStale()).toBe(false);
+  });
 });
