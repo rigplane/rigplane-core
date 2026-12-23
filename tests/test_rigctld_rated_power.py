@@ -170,7 +170,9 @@ async def test_raw_power_radio_read_write_and_conversions_agree(
     assert read.values == [_FIFTH]
     mw = await handler.execute(parse_line(f"\\power2mW {_FIFTH} 14074000 USB".encode()))
     assert mw.values == [str(rated_w * 200)]
-    back = await handler.execute(parse_line(f"\\mW2power {rated_w * 200} 14074000 USB".encode()))
+    back = await handler.execute(
+        parse_line(f"\\mW2power {rated_w * 200} 14074000 USB".encode())
+    )
     assert back.values == [_FIFTH]
     written = await handler.execute(parse_line(f"L RFPOWER {_FIFTH}".encode()))
     assert written.ok
@@ -196,7 +198,9 @@ async def test_watts_native_radio_scales_by_its_profile_rating(
 
     read = await handler.execute(parse_line(b"l RFPOWER"))
     assert read.values == [fraction]
-    mw = await handler.execute(parse_line(f"\\power2mW {fraction} 14074000 USB".encode()))
+    mw = await handler.execute(
+        parse_line(f"\\power2mW {fraction} 14074000 USB".encode())
+    )
     assert mw.values == [str(watts * 1000)]
     assert (await handler.execute(parse_line(f"L RFPOWER {fraction}".encode()))).ok
     assert radio.power_writes == [watts]
