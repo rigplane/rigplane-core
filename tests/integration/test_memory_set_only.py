@@ -7,7 +7,8 @@ record, read it back, and restore the original in a ``finally`` block --
 an originally empty memory slot is cleared again. Without an explicit
 channel (and, on grouped radios, group) the memory test SKIPS; without
 an explicit band and register the band-stack test SKIPS. If the original
-cannot be read back, the test writes nothing.
+cannot be read back -- or the band-stack reply answers for another
+band/register -- the test writes nothing.
 
 The restore logic itself is covered without a radio in
 ``tests/test_memory_slot_restore.py``.
@@ -22,6 +23,7 @@ import pytest
 from _memory_slot_probe import (
     _SETTLE,
     MemorySlotBackupError,
+    check_band_stack_backup,
     guarded_memory_slot_write,
 )
 from rigplane.radio import IcomRadio  # noqa: TID251
@@ -95,8 +97,11 @@ async def test_band_stack_set_only(radio: IcomRadio) -> None:
         )
     try:
         original = await radio.get_bsr(band, register)
+        check_band_stack_backup(original, band, register)
     except ValueError:
         raise  # out-of-range band/register is the runner's mistake, before any write
+    except MemorySlotBackupError as exc:
+        pytest.skip(f"Not touching band stack {band}/{register}: {exc}")
     except Exception as exc:
         pytest.skip(f"Not touching band stack {band}/{register}: {exc!r}")
     probe = BandStackRegister(

@@ -4,7 +4,9 @@ Drives :mod:`_memory_slot_probe` against a fake that answers like the
 radio: a stored slot, an empty slot, unreadable slots (garbage bytes, a
 record for another address, silence, a reply to another command), a test
 write failing half way, plus one round trip through the real
-``IcomRadio`` read/write paths over an in-process transport.
+``IcomRadio`` read/write paths over an in-process transport. Also covers
+the band-stack backup guard: a reply for another band/register writes
+nothing.
 """
 
 from __future__ import annotations
@@ -14,13 +16,17 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from _memory_slot_probe import MemorySlotBackupError, guarded_memory_slot_write
+from _memory_slot_probe import (
+    MemorySlotBackupError,
+    check_band_stack_backup,
+    guarded_memory_slot_write,
+)
 from rigplane.commands.memory import _encode_memory_address, build_memory_contents_set
 from rigplane.core.exceptions import CommandRejectedError
 from rigplane.core.types import CivFrame
 from rigplane.profiles import get_radio_profile
 from rigplane.profiles.rig_loader import load_rig
-from rigplane.types import MemoryChannel
+from rigplane.types import BandStackRegister, MemoryChannel
 
 _RIGS = Path(__file__).resolve().parents[1] / "rigs"
 _IC705_ADDR = 0xA4
@@ -224,6 +230,57 @@ async def test_restore_verify_catches_a_slot_that_did_not_stick() -> None:
         await guarded_memory_slot_write(
             fake, group=2, channel=7, test_record=_stored_mem(name="PROBE"), settle=0
         )
+
+
+class _FakeBandStackRadio:
+    """Duck-typed stand-in answering ``get_bsr`` with a canned reply.
+
+    ``reply`` is what the next ``get_bsr`` returns, even for another
+    band/register (a radio answering for the wrong register).
+    ``set_calls`` counts ``set_bsr`` calls, so a test can prove nothing
+    was written.
+    """
+
+    def __init__(self, reply: BandStackRegister) -> None:
+        self._reply = reply
+        self.set_calls = 0
+
+    async def get_bsr(self, band: int, register: int) -> BandStackRegister:
+        return self._reply
+
+    async def set_bsr(self, bsr: BandStackRegister) -> None:
+        self.set_calls += 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply_band,reply_register",
+    [(15, 2), (14, 3)],  # another register, then another band
+)
+async def test_band_stack_backup_rejects_a_reply_for_another_register(
+    reply_band: int, reply_register: int
+) -> None:
+    """A band-stack reply for another band/register writes nothing (MOR-6246).
+
+    Drives the same backup guard the hardware band-stack test runs
+    before its first write: the reply's band AND register must equal
+    the requested ones, or the slot is left untouched. Fails on the
+    old code, which read the original with ``get_bsr`` and never
+    checked it against the requested band/register.
+    """
+    fake = _FakeBandStackRadio(
+        BandStackRegister(
+            band=reply_band,
+            register=reply_register,
+            frequency_hz=14_200_000,
+            mode=1,
+            filter=1,
+        )
+    )
+    with pytest.raises(MemorySlotBackupError, match="answered band stack"):
+        original = await fake.get_bsr(15, 3)
+        check_band_stack_backup(original, 15, 3)
+    assert fake.set_calls == 0
 
 
 @pytest.mark.asyncio

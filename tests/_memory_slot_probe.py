@@ -18,7 +18,7 @@ from rigplane.commands import parse_ack_nak
 from rigplane.commands.memory import _encode_memory_address, parse_memory_entry
 from rigplane.core.exceptions import CommandError, CommandRejectedError
 from rigplane.core.types import MemoryEntry
-from rigplane.types import MemoryChannel, Mode
+from rigplane.types import BandStackRegister, MemoryChannel, Mode
 
 _SETTLE = 0.2
 
@@ -90,6 +90,25 @@ async def backup_memory_slot(
         raw=bytes(resp.data),
         empty=entry.empty,
     )
+
+
+def check_band_stack_backup(
+    original: BandStackRegister, band: int, register: int
+) -> None:
+    """Refuse a band-stack backup that answers for another register.
+
+    Raises :class:`MemorySlotBackupError` -- never writing anything --
+    unless the reply's band AND register equal the requested ones, the
+    same way :func:`backup_memory_slot` rejects a memory reply for
+    another slot. A reply for another register would otherwise make the
+    caller write into the requested register and restore the wrong
+    data, silently corrupting the user's register.
+    """
+    if (original.band, original.register) != (band, register):
+        raise MemorySlotBackupError(
+            f"radio answered band stack {original.band}/{original.register} "
+            f"to a read of {band}/{register}"
+        )
 
 
 async def _reread_slot_data(radio: object, backup: MemorySlotBackup) -> bytes:
