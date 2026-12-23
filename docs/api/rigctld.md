@@ -43,7 +43,7 @@ Options:
 |------|---------|-------------|
 | `--listen ADDR` | `0.0.0.0` | Listen address |
 | `--port PORT` | `4532` | TCP port |
-| `--read-only` | off | Reject all set commands and all raw `w` / `send_raw` frames (including reads) with `RPRT -22` |
+| `--read-only` | off | Reject all set commands and all raw `w` / `send_raw` frames (including reads) with `RPRT -22`. The release of transmit (`T 0`) is the exception: it always reaches the radio |
 | `--max-clients N` | `10` | Maximum concurrent clients |
 | `--cache-ttl S` | `0.2` | Frequency/mode cache TTL (seconds) |
 | `--wsjtx-compat` | off | Auto-enable DATA mode on first client connect |

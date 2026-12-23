@@ -90,6 +90,7 @@ from .contract import (  # noqa: TID251
     RigctldCommand,
     RigctldConfig,
     RigctldResponse,
+    is_ptt_off,
     profile_mode_table,
 )
 from .utils import get_mode_reader  # noqa: TID251
@@ -1294,7 +1295,12 @@ class RigctldHandler:
 
         * ``link_down`` (``Radio.connected is False``): reads and writes
           are both refused. Nothing can be delivered, and no cached
-          mirror may answer for the radio.
+          mirror may answer for the radio. The release of transmit
+          (``T 0``) is the one exception (MOR-1814): it is attempted
+          anyway and the radio's own result is reported — a backend that
+          is really gone refuses the write before the wire (``EIO``), one
+          that takes it answers ``RPRT 0`` — because a refusal here can
+          never unkey anything.
         * ``state_stale``: commands that may answer from cache are refused
           unless their declared live-read method is available. A cached
           read must not return values the radio may no longer hold.
@@ -1317,6 +1323,8 @@ class RigctldHandler:
             if self._link_loss_reason_logged is not None:
                 logger.info("rigctld link_lost cleared: radio answers again")
                 self._link_loss_reason_logged = None
+            return None
+        if reason == "link_down" and is_ptt_off(cmd):
             return None
         if reason == "state_stale" and cmd.is_set:
             return None
@@ -1701,6 +1709,12 @@ class RigctldHandler:
         ready_token = _RIGCTLD_PTT_READY.set(ptt_ready)
         # Read-only gate
         try:
+            # MOR-1814: the release of transmit is refused by no gate of this
+            # seat. ``--read-only`` and a down link used to answer it
+            # ``EACCESS`` / ``ETIMEOUT`` without one attempt on the radio,
+            # which stranded a keyed transmitter behind a refusal. It takes
+            # the normal path and the reply is the write's real result.
+            release = is_ptt_off(cmd)
             # MOR-4157: link_down refuses reads and writes; state_stale
             # refuses only cache-answered reads (writes must reach the
             # radio). Both before any controller seat is taken.
@@ -1714,9 +1728,7 @@ class RigctldHandler:
                 # ``safety_off`` is the unkey exemption: the typed ``T 0``
                 # and a raw frame that ends a transmission (PTT off,
                 # voice TX memory stop) need no controller seat.
-                safety_off = (
-                    cmd.long_cmd == "set_ptt" and cmd.args and cmd.args[0] == "0"
-                ) or (
+                safety_off = release or (
                     cmd.long_cmd == "send_raw"
                     and _is_raw_transmission_end_args(cmd.args)
                 )
@@ -1725,7 +1737,11 @@ class RigctldHandler:
                         controller.capture()
                     except ControllerError:
                         return _err(HamlibError.EACCESS)
-            if self._config.read_only and (cmd.is_set or cmd.long_cmd == "send_raw"):
+            if (
+                self._config.read_only
+                and (cmd.is_set or cmd.long_cmd == "send_raw")
+                and not release
+            ):
                 logger.debug("read-only: rejecting command %s", cmd.long_cmd)
                 return _err(HamlibError.EACCESS)
 
