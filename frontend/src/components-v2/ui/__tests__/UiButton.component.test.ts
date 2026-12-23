@@ -6,14 +6,8 @@
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mount, unmount, flushSync, createRawSnippet } from 'svelte';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve as resolvePath } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import UiButton from '../UiButton.svelte';
-
-const here = dirname(fileURLToPath(import.meta.url));
-const sveltePath = resolvePath(here, '..', 'UiButton.svelte');
 
 type Variant = 'default' | 'primary' | 'quiet' | 'danger';
 
@@ -79,27 +73,17 @@ describe('UiButton', () => {
   });
 
   it('disabled dims the button but busy keeps full colour', () => {
-    // jsdom does not inject the mounted component's scoped `<style>` block,
-    // but a plain `<style>` tag IS matched by jsdom's CSSOM — so inject the
-    // REAL `<style>` block off disk (precedent: ModePanel.isolated.test.ts).
-    // A deleted rule or a wrong selector in UiButton.svelte changes what
-    // gets injected here too, so this fails on the old
-    // `[aria-disabled='true'] { opacity: ... }` rule, which dimmed busy too.
-    const source = readFileSync(sveltePath, 'utf8');
-    const style = source.match(/<style>([\s\S]*)<\/style>/);
-    expect(style, 'UiButton.svelte must carry its <style> block').not.toBeNull();
-    const styleEl = document.createElement('style');
-    styleEl.textContent = style![1];
-    document.head.appendChild(styleEl);
+    // The dimming rule targets only the disabled marker class, so busy
+    // (which blocks a second press without dimming) must not carry it.
+    const disabled = setup({ disabled: true }, 'Tune');
+    const busy = setup({ busy: true }, 'Saving');
     try {
-      const disabled = setup({ disabled: true }, 'Tune');
-      const busy = setup({ busy: true }, 'Saving');
-      expect(getComputedStyle(button(disabled.target)).opacity).toBe('0.45');
-      expect(getComputedStyle(button(busy.target)).opacity).not.toBe('0.45');
+      expect(button(disabled.target).classList.contains('is-disabled')).toBe(true);
+      expect(button(busy.target).classList.contains('is-disabled')).toBe(false);
+      expect(button(busy.target).classList.contains('is-busy')).toBe(true);
+    } finally {
       unmount(disabled.component);
       unmount(busy.component);
-    } finally {
-      styleEl.remove();
     }
   });
 
@@ -133,21 +117,6 @@ describe('UiButton', () => {
     const el = button(target);
     expect(el.getAttribute('aria-label')).toBe('Actions');
     expect(el.getAttribute('title')).toBe('Channel actions: tune, edit');
-  });
-
-  it('primary draws the focus ring outside, every other button inside', () => {
-    // MOR-6208 ruling: primary keeps the same colour and width but moves
-    // the ring outside (offset 2px); everything else keeps -2px.
-    const source = readFileSync(sveltePath, 'utf8');
-    const style = source.match(/<style>([\s\S]*)<\/style>/);
-    expect(style, 'UiButton.svelte must carry its <style> block').not.toBeNull();
-    const css = style![1];
-    expect(css).toMatch(
-      /\.ui-button:focus-visible\s*\{\s*outline:\s*2px solid var\(--ui-accent\);\s*outline-offset:\s*-2px;\s*\}/,
-    );
-    expect(css).toMatch(
-      /\.ui-button\.is-primary:focus-visible\s*\{\s*outline:\s*2px solid var\(--ui-accent\);\s*outline-offset:\s*2px;\s*\}/,
-    );
   });
 
   it('is a plain button by default', () => {

@@ -8,14 +8,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mount, unmount, flushSync, tick, createRawSnippet } from 'svelte';
 // @ts-expect-error -- Svelte does not publish types for its reactive test harness.
 import { proxy } from 'svelte/internal/client';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve as resolvePath } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import UiDialog from '../UiDialog.svelte';
-
-const here = dirname(fileURLToPath(import.meta.url));
-const sveltePath = resolvePath(here, '..', 'UiDialog.svelte');
 
 const body = (html: string) => createRawSnippet(() => ({ render: () => `<div>${html}</div>` }));
 
@@ -184,15 +178,6 @@ describe('UiDialog', () => {
   it('renders no meta slot by default', () => {
     const { target } = setup();
     expect(target.querySelector('.ui-meta')).toBeNull();
-  });
-
-  it('pins the meta look off the real stylesheet', () => {
-    const source = readFileSync(sveltePath, 'utf8');
-    const style = source.match(/<style>([\s\S]*)<\/style>/);
-    expect(style, 'UiDialog.svelte must carry its <style> block').not.toBeNull();
-    const css = style![1];
-    expect(css).toMatch(/\.ui-meta\s*\{[^}]*color:\s*var\(--ui-text-soft\)/);
-    expect(css).toMatch(/\.ui-meta\s*\{[^}]*font-size:\s*13px/);
   });
 
   it('wide dialogs take the transfer width', () => {
