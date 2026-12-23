@@ -51,9 +51,11 @@ export function formatShiftKhz(entry: MemoryEntryDto): string {
 }
 
 function searchHaystack(name: string, frequencyText: string): string {
-  // Both the spaced form (`444.825 000`) and the compact one (`444.825000`),
-  // so a query matches either typing habit.
-  return `${name} ${frequencyText} ${frequencyText.replace(' ', '')}`.toLowerCase();
+  // The spaced form (`444.825 000`), the compact one (`444.825000`) and the
+  // bare digits (`444825000`), so a query matches any typing habit — "145350"
+  // finds 145.350 (MOR-6204).
+  return `${name} ${frequencyText} ${frequencyText.replace(' ', '')} ${frequencyText.replace(/\D/g, '')}`
+    .toLowerCase();
 }
 
 /** One radio slot as a window row; `recall` is the page's recall capability. */
@@ -173,6 +175,16 @@ export function groupCounts(rows: readonly MemoryRow[]): Map<number, number> {
 export function rowMatches(row: MemoryRow, query: string): boolean {
   const tokens = query.trim().toLowerCase().replaceAll(',', '.').split(/\s+/).filter(Boolean);
   return tokens.every((token) => row.searchText.includes(token));
+}
+
+/**
+ * MOR-6204: a search covers every group of the current place — the group
+ * filter applies only while the query is empty, so "Summit" in another
+ * group is found instead of reporting "nothing found".
+ */
+export function rowInScope(row: MemoryRow, groupFilter: number | 'all', query: string): boolean {
+  if (query.trim() !== '') return true;
+  return groupFilter === 'all' || row.group === groupFilter;
 }
 
 const collator = new Intl.Collator(undefined, { sensitivity: 'base' });

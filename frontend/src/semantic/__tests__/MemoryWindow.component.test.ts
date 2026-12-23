@@ -197,6 +197,23 @@ describe('MemoryWindow — the radio place', () => {
     expect(root.querySelector('[data-testid="mw-empty"]')).toBeNull();
   });
 
+  it('a search covers every group, also with a group chosen (MOR-6204)', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-group-1"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).toBeNull(); // filtered out
+
+    const input = root.querySelector('.mw-find input') as HTMLInputElement;
+    input.value = 'pine';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull(); // found again
+    expect(root.querySelector('[data-testid="mw-row-radio/1/0"]')).not.toBeNull();
+  });
+
   it('sorts by a clicked column header and toggles the direction', async () => {
     const radio = radioOf();
     const root = render({ radio });

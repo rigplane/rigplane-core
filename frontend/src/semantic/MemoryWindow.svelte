@@ -61,6 +61,7 @@
     observedLocalKey,
     observedRadioKey,
     rowFromEntry,
+    rowInScope,
     rowMatches,
     sortRows,
     type MemoryColumnId,
@@ -119,7 +120,7 @@
   let storedTotal = $derived(rows.filter((row) => row.status === 'stored').length);
   let visible = $derived(
     sortRows(
-      rows.filter((row) => (groupFilter === 'all' || row.group === groupFilter) && rowMatches(row, query)),
+      rows.filter((row) => rowInScope(row, groupFilter, query) && rowMatches(row, query)),
       sort,
       dir,
     ),

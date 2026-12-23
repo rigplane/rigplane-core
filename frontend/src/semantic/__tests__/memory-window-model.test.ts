@@ -9,6 +9,7 @@ import {
   observedLocalKey,
   observedRadioKey,
   rowFromEntry,
+  rowInScope,
   rowMatches,
   sortRows,
   type MemoryRow,
@@ -123,6 +124,23 @@ describe('rowMatches', () => {
     expect(rowMatches(row, 'west 444')).toBe(true);
     expect(rowMatches(row, '')).toBe(true);
     expect(rowMatches(row, 'bayview')).toBe(false);
+    // Bare digits find the frequency without any separator (MOR-6204).
+    expect(rowMatches(row, '444825')).toBe(true);
+    const summit = rowFromEntry({ ...stored, group: 1, frequencyHz: 145_350_000 }, true)!;
+    expect(rowMatches(summit, '145350')).toBe(true);
+  });
+});
+
+describe('rowInScope', () => {
+  const row = rowFromEntry(stored, true)!; // group 0
+
+  it('applies the group filter only while the query is empty (MOR-6204)', () => {
+    expect(rowInScope(row, 'all', '')).toBe(true);
+    expect(rowInScope(row, 1, '')).toBe(false);
+    expect(rowInScope(row, 1, '   ')).toBe(false);
+    // A search covers every group of the current place.
+    expect(rowInScope(row, 1, 'west')).toBe(true);
+    expect(rowInScope(row, 0, 'west')).toBe(true);
   });
 });
 
