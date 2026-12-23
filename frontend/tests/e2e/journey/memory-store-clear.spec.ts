@@ -406,6 +406,24 @@ test.describe('memory seam, IC-705 simulator (group-addressed, verified write la
       .poll(() => sentMemoryCommands(page))
       .toEqual([{ name: 'memory_clear', params: { channel: 5, group: 0 } }]);
   });
+
+  test('clear from an unreadable row asks that its content cannot be read and clears', async ({ page }) => {
+    const memoryWindow = await openMemorySurface(page);
+    await expect(memoryWindow.getByTestId('mw-row-radio/0/7')).toBeVisible();
+
+    // The unreadable row carries the same Clear button as the stored rows.
+    await expect(memoryWindow.getByTestId('mw-clear-radio/0/7')).toBeEnabled();
+    await memoryWindow.getByTestId('mw-clear-radio/0/7').click({ timeout: 5_000 });
+    // The question says its content cannot be read — not a send.
+    await expect(page.getByTestId('mw-clear-ask')).toContainText('cannot report');
+    await page.getByTestId('mw-clear-go').click({ timeout: 5_000 });
+
+    await expect(page.getByTestId('mw-write-notice')).toContainText('Cleared Group 0 · 07.');
+    await expect(memoryWindow.getByTestId('mw-row-radio/0/7')).toHaveCount(0);
+    await expect
+      .poll(() => sentMemoryCommands(page))
+      .toEqual([{ name: 'memory_clear', params: { channel: 7, group: 0 } }]);
+  });
 });
 
 const IC705_MISMATCH_PORT = journeyPort(18778);

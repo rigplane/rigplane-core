@@ -449,7 +449,14 @@
   };
   let storeDialog = $state<StoreDialogState | null>(null);
 
-  type ClearDialogState = { group: number | null; channel: number; name: string | null; pick: boolean };
+  type ClearDialogState = {
+    group: number | null;
+    channel: number;
+    name: string | null;
+    /** The row's record cannot be decoded — the question says so (MOR-6205). */
+    unreadable: boolean;
+    pick: boolean;
+  };
   let clearDialog = $state<ClearDialogState | null>(null);
 
   /** The last write's plain-words outcome (working, then the verdict). */
@@ -591,6 +598,7 @@
       group: row.group,
       channel: row.channel,
       name: row.name.trim() !== '' ? row.name : null,
+      unreadable: row.status === 'unreadable',
       pick: false,
     };
     writeNotice = null;
@@ -598,7 +606,13 @@
 
   function openClearPicker(): void {
     if (!showClearPicker || !writable || storeSpan === null) return;
-    clearDialog = { group: null, channel: suggestedChannel(null, storeSpan), name: null, pick: true };
+    clearDialog = {
+      group: null,
+      channel: suggestedChannel(null, storeSpan),
+      name: null,
+      unreadable: false,
+      pick: true,
+    };
     writeNotice = null;
   }
 
@@ -673,12 +687,18 @@
         mode: dialog.snapshot.mode,
       });
     }
-    const name = dialog.confirm.name !== ''
-      ? dialog.confirm.name
-      : dialog.confirm.frequencyHz != null ? formatFrequencyText(dialog.confirm.frequencyHz) : '';
+    // An unnamed channel names its frequency and mode once — never the
+    // frequency as the name and then again as the frequency (MOR-6205).
+    if (dialog.confirm.name === '') {
+      return t('core.memory.window.storeConfirmOverwriteUnnamed', {
+        slot,
+        frequency: dialog.confirm.frequencyHz != null ? formatFrequencyText(dialog.confirm.frequencyHz) : '',
+        mode: dialog.confirm.mode,
+      });
+    }
     return t('core.memory.window.storeConfirmOverwrite', {
       slot,
-      name,
+      name: dialog.confirm.name,
       frequency: dialog.confirm.frequencyHz != null ? formatFrequencyText(dialog.confirm.frequencyHz) : '',
       mode: dialog.confirm.mode,
     });
@@ -688,6 +708,7 @@
     const dialog = clearDialog;
     if (dialog === null) return '';
     const slot = slotLabel(dialog.group, dialog.channel);
+    if (dialog.unreadable) return t('core.memory.window.clearConfirmUnreadable', { slot });
     return dialog.name !== null
       ? t('core.memory.window.clearConfirmNamed', { slot, name: dialog.name })
       : t('core.memory.window.clearConfirm', { slot });

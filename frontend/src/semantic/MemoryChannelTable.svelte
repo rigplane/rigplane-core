@@ -27,8 +27,8 @@
     onRename?: (row: MemoryRow) => void;
     onDelete?: (row: MemoryRow) => void;
     /**
-     * MOR-6205: Clear a stored radio channel (the radio place only).
-     * Unreadable rows keep no action, like with tune. Never combined with
+     * MOR-6205: Clear a radio channel (the radio place only) — stored and
+     * unreadable rows alike get the same trash button. Never combined with
      * rename/delete — those belong to the local catalogue.
      */
     onClear?: (row: MemoryRow) => void;
@@ -117,12 +117,28 @@
       {@const observed = row.key === rxKey}
       {#if row.status === 'unreadable'}
         <!-- A slot the radio answered but whose record cannot be decoded:
-             it keeps its place in channel order and offers no action. -->
-        <div class="mw-line" role="row" data-testid="mw-row-{row.key}">
+             it keeps its place in channel order and never tunes (no tune
+             face), but where the radio has Clear it carries the same trash
+             button in the same actions column as the stored rows. -->
+        <div class="mw-line" class:has-actions={hasActions} role="row" data-testid="mw-row-{row.key}">
           <div class="mw-face is-unreadable" style:--mw-cols={template}>
             <span class="mw-num">{String(row.channel).padStart(2, '0')}</span>
             <span class="mw-name">{t('core.memory.window.unreadable')}</span>
           </div>
+          {#if onClear !== undefined}
+            <span class="mw-actions">
+              <UiButton
+                icon
+                label={t('core.memory.window.clear')}
+                title={clearDisabledReason ?? t('core.memory.window.clear')}
+                testid="mw-clear-{row.key}"
+                disabled={clearDisabled}
+                onclick={() => onClear?.(row)}
+              >
+                {#snippet children()}<svg viewBox="0 0 24 24" aria-hidden="true" class="mw-action-icon"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" /></svg>{/snippet}
+              </UiButton>
+            </span>
+          {/if}
         </div>
       {:else}
         <div class="mw-line" class:is-observed={observed} class:has-actions={hasActions} role="row" data-testid="mw-row-{row.key}">
