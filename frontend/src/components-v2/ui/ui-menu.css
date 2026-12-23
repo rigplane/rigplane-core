@@ -20,3 +20,14 @@
 .ui-caption {
   text-align: left;
 }
+
+/**
+ * UiMenu row-spacing seat (MOR-6208): a row that wraps to two lines must
+ * not touch its neighbours. `min-height` alone only reserves space for
+ * a short label, so every `.ui-row` carries the same padding above and
+ * below — the wrapped second line keeps its air on both sides.
+ */
+.ui-row {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}

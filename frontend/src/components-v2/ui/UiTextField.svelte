@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from '$lib/i18n';
+  import './ui-text-field.css';
 
   interface Props {
     value?: string;
@@ -105,7 +106,7 @@
       title={t('common.action.clear')}
       onclick={clear}
     >
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6" /></svg>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" class="ui-clear-disc" /><path d="M9.3 9.3l5.4 5.4M9.3 14.7l5.4-5.4" class="ui-clear-cross" /></svg>
     </button>{/if}
   </div>
   {#if invalid && error}<p
@@ -201,19 +202,13 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 32px;
     padding: 0;
-    border: 0;
-    border-radius: var(--ui-radius);
-    background: transparent;
     color: var(--ui-text-soft);
     cursor: pointer;
   }
 
   .ui-clear:hover {
     color: var(--ui-text);
-    background: var(--ui-hover);
   }
 
   .ui-clear:focus-visible {
@@ -221,8 +216,7 @@
     outline-offset: -2px;
   }
 
-  .ui-leading,
-  .ui-clear svg {
+  .ui-leading {
     width: 17px;
     height: 17px;
     fill: none;

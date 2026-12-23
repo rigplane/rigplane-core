@@ -155,6 +155,25 @@ describe('UiMenu', () => {
       styleEl.remove();
     });
 
+    it('gives every row the same padding above and below', () => {
+      // min-height alone leaves a wrapped two-line row almost touching
+      // its neighbours: the seat must add equal air on both sides.
+      const long = 'A very long channel label that must wrap instead of clipping';
+      const { target } = setup({
+        items: [
+          { id: 'short', label: 'Tune' },
+          { id: 'long', label: long },
+        ],
+      });
+      const list = rows(target);
+      expect(list).toHaveLength(2);
+      for (const row of list) {
+        const painted = getComputedStyle(row);
+        expect(painted.paddingTop).toBe(painted.paddingBottom);
+        expect(Number.parseFloat(painted.paddingTop)).toBeGreaterThan(0);
+      }
+    });
+
     it('left-aligns every row, including wrapped long labels', () => {
       // The row is a flex button whose text the UA stylesheet centres: a
       // short label still looks left (its box starts at the left) while a
