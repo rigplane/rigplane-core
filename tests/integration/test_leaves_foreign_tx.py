@@ -175,6 +175,12 @@ async def test_stopping_remote_audio_leaves_the_operators_transmission_alone(
         assert stack.web._controller._audio is not None  # noqa: SLF001
         since = time.monotonic()
         await audio.send({"type": "audio_stop", "direction": "tx"})
+        # A refused request after it: its answer on the same socket shows the
+        # stop handler returned and the socket did not go down instead, whose
+        # own cleanup would also write.
+        await audio.send({"type": "audio_config", "rx_noise_suppression": "no"})
+        await audio._until(lambda m: m.get("code") == "invalid_type")  # noqa: SLF001
+        assert stack.web._controller._audio is None  # noqa: SLF001
         await hold(_SETTLE_S)
         _expect_left_alone(stack, since)
     finally:
