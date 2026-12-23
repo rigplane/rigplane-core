@@ -30,12 +30,14 @@ in all three CI workflows, with no real hardware required.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator
 
 import pytest
 
 from rigplane.rigctld.contract import RigctldConfig
 from rigplane.rigctld.server import RigctldServer
+from rigplane.runtime import tx_interlock
 
 from _ptt_reread_fixtures import PttAnsweringSerialMockRadio, wait_for_known_rf_state
 
@@ -560,6 +562,78 @@ class TestHttpCrossProtocolGuard:
             assert buf == b"RPRT -4\nRPRT -4\n14074000\n"
         finally:
             await _close_writer(writer)
+
+
+# ---------------------------------------------------------------------------
+# MOR-1810: a key is not blocked by a missing PTT/RF reading
+# ---------------------------------------------------------------------------
+# Owner rule: transmit is not blocked by missing confirmation. The PTT
+# observation can be missing or stale when a client keys, and the unmanaged
+# BLOCK pre-gate used to answer ``T 1`` with a bare ``RPRT -9`` in that
+# window, so a logger lost a transmit slot with nothing wrong. A hamlib client
+# reads any non-zero RPRT as a hard rig-control failure: the key must go out,
+# and the missing reading is logged instead.
+
+
+class _NoPttReadingRadio(RecordingMockRadio):
+    """The recording radio with the PTT re-read answer removed.
+
+    ``PttAnsweringSerialMockRadio`` answers the seat's ``0x1C/0x00`` read with
+    a fresh observation. This double answers nothing, so the canonical
+    ``tx_state.ptt`` field never exists and the RF resolver stays UNKNOWN for
+    the whole session: the reading-less window, held open on purpose.
+    """
+
+    async def send_civ(
+        self,
+        command: int,
+        sub: int | None = None,
+        data: bytes | None = None,
+        *,
+        wait_response: bool = True,
+        **_ignored_rigctld_send_kwargs: object,
+    ) -> None:
+        if command == 0x1C and sub == 0x00:
+            return
+        await super().send_civ(command, sub, data, wait_response=wait_response)
+
+
+class TestPttOnWithoutRfReading:
+    """``T 1`` inside the reading-less window keys the radio, then ``T 0``."""
+
+    async def test_t1_keys_the_radio_while_the_ptt_reading_is_missing(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        radio = _NoPttReadingRadio(model="IC-7300")
+        await radio.connect()
+        server = await _make_server(radio)
+        client = await _make_client(server)
+        try:
+            handler = server._rig_handler  # noqa: SLF001
+            rf_state = handler._resolve_rigctld_rf_state()  # noqa: SLF001
+            # Not vacuous: this is the exact window the customer hit.
+            assert rf_state is tx_interlock.RfState.UNKNOWN
+            radio.reset_calls()
+            caplog.set_level(logging.WARNING, logger="rigplane.rigctld.handler")
+
+            key = await client.send("T 1")
+            unkey = await client.send("T 0")
+
+            assert key == "RPRT 0"
+            assert unkey == "RPRT 0"
+            assert [call for call in radio.calls if call[0] == "set_ptt"] == [
+                ("set_ptt", (True,)),
+                ("set_ptt", (False,)),
+            ]
+            readings = [
+                record
+                for record in caplog.records
+                if "missing or stale" in record.getMessage()
+            ]
+            assert [record.levelno for record in readings] == [logging.WARNING]
+        finally:
+            await client.close()
+            await server.stop()
 
 
 # ---------------------------------------------------------------------------

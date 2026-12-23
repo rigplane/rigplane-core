@@ -42,9 +42,12 @@ import { journeyPort, startJourneyServer, type JourneyServerHandle } from './ser
  * - MOR-4220: the memory list is not on the page; the zone's Memory button
  *   opens it in a dialog, which a modal backdrop covers the rest of the page
  *   with, so the steps that tune the VFO close it first (Escape). A recall
- *   from the radio's own list inside the dialog (IC-705) crosses the same
- *   seam: set_memory_mode{group, channel} -> server -> the simulator, whose
- *   operating frequency and mode become the stored channel's.
+ *   from either panel inside the dialog (the channel row's >>VFO on the
+ *   IC-7610, the radio's own RECALL on the IC-705) crosses the same seam:
+ *   set_memory_mode{channel[, group], recall: true} -> server -> the
+ *   simulator, whose operating frequency and mode become the stored
+ *   channel's (MOR-5724: on a profile that declares recall the panel sends
+ *   the recall itself, with no memory_to_vfo behind it).
  */
 
 interface WsCommandRecord {
@@ -344,11 +347,13 @@ test.describe('memory seam, IC-7610 simulator (channel-addressed, verified write
     await expectServerMain(page, { freqHz: 7_100_000, mode: 'LSB' });
     await openMemory(page);
     await surface.getByTestId('memory-channel-1-recall').click();
+    // MOR-5724: the IC-7610 profile declares recall, so the panel sends the
+    // recall itself and no memory_to_vfo behind it; the server answers once
+    // the radio has gone to the channel.
     await expect.poll(() => sentMemoryCommands(page)).toEqual([
       { name: 'set_memory_mode', params: { channel: 1 } },
       { name: 'memory_write', params: {} },
-      { name: 'set_memory_mode', params: { channel: 1 } },
-      { name: 'memory_to_vfo', params: { channel: 1 } },
+      { name: 'set_memory_mode', params: { channel: 1, recall: true } },
     ]);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
     await closeMemory(page);
@@ -523,8 +528,10 @@ test.describe('memory seam, IC-705 simulator: recall from the memory dialog', ()
     const recall = dialogSurface.getByTestId('radio-memory-5-recall');
     await expect(recall).toBeEnabled();
     await recall.click();
+    // MOR-5724: the profile declares recall, so the recall carries `recall`
+    // and its reply is the radio's outcome, not an enqueue ACK.
     await expect.poll(async () => (await sentCommands(page, ['set_memory_mode'])).map(({ params }) => params))
-      .toEqual([{ channel: 5 }, { group: 0, channel: 5 }]);
+      .toEqual([{ channel: 5 }, { channel: 5, group: 0, recall: true }]);
     const recallCommand = (await sentCommands(page, ['set_memory_mode']))[1];
     await expect.poll(async () => (await receivedAcks(page)).includes(recallCommand.id)).toBe(true);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
