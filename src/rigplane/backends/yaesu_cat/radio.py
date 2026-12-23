@@ -5345,7 +5345,9 @@ class YaesuCatRadio:
             # MOR-6205: a select names the slot for a later Store and stays
             # in VFO; only a recall enters the memory mode.
             if recall:
-                await self._select_tuning_source(TuningSource.MEMORY, chan=f"{channel:05d}")
+                await self._select_tuning_source(
+                    TuningSource.MEMORY, chan=f"{channel:05d}"
+                )
 
     async def memory_write(self) -> None:
         raise NotImplementedError("Memory write not supported on this radio")

@@ -421,11 +421,15 @@ class TestIcomRadioMemoryMethods:
             return_value=CivFrame(0xE0, RADIO_ADDR, 0xFB, None, b"", 0x00)
         )
         radio._commands = BoundCommands(rig.to_command_map())
-        radio.supports_command = lambda command, **_: rig.to_profile().supports_command(command)
+        radio.supports_command = lambda command, **_: rig.to_profile().supports_command(
+            command
+        )
         return radio
 
     @pytest.mark.asyncio
-    async def test_grouped_select_sends_group_and_channel_without_the_mode(self) -> None:
+    async def test_grouped_select_sends_group_and_channel_without_the_mode(
+        self,
+    ) -> None:
         """MOR-6205: IC-705 select is 08 A0 + 08 + channel, never the bare
         08 — the radio stays in VFO for the later Store."""
         from rigplane.radio import IcomRadio
@@ -476,7 +480,9 @@ class TestIcomRadioMemoryMethods:
         with pytest.raises(ValueError, match="out of range"):
             await bound(5, group=100, recall=False)
         channel_only = self._make_grouped_radio("ic7610")
-        channel_bound = IcomRadio.set_memory_mode.__get__(channel_only, type(channel_only))
+        channel_bound = IcomRadio.set_memory_mode.__get__(
+            channel_only, type(channel_only)
+        )
         with pytest.raises(ValueError, match="must be 0"):
             await channel_bound(5, group=1, recall=False)
         radio._send_fire_and_forget.assert_not_awaited()
@@ -750,7 +756,9 @@ class TestHandlerMemoryDispatch:
         handler, q = self._make_handler()
         # MOR-6205: HTTP ingress keeps the enqueue reply; the WebSocket
         # ok-after-drain is pinned in test_memory_write_gate.py.
-        result = await handler._enqueue_command("memory_clear", {"channel": 10}, source="http")
+        result = await handler._enqueue_command(
+            "memory_clear", {"channel": 10}, source="http"
+        )
         assert result == {"channel": 10}
         cmds = q.drain()
         assert len(cmds) == 1

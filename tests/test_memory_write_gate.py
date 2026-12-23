@@ -354,7 +354,9 @@ class TestHandlerWriteGate:
         handler, queue = self._handler("IC-7610")
         # MOR-6205: HTTP ingress keeps the enqueue reply; the WebSocket
         # ok-after-drain is pinned below.
-        result = await handler._enqueue_command("memory_clear", {"channel": 10}, source="http")
+        result = await handler._enqueue_command(
+            "memory_clear", {"channel": 10}, source="http"
+        )
         assert result == {"channel": 10}
         from rigplane.web.radio_poller import MemoryClear
 
@@ -1305,7 +1307,9 @@ class TestGroupedSelectAndConfirmedWrite:
         # without recall support.
         handler, queue = self._handler("IC-9700")
         result = await handler._enqueue_command(
-            "set_memory_mode", {"channel": 5, "group": 2, "recall": False}, source="http"
+            "set_memory_mode",
+            {"channel": 5, "group": 2, "recall": False},
+            source="http",
         )
         assert result == {"group": 2, "channel": 5}
         assert queue.drain() == [SetMemoryMode(5, 2, recall=False)]
@@ -1316,7 +1320,9 @@ class TestGroupedSelectAndConfirmedWrite:
 
         handler, queue = self._handler("IC-705")
         result = await handler._enqueue_command(
-            "set_memory_mode", {"channel": 5, "group": 7, "recall": False}, source="http"
+            "set_memory_mode",
+            {"channel": 5, "group": 7, "recall": False},
+            source="http",
         )
         assert result == {"group": 7, "channel": 5}
         assert queue.drain() == [SetMemoryMode(5, 7, recall=False)]
@@ -1340,12 +1346,16 @@ class TestGroupedSelectAndConfirmedWrite:
         # IC-905 declares no [memory] section: the channel-only Store form
         # stays open, but a grouped select has no bounds to check against.
         handler, queue = self._handler("IC-905")
-        result = await handler._enqueue_command("set_memory_mode", {"channel": 5}, source="http")
+        result = await handler._enqueue_command(
+            "set_memory_mode", {"channel": 5}, source="http"
+        )
         assert result == {"channel": 5}
         assert queue.drain() == [SetMemoryMode(5)]
         with pytest.raises(ValueError, match="no groups"):
             await handler._enqueue_command(
-                "set_memory_mode", {"channel": 5, "group": 0, "recall": False}, source="http"
+                "set_memory_mode",
+                {"channel": 5, "group": 0, "recall": False},
+                source="http",
             )
         assert queue.drain() == []
 
@@ -1354,7 +1364,9 @@ class TestGroupedSelectAndConfirmedWrite:
         handler, queue = self._handler("IC-7610")
         with pytest.raises(ValueError, match="group must be 0-0, got 1"):
             await handler._enqueue_command(
-                "set_memory_mode", {"channel": 5, "group": 1, "recall": False}, source="http"
+                "set_memory_mode",
+                {"channel": 5, "group": 1, "recall": False},
+                source="http",
             )
         assert queue.drain() == []
 

@@ -6227,7 +6227,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             "See IC-7610 CI-V Reference Manual page 4."
         )
 
-    async def _select_memory_slot(self, memory: MemoryProfile, group: int, channel: int) -> None:
+    async def _select_memory_slot(
+        self, memory: MemoryProfile, group: int, channel: int
+    ) -> None:
         """Name the grouped slot a later ``memory_write`` stores into (MOR-6205).
 
         The group frame (``08 A0``, ``group_channel`` only — IC-705) and the
@@ -6243,7 +6245,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         # outside the span.
         if memory.addressing == "channel":
             if group != memory.first_group:
-                raise ValueError(f"memory group must be {memory.first_group}, got {group}")
+                raise ValueError(
+                    f"memory group must be {memory.first_group}, got {group}"
+                )
         if not memory.first_group <= group <= memory.last_group:
             raise ValueError(f"memory group out of range: {group}")
         if not memory.first_channel <= channel <= memory.last_channel:
