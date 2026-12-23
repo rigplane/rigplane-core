@@ -82,10 +82,15 @@ async function boot(page: Page, info: TestInfo, basePort: number): Promise<Harne
   };
 }
 
-/** Frames strictly newer than now, so a snapshot is never the pre-change shape. */
-async function settleOnFrames(h: Harness, count: number, timeout = 15_000): Promise<void> {
+/**
+ * Frames strictly newer than now, so a snapshot is never the pre-change shape.
+ * MOR-6059: the wait is for the frames, not for a frame rate, so only the test
+ * timeout bounds it.
+ */
+async function settleOnFrames(h: Harness, count: number): Promise<void> {
   const mark = h.frames.length;
-  await expect.poll(() => h.frames.length, { timeout }).toBeGreaterThan(mark + count);
+  await expect.poll(() => h.frames.length, { message: `${count} new scope frames did not arrive`, timeout: 0 })
+    .toBeGreaterThan(mark + count);
 }
 
 async function switchToScrollC(page: Page, h: Harness): Promise<void> {
@@ -240,7 +245,7 @@ for (const change of ['resize', 'reload'] as const) {
       const after = () => h.subscribes.slice(sentBefore).filter(message => change === 'resize' || message.socket > socketBefore);
       await expect.poll(() => after().length, { timeout: 0 }).toBeGreaterThan(0);
       if (change === 'reload') expect(after().every(message => message.requestSeq === 0)).toBe(true);
-      await settleOnFrames(h, 30, 0);
+      await settleOnFrames(h, 30);
       expect((await h.writes()).slice(receiptsBefore).filter(r => r.sub === 0x15)).toEqual([]);
       expect(h.coverageWidth()).toBe(50_000);
       await expect.poll(async () => {
@@ -467,7 +472,7 @@ test('IC-705: closing the page after a user-chosen span restores the radio span 
 async function waitUntilPageIsLive(page: Page, h: Harness): Promise<void> {
   await expect(page.getByRole('status').and(page.getByTitle('Control WebSocket: connected')))
     .toBeVisible({ timeout: 0 });
-  await settleOnFrames(h, 3, 0);
+  await settleOnFrames(h, 3);
 }
 
 /** Presses SPAN until the radio streams `target`, then waits for its 27 15 receipt. */
