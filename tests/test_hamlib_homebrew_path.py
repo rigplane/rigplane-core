@@ -25,9 +25,7 @@ from rigplane.backends.hamlib_models import (
 )
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "hamlib_rigctl_list.txt"
-_DUMP_CAPS_FIXTURE = (
-    Path(__file__).parent / "fixtures" / "hamlib_dump_caps_ts480.txt"
-)
+_DUMP_CAPS_FIXTURE = Path(__file__).parent / "fixtures" / "hamlib_dump_caps_ts480.txt"
 
 
 @pytest.fixture(autouse=True)
@@ -279,9 +277,7 @@ def test_cli_discover_hamlib_candidates_from_homebrew(
     # ``rigctld -l`` table.
     rigctld = homebrew / "rigctld"
     rigctld.write_text(
-        "#!/bin/sh\n"
-        f'echo "$@" > "{args_file}"\n'
-        f'exec /bin/cat "{_FIXTURE}"\n',
+        f'#!/bin/sh\necho "$@" > "{args_file}"\nexec /bin/cat "{_FIXTURE}"\n',
         encoding="utf-8",
     )
     rigctld.chmod(0o755)
@@ -361,10 +357,11 @@ def test_missing_first_tool_keeps_original_degraded_reason(
 def _write_homebrew_tool(
     directory: Path, name: str, body: str, args_file: Path | None = None
 ) -> Path:
-    """Write a fake Homebrew executable; it records argv when asked."""
+    """Write a fake Homebrew executable; it records its path and argv when asked."""
     directory.mkdir(parents=True, exist_ok=True)
     lines = ["#!/bin/sh"]
     if args_file is not None:
+        lines.append(f'echo "$0" > "{args_file}.argv0"')
         lines.append(f'echo "$@" > "{args_file}"')
     lines.append(body)
     path = directory / name
@@ -373,17 +370,13 @@ def _write_homebrew_tool(
     return path
 
 
-def _pin_homebrew_fallback(
-    monkeypatch, tmp_path: Path, homebrew: Path
-) -> None:
+def _pin_homebrew_fallback(monkeypatch, tmp_path: Path, homebrew: Path) -> None:
     """Pin platform/PATH/prefixes so only ``homebrew`` can supply Hamlib."""
     empty_bin = tmp_path / "empty-bin"
     empty_bin.mkdir(exist_ok=True)
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setenv("PATH", str(empty_bin))
-    monkeypatch.setattr(
-        hamlib_models, "_MACOS_HOMEBREW_TOOL_DIRS", (str(homebrew),)
-    )
+    monkeypatch.setattr(hamlib_models, "_MACOS_HOMEBREW_TOOL_DIRS", (str(homebrew),))
 
 
 def test_cli_convert_writes_draft_from_homebrew_rigctl(
@@ -400,14 +393,12 @@ def test_cli_convert_writes_draft_from_homebrew_rigctl(
     homebrew = tmp_path / "homebrew" / "bin"
     args_file = tmp_path / "rigctl-args.txt"
     _write_homebrew_tool(
-        homebrew, "rigctl", f'exec /bin/cat "{_FIXTURE}"', args_file
+        homebrew, "rigctl", f'exec /bin/cat "{_DUMP_CAPS_FIXTURE}"', args_file
     )
     _pin_homebrew_fallback(monkeypatch, tmp_path, homebrew)
 
     out = tmp_path / "ts480.draft.toml"
-    run = run_main(
-        ["convert", "2028", "--draft-out", str(out)], monkeypatch, capsys
-    )
+    run = run_main(["convert", "2028", "--draft-out", str(out)], monkeypatch, capsys)
 
     assert run.exit_code == 0, run.stderr
     assert out.exists()
@@ -490,13 +481,9 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
             return _FakeHamlibCheckRadio()
         return _FakeCivRadio()
 
-    monkeypatch.setattr(
-        "rigplane.backends.factory.create_radio", fake_create_radio
-    )
+    monkeypatch.setattr("rigplane.backends.factory.create_radio", fake_create_radio)
 
-    async def fake_tcp_ready(
-        host: str, port: int, *, timeout: float = 10.0
-    ) -> bool:
+    async def fake_tcp_ready(host: str, port: int, *, timeout: float = 10.0) -> bool:
         return True
 
     monkeypatch.setattr(_validate, "_await_tcp_ready", fake_tcp_ready)
@@ -506,12 +493,17 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
     serial_port.write_text("", encoding="utf-8")
     run = run_main(
         [
-            "--model", "X6200",
-            "--backend", "serial",
-            "--serial-port", str(serial_port),
+            "--model",
+            "X6200",
+            "--backend",
+            "serial",
+            "--serial-port",
+            str(serial_port),
             "validate",
-            "--provider", "hamlib",
-            "--hardware", "--allow-hardware",
+            "--provider",
+            "hamlib",
+            "--hardware",
+            "--allow-hardware",
             "--read-only",
             "--json",
         ],
@@ -526,9 +518,10 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
     assert rigctl_args_file.read_text(encoding="utf-8").strip() == (
         "-m 3091 --dump-caps"
     )
+    launched = Path(f"{args_file}.argv0").read_text(encoding="utf-8").strip()
+    assert launched == str(expected_rigctld)
+    assert Path(launched).is_absolute()
     parts = args_file.read_text(encoding="utf-8").strip().split()
-    assert parts[0] == str(expected_rigctld)
-    assert Path(parts[0]).is_absolute()
     assert "-m" in parts and "3091" in parts
     assert "-r" in parts and parts[parts.index("-r") + 1].startswith("127.0.0.1:")
     assert "-t" in parts
