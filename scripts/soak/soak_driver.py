@@ -2222,7 +2222,8 @@ class SoakDriver:
                 break
             await asyncio.sleep(0.2)
         if sorted(outcomes) != [False, True]:
-            problems.append(f"simultaneous keys answered {outcomes}")
+            codes = [client.refusal_code for client in clients]
+            problems.append(f"simultaneous keys answered {outcomes} ({codes})")
         if True not in outcomes:
             return
         holder = clients[outcomes.index(True)]
@@ -2261,7 +2262,10 @@ class SoakDriver:
                 break
             await asyncio.sleep(0.2)
         else:
-            problems.append("the other session could not key after the release")
+            # No answer at all is a different fault from a refusal: the
+            # session's link is gone (its lease lapsed or the socket closed).
+            why = other.refusal_code or "no refusal code (link gone or no reply)"
+            problems.append(f"the other session could not key after the release: {why}")
             return
         self._tx_keyed = True
         if not await self._wait_ptt(True, 5.0):
