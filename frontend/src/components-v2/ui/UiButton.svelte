@@ -8,6 +8,10 @@
     icon?: boolean;
     /** Pressed/toggled look. */
     chosen?: boolean;
+    /** Dialog opener (a11y): the button opens a dialog (`aria-haspopup`). */
+    haspopupDialog?: boolean;
+    /** Dialog opener (a11y): whether the dialog is open (`aria-expanded`). */
+    expanded?: boolean;
     /** Working: keeps the label and the width, refuses a second press. The
      * common wait indicator (MOR-6140) is placed beside the button by the
      * caller, so the width never changes. */
@@ -29,6 +33,8 @@
     variant = 'default',
     icon = false,
     chosen = false,
+    haspopupDialog = false,
+    expanded,
     busy = false,
     disabled = false,
     label,
@@ -61,6 +67,8 @@
   class:is-disabled={disabled}
   aria-label={icon ? label : undefined}
   aria-pressed={chosen ? 'true' : undefined}
+  aria-haspopup={haspopupDialog ? 'dialog' : undefined}
+  aria-expanded={haspopupDialog ? expanded : undefined}
   aria-disabled={inert ? 'true' : undefined}
   aria-busy={busy ? 'true' : undefined}
   title={title ?? (icon ? label : undefined)}

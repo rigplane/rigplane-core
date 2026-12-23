@@ -2627,6 +2627,14 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
         .not.toBeNull();
     }
     expect(t.querySelectorAll('[data-panel-id="semantic-tx-aux"]')).toHaveLength(0);
+
+    // MOR-6204: the Memory opener is a single button — after the tall RX
+    // AUDIO, DSP and CW panels it sat below the fold at 1200x900. The drag
+    // order the layout works from (and persists) lifts it right after
+    // RX/TX, where the old MEMORY panel was visible.
+    const persisted = JSON.parse(localStorage.getItem('rigplane:right-panel-order') ?? '[]') as string[];
+    expect(persisted).toContain('semantic-memory');
+    expect(persisted.indexOf('semantic-memory')).toBeLessThan(persisted.indexOf('semantic-rx-audio'));
     const txPanel = t.querySelector('[data-panel-id="semantic-rx-tx"]')!;
     expect(txPanel.querySelector('[data-testid="tx-aux-surface"]')).toBeNull();
     expect(txPanel.querySelector('[data-testid="rx-tx-state"]')?.classList.contains('sr-only')).toBe(true);

@@ -279,6 +279,11 @@ describe('the memory button mounts on the declared desktop-v2 zone', () => {
     const host = q('[data-zone-id="memory"]');
     expect(host).not.toBeNull();
     expect(host!.querySelectorAll('[data-testid="memory-open"]')).toHaveLength(1);
+    // The opener is the shared button with the translated label (MOR-6204),
+    // never a bare grey button.
+    const button = host!.querySelector<HTMLButtonElement>('[data-testid="memory-open"]')!;
+    expect(button.classList.contains('ui-button')).toBe(true);
+    expect(button.textContent?.trim()).toBe('Memory');
     // The window is not on the page until the button opens it.
     expect(qAll('[data-testid="memory-window"]')).toHaveLength(0);
     openMemory();

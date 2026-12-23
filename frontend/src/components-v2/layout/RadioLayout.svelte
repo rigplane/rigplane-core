@@ -216,9 +216,12 @@
   }) : null;
   const standardRightDrag: PanelDragOwner | null = standardFaceAtMount ? createDragReorder({
     storageKey: 'rigplane:right-panel-order',
+    // MOR-6204: the Memory opener is a single button — after RX AUDIO, DSP
+    // and CW it sat below the fold at 1200x900. It belongs near the top of
+    // the right column, where the old MEMORY panel was visible.
     defaults: [
-      'semantic-rx-tx', 'semantic-rx-audio', 'semantic-dsp', 'semantic-cw',
-      'semantic-memory', 'semantic-tx-aux', 'audio-scope',
+      'semantic-rx-tx', 'semantic-memory', 'semantic-rx-audio', 'semantic-dsp',
+      'semantic-cw', 'semantic-tx-aux', 'audio-scope',
     ],
     containerSelector: '.standard-panel-owner-right',
   }) : null;
