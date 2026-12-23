@@ -387,7 +387,7 @@ class TestSetBandFallback:
         radio.set_freq.assert_awaited_once()
         freq_arg = radio.set_freq.call_args[0][0]
         assert 13_900_000 <= freq_arg <= 14_500_000  # within 20m band
-        assert poller._state_store.snapshot().fields == ()  # noqa: SLF001
+        assert poller._state_store.snapshot().field("receiver.0.active.freq_mode.freq_hz").value == freq_arg  # noqa: SLF001
 
     @pytest.mark.asyncio
     async def test_fallback_when_bsr_response_too_short(self) -> None:
@@ -407,7 +407,7 @@ class TestSetBandFallback:
         await poller._execute(SetBand(band=5))  # noqa: SLF001
 
         radio.set_freq.assert_awaited_once()
-        assert poller._state_store.snapshot().fields == ()  # noqa: SLF001
+        assert poller._state_store.snapshot().field("receiver.0.active.freq_mode.freq_hz").value == radio.set_freq.call_args[0][0]  # noqa: SLF001
 
     @pytest.mark.asyncio
     async def test_fallback_when_send_civ_raises(self) -> None:
@@ -422,20 +422,20 @@ class TestSetBandFallback:
         radio.set_freq.assert_awaited_once()
         freq_arg = radio.set_freq.call_args[0][0]
         assert 6_900_000 <= freq_arg <= 7_500_000  # within 40m band
-        assert poller._state_store.snapshot().fields == ()  # noqa: SLF001
+        assert poller._state_store.snapshot().field("receiver.0.active.freq_mode.freq_hz").value == radio.set_freq.call_args[0][0]  # noqa: SLF001
 
     @pytest.mark.asyncio
-    async def test_unknown_bsr_code_no_crash(self) -> None:
-        """Unknown BSR code with no matching band should not crash."""
+    async def test_unknown_bsr_code_fails(self) -> None:
+        """An unknown band must not be reported as a successful write."""
         radio = _make_radio(model="IC-7300")
         radio.send_civ = AsyncMock(return_value=None)
 
         poller = _make_poller(radio, model="IC-7300")
         # band=99 doesn't exist in any profile
-        await poller._execute(SetBand(band=99))  # noqa: SLF001
+        with pytest.raises(Exception, match="unknown bsr_code=99"):
+            await poller._execute(SetBand(band=99))  # noqa: SLF001
 
-        # No frequency set (unknown band, no fallback)
-        radio.set_freq.assert_not_awaited()
+        assert radio.set_freq.await_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -834,14 +834,15 @@ class TestSetBandProductionComposition:
     @pytest.mark.asyncio
     @pytest.mark.timeout(30)
     @pytest.mark.parametrize(
-        ("model", "band", "expected_hz", "expected_mode"),
+        ("model", "band", "expected_hz", "expected_mode", "receiver"),
         [
-            ("IC-705", 0x0A, 50_125_000, "USB"),  # 6 m
-            ("IC-705", 0x0D, 146_520_000, "FM"),  # 2 m
-            ("IC-705", 0x0E, 446_000_000, "FM"),  # 70 cm
-            ("IC-9700", 0x01, 146_520_000, "FM"),  # 2 m
-            ("IC-9700", 0x02, 446_000_000, "FM"),  # 70 cm
-            ("IC-9700", 0x03, 1_294_500_000, "FM"),  # 23 cm
+            ("IC-705", 0x0A, 50_125_000, "USB", 0),  # 6 m
+            ("IC-705", 0x0D, 146_520_000, "FM", 0),  # 2 m
+            ("IC-705", 0x0E, 446_000_000, "FM", 0),  # 70 cm
+            ("IC-9700", 0x01, 146_520_000, "FM", 0),  # 2 m
+            ("IC-9700", 0x02, 446_000_000, "FM", 0),  # 70 cm
+            ("IC-9700", 0x03, 1_294_500_000, "FM", 0),  # 23 cm
+            ("IC-9700", 0x02, 446_000_000, "FM", 1),
         ],
     )
     async def test_icom_bsr_miss_fallback_reaches_wire_and_radio_state(
@@ -851,6 +852,7 @@ class TestSetBandProductionComposition:
         band: int,
         expected_hz: int,
         expected_mode: str,
+        receiver: int,
     ) -> None:
         profile = resolve_radio_profile(model=model)
         hardware = _FakeIcomHardware(profile.civ_addr)
@@ -864,7 +866,7 @@ class TestSetBandProductionComposition:
         # profile (IC-9700) are admitted only for the selected receiver.
         # The connect flow learns it from the radio's 0x07 0xD2 answer;
         # this fixture bypasses connect, so deliver that answer here.
-        observe_selected_receiver(radio, 0)
+        observe_selected_receiver(radio, receiver)
         srv = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
         poller = RadioPoller(
             radio,
@@ -878,6 +880,8 @@ class TestSetBandProductionComposition:
             await srv.command_queue.wait(timeout=5.0)
             entry = srv.command_queue.take_entry()
             assert entry is not None
+            assert isinstance(entry.command, SetBand)
+            assert entry.command.receiver == receiver
             await poller._execute_queued_entry(entry)  # noqa: SLF001
 
         consumer = asyncio.create_task(drain_one())
@@ -885,7 +889,7 @@ class TestSetBandProductionComposition:
             _post_json(
                 srv,
                 "/api/v1/commands",
-                {"id": "bsr-miss", "name": "set_band", "params": {"band": band}},
+                {"id": "bsr-miss", "name": "set_band", "params": {"band": band, **({"receiver": receiver} if receiver else {})}},
             )
         )
         try:
@@ -899,6 +903,12 @@ class TestSetBandProductionComposition:
             assert writer.response_status == 200
             assert writer.response_body["ok"] is True
             assert writer.response_body["result"] == {"band": band}
+
+            if receiver:
+                snapshot = poller._state_store.snapshot()  # noqa: SLF001
+                assert snapshot.field("receiver.1.active.freq_mode.freq_hz").value == expected_hz
+                assert snapshot.field("receiver.1.active.freq_mode.mode").value == expected_mode
+                assert snapshot.field("receiver.0.active.freq_mode.freq_hz").value != expected_hz
 
             # What the radio was told: the band-stack read, then the profile's
             # default frequency and mode (never one without the other).
@@ -916,7 +926,7 @@ class TestSetBandProductionComposition:
             # What the radio itself reports afterwards: its echo of the new
             # frequency and mode went through the real CI-V receive path.
             def _settled_on_fallback() -> bool:
-                vfo = radio.radio_state.main.vfo_a  # type: ignore[union-attr]
+                vfo = (radio.radio_state.sub if receiver else radio.radio_state.main).vfo_a  # type: ignore[union-attr]
                 return bool(vfo.freq_hz == expected_hz and vfo.mode == expected_mode)
 
             await await_until(
@@ -944,7 +954,8 @@ class TestSetBandProductionComposition:
                     cleanup.cancel()
 
     @pytest.mark.asyncio
-    async def test_ftx1_uses_native_band_recall_not_the_profile_default(self) -> None:
+    @pytest.mark.parametrize("receiver", [0, 1])
+    async def test_ftx1_uses_native_band_recall_not_the_profile_default(self, receiver: int) -> None:
         """The FTX-1 recalls the band natively: ``BS013;``, no default freq/mode."""
         profile = load_rig(Path(__file__).parents[1] / "rigs" / "ftx1.toml")
         radio = YaesuCatRadio("/dev/null", profile=profile)
@@ -970,7 +981,7 @@ class TestSetBandProductionComposition:
                 _post_json(
                     srv,
                     "/api/v1/commands",
-                    {"id": "ftx1-band", "name": "set_band", "params": {"band": 0x0D}},
+                    {"id": "ftx1-band", "name": "set_band", "params": {"band": 0x0D, "receiver": receiver}},
                 ),
                 timeout=10.0,
             )
@@ -981,6 +992,6 @@ class TestSetBandProductionComposition:
 
         assert writer.response_status == 200
         assert writer.response_body["ok"] is True
-        assert "BS013;" in written, written
+        assert f"BS{receiver}13;" in written, written
         # No frequency/mode write: the radio's own band-stack contents win.
         assert not [w for w in written if w.startswith(("FA", "FB", "MD"))], written

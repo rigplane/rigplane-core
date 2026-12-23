@@ -1271,7 +1271,7 @@ export function makeBandHandlers() {
         // MOR-1435: an absolute band write retires any pending paced
         // flush first — a stray follow-up set_freq would fight the band.
         tuningAccumulator().cancel(receiver);
-        dispatchRadioIntent({ name: 'set_band', params: { band: bsrCode } });
+        dispatchRadioIntent({ name: 'set_band', params: { band: bsrCode, ...(receiver === 0 ? {} : { receiver }) } });
       } else {
         // MOR-1435: the bandless fallback is an ABSOLUTE target — jump
         // (clears burst state, emits unpaced) instead of a direct write.
