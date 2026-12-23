@@ -306,14 +306,15 @@ describe('layoutLocalExtensionPanels (MOR-6341)', () => {
     expect(rects.a).toEqual({ x: 640, y: 760, width: 560, height: 600 });
   });
 
-  it('lays a collapsed panel out alone in its restore mode, without sharing space', () => {
+  it('takes no space from the open panels for a collapsed one', () => {
     const rects = layoutLocalExtensionPanels([
       { id: 'a', mode: 'dock-right', collapsed: true },
       { id: 'b', mode: 'dock-right' },
     ], { width: 1000, height: 800 });
 
-    expect(rects.a).toEqual({ x: 648, y: 12, width: 340, height: 776 });
+    // The open panel has the whole column; the hidden one holds its restore rect.
     expect(rects.b).toEqual({ x: 648, y: 12, width: 340, height: 776 });
+    expect(rects.a).toEqual({ x: 648, y: 12, width: 340, height: 384 });
   });
 });
 
