@@ -24,9 +24,11 @@ The station is `tests/e2e/remote_web_server.py`: the real `WebServer` over
 the IC-7610 LAN fake (`stateful_ptt=True, ptt_on_session_loss="hold"`),
 with the production managed TX composition attached and WebRTC enabled.
 Its test sidecar exposes the simulator's observable state — `GET /sim`
-(`ptt_on`, `freq_hz`, `ptt_transitions` taken from the simulator's own
-`ptt_transitions` journal) and `POST /sim/freq` — so "keyed" and
-"frequency" are read from the simulator without any test hook in `src/`.
+(`ptt_on`, `freq_hz`, `ptt_transitions` in wall-clock seconds),
+`GET /sim/clock` (`now_s`, `ptt_on`, `ptt_transitions` on the simulator's
+own monotonic clock for latency measurements) and `POST /sim/freq` — so
+"keyed" and "frequency" are read from the simulator without any test hook
+in `src/`.
 `/sim` is the frozen dataclass `SimSnapshot`; `GET /sim/contract` serves its
 field annotations and `station.ts` throws if the sidecar and its parser
 disagree (`tests/testkit/test_remote_web_server_sidecar.py` pins both sides).

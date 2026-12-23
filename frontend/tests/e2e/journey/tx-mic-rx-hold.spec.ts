@@ -4,7 +4,7 @@ import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { validateManagedTransmitDocument } from '../../../src/lib/types/managed-transmit';
 import { journeyPort, startJourneyServer, type JourneyServerHandle } from './server-process';
-import { expectControlLink, simState, simUnkeyLatencyMs, STATION_ORIGIN } from '../remote/station';
+import { expectControlLink, simNowMs, simState, simUnkeyLatencyMs, STATION_ORIGIN } from '../remote/station';
 
 /**
  * MOR-4594 / MOR-4591, end to end against the Core simulator: the real UI
@@ -245,7 +245,7 @@ const LAYOUTS: readonly Layout[] = [
     async key(page) {
       const key = page.getByTestId('rx-tx-key');
       await expect(key).toBeVisible();
-      const pressedAtMs = Date.now();
+      const pressedAtMs = await simNowMs();
       await key.click({ timeout: 10_000 });
       return pressedAtMs;
     },
@@ -263,7 +263,7 @@ const LAYOUTS: readonly Layout[] = [
       const ptt = page.getByRole('button', { name: 'Push to talk' });
       await expect(ptt).toBeVisible();
       await ptt.hover();
-      const pressedAtMs = Date.now();
+      const pressedAtMs = await simNowMs();
       await page.mouse.down();
       return pressedAtMs;
     },
@@ -304,7 +304,7 @@ for (const mic of MICROPHONES) for (const layout of LAYOUTS) {
       await expect.poll(async () => (await witnessOf(page)).mic).toEqual({ sampleRate: mic.rate, channels: mic.channels });
       await expect(toast(page)).toHaveCount(0);
 
-      const releasedAtMs = Date.now();
+      const releasedAtMs = await simNowMs();
       await layout.unkey(page);
       expect(await simUnkeyLatencyMs(pressedAtMs, releasedAtMs)).toBeLessThanOrEqual(1000);
       await expect.poll(async () => (await managedTransmit()).txObservation.observedPtt).toBe('off');
@@ -367,7 +367,7 @@ for (const layout of LAYOUTS) {
       await expectKeyedOnServer();
       await expectHeld(page);
 
-      const releasedAtMs = Date.now();
+      const releasedAtMs = await simNowMs();
       await layout.unkey(page);
       await simUnkeyLatencyMs(pressedAtMs, releasedAtMs);
       await expectPlaying(page);
@@ -389,7 +389,7 @@ for (const layout of LAYOUTS) {
       await expect.poll(async () => (await witnessOf(page)).audioSockets).toBeGreaterThan(socketsBefore);
       await expectHeld(page);
 
-      const releasedAtMs = Date.now();
+      const releasedAtMs = await simNowMs();
       await layout.unkey(page);
       await simUnkeyLatencyMs(pressedAtMs, releasedAtMs);
       await expectPlaying(page);

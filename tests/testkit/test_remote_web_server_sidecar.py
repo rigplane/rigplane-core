@@ -37,9 +37,15 @@ _SNAPSHOT_CONTRACT = {
     "ptt_transitions": "tuple[tuple[float, bool], ...]",
     "tx_audio_signal_frames": "int",
 }
+_LATENCY_CLOCK_CONTRACT = {
+    "now_s": "float",
+    "ptt_on": "bool",
+    "ptt_transitions": "tuple[tuple[float, bool], ...]",
+}
 _FREQ_REQUEST_CONTRACT = {"hz": "int"}
 _CONSUMER_CONTRACT = {
     "SimSnapshot": _SNAPSHOT_CONTRACT,
+    "SimLatencyClock": _LATENCY_CLOCK_CONTRACT,
     "SimFreqRequest": _FREQ_REQUEST_CONTRACT,
 }
 
@@ -87,9 +93,11 @@ def test_contract_matches_the_dataclass_and_the_consumer() -> None:
     import dataclasses
 
     payload = dataclasses.asdict(server.sim_snapshot(sim))
+    clock_payload = dataclasses.asdict(server.sim_latency_clock(sim))
 
     assert server.sim_contract() == _CONSUMER_CONTRACT
     assert set(payload) == set(_SNAPSHOT_CONTRACT)
+    assert set(clock_payload) == set(_LATENCY_CLOCK_CONTRACT)
 
 
 def test_sidecar_serves_the_snapshot_and_its_contract_over_http() -> None:
@@ -124,6 +132,43 @@ def test_sidecar_serves_the_snapshot_and_its_contract_over_http() -> None:
     assert state["ptt_on"] is False
     assert [keyed for _, keyed in state["ptt_transitions"]] == [True, False]
     assert isinstance(state["freq_hz"], int)
+
+
+def test_sidecar_serves_latency_clock_in_monotonic_time() -> None:
+    server = _load_server()
+    sim = ic7610_lan_fake(stateful_ptt=True)
+    sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
+    sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
+
+    async def get(port: int, path: str) -> Any:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.1 200")
+        return json.loads(body)
+
+    async def scenario() -> Any:
+        sidecar = server._SimSidecar(sim)  # noqa: SLF001
+        listener = await sidecar.serve("127.0.0.1", 0)
+        port = listener.sockets[0].getsockname()[1]
+        try:
+            return await get(port, "/sim/clock")
+        finally:
+            listener.close()
+
+    clock = asyncio.run(scenario())
+
+    assert set(clock) == set(_LATENCY_CLOCK_CONTRACT)
+    assert clock["ptt_on"] is False
+    assert [keyed for _, keyed in clock["ptt_transitions"]] == [True, False]
+    # The simulator's own monotonic stamps, unconverted, and `now_s` on that clock.
+    stamps = [stamp for stamp, _ in clock["ptt_transitions"]]
+    assert stamps == [stamp for stamp, _ in sim.ptt_transitions]
+    # A wall-clock `now_s` would sit decades after these monotonic stamps.
+    assert stamps[-1] <= clock["now_s"] < stamps[-1] + 3600
 
 
 @pytest.mark.skipif(not webrtc_available(), reason="aiortc extra not installed")

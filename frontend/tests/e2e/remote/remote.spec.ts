@@ -14,6 +14,8 @@ import {
   parseRelayedAnswer,
   playbackBuffers,
   setStationFrequency,
+  simLatencyClock,
+  simNowMs,
   simState,
   simUnkeyLatencyMs,
   STATION_ORIGIN,
@@ -128,7 +130,7 @@ test.describe('phone layout', () => {
     // without touching the banner: with one mouse the pointer is captured
     // by the held button, so a second click cannot reach another control.
     await ptt.hover();
-    const pressedAtMs = Date.now();
+    const pressedAtMs = await simNowMs();
     await page.mouse.down();
     await expect.poll(async () => (await simState()).ptt_on).toBe(true);
 
@@ -148,9 +150,10 @@ test.describe('phone layout', () => {
       .toBeGreaterThan(0);
 
     // Release: the simulator must report unkeyed within 1 s of the mouse
-    // release (same-host wall clocks). The helper correlates the simulator's
-    // own journal with this press/release and requires the final state OFF.
-    const releasedAtMs = Date.now();
+    // release (simulator monotonic clock). The helper correlates the
+    // simulator's own journal with this press/release and requires the final
+    // state OFF.
+    const releasedAtMs = await simNowMs();
     await page.mouse.up();
     const latencyMs = await simUnkeyLatencyMs(pressedAtMs, releasedAtMs);
     expect(latencyMs).toBeLessThanOrEqual(1000);
@@ -178,7 +181,7 @@ test('L4: desktop PTT keys the simulator, UNKEY unkeys it within 1 s and RX audi
   const signalFramesBefore = (await simState()).tx_audio_signal_frames;
 
   // Key: the simulator reports keyed and the page shows the key pressed.
-  const keyedAtMs = Date.now();
+  const keyedAtMs = await simNowMs();
   await key.click();
   await expect.poll(async () => (await simState()).ptt_on).toBe(true);
   await expect(key).toHaveAttribute('aria-pressed', 'true');
@@ -201,11 +204,11 @@ test('L4: desktop PTT keys the simulator, UNKEY unkeys it within 1 s and RX audi
 
   // Unkey: the simulator's own journal shows OFF within 1 s of the click,
   // and this key/unkey left exactly one ON then one OFF in it.
-  const unkeyedAtMs = Date.now();
+  const unkeyedAtMs = await simNowMs();
   await unkey.click();
   const latencyMs = await simUnkeyLatencyMs(keyedAtMs, unkeyedAtMs);
   expect(latencyMs).toBeLessThanOrEqual(1000);
-  const journal = (await simState()).ptt_transitions
+  const journal = (await simLatencyClock()).ptt_transitions
     .filter(([at]) => at * 1000 >= keyedAtMs)
     .map(([, keyed]) => keyed);
   expect(journal).toEqual([true, false]);
