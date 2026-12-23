@@ -572,19 +572,25 @@ class AudioSession:
         return isinstance(self._radio, DeadAudioCaptureClosable)
 
     def _rx_arm_in_startup_grace(self) -> bool:
-        """The receive leg was re-armed within the liveness window and the
-        state machine already left RECOVERING (MOR-6056): a stream was just
-        opened — by the reconnect tail that won the lock race against a
-        waiting repair round — and no frame has had the time to prove it
-        yet. Tearing it down now would burn a repair attempt closing a
-        healthy stream; if frames still do not come, the watchdog declares
-        the silence again once the window has passed and the repair is
-        offered once more, the episode budget intact.
+        """A recovery episode was declared, the receive leg has just been
+        re-armed — the state machine left RECOVERING but still REPORTS it
+        (``_rx_resume_pending``, no frame of the new stream yet) — and the
+        arm is younger than the liveness window (MOR-6056).
+
+        That is the reconnect tail that won the lock race against a waiting
+        repair round: its stream has had no time to prove itself with a
+        frame, and tearing it down now would burn a repair attempt closing
+        a healthy stream. If frames still do not come, the watchdog
+        declares the silence again once the window has passed and the
+        repair is offered once more, the episode budget intact. A session
+        that never declared the silence (a fresh subscribe, a hand-emitted
+        ``rx_silent``) does not report RECOVERING and is never yielded to.
         """
-        return self._state in (
-            AudioSessionState.RX_ONLY,
-            AudioSessionState.RX_TX,
-        ) and self._monotonic() - self._rx_armed_at < self._rx_liveness_timeout
+        return (
+            self._state in (AudioSessionState.RX_ONLY, AudioSessionState.RX_TX)
+            and self.reported_state is AudioSessionState.RECOVERING
+            and self._monotonic() - self._rx_armed_at < self._rx_liveness_timeout
+        )
 
     def _note_tx_audio_while_restoring(self, owner: str) -> bool:
         """Note a :meth:`TxLease.push` while the sound is being restored;
