@@ -262,9 +262,12 @@ async def test_second_listener_joining_mid_transmission_cuts_nothing(
         assert not [e for e in events[events_seen:] if e.reason == "rx_reopened"]
 
         # The release comes: the parked repair does the work — the
-        # re-establish arms the joined listener (the capture itself never
-        # dropped in this scenario: it was silent, not gone) — and BOTH
-        # listeners get the frames fed after it.
+        # joined listener was already started at the join (the bus still
+        # had the stream; the capture itself never dropped in this
+        # scenario: it was silent, not gone) and the repair re-opens the
+        # dead capture — and then BOTH listeners get the frames fed after
+        # it. The wait pins the repair's open: the join no longer marks
+        # it, the join starts the listener by itself now.
         off = await pump.finish(
             composition.authority.submit_ptt(False, "test-owner"), "PTT released"
         )
@@ -275,10 +278,11 @@ async def test_second_listener_joining_mid_transmission_cuts_nothing(
             timeout=60.0,
         )
         await pump.wait_for(
-            lambda: sub2._inner.active or None,
-            description="the joined listener armed by the repair",
+            lambda: (backend.open_attempts > opens_before) or None,
+            description="the repair's device open after the release",
             timeout=60.0,
         )
+        assert sub2._inner.active
         assert backend.open_attempts > opens_before, "the repair opened nothing"
         _newest_running_capture(backend).inject_frame(_block(2))
         await pump.elapse(0.05, "block 2 delivery")
