@@ -234,7 +234,9 @@ describe('MemoryWindow — the radio place', () => {
     await untilStatus(book, 'error');
 
     expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull(); // group 0 kept
-    expect(root.querySelector('[data-testid="mw-error"]')?.textContent).toContain('timeout');
+    // Plain translated words — never the transport's raw message (MOR-6204).
+    expect(root.querySelector('[data-testid="mw-error"]')?.textContent).toContain('The channels could not be read.');
+    expect(root.querySelector('[data-testid="mw-error"]')?.textContent).not.toContain('timeout');
     expect(root.querySelector('[data-testid="mw-count"]')?.textContent).toContain('Partial');
 
     (root.querySelector('[data-testid="mw-retry"]') as HTMLElement).click();
@@ -250,7 +252,8 @@ describe('MemoryWindow — the radio place', () => {
     const root = render({ radio, onClose });
     await untilStatus(book, 'error');
 
-    expect(root.querySelector('[data-testid="mw-error"]')?.textContent).toContain('lost');
+    expect(root.querySelector('[data-testid="mw-error"]')?.textContent).toContain('The channels could not be read.');
+    expect(root.querySelector('[data-testid="mw-error"]')?.textContent).not.toContain('lost');
     (root.querySelector('[data-testid="mw-error-close"]') as HTMLElement).click();
     expect(onClose).toHaveBeenCalledTimes(1);
   });

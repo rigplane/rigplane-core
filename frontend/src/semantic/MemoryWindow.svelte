@@ -350,7 +350,9 @@
       <div class="mw-content">
         {#if book?.status === 'error' && (book?.entries.length ?? 0) === 0}
           <div class="mw-error" role="alert" data-testid="mw-error">
-            <span>{t('core.memory.window.loadError')} {book?.error}</span>
+            <!-- Plain translated words, never the transport's raw message
+                 ("fetchMemoryPage: 504", "Failed to fetch") — MOR-6204. -->
+            <span>{t('core.memory.window.loadError')}</span>
             <div class="mw-error-actions">
               <UiButton testid="mw-retry" onclick={() => book?.retry()}>
                 {#snippet children()}{t('common.action.retry')}{/snippet}
@@ -384,7 +386,7 @@
           {#if book?.status === 'error'}
             <!-- A failed page keeps the rows already read, marked as partial. -->
             <div class="mw-error" role="alert" data-testid="mw-error">
-              <span>{t('core.memory.window.loadError')} {book?.error}</span>
+              <span>{t('core.memory.window.loadError')}</span>
               <div class="mw-error-actions">
                 <UiButton testid="mw-retry" onclick={() => book?.retry()}>
                   {#snippet children()}{t('common.action.retry')}{/snippet}
