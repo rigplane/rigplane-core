@@ -196,6 +196,10 @@ class TxLease:
         self.owner = owner
         self._released = False
         self._pending = False  # taken beside a held lock; leg unconfirmed
+        # The caller drops its frames instead of waiting only while the
+        # session lock is held (a restore runs under it); with the lock
+        # free its pushes converge like any other lease's.
+        self._never_waits = False
 
     @property
     def released(self) -> bool:
@@ -250,9 +254,11 @@ class TxLease:
                 self.owner
             )
             # A pending lease's frame never waits for the lock.
-            if self._pending or (
-                restoring and not first_of_episode and session._dead_capture_closable()
-            ):
+            drops = restoring and (
+                (self._never_waits and session._lock.locked())
+                or (not first_of_episode and session._dead_capture_closable())
+            )
+            if self._pending or drops:
                 if not session._tx_leg_live():
                     return
             else:
@@ -538,7 +544,9 @@ class AudioSession:
                 self._emit("rx_reopened")
             return sub
 
-    async def acquire_tx(self, owner: str = "") -> TxLease:
+    async def acquire_tx(
+        self, owner: str = "", *, never_waits: bool = False
+    ) -> TxLease:
         """Add TX demand; arms TX in the transport-declared order.
 
         A held lease IS TX demand. On a full-duplex ("rx_first") transport
@@ -552,6 +560,7 @@ class AudioSession:
         a repair round never waits for it: it registers and returns.
         """
         lease = TxLease(self, owner)
+        lease._never_waits = never_waits
         if self._restoring() and self._lock.locked():
             self._tx_leases.append(lease)
             lease._pending = self._tx_unsettled = True
@@ -580,22 +589,27 @@ class AudioSession:
                 while self._tx_unsettled and not asyncio.current_task().cancelling():
                     self._tx_unsettled = False
                     try:
-                        await self._apply()
-                    except Exception:
-                        logger.warning(
-                            "audio-session: transmit demand not applied", exc_info=True
-                        )
-                        with contextlib.suppress(Exception):
-                            if self._tx_leases:
-                                await self._ensure_tx_live()
-                            else:
-                                await self._disarm_tx()
-                        if not self._tx_leg_live():
-                            for lease in [x for x in self._tx_leases if x._pending]:
-                                self._tx_leases.remove(lease)
-                                lease._released = True
-                    for lease in self._tx_leases:
-                        lease._pending = False
+                        try:
+                            await self._apply()
+                        except Exception:
+                            logger.warning(
+                                "audio-session: transmit demand not applied",
+                                exc_info=True,
+                            )
+                            with contextlib.suppress(Exception):
+                                if self._tx_leases:
+                                    await self._ensure_tx_live()
+                                else:
+                                    await self._disarm_tx()
+                            if not self._tx_leg_live():
+                                for lease in [x for x in self._tx_leases if x._pending]:
+                                    self._tx_leases.remove(lease)
+                                    lease._released = True
+                        for lease in self._tx_leases:
+                            lease._pending = False
+                    except BaseException:
+                        self._tx_unsettled = True
+                        raise
 
     def _restoring(self) -> bool:
         """Whether the receive audio is being restored (MOR-6056): a
@@ -996,10 +1010,14 @@ class AudioSession:
             # stream is TRANSMITTING — drop TX, arm RX, then re-arm TX (the
             # same clean rx_first ordering used from IDLE). RX is brief-gap
             # free for the operator since no RX subscriber existed yet anyway.
-            if not restoring:
+            # The disarm is skipped only where receive joins the running
+            # transmit stream (the typed USB capture surface); a LAN stream
+            # cannot, so it keeps the released down-up-up order.
+            joins_tx = restoring and self._dead_capture_closable()
+            if not joins_tx:
                 await self._disarm_tx()
             await arm_rx()
-            if restoring:
+            if joins_tx:
                 self._rx_armed_at = self._monotonic()
             else:
                 await self._radio.start_tx()

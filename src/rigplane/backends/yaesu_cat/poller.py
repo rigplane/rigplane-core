@@ -678,6 +678,10 @@ class YaesuCatPoller:
                 await self._radio.connect()
             else:
                 await transport.reconnect()
+                # The returned link starts a new repair episode (MOR-6056).
+                session = getattr(self._radio, "_audio_session", None)
+                if getattr(session, "_rx_repair", None) is not None:
+                    session._rx_repair.on_new_connection()
             composition = getattr(self._radio, "_managed_tx_composition", None)
             writer = getattr(transport, "_writer", None)
             if (

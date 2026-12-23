@@ -818,6 +818,54 @@ async def test_a_release_and_press_over_the_socket_waits_for_no_round(
 
 
 @virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_browser_stop_and_next_press_beside_a_queued_round(
+    clock, monkeypatch, tmp_path, personality
+):
+    """The browser's press queues the repair round behind its own device
+    open, then keys inside the round. Its first frame must not hold the
+    socket reader: the stop and the next press are read at once, not
+    after the round's 2 s device-list reads."""
+    rig = await _listening(
+        clock, monkeypatch, personality, managed=True, tmp_path=tmp_path
+    )
+    rig.refused = _refuse_opens(rig, monkeypatch)
+    pump, session = rig.pump, rig.session
+    try:
+        if rig.poller is not None:
+            await pump.finish(
+                rig.composition.transport_ready(radio_writer(rig)), "live transport"
+            )
+        _long_backoff(monkeypatch, session._rx_repair, 3.0)
+        await _dead_capture(rig, "one")
+        await _no_lock(rig)
+        entered, gate = _gated(monkeypatch, rig.driver, "start_tx")
+        await _ws_send_text(rig.writer, _TX_START)
+        await pump.wait_for(lambda: entered.is_set() or None, "leg opening")
+        await pump.wait_for(
+            lambda: len(session._lock._waiters or ()) >= 2 or None,
+            "watchdog and round queued",
+        )
+        pump.read_duration = 2.0
+        pump.slow = True
+        gate.set()
+        ack = await _next_text(rig.reader, pump, "the ack")
+        assert ack["type"] == "audio_tx_format", ack
+        await _press(rig)
+        t0 = clock()
+        _ws_tx_frame(rig.writer, 0, _MIC_FRAME)
+        await _ws_send_text(rig.writer, _TX_STOP)
+        await _ws_tx_start(rig.reader, rig.writer, pump)
+        waited = clock() - t0
+        await _unpress(rig)
+        assert waited < 1.0, f"stop and next press waited {waited:.1f}s"
+    finally:
+        with contextlib.suppress(Exception):
+            await _no_lock(rig)
+        await _close(rig)
+
+
+@virtual_clock(real_timeout_s=300)
 @pytest.mark.parametrize(
     ("personality", "who"),
     [
@@ -901,13 +949,13 @@ async def test_lan_transmit_has_sound_while_receive_is_down():
 
 @virtual_clock(real_timeout_s=300)
 @pytest.mark.parametrize("personality", ["yaesu", "icom"])
-async def test_d3_the_power_cycle_renews_the_budget_in_the_full_connect(
+async def test_d3_a_power_cycle_return_still_renews_the_budget(
     clock, monkeypatch, personality
 ):
-    """D3, why the first test was green without the poller change: the
-    power-cycle return brings receive back through the connect tail's
-    own re-establish; ``on_new_connection`` is not even called (the
-    spent budget is never renewed on this return — and not needed)."""
+    """D3, the power-cycle return: receive comes back by itself on this
+    way too, and the spent budget does not block it — on Yaesu the
+    poller's returned-link renewal starts a new episode, on Icom the
+    soft_reconnect moves the CI-V epoch, which the repair reads as one."""
     rig = await _listening(clock, monkeypatch, personality)
     backend, pump, session = rig.backend, rig.pump, rig.session
     repair = session._rx_repair
@@ -929,24 +977,24 @@ async def test_d3_the_power_cycle_renews_the_budget_in_the_full_connect(
         await _wait_capture_back(rig, rig.old_capture)
         await _inject_newest(rig, pump, 2)
         await _expect_block(rig.reader, pump, 2)
-        # No renewal of the budget runs on this return at all — receive
-        # comes back through the connect tail's own re-establish.
-        assert callers == [], (callers, repair._audio_silence_repair_attempts)
+        # The budget renews on this return — on Yaesu through the
+        # poller's returned-link renewal, on Icom through the epoch.
+        assert set(callers) <= {"_try_reconnect"}, callers
     finally:
         await _close(rig)
 
 
 @virtual_clock(real_timeout_s=300)
-async def test_d3_a_silent_link_back_on_the_same_port_renews_the_spent_budget(
+async def test_d3_a_silent_link_back_on_the_same_port_is_renewed_by_the_poller(
     clock, monkeypatch
 ):
     """D3, the other real way: the budget is spent with the link up; then
     the radio goes silent while the serial port STAYS, and the poller
     reconnects it with ``transport.reconnect()`` — no full ``connect()``
-    runs. Receive comes back by itself with ``on_new_connection`` never
-    called: the episode is renewed by ``handle_session_event`` on a
-    session event once the spent task has ended (``rx_repair.py``). The
-    first round's poller change is needed in neither way and is gone."""
+    runs. The sound card is back at the same moment as the link, so this
+    way alone would not show a spent budget; the returned link itself
+    starts a new episode through ``on_new_connection`` from the poller,
+    the way a full ``connect()`` renews a LAN radio."""
     rig = await _listening(clock, monkeypatch, "yaesu")
     radio, backend, pump, session = rig.radio, rig.backend, rig.pump, rig.session
     repair = session._rx_repair
@@ -989,10 +1037,74 @@ async def test_d3_a_silent_link_back_on_the_same_port_renews_the_spent_budget(
             description="the failure cleared by the resumed frames",
             timeout=60.0,
         )
-        assert callers == [], callers
-        assert facts["_reset_audio_silence_repair_episode"] == [
-            "handle_session_event"
-        ], facts
+        assert callers and set(callers) == {"_try_reconnect"}, callers
+    finally:
+        await _close(rig)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_d3_late_sound_card_after_the_link_returns(
+    clock, monkeypatch, personality
+):
+    """D3, late card: the budget is spent; the link returns on the same
+    port (Yaesu ``transport.reconnect()``, Icom ``soft_reconnect``); the
+    sound card appears 5 s AFTER the link, so the reconnect tail finds
+    nothing. Receive comes back by the repair, without Retry. Yaesu
+    renews through the poller's ``on_new_connection``; the serial Icom
+    needs no change — its reconnect moves the CI-V epoch, which
+    ``offer_repair`` already reads as a new episode."""
+    rig = await _listening(clock, monkeypatch, personality)
+    radio, backend, pump, session = rig.radio, rig.backend, rig.pump, rig.session
+    repair = session._rx_repair
+    assert repair is not None
+    callers = _spy_renewal(monkeypatch, repair)
+    connects = []
+    original = radio.connect
+
+    async def counted_connect():
+        connects.append(1)
+        return await original()
+
+    monkeypatch.setattr(radio, "connect", counted_connect)
+    try:
+        backend.set_radio_present(False)
+        await pump.wait_for(
+            lambda: session.rx_restore_failed or None,
+            description="the ONE rx_restore_failed",
+            timeout=120.0,
+        )
+        rig.cable.respond = False
+        if personality == "yaesu":
+            monkeypatch.setattr(
+                radio._transport, "_maybe_reconnect_needed", lambda: True, raising=False
+            )
+        await _wait_link_down(rig)
+        await pump.elapse(10.0)
+        if personality == "icom":
+            # A real device-list read takes seconds, so a repair round
+            # spans the card's arrival instead of burning its budget on
+            # instant failures before the card is there.
+            pump.slow = True
+            pump.read_duration = 2.0
+        rig.cable.respond = True
+        await _wait_link_up(rig)
+        await pump.elapse(5.0)
+        backend.set_radio_present(True)
+        await _wait_capture_back(rig, rig.old_capture)
+        await _inject_newest(rig, pump, 2)
+        await _expect_block(rig.reader, pump, 2)
+        await pump.wait_for(
+            lambda: (not session.rx_restore_failed) or None,
+            description="the failure cleared by the resumed frames",
+            timeout=60.0,
+        )
+        if personality == "yaesu":
+            assert not connects, "the return ran the full connect(): not this way"
+            assert rig.cable.opens >= 2, "the poller did not reconnect the port"
+            assert callers and set(callers) == {"_try_reconnect"}, callers
+        else:
+            assert callers == [], callers
     finally:
         await _close(rig)
 
@@ -1274,11 +1386,22 @@ async def test_two_presses_beside_a_holder_survive_a_receive_only_failure(
         assert session.tx_demand == 2, "a receive failure dropped a TX lease"
         assert radio.state == "transmitting", "the TX leg did not open alone"
         await first.push(_MIC_FRAME)
-        with contextlib.suppress(Exception):
-            await second.release()
+        # subscribe_rx unwinds a listener whose arm failed before releasing the lock, so
+        # unwind this hand-registered one the same way or the next settling fails again.
+        session._rx_subs.remove(late)
+        await late._inner.aclose()
+        await second.release()
         assert radio.state == "transmitting"
-        with contextlib.suppress(Exception):
-            await first.release()
+        pushed: list[bytes] = []
+        push_tx = radio.push_tx
+
+        async def recording_push_tx(audio_data: bytes) -> None:
+            pushed.append(audio_data)
+            await push_tx(audio_data)
+
+        monkeypatch.setattr(radio, "push_tx", recording_push_tx)
+        await first.push(_MIC_FRAME_2)
+        assert pushed == [_MIC_FRAME_2]
     finally:
         gate.set()
         await asyncio.gather(holder, return_exceptions=True)
@@ -1397,64 +1520,92 @@ async def test_a_failed_receive_arm_during_restoration_keeps_the_tx_leg(
             await sub.release()
 
 
-async def test_lan_press_and_release_beside_a_real_reconnect_tail(monkeypatch):
-    """Pt 4: a press and a release beside the REAL reconnect tail of the
-    network radio (the runtime ``IcomRadio`` rebuilding its audio
-    transport and re-establishing through ``_ensure_audio_transport``,
-    not ``LanLikeRadio``). Receive is back after the tail, transmit then
-    works, and no leg is opened twice."""
+async def _lan_tail_setup(monkeypatch, *, teardown=True):
+    """A real LAN session in RECOVERING, its transport torn down, with
+    the start counters installed. Returns the pieces the tail tests use."""
     radio, session, clock = await _real_lan_radio(monkeypatch)
-    try:
-        sub = await session.subscribe_rx("web")
-        assert radio._audio_stream is not None
-        radio._audio_transport._handle_packet(
-            _make_audio_bytes(b"before-cut", send_seq=1)
-        )
-        packet = await sub.get(timeout=2.0)
-        assert packet is not None and packet.data == b"before-cut"
-        advance_rx_silence(clock)
-        session._check_liveness_locked()
-        assert session.state is AudioSessionState.RECOVERING
-        repair = session._rx_repair
-        repair_task = repair._audio_silence_repair_task if repair else None
-        if repair_task is not None:
-            repair_task.cancel()
-            await asyncio.gather(repair_task, return_exceptions=True)
-
+    sub = await session.subscribe_rx("web")
+    assert radio._audio_stream is not None
+    radio._audio_transport._handle_packet(_make_audio_bytes(b"before-cut", send_seq=1))
+    packet = await sub.get(timeout=2.0)
+    assert packet is not None and packet.data == b"before-cut"
+    advance_rx_silence(clock)
+    session._check_liveness_locked()
+    assert session.state is AudioSessionState.RECOVERING
+    repair = session._rx_repair
+    repair_task = repair._audio_silence_repair_task if repair else None
+    if repair_task is not None:
+        repair_task.cancel()
+        await asyncio.gather(repair_task, return_exceptions=True)
+    if teardown:
         await radio._teardown_audio_transport()
-        starts = {"rx": 0, "tx": 0}
-        for name in ("start_rx", "start_tx"):
-            original = getattr(radio, name)
+    starts = {"rx": 0, "tx": 0}
+    for name in ("start_rx", "start_tx"):
+        original = getattr(radio, name)
 
-            async def counted(*args, _name=name, _original=original, **kwargs):
-                starts[_name.removeprefix("start_")] += 1
-                return await _original(*args, **kwargs)
+        async def counted(*args, _name=name, _original=original, **kwargs):
+            starts[_name.removeprefix("start_")] += 1
+            return await _original(*args, **kwargs)
 
-            monkeypatch.setattr(radio, name, counted)
+        monkeypatch.setattr(radio, name, counted)
+    return radio, session, sub, starts
+
+
+async def test_lan_press_held_through_a_real_reconnect_tail(monkeypatch):
+    """Pt 4a: a press held through the REAL reconnect tail of the network
+    radio. Transmit is up after the tail, receive is back, and no leg is
+    opened twice."""
+    radio, session, sub, starts = await _lan_tail_setup(monkeypatch)
+    try:
         entered, gate = _gated(monkeypatch, session, "_rearm_rx")
         tail = asyncio.create_task(radio._ensure_audio_transport())
         await await_until(lambda: entered.is_set())
         assert session._lock.locked()
         lease = await session.acquire_tx("web")
-        await lease.release()
         gate.set()
         await asyncio.wait_for(tail, timeout=5.0)
-
         stream = radio._audio_stream
-        assert stream is not None and stream.state is AudioState.RECEIVING
-        assert session.bus.rx_active and starts["tx"] == 0
+        assert stream is not None and stream.state is AudioState.TRANSMITTING
+        assert starts["tx"] == 1, starts
         radio._audio_transport._handle_packet(
             _make_audio_bytes(b"after-tail", send_seq=2)
         )
         packet = await sub.get(timeout=2.0)
         assert packet is not None and packet.data == b"after-tail"
-
-        lease = await session.acquire_tx("web")
-        assert stream.state is AudioState.TRANSMITTING and starts["tx"] == 1
         await lease.push(b"\x00" * 1920)
         await lease.release()
         assert stream.state is AudioState.RECEIVING
         assert radio._audio_stream is stream, "a leg was opened twice"
+        await sub.release()
+    finally:
+        await _close_lan_radio(radio, session)
+
+
+async def test_lan_lease_released_beside_a_real_reconnect_tail(monkeypatch):
+    """Pt 4b: a lease held before the REAL reconnect tail and released
+    beside it. Transmit is down after the tail and receive is back."""
+    radio, session, sub, starts = await _lan_tail_setup(monkeypatch, teardown=False)
+    try:
+        lease = await session.acquire_tx("web")
+        held_stream = radio._audio_stream
+        assert held_stream is not None and held_stream.state is AudioState.TRANSMITTING
+        await radio._teardown_audio_transport()
+        entered, gate = _gated(monkeypatch, session, "_rearm_rx")
+        tail = asyncio.create_task(radio._ensure_audio_transport())
+        await await_until(lambda: entered.is_set())
+        assert session._lock.locked()
+        await lease.release()
+        assert session.tx_demand == 0
+        gate.set()
+        await asyncio.wait_for(tail, timeout=5.0)
+        stream = radio._audio_stream
+        assert stream is not None and stream.state is AudioState.RECEIVING
+        assert session.bus.rx_active
+        radio._audio_transport._handle_packet(
+            _make_audio_bytes(b"after-tail", send_seq=2)
+        )
+        packet = await sub.get(timeout=2.0)
+        assert packet is not None and packet.data == b"after-tail"
         await sub.release()
     finally:
         await _close_lan_radio(radio, session)
