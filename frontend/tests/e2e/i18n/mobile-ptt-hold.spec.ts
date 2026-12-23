@@ -440,7 +440,7 @@ test('MOR-6372: a tap ends the own latch even when the readback is gone', async 
   await expect(page.getByText(TX_START_REFUSED)).toHaveCount(0);
 });
 
-test('MOR-6372: when the first force_off POST fails after a failed read, the second tap still stops the own latch', async ({ page }) => {
+test('MOR-6372: a stop that did not arrive is repeated when the finger lifts', async ({ page }) => {
   const commands = await prepare(page, {
     failReadsAfterTransmitOn: true,
     failFirstForceOff: true,
@@ -453,11 +453,7 @@ test('MOR-6372: when the first force_off POST fails after a failed read, the sec
 
   await page.waitForTimeout(1000);
   await tapFab(page);
-  await expect.poll(() => commands.filter((command) => command === 'force_off').length, { timeout: 3_000 }).toBe(1);
-  expect(commands.intent()).toBe('transmit');
-
-  await tapFab(page);
-  await expect.poll(() => commands.filter((command) => command === 'force_off').length, { timeout: 3_000 }).toBe(2);
+  await expect.poll(() => commands.filter((command) => command === 'force_off').length, { timeout: 3_000 }).toBeGreaterThanOrEqual(2);
   await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
   await expect(page.getByText(TX_START_REFUSED)).toHaveCount(0);
 });

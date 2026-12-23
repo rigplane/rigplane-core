@@ -131,6 +131,7 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     await flush();
 
     rig.controller.pttOn();
+    await flush();
     rig.controller.transmitOn();
     await flush();
 
@@ -215,12 +216,17 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     await flush();
     firstStop.reject(new Error('network'));
     await flush();
+
+    const retryStop = deferred<Outcome>();
+    rig.holdForceOffWith(retryStop.promise);
     await rig.controller.pttOff();
+    retryStop.reject(new Error('network'));
+    await flush();
 
     rig.controller.pttOn();
     await flush();
 
-    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off', 'force_off']);
     expect(rig.pttCalls).toEqual([]);
   });
 
@@ -235,7 +241,12 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     await flush();
     firstStop.reject(new Error('network'));
     await flush();
+
+    const retryStop = deferred<Outcome>();
+    rig.holdForceOffWith(retryStop.promise);
     await rig.controller.pttOff();
+    retryStop.reject(new Error('network'));
+    await flush();
 
     rig.controller.pttOn();
     await flush();
@@ -244,7 +255,7 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     rig.controller.pttOn();
     await flush();
 
-    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off', 'force_off']);
     expect(rig.pttCalls).toEqual(['ptt_on']);
   });
 
@@ -259,14 +270,19 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     await flush();
     firstStop.reject(new Error('network'));
     await flush();
+
+    const retryStop = deferred<Outcome>();
+    rig.holdForceOffWith(retryStop.promise);
     await rig.controller.pttOff();
+    retryStop.reject(new Error('network'));
+    await flush();
 
     rig.setState({ fresh: true, intent: null });
     await rig.controller.refresh();
     rig.controller.pttOn();
     await flush();
 
-    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
     expect(rig.pttCalls).toEqual(['ptt_on']);
   });
 
@@ -293,19 +309,27 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     rig.holdForceOffWith(stop.promise);
     rig.controller.pttOn();
     await flush();
+
+    const retryStop = deferred<Outcome>();
+    rig.holdForceOffWith(retryStop.promise);
     await rig.controller.pttOff();
 
     const secondStop = deferred<Outcome>();
     rig.holdForceOffWith(secondStop.promise);
     rig.controller.pttOn();
     await flush();
+
+    const secondRetryStop = deferred<Outcome>();
+    rig.holdForceOffWith(secondRetryStop.promise);
     await rig.controller.pttOff();
 
-    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off', 'force_off', 'force_off']);
     expect(rig.pttCalls).toEqual([]);
 
     stop.resolve('accepted');
+    retryStop.resolve('accepted');
     secondStop.resolve('accepted');
+    secondRetryStop.resolve('accepted');
     await flush();
 
     rig.controller.pttOn();
@@ -357,17 +381,21 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     rig.holdForceOffWith(stop.promise);
     rig.controller.pttOn();
     await flush();
+
+    const retryStop = deferred<Outcome>();
+    rig.holdForceOffWith(retryStop.promise);
     await rig.controller.pttOff();
 
     rig.setState({ fresh: true, intent: null });
     await rig.controller.refresh();
     stop.reject(new Error('network'));
+    retryStop.reject(new Error('network'));
     await flush();
 
     rig.controller.pttOn();
     await flush();
 
-    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
     expect(rig.pttCalls).toEqual(['ptt_on']);
     expect(rig.isAudioOpen()).toBe(true);
   });
@@ -381,16 +409,20 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     rig.holdForceOffWith(stop.promise);
     rig.controller.pttOn();
     await flush();
+
+    const retryStop = deferred<Outcome>();
+    rig.holdForceOffWith(retryStop.promise);
     await rig.controller.pttOff();
 
     rig.controller.abandonSession();
     stop.reject(new Error('network'));
+    retryStop.reject(new Error('network'));
     await flush();
 
     rig.controller.pttOn();
     await flush();
 
-    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
     expect(rig.pttCalls).toEqual(['ptt_on']);
     expect(rig.isAudioOpen()).toBe(true);
   });
@@ -411,5 +443,61 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     await Promise.all([automatic, manual]);
 
     expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+  });
+
+  it('w. own latch, the first force_off throws, second press within the gesture arrives as transmitOn(): a second force_off, no transmit_on', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    const firstStop = deferred<Outcome>();
+    rig.holdForceOffWith(firstStop.promise);
+    rig.controller.pttOn();
+    await flush();
+    firstStop.reject(new Error('network'));
+    await flush();
+
+    rig.controller.transmitOn();
+    await flush();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+    expect(rig.pttCalls).toEqual([]);
+  });
+
+  it('x. own latch, the first force_off throws, pttOff(): a second force_off; its acceptance ends the claim, the next press is a hold', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    const firstStop = deferred<Outcome>();
+    rig.holdForceOffWith(firstStop.promise);
+    rig.controller.pttOn();
+    await flush();
+    firstStop.reject(new Error('network'));
+    await flush();
+
+    await rig.controller.pttOff();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+    expect(rig.pttCalls).toEqual([]);
+
+    rig.controller.pttOn();
+    await flush();
+
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+    expect(rig.isAudioOpen()).toBe(true);
+  });
+
+  it('y. the first force_off accepted, pttOff(): no second one', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    rig.controller.pttOn();
+    await flush();
+    await rig.controller.pttOff();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.pttCalls).toEqual([]);
   });
 });

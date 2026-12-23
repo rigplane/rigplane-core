@@ -114,6 +114,8 @@ export class ManagedTxController {
   }
 
   async pttOff(options: { automatic?: boolean } = {}): Promise<void> {
+    // The release of a stop press repeats a stop that is not confirmed yet.
+    if (this.#stopPress && this.#latchStopUnconfirmed) void this.forceOff();
     ++this.#generation;
     this.#flow = 'idle';
     this.#stopPress = false;
@@ -133,6 +135,7 @@ export class ManagedTxController {
   transmitOn(): void {
     if (this.#stopPress) {
       this.#stopPress = false;
+      if (this.#hasOwnLatch()) void this.forceOff();
       return;
     }
     if (!this.dependencies.snapshot().fresh) {
