@@ -127,11 +127,15 @@ def load_hamlib_model_catalog(
         return cached
 
     last_reason = "hamlib model list unavailable: no tools configured"
-    # Tools that PATH (or an explicit path) finds go first, so a Homebrew
-    # ``rigctld`` never outranks a ``rigctl`` on PATH.
-    for tool in sorted(
-        tool_tuple, key=lambda name: "/" not in name and shutil.which(name) is None
-    ):
+    # Tools that PATH (or an explicit path) already resolves keep the
+    # caller's order and run before any Homebrew fallback, so a Homebrew
+    # ``rigctld`` never outranks a ``rigctl`` on PATH. A tool missing
+    # everywhere keeps its original position, and with it the degraded
+    # reason the caller saw before the fallback existed.
+    resolved = [(tool, resolve_hamlib_tool(tool)) for tool in tool_tuple]
+    ordered = [tool for tool, path in resolved if path == tool]
+    ordered += [tool for tool, path in resolved if path != tool]
+    for tool in ordered:
         catalog, reason = _load_from_tool(tool, timeout)
         if catalog is not None:
             _CATALOG_CACHE[cache_key] = catalog

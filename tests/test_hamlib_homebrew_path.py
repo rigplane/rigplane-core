@@ -25,6 +25,9 @@ from rigplane.backends.hamlib_models import (
 )
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "hamlib_rigctl_list.txt"
+_DUMP_CAPS_FIXTURE = (
+    Path(__file__).parent / "fixtures" / "hamlib_dump_caps_ts480.txt"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -225,11 +228,16 @@ def test_bridge_uses_explicit_path_as_is(monkeypatch) -> None:
     assert bridge._rigctld_path == "/custom/bin/rigctld"
 
 
-def test_bridge_resolves_default_rigctld(monkeypatch) -> None:
+def test_bridge_resolves_default_rigctld(monkeypatch, tmp_path: Path) -> None:
     """HamlibBridge's default rigctld goes through the shared helper."""
     from rigplane import hamlib_bridge
     from rigplane.hamlib_bridge import HamlibBridge
 
+    # A controlled PATH holding no Hamlib tools: the bridge's own
+    # ``shutil.which`` must not find a machine Hamlib first.
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
     monkeypatch.setattr(
         hamlib_bridge, "resolve_hamlib_tool", lambda name: f"/opt/homebrew/bin/{name}"
     )
@@ -265,12 +273,24 @@ def test_cli_discover_hamlib_candidates_from_homebrew(
     from cli_main_harness import run_main
 
     homebrew = tmp_path / "opt-homebrew" / "bin"
-    # A real executable: it prints the recorded ``rigctld -l`` table.
-    _tool(homebrew, "rigctld").write_text(
-        f'#!/bin/sh\nexec cat "{_FIXTURE}"\n', encoding="utf-8"
+    homebrew.mkdir(parents=True)
+    args_file = tmp_path / "rigctld-args.txt"
+    # A real executable: it records its arguments, then prints the recorded
+    # ``rigctld -l`` table.
+    rigctld = homebrew / "rigctld"
+    rigctld.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" > "{args_file}"\n'
+        f'exec /bin/cat "{_FIXTURE}"\n',
+        encoding="utf-8",
     )
+    rigctld.chmod(0o755)
+    # A controlled PATH holding no Hamlib tools: a machine Hamlib must not
+    # change what the fallback finds.
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setenv("PATH", _BARE_PATH)
+    monkeypatch.setenv("PATH", str(empty_bin))
     monkeypatch.setattr(hamlib_models, "_MACOS_HOMEBREW_TOOL_DIRS", (str(homebrew),))
     monkeypatch.setattr(
         "rigplane.discovery.discover_serial_radios", AsyncMock(return_value=[])
@@ -289,6 +309,7 @@ def test_cli_discover_hamlib_candidates_from_homebrew(
     assert catalog["sourceTool"] == "rigctld"
     assert catalog["modelCount"] > 0
     assert catalog["degradedReason"] is None
+    assert args_file.read_text(encoding="utf-8").strip() == "-l"
 
 
 def test_bridge_keeps_absolute_path_found_on_path(monkeypatch, tmp_path: Path) -> None:
@@ -302,3 +323,213 @@ def test_bridge_keeps_absolute_path_found_on_path(monkeypatch, tmp_path: Path) -
     bridge = HamlibBridge(_NoRadio(), model="3078")
 
     assert bridge._rigctld_path == expected
+
+
+def test_missing_first_tool_keeps_original_degraded_reason(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A hanging PATH ``rigctl`` still reports the timeout, not ``not found``.
+
+    ``rigctld`` is missing everywhere while ``rigctl`` is on PATH but hangs:
+    the catalog must keep the original ``(rigctld, rigctl)`` order, so the
+    degraded reason stays ``command timed out``.
+    """
+    path_bin = tmp_path / "path-bin"
+    _tool(path_bin, "rigctl")
+    empty_prefix = tmp_path / "empty-homebrew"
+    empty_prefix.mkdir()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("PATH", str(path_bin))
+    monkeypatch.setattr(
+        hamlib_models, "_MACOS_HOMEBREW_TOOL_DIRS", (str(empty_prefix),)
+    )
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[0] == "rigctl":
+            raise subprocess.TimeoutExpired(args, 0.1)
+        raise FileNotFoundError(args[0])
+
+    monkeypatch.setattr(hamlib_models.subprocess, "run", fake_run)
+
+    catalog = load_hamlib_model_catalog(tools=("rigctld", "rigctl"), timeout=0.1)
+
+    assert catalog.models == {}
+    assert catalog.degraded_reason == "hamlib model list unavailable: command timed out"
+    assert catalog.source_tool is None
+
+
+def _write_homebrew_tool(
+    directory: Path, name: str, body: str, args_file: Path | None = None
+) -> Path:
+    """Write a fake Homebrew executable; it records argv when asked."""
+    directory.mkdir(parents=True, exist_ok=True)
+    lines = ["#!/bin/sh"]
+    if args_file is not None:
+        lines.append(f'echo "$@" > "{args_file}"')
+    lines.append(body)
+    path = directory / name
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _pin_homebrew_fallback(
+    monkeypatch, tmp_path: Path, homebrew: Path
+) -> None:
+    """Pin platform/PATH/prefixes so only ``homebrew`` can supply Hamlib."""
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir(exist_ok=True)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setattr(
+        hamlib_models, "_MACOS_HOMEBREW_TOOL_DIRS", (str(homebrew),)
+    )
+
+
+def test_cli_convert_writes_draft_from_homebrew_rigctl(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    """``convert`` through the shipped CLI resolves a Homebrew ``rigctl``.
+
+    Neither the resolver nor the caps loader is replaced: the real lookup
+    finds the fake ``rigctl`` in the patched prefix, the fake answers
+    ``--dump-caps`` with a recorded fixture, and the draft reflects it.
+    """
+    from cli_main_harness import run_main
+
+    homebrew = tmp_path / "homebrew" / "bin"
+    args_file = tmp_path / "rigctl-args.txt"
+    _write_homebrew_tool(
+        homebrew, "rigctl", f'exec /bin/cat "{_FIXTURE}"', args_file
+    )
+    _pin_homebrew_fallback(monkeypatch, tmp_path, homebrew)
+
+    out = tmp_path / "ts480.draft.toml"
+    run = run_main(
+        ["convert", "2028", "--draft-out", str(out)], monkeypatch, capsys
+    )
+
+    assert run.exit_code == 0, run.stderr
+    assert out.exists()
+    text = out.read_text(encoding="utf-8")
+    assert "hamlib_model_id = 2028" in text
+    assert '"USB"' in text
+    assert '"CW-R"' in text
+    assert args_file.read_text(encoding="utf-8").strip() == "-m 2028 --dump-caps"
+
+
+class _FakeCivRadio:
+    """Minimal async-context CI-V radio: the raw pipe the bridge needs."""
+
+    capabilities: frozenset[str] = frozenset()
+    model = "X6200"
+    connected = True
+
+    async def __aenter__(self) -> _FakeCivRadio:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    def add_raw_civ_listener(self, callback: object) -> object:
+        class _Subscription:
+            def close(self) -> None:
+                return None
+
+        return _Subscription()
+
+    async def send_civ_raw_fire_and_forget(self, frame: bytes) -> None:
+        return None
+
+
+class _FakeHamlibCheckRadio:
+    """Minimal radio the shipped ``validate`` read-only checks can complete."""
+
+    capabilities: frozenset[str] = frozenset()
+    model = "X6200"
+    connected = True
+
+    async def __aenter__(self) -> _FakeHamlibCheckRadio:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def get_freq(self, *args: object) -> int:
+        return 14_074_000
+
+
+def test_cli_validate_hamlib_spawns_fallback_rigctld(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    """``validate --provider hamlib`` through the shipped CLI uses the fallback.
+
+    Neither the resolver, the caps loader nor ``HamlibBridge`` is replaced:
+    the real bridge spawns the fake ``rigctld`` from the patched prefix, and
+    the read-only hardware check completes against a fake radio. Only the
+    radio constructors and the TCP-ready poll are faked.
+    """
+    from cli_main_harness import run_main
+
+    from rigplane.backends.config import RigctldBackendConfig
+    from rigplane.cli import _validate
+
+    homebrew = tmp_path / "homebrew" / "bin"
+    args_file = tmp_path / "rigctld-args.txt"
+    expected_rigctld = _write_homebrew_tool(
+        homebrew, "rigctld", "exec /bin/sleep 300", args_file
+    )
+    rigctl_args_file = tmp_path / "rigctl-args.txt"
+    _write_homebrew_tool(
+        homebrew, "rigctl", f'exec /bin/cat "{_DUMP_CAPS_FIXTURE}"', rigctl_args_file
+    )
+    _pin_homebrew_fallback(monkeypatch, tmp_path, homebrew)
+
+    def fake_create_radio(config: object) -> object:
+        if isinstance(config, RigctldBackendConfig):
+            return _FakeHamlibCheckRadio()
+        return _FakeCivRadio()
+
+    monkeypatch.setattr(
+        "rigplane.backends.factory.create_radio", fake_create_radio
+    )
+
+    async def fake_tcp_ready(
+        host: str, port: int, *, timeout: float = 10.0
+    ) -> bool:
+        return True
+
+    monkeypatch.setattr(_validate, "_await_tcp_ready", fake_tcp_ready)
+    monkeypatch.setenv("RIGPLANE_VALIDATION_ALLOW_HARDWARE", "1")
+
+    serial_port = tmp_path / "serial"
+    serial_port.write_text("", encoding="utf-8")
+    run = run_main(
+        [
+            "--model", "X6200",
+            "--backend", "serial",
+            "--serial-port", str(serial_port),
+            "validate",
+            "--provider", "hamlib",
+            "--hardware", "--allow-hardware",
+            "--read-only",
+            "--json",
+        ],
+        monkeypatch,
+        capsys,
+    )
+
+    assert run.exit_code == 0, run.stderr
+    payload = json.loads(run.stdout)
+    assert payload["mode"] == "hardware"
+    assert payload["metadata"]["provider"] == "hamlib"
+    assert rigctl_args_file.read_text(encoding="utf-8").strip() == (
+        "-m 3091 --dump-caps"
+    )
+    parts = args_file.read_text(encoding="utf-8").strip().split()
+    assert parts[0] == str(expected_rigctld)
+    assert Path(parts[0]).is_absolute()
+    assert "-m" in parts and "3091" in parts
+    assert "-r" in parts and parts[parts.index("-r") + 1].startswith("127.0.0.1:")
+    assert "-t" in parts
+    assert "-C" in parts
