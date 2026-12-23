@@ -1344,6 +1344,76 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
     expect(root.querySelector('[data-testid="mw-store-ask"]')?.textContent).toContain('cannot report');
   });
 
+  it('an unreadable row carries the same Clear button but never tunes', async () => {
+    const onClear = vi.fn(async () => ({
+      outcome: 'cleared' as const,
+      group: 0,
+      channel: 2,
+      entry: null,
+      frequencyHz: null,
+      mode: null,
+      message: null,
+    }));
+    const radio = writeRadio({ onClear });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    const row = root.querySelector('[data-testid="mw-row-radio/0/2"]');
+    expect(row?.textContent).toContain('Unreadable');
+    // The same trash button in the same actions column as the stored rows …
+    const clear = root.querySelector('[data-testid="mw-clear-radio/0/2"]') as HTMLElement;
+    expect(clear).not.toBeNull();
+    expect(clear.closest('.mw-actions')).not.toBeNull();
+    // … but no tune face: the row never tunes.
+    expect(row?.querySelector('[data-mw-row]')).toBeNull();
+    (row as HTMLElement).click();
+    flushSync();
+    expect(radio.onTune).not.toHaveBeenCalled();
+
+    clear.click();
+    flushSync();
+    // The unreadable question says its content cannot be read — not a send.
+    expect(root.querySelector('[data-testid="mw-clear-ask"]')?.textContent).toContain('cannot report');
+    expect(onClear).not.toHaveBeenCalled();
+    (root.querySelector('[data-testid="mw-clear-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(onClear).toHaveBeenCalledExactlyOnceWith({ group: 0, channel: 2 });
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Cleared Group 0 · 02.');
+  });
+
+  it('an unnamed stored channel names its frequency and mode once', async () => {
+    // A stored channel with no name: the overwrite question must not fill
+    // the missing name with the frequency and print it again.
+    const fetchPage = vi.fn(async (): Promise<MemoryPageDto> => ({
+      addressing: 'group_channel',
+      group: 0,
+      groups: { first: 0, last: 0 },
+      channels: { first: 0, last: 1 },
+      recall: true,
+      fields: FIELDS,
+      entries: [
+        { group: 0, channel: 0, empty: false, status: 'stored', frequencyHz: 145_250_000, mode: 'FM' },
+        { group: 0, channel: 1, empty: true, status: 'empty' },
+      ],
+    }));
+    const radio = writeRadio({ book: new MemoryBookController(fetchPage) });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '0');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    flushSync();
+
+    const ask = root.querySelector('[data-testid="mw-store-ask"]')?.textContent ?? '';
+    expect(ask).toContain('145.250 000');
+    expect(ask).toContain('FM');
+    // Once — not as the name and again as the frequency.
+    expect(ask.split('145.250 000')).toHaveLength(2);
+  });
+
   it('every Store/Clear dialog carries its own Cancel and Close', async () => {
     const radio = writeRadio();
     const root = render({ radio, vfo: VFO });
