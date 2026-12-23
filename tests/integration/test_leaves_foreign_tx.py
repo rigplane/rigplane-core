@@ -1,0 +1,151 @@
+"""MOR-6200: a transmission RigPlane did not start is left alone.
+
+The production stack of ``test_tx_under_fault_matrix._stand_up_stack`` over
+the ``MockIcomRadio`` LAN simulator with ``ptt_on_session_loss="hold"``: the
+simulated radio keeps transmitting when a session ends, as a radio keyed at
+its own front panel does.
+
+The rows marked ``xfail(strict=True)`` reproduce what Core does today; the fix
+turns each into a pass, and the strict mark then has to go. A process that
+starts after an unclean exit and finds the radio keyed still releases it
+(MOR-4186, ``tests/test_mor4186_startup_unkey.py``).
+
+FAKE RADIO ONLY: the simulator; nothing here can key a real radio.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+
+# Make tests/integration/ importable.
+sys.path.insert(0, str(Path(__file__).parent))
+
+from rigplane_testkit.sim.serve import DEFAULT_KEEPALIVE_HOLD_S  # noqa: E402
+from test_tx_under_fault_matrix import (  # noqa: E402
+    _BUDGETS,
+    _GATE_TIMEOUT_S,
+    _KEY_DEADLINE_S,
+    _LEASE_BUDGET_S,
+    _LINK_FAULT_TOT_S,
+    _SETTLE_S,
+    _Stack,
+    _WsKeyClient,
+    _http_json,
+    _stand_up_stack,
+    _tear_down_stack,
+    _wait_ptt,
+    _wait_ptt_observed,
+    _wait_recovered,
+    _wait_released,
+)
+
+pytestmark = [
+    pytest.mark.mock_integration,
+    pytest.mark.realtime(
+        reason="real UDP simulator, real reconnect and release timing"
+    ),
+]
+
+
+@pytest.fixture
+async def stack(tmp_path: Path) -> AsyncIterator[_Stack]:
+    built = await _stand_up_stack(
+        tmp_path,
+        loss="hold",
+        tot_seconds=_LINK_FAULT_TOT_S,
+        unsolicited=False,
+        sim_options={"keepalive_hold_s": DEFAULT_KEEPALIVE_HOLD_S},
+    )
+    try:
+        await _wait_ptt_observed(built.web, _GATE_TIMEOUT_S)
+        yield built
+    finally:
+        built.sim._set_simulated_ptt(False, wire_set=False)  # noqa: SLF001
+        await _tear_down_stack(built)
+
+
+def _front_panel_key(stack: _Stack) -> None:
+    stack.sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
+
+
+def _ptt_off_writes(stack: _Stack, since: float) -> list[tuple[float, bool]]:
+    return [w for w in stack.sim.ptt_set_writes if w[0] > since and not w[1]]
+
+
+async def _reconnect(stack: _Stack) -> None:
+    token = stack.sim.token
+    stack.sim.drop_session(at=0.05, notice=True)
+    await _wait_recovered(stack.sim, stack.radio, token, _BUDGETS["drop_notice"])
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="MOR-6200: a reconnect releases it"
+)
+async def test_a_reconnect_leaves_the_operators_transmission_alone(
+    stack: _Stack,
+) -> None:
+    _front_panel_key(stack)
+    since = time.monotonic()
+    await _reconnect(stack)
+    await asyncio.sleep(_SETTLE_S)
+    assert _ptt_off_writes(stack, since) == []
+
+
+async def test_a_reconnect_still_releases_our_own_transmission(
+    stack: _Stack,
+) -> None:
+    client = _WsKeyClient("127.0.0.1", stack.web.port)
+    await client.connect()
+    try:
+        assert await client.key("own-key")
+        await _wait_ptt(stack.sim, True, _KEY_DEADLINE_S)
+        await _reconnect(stack)
+        await _wait_ptt(stack.sim, False, _LEASE_BUDGET_S)
+        await _wait_released(stack.composition)
+    finally:
+        await client.close()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="MOR-6200: stopping remote audio releases it",
+)
+async def test_stopping_remote_audio_leaves_the_operators_transmission_alone(
+    stack: _Stack,
+) -> None:
+    await stack.web._controller.set_mode("remote")  # noqa: SLF001
+    status, grant = await _http_json(
+        stack.web.port, "POST", "/api/v1/controller", {"kind": "pro"}
+    )
+    assert status == 201, grant
+    key = grant["controller_key"]
+    control = _WsKeyClient("127.0.0.1", stack.web.port, key)
+    await control.connect()
+    audio = _WsKeyClient("127.0.0.1", stack.web.port, key, path="/api/v1/audio")
+    await audio.connect()
+
+    async def hold(seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            await control.heartbeat()
+            await asyncio.sleep(0.5)
+
+    try:
+        await audio.send({"type": "audio_start", "direction": "tx"})
+        await hold(2.0)
+        _front_panel_key(stack)
+        await hold(2.0)
+        since = time.monotonic()
+        await audio.send({"type": "audio_stop", "direction": "tx"})
+        await hold(_SETTLE_S)
+        assert _ptt_off_writes(stack, since) == []
+    finally:
+        await audio.close()
+        await control.close()
