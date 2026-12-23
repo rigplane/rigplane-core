@@ -472,7 +472,7 @@
 >
   <header class="mw-header">
     <h1>{t('core.memory.open')}</h1>
-    <UiButton variant="quiet" icon label={t('common.action.close')} testid="mw-close" onclick={handleClose}>
+    <UiButton icon label={t('common.action.close')} testid="mw-close" onclick={handleClose}>
       {#snippet children()}<span aria-hidden="true" class="mw-cross">×</span>{/snippet}
     </UiButton>
   </header>
@@ -596,7 +596,7 @@
               <UiButton testid="mw-retry" onclick={handleRetry}>
                 {#snippet children()}{t('common.action.retry')}{/snippet}
               </UiButton>
-              <UiButton variant="quiet" testid="mw-error-close" onclick={handleClose}>
+              <UiButton testid="mw-error-close" onclick={handleClose}>
                 {#snippet children()}{t('common.action.close')}{/snippet}
               </UiButton>
             </div>
@@ -658,7 +658,7 @@
                 <UiButton testid="mw-retry" onclick={handleRetry}>
                   {#snippet children()}{t('common.action.retry')}{/snippet}
                 </UiButton>
-                <UiButton variant="quiet" testid="mw-error-close" onclick={handleClose}>
+                <UiButton testid="mw-error-close" onclick={handleClose}>
                   {#snippet children()}{t('common.action.close')}{/snippet}
                 </UiButton>
               </div>
@@ -675,7 +675,7 @@
            it back. A newer delete replaces the offered undo. -->
       <span class="mw-undo" role="status" data-testid="mw-undo">
         {t('core.memory.window.deleted', { name: lastDeleted.entry.name })}
-        <UiButton variant="quiet" testid="mw-undo-delete" onclick={undoDelete}>
+        <UiButton testid="mw-undo-delete" onclick={undoDelete}>
           {#snippet children()}{t('core.memory.window.undo')}{/snippet}
         </UiButton>
       </span>
@@ -745,7 +745,7 @@
     </div>
   {/snippet}
   {#snippet footer()}
-    <UiButton variant="quiet" testid="mw-name-cancel" onclick={closeNameDialog}>
+    <UiButton testid="mw-name-cancel" onclick={closeNameDialog}>
       {#snippet children()}{t('common.action.cancel')}{/snippet}
     </UiButton>
     <UiButton

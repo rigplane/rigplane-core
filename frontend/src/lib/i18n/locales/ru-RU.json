@@ -442,7 +442,7 @@
   "core.memory.window.sortBy": "Упорядочить каналы: {column}",
   "core.memory.window.tune": "Настроиться",
   "core.memory.window.tuneByNumber": "Настроиться по номеру",
-  "core.memory.window.undo": "Отменить",
+  "core.memory.window.undo": "Вернуть",
   "core.memory.window.unreadable": "Не читается",
   "core.mobile.nav.label": "Навигация по радио",
   "core.mobile.nav.tab.vfo": "VFO",

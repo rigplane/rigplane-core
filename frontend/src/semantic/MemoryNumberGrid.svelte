@@ -42,7 +42,6 @@
   <div class="mw-inline">
     <h3>{t('core.memory.window.tuneByNumber')}</h3>
     <UiButton
-      variant="quiet"
       icon
       label={t('core.memory.window.numberGridWhy')}
       testid="mw-why"

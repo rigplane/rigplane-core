@@ -260,8 +260,7 @@
 
   .ui-footer {
     display: flex;
-    padding: var(--ui-pad);
-    padding-top: 10px;
+    padding: 10px var(--ui-pad);
     background: var(--ui-surface-soft);
     border-top: 1px solid var(--ui-line);
   }

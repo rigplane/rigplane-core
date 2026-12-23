@@ -2,8 +2,8 @@
   import type { Snippet } from 'svelte';
 
   interface Props {
-    /** default / primary / quiet / danger (spec §4). */
-    variant?: 'default' | 'primary' | 'quiet' | 'danger';
+    /** default / primary / danger (spec §4). */
+    variant?: 'default' | 'primary' | 'danger';
     /** Square icon-only button; needs `label`. */
     icon?: boolean;
     /** Pressed/toggled look. */
@@ -123,18 +123,6 @@
     border-color: var(--ui-danger);
   }
 
-  .ui-button.is-quiet {
-    border-color: transparent;
-    background: transparent;
-    color: var(--ui-text-soft);
-  }
-
-  .ui-button.is-quiet:hover {
-    color: var(--ui-text);
-    background: var(--ui-hover);
-    border-color: transparent;
-  }
-
   /* A standalone icon button is framed, never bare (owner window style). */
   .ui-button.is-icon {
     width: var(--ui-icon-button);
@@ -165,11 +153,6 @@
     background: var(--ui-button);
     border-color: var(--ui-edge);
     filter: none;
-  }
-
-  .ui-button.is-quiet[aria-disabled='true']:hover {
-    background: transparent;
-    border-color: transparent;
   }
 
   .ui-button.is-primary[aria-disabled='true']:hover {

@@ -1,6 +1,6 @@
 /**
  * MOR-6208: UiButton — variants, states and accessible names (spec §4).
- * default/primary/quiet/danger, icon (square, labelled), chosen, busy
+ * default/primary/danger, icon (square, labelled), chosen, busy
  * (label kept, full colour, no second press, wait indicator beside it), disabled
  * (dimmed, still under the pointer so its title shows), keyboard focus.
  */
@@ -9,7 +9,7 @@ import { mount, unmount, flushSync, createRawSnippet } from 'svelte';
 
 import UiButton from '../UiButton.svelte';
 
-type Variant = 'default' | 'primary' | 'quiet' | 'danger';
+type Variant = 'default' | 'primary' | 'danger';
 
 const text = (value: string) => createRawSnippet(() => ({ render: () => `<span>${value}</span>` }));
 
@@ -35,7 +35,7 @@ describe('UiButton', () => {
   });
 
   it('renders a text button with variant classes', () => {
-    for (const variant of ['default', 'primary', 'quiet', 'danger'] as Variant[]) {
+    for (const variant of ['default', 'primary', 'danger'] as Variant[]) {
       const { target, component } = setup({ variant }, `Go ${variant}`);
       const el = button(target);
       expect(el.textContent).toContain(`Go ${variant}`);
@@ -109,19 +109,18 @@ describe('UiButton', () => {
     expect(el.getAttribute('title')).toBe('Close the window');
   });
 
-  it('icon button is its own kind, not a bare quiet button', () => {
-    // Owner window style: a standalone icon button is framed; the bare
-    // transparent look belongs to the text `quiet` variant only.
+  it('icon button is its own kind; text buttons are framed by default', () => {
+    // Owner window style: a standalone icon button is framed, and a text
+    // button without a variant renders the default framed look.
     const framed = setup({ icon: true, label: 'Close the window' }, '×');
-    const bare = setup({ variant: 'quiet' }, 'Learn more');
+    const textButton = setup({}, 'Learn more');
     try {
       expect(button(framed.target).classList.contains('is-icon')).toBe(true);
-      expect(button(framed.target).classList.contains('is-quiet')).toBe(false);
-      expect(button(bare.target).classList.contains('is-quiet')).toBe(true);
-      expect(button(bare.target).classList.contains('is-icon')).toBe(false);
+      expect(button(textButton.target).classList.contains('is-icon')).toBe(false);
+      expect(button(textButton.target).classList.contains('is-default')).toBe(true);
     } finally {
       unmount(framed.component);
-      unmount(bare.component);
+      unmount(textButton.component);
     }
   });
 
