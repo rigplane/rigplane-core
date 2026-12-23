@@ -202,8 +202,11 @@ export class MemoryBookController {
       this.#queue.push({ group: page.group, start: last + 1 });
       return;
     }
-    for (let group = page.group + 1; group <= page.groups.last; group += 1) {
-      this.#queue.push({ group });
+    // The group is done — also when a continuation came back empty. Move to
+    // the next group exactly once; the queue never holds more than one
+    // group's pages, so nothing can be enqueued twice.
+    if (page.group < page.groups.last) {
+      this.#queue.push({ group: page.group + 1 });
     }
   }
 }

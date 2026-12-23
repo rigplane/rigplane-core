@@ -127,6 +127,37 @@ describe('MemoryBookController', () => {
     expect(book.error).toBe('lost');
   });
 
+  it('an empty continuation ends the group once — no group is read twice', async () => {
+    // A sparse group: the radio reports channels 1..16 but answers only for
+    // 1..8; the continuation page comes back empty.
+    const fetchPage = vi.fn(async (request: Request) => {
+      const group = request.group ?? 0;
+      const start = request.start ?? 1;
+      if (start > (group === 0 ? 8 : 3)) {
+        return {
+          addressing: 'group_channel', group, groups: { first: 0, last: 1 },
+          channels: { first: 1, last: group === 0 ? 16 : 3 }, recall: true, entries: [],
+        };
+      }
+      const entries: MemoryEntryDto[] = Array.from(
+        { length: group === 0 ? Math.min(8 - start + 1, 25) : 3 - start + 1 },
+        (_, i) => ({ group, channel: start + i, empty: false, name: `G${group}C${start + i}` }),
+      );
+      return {
+        addressing: 'group_channel', group, groups: { first: 0, last: 1 },
+        channels: { first: 1, last: group === 0 ? 16 : 3 }, recall: true, entries,
+      };
+    });
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await vi.waitFor(() => expect(book.status).toBe('ready'));
+
+    const group1Calls = fetchPage.mock.calls.filter(([request]) => request.group === 1);
+    expect(group1Calls).toHaveLength(1);
+    expect(book.entries.filter((entry) => entry.group === 1)).toHaveLength(3);
+    expect(book.entries.filter((entry) => entry.group === 0)).toHaveLength(8);
+  });
+
   it('load restarts from the beginning and cancels the run in flight', async () => {
     const fetchPage = fetchOf(3, 0);
     const book = new MemoryBookController(fetchPage);
