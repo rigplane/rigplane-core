@@ -21,11 +21,10 @@ import {
   measuredPbtRawToHz,
   nrRawToDisplay,
   projectNrLevel,
+  controlDisplaySteps,
   resolveControlContract,
 } from '$lib/radio/filter-controls';
-import type {
-  ControlContract, NrLevelProjection, ControlDisplayDomain,
-} from '$lib/radio/filter-controls';
+import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
 import { decodeControlDomain, encodeControlDomain } from '$lib/radio/control-domain';
 import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { isFieldAvailable, isFieldFreshlyObserved, isFieldRead } from '$lib/state/field-status';
@@ -1269,11 +1268,11 @@ export interface CwProps {
    */
   keySpeedDomain: ControlDisplayDomain | null;
   /**
-   * The profile's `controls.break_in_delay` entry (MOR-6253) as the shared
-   * control contract. With no published domain its `displayDomain` is null and
-   * `CwPanel.svelte` keeps the 0..255 percent slider.
+   * The delays, in ms, that the profile's `controls.break_in_delay` entry
+   * lists (MOR-6253), or null when it publishes none; `CwPanel.svelte` then
+   * keeps the 0..255 percent slider.
    */
-  breakInDelayContract: ControlContract | null;
+  breakInDelaySteps: number[] | null;
 }
 
 export function toCwProps(
@@ -1318,7 +1317,7 @@ export function toCwProps(
       && caps?.audioFftAvailable === true,
     cwPitchDomain: controlDisplayDomain(caps?.controls?.cw_pitch, 5),
     keySpeedDomain: controlDisplayDomain(caps?.controls?.key_speed, 1),
-    breakInDelayContract: resolveControlContract(caps, 'break_in_delay'),
+    breakInDelaySteps: controlDisplaySteps(caps, 'break_in_delay'),
   };
 }
 

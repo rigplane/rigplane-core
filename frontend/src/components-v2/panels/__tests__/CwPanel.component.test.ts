@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
 import type { ControlFeedback } from '$lib/runtime/adapters/panel-adapters';
-import { resolveControlContract } from '$lib/radio/filter-controls';
-import type { ControlContract, ControlDisplayDomain } from '$lib/radio/filter-controls';
+import { controlDisplaySteps } from '$lib/radio/filter-controls';
+import type { ControlDisplayDomain } from '$lib/radio/filter-controls';
 import { toCwProps } from '$lib/runtime/props/panel-props';
 import type { Capabilities, ControlDomain } from '$lib/types/capabilities';
 import { exactDecimalInteger } from '$lib/types/exact-decimal';
@@ -29,7 +29,7 @@ const mockProps = {
   autoTuneAvailable: false,
   cwPitchDomain: null as ControlDisplayDomain | null,
   keySpeedDomain: null as ControlDisplayDomain | null,
-  breakInDelayContract: null as ControlContract | null,
+  breakInDelaySteps: null as number[] | null,
 };
 
 const mockHandlers = {
@@ -93,7 +93,7 @@ function mountPanel(overrides?: Partial<typeof mockProps>) {
       apfDisabled: false, tpfDisabled: false,
       hasCw: true, hasBreakIn: true, hasApf: true, hasTwinPeak: true,
       autoTuneAvailable: false, cwPitchDomain: null, keySpeedDomain: null,
-      breakInDelayContract: null,
+      breakInDelaySteps: null,
     });
   Object.values(mockHandlers).forEach((fn) => fn.mockClear());
   Object.assign(mockFeedback, {
@@ -397,7 +397,7 @@ describe('CwPanel break-in delay table (MOR-6253)', () => {
       })),
     ],
   });
-  const delayContract = (controls: Record<string, ControlDomain>) => resolveControlContract(
+  const delaySteps = (controls: Record<string, ControlDomain>) => controlDisplaySteps(
     { capabilities: ['cw', 'break_in'], receivers: 1, controls } as unknown as Capabilities,
     'break_in_delay',
   );
@@ -409,7 +409,7 @@ describe('CwPanel break-in delay table (MOR-6253)', () => {
       phase: 'idle', busy: false, availability: 'available', outcome: null,
     });
     return mountPanel({
-      breakIn: 1, breakInDelayContract: delayContract({ break_in_delay: tableDomain() }),
+      breakIn: 1, breakInDelaySteps: delaySteps({ break_in_delay: tableDomain() }),
     });
   };
 
@@ -439,7 +439,7 @@ describe('CwPanel break-in delay table (MOR-6253)', () => {
   });
 
   it('keeps the 0..255 percent slider for a radio that publishes no domain (Icom)', () => {
-    const t = mountPanel({ breakIn: 1, breakInDelayContract: delayContract({}) });
+    const t = mountPanel({ breakIn: 1, breakInDelaySteps: delaySteps({}) });
     const input = delayInput(t);
     expect(input.min).toBe('0');
     expect(input.max).toBe('255');

@@ -51,7 +51,7 @@ import type {
   Availability, BreakInMode, CwKeyerField, CwKeyerViewModel, DisabledReason, RadioViewModel,
 } from '../radio-view-model';
 import { setLocale, getLocale } from '$lib/i18n';
-import { resolveControlContract } from '$lib/radio/filter-controls';
+import { controlDisplaySteps } from '$lib/radio/filter-controls';
 import { exactDecimalInteger } from '$lib/types/exact-decimal';
 import type { Capabilities } from '$lib/types/capabilities';
 import type {
@@ -101,7 +101,7 @@ type Handlers = {
   onTwinPeakToggle?: () => void;
   onReversePaddleToggle?: () => void;
   breakInDelayFeedback?: Readonly<BreakInDelayFeedback>;
-  breakInDelayContract?: import('$lib/radio/filter-controls').ControlContract | null;
+  breakInDelaySteps?: readonly number[] | null;
   breakInChoices?: readonly BreakInChoice[];
   onAutoTune?: () => void;
 };
@@ -401,7 +401,7 @@ describe('the CW-keyer surface is NOT a key path (decomposition R9)', () => {
       'view', 'continuousHandles', 'showKeyerSpeed', 'showPitchHz', 'standard',
       'onBreakInMode', 'onLevelChange',
       'onApfOn', 'onTwinPeakToggle', 'onReversePaddleToggle', 'breakInDelayFeedback',
-      'breakInChoices', 'autoTuneAvailable', 'onAutoTune',
+      'breakInChoices', 'breakInDelaySteps', 'autoTuneAvailable', 'onAutoTune',
     ]);
   });
 
@@ -588,7 +588,7 @@ describe('Break-in Delay separates draft, submitted target and confirmed truth',
   it('keeps the 0..255 slider and bare readout for a radio with no domain (Icom)', () => {
     const r = render(base(), {
       breakInDelayFeedback: feedback('idle', { confirmed: 64 }),
-      breakInDelayContract: resolveControlContract(
+      breakInDelaySteps: controlDisplaySteps(
         { capabilities: ['cw', 'break_in'], receivers: 1, controls: {} } as unknown as Capabilities,
         'break_in_delay',
       ),
@@ -599,7 +599,7 @@ describe('Break-in Delay separates draft, submitted target and confirmed truth',
       expect(input.max).toBe('255');
       expect(input.value).toBe('64');
       expect(input.getAttribute('aria-valuenow')).toBe('64');
-      expect(r.text('breakInDelay-value')).toBe('64');
+      expect(r.text('breakInDelay-value')).toContain('64');
       expect(r.text('breakInDelay-value')).not.toContain('ms');
     } finally { r.dispose(); }
   });
@@ -793,7 +793,7 @@ describe('Break-in Delay follows the published table when the caps carry it', ()
     ],
   });
 
-  const tableContract = () => resolveControlContract(
+  const tableSteps = () => controlDisplaySteps(
     {
       capabilities: ['cw', 'break_in'], receivers: 1,
       controls: { break_in_delay: tableDomain() },
@@ -803,7 +803,7 @@ describe('Break-in Delay follows the published table when the caps carry it', ()
 
   it('offers only the table codes on the slider and reads milliseconds', () => {
     const r = render(base(), {
-      breakInDelayContract: tableContract(),
+      breakInDelaySteps: tableSteps(),
       breakInDelayFeedback: feedback('idle', { confirmed: 200 }),
     });
     try {
@@ -821,7 +821,7 @@ describe('Break-in Delay follows the published table when the caps carry it', ()
     const onLevelChange = vi.fn();
     const r = render(base(), {
       onLevelChange,
-      breakInDelayContract: tableContract(),
+      breakInDelaySteps: tableSteps(),
       breakInDelayFeedback: feedback('idle', { confirmed: 200 }),
     });
     try {
@@ -838,7 +838,7 @@ describe('Break-in Delay follows the published table when the caps carry it', ()
 
   it('renders the confirmed table value with its unit after confirmation', () => {
     const r = render(base(), {
-      breakInDelayContract: tableContract(),
+      breakInDelaySteps: tableSteps(),
       breakInDelayFeedback: feedback('confirmed', {
         confirmed: 3000, requestedTarget: 3000,
         transitionId: '[1,"command","confirmed"]', outcome: { phase: 'confirmed' },

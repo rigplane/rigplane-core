@@ -5,7 +5,6 @@
   import { HardwareButton } from '$lib/Button';
   import { ValueControl } from '../controls/value-control';
   import { clamp, rawToPercentDisplay, snapToStep } from '../../primitives/scalar/value-control-core';
-  import { controlRawBounds } from '$lib/radio/filter-controls';
   import { finiteValue, valueText } from '../../primitives/reading-text';
   import { getLocale, t } from '$lib/i18n';
   import type { PresentationPhase } from '../../primitives/control-feedback/control-feedback-presentation';
@@ -52,23 +51,22 @@
   let apfActive = $derived(isApfActive(apfMode));
   const BUSY_DELAY_PHASES = new Set(['submitted', 'queued', 'dispatched', 'awaiting-confirmation']);
   const TERMINAL_DELAY_PHASES = new Set(['confirmed', 'failed', 'timed-out', 'cancelled', 'superseded']);
-  // MOR-6253: a published break-in delay domain puts the slider over the
-  // radio's codes and reads milliseconds; without one the slider stays 0..255.
-  let delayContract = $derived(p.breakInDelayContract ?? null);
-  let delayCodes = $derived(controlRawBounds(delayContract));
+  // MOR-6253: with a published delay list the slider runs over the list and
+  // reads milliseconds; without one it stays 0..255.
+  let delaySteps = $derived(p.breakInDelaySteps ?? null);
   const validDelay = (value: unknown): value is number =>
     typeof value === 'number' && Number.isSafeInteger(value)
-      && (delayCodes === null
-        ? value >= 0 && value <= 255
-        : delayContract!.displayToRaw(value) !== null);
-  /** The slider position: the radio's code when published, the value itself otherwise. */
+      && (delaySteps === null ? value >= 0 && value <= 255 : delaySteps.includes(value));
+  /** The slider position: the place in the published list, else the value itself. */
   const delaySliderValue = (ms: number | null): number | null => {
     if (ms === null) return null;
-    return delayCodes === null ? ms : delayContract!.displayToRaw(ms);
+    return delaySteps === null ? ms : delaySteps.indexOf(ms);
   };
+  const delayFromSlider = (position: number): number | null =>
+    delaySteps === null ? position : delaySteps[position] ?? null;
   /** The reserved output slot widens for the longest published delay. */
-  let delaySlotMinWidth = $derived(delayCodes === null
-    ? undefined : `${delayContract!.displayDomain!.max} ms`.length + 'ch');
+  let delaySlotMinWidth = $derived(delaySteps === null
+    ? undefined : `${delaySteps.at(-1)} ms`.length + 'ch');
   function validDelayFeedback(feedback: ReturnType<typeof getBreakInDelayControlFeedback>): boolean {
     if (feedback.availability === 'unavailable') return feedback.phase === 'unavailable'
       && feedback.confirmed === null && feedback.target === null && feedback.requestedTarget === null
@@ -106,11 +104,11 @@
     }),
     {
       accepts: validDelay,
-      normalize: (value) => delayCodes === null
+      normalize: (value) => delaySteps === null
         ? snapToStep(clamp(value, 0, 255), 1, 0)
-        : (delayContract!.displayToRaw(value) === null ? null : value),
+        : (delaySteps.includes(value) ? value : null),
       draftPolicy: 'normalize',
-      describeTarget: (value) => delayCodes === null
+      describeTarget: (value) => delaySteps === null
         ? rawToPercentDisplay(value) : `${value} ms`,
     },
     onBreakInDelayChange,
@@ -122,7 +120,7 @@
   // and never a '%' without its number.
   const delayText = (value: number | null): string =>
     value === null ? ''
-      : delayCodes === null ? rawToPercentDisplay(value) : `${value} ms`;
+      : delaySteps === null ? rawToPercentDisplay(value) : `${value} ms`;
   const delayLabel = (): string =>
     getLocale() === 'ru-RU' ? 'Задержка break-in' : 'Break-in Delay';
   const DELAY_PHASE_COPY: Record<'en' | 'ru', Record<PresentationPhase, string>> = {
@@ -167,34 +165,20 @@
         ),
   );
   function updateBreakInDelayDraft(event: Event): void {
-    const raw = (event.currentTarget as HTMLInputElement).valueAsNumber;
-    if (delayCodes === null) {
-      breakInDelayLease.input(raw);
-      return;
-    }
-    const ms = delayContract!.rawToDisplay(raw);
+    const ms = delayFromSlider((event.currentTarget as HTMLInputElement).valueAsNumber);
     if (ms !== null) breakInDelayLease.input(ms);
   }
   function commitBreakInDelay(event: Event): void {
     const target = event.currentTarget as HTMLInputElement;
-    if (delayCodes === null) {
-      const restored = breakInDelayLease.commit(target.valueAsNumber);
-      if (restored !== null) target.value = String(restored);
-      return;
-    }
-    const ms = delayContract!.rawToDisplay(target.valueAsNumber);
+    const ms = delayFromSlider(target.valueAsNumber);
     if (ms === null) return;
     const restored = breakInDelayLease.commit(ms);
-    if (restored !== null) {
-      target.value = String(delaySliderValue(restored) ?? target.valueAsNumber);
-    }
+    if (restored !== null) target.value = String(delaySliderValue(restored));
   }
   function cancelBreakInDelay(event?: Event): void {
     const restored = breakInDelayLease.cancel();
     if (event?.currentTarget instanceof HTMLInputElement) {
-      if (restored !== null) {
-        event.currentTarget.value = String(delaySliderValue(restored) ?? restored);
-      }
+      if (restored !== null) event.currentTarget.value = String(delaySliderValue(restored));
     }
   }
   function handleBreakInDelayKeydown(event: KeyboardEvent): void {
@@ -350,8 +334,8 @@
           data-testid="cw-break-in-delay"
           {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.cwBreakIn.id }}
           type="range"
-          min={delayCodes?.min ?? 0}
-          max={delayCodes?.max ?? 255}
+          min="0"
+          max={delaySteps === null ? 255 : delaySteps.length - 1}
           step="1"
           value={delaySliderValue(breakInDelayView.displayed) ?? undefined}
           {...feedbackIntegratedRange}

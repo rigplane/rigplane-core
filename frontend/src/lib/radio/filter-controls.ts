@@ -524,17 +524,26 @@ export function resolveControlContract(
   }
 }
 
-/** The raw codes at the two ends of a published contract, for a control whose
- *  slider runs over the codes because its display values are unevenly spaced;
- *  `null` when the radio publishes nothing usable. */
-export function controlRawBounds(
-  contract: ControlContract | null | undefined,
-): Readonly<{ min: number; max: number }> | null {
-  const domain = contract?.displayDomain;
-  if (!contract || !domain) return null;
-  const min = contract.displayToRaw(domain.min);
-  const max = contract.displayToRaw(domain.max);
-  return min === null || max === null ? null : { min, max };
+/** Every display value of a published control, in code order, for a control
+ *  whose values are unevenly spaced: its slider runs over the positions in this
+ *  list. `null` when the radio publishes nothing usable. */
+export function controlDisplaySteps(
+  caps: Capabilities | null | undefined,
+  key: ControlDomainKey,
+): number[] | null {
+  const contract = resolveControlContract(caps, key);
+  const domain = contract.displayDomain;
+  if (!domain) return null;
+  const first = contract.displayToRaw(domain.min);
+  const last = contract.displayToRaw(domain.max);
+  if (first === null || last === null) return null;
+  const steps: number[] = [];
+  for (let raw = first; raw <= last; raw += 1) {
+    const value = contract.rawToDisplay(raw);
+    if (value === null) return null;
+    steps.push(value);
+  }
+  return steps;
 }
 
 /** Resolve NR display/readback and command encoding from the shared contract. */

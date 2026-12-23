@@ -133,6 +133,8 @@ def test_ftx1_scalar_domains_are_exact_loader_published_capabilities() -> None:
         "squelch",
         # MOR-1676: the raw 0-255 AF level for the v3 AF raw lattice.
         "af_level",
+        # MOR-6253: the CW break-in delay code table (CAT ``SD``).
+        "break_in_delay",
         *_DOMAINS,
     }
     assert first.controls["rf_gain"] == {"raw_min": 0, "raw_max": 255}
