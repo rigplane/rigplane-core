@@ -136,6 +136,22 @@
   });
 </script>
 
+{#snippet chevron()}
+  <svg
+    class="tx-input-device-chevron"
+    viewBox="0 0 12 7"
+    aria-hidden="true"
+    ><path
+      d="M1 1l5 5 5-5"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    /></svg
+  >
+{/snippet}
+
 {#if canList}
   {#if bare}
     <!-- MOR-6325 bare: the dialog card carries the heading, so the hint comes
@@ -167,19 +183,7 @@
               <option value={choice.deviceId} disabled>{savedNotFoundLabel}</option>
             {/if}
           </select>
-          <svg
-            class="tx-input-device-chevron"
-            viewBox="0 0 12 7"
-            aria-hidden="true"
-            ><path
-              d="M1 1l5 5 5-5"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            /></svg
-          >
+          {@render chevron()}
         </div>
         {#if listFailed}
           <p class="tx-input-device-message" role="alert">{t('core.txMic.inputDevice.listFailed')}</p>
@@ -204,26 +208,29 @@
   {:else}
   <fieldset class="tx-input-device" data-testid="tx-input-device" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txMicPath.id }}>
     <legend>{labelText}</legend>
-    <select
-      class="tx-input-device-select"
-      data-testid="tx-input-device-select"
-      aria-label={labelText}
-      value={choice?.deviceId ?? ''}
-      onchange={choose}
-    >
-      <option value="">{t('core.txMic.inputDevice.default')}</option>
-      <!-- A device the browser cannot yet name is not offered: the operator
-           could not tell it apart, and its id changes once the permission
-           is granted. Keyed by position: until then every input has the same
-           empty id, which is no key (two inputs would be one, and the list
-           would be lost). -->
-      {#each devices as device, index (index)}
-        <option value={device.deviceId} disabled={device.label === ''}>{nameOf(device, index)}</option>
-      {/each}
-      {#if choice !== null && savedNotFound}
-        <option value={choice.deviceId} disabled>{savedNotFoundLabel}</option>
-      {/if}
-    </select>
+    <div class="tx-input-device-control">
+      <select
+        class="tx-input-device-select"
+        data-testid="tx-input-device-select"
+        aria-label={labelText}
+        value={choice?.deviceId ?? ''}
+        onchange={choose}
+      >
+        <option value="">{t('core.txMic.inputDevice.default')}</option>
+        <!-- A device the browser cannot yet name is not offered: the operator
+             could not tell it apart, and its id changes once the permission
+             is granted. Keyed by position: until then every input has the same
+             empty id, which is no key (two inputs would be one, and the list
+             would be lost). -->
+        {#each devices as device, index (index)}
+          <option value={device.deviceId} disabled={device.label === ''}>{nameOf(device, index)}</option>
+        {/each}
+        {#if choice !== null && savedNotFound}
+          <option value={choice.deviceId} disabled>{savedNotFoundLabel}</option>
+        {/if}
+      </select>
+      {@render chevron()}
+    </div>
     {#if listFailed}
       <p class="tx-input-device-help" role="alert">{t('core.txMic.inputDevice.listFailed')}</p>
     {/if}
@@ -293,7 +300,7 @@
     padding: 13px 18px;
     border-top: 1px solid var(--ui-line);
   }
-  .tx-input-device.is-bare .tx-input-device-control {
+  .tx-input-device .tx-input-device-control {
     position: relative;
     display: flex;
     align-items: center;
@@ -317,15 +324,18 @@
   .tx-input-device.is-bare select::-ms-expand {
     display: none;
   }
-  .tx-input-device.is-bare .tx-input-device-chevron {
+  .tx-input-device .tx-input-device-chevron {
     position: absolute;
     right: 14px;
     top: 50%;
     transform: translateY(-50%);
     width: 10px;
     height: auto;
-    color: var(--ui-text-soft);
+    color: var(--v2-text-dim);
     pointer-events: none;
+  }
+  .tx-input-device.is-bare .tx-input-device-chevron {
+    color: var(--ui-text-soft);
   }
   .tx-input-device.is-bare .tx-input-device-message {
     margin: 0;
@@ -357,7 +367,10 @@
     width: 100%;
     min-width: 0;
     min-height: 32px;
+    appearance: none;
+    -webkit-appearance: none;
     padding: 4px 8px;
+    padding-right: 28px;
     background: var(--v2-bg-input, #1a1a2e);
     border: 1px solid var(--v2-border);
     border-radius: 3px;
