@@ -3967,6 +3967,23 @@ _HAMLIB_MODEL_ID_BY_TOML = {
     "x6200.toml": 3091,  # RIG_MODEL_X6200
 }
 
+# The model names Hamlib 4.7.2 prints for these numbers (`rigctl -l`).
+_HAMLIB_4_7_2_NAMES = {
+    1035: "FT-991",
+    1051: "FTX-1",
+    2050: "TX-500",
+    3073: "IC-7300",
+    3078: "IC-7610",
+    3081: "IC-9700",
+    3085: "IC-705",
+    3087: "X6100",
+    3090: "IC-905",
+    3091: "X6200",
+    3094: "IC-7300MK2",
+}
+# Our radios Hamlib lists under another model's name.
+_HAMLIB_LISTS_AS = {"FT-991A": "FT-991"}
+
 
 class TestHamlibModelId:
     """MOR-6242: the Hamlib rig_model integer is declared data, never a default."""
@@ -3990,6 +4007,14 @@ class TestHamlibModelId:
         config = load_rig(toml_path)
         assert config.hamlib_model_id == expected
         assert config.to_profile().hamlib_model_id == expected
+
+    @pytest.mark.parametrize("toml_path", _SHIPPED_RIG_TOMLS, ids=lambda p: p.stem)
+    def test_declared_number_is_this_radio_in_hamlibs_list(self, toml_path):
+        config = load_rig(toml_path)
+        if config.hamlib_model_id is None:
+            return
+        listed = _HAMLIB_4_7_2_NAMES[config.hamlib_model_id]
+        assert listed == _HAMLIB_LISTS_AS.get(config.model, config.model)
 
     def test_profile_without_the_field_loads_none(self, tmp_path):
         rig = load_rig(_write_toml(tmp_path, _MINIMAL_TOML))
