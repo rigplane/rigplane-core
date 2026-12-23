@@ -242,4 +242,8 @@
 
 .vc-inert * {
   pointer-events: none !important;
+  /* The tracks and knobs claim touches (`touch-action: none`) for dragging.
+   * A disabled one must not: a swipe over it scrolls the panel. Chromium on
+   * Linux honours the claim even where `pointer-events` is none. */
+  touch-action: auto !important;
 }

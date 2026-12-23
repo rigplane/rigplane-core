@@ -306,11 +306,11 @@ test.describe('touch', () => {
   test.use({ hasTouch: true });
 
   /** A tap near the right end of the track, then a finger swipe from it, up
-   *  and to the left. `tapped` runs between the two. Answers how far the
-   *  swipe scrolled the panel. */
+   *  and to the left. `tapped` runs between the two. Answers a reader of how
+   *  far the panel has scrolled: the scroll can land after the gesture. */
   async function tapAndSwipe(
     page: Page, caseId: string, tapped: () => Promise<void> = async () => {},
-  ): Promise<number> {
+  ): Promise<() => Promise<number>> {
     const slider = page.locator(`[data-case="${caseId}"] [role="slider"]`);
     await slider.evaluate((element) => { element.scrollIntoView({ block: 'center' }); });
     const panel = page.locator('#app');
@@ -325,13 +325,14 @@ test.describe('touch', () => {
       gestureSourceType: 'touch',
     });
     await frame(page);
-    return (await panel.evaluate((element) => element.scrollTop)) - before;
+    return async () => (await panel.evaluate((element) => element.scrollTop)) - before;
   }
 
   for (const id of TOUCH_CASES) {
     test(`${id}: disabled — a tap and a swipe change nothing, the panel scrolls`, async ({ page }) => {
       await open(page, WITNESS);
-      expect(await tapAndSwipe(page, id), 'the panel scrolled').toBeGreaterThan(0);
+      const scrolled = await tapAndSwipe(page, id);
+      await expect.poll(scrolled, { message: 'the panel scrolled' }).toBeGreaterThan(0);
       expect(await page.evaluate(commandsOf, id), 'commands sent').toEqual([]);
     });
 
@@ -340,8 +341,8 @@ test.describe('touch', () => {
       const sent = async () => (await page.evaluate(commandsOf, `${id}--enabled`)).length;
       let afterTap = 0;
       const scrolled = await tapAndSwipe(page, `${id}--enabled`, async () => { afterTap = await sent(); });
-      expect(scrolled, 'the panel stayed').toBe(0);
       await expect.poll(sent, { message: 'the swipe sends a command' }).toBeGreaterThan(afterTap);
+      expect(await scrolled(), 'the panel stayed').toBe(0);
     });
   }
 });
