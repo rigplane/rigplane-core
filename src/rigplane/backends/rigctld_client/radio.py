@@ -357,10 +357,12 @@ class RigctldClientObservationPoller:
         )
         # MOR-6175: the mode list, if connect() has not read it: one
         # ordinary read, made when the link is up and nothing is owed --
-        # never ahead of a queued command.
+        # never ahead of a queued command. MOR-6232 reads the preamp
+        # values the same way, in the same gap.
         queue = self._command_queue
         if not (self._stop_requested or (queue is not None and queue.has_commands)):
             await self._radio._read_modes_once()  # noqa: SLF001
+            await self._radio._read_preamp_lists_once()  # noqa: SLF001
 
     async def _poll_slow(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -888,6 +890,13 @@ class RigctldClientRadio:
         # address is the same daemon.
         self._modes: tuple[str, ...] = ()
         self._modes_asked = False
+        # MOR-6232: the daemon's preamp values in daemon order, read with
+        # ``\dump_state`` once per explicit connect, next to the mode
+        # list. RigPlane level ``i`` selects ``values[i - 1]``; level 0
+        # is off. Empty until the daemon answered; kept while
+        # disconnected.
+        self._preamp_db_values: tuple[int, ...] = ()
+        self._preamp_lists_asked = False
         # The same intentional-disconnect idiom as IcomRadio: set by
         # disconnect(), cleared by connect(), checked by the poller's
         # reconnect so an operator's disconnect is never undone.
@@ -934,11 +943,14 @@ class RigctldClientRadio:
         # MOR-6175: the operator asked back in, so the daemon is asked for
         # its mode list again.
         self._modes_asked = False
+        # MOR-6232: the preamp values are asked again with it.
+        self._preamp_lists_asked = False
         await self._probe_vfo_support()
         await self._publish_managed_tx_command_path()
         # A page fetches the capabilities once per connection epoch, so the
-        # list must be there before connect() returns, not one poll later.
+        # lists must be there before connect() returns, not one poll later.
         await self._read_modes_once()
+        await self._read_preamp_lists_once()
 
     async def _publish_managed_tx_command_path(self) -> None:
         """Publish the live command path to the managed-TX composition.
@@ -1020,6 +1032,17 @@ class RigctldClientRadio:
         Empty until the daemon answered; kept while disconnected.
         """
         return self._modes
+
+    @property
+    def provider_preamp_values(self) -> tuple[int, ...]:
+        """The daemon's preamp values in daemon order.
+
+        MOR-6232. Read with ``\\dump_state`` and kept exactly as the
+        daemon listed them: the values ``l PREAMP`` answers and
+        ``L PREAMP <value>`` accepts back. Empty until the daemon
+        answered; kept while disconnected.
+        """
+        return self._preamp_db_values
 
     @property
     def provider_vfo_scheme(self) -> str:
@@ -1485,13 +1508,15 @@ class RigctldClientRadio:
             "l PREAMP",
             response_lines=1,
             decode=lambda lines: _preamp_db_to_level(
-                _parse_int_level(lines[0], "preamp")
+                _parse_int_level(lines[0], "preamp"), self._preamp_db_values
             ),
         )
 
     async def set_preamp(self, level: int, receiver: int = 0) -> None:
         self._require_main_receiver(receiver, "set_preamp")
-        await self._transport.command(f"L PREAMP {_preamp_level_to_db(level)}")
+        await self._transport.command(
+            f"L PREAMP {_preamp_level_to_db(level, self._preamp_db_values)}"
+        )
 
     async def get_attenuator(self, receiver: int = 0) -> bool:
         self._require_main_receiver(receiver, "get_attenuator")
@@ -1567,6 +1592,36 @@ class RigctldClientRadio:
             self._modes = _decode_mode_list(await self._transport.query_choices("M ?"))
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
             logger.info("rigctld-client mode list unavailable: %s", exc)
+
+    async def _read_preamp_lists_once(self) -> None:
+        """Ask the daemon for its preamp values, once per explicit connect.
+
+        MOR-6232. ``\\dump_state`` is read-only: rigctld answers it from
+        its own capability block and touches nothing on the radio. Like
+        the mode list it waits while a transmit release is owed. No
+        answer, a refusal, or an unparsable block leaves the values as
+        they were (an empty list then allows only level 0); a lost
+        connection is healed by the ordinary reconnect.
+        """
+        composition = getattr(self, "_managed_tx_composition", None)
+        if (
+            self._preamp_lists_asked
+            or self._intentional_disconnect
+            or not self._transport.connected
+            or (composition is not None and composition.release_required)
+        ):
+            return
+        self._preamp_lists_asked = True
+        try:
+            from ..hamlib_probe import parse_dump_state_level_lists
+
+            block = await self._transport.query_dump_state()
+            lists = parse_dump_state_level_lists(block)
+        except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
+            logger.info("rigctld-client preamp list unavailable: %s", exc)
+            return
+        if lists is not None:
+            self._preamp_db_values = lists.preamp_db
 
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
@@ -1675,25 +1730,40 @@ def _parse_func(line: str, name: str) -> bool:
     return stripped == "1"
 
 
-def _preamp_level_to_db(level: int) -> str:
-    """Map a RigPlane preamp level (0/1/2) to a rigctl dB string.
+def _preamp_level_to_db(level: int, values: Sequence[int]) -> str:
+    """Map a RigPlane preamp level to the daemon value it selects.
 
-    Raises ``ValueError`` for any other level. This backend talks to an
-    already-running external rigctld daemon and has no ``RigProfile`` to
-    validate against (unlike ``IcomRadio``/``YaesuCatRadio``, MOR-1522/
-    MOR-1523) — an unrecognized level must fail loud, not be silently
+    Level 0 is off; level ``i`` sends ``values[i - 1]`` -- the daemon's
+    own ``\\dump_state`` list in daemon order, never a hardcoded dB
+    number (MOR-6232: an IC-7300 daemon rejects the old ``10``/``20``
+    with ``RPRT -1`` and accepts ``1``/``2``).
+
+    Raises ``ValueError`` for any level the daemon does not list, before
+    anything is written. This backend talks to an already-running
+    external rigctld daemon and has no ``RigProfile`` to validate
+    against (unlike ``IcomRadio``/``YaesuCatRadio``, MOR-1522/MOR-1523)
+    — an unrecognized level must fail loud, not be silently
     misrepresented on the wire as "preamp off" (MOR-1529).
     """
-    table = {0: "0", 1: "10", 2: "20"}
-    if int(level) not in table:
-        raise ValueError(f"preamp level must be one of {sorted(table)}, got {level}")
-    return table[int(level)]
+    allowed = list(range(len(values) + 1))
+    if int(level) not in allowed:
+        raise ValueError(f"preamp level must be one of {allowed}, got {level}")
+    if int(level) == 0:
+        return "0"
+    return str(values[int(level) - 1])
 
 
-def _preamp_db_to_level(db: int) -> int:
-    """Map a rigctl preamp dB reading to a RigPlane preamp level (0/1/2)."""
+def _preamp_db_to_level(db: int, values: Sequence[int]) -> int:
+    """Map a rigctl preamp reading to a RigPlane preamp level.
+
+    The inverse of :func:`_preamp_level_to_db`: a listed value maps back
+    to its position, anything else off the list is a malformed reading.
+    """
     if db <= 0:
         return 0
-    if db <= 15:
-        return 1
-    return 2
+    try:
+        return list(values).index(db) + 1
+    except ValueError as exc:
+        raise CommandError(
+            f"External rigctld returned unknown preamp value: {db}."
+        ) from exc

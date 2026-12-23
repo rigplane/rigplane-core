@@ -56,6 +56,10 @@ class FakeRigctldState:
     # Raw ``\dump_state`` reply bytes replayed verbatim (for example recorded
     # from a real rigctld). Takes precedence over ``dump_state_model_id``.
     dump_state_raw: bytes | None = None
+    # Preamp dB values the generated ``\dump_state`` block advertises, in
+    # daemon order (MOR-6232). The legacy two-step shape; per-model realism
+    # comes from ``dump_state_raw`` fixtures, never from this default.
+    preamp_db_values: tuple[int, ...] = (10, 20)
     rf_gain: float = 0.5
     af: float = 0.3
     preamp_db: int = 0
@@ -318,7 +322,10 @@ class FakeRigctldServer:
                 return self.state.dump_state_raw
             if self.state.dump_state_model_id is None:
                 return _error(HamlibError.ENIMPL)
-            return _dump_state_block(self.state.dump_state_model_id)
+            return _dump_state_block(
+                self.state.dump_state_model_id,
+                self.state.preamp_db_values,
+            )
 
         return _error(HamlibError.ENIMPL)
 
@@ -385,38 +392,42 @@ def _mode_list(modes: tuple[str, ...]) -> bytes:
     return (" ".join(modes) + "\n").encode("ascii") + _ok()
 
 
-def _dump_state_block(model_id: int) -> bytes:
-    """Realistic ``\\dump_state`` reply shape (Hamlib 4.7 ``rigctld``).
+def _dump_state_block(
+    model_id: int, preamp_db_values: tuple[int, ...] = (10, 20)
+) -> bytes:
+    """Structural ``\\dump_state`` reply shape (Hamlib 4.6/4.7 ``rigctld``).
 
-    Only the first two lines and the trailing ``done`` follow the observed
-    wire shape: line 1 is the protocol version, line 2 the model number,
-    then a variable-length capability block closed by ``done`` (older
-    servers stop after the block without ``done``). The middle lines are
-    representative filler; the probe reads only the first two.
+    The sections mirror the real format the client parses: one RX range,
+    one TX range, one tuning step, one filter, the four scalar lines,
+    then the preamp line carrying *preamp_db_values* (``"0"`` when empty)
+    ahead of the attenuator line, closed by the six mask lines. The probe
+    still reads only the first two (protocol version, model number).
     """
+    preamp_line = " ".join(str(value) for value in preamp_db_values)
     lines = [
         "1",
         str(model_id),
         "0",
-        "0",
-        "0",
-        "0x0",
-        "2400",
-        "0",
-        "100000 30000000 0x2f -1 -1 0x0 0x0",
+        "150000.000000 1500000000.000000 0x1ff -1 -1 0x17e00007 0x1f",
         "0 0 0 0 0 0 0",
+        "150000.000000 1500000000.000000 0x1ff 5000 100000 0x17e00007 0x1f",
         "0 0 0 0 0 0 0",
+        "0x1ff 1",
+        "0 0",
+        "0x1ff 2400",
+        "0 0",
+        "9990",
+        "9990",
+        "10000",
         "0",
-        "0",
-        "144000000 148000000 0x70 -1 -1 0x0 0x0",
-        "430000000 440000000 0x70 -1 -1 0x0 0x0",
-        "0 0 0 0 0 0 0",
-        "0",
-        "0",
-        "0",
-        "0",
-        "0",
-        "done",
+        f"{preamp_line} " if preamp_line else "0",
+        "6 12 18 ",
+        "0xffffffffffffffff",
+        "0xffffffffffffffff",
+        "0xfffffffff7ffffff",
+        "0xfffeff7083ffffff",
+        "0xffffffffffffffff",
+        "0xffffffffffffffbf",
     ]
     return ("\n".join(lines) + "\n").encode("ascii")
 

@@ -51,6 +51,63 @@ _ERROR_HINTS = {
 #: status has stopped speaking the protocol.
 _CHOICE_LINES_MAX = 64
 
+#: Hard cap on the lines of one ``\dump_state`` reply. The recorded
+#: real-daemon replies (``tests/fixtures/rigctld_dump_state_*``) run
+#: 41-81 lines; a peer past four times that has stopped speaking the
+#: protocol and the connection goes, as for an overlong choice reply.
+_DUMP_STATE_LINES_MAX = 256
+
+#: ``\dump_state`` format this client parses. Line 1 of every recorded
+#: reply (Hamlib 4.6/4.7) and of the live 4.7.2 daemon is ``"1"``.
+_DUMP_STATE_FORMAT_VERSION = "1"
+
+#: Scalar lines between the filter section end and the preamp line
+#: (max_rit, max_xit, max_ifshift, announces) in every recorded reply.
+_DUMP_STATE_SCALARS_AFTER_FILTERS = 4
+
+#: Mask lines after the attenuator line (has_get/set_func,
+#: has_get/set_level, has_get/set_parm) that close the format-1 block.
+_DUMP_STATE_MASK_LINES_AFTER_LISTS = 6
+
+
+@dataclass(frozen=True, slots=True)
+class DumpStateBlock:
+    """A complete format-1 ``\\dump_state`` reply and its preamp position.
+
+    The preamp list is the fixed-tail line before the attenuator list:
+    four scalar lines after the filter section end, then preamp, then
+    attenuator (Hamlib 4.6/4.7; the recorded replies in
+    ``tests/fixtures/rigctld_dump_state_*`` pin every shape). The
+    attenuator line is ``lines[preamp_index + 1]`` by construction.
+    """
+
+    lines: tuple[str, ...]
+    preamp_index: int
+
+
+def _dump_state_preamp_index(lines: list[str]) -> int | None:
+    """Index of the preamp line in a partial ``\\dump_state`` reply.
+
+    Skips the two range sections (each closed by a seven-field zero
+    line) and the tuning-step and filter sections (each closed by
+    ``"0 0"``), then steps over the four scalar lines. ``None`` while
+    a closing line is still missing. Callers check the tail length
+    themselves: the attenuator line and the six mask lines after it.
+    """
+    index = 3  # protocol version, rig model, ITU region
+    for end in (
+        "0 0 0 0 0 0 0",
+        "0 0 0 0 0 0 0",
+        "0 0",
+        "0 0",
+    ):
+        while index < len(lines) and lines[index].strip() != end:
+            index += 1
+        if index >= len(lines):
+            return None
+        index += 1
+    return index + _DUMP_STATE_SCALARS_AFTER_FILTERS
+
 
 class RigctldCommandError(CommandError):
     """A nonzero ``RPRT`` result from external ``rigctld``."""
@@ -344,6 +401,70 @@ class RigctldTransport:
             raise CommandError(
                 f"External rigctld returned more than {_CHOICE_LINES_MAX} lines "
                 f"for query {command!r} without a status line."
+            )
+
+    async def query_dump_state(self) -> DumpStateBlock:
+        """Send ``\\dump_state`` and read the whole format-1 capability block.
+
+        Unlike every other rigctld reply the block carries no closing
+        status line, so its length cannot be asked for up front: lines
+        are read one at a time until the sections ahead of the preamp
+        line have closed and the attenuator line plus the six mask
+        lines behind it have arrived. The connection then sits exactly
+        at the next command, as after any other read.
+
+        A refusal, an unreadable line, an unknown format version, or a
+        block longer than :data:`_DUMP_STATE_LINES_MAX` retires the
+        connection: mid-block there is no line a later command could
+        sync to. Callers apply the usual read tolerance (a daemon that
+        cannot answer must not break connecting or control).
+        """
+        command = r"\dump_state"
+        async with self._exchange() as (reader, writer):
+            await self._drain_stale(command, reader, writer)
+            await self._write_line(command, reader, writer)
+            lines: list[str] = []
+            for _ in range(_DUMP_STATE_LINES_MAX):
+                try:
+                    line = await self._read_line(
+                        command, reader, writer, require_trailing_newline=True
+                    )
+                except (CommandError, ValueError) as exc:
+                    # Unreadable or overlong: the rest of the reply is unknown.
+                    await self._close_connection(reader, writer)
+                    raise CommandError(
+                        f"External rigctld returned an unreadable reply to {command!r}."
+                    ) from exc
+                if line.startswith("RPRT "):
+                    # The reply ended cleanly with no block behind it: a
+                    # refusal raises as usual, an empty ``RPRT 0`` is no
+                    # list. Either way the connection stays synced.
+                    code = _parse_rprt(line, command)
+                    if code != 0:
+                        _raise_rprt(command, code)
+                    raise CommandError(
+                        f"External rigctld returned no capability block for {command!r}."
+                    )
+                lines.append(line)
+                if len(lines) == 1 and line.strip() != _DUMP_STATE_FORMAT_VERSION:
+                    await self._close_connection(reader, writer)
+                    raise CommandError(
+                        f"External rigctld returned unsupported dump_state "
+                        f"format version {line!r}."
+                    )
+                preamp_index = _dump_state_preamp_index(lines)
+                if preamp_index is not None and len(lines) >= (
+                    preamp_index + 2 + _DUMP_STATE_MASK_LINES_AFTER_LISTS
+                ):
+                    return DumpStateBlock(lines=tuple(lines), preamp_index=preamp_index)
+            # No complete block behind a whole page of lines: the reply has
+            # no end the next command could be synced to, so the connection
+            # goes.
+            await self._close_connection(reader, writer)
+            raise CommandError(
+                f"External rigctld returned more than {_DUMP_STATE_LINES_MAX} "
+                f"lines for query {command!r} without completing its "
+                f"capability block."
             )
 
     async def query_decoded(

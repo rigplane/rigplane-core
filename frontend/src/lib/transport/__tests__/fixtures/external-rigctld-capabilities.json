@@ -50,6 +50,9 @@
     "stateContractVersion": 1,
     "tx": true,
     "txBands": null,
+    "preValues": [
+      0
+    ],
     "vfoScheme": "single",
     "webrtc": {
       "available": false,

@@ -7,19 +7,23 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 import fake_rigctld
-from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
+import rigplane.core.radio_protocol as canonical_radio_protocol
+from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
+from rigplane.core.radio_protocol import provider_preamp_values
 from rigplane.backends.config import RigctldBackendConfig
 from rigplane.backends.factory import create_radio
 from rigplane.backends.rigctld_client import RigctldClientRadio, RigctldTransport
 from rigplane.backends.rigctld_client.radio import (
     _float_to_level_255,
     _level_255_to_float,
+    _preamp_db_to_level,
     _preamp_level_to_db,
 )
 from rigplane.core.capabilities import CAP_FILTER_WIDTH_READBACK
@@ -39,6 +43,8 @@ from rigplane.runtime.managed_tx_state import (
     ManagedTxEffect,
 )
 from rigplane.testing.timing import VirtualClock, await_until
+from rigplane.web.server import WebConfig, WebServer
+from testkit.test_sim_ftx1_send_cw_text import _request
 
 
 def test_supports_command_gates_vfo_operations_on_observed_provider_support() -> None:
@@ -1415,6 +1421,7 @@ async def test_radio_core_frequency_mode_ptt_and_vfo() -> None:
     assert server.commands_seen == [
         "v",
         "M ?",
+        r"\dump_state",
         "f",
         "F 7050000",
         "f",
@@ -1450,7 +1457,8 @@ async def test_set_mode_without_width_sends_nochange_passband() -> None:
             await radio.disconnect()
 
     # MOR-6175: the connect also read the daemon's mode list once.
-    assert server.commands_seen == ["v", "M ?", "m", "M LSB -1", "m"]
+    # MOR-6232: and its preamp values.
+    assert server.commands_seen == ["v", "M ?", r"\dump_state", "m", "M LSB -1", "m"]
 
 
 async def test_capabilities_report_the_filter_width_an_answering_daemon_reads() -> None:
@@ -1571,9 +1579,11 @@ async def test_failed_core_setters_leave_radio_state_unchanged() -> None:
 
     # ``M`` in the unsupported set refuses the connect-time ``M ?`` too
     # (MOR-6175): an empty mode list, and the connect still succeeds.
+    # MOR-6232: a refused ``\dump_state`` the same way: no preamp values.
     assert server.commands_seen == [
         "v",
         "M ?",
+        r"\dump_state",
         "f",
         "m",
         "t",
@@ -1674,7 +1684,8 @@ async def test_rigctld_levels_roundtrip() -> None:
 
 
 async def test_rigctld_preamp_attenuator_nb_nr() -> None:
-    async with FakeRigctldServer() as server:
+    state = FakeRigctldState(dump_state_model_id=1)
+    async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         try:
@@ -1702,13 +1713,31 @@ def test_preamp_level_to_db_rejects_out_of_domain_level() -> None:
     """MOR-1529: an unrecognized preamp level must fail loud, not be
     silently coerced to OFF (0 dB) — this backend has no ``RigProfile`` to
     validate against (it talks to an already-running external rigctld
-    daemon), so its own fixed 0/1/2 mapping must reject anything else."""
-    for legal in (0, 1, 2):
-        assert _preamp_level_to_db(legal) in {"0", "10", "20"}
+    daemon), so its own mapping must reject anything the daemon's
+    ``\\dump_state`` list does not name."""
+    assert _preamp_level_to_db(0, (1, 2)) == "0"
+    assert _preamp_level_to_db(1, (1, 2)) == "1"
+    assert _preamp_level_to_db(2, (1, 2)) == "2"
+    assert _preamp_level_to_db(1, (10, 20)) == "10"
+    assert _preamp_level_to_db(2, (10, 20)) == "20"
+    assert _preamp_level_to_db(0, ()) == "0"
     with pytest.raises(ValueError, match=r"preamp level must be one of"):
-        _preamp_level_to_db(3)
+        _preamp_level_to_db(3, (1, 2))
     with pytest.raises(ValueError, match=r"preamp level must be one of"):
-        _preamp_level_to_db(-1)
+        _preamp_level_to_db(-1, (1, 2))
+    with pytest.raises(ValueError, match=r"preamp level must be one of"):
+        _preamp_level_to_db(1, ())
+
+
+def test_preamp_db_to_level_maps_readings_back_to_positions() -> None:
+    """MOR-6232: a reading maps back the same way the level selected it."""
+    assert _preamp_db_to_level(0, (1, 2)) == 0
+    assert _preamp_db_to_level(1, (1, 2)) == 1
+    assert _preamp_db_to_level(2, (1, 2)) == 2
+    assert _preamp_db_to_level(10, (10, 20)) == 1
+    assert _preamp_db_to_level(20, (10, 20)) == 2
+    with pytest.raises(CommandError):
+        _preamp_db_to_level(10, (1, 2))
 
 
 async def test_rigctld_set_preamp_out_of_domain_raises_not_silently_off() -> None:
@@ -1719,6 +1748,170 @@ async def test_rigctld_set_preamp_out_of_domain_raises_not_silently_off() -> Non
             with pytest.raises(ValueError, match=r"preamp level must be one of"):
                 await radio.set_preamp(3)
         finally:
+            await radio.disconnect()
+
+
+async def test_rigctld_preamp_follows_the_daemon_listed_values() -> None:
+    """MOR-6232: the IC-705/IC-7300 shape -- the daemon lists ``1 2``.
+
+    Level 1 selects the first listed value and level 2 the second; a
+    level the daemon does not list is refused with a clear error and
+    nothing reaches the wire.
+    """
+    state = FakeRigctldState(dump_state_model_id=3073, preamp_db_values=(1, 2))
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert radio.provider_preamp_values == (1, 2)
+
+            assert await radio.get_preamp() == 0
+            await radio.set_preamp(1)
+            assert await radio.get_preamp() == 1
+            await radio.set_preamp(2)
+            assert await radio.get_preamp() == 2
+            await radio.set_preamp(0)
+            assert await radio.get_preamp() == 0
+
+            assert "L PREAMP 1" in server.commands_seen
+            assert "L PREAMP 2" in server.commands_seen
+            assert "L PREAMP 10" not in server.commands_seen
+            assert "L PREAMP 20" not in server.commands_seen
+
+            server.commands_seen.clear()
+            with pytest.raises(ValueError, match=r"preamp level must be one of"):
+                await radio.set_preamp(3)
+            assert not [cmd for cmd in server.commands_seen if "PREAMP" in cmd]
+        finally:
+            await radio.disconnect()
+
+
+async def test_rigctld_preamp_single_value_daemon_refuses_level_two() -> None:
+    """MOR-6232: a one-value daemon (recorded FT-891 shape, ``10``).
+
+    The single listed value selects level 1; level 2 is refused.
+    """
+    fixture = (
+        Path(__file__).parent / "fixtures" / "rigctld_dump_state_1036_4_7_2.txt"
+    ).read_bytes()
+    state = FakeRigctldState(info="Fake", dump_state_raw=fixture)
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        try:
+            assert radio.provider_preamp_values == (10,)
+
+            await radio.set_preamp(1)
+            assert "L PREAMP 10" in server.commands_seen
+            with pytest.raises(ValueError, match=r"preamp level must be one of"):
+                await radio.set_preamp(2)
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.parametrize("refusal", ["unsupported", "silent"])
+async def test_rigctld_preamp_without_a_list_allows_only_off(refusal: str) -> None:
+    """MOR-6232: a daemon that cannot answer ``\\dump_state`` must not
+    break connecting or control -- and its preamp then allows only off.
+
+    ``unsupported`` refuses the command; ``silent`` never answers it.
+    """
+    if refusal == "unsupported":
+        behavior = FakeRigctldBehavior(unsupported_commands={r"\dump_state"})
+        timeout = 5.0
+    else:
+        behavior = FakeRigctldBehavior(command_delays={r"\dump_state": 30.0})
+        timeout = 0.5
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, timeout=timeout)
+        await radio.connect()
+        try:
+            assert radio.provider_modes != ()
+            assert radio.provider_preamp_values == ()
+
+            # A failed list read retires the connection like a failed mode
+            # read does; the next poll cycle heals it and control works.
+            batch: list[Any] = []
+            poller = radio.create_observation_poller(callback=batch.extend)
+            await poller._reconnect_transport()  # noqa: SLF001
+            await poller._poll_medium()  # noqa: SLF001
+            assert radio.connected
+
+            assert await radio.get_preamp() == 0
+            await radio.set_preamp(0)
+
+            server.commands_seen.clear()
+            with pytest.raises(ValueError, match=r"preamp level must be one of"):
+                await radio.set_preamp(1)
+            assert not [cmd for cmd in server.commands_seen if "PREAMP" in cmd]
+        finally:
+            await radio.disconnect()
+
+
+def test_provider_preamp_values_is_the_one_typed_lookup() -> None:
+    """MOR-6232: every radio class answers the lookup; only a tuple of
+    ints is a statement (the rule :func:`provider_state_vfo_scheme` set,
+    so a test double's ``Mock`` never reaches ``json.dumps``)."""
+    assert "PreampCatalogCapable" in canonical_radio_protocol.__all__
+    assert provider_preamp_values(RigctldClientRadio(host="127.0.0.1", port=0)) == ()
+    assert provider_preamp_values(MagicMock()) is None
+    assert provider_preamp_values(SimpleNamespace(model="Mystery Rig")) is None
+    assert (
+        provider_preamp_values(SimpleNamespace(provider_preamp_values=MagicMock()))
+        is None
+    )
+    assert (
+        provider_preamp_values(SimpleNamespace(provider_preamp_values=[1, 2])) is None
+    )
+    assert (
+        provider_preamp_values(SimpleNamespace(provider_preamp_values=(True, 2)))
+        is None
+    )
+    assert provider_preamp_values(SimpleNamespace(provider_preamp_values=(1, 2))) == (
+        1,
+        2,
+    )
+
+
+async def test_web_capabilities_carry_the_daemon_preamp_levels() -> None:
+    """MOR-6232: the choices the web UI offers match the daemon's list.
+
+    Through the real server, with no profile: a two-value daemon offers
+    levels ``[0, 1, 2]`` on both capability documents, and a daemon with
+    no list offers only off.
+    """
+    state = FakeRigctldState(dump_state_model_id=3073, preamp_db_values=(1, 2))
+    async with FakeRigctldServer(state=state) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        try:
+            await web.start()
+            status, capabilities = await _request(
+                web.port, "GET", "/api/v1/capabilities"
+            )
+            assert status == 200, capabilities
+            assert capabilities["preValues"] == [0, 1, 2]
+            status, info = await _request(web.port, "GET", "/api/v1/info")
+            assert status == 200, info
+            assert info["capabilities"]["preValues"] == [0, 1, 2]
+        finally:
+            await web.stop()
+            await radio.disconnect()
+
+    async with FakeRigctldServer() as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port)
+        await radio.connect()
+        web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        try:
+            await web.start()
+            status, capabilities = await _request(
+                web.port, "GET", "/api/v1/capabilities"
+            )
+            assert status == 200, capabilities
+            assert capabilities["preValues"] == [0]
+        finally:
+            await web.stop()
             await radio.disconnect()
 
 

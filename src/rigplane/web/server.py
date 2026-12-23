@@ -262,6 +262,7 @@ from ..radio_protocol import (
     CivTransactionCapable,
     ProviderOwnedStateCapable,
     provider_mode_catalog,
+    provider_preamp_values,
     provider_state_vfo_scheme,
     ProviderAcquisitionProfileCapable,
     RadioIdentity,
@@ -1084,6 +1085,7 @@ def _provider_owned_capability_facts(
     what can be chosen.
     """
     modes = provider_mode_catalog(radio)
+    preamp = provider_preamp_values(radio)
     return {
         **_provider_owned_topology(radio, caps),
         "freqRanges": [],
@@ -1091,6 +1093,10 @@ def _provider_owned_capability_facts(
         "modeFamilies": {},
         "filters": [],
         "txBands": None,
+        # MOR-6232: the RigPlane preamp levels the daemon lists: level 0
+        # (off) is always valid, levels 1..N select its N values in order.
+        # Unknown (not a provider-owned radio) claims nothing.
+        "preValues": [] if preamp is None else [0, *range(1, len(preamp) + 1)],
     }
 
 
@@ -4978,6 +4984,11 @@ class WebServer:
             modes = provider_mode_catalog(self._radio)
             if modes:
                 capabilities["modes"] = list(modes)
+            # MOR-6232: the same for the preamp choices -- the levels the
+            # daemon lists, with level 0 (off) always valid.
+            preamp = provider_preamp_values(self._radio)
+            if preamp is not None:
+                capabilities["preValues"] = [0, *range(1, len(preamp) + 1)]
         body = json.dumps(
             {
                 # Backward-compatible legacy fields
