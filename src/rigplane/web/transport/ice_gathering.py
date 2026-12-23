@@ -931,6 +931,7 @@ class _TurnAllocation:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     sends: set[asyncio.Task[Any]] = field(default_factory=set)
     refused_peers: set[tuple[str, int]] = field(default_factory=set)
+    logged_peer_failures: set[tuple[str, int]] = field(default_factory=set)
     connection_lost: asyncio.Event = field(default_factory=asyncio.Event)
     close_task: asyncio.Task[None] | None = None
     deadline: float = 0.0
@@ -1361,14 +1362,25 @@ def install_ice_gathering_policy() -> None:
         )
         if peer in allocation.refused_peers:
             raise _TurnPeerRefused
+        now = asyncio.get_running_loop().time()
+        deadline = allocation.deadline
+        connection = allocation.connection
+        # ICE checks need a send budget even after waiting behind a silent peer.
+        if (
+            peer is not None
+            and connection is not None
+            and not _uses_turn_allocation(connection, client, peer)
+        ):
+            deadline = now + TURN_RECOVERY_TIMEOUT_S
         method = request.message_method.name
         failure: TurnFailureReason = TURN_ALLOCATION_LOST
         error_code = None
         retrying = False
+        transient = False
         try:
-            if asyncio.get_running_loop().time() >= allocation.deadline:
+            if now >= deadline:
                 raise TimeoutError
-            async with asyncio.timeout_at(allocation.deadline):
+            async with asyncio.timeout_at(deadline):
                 try:
                     return await client.request(request)
                 except aioice_stun.TransactionFailed as exc:
@@ -1383,28 +1395,33 @@ def install_ice_gathering_policy() -> None:
                 return await client.request(request)
         except aioice_stun.TransactionFailed as exc:
             error_code = exc.response.error_code
-            if peer is None:
-                if error_code not in _TURN_LOSS_ERRORS:
-                    raise
-            elif error_code != 437 and not _uses_turn_allocation(
-                allocation.connection, client, peer
-            ):
-                # One ICE candidate's refusal; 437 is about the allocation itself.
+            if peer is None and error_code not in _TURN_LOSS_ERRORS:
+                raise
+        except (aioice_stun.TransactionError, OSError):
+            transient = True
+
+        if (
+            peer is not None
+            and error_code != 437
+            and not _uses_turn_allocation(connection, client, peer)
+        ):
+            # Cache explicit refusals only, so ICE can retry a silent bind.
+            if not transient:
                 allocation.refused_peers.add(peer)
-                waiters = client.peer_connect_waiters.get(peer)
-                if waiters is not None:
-                    # aioice forwards the exception to every waiter, including cancelled ones.
-                    waiters[:] = [waiter for waiter in waiters if not waiter.done()]
+            waiters = client.peer_connect_waiters.get(peer)
+            if waiters is not None:
+                # aioice forwards the exception to every waiter, including cancelled ones.
+                waiters[:] = [waiter for waiter in waiters if not waiter.done()]
+            if peer not in allocation.logged_peer_failures:
+                allocation.logged_peer_failures.add(peer)
                 logger.warning(
                     "webrtc.turn.peer_refused method=%s error_code=%s",
                     method,
                     error_code,
                 )
-                raise _TurnPeerRefused from None
-            if retrying and error_code == 401:
-                failure = TURN_CREDENTIALS_EXPIRED
-        except (aioice_stun.TransactionError, OSError):
-            pass
+            raise _TurnPeerRefused from None
+        if retrying and error_code == 401:
+            failure = TURN_CREDENTIALS_EXPIRED
 
         logger.warning(
             "webrtc.turn.allocation_lost method=%s error_code=%s",
@@ -1414,7 +1431,7 @@ def install_ice_gathering_policy() -> None:
         )
         _start_turn_close(client, allocation)
         if allocation.on_failure is not None and _uses_turn_allocation(
-            allocation.connection, client
+            connection, client
         ):
             allocation.on_failure(failure)
         if request.message_method == aioice_stun.Method.REFRESH:

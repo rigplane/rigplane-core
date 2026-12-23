@@ -21,8 +21,8 @@ from rigplane.web.transport.ice_gathering import (  # noqa: E402
     TURN_CREDENTIALS_EXPIRED,
     TURN_RECOVERY_TIMEOUT_S,
     IceServer,
-    TurnAllocationError,
     TurnFailureReason,
+    _TurnPeerRefused,
     apply_ice_gathering_policy,
     install_ice_gathering_policy,
 )
@@ -74,6 +74,7 @@ class _TurnDouble(asyncio.DatagramProtocol):
         self.deletions = 0
         self.refresh_errors: list[int] = []
         self.drop_binds = False
+        self.drop_refreshes = False
         self.held_bind_response: (
             asyncio.Future[tuple[bytes, tuple[str, int]]] | None
         ) = None
@@ -162,6 +163,8 @@ class _TurnDouble(asyncio.DatagramProtocol):
                     transaction_id=request.transaction_id,
                     attributes={},
                 )
+        elif attrs["LIFETIME"] and self.drop_refreshes:
+            return
         elif attrs["LIFETIME"] and self.refresh_errors:
             code = self.refresh_errors.pop(0)
             response = _error(
@@ -456,7 +459,7 @@ async def test_silent_queued_binds_share_one_deadline(
             return result
 
         async def bind_queued_peer() -> None:
-            with pytest.raises(TurnAllocationError, match=TURN_ALLOCATION_LOST):
+            with pytest.raises(_TurnPeerRefused):
                 await client.channel_bind(0x4001, queued_peer)
 
         monkeypatch.setattr(client, "request", delay_first_response)
@@ -476,9 +479,12 @@ async def test_silent_queued_binds_share_one_deadline(
         await virtual_clock.elapse(0.25)
         assert queued.done()
         queued.result()
-        await await_until(lambda: double.deletions == 1)
+        assert double.deletions == 0
         assert not client.transactions
         assert double.channel_data == []
+        double.drop_binds = False
+        await client.channel_bind(0x4001, queued_peer)
+        assert double.bound_peers.count(queued_peer) == 2
 
 
 @pytest.mark.timeout(15)
@@ -944,8 +950,11 @@ async def test_relay_loss_without_gather_policy(
 
 
 @pytest.mark.timeout(15)
+@pytest.mark.parametrize("silent", [False, True], ids=["refused", "silent"])
 async def test_bind_refusal_closes_relay_only_for_its_nominated_peer(
+    virtual_clock: VirtualClock,
     caplog: pytest.LogCaptureFixture,
+    silent: bool,
 ) -> None:
     install_ice_gathering_policy()
     double = await _double_with([])
@@ -964,7 +973,7 @@ async def test_bind_refusal_closes_relay_only_for_its_nominated_peer(
 
         await connection.send(b"first payload")
         await await_until(lambda: double.channel_data == [b"first payload"])
-        double._bind_errors.extend([401, 401])  # noqa: SLF001
+        double._bind_errors.append(401)  # noqa: SLF001
 
         other_peer = (_PEER[0], _PEER[1] + 1)
         await client.send_data(b"other peer", other_peer)
@@ -973,15 +982,30 @@ async def test_bind_refusal_closes_relay_only_for_its_nominated_peer(
         assert double.deletions == 0
         assert failures == []
 
+        if silent:
+            double.drop_binds = True
+        else:
+            double._bind_errors.append(401)  # noqa: SLF001
         client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
         await connection.send(b"nominated peer")
+        if silent:
+            await await_until(lambda: double.bound_peers == [_PEER, other_peer, _PEER])
+            assert failures == []
+            await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
         await await_until(client.transport.is_closing)
-        assert double.bound_peers == [_PEER, other_peer, _PEER]
+        # The deletion datagram can still be on its way when the socket closes.
+        await await_until(lambda: double.deletions == 1)
+        assert double.bound_peers[:3] == [_PEER, other_peer, _PEER]
+        if silent:
+            assert all(peer == _PEER for peer in double.bound_peers[3:])
+        else:
+            assert len(double.bound_peers) == 3
         assert _diagnostic_lines(caplog, "webrtc.turn.peer_refused") == [
             "webrtc.turn.peer_refused method=CHANNEL_BIND error_code=401"
         ]
+        error_code = None if silent else 401
         assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
-            "webrtc.turn.allocation_lost method=CHANNEL_BIND error_code=401"
+            f"webrtc.turn.allocation_lost method=CHANNEL_BIND error_code={error_code}"
         ]
     finally:
         await connection.close()
@@ -1000,3 +1024,39 @@ async def test_teardown_closes_both_endpoint_transports() -> None:
     assert double.transport is not None
     assert double.transport.is_closing()
     assert client_transport.is_closing()
+
+
+@pytest.mark.timeout(15)
+async def test_silent_refresh_reports_the_selected_relay_lost_once(
+    virtual_clock: VirtualClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """core#5372: an unanswered Refresh ends the link within the recovery limit."""
+    install_ice_gathering_policy()
+    double = await _double_with([])
+    connection = _relay_only_connection(double)
+    failures: list[TurnFailureReason] = []
+    try:
+        with apply_ice_gathering_policy(on_turn_failure=failures.append):
+            await connection.gather_candidates()
+        (local,) = connection.local_candidates
+        remote = _remote_candidate()
+        await connection.add_remote_candidate(remote)
+        connection.set_selected_pair(1, local.foundation, remote.foundation)
+        double.drop_refreshes = True
+
+        await virtual_clock.elapse(500)
+        await await_until(
+            lambda: any(name == "REFRESH" for name, *_ in double.requests)
+        )
+        assert failures == []
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
+        await await_until(lambda: double.deletions == 1)
+        assert failures == [TURN_ALLOCATION_LOST]
+        assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
+            "webrtc.turn.allocation_lost method=REFRESH error_code=None"
+        ]
+    finally:
+        await connection.close()
+        if double.transport is not None:
+            double.transport.close()

@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+from rigplane.testing.timing import VirtualClock
+
 ice = pytest.importorskip("aioice.ice", reason="needs the [webrtc] extra")
 stun = pytest.importorskip("aioice.stun")
 turn = pytest.importorskip("aioice.turn")
@@ -46,16 +48,25 @@ class _RelaySocket(asyncio.DatagramProtocol):
 
 
 class _TurnResponder(asyncio.DatagramProtocol):
-    def __init__(self, challenge_private: bool) -> None:
+    def __init__(
+        self, challenge_private: bool, private_bind_delay: float | None
+    ) -> None:
         self.transport: asyncio.DatagramTransport
         self.available: list[_RelaySocket] = []
         self.allocations: dict[_Address, _RelaySocket] = {}
-        self.refused: Counter[tuple[_Address, _Address]] = Counter()
+        self.private_attempts: Counter[tuple[_Address, _Address]] = Counter()
         self.accepted: set[_Address] = set()
+        self.private_request_seen = asyncio.Event()
         self.refusal_sent = asyncio.Event()
         self.bind_accepted = asyncio.Event()
         self.deleted = asyncio.Event()
         self.challenge_private = challenge_private
+        self.private_bind_delay = private_bind_delay
+
+    def _send_refusal(self, packet: bytes, addr: _Address) -> None:
+        if not self.transport.is_closing():
+            self.transport.sendto(packet, addr)
+            self.refusal_sent.set()
 
     def datagram_received(self, data: bytes, addr: _Address) -> None:
         if turn.is_channel_data(data):
@@ -101,11 +112,14 @@ class _TurnResponder(asyncio.DatagramProtocol):
             peer = attrs["XOR-PEER-ADDRESS"]
             refused = peer[0].startswith("10.")
             if refused:
-                self.refused[addr, peer] += 1
+                self.private_attempts[addr, peer] += 1
+                self.private_request_seen.set()
+                if self.private_bind_delay is None:
+                    return
                 response_class = stun.Class.ERROR
                 # As captured from the real relay: empty reason, no NONCE, no REALM.
                 response_attrs = {"ERROR-CODE": (401, "")}
-                if self.challenge_private and self.refused[addr, peer] == 1:
+                if self.challenge_private and self.private_attempts[addr, peer] == 1:
                     response_attrs.update(NONCE=_NEXT_NONCE, REALM=_REALM)
                 else:
                     if self.challenge_private:
@@ -127,31 +141,44 @@ class _TurnResponder(asyncio.DatagramProtocol):
         )
         if sign:
             response.add_message_integrity(_KEY)
-        self.transport.sendto(bytes(response), addr)
         if refused and "NONCE" not in response_attrs:
-            self.refusal_sent.set()
+            if self.private_bind_delay:
+                asyncio.get_running_loop().call_later(
+                    self.private_bind_delay, self._send_refusal, bytes(response), addr
+                )
+            else:
+                self._send_refusal(bytes(response), addr)
+            return
+        self.transport.sendto(bytes(response), addr)
         if method == stun.Method.CHANNEL_BIND and not refused:
             self.bind_accepted.set()
 
     async def assert_no_deletion(self) -> None:
         await self.deleted.wait()
-        pytest.fail(f"TURN allocation deleted before teardown, refusals={self.refused}")
+        pytest.fail(
+            f"TURN allocation deleted before teardown, attempts={self.private_attempts}"
+        )
 
 
-def _private_candidate() -> Any:
+def _private_candidate(index: int = 0) -> Any:
     return ice.Candidate(
-        foundation="private-host",
+        foundation=f"private-host-{index}",
         component=1,
         transport="udp",
-        priority=2130706431,
+        priority=2130706431 - index,
         host=_PRIVATE_PEER[0],
-        port=_PRIVATE_PEER[1],
+        port=_PRIVATE_PEER[1] + index,
         type="host",
     )
 
 
 async def _dial(
-    refused: str, *, challenge_private: bool = False
+    refused: str,
+    *,
+    challenge_private: bool = False,
+    private_count: int = 1,
+    private_bind_delay: float | None = 0,
+    connected: asyncio.Event | None = None,
 ) -> tuple[Counter[tuple[_Address, _Address]], list[Any]]:
     """Connect two relay-only peers; ``refused`` names who sees the private one."""
     install_ice_gathering_policy()
@@ -159,7 +186,7 @@ async def _dial(
     unhandled: list[dict[str, Any]] = []
     previous_handler = loop.get_exception_handler()
     loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
-    server = _TurnResponder(challenge_private)
+    server = _TurnResponder(challenge_private, private_bind_delay)
     try:
         async with AsyncExitStack() as cleanup, asyncio.timeout(10):
             server.transport, _ = await loop.create_datagram_endpoint(
@@ -193,7 +220,9 @@ async def _dial(
             (offerer_relay,) = offerer.local_candidates
             (answerer_relay,) = answerer.local_candidates
             assert offerer_relay.type == answerer_relay.type == "relay"
-            assert _private_candidate().priority > answerer_relay.priority
+            assert _private_candidate(private_count - 1).priority > max(
+                offerer_relay.priority, answerer_relay.priority
+            )
 
             sees_private = {
                 "answerer": [answerer],
@@ -201,7 +230,8 @@ async def _dial(
                 "both": [offerer, answerer],
             }[refused]
             for connection in sees_private:
-                await connection.add_remote_candidate(_private_candidate())
+                for index in range(private_count):
+                    await connection.add_remote_candidate(_private_candidate(index))
             public_addr = None
             if challenge_private:
                 public_socket, _ = await loop.create_datagram_endpoint(
@@ -234,14 +264,18 @@ async def _dial(
                 first = checks.create_task(sees_private[0].connect())
                 second_peer = offerer if sees_private[0] is answerer else answerer
                 # An incoming check from the second peer can win nomination.
-                # With one side refused, start it only after that 401 is sent.
                 if refused != "both":
-                    await server.refusal_sent.wait()
+                    if private_bind_delay is None:
+                        await server.private_request_seen.wait()
+                    else:
+                        await server.refusal_sent.wait()
                 if public_addr is not None:
                     await server.bind_accepted.wait()
                     assert public_addr in server.accepted
                 await second_peer.connect()
                 await first
+                if connected is not None:
+                    connected.set()
                 await offerer.send(b"through both relays")
                 assert await answerer.recv() == b"through both relays"
                 await answerer.send(b"and back")
@@ -256,20 +290,53 @@ async def _dial(
             if public_addr is not None:
                 expected.add(public_addr)
             assert server.accepted == expected
-            assert len(server.refused) == len(sees_private), server.refused
+            assert len(server.private_attempts) == len(sees_private) * private_count
         next_turn = loop.create_future()
         loop.call_soon(next_turn.set_result, None)
         await next_turn
         gc.collect()
     finally:
         loop.set_exception_handler(previous_handler)
-    return server.refused, unhandled
+    return server.private_attempts, unhandled
 
 
 @pytest.mark.timeout(15)
 @pytest.mark.parametrize("refused", ["answerer", "offerer", "both"])
 async def test_relay_connects_after_private_peer_refusal(refused: str) -> None:
     await _dial(refused)
+
+
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize(
+    ("private_count", "private_bind_delay"),
+    [(9, 0.25), (1, None)],
+    ids=["nine-delayed-refusals", "silent-private-peer"],
+)
+async def test_relay_connects_after_slow_private_binds(
+    virtual_clock: VirtualClock, private_count: int, private_bind_delay: float | None
+) -> None:
+    connected = asyncio.Event()
+    dial = asyncio.create_task(
+        _dial(
+            "offerer",
+            private_count=private_count,
+            private_bind_delay=private_bind_delay,
+            connected=connected,
+        )
+    )
+    try:
+        # Only the connect waits on timers; the data exchange is real loopback I/O,
+        # which a clock that keeps advancing would outrun.
+        await virtual_clock.elapse_until(
+            lambda: connected.is_set() or dial.done(),
+            limit=10,
+            description="relay dial",
+        )
+        _, unhandled = await dial
+        assert not unhandled, unhandled
+    finally:
+        dial.cancel()
+        await asyncio.gather(dial, return_exceptions=True)
 
 
 @pytest.mark.timeout(15)
