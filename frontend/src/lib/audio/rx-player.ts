@@ -445,10 +445,14 @@ export class RxPlayer {
    *  the backlog trim (the hidden-window path) pulls the queue back to its
    *  priming target afterwards so renewals do not add up. While the window
    *  is hidden the background latency is irrelevant and the wide background
-   *  bounds are deliberate (MOR-3965), so the backlog is left alone. */
+   *  bounds are deliberate (MOR-3965), so the backlog is left alone. The next
+   *  renewal is armed BEFORE the suspend() await: a suspend() that never
+   *  settles must not end the renewal chain (stop() still clears the timer,
+   *  and the ctx check below still aborts this run after stop()). */
   private async _renewContext(): Promise<void> {
     const context = this.ctx;
     if (!context) return;
+    this._armRenewal(WEBKITGTK_RENEWAL_INTERVAL_MS);
     if (context.state === 'running') {
       try { await context.suspend(); } catch { /* resume below either way */ }
     }
@@ -457,7 +461,6 @@ export class RxPlayer {
     if (typeof document === 'undefined' || !document.hidden) {
       this._trimToBounds(this._floorSec);
     }
-    this._armRenewal(WEBKITGTK_RENEWAL_INTERVAL_MS);
   }
 
   private _armRenewal(delayMs: number): void {

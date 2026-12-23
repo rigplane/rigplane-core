@@ -1334,6 +1334,24 @@ describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
     p.stop();
   });
 
+  it('keeps the renewal chain alive when suspend() never settles', async () => {
+    // A suspend() whose promise never resolves must not end the renewal
+    // chain: the next timer is armed before the await, so the following
+    // renewal still runs on the interval.
+    stubUserAgent(WEBKITGTK_UA);
+    ctx.suspend = vi.fn().mockImplementation(() => new Promise<void>(() => {}));   // never settles
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ctx.suspend).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(ctx.suspend).toHaveBeenCalledTimes(3);
+    p.stop();
+  });
+
   it('re-invokes resume() from start() even while an earlier resume() is still pending (Chrome)', () => {
     // MOR-6243 P1 regression: in Chrome a resume() without a user gesture can
     // stay pending for good; the LIVE press re-invokes start() inside a
