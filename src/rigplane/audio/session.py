@@ -544,16 +544,16 @@ class AudioSession:
         A TX start failure unwinds the lease and re-raises.
 
         MOR-6056 A2 (D2): a repair round holds the session lock through
-        its device work — a close, a device-list read and an open,
-        seconds each. A transmit demand never waits for it and does no
-        device work of its own beside a round: the lease counts as
-        demand at once, and the transmit leg comes up with the round or
-        with the first pushed frame (``_converge_for_push``). A transmit
-        device that is really gone is refused there, as before.
+        its device work — seconds each. Beside it (receive being restored,
+        the lock taken) a transmit demand never waits and does no device
+        work of its own: the lease counts as demand at once, and the leg
+        comes up with the round (``_reestablish_locked``) or with the
+        first pushed frame. In a round's backoff the lock is free: the
+        ordinary path runs, and a transmit device that is really gone is
+        refused, as before.
         """
         lease = TxLease(self, owner)
-        repair = self._rx_repair
-        if self._restoring() and repair is not None and repair.running:
+        if self._restoring() and self._lock.locked():
             self._tx_leases.append(lease)
             return lease
         async with self._lock:
@@ -680,6 +680,12 @@ class AudioSession:
                 await sub._inner.aclose()
 
     async def _release_tx(self, lease: TxLease) -> None:
+        if self._restoring() and self._lock.locked() and lease in self._tx_leases:
+            # MOR-6056 A2: beside a round the release returns at once; the
+            # round takes the leg down under its lock before releasing it.
+            self._tx_leases.remove(lease)
+            lease._released = True
+            return
         async with self._lock:
             if lease not in self._tx_leases:
                 lease._released = True
@@ -934,8 +940,28 @@ class AudioSession:
             # stream is TRANSMITTING — drop TX, arm RX, then re-arm TX (the
             # same clean rx_first ordering used from IDLE). RX is brief-gap
             # free for the operator since no RX subscriber existed yet anyway.
-            await self._disarm_tx()
-            await arm_rx()
+            #
+            # MOR-6056 A2: while receive is being restored "transmit up,
+            # receive down" is a normal state. While transmit demand is
+            # held — and for a listener on a USB capture, whose arm has
+            # nothing to open — no working leg is closed for receive.
+            # Elsewhere a failed arm puts the leg back, never leaves it closed.
+            keep = self._restoring() and (
+                bool(self._tx_leases) or self._dead_capture_closable()
+            )
+            if not keep:
+                await self._disarm_tx()
+            try:
+                await arm_rx()
+            except Exception:
+                if keep:
+                    return
+                with contextlib.suppress(Exception):
+                    if self._restoring():
+                        await self._ensure_tx_live()
+                raise
+            if keep:
+                self._rx_armed_at = self._monotonic()
             await self._radio.start_tx()
             self._state = AudioSessionState.RX_TX
             return
@@ -951,15 +977,12 @@ class AudioSession:
             # while ``start_tx`` itself opens the one duplex stream.
             #
             # MOR-6056 A2, one rule for every radio: a failed or missing
-            # RECEIVE leg never stops, delays or closes a transmit leg
-            # that can work by itself. While receive is being restored or
-            # its restoration failed (``_restoring``) a TRANSMIT edge
-            # (acquire, push, release) arms the transmit leg first on its
-            # own merits; a receive arm failing after it raises nothing
-            # and the leg stays up, receive reported exactly as before.
-            # A repair round keeps its raise (its attempt is spent) but
-            # closes no working output. Every other caller keeps the
-            # order and the raises of before.
+            # RECEIVE leg never stops, delays or closes a transmit leg that
+            # can work by itself. While receive is being restored
+            # (``_restoring``) a TRANSMIT edge arms the leg first; a
+            # receive arm failing after it raises nothing and the leg
+            # stays up. A repair round keeps its raise but closes no
+            # working output; every other caller keeps the order of before.
             restoring = self._restoring()
             keep_tx = restoring and tx_demand
             if order == "rx_first" and not closed and not keep_tx:
@@ -981,6 +1004,8 @@ class AudioSession:
                         "audio-session: deferred TX arm failed — RX_ONLY",
                         exc_info=True,
                     )
+                    if tx_demand:
+                        raise  # the demanding caller is told (MOR-6056 A2)
                     await arm_rx()
                     self._state = AudioSessionState.RX_ONLY
                     return
@@ -1086,7 +1111,19 @@ class AudioSession:
     async def _reestablish_locked(self) -> None:
         self._recovering_from = None
         self._rx_resume_pending = bool(self._rx_subs)
-        await self._apply(recover=True)
+        wanted = self._desired(tx_active=True)
+        try:
+            await self._apply(recover=True)
+        finally:
+            # MOR-6056 A2: a transmit demand or release that came in while
+            # this lock was held (``acquire_tx`` / ``_release_tx`` beside a
+            # round) is applied here, under the same lock, before it is
+            # released — after a failed round too.
+            if self._desired(tx_active=True) != wanted or (
+                not self._tx_leases and self._tx_leg_live()
+            ):
+                with contextlib.suppress(Exception):
+                    await self._apply(tx_demand=True)
 
     # ── Health watchdog (MOR-581 — surface only, recovery is step 20) ────
 

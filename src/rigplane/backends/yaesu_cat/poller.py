@@ -691,16 +691,6 @@ class YaesuCatPoller:
                 await self._restore_reopened_provider()
             if getattr(transport, "connected", False) is True:
                 logger.info("YaesuCatPoller: reconnected successfully")
-                # MOR-6056 D3: the returned link is a new connection for
-                # the receive-audio repair — a budget spent on the old
-                # link is forgotten (``on_new_connection``), the way a
-                # full ``connect()`` renews it on a LAN radio. Nothing
-                # runs for a healthy session (never RECOVERING), and a
-                # round is offered only while the link reads up.
-                session = getattr(self._radio, "_audio_session", None)
-                repair = getattr(session, "_rx_repair", None)
-                if repair is not None:
-                    repair.on_new_connection()
         except RadioConnectionError:
             if (
                 not waiting_for_port
