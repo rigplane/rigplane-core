@@ -18,6 +18,7 @@
   "common.action.ok": "OK",
   "common.action.working": "Working…",
   "common.action.retry": "Retry",
+  "common.action.clear": "Clear",
   "common.action.close": "Close",
   "common.action.copy": "Copy",
   "common.action.copied": "Copied",

@@ -1,0 +1,87 @@
+/**
+ * RigPlane shared window elements — single source of colours and sizes.
+ *
+ * MOR-6208. Every colour and size the window components
+ * (frontend/src/components-v2/ui/) use lives here as a `--ui-*` custom
+ * property. `:root` is the dark theme; each light theme overrides the
+ * colours only. The special lcd-blue/lcd-warm themes are dark-backed, so
+ * they take the dark values (no override block). Touch sizes follow the
+ * pointer, not the theme.
+ *
+ * Values: MOR-6181 shared-elements-v1, from the approved memory look.
+ */
+:root {
+  color-scheme: dark;
+
+  /* ── Colours: surfaces ─────────────────────────────── */
+  --ui-surface: #212123;
+  --ui-surface-soft: #28282a;
+  --ui-field: #1b1b1d;
+  --ui-button: #333335;
+  --ui-hover: #303032;
+
+  /* ── Colours: lines ────────────────────────────────── */
+  --ui-line: #414143;
+  --ui-line-thin: #343436;
+  --ui-edge: #545457;
+
+  /* ── Colours: text and accents ─────────────────────── */
+  --ui-text: #f4f4f5;
+  --ui-text-soft: #bdbdc2;
+  --ui-accent: #ffb453;
+  --ui-solid: #ffb453;
+  --ui-on-solid: #22180d;
+  --ui-selected: #413324;
+  --ui-danger: #ffaaa1;
+
+  /* ── Colours: elevation ────────────────────────────── */
+  --ui-shadow: 0 12px 34px #0003;
+  --ui-backdrop: #0005;
+
+  /* ── Sizes: desktop ────────────────────────────────── */
+  --ui-control-height: 36px;
+  --ui-field-height: 38px;
+  --ui-icon-button: 32px;
+  --ui-radius: 7px;
+  --ui-radius-window: 13px;
+  --ui-gap: 10px;
+  --ui-gap-section: 14px;
+  --ui-pad: 20px;
+}
+
+/* Light themes take the same light values (one block, all five names);
+   sizes are inherited from :root. Split per theme if they ever differ. */
+:root[data-theme="solarized-light"],
+:root[data-theme="catppuccin-latte"],
+:root[data-theme="nord-light"],
+:root[data-theme="gruvbox-light"],
+:root[data-theme="github-light"] {
+  color-scheme: light;
+  --ui-surface: #fff;
+  --ui-surface-soft: #f6f6f7;
+  --ui-field: #fff;
+  --ui-button: #fff;
+  --ui-hover: #f2f2f4;
+  --ui-line: #dadadc;
+  --ui-line-thin: #e9e9eb;
+  --ui-edge: #c9c9cb;
+  --ui-text: #202023;
+  --ui-text-soft: #58585f;
+  --ui-accent: #854000;
+  --ui-solid: #ffb453;
+  --ui-on-solid: #23180d;
+  --ui-selected: #fff0d9;
+  --ui-danger: #a12018;
+  --ui-shadow: 0 10px 32px #17171712;
+  --ui-backdrop: #0005;
+}
+
+/* Phone / touch: bigger hit areas, tighter sides. */
+@media (hover: none), (pointer: coarse) {
+  :root {
+    --ui-control-height: 44px;
+    --ui-field-height: 42px;
+    --ui-pad: 12px;
+    --ui-radius-window: 12px;
+  }
+}

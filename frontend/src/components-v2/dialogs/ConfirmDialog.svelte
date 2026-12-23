@@ -21,6 +21,9 @@
   import { CAPABILITY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { t } from '$lib/i18n';
   import type { TransmitCapability } from '$lib/transmit-capabilities';
+  import { fieldClaimsEscape, isBackdropClick, trapTab } from '../ui/dialog-behaviour';
+
+  const CONFIRM_FOCUSABLE = 'button, [href], [tabindex]:not([tabindex="-1"])';
 
   type Props = {
     open: boolean;
@@ -61,33 +64,21 @@
   });
 
   // Escape = cancel; keep the Tab cycle inside the dialog (same trap as
-  // SendReportDialog).
+  // SendReportDialog, shared with the window elements in ui/dialog-behaviour).
   function handleKeydown(ev: KeyboardEvent): void {
-    if (!open) return;
+    if (!open || !modalRoot) return;
     if (ev.key === 'Escape') {
+      // A marked field with text claims this keypress and clears itself.
+      if (fieldClaimsEscape(ev.target)) return;
       ev.preventDefault();
       onCancel();
       return;
     }
-    if (ev.key !== 'Tab' || !modalRoot) return;
-    const focusables = modalRoot.querySelectorAll<HTMLElement>(
-      'button, [href], [tabindex]:not([tabindex="-1"])',
-    );
-    if (focusables.length === 0) return;
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    const active = document.activeElement as HTMLElement | null;
-    if (ev.shiftKey && active === first) {
-      ev.preventDefault();
-      last.focus();
-    } else if (!ev.shiftKey && active === last) {
-      ev.preventDefault();
-      first.focus();
-    }
+    trapTab(modalRoot, ev, CONFIRM_FOCUSABLE);
   }
 
   function handleBackdropClick(ev: MouseEvent): void {
-    if (ev.target === ev.currentTarget) onCancel();
+    if (isBackdropClick(ev)) onCancel();
   }
 </script>
 

@@ -1,5 +1,11 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import {
+    fieldClaimsEscape,
+    isBackdropClick,
+    queryFocusable,
+    trapTab,
+  } from '../components-v2/ui/dialog-behaviour';
 
   interface Props {
     open: boolean;
@@ -22,12 +28,9 @@
   let wasOpen = false;
   let restoreTarget: HTMLElement | null = null;
 
-  const focusable = () => panel?.querySelectorAll<HTMLElement>(
-    'input:not([disabled]), button:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-  ) ?? [];
   const initialFocus = () => panel?.querySelector<HTMLElement>(
     '.content input:not([disabled]), .content select:not([disabled]), .content textarea:not([disabled]), .content button:not([disabled])',
-  ) ?? focusable()[0] ?? panel;
+  ) ?? (panel ? queryFocusable(panel)[0] : undefined) ?? panel;
 
   $effect(() => {
     if (open && !wasOpen) {
@@ -49,22 +52,11 @@
 
   function handleKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
-      requestClose(event);
+      // A marked field with text claims this keypress and clears itself.
+      if (!fieldClaimsEscape(event.target)) requestClose(event);
       return;
     }
-    if (event.key !== 'Tab') return;
-    const nodes = [...focusable()];
-    if (nodes.length === 0) {
-      event.preventDefault();
-      panel?.focus();
-      return;
-    }
-    const first = nodes[0], last = nodes[nodes.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault(); last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault(); first.focus();
-    }
+    if (!panel || !trapTab(panel, event)) return;
   }
 
   // Focus can leave the dialog without the user moving it: a control that
@@ -76,7 +68,7 @@
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (!open || panel?.contains(event.target as Node)) return;
     if (event.key === 'Escape') {
-      requestClose(event);
+      if (!fieldClaimsEscape(event.target)) requestClose(event);
     } else if (event.key === 'Tab') {
       event.preventDefault();
       event.stopPropagation();
@@ -85,7 +77,7 @@
   }
 
   function handleBackdrop(event: MouseEvent): void {
-    if (event.target === event.currentTarget) requestClose(event);
+    if (isBackdropClick(event)) requestClose(event);
   }
 </script>
 

@@ -18,6 +18,7 @@
   "common.action.ok": "ОК",
   "common.action.working": "Выполняется…",
   "common.action.retry": "Повторить",
+  "common.action.clear": "Очистить",
   "common.action.close": "Закрыть",
   "common.action.copy": "Копировать",
   "common.action.copied": "Скопировано",
