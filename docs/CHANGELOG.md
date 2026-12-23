@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- After a dropped radio session, Core could keep sending "PTT off" and refuse the next transmission, because it still waited for a reply the ended session owed. (MOR-6189)
+
 ## [3.6.8] - 2026-12-22
 
 ### Fixed

@@ -93,6 +93,20 @@ class PttReplyLedger:
     def discard(self, entry: OwedReplyEntry | None) -> None:
         self._owed = deque(owed for owed in self._owed if owed is not entry)
 
+    def drop_owed(self) -> int:
+        """Forget every read still owed; return how many there were.
+
+        MOR-6189: called when the CI-V session that dispatched them is
+        replaced. Their replies died with that session, so nothing can pay
+        them; left in place, every answer of the next session pays the
+        oldest one instead of its own read, and a poller keeps the ledger
+        from ever emptying again. The orphan count is kept as it is: a
+        reader compares it across one read.
+        """
+        dropped = len(self._owed)
+        self._owed.clear()
+        return dropped
+
     def note_reply(self, frame: CivFrame) -> OwedReplyEntry | None:
         """Account for a reply already classified by the runtime's D1 gate."""
         now = self._clock()
