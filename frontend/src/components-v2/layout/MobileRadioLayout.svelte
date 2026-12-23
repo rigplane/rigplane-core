@@ -1321,7 +1321,9 @@
 
   .m-radio-power {
     min-height: 44px;
-    margin: 12px;
+    /* MOR-6245: 14 px below — the button sits directly above the setup
+       sheet's first section card. */
+    margin: 12px 12px 14px;
     color: var(--v2-text-primary, #fff);
     background: var(--v2-bg-input, #1a1a2e);
     border: 1px solid var(--v2-border, #2a2a3e);
@@ -2262,6 +2264,20 @@
     border-radius: 0;
     border-left: none;
     border-right: none;
+  }
+
+  /* MOR-6245 — the setup sheet's ANTENNA section keeps the window's spacing
+     rules: 10 px between neighbouring buttons (ANT1/ANT2, ANT1/RX ANT and
+     the section heading above them) and 14 px from the last button to the
+     section below. Scoped to this sheet's panel: the same AntennaPanel in
+     the desktop sidebar keeps its own spacing. The attribute selector's
+     specificity beats the panel's scoped `.controls`/`.button-group`. */
+  :global(.collapsible-panel[data-panel-id='m-antenna'] .controls) {
+    gap: 10px;
+    padding: 10px 10px 14px;
+  }
+  :global(.collapsible-panel[data-panel-id='m-antenna'] .button-group) {
+    gap: 10px;
   }
 
   /* ── Mode grid (in modal) ── */
