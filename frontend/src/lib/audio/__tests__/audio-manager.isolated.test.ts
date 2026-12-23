@@ -33,6 +33,9 @@ const playback: RxPlaybackDiagnostics = {
   scheduledFrames: 0, suspendedDrops: 2, resumeOutcome: 'rejected', lastResumeError: 'NotAllowedError',
 };
 const rxStats = vi.fn((): ReturnType<RxPlayer['stats']> => ({ underruns: 3, bufferDepthMs: 140, droppedFrames: 2, playback }));
+// MOR-6243: which output path the mock player reports — the real player
+// reads its own typed element/destination state; tests set this explicitly.
+let rxOutputPath: 'destination' | 'element' = 'destination';
 const txStart = vi.fn().mockResolvedValue(null);
 const txStop = vi.fn();
 const txApplyServerCodec = vi.fn(() => ({ switched: false, error: null }));
@@ -47,7 +50,7 @@ let txSend: ((data: ArrayBuffer) => void) | null = null;
 type ConsumedRxPlayer = Pick<RxPlayer,
   'start' | 'stop' | 'flush' | 'setJitterBounds' | 'stats' | 'diagnosticSnapshot'
   | 'setFocus' | 'setSplitStereo' | 'setChannelGainDb'
-  | 'focus' | 'splitStereo' | 'mainGainDb' | 'subGainDb' | 'volume'>;
+  | 'focus' | 'splitStereo' | 'mainGainDb' | 'subGainDb' | 'volume' | 'outputPath'>;
 
 vi.mock('../rx-player', () => ({
   RxPlayer: class implements ConsumedRxPlayer {
@@ -67,6 +70,7 @@ vi.mock('../rx-player', () => ({
     get subGainDb() { return 0; }
     get volume() { return 1; }
     set volume(_value: number) {}
+    get outputPath(): 'destination' | 'element' { return rxOutputPath; }
   },
 }));
 
@@ -866,6 +870,7 @@ describe('AudioManager audio_stats uplink (MOR-585)', () => {
     vi.unstubAllGlobals();
     vi.useFakeTimers();
     FakeWebSocket.instances = [];
+    rxOutputPath = 'destination';
     vi.stubGlobal('WebSocket', FakeWebSocket);
     vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5173' });
   });
@@ -957,11 +962,41 @@ describe('AudioManager audio_stats uplink (MOR-585)', () => {
     audioManager.stopRx();
   });
 
+  // MOR-6243: on the direct ctx.destination path a rejected resume() with a
+  // RUNNING context is a stale outcome — sound plays — so it must not
+  // notify. Only a suspended context makes the rejection the live failure.
+  it('destination path: a rejected resume() with a RUNNING context does not notify', async () => {
+    const { audioManager } = await import('../audio-manager');
+    const notify = vi.fn();
+    audioManager.setOperatorNotifier(notify);
+    audioManager.startRx();
+    FakeWebSocket.instances[0].open();
+    const saved = { ...playback };
+    try {
+      playback.contextState = 'running';
+      playback.resumeOutcome = 'rejected';
+      playback.lastResumeError = 'NotAllowedError';
+      vi.advanceTimersByTime(4500);
+      expect(notify).not.toHaveBeenCalled();
+      // A suspended context with a rejected resume() is the live failure.
+      playback.contextState = 'suspended';
+      vi.advanceTimersByTime(1500);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(
+        'error', expect.not.stringContaining('NotAllowedError'), 'rxAudioResumeFailed',
+      );
+    } finally {
+      Object.assign(playback, saved);
+      audioManager.stopRx();
+    }
+  });
+
   // MOR-6243 review: on the WebKitGTK element path the AudioContext is
   // 'running' while the output element's play() was rejected (autoplay
   // policy) — LIVE is on, nothing is heard. The operator notification must
   // not be gated on a suspended context.
-  it('a rejected output play() with a RUNNING context still notifies, once per distinct failure', async () => {
+  it('element path: a rejected output play() with a RUNNING context still notifies, once per distinct failure', async () => {
+    rxOutputPath = 'element';
     const { audioManager } = await import('../audio-manager');
     const notify = vi.fn();
     audioManager.setOperatorNotifier(notify);

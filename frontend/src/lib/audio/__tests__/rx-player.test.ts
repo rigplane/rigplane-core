@@ -1166,8 +1166,11 @@ describe('RxPlayer mono routing (MOR-239)', () => {
 });
 
 describe('RxPlayer WebKitGTK element output (MOR-6243)', () => {
-  // WebKitGTK 2.54.4 (GNOME runtime 50) plays AudioContext.destination
-  // silently; on that engine the graph must end at a
+  // WebKitGTK 2.54.4 (GNOME runtime 50) paces web-audio chunks by the
+  // system clock with sound-card clock correction off, about 40 ms over
+  // playback; a sound card ahead of the system clock makes every later
+  // chunk too late, so each is dropped while the context reports "running".
+  // On that engine the graph must end at a
   // MediaStreamAudioDestinationNode whose stream plays through an
   // HTMLAudioElement (see audio-engine.ts).
   const WEBKITGTK_UA =
@@ -1221,6 +1224,7 @@ describe('RxPlayer WebKitGTK element output (MOR-6243)', () => {
 
   it('ends the graph at a media-stream destination and plays its stream through an element', async () => {
     const p = startWithUA(WEBKITGTK_UA);
+    expect(p.outputPath).toBe('element');
     expect(ctx.createMediaStreamDestination).toHaveBeenCalledTimes(1);
     const [shaper] = ctx._shapers;
     const dest = ctx._mediaDests[0];
@@ -1240,6 +1244,7 @@ describe('RxPlayer WebKitGTK element output (MOR-6243)', () => {
     ['Chrome on Linux', CHROME_LINUX_UA],
   ])('keeps the direct ctx.destination path and creates no element on %s', (_name, ua) => {
     const p = startWithUA(ua);
+    expect(p.outputPath).toBe('destination');
     expect(ctx.createMediaStreamDestination).not.toHaveBeenCalled();
     expect(created.length).toBe(0);
     const [shaper] = ctx._shapers;

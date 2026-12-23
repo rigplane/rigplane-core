@@ -4,9 +4,11 @@
  * platform helpers in the tree answer different questions
  * (install-prompt-utils.ts: install prompts; keyboard-map.ts: key labels).
  *
- * WebKitGTK 2.54.4 (GNOME runtime 50, published 2026-12-08) renders
- * AudioContext.destination silently: the context runs and its clock advances,
- * but every output sample is zero. In that same engine the measured cure
+ * WebKitGTK 2.54.4 (GNOME runtime 50, published 2026-12-08) paces web-audio
+ * chunks by the system clock with sound-card clock correction off, about
+ * 40 ms over playback; a sound card running ahead of the system clock makes
+ * every later chunk too late, so each is dropped while the AudioContext
+ * still reports "running". In that same engine the measured cure
  * (MOR-6243) is to terminate the graph at a MediaStreamAudioDestinationNode
  * and play its stream through an HTMLAudioElement. Every other engine —
  * macOS WKWebView, Windows WebView2, Chrome, Firefox, iOS, Android — keeps

@@ -6,8 +6,11 @@
  *                                 ├─ [0] → mainGain → mainPanner ─┐
  *                                 └─ [1] → subGain  → subPanner  ─┴→ limiterIn → limiter → destination
  *
- * Output tail (MOR-6243): on WebKitGTK, whose AudioContext.destination is
- * silent, the limiter ends at a MediaStreamAudioDestinationNode played
+ * Output tail (MOR-6243): WebKitGTK paces web-audio chunks by the system
+ * clock with sound-card clock correction off (about 40 ms over playback);
+ * a sound card ahead of the system clock makes every later chunk too late,
+ * so each is dropped while the context still reports "running". On that
+ * engine the limiter ends at a MediaStreamAudioDestinationNode played
  * through an HTMLAudioElement instead (see audio-engine.ts); every other
  * engine keeps the direct ctx.destination connection above.
  *
@@ -307,6 +310,15 @@ export class RxPlayer {
 
   get active(): boolean {
     return this.ctx !== null && this.ctx.state !== 'closed';
+  }
+
+  /** The live RX output path (MOR-6243): 'element' while the graph ends at
+   *  the WebKitGTK media-stream element, 'destination' on the direct
+   *  ctx.destination path (including the no-MediaStream-API fallback). The
+   *  audio-manager's resume-failure rule differs per path (see its
+   *  _sendAudioStats). */
+  get outputPath(): 'destination' | 'element' {
+    return this.outputElement !== null ? 'element' : 'destination';
   }
 
   /** Start (or resume) playback.
