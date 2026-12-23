@@ -1476,6 +1476,15 @@ audio_candidate_summary`). The `/api/v1/audio` error frame does not change: it
 carries the category, never the detail reason. This is an additive field; the
 schema version remains 1.
 
+When the refusal is one direction's own (MOR-6241), `detail` also carries
+`missingDirection`, `"rx"` or `"tx"`: the direction whose device is missing. It
+is present for `no_rx_device`, `no_tx_device` and for `override_not_found`, and
+absent for every other reason. It names no device. Receive and transmit select
+their device each on its own: a receive start asks only for a capture device, a
+transmit start only for a playback device, and each is refused with its own
+reason when that device is missing while the other direction keeps running
+(`src/rigplane/audio/usb_driver.py: _select_usb_audio_devices`).
+
 On `device_in_use` only, `detail` also says what the refusal saw (MOR-5628):
 
 ```json

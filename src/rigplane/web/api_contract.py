@@ -296,7 +296,9 @@ class AudioStartFailureDetailRecord(TypedDict):
     ``unclassified``. Receivers keep a value they do not know.
     ``candidates`` is what the OS lists for the radio, or ``None`` when no
     list was taken. ``pairingCheck`` is an optional machine-readable cause
-    for a pairing refusal.
+    for a pairing refusal. ``missingDirection`` (MOR-6241) is the direction
+    whose device is missing, ``rx`` or ``tx``, when the refusal is one
+    direction's own; absent for every other refusal.
 
     On ``device_in_use`` only, the keys of :class:`AudioBusyFactsRecord` are
     also present (MOR-5628): ``endpoint``, ``mode``, ``holderInfo`` and, when
@@ -318,6 +320,7 @@ class AudioStartFailureDetailRecord(TypedDict):
     reason: str
     candidates: list[AudioCandidateSummaryRecord] | None
     pairingCheck: NotRequired[str]
+    missingDirection: NotRequired[Literal["rx", "tx"]]
     treeReadCause: NotRequired[
         Literal["native_pending", "powershell_fallback", "pool_saturated"]
     ]

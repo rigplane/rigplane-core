@@ -115,10 +115,16 @@ def candidate_stable_id(
 
 @dataclass(frozen=True, slots=True)
 class PairOk:
-    rx_index: int
-    tx_index: int
-    rx_id: str
-    tx_id: str
+    """The radio's codec and the PortAudio records that list its directions.
+
+    A side is ``None`` when the OS lists only the other direction of a codec
+    proven to be the radio's (MOR-6241): that direction then has no device.
+    """
+
+    rx_index: int | None
+    tx_index: int | None
+    rx_id: str | None
+    tx_id: str | None
     codec_node: str
     hostapi: str
     evidence: tuple[str, ...]
@@ -411,6 +417,13 @@ def pair(
     front (MOR-4030: WASAPI for the exclusive capture mode); RX and TX always
     come from the same host API, and when the preferred one has no unique
     pair the usual order applies.
+
+    A codec listing both directions wins as before. When none does, a device
+    under the radio's hub listing ONE direction serves that direction only
+    when it is proven to be the radio's codec (MOR-6241): the profile declares
+    its VID:PID, or the OS itself says its card has both directions. A webcam
+    or a microphone on the same hub is never taken; without proof the refusal
+    is the one made before.
     """
     nodes = {node.id.casefold(): node for node in snapshot.usb}
     hub: UsbNode | None = None
@@ -525,16 +538,36 @@ def pair(
                 ):
                     return refuse("serial_ambiguous")
                 observed_counts[(device.vid, device.pid)] += 1
-    codecs = [
-        node
-        for key, node in devices.items()
-        if {
+
+    def listed(key: str) -> set[Flow]:
+        return {
             endpoint.flow
             for endpoint in snapshot.endpoints
             if endpoint.owner.casefold() == key
         }
-        == {"capture", "render"}
+
+    codecs = [
+        node for key, node in devices.items() if listed(key) == {"capture", "render"}
     ]
+    one_way: Flow | None = None
+    if not codecs:
+        declared = {
+            owner.casefold(): set(flows) for owner, flows in snapshot.card_directions
+        }
+        for key, node in devices.items():
+            flows = listed(key)
+            if len(flows) != 1:
+                continue
+            if (
+                identity
+                and identity.audio_codec
+                and any(
+                    (function.vid, function.pid) == (node.vid, node.pid)
+                    for function in identity.audio_codec
+                )
+            ) or declared.get(key, set()) == {"capture", "render"}:
+                codecs.append(node)
+                one_way = next(iter(flows))
     if not codecs:
         return serial_refusal or refuse(
             "no_codec", "no_usb_owner_for_both_flows_in_hub"
@@ -595,7 +628,7 @@ def pair(
             contested = True
             evidence.append("contested:" + api.name)
             continue
-        if len(inputs) == len(outputs) == 1:  # rule: S5
+        if one_way is None and len(inputs) == len(outputs) == 1:  # rule: S5
             rx, capture = inputs[0]
             tx, render = outputs[0]
             return PairOk(
@@ -606,6 +639,18 @@ def pair(
                 codec.id,
                 api.name,
                 (*evidence, "hostapi:" + api.name),
+            )
+        if one_way is not None and len(inputs) + len(outputs) == 1:
+            # The proven one-direction codec (MOR-6241): its listed direction only.
+            record, endpoints = (inputs or outputs)[0]
+            os_id = min(endpoint.os_id for endpoint in endpoints)
+            evidence.append("hostapi:" + api.name)
+            if one_way == "capture":
+                return PairOk(
+                    record.index, None, os_id, None, codec.id, api.name, (*evidence,)
+                )
+            return PairOk(
+                None, record.index, None, os_id, codec.id, api.name, (*evidence,)
             )
     if contested:
         return serial_refusal or refuse(

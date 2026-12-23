@@ -509,6 +509,7 @@ export interface AudioStartFailureDetailPublic {
   reason: string;
   candidates: AudioCandidateSummaryPublic[] | null;
   pairingCheck?: string;
+  missingDirection?: "rx" | "tx";
   treeReadCause?: "native_pending" | "powershell_fallback" | "pool_saturated";
   treeReadDurationMs?: number;
   treeSource?: "last_good";

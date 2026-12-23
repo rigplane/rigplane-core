@@ -1343,6 +1343,8 @@ class AudioBroadcaster:
             }
             if detail.pairing_check is not None:
                 payload["detail"]["pairingCheck"] = detail.pairing_check
+            if detail.missing_direction is not None:
+                payload["detail"]["missingDirection"] = detail.missing_direction
             if detail.tree_overrun is not None:
                 tree = detail.tree_overrun
                 payload["detail"]["treeReadCause"] = tree.cause
