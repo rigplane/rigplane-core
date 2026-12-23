@@ -878,11 +878,10 @@ class RigctldClientRadio:
         # not sticky: any answered ``t`` clears it, so the managed unkey
         # verification returns to the read as soon as the rig answers.
         self._ptt_read_refused = False
-        # MOR-6175: the modes the daemon named with ``M ?`` on the
-        # connection that is open now, and the transport writer they were
-        # read on. The writer is the connection's identity (the same one
-        # the poller's connection generation uses): a retired connection
-        # never serves its list, and every new connection reads its own.
+        # MOR-6175: the modes the daemon last named with ``M ?``, and the
+        # transport writer the latest read was asked on. The writer is the
+        # connection's identity (the same one the poller's connection
+        # generation uses): every new connection reads the list again.
         self._modes: tuple[str, ...] = ()
         self._modes_writer: object | None = None
         # The mode-list read demoted itself after its first unanswered
@@ -1015,19 +1014,15 @@ class RigctldClientRadio:
 
     @property
     def provider_modes(self) -> tuple[str, ...]:
-        """The modes the daemon named for the connection that is open now.
+        """The modes the daemon last named.
 
         MOR-6175. Read with ``M ?`` once per connection and kept exactly
         as the daemon named them: the tokens ``m`` answers and ``M <token>
-        -1`` accepts back. Empty until the daemon answered on this
-        connection, and empty again the moment the connection is gone --
-        a list read on a retired connection is never served.
+        -1`` accepts back. Empty until the daemon first answered. The last
+        list stays while disconnected, so a page that asks in between keeps
+        its mode buttons; a new connection replaces it with its own answer,
+        or empties it when the daemon refuses or stays silent there.
         """
-        transport = self._transport
-        if not transport.connected:
-            return ()
-        if getattr(transport, "_writer", None) is not self._modes_writer:
-            return ()
         return self._modes
 
     @property
@@ -1571,10 +1566,10 @@ class RigctldClientRadio:
         """Read the daemon's mode list for the connection that is open now.
 
         MOR-6175. ``M ?`` is read-only: rigctld answers it from its own
-        mode table and touches nothing on the radio. The reply belongs to
-        the transport writer it was read on (the connection's identity), so
-        a reconnect reads the list again and :attr:`provider_modes` never
-        serves one read on a retired connection.
+        mode table and touches nothing on the radio. The read is claimed by
+        the transport writer it is asked on (the connection's identity), so
+        a reconnect reads the list again. The outcome replaces the previous
+        list: the daemon's answer, or empty without one.
 
         If the read retires the connection, demote it until an explicit
         connect and reopen the transport for the caller.
@@ -1586,20 +1581,18 @@ class RigctldClientRadio:
         if writer is None or writer is self._modes_writer:
             return
         # Claimed before the read: two reopeners racing on one connection
-        # ask once, and the previous list is gone before the new read.
-        self._modes, self._modes_writer = (), writer
+        # ask once.
+        self._modes_writer = writer
+        modes: tuple[str, ...] = ()
         try:
             modes = _decode_mode_list(
                 await transport.query_choices("M ?", expected_writer=writer)
             )
-            if (
-                transport.connected
-                and transport._writer is writer
-                and self._modes_writer is writer
-            ):
-                self._modes = modes
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
             logger.info("rigctld-client mode list unavailable: %s", exc)
+        if self._modes_writer is writer:
+            alive = transport.connected and transport._writer is writer
+            self._modes = modes if alive else ()
         if not transport.connected:
             self._mode_list_demoted = True
             logger.warning("rigctld-client mode list read demoted: M ? disconnected")

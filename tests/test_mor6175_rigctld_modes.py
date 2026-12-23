@@ -156,8 +156,8 @@ async def test_connect_reads_the_mode_list_once_and_keeps_the_daemon_tokens() ->
         finally:
             await radio.disconnect()
 
-    # A retired connection never serves its list.
-    assert radio.provider_modes == ()
+    # The last list stays while disconnected.
+    assert radio.provider_modes == _MEASURED
 
 
 def test_provider_mode_catalog_is_the_one_typed_lookup() -> None:
@@ -290,10 +290,11 @@ async def test_a_silent_mode_list_is_asked_once_and_polling_recovers(
         assert "M ?" in demotions[0]
 
 
-async def test_a_reconnect_reads_the_list_again_and_never_serves_the_old_one() -> None:
-    """The list belongs to the connection it was read on: a retired
-    connection serves nothing, the poll loop's own recovery reads the new
-    connection's list, and so does the operator's explicit reconnect."""
+async def test_a_reconnect_reads_the_list_again_and_replaces_the_old_one() -> None:
+    """The last list stays while the connection is gone, so a page that asks
+    in between keeps its mode buttons. The poll loop's own recovery reads the
+    new connection's list and replaces it, and so does the operator's
+    explicit reconnect."""
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
@@ -303,7 +304,7 @@ async def test_a_reconnect_reads_the_list_again_and_never_serves_the_old_one() -
             # The daemon now offers other modes, and the link drops.
             fake.state.modes = ("LSB", "USB", "CW")
             await radio._transport.close()  # noqa: SLF001
-            assert radio.provider_modes == ()
+            assert radio.provider_modes == _MEASURED
 
             observed: list[Any] = []
             poller = radio.create_observation_poller(callback=observed.extend)
@@ -315,10 +316,39 @@ async def test_a_reconnect_reads_the_list_again_and_never_serves_the_old_one() -
             # The operator's disconnect/connect reads it too.
             fake.state.modes = ("FM",)
             await radio.disconnect()
-            assert radio.provider_modes == ()
+            assert radio.provider_modes == ("LSB", "USB", "CW")
             await radio.connect()
             assert radio.provider_modes == ("FM",)
             assert fake.commands_seen.count("M ?") == 3
+        finally:
+            await radio.disconnect()
+
+
+@pytest.mark.parametrize("failure", sorted([*_DAEMON_FAILURES, "silent"]))
+async def test_a_new_connection_without_a_list_empties_the_old_one(
+    failure: str,
+) -> None:
+    """A new connection that refuses ``M ?``, answers it wrongly or stays
+    silent may belong to another radio: no list from before survives."""
+    async with FakeRigctldServer() as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=0.5)
+        await radio.connect()
+        try:
+            assert radio.provider_modes == _MEASURED
+
+            if failure == "silent":
+                fake.behavior.command_delays["M ?"] = 30.0
+            else:
+                broken: FakeRigctldBehavior = _DAEMON_FAILURES[failure]()
+                fake.behavior.unsupported_commands |= broken.unsupported_commands
+                fake.behavior.malformed_responses.update(broken.malformed_responses)
+                fake.behavior.disconnect_commands |= broken.disconnect_commands
+            await radio._transport.close()  # noqa: SLF001
+            poller = radio.create_observation_poller(callback=lambda _batch: None)
+            await poller._reconnect_transport()  # noqa: SLF001
+
+            assert radio.connected
+            assert radio.provider_modes == ()
         finally:
             await radio.disconnect()
 
@@ -375,9 +405,9 @@ async def test_a_radio_with_a_profile_keeps_serving_the_profile_modes() -> None:
 
 async def test_the_web_capabilities_follow_the_daemon_through_a_reconnect() -> None:
     """The browser refetches the capabilities document when the provider
-    epoch changes, which a reconnect is. What it then gets is the new
-    connection's list: never the previous one, and empty while nothing is
-    connected."""
+    epoch changes, which losing the connection is. That request can arrive
+    while nothing is connected: it gets the last list, so the mode buttons
+    stay, and the new connection's answer replaces it."""
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
@@ -388,7 +418,7 @@ async def test_the_web_capabilities_follow_the_daemon_through_a_reconnect() -> N
 
             status, body = await _request(web.port, "POST", "/api/v1/radio/disconnect")
             assert status == 200, body
-            assert await _modes(web.port) == []
+            assert await _modes(web.port) == list(_MEASURED)
 
             fake.state.modes = ("LSB", "USB", "CW")
             status, body = await _request(web.port, "POST", "/api/v1/radio/connect")
