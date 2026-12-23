@@ -133,6 +133,13 @@ class _Arena:
         self.controller._clock = self.clock  # noqa: SLF001
         self.port = self.web.port
         await _wait_ptt_observed(self.web, _GATE_TIMEOUT_S)
+        # MOR-6215: the ``f`` reads are preconditions, not promises. Asked before
+        # the poller has the frequency, rigctld reads the radio itself, and a
+        # refusal during that read is answered ``RPRT -5`` (retry).
+        await await_until(
+            lambda: self.stack.radio.radio_state.main.freq > 0,
+            timeout=_GATE_TIMEOUT_S,
+        )
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
