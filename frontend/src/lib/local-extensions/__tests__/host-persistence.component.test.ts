@@ -176,4 +176,21 @@ describe('local extension panels keep their place and content (MOR-6341)', () =>
     expect(disposeSpies.alpha).toHaveBeenCalledTimes(1);
     expect(renderSpies.alpha).toHaveBeenCalledTimes(1);
   });
+
+  it('disposes a render that registered its own replacement', async () => {
+    await start();
+    const host = (window as LocalExtensionHostWindow).rigplaneExtensionHost as LocalExtensionHostApiV3;
+    renderSpies.alpha.mockClear();
+    const replaced = vi.fn<() => void>();
+    host.register({
+      id: 'alpha',
+      render: () => {
+        host.register({ id: 'alpha', render: renderSpies.alpha });
+        return replaced;
+      },
+    });
+    await vi.waitFor(() => expect(renderSpies.alpha).toHaveBeenCalledTimes(1));
+    flushSync();
+    expect(replaced).toHaveBeenCalledTimes(1);
+  });
 });

@@ -184,9 +184,15 @@
 
     container.replaceChildren();
     const dispose = extension.render(container, api);
-    if (typeof dispose === 'function') {
-      disposers.set(extension.id, dispose);
+    if (typeof dispose !== 'function') {
+      return;
     }
+    // Registered again from inside render: nobody else would ever call this one.
+    if (renders.get(extension.id) !== token) {
+      dispose();
+      return;
+    }
+    disposers.set(extension.id, dispose);
   }
 
   function registerExtension(extension: LocalExtensionRegistration): void {

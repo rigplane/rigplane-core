@@ -424,6 +424,14 @@ export function layoutLocalExtensionPanels(
     return rects;
   }
 
+  // The bottom dock takes its height first, so no side column runs under it.
+  const dockedBottom = open.filter((panel) => panel.mode === 'dock-bottom');
+  const bottomHeight = Math.min(LOCAL_EXTENSION_DOCK_BOTTOM_MAX_HEIGHT,
+    Math.round(LOCAL_EXTENSION_DOCK_BOTTOM_HEIGHT_RATIO * viewport.height),
+    Math.max(0, viewport.height - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN));
+  const sideHeight = viewport.height - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN
+    - (dockedBottom.length > 0 ? bottomHeight + LOCAL_EXTENSION_LAYOUT_GAP : 0);
+
   for (const side of ['dock-left', 'dock-right'] as const) {
     const docked = open.filter((panel) => panel.mode === side);
     if (docked.length === 0) continue;
@@ -432,8 +440,8 @@ export function layoutLocalExtensionPanels(
       Math.max(0, viewport.width - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN));
     const x = side === 'dock-left' ? LOCAL_EXTENSION_LAYOUT_MARGIN
       : viewport.width - LOCAL_EXTENSION_LAYOUT_MARGIN - width;
-    const total = viewport.height - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN;
-    const share = Math.floor((total - LOCAL_EXTENSION_LAYOUT_GAP * (docked.length - 1)) / docked.length);
+    const share = Math.max(0,
+      Math.floor((sideHeight - LOCAL_EXTENSION_LAYOUT_GAP * (docked.length - 1)) / docked.length));
     let y = LOCAL_EXTENSION_LAYOUT_MARGIN;
     for (const panel of docked) {
       rects[panel.id] = { x, y, width, height: share };
@@ -441,11 +449,8 @@ export function layoutLocalExtensionPanels(
     }
   }
 
-  const dockedBottom = open.filter((panel) => panel.mode === 'dock-bottom');
   if (dockedBottom.length > 0) {
-    const height = Math.min(LOCAL_EXTENSION_DOCK_BOTTOM_MAX_HEIGHT,
-      Math.round(LOCAL_EXTENSION_DOCK_BOTTOM_HEIGHT_RATIO * viewport.height),
-      Math.max(0, viewport.height - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN));
+    const height = bottomHeight;
     const y = viewport.height - LOCAL_EXTENSION_LAYOUT_MARGIN - height;
     const total = viewport.width - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN;
     const share = Math.floor((total - LOCAL_EXTENSION_LAYOUT_GAP * (dockedBottom.length - 1)) / dockedBottom.length);

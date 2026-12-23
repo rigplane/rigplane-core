@@ -298,6 +298,19 @@ describe('layoutLocalExtensionPanels (MOR-6341)', () => {
     expect(rects.b.height).toBeGreaterThan(open.b.height);
   });
 
+  it('ends every side column above the bottom dock', () => {
+    const rects = layoutLocalExtensionPanels([
+      { id: 'a', mode: 'dock-right' },
+      { id: 'b', mode: 'dock-right' },
+      { id: 'c', mode: 'dock-right' },
+      { id: 'd', mode: 'dock-bottom' },
+    ], { width: 1280, height: 800 });
+    for (const id of ['a', 'b', 'c']) {
+      expect(rects[id].y + rects[id].height).toBeLessThanOrEqual(rects.d.y - 8);
+      expect(rects[id].height).toBeGreaterThan(40);
+    }
+  });
+
   it('keeps a dragged floating panel at its clamped stored position', () => {
     const rects = layoutLocalExtensionPanels([
       { id: 'a', mode: 'floating', position: { x: 5000, y: 5000 } },
