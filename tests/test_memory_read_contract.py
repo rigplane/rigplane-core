@@ -215,6 +215,39 @@ def test_entry_status_and_the_unreadable_shape() -> None:
     }
 
 
+def test_memory_entry_keeps_its_positional_fields() -> None:
+    # ``unreadable`` sits after the last field, so a positional call keeps
+    # the meaning it had before MOR-6209: the fourth argument is still the
+    # frequency, the fifteenth the split flag and the sixteenth the TX block.
+    entry = MemoryEntry(
+        0,
+        4,
+        False,
+        146_940_000,
+        "FM",
+        False,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        "TEST RPT",
+        1,
+        0,
+        True,
+    )
+    assert (
+        entry.frequency_hz,
+        entry.mode,
+        entry.name,
+        entry.filter,
+        entry.split,
+        entry.tx_block,
+    ) == (146_940_000, "FM", "TEST RPT", 1, True, None)
+    assert entry.unreadable is False
+
+
 def test_page_fields_come_from_the_profile_layout() -> None:
     ic705 = get_radio_profile("IC-705").memory
     assert ic705 is not None
@@ -235,9 +268,16 @@ def test_page_fields_come_from_the_profile_layout() -> None:
     assert page_payload(ic705, 0, [])["fields"] == full
     ic9700 = get_radio_profile("IC-9700").memory
     assert ic9700 is not None
-    assert page_payload(ic9700, 2, [])["fields"] == full
-    # A channel-list Icom layout that gains read support later needs no code
-    # change: the IC-7300 carries no duplex, offset or DTCS.
+    # ``split`` follows the decoder, which reads a split bit only from the
+    # group+channel record and refuses it in the band+channel one
+    # (test_icom_memory_entry: test_ic9700_select_byte_has_no_split_flag): a
+    # stored IC-9700 record never carries one, so the page must not claim it.
+    assert page_payload(ic9700, 2, [])["fields"] == [
+        name for name in full if name != "split"
+    ]
+    # A channel-list Icom layout needs no code change for what its write
+    # layout declares: the IC-7300 carries no duplex, offset or DTCS. A
+    # split bit is claimed there once the decoder reads one.
     ic7300 = get_radio_profile("IC-7300").memory
     assert ic7300 is not None
     assert page_payload(ic7300, 0, [])["fields"] == [
@@ -249,7 +289,6 @@ def test_page_fields_come_from_the_profile_layout() -> None:
         "toneMode",
         "tone",
         "tsql",
-        "split",
     ]
     # The Yaesu MR/MT codec carries a tone mode but no tone values, no
     # offset and no second block.

@@ -297,19 +297,33 @@ async def test_a_transport_failure_becomes_a_command_error(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failing", ["MR00025;", "MT00025;"])
-async def test_a_parse_failure_becomes_an_unreadable_entry(failing: str) -> None:
-    radio = _radio({"MR00025;": _MR_25, "MT00025;": _MT_25})
-    answers = {"MR00025;": _MR_25, "MT00025;": _MT_25}
-
-    async def query(command: str, **_: object) -> str:
-        if command == failing:
-            return "truncated"  # the parser refuses it
-        return answers[command]
-
-    radio._transport.query = AsyncMock(spec=YaesuCatTransport.query, side_effect=query)
-    assert await radio.read_memory_entries(0, [25]) == [
-        MemoryEntry(group=0, channel=25, unreadable=True)
-    ]
+@pytest.mark.parametrize(
+    ("address", "unreadable"),
+    [
+        ("00025", True),  # the asked channel's own address: the slot is unreadable
+        ("00026", False),  # another channel's address: the request fails
+        ("", False),  # no address at all: the request fails
+    ],
+)
+async def test_only_the_asked_channels_own_undecodable_line_is_unreadable(
+    failing: str, address: str, unreadable: bool
+) -> None:
+    # Through the real transport and parser: the transport pairs an answer by
+    # its verb-level head (MR/MT), so another channel's line or one without
+    # an address reaches the parser, which refuses it. Such a line proves
+    # nothing about the asked slot (MOR-6209).
+    lines = {"MR00025;": _MR_25 + ";", "MT00025;": _MT_25 + ";"}
+    lines[failing] = failing[:2] + address + "GARBAGE" * 3 + ";"
+    radio, _ = _serial_radio(
+        [lines["MR00025;"].encode("ascii"), lines["MT00025;"].encode("ascii")]
+    )
+    if unreadable:
+        assert await radio.read_memory_entries(0, [25]) == [
+            MemoryEntry(group=0, channel=25, unreadable=True)
+        ]
+    else:
+        with pytest.raises(CommandError, match="another memory channel"):
+            await radio.read_memory_entries(0, [25])
 
 
 @pytest.mark.asyncio

@@ -86,7 +86,7 @@ _ENCODING_FIELDS: dict[str, tuple[MemoryField, ...]] = {
     "duplex_offset": ("offset",),
     "name": ("name",),
     "name_nul": ("name",),
-    "select": ("split",),
+    "select": (),  # its split bit is claimed where the decoder reads it, see below
     "scan": (),
     "fixed": (),
 }
@@ -347,8 +347,10 @@ def fields_for_memory(memory: MemoryProfile) -> list[MemoryField]:
 
     From the profile's own memory write layout -- the same record
     description the write path encodes -- so a layout that gains read
-    support later reports the right fields with no code change. A profile
-    with no write layout is the Yaesu MR/MT shape: what that codec
+    support later reports the right fields with no code change, except
+    ``split``: the read decoder reads that bit only from the group+channel
+    record (``parse_memory_entry``) and refuses it in every other. A
+    profile with no write layout is the Yaesu MR/MT shape: what that codec
     carries, a tone mode but no tone values.
     """
     if memory.write_layout is None:
@@ -356,6 +358,8 @@ def fields_for_memory(memory: MemoryProfile) -> list[MemoryField]:
     carried: set[MemoryField] = set()
     for field in memory.write_layout.fields:
         carried.update(_ENCODING_FIELDS.get(field.encoding, ()))
+    if memory.addressing == "group_channel":
+        carried.add("split")  # where the decoder reads the select byte's split bit
     return [name for name in _MEMORY_FIELD_ORDER if name in carried]
 
 

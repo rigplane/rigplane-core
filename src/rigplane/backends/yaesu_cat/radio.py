@@ -4939,6 +4939,22 @@ class YaesuCatRadio:
         if group != memory.first_group:
             raise ValueError(f"memory group must be {memory.first_group}, got {group}")
         entries: list[MemoryEntry] = []
+
+        def unreadable(exc: CatParseError, verb: str, channel: int) -> MemoryEntry:
+            # (MOR-6209) Only the asked channel's own undecodable line proves
+            # the slot unreadable. A template mismatch carries the raw line
+            # (``CatReadParseError``): one with another channel's address, or
+            # none, fails the request like a reply for another channel. The
+            # unassigned-mode-letter error carries no line (the template
+            # already matched) and stays unreadable, as before.
+            if isinstance(exc, CatReadParseError) and not exc.response.startswith(
+                f"{verb}{channel:05d}"
+            ):
+                raise CommandError(
+                    f"radio answered another memory channel to a read of {channel}"
+                ) from exc
+            return MemoryEntry(group=group, channel=channel, unreadable=True)
+
         for channel in channels:
             if not memory.first_channel <= channel <= memory.last_channel:
                 raise ValueError(
@@ -4960,10 +4976,8 @@ class YaesuCatRadio:
                     raise CommandError(
                         f"unreadable memory channel {channel}: {exc}"
                     ) from exc
-                except CatParseError:
-                    entries.append(
-                        MemoryEntry(group=group, channel=channel, unreadable=True)
-                    )
+                except CatParseError as exc:
+                    entries.append(unreadable(exc, "MR", channel))
                     continue
                 try:
                     mt = await self._query(
@@ -4975,10 +4989,8 @@ class YaesuCatRadio:
                     raise CommandError(
                         f"unreadable memory tag {channel}: {exc}"
                     ) from exc
-                except CatParseError:
-                    entries.append(
-                        MemoryEntry(group=group, channel=channel, unreadable=True)
-                    )
+                except CatParseError as exc:
+                    entries.append(unreadable(exc, "MT", channel))
                     continue
                 if mr["chan"] != chan or mt["chan"] != chan:
                     raise CommandError(
