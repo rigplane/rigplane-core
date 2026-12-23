@@ -128,14 +128,6 @@ async function expectServerMain(
     .toMatchObject({ main: expected });
 }
 
-/** Tune the active VFO through the frequency entry dialog (journey pattern). */
-async function tuneViaEntry(page: Page, mhz: string): Promise<void> {
-  await page.locator('.receiver-instrument [data-vfo-freq]').first().click({ timeout: 5_000 });
-  await page.getByTestId('band-entry-input').fill(mhz);
-  await expect(page.getByTestId('band-entry-set')).toBeEnabled();
-  await page.getByTestId('band-entry-set').click({ timeout: 5_000 });
-}
-
 /** Open the memory dialog from the zone's Memory button. */
 async function openMemory(page: Page): Promise<Locator> {
   await page.getByTestId('memory-open').click({ timeout: 5_000 });
@@ -464,41 +456,57 @@ test.describe('memory seam, IC-705 simulator: recall from the memory dialog', ()
 
   let server: JourneyServerHandle | undefined;
   test.beforeAll(async () => {
-    server = await startMemoryServer(port, 'IC-705', ['--seed', '0:5=14074000,USB']);
+    // Two seeded channels: the VFO moves away through a recall of channel
+    // 8, so every step of this test clicks the window. (The IC-705 is an
+    // `ab` radio without `vfo_freq_direct`: it has no frequency entry
+    // dialog to type into.)
+    server = await startMemoryServer(port, 'IC-705', [
+      '--seed', '0:5=14074000,USB',
+      '--seed', '0:8=7100000,LSB',
+    ]);
   });
   test.afterAll(async () => {
     await server?.kill();
   });
 
   test('RECALL in the dialog puts the radio on the listed channel', async ({ page }) => {
-    await openMemorySurface(page);
-    await expect(page.getByTestId('mw-row-radio/0/5')).toBeVisible();
+    const memoryWindow = await openMemorySurface(page);
+    await expect(memoryWindow.getByTestId('mw-row-radio/0/5')).toBeVisible();
+    await expect(memoryWindow.getByTestId('mw-row-radio/0/8')).toBeVisible();
+    // The row holds two buttons (the tune face and Clear): the face — the
+    // row's direct button child — is the recall target.
+    const faceOf = (row: string) => memoryWindow.getByTestId(row).locator(':scope > button');
 
-    // Move the VFO away with the dialog closed (its modal backdrop covers
-    // the VFO steps while it is open).
-    await closeMemory(page);
-    await tuneViaEntry(page, '7.100');
-    const modeKey = (name: string) => page.locator(`[data-testid="standard-mode-${name}"]`).getByRole('radio');
-    await modeKey('LSB').click({ timeout: 5_000 });
+    // Move the VFO away with a recall of channel 8, through the same
+    // window: the simulator's operating frequency and mode become the
+    // stored channel's.
+    const away = faceOf('mw-row-radio/0/8');
+    await expect(away).toBeEnabled();
+    await away.click({ timeout: 5_000 });
     await expectServerMain(page, { freqHz: 7_100_000, mode: 'LSB' });
 
     // The radio's own list shows the seeded channel; RECALL sends the
     // grouped recall through the WebSocket to the server and the simulator.
-    // The row holds two buttons (the tune face and Clear): the face — the
-    // row's direct button child — is the recall target.
-    const memoryWindow = await openMemory(page);
-    const recall = memoryWindow.getByTestId('mw-row-radio/0/5').locator(':scope > button');
+    // The window open since `openMemorySurface` read the book BEFORE the
+    // recalls, so close it (Escape) and reopen: the reopen refetches.
+    await closeMemory(page);
+    const reopened = await openMemory(page);
+    const recall = reopened.getByTestId('mw-row-radio/0/5').locator(':scope > button');
     await expect(recall).toBeEnabled();
     await recall.click({ timeout: 5_000 });
     // MOR-5724: the profile declares recall, so the recall carries `recall`
     // and its reply is the radio's outcome, not an enqueue ACK.
     await expect
       .poll(() => sentMemoryCommands(page))
-      .toEqual([{ name: 'set_memory_mode', params: { channel: 5, group: 0, recall: true } }]);
-    const recallCommand = (await page.evaluate(() => {
+      .toEqual([
+        { name: 'set_memory_mode', params: { channel: 8, group: 0, recall: true } },
+        { name: 'set_memory_mode', params: { channel: 5, group: 0, recall: true } },
+      ]);
+    const recallCommands = await page.evaluate(() => {
       const win = window as Window & { __WS_COMMANDS__?: WsCommandRecord[] };
       return (win.__WS_COMMANDS__ ?? []).filter(({ name }) => name === 'set_memory_mode');
-    }))[0];
+    });
+    const recallCommand = recallCommands[recallCommands.length - 1];
     await expect.poll(async () => (await receivedAcks(page)).includes(recallCommand.id)).toBe(true);
     await expectServerMain(page, { freqHz: 14_074_000, mode: 'USB' });
   });
