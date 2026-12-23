@@ -28,10 +28,6 @@
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { runtime } from '$lib/runtime';
   import { createManagedTxGesture, createPttHold } from '../wiring/managed-tx-gesture';
-  import {
-    deriveAutoLanModInputProps,
-    setAutoLanModInputEnabled,
-  } from '$lib/runtime/adapters/mod-input-auto.svelte';
   import { faultMessage, txClaim } from '../../semantic/rx-tx-surface';
   import { t } from '$lib/i18n';
   import ModInputTxWarning from './ModInputTxWarning.svelte';
@@ -56,8 +52,6 @@
 
   const handlers = getTxHandlers();
   let p = $derived(deriveTxProps());
-  // MOR-618: opt-in auto LAN MOD-input toggle (shown in the settings modal).
-  let autoLan = $derived(deriveAutoLanModInputProps());
 
   let atuActive = $derived(p.atuActive);
   let atuTuning = $derived(p.atuTuning);
@@ -514,21 +508,6 @@
           {/if}
         {/if}
         </div>
-      {#if autoLan.available}
-        <!-- MOR-618: opt-in auto LAN MOD-input for web TX (default OFF) -->
-        <div class="auto-lan-section">
-          <label class="auto-lan-row">
-            <input
-              type="checkbox"
-              data-testid="auto-lan-toggle"
-              checked={autoLan.enabled}
-              onchange={(e) => setAutoLanModInputEnabled(e.currentTarget.checked)}
-            />
-            <span>{t('core.txGuard.autoLanLabel')}</span>
-          </label>
-          <p class="auto-lan-help">{t('core.txGuard.autoLanHelp')}</p>
-        </div>
-      {/if}
     </div>
     {#if openTxAudioSettings}
       <!-- Outside the capability-marked body on purpose: opening Settings is
@@ -704,32 +683,4 @@
     font-size: 11px;
   }
 
-  .auto-lan-section {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding-top: 8px;
-    border-top: 1px solid var(--v2-border);
-  }
-
-  .auto-lan-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--v2-text-primary, #e5e7eb);
-    cursor: pointer;
-  }
-
-  .auto-lan-row input {
-    margin: 0;
-    accent-color: var(--v2-accent-orange, #f59e0b);
-  }
-
-  .auto-lan-help {
-    margin: 0;
-    font-size: 10px;
-    line-height: 1.35;
-    color: var(--v2-text-dim, #888);
-  }
 </style>
