@@ -16,6 +16,7 @@ from rigplane.exceptions import TimeoutError as RadioTimeoutError
 
 from .hamlib_models import HamlibModelCatalog, HamlibModelMetadata
 from .rigctld_client import RigctldTransport
+from .rigctld_client.transport import _MODE_NAME
 
 __all__ = [
     "DiscoveryCandidate",
@@ -59,7 +60,6 @@ _READ_FREQUENCY = "f"
 _READ_MODE = "m"
 _READ_DUMP_STATE = r"\dump_state"
 _INTEGER_LINE = re.compile(r"[0-9]+")
-_MODE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 _TARGET_LOCKS: dict[str, asyncio.Lock] = {}
 
 

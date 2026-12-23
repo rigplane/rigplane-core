@@ -41,7 +41,7 @@ from ...runtime.managed_tx_state import (
     ActuationResult,
     EffectToken,
 )
-from .transport import RigctldCommandError, RigctldTransport
+from .transport import _MODE_NAME, RigctldCommandError, RigctldTransport
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
@@ -75,6 +75,14 @@ _SUPPORTED_COMMANDS = {
     "get_nr",
     "set_nr",
 }
+
+#: MOR-6175/MOR-6176. The largest value ``set_mode``'s ``filter_width``
+#: carries as a filter NUMBER: the :class:`Radio` protocol says "1-3 on
+#: Icom, varies by vendor", and the senders on that meaning -- the web
+#: ``set_mode`` with a recalled filter, the presets, the bundled rigctld
+#: server's own conversion -- all send 1-3. This daemon's ``M`` takes a
+#: width in Hz, and no passband is 1..3 Hz wide.
+_FILTER_NUMBER_MAX = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,6 +355,12 @@ class RigctldClientObservationPoller:
                 self._stamp_provider_generation(observations, provider_generation)
             )
         )
+        # MOR-6175: the mode list, if connect() has not read it: one
+        # ordinary read, made when the link is up and nothing is owed --
+        # never ahead of a queued command.
+        queue = self._command_queue
+        if not (self._stop_requested or (queue is not None and queue.has_commands)):
+            await self._radio._read_modes_once()  # noqa: SLF001
 
     async def _poll_slow(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -868,6 +882,12 @@ class RigctldClientRadio:
         # not sticky: any answered ``t`` clears it, so the managed unkey
         # verification returns to the read as soon as the rig answers.
         self._ptt_read_refused = False
+        # MOR-6175: the modes the daemon named with ``M ?``, and whether it
+        # was asked since the last explicit ``connect()``. The client's own
+        # reconnect neither asks again nor forgets the list: the same
+        # address is the same daemon.
+        self._modes: tuple[str, ...] = ()
+        self._modes_asked = False
         # The same intentional-disconnect idiom as IcomRadio: set by
         # disconnect(), cleared by connect(), checked by the poller's
         # reconnect so an operator's disconnect is never undone.
@@ -911,8 +931,14 @@ class RigctldClientRadio:
         # answerability, one reset.
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
+        # MOR-6175: the operator asked back in, so the daemon is asked for
+        # its mode list again.
+        self._modes_asked = False
         await self._probe_vfo_support()
         await self._publish_managed_tx_command_path()
+        # A page fetches the capabilities once per connection epoch, so the
+        # list must be there before connect() returns, not one poll later.
+        await self._read_modes_once()
 
     async def _publish_managed_tx_command_path(self) -> None:
         """Publish the live command path to the managed-TX composition.
@@ -984,6 +1010,16 @@ class RigctldClientRadio:
         return build_external_rigctld_acquisition_profile(
             vfo_supported=self._vfo_supported
         )
+
+    @property
+    def provider_modes(self) -> tuple[str, ...]:
+        """The modes the daemon named.
+
+        MOR-6175. Read with ``M ?`` and kept exactly as the daemon named
+        them: the tokens ``m`` answers and ``M <token> -1`` accepts back.
+        Empty until the daemon answered; kept while disconnected.
+        """
+        return self._modes
 
     @property
     def provider_vfo_scheme(self) -> str:
@@ -1120,6 +1156,22 @@ class RigctldClientRadio:
         normalized = mode.strip().upper()
         if not normalized:
             raise ValueError("mode must be non-empty")
+        if filter_width is not None and 1 <= filter_width <= _FILTER_NUMBER_MAX:
+            # MOR-6175/MOR-6176: a filter NUMBER -- the meaning the Radio
+            # protocol gives ``filter_width`` ("1-3 on Icom") and every
+            # command path carries: the web ``set_mode`` with its recalled
+            # filter and the presets, the command queue, the bundled
+            # rigctld server's own passband-to-filter conversion. This
+            # daemon takes a width in Hz here, and no passband is 1..3 Hz
+            # wide, so the number never goes on the wire as one. The mode
+            # changes and the passband is kept, exactly as with no width.
+            logger.debug(
+                "rigctld-client: filter number %d is not a passband in Hz; "
+                "keeping the width for %s",
+                filter_width,
+                normalized,
+            )
+            filter_width = None
         if filter_width is None:
             # Hamlib's `M` takes the passband as a required second
             # argument: a bare `M <MODE>` makes rigctld wait for the
@@ -1494,6 +1546,28 @@ class RigctldClientRadio:
         else:
             self._vfo_supported = True
 
+    async def _read_modes_once(self) -> None:
+        """Ask the daemon for its mode list, once per explicit connect.
+
+        MOR-6175. ``M ?`` is read-only: rigctld answers it from its own
+        mode table and touches nothing on the radio. It waits while a
+        transmit release is owed. No answer or a refusal leaves the list as
+        it was; a lost connection is healed by the ordinary reconnect.
+        """
+        composition = getattr(self, "_managed_tx_composition", None)
+        if (
+            self._modes_asked
+            or self._intentional_disconnect
+            or not self._transport.connected
+            or (composition is not None and composition.release_required)
+        ):
+            return
+        self._modes_asked = True
+        try:
+            self._modes = _decode_mode_list(await self._transport.query_choices("M ?"))
+        except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
+            logger.info("rigctld-client mode list unavailable: %s", exc)
+
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
         if receiver != 0:
@@ -1529,6 +1603,23 @@ def _decode_mode(lines: list[str]) -> tuple[str, int]:
             f"External rigctld returned malformed passband: {passband!r}."
         ) from exc
     return mode, passband_hz
+
+
+def _decode_mode_list(lines: list[str]) -> tuple[str, ...]:
+    """The tokens of a ``M ?`` reply, kept exactly as the daemon named them.
+
+    MOR-6175. They are what ``m`` answers and what ``M <token> -1`` accepts
+    back, so nothing is mapped or re-cased. A token that is not a plain
+    name is not a mode: the daemon's answer is not a mode list (Hamlib's
+    names are letters and digits, e.g. ``CWR``, ``PKTLSB``, ``P25``), and
+    it must not become a button that sends that token to the radio.
+    """
+    modes = tuple(token for line in lines for token in line.split())
+    if not all(_MODE_NAME.fullmatch(token) for token in modes):
+        raise CommandError(
+            f"External rigctld returned a malformed mode list: {lines!r}."
+        )
+    return modes
 
 
 def _decode_ptt(lines: list[str]) -> bool:
