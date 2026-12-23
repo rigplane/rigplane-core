@@ -1043,7 +1043,7 @@ labels = { "0" = "OFF", "1" = "ON" }
 [[preamp.band_groups]]
 group = 2
 min_hz = 400_000_000
-max_hz = 470_000_000
+max_hz = 470_000_001
 values = [0, 1]
 labels = { "0" = "OFF", "1" = "ON" }
 

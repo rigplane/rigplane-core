@@ -56,7 +56,7 @@ _FTX1_BAND_GROUPS = [
     {
         "group": 2,
         "minHz": 400_000_000,
-        "maxHz": 470_000_000,
+        "maxHz": 470_000_001,
         "values": [0, 1],
         "labels": {"0": "OFF", "1": "ON"},
     },
@@ -76,7 +76,7 @@ def test_ftx1_declares_the_pa_band_groups() -> None:
     ] == [
         (0, 0, 88_000_000, (0, 1, 2), {"0": "IPO", "1": "AMP1", "2": "AMP2"}),
         (1, 88_000_000, 400_000_000, (0, 1), {"0": "OFF", "1": "ON"}),
-        (2, 400_000_000, 470_000_000, (0, 1), {"0": "OFF", "1": "ON"}),
+        (2, 400_000_000, 470_000_001, (0, 1), {"0": "OFF", "1": "ON"}),
     ]
     # The radio-wide domain stays for the consumers without a frequency.
     assert profile.pre_values == (0, 1, 2)
@@ -106,7 +106,8 @@ def test_ft991a_declares_no_preamp_band_groups() -> None:
         (399_999_999, 1),
         (400_000_000, 2),
         (_UHF, 2),
-        (470_000_000, None),  # above the declared tuning range
+        (470_000_000, 2),
+        (470_000_001, None),
     ],
 )
 def test_preamp_band_group_holds_a_half_open_range(
@@ -384,6 +385,7 @@ async def test_poll_reports_the_preamp_of_the_tuned_band_group(
     the UHF one, and it follows a band change."""
     radio, fake, wire = _radio_on_sim(monkeypatch)
     assert fake.model.handle("PA21;") is None
+    wire.clear()
     await radio._transport.connect()
     try:
         adapter = YaesuObservationAdapter.from_radio(radio)

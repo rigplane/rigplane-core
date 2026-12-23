@@ -769,7 +769,7 @@ class RadioProfile:
     # MOR-6247: ``[[preamp.band_groups]]`` — the preamp command's band
     # groups with their tuning ranges and steps. Empty on every profile
     # whose preamp command carries no band digit (or a fixed one).
-    pre_band_groups: tuple[PreampBandGroup, ...] = ()
+    pre_band_groups: tuple[PreampBandGroup, ...] = field(default=(), kw_only=True)
     agc_modes: tuple[int, ...] | None = None
     agc_labels: dict[str, str] | None = None
     agc_readback_modes: tuple[int, ...] | None = None

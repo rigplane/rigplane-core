@@ -179,6 +179,7 @@ from .api_contract import (  # noqa: TID251
     ManagedTransmitCommandReply,
     ManagedTransmitDocument,
     MemoryCapability,
+    PreampBandGroup,
     UnappliedWritesCapability,
 )
 from .handlers.scope_summary import (  # noqa: TID251
@@ -992,7 +993,7 @@ def _serialize_choices(
     return [{"value": value, "label": labels[str(value)]} for value in values]
 
 
-def _serialize_pre_band_groups(profile: "RadioProfile") -> list[dict[str, object]]:
+def _serialize_pre_band_groups(profile: "RadioProfile") -> list[PreampBandGroup]:
     """Publish the preamp's band groups (MOR-6247), in declared order.
 
     Returns one entry per ``[[preamp.band_groups]]`` row — the wire digit,
@@ -4919,7 +4920,11 @@ class WebServer:
                         list(profile.pre_values) if profile.pre_values else None
                     ),
                     "preLabels": profile.pre_labels,
-                    "preBandGroups": _serialize_pre_band_groups(profile),
+                    **(
+                        {"preBandGroups": _serialize_pre_band_groups(profile)}
+                        if profile.pre_band_groups
+                        else {}
+                    ),
                     "agcModes": (
                         list(profile.agc_modes) if profile.agc_modes else None
                     ),
@@ -5847,7 +5852,11 @@ class WebServer:
                         list(profile.pre_values) if profile.pre_values else [0]
                     ),
                     "preLabels": profile.pre_labels if profile.pre_labels else {},
-                    "preBandGroups": _serialize_pre_band_groups(profile),
+                    **(
+                        {"preBandGroups": _serialize_pre_band_groups(profile)}
+                        if profile.pre_band_groups
+                        else {}
+                    ),
                     "agcModes": (list(profile.agc_modes) if profile.agc_modes else []),
                     "agcLabels": profile.agc_labels if profile.agc_labels else {},
                     "agcReadback": _serialize_agc_readback(profile),

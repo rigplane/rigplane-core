@@ -739,6 +739,23 @@ export function validateCapabilities(value: unknown): Capabilities {
       raw[field].forEach((entry, index) => requireInteger(entry, `$.${field}[${index}]`));
     }
   }
+  if ('preBandGroups' in raw) {
+    if (!Array.isArray(raw.preBandGroups)) invalid('$.preBandGroups', 'an array');
+    raw.preBandGroups.forEach((value, index) => {
+      const path = `$.preBandGroups[${index}]`;
+      const row = requireRecord(value, path);
+      requireInteger(row.group, `${path}.group`);
+      if ((row.group as number) < 0) invalid(`${path}.group`, 'a non-negative integer');
+      requireInteger(row.minHz, `${path}.minHz`);
+      if ((row.minHz as number) < 0) invalid(`${path}.minHz`, 'a non-negative integer');
+      requireInteger(row.maxHz, `${path}.maxHz`, true);
+      if ((row.minHz as number) >= (row.maxHz as number)) invalid(path, 'minHz < maxHz');
+      if (!Array.isArray(row.values)) invalid(`${path}.values`, 'an array');
+      row.values.forEach((entry, i) => requireInteger(entry, `${path}.values[${i}]`));
+      const labels = requireRecord(row.labels, `${path}.labels`);
+      for (const [key, label] of Object.entries(labels)) requireString(label, `${path}.labels.${key}`);
+    });
+  }
   if ('span_choices_hz' in raw) {
     const choices = raw.span_choices_hz;
     if (!Array.isArray(choices)) invalid('$.span_choices_hz', 'an array');
