@@ -82,14 +82,6 @@ function failPending(index: number, message: string): void {
   failCommand(lifecycle.id, lifecycle.originalEpoch, 7, message);
 }
 
-/** The ack waiter polls on a 25 ms timer: yield macrotasks until the Nth command is sent. */
-async function untilCalls(count: number): Promise<void> {
-  for (let turn = 0; turn < 200 && h.calls.length < count; turn += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  expect(h.calls).toHaveLength(count);
-}
-
 describe('MOR-6205 requestRadioStore', () => {
   beforeEach(() => { h.calls.length = 0; h.state = state(); h.caps = caps(); });
   afterEach(() => resetCommandLifecycle());
@@ -103,33 +95,26 @@ describe('MOR-6205 requestRadioStore', () => {
     expect(h.calls).toHaveLength(0);
   });
 
-  it('sends the grouped select without recall, then the write (readable radio)', async () => {
+  it('sends ONE grouped write with no select (readable radio)', async () => {
     const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5));
     await Promise.resolve();
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
-      { name: 'set_memory_mode', params: { channel: 5, group: 0, recall: false } },
+      { name: 'memory_write', params: { channel: 5, group: 0 } },
     ]);
     ackPending(0);
-    await untilCalls(2);
-    expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
-      { name: 'set_memory_mode', params: { channel: 5, group: 0, recall: false } },
-      { name: 'memory_write', params: {} },
-    ]);
-    ackPending(1);
     await expect(promise).resolves.toMatchObject({ outcome: 'stored', group: 0, channel: 5 });
+    // Still one frame after the ack: no select ever follows the write.
+    expect(h.calls.map(({ name }) => name)).toEqual(['memory_write']);
   });
 
-  it('reads back a channel-listed slot after the write and reports the store', async () => {
+  it('reads back a channel-listed slot after the one write and reports the store', async () => {
     const readSlot = vi.fn(async () => stored(0, 5));
     const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
     await Promise.resolve();
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
-      { name: 'set_memory_mode', params: { channel: 5, recall: false } },
+      { name: 'memory_write', params: { channel: 5 } },
     ]);
     ackPending(0);
-    await untilCalls(2);
-    expect(h.calls.map(({ name }) => name)).toEqual(['set_memory_mode', 'memory_write']);
-    ackPending(1);
     await expect(promise).resolves.toMatchObject({ outcome: 'stored', group: null, channel: 5 });
     expect(readSlot).toHaveBeenCalledExactlyOnceWith(null, 5);
   });
@@ -141,8 +126,6 @@ describe('MOR-6205 requestRadioStore', () => {
     );
     await Promise.resolve();
     ackPending(0);
-    await untilCalls(2);
-    ackPending(1);
     const result = await promise;
     expect(result.outcome).toBe('mismatch');
     expect(result.entry).toMatchObject({ frequencyHz: 7_100_000, mode: 'LSB' });
@@ -153,8 +136,6 @@ describe('MOR-6205 requestRadioStore', () => {
     const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => empty);
     await Promise.resolve();
     ackPending(0);
-    await untilCalls(2);
-    ackPending(1);
     const result = await promise;
     expect(result.outcome).toBe('not-stored');
     expect(result.entry).toEqual(empty);
@@ -167,8 +148,6 @@ describe('MOR-6205 requestRadioStore', () => {
     const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
     await Promise.resolve();
     ackPending(0);
-    await untilCalls(2);
-    ackPending(1);
     await expect(promise).resolves.toMatchObject({ outcome: 'sent', entry: null });
     // The verdict is sent AFTER the single read answered 404 — not instead of it.
     expect(readSlot).toHaveBeenCalledExactlyOnceWith(null, 5);
@@ -181,37 +160,33 @@ describe('MOR-6205 requestRadioStore', () => {
     const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
     await Promise.resolve();
     ackPending(0);
-    await untilCalls(2);
-    ackPending(1);
     await expect(promise).resolves.toMatchObject({ outcome: 'unread' });
   });
 
-  it('reports a refused select and never sends the write', async () => {
+  it('reports a refused grouped write and sends nothing else', async () => {
     const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5));
     await Promise.resolve();
-    failPending(0, 'the radio refused the select');
-    await expect(promise).resolves.toMatchObject({ outcome: 'refused', message: 'the radio refused the select' });
-    expect(h.calls.map(({ name }) => name)).toEqual(['set_memory_mode']);
+    failPending(0, 'the radio refused the write');
+    await expect(promise).resolves.toMatchObject({ outcome: 'refused', message: 'the radio refused the write' });
+    expect(h.calls.map(({ name }) => name)).toEqual(['memory_write']);
   });
 
-  it('reports a refused select on a channel-listed radio and never sends the write', async () => {
+  it('reports a refused channel-listed write and sends nothing else', async () => {
     const promise = requestRadioStore({ group: null, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => stored(0, 5));
     await Promise.resolve();
     expect(h.calls.map(({ name, params }) => ({ name, params }))).toEqual([
-      { name: 'set_memory_mode', params: { channel: 5, recall: false } },
+      { name: 'memory_write', params: { channel: 5 } },
     ]);
-    failPending(0, 'the radio refused the select');
-    await expect(promise).resolves.toMatchObject({ outcome: 'refused', message: 'the radio refused the select' });
-    expect(h.calls.map(({ name }) => name)).toEqual(['set_memory_mode']);
+    failPending(0, 'the radio refused the write');
+    await expect(promise).resolves.toMatchObject({ outcome: 'refused', message: 'the radio refused the write' });
+    expect(h.calls.map(({ name }) => name)).toEqual(['memory_write']);
   });
 
   it('reports a refused write and never reads back', async () => {
     const readSlot = vi.fn(async () => stored(0, 5));
-    const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, readSlot);
+    const promise = requestRadioStore({ group: 0, channel: 6, frequencyHz: FREQ, mode: MODE }, readSlot);
     await Promise.resolve();
-    ackPending(0);
-    await untilCalls(2);
-    failPending(1, 'the radio refused the write');
+    failPending(0, 'the radio refused the write');
     await expect(promise).resolves.toMatchObject({ outcome: 'refused', message: 'the radio refused the write' });
     expect(readSlot).not.toHaveBeenCalled();
   });
@@ -221,8 +196,6 @@ describe('MOR-6205 requestRadioStore', () => {
     const promise = requestRadioStore({ group: 0, channel: 6, frequencyHz: FREQ, mode: MODE }, async () => empty);
     await Promise.resolve();
     ackPending(0);
-    await untilCalls(2);
-    ackPending(1);
     const result = await promise;
     expect(result.outcome).toBe('not-stored');
     expect(result.entry).toEqual(empty);
@@ -235,8 +208,6 @@ describe('MOR-6205 requestRadioStore', () => {
     );
     await Promise.resolve();
     ackPending(0);
-    await untilCalls(2);
-    ackPending(1);
     const result = await promise;
     expect(result.outcome).toBe('mismatch');
     expect(result.entry).toMatchObject({ frequencyHz: 7_100_000, mode: 'LSB' });
@@ -252,8 +223,6 @@ describe('MOR-6205 requestRadioStore', () => {
     );
     await Promise.resolve();
     ackPending(0);
-    await untilCalls(2);
-    ackPending(1);
     await expect(promise).resolves.toMatchObject({ outcome: 'unread' });
   });
 
@@ -262,8 +231,6 @@ describe('MOR-6205 requestRadioStore', () => {
     const promise = requestRadioStore({ group: 0, channel: 5, frequencyHz: FREQ, mode: MODE }, async () => legacy);
     await Promise.resolve();
     ackPending(0);
-    await untilCalls(2);
-    ackPending(1);
     await expect(promise).resolves.toMatchObject({ outcome: 'stored' });
   });
 });

@@ -442,13 +442,13 @@ export interface RadioMemoryResult {
 
 /**
  * Settles when the lifecycle leaves `pending`: true on `acknowledged`.
- * `memory_write`, `memory_clear` and the window's select are ok-after-drain
- * (control.py: `_confirm_memory_command`, `_queue_memory_selection`), so an
- * ack means the radio took the command. The WRITE's ack below is still the
- * gate the read-back waits on, never the select's. Any other terminal state
- * (refused, cancelled, timed-out, superseded) is a failure with the
- * lifecycle's message; the store retires records a few seconds after they
- * settle, which also reads as a failure here (nothing left to wait on).
+ * `memory_write` and `memory_clear` are ok-after-drain (control.py:
+ * `_confirm_memory_command`), so an ack means the radio took the command.
+ * The write's ack below is the gate the read-back waits on. Any other
+ * terminal state (refused, cancelled, timed-out, superseded) is a failure
+ * with the lifecycle's message; the store retires records a few seconds
+ * after they settle, which also reads as a failure here (nothing left to
+ * wait on).
  */
 function awaitCommandAck(id: string, originalEpoch: number): Promise<{ ok: boolean; message: string | null }> {
   return new Promise((resolve) => {
@@ -483,9 +483,10 @@ function isNoMemoryListing(error: unknown): boolean {
 /**
  * Store the CURRENT frequency and mode into the chosen slot (MOR-6205) and
  * read it back: the same single-channel read on every radio, grouped or
- * channel-addressed. The select names the slot without recalling
- * (`recall: false`, with the group the window chose on a grouped radio),
- * then `memory_write`. A refused or failed command resolves `refused` with the
+ * channel-addressed. The store is ONE addressed `memory_write` — `{channel}`
+ * on a radio without groups, `{channel, group}` on a grouped one — with no
+ * `set_memory_mode` select: the server answers ok only when the radio
+ * acknowledged. A refused or failed command resolves `refused` with the
  * message — never a throw, never silence. A radio that cannot be read at
  * all (the server answers the single read with 404 "no memory listing")
  * keeps today's "sent" message.
@@ -511,19 +512,11 @@ export async function requestRadioStore(
   }
   // Literal intents (`name:` first): the completeness ledger parses this
   // file's source for them (panel-commands-completeness.test.ts).
-  let selectLifecycle: CommandLifecycle;
-  try {
-    selectLifecycle = request.group === null
-      ? dispatchRadioIntent({ name: 'set_memory_mode', params: { channel: request.channel, recall: false } })
-      : dispatchRadioIntent({ name: 'set_memory_mode', params: { channel: request.channel, group: request.group, recall: false } });
-  } catch (error) {
-    return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
-  }
-  const select = await awaitCommandAck(selectLifecycle.id, selectLifecycle.originalEpoch);
-  if (!select.ok) return { ...base, outcome: 'refused', message: select.message };
   let writeLifecycle: CommandLifecycle;
   try {
-    writeLifecycle = dispatchRadioIntent({ name: 'memory_write', params: {} });
+    writeLifecycle = request.group === null
+      ? dispatchRadioIntent({ name: 'memory_write', params: { channel: request.channel } })
+      : dispatchRadioIntent({ name: 'memory_write', params: { channel: request.channel, group: request.group } });
   } catch (error) {
     return { ...base, outcome: 'refused', message: error instanceof Error ? error.message : String(error) };
   }
