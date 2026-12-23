@@ -180,6 +180,18 @@ describe('observed keys', () => {
     expect(observedRadioKey({ group: null, channel: 7 }, unique)).toBe('radio/0/7');
   });
 
+  it('a group-addressed radio with no group in the report gets no mark at all (MOR-6204)', () => {
+    // Even the one match a partial read shows can be another group's
+    // channel: the mark stays off until the radio names the group.
+    const unique = [...rows, rowFromEntry({ ...stored, channel: 7 }, true)!];
+    expect(observedRadioKey({ group: null, channel: 7 }, unique, true)).toBeNull();
+    expect(observedRadioKey({ group: null, channel: 3 }, rows, true)).toBeNull();
+    // A known group still marks, and a channel-addressed radio keeps the
+    // unambiguous match (its channel numbers are unique by construction).
+    expect(observedRadioKey({ group: 1, channel: 3 }, rows, true)).toBe('radio/1/3');
+    expect(observedRadioKey({ group: null, channel: 7 }, unique, false)).toBe('radio/0/7');
+  });
+
   it('marks a local row only when the observed VFO matches frequency and mode', () => {
     const local = [localRow(1, { freq: 146_520_000, mode: 'FM', name: 'A' })];
     expect(observedLocalKey({ frequencyHz: 146_520_000, mode: 'FM' }, local)).toBe('local/1');

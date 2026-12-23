@@ -165,7 +165,11 @@
   );
   let shownStored = $derived(visible.filter((row) => row.status === 'stored').length);
   let rxKey = $derived(
-    place === 'radio' ? observedRadioKey(rx, radioRows) : observedLocalKey(vfo, localRows),
+    place === 'radio'
+      // A group-addressed radio that does not report its group gets no
+      // active mark at all (MOR-6204).
+      ? observedRadioKey(rx, radioRows, radio !== null && radio.book.addressing !== 'channel')
+      : observedLocalKey(vfo, localRows),
   );
   let groupList = $derived(
     hasGroups && groups

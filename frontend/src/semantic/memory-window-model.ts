@@ -217,8 +217,15 @@ export function sortRows(
 export function observedRadioKey(
   rx: { group: number | null; channel: number } | null,
   rows: readonly MemoryRow[],
+  groupAddressed = false,
 ): string | null {
   if (rx === null) return null;
+  // MOR-6204: on a group-addressed radio a report that carries no group
+  // gets NO active mark at all. Even a single match is a guess there: a
+  // read still in progress can hold the same channel number in a group not
+  // read yet, and a wrong mark on another group's station is worse than
+  // none.
+  if (rx.group === null && groupAddressed) return null;
   const matches = rows.filter(
     (candidate) => candidate.status === 'stored' && candidate.channel === rx.channel
       && (rx.group === null || candidate.group === rx.group),
