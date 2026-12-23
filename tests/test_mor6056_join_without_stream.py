@@ -61,7 +61,7 @@ async def _transmitting_over_a_streamless_bus():
     return radio, session, held, events
 
 
-async def test_join_without_a_stream_reopens_and_returns_an_active_subscription() -> None:
+async def test_join_without_a_stream_reopens_and_hears_the_next_frame() -> None:
     """The re-open works: the subscription is active, hears the next frame,
     and the ordinary recover path reported it (``rx_reopened``)."""
     radio, session, held, events = await _transmitting_over_a_streamless_bus()
