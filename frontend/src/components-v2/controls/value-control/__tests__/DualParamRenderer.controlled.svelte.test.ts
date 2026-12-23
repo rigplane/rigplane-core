@@ -172,6 +172,37 @@ function commandPairInput(
 }
 
 describe('binding-only DualParamRenderer', () => {
+  it('keeps pointer requests and thumb position aligned across the track', () => {
+    const binding = createContinuousPair(() => ({
+      evidence: 'reading', ownerKey: 'receiver-a', enabled: true,
+      domain: { min: 0, max: 1, step: 0.01, defaultValue: null, fineStepDivisor: 10 },
+      rf: { reading: { status: 'known', value: 1 }, availability: 'available' },
+      sql: { reading: { status: 'known', value: 0 }, availability: 'available' },
+      requestRf: () => {}, requestSql: () => {},
+    }), createLegacyContinuousPairPolicy({ keyboardDebounceMs: 0 }));
+    const attachRenderer = vi.spyOn(binding, 'attachRenderer');
+    const { target } = mountReactive(binding);
+    const request = vi.spyOn(attachRenderer.mock.results[0].value, 'pointer');
+    const control = slider(target);
+    const container = target.querySelector<HTMLElement>('.vc-dual')!;
+    vi.spyOn(container, 'getBoundingClientRect').mockReturnValue({ left: 20, width: 100 } as DOMRect);
+    Object.assign(control, { setPointerCapture: vi.fn(), hasPointerCapture: () => false });
+
+    for (const gesture of [[[20, 0]], [[70, 50]], [[120, 100]], [[70, 50], [10, 0], [130, 100]]]) {
+      for (const [index, [clientX, percent]] of gesture.entries()) {
+        request.mockClear();
+        control.dispatchEvent(new PointerEvent(index === 0 ? 'pointerdown' : 'pointermove', {
+          bubbles: true, clientX, pointerId: 1,
+        }));
+        flushSync();
+        expect(request).toHaveBeenCalledExactlyOnceWith(expect.any(Number), percent / 100);
+        expect(container.style.getPropertyValue('--vc-thumb-pct')).toBe(`${percent}%`);
+      }
+      control.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }));
+    }
+    binding.destroy();
+  });
+
   it('issues actual pair transitions once through independent external lane presentations', () => {
     const state = $state({ input: commandPairInput({
       target: 0.55, phase: 'submitted', busy: true,

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RnnControl from './RnnControl.svelte';
   import { CAPABILITY_DATA_KEY, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
   /**
    * ESSENTIALS panel — mobile IA chip-scroll default-active content (#839).
@@ -248,6 +249,7 @@
       NOTCH
     </HardwareButton>
   </div>
+  <RnnControl phone />
 </div>
 
 <style>

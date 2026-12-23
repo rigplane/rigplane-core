@@ -953,7 +953,8 @@ function deriveDsp(
   const hasNotchCap = hasCap(caps, 'notch');
   const hasAgcCap = hasCap(caps, 'agc');
   const hasNbDepth = (caps.controls?.nb_depth ?? null) !== null;
-  if (!hasNrCap && !hasNbCap && !hasNotchCap && !hasAgcCap && !hasNbDepth) return undefined;
+  if (!hasNrCap && !hasNbCap && !hasNotchCap && !hasAgcCap && !hasNbDepth
+    && !hasCap(caps, 'rx_noise_suppression')) return undefined;
 
   const onSub = state?.active === 'SUB';
   const rx = onSub ? state?.sub : state?.main;
