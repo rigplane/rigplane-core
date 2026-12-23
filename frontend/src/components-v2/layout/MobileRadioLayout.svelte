@@ -1199,7 +1199,7 @@
         type="button"
         class="m-strip-unkey"
         aria-label="Unkey transmitter"
-        title="Unkey transmitter"
+        title={t('core.mobile.tx.unkey')}
         data-testid="ptt-strip-unkey"
         onclick={() => txCtl.forceOff()}
       >UNKEY</button>

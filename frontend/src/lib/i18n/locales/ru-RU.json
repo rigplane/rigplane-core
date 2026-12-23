@@ -427,6 +427,7 @@
   "core.mobile.sheet.dataMode": "DATA MODE",
   "core.mobile.tx.notAllowedFreq": "Частота вне диапазонов TX, перечисленных для этой модели радио — передавать или нет, решает само радио",
   "core.mobile.tx.pushToTalk": "Нажмите, чтобы говорить",
+  "core.mobile.tx.unkey": "Выключить передачу",
   "core.mobile.tx.allowed": "Частота внутри диапазонов TX, перечисленных для этой модели радио",
   "core.mobile.tx.notAllowedBand": "Частота вне диапазонов TX, перечисленных для этой модели радио",
   "core.mobile.receiverSelector.label": "Выбор приёмника",

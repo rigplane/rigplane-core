@@ -427,6 +427,7 @@
   "core.mobile.sheet.dataMode": "DATA MODE",
   "core.mobile.tx.notAllowedFreq": "Outside the TX ranges listed for this radio model — the radio decides whether it transmits",
   "core.mobile.tx.pushToTalk": "Push to talk",
+  "core.mobile.tx.unkey": "Unkey transmitter",
   "core.mobile.tx.allowed": "Inside the TX ranges listed for this radio model",
   "core.mobile.tx.notAllowedBand": "Outside the TX ranges listed for this radio model",
   "core.mobile.receiverSelector.label": "Receiver selector",

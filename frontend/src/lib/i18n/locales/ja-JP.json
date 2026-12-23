@@ -454,6 +454,7 @@
   "core.mobile.sheet.dataMode": "DATA MODE",
   "core.mobile.tx.notAllowedFreq": "この周波数はこの無線機の機種に記載された TX 範囲の外です — 送信するかどうかは無線機が決めます",
   "core.mobile.tx.pushToTalk": "押して送信",
+  "core.mobile.tx.unkey": "送信を停止",
   "core.mobile.tx.allowed": "この周波数はこの無線機の機種に記載された TX 範囲内です",
   "core.mobile.tx.notAllowedBand": "この周波数はこの無線機の機種に記載された TX 範囲の外です",
   "core.mobile.receiverSelector.label": "受信機の選択",
