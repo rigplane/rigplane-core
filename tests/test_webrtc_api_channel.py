@@ -1175,6 +1175,149 @@ async def test_api_requests_do_not_inherit_attachment_ticket(
 
 
 @_webrtc
+async def test_api_keyless_survives_revoke_like_http() -> None:
+    """A keyless api request still answers like HTTP after a revoke.
+
+    The offer HTTP request binds its ticket while the peer connection is
+    negotiated; the session tasks must not start with it. Otherwise
+    ``revoke()`` (a radio reconnect) fails every later keyless api
+    request with 403 ``controller_invalid`` while plain HTTP answers 200.
+    """
+    server = await _stand_up_light()
+    client = _ApiClient()
+    try:
+        await client.connect(server.port)
+        await client.attach(None)
+        resp = await client.request(1, "GET", "/api/v1/info")
+        assert resp.status == 200, (resp.status, resp.body[:200])
+        server._controller.revoke()  # noqa: SLF001 — a reconnect bumps this
+        resp = await client.request(2, "GET", "/api/v1/info")
+        http_status, http_body = await _http_request(server.port, "GET", "/api/v1/info")
+        assert http_status == 200, http_status
+        assert resp.status == 200, (resp.status, resp.body[:200])
+        api_obj = json.loads(resp.body.decode())
+        http_obj = json.loads(http_body.decode())
+        # `connection.wsClients` counts live TCP-connection tasks: masked
+        # like in test_api_info_matches_http_parsed_json, not a fidelity gap.
+        for obj in (api_obj, http_obj):
+            obj["connection"]["wsClients"] = -1
+        assert api_obj == http_obj
+    finally:
+        await _tear_down(server, client)
+
+
+@_webrtc
+async def test_api_revoked_key_stays_refused_after_revoke() -> None:
+    """A keyed api request with a revoked key is still refused 403.
+
+    A real revoke keeps fencing the old session: the revoked key refuses
+    with ``controller_invalid`` over the api channel and over plain HTTP
+    alike, while a keyless request on the same channel keeps answering.
+    """
+    server = await _stand_up_light()
+    client = _ApiClient()
+    try:
+        await client.connect(server.port)
+        await client.attach(None)
+        grant = await client.request(
+            1,
+            "POST",
+            "/api/v1/controller",
+            headers={"content-type": "application/json"},
+            body=json.dumps({"kind": "pro"}).encode(),
+        )
+        assert grant.status == 201, (grant.status, grant.body[:200])
+        key = str(json.loads(grant.body.decode())["controller_key"])
+        server._controller.revoke()  # noqa: SLF001 — a reconnect bumps this
+        keyed = await client.request(
+            2,
+            "GET",
+            "/api/v1/info",
+            headers={"x-rigplane-controller": key},
+        )
+        assert keyed.status == 403, (keyed.status, keyed.body[:200])
+        assert json.loads(keyed.body.decode()) == {"error": "controller_invalid"}
+        http_status, http_body = await _http_request(
+            server.port,
+            "GET",
+            "/api/v1/info",
+            headers={"X-RigPlane-Controller": key},
+        )
+        assert http_status == 403, (http_status, http_body[:200])
+        assert json.loads(http_body.decode()) == {"error": "controller_invalid"}
+        fresh = await client.request(3, "GET", "/api/v1/info")
+        assert fresh.status == 200, (fresh.status, fresh.body[:200])
+    finally:
+        await _tear_down(server, client)
+
+
+@_webrtc
+@pytest.mark.realtime(reason="real UDP simulator, real radio reconnect timing")
+async def test_api_keyless_survives_radio_reconnect() -> None:
+    """A keyless api request answers 200 on the same session after a drop.
+
+    The offer HTTP request binds its ticket while the peer connection is
+    negotiated; no session task may start with it. A real LAN drop revokes
+    the controller (generation bump) and the radio reconnects within about
+    a second; without the detach every later keyless api request fails 403
+    ``controller_invalid`` on a healthy, reconnected radio.
+    """
+    from _perf_helpers import fast_connect
+    from rigplane.radio import IcomRadio
+    from testkit.ic7610_fakes import ic7610_lan_fake
+
+    sim = ic7610_lan_fake(single_owner=True)
+    await sim.start()
+    radio = IcomRadio(
+        host="127.0.0.1",
+        port=sim.control_port,
+        username="testuser",
+        password="testpass",
+        timeout=5.0,
+        model="IC-7610",
+        auto_reconnect=True,
+        reconnect_delay=0.2,
+        reconnect_max_delay=0.5,
+        watchdog_timeout=1.5,
+    )
+    web: WebServer | None = None
+    client = _ApiClient()
+    try:
+        with fast_connect():
+            await radio.connect()
+        web = WebServer(
+            radio,
+            WebConfig(host="127.0.0.1", port=0, discovery=False, webrtc_enabled=True),
+        )
+        await web.start()
+        await client.connect(web.port)
+        await client.attach(None)
+        first = await client.request(1, "GET", "/api/v1/info")
+        assert first.status == 200, (first.status, first.body[:200])
+        controller = web._controller  # noqa: SLF001
+        generation = controller.generation
+        sim.drop_session(at=0.1, notice=True)
+        await await_until(
+            lambda: controller.generation > generation and radio.connected,
+            timeout=45.0,
+            description="controller revoked and radio reconnected after the drop",
+        )
+        second = await client.request(2, "GET", "/api/v1/info")
+        assert second.status == 200, (second.status, second.body[:200])
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+        if web is not None:
+            with contextlib.suppress(Exception):
+                await web._webrtc_sessions.close_all()  # noqa: SLF001
+            with contextlib.suppress(Exception):
+                await web.stop()
+        with contextlib.suppress(Exception):
+            await radio.disconnect()
+        await sim.stop()
+
+
+@_webrtc
 @pytest.mark.realtime(
     reason="waits for real channel close/timeout signals (webrtc ICE plus "
     "2 s no-response timeouts) that the virtual clock cannot produce"
