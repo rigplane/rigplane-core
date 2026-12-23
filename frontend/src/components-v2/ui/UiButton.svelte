@@ -115,24 +115,34 @@
     border-color: var(--ui-danger);
   }
 
-  .ui-button.is-quiet,
-  .ui-button.is-icon {
+  .ui-button.is-quiet {
     border-color: transparent;
     background: transparent;
     color: var(--ui-text-soft);
   }
 
-  .ui-button.is-quiet:hover,
-  .ui-button.is-icon:hover {
+  .ui-button.is-quiet:hover {
     color: var(--ui-text);
     background: var(--ui-hover);
     border-color: transparent;
   }
 
+  /* A standalone icon button is framed, never bare (owner window style). */
   .ui-button.is-icon {
     width: var(--ui-icon-button);
     height: var(--ui-icon-button);
     padding: 0;
+    font-size: 16px;
+    line-height: 1;
+    border: 1px solid var(--ui-edge);
+    border-radius: var(--ui-radius);
+    background: var(--ui-button);
+    color: var(--ui-text);
+  }
+
+  .ui-button.is-icon:hover {
+    background: var(--ui-hover);
+    border-color: var(--ui-text-soft);
   }
 
   .ui-button[aria-disabled='true'] {
@@ -149,8 +159,7 @@
     filter: none;
   }
 
-  .ui-button.is-quiet[aria-disabled='true']:hover,
-  .ui-button.is-icon[aria-disabled='true']:hover {
+  .ui-button.is-quiet[aria-disabled='true']:hover {
     background: transparent;
     border-color: transparent;
   }

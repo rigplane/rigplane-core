@@ -109,6 +109,35 @@ describe('UiButton', () => {
     expect(el.getAttribute('title')).toBe('Close the window');
   });
 
+  it('icon button is its own kind, not a bare quiet button', () => {
+    // Owner window style: a standalone icon button is framed; the bare
+    // transparent look belongs to the text `quiet` variant only.
+    const framed = setup({ icon: true, label: 'Close the window' }, '×');
+    const bare = setup({ variant: 'quiet' }, 'Learn more');
+    try {
+      expect(button(framed.target).classList.contains('is-icon')).toBe(true);
+      expect(button(framed.target).classList.contains('is-quiet')).toBe(false);
+      expect(button(bare.target).classList.contains('is-quiet')).toBe(true);
+      expect(button(bare.target).classList.contains('is-icon')).toBe(false);
+    } finally {
+      unmount(framed.component);
+      unmount(bare.component);
+    }
+  });
+
+  it('disabled icon button dims, ignores clicks, but keeps it under the pointer', () => {
+    const { target, onclick } = setup(
+      { icon: true, label: 'Close the window', disabled: true },
+      '×',
+    );
+    const el = button(target);
+    expect(el.classList.contains('is-disabled')).toBe(true);
+    expect(el.getAttribute('aria-disabled')).toBe('true');
+    expect(el.hasAttribute('disabled')).toBe(false);
+    el.click();
+    expect(onclick).not.toHaveBeenCalled();
+  });
+
   it('icon button prefers an explicit tooltip over the label', () => {
     const { target } = setup(
       { icon: true, label: 'Actions', title: 'Channel actions: tune, edit' },
