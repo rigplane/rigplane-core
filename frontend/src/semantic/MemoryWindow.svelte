@@ -131,9 +131,10 @@
   let nameDraft = $state('');
   let lastDeleted = $state<{ channel: number; entry: MemoryEntry } | null>(null);
 
-  /** The current frequency/mode are known — never a fabricated 0 Hz / ''. */
+  /** The current frequency/mode are known — never a fabricated 0 Hz / '',
+   *  and never the backend's UNKNOWN stand-in for an unread mode (MOR-6204). */
   let saveFrequencyKnown = $derived(
-    vfo !== null && Number.isFinite(vfo.frequencyHz) && vfo.mode !== '',
+    vfo !== null && Number.isFinite(vfo.frequencyHz) && vfo.mode !== '' && vfo.mode !== 'UNKNOWN',
   );
   let freeChannel = $derived(lowestFreeChannel(localChannels));
   let canSave = $derived(saveFrequencyKnown && freeChannel !== null);

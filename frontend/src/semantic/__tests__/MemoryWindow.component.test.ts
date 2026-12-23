@@ -833,6 +833,19 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
   });
 
+  it('is disabled when the reported mode is UNKNOWN — a mode stand-in, not a mode (MOR-6204)', () => {
+    // The backend reports the mode UNKNOWN for an unassigned status code:
+    // like a missing mode it must never be stored as the channel's mode.
+    const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'UNKNOWN' } });
+    const button = root.querySelector('[data-testid="mw-empty-save"]') as HTMLButtonElement;
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.title).toContain('has not reported its frequency');
+    button.click();
+    flushSync();
+    expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
+    expect(storedChannels()).toEqual({});
+  });
+
   it("a save merges onto the list as it is NOW — a second tab's entries survive (MOR-6204)", () => {
     localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
       2: { freq: 14_275_000, mode: 'USB', name: 'Breakfast' },
