@@ -22,6 +22,7 @@
   import { t } from '$lib/i18n';
   import type { TransmitCapability } from '$lib/transmit-capabilities';
   import { fieldClaimsEscape, isBackdropClick, trapTab } from '../ui/dialog-behaviour';
+  import { modalDialogOpened } from '../ui/modal-count.svelte';
 
   const CONFIRM_FOCUSABLE = 'button, [href], [tabindex]:not([tabindex="-1"])';
 
@@ -61,6 +62,14 @@
   // confirm button disappears under them.
   $effect(() => {
     if (open && error) closeBtn?.focus();
+  });
+
+  // MOR-6204: while open this dialog covers the layout — register it so the
+  // App-global host knows its force-off UNKEY must show on transmit (the
+  // desktop UNKEY sits under this backdrop).
+  $effect(() => {
+    if (!open) return;
+    return modalDialogOpened();
   });
 
   // Escape = cancel; keep the Tab cycle inside the dialog (same trap as

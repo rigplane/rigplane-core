@@ -6,6 +6,7 @@
     queryFocusable,
     trapTab,
   } from '../components-v2/ui/dialog-behaviour';
+  import { modalDialogOpened } from '../components-v2/ui/modal-count.svelte';
 
   interface Props {
     open: boolean;
@@ -49,6 +50,14 @@
       queueMicrotask(() => target?.focus());
     }
     wasOpen = open;
+  });
+
+  // MOR-6204: while open this dialog covers the layout — register it so the
+  // App-global host knows its force-off UNKEY must show on transmit (the
+  // desktop UNKEY sits under this backdrop).
+  $effect(() => {
+    if (!open) return;
+    return modalDialogOpened();
   });
 
   function requestClose(event?: Event): void {

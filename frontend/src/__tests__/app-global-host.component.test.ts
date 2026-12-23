@@ -11,9 +11,24 @@
  */
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { flushSync, mount, unmount } from 'svelte';
+import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
 import { ManagedAppTxHarness, type ManagedAppTxServerSnapshot } from '$lib/runtime/tx-controller/__tests__/support/managed-app-tx-harness';
 import { FakeDataChannel } from '../lib/transport/__tests__/support/fake-datachannel';
+import FrequencyEntryDialog from '../semantic/FrequencyEntryDialog.svelte';
+
+// A modal dialog that covers the layout (the Memory window's dialog shape):
+// the App-global force-off UNKEY shows on transmit only while one is open.
+const dialogContent = createRawSnippet(() => ({
+  render: () => '<div><button type="button">Inside</button></div>',
+}));
+function mountModalDialog() {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  return mount(FrequencyEntryDialog, {
+    target,
+    props: { open: true, title: 'Memory', hideHeader: true, onclose: () => {}, children: dialogContent },
+  });
+}
 
 let txHarness: ManagedAppTxHarness;
 
@@ -542,14 +557,15 @@ describe('AppGlobalHost — authoritative TX source', () => {
     }
   });
 
-  // MOR-6204 SAFETY: the force-off UNKEY must be reachable by pointer
-  // whenever the radio transmits — not only on a retained release claim —
-  // because a modal window (the Memory window) covers the desktop UNKEY
-  // button. It reuses the existing force-off path and carries the
-  // `data-tx-force-off` hook the dialog's key swallow honours. It is never
-  // a way to KEY.
-  it('shows the force-off UNKEY whenever the radio transmits, not only for a retained claim', () => {
+  // MOR-6204 SAFETY: the force-off UNKEY must be reachable by pointer while
+  // a modal window (the Memory window) covers the desktop UNKEY button and
+  // the radio transmits. It reuses the existing force-off path and carries
+  // the `data-tx-force-off` hook the dialog's key swallow honours. It is
+  // never a way to KEY.
+  it('shows the force-off UNKEY while a modal dialog covers the layout and the radio transmits', () => {
     txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const dialog = mountModalDialog();
+    flushSync();
     const instance = mountAt(AppGlobalHost);
     try {
       expect(txEl()?.getAttribute('data-tx')).toBe('on');
@@ -560,14 +576,48 @@ describe('AppGlobalHost — authoritative TX source', () => {
       expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
     } finally {
       unmount(instance);
+      unmount(dialog);
+      flushSync();
+    }
+  });
+
+  // MOR-6204 SAFETY: a normal transmit with NO dialog open must look exactly
+  // as before — the desktop UNKEY is uncovered, so no extra fixed button.
+  it('adds no force-off UNKEY on transmit while no dialog is open', () => {
+    txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()?.getAttribute('data-tx')).toBe('on');
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  // MOR-6204 SAFETY: closing the dialog under a held key removes the extra
+  // button again — it belongs to the covered layout, not to the claim.
+  it('drops the force-off UNKEY when the dialog closes under a held key', () => {
+    txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const dialog = mountModalDialog();
+    flushSync();
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).not.toBeNull();
+      unmount(dialog);
+      flushSync();
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).toBeNull();
+    } finally {
+      unmount(instance);
     }
   });
 
   // MOR-6204 SAFETY: a layout that owns its TX indication (desktop-v2)
-  // still gets the global UNKEY while the radio transmits — its own UNKEY
-  // sits under the modal backdrop.
-  it('shows the force-off UNKEY during transmit even when the layout owns TX indication', () => {
+  // still gets the global UNKEY while the radio transmits under a modal
+  // dialog — its own UNKEY sits under the modal backdrop.
+  it('shows the force-off UNKEY during transmit under a modal dialog even when the layout owns TX indication', () => {
     txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const dialog = mountModalDialog();
+    flushSync();
     const target = document.createElement('div');
     document.body.appendChild(target);
     const instance = mount(AppGlobalHost, { target, props: { showTxIndication: false } });
@@ -579,6 +629,8 @@ describe('AppGlobalHost — authoritative TX source', () => {
       expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
     } finally {
       unmount(instance);
+      unmount(dialog);
+      flushSync();
     }
   });
 

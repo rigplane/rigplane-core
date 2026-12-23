@@ -18,6 +18,7 @@
   import { runtime } from '$lib/runtime';
   import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { faultMessage, txClaim } from './semantic/rx-tx-surface';
+  import { modalDialogOpen } from './components-v2/ui/modal-count.svelte';
   import { t } from '$lib/i18n';
 
   let {
@@ -53,6 +54,17 @@
   // until the claim clears or verifies.
   let retainedClaim = $derived(!txState.fresh && (claim === 'owed' || claim === 'owed-on-air' || claim === 'unconfirmed'));
   let showLamp = $derived(txIndication !== null && (showTxIndication || retainedClaim));
+
+  // MOR-6204 SAFETY: the fixed force-off UNKEY shows as before (a retained
+  // release claim) and additionally ONLY while a modal dialog (the Memory
+  // window's dialog) covers the layout and the radio transmits — the dialog's
+  // backdrop covers the desktop UNKEY button then. A normal transmit on the
+  // desktop or phone with no dialog open adds no button.
+  let modalCoversLayout = $derived(modalDialogOpen());
+  let showForceOff = $derived(
+    (retainedClaim && (claim === 'owed' || claim === 'owed-on-air'))
+      || (modalCoversLayout && txIndication !== null),
+  );
 
   // MOR-1240: while powered off, the overlay's top edge follows the
   // layout's real status bar through CSS alone: StatusBar publishes its
@@ -152,15 +164,14 @@
     </div>
   {/if}
 
-  {#if txIndication !== null}
-    <!-- Unkey is never gated. MOR-6204 SAFETY: while the radio transmits (or
-         the claim is uncertain), the operator must be able to UNKEY at once —
-         also while a modal window (the Memory window's dialog) covers the
-         desktop UNKEY button and traps the keyboard. This fixed control sits
-         above every dialog backdrop (z-index), reuses the existing force-off
-         path, and carries `data-tx-force-off` so a modal dialog's key swallow
-         leaves its keys — and the Tab cycle into it — alone. It is never a
-         way to KEY. -->
+  {#if showForceOff}
+    <!-- Unkey is never gated. MOR-6204 SAFETY: while a modal window (the
+         Memory window's dialog) covers the desktop UNKEY button and traps
+         the keyboard, the operator must still be able to UNKEY at once.
+         This fixed control sits above every dialog backdrop (z-index),
+         reuses the existing force-off path, and carries `data-tx-force-off`
+         so a modal dialog's key swallow leaves its keys — and the Tab cycle
+         into it — alone. It is never a way to KEY. -->
     <button
       type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
       data-tx-force-off
