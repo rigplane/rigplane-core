@@ -503,36 +503,26 @@ class AudioSession:
             )
             sub = RxSubscription(self, self._bus.subscribe(name=name))
             self._rx_subs.append(sub)
-            # MOR-6056: RECOVERING while the radio TRANSMITS — the new
-            # listener only joins the held demand. The recover converge
-            # would close the dead capture on the spot — both legs of the
-            # device on a shared codec — and stop the transmit leg under a
-            # running transmission, which then goes out without sound. The
-            # repair, offered on every watchdog tick, does the work once
-            # the release comes, and this listener gets the frames with the
-            # rest. No close, no stop, no open, no error to the subscriber,
-            # no ``rx_reopened``: the state stays RECOVERING and is
-            # reported so. The transmitting fact is the repair's own
-            # (``rx_repair_transmitting``), and only a radio with the typed
-            # dead-capture surface takes this path — a network radio keeps
-            # the path of before.
+            # MOR-6056: RECOVERING while the radio TRANSMITS and the bus
+            # still HAS a stream — the new listener only joins the held
+            # demand: the recover converge would close the dead capture
+            # (both legs of the device on a shared codec) and cut the
+            # transmission. The inner subscription is started on the spot;
+            # the repair re-opens the dead capture once the release comes.
+            # A bus WITHOUT a stream (a failed re-open) has nothing to
+            # join: the ordinary path runs, as in the released version.
             holds_demand_only = (
                 recover
                 and self._rx_repair is not None
                 and self._dead_capture_closable()
                 and self._rx_repair.radio_transmitting()
+                and self._bus.rx_active
             )
             try:
-                if not holds_demand_only:
-                    await self._apply(recover=recover)
-                elif self._bus.rx_active:
-                    # MOR-6056: the bus still has a stream — start the
-                    # inner subscription so this listener hears the frames
-                    # the capture delivers by itself; ``_add_subscriber``
-                    # then only registers it (no device open, no stop). A
-                    # bus without a stream is left to the repair: starting
-                    # would open the device under the transmission.
+                if holds_demand_only:
                     await sub._inner.start()
+                else:
+                    await self._apply(recover=recover)
             except BaseException:
                 self._rx_subs.remove(sub)
                 await sub._inner.aclose()
