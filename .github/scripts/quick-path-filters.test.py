@@ -733,8 +733,9 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             "quick-python-tests": selected
             + " && needs.classify.outputs.core == 'true'",
             "quick": selected,
-            # No status function, so the implicit success() already drops it.
-            "shadow-mapped-upload": None,
+            # SHADOW ONLY (MOR-5324): the verdict runs after every tier on
+            # pull_request, needs them all, and never gates anything.
+            "shadow-mapped-upload": "github.event_name == 'pull_request'",
         }
         self.assertEqual(set(jobs), {*expected, "classify"})
         for name, block in jobs.items():
@@ -1415,7 +1416,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         # classify merge_group base_sha..head_sha.
         quick = QUICK_YML.read_text(encoding="utf-8")
         self.assertIn("\n  merge_group:\n    types: [checks_requested]\n", quick)
-        self.assertEqual(quick.count("--merge-checkout --expect-head"), 2)
+        self.assertEqual(quick.count("--merge-checkout --expect-head"), 1)
         self.assertNotIn("github.event.pull_request.base.sha", quick)
         self.assertIn(
             "QUICK_BASE_SHA: ${{ github.event.merge_group.base_sha"
