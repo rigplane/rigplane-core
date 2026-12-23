@@ -17,12 +17,31 @@ through ``GET /api/v1/memories`` or a ``memory_to_vfo`` recall.
 - ``IC-7610`` (default): channel-addressed memory with a verified
   ``[memory].write_layout`` and no ``memory_read`` capability — Store and
   Clear both pass the write-layout admission gate; read-back is a recall.
+  The fake admits ``set_memory_mode`` / ``memory_write`` / ``memory_clear``
+  in ``supports_command`` (MOR-6205), so the server publishes the
+  ``memory_write`` / ``memory_clear`` tags and the new window offers
+  Store/Clear on the number grid.
 - ``IC-705``: group+channel-addressed memory with a verified write layout AND
   ``memory_read`` — read-back goes through ``GET /api/v1/memories``; a Clear
-  without an explicit group is refused by the server (the panel never sends
-  one).
+  without an explicit group is refused by the server (the window always sends
+  the chosen group). The fake admits the same three verbs, so both tags are
+  published and the table offers Store/Clear. A grouped
+  ``set_memory_mode`` with ``recall=False`` only selects the slot (MOR-6205:
+  the Store select, no retune); without it the grouped address recalls.
 - ``FTX-1``: a ``[memory]`` section with NO ``write_layout`` — Clear is
-  refused ``memory_write_unverified`` before anything is enqueued.
+  refused ``memory_write_unverified`` before anything is enqueued, and the
+  fake admits no memory verb in ``supports_command`` — no tag is published
+  and the window offers no Store/Clear button.
+
+Seeding (all repeatable, ``GROUP:CHANNEL`` addresses group 0 on the
+channel-addressed fakes):
+
+- ``--seed 0:5=14074000,USB`` pre-stores a channel, so a spec can open the
+  window on a stored slot without sending anything first.
+- ``--unreadable 0:7`` reports the slot but undecodable (MOR-6209): the
+  listing carries it with ``status: "unreadable"``, never as empty or free.
+- ``--spoil 0:6`` stores 1 kHz above the VFO on writes to that slot, so the
+  read-back after a Store mismatches what was sent.
 """
 
 from __future__ import annotations
@@ -69,24 +88,61 @@ class MemoryJourneyRadio(JourneyRadio):
     never-stored channel recalls as a no-op, exactly like a radio with an
     empty slot. ``set_memory_contents``/``set_bsr`` exist only to satisfy the
     MemoryCapable protocol shape; the seam tests never call them.
+
+    ``unreadable`` slots are reported but undecodable (``MemoryEntry`` with
+    ``unreadable=True``); ``spoil`` slots store 1 kHz above the VFO, so the
+    read-back after a Store mismatches what was sent (MOR-6205).
     """
 
-    def __init__(self, *, model: str = "IC-7610") -> None:
+    #: The verbs the tags need (``web/runtime_helpers.py:
+    #: projected_memory_write_tags``) on a radio with a channel write — the
+    #: old window's Store/Clear path. The FTX-1 admits none of them.
+    _MEMORY_WRITE_COMMANDS = frozenset(
+        {"set_memory_mode", "memory_write", "memory_clear"}
+    )
+
+    #: How far above the VFO a ``--spoil`` write stores (Hz).
+    SPOIL_OFFSET_HZ = 1000
+
+    def __init__(
+        self,
+        *,
+        model: str = "IC-7610",
+        seed: Sequence[tuple[int, int, int, str]] = (),
+        unreadable: Sequence[tuple[int, int]] = (),
+        spoil: Sequence[tuple[int, int]] = (),
+    ) -> None:
         super().__init__(model=model)
         self._channels: dict[tuple[int, int], tuple[int, str]] = {}
+        for group, channel, freq, mode in seed:
+            self._channels[(group, channel)] = (freq, mode)
+        self._unreadable: set[tuple[int, int]] = set(unreadable)
+        self._spoil: set[tuple[int, int]] = set(spoil)
         self._selected_memory: tuple[int, int] = (0, 1)
         self._tuning_source = TuningSource.VFO
 
     def supports_command(self, command: str, *, receiver: int | None = None) -> bool:
-        return command == "select_tuning_source"
+        if command == "select_tuning_source":
+            return True
+        # MOR-6205: the tags the new window's Store/Clear follow — admitted
+        # only where the radio has a channel write. Nothing else changes:
+        # every other verb keeps the answer the seam tests always saw.
+        if self._profile.model == "FTX-1":
+            return False
+        return command in self._MEMORY_WRITE_COMMANDS
 
-    async def set_memory_mode(self, channel: int, group: int | None = None) -> None:
+    async def set_memory_mode(
+        self, channel: int, group: int | None = None, *, recall: bool = True
+    ) -> None:
         if isinstance(channel, TuningSource):
             self._tuning_source = channel
             return
         self._selected_memory = (0 if group is None else group, channel)
         if group is None:
             return  # the select-only form selects a slot for Store
+        if not recall:
+            return  # MOR-6205: the Store select — the slot is chosen, the
+            # radio stays in VFO instead of going to the channel.
         # The recall form (MOR-4219): the radio goes to the Memory mode on
         # the channel, so its operating frequency and mode become the stored
         # channel's; an empty channel changes nothing here.
@@ -99,6 +155,12 @@ class MemoryJourneyRadio(JourneyRadio):
 
     async def memory_write(self) -> None:
         slot = self._slots[0][self._vfo_slot[0]]
+        if self._selected_memory in self._spoil:
+            self._channels[self._selected_memory] = (
+                slot.freq + self.SPOIL_OFFSET_HZ,
+                slot.mode.name,
+            )
+            return
         self._channels[self._selected_memory] = (slot.freq, slot.mode.name)
 
     async def memory_to_vfo(self, channel: int) -> None:
@@ -110,7 +172,10 @@ class MemoryJourneyRadio(JourneyRadio):
         await self.set_mode(mode)
 
     async def memory_clear(self, channel: int, group: int | None = None) -> None:
-        self._channels.pop((0 if group is None else group, channel), None)
+        slot = (0 if group is None else group, channel)
+        self._channels.pop(slot, None)
+        # A cleared slot reads back empty — never still undecodable.
+        self._unreadable.discard(slot)
 
     async def set_memory_contents(self, mem: Any) -> None:
         raise CommandError("set_memory_contents is not modelled by this simulator")
@@ -123,6 +188,13 @@ class MemoryJourneyRadio(JourneyRadio):
     ) -> list[MemoryEntry]:
         entries: list[MemoryEntry] = []
         for channel in channels:
+            if (group, channel) in self._unreadable:
+                entries.append(
+                    MemoryEntry(
+                        group=group, channel=channel, empty=False, unreadable=True
+                    )
+                )
+                continue
             stored = self._channels.get((group, channel))
             if stored is None:
                 entries.append(MemoryEntry(group=group, channel=channel, empty=True))
@@ -227,8 +299,8 @@ class _MemoryObservationPoller(_MockObservationPoller):
 
         radio = self._radio
         match cmd:
-            case SetMemoryMode(channel=channel, group=group):
-                await radio.set_memory_mode(channel, group=group)
+            case SetMemoryMode(channel=channel, group=group, recall=recall):
+                await radio.set_memory_mode(channel, group=group, recall=recall)
             case MemoryWrite():
                 await radio.memory_write()
             case MemoryToVfo(channel=channel):
@@ -256,14 +328,61 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="set the radio's MAIN frequency in Hz before serving (default: baseline)",
     )
+    parser.add_argument(
+        "--seed",
+        action="append",
+        default=[],
+        metavar="GROUP:CHANNEL=FREQ_HZ,MODE",
+        help="pre-store a channel, e.g. --seed 0:5=14074000,USB (repeatable)",
+    )
+    parser.add_argument(
+        "--unreadable",
+        action="append",
+        default=[],
+        metavar="GROUP:CHANNEL",
+        help="report the slot but undecodable, e.g. --unreadable 0:7 (repeatable)",
+    )
+    parser.add_argument(
+        "--spoil",
+        action="append",
+        default=[],
+        metavar="GROUP:CHANNEL",
+        help="writes to the slot store 1 kHz above the VFO, so the read-back "
+        "after a Store mismatches (repeatable)",
+    )
     return parser.parse_args()
+
+
+def _parse_slot(text: str) -> tuple[int, int]:
+    """Parse a ``GROUP:CHANNEL`` address (``--unreadable`` / ``--spoil``)."""
+    group_text, sep, channel_text = text.partition(":")
+    if not sep:
+        raise ValueError(f"expected GROUP:CHANNEL, got {text!r}")
+    return int(group_text), int(channel_text)
+
+
+def _parse_seed(text: str) -> tuple[int, int, int, str]:
+    """Parse a ``--seed`` value into ``(group, channel, freq_hz, mode)``."""
+    addr, sep, value = text.partition("=")
+    if not sep:
+        raise ValueError(f"expected GROUP:CHANNEL=FREQ_HZ,MODE, got {text!r}")
+    freq_text, comma, mode = value.partition(",")
+    if not comma or not mode:
+        raise ValueError(f"expected GROUP:CHANNEL=FREQ_HZ,MODE, got {text!r}")
+    group, channel = _parse_slot(addr)
+    return group, channel, int(freq_text), mode
 
 
 async def run() -> None:
     args = parse_args()
     if not args.static_dir.is_dir():
         raise SystemExit(f"frontend build is missing: {args.static_dir}")
-    radio = MemoryJourneyRadio(model=args.model)
+    radio = MemoryJourneyRadio(
+        model=args.model,
+        seed=[_parse_seed(text) for text in args.seed],
+        unreadable=[_parse_slot(text) for text in args.unreadable],
+        spoil=[_parse_slot(text) for text in args.spoil],
+    )
     await radio.connect()
     try:
         if args.freq is not None:
