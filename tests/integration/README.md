@@ -141,6 +141,17 @@ export ICOM_ALLOW_NEGATIVE_TESTS=1       # bad credentials/unreachable host test
 export ICOM_PCM_REQUIRE_FRAMES=1         # set 0 for PCM smoke-only
 ```
 
+Memory/band-stack write tests (`test_memory_set_only.py`) only touch the
+slot the runner explicitly lends them, back it up, and restore it. Without
+these variables the tests skip:
+
+```bash
+export ICOM_MEMORY_CHANNEL=99            # scratch memory channel to exercise
+export ICOM_MEMORY_GROUP=2               # scratch group (grouped radios only)
+export ICOM_BAND_STACK_BAND=15           # scratch band-stack band
+export ICOM_BAND_STACK_REGISTER=3        # scratch band-stack register
+```
+
 ## CI
 
 This directory is **part of the per-PR gate**. All three workflows
