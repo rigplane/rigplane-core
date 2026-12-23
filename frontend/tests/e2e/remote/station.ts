@@ -175,6 +175,34 @@ export function unkeyLatencyMs(
   return keyedByThisPress ? last[0] * 1000 - releasedAtMs : null;
 }
 
+/** Why `unkeyLatencyMs` never settled, with the simulator's PTT journal in
+ * milliseconds relative to the release: a release that did not reach the
+ * simulator and a transmission cut before the release read differently. */
+export function describeUnsettledUnkey(
+  state: SimState,
+  pressedAtMs: number,
+  releasedAtMs: number,
+): string {
+  // floor, so that a transition just before the release never prints as 0.
+  const relative = (atMs: number) => Math.floor(atMs - releasedAtMs);
+  const keyedByThisPress = state.ptt_transitions.some(
+    ([at, keyed]) => keyed && at * 1000 >= pressedAtMs && at * 1000 <= releasedAtMs,
+  );
+  const reason = state.ptt_on
+    ? 'still keyed'
+    : keyedByThisPress
+      ? 'was unkeyed before the release'
+      : 'was not keyed between the press and the release';
+  const shown = state.ptt_transitions.slice(-10);
+  const omitted = state.ptt_transitions.length - shown.length;
+  const journal = shown.map(([at, keyed]) => `${keyed ? 'on' : 'off'} ${relative(at * 1000)}`);
+  if (omitted > 0) journal.unshift(`${omitted} older omitted`);
+  return (
+    `${reason}; press at ${relative(pressedAtMs)} ms, release at 0 ms, ` +
+    `PTT transitions (ms): ${journal.join(', ') || 'none'}`
+  );
+}
+
 /** Wait until the simulator has unkeyed for this press/release and return
  * the latency in ms; rejects if it does not within `timeoutMs`. */
 export async function simUnkeyLatencyMs(
@@ -184,10 +212,12 @@ export async function simUnkeyLatencyMs(
 ): Promise<number> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const latency = unkeyLatencyMs(await simState(), pressedAtMs, releasedAtMs);
+    const state = await simState();
+    const latency = unkeyLatencyMs(state, pressedAtMs, releasedAtMs);
     if (latency !== null) return latency;
     if (Date.now() > deadline) {
-      throw new Error(`simulator did not unkey within ${timeoutMs} ms`);
+      const why = describeUnsettledUnkey(state, pressedAtMs, releasedAtMs);
+      throw new Error(`simulator did not settle unkeyed within ${timeoutMs} ms: ${why}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }

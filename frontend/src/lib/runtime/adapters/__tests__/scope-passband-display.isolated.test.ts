@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Capabilities } from '$lib/types/capabilities';
 import type { FieldStatus, ServerState } from '$lib/types/state';
 import { deriveIfShift, pbtRangeFromCaps } from '$lib/radio/filter-controls';
-import { getPassbandEdgesHz, getPassbandGeometry } from '../../../../components/spectrum/passband-geometry';
+import { getPassbandEdgesHz } from '$lib/radio/passband';
+import { getPassbandGeometry } from '../../../../components/spectrum/passband-geometry';
 import goldenFile from '$lib/transport/__tests__/fixtures/state-wire-goldens.json';
 import { ingressScopeFrame, toSpectrumAuthority } from '../scope-adapter';
 import { toRadioViewModel } from '../radio-view-model-adapter';
@@ -606,12 +607,12 @@ describe('coherent RF passband display', () => {
   it.each(['USB', 'LSB', 'AM'])('retains complete %s edges through leaf/ancestor stale and equal current', (mode) => {
     const input = fixture(); edit(input, (s) => { s.main!.mode = mode; });
     let result = project(input); const captured = tuple(result);
-    const edges = getPassbandEdgesHz(captured.mode, captured.widthHz, captured.shiftHz);
+    const edges = getPassbandEdgesHz(captured.mode, captured.widthHz, captured.shift);
     let sequence = 1;
     for (const path of ['main.filterWidth', 'main.ifShift', 'main']) {
       stale(input, path); receipt(input, ++sequence); result = project(input, result);
       expect(result.display.state).toBe('stale'); expect(tuple(result)).toBe(captured);
-      expect(getPassbandEdgesHz(captured.mode, captured.widthHz, captured.shiftHz)).toEqual(edges);
+      expect(getPassbandEdgesHz(captured.mode, captured.widthHz, captured.shift)).toEqual(edges);
       renew(input, 11, ++sequence); result = project(input, result);
       expect(result.display.state).toBe('current'); expect(tuple(result)).toBe(captured);
     }
@@ -705,6 +706,14 @@ describe('coherent RF passband display', () => {
     const retired = project(input, current); expect(retired.display.state).toBe('unknown');
     renew(input, 12, 2); expect(project(input, retired).display.state).toBe('current');
   });
+
+  it('carries both measured PBT offsets into the RF overlap', () => {
+    const input = fixture(); pbt(input);
+    edit(input, (s) => { s.main!.pbtInner = 140; });
+    const { mode, widthHz, shift } = tuple(project(input));
+    expect(shift).toEqual({ kind: 'twin-pbt', innerHz: 100, outerHz: 0 });
+    expect(getPassbandEdgesHz(mode, widthHz, shift)).toMatchObject({ lowHz: 100, highHz: 2400 });
+  });
   // MOR-2497 step 2: a width off the 50 Hz lattice has no PBT reading at all --
   // the measured model gives positions only at width/50 + 1 points, and 2410 Hz
   // forms none. The refusal is the same `invalid-observation` an unreadable PBT
@@ -719,7 +728,7 @@ describe('coherent RF passband display', () => {
   // MOR-2497 (post-#3519): the lattice step is per MODE, read from
   // `filterConfig[mode].pbtStepHz` by BOTH this reducer and the view-model
   // adapter the strict authority derives from — `reaching current` below
-  // requires `strict.ifShiftHz === shiftHz`, so each pin also proves the two
+  // requires both PBT offsets to match, so each pin also proves the two
   // sites resolved the same step.
   it('reads AM off its declared 200 Hz step, not the 50 Hz SSB step, in lockstep with the view-model authority', () => {
     const input = fixture(); pbt(input);
@@ -1397,11 +1406,11 @@ describe.each([
     const input = inputFor();
     receipt(input, 1, { mode: 1, startFreq: 14_050_000, endFreq: 14_110_000 });
     const result = project(input);
-    expect(result.display).toEqual({ state: 'current', tuple: {
+    expect(result.display).toMatchObject({ state: 'current', tuple: {
       frequencyHz, mode: 'USB', widthHz: 2400, shiftHz: 0, frameMode: 1, startHz: 14_050_000, endHz: 14_110_000,
     } });
     const passband = tuple(result);
-    expect(getPassbandGeometry(passband.mode, passband.widthHz, passband.shiftHz, 60_000, 500, 200))
+    expect(getPassbandGeometry(getPassbandEdgesHz(passband.mode, passband.widthHz, passband.shift), 60_000, 500, 200))
       .toEqual({ leftPx: 200, rightPx: 220, widthPx: 20 });
   });
 
@@ -1422,7 +1431,8 @@ describe.each([
         startHz: geometry.view.startHz, endHz: geometry.view.endHz });
       const binsPerHz = geometry.width / (passband.endHz - passband.startHz);
       const anchor = (passband.frequencyHz - passband.startHz) * binsPerHz;
-      const edges = getPassbandGeometry(passband.mode, passband.widthHz, passband.shiftHz, spanHz, geometry.width, anchor);
+      const offsets = getPassbandEdgesHz(passband.mode, passband.widthHz, passband.shift);
+      const edges = getPassbandGeometry(offsets, spanHz, geometry.width, anchor);
       expect(edges?.leftPx).toBeCloseTo(200 + leftHz * 500 / spanHz);
       expect(edges?.rightPx).toBeCloseTo(200 + rightHz * 500 / spanHz);
     }
