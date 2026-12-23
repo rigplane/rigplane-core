@@ -10,6 +10,7 @@ import { mount, unmount, flushSync, tick, createRawSnippet } from 'svelte';
 import { proxy } from 'svelte/internal/client';
 
 import UiDialog from '../UiDialog.svelte';
+import { modalDialogOpen } from '../modal-count.svelte';
 
 const body = (html: string) => createRawSnippet(() => ({ render: () => `<div>${html}</div>` }));
 
@@ -139,6 +140,91 @@ describe('UiDialog', () => {
       new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }),
     );
     expect(panel(target)!.contains(document.activeElement)).toBe(true);
+  });
+
+  it('leaves a middle Tab to the browser instead of freezing focus (MOR-6205)', async () => {
+    const { target, onClose } = setup();
+    await tick();
+    // DOM order: the header Close, then First, then Second — First sits
+    // in the middle of the cycle. jsdom never moves focus by itself, so
+    // the contract here is only that the dialog does NOT cancel the key:
+    // a real browser then walks to Second (the journey step proves it).
+    const first = target.querySelector<HTMLElement>('.ui-body button')!;
+    first.focus();
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    first.dispatchEvent(tab);
+    expect(tab.defaultPrevented).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('registers the modal count while open, so the force-off UNKEY shows (MOR-6205)', async () => {
+    expect(modalDialogOpen()).toBe(false);
+    const { component } = setup();
+    await tick();
+    expect(modalDialogOpen()).toBe(true);
+    unmount(component);
+    await tick();
+    expect(modalDialogOpen()).toBe(false);
+  });
+
+  it('Escape on a menu above the dialog does not close the dialog (MOR-6205)', async () => {
+    const { onClose } = setup();
+    await tick();
+    const layer = document.createElement('div');
+    layer.setAttribute('data-testid', 'ui-menu-layer');
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    const row = document.createElement('button');
+    row.textContent = 'Tune';
+    menu.appendChild(row);
+    layer.appendChild(menu);
+    document.body.appendChild(layer);
+    try {
+      row.focus();
+      row.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      layer.remove();
+    }
+  });
+
+  it('Escape on a confirm popup above the dialog does not close the dialog (MOR-6205)', async () => {
+    const { onClose } = setup();
+    await tick();
+    const popup = document.createElement('div');
+    popup.setAttribute('role', 'alertdialog');
+    const confirm = document.createElement('button');
+    confirm.textContent = 'OK';
+    popup.appendChild(confirm);
+    document.body.appendChild(popup);
+    try {
+      confirm.focus();
+      confirm.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      popup.remove();
+    }
+  });
+
+  it('Escape on a focused closed select closes the dialog (MOR-6205 regression)', async () => {
+    const { target, onClose } = setup();
+    await tick();
+    // Fails before the fix (the closed select claimed Escape, so the
+    // dialog stayed open): an open select popup handles Escape inside the
+    // browser and no keydown reaches the page, so a keydown from a select
+    // is a closed one and must close the dialog — the Store dialog opens
+    // with its channel select focused.
+    const select = document.createElement('select');
+    target.querySelector('.ui-body')!.appendChild(select);
+    select.focus();
+    select.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('focuses the first body control on open, not the header Close', async () => {

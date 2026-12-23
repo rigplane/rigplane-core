@@ -9,9 +9,11 @@
     queryFocusable,
     queryForceOffControl,
     snapshotOpener,
+    topOverlayClaimsEscape,
     trapTab,
     type ModalSeat,
   } from './dialog-behaviour';
+  import { modalDialogOpened } from './modal-count.svelte';
 
   interface Props {
     open: boolean;
@@ -63,6 +65,15 @@
     };
   });
 
+  // MOR-6205: while open this dialog covers the layout — register it so the
+  // App-global host knows its force-off UNKEY must show on transmit (the
+  // desktop UNKEY sits under this backdrop). Same as ConfirmDialog and
+  // FrequencyEntryDialog.
+  $effect(() => {
+    if (!open) return;
+    return modalDialogOpened();
+  });
+
   $effect(() => {
     if (!open) return;
     const opener = snapshotOpener(returnFocus);
@@ -85,6 +96,9 @@
     // A dialog stacked on top of this one owns the keyboard (MOR-6204).
     if (modalSeat !== null && !modalSeat.isTopmost()) return;
     if (event.key === 'Escape') {
+      // A popup or menu on top owns this keypress — Escape closes only
+      // the topmost thing (MOR-6205).
+      if (topOverlayClaimsEscape(event.target)) return;
       // A non-empty marked field clears first; the next Esc closes.
       if (fieldClaimsEscape(event.target)) return;
       event.preventDefault();
@@ -129,6 +143,9 @@
       return;
     }
     if (event.key === 'Escape') {
+      // A popup or menu on top owns this keypress — Escape closes only
+      // the topmost thing (MOR-6205).
+      if (topOverlayClaimsEscape(event.target)) return;
       if (fieldClaimsEscape(event.target)) return;
       event.preventDefault();
       event.stopPropagation();
