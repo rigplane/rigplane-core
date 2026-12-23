@@ -309,8 +309,10 @@ async def test_a_reconnect_reads_the_list_again_and_replaces_the_old_one() -> No
             observed: list[Any] = []
             poller = radio.create_observation_poller(callback=observed.extend)
             await poller._reconnect_transport()  # noqa: SLF001
-            assert radio.provider_modes == ("LSB", "USB", "CW")
+            # Recovery sends nothing optional: the poll cycle asks.
+            assert fake.commands_seen.count("M ?") == 1
             await poller._poll_medium()  # noqa: SLF001
+            assert radio.provider_modes == ("LSB", "USB", "CW")
             assert any(str(item.path) == _FREQ for item in observed)
 
             # The operator's disconnect/connect reads it too.
@@ -346,9 +348,71 @@ async def test_a_new_connection_without_a_list_empties_the_old_one(
             await radio._transport.close()  # noqa: SLF001
             poller = radio.create_observation_poller(callback=lambda _batch: None)
             await poller._reconnect_transport()  # noqa: SLF001
+            await poller._poll_medium()  # noqa: SLF001
 
-            assert radio.connected
             assert radio.provider_modes == ()
+        finally:
+            await radio.disconnect()
+
+
+async def test_an_operator_disconnect_during_the_mode_read_stays_disconnected(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The operator's own disconnect cuts a pending ``M ?``. The read must
+    not reopen the connection, empty the list or demote itself over it."""
+    async with FakeRigctldServer() as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port)
+        await radio.connect()
+        try:
+            poller = radio.create_observation_poller(callback=lambda _batch: None)
+            fake.behavior.command_delays["M ?"] = 1.0
+            await radio._transport.close()  # noqa: SLF001
+            await poller._reconnect_transport()  # noqa: SLF001
+            cycle = asyncio.ensure_future(poller._poll_medium())  # noqa: SLF001
+            await await_until(
+                lambda: fake.commands_seen.count("M ?") == 2,
+                timeout=10.0,
+                description="the poll cycle asking for the mode list",
+            )
+            with caplog.at_level("WARNING"):
+                await radio.disconnect()
+                await cycle
+
+            assert not radio.connected
+            assert radio.provider_modes == _MEASURED
+            assert "mode list read demoted" not in caplog.text
+        finally:
+            await radio.disconnect()
+
+
+async def test_a_mode_list_cut_off_before_its_status_line_ends_is_no_list() -> None:
+    """``RPRT 0`` without its newline, then a closed socket, is a truncated
+    reply: nothing is published and the client is on a working connection."""
+    behavior = FakeRigctldBehavior(partial_replies={"M ?": b"USB CW\nRPRT 0"})
+    async with FakeRigctldServer(behavior=behavior) as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port)
+        await radio.connect()
+        try:
+            assert radio.provider_modes == ()
+            assert radio.connected
+            assert await radio.get_freq() == 14_074_000
+        finally:
+            await radio.disconnect()
+
+
+async def test_an_unreadable_vfo_reply_still_costs_no_connection() -> None:
+    """Retiring the socket on an unreadable reply belongs to the mode-list
+    read alone: a non-ASCII ``v`` answer leaves the connection as before."""
+    behavior = FakeRigctldBehavior(malformed_responses={"v": b"\xff\n"})
+    async with FakeRigctldServer(behavior=behavior) as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port)
+        await radio.connect()
+        try:
+            writer = radio._transport._writer  # noqa: SLF001
+            assert writer is not None
+            assert radio.provider_modes == _MEASURED
+            assert await radio.get_freq() == 14_074_000
+            assert radio._transport._writer is writer  # noqa: SLF001
         finally:
             await radio.disconnect()
 
@@ -573,14 +637,27 @@ async def test_the_web_control_handlers_put_no_filter_number_on_the_wire() -> No
             # commands still queued for its session.
             reader, writer = await _ws_connect("127.0.0.1", web.port, "/api/v1/ws")
             try:
+                offered = (await _modes(web.port))[1]  # not the current mode
+                assert offered == "CW"
                 await _ws_send_command(
-                    reader, writer, "set_mode", {"mode": "CW", "filter": 1}
+                    reader, writer, "set_mode", {"mode": offered, "filter": 1}
                 )
                 await await_until(
                     lambda: _mode_writes(fake) == ["M LSB -1", "M CW -1"],
                     timeout=10.0,
                     description="WebSocket mode command reaching rigctld",
                 )
+                mode_path = "receiver.main.active.freq_mode.mode"
+                await await_until(
+                    lambda: (
+                        web.command_state_store.snapshot().field(mode_path).value
+                        == offered
+                    ),
+                    timeout=10.0,
+                    description="the selected mode observed back from rigctld",
+                )
+                status, state = await _request(web.port, "GET", "/api/v1/state")
+                assert (status, state["main"]["mode"]) == (200, offered)
                 await _ws_send_command(reader, writer, "set_filter", {"filter": "FIL3"})
                 await await_until(
                     lambda: len(_failed_messages(web)) == 2,

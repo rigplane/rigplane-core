@@ -300,7 +300,7 @@ class RigctldTransport:
 
     async def query_choices(
         self, command: str, *, expected_writer: object | None = None
-    ) -> list[str]:
+    ) -> list[str] | None:
         """Send a ``?`` query and return the choice lines the daemon names.
 
         Hamlib answers such a query the way it answers the set command the
@@ -315,17 +315,26 @@ class RigctldTransport:
         budget and never left for the next command's stale drain: it can
         arrive in a segment of its own, and a late leftover line would be
         read as that command's answer.
+
+        ``None`` means *expected_writer* was no longer the connection, so
+        nothing was sent. A reply that cannot be read to its complete status
+        line costs the connection.
         """
         async with self._exchange() as (reader, writer):
             if expected_writer is not None and writer is not expected_writer:
-                raise RadioConnectionError(
-                    "External rigctld connection changed before query."
-                )
+                return None
             await self._drain_stale(command, reader, writer)
             await self._write_line(command, reader, writer)
             lines: list[str] = []
             for _ in range(_CHOICE_LINES_MAX):
-                line = await self._read_line(command, reader, writer)
+                try:
+                    line = await self._read_line(
+                        command, reader, writer, require_trailing_newline=True
+                    )
+                except CommandError:
+                    # Unreadable choices: the rest of the reply is unknown.
+                    await self._close_connection(reader, writer)
+                    raise
                 if line.startswith("RPRT "):
                     code = _parse_rprt(line, command)
                     if code != 0:
@@ -552,7 +561,6 @@ class RigctldTransport:
         try:
             return raw.decode("ascii").rstrip("\r\n")
         except UnicodeDecodeError as exc:
-            await self._close_connection(reader, writer)
             raise CommandError(
                 f"External rigctld returned non-ASCII response to {command!r}."
             ) from exc

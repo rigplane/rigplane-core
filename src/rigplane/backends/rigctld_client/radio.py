@@ -229,8 +229,7 @@ class RigctldClientObservationPoller:
         without this the next cycle would fail in ``_write_line`` without
         ever querying rigctld again: one timeout ended polling for good.
         Reuse the transport's own ``connect()`` — the same open path
-        startup uses, through the radio's ``_reopen_transport`` so the new
-        connection also reads its mode list (MOR-6175) — rather than a
+        startup uses — rather than a
         second reconnect mechanism; both loops may race here, and its
         lifecycle lock plus the ``connected`` short-circuit make that safe.
         A reopened socket then re-arms the managed-TX provider through the
@@ -249,7 +248,7 @@ class RigctldClientObservationPoller:
         if transport.connected:
             return
         try:
-            await self._radio._reopen_transport()  # noqa: SLF001
+            await transport.connect()
         except Exception:
             logger.warning("rigctld-client transport reconnect failed", exc_info=True)
             return
@@ -357,6 +356,9 @@ class RigctldClientObservationPoller:
                 self._stamp_provider_generation(observations, provider_generation)
             )
         )
+        # MOR-6175: a connection opened by any recovery road names its modes
+        # here, after what that road owed and this cycle's own reads.
+        await self._radio._refresh_modes()  # noqa: SLF001
 
     async def _poll_slow(self) -> None:
         from .observations import RigctldClientObservationAdapter
@@ -935,11 +937,15 @@ class RigctldClientRadio:
         self._ptt_read_refused = False
         # MOR-6175: the same rule for the mode list. The operator asked
         # back in, so the daemon is asked again; the client's own recovery
-        # (``_reopen_transport``) never touches this latch.
+        # never touches this latch.
         self._mode_list_demoted = False
         await self._probe_vfo_support()
-        await self._refresh_modes()
         await self._publish_managed_tx_command_path()
+        await self._refresh_modes()
+        if not self._transport.connected and not self._intentional_disconnect:
+            # The mode-list read cost the connection: reopen and re-arm.
+            await self._transport.connect()
+            await self._publish_managed_tx_command_path()
 
     async def _publish_managed_tx_command_path(self) -> None:
         """Publish the live command path to the managed-TX composition.
@@ -1430,7 +1436,7 @@ class RigctldClientRadio:
             # also stop asking while the most recent ``t`` was refused.
             if not self._intentional_disconnect and not self._transport.connected:
                 try:
-                    await self._reopen_transport()
+                    await self._transport.connect()
                 except Exception:
                     logger.warning(
                         "rigctld-client transport reconnect failed", exc_info=True
@@ -1550,29 +1556,16 @@ class RigctldClientRadio:
         else:
             self._vfo_supported = True
 
-    async def _reopen_transport(self) -> None:
-        """Open the transport and read what the new connection says about itself.
-
-        MOR-6175. The one road every reopen takes besides the first
-        :meth:`connect`: the poller's own recovery and the transmit-state
-        probe's heal both come here, so each connection reads its mode list
-        exactly once (:meth:`_refresh_modes` is idempotent per connection,
-        so the callers that race on one connection still ask once).
-        """
-        await self._transport.connect()
-        await self._refresh_modes()
-
     async def _refresh_modes(self) -> None:
         """Read the daemon's mode list for the connection that is open now.
 
         MOR-6175. ``M ?`` is read-only: rigctld answers it from its own
-        mode table and touches nothing on the radio. The read is claimed by
-        the transport writer it is asked on (the connection's identity), so
-        a reconnect reads the list again. The outcome replaces the previous
-        list: the daemon's answer, or empty without one.
-
-        If the read retires the connection, demote it until an explicit
-        connect and reopen the transport for the caller.
+        mode table and touches nothing on the radio. Asked once per
+        connection, by :meth:`connect` and by the medium poll cycle -- never
+        by a recovery road, so a reconnect sends what it owes (an unkey)
+        first. The outcome replaces the previous list: the daemon's answer,
+        or empty when it refuses or stays silent. A read that cost the
+        connection demotes itself until an explicit :meth:`connect`.
         """
         transport = self._transport
         if self._mode_list_demoted or not transport.connected:
@@ -1580,23 +1573,21 @@ class RigctldClientRadio:
         writer = getattr(transport, "_writer", None)
         if writer is None or writer is self._modes_writer:
             return
-        # Claimed before the read: two reopeners racing on one connection
-        # ask once.
+        # Claimed before the read: two callers on one connection ask once.
         self._modes_writer = writer
-        modes: tuple[str, ...] = ()
         try:
-            modes = _decode_mode_list(
-                await transport.query_choices("M ?", expected_writer=writer)
-            )
+            lines = await transport.query_choices("M ?", expected_writer=writer)
+            if lines is None:
+                return  # the connection changed before anything was asked
+            self._modes = _decode_mode_list(lines)
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
+            if self._intentional_disconnect:
+                return  # the operator's own disconnect cut the read
             logger.info("rigctld-client mode list unavailable: %s", exc)
-        if self._modes_writer is writer:
-            alive = transport.connected and transport._writer is writer
-            self._modes = modes if alive else ()
-        if not transport.connected:
-            self._mode_list_demoted = True
-            logger.warning("rigctld-client mode list read demoted: M ? disconnected")
-            await transport.connect()
+            self._modes = ()
+            if not transport.connected:
+                self._mode_list_demoted = True
+                logger.warning("rigctld-client mode list read demoted: %s", exc)
 
     @staticmethod
     def _require_main_receiver(receiver: int, operation: str) -> None:
