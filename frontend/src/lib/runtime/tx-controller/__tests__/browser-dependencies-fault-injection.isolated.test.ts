@@ -96,13 +96,13 @@ describe('managed browser TX fault injection', () => {
     });
     try {
       tx.transmitOn();
-      await vi.waitFor(() => expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on', null));
+      await vi.waitFor(() => expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on'));
       expect(audioManager.txEnabled).toBe(true);
       instances[0].simulateOpen();
       await tx.releaseSession();
       expect(audioManager.txEnabled).toBe(false);
       expect(audioDied).not.toHaveBeenCalled();
-      expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on', null);
+      expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on');
     } finally {
       tx.dispose();
       audioManager.stopTx();
@@ -172,11 +172,11 @@ describe('managed browser TX fault injection', () => {
     const tx = controller();
     tx.transmitOn();
     await flush();
-    expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on', null);
+    expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on');
     await tx.releaseSession();
     admitted(outcome);
     await flush();
-    expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on', null);
+    expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on');
     expect(h.sendPtt).not.toHaveBeenCalled();
     expect(h.stop).toHaveBeenCalledTimes(1);
   });
@@ -191,7 +191,7 @@ describe('managed browser TX fault injection', () => {
     await tx.releaseSession();
     admitted(outcome);
     await flush();
-    expect(h.sendPtt.mock.calls).toEqual([['ptt_on', null], ['ptt_off']]);
+    expect(h.sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
     expect(h.submit).not.toHaveBeenCalled();
     expect(h.stop).toHaveBeenCalledTimes(1);
   });
@@ -205,7 +205,7 @@ describe('managed browser TX fault injection', () => {
     h.sendPtt.mockImplementationOnce(() => new Promise((resolve) => { released = resolve; }));
     tx.transmitOn();
     await flush();
-    expect(h.sendPtt.mock.calls).toEqual([['ptt_on', null], ['ptt_off']]);
+    expect(h.sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
     await tx.releaseSession();
     released(outcome);
     await flush();

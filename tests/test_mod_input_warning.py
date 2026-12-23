@@ -74,13 +74,11 @@ class _Authority:
         *,
         ready: asyncio.Future[None],
         expires_at_monotonic: float,
-        request_provider_generation: int | None = None,
     ) -> asyncio.Task[ManagedTxSubmission]:
         async def complete() -> ManagedTxSubmission:
             await ready
             return await self.submit_ptt(on, owner)
 
-        del request_provider_generation
         return asyncio.create_task(complete())
 
     async def submit_ptt(self, on: bool, owner: str) -> ManagedTxSubmission:

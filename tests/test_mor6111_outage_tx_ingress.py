@@ -37,12 +37,16 @@ from rigplane.rigctld.handler import RigctldHandler
 from rigplane.rigctld.protocol import parse_line
 from rigplane.runtime.controller_authority import ControllerError
 from rigplane.runtime.managed_tx_composition import ManagedTxComposition
-from rigplane.runtime.managed_tx_state import ManagedTxRefusalReason
+from rigplane.runtime.managed_tx_state import (
+    ManagedTxOutcome,
+    ManagedTxRefusalReason,
+)
 from rigplane.runtime.managed_tx_submission import ManagedPttTracker
 from rigplane.testing.timing import await_until
 from rigplane.web.handlers.control import ControlHandler, _ManagedPttRefused
 from rigplane.web.server import WebServer
 from test_managed_tx_failed_arm import ArmReadRadio
+from test_managed_tx_web_projection import _gate_authority
 from test_mor6111_outage_keeps_sockets import (
     _attach,
     _freeze_store_clock,
@@ -315,15 +319,15 @@ async def _press_stale_refused(ingress: str, ctx: _IngressContext, stale: int) -
     assert True not in ctx.actuator.wire
 
 
-async def _release_stale_accepted(ingress: str, ctx: _IngressContext, stale: int) -> None:
+async def _release_stale_accepted(
+    ingress: str, ctx: _IngressContext, stale: int
+) -> None:
     """A release is never refused for its generation, with or without the field."""
     if ingress == "http":
         await _release_http_generation(ctx.server, stale)
     else:
         assert ingress == "ws"
-        with pytest.raises(
-            _ManagedPttRefused, match="managed PTT admission rejected"
-        ):
+        with pytest.raises(_ManagedPttRefused, match="managed PTT admission rejected"):
             await ctx.ws._enqueue_command(  # noqa: SLF001
                 "ptt_off", {"providerGeneration": stale}
             )
@@ -339,9 +343,12 @@ async def _press_fresh_keys(
         assert status == 202
     else:
         assert ingress == "ws"
-        assert await ctx.ws._enqueue_command(  # noqa: SLF001
-            "ptt_on", {"providerGeneration": current}
-        ) == {}
+        assert (
+            await ctx.ws._enqueue_command(  # noqa: SLF001
+                "ptt_on", {"providerGeneration": current}
+            )
+            == {}
+        )
     await await_until(
         lambda: True in ctx.actuator.wire, description="the fresh press keying"
     )
@@ -349,9 +356,12 @@ async def _press_fresh_keys(
     if ingress == "http":
         await _release_http_generation(ctx.server, stale)
     else:
-        assert await ctx.ws._enqueue_command(  # noqa: SLF001
-            "ptt_off", {"providerGeneration": stale}
-        ) == {}
+        assert (
+            await ctx.ws._enqueue_command(  # noqa: SLF001
+                "ptt_off", {"providerGeneration": stale}
+            )
+            == {}
+        )
     await await_until(
         lambda: ctx.actuator.wire.count(False) > falses,
         description="the stale release unkeying",
@@ -454,7 +464,9 @@ async def test_fieldless_press_keys_after_return(
 
 
 @pytest.mark.timeout(30)
-@pytest.mark.realtime(reason="the late body must arrive on the real clock after the return")
+@pytest.mark.realtime(
+    reason="the late body must arrive on the real clock after the return"
+)
 async def test_slow_body_after_return_refused(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -507,3 +519,31 @@ async def test_slow_body_after_return_refused(
         assert True not in ctx.actuator.wire
     finally:
         await _stop_tx_stack(drain, composition, server)
+
+
+async def test_unbound_store_does_not_refuse_a_generation_carrying_press() -> None:
+    """An authority with no bound store admits a press that carries a generation.
+
+    MOR-6111: the press-time check needs the composition's store capture;
+    standalone authorities bind none, and the HTTP path always carries a
+    generation (the arrival-time one when the page sent no field), so
+    refusing on an unbound store would brick every transmit. The check is
+    skipped instead and the request is judged by the legacy arrival-time
+    capture.
+    """
+    managed = _gate_authority()
+    try:
+        assert managed._store_generation_capture is None  # noqa: SLF001
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future[None] = loop.create_future()
+        task = managed.start_transmit_on_submission(
+            ready=ready,
+            expires_at_monotonic=loop.time() + 10.0,
+            request_provider_generation=3,
+        )
+        ready.set_result(None)
+        submission = await task
+        assert submission.outcome is ManagedTxOutcome.ACCEPTED
+        await managed.force_off()
+    finally:
+        await managed.close()

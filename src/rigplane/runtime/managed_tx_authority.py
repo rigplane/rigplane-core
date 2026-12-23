@@ -268,8 +268,10 @@ class ManagedTxAuthority:
         # compares the request against this capture, not against
         # ``_provider_generation``. Bound by the composition with the
         # store; ``None`` (standalone authorities, rigctld/TCI seats)
-        # keeps the legacy start-time capture and fails a press-time
-        # check closed.
+        # keeps the legacy start-time capture and skips the press-time
+        # check: with no bound store currency cannot be judged, and the
+        # HTTP path always carries a generation, so refusing would brick
+        # every transmit of an unbound authority.
         self._store_generation_capture: Callable[[], int | None] | None = None
         self._attempt = 0
         self._retry_due: float | None = None
@@ -355,12 +357,17 @@ class ManagedTxAuthority:
         request_provider_generation: int | None = None,
     ) -> ManagedTxSubmission:
         """Return admission after starting the authority-owned submission."""
+        extra: dict[str, Any] = (
+            {}
+            if request_provider_generation is None
+            else {"request_provider_generation": request_provider_generation}
+        )
         return await self.start_ptt_submission(
             on,
             owner,
             ready=ready,
             expires_at_monotonic=expires_at_monotonic,
-            request_provider_generation=request_provider_generation,
+            **extra,
         )
 
     def start_ptt_submission(
@@ -397,6 +404,11 @@ class ManagedTxAuthority:
         if before_on is not None and not on:
             raise ValueError("before_on applies only to a key-down")
         started = asyncio.get_running_loop().create_future()
+        positive_extra: dict[str, Any] = (
+            {}
+            if request_provider_generation is None
+            else {"request_provider_generation": request_provider_generation}
+        )
         worker, admitted = (
             self._begin_positive_operation(
                 "ptt_down",
@@ -405,7 +417,7 @@ class ManagedTxAuthority:
                 started=started,
                 expires_at_monotonic=expires_at_monotonic,
                 before_on=before_on,
-                request_provider_generation=request_provider_generation,
+                **positive_extra,
             )
             if on
             else self._begin_ptt_operation(False, owner, ready=ready, _started=started)
@@ -460,7 +472,7 @@ class ManagedTxAuthority:
         atomically with itself, with no await between the comparison and
         the state transition -- refuses it when the bound store capture
         no longer reports it. ``None`` keeps the legacy start-time
-        capture.
+        capture, as does a request with no bound store capture at all.
         """
         if action not in ("ptt_down", "transmit_on"):
             raise ValueError("positive managed TX action is invalid")
@@ -505,18 +517,23 @@ class ManagedTxAuthority:
                 async with self._tx_admission_lock:
                     async with self._lock:
                         self._require_ingress_open_locked()
-                        if request_provider_generation is not None and (
-                            self._store_generation_capture is None
-                            or self._store_generation_capture()
-                            != request_provider_generation
+                        capture = self._store_generation_capture
+                        if (
+                            request_provider_generation is not None
+                            and capture is not None
+                            and capture() != request_provider_generation
                         ):
                             # MOR-6111: the request belongs to the radio
                             # connection it was made under. A press-time
                             # store generation the bound capture no longer
                             # reports (the radio went away and returned
-                            # while the request was in flight, or currency
-                            # cannot be verified) is refused with no RF
-                            # effect, reusing the missing-provider refusal.
+                            # while the request was in flight) is refused
+                            # with no RF effect, reusing the
+                            # missing-provider refusal. With no bound
+                            # store the check is skipped: currency cannot
+                            # be judged, and the HTTP path always carries
+                            # a generation, so refusing would brick every
+                            # transmit of an unbound authority.
                             return ManagedTxTransition(
                                 self._state,
                                 ManagedTxOutcome.REJECTED,
@@ -883,10 +900,15 @@ class ManagedTxAuthority:
         request_provider_generation: int | None = None,
     ) -> ManagedTxSubmission:
         """Return the latched-ON admission separately from provider settlement."""
+        extra: dict[str, Any] = (
+            {}
+            if request_provider_generation is None
+            else {"request_provider_generation": request_provider_generation}
+        )
         return await self.start_transmit_on_submission(
             ready=ready,
             expires_at_monotonic=expires_at_monotonic,
-            request_provider_generation=request_provider_generation,
+            **extra,
         )
 
     def start_transmit_on_submission(
@@ -903,13 +925,18 @@ class ManagedTxAuthority:
         keeps the legacy start-time capture.
         """
         started = asyncio.get_running_loop().create_future()
+        positive_extra: dict[str, Any] = (
+            {}
+            if request_provider_generation is None
+            else {"request_provider_generation": request_provider_generation}
+        )
         worker, admitted = self._begin_positive_operation(
             "transmit_on",
             None,
             ready=ready,
             started=started,
             expires_at_monotonic=expires_at_monotonic,
-            request_provider_generation=request_provider_generation,
+            **positive_extra,
         )
         return self._publish_started_submission(worker, admitted, started)
 

@@ -208,7 +208,11 @@ export class ManagedTxController {
     if (generation !== this.#generation || this.#flow !== 'ptt') return;
     this.#pttAttempted = true;
     let outcome: Outcome;
-    try { outcome = await this.dependencies.sendPtt('ptt_on', pressGeneration); }
+    try {
+      outcome = pressGeneration === null
+        ? await this.dependencies.sendPtt('ptt_on')
+        : await this.dependencies.sendPtt('ptt_on', pressGeneration);
+    }
     catch { outcome = 'rejected'; }
     if (generation !== this.#generation || this.#flow !== 'ptt') return;
     if (outcome === 'accepted') {
@@ -244,7 +248,11 @@ export class ManagedTxController {
     }
     let outcome: Outcome;
     let failure: unknown;
-    try { outcome = await this.dependencies.submit('transmit_on', pressGeneration); }
+    try {
+      outcome = pressGeneration === null
+        ? await this.dependencies.submit('transmit_on')
+        : await this.dependencies.submit('transmit_on', pressGeneration);
+    }
     catch (error) { outcome = 'rejected'; failure = error; }
     if (generation !== this.#generation || this.#flow !== 'transmit') return;
     if (outcome === 'accepted') {

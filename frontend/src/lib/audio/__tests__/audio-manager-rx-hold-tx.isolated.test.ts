@@ -348,7 +348,7 @@ describe('receive playback is held while transmitting (MOR-4591)', () => {
       expect(JSON.parse(txFormatAudio.text).type).toBe('audio_tx_format');
       socket.onmessage?.({ data: txFormatAudio.text });
       await advance(0);
-      expect(sendPtt.mock.calls).toEqual([['ptt_on', null]]);
+      expect(sendPtt.mock.calls).toEqual([['ptt_on']]);
       expect(audioManager.txEnabled).toBe(true);
       expect(controller.snapshot().radioTx).toBe('on');
 
@@ -363,7 +363,7 @@ describe('receive playback is held while transmitting (MOR-4591)', () => {
 
       const releasedAt = ctx.currentTime;
       const releasing = controller.pttOff();
-      expect(sendPtt.mock.calls).toEqual([['ptt_on', null], ['ptt_off']]);
+      expect(sendPtt.mock.calls).toEqual([['ptt_on'], ['ptt_off']]);
       expect(audioManager.txEnabled).toBe(false);
       expect(txStop).toHaveBeenCalledOnce();
       expect(socket.sent).toContain(JSON.stringify({ type: 'audio_stop', direction: 'tx' }));

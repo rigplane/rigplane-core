@@ -117,7 +117,7 @@ describe('managed App TX host', () => {
     const facade = getManagedAppTxController();
     facade.pttOn();
     await flush();
-    expect(h.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on', null);
+    expect(h.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
     h.session!({ state: 'disconnected', epoch: 5 });
     h.lifecycle!();
     await h.barrier!();
@@ -149,7 +149,7 @@ describe('managed App TX host', () => {
     '%s preserves this browser\'s admitted TRANSMIT while cleaning local audio', async (release) => {
     const host = provideManagedAppTxHost(bindings());
     getManagedAppTxController().transmitOn();
-    await vi.waitFor(() => expect(h.submit).toHaveBeenCalledWith('transmit_on', null));
+    await vi.waitFor(() => expect(h.submit).toHaveBeenCalledWith('transmit_on'));
     h.state = { ...idle(), phase: 'active', intent: 'latched', radioTx: 'on', releaseRequired: true };
     host.refreshAuthority(3);
     await flush();
@@ -169,14 +169,14 @@ describe('managed App TX host', () => {
     const host = provideManagedAppTxHost(bindings());
     const facade = getManagedAppTxController();
     facade.pttOn();
-    await vi.waitFor(() => expect(h.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on', null));
+    await vi.waitFor(() => expect(h.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on'));
     facade.transmitOn();
-    await vi.waitFor(() => expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on', null));
+    await vi.waitFor(() => expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on'));
     expect(h.sendPtt.mock.calls.map(([operation]) => operation)).toEqual(['ptt_on', 'ptt_off']);
     expect(h.sendPtt.mock.invocationCallOrder[1]).toBeLessThan(h.submit.mock.invocationCallOrder[0]!);
     host.dispose();
     await flush();
-    expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on', null);
+    expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on');
     expect(h.sendPtt.mock.calls.map(([operation]) => operation)).toEqual(['ptt_on', 'ptt_off']);
     expect(h.stopAudio).toHaveBeenCalledTimes(1);
   });
@@ -283,7 +283,9 @@ describe('managed App TX host', () => {
     expect(h.refresh).toHaveBeenCalledTimes(1);
     expect(h.submit).not.toHaveBeenCalled();
     getManagedAppTxController().transmitOn();
-    await vi.waitFor(() => expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on', null));
+    // MOR-6111: refreshAuthority(3) above made the generation known, so the
+    // press carries it with the request.
+    await vi.waitFor(() => expect(h.submit).toHaveBeenCalledExactlyOnceWith('transmit_on', 3));
     expect(h.sendPtt).not.toHaveBeenCalled();
     expect(getManagedAppTxController().snapshot()).toMatchObject({ phase: 'idle', fresh: true });
 
@@ -420,7 +422,7 @@ describe('managed App TX host', () => {
     const facade = getManagedAppTxController();
     facade.pttOn();
     await flush();
-    expect(h.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on', null);
+    expect(h.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
     setTxError(true);
 
     facade.pttOff({ automatic: true });
@@ -444,7 +446,7 @@ describe('managed App TX host', () => {
       const facade = getManagedAppTxController();
       facade.pttOn();
       await flush();
-      expect(h.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on', null);
+      expect(h.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
       setTxError(true);
 
       if (release === 'lifecycle') h.lifecycle!();

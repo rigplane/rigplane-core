@@ -2132,12 +2132,21 @@ class ControlHandler:
                 connection_generation = (
                     self._server.command_queue.capture_connection_generation()
                 )
+                # MOR-6111: the press-time field rides only when the
+                # page knew it; without it the call keeps the legacy
+                # arrival-time shape so older spies keep working.
+                press_generation = _press_provider_generation(params)
+                start_kwargs: dict[str, Any] = (
+                    {}
+                    if press_generation is None
+                    else {"request_provider_generation": press_generation}
+                )
                 pending = authority.start_ptt_submission(
                     True,
                     self._tx_owner,
                     ready=ready,
                     expires_at_monotonic=expires_at,
-                    request_provider_generation=_press_provider_generation(params),
+                    **start_kwargs,
                 )
                 submission = await self._server.enqueue_managed_positive_tx(
                     ready=ready,

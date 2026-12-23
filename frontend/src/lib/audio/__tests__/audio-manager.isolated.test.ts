@@ -532,7 +532,7 @@ describe('remote TX audio admission before managed PTT', () => {
 
     serverText(r.socket, ack);
     await vi.advanceTimersByTimeAsync(0);
-    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on', null);
+    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
     txSend?.(new ArrayBuffer(4));
     expect(r.socket.sent.some((frame) => frame instanceof ArrayBuffer)).toBe(true);
     expect(r.submit).not.toHaveBeenCalled();
@@ -613,7 +613,7 @@ describe('remote TX audio admission before managed PTT', () => {
     expect(r.sendPtt).not.toHaveBeenCalled();
     serverText(freshSocket, ack);
     await vi.advanceTimersByTimeAsync(0);
-    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on', null);
+    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
     await r.controller.pttOff();
     expect(r.sendPtt.mock.calls.map(([operation]) => operation)).toEqual(['ptt_on', 'ptt_off']);
     expect(r.submit).not.toHaveBeenCalled();
@@ -639,7 +639,7 @@ describe('remote TX audio admission before managed PTT', () => {
     expect(r.sendPtt).not.toHaveBeenCalled();
     serverText(r.socket, ack);
     await vi.advanceTimersByTimeAsync(0);
-    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on', null);
+    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
     await r.controller.pttOff();
     expect(r.sendPtt.mock.calls.map(([operation]) => operation)).toEqual(['ptt_on', 'ptt_off']);
     expect(r.submit).not.toHaveBeenCalled();
@@ -674,7 +674,7 @@ describe('remote TX audio admission before managed PTT', () => {
     await vi.advanceTimersByTimeAsync(0);
     serverText(r.socket, ack);
     await vi.advanceTimersByTimeAsync(0);
-    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on', null);
+    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
     serverText(r.socket, { type: 'error', message: 'controller_audio_busy' });
     await vi.advanceTimersByTimeAsync(0);
     expect(r.audioManager.txEnabled).toBe(false);
@@ -694,7 +694,7 @@ describe('remote TX audio admission before managed PTT', () => {
     await vi.advanceTimersByTimeAsync(0);
     serverText(r.socket, ack);
     await vi.advanceTimersByTimeAsync(0);
-    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on', null);
+    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
     serverText(r.socket, {
       type: 'error',
       message: 'audio_start: TX audio failed to start: other',
