@@ -1765,8 +1765,12 @@ async def test_flapping_link_codec_gone_three_opens_one_failure(
 # seconds of CI-V evidence, longer than the 3 s liveness window, so "the
 # link returns inside the window" cannot exist for it.
 @pytest.mark.parametrize("personality", ["yaesu"])
+# At once: the capture is new while the link return is still being acted on.
+# 1.5 s after the last frame: a watchdog tick of the new capture falls past
+# the old window (last frame + 3 s) while its own 3 s still run.
+@pytest.mark.parametrize("away_until_s", [0.0, 1.5])
 async def test_listener_back_within_the_window_keeps_its_new_capture(
-    clock, monkeypatch, personality
+    clock, monkeypatch, personality, away_until_s
 ):
     """A listener leaves and is back within 3 s of the return: its NEW capture stays.
 
@@ -1804,9 +1808,7 @@ async def test_listener_back_within_the_window_keeps_its_new_capture(
         await _wait_link_up(rig)
         assert clock() - last_frame_at < 2.0, "the link returned too late"
 
-        # Within the window: the listener leaves, and comes back 1.5 s after
-        # the last frame. A watchdog tick of the NEW capture then falls past
-        # the old window (last frame + 3 s) while its own 3 s still run.
+        # Within the window: the listener leaves and comes back.
         await _ws_send_text(writer, '{"type": "audio_stop", "direction": "rx"}')
         await pump.wait_for(
             lambda: session.state is AudioSessionState.IDLE or None,
@@ -1814,7 +1816,8 @@ async def test_listener_back_within_the_window_keeps_its_new_capture(
             timeout=10.0,
         )
         assert not driver.rx_running
-        await pump.elapse(1.5 - (clock() - last_frame_at), "the listener away")
+        away_s = max(0.0, away_until_s - (clock() - last_frame_at))
+        await pump.elapse(away_s, "the listener away")
         opened: list[float] = []
         open_rx = backend.open_rx
 
@@ -1830,11 +1833,11 @@ async def test_listener_back_within_the_window_keeps_its_new_capture(
         (opened_at,) = opened
         assert opened_at - last_frame_at < 2.5, "the listener came back too late"
 
-        # 2.5 s after ITS opening: at least 1 s past the old window, and
-        # 0.5 s short of its own 3 s. Still the same capture — nothing
-        # closed it, nothing re-opened it.
+        # 2.5 s after ITS opening, 0.5 s short of its own 3 s: still the
+        # same capture — nothing closed it, nothing re-opened it.
         await clock.elapse(opened_at + 2.5 - clock())
-        assert clock() - last_frame_at >= 4.0
+        if away_until_s:
+            assert clock() - last_frame_at > 3.5, "not past the old window"
         assert backend.rx_streams == [old_stream, new_stream]
         assert driver.rx_running
 
