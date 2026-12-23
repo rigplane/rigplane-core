@@ -28,6 +28,8 @@ expected_ids = []
 id = "icom_ic905"
 model = "IC-905"
 civ_addr = 0xAC  # guide p.2: transceiver default address AC
+# Hamlib RIG_MODEL_IC905 (`rigctl -l` of Hamlib 4.7.2).
+hamlib_model_id = 3090
 default_baud = 115200  # house convention for scope data over serial CI-V
 receiver_count = 1
 # LAN (Basic manual, SET > Network > Remote Settings): Network Control ON (valid

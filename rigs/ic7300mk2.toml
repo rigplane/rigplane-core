@@ -19,6 +19,8 @@ expected_ids = []
 id = "icom_ic7300mk2"
 model = "IC-7300MK2"
 civ_addr = 0xB6  # MK2 default CI-V address (Basic p.58); configurable state, not identity
+# Hamlib RIG_MODEL_IC7300MK2 (`rigctl -l` of Hamlib 4.7.2).
+hamlib_model_id = 3094
 default_baud = 115200  # USB Type-C virtual COM is baud-agnostic (Basic p.77); house convention for scope data
 receiver_count = 1
 has_lan = true
