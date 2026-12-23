@@ -27,7 +27,9 @@ interface Harness {
   readonly server: JourneyServerHandle;
   readonly evidence: string;
   readonly frames: Array<{ view: number[]; coverage: number[] }>;
-  readonly subscribes: Array<{ spanHz?: number; requestSeq?: number; width?: number; socket: number }>;
+  readonly subscribes: Array<{
+    sourceId?: string; spanHz?: number; requestSeq?: number; width?: number; maxFps?: number; socket: number;
+  }>;
   sockets(): number;
   writes(): Promise<ScopeWriteReceipt[]>;
   width(): number;
@@ -50,9 +52,12 @@ async function boot(page: Page, info: TestInfo, basePort: number): Promise<Harne
     const index = ++sockets;
     socket.on('framesent', ({ payload }) => {
       if (typeof payload !== 'string') return;
-      const message = JSON.parse(payload) as { type?: string; view?: { spanHz?: number }; requestSeq?: number; width?: number };
+      const message = JSON.parse(payload) as {
+        type?: string; sourceId?: string; view?: { spanHz?: number }; requestSeq?: number; width?: number; maxFps?: number;
+      };
       if (message.type === 'subscribe' && message.view) {
-        subscribes.push({ spanHz: message.view.spanHz, requestSeq: message.requestSeq, width: message.width, socket: index });
+        subscribes.push({ sourceId: message.sourceId, spanHz: message.view.spanHz, requestSeq: message.requestSeq,
+          width: message.width, maxFps: message.maxFps, socket: index });
       }
     });
     socket.on('framereceived', ({ payload }) => {
@@ -346,6 +351,69 @@ test('IC-705: after a presentation switch on the same socket the next SPAN press
     await expect.poll(() => h.coverageWidth(), { timeout: 10_000 }).toBe(next);
     expect(Math.max(...h.subscribes.slice(sentBefore).map(message => message.requestSeq ?? 0))).toBeGreaterThan(highest);
     expect((await h.writes()).slice(receiptsBefore).filter(r => r.sub === 0x15).map(r => r.span)).toEqual([next / 2]);
+    expectPanoramaSettled(watch);
+  } finally {
+    await h.server.kill();
+  }
+});
+
+test('IC-705: batched visibility reports keep scope output on after a presentation switch', async ({ page }, info) => {
+  await page.addInitScript(() => {
+    const NativeIntersectionObserver = window.IntersectionObserver;
+    window.IntersectionObserver = class extends NativeIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        super((entries, observer) => {
+          const phase = document.documentElement.dataset.batchSpectrumIntersections;
+          if (!phase) {
+            callback(entries, observer);
+            return;
+          }
+
+          const olderEntries: IntersectionObserverEntry[] = [];
+          for (const entry of entries) {
+            if (!entry.isIntersecting || !(entry.target instanceof HTMLElement) || !entry.target.matches('.spectrum-area')) continue;
+            olderEntries.push({
+              target: entry.target,
+              time: entry.time - 1,
+              rootBounds: entry.rootBounds,
+              boundingClientRect: entry.boundingClientRect,
+              intersectionRect: new DOMRectReadOnly(),
+              isIntersecting: false,
+              intersectionRatio: 0,
+            });
+            entry.target.dataset.batchedIntersection = phase;
+          }
+          callback([...olderEntries, ...entries], observer);
+        }, options);
+      }
+    };
+  });
+
+  const watch = watchPanoramaErrors(page);
+  const h = await boot(page, info, Number(process.env.PANORAMA_FOLLOW_PORT_BATCHED_VISIBILITY ?? 22361));
+  try {
+    const sockets = h.sockets();
+    const lastScopeOutput = async () => (await h.writes()).filter(receipt => receipt.sub === 0x11).at(-1)?.data[0];
+    await page.evaluate(() => { document.documentElement.dataset.batchSpectrumIntersections = 'phone'; });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const phoneScope = page.locator('.m-spectrum .spectrum-area');
+    await expect(phoneScope).toBeVisible();
+    await expect(phoneScope).toHaveAttribute('data-batched-intersection', 'phone');
+
+    await page.evaluate(() => { document.documentElement.dataset.batchSpectrumIntersections = 'desktop'; });
+    const sentBeforeDesktop = h.subscribes.length;
+    await page.setViewportSize({ width: 1728, height: 1200 });
+    await expect(phoneScope).toHaveCount(0);
+    await expect(page.getByTestId('scope-span-value').first()).toBeVisible();
+    await expect(page.locator('.spectrum-area').first()).toHaveAttribute('data-batched-intersection', 'desktop');
+
+    await expect.poll(async () => {
+      const latest = h.subscribes.slice(sentBeforeDesktop).filter(message => message.sourceId === 'radio').at(-1);
+      return { active: (latest?.maxFps ?? 0) > 0, output: await lastScopeOutput() };
+    }).toEqual({ active: true, output: 1 });
+    await settleOnFrames(h, 30);
+    expect(await lastScopeOutput()).toBe(1);
+    expect(h.sockets()).toBe(sockets);
     expectPanoramaSettled(watch);
   } finally {
     await h.server.kill();
