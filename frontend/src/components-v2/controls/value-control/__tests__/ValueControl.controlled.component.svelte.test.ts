@@ -84,6 +84,31 @@ const baseProps = {
   debounceMs: 0,
 };
 
+it.each([
+  ['hbar', '--vc-fill-percent', 0],
+  ['bipolar', '--vc-current', -50],
+] as const)('%s keeps pointer requests and thumb position aligned across the track', (renderer, thumbProperty, min) => {
+  const onChange = vi.fn();
+  const { target } = mountReactive({ ...baseProps, renderer, min, max: min + 100, onChange });
+  const control = slider(target);
+  const container = target.querySelector<HTMLElement>(`.vc-${renderer}`)!;
+  vi.spyOn(container, 'getBoundingClientRect').mockReturnValue({ left: 20, width: 100 } as DOMRect);
+  Object.assign(control, { setPointerCapture: vi.fn(), hasPointerCapture: () => false });
+
+  for (const gesture of [[[20, 0]], [[70, 50]], [[120, 100]], [[70, 50], [10, 0], [130, 100]]]) {
+    for (const [index, [clientX, percent]] of gesture.entries()) {
+      onChange.mockClear();
+      control.dispatchEvent(new PointerEvent(index === 0 ? 'pointerdown' : 'pointermove', {
+        bubbles: true, clientX, pointerId: 1,
+      }));
+      flushSync();
+      expect(onChange).toHaveBeenCalledExactlyOnceWith(min + percent);
+      expect(container.style.getPropertyValue(thumbProperty)).toBe(`${percent}%`);
+    }
+    control.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }));
+  }
+});
+
 describe('deliberate wheel interaction', () => {
   it.each(['hbar', 'bipolar', 'discrete', 'knob', 'professional'])(
     'requires activation and preserves native slow steps for %s', (appearance) => {

@@ -12,18 +12,12 @@ import { recordCanvasLayers } from '$lib/renderers/__tests__/canvas-layers-fixtu
 function renderAudioSpectrum(ctx: CanvasRenderingContext2D, width: number, height: number, state: SpectrumState, rs = new AudioSpectrumRendererState()) {
   recordCanvasLayers(ctx); return rawRenderAudioSpectrum(ctx, width, height, state, rs);
 }
-import type { PbtRange } from '$lib/radio/filter-controls';
-import { toAudioSpectrumProps } from '$lib/runtime/props/panel-props';
 import {
   FTX1_CAPABILITIES,
   FTX1_STATE,
 } from '$lib/runtime/adapters/__tests__/fixtures/ftx1-profile';
 
-/** The range every PBT-publishing profile declares (ic705/ic7300/ic7610/
- *  ic9700: raw_center 128, display ±1200). The renderer consumes it only as
- *  the gate that a usable range is published; the Hz conversion itself is
- *  the measured lattice (MOR-2497), pinned in `filter-controls.test.ts`. */
-const IC7610_PBT_RANGE: PbtRange = { rawCenter: 128, displayMin: -1200, displayMax: 1200 };
+import { audioScopeOutline, audioState, IC7300_AUDIO_CAPS, IC7300_AUDIO_STATE } from './audio-scope-fixture';
 
 describe('sampleAudioAxis', () => {
   it('interpolates an 800-column 100 Hz wire frame monotonically when enlarged', () => {
@@ -84,66 +78,31 @@ describe('renderAudioSpectrum', () => {
     pixels: new Uint8Array(100).fill(40),
     bandwidth: 3600,
     filterWidth: 2400,
-    filterWidthMax: 3600,
-    ifShift: 0,
-    pbtInner: 128,
-    pbtOuter: 128,
     manualNotch: false,
     notchFreq: 128,
     contour: 0,
     contourFreq: 128,
   };
 
-  it('places the translated unknown-edge label below a colliding filter label', () => {
-    const label = 'Радио не сообщает границы фильтра';
+  it('centres the filter width label on a narrow canvas', () => {
     const ctx = mockCtx();
     const calls: Array<{ text: string; x: number; y: number; align: string; font: string }> = [];
     let align = '';
     let font = '';
     Object.defineProperty(ctx, 'textAlign', { set: (value: string) => { align = value; } });
     Object.defineProperty(ctx, 'font', { set: (value: string) => { font = value; } });
-    Object.defineProperty(ctx, 'measureText', { value: (text: string) => ({ width: text.length * (font.startsWith('9px') ? (/[А-Яа-я]/.test(text) ? 6 : 5) : 7) }) });
     Object.defineProperty(ctx, 'fillText', { value: (text: string, x: number, y: number) => calls.push({ text, x, y, align, font }) });
-    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: label });
+    renderAudioSpectrum(ctx, 200, 100, baseState);
     expect(calls).toContainEqual({ text: 'Filter: 2400 Hz', x: 100, y: 13, align: 'center', font: '11px system-ui, sans-serif' });
-    const lines = calls.filter(call => call.y === 25 || call.y === 37);
-    expect(lines.map(call => call.text).join(' ')).toBe(label);
-    expect(lines).toHaveLength(2);
-    expect(lines.every(call => call.x === 100 && call.align === 'center' &&
-      call.font.startsWith('9px') && call.text.length * 6 <= 188)).toBe(true);
-    calls.length = 0;
-    renderAudioSpectrum(ctx, 1400, 100, { ...baseState, edgesLabel: label });
-    expect(calls).toContainEqual({ text: label, x: 1394, y: 13, align: 'right', font: '11px system-ui, sans-serif' });
-    calls.length = 0;
-    const english = 'Radio does not report filter edges';
-    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: english });
-    const englishLines = calls.filter(call => call.text === english);
-    expect(englishLines).toHaveLength(1);
-    expect(englishLines[0]).toMatchObject({ x: 100, y: 25, align: 'center', font: '9px system-ui, sans-serif' });
-    expect(english.length * 5).toBeLessThanOrEqual(188);
-    calls.length = 0;
-    renderAudioSpectrum(ctx, 200, 100, { ...baseState, edgesLabel: null, passband: { lowHz: 350, highHz: 850 } });
-    expect(calls.some(call => call.text === label)).toBe(false);
   });
 
-  it.each([
-    ['無線機はフィルターの境界を報告しません', 200],
-    ['無線機はフィルターの境界を報告しません', 120],
-    ['AReallyLongUnbrokenWordThatNeedsMoreThanTwoLinesAtThisWidth', 120],
-  ])('wraps unbroken label %s within width %i', (label, width) => {
-    const ctx = mockCtx();
-    const calls: Array<{ text: string; y: number; font: string }> = [];
-    let font = '';
-    Object.defineProperty(ctx, 'font', { set: (value: string) => { font = value; } });
-    Object.defineProperty(ctx, 'measureText', { value: (text: string) => ({ width: Array.from(text).length * (font.startsWith('9px') ? 9 : 11) }) });
-    Object.defineProperty(ctx, 'fillText', { value: (text: string, _x: number, y: number) => calls.push({ text, y, font }) });
-    renderAudioSpectrum(ctx, width, 100, { ...baseState, edgesLabel: label });
-    const lines = calls.filter(call => call.font.startsWith('9px') && call.y >= 25 && call.y < 97);
-    expect(lines.map(call => call.text).join('')).toBe(label);
-    expect(lines.every(call => Array.from(call.text).length * 9 <= width - 12)).toBe(true);
-  });
+  const cwOverlap = {
+    lowHz: 1200, highHz: 2200, position: 'observed',
+    contourReference: { lowHz: 500, highHz: 2900 },
+    notchLegs: [{ lowHz: 1200, highHz: 3600 }, { lowHz: 0, highHz: 2200 }],
+  } as const;
 
-  it('draws both scaled PBT outlines and clips the trace to their intersection while retaining notch and contour', () => {
+  it('draws and clips to one CW overlap while retaining notch and contour', () => {
     const wire = scopeWire({ source: 'audio_fft', sourceId: 'audio_fft', receiver: null,
       viewStartHz: 7_100_000, viewEndHz: 7_104_000, pixels: new Uint8Array(100).fill(40) });
     const parsed = parseCurrentScopeFrame(wire, { source: 'audio_fft', sourceId: 'audio_fft', epoch: 1 });
@@ -166,15 +125,26 @@ describe('renderAudioSpectrum', () => {
     Object.defineProperty(ctx, 'quadraticCurveTo', { value: contour });
     Object.defineProperty(ctx, 'fillStyle', { set: (value: string) => fills.push(value) });
     renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels: parsed.frame.pixels, projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
-      passband: { lowHz: 500, highHz: 2900 }, pbtRange: IC7610_PBT_RANGE, pbtStepHz: 50,
-      pbtInner: 200, pbtOuter: 56, manualNotch: true, contour: 128 });
-    expect(strokes).toContain('rgba(80, 180, 255, 0.7)');
-    expect(strokes).toContain('rgba(255, 160, 60, 0.7)');
-    expect(clips).toHaveBeenCalledTimes(2);
-    expect(clippedPaths[0]).not.toEqual(clippedPaths[1]);
-    expect(clippedPaths.every((polygon) => polygon.length === 4)).toBe(true);
+      passband: cwOverlap, manualNotch: true, contour: 128 });
+    expect(strokes.filter((style) => style === 'rgba(240, 240, 240, 0.8)')).toHaveLength(1);
+    expect(clips).toHaveBeenCalledTimes(1);
+    expect(clippedPaths[0]).toHaveLength(4);
+    expect(clippedPaths[0][0][0]).toBeCloseTo(120);
+    expect(clippedPaths[0][3][0]).toBeCloseTo(220);
     expect(contour).toHaveBeenCalled();
     expect(fills).toContain('rgba(255, 80, 40, 0.5)');
+  });
+
+  it.each(['observed', 'convention'] as const)('draws no empty overlap and masks the trace only if %s', (position) => {
+    const ctx = mockCtx();
+    let style = '';
+    const strokes: string[] = [];
+    Object.defineProperty(ctx, 'strokeStyle', { set: (value: string) => { style = value; } });
+    Object.defineProperty(ctx, 'stroke', { value: () => strokes.push(style) });
+    renderAudioSpectrum(ctx, 400, 160, { ...baseState, projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+      passband: { lowHz: 1200, highHz: 1200, position } });
+    expect(strokes).not.toContain('rgba(240, 240, 240, 0.8)');
+    expect(strokes.includes('rgba(0, 220, 220, 0.9)')).toBe(position === 'convention');
   });
 
   it('keeps the contour at its filter frequency when PBT is shifted', () => {
@@ -183,8 +153,7 @@ describe('renderAudioSpectrum', () => {
     Object.defineProperty(ctx, 'quadraticCurveTo', { value: curve });
     renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels: null,
       projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
-      passband: { lowHz: 500, highHz: 2900 }, pbtRange: IC7610_PBT_RANGE,
-      pbtStepHz: 50, pbtInner: 200, pbtOuter: 56, contour: 128, contourFreq: 0 });
+      passband: cwOverlap, contour: 128, contourFreq: 0 });
     // The unshifted filter top starts at 500 Hz plus the 44.1 px slope.
     const frequencyHz = 500 + (160 - 18 - 16) * 0.35 * 10;
     expect(curve).toHaveBeenCalledTimes(1);
@@ -205,9 +174,9 @@ describe('renderAudioSpectrum', () => {
     expect(clip).not.toHaveBeenCalled();
   });
 
-  it('exports shifted polygons with mirrored axis polarity', () => {
-    const polygons = audioTrapezoidGeometry((hz) => 400 - hz / 10, { lowHz: 500, highHz: 1500 }, 20, [-100, 100]);
-    expect(polygons).toEqual([[260, 280, 340, 360], [240, 260, 320, 340]]);
+  it('places the supplied overlap on a mirrored axis', () => {
+    const polygon = audioTrapezoidGeometry((hz) => 400 - hz / 10, { lowHz: 600, highHz: 1400 }, 20);
+    expect(polygon).toEqual([260, 280, 320, 340]);
   });
 
   it('draws every frame while filter width is unknown and after it becomes known', () => {
@@ -286,17 +255,19 @@ describe('renderAudioSpectrum', () => {
   });
 
   it('renders with PBT active', () => {
-    const state = { ...baseState, pbtInner: 200, pbtOuter: 56, pbtRange: IC7610_PBT_RANGE };
+    const state = { ...baseState, passband: cwOverlap, projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 } };
     expect(() => renderAudioSpectrum(mockCtx(), 400, 160, state)).not.toThrow();
   });
 
   it('renders with manual notch', () => {
-    const state = { ...baseState, manualNotch: true, notchFreq: 100 };
+    const state = { ...baseState, passband: cwOverlap, projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+      manualNotch: true, notchFreq: 100 };
     expect(() => renderAudioSpectrum(mockCtx(), 400, 160, state)).not.toThrow();
   });
 
   it('renders with contour active', () => {
-    const state = { ...baseState, contour: 128, contourFreq: 100 };
+    const state = { ...baseState, passband: cwOverlap, projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+      contour: 128, contourFreq: 100 };
     expect(() => renderAudioSpectrum(mockCtx(), 400, 160, state)).not.toThrow();
   });
 
@@ -310,7 +281,7 @@ describe('renderAudioSpectrum', () => {
   });
 
   it('handles narrow filter', () => {
-    const state = { ...baseState, filterWidth: 200, filterWidthMax: 3600 };
+    const state = { ...baseState, filterWidth: 200 };
     expect(() => renderAudioSpectrum(mockCtx(), 400, 160, state)).not.toThrow();
   });
 
@@ -421,23 +392,17 @@ describe('renderAudioSpectrum', () => {
     });
   });
 
-  /**
-   * MOR-2475 PR-3 — with a published `notchFreqDomain` the marker is placed
-   * by the decoded frequency over the drawn passband (0..filterHz across
-   * the trapezoid top tl..tr), clamped to the edge outside the span; with
-   * no domain the raw 0-255 placement is byte-for-byte today's. Geometry
-   * constants below mirror the renderer's own expressions for width=400,
-   * height=160, filterWidth=2400, filterWidthMax=3600, centered PBT.
-   */
   describe('manual-notch marker placement (MOR-2475 PR-3)', () => {
     const FTX1_NOTCH_DISPLAY_DOMAIN = { min: 10, max: 3200, step: 10, origin: 10 };
 
     const TRAP_TOP = 18;
     const TRAP_H = 160 - 18 - 16;
-    const FILTER_RATIO = Math.min(1, 2400 / 3600) * 0.75;
-    const TOP_HALF_W = (400 * 0.45 - TRAP_H * 0.35) * FILTER_RATIO;
-    const TL = 200 - TOP_HALF_W;
-    const TR = 200 + TOP_HALF_W;
+    const observedEdges = {
+      projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
+      passband: { lowHz: 0, highHz: 2400, position: 'observed' } as const,
+    };
+    const TL = TRAP_H * 0.35;
+    const TR = 240 - TL;
     const APEX_Y = TRAP_TOP + TRAP_H * 0.55;
 
     function mockCtxWithPaths() {
@@ -471,10 +436,11 @@ describe('renderAudioSpectrum', () => {
       projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
     };
 
-    it('draws a frequency-domain notch on the scaled axis when USB edges are unknown', () => {
-      const x = notchApexX({ ...unknownEdges, manualNotch: true,
-        notchFreq: 1200, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN });
-      expect(x).toBeCloseTo(120, 9);
+    it('draws a frequency-domain notch on the scaled axis regardless of a conventional USB outline', () => {
+      const state = { ...unknownEdges, manualNotch: true, notchFreq: 1200, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN };
+      expect(notchApexX(state)).toBeCloseTo(120, 9);
+      expect(notchApexX({ ...state, passband: { lowHz: 2000, highHz: 4000, position: 'convention' } }))
+        .toBeCloseTo(120, 9);
     });
 
     it('does not draw a raw notch when scaled filter edges are unknown', () => {
@@ -489,56 +455,46 @@ describe('renderAudioSpectrum', () => {
       Object.defineProperty(ctx, 'quadraticCurveTo', { value: curve });
       renderAudioSpectrum(ctx, 400, 160, { ...unknownEdges, contour: 128 });
       expect(curve).not.toHaveBeenCalled();
+      renderAudioSpectrum(ctx, 400, 160, { ...unknownEdges, contour: 128,
+        passband: { lowHz: 0, highHz: 2400, position: 'convention' } });
+      expect(curve).not.toHaveBeenCalled();
     });
 
     it('places a domain-published notch by decoded frequency over the drawn passband', () => {
       const x = notchApexX({
-        ...baseState, pixels: null, manualNotch: true,
+        ...baseState, ...observedEdges, pixels: null, manualNotch: true,
         notchFreq: 1600, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN,
       });
-      expect(x).toBeCloseTo(TL + (1600 / 2400) * (TR - TL), 9);
+      expect(x).toBeCloseTo(160, 9);
     });
 
     it('keeps the raw 0-255 placement when no domain is published', () => {
       const x = notchApexX({
-        ...baseState, pixels: null, manualNotch: true, notchFreq: 100,
+        ...baseState, ...observedEdges, pixels: null, manualNotch: true, notchFreq: 100,
       });
       expect(x).toBeCloseTo(TL + (100 / 255) * (TR - TL), 9);
     });
 
     it('clamps a notch frequency beyond the drawn passband to the trapezoid edge', () => {
       const x = notchApexX({
-        ...baseState, pixels: null, manualNotch: true,
+        ...baseState, ...observedEdges, pixels: null, manualNotch: true,
         notchFreq: 3200, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN,
       });
       expect(x).toBeCloseTo(TR, 9);
     });
 
     it('places a domain notch inside one shifted PBT outline at its frequency', () => {
-      const x = notchApexX({ ...baseState, pixels: null, manualNotch: true,
+      const x = notchApexX({ ...baseState, ...observedEdges, pixels: null, manualNotch: true,
         notchFreq: 1000, notchFreqDomain: FTX1_NOTCH_DISPLAY_DOMAIN,
         projection: { zero: 0, perHz: 1 / 4000, spanHz: 4000 },
-        passband: { lowHz: 500, highHz: 2900 }, pbtRange: IC7610_PBT_RANGE,
-        pbtStepHz: 50, pbtInner: 200, pbtOuter: 56 });
+        passband: cwOverlap });
       expect(x).toBeCloseTo(400 * 1000 / 4000, 9);
     });
   });
 
-  /**
-   * MOR-2475 PR-4 — the PBT overlay converts raw→Hz through the range handed
-   * in `SpectrumState.pbtRange`, and only then. MOR-2497 (post-#3519): the
-   * lattice step is likewise handed in as `SpectrumState.pbtStepHz` for the
-   * current mode. Geometry mirrors the
-   * renderer's own expressions for width=400, filterWidth=2400,
-   * filterWidthMax=3600 (shiftRef = 2400, totalHalfW = 180): a passed-range
-   * inner displacement of +675 Hz centers the inner trapezoid at
-   * 200 + (675/2400)·180·0.6 = 230.375, the outer (−675 Hz) at 169.625.
-   */
-  describe('PBT overlay placement from the passed range (MOR-2475 PR-4)', () => {
-    const TRAP_TOP = 18;
-    const INNER_PBT_STROKE = 'rgba(80, 180, 255, 0.7)';
-    const OUTER_PBT_STROKE = 'rgba(255, 160, 60, 0.7)';
+  describe('placement of the resolved audio passband', () => {
     const PLAIN_STROKE = 'rgba(240, 240, 240, 0.8)';
+    const projection = { zero: 0.5, perHz: 1 / 4000, spanHz: 2000 };
 
     type Stroke = { style: string; points: [number, number][] };
 
@@ -565,103 +521,51 @@ describe('renderAudioSpectrum', () => {
       return { ctx, strokes };
     }
 
-    /** Center x of a trapezoid stroke: the midpoint of its top edge. */
-    function centerXOf(strokes: Stroke[], color: string): number | undefined {
-      const stroke = strokes.find((s) => s.style === color);
-      if (!stroke) return undefined;
-      const top = stroke.points.filter(([, y]) => y === TRAP_TOP);
-      return (top[0][0] + top[top.length - 1][0]) / 2;
+    function outlineEdges(passband: SpectrumState['passband']): number[] | undefined {
+      const { ctx, strokes } = mockCtxWithStrokes();
+      renderAudioSpectrum(ctx, 400, 160, { ...baseState, pixels: null, projection, passband });
+      const outline = strokes.filter((stroke) => stroke.style === PLAIN_STROKE);
+      expect(outline).toHaveLength(passband ? 1 : 0);
+      return outline[0] ? [Math.round(outline[0].points[1][0]), Math.round(outline[0].points[4][0])] : undefined;
     }
 
-    it('places the twin trapezoids by the passed range', () => {
-      const { ctx, strokes } = mockCtxWithStrokes();
-      renderAudioSpectrum(ctx, 400, 160, {
-        ...baseState, pixels: null, pbtInner: 200, pbtOuter: 56,
-        pbtRange: IC7610_PBT_RANGE, pbtStepHz: 50,
-      }, new AudioSpectrumRendererState());
-      // MOR-2497 step 2: placed off the MEASURED lattice at the 2400 Hz filter
-      // this fixture declares, which has 2400/50 + 1 = 49 positions. Raw 200 is
-      // nearest position 38 (+700 Hz) and raw 56 nearest position 10 (-700 Hz);
-      // the centres are then 200 +/- (700/2400)*180*0.6 = 200 +/- 31.5. The
-      // retired conversion read these raws as +/-675 Hz -- off the lattice, so
-      // not offsets the radio can actually be at.
-      expect(centerXOf(strokes, INNER_PBT_STROKE)).toBeCloseTo(231.5, 9);
-      expect(centerXOf(strokes, OUTER_PBT_STROKE)).toBeCloseTo(168.5, 9);
+    function pbtOutline(mode: string, caps = IC7300_AUDIO_CAPS) {
+      const state = audioState(IC7300_AUDIO_STATE, { mode, filterWidth: 2400, pbtInner: 200, pbtOuter: 56 });
+      return outlineEdges(audioScopeOutline(state, caps));
+    }
+
+    it('draws the measured SSB overlap', () => {
+      expect(pbtOutline('USB')).toEqual([300, 400]);
     });
 
-    it('draws no PBT overlay and no passband shift when no range is published', () => {
-      const { ctx, strokes } = mockCtxWithStrokes();
-      renderAudioSpectrum(ctx, 400, 160, {
-        ...baseState, pixels: null, pbtInner: 200, pbtOuter: 56,
-      }, new AudioSpectrumRendererState());
-      expect(strokes.some((s) => s.style === INNER_PBT_STROKE)).toBe(false);
-      expect(strokes.some((s) => s.style === OUTER_PBT_STROKE)).toBe(false);
-      expect(centerXOf(strokes, PLAIN_STROKE)).toBeCloseTo(200, 9);
+    it('draws no outline when no PBT range is published', () => {
+      expect(pbtOutline('USB', { ...IC7300_AUDIO_CAPS, controls: undefined })).toBeUndefined();
     });
 
-    // MOR-2497 (post-#3519): the lattice step is per MODE and handed in as
-    // `pbtStepHz` — 200 Hz in AM, 50 Hz in SSB/CW/RTTY. Width 2400, raw 200:
-    // +800 Hz at the AM step (+700 at 50 Hz), centres 200 ± Hz·0.045.
-    it('places the trapezoids by the passed per-mode step (AM 200 Hz differs from the 50 Hz SSB step)', () => {
-      const { ctx, strokes } = mockCtxWithStrokes();
-      renderAudioSpectrum(ctx, 400, 160, {
-        ...baseState, pixels: null, pbtInner: 200, pbtOuter: 56,
-        pbtRange: IC7610_PBT_RANGE, pbtStepHz: 200,
-      }, new AudioSpectrumRendererState());
-      expect(centerXOf(strokes, INNER_PBT_STROKE)).toBeCloseTo(236, 9);
-      expect(centerXOf(strokes, OUTER_PBT_STROKE)).toBeCloseTo(164, 9);
+    it('uses the profile’s 200 Hz AM lattice step for the overlap', () => {
+      expect(pbtOutline('AM')).toEqual([160, 240]);
     });
 
-    // A mode without twin PBT (FM) declares no step: the props layer passes
-    // none and the renderer has no honest raw→Hz conversion — the trapezoids
-    // sit unshifted, exactly as a width that forms no lattice already behaves.
-    it('draws the twin trapezoids unshifted when the range is passed without a step', () => {
-      const { ctx, strokes } = mockCtxWithStrokes();
-      renderAudioSpectrum(ctx, 400, 160, {
-        ...baseState, pixels: null, pbtInner: 200, pbtOuter: 56,
-        pbtRange: IC7610_PBT_RANGE,
-      }, new AudioSpectrumRendererState());
-      expect(centerXOf(strokes, INNER_PBT_STROKE)).toBeCloseTo(200, 9);
-      expect(centerXOf(strokes, OUTER_PBT_STROKE)).toBeCloseTo(200, 9);
+    it('draws the unshifted FM passband when the mode has no PBT step', () => {
+      expect(pbtOutline('FM')).toEqual([80, 320]);
     });
 
     describe('FTX-1 native IF-shift passband placement (MOR-2534)', () => {
-      function ftx1Props(filterWidth: number | null, ifShift: number | null) {
-        return toAudioSpectrumProps({
-          ...FTX1_STATE,
-          main: { ...FTX1_STATE.main, filterWidth, ifShift },
-        }, FTX1_CAPABILITIES);
-      }
-
-      function plainTop(filterWidth: number | null, ifShift: number | null) {
-        const props = ftx1Props(filterWidth, ifShift);
-        const { ctx, strokes } = mockCtxWithStrokes();
-        renderAudioSpectrum(ctx, 400, 160, {
-          ...baseState,
-          ...props,
-          pixels: null,
-          bandwidth: 48_000,
-        }, new AudioSpectrumRendererState());
-        return strokes.find((stroke) => stroke.style === PLAIN_STROKE)
-          ?.points.filter(([, y]) => y === TRAP_TOP).map(([x]) => x);
+      function plainEdges(filterWidth: number | null, ifShift: number | null) {
+        const state = audioState(FTX1_STATE, { mode: 'AM', filterWidth, ifShift });
+        return outlineEdges(audioScopeOutline(state, FTX1_CAPABILITIES));
       }
 
       it('places width 3000 edges around the live +200 Hz IF-shift centre', () => {
-        const top = plainTop(3000, 200);
-        expect(top?.[0]).toBeCloseTo(130.75625, 9);
-        expect(top?.[1]).toBeCloseTo(283.64375, 9);
-        expect((top![0] + top![1]) / 2).toBeCloseTo(207.2, 9);
+        expect(plainEdges(3000, 200)).toEqual([70, 370]);
       });
 
       it('centres the same passband when the live IF shift is zero', () => {
-        const top = plainTop(3000, 0);
-        expect(top?.[0]).toBeCloseTo(123.55625, 9);
-        expect(top?.[1]).toBeCloseTo(276.44375, 9);
-        expect((top![0] + top![1]) / 2).toBeCloseTo(200, 9);
+        expect(plainEdges(3000, 0)).toEqual([50, 350]);
       });
 
       it('draws no passband overlay when the live width is unknown', () => {
-        expect(plainTop(null, 200)).toBeUndefined();
+        expect(plainEdges(null, 200)).toBeUndefined();
       });
     });
   });

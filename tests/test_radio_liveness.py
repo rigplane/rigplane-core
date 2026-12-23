@@ -725,7 +725,7 @@ async def test_rigctld_cancellation_clears_stamp_before_generation(
         )
         entered = asyncio.Event()
 
-        async def pending_read(*args: Any) -> str:
+        async def pending_read(*args: Any, **kwargs: Any) -> str:
             entered.set()
             await asyncio.Event().wait()
             raise AssertionError("unreachable")

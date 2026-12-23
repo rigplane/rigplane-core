@@ -159,6 +159,17 @@ describe('AST-backed control feedback debt inventory (MOR-1713)', () => {
     expect(debt(source.replace('<input', '<input aria-label="RF Gain"'), file)).toHaveLength(1);
   });
 
+  it('exempts only the RNN control\'s two browser-local sliders (MOR-6132)', () => {
+    const slider = (value: string) => `<ValueControl label="x" value={${value}}/>`;
+    const script = `import { ValueControl } from '../controls/value-control';`;
+    const local = slider('$rxNoiseSuppression.settings.strength')
+      + slider('$rxNoiseSuppression.settings.pauseSuppression');
+    const file = 'src/components-v2/panels/RnnControl.svelte';
+    expect(debt(wrap(local, script), file)).toEqual([]);
+    expect(debt(wrap(local, script), 'src/components-v2/panels/OtherControl.svelte')).toHaveLength(2);
+    expect(debt(wrap(local + slider('radio.main.nrLevel'), script), file)).toHaveLength(1);
+  });
+
   it('allows the frozen inventory to shrink but never grow', () => {
     expect(assertShrinkOnly([{ identity: 'a' }], new Set(['a', 'b']))).toEqual(['a']);
     expect(() => assertShrinkOnly([{ identity: 'a' }, { identity: 'c' }], new Set(['a', 'b']))).toThrow(/grew.*c/);

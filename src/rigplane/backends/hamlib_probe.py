@@ -37,10 +37,29 @@ AuditStatus = Literal[
     "error",
     "cancelled",
 ]
+#: Every operation a :class:`ProbeAuditRecord` can name. The ``read_*`` ones
+#: are what the public validation payload lists as ``safeOperations``.
+AuditOperation = Literal[
+    "probe_target",
+    "connect",
+    "read_info",
+    "read_frequency",
+    "read_mode",
+    "read_model",
+]
+SAFE_PROBE_OPERATIONS: tuple[AuditOperation, ...] = (
+    "read_info",
+    "read_frequency",
+    "read_mode",
+    "read_model",
+)
 
 _READ_INFO = r"\get_info"
 _READ_FREQUENCY = "f"
 _READ_MODE = "m"
+_READ_DUMP_STATE = r"\dump_state"
+_INTEGER_LINE = re.compile(r"[0-9]+")
+_MODE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 _TARGET_LOCKS: dict[str, asyncio.Lock] = {}
 
 
@@ -96,7 +115,7 @@ class ProbeAuditRecord:
     """Privacy-safe audit record for one semantic read operation."""
 
     target_ref: str
-    operation: str
+    operation: AuditOperation
     status: AuditStatus
     duration_ms: int
     detail: str | None = None
@@ -120,9 +139,14 @@ async def probe_hamlib_rigctld_targets(
 ) -> list[ProbeResult]:
     """Probe external ``rigctld`` targets using only safe read commands.
 
-    The runner sends only ``\\get_info``, ``f``, and ``m``. It does not call the
-    higher-level radio backend because backend connection setup may perform
-    additional reads outside this discovery safety envelope.
+    The runner sends only ``\\get_info``, ``f``, ``m``, and ``\\dump_state``.
+    ``\\dump_state`` goes last: its reply is a variable-length block and the
+    probe reads only the first two lines (protocol version, model number),
+    so the unread tail never sits ahead of another command — the probe
+    closes the connection right after and the tail dies with it. The runner
+    does not call the higher-level radio backend because backend connection
+    setup may perform additional reads outside this discovery safety
+    envelope.
     """
     probe_options = options or ProbeOptions()
     if not probe_options.enabled:
@@ -213,6 +237,7 @@ async def _probe_one(
     info_text: str | None = None
     frequency_readable = False
     mode_readable = False
+    dump_state_model_id: int | None = None
 
     try:
         await asyncio.wait_for(transport.connect(), timeout=options.command_timeout)
@@ -224,6 +249,11 @@ async def _probe_one(
             audit,
         )
         mode_readable = await _query_mode(transport, options, target_ref, audit)
+        # Last: the reply is a variable-length block and only its first two
+        # lines are read, so the unread tail cannot shift a later command.
+        dump_state_model_id = await _query_dump_state_model(
+            transport, options, target_ref, audit
+        )
     except asyncio.CancelledError:
         audit.append(
             ProbeAuditRecord(
@@ -262,6 +292,7 @@ async def _probe_one(
         info_text=info_text,
         frequency_readable=frequency_readable,
         mode_readable=mode_readable,
+        dump_state_model_id=dump_state_model_id,
     )
     return ProbeResult(target_ref=target_ref, candidates=candidates, audit=audit)
 
@@ -344,17 +375,77 @@ async def _query_mode(
     return status == "ok"
 
 
+async def _query_dump_state_model(
+    transport: RigctldTransport,
+    options: ProbeOptions,
+    target_ref: str,
+    audit: list[ProbeAuditRecord],
+) -> int | None:
+    """Read the Hamlib model number from the ``\\dump_state`` reply.
+
+    Line 1 of the reply is the protocol version and line 2 the model number.
+    Both must arrive as complete newline-terminated integer lines; whatever
+    follows is never read and is discarded with the connection, which the
+    caller closes right after. The number is the model ``rigctld`` was
+    started with, not a detection of the radio behind it. A refused or
+    unanswered command, a cut-off reply or a non-integer line yields
+    ``None``; a number outside the catalog simply matches nothing, so ranking
+    carries on exactly as without it.
+    """
+    lines, status, duration_ms = await _query_read(
+        transport,
+        command=_READ_DUMP_STATE,
+        response_lines=2,
+        timeout=options.command_timeout,
+        require_trailing_newline=True,
+    )
+    model_id: int | None = None
+    if status == "ok":
+        model_id = _parse_dump_state_model(lines)
+        if model_id is None:
+            status = "malformed"
+    audit.append(
+        ProbeAuditRecord(
+            target_ref=target_ref,
+            operation="read_model",
+            status=status,
+            duration_ms=duration_ms,
+            detail=_status_detail(status),
+        )
+    )
+    return model_id
+
+
+def _parse_dump_state_model(lines: list[str]) -> int | None:
+    """Return the model number of a complete ``\\dump_state`` header.
+
+    The header is two integer lines: the protocol version, then the model
+    number. Anything else is not a header.
+    """
+    if len(lines) < 2:
+        return None
+    version, number = (line.strip() for line in lines[:2])
+    if not _INTEGER_LINE.fullmatch(version) or not _INTEGER_LINE.fullmatch(number):
+        return None
+    return int(number)
+
+
 async def _query_read(
     transport: RigctldTransport,
     *,
     command: str,
     response_lines: int,
     timeout: float,
+    require_trailing_newline: bool = False,
 ) -> tuple[list[str], AuditStatus, int]:
     start = time.monotonic()
     try:
         lines = await asyncio.wait_for(
-            transport.query(command, response_lines=response_lines),
+            transport.query(
+                command,
+                response_lines=response_lines,
+                require_trailing_newline=require_trailing_newline,
+            ),
             timeout=timeout,
         )
     except asyncio.CancelledError:
@@ -377,15 +468,17 @@ def rank_hamlib_probe(
     info_text: str | None = None,
     frequency_readable: bool = False,
     mode_readable: bool = False,
+    dump_state_model_id: int | None = None,
 ) -> list[DiscoveryCandidate]:
     """Rank safe Hamlib observations into one or more candidates."""
-    matches = _matched_models(target, catalog, info_text)
+    matches = _matched_models(target, catalog, info_text, dump_state_model_id)
     evidence = _ranking_evidence(
         target=target,
         catalog=catalog,
         info_text=info_text,
         frequency_readable=frequency_readable,
         mode_readable=mode_readable,
+        dump_state_model_id=dump_state_model_id,
     )
 
     if len(matches) > 1:
@@ -401,9 +494,18 @@ def rank_hamlib_probe(
         ]
 
     if len(matches) == 1:
-        confidence: Confidence = (
-            "high" if info_text and frequency_readable and mode_readable else "medium"
+        # Only the model number ``rigctld`` reports confirms a candidate: it
+        # must name a catalog entry, frequency and mode must read, and a
+        # selected model id must agree with it. Text and the hint alone only
+        # order candidates, so everything else stays ``medium``.
+        number_confirms = (
+            dump_state_model_id is not None
+            and dump_state_model_id in catalog.models
+            and frequency_readable
+            and mode_readable
+            and (target.model_id is None or target.model_id == dump_state_model_id)
         )
+        confidence: Confidence = "high" if number_confirms else "medium"
         return [
             _candidate(
                 target=target,
@@ -478,9 +580,22 @@ def _matched_models(
     target: HamlibProbeTarget,
     catalog: HamlibModelCatalog,
     info_text: str | None,
+    dump_state_model_id: int | None = None,
 ) -> list[HamlibModelMetadata]:
-    if target.model_id is not None and target.model_id in catalog.models:
-        return [catalog.models[target.model_id]]
+    # A hint that names another catalog model than the reported number
+    # settles nothing: both stay candidates, the hinted one first, and the
+    # operator confirms.
+    matches: list[HamlibModelMetadata] = []
+    if target.model_id is not None:
+        hinted = catalog.models.get(target.model_id)
+        if hinted is not None:
+            matches.append(hinted)
+    if dump_state_model_id is not None:
+        reported = catalog.models.get(dump_state_model_id)
+        if reported is not None and reported not in matches:
+            matches.append(reported)
+    if matches:
+        return matches
     if not info_text or not catalog.models:
         return []
 
@@ -520,6 +635,7 @@ def _ranking_evidence(
     info_text: str | None,
     frequency_readable: bool,
     mode_readable: bool,
+    dump_state_model_id: int | None = None,
 ) -> list[DiscoveryEvidence]:
     evidence: list[DiscoveryEvidence] = []
     if target.model_id is not None:
@@ -558,6 +674,24 @@ def _ranking_evidence(
                 status="readable",
             )
         )
+    if dump_state_model_id is not None:
+        if target.model_id is not None and dump_state_model_id != target.model_id:
+            # No detail: the raw reported number stays out of the payload.
+            evidence.append(
+                DiscoveryEvidence(
+                    source="rigctld_probe",
+                    kind="rigctld_dump_state",
+                    status="mismatch",
+                )
+            )
+        elif dump_state_model_id in catalog.models:
+            evidence.append(
+                DiscoveryEvidence(
+                    source="rigctld_probe",
+                    kind="rigctld_dump_state",
+                    status="available",
+                )
+            )
     if catalog.degraded_reason is not None:
         evidence.append(
             DiscoveryEvidence(
@@ -606,8 +740,9 @@ def _is_sane_frequency(value: str) -> bool:
 def _is_sane_mode(lines: list[str]) -> bool:
     if len(lines) != 2:
         return False
-    mode = lines[0].strip()
-    if not mode or not mode.replace("-", "").isalnum():
+    # A mode name starts with a letter; digits, ``-`` and ``_`` may follow
+    # (``C4FM``, ``FM-D``). A number alone (``3``) is not a mode name.
+    if not _MODE_NAME.fullmatch(lines[0].strip()):
         return False
     try:
         passband = int(lines[1])

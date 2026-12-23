@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from rigplane.backends.hamlib_models import (
@@ -207,6 +209,10 @@ def test_can_set_frequency_y() -> None:
 
 
 def test_load_hamlib_caps_success(monkeypatch) -> None:
+    # Controlled lookup: the result does not depend on where (or whether)
+    # Hamlib is installed on the machine running the test.
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(shutil, "which", lambda _name, path=None: None)
     fixture_text = _FIXTURE.read_text(encoding="utf-8")
     captured_args: list[list[str]] = []
 

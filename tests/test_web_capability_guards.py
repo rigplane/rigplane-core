@@ -74,6 +74,29 @@ def _make_radio(model: str = "IC-7610", caps: set[str] | None = None):
     return radio
 
 
+@pytest.mark.parametrize("provider", ["absent", "legacy", "configurable"])
+async def test_listening_capabilities_are_available_before_audio_start(
+    provider: str,
+) -> None:
+    factory = None if provider == "absent" else MagicMock()
+    if provider == "configurable":
+        factory.supports_settings = True
+    server = WebServer(_make_radio(), WebConfig(listening_pipeline_factory=factory))
+    writer = _FakeWriter()
+    await server._serve_capabilities(writer)  # noqa: SLF001
+    payload = _parse_json_body(writer)
+    assert ("rx_noise_suppression" in payload["capabilities"]) == (provider != "absent")
+    assert ("rx_noise_suppression_settings" in payload["capabilities"]) == (
+        provider == "configurable"
+    )
+    families = payload["modeFamilies"]
+    if factory is None:
+        assert "voice" not in families
+    else:
+        assert set(families["voice"]) == {"USB", "LSB", "AM", "FM"}
+        factory.assert_not_called()
+
+
 async def _endpoint_vfo_tags(
     radio,
     config: WebConfig | None = None,
