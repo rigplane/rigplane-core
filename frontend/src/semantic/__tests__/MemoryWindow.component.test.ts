@@ -66,7 +66,11 @@ function render(props: Record<string, unknown> = {}) {
 
 afterEach(() => { while (mounted.length) mounted.pop()?.(); });
 
-beforeEach(() => { localStorage.clear(); });
+beforeEach(() => {
+  localStorage.clear();
+  // jsdom has no scrollIntoView; the row arrows call it.
+  Element.prototype.scrollIntoView = vi.fn();
+});
 
 /**
  * MOR-6204: `vi.waitFor` polls on a 1 s wall clock, which the full suite
@@ -514,6 +518,90 @@ describe('MemoryWindow — the radio place', () => {
 
     section.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('clicking the title, the footer or an unreadable row keeps typing and the arrows working (MOR-6204)', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+
+    const section = root.querySelector('[data-testid="memory-window"]') as HTMLElement;
+    const input = root.querySelector('.mw-find input') as HTMLInputElement;
+
+    const deadSpots = [
+      'h1', // the title
+      '.mw-footer', // the footer
+      '[data-testid="mw-row-radio/0/2"]', // the unreadable row
+    ];
+    for (const [iteration, selector] of deadSpots.entries()) {
+      // Query each time: earlier steps re-render the rows.
+      (root.querySelector(selector) as HTMLElement).click();
+      flushSync();
+      // The click lands on no control: the window root takes the keyboard.
+      expect(document.activeElement, `dead spot ${iteration + 1}`).toBe(section);
+
+      // The arrows walk the rows.
+      section.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      flushSync();
+      expect(document.activeElement).toBe(root.querySelector('[data-mw-row]'));
+      (document.activeElement as HTMLElement).blur();
+
+      // Typing goes to the search.
+      section.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true, cancelable: true }));
+      flushSync();
+      expect(document.activeElement).toBe(input);
+      expect(input.value).toBe('x');
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+    }
+  });
+
+  it('Esc with text in the search clears it first wherever the focus is; the next Esc closes (MOR-6204)', async () => {
+    const radio = radioOf();
+    const onClose = vi.fn();
+    const root = render({ radio, onClose });
+    await ready(radio.book);
+
+    const section = root.querySelector('[data-testid="memory-window"]') as HTMLElement;
+    const input = root.querySelector('.mw-find input') as HTMLInputElement;
+    input.value = 'pine';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    // Move the focus off the field (a dead-spot click lands on the root).
+    (root.querySelector('h1') as HTMLElement).click();
+    flushSync();
+    expect(document.activeElement).toBe(section);
+
+    section.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    flushSync();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(input.value).toBe('');
+
+    section.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('Retry removes itself and the keyboard stays with the window (MOR-6204)', async () => {
+    const book = new MemoryBookController(vi.fn(async (request: { group?: number; start?: number; count?: number }) => {
+      if ((request.group ?? 0) === 1) throw new Error('timeout');
+      return pageOf(0, request.start ?? 0, request.count ?? 25, FIELDS);
+    }));
+    const radio = radioOf({ book });
+    const root = render({ radio });
+    await untilStatus(book, 'error');
+
+    const section = root.querySelector('[data-testid="memory-window"]') as HTMLElement;
+    const retry = root.querySelector('[data-testid="mw-retry"]') as HTMLElement;
+    retry.click();
+    flushSync();
+    // The button is gone with the error state; focus did not fall to <body>.
+    expect(root.querySelector('[data-testid="mw-retry"]')).not.toBe(retry);
+    expect(document.activeElement).toBe(section);
+    section.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    flushSync();
+    expect(document.activeElement).toBe(root.querySelector('[data-mw-row]'));
   });
 });
 

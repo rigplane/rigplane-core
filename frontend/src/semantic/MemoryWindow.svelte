@@ -59,6 +59,7 @@
   import UiButton from '../components-v2/ui/UiButton.svelte';
   import UiSelect, { type UiSelectOption } from '../components-v2/ui/UiSelect.svelte';
   import UiTextField from '../components-v2/ui/UiTextField.svelte';
+  import { fieldClaimsEscape } from '../components-v2/ui/dialog-behaviour';
   import { loadMemoryChannels } from './memory-channels';
   import MemoryChannelTable from './MemoryChannelTable.svelte';
   import MemoryNumberGrid from './MemoryNumberGrid.svelte';
@@ -236,6 +237,22 @@
     onClose();
   }
 
+  // MOR-6204: the keyboard belongs to this window while it is open. A click
+  // on a dead spot (the title, the footer, an unreadable row) or on a button
+  // that removes itself (Retry) must not drop focus onto <body> — typing and
+  // the arrows keep working from the window root.
+  function handleBackgroundClick(event: MouseEvent): void {
+    const target = event.target as HTMLElement;
+    if (target.closest('button, input, select, textarea, a[href]')) return;
+    rootEl?.focus();
+  }
+
+  function handleRetry(): void {
+    book?.retry();
+    // The Retry button leaves the DOM with the error state it dismissed.
+    rootEl?.focus();
+  }
+
   function rowButtons(): HTMLElement[] {
     return [...(rootEl?.querySelectorAll<HTMLElement>('[data-mw-row]:not([disabled])') ?? [])];
   }
@@ -245,11 +262,19 @@
     const target = event.target as HTMLElement;
     if (event.key === 'Escape') {
       // The search field claims Esc first while it has text (UiTextField).
-      if (query === '') {
-        event.preventDefault();
-        event.stopPropagation();
-        handleClose();
+      // With text but focus elsewhere the window clears the search itself —
+      // either way the NEXT Esc is the one that closes (MOR-6204).
+      if (query !== '') {
+        if (!fieldClaimsEscape(event.target)) {
+          event.preventDefault();
+          event.stopPropagation();
+          query = '';
+        }
+        return;
       }
+      event.preventDefault();
+      event.stopPropagation();
+      handleClose();
       return;
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -310,7 +335,9 @@
   class="memory-window"
   data-testid="memory-window"
   aria-label={t('core.memory.open')}
+  tabindex="-1"
   bind:this={rootEl}
+  onclick={handleBackgroundClick}
   onkeydown={handleKeydown}
 >
   <header class="mw-header">
@@ -421,7 +448,7 @@
                  found". -->
             <span>{t('core.memory.window.loadError')}</span>
             <div class="mw-error-actions">
-              <UiButton testid="mw-retry" onclick={() => book?.retry()}>
+              <UiButton testid="mw-retry" onclick={handleRetry}>
                 {#snippet children()}{t('common.action.retry')}{/snippet}
               </UiButton>
               <UiButton variant="quiet" testid="mw-error-close" onclick={handleClose}>
@@ -463,7 +490,7 @@
             <div class="mw-error" role="alert" data-testid="mw-error">
               <span>{t('core.memory.window.loadError')}</span>
               <div class="mw-error-actions">
-                <UiButton testid="mw-retry" onclick={() => book?.retry()}>
+                <UiButton testid="mw-retry" onclick={handleRetry}>
                   {#snippet children()}{t('common.action.retry')}{/snippet}
                 </UiButton>
                 <UiButton variant="quiet" testid="mw-error-close" onclick={handleClose}>
@@ -519,6 +546,12 @@
     overflow: hidden;
     font-size: 14px;
     line-height: 1.4;
+  }
+
+  /* The root takes focus only as a keyboard anchor after a dead-spot click
+     (MOR-6204) — the window border is the frame, no focus ring of its own. */
+  .memory-window:focus {
+    outline: none;
   }
 
   .mw-header {
