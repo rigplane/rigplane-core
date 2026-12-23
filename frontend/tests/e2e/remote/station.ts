@@ -183,16 +183,20 @@ export function describeUnsettledUnkey(
   pressedAtMs: number,
   releasedAtMs: number,
 ): string {
-  const relative = (atMs: number) => Math.round(atMs - releasedAtMs);
-  const last = state.ptt_transitions.at(-1);
+  // floor, so that a transition just before the release never prints as 0.
+  const relative = (atMs: number) => Math.floor(atMs - releasedAtMs);
+  const keyedByThisPress = state.ptt_transitions.some(
+    ([at, keyed]) => keyed && at * 1000 >= pressedAtMs && at * 1000 <= releasedAtMs,
+  );
   const reason = state.ptt_on
     ? 'still keyed'
-    : last && !last[1] && last[0] * 1000 < releasedAtMs
+    : keyedByThisPress
       ? 'was unkeyed before the release'
       : 'was not keyed between the press and the release';
-  const journal = state.ptt_transitions
-    .slice(-10)
-    .map(([at, keyed]) => `${keyed ? 'on' : 'off'} ${relative(at * 1000)}`);
+  const shown = state.ptt_transitions.slice(-10);
+  const omitted = state.ptt_transitions.length - shown.length;
+  const journal = shown.map(([at, keyed]) => `${keyed ? 'on' : 'off'} ${relative(at * 1000)}`);
+  if (omitted > 0) journal.unshift(`${omitted} older omitted`);
   return (
     `${reason}; press at ${relative(pressedAtMs)} ms, release at 0 ms, ` +
     `PTT transitions (ms): ${journal.join(', ') || 'none'}`
@@ -213,7 +217,7 @@ export async function simUnkeyLatencyMs(
     if (latency !== null) return latency;
     if (Date.now() > deadline) {
       const why = describeUnsettledUnkey(state, pressedAtMs, releasedAtMs);
-      throw new Error(`simulator did not unkey within ${timeoutMs} ms: ${why}`);
+      throw new Error(`simulator did not settle unkeyed within ${timeoutMs} ms: ${why}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }

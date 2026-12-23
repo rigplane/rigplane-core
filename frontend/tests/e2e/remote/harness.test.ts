@@ -184,6 +184,26 @@ describe('describeUnsettledUnkey: what the simulator saw when a release never se
     expect(why).toContain('on -950, off -600');
   });
 
+  it('does not blame an earlier transmission on this press', () => {
+    const why = describeUnsettledUnkey(
+      state(false, [[97, true], [98, false]]),
+      pressed,
+      released,
+    );
+    expect(why).toContain('was not keyed between the press and the release;');
+  });
+
+  it('keeps the side of the release and says what it left out', () => {
+    const journal: [number, boolean][] = Array.from({ length: 11 }, (_, i) => [
+      90 + i * 0.1,
+      i % 2 === 0,
+    ]);
+    journal.push([100.9996, false]);
+    const why = describeUnsettledUnkey(state(false, journal), pressed, released);
+    expect(why).toContain('(ms): 2 older omitted, ');
+    expect(why.endsWith('off -1')).toBe(true);
+  });
+
   it('says this press never keyed the simulator', () => {
     const why = describeUnsettledUnkey(state(false, []), pressed, released);
     expect(why).toContain('was not keyed between the press and the release;');
