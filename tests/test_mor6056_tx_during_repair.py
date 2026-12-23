@@ -641,12 +641,23 @@ async def test_d3_power_cycle_renews_the_spent_budget(clock, monkeypatch, person
     itself, no Retry."""
     rig = await _listening(clock, monkeypatch, personality)
     backend, pump = rig.backend, rig.pump
+    retries: list[str] = []
+    original_retry_audio = rig.radio.retry_audio
+
+    async def counted_retry_audio(*args, **kwargs):
+        retries.append("retry_audio")
+        return await original_retry_audio(*args, **kwargs)
+
+    monkeypatch.setattr(rig.radio, "retry_audio", counted_retry_audio)
     try:
         backend.set_radio_present(False)
         await pump.wait_for(
             lambda: rig.session.rx_restore_failed or None,
             description="the ONE rx_restore_failed",
             timeout=120.0,
+        )
+        assert rig.session.rx_restore_failed, (
+            "the repair budget was not spent before the power cycle"
         )
 
         await _power_off(rig)
@@ -662,6 +673,14 @@ async def test_d3_power_cycle_renews_the_spent_budget(clock, monkeypatch, person
             description="the failure cleared by the resumed frames",
             timeout=60.0,
         )
+        assert not rig.session.rx_restore_failed, (
+            "the spent budget is still reported after the power cycle"
+        )
+        assert rig.driver.rx_running, "receive is not back after the power cycle"
+        assert _newest_rx_capture(rig) is not rig.old_capture, (
+            "receive came back on the old capture, not a new one"
+        )
+        assert retries == [], "receive came back only after a Retry"
     finally:
         await _teardown(rig, rig.server, rig.writers, rig.stop, rig.keepalive)
 
