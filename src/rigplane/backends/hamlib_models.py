@@ -51,10 +51,14 @@ def parse_hamlib_model_list(text: str) -> dict[int, HamlibModelMetadata]:
     Hamlib model names may contain spaces. Parse each line from the right:
     first token is the numeric model ID, last token is status, penultimate
     token is version, and the middle tokens form the display name.
+    Hamlib 4.6+ appends a trailing ``RIG_MODEL_*`` macro column, which is
+    dropped before parsing so both layouts read the same way.
     """
     models: dict[int, HamlibModelMetadata] = {}
     for raw_line in text.splitlines():
         fields = raw_line.split()
+        if fields and fields[-1].startswith("RIG_MODEL_"):
+            fields = fields[:-1]
         if len(fields) < 4:
             continue
         try:

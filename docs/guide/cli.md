@@ -657,33 +657,55 @@ When Hamlib output is requested with global `--json`, the existing top-level
         "transport": "rigctld",
         "address": "rigctld:1a2b3c4d5e6f",
         "observedIdentity": {
+          "rigctldEndpoint": "redacted",
           "targetModelId": 3073,
           "rigctldInfo": "available",
           "frequency": "readable",
           "mode": "readable"
         },
         "suggestedBackend": "hamlib",
-        "suggestedModel": "3073 Icom IC-7610",
+        "suggestedModel": "3073 Icom IC-7300",
         "confidence": "high",
         "evidence": [
-          {
-            "source": "rigctld_probe",
-            "kind": "frequency",
-            "status": "readable"
-          }
+          {"source": "inventory", "kind": "hamlib_model_id", "status": "catalog_match"},
+          {"source": "rigctld_probe", "kind": "rigctld_info", "status": "available"},
+          {"source": "rigctld_probe", "kind": "frequency", "status": "readable"},
+          {"source": "rigctld_probe", "kind": "mode", "status": "readable"},
+          {"source": "rigctld_probe", "kind": "rigctld_dump_state", "status": "available"}
         ],
         "safeNextAction": "read_only_probe_confirmed",
         "autoSelectable": true
       }
     ],
+    "messages": [],
     "summary": {
       "candidateCount": 1,
       "highConfidenceCount": 1,
       "autoSelectableCount": 1
+    },
+    "validation": {
+      "status": "confirmed",
+      "readOnly": true,
+      "safeOperations": ["read_info", "read_frequency", "read_mode", "read_model"],
+      "targetRefs": ["rigctld:1a2b3c4d5e6f"],
+      "frequencyReadable": true,
+      "modeReadable": true,
+      "identityEvidence": "available",
+      "audit": [
+        {"targetRef": "rigctld:1a2b3c4d5e6f", "operation": "read_info", "status": "ok", "durationMs": 2, "detail": "readable"},
+        {"targetRef": "rigctld:1a2b3c4d5e6f", "operation": "read_frequency", "status": "ok", "durationMs": 1, "detail": "readable"},
+        {"targetRef": "rigctld:1a2b3c4d5e6f", "operation": "read_mode", "status": "ok", "durationMs": 1, "detail": "readable"},
+        {"targetRef": "rigctld:1a2b3c4d5e6f", "operation": "read_model", "status": "ok", "durationMs": 1, "detail": "readable"}
+      ]
     }
   }
 }
 ```
+
+The `hamlib` object above is what `rigplane --json discover --serial-only
+--hamlib-validate --hamlib-model-id 3073` prints against a `rigctld` started
+with model 3073 and answering `\get_info`: the hint and the reported number
+agree, so the candidate is confirmed.
 
 Candidate fields use stable camelCase for Pro and other setup tools:
 
@@ -703,22 +725,31 @@ Candidate fields use stable camelCase for Pro and other setup tools:
 Degraded cases are reported in `hamlib.messages`. Missing Hamlib tools produce
 `hamlibCatalogUnavailable`; an empty serial scan produces `noSerialCandidates`;
 ambiguous read-only validation returns multiple medium-confidence candidates
-with `safeNextAction: confirm_model` and `autoSelectable: false`.
+with `safeNextAction: confirm_model` and `autoSelectable: false`. So does a
+`--hamlib-model-id` hint that names another catalog model than the reported
+number: both stay candidates, the hinted one first.
 
 `--hamlib-validate` is read-only. It sends only the safe `rigctld` read
 operations used by the backend probe layer: identity evidence, frequency read,
-and mode read. It does not set frequency or mode, toggle PTT, transmit audio,
-send CW, write memories, issue raw CI-V, or call `\dump_state`. Validation JSON
-includes:
+mode read, and the model-number read (the first two `\dump_state` reply
+lines only). It does not set frequency or mode, toggle PTT, transmit audio,
+send CW, write memories, issue raw CI-V, or read past the `\dump_state` model
+number. Hamlib 4.6 and newer model lists are read correctly, and a Hamlib
+radio is confirmed only by the model number `rigctld` reports. That number is
+the model `rigctld` was started with, not a detection of the radio behind it.
+A candidate is confirmed when the number names a model in the catalog,
+frequency and mode are readable, and the number agrees with any
+`--hamlib-model-id` hint; name or number text from `\get_info` and the hint
+alone only order candidates and never confirm. Validation JSON includes:
 
 | Field | Meaning |
 |-------|---------|
 | `status` | `confirmed`, `partial`, or `unconfirmed` |
 | `readOnly` | Always `true` |
-| `safeOperations` | Semantic operations attempted: `read_info`, `read_frequency`, `read_mode` |
+| `safeOperations` | Semantic operations attempted: `read_info`, `read_frequency`, `read_mode`, `read_model` |
 | `frequencyReadable` | Whether the current frequency was read successfully |
 | `modeReadable` | Whether the current mode was read successfully |
-| `identityEvidence` | Whether safe identity evidence was available |
+| `identityEvidence` | `available` when `\get_info` answered or a model number was read, else `unconfirmed` |
 | `audit` | Redacted per-operation status and duration |
 
 The JSON payload also reports current platform limitations:
