@@ -1721,4 +1721,156 @@ describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () 
 
     expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('the radio refused the write');
   });
+
+  it('reads the channel on every Store press: a stale empty row still asks when the probe finds it occupied', async () => {
+    // The book says channel 1 is empty (a read-back may have timed out after
+    // the radio stored it): the probe wins over the stale row.
+    const probe = vi.fn(async () => ({
+      group: 0, channel: 1, empty: false, status: 'stored' as const,
+      name: 'Late Arrival', frequencyHz: 145_250_000, mode: 'FM',
+    }));
+    const radio = writeRadio({ onProbeSlot: probe });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '1');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(probe).toHaveBeenCalledExactlyOnceWith(0, 1);
+    expect(radio.onStore).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-store-ask"]')?.textContent).toContain('Late Arrival');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+    expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
+      group: 0, channel: 1, frequencyHz: 145_250_000, mode: 'FM',
+    });
+  });
+
+  it('an empty probe answer writes at once even when the book says the slot is stored', async () => {
+    // The book says channel 0 holds Pine Ridge (cleared on the radio since):
+    // the probe wins over the stale row — no question.
+    const probe = vi.fn(async () => ({ group: 0, channel: 0, empty: true, status: 'empty' as const }));
+    const radio = writeRadio({ onProbeSlot: probe });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '0');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(probe).toHaveBeenCalledExactlyOnceWith(0, 0);
+    expect(root.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
+    expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
+      group: 0, channel: 0, frequencyHz: 145_250_000, mode: 'FM',
+    });
+  });
+
+  it('a failed probe over an empty book row asks the cannot-tell question instead of writing', async () => {
+    const probe = vi.fn(async (): Promise<null> => {
+      throw new Error('fetchMemoryPage: 504');
+    });
+    const radio = writeRadio({ onProbeSlot: probe });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '1');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(probe).toHaveBeenCalledExactlyOnceWith(0, 1);
+    expect(radio.onStore).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-store-ask"]')?.textContent)
+      .toContain('cannot tell whether this channel is in use');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+    expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
+      group: 0, channel: 1, frequencyHz: 145_250_000, mode: 'FM',
+    });
+  });
+
+  it('a failed probe asks with what the book knows when it knows the slot', async () => {
+    const probe = vi.fn(async (): Promise<null> => {
+      throw new Error('fetchMemoryPage: 504');
+    });
+    const radio = writeRadio({ onProbeSlot: probe });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '0');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(probe).toHaveBeenCalledExactlyOnceWith(0, 0);
+    expect(radio.onStore).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-store-ask"]')?.textContent).toContain('Pine Ridge');
+  });
+
+  it('the overwrite question takes focus to Cancel, so Enter alone cannot accept it', async () => {
+    const radio = writeRadio();
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '0');
+    // The operator held Enter on Store: focus sits on the Store button.
+    const go = root.querySelector('[data-testid="mw-store-go"]') as HTMLElement;
+    go.focus();
+    go.click();
+    await settle();
+
+    expect(root.querySelector('[data-testid="mw-store-ask"]')).not.toBeNull();
+    expect(document.activeElement).toBe(root.querySelector('[data-testid="mw-store-cancel"]'));
+  });
+
+  it('the Clear question opens on Cancel, so Enter alone cannot clear it', async () => {
+    const radio = writeRadio();
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-clear-radio/0/0"]') as HTMLElement).click();
+    await settle();
+
+    expect(root.querySelector('[data-testid="mw-clear-ask"]')).not.toBeNull();
+    expect(document.activeElement).toBe(root.querySelector('[data-testid="mw-clear-cancel"]'));
+  });
+
+  it('a wiring radio-key change closes the pending Store and Clear dialogs', async () => {
+    const radio = writeRadio();
+    const props = proxy({
+      radio, local: { onTune: vi.fn(() => true) }, vfo: VFO, onClose: vi.fn(), radioKey: 'key-a',
+    });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(MemoryWindow, { target, props });
+    flushSync();
+    mounted.push(() => { unmount(component); target.remove(); });
+    await ready(radio.book);
+
+    // A Store dialog picked but unanswered …
+    (target.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    expect(target.querySelector('[data-testid="mw-store-channel"]')).not.toBeNull();
+    props.radioKey = 'key-b';
+    flushSync();
+    expect(target.querySelector('[data-testid="mw-store-channel"]')).toBeNull();
+
+    // … and a pending Clear question.
+    (target.querySelector('[data-testid="mw-clear-radio/0/0"]') as HTMLElement).click();
+    flushSync();
+    expect(target.querySelector('[data-testid="mw-clear-ask"]')).not.toBeNull();
+    props.radioKey = 'key-c';
+    flushSync();
+    await Promise.resolve();
+    expect(target.querySelector('[data-testid="mw-clear-ask"]')).toBeNull();
+  });
 });

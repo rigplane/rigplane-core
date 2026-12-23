@@ -765,8 +765,10 @@
    * radio (or a connection whose memory layout differs) drops the book.
    */
   let memoryRadio = $state<MemoryWindowRadio | null>(null);
-  /** Effect-internal identity of the radio the book belongs to; not reactive. */
-  let memoryRadioKey: string | null = null;
+  /** The identity of the radio the book belongs to (MOR-6205): a change
+   *  drops the book above — and the window closes its pending Store/Clear
+   *  dialogs on the same change through the `radioKey` prop below. */
+  let memoryRadioKey: string | null = $state(null);
   $effect(() => {
     const caps = runtime.caps;
     // The component-level reactive session mirror (kept by the
@@ -2187,6 +2189,7 @@
     {#snippet children()}
       <MemoryWindow
         radio={memoryRadio}
+        radioKey={memoryRadioKey}
         local={{ onTune: tuneLocalChannel }}
         rx={memoryRx}
         vfo={memoryVfo}

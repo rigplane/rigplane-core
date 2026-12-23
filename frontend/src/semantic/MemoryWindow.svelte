@@ -79,12 +79,19 @@
     rx?: { group: number | null; channel: number } | null;
     /** The observed VFO reading (local place mark), VFO mode only. */
     vfo?: { frequencyHz: number; mode: string } | null;
+    /**
+     * MOR-6205: the wiring's radio identity (the `memoryRadioKey` it resets
+     * the book on). A change under the open window closes the pending Store
+     * and Clear dialogs: they belong to the old radio and must never act on
+     * the new one.
+     */
+    radioKey?: string | null;
     onClose: () => void;
   }
 </script>
 
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { flushSync, onDestroy, untrack } from 'svelte';
   import { t } from '$lib/i18n';
   import UiButton from '../components-v2/ui/UiButton.svelte';
   import UiDialog from '../components-v2/ui/UiDialog.svelte';
@@ -115,7 +122,7 @@
   } from './memory-window-model';
   import { slotStatus } from './memory-list-format';
 
-  let { radio, local, rx = null, vfo = null, onClose }: MemoryWindowProps = $props();
+  let { radio, local, rx = null, vfo = null, radioKey = null, onClose }: MemoryWindowProps = $props();
 
   type Place = 'radio' | 'local';
   let hasRadioPlace = $derived(radio !== null && (radio.readable || radio.numberSelect !== null));
@@ -145,6 +152,21 @@
     groupFilter = 'all';
     query = '';
     // A pending write belongs to the old identity.
+    storeDialog = null;
+    clearDialog = null;
+    writeNotice = null;
+  });
+
+  // MOR-6205: the wiring's identity is finer than the layout above (it
+  // carries the provider generation and control-session epoch it resets the
+  // book on). A change closes the pending Store and Clear dialogs with the
+  // verdict: the book they picked from is gone, and they must never act on
+  // the new radio.
+  let lastRadioKey = untrack(() => radioKey);
+  $effect(() => {
+    const key = radioKey;
+    if (key === lastRadioKey) return;
+    lastRadioKey = key;
     storeDialog = null;
     clearDialog = null;
     writeNotice = null;
@@ -557,13 +579,53 @@
   /** While the one-channel probe runs, the Store button must not send twice. */
   let storeProbing = $state(false);
 
-  /** The Store press: a known-occupied slot asks once (the unreadable
-   *  question says its content cannot be read) — the press answering that
-   *  question sends; a known-empty slot is stored without a question. A
-   *  slot the book does not know (a number-grid channel, or a group or
-   *  page not read yet) is read first: occupied asks, empty writes, and a
-   *  failed read asks the honest cannot-tell question — nothing is written
-   *  before the answer. */
+  /** A question needs a fresh deliberate action: holding Enter on the Store
+   *  button must not accept the overwrite — focus lands on Cancel instead.
+   *  The Store question arrives while its dialog is already open (no
+   *  competing focus), and the Clear question opens its dialog (whose own
+   *  opener-focus microtask is already queued): flushing first and queuing
+   *  after puts this focus last either way. */
+  function focusDialogCancel(testid: 'mw-store-cancel' | 'mw-clear-cancel'): void {
+    flushSync();
+    queueMicrotask(() => {
+      document.querySelector<HTMLElement>(`[data-testid="${testid}"]`)?.focus();
+    });
+  }
+
+  /** The book's record for the dialog's slot, when it knows one. */
+  function bookEntryFor(group: number | null, channel: number) {
+    if (group === null || radio === null) return undefined;
+    return radio.book.entries.find(
+      (candidate) => candidate.group === group && candidate.channel === channel,
+    );
+  }
+
+  /** Ask the overwrite question from a known record (probe or book): a
+   *  stored slot names what it holds, an unreadable one says its content
+   *  cannot be read. */
+  function askOverwrite(
+    dialog: StoreDialogState,
+    record: { name?: string | null; frequencyHz?: number | null; mode?: string | null },
+    status: 'stored' | 'unreadable',
+  ): void {
+    storeDialog = {
+      ...dialog,
+      confirm: {
+        status,
+        name: record.name?.trim() ? (record.name as string) : '',
+        frequencyHz: record.frequencyHz ?? null,
+        mode: record.mode ?? '',
+      },
+    };
+    focusDialogCancel('mw-store-cancel');
+  }
+
+  /** The Store press: EVERY press reads the chosen channel first (the book
+   *  may hold a stale "empty" from before a timed-out read-back) — an
+   *  occupied slot asks once, an empty one writes with no question.
+   *  When the read fails and the book knows the channel as stored or
+   *  unreadable, the question asks with what it knows; otherwise the
+   *  honest cannot-tell question. Nothing is written before the answer. */
   async function confirmStoreDialog(): Promise<void> {
     const dialog = storeDialog;
     if (dialog === null || radio === null || storeProbing) return;
@@ -571,31 +633,9 @@
       void sendStore(dialog);
       return;
     }
-    if (dialog.group !== null) {
-      const entry = radio.book.entries.find(
-        (candidate) => candidate.group === dialog.group && candidate.channel === dialog.channel,
-      );
-      if (entry !== undefined) {
-        if (slotStatus(entry) === 'empty') {
-          void sendStore(dialog);
-          return;
-        }
-        storeDialog = {
-          ...dialog,
-          confirm: {
-            status: slotStatus(entry) === 'stored' ? 'stored' : 'unreadable',
-            name: entry.name?.trim() ? (entry.name as string) : '',
-            frequencyHz: entry.frequencyHz ?? null,
-            mode: entry.mode ?? '',
-          },
-        };
-        return;
-      }
-    }
-    // Unknown to the book: read that one channel before the write.
     const probe = radio.onProbeSlot;
     if (probe === undefined) {
-      void sendStore(dialog);
+      confirmFromBookOrSend(dialog);
       return;
     }
     storeProbing = true;
@@ -608,24 +648,40 @@
     }
     storeProbing = false;
     if (storeDialog !== dialog) return; // closed or re-picked while the read ran
-    if (failed || probed === null) {
-      storeDialog = { ...dialog, confirm: { status: 'unknown', name: '', frequencyHz: null, mode: '' } };
+    if (!failed && probed !== null) {
+      const status = slotStatus(probed);
+      if (status === 'empty') {
+        void sendStore(dialog);
+        return;
+      }
+      askOverwrite(dialog, probed, status === 'stored' ? 'stored' : 'unreadable');
       return;
     }
-    const status = slotStatus(probed);
-    if (status === 'empty') {
-      void sendStore(dialog);
+    const known = bookEntryFor(dialog.group, dialog.channel);
+    if (known !== undefined) {
+      const status = slotStatus(known);
+      if (status === 'stored' || status === 'unreadable') {
+        askOverwrite(dialog, known, status);
+        return;
+      }
+    }
+    storeDialog = { ...dialog, confirm: { status: 'unknown', name: '', frequencyHz: null, mode: '' } };
+    focusDialogCancel('mw-store-cancel');
+  }
+
+  /** No probe wired (the wiring always wires one): the book is all there
+   *  is — a known-occupied slot asks once, anything else writes. */
+  function confirmFromBookOrSend(dialog: StoreDialogState): void {
+    const entry = bookEntryFor(dialog.group, dialog.channel);
+    if (entry !== undefined) {
+      if (slotStatus(entry) === 'empty') {
+        void sendStore(dialog);
+        return;
+      }
+      askOverwrite(dialog, entry, slotStatus(entry) === 'stored' ? 'stored' : 'unreadable');
       return;
     }
-    storeDialog = {
-      ...dialog,
-      confirm: {
-        status: status === 'stored' ? 'stored' : 'unreadable',
-        name: probed.name?.trim() ? (probed.name as string) : '',
-        frequencyHz: probed.frequencyHz ?? null,
-        mode: probed.mode ?? '',
-      },
-    };
+    void sendStore(dialog);
   }
 
   async function sendStore(dialog: StoreDialogState): Promise<void> {
@@ -653,6 +709,9 @@
       pick: false,
     };
     writeNotice = null;
+    // The dialog itself is the question: it opens on Cancel, so holding
+    // Enter never clears without a fresh deliberate action.
+    focusDialogCancel('mw-clear-cancel');
   }
 
   function openClearPicker(): void {
@@ -665,6 +724,7 @@
       pick: true,
     };
     writeNotice = null;
+    focusDialogCancel('mw-clear-cancel');
   }
 
   function closeClearDialog(): void {
@@ -1209,9 +1269,10 @@
 </div>
 
 <!-- MOR-6205: Store into the radio — the group and channel the write goes
-     to. A known-occupied slot swaps the pickers for one question (the
-     unreadable question says its content cannot be read); an unknown slot
-     is read first, and a failed read asks the honest cannot-tell question.
+     to. Every Store press reads the chosen channel first (the book may be
+     stale): an occupied slot swaps the pickers for one question (the
+     unreadable question says its content cannot be read), and a failed
+     read asks what the book knows or the honest cannot-tell question.
      Only an empty slot is stored on the Store press, no second question. -->
 <div class="mw-dialog-host">
 <UiDialog
