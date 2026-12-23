@@ -8,30 +8,31 @@
  * they take the dark values (no override block). Touch sizes follow the
  * pointer, not the theme.
  *
- * Values: MOR-6181 shared-elements-v1, from the approved memory look.
+ * Values: MOR-6181 shared-elements spec v2 (teal palette), from the
+ * approved memory look.
  */
 :root {
   color-scheme: dark;
 
   /* ── Colours: surfaces ─────────────────────────────── */
-  --ui-surface: #212123;
-  --ui-surface-soft: #28282a;
-  --ui-field: #1b1b1d;
-  --ui-button: #333335;
-  --ui-hover: #303032;
+  --ui-surface: #222833;
+  --ui-surface-soft: #262c38;
+  --ui-field: #1d222b;
+  --ui-button: #363f4f;
+  --ui-hover: #2e3644;
 
   /* ── Colours: lines ────────────────────────────────── */
-  --ui-line: #414143;
-  --ui-line-thin: #343436;
-  --ui-edge: #545457;
+  --ui-line: #3b4454;
+  --ui-line-thin: #313948;
+  --ui-edge: #667285;
 
   /* ── Colours: text and accents ─────────────────────── */
-  --ui-text: #f4f4f5;
-  --ui-text-soft: #bdbdc2;
-  --ui-accent: #ffb453;
-  --ui-solid: #ffb453;
-  --ui-on-solid: #22180d;
-  --ui-selected: #413324;
+  --ui-text: #eef3f6;
+  --ui-text-soft: #b6c1ca;
+  --ui-accent: #88c0d0;
+  --ui-solid: #88c0d0;
+  --ui-on-solid: #10212a;
+  --ui-selected: #2f4650;
   --ui-danger: #ffaaa1;
 
   /* ── Colours: elevation ────────────────────────────── */
@@ -40,7 +41,7 @@
 
   /* ── Sizes: desktop ────────────────────────────────── */
   --ui-control-height: 36px;
-  --ui-field-height: 38px;
+  --ui-field-height: 36px;
   --ui-icon-button: 32px;
   --ui-radius: 7px;
   --ui-radius-window: 13px;
@@ -57,20 +58,20 @@
 :root[data-theme="gruvbox-light"],
 :root[data-theme="github-light"] {
   color-scheme: light;
-  --ui-surface: #fff;
-  --ui-surface-soft: #f6f6f7;
+  --ui-surface: #fbfcfd;
+  --ui-surface-soft: #f3f6f8;
   --ui-field: #fff;
   --ui-button: #fff;
-  --ui-hover: #f2f2f4;
-  --ui-line: #dadadc;
-  --ui-line-thin: #e9e9eb;
-  --ui-edge: #c9c9cb;
-  --ui-text: #202023;
-  --ui-text-soft: #58585f;
-  --ui-accent: #854000;
-  --ui-solid: #ffb453;
-  --ui-on-solid: #23180d;
-  --ui-selected: #fff0d9;
+  --ui-hover: #eaf1f2;
+  --ui-line: #d7dee5;
+  --ui-line-thin: #e4e9ee;
+  --ui-edge: #aab6c1;
+  --ui-text: #151b22;
+  --ui-text-soft: #53606c;
+  --ui-accent: #0f6f62;
+  --ui-solid: #0f7a6c;
+  --ui-on-solid: #fff;
+  --ui-selected: #dff4f0;
   --ui-danger: #a12018;
   --ui-shadow: 0 10px 32px #17171712;
   --ui-backdrop: #0005;
@@ -80,7 +81,7 @@
 @media (hover: none), (pointer: coarse) {
   :root {
     --ui-control-height: 44px;
-    --ui-field-height: 42px;
+    --ui-field-height: 44px;
     --ui-pad: 12px;
     --ui-radius-window: 12px;
   }

@@ -25,20 +25,20 @@ const LIGHT_THEMES = [
 // Spec section 3, colour rows. Sizes live in :root (+ the touch media
 // query) and are inherited by every theme, so they are not repeated here.
 const COLOR_TOKENS: Record<string, { dark: string; light: string }> = {
-  '--ui-surface': { dark: '#212123', light: '#fff' },
-  '--ui-surface-soft': { dark: '#28282a', light: '#f6f6f7' },
-  '--ui-field': { dark: '#1b1b1d', light: '#fff' },
-  '--ui-button': { dark: '#333335', light: '#fff' },
-  '--ui-hover': { dark: '#303032', light: '#f2f2f4' },
-  '--ui-line': { dark: '#414143', light: '#dadadc' },
-  '--ui-line-thin': { dark: '#343436', light: '#e9e9eb' },
-  '--ui-edge': { dark: '#545457', light: '#c9c9cb' },
-  '--ui-text': { dark: '#f4f4f5', light: '#202023' },
-  '--ui-text-soft': { dark: '#bdbdc2', light: '#58585f' },
-  '--ui-accent': { dark: '#ffb453', light: '#854000' },
-  '--ui-solid': { dark: '#ffb453', light: '#ffb453' },
-  '--ui-on-solid': { dark: '#22180d', light: '#23180d' },
-  '--ui-selected': { dark: '#413324', light: '#fff0d9' },
+  '--ui-surface': { dark: '#222833', light: '#fbfcfd' },
+  '--ui-surface-soft': { dark: '#262c38', light: '#f3f6f8' },
+  '--ui-field': { dark: '#1d222b', light: '#fff' },
+  '--ui-button': { dark: '#363f4f', light: '#fff' },
+  '--ui-hover': { dark: '#2e3644', light: '#eaf1f2' },
+  '--ui-line': { dark: '#3b4454', light: '#d7dee5' },
+  '--ui-line-thin': { dark: '#313948', light: '#e4e9ee' },
+  '--ui-edge': { dark: '#667285', light: '#aab6c1' },
+  '--ui-text': { dark: '#eef3f6', light: '#151b22' },
+  '--ui-text-soft': { dark: '#b6c1ca', light: '#53606c' },
+  '--ui-accent': { dark: '#88c0d0', light: '#0f6f62' },
+  '--ui-solid': { dark: '#88c0d0', light: '#0f7a6c' },
+  '--ui-on-solid': { dark: '#10212a', light: '#fff' },
+  '--ui-selected': { dark: '#2f4650', light: '#dff4f0' },
   '--ui-danger': { dark: '#ffaaa1', light: '#a12018' },
   '--ui-shadow': { dark: '0 12px 34px #0003', light: '0 10px 32px #17171712' },
   '--ui-backdrop': { dark: '#0005', light: '#0005' },
@@ -47,7 +47,7 @@ const COLOR_TOKENS: Record<string, { dark: string; light: string }> = {
 // Spec section 3, size rows (desktop values; touch overrides below).
 const SIZE_TOKENS: Record<string, string> = {
   '--ui-control-height': '36px',
-  '--ui-field-height': '38px',
+  '--ui-field-height': '36px',
   '--ui-icon-button': '32px',
   '--ui-radius': '7px',
   '--ui-radius-window': '13px',
@@ -136,7 +136,7 @@ describe('window-tokens.css', () => {
     const css = readTokens();
     expect(css).toMatch(/@media[^{]*pointer:\s*coarse/);
     expect(css).toMatch(/--ui-control-height:\s*44px/);
-    expect(css).toMatch(/--ui-field-height:\s*42px/);
+    expect(css).toMatch(/--ui-field-height:\s*44px/);
     expect(css).toMatch(/--ui-pad:\s*12px/);
     expect(css).toMatch(/--ui-radius-window:\s*12px/);
   });
