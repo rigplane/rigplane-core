@@ -283,6 +283,9 @@
       && ((groupFilter !== 'all' && book.failedGroups.includes(groupFilter)) || query !== ''),
   );
   let shownStored = $derived(visible.filter((row) => row.status === 'stored').length);
+  // MOR-6204: ONE "Save frequency" button at a time — the centre one while
+  // the local list is empty, the toolbar one otherwise (never two at once).
+  let localEmpty = $derived(rows.length === 0 && query === '' && groupFilter === 'all');
   let rxKey = $derived(
     place === 'radio'
       // A group-addressed radio that does not report its group gets no
@@ -484,17 +487,20 @@
     {:else}
       <strong class="mw-place-label">{t('core.memory.window.inRigPlane')}</strong>
     {/if}
-    {#if place === 'local'}
+    {#if place === 'local' && !localEmpty}
       <!-- MOR-6204: "Save frequency" belongs to the local place; unavailable
-           it says WHY in a floating tooltip (unknown reading / full list). -->
-      <UiButton
-        testid="mw-save"
-        disabled={!canSave}
-        title={saveDisabledReason}
-        haspopupDialog
-        expanded={nameDialog?.kind === 'save'}
-        onclick={openSaveDialog}
-      >{#snippet children()}{t('core.memory.window.saveFrequency')}{/snippet}</UiButton>
+           it says WHY in a floating tooltip (unknown reading / full list).
+           While the list is empty the ONE save button is the centre one. -->
+      <div class="mw-save">
+        <UiButton
+          testid="mw-save"
+          disabled={!canSave}
+          title={saveDisabledReason}
+          haspopupDialog
+          expanded={nameDialog?.kind === 'save'}
+          onclick={openSaveDialog}
+        >{#snippet children()}{t('core.memory.window.saveFrequency')}{/snippet}</UiButton>
+      </div>
     {/if}
     {#if !numberGrid}
       <div class="mw-find">
@@ -702,7 +708,10 @@
      tunes, typing searches) must never see the field's keys, and the global
      radio shortcuts already ignore a focused input. The frequency/mode it
      stores sits beside the title — the entry itself carries no number or
-     group controls: the list is local, the number is the lowest free one. -->
+     group controls: the list is local, the number is the lowest free one.
+     The host div carries the window's UI font to the dialog (it inherits
+     from wherever the window is mounted otherwise). -->
+<div class="mw-dialog-host">
 <UiDialog
   open={nameDialog !== null}
   title={nameDialog?.kind === 'rename'
@@ -739,6 +748,7 @@
     >{#snippet children()}{t('common.action.save')}{/snippet}</UiButton>
   {/snippet}
 </UiDialog>
+</div>
 
 <style>
   .memory-window {
@@ -913,6 +923,19 @@
     display: grid;
   }
 
+  /* MOR-6204: the dialog lives outside .memory-window, so the window's own
+     font never reaches it — give it the same UI font explicitly, on every
+     width (never the mount point's monospaced font). */
+  .mw-dialog-host {
+    display: contents;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+  }
+
+  /* The toolbar save button's wrapper: transparent on the desktop. */
+  .mw-save {
+    display: contents;
+  }
+
   /* MOR-6204: the lost-connection sentence — plain words, full width, above
      the kept rows so nothing reads as silently dead. */
   .mw-notice {
@@ -1037,8 +1060,20 @@
       flex: 1;
     }
 
+    /* MOR-6204: the save button and the search each get their OWN row —
+       neither is squeezed or has its placeholder cut, in any language. */
+    .mw-save {
+      display: block;
+      width: 100%;
+    }
+
+    .mw-save :global(.ui-button) {
+      width: 100%;
+    }
+
     .mw-find {
       max-width: none;
+      width: 100%;
     }
 
     .mw-hint-click {

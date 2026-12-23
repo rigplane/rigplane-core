@@ -766,6 +766,9 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     flushSync();
     const dialog = root.querySelector('[data-testid="ui-dialog-panel"]');
     expect(dialog).not.toBeNull();
+    // The dialog sits inside the window's font host: the Memory window's UI
+    // font reaches it even though it lives outside the window section.
+    expect(root.querySelector('.mw-dialog-host [data-testid="ui-dialog-panel"]')).not.toBeNull();
     expect(dialog?.querySelector('h1')?.textContent).toBe('Save frequency');
     // The stored frequency/mode sit beside the title; no number/group controls.
     expect(dialog?.textContent).toContain('145.500 000');
@@ -785,7 +788,8 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
 
   it('an unnamed save takes the frequency as the name, never a blank', () => {
     const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
-    (root.querySelector('[data-testid="mw-save"]') as HTMLElement).click();
+    // An empty list offers the ONE save button in the centre (MOR-6204).
+    (root.querySelector('[data-testid="mw-empty-save"]') as HTMLElement).click();
     flushSync();
     (root.querySelector('[data-testid="mw-name-save"]') as HTMLElement).click();
     flushSync();
@@ -796,7 +800,7 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     const onClose = vi.fn();
     const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' }, onClose });
 
-    (root.querySelector('[data-testid="mw-save"]') as HTMLElement).click();
+    (root.querySelector('[data-testid="mw-empty-save"]') as HTMLElement).click();
     flushSync();
     typeName(root, 'Not stored');
     (root.querySelector('[data-testid="mw-name-cancel"]') as HTMLElement).click();
@@ -804,7 +808,7 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     expect(root.querySelector('[data-testid="ui-dialog-panel"]')).toBeNull();
     expect(storedChannels()).toEqual({});
 
-    (root.querySelector('[data-testid="mw-save"]') as HTMLElement).click();
+    (root.querySelector('[data-testid="mw-empty-save"]') as HTMLElement).click();
     flushSync();
     const input = root.querySelector('.mw-name-dialog input') as HTMLInputElement;
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
@@ -815,6 +819,10 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
   });
 
   it('is disabled with the reason visible when the frequency is unknown', () => {
+    // A stored channel: the ONE save button is the toolbar one (MOR-6204).
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+    }));
     const root = render({ radio: null }); // no vfo: the radio has not reported it
     const button = root.querySelector('[data-testid="mw-save"]') as HTMLButtonElement;
     expect(button.getAttribute('aria-disabled')).toBe('true');
@@ -843,12 +851,47 @@ describe('MemoryWindow — save, rename, delete in the RigPlane place (MOR-6204)
     const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
     const empty = root.querySelector('[data-testid="mw-no-channels"]');
     expect(empty?.textContent).toContain('No channels');
+    // Exactly ONE save button: the centre one while the list is empty — the
+    // toolbar never shows a second identical button (MOR-6204).
+    expect(root.querySelector('[data-testid="mw-save"]')).toBeNull();
     const button = empty?.querySelector('[data-testid="mw-empty-save"]') as HTMLButtonElement;
     expect(button.getAttribute('aria-disabled')).toBeNull();
     // The empty-state button opens the same save dialog.
     button.click();
     flushSync();
     expect(root.querySelector('[data-testid="ui-dialog-panel"]')).not.toBeNull();
+  });
+
+  it('a non-empty local list keeps the ONE save button in the toolbar (MOR-6204)', () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+    }));
+    const root = render({ radio: null, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
+    expect(root.querySelector('[data-testid="mw-save"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-empty-save"]')).toBeNull();
+    // After a delete empties the list the centre button takes over again.
+    (root.querySelector('[data-testid="mw-delete-local/1"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-save"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-empty-save"]')).not.toBeNull();
+  });
+
+  it('the header reserves the row actions’ space, so the columns stay aligned (MOR-6204)', async () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+    }));
+    const radio = radioOf();
+    const root = render({ radio, vfo: { frequencyHz: 145_500_000, mode: 'FM' } });
+    await ready(radio.book);
+
+    // The radio place has no row actions: no reserved space in the header.
+    expect(root.querySelector('[data-testid="mw-head-space"]')).toBeNull();
+
+    (root.querySelector('[data-testid="mw-place-local"]') as HTMLElement).click();
+    flushSync();
+    // The local place's rows carry actions — the header keeps their width.
+    expect(root.querySelector('[data-testid="mw-head-space"]')).not.toBeNull();
+    expect(root.querySelector('.mw-head')?.classList.contains('has-actions')).toBe(true);
   });
 
   it('renames an entry through the dialog — name field only, Enter saves', () => {

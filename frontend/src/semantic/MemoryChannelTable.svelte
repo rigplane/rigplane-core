@@ -74,7 +74,7 @@
 </script>
 
 <div class="mw-table" role="table" aria-label={t('core.memory.open')}>
-  <div class="mw-head" role="row" style:--mw-cols={template}>
+  <div class="mw-head" role="row" class:has-actions={hasActions} style:--mw-cols={template}>
     {#each columns as column (column)}
       <button
         type="button"
@@ -93,6 +93,12 @@
         {/if}
       </button>
     {/each}
+    {#if hasActions}
+      <!-- MOR-6204: the header keeps the same trailing space the row actions
+           take, so every column header sits over its own column. A plain
+           span, never a button — the row actions are the only controls. -->
+      <span class="mw-head-space" aria-hidden="true" data-testid="mw-head-space"></span>
+    {/if}
   </div>
   <div class="mw-rows" role="rowgroup">
     {#each rows as row (row.key)}
@@ -177,6 +183,17 @@
     flex-direction: column;
     min-height: 0;
     flex: 1;
+    /* MOR-6204: the trailing space the row actions take — header and rows
+       share it, so the columns stay aligned. Mirrors the two icon buttons
+       (UiButton.is-icon), their 4px gap and the 8px right padding. */
+    --mw-actions-w: calc(2 * var(--ui-icon-button) + 12px);
+  }
+
+  /* UiButton.is-icon grows to 44px on touch; the shared space follows. */
+  @media (hover: none), (pointer: coarse) {
+    .mw-table {
+      --mw-actions-w: 100px;
+    }
   }
 
   .mw-head {
@@ -187,6 +204,11 @@
     grid-template-columns: var(--mw-cols);
     background: var(--ui-surface-soft);
     border-bottom: 1px solid var(--ui-line);
+  }
+
+  /* With row actions the header carries the same extra trailing column. */
+  .mw-head.has-actions {
+    grid-template-columns: var(--mw-cols) var(--mw-actions-w);
   }
 
   .mw-col {
@@ -250,8 +272,12 @@
   .mw-actions {
     display: flex;
     align-items: center;
+    justify-content: flex-end;
     gap: 4px;
     flex: none;
+    /* The fixed shared width: exactly what the header reserves. */
+    box-sizing: border-box;
+    width: var(--mw-actions-w);
     padding-right: 8px;
   }
 
