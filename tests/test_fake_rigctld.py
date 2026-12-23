@@ -220,6 +220,33 @@ async def test_rigctld_owned_disconnect_closes_socket_without_response(
 
 
 @pytest.mark.timeout(30)
+async def test_rigctld_owned_silent_command_is_recorded_and_never_answered(
+    virtual_clock: VirtualClock,
+) -> None:
+    """A silent ``t`` reaches the simulator, gets no reply, and the socket stays usable."""
+    behavior = FakeRigctldBehavior(silent_commands={"t"})
+
+    async with FakeRigctldServer(behavior=behavior) as server:
+        reader, writer = await _connect(server)
+        try:
+            await _send_line(writer, "t")
+            await await_until(
+                lambda: server.commands_seen == ["t"],
+                timeout=10.0,
+                description="the silent t reaching the simulator",
+            )
+            # The proof that nothing came back: the next command's reply is
+            # the very next line on the socket.
+            await _send_line(writer, "f")
+            assert await _read_lines(reader, 1) == [str(server.state.frequency_hz)]
+            await _send_line(writer, "T 0")
+            assert await _read_lines(reader, 1) == ["RPRT 0"]
+            assert server.commands_seen == ["t", "f", "T 0"]
+        finally:
+            await _close(writer)
+
+
+@pytest.mark.timeout(30)
 async def test_rigctld_owned_malformed_response_can_be_scripted(
     virtual_clock: VirtualClock,
 ) -> None:
