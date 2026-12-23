@@ -992,6 +992,141 @@ async def test_power_cycle_during_the_list_wait_repairs(
         await _teardown(rig, server, writers, stop, keepalive)
 
 
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+@pytest.mark.parametrize("lease", [False, True], ids=["rx-only", "rx-tx"])
+async def test_short_pause_of_the_sound_card_resumes_on_the_old_stream(
+    clock, monkeypatch, personality, lease
+):
+    """The ordinary short pause of a USB sound card (work A2).
+
+    Three seconds without a frame is RECOVERING and the repair is offered
+    — but it WAITS (here for the end of a transmission; the USB list read
+    is the other wait), and meanwhile the frames come back BY THEMSELVES
+    on the OLD stream. The liveness check ends the episode; when the wait
+    ends the repair finds the silence over and neither closes nor re-opens
+    the healthy stream: no stop, no device open, no ``rx_restore_failed``.
+    Exactly one ``rx_resumed``; the state is the demand's; the listener
+    keeps getting blocks.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, backend, pump = rig.radio, rig.backend, rig.pump
+    session = radio.audio_session
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    # The repair's wait: the radio transmits until the test says else.
+    transmitting = [True]
+    monkeypatch.setattr(radio, "rx_repair_transmitting", lambda: transmitting[0])
+    expected = AudioSessionState.RX_TX if lease else AudioSessionState.RX_ONLY
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        await _inject(backend, pump, 1)
+        await _expect_block(reader, pump, 1)
+        held = (
+            await pump.finish(session.acquire_tx("audio-bridge"), "the TX lease")
+            if lease
+            else None
+        )
+        old_stream = _newest_running_capture(backend)
+        assert session.state is expected
+
+        events: list[str] = []
+        session.add_listener(lambda event: events.append(event.reason))
+        opens_before = backend.open_attempts
+        stops: list[str] = []
+        real_stop_tx = rig.driver.stop_tx
+        real_stop_rx = rig.driver.stop_rx
+
+        async def counted_stop_tx(*args, **kwargs):
+            stops.append("tx")
+            await real_stop_tx(*args, **kwargs)
+
+        async def counted_stop_rx(*args, **kwargs):
+            stops.append("rx")
+            await real_stop_rx(*args, **kwargs)
+
+        monkeypatch.setattr(rig.driver, "stop_tx", counted_stop_tx)
+        monkeypatch.setattr(rig.driver, "stop_rx", counted_stop_rx)
+        # A repair ROUND is a transport teardown and rebuild (RxRepairRadio):
+        # counted on the radio, as the stops are on the driver.
+        rounds: list[str] = []
+        real_teardown = radio.rx_repair_teardown_transport
+        real_rebuild = radio.rx_repair_rebuild_transport
+
+        async def counted_teardown(*args, **kwargs):
+            rounds.append("teardown")
+            await real_teardown(*args, **kwargs)
+
+        async def counted_rebuild(*args, **kwargs):
+            rounds.append("rebuild")
+            await real_rebuild(*args, **kwargs)
+
+        monkeypatch.setattr(radio, "rx_repair_teardown_transport", counted_teardown)
+        monkeypatch.setattr(radio, "rx_repair_rebuild_transport", counted_rebuild)
+
+        # The pause: RECOVERING is shown, the repair is offered and waits.
+        await pump.wait_for(
+            lambda: (session.state is AudioSessionState.RECOVERING) or None,
+            description="the silence seen",
+            timeout=60.0,
+        )
+        await pump.wait_for(
+            lambda: session.rx_repair_running or None,
+            description="the repair offered",
+            timeout=60.0,
+        )
+        assert session.reported_state is AudioSessionState.RECOVERING
+        assert events == ["rx_silent"], events
+        assert session.bus.rx_active, "the waiting repair closed the stream"
+
+        # The sound card catches up BY ITSELF: frames on the SAME stream.
+        old_stream.inject_frame(_block(2))
+        await pump.elapse(0.05, "block 2 delivery")
+        await pump.wait_for(
+            lambda: (session.reported_state is expected) or None,
+            description="the episode over on the resumed frames",
+            timeout=60.0,
+        )
+        # The wait ends: the repair finds the silence over and ends
+        # without a round.
+        transmitting[0] = False
+        await pump.wait_for(
+            lambda: (not session.rx_repair_running) or None,
+            description="the waiting repair ended",
+            timeout=60.0,
+        )
+
+        assert stops == [], stops
+        assert rounds == [], rounds
+        assert backend.open_attempts == opens_before, (
+            f"{backend.open_attempts - opens_before} device opens by the repair"
+        )
+        assert _newest_running_capture(backend) is old_stream
+        assert not session.rx_restore_failed
+        assert "rx_restore_failed" not in events
+        assert session.state is expected
+        assert events.count("rx_resumed") == 1, events
+
+        # The listener keeps getting blocks, on the same stream.
+        await _expect_block(reader, pump, 2)
+        old_stream.inject_frame(_block(3))
+        await pump.elapse(0.05, "block 3 delivery")
+        await _expect_block(reader, pump, 3)
+        assert stops == [] and rounds == [] and backend.open_attempts == opens_before
+        assert events.count("rx_resumed") == 1, events
+        if held is not None:
+            await pump.finish(held.release(), "the lease released")
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
+
+
 class _RepairableLanRadio(LanLikeRadio):
     """``LanLikeRadio`` plus the ``RxRepairRadio`` surface — and WITHOUT
     the typed ``DeadAudioCaptureClosable`` close (a network radio): the
