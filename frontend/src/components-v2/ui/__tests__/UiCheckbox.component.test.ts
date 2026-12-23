@@ -1,0 +1,70 @@
+/**
+ * MOR-6208: UiCheckbox — native checkbox with its label (spec §2).
+ * Label toggles the box, checked binding, disabled (still under the
+ * pointer), accessible name from the label text.
+ */
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { mount, flushSync, tick } from 'svelte';
+// @ts-expect-error -- Svelte does not publish types for its reactive test harness.
+import { proxy } from 'svelte/internal/client';
+
+import UiCheckbox from '../UiCheckbox.svelte';
+
+function setup(props: Record<string, unknown> = {}) {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const values = proxy({ checked: false, label: 'Favourites only', ...props });
+  mount(UiCheckbox, { target, props: values });
+  flushSync();
+  return { target, values };
+}
+
+function box(target: HTMLElement): HTMLInputElement {
+  return target.querySelector('input[type="checkbox"]')!;
+}
+
+describe('UiCheckbox', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('names itself from the label text', () => {
+    const { target } = setup();
+    expect(box(target).getAttribute('aria-label')).toBe('Favourites only');
+    expect(target.querySelector('label')?.textContent).toContain('Favourites only');
+  });
+
+  it('clicking the label toggles the bound value', async () => {
+    const onchange = vi.fn();
+    const { target, values } = setup({ onchange });
+    target.querySelector('label')!.click();
+    await tick();
+    expect(values.checked).toBe(true);
+    expect(onchange).toHaveBeenCalledWith(true);
+  });
+
+  it('reflects an externally set value', async () => {
+    const { target, values } = setup();
+    values.checked = true;
+    await tick();
+    expect(box(target).checked).toBe(true);
+  });
+
+  it('disabled boxes stay under the pointer and refuse toggles', () => {
+    const onchange = vi.fn();
+    const { target, values } = setup({
+      disabled: true,
+      title: 'Unavailable offline',
+      onchange,
+    });
+    const el = box(target);
+    expect(el.getAttribute('aria-disabled')).toBe('true');
+    // The wrapping label carries the tooltip; the whole control stays
+    // under the pointer.
+    expect(target.querySelector('label')?.getAttribute('title')).toBe('Unavailable offline');
+    expect(el.hasAttribute('disabled')).toBe(false);
+    target.querySelector('label')!.click();
+    expect(values.checked).toBe(false);
+    expect(onchange).not.toHaveBeenCalled();
+  });
+});

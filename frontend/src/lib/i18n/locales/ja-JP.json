@@ -18,6 +18,7 @@
   "common.action.ok": "OK",
   "common.action.working": "処理中…",
   "common.action.retry": "再試行",
+  "common.action.clear": "クリア",
   "common.action.close": "閉じる",
   "common.action.copy": "コピー",
   "common.action.copied": "コピーしました",
