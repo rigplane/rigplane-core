@@ -121,7 +121,7 @@
   function onDbl() { lease.reset(); }
 </script>
 
-<div class="pro-knob" class:compact class:disabled={!view.editable}
+<div class="pro-knob" class:compact class:disabled={!view.editable} class:vc-inert={!view.editable}
   data-shortcut-hint={shortcutHint ?? undefined} title={title ?? shortcutHint ?? undefined}
   style="--pro-accent:{accentColor};--pro-size:{size}px;">
   {#if showLabel}<span class="pro-label">{label}</span>{/if}
@@ -166,15 +166,10 @@
   .pro-knob { display: flex; flex-direction: column; align-items: center; gap: 4px; font-family: 'Roboto Mono', monospace; }
   .pro-label { color: var(--pro-accent, #00e5ff); font-size: 10px; text-align: center; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.85; }
   .compact .pro-label { font-size: 9px; }
-  /* MOR-6188: no `pointer-events: none` here — a disabled knob stays under
-   * the pointer so its `title` shows. The "Disabled sliders" note in
-   * value-control.css lists what keeps it looking and behaving as before. */
-  .disabled { opacity: 0.4; user-select: none; }
+  .disabled { opacity: 0.4; }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-  .pro-ctr { position: relative; width: var(--pro-size); height: var(--pro-size); touch-action: none; }
-  /* MOR-6188: the grab cursors belong to an enabled knob only. */
-  .pro-knob:not(.disabled) .pro-ctr { cursor: grab; }
-  .pro-knob:not(.disabled) .pro-ctr:active { cursor: grabbing; }
+  .pro-ctr { position: relative; width: var(--pro-size); height: var(--pro-size); cursor: grab; touch-action: none; }
+  .pro-ctr:active { cursor: grabbing; }
   .pro-svg { display: block; }
   /* MOR-2657: unread renders '' in a box reserved for the widest default
    * readout, so the first reading cannot resize it. */

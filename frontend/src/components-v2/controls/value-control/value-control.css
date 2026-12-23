@@ -230,20 +230,16 @@
 
 /* ── Disabled sliders (MOR-6188) ────────────────────────────────────────── */
 
-/* A non-editable slider keeps `title` (the disabled reason) on its renderer's
- * wrapper, and a tooltip shows only while that wrapper's subtree is under
- * the pointer. The disabled state therefore must NOT leave hit-testing with
- * `pointer-events: none` — it used to, in every renderer, and the tooltip
- * never showed. What the restored pointer could now do to a disabled slider
- * is switched off elsewhere, the same way in every renderer:
- *   - the renderer's scoped styles keep its text unselectable and gate their
- *     hover and cursor rules on the enabled state (`:not(.disabled)`;
- *     DiscreteRenderer: `:not(.interaction-disabled)`), so the slider looks
- *     the same hovered, pressed or not;
- *   - the lease refuses the input: beginPointer, wheel, key and reset do
- *     nothing while `view.editable` is false;
- *   - wheel-control.ts keeps a press from focusing the control and puts no
- *     wheel hint in a non-editable control's `title` (an inner `title` would
- *     win over the wrapper's).
- * Pinned in a real browser by tests/e2e/visual/disabled-sliders.spec.ts.
- */
+/* Every renderer puts `vc-inert` on its wrapper while the control is not
+ * editable. The wrapper carries `title` (the disabled reason) and stays under
+ * the pointer, so the tooltip shows. Nothing inside it does: no hover, cursor,
+ * press, focus, drag, wheel or touch gesture can land on the slider itself.
+ * The keyboard is refused by `tabindex="-1"` and by the lease.
+ * Pinned in a real browser by tests/e2e/visual/disabled-sliders.spec.ts. */
+.vc-inert {
+  user-select: none;
+}
+
+.vc-inert * {
+  pointer-events: none !important;
+}

@@ -203,6 +203,7 @@
   class="vc-bipolar"
   class:compact
   class:disabled={!view.editable}
+  class:vc-inert={!view.editable}
   class:hardware={variant === 'hardware'}
   class:hw-illum={variant === 'hardware-illuminated'}
   bind:this={containerEl}
@@ -344,12 +345,8 @@
     overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
   }
 
-  /* MOR-6188: no `pointer-events: none` here — a disabled slider stays
-   * under the pointer so its `title` shows. The "Disabled sliders" note in
-   * value-control.css lists what keeps it looking and behaving as before. */
   .disabled {
     opacity: 0.4;
-    user-select: none;
   }
 
   .vc-track-container {
@@ -357,6 +354,7 @@
     display: flex;
     align-items: center;
     min-height: 16px;
+    cursor: pointer;
     outline: none;
     touch-action: none;
     isolation: isolate;
@@ -365,12 +363,6 @@
      * radius — it lives on the unfocused rule so the control's shape never
      * changes between states. */
     border-radius: 2px;
-  }
-
-  /* MOR-6188: the pointer cursor, like the hover rules below, belongs to an
-   * enabled slider only. */
-  .vc-bipolar:not(.disabled) .vc-track-container {
-    cursor: pointer;
   }
 
   .compact .vc-track-container {
@@ -462,7 +454,7 @@
     height: var(--vc-thumb-size-compact, 7px);
   }
 
-  .vc-bipolar:not(.disabled) .vc-track-container:hover .vc-thumb {
+  .vc-track-container:hover .vc-thumb {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--vc-accent) 10%, transparent);
   }
 
@@ -582,7 +574,7 @@
       var(--vc-illum-thumb-outline);
   }
 
-  .hardware:not(.disabled) .vc-track-container:hover .hw-thumb {
+  .hardware .vc-track-container:hover .hw-thumb {
     box-shadow:
       var(--vc-illum-thumb-shadow-deep),
       var(--vc-illum-thumb-shadow-mid),
@@ -747,7 +739,7 @@
       0 0 14px color-mix(in srgb, var(--vc-illum-glow-primary) calc(18% + 0.38 * var(--vc-abs-deviation, 0.5) * 100%), transparent);
   }
 
-  .hw-illum:not(.disabled) .vc-track-container:hover .hil-thumb {
+  .hw-illum .vc-track-container:hover .hil-thumb {
     box-shadow:
       var(--vc-illum-thumb-shadow-deep),
       var(--vc-illum-thumb-shadow-mid),

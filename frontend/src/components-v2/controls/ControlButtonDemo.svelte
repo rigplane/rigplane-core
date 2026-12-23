@@ -1083,7 +1083,7 @@
   <section class="demo-card">
     <h2>HBar / disabled <span class="hint">(muted state)</span></h2>
     <p class="lab-note">
-      <code>disabled</code> renders at 40% opacity, stays under the pointer (its <code>title</code> tooltip shows) and takes no input.
+      <code>disabled</code> renders at 40% opacity, shows its <code>title</code> tooltip and takes no input.
       Used in production for AF Level when monitor mode is muted.
     </p>
     <div class="vc-demo-grid">

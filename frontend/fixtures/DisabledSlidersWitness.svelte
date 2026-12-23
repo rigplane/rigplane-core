@@ -8,7 +8,7 @@
    * test) and ENABLED (the twin that proves each gesture of the spec reaches a
    * slider on this page at all). The bindings are the real ones — `ValueControl`
    * raw props and `createContinuousPair` — so a command that gets past the
-   * lease lands in the `commands()` handle the spec reads off `window`.
+   * lease reaches `record`, which the entry keeps for the spec.
    *
    * The `title` sits where production puts it: on the renderer's wrapper
    * (the `title` prop of the control), never on the case container.
@@ -22,6 +22,9 @@
     createLegacyContinuousPairPolicy,
     type ContinuousPairBinding,
   } from '../src/primitives/scalar/continuous-pair.svelte';
+  import type { WitnessCommand } from './disabled-sliders';
+
+  let { record }: { record: (command: WitnessCommand) => void } = $props();
 
   type Variant = 'modern' | 'hardware' | 'hardware-illuminated';
   type ScalarRenderer = 'hbar' | 'bipolar' | 'discrete' | 'knob' | 'professional';
@@ -78,11 +81,9 @@
   let pairValues = $state<Record<string, { rf: number; sql: number }>>(Object.fromEntries(
     PAIRS.flatMap((pair) => TWIN_STATES.map((off) => [twinId(pair.id, off), { rf: 100, sql: 0 }])),
   ));
-  const commands: Array<{ id: string; value: string }> = [];
-
   function request(id: string): (value: number) => void {
     return (value) => {
-      commands.push({ id, value: String(value) });
+      record({ id, value: String(value) });
       values[id] = value;
     };
   }
@@ -106,11 +107,11 @@
             availability: 'available' as const,
           },
           requestRf: (value: number) => {
-            commands.push({ id, value: `rf ${value}` });
+            record({ id, value: `rf ${value}` });
             pairValues[id].rf = value;
           },
           requestSql: (value: number) => {
-            commands.push({ id, value: `sql ${value}` });
+            record({ id, value: `sql ${value}` });
             pairValues[id].sql = value;
           },
         }),
@@ -121,10 +122,6 @@
   onDestroy(() => {
     for (const binding of pairBindings.values()) binding.destroy();
   });
-
-  (window as unknown as { __disabledSliders: unknown }).__disabledSliders = {
-    commands: () => commands.map((command) => ({ ...command })),
-  };
 </script>
 
 {#each SCALARS as scalar (scalar.id)}

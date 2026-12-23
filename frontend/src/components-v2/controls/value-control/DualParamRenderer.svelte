@@ -183,6 +183,7 @@
 <div
   class="vc-dual"
   class:disabled={!view.editable}
+  class:vc-inert={!view.editable}
   class:hw-illum={variant === 'hardware-illuminated'}
   class:hardware={variant === 'hardware'}
   bind:this={containerEl}
@@ -330,12 +331,8 @@
     overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
   }
 
-  /* MOR-6188: no `pointer-events: none` here — a disabled slider stays
-   * under the pointer so its `title` shows. The "Disabled sliders" note in
-   * value-control.css lists what keeps it looking and behaving as before. */
   .disabled {
     opacity: 0.4;
-    user-select: none;
   }
 
   .vc-track-container {
@@ -343,6 +340,7 @@
     display: flex;
     align-items: center;
     min-height: var(--vc-control-height, 28px);
+    cursor: pointer;
     outline: none;
     touch-action: none;
     isolation: isolate;
@@ -351,12 +349,6 @@
      * radius — it lives on the unfocused rule so the control's shape never
      * changes between states. */
     border-radius: 2px;
-  }
-
-  /* MOR-6188: the pointer cursor, like the hover rule below, belongs to an
-   * enabled slider only. */
-  .vc-dual:not(.disabled) .vc-track-container {
-    cursor: pointer;
   }
 
   .vc-track-container.vc-track-container:focus-visible {
@@ -495,7 +487,7 @@
     box-shadow: 0 0 6px color-mix(in srgb, var(--vc-slit-accent) 35%, transparent);
   }
 
-  .hw-illum:not(.disabled) .vc-track-container:hover .hil-thumb {
+  .hw-illum .vc-track-container:hover .hil-thumb {
     box-shadow:
       var(--vc-illum-thumb-shadow-deep),
       var(--vc-illum-thumb-shadow-mid),

@@ -1,29 +1,23 @@
 /**
  * MOR-6188 — a disabled slider shows its `title` and still changes nothing.
  *
- * A disabled value-control slider used to drop out of hit-testing
+ * A disabled value-control slider used to drop out of hit-testing as a whole
  * (`pointer-events: none` on its wrapper), so the wrapper's `title` — the
- * disabled reason the operator is meant to read on hover — never showed. With
- * the slider back under the pointer, this spec pins in a real browser, on
- * every drawn renderer and on every variant that carries its own hover rule,
- * on the RF/SQL pair and on the professional knob skin:
+ * disabled reason the operator is meant to read on hover — never showed. Now
+ * only what is inside the wrapper drops out (`.vc-inert *`,
+ * value-control.css). This spec pins in a real browser, on every drawn
+ * renderer, the RF/SQL pair and the professional knob skin:
  *
- *   1. the element under the pointer is the slider itself, and the tooltip
- *      at that point is the wrapper's `title` — no element between the pointer
- *      and the wrapper carries a `title` of its own that would win;
+ *   1. the element under the pointer is the wrapper itself, so the tooltip at
+ *      that point is the disabled reason;
  *   2. it looks exactly the same hovered, pressed and after a click as it
- *      does untouched: the computed paint and geometry of every element of
- *      its subtree are compared, and the press never focuses it;
- *   3. click, drag, wheel, the keyboard (arrows, Home, End, PageUp,
- *      PageDown, Enter, Space) and a double-click change nothing and send no
- *      command — the witness stays empty for the disabled twin, while the
- *      enabled twin of the same renderer answers the same gestures, so the
- *      gestures are proven to reach a slider on this page.
- *
- * The last point is what makes the input guard load-bearing: the events do
- * reach the renderer's handlers (the enabled twin proves the path), and only
- * the lease refusing them (`view.editable` is false) keeps the command log
- * empty. Drop that refusal and these tests go red.
+ *      does untouched (computed paint and geometry of its whole subtree), and
+ *      a press leaves no slider focused, not even one focused before;
+ *   3. click, drag, wheel, the keyboard (arrows, Home, End, PageUp, PageDown,
+ *      Enter, Space), a double-click, a tap and a swipe change nothing and
+ *      send no command, and the swipe scrolls the panel;
+ *   4. the enabled twin of the same renderer answers each of those gestures,
+ *      so they are proven to reach a slider on this page.
  *
  * `fixtures/disabled-sliders.html` mounts the matrix. The shipped rows — the
  * native `<input type="range" disabled>` that carry a `title`, and the drawn
@@ -36,6 +30,7 @@
  * headless browser paints no tooltip).
  */
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import type { WitnessCommand } from '../../../fixtures/disabled-sliders';
 
 const WITNESS = '/fixtures/disabled-sliders.html';
 /** The desktop-v2 stand-in in its reconnect window: full capabilities, no
@@ -56,23 +51,23 @@ const CASES = [
   'knob-modern', 'knob-hardware', 'knob-professional',
   'dual-illuminated', 'dual-modern',
 ] as const;
+/** One case per renderer, for the touch gestures. */
+const TOUCH_CASES = [
+  'hbar-modern', 'bipolar-hardware', 'discrete-illuminated',
+  'knob-modern', 'knob-professional', 'dual-modern',
+] as const;
 const NO_MOTION = '*, *::before, *::after { transition: none !important; animation: none !important; }';
 
 type Point = { readonly x: number; readonly y: number };
-interface Command { readonly id: string; readonly value: string }
 interface Hit {
-  readonly under: 'nothing' | 'element';
-  readonly inSlider: boolean;
-  readonly innerTitles: string[];
-  readonly wrapperTitle: string | null;
-  /** The slider element itself carries a `title` (a native row does; a drawn
-   *  renderer's focusable element must not — the wrapper's is the tooltip). */
-  readonly sliderTitled: boolean;
+  /** The element under the pointer is the wrapper itself. */
+  readonly onWrapper: boolean;
+  /** The tooltip at that point: the nearest `title` walking up from it. */
+  readonly title: string | null;
   readonly cursor: string;
 }
 /** Fractions along the slider's width and height → a viewport point. */
 interface Track { readonly at: (fx: number, fy?: number) => Point }
-type Tooltip = Pick<Hit, 'innerTitles' | 'wrapperTitle' | 'sliderTitled'>;
 
 /* The next four functions run inside the page: no closures over this module. */
 
@@ -91,33 +86,18 @@ function subtreePaint(root: Element): string[] {
   });
 }
 
-/** What the pointer is over, and which `title` a tooltip at that point shows:
- *  the nearest `title` walking up from the element under the pointer. */
-function readHit(slider: Element, point: Point): Hit {
-  const sliderTitled = slider.hasAttribute('title');
+/** What the pointer is over, and which `title` a tooltip at that point shows. */
+function readHit(wrapper: Element, point: Point): Hit {
   const hit = document.elementFromPoint(point.x, point.y);
-  if (hit === null) {
-    return { under: 'nothing', inSlider: false, innerTitles: [], wrapperTitle: null, sliderTitled, cursor: '' };
-  }
-  const wrapper = slider.closest('[title]');
-  const innerTitles: string[] = [];
-  for (let node: Element | null = hit; node !== null && node !== wrapper; node = node.parentElement) {
-    if (node.hasAttribute('title')) innerTitles.push(node.tagName.toLowerCase());
-  }
   return {
-    under: 'element',
-    inSlider: hit === slider || slider.contains(hit),
-    innerTitles,
-    wrapperTitle: wrapper?.getAttribute('title') ?? null,
-    sliderTitled,
-    cursor: getComputedStyle(hit).cursor,
+    onWrapper: hit === wrapper,
+    title: hit?.closest('[title]')?.getAttribute('title') ?? null,
+    cursor: hit === null ? '' : getComputedStyle(hit).cursor,
   };
 }
 
-function commandsOf(id: string): Command[] {
-  const witness = (window as unknown as { __disabledSliders: { commands: () => Command[] } })
-    .__disabledSliders;
-  return witness.commands().filter((command) => command.id === id);
+function commandsOf(id: string): WitnessCommand[] {
+  return window.__disabledSliders.commands().filter((command) => command.id === id);
 }
 
 /** What has reached the harness's stubbed command bus, by handler name. Bare
@@ -125,8 +105,7 @@ function commandsOf(id: string): Command[] {
  *  them (keyboard-map.ts, MOR-2507): that is the global layer's doing, not a
  *  slider's, so it is not counted against the slider under test. */
 function sliderCalls(): string[] {
-  const harness = (window as unknown as { __harness: { calls: () => Array<{ fn: string }> } }).__harness;
-  return harness.calls().map((call) => call.fn).filter((fn) => !fn.startsWith('vfo.'));
+  return window.__harness.calls().map((call) => call.fn).filter((fn) => !fn.startsWith('vfo.'));
 }
 
 /* ── helpers on this side ──────────────────────────────────────────────── */
@@ -166,32 +145,31 @@ async function drag(page: Page, track: Track): Promise<void> {
   await page.mouse.up();
 }
 
-/** Hover, press and release over the slider. Every point of the track keeps
- *  the slider under the pointer with the expected tooltip, the whole `painted`
- *  subtree keeps its untouched computed paint throughout, and the press does
- *  not focus the slider. Answers that untouched paint for later comparison.
- *  `cursor`, when given, is the computed cursor the element under the pointer
- *  must have (the paint comparison already pins it to the untouched value). */
+/** Hover, press and release over the slider. At every point of the track the
+ *  element under the pointer is the wrapper and the tooltip is `title`; the
+ *  wrapper's subtree keeps its untouched computed paint throughout, and the
+ *  press does not focus the slider. Answers that untouched paint.
+ *  `cursor`, when given, is the computed cursor the wrapper must have. */
 async function expectPointerChangesNothing(
-  page: Page, slider: Locator, painted: Locator, track: Track, tooltip: Tooltip, cursor?: string,
+  page: Page, slider: Locator, wrapper: Locator, track: Track, title: string, cursor?: string,
 ): Promise<string[]> {
-  const untouched = await painted.evaluate(subtreePaint);
+  const untouched = await wrapper.evaluate(subtreePaint);
   for (const fx of [0.15, 0.5, 0.85]) {
     await page.mouse.move(track.at(fx).x, track.at(fx).y);
     await frame(page);
-    const { cursor: seen, ...hit } = await slider.evaluate(readHit, track.at(fx));
-    expect(hit, `pointer at ${fx}`).toEqual({ under: 'element', inSlider: true, ...tooltip });
+    const { cursor: seen, ...hit } = await wrapper.evaluate(readHit, track.at(fx));
+    expect(hit, `pointer at ${fx}`).toEqual({ onWrapper: true, title });
     if (cursor !== undefined) expect(seen, `cursor at ${fx}`).toBe(cursor);
-    expect(await painted.evaluate(subtreePaint), `hovered at ${fx}`).toEqual(untouched);
+    expect(await wrapper.evaluate(subtreePaint), `hovered at ${fx}`).toEqual(untouched);
   }
   await page.mouse.down();
   await frame(page);
-  expect(await painted.evaluate(subtreePaint), 'pressed').toEqual(untouched);
+  expect(await wrapper.evaluate(subtreePaint), 'pressed').toEqual(untouched);
   expect(await slider.evaluate((element) => document.activeElement === element),
     'a press focuses a disabled slider').toBe(false);
   await page.mouse.up();
   await frame(page);
-  expect(await painted.evaluate(subtreePaint), 'after the click').toEqual(untouched);
+  expect(await wrapper.evaluate(subtreePaint), 'after the click').toEqual(untouched);
   return untouched;
 }
 
@@ -229,23 +207,24 @@ async function throwEveryGesture(page: Page, slider: Locator, track: Track, focu
 /* ── the matrix: every renderer, disabled and with an enabled twin ─────── */
 
 for (const id of CASES) {
-  test(`${id}: disabled — under the pointer, same look, changes nothing`, async ({ page }) => {
+  test(`${id}: disabled — tooltip over it, same look, changes nothing`, async ({ page }) => {
     await open(page, WITNESS);
     const root = page.locator(`[data-case="${id}"]`);
     const slider = root.locator('[role="slider"]');
+    const wrapper = slider.locator('..');
     await expect(slider).toHaveAttribute('aria-disabled', 'true');
     await slider.scrollIntoViewIfNeeded();
     const track = await trackOf(slider);
     const value = await slider.getAttribute('aria-valuenow');
     const text = await root.textContent();
 
-    const untouched = await expectPointerChangesNothing(page, slider, root, track, {
-      innerTitles: [], wrapperTitle: REASON, sliderTitled: false,
-    }, 'auto');
+    const untouched = await expectPointerChangesNothing(
+      page, slider, wrapper, track, REASON, 'auto',
+    );
     await throwEveryGesture(page, slider, track, true);
 
     expect(await slider.getAttribute('data-wheel-armed')).not.toBe('true');
-    expect(await root.evaluate(subtreePaint), 'look after every gesture').toEqual(untouched);
+    expect(await wrapper.evaluate(subtreePaint), 'look after every gesture').toEqual(untouched);
     expect({ value: await slider.getAttribute('aria-valuenow'), text: await root.textContent() })
       .toEqual({ value, text });
     expect(await page.evaluate(commandsOf, id), 'commands sent').toEqual([]);
@@ -253,33 +232,100 @@ for (const id of CASES) {
       .toBe('');
   });
 
-  test(`${id}: enabled twin — the same gestures reach a slider here`, async ({ page }) => {
+  test(`${id}: disabled — a press takes the focus off another slider`, async ({ page }) => {
+    await open(page, WITNESS);
+    const twin = `${id}--enabled`;
+    const other = page.locator(`[data-case="${twin}"] [role="slider"]`);
+    const slider = page.locator(`[data-case="${id}"] [role="slider"]`);
+    await other.focus();
+    await slider.scrollIntoViewIfNeeded();
+    const track = await trackOf(slider);
+    await page.mouse.click(track.at(0.5).x, track.at(0.5).y);
+    await frame(page);
+    expect(await page.evaluate(() => document.activeElement?.getAttribute('role') ?? null))
+      .not.toBe('slider');
+    await page.keyboard.press('ArrowRight');
+    await frame(page);
+    expect(await page.evaluate(commandsOf, twin), 'the other slider').toEqual([]);
+    expect(await page.evaluate(commandsOf, id), 'the disabled slider').toEqual([]);
+  });
+
+  test(`${id}: enabled twin — each gesture reaches a slider here`, async ({ page }) => {
     await open(page, WITNESS);
     const twin = `${id}--enabled`;
     const slider = page.locator(`[data-case="${twin}"] [role="slider"]`);
     await expect(slider).toHaveAttribute('aria-disabled', 'false');
     await slider.scrollIntoViewIfNeeded();
     const track = await trackOf(slider);
+    const knob = id.startsWith('knob');
     const bipolar = id.startsWith('bipolar');
     const pair = id.startsWith('dual');
-    // A double-click is the reset to the witness's declared default.
+    // A double-click is the reset to the witness's declared default. The pair's
+    // default is its centre: RF gain full, squelch at minimum.
     const reset = pair ? 'sql 0' : bipolar ? '0' : '40';
+    const atReset = pair ? '50' : bipolar ? '0' : '40';
 
-    await page.mouse.click(track.at(0.85).x, track.at(0.85).y);
-    await page.keyboard.press('ArrowRight');
-    await page.keyboard.press('Home');
-    await page.mouse.wheel(0, -120);
-    await drag(page, track);
-    await page.mouse.dblclick(track.at(0.5).x, track.at(0.5).y);
+    const sent = async () => (await page.evaluate(commandsOf, twin)).length;
+    const expectCommand = async (gesture: string, run: () => Promise<void>) => {
+      const before = await sent();
+      await run();
+      await expect.poll(sent, { message: `${gesture} sends a command` }).toBeGreaterThan(before);
+    };
 
-    const commands = await page.evaluate(commandsOf, twin);
-    expect(commands.length, 'keys, wheel and drag each sent a command').toBeGreaterThanOrEqual(3);
-    expect(commands.at(-1)?.value, 'the double-click reset').toBe(reset);
-    // The pair's default is its centre: RF gain full, squelch at minimum.
-    expect(await slider.getAttribute('aria-valuenow'), 'back at the default')
-      .toBe(bipolar ? '0' : pair ? '50' : '40');
+    // A click sets a linear slider; a knob only takes the focus and the wheel.
+    const click = () => page.mouse.click(track.at(0.85).x, track.at(0.85).y);
+    if (knob) await click();
+    else await expectCommand('a click', click);
+    await expectCommand('an arrow key', () => page.keyboard.press('ArrowLeft'));
+    await expectCommand('the wheel', () => page.mouse.wheel(0, -120));
+    await expectCommand('a drag', () => drag(page, track));
+
+    await expect(slider, 'away from the default before the reset')
+      .not.toHaveAttribute('aria-valuenow', atReset);
+    const spot = track.at(knob ? 0.5 : 0.85);
+    await page.mouse.dblclick(spot.x, spot.y);
+    await expect(slider, 'the double-click reset').toHaveAttribute('aria-valuenow', atReset);
+    expect((await page.evaluate(commandsOf, twin)).map((command) => command.value).slice(-2))
+      .toContain(reset);
   });
 }
+
+/* ── touch ─────────────────────────────────────────────────────────────── */
+
+test.describe('touch', () => {
+  test.use({ hasTouch: true });
+
+  /** A tap near the right end of the track, then a finger swipe up from it.
+   *  Answers how far the panel scrolled. */
+  async function tapAndSwipe(page: Page, caseId: string): Promise<number> {
+    const slider = page.locator(`[data-case="${caseId}"] [role="slider"]`);
+    await slider.evaluate((element) => { element.scrollIntoView({ block: 'center' }); });
+    const panel = page.locator('#app');
+    const before = await panel.evaluate((element) => element.scrollTop);
+    const { x, y } = (await trackOf(slider)).at(0.85);
+    await page.touchscreen.tap(x, y);
+    const session = await page.context().newCDPSession(page);
+    await session.send('Input.synthesizeScrollGesture', {
+      x: Math.round(x), y: Math.round(y), yDistance: -120, gestureSourceType: 'touch',
+    });
+    await frame(page);
+    return (await panel.evaluate((element) => element.scrollTop)) - before;
+  }
+
+  for (const id of TOUCH_CASES) {
+    test(`${id}: disabled — a tap and a swipe change nothing, the panel scrolls`, async ({ page }) => {
+      await open(page, WITNESS);
+      expect(await tapAndSwipe(page, id), 'the panel scrolled').toBeGreaterThan(0);
+      expect(await page.evaluate(commandsOf, id), 'commands sent').toEqual([]);
+    });
+
+    test(`${id}: enabled twin — the same tap and swipe reach the slider`, async ({ page }) => {
+      await open(page, WITNESS);
+      expect(await tapAndSwipe(page, `${id}--enabled`), 'the panel stayed').toBe(0);
+      expect(await page.evaluate(commandsOf, `${id}--enabled`), 'commands sent').not.toEqual([]);
+    });
+  }
+});
 
 /* ── the shipped rows ──────────────────────────────────────────────────── */
 
@@ -308,9 +354,7 @@ test.describe('the desktop shell with every field unobserved', () => {
       });
       const calls = await page.evaluate(sliderCalls);
 
-      const untouched = await expectPointerChangesNothing(page, row, row, track, {
-        innerTitles: [], wrapperTitle: title, sliderTitled: true,
-      });
+      const untouched = await expectPointerChangesNothing(page, row, row, track, title!);
       await row.focus();
       expect(await row.evaluate((element) => document.activeElement === element),
         `row ${index} takes keyboard focus`).toBe(false);
@@ -332,17 +376,15 @@ test.describe('the desktop shell with every field unobserved', () => {
       const slider = sliders.nth(index);
       await slider.scrollIntoViewIfNeeded();
       const track = await trackOf(slider);
-      // The renderer's wrapper — the element that carries the `title` — is
-      // the focusable element's parent in every renderer.
+      // The renderer's wrapper — the element that carries the reason — is the
+      // focusable element's parent in every renderer.
       const wrapper = slider.locator('..');
-      expect(await slider.evaluate((element) => element.closest('[title]') === element.parentElement),
-        `slider ${index}: its wrapper is the nearest titled element`).toBe(true);
+      const title = await wrapper.getAttribute('title');
+      expect(title, `slider ${index} says why it is disabled`).not.toBeNull();
       const value = await slider.getAttribute('aria-valuenow');
       const calls = await page.evaluate(sliderCalls);
 
-      const untouched = await expectPointerChangesNothing(page, slider, wrapper, track, {
-        innerTitles: [], wrapperTitle: await wrapper.getAttribute('title'), sliderTitled: false,
-      });
+      const untouched = await expectPointerChangesNothing(page, slider, wrapper, track, title!);
       await throwEveryGesture(page, slider, track, true);
 
       expect(await slider.getAttribute('data-wheel-armed')).not.toBe('true');

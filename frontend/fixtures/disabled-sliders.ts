@@ -5,6 +5,9 @@
  * stylesheet and font faces the harness pages use, so computed styles here
  * are the shipped ones. Driven by
  * `tests/e2e/visual/disabled-sliders.spec.ts`.
+ *
+ * The command log lives here, not in the component, so that the record the
+ * spec reads is type-checked against the one written.
  */
 import { flushSync, mount } from 'svelte';
 import '../src/app.css';
@@ -18,6 +21,23 @@ await import('../src/components-v2/theme/index');
 // changes the metrics the spec reads off the sliders.
 await Promise.all(Array.from(document.fonts, (face) => face.load()));
 
-mount(DisabledSlidersWitness, { target: document.getElementById('app')! });
+export interface WitnessCommand {
+  readonly id: string;
+  readonly value: string;
+}
+
+declare global {
+  interface Window {
+    __disabledSliders: { commands: () => WitnessCommand[] };
+  }
+}
+
+const commands: WitnessCommand[] = [];
+window.__disabledSliders = { commands: () => commands.map((command) => ({ ...command })) };
+
+mount(DisabledSlidersWitness, {
+  target: document.getElementById('app')!,
+  props: { record: (command: WitnessCommand) => { commands.push(command); } },
+});
 flushSync();
 document.body.dataset.harnessReady = 'true';
