@@ -198,10 +198,8 @@ async def _elapse_session_silence(clock: VirtualClock, session: AudioSession) ->
     times ``(start + 3.0) - start`` is just under 3.0 and RX is not yet silent.
     """
     heartbeat = session.bus.last_rx_frame_monotonic
-    reference = session._rx_armed_at
-    if heartbeat is not None:
-        reference = max(reference, heartbeat)
-    await elapse_rx_silence(clock, reference)
+    assert heartbeat is not None
+    await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
 
 
 @pytest.mark.parametrize("reference", [1.0 - 2**-52, 1022.082370445, 1030.082370445])
