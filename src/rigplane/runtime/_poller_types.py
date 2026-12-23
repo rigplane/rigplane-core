@@ -758,16 +758,12 @@ class SetRxAntenna:
 class SetMemoryMode:
     channel: int
     group: int | None = None
-    # MOR-6205: False selects the grouped slot for a later Store (group and
-    # channel frames, the radio stays in VFO) instead of recalling it (the
-    # bare 08 that retunes). True keeps every existing recall. The web arm
-    # is the only producer that sends False; the drain passes it through.
-    recall: bool = True
 
 
 @dataclass(frozen=True, slots=True)
 class MemoryWrite:
-    pass
+    channel: int | None = None
+    group: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -27,9 +27,9 @@ through ``GET /api/v1/memories`` or a ``memory_to_vfo`` recall.
   ``memory_read`` — read-back goes through ``GET /api/v1/memories``; a Clear
   without an explicit group is refused by the server (the window always sends
   the chosen group). The fake admits the same three verbs, so both tags are
-  published and the table offers Store/Clear. A grouped
-  ``set_memory_mode`` with ``recall=False`` only selects the slot (MOR-6205:
-  the Store select, no retune); without it the grouped address recalls.
+  published and the table offers Store/Clear. A Store names its slot in the
+  ``memory_write`` parameters (the select and the write are one server
+  operation); a grouped address on its own still recalls.
 - ``FTX-1``: a ``[memory]`` section with NO ``write_layout`` — Clear is
   refused ``memory_write_unverified`` before anything is enqueued, and the
   fake admits no memory verb in ``supports_command`` — no tag is published
@@ -49,6 +49,8 @@ channel-addressed fakes):
   listing carries it with ``status: "unreadable"``, never as empty or free.
 - ``--spoil 0:6`` stores 1 kHz above the VFO on writes to that slot, so the
   read-back after a Store mismatches what was sent.
+- ``--refuse-select 0:6`` refuses the select of a Store naming that slot,
+  so the write never follows it (MOR-6205: the frontend tests that path).
 """
 
 from __future__ import annotations
@@ -88,10 +90,12 @@ class MemoryJourneyRadio(JourneyRadio):
     """JourneyRadio plus a simulated MemoryCapable / MemoryReadCapable store.
 
     The memory channel contents live in ``_channels`` — the fake's analogue
-    of the radio's own memory bank. ``memory_write`` copies the active VFO
-    slot into the selected channel (the CI-V 0x09 semantics: the "radio"
-    builds its own record, which is why this verb needs no host-side write
-    layout); ``memory_to_vfo`` copies a stored channel back, and a cleared or
+    of the radio's own memory bank. ``memory_write`` selects the slot its
+    parameters name (a ``--refuse-select`` slot refuses, like a NAKed
+    select) and copies the active VFO slot into it (the CI-V 0x09
+    semantics: the "radio" builds its own record, which is why this verb
+    needs no host-side write layout); ``memory_to_vfo`` copies a stored
+    channel back, and a cleared or
     never-stored channel recalls as a no-op, exactly like a radio with an
     empty slot. ``set_memory_contents``/``set_bsr`` exist only to satisfy the
     MemoryCapable protocol shape; the seam tests never call them.
@@ -118,6 +122,7 @@ class MemoryJourneyRadio(JourneyRadio):
         seed: Sequence[tuple[int, int, int, str]] = (),
         unreadable: Sequence[tuple[int, int]] = (),
         spoil: Sequence[tuple[int, int]] = (),
+        refuse_select: Sequence[tuple[int, int]] = (),
     ) -> None:
         super().__init__(model=model)
         self._channels: dict[tuple[int, int], tuple[int, str]] = {}
@@ -125,6 +130,7 @@ class MemoryJourneyRadio(JourneyRadio):
             self._channels[(group, channel)] = (freq, mode)
         self._unreadable: set[tuple[int, int]] = set(unreadable)
         self._spoil: set[tuple[int, int]] = set(spoil)
+        self._refuse_select: set[tuple[int, int]] = set(refuse_select)
         self._selected_memory: tuple[int, int] = (0, 1)
         self._tuning_source = TuningSource.VFO
 
@@ -139,7 +145,7 @@ class MemoryJourneyRadio(JourneyRadio):
         return command in self._MEMORY_WRITE_COMMANDS
 
     async def set_memory_mode(
-        self, channel: int, group: int | None = None, *, recall: bool = True
+        self, channel: int, group: int | None = None
     ) -> None:
         if isinstance(channel, TuningSource):
             self._tuning_source = channel
@@ -147,9 +153,6 @@ class MemoryJourneyRadio(JourneyRadio):
         self._selected_memory = (0 if group is None else group, channel)
         if group is None:
             return  # the select-only form selects a slot for Store
-        if not recall:
-            return  # MOR-6205: the Store select — the slot is chosen, the
-            # radio stays in VFO instead of going to the channel.
         # The recall form (MOR-4219): the radio goes to the Memory mode on
         # the channel, so its operating frequency and mode become the stored
         # channel's; an empty channel changes nothing here.
@@ -160,7 +163,24 @@ class MemoryJourneyRadio(JourneyRadio):
             await self.set_freq(freq)
             await self.set_mode(mode)
 
-    async def memory_write(self) -> None:
+    def _select_slot(self, group: int, channel: int) -> None:
+        """Name the slot a Store writes into, refusing refused slots.
+
+        The fake analogue of the real backend's select frames (the group
+        frame where the addressing has one, the channel frame, never the
+        bare select): selecting a ``--refuse-select`` slot raises, so the
+        frontend can test a refused select, and no write follows it.
+        """
+        if (group, channel) in self._refuse_select:
+            raise CommandError(f"the radio refused the select {group}/{channel}")
+        self._selected_memory = (group, channel)
+        self._tuning_source = TuningSource.VFO
+
+    async def memory_write(
+        self, channel: int | None = None, group: int | None = None
+    ) -> None:
+        if channel is not None:
+            self._select_slot(0 if group is None else group, channel)
         slot = self._slots[0][self._vfo_slot[0]]
         if self._selected_memory in self._spoil:
             self._channels[self._selected_memory] = (
@@ -306,10 +326,10 @@ class _MemoryObservationPoller(_MockObservationPoller):
 
         radio = self._radio
         match cmd:
-            case SetMemoryMode(channel=channel, group=group, recall=recall):
-                await radio.set_memory_mode(channel, group=group, recall=recall)
-            case MemoryWrite():
-                await radio.memory_write()
+            case SetMemoryMode(channel=channel, group=group):
+                await radio.set_memory_mode(channel, group=group)
+            case MemoryWrite(channel=channel, group=group):
+                await radio.memory_write(channel, group)
             case MemoryToVfo(channel=channel):
                 await radio.memory_to_vfo(channel)
             case MemoryClear(channel=channel, group=group):
@@ -357,6 +377,14 @@ def parse_args() -> argparse.Namespace:
         help="writes to the slot store 1 kHz above the VFO, so the read-back "
         "after a Store mismatches (repeatable)",
     )
+    parser.add_argument(
+        "--refuse-select",
+        action="append",
+        default=[],
+        metavar="GROUP:CHANNEL",
+        help="a Store naming the slot refuses the select, so no write "
+        "follows it (repeatable)",
+    )
     return parser.parse_args()
 
 
@@ -389,6 +417,7 @@ async def run() -> None:
         seed=[_parse_seed(text) for text in args.seed],
         unreadable=[_parse_slot(text) for text in args.unreadable],
         spoil=[_parse_slot(text) for text in args.spoil],
+        refuse_select=[_parse_slot(text) for text in args.refuse_select],
     )
     await radio.connect()
     try:

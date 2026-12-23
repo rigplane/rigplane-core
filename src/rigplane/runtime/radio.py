@@ -6229,53 +6229,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             "See IC-7610 CI-V Reference Manual page 4."
         )
 
-    async def _select_memory_slot(
-        self, memory: MemoryProfile, group: int, channel: int
-    ) -> None:
-        """Name the grouped slot a later ``memory_write`` stores into (MOR-6205).
-
-        The group frame (``08 A0``, ``group_channel`` only — IC-705) and the
-        channel frame (``08`` + channel), never the bare ``08`` that would
-        put the radio on the channel: the radio stays in VFO. Bounds come
-        from the profile; ``channel`` addressing pins the group to
-        ``first_group``. The store's own read-back reports where the write
-        landed — on ``band_channel`` (IC-9700) no CI-V group select exists,
-        so the channel rides alone and the bank follows the radio.
-        """
-        # The addressing pin first: on a channel-addressed radio any named
-        # group is a wrong-kind address ("must be 0"), not merely a number
-        # outside the span.
-        if memory.addressing == "channel":
-            if group != memory.first_group:
-                raise ValueError(
-                    f"memory group must be {memory.first_group}, got {group}"
-                )
-        if not memory.first_group <= group <= memory.last_group:
-            raise ValueError(f"memory group out of range: {group}")
-        if not memory.first_channel <= channel <= memory.last_channel:
-            raise ValueError(f"memory channel out of range: {channel}")
-        if memory.addressing == "group_channel" and not self.supports_command(
-            "set_memory_group"
-        ):
-            raise CommandError(
-                f"{self._profile.model} cannot address a memory group over CI-V"
-            )
-        async with memory_slot_operation(self):
-            if memory.addressing == "group_channel":
-                await self._send_fire_and_forget(
-                    self._commands.build_memory_group_set(
-                        memory, group, to_addr=self._radio_addr
-                    )
-                )
-            await self._send_fire_and_forget(
-                self._commands.build_memory_mode_set(
-                    channel, to_addr=self._radio_addr, memory=memory
-                )
-            )
-
-    async def set_memory_mode(
-        self, channel: int, group: int | None = None, *, recall: bool = True
-    ) -> None:
+    async def set_memory_mode(self, channel: int, group: int | None = None) -> None:
         """Select a memory channel (1-101 on the IC-7610).
 
         With ``group`` this recalls a channel (MOR-3627, MOR-4219) on a
@@ -6290,15 +6244,6 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         A channel-addressed profile has the single group ``first_group``. It
         writes no memory contents and sends no transmit-start command; the
         operating frequency and mode become the stored channel's.
-
-        With ``recall=False`` (MOR-6205) this only SELECTS the grouped slot
-        for a later Store: the group and channel frames without the bare
-        ``08``, so the radio stays in VFO and a later ``memory_write``
-        lands in the chosen slot instead of whatever group the radio has
-        selected. A grouped select needs the profile's ``[memory]``
-        section; on ``band_channel`` (IC-9700) no group-select command is
-        declared, so the select carries the channel alone and the read-back
-        after the write reports where it landed.
         """
         if isinstance(channel, TuningSource):
             if group is not None:
@@ -6316,13 +6261,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 )
             return
         memory = self._profile.memory
-        if memory is None:
-            raise CommandError(f"{self._profile.model} declares no memory groups")
-        if recall and not memory.recall:
+        if memory is None or not memory.recall:
             raise CommandError(f"{self._profile.model} does not support memory recall")
-        if not recall:
-            await self._select_memory_slot(memory, group, channel)
-            return
         self._check_connected()
         frames: list[bytes] = []
         if memory.addressing == "group_channel":
@@ -6354,12 +6294,122 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     TuningSourceState.MEMORY.value, channel, ack
                 )
 
-    async def memory_write(self) -> None:
-        """Write current VFO state to selected memory channel."""
-        async with memory_slot_operation(self):
-            await self._send_fire_and_forget(
-                self._commands.build_memory_write(to_addr=self._radio_addr)
+    def _memory_band_for_frequency(
+        self, memory: MemoryProfile, freq_hz: int
+    ) -> int | None:
+        """The ``band_channel`` band whose range holds ``freq_hz``, if any.
+
+        The ranges come from the profile's ``[memory] frequency_ranges`` —
+        never from a model name.
+        """
+        for band, low, high in memory.frequency_ranges:
+            if low <= freq_hz <= high:
+                return band
+        return None
+
+    def _refuse_band_channel_mismatch(
+        self, memory: MemoryProfile, group: int
+    ) -> None:
+        """Refuse a Store whose band is not the radio's current band.
+
+        On ``band_channel`` addressing there is no CI-V band select: the
+        write lands in the band the radio is on. A group that does not
+        match the band of the radio's current frequency — or a current
+        frequency no profile range knows — refuses before any frame is
+        sent.
+        """
+        freq_hz = int(self._radio_state.receiver("MAIN").freq or 0)
+        band = (
+            self._memory_band_for_frequency(memory, freq_hz) if freq_hz > 0 else None
+        )
+        if band is None:
+            raise ValueError(
+                f"the radio's current frequency ({freq_hz} Hz) is in no "
+                "memory band; switch the radio to that band first"
             )
+        if band != group:
+            raise ValueError(
+                f"memory group {group} does not match the radio's current "
+                f"band (frequency {freq_hz} Hz is in band {band}); switch "
+                "the radio to that band first"
+            )
+
+    async def memory_write(
+        self, channel: int | None = None, group: int | None = None
+    ) -> None:
+        """Write current VFO state to a memory channel.
+
+        Without a channel this stores into the selected slot, exactly as
+        before. With a channel (and a group where the addressing names
+        one) the slot is selected first — the group frame (``08 A0``,
+        ``group_channel`` addressing only), the channel frame (``08`` +
+        channel, never the bare ``08`` that would retune the radio), then
+        the write (``09``) — as ONE operation under the same memory-slot
+        lock, so no other command can change the selected slot in between.
+        EVERY frame must be answered with an ACK: a NAK raises
+        :class:`CommandRejectedError`, silence or any other answer raises
+        and no later frame is sent; the reply is ok only after the write
+        was acknowledged.
+        """
+        if channel is None and group is None:
+            async with memory_slot_operation(self):
+                await self._send_fire_and_forget(
+                    self._commands.build_memory_write(to_addr=self._radio_addr)
+                )
+            return
+        if channel is None:
+            raise ValueError("channel is required when group is given")
+        self._check_connected()
+        memory = self._profile.memory
+        if memory is None:
+            if group is not None:
+                raise CommandError(
+                    f"{self._profile.model} declares no memory groups"
+                )
+            if not 1 <= channel <= 101:
+                raise ValueError(f"Channel must be 1-101, got {channel}")
+            frames = [
+                self._commands.build_memory_mode_set(
+                    channel, to_addr=self._radio_addr
+                ),
+                self._commands.build_memory_write(to_addr=self._radio_addr),
+            ]
+            async with memory_slot_operation(self):
+                for frame in frames:
+                    await self._expect_memory_ack(frame, f"memory write {channel}")
+            return
+        if group is None:
+            if memory.addressing != "channel":
+                raise ValueError(
+                    "a memory group/band is required to write a channel on this radio"
+                )
+            group = memory.first_group
+        if memory.addressing == "band_channel":
+            self._refuse_band_channel_mismatch(memory, group)
+        frames = []
+        if memory.addressing == "group_channel":
+            if not self.supports_command("set_memory_group"):
+                raise CommandError(
+                    f"{self._profile.model} cannot address a memory group over CI-V"
+                )
+            frames.append(
+                self._commands.build_memory_group_set(
+                    memory, group, to_addr=self._radio_addr
+                )
+            )
+        elif group != memory.first_group:
+            raise ValueError(
+                f"memory group must be {memory.first_group}, got {group}"
+            )
+        frames.append(
+            self._commands.build_memory_mode_set(
+                channel, to_addr=self._radio_addr, memory=memory
+            )
+        )
+        frames.append(self._commands.build_memory_write(to_addr=self._radio_addr))
+        async with memory_slot_operation(self):
+            for frame in frames:
+                await self._expect_memory_ack(frame, f"memory write {group}/{channel}")
 
     async def memory_to_vfo(self, channel: int) -> None:
         """Load memory channel to VFO."""

@@ -98,20 +98,24 @@ def test_request_key_prefixes_only_address_only_memory_reads(
 
 
 @pytest.mark.parametrize(
-    ("sub", "data"),
+    ("sub", "data", "prefix"),
     [
-        (0x00, b"\x02\x00\x01"),
-        (0x00, b"\x00\x00\x00\x04"),
-        (0x00, b"\x00\x99"),
-        (0x01, b"\x02\x00\x01"),
-        (0x05, b"\x00\x00\x00\x04"),
+        (0x00, b"\x02\x00\x01", b"\x02\x00\x01"),
+        (0x00, b"\x00\x00\x00\x04", b"\x00\x00\x00\x04"),
+        (0x00, b"\x00\x99", b""),
+        (0x01, b"\x02\x00\x01", b""),
+        (0x05, b"\x00\x00\x00\x04", b""),
     ],
 )
-def test_request_key_memory_read_without_profile_has_no_prefix(
-    sub: int, data: bytes
+def test_request_key_memory_read_without_profile_keeps_lengths_3_and_4(
+    sub: int, data: bytes, prefix: bytes
 ) -> None:
+    """Callers with no profile keep the historical fixed decision: a 3- or
+    4-byte ``1A 00`` frame carries its data as the match prefix (MOR-6205
+    review: the profiled ``memory_address_len`` path must not change what
+    external callers relied on when the argument is absent)."""
     frame = CivFrame(0xA4, 0xE0, 0x1A, sub=sub, data=data)
-    assert request_key_from_frame(frame).data_prefix == b""
+    assert request_key_from_frame(frame).data_prefix == prefix
 
 
 @pytest.mark.asyncio
