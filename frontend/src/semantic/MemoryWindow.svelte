@@ -316,6 +316,7 @@
             type="button"
             class:is-chosen={groupFilter === 'all'}
             data-testid="mw-group-all"
+            title={t('core.memory.window.showAllTooltip')}
             onclick={() => handleGroupSelect('all')}
           >
             {t('core.memory.window.allChannels')}
@@ -328,6 +329,7 @@
                 type="button"
                 class:is-chosen={groupFilter === group}
                 data-testid="mw-group-{group}"
+                title={t('core.memory.window.showGroupTooltip', { number: group })}
                 onclick={() => handleGroupSelect(String(group))}
               >
                 {groupLabel(group)}

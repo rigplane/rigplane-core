@@ -61,6 +61,7 @@
         type="button"
         class="mw-slot"
         aria-label="{t('core.memory.window.tune')} · {String(channel).padStart(2, '0')}"
+        title="{t('core.memory.window.tune')} · {String(channel).padStart(2, '0')}"
         data-testid="mw-slot-{channel}"
         onclick={() => onTune(channel)}
       >{String(channel).padStart(2, '0')}</button>

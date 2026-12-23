@@ -19,6 +19,12 @@
       "reason": "Plain x close button"
     }
   },
+  "../../components-v2/layout/LeftSidebar.svelte": {
+    "button data-testid=\"memory-open\"": {
+      "count": 1,
+      "reason": "Opens the Memory window; the visible label names the destination"
+    }
+  },
   "../../components-v2/layout/MobileRadioLayout.svelte": {
     "HardwareButton {d === 0 ? 'OFF' : `D${d}`}": {
       "count": 1,
@@ -43,6 +49,12 @@
       "reason": "Plain x close button"
     }
   },
+  "../../components-v2/layout/RightSidebar.svelte": {
+    "button data-testid=\"memory-open\"": {
+      "count": 1,
+      "reason": "Opens the Memory window; the visible label names the destination"
+    }
+  },
   "../../components-v2/layout/StatusBar.svelte": {
     "button ✕": {
       "count": 1,
@@ -65,12 +77,6 @@
     "button Close": {
       "count": 1,
       "reason": "Plain Close button with a visible word"
-    }
-  },
-  "../../components-v2/panels/MemoryPanel.svelte": {
-    "button Cancel": {
-      "count": 1,
-      "reason": "Plain Cancel button with a visible word"
     }
   },
   "../../components-v2/panels/ModePanel.svelte": {
@@ -123,6 +129,12 @@
     "button data-testid={`band-choice-${choice.name}`}": {
       "count": 1,
       "reason": "Band key: the visible label names the band"
+    }
+  },
+  "../../components-v2/ui/UiMenu.svelte": {
+    "button onclick={() => choose(item)}": {
+      "count": 1,
+      "reason": "Menu row: the visible label names the action"
     }
   }
 }

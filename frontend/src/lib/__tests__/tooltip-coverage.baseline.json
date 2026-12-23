@@ -409,24 +409,6 @@
       "reason": "Filter control without tooltip"
     }
   },
-  "../../components-v2/panels/MemoryPanel.svelte": {
-    "button No": {
-      "count": 1,
-      "reason": "Memory panel control without tooltip"
-    },
-    "button Store": {
-      "count": 1,
-      "reason": "Memory panel control without tooltip"
-    },
-    "button Yes": {
-      "count": 1,
-      "reason": "Memory panel control without tooltip"
-    },
-    "input (no identity)": {
-      "count": 3,
-      "reason": "Memory panel control without tooltip"
-    }
-  },
   "../../components-v2/panels/ModInputTxWarning.svelte": {
     "button data-testid=\"mod-input-set-lan\"": {
       "count": 1,

@@ -73,6 +73,7 @@
         role="columnheader"
         aria-sort={sort === column ? (dir === 1 ? 'ascending' : 'descending') : undefined}
         data-testid="mw-sort-{column}"
+        title={t('core.memory.window.sortBy', { column: t(COL_LABEL[column]) })}
         onclick={() => onSort(column)}
       >
         {t(COL_LABEL[column])}
@@ -104,6 +105,7 @@
             style:--mw-cols={template}
             disabled={!row.tunable}
             aria-label={label(row)}
+            title={label(row)}
             aria-current={observed ? 'true' : undefined}
             data-mw-row
             onclick={() => onTune(row)}
