@@ -64,14 +64,19 @@ RADIO_NOT_TRANSMITTING_LAST_ERROR = "radio_not_transmitting"
 #: or blocks anything.
 TX_STATE_UNKNOWN_LAST_ERROR = "tx_state_unknown"
 
-#: Every MOR-5433 notice code (kept name for existing importers).
+#: What ``ManagedTxState.notice`` holds after the repeats of an owed release
+#: ended unconfirmed (MOR-6189). Same notice-only lifecycle as the two above:
+#: it is not a failed state and the next accepted key clears it.
+RELEASE_UNCONFIRMED_NOTICE = "release_unconfirmed"
+
+#: Every notice code (kept name for existing importers).
 NOTICE_LAST_ERRORS = frozenset(
-    {RADIO_NOT_TRANSMITTING_LAST_ERROR, TX_STATE_UNKNOWN_LAST_ERROR}
+    {
+        RADIO_NOT_TRANSMITTING_LAST_ERROR,
+        TX_STATE_UNKNOWN_LAST_ERROR,
+        RELEASE_UNCONFIRMED_NOTICE,
+    }
 )
-
-
-#: MOR-6189: ``ManagedTxState.last_error`` after the repeats of a release ended.
-RELEASE_UNCONFIRMED_LAST_ERROR = "release_unconfirmed"
 
 
 class ReleasePlan(StrEnum):
@@ -459,7 +464,8 @@ def reduce_managed_tx(
                 state,
                 release_plan=None,
                 current_abort_token=None,
-                last_error=RELEASE_UNCONFIRMED_LAST_ERROR,
+                last_error=None,
+                notice=RELEASE_UNCONFIRMED_NOTICE,
             ),
             ManagedTxOutcome.APPLIED,
         )

@@ -16,7 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Changing the mode of a radio used through Hamlib no longer breaks the connection. (MOR-5466)
 - The RF panorama draws the overlap for unequal Twin PBT settings, centres Yaesu CW-U/CW-L, RTTY-U/RTTY-L and C4FM on the dial, and places DATA-L below it. Positive IF shift and PBT offsets move the passband toward lower RF frequencies in lower-side modes. (MOR-5986)
 - After a dropped radio session, Core could keep sending "PTT off" and refuse the next transmission, because it still waited for a reply the ended session owed. (MOR-6189)
-- An unconfirmed "transmit off" no longer blocks the next transmission, and it is no longer repeated without end: after 5 seconds of a radio that answers, Core stops and records `release_unconfirmed`. A silent radio is still retried until it answers. (MOR-6189)
 
 ## [3.6.8] - 2026-12-22
 

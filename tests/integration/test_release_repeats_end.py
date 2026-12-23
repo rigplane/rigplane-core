@@ -136,7 +136,8 @@ async def test_repeats_end_and_the_operators_transmission_is_not_cut(
         await _wait_ptt(sim, False, _LEASE_BUDGET_S)
         await _wait_released(stack.composition)
         state = (await stack.composition.authority.snapshot()).state
-        assert state.last_error == "release_unconfirmed"
+        assert state.notice == "release_unconfirmed"
+        assert state.last_error is None
 
         # The operator keys the radio's own mic: nothing cuts it.
         sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001

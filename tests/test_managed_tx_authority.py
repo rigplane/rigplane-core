@@ -266,7 +266,8 @@ async def test_release_repeats_end_when_an_answering_radio_never_confirms() -> N
     await _retry_ticks(clock, wakeup, 10)
     state = (await managed.snapshot()).state
     assert not state.release_required
-    assert state.last_error == "release_unconfirmed"
+    assert state.notice == "release_unconfirmed"
+    assert state.last_error is None
     sent = _force_receives(lane)
     # The release itself and the repeats until a reading 5 s after the first.
     assert 3 <= sent <= 5
@@ -275,6 +276,7 @@ async def test_release_repeats_end_when_an_answering_radio_never_confirms() -> N
     lane.results.clear()
     probe.answers, probe.last = False, float("-inf")  # it reads receive now
     assert await managed.ptt_down("next") is ManagedTxOutcome.ACCEPTED
+    assert (await managed.snapshot()).state.notice is None
     await managed.force_off()
     await managed.close()
 

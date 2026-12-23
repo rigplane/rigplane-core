@@ -33,7 +33,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationResult,
     ActuationSettled,
     EffectToken,
-    RELEASE_UNCONFIRMED_LAST_ERROR,
+    RELEASE_UNCONFIRMED_NOTICE,
     ForceOff,
     ManagedTxEffect,
     ManagedTxEvent,
@@ -1672,7 +1672,7 @@ class ManagedTxAuthority:
                             "managed TX release not confirmed in %.0f s of an "
                             "answering radio: PTT-off is no longer repeated (%s)",
                             RELEASE_CONFIRM_BOUND_S,
-                            RELEASE_UNCONFIRMED_LAST_ERROR,
+                            RELEASE_UNCONFIRMED_NOTICE,
                         )
                         self._reduce_locked(ReleaseGivenUp())
                     else:

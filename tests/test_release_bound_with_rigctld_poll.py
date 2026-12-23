@@ -107,7 +107,8 @@ async def test_release_repeats_end_with_the_poll_running(
         await virtual_clock.elapse(30.0)
         state = (await authority.snapshot()).state
         assert not state.release_required
-        assert state.last_error == "release_unconfirmed"
+        assert state.notice == "release_unconfirmed"
+        assert state.last_error is None
         sent = releases
         await virtual_clock.elapse(30.0)
         assert releases == sent
