@@ -862,7 +862,12 @@ build_band_stack_set = set_bsr
 _MEMORY_BLOCK_LEN = 47
 _MODE_DD = 0x22  # IC-9700 digital data mode (1.2 GHz)
 _MEMORY_NAME_LEN = 16
-_ADDRESS_LEN = {"group_channel": 4, "band_channel": 3}
+# The ``1A 00`` address length of each ``[memory].addressing`` shape, the
+# one table every address-length question in this package answers from
+# (MOR-6205): ``channel`` (IC-7300/MK2, IC-7610, FTX-1) is the 2-byte BCD
+# channel alone, ``band_channel`` (IC-9700) prepends the 1-byte band code,
+# ``group_channel`` (IC-705) the 2-byte group.
+_MEMORY_ADDRESS_LEN = {"channel": 2, "group_channel": 4, "band_channel": 3}
 _DUPLEX_BY_NIBBLE = {
     0: RepeaterShiftDirection.SIMPLEX,
     1: RepeaterShiftDirection.MINUS,
@@ -874,6 +879,21 @@ _TONE_MODE_BY_NIBBLE = {
     2: ToneSquelchType.TSQL,
     3: ToneSquelchType.DTCS,
 }
+
+
+def memory_address_len(memory: MemoryProfile) -> int:
+    """The ``1A 00`` address length of this profile's ``[memory]`` shape.
+
+    The shared read-or-write decision (``runtime/_civ_rx.py``) and the reply
+    matcher (``core/civ.py``) both take it from here, so a read is an
+    address-length frame for every addressing kind, a clear (address +
+    ``FF``) and a write (address + record) never are. Refuses an addressing
+    name this package does not implement.
+    """
+    try:
+        return _MEMORY_ADDRESS_LEN[memory.addressing]
+    except KeyError:
+        raise ValueError(f"{memory.addressing} is not a CI-V memory layout") from None
 
 
 def _encode_memory_address(memory: MemoryProfile, group: int, channel: int) -> bytes:
@@ -899,12 +919,10 @@ def _encode_memory_address(memory: MemoryProfile, group: int, channel: int) -> b
             f"memory channel must be {memory.first_channel}-{memory.last_channel}, "
             f"got {channel}"
         )
+    address_len = memory_address_len(memory)
     if memory.addressing == "channel":
         return bcd_encode_value(channel, byte_count=2)
-    if memory.addressing not in _ADDRESS_LEN:
-        raise ValueError(f"{memory.addressing} is not a CI-V memory layout")
-    group_bytes = 2 if memory.addressing == "group_channel" else 1
-    return bcd_encode_value(group, byte_count=group_bytes) + bcd_encode_value(
+    return bcd_encode_value(group, byte_count=address_len - 2) + bcd_encode_value(
         channel, byte_count=2
     )
 
@@ -985,9 +1003,7 @@ def _parse_block(block: bytes, memory: MemoryProfile, group: int) -> dict[str, A
 
 def parse_memory_entry(data: bytes, memory: MemoryProfile) -> MemoryEntry:
     """Decode a ``1A 00`` reply body (the bytes after ``1A 00``) into a slot."""
-    if memory.addressing not in _ADDRESS_LEN:
-        raise ValueError(f"{memory.addressing} is not a CI-V memory layout")
-    address_len = _ADDRESS_LEN[memory.addressing]
+    address_len = memory_address_len(memory)
     group_len = address_len - 2
     if len(data) < address_len + 1:
         raise ValueError(f"memory reply too short: {len(data)} bytes")
@@ -1079,12 +1095,7 @@ def parse_memory_layout_entry(
     slot ``unreadable``.
     """
     layout = _require_write_layout(memory)
-    if memory.addressing == "channel":
-        address_len = 2
-    elif memory.addressing in _ADDRESS_LEN:
-        address_len = _ADDRESS_LEN[memory.addressing]
-    else:
-        raise ValueError(f"{memory.addressing} is not a CI-V memory layout")
+    address_len = memory_address_len(memory)
     group_len = address_len - 2
     if len(data) < address_len + 1:
         raise ValueError(f"memory reply too short: {len(data)} bytes")

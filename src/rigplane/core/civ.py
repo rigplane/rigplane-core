@@ -15,9 +15,11 @@ from .types import CivFrame
 _REQUEST_DATA_PREFIX_COMMANDS = frozenset({0x07, 0x25, 0x26})
 #: CI-V broadcast address: a transceive frame sent to it answers no request.
 _BROADCAST_ADDR = 0x00
-_REQUEST_DATA_PREFIX_LENGTHS: dict[tuple[int, int | None], tuple[int, ...]] = {
-    (0x1A, 0x00): (3, 4),
-}
+#: Fixed data-prefix lengths keyed by ``(command, sub)``. The ``1A 00``
+#: memory read is not listed here: its address length comes from the
+#: radio's profile (``memory_address_len``), passed as
+#: ``request_key_from_frame``'s ``memory_address_len`` argument (MOR-6205).
+_REQUEST_DATA_PREFIX_LENGTHS: dict[tuple[int, int | None], tuple[int, ...]] = {}
 
 __all__ = [
     "CivEvent",
@@ -226,21 +228,37 @@ class _AckBacklogEntry:
     generation: int
 
 
-def request_key_from_frame(frame: CivFrame) -> CivRequestKey:
-    """Build request key from an outgoing CI-V frame."""
+def request_key_from_frame(
+    frame: CivFrame, *, memory_address_len: int | None = None
+) -> CivRequestKey:
+    """Build request key from an outgoing CI-V frame.
+
+    ``memory_address_len`` is the profile's ``[memory]`` address length
+    (``commands.memory.memory_address_len``): a ``1A 00`` frame exactly
+    that long (and not ending in the clear's ``FF``) is a channel read
+    whose reply must echo the address, so the whole data is the match
+    prefix. A clear (address + ``FF``) and a write (address + record) are
+    SETs and carry no prefix. Without the length (callers with no
+    profile) a ``1A 00`` frame carries no prefix.
+    """
+    if frame.command in _REQUEST_DATA_PREFIX_COMMANDS or len(frame.data) in (
+        _REQUEST_DATA_PREFIX_LENGTHS.get((frame.command, frame.sub), ())
+    ):
+        data_prefix = frame.data
+    elif (
+        (frame.command, frame.sub) == (0x1A, 0x00)
+        and memory_address_len is not None
+        and len(frame.data) == memory_address_len
+        and frame.data[-1:] != b"\xff"
+    ):
+        data_prefix = frame.data
+    else:
+        data_prefix = b""
     return CivRequestKey(
         command=frame.command,
         sub=frame.sub,
         receiver=frame.receiver,
-        data_prefix=(
-            frame.data
-            if (
-                frame.command in _REQUEST_DATA_PREFIX_COMMANDS
-                or len(frame.data)
-                in _REQUEST_DATA_PREFIX_LENGTHS.get((frame.command, frame.sub), ())
-            )
-            else b""
-        ),
+        data_prefix=data_prefix,
     )
 
 

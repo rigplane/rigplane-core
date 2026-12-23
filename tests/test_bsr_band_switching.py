@@ -62,28 +62,29 @@ class TestCivExpectsResponseBSR:
     def _make_frame(self, cmd: int, sub: int | None, data: bytes) -> SimpleNamespace:
         return SimpleNamespace(command=cmd, sub=sub, data=data)
 
-    def test_bsr_read_expects_response(self) -> None:
-        """BSR read (1A 01 with 2 data bytes) should expect a response."""
+    def _runtime(self):  # type: ignore[no-untyped-def]
         from rigplane.runtime._civ_rx import CivRuntime
 
+        return CivRuntime(
+            SimpleNamespace(_profile=resolve_radio_profile(model="IC-7610"))
+        )
+
+    def test_bsr_read_expects_response(self) -> None:
+        """BSR read (1A 01 with 2 data bytes) should expect a response."""
         frame = self._make_frame(cmd=0x1A, sub=0x01, data=bytes([0x05, 0x01]))
-        assert CivRuntime._civ_expects_response(frame) is True
+        assert self._runtime()._civ_expects_response(frame) is True
 
     def test_bsr_write_does_not_expect_response(self) -> None:
         """BSR write (1A 01 with >2 data bytes = full content) → fire-and-forget."""
-        from rigplane.runtime._civ_rx import CivRuntime
-
         # Write: band(1) + register(1) + freq(5) + mode(1) + filter(1) = 9 bytes
         data = bytes([0x05, 0x01, 0x00, 0x40, 0x26, 0x14, 0x00, 0x01, 0x01])
         frame = self._make_frame(cmd=0x1A, sub=0x01, data=data)
-        assert CivRuntime._civ_expects_response(frame) is False
+        assert self._runtime()._civ_expects_response(frame) is False
 
     def test_config_read_still_works(self) -> None:
         """Existing 1A 05 (config read, 2 data bytes) still expects response."""
-        from rigplane.runtime._civ_rx import CivRuntime
-
         frame = self._make_frame(cmd=0x1A, sub=0x05, data=bytes([0x00, 0x71]))
-        assert CivRuntime._civ_expects_response(frame) is True
+        assert self._runtime()._civ_expects_response(frame) is True
 
 
 # ---------------------------------------------------------------------------
