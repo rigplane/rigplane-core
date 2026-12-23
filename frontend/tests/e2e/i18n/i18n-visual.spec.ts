@@ -107,9 +107,9 @@ const GLOSSARY_TOKENS_DESKTOP = ['MAIN', 'SUB', 'USB', 'LSB', 'RTTY'];
  * en-US source, computed by the shipped `pseudoize` itself.
  */
 const MEMORY_HEADING: Record<SupportedLocale, string> = {
-  'en-US': enUsCatalog['core.memory.open' as keyof typeof enUsCatalog],
-  'ja-JP': jaJpCatalog['core.memory.open' as keyof typeof jaJpCatalog],
-  'qps-ploc': pseudoize(enUsCatalog['core.memory.open' as keyof typeof enUsCatalog]),
+  'en-US': (enUsCatalog as unknown as Record<string, string>)['core.memory.open'],
+  'ja-JP': (jaJpCatalog as unknown as Record<string, string>)['core.memory.open'],
+  'qps-ploc': pseudoize((enUsCatalog as unknown as Record<string, string>)['core.memory.open']),
 };
 
 /**
