@@ -71,28 +71,27 @@ describe('LanguageSelector', () => {
     unmount(component);
   });
 
+  // MOR-6325: the shared select renders native options without per-option
+  // test hooks, so the rows are found by value, not by test id.
+  const optionByValue = (target: HTMLElement, value: string): HTMLOptionElement | null => {
+    const select = target.querySelector('[data-testid="language-select"]');
+    return select?.querySelector(`option[value="${value}"]`) ?? null;
+  };
+
   it('uses endonyms for known locales', () => {
     const { target, component } = setup();
-    const enOpt = target.querySelector(
-      '[data-testid="language-option-en-US"]',
-    ) as HTMLOptionElement;
-    const jaOpt = target.querySelector(
-      '[data-testid="language-option-ja-JP"]',
-    ) as HTMLOptionElement;
-    expect(enOpt?.textContent?.trim()).toBe('English');
-    expect(jaOpt?.textContent?.trim()).toBe('日本語');
+    expect(optionByValue(target, 'en-US')?.textContent?.trim()).toBe('English');
+    expect(optionByValue(target, 'ja-JP')?.textContent?.trim()).toBe('日本語');
     unmount(component);
   });
 
   it('marks the pseudo-locale as a developer pseudo-locale', () => {
     const { target, component } = setup();
-    const pseudoOpt = target.querySelector(
-      '[data-testid="language-option-qps-ploc"]',
-    ) as HTMLOptionElement;
+    const pseudoOpt = optionByValue(target, 'qps-ploc');
     expect(pseudoOpt).not.toBeNull();
     // The endonym/code stays verbatim; the en-US suffix string is appended.
-    expect(pseudoOpt.textContent).toContain('qps-ploc');
-    expect(pseudoOpt.textContent).toContain('developer pseudo-locale');
+    expect(pseudoOpt!.textContent).toContain('qps-ploc');
+    expect(pseudoOpt!.textContent).toContain('developer pseudo-locale');
     unmount(component);
   });
 
@@ -158,19 +157,23 @@ describe('LanguageSelector', () => {
     }
   });
 
-  it('updates the visible label when the locale flips', async () => {
-    // Mount in en-US, switch to ja-JP via the store, and confirm the label
+  it('updates the accessible name when the locale flips', async () => {
+    // Mount in en-US, switch to ja-JP via the store, and confirm the name
     // re-renders. This exercises the $derived(t(...)) subscription path.
+    // (MOR-6325: the visible heading lives on the dialog card; the control
+    // keeps only the accessible name.)
     const { target, component } = setup();
 
-    const label = () => target.querySelector('.lang-label')?.textContent?.trim();
-    expect(label()).toBe('Language');
+    const sel = () => target.querySelector(
+      '[data-testid="language-select"]',
+    ) as HTMLSelectElement;
+    expect(sel().getAttribute('aria-label')).toBe('Choose language');
 
     setLocale('ja-JP');
     flushSync();
     await tick();
 
-    expect(label()).toBe('言語');
+    expect(sel().getAttribute('aria-label')).toBe('言語を選択');
 
     unmount(component);
   });

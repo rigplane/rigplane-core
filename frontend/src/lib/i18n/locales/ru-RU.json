@@ -109,6 +109,7 @@
   "core.settings.workspace.noticePersistFailed": "Последнее изменение не удалось сохранить.",
   "core.settings.workspace.exportButton": "Экспортировать рабочую область",
   "core.settings.workspace.importFileLabel": "Импорт из файла",
+  "core.settings.workspace.importFileButton": "Выбрать файл",
   "core.settings.workspace.importPasteLabel": "Или вставьте JSON рабочей области",
   "core.settings.workspace.importButton": "Импортировать",
   "core.settings.workspace.importRejectedTitle": "Импорт отклонён",

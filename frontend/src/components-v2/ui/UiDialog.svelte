@@ -19,6 +19,8 @@
     title: string;
     /** 606px transfer width instead of 556px. */
     wide?: boolean;
+    /** 920px settings width instead of 556px (MOR-6325: menu + page). */
+    xwide?: boolean;
     closeLabel?: string;
     returnFocus?: HTMLElement | null;
     onClose: () => void;
@@ -32,6 +34,7 @@
     open,
     title,
     wide = false,
+    xwide = false,
     closeLabel,
     returnFocus = null,
     onClose,
@@ -166,6 +169,7 @@
     <div
       class="ui-dialog"
       class:is-wide={wide}
+      class:is-xwide={xwide}
       data-testid="ui-dialog-panel"
       role="dialog"
       aria-modal="true"
@@ -221,6 +225,10 @@
 
   .ui-dialog.is-wide {
     width: min(606px, 100%);
+  }
+
+  .ui-dialog.is-xwide {
+    width: min(920px, 100%);
   }
 
   .ui-header {

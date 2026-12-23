@@ -106,6 +106,30 @@ describe('WorkspaceImportExport (MOR-1080)', () => {
     unmount(component);
   });
 
+  it('the file row is our translated button plus the chosen file name', async () => {
+    // MOR-6325 build point 5: the browser's own file control is replaced by
+    // our button with a translated label; the chosen file name sits beside it.
+    const { target, component } = setup();
+    expect(
+      target.querySelector('[data-testid="workspace-import-file-button"]')?.textContent?.trim(),
+    ).toBe('Choose file');
+    expect(target.querySelector('[data-testid="workspace-import-file-name"]')).toBeNull();
+
+    const input = target.querySelector('[data-testid="workspace-import-file"]') as HTMLInputElement;
+    const file = new File([JSON.stringify({ ...DEFAULT_WORKSPACE, layout: 'lcd-cockpit' })], 'w.json', {
+      type: 'application/json',
+    });
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        (target.querySelector('[data-testid="workspace-import-file-name"]') as HTMLInputElement)?.value,
+      ).toBe('w.json');
+    });
+    unmount(component);
+  });
+
   it('exports the current workspace verbatim via a download', async () => {
     setTheme('nord', true);
     const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob://test');

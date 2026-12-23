@@ -211,6 +211,17 @@ const VFO_ONLY = 'vfo-only-probe' as SkinId;
 /** Declares the TX surface but NOT the deck's. */
 const RX_TX_ONLY = 'rx-tx-only-probe' as SkinId;
 
+/**
+ * MOR-6325: the desktop Settings dialog opens on its first page
+ * (Transmit); the radio panels live one menu step away, on the radio page.
+ * A dialog without that page (every surface declared) simply has no such
+ * menu item, so this is a no-op there.
+ */
+function showSettingsRadioPage(target: HTMLElement): void {
+  (target.querySelector('[data-testid="settings-section-radio"]') as HTMLElement | null)?.click();
+  flushSync();
+}
+
 registerLayout(probeManifest(VFO_ONLY, [{ id: 'receiver-deck', surfaces: ['vfo'] }], ['vfo']));
 registerLayout(probeManifest(RX_TX_ONLY, [{ id: 'rx-tx', surfaces: ['rxTx'] }], ['rxTx']));
 
@@ -656,11 +667,12 @@ describe("the SDR face's five control families are zone-owned (MOR-2231, batch 2
     ['settings modal RIT / XIT', '[data-panel-id="desktop-rit"]'],
   ] as const;
 
-  /** Opens the settings modal — two of the eight retired hosts live there. */
+  /** Opens the settings dialog — two of the eight retired hosts live on its radio page. */
   function renderAll(skinId: SkinId): HTMLElement {
     const target = render(skinId);
     (target.querySelector('.settings-btn') as HTMLElement | null)?.click();
     flushSync();
+    showSettingsRadioPage(target);
     return target;
   }
 
@@ -776,7 +788,7 @@ describe("the SDR face's five control families are zone-owned (MOR-2231, batch 2
   it('keeps Broadcast in the SDR sidebar alongside the semantic HAM surface', () => {
     const t = renderAll('sdr-test');
     const sidebar = t.querySelector('.left-sidebar [data-panel-id="band"]');
-    const settings = t.querySelector('.settings-modal');
+    const settings = t.querySelector('[data-testid="settings-dialog"]');
     expect(settings).not.toBeNull();
     expect(texts(sidebar, '.band-tab')).toEqual([translate('core.band.tab.broadcast')]);
     expect(t.querySelectorAll('.band-tabs')).toHaveLength(1);
@@ -797,8 +809,9 @@ describe("the SDR face's five control families are zone-owned (MOR-2231, batch 2
  *      `allowBare`), so the declaration moves each inside a `[data-zone-id]`
  *      element. Read against a resolved plan — `zoneOwning()` reads the PLAN.
  *   2. SUPPRESSION, for THREE of the four. `declared.has(<surface>)` retires
- *      eleven legacy hosts — the ten twins plus the operating-group wrapper —
- *      which reads the MANIFEST and so needs no plan.
+ *      the ten twins below — which reads the MANIFEST and so needs no plan.
+ *      (MOR-6325: the dialog's radio page carries no `desktop-radio-controls`
+ *      wrapper panel, so the former eleventh entry is gone and the delta is ten.)
  *
  * `txAux` IS THE ODD ONE OUT, and more sharply than `band` was in batch 2:
  * `band` at least flips a prop, while no `declared.has('txAux')` predicate
@@ -806,9 +819,10 @@ describe("the SDR face's five control families are zone-owned (MOR-2231, batch 2
  * a negative, so it gets a row that can actually fail: the last case reads the
  * whole panel inventory before and after and asserts the delta is EXACTLY the
  * ten hosts below — an eleventh retirement, from a `txAux` guard added later,
- * reddens it. The inventory covers the two sidebars and the settings modal,
- * which with `StatusBar` (it reads only `scopeDisplay`) and `SpectrumPanel`
- * (only `scopeControls`) are every consumer `RadioLayout` hands `declared` to.
+ * reddens it. The inventory covers the two sidebars and the settings dialog's
+ * radio page, which with `StatusBar` (it reads only `scopeDisplay`) and
+ * `SpectrumPanel` (only `scopeControls`) are every consumer `RadioLayout`
+ * hands `declared` to.
  *
  * THE CONTROL IS A REGISTERED MANIFEST, for the reason the batch-2 describe
  * states: suppression derives from `getLayout(skinId)`, so only a separately
@@ -859,13 +873,12 @@ describe("the SDR face's right-column families are zone-owned (MOR-2231, batch 3
     ['right sidebar DSP', '.right-sidebar', 'dsp'],
     ['left sidebar CW', '.left-sidebar', 'cw'],
     ['right sidebar CW', '.right-sidebar', 'cw'],
-    ['settings modal DSP', '.settings-modal', 'desktop-dsp'],
-    ['settings modal AGC', '.settings-modal', 'desktop-agc'],
-    ['settings modal CW', '.settings-modal', 'desktop-cw'],
-    // MOR-5791: the operating-group wrapper retires with its last member — it
-    // exists only while some control lacks a main-screen home, so it is the
-    // delta's eleventh entry, not a control host itself.
-    ['settings modal operating group', '.settings-modal', 'desktop-radio-controls'],
+    ['settings modal DSP', '[data-testid="settings-dialog"]', 'desktop-dsp'],
+    ['settings modal AGC', '[data-testid="settings-dialog"]', 'desktop-agc'],
+    ['settings modal CW', '[data-testid="settings-dialog"]', 'desktop-cw'],
+    // MOR-6325: the dialog's radio page carries no wrapping
+    // `desktop-radio-controls` panel — the page itself is the group, shown
+    // only while some control lacks a main-screen home.
   ] as const;
 
   const sel = (scope: string, panelId: string) => `${scope} [data-panel-id="${panelId}"]`;
@@ -874,16 +887,17 @@ describe("the SDR face's right-column families are zone-owned (MOR-2231, batch 3
    *  `rx-audio`/`dsp`/`cw` exist in BOTH sidebars, so a bare id set would
    *  collapse the two halves of each pair into one entry. */
   const inventory = (t: HTMLElement): string[] =>
-    ['.left-sidebar', '.right-sidebar', '.settings-modal']
+    ['.left-sidebar', '.right-sidebar', '[data-testid="settings-dialog"]']
       .flatMap((scope) => [...t.querySelectorAll(`${scope} [data-panel-id]`)]
         .map((el) => `${scope} ${el.getAttribute('data-panel-id')}`))
       .sort();
 
-  /** Opens the settings modal — three of the ten retired hosts live there. */
+  /** Opens the settings dialog — three of the ten retired hosts live on its radio page. */
   function renderAll(skinId: SkinId): HTMLElement {
     const target = render(skinId);
     (target.querySelector('.settings-btn') as HTMLElement | null)?.click();
     flushSync();
+    showSettingsRadioPage(target);
     return target;
   }
 
@@ -938,10 +952,10 @@ describe("the SDR face's right-column families are zone-owned (MOR-2231, batch 3
   });
 
   // NON-VACUITY, half one: under this fixture the "before" face really does
-  // render all four surfaces AND all eleven legacy hosts. Presence is asserted
+  // render all four surfaces AND all ten legacy hosts. Presence is asserted
   // FIRST, so a dead evidence gate fails here rather than passing silently
   // through every suppression row below.
-  it('the pre-batch manifest renders all four surfaces and all eleven legacy hosts', () => {
+  it('the pre-batch manifest renders all four surfaces and all ten legacy hosts', () => {
     const t = renderAll(PRE_BATCH_3);
     for (const [, testid] of FOUR) {
       expect(t.querySelector(`[data-testid="${testid}"]`), testid).not.toBeNull();
@@ -986,10 +1000,10 @@ describe("the SDR face's right-column families are zone-owned (MOR-2231, batch 3
   });
 
   // THE TX-AUX ASYMMETRY — the family that retires NOTHING, given a row that
-  // can fail. The panel inventory loses exactly the eleven hosts above and gains
+  // can fail. The panel inventory loses exactly the ten hosts above and gains
   // none, so a `declared.has('txAux')` guard added to either sidebar or to the
-  // settings modal would redden this even though every row above stays green.
-  it('declaring tx-aux retires nothing: the inventory delta is exactly the eleven', () => {
+  // settings dialog would redden this even though every row above stays green.
+  it('declaring tx-aux retires nothing: the inventory delta is exactly the ten', () => {
     const before = inventory(renderAll(PRE_BATCH_3));
     const afterRoot = renderAll('sdr-test');
     const after = inventory(afterRoot);
@@ -1102,7 +1116,7 @@ describe("the SDR face's centre-top pair is zone-owned (MOR-2231, batch 4)", () 
    * below pins what it does find.
    */
   const hosts = (t: HTMLElement): string[] => [
-    ...['.left-sidebar', '.right-sidebar', '.settings-modal'].flatMap(
+    ...['.left-sidebar', '.right-sidebar', '[data-testid="settings-dialog"]'].flatMap(
       (scope) => [...t.querySelectorAll(`${scope} [data-panel-id]`)]
         .map((el) => `${scope} ${el.getAttribute('data-panel-id')}`),
     ),
@@ -1110,11 +1124,12 @@ describe("the SDR face's centre-top pair is zone-owned (MOR-2231, batch 4)", () 
     ...(t.querySelector(SPECTRUM) ? ['content-center spectrum-panel'] : []),
   ].sort();
 
-  /** Opens the settings modal — the inventory above reads it. */
+  /** Opens the settings dialog — the inventory above reads it. */
   function renderAll(skinId: SkinId): HTMLElement {
     const target = render(skinId);
     (target.querySelector('.settings-btn') as HTMLElement | null)?.click();
     flushSync();
+    showSettingsRadioPage(target);
     return target;
   }
 
@@ -1200,19 +1215,20 @@ describe("the SDR face's centre-top pair is zone-owned (MOR-2231, batch 4)", () 
 
   // THE ASYMMETRY, given a row that can fail — and given an explicit statement
   // of how far it can see, because the reach is much smaller than "everywhere
-  // `declared` goes". Under this fixture `hosts()` finds exactly the six
+  // `declared` goes". Under this fixture `hosts()` finds exactly the four
   // entries below: batches 2 and 3 already retired most sidebar panels, and
-  // the rest of each sidebar's DEFAULT order never mounts here. So the first
-  // assertion pins the reachable set itself. A `declared.has('scopeControls')`
-  // mount gate placed on one of these six reddens the delta; one placed
-  // anywhere else — the status bar's other indicators, `.bottom-dock`, the
-  // legacy VFO header, or a sidebar panel this fixture never renders — is
-  // INVISIBLE to this row. Both directions are measured, not argued.
+  // the rest of each sidebar's DEFAULT order never mounts here — and
+  // (MOR-6325) the Transmit and Appearance pages carry no `data-panel-id`,
+  // while this probe declares every radio surface, so the radio page (and
+  // its panels) never mounts at all. So the first assertion pins the
+  // reachable set itself. A `declared.has('scopeControls')` mount gate placed
+  // on one of these four reddens the delta; one placed anywhere else — the
+  // status bar's other indicators, `.bottom-dock`, the legacy VFO header, or
+  // a sidebar panel this fixture never renders — is INVISIBLE to this row.
+  // Both directions are measured, not argued.
   const BEFORE_HOSTS = [
     '.left-sidebar band',
     '.right-sidebar memory',
-    '.settings-modal desktop-tx-audio',
-    '.settings-modal desktop-workspace',
     'content-center spectrum-panel',
     'status-bar scope-indicator',
   ];
@@ -1758,12 +1774,14 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
     ['cwKeyer', 'settings modal CW', '[data-panel-id="desktop-cw"]'],
   ] as const;
 
-  /** Opens the settings modal too — the third host, and the only one that is
-   *  not on screen by default. */
+  /** Opens the settings dialog too — the third host, and the only one that is
+   *  not on screen by default. MOR-6325: the twins live on the radio page,
+   *  one menu step from the opening Transmit page. */
   function renderAll(skinId: SkinId): HTMLElement {
     const target = render(skinId);
     (target.querySelector('.settings-btn') as HTMLElement | null)?.click();
     flushSync();
+    showSettingsRadioPage(target);
     return target;
   }
 
@@ -1813,13 +1831,18 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
   // MOR-2425 (Memory lane, phase B2) removes both `memory` ids too: the zone
   // is now real on `desktop-v2`, so both sidebars' legacy `MemoryPanel`
   // retire on the same `declared` channel.
+  //
+  // MOR-6325 removes the last two: `desktop-tx-audio` and `desktop-workspace`
+  // were the old Transmit/Appearance collapsibles, replaced by the dialog's
+  // Transmit and Appearance pages, which carry no `data-panel-id` — and on
+  // `desktop-v2` every radio surface is declared, so the radio page (with
+  // its own panel ids) never mounts at all.
   it('renders exactly the panel inventory desktop-v2 renders post-S9', () => {
     const ids = [...renderAll('desktop-v2').querySelectorAll('[data-panel-id]:not(.semantic-control-panel [data-panel-id])')]
       .map((el) => el.getAttribute('data-panel-id'))
       .sort();
     expect(ids).toEqual([
       'band',
-      'desktop-tx-audio', 'desktop-workspace',
     ]);
   });
 
@@ -1841,13 +1864,11 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
   // exactly the stale-ledger drift the N1a check below now enforces.
   // `memory` graduated the same way with MOR-2425 (Memory lane, phase B2):
   // its zone is real on `desktop-v2` now, so it too dropped out of this map.
+  // MOR-6325: `desktop-tx-audio` and `desktop-workspace` graduated with the
+  // rebuilt dialog — the Transmit and Appearance pages carry no
+  // `data-panel-id`, so they keep no ledger entry here.
   const SURVIVING_PANEL_REASONS: Record<string, string> = {
     band: 'MOR-5791 — The BANDS sidebar panel hosts the Broadcast tab and its 16 presets.',
-    'desktop-tx-audio': 'MOR-5791 — the one microphone-processing + TX input device home: '
-      + 'per-browser app preferences with no surface twin, shown while TxPanel (its other home) '
-      + 'is suppressed by the semantic deck.',
-    'desktop-workspace': 'MOR-5791 — language, layout, style, theme and layout backup in one '
-      + 'appearance section: app preferences, never a radio fact.',
     // Not in the inventory above under the default fixture, but reachable and
     // decided, so recorded here rather than discovered later:
     tx: 'R9 — the ONE key/unkey authority. It follows the semantic DECK via `hideTxPanel` '
@@ -2079,16 +2100,18 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
    * gates on `semanticDeck` and never on `semanticRxTx`; the R9 counts above
    * cover both probes.
    */
-  it('NAMED EXCEPTION: retires the settings-modal SPLIT/A↔B/A=B row where the semantic deck owns it', () => {
+  it('NAMED EXCEPTION: retires the settings-dialog SPLIT/A↔B/A=B row where the semantic deck owns it', () => {
+    // MOR-6325: desktop-v2 declares every operating surface, so the dialog
+    // has no radio page at all; the row lives on the radio page elsewhere.
     const desktop = renderAll('desktop-v2');
-    expect(desktop.querySelector('[data-panel-id="desktop-radio-controls"]')).toBeNull();
+    expect(desktop.querySelector('[data-testid="settings-section-radio"]')).toBeNull();
     for (const skinId of [RX_TX_ONLY, 'no-such-layout' as SkinId]) {
-      const group = renderAll(skinId).querySelector('[data-panel-id="desktop-radio-controls"]');
-      expect([...group!.querySelectorAll('.settings-vfo-ops-row button')]
+      const page = renderAll(skinId).querySelector('[data-testid="settings-page-radio"]');
+      expect([...page!.querySelectorAll('.settings-vfo-ops-row button')]
         .map((button) => button.textContent?.trim())).toEqual(['SPLIT', 'A↔B', 'A=B']);
       // Broadcast lives in the operating band selector (MOR-5791 #5379),
       // never in the Settings dialog.
-      expect(group!.querySelector('.band-tabs')).toBeNull();
+      expect(page!.querySelector('.band-tabs')).toBeNull();
     }
     // ...and the semantic replacement really is on screen where the row went.
     expect(desktop.querySelector('.receiver-deck [data-vfo-split]')).not.toBeNull();
@@ -2097,12 +2120,13 @@ describe('the legacy-twin suppression channel (MOR-1364, S6-pre)', () => {
 });
 
 /**
- * MOR-5791 C1 — the desktop Settings dialog regroups into locale-keyed
- * sections: Appearance and tuning, Transmit, and one Operating group holding
- * the controls that lack a main-screen home on the current layout. The
- * Listening slot belongs to PR C3 and is only reserved here.
+ * MOR-5791 C1, rebuilt by MOR-6325 — the desktop Settings dialog is a section
+ * menu with one page at a time: Transmit, Appearance and tuning, and one
+ * radio page holding the controls that lack a main-screen home on the
+ * current layout. The Listening slot belongs to PR C3 and is only reserved
+ * here.
  */
-describe('desktop Settings groups (MOR-5791)', () => {
+describe('desktop Settings groups (MOR-5791, MOR-6325)', () => {
   beforeEach(() => {
     localStorage.clear();
     vi.mocked(hasCapability).mockReturnValue(false);
@@ -2110,56 +2134,69 @@ describe('desktop Settings groups (MOR-5791)', () => {
     h.state = liveState();
   });
 
-  /** Opens the real Settings modal through the status bar gear. */
+  /** Opens the real Settings dialog through the status bar gear. */
   function openSettings(skinId: SkinId): HTMLElement {
     const target = render(skinId);
     (target.querySelector('.settings-btn') as HTMLElement | null)?.click();
     flushSync();
-    return target.querySelector<HTMLElement>('.settings-modal')!;
+    return target.querySelector<HTMLElement>('[data-testid="settings-dialog"]')!;
   }
 
-  function sectionTitles(dialog: HTMLElement): (string | null)[] {
-    return [...dialog.querySelectorAll('.settings-content > .collapsible-panel > .panel-header-row .title')]
-      .map((title) => title.textContent);
+  function openRadioPage(dialog: HTMLElement): HTMLElement {
+    (dialog.querySelector('[data-testid="settings-section-radio"]') as HTMLElement | null)?.click();
+    flushSync();
+    return dialog.querySelector<HTMLElement>('[data-testid="settings-page-radio"]')!;
   }
 
-  it('renders the same section order with translated titles as the locale changes', () => {
+  function menuTitles(dialog: HTMLElement): (string | null)[] {
+    return [...dialog.querySelectorAll('[data-testid="settings-menu"] button')]
+      .map((button) => button.textContent?.trim() ?? null);
+  }
+
+  it('renders the same menu order with translated titles as the locale changes', () => {
     const dialog = openSettings('desktop-v2');
-    const keys = ['core.settings.section.appearance', 'core.settings.section.transmit'] as const;
+    const keys = ['core.settings.section.transmit', 'core.settings.section.appearance'] as const;
     const originalLocale = getLocale();
     try {
       for (const locale of ['en-US', 'ru-RU', 'ja-JP', 'qps-ploc'] as const) {
         setLocale(locale);
         flushSync();
-        expect(sectionTitles(dialog)).toEqual(keys.map((key) => translate(key)));
+        expect(menuTitles(dialog)).toEqual(keys.map((key) => translate(key)));
+        expect(dialog.querySelector('[data-testid="settings-page-title"]')?.textContent)
+          .toBe(translate(keys[0]));
       }
     } finally {
       setLocale(originalLocale);
     }
   });
 
+  it('the first menu item is chosen on a plain open and one page shows at a time', () => {
+    const dialog = openSettings('desktop-v2');
+    const items = [...dialog.querySelectorAll('[data-testid="settings-menu"] button')];
+    expect(items[0].getAttribute('aria-current')).toBe('true');
+    expect(dialog.querySelector('[data-testid="settings-page-transmit"]')).not.toBeNull();
+    expect(dialog.querySelector('[data-testid="settings-page-appearance"]')).toBeNull();
+  });
+
   it('groups only undeclared radio controls and keeps broadcast in the band selector', () => {
     // desktop-v2 declares every operating surface and mounts the semantic
-    // deck: no group at all.
-    expect(openSettings('desktop-v2').querySelector('[data-panel-id="desktop-radio-controls"]')).toBeNull();
+    // deck: no radio page at all.
+    expect(openSettings('desktop-v2').querySelector('[data-testid="settings-section-radio"]')).toBeNull();
 
     // VFO_ONLY mounts the semantic deck, so the VFO row stays out, while DSP
     // (+AGC), RF front end, RIT/XIT and CW have no main-screen home.
-    const partial = openSettings(VFO_ONLY);
-    const group = partial.querySelector('[data-panel-id="desktop-radio-controls"]')!;
-    expect(group.querySelector('.panel-header-row .title')?.textContent)
-      .toBe(translate('core.settings.section.radioControls'));
-    expect([...group.querySelectorAll('[data-panel-id]')]
+    const page = openRadioPage(openSettings(VFO_ONLY));
+    expect(page).not.toBeNull();
+    expect([...page.querySelectorAll(':scope > [data-panel-id]')]
       .map((panel) => panel.getAttribute('data-panel-id')))
       .toEqual(['desktop-dsp', 'desktop-agc', 'desktop-rf', 'desktop-rit', 'desktop-cw']);
-    expect(group.querySelector('.settings-vfo-ops-row')).toBeNull();
-    expect(group.querySelector('.band-tabs')).toBeNull();
+    expect(page.querySelector('.settings-vfo-ops-row')).toBeNull();
+    expect(page.querySelector('.band-tabs')).toBeNull();
   });
 
-  it('still hosts the VFO row in the group where no semantic deck owns it', () => {
-    const group = openSettings('no-such-layout' as SkinId)
-      .querySelector('[data-panel-id="desktop-radio-controls"]')!;
-    expect([...group.querySelectorAll('.settings-vfo-ops-row button')]
+  it('still hosts the VFO row on the radio page where no semantic deck owns it', () => {
+    const page = openRadioPage(openSettings('no-such-layout' as SkinId));
+    expect([...page.querySelectorAll('.settings-vfo-ops-row button')]
       .map((button) => button.textContent?.trim())).toEqual(['SPLIT', 'A↔B', 'A=B']);
   });
 });
@@ -2555,7 +2592,7 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
   it('hosts all 16 broadcast presets in one sidebar tab and keeps Settings clear', () => {
     const t = renderAll('desktop-v2');
     const panel = t.querySelector('.left-sidebar [data-panel-id="band"]')!;
-    const settings = t.querySelector('.settings-modal');
+    const settings = t.querySelector('[data-testid="settings-dialog"]');
     expect(settings).not.toBeNull();
     expect(settings!.querySelector('.band-tabs')).toBeNull();
     expect(t.querySelectorAll('.band-tabs')).toHaveLength(1);
@@ -2606,6 +2643,11 @@ describe('band, antenna and ritXitScan are zone-owned on desktop-v2 (MOR-1367, S
   it('places each Standard service panel once and keeps TX settings in one anchored overlay', async () => {
     enableAllServiceSurfaces();
     const t = renderAll('desktop-v2');
+    // MOR-6325: the layout opens with the Settings dialog up, and a modal
+    // owns Escape while open — the popover beneath would never see it. This
+    // row drives the popover, so the dialog closes first.
+    (t.querySelector('[data-testid="ui-dialog-close"]') as HTMLButtonElement).click();
+    await tick();
     const radioLayoutSource = readFileSync('src/components-v2/layout/RadioLayout.svelte', 'utf8');
     for (const panelId of [
       'semantic-rf-front-end', 'semantic-filter',

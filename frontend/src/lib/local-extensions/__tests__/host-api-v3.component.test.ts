@@ -287,6 +287,10 @@ describe('installed host API v3 with production UI handlers', () => {
     expect(document.querySelector('.report-btn')).not.toBeNull();
     expect(document.querySelector('[data-testid="audio-chip"]')).not.toBeNull();
     host().openRadioControls(); flushSync();
+    // MOR-6325: the dialog opens on Transmit; the language control lives on
+    // the Appearance page.
+    document.querySelector<HTMLButtonElement>('[data-testid="settings-section-appearance"]')!.click();
+    flushSync();
     expect(document.querySelector('.language-selector')).not.toBeNull();
   });
 
@@ -296,12 +300,14 @@ describe('installed host API v3 with production UI handlers', () => {
     meta.content = JSON.stringify(declaration); document.head.append(meta);
     await start(1);
     expect(host().openRadioControls()).toBe(true); flushSync();
-    const controls = document.querySelector('.settings-modal');
+    const controls = document.querySelector('[data-testid="settings-dialog"]');
     expect(controls).not.toBeNull();
-    // MOR-5791: language lives inside the appearance section now, not in its
-    // own panel.
-    const appearance = controls!.querySelector('[data-panel-id="desktop-workspace"]')!;
-    expect(appearance.querySelector('.panel-header-row .title')?.textContent)
+    // MOR-6325: language lives in its own card on the Appearance page, not
+    // in a panel of its own — and not at all when the host owns it.
+    controls!.querySelector<HTMLButtonElement>('[data-testid="settings-section-appearance"]')!.click();
+    flushSync();
+    const appearance = controls!.querySelector('[data-testid="settings-page-appearance"]')!;
+    expect(controls!.querySelector('[data-testid="settings-page-title"]')?.textContent)
       .toBe(t('core.settings.section.appearance'));
     expect(appearance.querySelector('[data-testid="language-select"]') === null).toBe(language);
   });
@@ -324,8 +330,8 @@ describe('installed host API v3 with production UI handlers', () => {
     expect(themeOptions.filter(button => button.querySelector('.theme-check'))).toEqual([dracula]);
     document.querySelector<HTMLButtonElement>('.theme-button')!.click(); flushSync();
     expect(installed.openRadioControls()).toBe(true); flushSync();
-    expect(document.querySelector('.settings-modal')).not.toBeNull();
-    document.querySelector<HTMLButtonElement>('.settings-close')!.click();
+    expect(document.querySelector('[data-testid="settings-dialog"]')).not.toBeNull();
+    document.querySelector<HTMLElement>('[data-testid="ui-dialog-close"]')!.click();
     document.querySelector<HTMLSelectElement>('select.skin-select')!.value = 'lcd-cockpit';
     document.querySelector('select.skin-select')!.dispatchEvent(new Event('change', { bubbles: true }));
     await vi.waitFor(() => expect(document.querySelector('.lcd-layout')).not.toBeNull());

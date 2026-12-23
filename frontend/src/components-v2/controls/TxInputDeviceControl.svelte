@@ -32,6 +32,15 @@
 
   const canList = mediaDevices() !== null;
 
+  /**
+   * MOR-6325 — the desktop Settings dialog shows this control inside its own
+   * card: the card heading carries the label, so the fieldset legend would
+   * repeat it. Bare keeps the select, its accessible name and every message,
+   * and drops only the legend. The phone TX sheet keeps the default.
+   */
+  let { bare = false }: { bare?: boolean } = $props();
+  const labelText = $derived(t('core.txMic.inputDevice.label'));
+
   let devices = $state<InputDevice[]>([]);
   /** True once the browser answered: a saved device is "not found" only then. */
   let listed = $state(false);
@@ -128,12 +137,56 @@
 </script>
 
 {#if canList}
+  {#if bare}
+    <div class="tx-input-device is-bare" role="group" aria-label={labelText}
+      data-testid="tx-input-device" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txMicPath.id }}>
+      <select
+        class="tx-input-device-select"
+        data-testid="tx-input-device-select"
+        aria-label={labelText}
+        value={choice?.deviceId ?? ''}
+        onchange={choose}
+      >
+        <option value="">{t('core.txMic.inputDevice.default')}</option>
+        <!-- A device the browser cannot yet name is not offered: the operator
+             could not tell it apart, and its id changes once the permission
+             is granted. Keyed by position: until then every input has the same
+             empty id, which is no key (two inputs would be one, and the list
+             would be lost). -->
+        {#each devices as device, index (index)}
+          <option value={device.deviceId} disabled={device.label === ''}>{nameOf(device, index)}</option>
+        {/each}
+        {#if choice !== null && savedNotFound}
+          <option value={choice.deviceId} disabled>{savedNotFoundLabel}</option>
+        {/if}
+      </select>
+      {#if listFailed}
+        <p class="tx-input-device-help" role="alert">{t('core.txMic.inputDevice.listFailed')}</p>
+      {/if}
+      {#if saveFailed}
+        <p class="tx-input-device-help" role="alert">{t('core.txMic.inputDevice.saveFailed')}</p>
+      {/if}
+      {#if namesHidden}
+        <p class="tx-input-device-help">{t('core.txMic.inputDevice.namesHidden')}</p>
+        {#if namesRefused}
+          <p class="tx-input-device-help" role="alert">{t('core.txMic.inputDevice.namesUnavailable')}</p>
+        {/if}
+        <button
+          type="button"
+          class="tx-input-device-names"
+          data-testid="tx-input-device-show-names"
+          onclick={showNames}
+        >{t('core.txMic.inputDevice.showNames')}</button>
+      {/if}
+      <p class="tx-input-device-help">{t('core.txMic.inputDevice.help')}</p>
+    </div>
+  {:else}
   <fieldset class="tx-input-device" data-testid="tx-input-device" {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.txMicPath.id }}>
-    <legend>{t('core.txMic.inputDevice.label')}</legend>
+    <legend>{labelText}</legend>
     <select
       class="tx-input-device-select"
       data-testid="tx-input-device-select"
-      aria-label={t('core.txMic.inputDevice.label')}
+      aria-label={labelText}
       value={choice?.deviceId ?? ''}
       onchange={choose}
     >
@@ -170,6 +223,7 @@
     {/if}
     <p class="tx-input-device-help">{t('core.txMic.inputDevice.help')}</p>
   </fieldset>
+  {/if}
 {/if}
 
 <style>
@@ -190,6 +244,13 @@
     font-size: 11px;
     letter-spacing: 0.08em;
     color: var(--v2-text-dim);
+  }
+  /* MOR-6325 bare: the dialog card carries the heading; the select spans the
+     card width so a whole device name shows (build point 2). */
+  .tx-input-device.is-bare {
+    margin: 0;
+    padding: 0;
+    border: 0;
   }
   .tx-input-device-select {
     display: block;

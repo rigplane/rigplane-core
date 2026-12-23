@@ -33,14 +33,16 @@
       "reason": "Operating mode key: the visible label names the mode"
     }
   },
+  "../../components-v2/layout/DesktopSettingsDialog.svelte": {
+    "button data-testid={`settings-section-${id}`}": {
+      "count": 1,
+      "reason": "Section menu key: the visible label names the section"
+    }
+  },
   "../../components-v2/layout/RadioLayout.svelte": {
     "a {t('core.settings.txAudio.openLink')}": {
       "count": 1,
       "reason": "Settings link: the visible label names the destination"
-    },
-    "button aria-label={t('common.action.close')}": {
-      "count": 1,
-      "reason": "Plain x close button"
     }
   },
   "../../components-v2/layout/StatusBar.svelte": {

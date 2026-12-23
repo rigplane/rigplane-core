@@ -109,6 +109,7 @@
   "core.settings.workspace.noticePersistFailed": "The last change could not be saved.",
   "core.settings.workspace.exportButton": "Export workspace",
   "core.settings.workspace.importFileLabel": "Import from file",
+  "core.settings.workspace.importFileButton": "Choose file",
   "core.settings.workspace.importPasteLabel": "Or paste workspace JSON",
   "core.settings.workspace.importButton": "Import",
   "core.settings.workspace.importRejectedTitle": "Import rejected",

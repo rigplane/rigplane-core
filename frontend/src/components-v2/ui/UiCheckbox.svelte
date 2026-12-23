@@ -5,8 +5,12 @@
     label: string;
     /** Guarded (aria-disabled), never native disabled: stays under the pointer so its title shows. */
     disabled?: boolean;
+    /** Extra description (e.g. the id of a reason paragraph) for the native input. */
+    describedby?: string;
     title?: string;
     id?: string;
+    /** Test hook (`data-testid`), the repo convention for component tests. */
+    testid?: string;
     onchange?: (checked: boolean) => void;
   }
 
@@ -15,8 +19,10 @@
     checked = $bindable(false),
     label,
     disabled = false,
+    describedby,
     title,
     id = autoId,
+    testid,
     onchange,
   }: Props = $props();
 
@@ -35,6 +41,8 @@
     <input
       {id}
       type="checkbox"
+      data-testid={testid}
+      aria-describedby={describedby}
       bind:checked
       onchange={handleChange}
       onclick={handleClick}

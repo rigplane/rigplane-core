@@ -22,6 +22,7 @@
   import { getLocale, setLocale, SUPPORTED_LOCALES, t } from '$lib/i18n';
   import { PSEUDO_LOCALE, type LocaleCode } from '$lib/i18n';
   import { readHostDeclaration } from '$lib/local-extensions/host-ui';
+  import UiSelect, { type UiSelectOption } from '../ui/UiSelect.svelte';
   const hostDeclaration = readHostDeclaration();
 
   /**
@@ -59,36 +60,31 @@
   const labelText = $derived(t('core.settings.language.label'));
   const chooseText = $derived(t('core.settings.language.choose'));
   const srHintText = $derived(t('core.settings.language.srHint'));
+  // MOR-6325: the dialog card carries the heading; the card shows the hint
+  // and the control under it (build point 1), so no visible row label here.
+  const options = $derived<UiSelectOption[]>(
+    SUPPORTED_LOCALES.map((code) => ({ value: code, label: formatOptionLabel(code) })),
+  );
 
-  function handleChange(ev: Event): void {
-    const value = (ev.currentTarget as HTMLSelectElement).value as LocaleCode;
+  function handleChange(value: string): void {
     // The store already rejects unsupported codes; this is belt-and-braces
     // against a future DOM contributor wiring a stray <option>.
     if ((SUPPORTED_LOCALES as readonly string[]).includes(value)) {
-      setLocale(value);
+      setLocale(value as LocaleCode);
     }
   }
 </script>
 
 {#if !hostDeclaration.language}
 <div class="language-selector" data-testid="language-selector">
-  <label class="lang-row">
-    <span class="lang-label">{labelText}</span>
-    <select
-      class="lang-select"
-      data-testid="language-select"
-      aria-label={chooseText}
-      title={chooseText}
-      value={current}
-      onchange={handleChange}
-    >
-      {#each SUPPORTED_LOCALES as code (code)}
-        <option value={code} data-testid="language-option-{code}">
-          {formatOptionLabel(code)}
-        </option>
-      {/each}
-    </select>
-  </label>
+  <UiSelect
+    ariaLabel={chooseText}
+    title={chooseText}
+    options={options}
+    value={current}
+    testid="language-select"
+    onchange={handleChange}
+  />
   <p class="lang-hint" data-testid="language-hint">{srHintText}</p>
 </div>
 {/if}
@@ -97,61 +93,14 @@
   .language-selector {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 8px 4px;
-  }
-
-  .lang-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-
-  .lang-label {
-    font-family: 'Roboto Mono', monospace;
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--v2-text-secondary, #aaa);
-  }
-
-  .lang-select {
-    appearance: none;
-    min-width: 200px;
-    padding: 6px 26px 6px 10px;
-    background: var(--v2-bg-input, #1a1a2e);
-    border: 1px solid var(--v2-border, #2a2a3e);
-    border-radius: 3px;
-    color: var(--v2-text-primary, #fff);
-    font-family: 'Roboto Mono', monospace;
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.15s ease;
-    background-image:
-      linear-gradient(45deg, transparent 50%, currentColor 50%),
-      linear-gradient(135deg, currentColor 50%, transparent 50%);
-    background-position: calc(100% - 12px) 50%, calc(100% - 8px) 50%;
-    background-size: 4px 4px;
-    background-repeat: no-repeat;
-  }
-
-  .lang-select:hover {
-    border-color: var(--v2-accent-cyan, #06b6d4);
-  }
-
-  .lang-select option {
-    background: var(--v2-bg-input, #1a1a2e);
-    color: var(--v2-text-primary, #fff);
+    gap: 8px;
+    min-width: 0;
   }
 
   .lang-hint {
     margin: 0;
-    font-family: 'Roboto Mono', monospace;
-    font-size: 10px;
-    color: var(--v2-text-dim, #888);
+    font-size: 13px;
     line-height: 1.4;
+    color: var(--ui-text-soft);
   }
 </style>

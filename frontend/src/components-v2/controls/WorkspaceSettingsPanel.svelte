@@ -35,6 +35,8 @@
   import { getAvailableThemes, setThemeUserChoice } from '../theme/theme-switcher';
   import { t } from '$lib/i18n';
   import { getLayoutOptions } from '$lib/local-extensions/host-ui';
+  import UiSelect, { type UiSelectOption } from '../ui/UiSelect.svelte';
+  import UiButton from '../ui/UiButton.svelte';
   const visibleLayouts = WORKSPACE_LAYOUT_IDS.filter(id => getLayoutOptions().some(option => option.value === id));
 
   /** MOR-2215 variant B / MOR-2218: the operator switches only among the
@@ -64,14 +66,25 @@
     return t(key[kind]);
   }
 
-  function handleLayoutChange(ev: Event): void {
-    setLayout((ev.currentTarget as HTMLSelectElement).value as WorkspaceLayoutId);
+  // MOR-6325: option lists for the shared selects (same ids the store accepts).
+  const layoutOptions = $derived<UiSelectOption[]>(
+    visibleLayouts.map((id) => ({ value: id, label: humanize(id) })),
+  );
+  const languageOptions = $derived<UiSelectOption[]>(
+    declared ? declared.supported.map((id) => ({ value: id, label: humanize(id) })) : [],
+  );
+  const themeOptions = $derived<UiSelectOption[]>(
+    WORKSPACE_THEME_IDS.map((id) => ({ value: id, label: themeNames.get(id) ?? humanize(id) })),
+  );
+
+  function handleLayoutChange(value: string): void {
+    setLayout(value as WorkspaceLayoutId);
   }
-  function handleLanguageChange(ev: Event): void {
-    setDesignLanguage(skinId as WorkspaceDesignLanguageSkin, (ev.currentTarget as HTMLSelectElement).value as WorkspaceDesignLanguageId);
+  function handleLanguageChange(value: string): void {
+    setDesignLanguage(skinId as WorkspaceDesignLanguageSkin, value as WorkspaceDesignLanguageId);
   }
-  function handleThemeChange(ev: Event): void {
-    setThemeUserChoice((ev.currentTarget as HTMLSelectElement).value as WorkspaceThemeId);
+  function handleThemeChange(value: string): void {
+    setThemeUserChoice(value as WorkspaceThemeId);
   }
 
   function handleReset(): void {
@@ -119,54 +132,60 @@
       {/if}
       <div class="ws-notice-actions">
         {#if notice.kind === 'forward-read-only'}
-          <button type="button" onclick={handleReset} data-testid="workspace-override-reset">
-            {t('core.settings.workspace.overrideButton')}
-          </button>
+          <UiButton testid="workspace-override-reset" onclick={handleReset}>
+            {#snippet children()}{t('core.settings.workspace.overrideButton')}{/snippet}
+          </UiButton>
         {/if}
-        <button type="button" onclick={dismissWorkspaceNotice} data-testid="workspace-notice-dismiss">
-          {t('core.settings.workspace.dismissButton')}
-        </button>
+        <UiButton testid="workspace-notice-dismiss" onclick={dismissWorkspaceNotice}>
+          {#snippet children()}{t('core.settings.workspace.dismissButton')}{/snippet}
+        </UiButton>
       </div>
     </div>
   {/if}
 
-  <label class="ws-row">
-    <span>{t('core.settings.workspace.layoutLabel')}</span>
-    <select data-testid="workspace-layout-select" value={workspace.layout} onchange={handleLayoutChange}>
-      {#each visibleLayouts as id (id)}
-        <option value={id}>{humanize(id)}</option>
-      {/each}
-    </select>
-  </label>
+  <div class="ws-row">
+    <span class="ws-row-title">{t('core.settings.workspace.layoutLabel')}</span>
+    <UiSelect
+      ariaLabel={t('core.settings.workspace.layoutLabel')}
+      options={layoutOptions}
+      value={workspace.layout}
+      testid="workspace-layout-select"
+      onchange={handleLayoutChange}
+    />
+  </div>
 
   {#if declared}
-    <label class="ws-row">
-      <span>{t('core.settings.workspace.designLanguageLabel')}</span>
-      <select data-testid="workspace-language-select" value={language} onchange={handleLanguageChange}>
-        {#each declared.supported as id (id)}
-          <option value={id}>{humanize(id)}</option>
-        {/each}
-      </select>
-    </label>
+    <div class="ws-row">
+      <span class="ws-row-title">{t('core.settings.workspace.designLanguageLabel')}</span>
+      <UiSelect
+        ariaLabel={t('core.settings.workspace.designLanguageLabel')}
+        options={languageOptions}
+        value={language}
+        testid="workspace-language-select"
+        onchange={handleLanguageChange}
+      />
+    </div>
   {/if}
 
-  <label class="ws-row">
-    <span>{t('core.settings.workspace.themeLabel')}</span>
-    <select data-testid="workspace-theme-select" value={workspace.theme} onchange={handleThemeChange}>
-      {#each WORKSPACE_THEME_IDS as id (id)}
-        <option value={id}>{themeNames.get(id) ?? humanize(id)}</option>
-      {/each}
-    </select>
-  </label>
+  <div class="ws-row">
+    <span class="ws-row-title">{t('core.settings.workspace.themeLabel')}</span>
+    <UiSelect
+      ariaLabel={t('core.settings.workspace.themeLabel')}
+      options={themeOptions}
+      value={workspace.theme}
+      testid="workspace-theme-select"
+      onchange={handleThemeChange}
+    />
+  </div>
 
   <div class="ws-reset-row">
-    <button type="button" onclick={handleReset} data-testid="workspace-reset-button">
-      {t('core.settings.workspace.resetButton')}
-    </button>
+    <UiButton testid="workspace-reset-button" onclick={handleReset}>
+      {#snippet children()}{t('core.settings.workspace.resetButton')}{/snippet}
+    </UiButton>
     {#if previous}
-      <button type="button" onclick={handleUndo} data-testid="workspace-undo-button">
-        {t('core.settings.workspace.undoButton')}
-      </button>
+      <UiButton testid="workspace-undo-button" onclick={handleUndo}>
+        {#snippet children()}{t('core.settings.workspace.undoButton')}{/snippet}
+      </UiButton>
     {/if}
   </div>
   <p class="ws-hint">{t('core.settings.workspace.resetHint')}</p>
@@ -177,33 +196,29 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 8px 4px;
-    font-family: 'Roboto Mono', monospace;
+    min-width: 0;
+    font-size: 14px;
+    color: var(--ui-text);
   }
   .ws-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    font-size: 11px;
-    color: var(--v2-text-secondary, #aaa);
   }
-  .ws-row select {
-    min-width: 180px;
-    padding: 5px 8px;
-    background: var(--v2-bg-input, #1a1a2e);
-    border: 1px solid var(--v2-border, #2a2a3e);
-    border-radius: 3px;
-    color: var(--v2-text-primary, #fff);
-    font-family: inherit;
-    font-size: 12px;
+  .ws-row-title {
+    flex: none;
+    font-size: 16px;
+    font-weight: 650;
+  }
+  .ws-row :global(.ui-select) {
+    width: min(280px, 55%);
   }
   .ws-notice {
-    border: 1px solid var(--v2-accent-yellow, #eab308);
-    border-radius: 4px;
+    border: 1px solid var(--ui-danger);
+    border-radius: var(--ui-radius);
     padding: 8px;
-    font-size: 11px;
-    color: var(--v2-text-primary, #fff);
+    font-size: 14px;
   }
   .ws-notice p {
     margin: 0 0 6px 0;
@@ -211,30 +226,19 @@
   .ws-rejections {
     margin: 0 0 6px 0;
     padding-left: 16px;
-    font-size: 10px;
-    color: var(--v2-text-dim, #888);
+    font-size: 13px;
+    color: var(--ui-text-soft);
   }
   .ws-notice-actions,
   .ws-reset-row {
     display: flex;
     gap: 8px;
-  }
-  button {
-    background: var(--v2-bg-input, #1a1a2e);
-    border: 1px solid var(--v2-border, #2a2a3e);
-    border-radius: 3px;
-    color: var(--v2-text-primary, #fff);
-    padding: 5px 10px;
-    font-family: inherit;
-    font-size: 11px;
-    cursor: pointer;
-  }
-  button:hover {
-    border-color: var(--v2-accent-cyan, #06b6d4);
+    flex-wrap: wrap;
   }
   .ws-hint {
     margin: 0;
-    font-size: 10px;
-    color: var(--v2-text-dim, #888);
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--ui-text-soft);
   }
 </style>

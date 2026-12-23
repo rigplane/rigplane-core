@@ -10,13 +10,22 @@
    * with its typed field + reason, not a generic "invalid file". Export uses
    * `exportWorkspace` (`serializeWorkspace` verbatim) — versioned by
    * construction, no extra fields (carry-forward 5).
+   *
+   * MOR-6325 — the shared window elements: the browser's own file control is
+   * replaced by our button with a translated label and the chosen file name
+   * beside it (build point 5).
    */
   import { exportWorkspace, importWorkspace } from '../../presentation/workspace/store.svelte';
   import type { WorkspaceRejection } from '../../presentation/workspace/contract';
   import { t } from '$lib/i18n';
+  import UiButton from '../ui/UiButton.svelte';
+  import UiTextField from '../ui/UiTextField.svelte';
 
   let pasteText = $state('');
   let rejections = $state<readonly WorkspaceRejection[] | null>(null);
+  /** The file picked through our button; the native control stays hidden. */
+  let fileName = $state('');
+  let fileInput: HTMLInputElement | undefined = $state();
 
   function runImport(text: string): void {
     const result = importWorkspace(text);
@@ -35,6 +44,7 @@
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
+    fileName = file.name;
     const reader = new FileReader();
     reader.onload = () => runImport(String(reader.result ?? ''));
     reader.readAsText(file);
@@ -54,27 +64,46 @@
 </script>
 
 <div class="ws-io" data-testid="workspace-import-export">
-  <button type="button" onclick={handleExport} data-testid="workspace-export-button">
-    {t('core.settings.workspace.exportButton')}
-  </button>
+  <div class="ws-io-actions">
+    <UiButton testid="workspace-export-button" onclick={handleExport}>
+      {#snippet children()}{t('core.settings.workspace.exportButton')}{/snippet}
+    </UiButton>
+  </div>
 
-  <label class="ws-io-field">
-    <span>{t('core.settings.workspace.importFileLabel')}</span>
-    <input
-      type="file"
-      accept="application/json,.json"
-      onchange={handleFileChange}
-      data-testid="workspace-import-file"
-    />
-  </label>
+  <div class="ws-io-field">
+    <span class="ws-io-title">{t('core.settings.workspace.importFileLabel')}</span>
+    <div class="ws-io-file-row">
+      <UiButton testid="workspace-import-file-button" onclick={() => fileInput?.click()}>
+        {#snippet children()}{t('core.settings.workspace.importFileButton')}{/snippet}
+      </UiButton>
+      {#if fileName !== ''}
+        <UiTextField
+          value={fileName}
+          ariaLabel={t('core.settings.workspace.importFileLabel')}
+          disabled
+          testid="workspace-import-file-name"
+        />
+      {/if}
+      <input
+        type="file"
+        accept="application/json,.json"
+        onchange={handleFileChange}
+        data-testid="workspace-import-file"
+        bind:this={fileInput}
+        hidden
+      />
+    </div>
+  </div>
 
-  <label class="ws-io-field">
-    <span>{t('core.settings.workspace.importPasteLabel')}</span>
-    <textarea rows="4" bind:value={pasteText} data-testid="workspace-import-textarea"></textarea>
-  </label>
-  <button type="button" onclick={handlePasteImport} data-testid="workspace-import-button">
-    {t('core.settings.workspace.importButton')}
-  </button>
+  <div class="ws-io-field">
+    <span class="ws-io-title">{t('core.settings.workspace.importPasteLabel')}</span>
+    <textarea class="ui-focus-ring" rows="4" bind:value={pasteText} data-testid="workspace-import-textarea"></textarea>
+  </div>
+  <div class="ws-io-actions">
+    <UiButton testid="workspace-import-button" onclick={handlePasteImport}>
+      {#snippet children()}{t('core.settings.workspace.importButton')}{/snippet}
+    </UiButton>
+  </div>
 
   {#if rejections}
     <div class="ws-io-rejected" role="alert" data-testid="workspace-import-rejected">
@@ -92,45 +121,54 @@
   .ws-io {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 8px 4px;
-    font-family: 'Roboto Mono', monospace;
-    font-size: 11px;
-    color: var(--v2-text-secondary, #aaa);
+    gap: 10px;
+    min-width: 0;
+    font-size: 14px;
+    color: var(--ui-text);
   }
   .ws-io-field {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 8px;
+    min-width: 0;
   }
-  .ws-io textarea,
-  .ws-io input[type='file'] {
-    background: var(--v2-bg-input, #1a1a2e);
-    border: 1px solid var(--v2-border, #2a2a3e);
-    border-radius: 3px;
-    color: var(--v2-text-primary, #fff);
-    font-family: inherit;
-    font-size: 11px;
-    padding: 6px;
+  .ws-io-title {
+    font-size: 16px;
+    font-weight: 650;
   }
-  button {
-    align-self: flex-start;
-    background: var(--v2-bg-input, #1a1a2e);
-    border: 1px solid var(--v2-border, #2a2a3e);
-    border-radius: 3px;
-    color: var(--v2-text-primary, #fff);
-    padding: 5px 10px;
-    font-family: inherit;
-    font-size: 11px;
-    cursor: pointer;
+  .ws-io-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
   }
-  button:hover {
-    border-color: var(--v2-accent-cyan, #06b6d4);
+  .ws-io-file-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .ws-io-file-row :global(.ui-text-field) {
+    flex: 1;
+    min-width: 0;
+  }
+  .ws-io textarea {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    padding: 6px 10px;
+    border: 1px solid var(--ui-edge);
+    border-radius: var(--ui-radius);
+    background: var(--ui-field);
+    color: var(--ui-text);
+    font: inherit;
+    font-size: 14px;
+    resize: vertical;
   }
   .ws-io-rejected {
-    border: 1px solid var(--v2-accent-red, #ef4444);
-    border-radius: 4px;
+    border: 1px solid var(--ui-danger);
+    border-radius: var(--ui-radius);
     padding: 8px;
+    font-size: 14px;
   }
   .ws-io-rejected p {
     margin: 0 0 6px 0;
@@ -138,7 +176,7 @@
   .ws-io-rejected ul {
     margin: 0;
     padding-left: 16px;
-    font-size: 10px;
-    color: var(--v2-text-dim, #888);
+    font-size: 13px;
+    color: var(--ui-text-soft);
   }
 </style>

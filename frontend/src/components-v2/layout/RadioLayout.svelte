@@ -63,15 +63,9 @@
   import MobileRadioLayout from './MobileRadioLayout.svelte';
   import LcdLayout from './LcdLayout.svelte';
   import CollapsiblePanel from '../controls/CollapsiblePanel.svelte';
-  import TxMicProcessingControl from '../controls/TxMicProcessingControl.svelte';
-  import TxInputDeviceControl from '../controls/TxInputDeviceControl.svelte';
-  import LanguageSelector from '../controls/LanguageSelector.svelte';
-  import { readHostDeclaration } from '$lib/local-extensions/host-ui';
-  const hostDeclaration = readHostDeclaration();
-  import WorkspaceSettingsPanel from '../controls/WorkspaceSettingsPanel.svelte';
-  import WorkspaceImportExport from '../controls/WorkspaceImportExport.svelte';
-  // MOR-5791 C2: the stored spectrum and 3D preferences, mounted in the Appearance and tuning section below.
-  import SpectrumPreferences from '../controls/SpectrumPreferences.svelte';
+  // MOR-6325: the rebuilt desktop Settings dialog (menu + pages + cards);
+  // the Transmit and Appearance pages mount their preference controls there.
+  import DesktopSettingsDialog from './DesktopSettingsDialog.svelte';
   import DspPanel from '../panels/DspPanel.svelte';
   import AgcPanel from '../panels/AgcPanel.svelte';
   import RfFrontEnd from '../panels/RfFrontEnd.svelte';
@@ -423,11 +417,13 @@
   const vfoHandlers = getVfoHandlers();
   const keyboardHandlers = getKeyboardHandlers();
 
-  // Settings modal state
+  // Settings dialog state (MOR-6325: the dialog owns open/close, Escape,
+  // backdrop and focus return through the shared UiDialog; this shell only
+  // picks the opening page and hands back focus on close).
   let settingsOpen = $state(false);
-  let settingsModal = $state<HTMLDivElement | null>(null);
-  let settingsContent = $state<HTMLDivElement | null>(null);
   let settingsOpener: HTMLElement | null = null;
+  let settingsSection = $state<'transmit' | 'appearance' | 'radio'>('transmit');
+  let settingsFocusTitle = $state(false);
   // The Operating group below exists while ANY of its members lacks a
   // main-screen home: the VFO row (shown only without the semantic deck) or an
   // undeclared DSP / RF front end / RIT-XIT / CW surface (AGC rides on DSP).
@@ -454,34 +450,27 @@
     // caller for the typed contract and future telemetry.
     void target;
     if (runtime.remoteController) return false;
+    // The TX settings popover and the dialog never stack: the popover owns
+    // its own Escape, and an open modal would swallow it at window capture.
+    closeTxSettings();
     settingsOpener = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    // The Transmit page opens first either way; the tx-audio intent additionally
+    // moves focus onto the page title once the dialog is up (the dialog owns it).
+    settingsSection = 'transmit';
+    settingsFocusTitle = intent === 'tx-audio';
     settingsOpen = true;
     // Focus synchronously with the render, not after `await tick()`: the
     // tick continuation costs extra microtask hops, so a caller that renders
     // with its own flushSync/tick observes the pre-focus activeElement and a
-    // focus assertion on the dialog (or the transmit header) loses the race
-    // while every DOM assertion passes. flushSync is safe here: event
-    // handlers never run inside a flush.
+    // focus assertion loses the race while every DOM assertion passes.
+    // flushSync is safe here: event handlers never run inside a flush.
     flushSync();
-    if (intent === 'tx-audio') {
-      const header = settingsContent?.querySelector<HTMLButtonElement>('[data-panel-id="desktop-tx-audio"] .panel-header');
-      if (header?.getAttribute('aria-expanded') === 'false') {
-        header.click();
-        flushSync();
-      }
-      header?.focus({ preventScroll: true });
-      header?.scrollIntoView?.({ block: 'start' });
-    } else {
-      settingsModal?.focus({ preventScroll: true });
-    }
     return true;
   }
 
   function closeSettings(): void {
     settingsOpen = false;
-    const opener = settingsOpener;
-    settingsOpener = null;
-    if (opener && document.contains(opener)) opener.focus();
+    settingsFocusTitle = false;
   }
 
   // TX levels surfaces link here instead of mounting a second copy of the
@@ -1016,125 +1005,97 @@
 <!-- Global feedback / power-health / TX indication are hosted by
      AppGlobalHost at the App composition root (MOR-1059). -->
 
-<!-- ═══ SETTINGS MODAL (outside power-off block so it works when radio is on) ═══ -->
-{#if settingsOpen}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="settings-backdrop" onclick={() => closeSettings()} onkeydown={(e) => { if (e.key === 'Escape') closeSettings(); }}>
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="settings-modal" role="dialog" aria-modal="true" aria-label={t('core.settings.dialogLabel')} tabindex="-1" bind:this={settingsModal} onclick={(e) => e.stopPropagation()} onkeydown={(e) => { if (e.key === 'Escape') closeSettings(); }}>
-      <div class="settings-header">
-        <span class="settings-title">{t('core.settings.title')}</span>
-        <button class="settings-close" aria-label={t('common.action.close')} onclick={() => closeSettings()}>✕</button>
-      </div>
-      <div class="settings-content" bind:this={settingsContent}>
-        <!-- Listening mounts first (PR C3 owns its switch): only this slot is
-             reserved here, so its merge lands in section order. -->
-        <CollapsiblePanel title={t('core.settings.section.appearance')} panelId="desktop-workspace">
-          {#if !hostDeclaration.language}
-            <LanguageSelector />
-          {/if}
-          <WorkspaceSettingsPanel {skinId} />
-          <!-- MOR-5791 C2: spectrum and 3D preferences, bound to the same stores as the panorama's More menu. -->
-          <SpectrumPreferences />
-          <WorkspaceImportExport />
-        </CollapsiblePanel>
-
-        <!-- MOR-4596: TxPanel carries this switch in its levels dialog; with
-             TxPanel replaced by the semantic deck, Settings is its home.
-             MOR-5701: the TX input device picker sits beside it, in this one
-             place — the levels dialog links here instead of duplicating.
-             MOR-5791 C1 fix: this section renders on EVERY desktop layout,
-             not only under the semantic deck. The fallback layout still mounts
-             TxPanel in the sidebar, and its levels dialog links here — gating
-             on `semanticRxTx` left that link opening a dialog with no Transmit
-             section and both microphone controls unreachable. This block is the
-             one Transmit home, so exactly one section is ever mounted. -->
-        <CollapsiblePanel title={t('core.settings.section.transmit')} panelId="desktop-tx-audio">
-          <div id="settings-tx-audio">
-            <TxMicProcessingControl />
-            <TxInputDeviceControl />
-          </div>
-          <p class="settings-hint">{t('core.settings.transmit.levelsHint')}</p>
-        </CollapsiblePanel>
-
-        {#if hasSettingsRadioControls}
-          <CollapsiblePanel title={t('core.settings.section.radioControls')} panelId="desktop-radio-controls">
-            <!-- The VFO row has no surface twin: it shows only without the
-                 semantic deck, which owns split/swap/equalize there. -->
-            {#if !semanticDeck}
-              <div class="settings-vfo-ops-row">
-                <HardwareButton
-                  active={vfoOps.splitActive}
-                  indicator="edge-left"
-                  color={vfoOps.splitActive ? 'yellow' : 'gray'}
-                  ariaLabel={t('core.vfo.split.label')}
-                  onclick={vfoHandlers.onSplitToggle}
-                  data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.split.id }}
-                >
-                  {t('core.settings.vfo.split')}
-                </HardwareButton>
-                <HardwareButton
-                  indicator="edge-left"
-                  color="cyan"
-                  ariaLabel={t('core.vfo.ops.swap')}
-                  onclick={vfoHandlers.onSwap}
-                  data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
-                >
-                  {t('core.settings.vfo.swap')}
-                </HardwareButton>
-                <HardwareButton
-                  indicator="edge-left"
-                  color="cyan"
-                  ariaLabel={t('core.vfo.ops.equalize')}
-                  onclick={vfoHandlers.onEqual}
-                  data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
-                >
-                  {t('core.settings.vfo.equalize')}
-                </HardwareButton>
-              </div>
-            {/if}
-            {#if !declared.has('dsp')}
-              <CollapsiblePanel title={t('core.mobile.chip.dsp')} panelId="desktop-dsp">
-                <DspPanel />
-                <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
-              </CollapsiblePanel>
-              <!-- Same predicate as DSP above, on purpose: AGC is a leaf of
-                   `DspSurface`, not a surface of its own. -->
-              <CollapsiblePanel title={t('core.settings.section.agc')} panelId="desktop-agc">
-                <AgcPanel />
-                <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
-              </CollapsiblePanel>
-            {/if}
-
-            {#if !declared.has('rfFrontEnd')}
-              <CollapsiblePanel title={t('core.settings.section.rfFrontEnd')} panelId="desktop-rf">
-                <RfFrontEnd />
-                <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
-              </CollapsiblePanel>
-            {/if}
-
-            {#if !declared.has('ritXitScan')}
-              <CollapsiblePanel title={t('core.mobile.chip.ritXit')} panelId="desktop-rit">
-                <RitXitPanel />
-                <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
-              </CollapsiblePanel>
-            {/if}
-
-            {#if !declared.has('cwKeyer')}
-              <CollapsiblePanel
-                title={t('core.scope.segment.cw')}
-                panelId="desktop-cw"
-                autoCollapseWhen={activeMode !== 'CW' && activeMode !== 'CW-R'}
-              >
-                <CwPanel />
-                <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
-              </CollapsiblePanel>
-            {/if}
-          </CollapsiblePanel>
-        {/if}
-      </div>
+<!--
+  MOR-6325 — the radio-controls page of the rebuilt desktop Settings dialog.
+  Today's panels render as they are (this page keeps today's content and
+  look); it gets its own approved picture later. Owned here because the
+  panels and the VFO operation row live in this shell.
+-->
+{#snippet settingsRadioControlsPage()}
+  <!-- The VFO row has no surface twin: it shows only without the
+       semantic deck, which owns split/swap/equalize there. -->
+  {#if !semanticDeck}
+    <div class="settings-vfo-ops-row">
+      <HardwareButton
+        active={vfoOps.splitActive}
+        indicator="edge-left"
+        color={vfoOps.splitActive ? 'yellow' : 'gray'}
+        ariaLabel={t('core.vfo.split.label')}
+        onclick={vfoHandlers.onSplitToggle}
+        data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.split.id }}
+      >
+        {t('core.settings.vfo.split')}
+      </HardwareButton>
+      <HardwareButton
+        indicator="edge-left"
+        color="cyan"
+        ariaLabel={t('core.vfo.ops.swap')}
+        onclick={vfoHandlers.onSwap}
+        data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
+      >
+        {t('core.settings.vfo.swap')}
+      </HardwareButton>
+      <HardwareButton
+        indicator="edge-left"
+        color="cyan"
+        ariaLabel={t('core.vfo.ops.equalize')}
+        onclick={vfoHandlers.onEqual}
+        data={{ [CAPABILITY_DATA_KEY]: TRANSMIT_CAPABILITIES.vfoTransfer.id }}
+      >
+        {t('core.settings.vfo.equalize')}
+      </HardwareButton>
     </div>
-  </div>
+  {/if}
+  {#if !declared.has('dsp')}
+    <CollapsiblePanel title={t('core.mobile.chip.dsp')} panelId="desktop-dsp">
+      <DspPanel />
+      <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
+    </CollapsiblePanel>
+    <!-- Same predicate as DSP above, on purpose: AGC is a leaf of
+         `DspSurface`, not a surface of its own. -->
+    <CollapsiblePanel title={t('core.settings.section.agc')} panelId="desktop-agc">
+      <AgcPanel />
+      <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
+    </CollapsiblePanel>
+  {/if}
+
+  {#if !declared.has('rfFrontEnd')}
+    <CollapsiblePanel title={t('core.settings.section.rfFrontEnd')} panelId="desktop-rf">
+      <RfFrontEnd />
+      <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
+    </CollapsiblePanel>
+  {/if}
+
+  {#if !declared.has('ritXitScan')}
+    <CollapsiblePanel title={t('core.mobile.chip.ritXit')} panelId="desktop-rit">
+      <RitXitPanel />
+      <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
+    </CollapsiblePanel>
+  {/if}
+
+  {#if !declared.has('cwKeyer')}
+    <CollapsiblePanel
+      title={t('core.scope.segment.cw')}
+      panelId="desktop-cw"
+      autoCollapseWhen={activeMode !== 'CW' && activeMode !== 'CW-R'}
+    >
+      <CwPanel />
+      <p class="settings-hint radio-control-note">{t('core.settings.radioControls.disabledReason')}</p>
+    </CollapsiblePanel>
+  {/if}
+{/snippet}
+
+<!-- ═══ SETTINGS DIALOG (outside power-off block so it works when radio is on) ═══ -->
+{#if settingsOpen}
+  <DesktopSettingsDialog
+    {skinId}
+    hasRadioControls={hasSettingsRadioControls}
+    initialSection={settingsSection}
+    focusSectionTitle={settingsFocusTitle}
+    radioControls={settingsRadioControlsPage}
+    returnFocus={settingsOpener}
+    onClose={closeSettings}
+  />
 {/if}
 
 <style>
@@ -1532,95 +1493,14 @@
 
   /* Mobile layout is now in MobileRadioLayout.svelte */
 
-  /* ── Settings Modal ── */
-  .settings-backdrop {
-    position: fixed;
-    inset: 0;
-    top: var(--rp-chrome-top, 0px); /* MOR-3845 */
-    z-index: 200;
-    background: rgba(0, 0, 0, 0.6);
-    backdrop-filter: blur(3px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .settings-modal {
-    width: 90%;
-    max-width: 700px;
-    max-height: 85vh;
-    background: var(--v2-bg-primary, #0f0f1a);
-    border: 1px solid var(--v2-border-panel, #333);
-    border-radius: 8px;
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
-  }
-
-  .settings-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 16px 20px;
-    border-bottom: 1px solid var(--v2-border-darker, #222);
-    background: var(--v2-bg-darker, #16162a);
-  }
-
-  .settings-title {
-    font-family: 'Roboto Mono', monospace;
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: 0.12em;
-    color: var(--v2-text-secondary, #aaa);
-  }
-
-  .settings-close {
-    width: 32px;
-    height: 32px;
-    border: 1px solid var(--v2-border-panel, #333);
-    border-radius: 4px;
-    background: transparent;
-    color: var(--v2-text-dim, #666);
-    font-size: 18px;
-    cursor: pointer;
-    transition: all 150ms;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .settings-close:hover {
-    background: var(--v2-accent-red, #ef4444);
-    color: white;
-    border-color: var(--v2-accent-red, #ef4444);
-  }
-
-  .settings-content {
-    flex: 1;
-    overflow-y: auto;
-    padding: 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .settings-content > :global(.collapsible-panel) {
-    flex-shrink: 0;
-  }
-
+  /* ── Settings dialog (MOR-6325): the dialog owns its chrome, menu and
+     cards through the shared UiDialog; only the radio-controls page keeps
+     today's panels, with the hint and VFO row below. ── */
   .settings-hint {
     margin: 6px 8px;
-    font-size: 10px;
+    font-size: 13px;
+    line-height: 1.4;
     color: var(--v2-text-dim, #888);
-  }
-
-  /* MOR-6245: the Transmit section's microphone controls sat flush (0 px of
-     content clearance) against the section card's side edges; the sibling
-     sections pad their content the same 8 px. Scoped to the Settings window:
-     the phone TX settings sheet mounts its own #settings-tx-audio copy. */
-  .settings-modal :global(#settings-tx-audio) {
-    padding: 0 8px;
   }
 
   /* The per-panel disabled reason stays hidden until a control inside that

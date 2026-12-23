@@ -19,6 +19,8 @@
     disabled?: boolean;
     title?: string;
     id?: string;
+    /** Test hook (`data-testid`), the repo convention for component tests. */
+    testid?: string;
     onchange?: (value: string) => void;
   }
 
@@ -36,6 +38,7 @@
     disabled = false,
     title,
     id = autoId,
+    testid,
     onchange,
   }: Props = $props();
 
@@ -84,6 +87,7 @@
     <input
       {id}
       type="text"
+      data-testid={testid}
       data-ui-clear-first={clearable ? true : undefined}
       bind:this={field}
       value={value}
