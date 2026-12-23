@@ -1026,7 +1026,7 @@ describe('A11 — batch-A projections do not fabricate defaults (MOR-1409)', () 
       // VHF and UHF are off/on. The capabilities are fetched once per
       // session; the live frequency alone moves the offered steps.
       const caps = validateCapabilities({
-        model: 'fixture', scope: false, audio: false, tx: false, receivers: 1,
+        model: 'fixture', scope: false, audio: false, tx: false, receivers: 1, vfoScheme: 'ab', freqRanges: [], modes: [], filters: [], audioConfig: { sampleRate: 48_000, channels: 1, codecs: ['pcm'] }, webrtc: { available: false, enabled: false }, txBands: null,
         capabilities: ['preamp'],
         preValues: [0, 1, 2],
         preLabels: { 0: 'IPO', 1: 'AMP1', 2: 'AMP2' },

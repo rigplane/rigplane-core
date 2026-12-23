@@ -451,19 +451,19 @@ async def _get(srv: WebServer, path: str) -> dict:
 
 @pytest.mark.parametrize(
     "model,expected",
-    [("FTX-1", _FTX1_BAND_GROUPS), ("FT-991A", []), ("IC-7300", [])],
+    [("FTX-1", _FTX1_BAND_GROUPS), ("FT-991A", None), ("IC-7300", None)],
 )
 async def test_capability_endpoints_publish_the_preamp_band_groups(
-    model: str, expected: list[dict[str, object]]
+    model: str, expected: list[dict[str, object]] | None
 ) -> None:
     """Both endpoints that carry ``preValues``/``preLabels`` also carry the
     band groups the UI selects from by the tuned frequency (MOR-6247); a
-    radio without groups publishes ``[]``."""
+    radio without groups publishes no ``preBandGroups`` key at all."""
     srv = _web(model)
     capabilities = await _get(srv, "/api/v1/capabilities")
-    assert capabilities["preBandGroups"] == expected
+    assert capabilities.get("preBandGroups") == expected
     info = await _get(srv, "/api/v1/info")
-    assert info["capabilities"]["preBandGroups"] == expected
+    assert info["capabilities"].get("preBandGroups") == expected
 
 
 async def test_the_radio_wide_preamp_domain_is_still_published() -> None:

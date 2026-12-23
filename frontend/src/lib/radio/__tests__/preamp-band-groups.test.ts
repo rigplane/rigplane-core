@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { preampChoicesFor } from '../preamp-band-groups';
 import { validateCapabilities } from '../../types/capabilities';
 
-const parse = (fields: object) => validateCapabilities({ model: 'fixture', scope: false, audio: false, tx: false, capabilities: [], receivers: 1, ...fields });
+const parse = (fields: object) => validateCapabilities({ model: 'fixture', scope: false, audio: false, tx: false, capabilities: [], receivers: 1, vfoScheme: 'ab', freqRanges: [], modes: [], filters: [], audioConfig: { sampleRate: 48_000, channels: 1, codecs: ['pcm'] }, webrtc: { available: false, enabled: false }, txBands: null, ...fields });
 
 // rigs/ftx1.toml [[preamp.band_groups]] as the server publishes it
 // (`preBandGroups`), beside the radio-wide `preValues`/`preLabels`.
