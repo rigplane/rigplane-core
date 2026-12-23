@@ -57,13 +57,25 @@
     onclose?.();
   }
 
+  /**
+   * MOR-6204 SAFETY: the global force-off UNKEY (`data-tx-force-off`,
+   * AppGlobalHost) lives outside the panel but must stay reachable while
+   * this dialog is modal — the Memory window must never cost the operator
+   * the ability to unkey. It joins the Tab cycle as the one allowed step
+   * outside the panel.
+   */
+  const forceOffControl = (): HTMLElement[] => {
+    const control = document.querySelector<HTMLElement>('[data-tx-force-off]');
+    return control === null ? [] : [control];
+  };
+
   function handleKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
       // A marked field with text claims this keypress and clears itself.
       if (!fieldClaimsEscape(event.target)) requestClose(event);
       return;
     }
-    if (!panel || !trapTab(panel, event)) return;
+    if (!panel || !trapTab(panel, event, undefined, forceOffControl())) return;
   }
 
   // Focus can leave the dialog without the user moving it: a control that
@@ -78,6 +90,18 @@
   // shortcut (VFO arrows, V, F1/F2…) must never reach the radio behind it.
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (!open || panel?.contains(event.target as Node)) return;
+    // MOR-6204 SAFETY: a key that started on the global force-off UNKEY is
+    // never swallowed — Enter/Space activate it, and Tab steps from it back
+    // into the dialog's cycle (the modal owns the keyboard otherwise).
+    if (event.target instanceof HTMLElement && event.target.closest('[data-tx-force-off]')) {
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        event.stopPropagation();
+        const nodes = panel ? queryFocusable(panel) : [];
+        (event.shiftKey ? nodes[nodes.length - 1] : nodes[0])?.focus();
+      }
+      return;
+    }
     if (event.key === 'Escape') {
       if (!fieldClaimsEscape(event.target)) requestClose(event);
     } else if (event.key === 'Tab') {

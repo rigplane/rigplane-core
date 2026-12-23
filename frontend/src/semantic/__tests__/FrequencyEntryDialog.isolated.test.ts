@@ -165,6 +165,48 @@ describe('FrequencyEntryDialog', () => {
     unmount(component);
   });
 
+  it('keeps the global force-off UNKEY reachable by keyboard while modal (MOR-6204 SAFETY)', async () => {
+    const onclose = vi.fn();
+    // The AppGlobalHost force-off control, mounted outside the dialog.
+    const unkey = document.createElement('button');
+    unkey.setAttribute('data-tx-force-off', '');
+    unkey.textContent = 'UNKEY';
+    document.body.appendChild(unkey);
+    const component = mount(FrequencyEntryDialog, {
+      target, props: { open: true, title: 'Memory', hideHeader: true, onclose, children: content },
+    });
+    flushSync();
+    await Promise.resolve();
+    try {
+      // Tab from the last control inside the dialog steps OUT — onto exactly
+      // the force-off UNKEY, the one allowed step outside a modal dialog.
+      const setButton = target.querySelector<HTMLButtonElement>('.content button')!;
+      setButton.focus();
+      setButton.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(unkey);
+
+      // The UNKEY's own keys are never swallowed by the modal: Enter is not
+      // cancelled and does not close the dialog.
+      const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      unkey.dispatchEvent(enter);
+      expect(enter.defaultPrevented).toBe(false);
+      expect(onclose).not.toHaveBeenCalled();
+
+      // Tab from the UNKEY steps back into the dialog's cycle.
+      unkey.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+      expect(target.contains(document.activeElement)).toBe(true);
+
+      // Shift+Tab from the first control reaches the UNKEY backwards.
+      const input = target.querySelector<HTMLInputElement>('[data-dialog-input]')!;
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(unkey);
+    } finally {
+      unmount(component);
+      unkey.remove();
+    }
+  });
+
   it('keeps the frequency-entry heading and close label by default', () => {
     const component = mount(FrequencyEntryDialog, {
       target, props: { open: true, targetLabel: 'VFO A', children: content },

@@ -150,14 +150,23 @@
       <span class="global-tx-lamp" class:hollow={txIndication === 'uncertain'} aria-hidden="true"></span>
       <span>TX</span>
     </div>
-    {#if retainedClaim && (claim === 'owed' || claim === 'owed-on-air')}
-      <!-- Unkey is never gated: the retained claim's release action. -->
-      <button
-        type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
-        aria-label="Unkey transmitter" title="Unkey transmitter"
-        onclick={() => tx.forceOff()}
-      >UNKEY</button>
-    {/if}
+  {/if}
+
+  {#if txIndication !== null}
+    <!-- Unkey is never gated. MOR-6204 SAFETY: while the radio transmits (or
+         the claim is uncertain), the operator must be able to UNKEY at once —
+         also while a modal window (the Memory window's dialog) covers the
+         desktop UNKEY button and traps the keyboard. This fixed control sits
+         above every dialog backdrop (z-index), reuses the existing force-off
+         path, and carries `data-tx-force-off` so a modal dialog's key swallow
+         leaves its keys — and the Tab cycle into it — alone. It is never a
+         way to KEY. -->
+    <button
+      type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
+      data-tx-force-off
+      aria-label="Unkey transmitter" title="Unkey transmitter"
+      onclick={() => tx.forceOff()}
+    >UNKEY</button>
   {/if}
 
   {#if txState.fault || txState.notice}

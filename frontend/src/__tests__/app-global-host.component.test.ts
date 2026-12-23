@@ -542,6 +542,58 @@ describe('AppGlobalHost — authoritative TX source', () => {
     }
   });
 
+  // MOR-6204 SAFETY: the force-off UNKEY must be reachable by pointer
+  // whenever the radio transmits — not only on a retained release claim —
+  // because a modal window (the Memory window) covers the desktop UNKEY
+  // button. It reuses the existing force-off path and carries the
+  // `data-tx-force-off` hook the dialog's key swallow honours. It is never
+  // a way to KEY.
+  it('shows the force-off UNKEY whenever the radio transmits, not only for a retained claim', () => {
+    txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(txEl()?.getAttribute('data-tx')).toBe('on');
+      const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]');
+      expect(unkey).not.toBeNull();
+      expect(unkey?.hasAttribute('data-tx-force-off')).toBe(true);
+      unkey!.click();
+      expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  // MOR-6204 SAFETY: a layout that owns its TX indication (desktop-v2)
+  // still gets the global UNKEY while the radio transmits — its own UNKEY
+  // sits under the modal backdrop.
+  it('shows the force-off UNKEY during transmit even when the layout owns TX indication', () => {
+    txHarness.emitServerSnapshot({ intent: 'ptt', observedPtt: 'on' });
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = mount(AppGlobalHost, { target, props: { showTxIndication: false } });
+    try {
+      expect(txEl()).toBeNull();
+      const unkey = document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]');
+      expect(unkey).not.toBeNull();
+      unkey!.click();
+      expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+    } finally {
+      unmount(instance);
+    }
+  });
+
+  // MOR-6204 SAFETY: plain receive has nothing to unkey — no force-off
+  // control, and never a way to KEY.
+  it('shows no force-off UNKEY while receiving', () => {
+    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'off' });
+    const instance = mountAt(AppGlobalHost);
+    try {
+      expect(document.querySelector('[data-testid="global-tx-unkey"]')).toBeNull();
+    } finally {
+      unmount(instance);
+    }
+  });
+
   it('shows no lamp through a reconnect while plain RX', () => {
     txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'off', releaseRequired: false });
     const instance = mountAt(AppGlobalHost);

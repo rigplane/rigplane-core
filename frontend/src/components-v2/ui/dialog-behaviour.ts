@@ -26,14 +26,22 @@ export function queryFocusable(
  * Wrap Tab around inside `container`. Returns true when the key was Tab
  * and the trap handled it (callers then stop there); Escape and other
  * keys are left to the caller.
+ *
+ * MOR-6204 SAFETY: `extras` appends focusable controls that live OUTSIDE
+ * the container but must stay reachable while the dialog is modal (the
+ * global force-off UNKEY). With extras present the whole combined list is
+ * one deterministic cycle, so Tab can step out of the panel onto exactly
+ * that control and back — never onto arbitrary chrome behind the dialog.
+ * Without extras the legacy first/last wrap is byte-identical.
  */
 export function trapTab(
   container: ParentNode,
   event: KeyboardEvent,
   selector?: string,
+  extras: readonly HTMLElement[] = [],
 ): boolean {
   if (event.key !== 'Tab') return false;
-  const nodes = queryFocusable(container, selector);
+  const nodes = [...queryFocusable(container, selector), ...extras];
   if (nodes.length === 0) {
     event.preventDefault();
     (container as HTMLElement).focus?.();
@@ -47,6 +55,13 @@ export function trapTab(
   } else if (!event.shiftKey && document.activeElement === last) {
     event.preventDefault();
     first.focus();
+  } else if (extras.length > 0) {
+    const index = nodes.indexOf(document.activeElement as HTMLElement);
+    if (index >= 0) {
+      event.preventDefault();
+      const step = event.shiftKey ? -1 : 1;
+      nodes[(index + step + nodes.length) % nodes.length].focus();
+    }
   }
   return true;
 }
