@@ -9,7 +9,6 @@ back to those prefixes on macOS.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import subprocess
 import sys
@@ -496,6 +495,7 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
 
     from rigplane.backends.config import RigctldBackendConfig
     from rigplane.cli import _validate
+    from rigplane.hamlib_bridge import DEFAULT_RIGCTLD_CONF, HamlibBridge
     from rigplane.testing.timing import await_until
     from rigplane.validation.schema import CheckStatus, validate_artifact_dict
 
@@ -509,28 +509,32 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
     rigctl = _tool(homebrew, "rigctl")
     _pin_homebrew_fallback(monkeypatch, tmp_path, homebrew)
     caps_calls = _fake_caps_query(monkeypatch)
-    client_ports: list[int] = []
-    ready_ports: list[int] = []
+    client_addresses: list[tuple[str, int]] = []
+    ready_addresses: list[tuple[str, int]] = []
+    listener_addresses: list[tuple[str, int]] = []
+    open_transport = HamlibBridge.open_transport
+
+    async def recording_open_transport(self: HamlibBridge) -> int:
+        port = await open_transport(self)
+        assert self._server is not None
+        listener_addresses.append(self._server.sockets[0].getsockname()[:2])
+        return port
+
+    monkeypatch.setattr(HamlibBridge, "open_transport", recording_open_transport)
 
     def fake_create_radio(config: object) -> object:
         if isinstance(config, RigctldBackendConfig):
-            client_ports.append(config.port)
+            client_addresses.append((config.host, config.port))
             return _FakeHamlibCheckRadio()
         return _FakeCivRadio()
 
     monkeypatch.setattr("rigplane.backends.factory.create_radio", fake_create_radio)
 
     async def fake_tcp_ready(host: str, port: int, *, timeout: float = 10.0) -> bool:
-        ready_ports.append(port)
+        ready_addresses.append((host, port))
         await await_until(
             args_file.exists, timeout=10.0, description="the fake rigctld's record"
         )
-        # ``-r`` must name the bridge's live back-side listener.
-        arguments = _recorded_argv(args_file)[1:]
-        back_host, _, back_port = arguments[arguments.index("-r") + 1].rpartition(":")
-        _reader, writer = await asyncio.open_connection(back_host, int(back_port))
-        writer.close()
-        await writer.wait_closed()
         return True
 
     monkeypatch.setattr(_validate, "_await_tcp_ready", fake_tcp_ready)
@@ -579,7 +583,12 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
     pairs = list(zip(arguments[::2], arguments[1::2], strict=True))
     assert sorted(flag for flag, _ in pairs) == ["-C", "-T", "-c", "-m", "-r", "-t"]
     flags = dict(pairs)
-    assert flags["-T"] == "127.0.0.1"
     assert flags["-m"] == "3091"
-    assert flags["-r"].startswith("127.0.0.1:")
-    assert [int(flags["-t"])] == ready_ports == client_ports
+    assert flags["-c"] == "164"  # the X6200 profile's CI-V address
+    assert flags["-C"] == DEFAULT_RIGCTLD_CONF
+    [(back_host, back_port)] = listener_addresses
+    assert back_host == "127.0.0.1"
+    assert flags["-r"] == f"{back_host}:{back_port}"
+    front = (flags["-T"], int(flags["-t"]))
+    assert front[0] == "127.0.0.1"
+    assert ready_addresses == client_addresses == [front]
