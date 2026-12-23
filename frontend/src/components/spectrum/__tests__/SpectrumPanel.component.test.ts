@@ -552,7 +552,7 @@ function setTuningBurstFrequency(receiver: 0 | 1, hz: number | null): void {
 
 const passbandHarness = vi.hoisted(() => ({
   rawWidth: 2_700 as number | null,
-  getFilterWidthFromRightEdgePx: vi.fn<typeof import('../passband-geometry')['getFilterWidthFromRightEdgePx']>(() => 2_700),
+  getFilterWidthFromRightEdgeHz: vi.fn<typeof import('$lib/radio/passband')['getFilterWidthFromRightEdgeHz']>(() => 2_700),
 }));
 
 // The fake takes its signature from the production method, so a changed argument list fails to compile here.
@@ -669,19 +669,20 @@ vi.mock('$lib/stores/capabilities.svelte', async (importOriginal) => ({
   hasDualReceiver: vi.fn(() => false),
 }));
 
+vi.mock('$lib/radio/passband', async (importOriginal) => ({
+  ...await importOriginal<typeof import('$lib/radio/passband')>(),
+  getFilterWidthFromRightEdgeHz: passbandHarness.getFilterWidthFromRightEdgeHz,
+}));
+
 vi.mock('../passband-geometry', () => ({
-  canResizeFromRightEdge: vi.fn((mode: string) => mode.toUpperCase() !== 'LSB'),
-  getFilterWidthFromRightEdgePx: passbandHarness.getFilterWidthFromRightEdgePx,
   getPassbandGeometry: vi.fn((
-    _mode: string,
-    passbandHz: number,
-    _shiftHz: number,
+    edges: import('$lib/radio/passband').PassbandEdges | null,
     spanHz: number,
     widthPx: number,
     tunePx?: number,
   ) => {
-    if (passbandHz <= 0 || spanHz <= 0 || widthPx <= 0) return null;
-    const projectedWidth = passbandHz / 100;
+    if (!edges || edges.highHz <= edges.lowHz || spanHz <= 0 || widthPx <= 0) return null;
+    const projectedWidth = (edges.highHz - edges.lowHz) / 100;
     const center = tunePx ?? widthPx / 2;
     return {
       leftPx: center - projectedWidth / 2,
@@ -984,7 +985,7 @@ beforeEach(() => {
   tuningBurstState.set('1', null);
   resetSharedTuningAccumulatorForTests();
   passbandHarness.rawWidth = 2_700;
-  passbandHarness.getFilterWidthFromRightEdgePx.mockImplementation(() => passbandHarness.rawWidth);
+  passbandHarness.getFilterWidthFromRightEdgeHz.mockImplementation(() => passbandHarness.rawWidth);
   spectrumRendererHarness.lastOptions = null as unknown as SpectrumRenderArgs[4];
   vi.clearAllMocks();
 });
@@ -3342,8 +3343,8 @@ describe('SpectrumPanel Observation authority and final-gesture intents', () => 
     pointer(zone, 'pointerdown', 22, 100);
     pointer(waterfall, 'pointermove', 22, 100);
     pointer(waterfall, 'pointerup', 22, 100);
-    expect(passbandHarness.getFilterWidthFromRightEdgePx).toHaveBeenCalledWith(
-      'USB', 0, 100_000, 200, 150, 5_000,
+    expect(passbandHarness.getFilterWidthFromRightEdgeHz).toHaveBeenCalledWith(
+      'USB', 0, 25_000,
     );
   });
 
@@ -4237,7 +4238,7 @@ describe('SDR scope source routing (MOR-3158)', () => {
         outOfRange, pixels: new Uint8Array([0, 128, 255]),
       });
       return Object.freeze({ state: 'current' as const, tuple: Object.freeze({
-        frequencyHz: 14_050_250, mode: 'USB', widthHz: 2_400, shiftHz: 0,
+        frequencyHz: 14_050_250, mode: 'USB', widthHz: 2_400, shiftHz: 0, shift: { kind: 'none' as const },
         frameMode: 0, startHz: 14_000_000, endHz: 14_100_000 }) });
     }
     const push = vi.spyOn(WaterfallRenderer.prototype, 'pushRow');
@@ -4323,7 +4324,7 @@ describe('managed scope projection (MOR-2367)', () => {
   function passband(state: 'current' | 'stale' | 'unknown' | 'unsupported' = 'current', frameMode = 0) {
     return state === 'current' || state === 'stale'
       ? Object.freeze({ state, tuple: Object.freeze({ frequencyHz: 14_050_250, mode: 'USB',
-        widthHz: 2_400, shiftHz: 0, frameMode, startHz: 14_000_000, endHz: 14_100_000 }) })
+        widthHz: 2_400, shiftHz: 0, shift: { kind: 'none' as const }, frameMode, startHz: 14_000_000, endHz: 14_100_000 }) })
       : Object.freeze({ state, reason: 'not-observed' });
   }
   function projection(state: 'current' | 'stale' | 'unknown' | 'unsupported' = 'current', frameMode = 0) {
@@ -4364,6 +4365,65 @@ describe('managed scope projection (MOR-2367)', () => {
     emitFrame(frame);
     return { target, props, onScopeDemandChange };
   }
+
+  it.each([
+    { mode: 'USB', outerHz: -200, lowHz: 300, highHz: 2200, handlePct: 52.2, dragPx: 1 },
+    { mode: 'DATA-L', outerHz: -200, lowHz: -2200, highHz: -300, handlePct: 47.8, dragPx: -1 },
+    { mode: 'DATA-L', outerHz: 300, lowHz: -2700, highHz: -300, handlePct: 47.3, dragPx: -1 },
+  ])('widens the $mode twin-PBT overlap (outer $outerHz Hz) when dragging away from the dial', async ({
+    mode, outerHz, lowHz, highHz, handlePct, dragPx,
+  }) => {
+    const geometry = await import('../passband-geometry');
+    const actual = await vi.importActual<typeof import('../passband-geometry')>('../passband-geometry');
+    const project = vi.mocked(geometry.getPassbandGeometry);
+    const previous = project.getMockImplementation()!;
+    project.mockImplementation(actual.getPassbandGeometry);
+    try {
+      runtimeHarness.state.currentCaps = IC7300_STEPPED_CAPABILITIES;
+      const shiftHz = (300 + outerHz) / 2;
+      authorityHarness.state.current = authority({ mode, ifShiftHz: shiftHz, pbtInnerHz: 300, pbtOuterHz: outerHz });
+      const { target } = managed({ state: 'current', tuple: {
+        frequencyHz: 14_050_250, mode, widthHz: 2_400, shiftHz,
+        shift: { kind: 'twin-pbt', innerHz: 300, outerHz },
+        frameMode: 0, startHz: 14_000_000, endHz: 14_100_000,
+      } });
+      await flushWaterfallPaint();
+      const { waterfall } = prepareGeometry(target);
+      const overlay = waterfall.querySelector<HTMLElement>('.passband-overlay')!;
+      const widthPct = (highHz - lowHz) / 1000;
+      expect(Number.parseFloat(overlay.style.left)).toBeCloseTo(50 + lowHz / 1000);
+      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(widthPct);
+      expect(spectrumRendererHarness.lastOptions.passband).toMatchObject({ lowHz, highHz });
+
+      const zone = waterfall.querySelector<HTMLElement>('.passband-resize-zone')!;
+      expect(Number.parseFloat(zone.style.left)).toBeCloseTo(handlePct);
+      const startX = handlePct * 2;
+      pointer(zone, 'pointerdown', 84, startX);
+      pointer(waterfall, 'pointermove', 84, startX + dragPx);
+      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(widthPct + 0.5);
+      pointer(waterfall, 'pointerup', 84, startX + dragPx);
+      expect(handlerHarness.filter.onFilterWidthCommit).toHaveBeenCalledExactlyOnceWith(2_900, 0, 17);
+      setFilterWidthLifecycle(pendingFilterWidthLifecycle(2_900, 0));
+      flushSync();
+      expect(Number.parseFloat(overlay.style.width)).toBeCloseTo(widthPct + 0.5);
+    } finally {
+      project.mockImplementation(previous);
+    }
+  });
+
+  it('shows the LSB twin-PBT overlap without a resize handle', async () => {
+    runtimeHarness.state.currentCaps = IC7300_STEPPED_CAPABILITIES;
+    authorityHarness.state.current = authority({ mode: 'LSB', ifShiftHz: 50, pbtInnerHz: 300, pbtOuterHz: -200 });
+    const { target } = managed({ state: 'current', tuple: {
+      frequencyHz: 14_050_250, mode: 'LSB', widthHz: 2_400, shiftHz: 50,
+      shift: { kind: 'twin-pbt', innerHz: 300, outerHz: -200 },
+      frameMode: 0, startHz: 14_000_000, endHz: 14_100_000,
+    } });
+    await flushWaterfallPaint();
+
+    expect(target.querySelector('.passband-overlay')).not.toBeNull();
+    expect(target.querySelector('.passband-resize-zone')).toBeNull();
+  });
 
   it.each([
     { model: 'IC-9700', mode: 1, startHz: 145_000_000, endHz: 146_000_000, tuneHz: 145_230_500, pct: 23.05 },
@@ -4738,7 +4798,7 @@ describe('managed scope projection (MOR-2367)', () => {
     // tuple's center: the visual center glides to the new confirmed center.
     region.set('value', {
       passband: Object.freeze({ state: 'current', tuple: Object.freeze({
-        frequencyHz: 14_050_000, mode: 'USB', widthHz: 2_400, shiftHz: 0, frameMode: 0,
+        frequencyHz: 14_050_000, mode: 'USB', widthHz: 2_400, shiftHz: 0, shift: { kind: 'none' as const }, frameMode: 0,
         startHz: 14_000_000, endHz: 14_100_000 }) }),
       demanded: true, setDemand: () => {},
     });
@@ -4750,7 +4810,7 @@ describe('managed scope projection (MOR-2367)', () => {
     flushSync();
     region.set('value', {
       passband: Object.freeze({ state: 'current', tuple: Object.freeze({
-        frequencyHz: 14_090_000, mode: 'USB', widthHz: 2_400, shiftHz: 0, frameMode: 0,
+        frequencyHz: 14_090_000, mode: 'USB', widthHz: 2_400, shiftHz: 0, shift: { kind: 'none' as const }, frameMode: 0,
         startHz: 14_010_000, endHz: 14_110_000 }) }),
       demanded: true, setDemand: () => {},
     });
@@ -5981,7 +6041,7 @@ describe('drag-to-tune live preview (MOR-4256)', () => {
 // commanded frequency; a late recentered frame never restarts or double-shifts.
 describe('center panorama motion (MOR-2464)', () => {
   const PANORAMA_TUPLE = Object.freeze({ frequencyHz: 14_050_000, mode: 'USB',
-    widthHz: 2_400, shiftHz: 0, frameMode: 0, startHz: 14_000_000, endHz: 14_100_000 });
+    widthHz: 2_400, shiftHz: 0, shift: { kind: 'none' as const }, frameMode: 0, startHz: 14_000_000, endHz: 14_100_000 });
   // Frame centered on `centerHz` (±halfSpan); `translatedDeltaHz` builds the
   // translated-stale variant whose frequency leads the frame.
   // MOR-4270: the frame window rides real wire frames (emitFrame) and the
@@ -7018,9 +7078,10 @@ describe('review corrections for requested View and sample retirement', () => {
   it.each(['zoom', 'preset'] as const)('resizes the real filter width in displayed %s coordinates', async (kind) => {
     const geometry = await import('../passband-geometry');
     const actual = await vi.importActual<typeof import('../passband-geometry')>('../passband-geometry');
-    const previousWidth = passbandHarness.getFilterWidthFromRightEdgePx.getMockImplementation()!;
+    const previousWidth = passbandHarness.getFilterWidthFromRightEdgeHz.getMockImplementation()!;
     const previousGeometry = vi.mocked(geometry.getPassbandGeometry).getMockImplementation()!;
-    passbandHarness.getFilterWidthFromRightEdgePx.mockImplementation(actual.getFilterWidthFromRightEdgePx);
+    const passband = await vi.importActual<typeof import('$lib/radio/passband')>('$lib/radio/passband');
+    passbandHarness.getFilterWidthFromRightEdgeHz.mockImplementation(passband.getFilterWidthFromRightEdgeHz);
     vi.mocked(geometry.getPassbandGeometry).mockImplementation(actual.getPassbandGeometry);
     let restore = noop;
     try {
@@ -7033,7 +7094,7 @@ describe('review corrections for requested View and sample retirement', () => {
       pointer(zone, 'pointerdown', 203, edge); pointer(waterfall, 'pointermove', 203, edge); pointer(waterfall, 'pointerup', 203, edge);
       expect(handlerHarness.filter.onFilterWidthCommit).toHaveBeenCalledExactlyOnceWith(2_500, 0, 17);
     } finally {
-      restore(); passbandHarness.getFilterWidthFromRightEdgePx.mockImplementation(previousWidth);
+      restore(); passbandHarness.getFilterWidthFromRightEdgeHz.mockImplementation(previousWidth);
       vi.mocked(geometry.getPassbandGeometry).mockImplementation(previousGeometry);
     }
   });
