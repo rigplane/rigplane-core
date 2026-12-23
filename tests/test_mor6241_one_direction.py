@@ -980,6 +980,7 @@ def _ws_send_binary(writer, payload: bytes) -> None:
     writer.write(header + masked)
 
 
+@pytest.mark.realtime(reason="real server socket plus a slow lease release in the test")
 async def test_web_socket_tx_push_refusal_ends_transmission(monkeypatch):
     """Real server and socket, session-path radio double whose TX arm raises
     the typed tx-only refusal; not hardware-verified."""
@@ -995,6 +996,7 @@ async def test_web_socket_tx_push_refusal_ends_transmission(monkeypatch):
         _ws_send_text,
     )
 
+    from rigplane.audio.session import TxLease
     from rigplane.audio.usb_driver import AudioDeviceSelectionError
     from rigplane.web.protocol import (
         AUDIO_CODEC_PCM16,
@@ -1003,6 +1005,17 @@ async def test_web_socket_tx_push_refusal_ends_transmission(monkeypatch):
     )
     from rigplane.web.server import WebConfig, WebServer
     from rigplane.ws import WS_OP_TEXT
+
+    # A slow lease release is real (the session converges the radio leg
+    # under it): the refusal must meet a clean state only when cleanup
+    # runs before the send.
+    _real_release = TxLease.release
+
+    async def _slow_release(self) -> None:
+        await _asyncio.sleep(0.05)
+        await _real_release(self)
+
+    monkeypatch.setattr(TxLease, "release", _slow_release)
 
     class _NoPlaybackRadio(_SessionLanRadio):
         tx_missing = True

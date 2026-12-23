@@ -710,6 +710,18 @@ describe('remote TX audio admission before managed PTT', () => {
       expect.stringContaining('transmit sound device was not found'),
       'txAudioStationDeviceMissing',
     );
+    // Receive was on (rig starts it) and stays on: no rx demand was
+    // dropped and no audio_stop for rx left the page.
+    expect(r.audioManager.rxEnabled).toBe(true);
+    expect(r.socket.sent.filter((raw) => {
+      if (typeof raw !== 'string') return false;
+      try {
+        const msg = JSON.parse(raw as string) as { type?: unknown; direction?: unknown };
+        return msg.type === 'audio_stop' && msg.direction === 'rx';
+      } catch {
+        return false;
+      }
+    })).toEqual([]);
   });
 });
 

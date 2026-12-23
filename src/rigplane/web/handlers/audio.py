@@ -4007,9 +4007,18 @@ class AudioHandler:
                 if refusal is not None:
                     # MOR-6241: the lease was granted without opening the
                     # device because nobody listens, so the first frame finds
-                    # it missing. Same ending as a refused start.
+                    # it missing. Same ending as a refused start: clean up
+                    # first (lease, facts), then tell the client, so the
+                    # refusal meets a clean state. A cleanup failure is
+                    # logged — the refusal still reaches the client.
+                    try:
+                        await self._abort_tx_start(self._tx_facts, True)
+                    except Exception:
+                        logger.warning(
+                            "audio: TX cleanup failed during push refusal",
+                            exc_info=True,
+                        )
                     await self._send_json(refusal)
-                    await self._abort_tx_start(self._tx_facts, True)
                     return
                 self._warn_tx_throttled(
                     "push_tx_error", "audio: push TX error", exc_info=True
