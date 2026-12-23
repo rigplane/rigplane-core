@@ -37,7 +37,6 @@ from rigplane.exceptions import CommandError
 from rigplane.runtime._poller_types import CommandQueue, PttOff, PttOn
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
-from rigplane.runtime.managed_tx_authority import ShutdownResult
 from rigplane.runtime.managed_tx_state import (
     ManagedTxEffect,
     ActuationOperation,
@@ -350,13 +349,18 @@ async def test_unkey_read_cancelled_unanswered_demotes_and_the_retry_settles():
 
 
 async def test_unkey_cancelled_during_unanswered_read_does_not_demote():
-    async with FakeRigctldServer(behavior=FakeRigctldBehavior(silent_commands={"t"})) as fake:
+    async with FakeRigctldServer(
+        behavior=FakeRigctldBehavior(silent_commands={"t"})
+    ) as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port, timeout=60.0)
         try:
             await radio.connect()
             unkey = asyncio.create_task(_unkey(radio, 1))
-            await await_until(lambda: "t" in fake.commands_seen, timeout=10.0,
-                              description="unanswered verification read")
+            await await_until(
+                lambda: "t" in fake.commands_seen,
+                timeout=10.0,
+                description="unanswered verification read",
+            )
             unkey.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await unkey
@@ -650,38 +654,78 @@ async def test_clean_restart_silent_ptt_read_recovers_receive_and_transmit(tmp_p
         replacement = None
         try:
             await server.start()
-            await await_until(lambda: composition.authority.snapshot_nowait().provider_generation is not None,
-                              timeout=_RECOVER_S, description="initial provider")
+            await await_until(
+                lambda: (
+                    composition.authority.snapshot_nowait().provider_generation
+                    is not None
+                ),
+                timeout=_RECOVER_S,
+                description="initial provider",
+            )
             assert not radio._ptt_read_demoted
             assert not composition.release_required
             before = composition.authority.snapshot_nowait().provider_generation
             await fake.stop()
-            await await_until(lambda: not radio.connected and
-                              composition.authority.snapshot_nowait().provider_generation is None,
-                              timeout=_RECOVER_S, description="provider disconnected")
+            await await_until(
+                lambda: (
+                    not radio.connected
+                    and composition.authority.snapshot_nowait().provider_generation
+                    is None
+                ),
+                timeout=_RECOVER_S,
+                description="provider disconnected",
+            )
             assert not radio._ptt_read_demoted
-            replacement = _TrackedRigctld(host=host, port=port,
-                behavior=FakeRigctldBehavior(silent_commands={"t"}))
+            replacement = _TrackedRigctld(
+                host=host,
+                port=port,
+                behavior=FakeRigctldBehavior(silent_commands={"t"}),
+            )
             replacement.state.frequency_hz = 14_123_000
             await replacement.start()
-            await await_until(lambda: composition.authority.snapshot_nowait().provider_generation not in (None, before),
-                              timeout=_RECOVER_S, description="replacement provider")
+            await await_until(
+                lambda: (
+                    composition.authority.snapshot_nowait().provider_generation
+                    not in (None, before)
+                ),
+                timeout=_RECOVER_S,
+                description="replacement provider",
+            )
             frequency = FieldPath.active("main", "freq_mode", "freq_hz")
-            await await_until(lambda: any(field.path == frequency and field.value == 14_123_000
-                              for field in server.command_state_store.snapshot().fields),
-                              timeout=_RECOVER_S, description="replacement receive state")
+            await await_until(
+                lambda: any(
+                    field.path == frequency and field.value == 14_123_000
+                    for field in server.command_state_store.snapshot().fields
+                ),
+                timeout=_RECOVER_S,
+                description="replacement receive state",
+            )
             status, state = await _http_json(server.port, "GET", "/api/v1/state")
             assert status == 200 and state["main"]["freqHz"] == 14_123_000
             assert "t" in replacement.commands_seen
             _assert_accepted(*await _command(server.port, "transmit_on"), "transmit_on")
-            await await_until(lambda: replacement.state.ptt == 1, timeout=_RECOVER_S,
-                              description="replacement keyed")
+            await await_until(
+                lambda: replacement.state.ptt == 1,
+                timeout=_RECOVER_S,
+                description="replacement keyed",
+            )
             _assert_accepted(*await _command(server.port, "force_off"), "force_off")
-            await await_until(lambda: not composition.release_required and replacement.state.ptt == 0,
-                              timeout=_RECOVER_S, description="replacement released")
-            writes = [(line, writers) for line, writers in replacement.ptt_writers if line in ("T 1", "T 0")]
+            await await_until(
+                lambda: not composition.release_required and replacement.state.ptt == 0,
+                timeout=_RECOVER_S,
+                description="replacement released",
+            )
+            writes = [
+                (line, writers)
+                for line, writers in replacement.ptt_writers
+                if line in ("T 1", "T 0")
+            ]
             on_index = next(i for i, (line, _) in enumerate(writes) if line == "T 1")
-            off_index = next(i for i, (line, _) in enumerate(writes) if i > on_index and line == "T 0")
+            off_index = next(
+                i
+                for i, (line, _) in enumerate(writes)
+                if i > on_index and line == "T 0"
+            )
             assert len(writes[on_index][1]) == 1
             assert writes[on_index][1] == writes[off_index][1]
         finally:
