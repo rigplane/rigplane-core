@@ -301,9 +301,9 @@ test.describe('the desktop shell with every field unobserved', () => {
       const title = await row.getAttribute('title');
       const value = await row.inputValue();
       await row.evaluate((element) => {
-        (element as Element & { sent: number }).sent = 0;
+        (element as unknown as { sent: number }).sent = 0;
         for (const type of ['input', 'change']) {
-          element.addEventListener(type, () => { (element as Element & { sent: number }).sent += 1; });
+          element.addEventListener(type, () => { (element as unknown as { sent: number }).sent += 1; });
         }
       });
       const calls = await page.evaluate(sliderCalls);
@@ -317,7 +317,7 @@ test.describe('the desktop shell with every field unobserved', () => {
       await throwEveryGesture(page, row, track, false);
 
       expect(await row.inputValue(), `row ${index} value`).toBe(value);
-      expect(await row.evaluate((element) => (element as Element & { sent: number }).sent),
+      expect(await row.evaluate((element) => (element as unknown as { sent: number }).sent),
         `row ${index} input/change events`).toBe(0);
       expect(await row.evaluate(subtreePaint), `row ${index} look after every gesture`).toEqual(untouched);
       expect(await page.evaluate(sliderCalls), `row ${index} reached the command bus`).toEqual(calls);
