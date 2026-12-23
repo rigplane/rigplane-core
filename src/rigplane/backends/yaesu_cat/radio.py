@@ -4927,7 +4927,11 @@ class YaesuCatRadio:
         """Read stored channels with ``MR`` and ``MT`` without selecting them.
 
         An unprogrammed channel answers ``?;`` and comes back empty. The
-        radio's tone frequency, DCS code and offset are not in ``MR``.
+        radio's tone frequency, DCS code and offset are not in ``MR``. A
+        channel the radio answered but whose record cannot be decoded comes
+        back ``unreadable`` and the rest of the page is still read
+        (MOR-6209); a timeout or lost connection still fails the request,
+        as does a reply for another channel.
         """
         memory = self.profile.memory
         if memory is None:
@@ -4935,6 +4939,22 @@ class YaesuCatRadio:
         if group != memory.first_group:
             raise ValueError(f"memory group must be {memory.first_group}, got {group}")
         entries: list[MemoryEntry] = []
+
+        def unreadable(exc: CatParseError, verb: str, channel: int) -> MemoryEntry:
+            # (MOR-6209) Only the asked channel's own undecodable line proves
+            # the slot unreadable. A template mismatch carries the raw line
+            # (``CatReadParseError``): one with another channel's address, or
+            # none, fails the request like a reply for another channel. The
+            # unassigned-mode-letter error carries no line (the template
+            # already matched) and stays unreadable, as before.
+            if isinstance(exc, CatReadParseError) and not exc.response.startswith(
+                f"{verb}{channel:05d}"
+            ):
+                raise CommandError(
+                    f"radio answered another memory channel to a read of {channel}"
+                ) from exc
+            return MemoryEntry(group=group, channel=channel, unreadable=True)
+
         for channel in channels:
             if not memory.first_channel <= channel <= memory.last_channel:
                 raise ValueError(
@@ -4952,34 +4972,40 @@ class YaesuCatRadio:
                         MemoryEntry(group=group, channel=channel, empty=True)
                     )
                     continue
-                except (CatParseError, CatTransportError) as exc:
+                except CatTransportError as exc:
                     raise CommandError(
                         f"unreadable memory channel {channel}: {exc}"
                     ) from exc
+                except CatParseError as exc:
+                    entries.append(unreadable(exc, "MR", channel))
+                    continue
                 try:
                     mt = await self._query(
                         "get_memory_tag", chan=chan, expect_rejection=True
                     )
                 except CatCommandRejected:
                     mt = {"chan": chan, "tag": ""}
-                except (CatParseError, CatTransportError) as exc:
+                except CatTransportError as exc:
                     raise CommandError(
                         f"unreadable memory tag {channel}: {exc}"
                     ) from exc
+                except CatParseError as exc:
+                    entries.append(unreadable(exc, "MT", channel))
+                    continue
+                if mr["chan"] != chan or mt["chan"] != chan:
+                    raise CommandError(
+                        f"radio answered another memory channel to a read of {channel}"
+                    )
                 try:
-                    if mt["chan"] != chan:
-                        raise ValueError(
-                            f"MT answered channel {mt['chan']!r} for {channel}"
-                        )
                     entries.append(
                         memory_entry_from_cat(
                             channel, mr, mt["tag"], self._mode_name(mr["mode"])
                         )
                     )
-                except (ValueError, CatParseError) as exc:
-                    raise CommandError(
-                        f"unreadable memory channel {channel}: {exc}"
-                    ) from exc
+                except ValueError:
+                    entries.append(
+                        MemoryEntry(group=group, channel=channel, unreadable=True)
+                    )
         return entries
 
     async def select_tuning_source(self, source: TuningSource) -> None:

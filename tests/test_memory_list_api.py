@@ -77,13 +77,10 @@ async def test_read_memory_entries_returns_slots_in_order_at_background_priority
 
 
 @pytest.mark.asyncio
-async def test_a_reply_for_another_slot_or_a_corrupt_one_is_an_error() -> None:
+async def test_a_reply_for_another_slot_is_an_error() -> None:
     other = _radio(answers={(0, 4): _IC705_GOLDEN[:3] + b"\x05" + _IC705_GOLDEN[4:]})
     with pytest.raises(CommandError, match="answered memory slot 0/5"):
         await other.read_memory_entries(0, [4])
-    corrupt = _radio(answers={(0, 4): _IC705_GOLDEN[:-1]})
-    with pytest.raises(CommandError, match="unreadable memory slot 0/4"):
-        await corrupt.read_memory_entries(0, [4])
 
 
 @pytest.mark.asyncio
@@ -121,7 +118,7 @@ async def test_memories_endpoint_serves_a_page_with_the_profile_bounds() -> None
     assert body["groups"] == {"first": 0, "last": 99}
     assert body["channels"] == {"first": 0, "last": 99}
     empty, entry = body["entries"][3:5]
-    assert empty == {"group": 0, "channel": 3, "empty": True}
+    assert empty == {"group": 0, "channel": 3, "empty": True, "status": "empty"}
     tx_block = {
         "frequencyHz": 146_940_000,
         "mode": "FM",
@@ -139,6 +136,7 @@ async def test_memories_endpoint_serves_a_page_with_the_profile_bounds() -> None
         "group": 0,
         "channel": 4,
         "empty": False,
+        "status": "stored",
         "name": "TEST RPT",
         "frequencyHz": 146_940_000,
         "mode": "FM",
@@ -194,12 +192,25 @@ async def test_memories_endpoint_unsupported_radio_and_missing_radio() -> None:
 
 @pytest.mark.asyncio
 async def test_memories_endpoint_maps_radio_failures() -> None:
-    radio = _radio(answers={(0, 0): _IC705_GOLDEN[:-1]})
+    other = _IC705_GOLDEN[:3] + b"\x05" + _IC705_GOLDEN[4:]
+    radio = _radio(answers={(0, 0): other})
     status, body = await _get(radio, "/api/v1/memories?count=1")
     assert (status, body["error"]) == (502, "memory_read_failed")
     radio._connected = False
     status, body = await _get(radio, "/api/v1/memories?count=1")
     assert (status, body["error"]) == (503, "not_connected")
+    json.dumps(body)
+
+
+@pytest.mark.asyncio
+async def test_memories_endpoint_serves_an_unreadable_slot_with_the_rest() -> None:
+    slot0 = _IC705_GOLDEN[:3] + b"\x00" + _IC705_GOLDEN[4:-1]  # slot 0/0, record cut
+    radio = _radio(answers={(0, 0): slot0})
+    status, body = await _get(radio, "/api/v1/memories?count=1")
+    assert status == 200
+    assert body["entries"] == [
+        {"group": 0, "channel": 0, "empty": False, "status": "unreadable"}
+    ]
     json.dumps(body)
 
 

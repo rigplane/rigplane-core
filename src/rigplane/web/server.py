@@ -107,6 +107,7 @@ from ..runtime.controller_authority import (
     ControllerAuthority,
     ControllerError,
     ControllerTicket,
+    without_controller_ticket,
 )
 from ..runtime.managed_tx_authority import ManagedTxAuthority
 from ..runtime.managed_tx_state import (
@@ -204,8 +205,10 @@ from .handlers import (  # noqa: TID251
     ScopeHandler,
 )
 from .handlers.audio import (  # noqa: TID251
+    LISTENING_VOICE_MODES,
     ListeningPipelineFactory,
     browser_tx_audio_facts,
+    listening_settings_factory,
 )
 from .handlers.control import _consume_normalized_level_unit  # noqa: TID251
 from .handlers.rigctl import OpenRigctlChannel, RigctlChannelHandler  # noqa: TID251
@@ -5868,6 +5871,21 @@ class WebServer:
             else (),
         ).to_json()
         payload.update(self._get_meter_cal_payload())
+        factory = self._config.listening_pipeline_factory
+        if factory is not None and "audio" in caps:
+            tags = caps | {"rx_noise_suppression"}
+            if listening_settings_factory(factory) is not None:
+                tags.add("rx_noise_suppression_settings")
+            payload["capabilities"] = sorted(tags)
+            families = payload["modeFamilies"]
+            voice = [
+                mode
+                for mode in payload["modes"]
+                if mode in LISTENING_VOICE_MODES
+                and not any(mode in modes for modes in families.values())
+            ]
+            if voice:
+                families["voice"] = voice
         if self.command_state_store.provider_generation != snapshot.provider_generation:
             if _delivery_attempt + 1 < _DELIVERY_EPOCH_ATTEMPTS:
                 await self._serve_capabilities(
@@ -8307,12 +8325,15 @@ class WebServer:
         from .transport.webrtc_session import WebRtcSessionError  # noqa: TID251
 
         try:
-            result = await self._webrtc_session_manager().negotiate(
-                offer.sdp,
-                offer.type,
-                offer.ice_servers,
-                correlation_id=offer.correlation_id,
-            )
+            # The session outlives this request: negotiate without its
+            # ticket, so no session task ever starts with it.
+            with without_controller_ticket():
+                result = await self._webrtc_session_manager().negotiate(
+                    offer.sdp,
+                    offer.type,
+                    offer.ice_servers,
+                    correlation_id=offer.correlation_id,
+                )
         except WebRtcSessionError as exc:
             await self._webrtc_error(
                 writer, 400, "Bad Request", WebRtcRequestError("sdp_error", str(exc))
@@ -9164,9 +9185,8 @@ class WebServer:
             if ticket is None or kind == "api":
                 # No ambient session on the api channel — keyless or keyed:
                 # every request carries and validates its own key through
-                # the shared HTTP gate (the per-request credential, or the
-                # ordinary sessionless ticket, exactly like HTTP), so
-                # request tasks never inherit the attachment ticket.
+                # the shared HTTP gate (the session itself holds no
+                # ticket: ``negotiate`` drops the offer ticket).
                 await handler.run()
             else:
                 with self._controller.bind(ticket):

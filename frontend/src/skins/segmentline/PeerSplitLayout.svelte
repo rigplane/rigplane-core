@@ -16,6 +16,7 @@
   // see `DualReceiverCockpit.svelte`'s identical import for the full
   // rationale (MOR-1070 evidence run finding N4).
   import '../../components-v2/theme/index';
+  import type { ManagedScopeRegion } from '$lib/runtime/adapters/scope-display-projection';
   import type { ScopeStream } from '$lib/runtime/scope-stream';
   import ScaledStage from '../../primitives/stage/ScaledStage.svelte';
   import SemanticRadioSurfaces from '../../components-v2/wiring/SemanticRadioSurfaces.svelte';
@@ -46,6 +47,7 @@
     displayVariant?: LcdDisplayVariantId;
   }
   let { canvasW, canvasH, minScale, displayVariant = 'peer' }: Props = $props();
+  let managedScopeRegion = $state<ManagedScopeRegion>();
 
   /**
    * The selected face declares exactly one potential LCD producer. The
@@ -62,7 +64,7 @@
 </script>
 
 {#snippet readonlyDisplay(view: RadioViewModel, scopeStream: ScopeStream | null, audioScopeStream: ScopeStream | null)}
-  {@const model = projectPeerSplitDisplay(view)}
+  {@const model = { ...projectPeerSplitDisplay(view), rfPassband: managedScopeRegion?.passband }}
       {#snippet peer()}<PeerSplitDisplay {model} scopeStream={audioScopeStream} />{/snippet}
       {#snippet dominant()}<DominantUnifiedDisplay {model} {scopeStream} />{/snippet}
       {#snippet centerstage()}<CenterstageDisplay {model} {scopeStream} />{/snippet}
@@ -80,6 +82,7 @@
   <ScaledStage nativeW={canvasW} nativeH={canvasH} {minScale}>
     <div class="peer-split-glass" data-testid="peer-split-glass">
       <SemanticRadioSurfaces strips="dual" {displayFrameSource} {readonlyDisplay}
+        scopeManaged={displayFrameSource === 'hardware'} bind:managedScopeRegion
         displayAudioScope={displayVariant === 'peer' || displayVariant === 'panadapter'} />
     </div>
   </ScaledStage>

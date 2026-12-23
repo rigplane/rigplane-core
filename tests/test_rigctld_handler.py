@@ -7144,25 +7144,51 @@ async def test_link_down_reads_answer_error_not_cached_values(
 
 
 @pytest.mark.asyncio
-async def test_link_down_refuses_writes_including_unkey(
+async def test_link_down_refuses_ordinary_writes(
     mock_radio: AsyncMock,
 ) -> None:
-    """MOR-4157: ``T 0`` on a lost link reports not-delivered, not RPRT 0."""
+    """MOR-4157: a write nothing can deliver on a lost link reports
+    not-delivered, not RPRT 0. (The unkey is the exception: next test.)"""
     radio = _mirror_radio_with_cached_state(mock_radio)
     radio.connected = False
     handler = RigctldHandler(radio, RigctldConfig())
-
-    resp = await handler.execute(set_cmd("set_ptt", "0"))
-
-    assert not resp.ok
-    assert resp.error == HamlibError.ETIMEOUT
-    radio.set_ptt.assert_not_awaited()
 
     resp = await handler.execute(set_cmd("set_freq", "14074000"))
 
     assert not resp.ok
     assert resp.error == HamlibError.ETIMEOUT
     radio.set_freq.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("radio_outcome", "expected"),
+    [
+        (None, HamlibError.OK),
+        (IcomConnectionError("lost"), HamlibError.EIO),
+        (IcomTimeoutError("silent"), HamlibError.ETIMEOUT),
+    ],
+    ids=["written", "refused-by-the-radio", "timed-out"],
+)
+async def test_link_down_attempts_the_unkey_and_answers_its_real_result(
+    mock_radio: AsyncMock, radio_outcome: Exception | None, expected: HamlibError
+) -> None:
+    """MOR-1814: a lost link refuses every other command before the radio;
+    the release of transmit is attempted and the reply is the write's own
+    result.
+
+    RED on the old gate: it answered ``ETIMEOUT`` without one call to the
+    radio, so a link the handler believed down could never be unkeyed.
+    """
+    radio = _mirror_radio_with_cached_state(mock_radio)
+    radio.connected = False
+    radio.set_ptt.side_effect = radio_outcome
+    handler = RigctldHandler(radio, RigctldConfig())
+
+    resp = await handler.execute(set_cmd("set_ptt", "0"))
+
+    assert resp.error == expected
+    radio.set_ptt.assert_awaited_once_with(False)
 
 
 @pytest.mark.asyncio

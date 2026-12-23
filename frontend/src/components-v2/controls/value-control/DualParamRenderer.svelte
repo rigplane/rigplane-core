@@ -439,7 +439,7 @@
     position: absolute;
     left: var(--vc-thumb-pct);
     top: 50%;
-    transform: translate(-50%, -50%);
+    transform: translate(calc(-1 * var(--vc-thumb-pct)), -50%);
     width: var(--vc-illum-thumb-width);
     height: var(--vc-illum-thumb-height);
     border-radius: 3px;
@@ -568,7 +568,7 @@
     position: absolute;
     left: var(--vc-thumb-pct);
     top: 50%;
-    transform: translate(-50%, -50%);
+    transform: translate(calc(-1 * var(--vc-thumb-pct)), -50%);
     width: var(--vc-thumb-size, 10px);
     height: var(--vc-thumb-size, 10px);
     border-radius: 2px;

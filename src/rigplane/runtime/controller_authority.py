@@ -96,6 +96,21 @@ class _Session:
 _current: ContextVar[ControllerTicket | None] = ContextVar("controller", default=None)
 
 
+@contextmanager
+def without_controller_ticket() -> Iterator[None]:
+    """Run with no ambient controller ticket.
+
+    A task that outlives its creating HTTP request must not start with
+    that request's ticket: after a revoke ``capture()`` would keep
+    returning the stale one.
+    """
+    token = _current.set(None)
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
 class ControllerStatus(TypedDict):
     protocol_version: Literal[1]
     mode: Literal["local", "remote"]
