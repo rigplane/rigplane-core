@@ -14,12 +14,29 @@ export const FOCUSABLE_SELECTOR =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), ' +
   'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+/**
+ * MOR-6204: a control CSS hid (the Memory window's group rail below its
+ * container breakpoint, `display: none`) still matches the focusable
+ * selector but can never take focus — Tab onto it stalls the cycle on a
+ * control that is not there. Browsers answer through `checkVisibility`; a
+ * layout-less test DOM falls back to the inline-style/hidden walk.
+ */
+function canTakeFocus(element: HTMLElement): boolean {
+  for (let node: HTMLElement | null = element; node !== null; node = node.parentElement) {
+    if (node.hidden || node.style.display === 'none' || node.style.visibility === 'hidden') {
+      return false;
+    }
+  }
+  return typeof element.checkVisibility !== 'function'
+    || element.checkVisibility({ checkVisibilityCSS: true });
+}
+
 /** Focusable controls inside `container`, in tab order. */
 export function queryFocusable(
   container: ParentNode,
   selector: string = FOCUSABLE_SELECTOR,
 ): HTMLElement[] {
-  return [...container.querySelectorAll<HTMLElement>(selector)];
+  return [...container.querySelectorAll<HTMLElement>(selector)].filter(canTakeFocus);
 }
 
 /**
