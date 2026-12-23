@@ -3045,6 +3045,30 @@ class FakeAudioBackend:
         return stream
 
 
+class RefreshingFakeAudioBackend(FakeAudioBackend):
+    """FakeAudioBackend that also implements DeviceRefreshingBackend (MOR-4338).
+
+    ``FakeAudioBackend`` itself deliberately has no ``refresh_devices``: a
+    plain fake must keep the "no rescan available" shape so tests of the
+    driver's first-try failure path stay on it. Tests that need the driver's
+    re-scan-and-retry path exactly as with ``PortAudioBackend`` use this
+    subclass instead (MOR-6056). The fake holds no OS list to re-read;
+    returning ``refresh_devices_result`` (default ``True``) mirrors
+    ``PortAudioBackend.refresh_devices`` reporting the scan ran. Calls are
+    counted in ``refresh_devices_calls``.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.refresh_devices_calls = 0
+        self.refresh_devices_result = True
+
+    def refresh_devices(self) -> bool:
+        """Re-scan the OS audio devices (DeviceRefreshingBackend, MOR-4338)."""
+        self.refresh_devices_calls += 1
+        return self.refresh_devices_result
+
+
 __all__ = [
     "AudioBackend",
     "AudioDeviceBusyError",
@@ -3060,6 +3084,7 @@ __all__ = [
     "FakeRxStream",
     "FakeTxStream",
     "PortAudioBackend",
+    "RefreshingFakeAudioBackend",
     "device_scan_generation",
     "portaudio_native_access",
     "RxStreamHealth",

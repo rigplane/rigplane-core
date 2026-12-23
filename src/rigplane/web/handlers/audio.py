@@ -2947,6 +2947,7 @@ class AudioHandler:
                     if facts.path == "session":
                         if self._tx_lease is None or self._tx_lease.released:
                             self._tx_lease = await start("web")
+                            self._tx_lease.never_waits = True
                     elif facts.path == "pcm":
                         await start(sample_rate=self._tx_sample_rate())
                     else:

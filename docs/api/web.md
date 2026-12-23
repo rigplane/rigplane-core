@@ -487,7 +487,7 @@ no radio is configured.
 
 Dispatcher and outage regression coverage is in
 `tests/test_audio_rebuild_demand.py: test_audio_cut_returns_with_one_retry_after_failed`
-and `tests/test_audio_rebuild_demand.py: test_web_audio_retry_refuses_when_no_lan_repair_applies`.
+and `tests/test_audio_rebuild_demand.py: test_web_audio_retry_refuses_when_repair_preconditions_missing`.
 Receive-loop coverage is in
 `tests/test_audio_rebuild_demand.py: test_control_run_receives_while_audio_retry_connect_is_pending`;
 TX refusal coverage is in
@@ -1418,7 +1418,7 @@ audio-only repair attempt, the same field carries `stage: rx_recovery`,
 re-arming alone does not clear it; fresh RX frames must resume. The retained
 fact and WARNING log event `rx_audio_restore_failed` do not require an embedder
 callback (`src/rigplane/audio/session.py: AudioSession.mark_rx_restore_failed`,
-`src/rigplane/runtime/radio.py: CoreRadio._run_audio_silence_repair`,
+`src/rigplane/audio/rx_repair.py: RxSilenceRepair._run_audio_silence_repair`,
 `src/rigplane/web/handlers/audio.py: AudioBroadcaster.rx_start_status`).
 Consumers should tolerate unfamiliar failure codes. Pairing refusals with candidates
 add this field to `failure`:

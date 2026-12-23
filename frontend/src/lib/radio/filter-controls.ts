@@ -270,7 +270,8 @@ export type NrLevelProjection = Readonly<{
 }>;
 
 /** The `controls` entries served by the shared contract path (MOR-2475). */
-export type ControlDomainKey = 'nr_level' | 'manual_notch_freq' | 'nb_depth';
+export type ControlDomainKey =
+  'nr_level' | 'manual_notch_freq' | 'nb_depth' | 'break_in_delay';
 
 type ControlSpec = Readonly<{
   /** Capability tag whose declaration makes the control adjustable; `null`
@@ -285,6 +286,7 @@ const CONTROL_SPECS: Readonly<Record<ControlDomainKey, ControlSpec>> = {
   nr_level: { capability: 'nr', defaults: CONTROL_DEFAULTS.nr_level },
   manual_notch_freq: { capability: null, defaults: null },
   nb_depth: { capability: null, defaults: null },
+  break_in_delay: { capability: null, defaults: null },
 };
 
 const nrLevelContracts = new WeakMap<ControlDisplayRange, NrLevelContract>();
@@ -520,6 +522,28 @@ export function resolveControlContract(
   } catch {
     return emptyControlContract();
   }
+}
+
+/** Every display value of a published control, in code order, for a control
+ *  whose values are unevenly spaced: its slider runs over the positions in this
+ *  list. `null` when the radio publishes nothing usable. */
+export function controlDisplaySteps(
+  caps: Capabilities | null | undefined,
+  key: ControlDomainKey,
+): number[] | null {
+  const contract = resolveControlContract(caps, key);
+  const domain = contract.displayDomain;
+  if (!domain) return null;
+  const first = contract.displayToRaw(domain.min);
+  const last = contract.displayToRaw(domain.max);
+  if (first === null || last === null) return null;
+  const steps: number[] = [];
+  for (let raw = first; raw <= last; raw += 1) {
+    const value = contract.rawToDisplay(raw);
+    if (value === null) return null;
+    steps.push(value);
+  }
+  return steps;
 }
 
 /** Resolve NR display/readback and command encoding from the shared contract. */
