@@ -18,6 +18,7 @@ export interface DspFiniteHandles {
   readonly compactNr?: Snippet;
   readonly compactManualNotch?: Snippet;
   readonly compactAutoNotch?: Snippet;
+  readonly compactRnn?: Snippet;
   readonly agcMode: Snippet<[rfFrontEndRow?: boolean]>;
 }
 
