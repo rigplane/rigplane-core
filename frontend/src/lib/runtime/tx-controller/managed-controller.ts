@@ -46,6 +46,7 @@ export class ManagedTxController {
   #transmitSubmittedGeneration: number | null = null;
   #onCycle: OnCycle = null;
   #onCycleSerial = 0;
+  #endedLatchCycle: number | null = null;
   #audioPreparation: Promise<boolean> | null = null;
   #audioNeedsCleanup = false;
   #forceOffInFlight: Promise<void> | null = null;
@@ -80,8 +81,10 @@ export class ManagedTxController {
       && (revision === null || (this.dependencies.snapshotRevision?.() ?? revision) > revision)
     ) {
       const state = this.dependencies.snapshot();
-      if (state.fresh && (state.intent === null || (this.#flow === 'transmit' && state.intent !== 'latched'))) {
+      if (state.fresh && state.intent === null) {
         this.#cleanupSupersededOn();
+      } else if (state.fresh && this.#flow === 'transmit' && state.intent === 'momentary') {
+        this.#endedLatchCycle = onCycle.cycle;
       }
     }
   }
@@ -170,16 +173,20 @@ export class ManagedTxController {
   }
 
   async #forceOff(options: { automatic?: boolean }): Promise<void> {
-    const hadOwnLatch = this.#hasOwnLatch();
-    const generation = ++this.#generation;
+    if (this.#hasOwnLatch() && !options.automatic) this.#latchStopUnconfirmed = true;
+    ++this.#generation;
     this.#flow = 'idle';
     this.#pttAttempted = false;
     this.#onCycle = null;
-    try { this.#latchStopUnconfirmed = (await this.dependencies.submit('force_off')) !== 'accepted' && hadOwnLatch; }
-    catch { this.#latchStopUnconfirmed = hadOwnLatch; this.dependencies.invalidate(); }
+    try {
+      if (await this.dependencies.submit('force_off') === 'accepted') {
+        this.#latchStopUnconfirmed = false;
+      }
+    }
+    catch { this.dependencies.invalidate(); }
     finally {
       if (!options.automatic) setTxError(false);
-      if (this.#generation === generation) this.#stopAudio({ automatic: options.automatic === true });
+      this.#stopAudio({ automatic: options.automatic === true });
       this.#publish();
     }
   }
@@ -285,7 +292,9 @@ export class ManagedTxController {
     return this.#latchStopUnconfirmed
       || (this.#flow === 'transmit'
         && (this.#transmitSubmittedGeneration === this.#generation
-          || (this.#onCycle !== null && 'cycle' in this.#onCycle)));
+          || (this.#onCycle !== null
+            && 'cycle' in this.#onCycle
+            && this.#onCycle.cycle !== this.#endedLatchCycle)));
   }
 
   #completeOnCycle(): void {

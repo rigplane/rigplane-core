@@ -61,7 +61,7 @@ function admitted(command: string): Intent | null {
 test.use({ hasTouch: true, isMobile: true });
 
 /**
- * MOR-6372 step 1: optional fake-server controls. The fake keeps one
+ * MOR-6372: optional fake-server controls. The fake keeps one
  * server-side intent and behaves like the real authority for these cases:
  * a `ptt_on` while the intent is `transmit` is refused with the
  * `web/handlers/control.py` refusal envelope (`ok: false`); `force_off`
@@ -78,6 +78,8 @@ interface PrepareControls {
   readDelayMs?: number;
   /** Latency on WS command responses (a server round trip). */
   wsDelayMs?: number;
+  /** Abort the first `force_off` POST to simulate a failed stop request. */
+  failFirstForceOff?: boolean;
 }
 
 /** What the page sent, in send order, plus the fake's server-side intent. */
@@ -87,6 +89,7 @@ async function prepare(page: Page, controls: PrepareControls = {}): Promise<Comm
   const commands: string[] = [];
   let intent: Intent = controls.initialIntent ?? 'rx';
   let transmitOnPosted = false;
+  let forceOffAborted = false;
   await page.addInitScript((value) => {
     localStorage.setItem('rigplane:workspace', JSON.stringify(value));
     localStorage.setItem('rigplane.i18n.locale', 'en-US');
@@ -118,7 +121,25 @@ async function prepare(page: Page, controls: PrepareControls = {}): Promise<Comm
     if (request.method() === 'POST' && pathname === '/api/v1/managed-transmit/command') {
       const { operation } = request.postDataJSON() as { operation: string };
       commands.push(operation);
+      if (operation === 'force_off' && controls.failFirstForceOff === true && !forceOffAborted) {
+        forceOffAborted = true;
+        await route.abort('failed');
+        return;
+      }
       if (operation === 'transmit_on') {
+        if (intent === 'ptt') {
+          await route.fulfill({
+            status: 409,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: false,
+              operation,
+              result: 'rejected',
+              code: 'tx_held_by_other',
+            }),
+          });
+          return;
+        }
         transmitOnPosted = true;
         // Idempotent accept, like the real authority: a second latch while
         // the intent is `transmit` stays keyed instead of refusing.
@@ -179,7 +200,7 @@ async function prepare(page: Page, controls: PrepareControls = {}): Promise<Comm
       if (frame.type !== 'cmd' || !frame.id || !frame.name) return;
       commands.push(frame.name);
       const wsDelay = controls.wsDelayMs ?? 0;
-      if (frame.name === 'ptt_on' && intent === 'transmit') {
+      if ((frame.name === 'ptt_on' || frame.name === 'ptt_off') && intent === 'transmit') {
         const refusal = JSON.stringify({
           type: 'response',
           id: frame.id,
@@ -353,10 +374,10 @@ test('the page becoming hidden ends a held FAB press before the finger lifts', a
   expect(commands).toEqual(['ptt_on', 'ptt_off']);
 });
 
-// ── MOR-6372 step 1: the page's own latch must end on PTT ──
+// ── MOR-6372: the page's own latch must end on PTT ──
 // A press on PTT while this page's own latch is on its way or on sends the
 // stop, also with stale or missing data. A transmission this page did not
-// start is not touched. Step 2 builds the product side; these tests pin the
+// start is not touched. These tests pin the
 // contract. Assertions read the fake's server-side intent ("radio is keyed
 // or not") and the commands in send order, not only button classes.
 
@@ -415,6 +436,28 @@ test('MOR-6372: a tap ends the own latch even when the readback is gone', async 
   await tapFab(page);
   await expect.poll(() => commands, { timeout: 3_000 }).toContain('force_off');
   expect(orderedBefore(commands, 'transmit_on', 'force_off')).toBe(true);
+  await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
+  await expect(page.getByText(TX_START_REFUSED)).toHaveCount(0);
+});
+
+test('MOR-6372: when the first force_off POST fails after a failed read, the second tap still stops the own latch', async ({ page }) => {
+  const commands = await prepare(page, {
+    failReadsAfterTransmitOn: true,
+    failFirstForceOff: true,
+    wsDelayMs: 150,
+  });
+  await openReadyForLatch(page);
+  await doubleTapFab(page);
+  await expect.poll(() => commands).toContain('transmit_on');
+  await expect.poll(() => commands.intent()).toBe('transmit');
+
+  await page.waitForTimeout(1000);
+  await tapFab(page);
+  await expect.poll(() => commands.filter((command) => command === 'force_off').length, { timeout: 3_000 }).toBe(1);
+  expect(commands.intent()).toBe('transmit');
+
+  await tapFab(page);
+  await expect.poll(() => commands.filter((command) => command === 'force_off').length, { timeout: 3_000 }).toBe(2);
   await expect.poll(() => commands.intent(), { timeout: 2_000 }).toBe('rx');
   await expect(page.getByText(TX_START_REFUSED)).toHaveCount(0);
 });

@@ -284,7 +284,7 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     expect(rig.pttCalls).toEqual(['ptt_on']);
   });
 
-  it('p. stop submit pending, new hold accepted, then stop resolves: hold audio is not stopped', async () => {
+  it('p. while a stop is unanswered the next press sends force_off again and no ptt_on; after accepted the next press is a hold with open audio', async () => {
     const rig = createFakeRig();
     rig.controller.transmitOn();
     await flush();
@@ -295,13 +295,23 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     await flush();
     await rig.controller.pttOff();
 
+    const secondStop = deferred<Outcome>();
+    rig.holdForceOffWith(secondStop.promise);
     rig.controller.pttOn();
     await flush();
-    expect(rig.isAudioOpen()).toBe(true);
+    await rig.controller.pttOff();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off', 'force_off']);
+    expect(rig.pttCalls).toEqual([]);
 
     stop.resolve('accepted');
+    secondStop.resolve('accepted');
     await flush();
 
+    rig.controller.pttOn();
+    await flush();
+
+    expect(rig.pttCalls).toEqual(['ptt_on']);
     expect(rig.isAudioOpen()).toBe(true);
   });
 
@@ -336,5 +346,70 @@ describe('ManagedTxController own-latch stop (MOR-6372)', () => {
     await rig.controller.pttOff();
 
     expect(rig.pttCalls).toEqual(['ptt_on', 'ptt_off']);
+  });
+
+  it('t. stop unanswered, then a fresh snapshot with nothing transmitting, then the old stop throws: the next press is a hold', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    const stop = deferred<Outcome>();
+    rig.holdForceOffWith(stop.promise);
+    rig.controller.pttOn();
+    await flush();
+    await rig.controller.pttOff();
+
+    rig.setState({ fresh: true, intent: null });
+    await rig.controller.refresh();
+    stop.reject(new Error('network'));
+    await flush();
+
+    rig.controller.pttOn();
+    await flush();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+    expect(rig.isAudioOpen()).toBe(true);
+  });
+
+  it('u. stop unanswered, abandonSession(), then the old stop throws: the next press is a hold', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    const stop = deferred<Outcome>();
+    rig.holdForceOffWith(stop.promise);
+    rig.controller.pttOn();
+    await flush();
+    await rig.controller.pttOff();
+
+    rig.controller.abandonSession();
+    stop.reject(new Error('network'));
+    await flush();
+
+    rig.controller.pttOn();
+    await flush();
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+    expect(rig.pttCalls).toEqual(['ptt_on']);
+    expect(rig.isAudioOpen()).toBe(true);
+  });
+
+  it('v. automatic stop in flight, then a manual forceOff(): joined, one command', async () => {
+    const rig = createFakeRig();
+    rig.controller.transmitOn();
+    await flush();
+
+    const stop = deferred<Outcome>();
+    rig.holdForceOffWith(stop.promise);
+    const automatic = rig.controller.forceOff({ automatic: true });
+    await flush();
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
+
+    const manual = rig.controller.forceOff();
+    stop.resolve('accepted');
+    await Promise.all([automatic, manual]);
+
+    expect(rig.submitCalls).toEqual(['transmit_on', 'force_off']);
   });
 });
