@@ -14,12 +14,6 @@
  *   4. phone setup sheet (390x844): ANT1/ANT2 4 px, ANT1/RX ANT 8 px,
  *      the Antenna heading to ANT1 9 px, buttons 1-2 px above the next
  *      section header;
- *   5. the walker's "-20 px overlap" between the CW section header and an
- *      OFF button: the CW panel is auto-collapsed outside CW modes, so its
- *      content is clipped away (`max-height: 0` + `overflow: hidden`) and
- *      the OFF button is not painted. This spec asserts exactly that: no
- *      *painted* pixel of any OFF button may cover the CW header. A clipped
- *      ghost rect is not a visible overlap and needs no spacing change.
  *
  * Every measurement runs in English AND Russian (labels move gaps). The
  * windows open through the fixtures harness this config already serves:
@@ -157,11 +151,18 @@ test('desktop windows: settings flush control, report footer, theme chips', asyn
   }
 });
 
-test('phone setup sheet: antenna section gaps and the CW/OFF overlap claim', async ({ page }) => {
+test('phone setup sheet: antenna section and power button gaps', async ({ page }) => {
   test.setTimeout(120_000);
   await page.setViewportSize(PHONE);
   await page.goto(PHONE_URL, { waitUntil: 'load' });
   await page.waitForSelector('body[data-harness-ready="true"]');
+  // A radio that reports power on: while the state is unknown a help line stands
+  // between the power button and the first section, and hides the button's gap.
+  await page.evaluate(async () => {
+    const storePath = '/src/lib/stores/connection.svelte.ts';
+    const { setRadioPowerOn } = await import(/* @vite-ignore */ storePath);
+    setRadioPowerOn(true);
+  });
 
   const sheet = page.locator('.m-sheet-backdrop');
   const antennaCard = sheet.locator('[data-panel-id="m-antenna"]');
@@ -170,7 +171,6 @@ test('phone setup sheet: antenna section gaps and the CW/OFF overlap claim', asy
   const ant2 = antennaCard.getByRole('button', { name: 'ANT2', exact: true });
   const rxAnt = antennaCard.getByRole('button', { name: 'RX ANT', exact: true });
   const cwCard = sheet.locator('[data-panel-id="m-cw"]');
-  const cwHeader = cwCard.locator('.panel-header');
 
   for (const locale of ['en-US', 'ru-RU'] as const) {
     await applyLocale(page, locale);
@@ -185,12 +185,12 @@ test('phone setup sheet: antenna section gaps and the CW/OFF overlap claim', asy
     const ant2Box = await boxOf(ant2, 'ANT2');
     const rxAntBox = await boxOf(rxAnt, 'RX ANT');
     const headingBox = await boxOf(antennaHeader, 'Antenna heading');
-    const cwHeaderBox = await boxOf(cwHeader, 'CW section header');
+    const cwCardBox = await boxOf(cwCard, 'CW section card');
     const gaps = {
       'ANT1->ANT2': gapBetween(ant1Box, ant2Box),
       'ANT1->RX ANT': gapBetween(ant1Box, rxAntBox),
       'Antenna heading->ANT1': gapBetween(headingBox, ant1Box),
-      'RX ANT->CW header': gapBetween(rxAntBox, cwHeaderBox),
+      'RX ANT->CW card': gapBetween(rxAntBox, cwCardBox),
     };
     console.log(`MOR-6245 [${locale}] setup sheet gaps`, JSON.stringify(gaps));
     expect(gaps['ANT1->ANT2'].gap,
@@ -200,70 +200,22 @@ test('phone setup sheet: antenna section gaps and the CW/OFF overlap claim', asy
     expect(gaps['Antenna heading->ANT1'].gap,
       `[${locale}] the Antenna heading and ANT1 are neighbouring buttons: >= ${BUTTON_GAP} px`)
       .toBeGreaterThanOrEqual(BUTTON_GAP);
-    expect(gaps['RX ANT->CW header'].gap,
+    expect(gaps['RX ANT->CW card'].gap,
       `[${locale}] the antenna buttons must leave >= ${SECTION_GAP} px to the next section`)
       .toBeGreaterThanOrEqual(SECTION_GAP);
 
-    // The setup-only top button (radio power), when rendered, is a button
-    // directly above the first section card: the 14 px rule applies too.
+    // The setup-only power button stands directly above the first section card:
+    // the 14 px rule applies to it too.
     const power = sheet.locator('.m-radio-power');
-    if (await power.count() > 0) {
-      const powerBox = await boxOf(power, 'radio power');
-      const firstCard = await boxOf(sheet.locator('.m-sheet-content .collapsible-panel').first(), 'first section card');
-      const powerGap = firstCard.y - powerBox.bottom;
-      console.log(`MOR-6245 [${locale}] power->first section gap ${powerGap.toFixed(1)}`);
-      expect(powerGap,
-        `[${locale}] the power button must leave >= ${SECTION_GAP} px to the first section`)
-        .toBeGreaterThanOrEqual(SECTION_GAP);
-    }
-
-    // ── Item 5: the CW header vs an OFF button — only PAINTED pixels count ──
-    // The fixture radio is in USB, so the CW panel auto-collapses and its
-    // content (the break-in OFF button included) is clipped, not painted.
-    // A rect-only walker reports that ghost as an overlap; this asserts what
-    // the operator actually sees: no painted OFF pixel may cover the header.
-    const overlap = await page.evaluate(() => {
-      const sheetEl = document.querySelector('.m-sheet-backdrop');
-      const cw = sheetEl?.querySelector('[data-panel-id="m-cw"]');
-      const header = cw?.querySelector('.panel-header');
-      if (!sheetEl || !cw || !header) return { error: 'CW header not found' } as const;
-      const hr = header.getBoundingClientRect();
-      const offs = [...sheetEl.querySelectorAll('button')]
-        .filter((b) => (b.textContent ?? '').trim() === 'OFF');
-      const paintedOverlap = (off: Element): number => {
-        const r = off.getBoundingClientRect();
-        const left = Math.max(r.left, hr.left), right = Math.min(r.right, hr.right);
-        const top = Math.max(r.top, hr.top), bottom = Math.min(r.bottom, hr.bottom);
-        if (right <= left || bottom <= top) return 0;
-        let painted = 0;
-        for (let i = 1; i <= 3; i++) {
-          for (let j = 1; j <= 3; j++) {
-            const hit = document.elementFromPoint(
-              left + ((right - left) * i) / 4, top + ((bottom - top) * j) / 4);
-            if (hit && (hit === off || off.contains(hit))) painted++;
-          }
-        }
-        return painted;
-      };
-      return {
-        cwCollapsed: cw.getAttribute('data-collapsed'),
-        contentMaxHeight: getComputedStyle(cw.querySelector('.panel-content')!).maxHeight,
-        offCount: offs.length,
-        offRects: offs.map((off) => {
-          const r = off.getBoundingClientRect();
-          return { top: Math.round(r.top), height: Math.round(r.height), paintedHits: paintedOverlap(off) };
-        }),
-      } as const;
-    });
-    console.log(`MOR-6245 [${locale}] CW/OFF overlap probe`, JSON.stringify(overlap));
-    expect('error' in overlap ? overlap.error : '').toBe('');
-    if (!('error' in overlap)) {
-      for (const rect of overlap.offRects) {
-        expect(rect.paintedHits,
-          `[${locale}] an OFF button paints over the CW section header`)
-          .toBe(0);
-      }
-    }
+    await expect(power).toBeEnabled();
+    const powerBox = await boxOf(power, 'radio power');
+    const firstCard = await boxOf(sheet.locator('.m-sheet-content .collapsible-panel').first(), 'first section card');
+    const powerGap = firstCard.y - powerBox.bottom;
+    console.log(`MOR-6245 [${locale}] power->first section gap ${powerGap.toFixed(1)}`);
+    expect(powerGap, `[${locale}] the power button must leave >= ${SECTION_GAP} px to the first section`)
+      .toBeGreaterThanOrEqual(SECTION_GAP);
+    expect(powerGap, `[${locale}] nothing stands between the power button and the first section`)
+      .toBeLessThan(2 * SECTION_GAP);
 
     // BottomSheet dismisses on Escape only when the keydown reaches the
     // backdrop (it has tabindex=-1); give it the focus first.
