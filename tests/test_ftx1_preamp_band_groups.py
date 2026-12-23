@@ -23,9 +23,12 @@ from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
 from rigplane.core.exceptions import CatReplyValidationError, CommandError
 from rigplane.profiles.control_domain import preamp_band_group
 from rigplane.profiles.rig_loader import RigLoadError, load_rig
+from rigplane.testing.timing import await_until
 from rigplane.web.server import WebConfig, WebServer
 from rigplane_testkit.sim.adapters.yaesu_cat import YaesuCatSerialFake
 from test_rig_loader import _MINIMAL_TOML, _write_toml
+from test_web_server import _http_get
+from test_web_split_writes import _request
 
 _ROOT = Path(__file__).resolve().parents[1]
 _FTX1_RIG = _ROOT / "rigs" / "ftx1.toml"
@@ -470,3 +473,80 @@ async def test_the_radio_wide_preamp_domain_is_still_published() -> None:
     capabilities = await _get(_web("FTX-1"), "/api/v1/capabilities")
     assert capabilities["preValues"] == [0, 1, 2]
     assert capabilities["preLabels"] == {"0": "IPO", "1": "AMP1", "2": "AMP2"}
+
+
+async def test_http_preamp_tracks_tuned_band_and_preserves_hf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radio, fake, wire = _radio_on_sim(monkeypatch)
+    assert fake.model.handle("PA02;") is None
+    web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+    try:
+        await radio.connect()
+        await web.start()
+        status, _, body = await _http_get("127.0.0.1", web.port, "/api/v1/capabilities")
+        assert status == 200
+        assert json.loads(body)["preBandGroups"] == _FTX1_BAND_GROUPS
+
+        for frequency, preamp in ((_HF, 2), (_UHF, 0)):
+            status, result = await _request(web, "http", "set_freq", {"freq": frequency})
+            assert status == 200 and result["ok"] is True
+            await await_until(lambda: f"FA{frequency:09d};" in wire, timeout=20)
+            await await_until(
+                lambda: web.command_state_store.snapshot().field(
+                    "receiver.0.active.freq_mode.freq_hz"
+                ).value == frequency
+                and web.command_state_store.snapshot().field(_PREAMP_PATH).value == preamp,
+                timeout=20,
+            )
+            status, _, body = await _http_get("127.0.0.1", web.port, "/api/v1/state")
+            assert status == 200
+            state = json.loads(body)
+            assert state["main"]["freqHz"] == frequency
+            assert state["main"]["preamp"] == preamp
+
+        status, result = await _request(web, "http", "set_preamp", {"level": 1})
+        assert status == 200 and result["ok"] is True
+        await await_until(lambda: "PA21;" in wire, timeout=20)
+        await await_until(
+            lambda: web.command_state_store.snapshot().field(_PREAMP_PATH).value == 1,
+            timeout=20,
+        )
+        status, _, body = await _http_get("127.0.0.1", web.port, "/api/v1/state")
+        assert status == 200 and json.loads(body)["main"]["preamp"] == 1
+        assert fake.model.handle("PA0;") == "PA02;"
+        assert "PA01;" not in wire and "PA00;" not in wire
+    finally:
+        await web.stop()
+        await radio.disconnect()
+
+
+async def test_http_preamp_does_not_write_when_frequency_query_is_silent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radio, fake, wire = _radio_on_sim(monkeypatch)
+    web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+    try:
+        await radio.connect()
+        await web.start()
+        await await_until(lambda: "FA;" in wire, timeout=20)
+        handle = fake.model.handle_with_outcome
+
+        def silent_fa(line: str) -> Any:
+            reply, outcome = handle(line)
+            return (None, outcome) if line == "FA;" else (reply, outcome)
+
+        monkeypatch.setattr(fake.model, "handle_with_outcome", silent_fa)
+        wire.clear()
+        status, result = await _request(web, "http", "set_preamp", {"level": 1})
+        assert status == 200 and result["ok"] is True
+        await await_until(lambda: "FA;" in wire, timeout=20)
+        # A subsequent queued frequency write marks completion of the failed
+        # preamp operation, including its timeout and any retries.
+        status, result = await _request(web, "http", "set_freq", {"freq": _UHF})
+        assert status == 200 and result["ok"] is True
+        await await_until(lambda: f"FA{_UHF:09d};" in wire, timeout=30)
+        assert not any(line.startswith("PA") and len(line) == 5 for line in wire)
+    finally:
+        await web.stop()
+        await radio.disconnect()
