@@ -10,7 +10,7 @@ const harness = vi.hoisted(() => ({
 vi.mock('@playwright/test', () => ({ expect,
   test: Object.assign(
     (name: string, run: (context: unknown, info: unknown) => Promise<void>) => { harness.runs.set(name, run); },
-    { describe: { configure: () => {} } },
+    { describe: { configure: () => {} }, setTimeout: () => {} },
   ),
 }));
 vi.mock('../../../../tests/e2e/journey/server-process', async (importOriginal) => ({
