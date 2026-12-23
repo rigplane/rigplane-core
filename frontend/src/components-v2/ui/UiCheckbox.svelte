@@ -100,9 +100,9 @@
   }
 
   .ui-checkbox input:checked + .ui-box {
-    background: var(--ui-selected);
-    border-color: var(--ui-accent);
-    color: var(--ui-accent);
+    background: var(--ui-solid);
+    border-color: var(--ui-solid);
+    color: var(--ui-on-solid);
   }
 
   .ui-checkbox input:focus-visible + .ui-box {

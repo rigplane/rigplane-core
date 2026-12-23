@@ -121,7 +121,6 @@
         <h1 id={titleId}>{title}</h1>
         {#if meta}<span class="ui-meta">{@render meta()}</span>{/if}
         <UiButton
-          variant="quiet"
           icon
           label={closeText}
           title={closeText}
@@ -192,7 +191,7 @@
   }
 
   .ui-cross {
-    font-size: 22px;
+    font-size: 16px;
     line-height: 1;
   }
 

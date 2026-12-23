@@ -58,6 +58,15 @@ describe('UiDialog', () => {
     expect(target.querySelector(`#${labelledBy}`)?.textContent).toBe('Edit channel');
   });
 
+  it('Close is a framed icon button, not a bare quiet one', () => {
+    // Owner window style: the dialog's close cross carries the icon
+    // variant's frame; the bare transparent look is for text `quiet` only.
+    const { target } = setup();
+    const cross = target.querySelector('[data-testid="ui-dialog-close"]')!;
+    expect(cross.classList.contains('is-icon')).toBe(true);
+    expect(cross.classList.contains('is-quiet')).toBe(false);
+  });
+
   it('offers Close in every state, even with a busy footer', async () => {
     const { target, onClose } = setup({
       footer: body('<button type="button" disabled>Saving…</button>'),

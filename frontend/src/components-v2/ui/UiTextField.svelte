@@ -153,7 +153,7 @@
     background: var(--ui-field);
     color: var(--ui-text);
     font: inherit;
-    font-size: 13px;
+    font-size: 14px;
   }
 
   .ui-control input::placeholder {

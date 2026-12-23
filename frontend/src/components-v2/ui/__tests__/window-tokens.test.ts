@@ -48,7 +48,7 @@ const COLOR_TOKENS: Record<string, { dark: string; light: string }> = {
 const SIZE_TOKENS: Record<string, string> = {
   '--ui-control-height': '36px',
   '--ui-field-height': '36px',
-  '--ui-icon-button': '32px',
+  '--ui-icon-button': '36px',
   '--ui-radius': '7px',
   '--ui-radius-window': '13px',
   '--ui-gap': '10px',
