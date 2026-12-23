@@ -1216,3 +1216,29 @@ async def test_hamlib_provider_bridge_client_config_refusal_is_distinct(
     assert "native radio backend" not in err
     check = artifact.levels[0].checks[0]
     assert "timeout must be > 0" in (check.error or "")
+
+
+def test_radio_validate_write_template_refuses_radio_unknown_to_hamlib(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """The shipped command reports the missing id instead of a traceback (MOR-6242)."""
+    from cli_main_harness import run_main
+
+    out = tmp_path / "g7250.json"
+
+    run = run_main(
+        [
+            "radio-validate",
+            "G7250",
+            "--provider",
+            "hamlib",
+            "--write-template",
+            str(out),
+        ],
+        monkeypatch,
+        capsys,
+    )
+
+    assert run.exit_code == 2
+    assert "no [radio].hamlib_model_id" in run.stderr
+    assert not out.exists()
