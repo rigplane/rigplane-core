@@ -14,6 +14,10 @@ import { parse } from 'svelte/compiler';
 // capabilities source test carries its own local walk), so this file walks
 // the fragment itself. Counts come from AST nodes, not rendered instances:
 // an {#each} block counts once per template node.
+//
+// Limits (MOR-6184): this is a rough ratchet. It catches a new button with no
+// title. It can miss a title that is only a disabled reason behind a
+// variable, clickable digits, and a same-label swap.
 
 const testDirectory = dirname(fileURLToPath(import.meta.url));
 const sourceDirectory = resolve(testDirectory, '../..');

@@ -483,16 +483,22 @@
       "reason": "RIT/XIT control with shortcut-only title"
     }
   },
+  "../../components-v2/panels/RnnControl.svelte": {
+    "ValueControl label={t('core.dsp.voiceNr.strength')}": {
+      "count": 1,
+      "reason": "RNN strength slider without tooltip"
+    },
+    "ValueControl label={t('core.dsp.voiceNr.pauseSuppression')}": {
+      "count": 1,
+      "reason": "RNN pause suppression slider without tooltip"
+    }
+  },
   "../../components-v2/panels/RxAudioPanel.svelte": {
     "HardwareButton {option.label}": {
       "count": 1,
       "reason": "RX audio control without tooltip"
     },
     "ValueControl label=\"AF Level\"": {
-      "count": 1,
-      "reason": "RX audio control without tooltip"
-    },
-    "input onchange={(event) => rxNoiseSuppression.setRequested(event.currentTarget.checked)}": {
       "count": 1,
       "reason": "RX audio control without tooltip"
     }
