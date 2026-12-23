@@ -791,9 +791,7 @@ def _newest_running_capture(backend):
 
 @virtual_clock(real_timeout_s=300)
 @pytest.mark.parametrize("personality", ["yaesu", "icom"])
-async def test_reconnect_tail_keeps_the_healthy_duplex(
-    clock, monkeypatch, personality
-):
+async def test_reconnect_tail_keeps_the_healthy_duplex(clock, monkeypatch, personality):
     """A2, correction 1: a late reconnect tail must not tear down a
     stream that already lives.
 
@@ -824,9 +822,7 @@ async def test_reconnect_tail_keeps_the_healthy_duplex(
         await _inject(backend, pump, 1)
         await _expect_block(reader, pump, 1)
 
-        lease = await pump.finish(
-            session.acquire_tx("audio-bridge"), "the TX lease"
-        )
+        lease = await pump.finish(session.acquire_tx("audio-bridge"), "the TX lease")
         await pump.wait_for(
             lambda: rig.driver.tx_running or None,
             description="the TX leg armed",
