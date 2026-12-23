@@ -25,11 +25,12 @@
 
 <script lang="ts">
   import { formatFrequencyString } from '../components-v2/display/frequency-format';
-  import { formatShift, formatTone } from './memory-list-format';
+  import { formatShift, formatTone, slotStatus } from './memory-list-format';
 
   let { status, error, entries, group, groups, recall, hasMore = false, onGroupChange, onReload, onLoadMore, onRecall }: RadioMemoryListProps = $props();
 
-  let stored = $derived(entries.filter((entry) => !entry.empty));
+  let listed = $derived(entries.filter((entry) => slotStatus(entry) !== 'empty'));
+  let stored = $derived(entries.filter((entry) => slotStatus(entry) === 'stored'));
   let hasGroups = $derived(groups !== null && groups.last > groups.first);
   let recalled = $state<number | null>(null);
 
@@ -64,26 +65,40 @@
     </span>
   </div>
   <div class="radio-memories-list" role="list">
-    {#each stored as entry (`${entry.group}/${entry.channel}`)}
-      <div
-        class="radio-memory-row" class:selected={entry.channel === recalled} role="listitem"
-        data-testid={`radio-memory-${entry.channel}`}
-      >
-        <span class="rm-channel">{String(entry.channel).padStart(2, '0')}</span>
-        <span class="rm-name">{entry.name}</span>
-        <span class="rm-freq">{entry.frequencyHz === undefined ? '' : formatFrequencyString(entry.frequencyHz)}</span>
-        <span class="rm-mode">{entry.mode}{entry.dataMode ? ' DATA' : ''}</span>
-        <span class="rm-shift">{formatShift(entry)}</span>
-        <span class="rm-tone">{formatTone(entry)}</span>
-        <button
-          type="button" class="rm-recall" title="Recall this channel on the radio"
-          data-testid={`radio-memory-${entry.channel}-recall`}
-          disabled={!recall || !onRecall}
-          onclick={() => recallEntry(entry)}
+    {#each listed as entry (`${entry.group}/${entry.channel}`)}
+      {#if slotStatus(entry) === 'unreadable'}
+        <!-- A slot the radio answered but whose record cannot be decoded (MOR-6209).
+             It keeps its place in channel order, so the user's channel does not
+             vanish without a sign, and carries nothing that reads as a value
+             or an action: it is neither a stored nor a free slot. -->
+        <div
+          class="radio-memory-row" role="listitem" data-slot-status="unreadable"
+          data-testid={`radio-memory-${entry.channel}`}
         >
-          Recall
-        </button>
-      </div>
+          <span class="rm-channel">{String(entry.channel).padStart(2, '0')}</span>
+          <span class="rm-unreadable">Unreadable</span>
+        </div>
+      {:else}
+        <div
+          class="radio-memory-row" class:selected={entry.channel === recalled} role="listitem"
+          data-testid={`radio-memory-${entry.channel}`}
+        >
+          <span class="rm-channel">{String(entry.channel).padStart(2, '0')}</span>
+          <span class="rm-name">{entry.name}</span>
+          <span class="rm-freq">{entry.frequencyHz === undefined ? '' : formatFrequencyString(entry.frequencyHz)}</span>
+          <span class="rm-mode">{entry.mode}{entry.dataMode ? ' DATA' : ''}</span>
+          <span class="rm-shift">{formatShift(entry)}</span>
+          <span class="rm-tone">{formatTone(entry)}</span>
+          <button
+            type="button" class="rm-recall" title="Recall this channel on the radio"
+            data-testid={`radio-memory-${entry.channel}-recall`}
+            disabled={!recall || !onRecall}
+            onclick={() => recallEntry(entry)}
+          >
+            Recall
+          </button>
+        </div>
+      {/if}
     {/each}
   </div>
 </section>
