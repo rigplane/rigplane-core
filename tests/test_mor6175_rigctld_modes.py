@@ -139,15 +139,12 @@ def test_provider_mode_catalog_is_the_one_typed_lookup() -> None:
     assert provider_mode_catalog(RigctldClientRadio(host="127.0.0.1", port=0)) == ()
     assert provider_mode_catalog(MagicMock()) is None
     assert provider_mode_catalog(SimpleNamespace(model="Mystery Rig")) is None
-    assert (
-        provider_mode_catalog(SimpleNamespace(provider_modes=MagicMock())) is None
+    assert provider_mode_catalog(SimpleNamespace(provider_modes=MagicMock())) is None
+    assert provider_mode_catalog(SimpleNamespace(provider_modes=["USB"])) is None
+    assert provider_mode_catalog(SimpleNamespace(provider_modes=("USB", "LSB"))) == (
+        "USB",
+        "LSB",
     )
-    assert (
-        provider_mode_catalog(SimpleNamespace(provider_modes=["USB"])) is None
-    )
-    assert provider_mode_catalog(
-        SimpleNamespace(provider_modes=("USB", "LSB"))
-    ) == ("USB", "LSB")
 
 
 #: How a daemon can fail the mode-list query without going silent.
@@ -258,9 +255,7 @@ async def test_a_silent_mode_list_is_asked_once_and_polling_recovers(
             if record.levelno == logging.WARNING
             and "mode list read demoted" in record.getMessage()
         ]
-        assert len(demotions) == 1, [
-            record.getMessage() for record in caplog.records
-        ]
+        assert len(demotions) == 1, [record.getMessage() for record in caplog.records]
         assert "M ?" in demotions[0]
 
 
@@ -297,7 +292,9 @@ async def test_a_reconnect_reads_the_list_again_and_never_serves_the_old_one() -
             await radio.disconnect()
 
 
-async def test_the_web_capabilities_carry_the_daemon_modes_for_a_rigctld_radio() -> None:
+async def test_the_web_capabilities_carry_the_daemon_modes_for_a_rigctld_radio() -> (
+    None
+):
     """Through the real server: with no profile, ``modes`` is the daemon's
     list -- in ``/api/v1/capabilities`` and in its ``/api/v1/info``
     sibling alike -- exactly as named, with the rest of the profile-less
@@ -412,7 +409,9 @@ async def test_a_queued_mode_change_with_a_filter_number_keeps_the_passband() ->
         await radio.connect()
         try:
             queue = CommandQueue()
-            service = CommandService(executor=_QueuedExecutor(), state_store=StateStore())
+            service = CommandService(
+                executor=_QueuedExecutor(), state_store=StateStore()
+            )
             # The control handler acknowledges each command before the queue
             # carries it; that is the lifecycle the failure later ends.
             for command_id, params in (
@@ -450,9 +449,7 @@ async def test_a_queued_mode_change_with_a_filter_number_keeps_the_passband() ->
             assert _mode_writes(fake) == ["M LSB -1"]
             assert (fake.state.mode, fake.state.passband_hz) == ("LSB", 2400)
             failed = [
-                event
-                for event in service.lifecycle_events()
-                if event.state == "failed"
+                event for event in service.lifecycle_events() if event.state == "failed"
             ]
             assert [(event.command_id, event.message) for event in failed] == [
                 ("mor6175-filter", _REFUSED_FILTER)
@@ -509,7 +506,9 @@ async def test_the_web_control_handlers_put_no_filter_number_on_the_wire() -> No
             )
             assert _mode_writes(fake) == ["M LSB -1"]
 
-            response = await _ws_command(web.port, "set_mode", {"mode": "CW", "filter": 1})
+            response = await _ws_command(
+                web.port, "set_mode", {"mode": "CW", "filter": 1}
+            )
             assert response["ok"] is True, response
             response = await _ws_command(web.port, "set_filter", {"filter": "FIL3"})
             assert response["ok"] is True, response
