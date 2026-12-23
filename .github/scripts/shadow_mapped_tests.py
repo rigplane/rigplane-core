@@ -6,11 +6,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields
+import importlib.util
 import json
-import os
 from pathlib import Path, PurePosixPath
 import re
-import subprocess
 import sys
 from typing import Literal
 
@@ -21,15 +20,15 @@ EXCLUDED_MODULES = {"__init__.py", "__main__.py", "conftest.py", "_optional_deps
 CONSUMER_DIRS = ("src", "tests", "rigplane_testkit", "scripts", ".github")
 
 
-def changed_paths(repo: Path, base: str, head: str) -> list[str]:
-    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head)):
-        raise ValueError("base and head must be exact lowercase commit SHAs")
-    # The classify step already made both commits available. Use the same
-    # NUL-delimited diff so both sides of a rename are considered.
-    diff = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--"], cwd=repo
-    )
-    return [os.fsdecode(path) for path in diff.split(b"\0") if path]
+def _classifier():
+    """CI's own path classifier (hyphenated file name, so it is loaded by path)."""
+    path = Path(__file__).with_name("classify-quick-paths.py")
+    spec = importlib.util.spec_from_file_location("_shadow_quick_classify", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 @dataclass(frozen=True)
@@ -145,17 +144,37 @@ def make_report(repo: Path, paths: Iterable[str], *, event: str) -> ShadowReport
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
-    parser.add_argument("--base", required=True)
-    parser.add_argument("--head", required=True)
+    parser.add_argument("--base", default=None)
+    parser.add_argument("--head", default=None)
+    parser.add_argument("--merge-checkout", action="store_true")
+    parser.add_argument("--expect-head", default=None)
     parser.add_argument("--event", default="pull_request")
     parser.add_argument("--summary-file", type=Path)
     args = parser.parse_args(argv)
+    if args.merge_checkout:
+        if args.base is not None or args.head is not None:
+            parser.error("--merge-checkout cannot be used with --base/--head")
+        if args.expect_head is None:
+            parser.error("--merge-checkout requires --expect-head")
+    else:
+        if args.base is None or args.head is None:
+            parser.error("--base and --head are required without --merge-checkout")
+        if args.expect_head is not None:
+            parser.error("--expect-head requires --merge-checkout")
 
-    report = make_report(
-        args.repo,
-        changed_paths(args.repo, args.base, args.head),
-        event=args.event,
-    )
+    classifier = _classifier()
+    try:
+        if args.merge_checkout:
+            base, head = classifier.merge_checkout_endpoints(
+                args.repo, expect_head=args.expect_head
+            )
+        else:
+            base, head = args.base, args.head
+        paths = classifier.changed_paths(args.repo, base=base, head=head)
+    except classifier.ClassificationError as exc:
+        print(f"mapped-test shadow failed: {exc}", file=sys.stderr)
+        return 2
+    report = make_report(args.repo, paths, event=args.event)
     print(report.to_json())
     if args.summary_file:
         with args.summary_file.open("a", encoding="utf-8") as summary:
