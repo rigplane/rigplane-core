@@ -940,6 +940,27 @@ _turn_ice_connection: contextvars.ContextVar[Any | None] = contextvars.ContextVa
 )
 
 logger = logging.getLogger(__name__)
+_LOGGED_PAIR_ATTR: Final = "_rigplane_logged_pair"
+_CANDIDATE_TYPES: Final = ("host", "srflx", "prflx", "relay")
+
+
+def _nominated_pairs(connection: Any) -> Mapping[int, Any]:
+    """Read aioice's selected pairs, for TURN recovery and diagnostics."""
+    pairs: Mapping[int, Any] = connection._nominated
+    return pairs
+
+
+def _log_selected_pair(connection: Any) -> None:
+    """Log the selected pair's candidate types once, and again when it changes."""
+    with contextlib.suppress(Exception):
+        pair = _nominated_pairs(connection).get(1)
+        if pair is None or pair is getattr(connection, _LOGGED_PAIR_ATTR, None):
+            return
+        setattr(connection, _LOGGED_PAIR_ATTR, pair)
+        kinds = [pair.local_candidate.type, pair.remote_candidate.type]
+        # A candidate type comes from the peer's SDP: print known words only.
+        local, remote = (k if k in _CANDIDATE_TYPES else "unknown" for k in kinds)
+        logger.info("webrtc.ice.selected local=%s remote=%s", local, remote)
 
 
 def _uses_turn_allocation(connection: Any, client: Any) -> bool:
@@ -950,7 +971,7 @@ def _uses_turn_allocation(connection: Any, client: Any) -> bool:
         receiver = client.receiver
         return receiver is not None and any(
             pair.protocol is receiver and pair.local_candidate.type == "relay"
-            for pair in connection._nominated.values()
+            for pair in _nominated_pairs(connection).values()
         )
     except Exception:
         # If aioice's internal nomination state is unavailable, log only.
@@ -1004,6 +1025,7 @@ def install_ice_gathering_policy() -> None:
     address. A successful relay ends the server wait early; pending tasks
     are cancelled and awaited before returning the completed candidates.
     ChannelBind and positive-lifetime Refresh share bounded TURN recovery.
+    TURN attempts and the selected candidate pair are logged.
     A second call changes nothing. The hooks stay installed:
     uninstalling around an ``await`` is what let two concurrent
     negotiations interleave patch/restore and leak one negotiation's
@@ -1023,6 +1045,7 @@ def install_ice_gathering_policy() -> None:
     original_component = aioice_ice.Connection.get_component_candidates
     original_reflexive = aioice_ice.server_reflexive_candidate
     original_relayed = aioice_ice.relayed_candidate
+    original_check_complete = aioice_ice.Connection.check_complete
     original_connect = aioice_turn.TurnClientMixin.connect
     original_connection_lost = aioice_turn.TurnClientMixin.connection_lost
     original_delete = aioice_turn.TurnClientMixin.delete
@@ -1089,7 +1112,17 @@ def install_ice_gathering_policy() -> None:
         return await _server_candidate(original_reflexive(protocol, stun_server))
 
     async def _relayed_candidate(**kwargs: Any) -> Any:
+        with contextlib.suppress(Exception):
+            transport = "udp"
+            if kwargs["turn_transport"] == "tcp":
+                transport = "tls" if kwargs["turn_ssl"] else "tcp"
+            port = int(kwargs["turn_server"][1])
+            logger.info("webrtc.turn.allocate transport=%s port=%d", transport, port)
         return await _server_candidate(original_relayed(**kwargs), relay=True)
+
+    def _check_complete(self: Any, pair: Any) -> None:
+        original_check_complete(self, pair)
+        _log_selected_pair(self)
 
     async def _await_component(call: Any) -> Any:
         """Await one bounded component call, tracked under the live scope.
@@ -1337,7 +1370,9 @@ def install_ice_gathering_policy() -> None:
             pass
 
         logger.warning(
-            "webrtc.turn.allocation_lost",
+            "webrtc.turn.allocation_lost method=%s error_code=%s",
+            method,
+            error_code,
             extra={"reason": failure, "method": method, "error_code": error_code},
         )
         _start_turn_close(client, allocation)
@@ -1380,6 +1415,7 @@ def install_ice_gathering_policy() -> None:
     aioice_ice.Connection.get_component_candidates = _bounded_component_candidates
     aioice_ice.server_reflexive_candidate = _reflexive_candidate
     aioice_ice.relayed_candidate = _relayed_candidate
+    aioice_ice.Connection.check_complete = _check_complete
     aioice_turn.TurnClientMixin.connect = _connect_turn
     aioice_turn.TurnClientMixin.connection_lost = _turn_connection_lost
     aioice_turn.TurnClientMixin.delete = _delete_turn
