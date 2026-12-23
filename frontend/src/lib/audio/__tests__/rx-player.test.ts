@@ -1332,6 +1332,47 @@ describe('RxPlayer WebKitGTK element output (MOR-6243)', () => {
     p.stop();
   });
 
+  // Review round 1: the context resuming does not restore sound while the
+  // output element is still paused — the rejected play() is the live failure
+  // and must survive a later successful resume().
+  it('a successful context resume() does not overwrite a rejected play() while the element is paused', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      playOutcome = 'reject';
+      const p = startWithUA(WEBKITGTK_UA);
+      await Promise.resolve(); await Promise.resolve();
+      expect(p.stats().playback).toMatchObject({
+        resumeOutcome: 'rejected', lastResumeError: 'NotAllowedError',
+      });
+      // The webview is backgrounded and comes back: the context re-suspends
+      // and resume() succeeds — but the element never started playing.
+      ctx.state = 'suspended';
+      window.dispatchEvent(new Event('focus'));
+      ctx.state = 'running';
+      await Promise.resolve(); await Promise.resolve();
+      expect(created[0].paused).toBe(true);
+      expect(p.stats().playback).toMatchObject({
+        resumeOutcome: 'rejected', lastResumeError: 'NotAllowedError',
+      });
+      p.stop();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a successful context resume() still reports resolved when the element is playing', async () => {
+    const p = startWithUA(WEBKITGTK_UA);
+    await Promise.resolve(); await Promise.resolve();
+    expect(p.stats().playback.resumeOutcome).toBe('resolved');
+    ctx.state = 'suspended';
+    window.dispatchEvent(new Event('focus'));
+    ctx.state = 'running';
+    await Promise.resolve(); await Promise.resolve();
+    expect(created[0].paused).toBe(false);
+    expect(p.stats().playback).toMatchObject({ resumeOutcome: 'resolved', lastResumeError: null });
+    p.stop();
+  });
+
   it('keeps volume, mute and main/sub routing working with the element output', () => {
     const p = startWithUA(WEBKITGTK_UA);
     p.volume = 0;                       // muted

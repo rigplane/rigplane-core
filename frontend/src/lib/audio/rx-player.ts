@@ -423,14 +423,24 @@ export class RxPlayer {
     if (this.ctx && this.ctx.state === 'suspended') {
       const context = this.ctx;
       const attempt = ++this._resumeAttempt;
-      this._playback.resumeOutcome = 'pending';
-      this._playback.lastResumeError = null;
+      // MOR-6243 (element path): while the output element is still paused its
+      // play() outcome owns the resumeOutcome/lastResumeError diagnostics —
+      // the context resuming (or failing to) does not change what the
+      // operator hears, so it must neither hide nor overwrite a rejected
+      // play(). start() re-runs play() from the next gesture/reconnect nudge.
+      const ownsOutcome = !this.outputElement?.paused;
+      if (ownsOutcome) {
+        this._playback.resumeOutcome = 'pending';
+        this._playback.lastResumeError = null;
+      }
       context.resume().then(() => {
         if (this.ctx !== context || this._resumeAttempt !== attempt) return;
+        if (!ownsOutcome) return;
         this._playback.resumeOutcome = 'resolved';
         this._playback.lastResumeError = null;
       }, (error: unknown) => {
         if (this.ctx !== context || this._resumeAttempt !== attempt) return;
+        if (!ownsOutcome) return;
         this._playback.resumeOutcome = 'rejected';
         this._playback.lastResumeError = boundedResumeErrorName(error);
       });

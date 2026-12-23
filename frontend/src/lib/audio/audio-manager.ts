@@ -1312,7 +1312,11 @@ class AudioManager {
   private _sendAudioStats(): void {
     if (!this._rxEnabled || this.ws?.state !== 'open') return;
     const stats = this.rxPlayer.stats();
-    const error = stats.playback?.contextState === 'suspended' && stats.playback.resumeOutcome === 'rejected'
+    // MOR-6243 (element path): a rejected output play() (autoplay policy)
+    // leaves the AudioContext 'running' while nothing is heard, so the
+    // notification must not be gated on a 'suspended' context — the rejected
+    // outcome is the failure, whatever the context state.
+    const error = stats.playback?.resumeOutcome === 'rejected'
       ? stats.playback.lastResumeError : null;
     if (error !== null && error !== this._lastRxResumeError) {
       this._operatorNotifier?.('error', 'Local audio could not resume. Check application sound permissions and output settings.', 'rxAudioResumeFailed');

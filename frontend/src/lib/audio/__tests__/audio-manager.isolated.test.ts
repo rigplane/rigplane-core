@@ -957,6 +957,39 @@ describe('AudioManager audio_stats uplink (MOR-585)', () => {
     audioManager.stopRx();
   });
 
+  // MOR-6243 review: on the WebKitGTK element path the AudioContext is
+  // 'running' while the output element's play() was rejected (autoplay
+  // policy) — LIVE is on, nothing is heard. The operator notification must
+  // not be gated on a suspended context.
+  it('a rejected output play() with a RUNNING context still notifies, once per distinct failure', async () => {
+    const { audioManager } = await import('../audio-manager');
+    const notify = vi.fn();
+    audioManager.setOperatorNotifier(notify);
+    audioManager.startRx();
+    FakeWebSocket.instances[0].open();
+    const saved = { ...playback };
+    try {
+      playback.contextState = 'running';
+      playback.resumeOutcome = 'rejected';
+      playback.lastResumeError = 'NotAllowedError';
+      vi.advanceTimersByTime(1500);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(
+        'error', expect.not.stringContaining('NotAllowedError'), 'rxAudioResumeFailed',
+      );
+      // The same failure keeps reporting in the uplink without re-notifying.
+      vi.advanceTimersByTime(3000);
+      expect(notify).toHaveBeenCalledTimes(1);
+      // A distinct failure notifies again.
+      playback.lastResumeError = 'AbortError';
+      vi.advanceTimersByTime(1500);
+      expect(notify).toHaveBeenCalledTimes(2);
+    } finally {
+      Object.assign(playback, saved);
+      audioManager.stopRx();
+    }
+  });
+
   it('does not send audio_stats when only TX is active', async () => {
     const { audioManager } = await import('../audio-manager');
 
