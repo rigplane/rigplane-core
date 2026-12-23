@@ -1119,11 +1119,17 @@ class RigctldClientRadio:
         normalized = mode.strip().upper()
         if not normalized:
             raise ValueError("mode must be non-empty")
-        command = f"M {normalized}"
-        if filter_width is not None:
+        if filter_width is None:
+            # Hamlib's `M` takes the passband as a required second
+            # argument: a bare `M <MODE>` makes rigctld wait for the
+            # passband, so the next command is swallowed as the
+            # passband and every later answer shifts. -1 is
+            # RIG_PASSBAND_NOCHANGE ("keep the passband").
+            command = f"M {normalized} -1"
+        else:
             if filter_width < 0:
                 raise ValueError("filter_width must be >= 0")
-            command = f"{command} {int(filter_width)}"
+            command = f"M {normalized} {int(filter_width)}"
         await self._transport.command(command)
 
     async def get_data_mode(self) -> bool:

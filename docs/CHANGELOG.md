@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Changing the mode of a radio used through Hamlib no longer breaks the connection. (MOR-5466)
+- The RF panorama draws the overlap for unequal Twin PBT settings, centres Yaesu CW-U/CW-L, RTTY-U/RTTY-L and C4FM on the dial, and places DATA-L below it. Positive IF shift and PBT offsets move the passband toward lower RF frequencies in lower-side modes. (MOR-5986)
 - After an external `rigctld` restarts, managed transmit works again as soon as polling reconnects; `transmit_on` no longer stays refused until the operator disconnects and connects again. (MOR-6174)
 
 ## [3.6.8] - 2026-12-22
