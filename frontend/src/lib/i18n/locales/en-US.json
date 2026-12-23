@@ -347,6 +347,7 @@
   "core.toast.controllerLocalRequired": "This action is only available on the local host.",
   "core.toast.remoteDisabled": "Remote control is disabled on this host.",
   "core.toast.txAudioServerUnavailable": "TX audio unavailable — the server refused to start transmission",
+  "core.toast.txAudioStationDeviceMissing": "The radio's transmit sound device was not found on the station computer. Close programs that use the radio's sound card, or choose the device in the audio settings there, then try again.",
   "core.toast.txAudioMicPermissionDenied": "Microphone access denied — TX audio cannot start",
   "core.toast.txAudioCaptureUnsupported": "Microphone capture is not supported by this browser",
   "core.toast.txAudioInsecureContext": "The microphone needs a secure connection. Open this page with https:// (the server's --tls address) or on localhost.",
