@@ -782,6 +782,11 @@ async def test_watchdog_recovering_surfaces_in_runtime_payload(
     try:
         await bridge.start()
         assert session.state is AudioSessionState.RX_ONLY
+        # Counted BEFORE the silence starts: under load the repair may have
+        # opened its fresh capture by the time the runtime payload below has
+        # been read, and a count taken after that waits for a second open
+        # that never comes.
+        streams_before = len(rig.backend.rx_streams)
 
         # No RX frame ever arrives — the silent-death shape (AUHAL -50
         # class): the watchdog must surface RECOVERING, not stay silent.
@@ -801,14 +806,20 @@ async def test_watchdog_recovering_surfaces_in_runtime_payload(
 
         # MOR-6056: the repair closes the dead capture and opens a fresh
         # one. A frame injected into the capture it is just closing is
-        # lost, so wait for the repair's open — the fake's stream count,
-        # the list ``inject_rx`` takes the newest entry of — by event,
-        # driving the loop's timers on the virtual clock meanwhile.
-        streams_before = len(rig.backend.rx_streams)
-
+        # lost, so wait for the repair's open — a running capture beyond
+        # ``streams_before``, the fake's newest stream, the one
+        # ``inject_rx`` feeds — by event, driving the loop's timers on the
+        # virtual clock meanwhile. Running is not enough: the repair starts
+        # the fresh capture before the session re-arms its consumer on it
+        # (the state leaves RECOVERING only then), and a frame injected in
+        # that gap is drained, not delivered.
         def fresh_capture_running() -> bool:
             streams = rig.backend.rx_streams
-            return len(streams) > streams_before and streams[-1].running
+            return (
+                session.state is AudioSessionState.RX_ONLY
+                and len(streams) > streams_before
+                and streams[-1].running
+            )
 
         for _ in range(100):
             if await await_until(fresh_capture_running, timeout=0.2):
