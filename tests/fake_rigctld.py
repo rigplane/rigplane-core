@@ -61,6 +61,9 @@ class FakeRigctldBehavior:
     disconnect_commands: set[str] = field(default_factory=set)
     malformed_responses: dict[str, bytes] = field(default_factory=dict)
     unsupported_commands: set[str] = field(default_factory=set)
+    # Reply bytes to send, then close the connection: a server that dies
+    # part-way through its reply.
+    partial_replies: dict[str, bytes] = field(default_factory=dict)
     extra_lines: dict[str, bytes] = field(default_factory=dict)
     # Send an ``extra_lines`` line as its own write, this long before the
     # reply behind it: a reply split across TCP segments (a bridge, a slow link).
@@ -185,6 +188,11 @@ class FakeRigctldServer:
                 if malformed is not None:
                     await _write_response(writer, malformed)
                     continue
+
+                partial = _lookup(self.behavior.partial_replies, line, key)
+                if partial is not None:
+                    await _write_response(writer, partial)
+                    break
 
                 if _matches(self.behavior.unsupported_commands, line, key):
                     await _write_response(writer, _error(HamlibError.ENIMPL))

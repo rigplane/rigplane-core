@@ -37,11 +37,29 @@ AuditStatus = Literal[
     "error",
     "cancelled",
 ]
+#: Every operation a :class:`ProbeAuditRecord` can name. The ``read_*`` ones
+#: are what the public validation payload lists as ``safeOperations``.
+AuditOperation = Literal[
+    "probe_target",
+    "connect",
+    "read_info",
+    "read_frequency",
+    "read_mode",
+    "read_model",
+]
+SAFE_PROBE_OPERATIONS: tuple[AuditOperation, ...] = (
+    "read_info",
+    "read_frequency",
+    "read_mode",
+    "read_model",
+)
 
 _READ_INFO = r"\get_info"
 _READ_FREQUENCY = "f"
 _READ_MODE = "m"
 _READ_DUMP_STATE = r"\dump_state"
+_INTEGER_LINE = re.compile(r"[0-9]+")
+_MODE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 _TARGET_LOCKS: dict[str, asyncio.Lock] = {}
 
 
@@ -97,7 +115,7 @@ class ProbeAuditRecord:
     """Privacy-safe audit record for one semantic read operation."""
 
     target_ref: str
-    operation: str
+    operation: AuditOperation
     status: AuditStatus
     duration_ms: int
     detail: str | None = None
@@ -365,20 +383,21 @@ async def _query_dump_state_model(
 ) -> int | None:
     """Read the Hamlib model number from the ``\\dump_state`` reply.
 
-    Only the first two reply lines are consumed: line 1 is the protocol
-    version, line 2 the model number. The rest of the variable-length block
-    (up to the trailing ``done`` on newer servers) stays buffered and dies
-    with the connection, which the caller closes right after — so the probe
-    never waits for ``done`` and nothing shifts. A refused or unanswered
-    command, or a non-numeric second line, yields ``None``; a number outside
-    the catalog simply matches nothing, so ranking carries on exactly as
-    without it.
+    Line 1 of the reply is the protocol version and line 2 the model number.
+    Both must arrive as complete newline-terminated integer lines; whatever
+    follows is never read and is discarded with the connection, which the
+    caller closes right after. The number is the model ``rigctld`` was
+    started with, not a detection of the radio behind it. A refused or
+    unanswered command, a cut-off reply or a non-integer line yields
+    ``None``; a number outside the catalog simply matches nothing, so ranking
+    carries on exactly as without it.
     """
     lines, status, duration_ms = await _query_read(
         transport,
         command=_READ_DUMP_STATE,
         response_lines=2,
         timeout=options.command_timeout,
+        require_trailing_newline=True,
     )
     model_id: int | None = None
     if status == "ok":
@@ -398,12 +417,17 @@ async def _query_dump_state_model(
 
 
 def _parse_dump_state_model(lines: list[str]) -> int | None:
+    """Return the model number of a complete ``\\dump_state`` header.
+
+    The header is two integer lines: the protocol version, then the model
+    number. Anything else is not a header.
+    """
     if len(lines) < 2:
         return None
-    try:
-        return int(lines[1].strip())
-    except ValueError:
+    version, number = (line.strip() for line in lines[:2])
+    if not _INTEGER_LINE.fullmatch(version) or not _INTEGER_LINE.fullmatch(number):
         return None
+    return int(number)
 
 
 async def _query_read(
@@ -412,11 +436,16 @@ async def _query_read(
     command: str,
     response_lines: int,
     timeout: float,
+    require_trailing_newline: bool = False,
 ) -> tuple[list[str], AuditStatus, int]:
     start = time.monotonic()
     try:
         lines = await asyncio.wait_for(
-            transport.query(command, response_lines=response_lines),
+            transport.query(
+                command,
+                response_lines=response_lines,
+                require_trailing_newline=require_trailing_newline,
+            ),
             timeout=timeout,
         )
     except asyncio.CancelledError:
@@ -465,9 +494,9 @@ def rank_hamlib_probe(
         ]
 
     if len(matches) == 1:
-        # Only the number the radio itself reports confirms a model: it must
-        # name a catalog entry, frequency and mode must read, and a selected
-        # model id must agree with it. Text guesses and the hint alone only
+        # Only the model number ``rigctld`` reports confirms a candidate: it
+        # must name a catalog entry, frequency and mode must read, and a
+        # selected model id must agree with it. Text and the hint alone only
         # order candidates, so everything else stays ``medium``.
         number_confirms = (
             dump_state_model_id is not None
@@ -534,11 +563,6 @@ def _candidate(
         observed_identity["frequency"] = "readable"
     if any(item.kind == "mode" and item.status == "readable" for item in evidence):
         observed_identity["mode"] = "readable"
-    if any(
-        item.kind == "rigctld_dump_state" and item.status == "available"
-        for item in evidence
-    ):
-        observed_identity["rigctld_dump_state"] = "available"
 
     return DiscoveryCandidate(
         transport="rigctld",
@@ -558,10 +582,20 @@ def _matched_models(
     info_text: str | None,
     dump_state_model_id: int | None = None,
 ) -> list[HamlibModelMetadata]:
-    if target.model_id is not None and target.model_id in catalog.models:
-        return [catalog.models[target.model_id]]
-    if dump_state_model_id is not None and dump_state_model_id in catalog.models:
-        return [catalog.models[dump_state_model_id]]
+    # A hint that names another catalog model than the reported number
+    # settles nothing: both stay candidates, the hinted one first, and the
+    # operator confirms.
+    matches: list[HamlibModelMetadata] = []
+    if target.model_id is not None:
+        hinted = catalog.models.get(target.model_id)
+        if hinted is not None:
+            matches.append(hinted)
+    if dump_state_model_id is not None:
+        reported = catalog.models.get(dump_state_model_id)
+        if reported is not None and reported not in matches:
+            matches.append(reported)
+    if matches:
+        return matches
     if not info_text or not catalog.models:
         return []
 
@@ -642,14 +676,12 @@ def _ranking_evidence(
         )
     if dump_state_model_id is not None:
         if target.model_id is not None and dump_state_model_id != target.model_id:
+            # No detail: the raw reported number stays out of the payload.
             evidence.append(
                 DiscoveryEvidence(
                     source="rigctld_probe",
                     kind="rigctld_dump_state",
                     status="mismatch",
-                    detail=(
-                        f"reported {dump_state_model_id}, selected {target.model_id}"
-                    ),
                 )
             )
         elif dump_state_model_id in catalog.models:
@@ -708,8 +740,9 @@ def _is_sane_frequency(value: str) -> bool:
 def _is_sane_mode(lines: list[str]) -> bool:
     if len(lines) != 2:
         return False
-    mode = lines[0].strip()
-    if not mode or not mode.replace("-", "").isalnum():
+    # A mode name starts with a letter; digits, ``-`` and ``_`` may follow
+    # (``C4FM``, ``FM-D``). A number alone (``3``) is not a mode name.
+    if not _MODE_NAME.fullmatch(lines[0].strip()):
         return False
     try:
         passband = int(lines[1])

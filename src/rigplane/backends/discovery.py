@@ -17,6 +17,8 @@ from rigplane.profiles import get_radio_profile, preferred_serial_bauds
 from rigplane.usb_audio_resolve import AudioDeviceMapping, resolve_audio_for_serial_port
 
 from .hamlib_probe import (
+    AuditOperation,
+    SAFE_PROBE_OPERATIONS,
     DiscoveryCandidate,
     DiscoveryEvidence,
     HamlibProbeTarget,
@@ -1966,21 +1968,19 @@ def _hamlib_validation_payload(results: list[object]) -> dict[str, object]:
     audit_records = [
         record for result in results for record in getattr(result, "audit", [])
     ]
-    frequency_readable = any(
-        getattr(record, "operation") == "read_frequency"
-        and getattr(record, "status") == "ok"
-        for record in audit_records
-    )
-    mode_readable = any(
-        getattr(record, "operation") == "read_mode"
-        and getattr(record, "status") == "ok"
-        for record in audit_records
-    )
-    identity_readable = any(
-        getattr(record, "operation") == "read_info"
-        and getattr(record, "status") == "ok"
-        for record in audit_records
-    )
+
+    def read_succeeded(operation: AuditOperation) -> bool:
+        return any(
+            getattr(record, "operation") == operation
+            and getattr(record, "status") == "ok"
+            for record in audit_records
+        )
+
+    frequency_readable = read_succeeded("read_frequency")
+    mode_readable = read_succeeded("read_mode")
+    # A parsed model number is identity evidence too: an endpoint may refuse
+    # ``\get_info`` and still report its model.
+    identity_readable = read_succeeded("read_info") or read_succeeded("read_model")
     high_confidence = any(
         getattr(candidate, "confidence") == "high"
         for result in results
@@ -1996,7 +1996,7 @@ def _hamlib_validation_payload(results: list[object]) -> dict[str, object]:
     return {
         "status": status,
         "readOnly": True,
-        "safeOperations": ["read_info", "read_frequency", "read_mode", "read_model"],
+        "safeOperations": list(SAFE_PROBE_OPERATIONS),
         "targetRefs": [getattr(result, "target_ref") for result in results],
         "frequencyReadable": frequency_readable,
         "modeReadable": mode_readable,

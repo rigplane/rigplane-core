@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A radio used through Hamlib (4.6 and newer included) is now recognised and can be saved. (MOR-6129, MOR-6167)
+- Hamlib 4.6 and newer model lists are read correctly, and a Hamlib radio is confirmed only by the model number rigctld reports. (MOR-6129, MOR-6167)
 
 ## [3.6.8] - 2026-12-22
 
