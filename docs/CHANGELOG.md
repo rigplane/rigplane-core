@@ -13,8 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Changing the mode of a radio used through Hamlib no longer breaks the connection. (MOR-5466)
 - Receive audio of an FTX-1 connected over USB comes back by itself after the radio was switched off and on; the user no longer has to reconnect. If it cannot come back, the program says so and offers Retry. Transmit never waits for it, and the WSJT-X bridge keeps transmitting afterwards. (MOR-6056)
+- Changing the mode of a radio used through Hamlib no longer breaks the connection. (MOR-5466)
+- The RF panorama draws the overlap for unequal Twin PBT settings, centres Yaesu CW-U/CW-L, RTTY-U/RTTY-L and C4FM on the dial, and places DATA-L below it. Positive IF shift and PBT offsets move the passband toward lower RF frequencies in lower-side modes. (MOR-5986)
 
 ## [3.6.8] - 2026-12-22
 
