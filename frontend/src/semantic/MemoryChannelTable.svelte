@@ -327,7 +327,9 @@
       grid-template-rows: auto auto;
       gap: 3px 0;
       min-height: 55px;
-      padding: 7px 0;
+      /* The frequency sits at the row's right edge: keep the touch pad
+         between it and the window edge, mirroring .mw-num's left pad. */
+      padding: 7px 12px 7px 0;
     }
 
     .mw-num {

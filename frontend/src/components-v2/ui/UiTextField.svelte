@@ -142,6 +142,9 @@
   .ui-control input {
     width: 100%;
     min-width: 0;
+    /* The token is the total height (spec: 36px desktop, 44px touch):
+       say so explicitly instead of relying on the app-wide reset. */
+    box-sizing: border-box;
     height: var(--ui-field-height);
     padding-block: 6px;
     padding-inline: 10px;

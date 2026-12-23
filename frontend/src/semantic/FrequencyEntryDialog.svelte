@@ -10,6 +10,10 @@
   interface Props {
     open: boolean;
     targetLabel?: string;
+    /** A wide body for the Memory window (MOR-6204): the window's container
+     *  queries follow the dialog width, so 480px would pin the phone layout
+     *  on every screen. Frequency entry keeps the narrow default. */
+    wide?: boolean;
     /** The heading; defaults to the frequency-entry wording (MOR-4220: Memory reuses the dialog). */
     title?: string;
     closeLabel?: string;
@@ -20,7 +24,7 @@
   }
 
   let {
-    open, targetLabel = '', title, closeLabel = 'Close frequency entry', returnFocus = null, status,
+    open, targetLabel = '', wide = false, title, closeLabel = 'Close frequency entry', returnFocus = null, status,
     onclose, children,
   }: Props = $props();
   const titleId = $props.id();
@@ -87,7 +91,7 @@
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div class="frequency-entry-backdrop" data-testid="frequency-entry-dialog-backdrop" role="presentation"
     onclick={handleBackdrop} onkeydowncapture={handleKeydown}>
-    <div class="frequency-entry-dialog" data-testid="frequency-entry-dialog-panel"
+    <div class="frequency-entry-dialog" class:wide data-testid="frequency-entry-dialog-panel"
       role="dialog" aria-modal="true" aria-labelledby={titleId} tabindex="-1" bind:this={panel}>
       <header>
         <h2 id={titleId}>{title ?? `Set frequency — ${targetLabel}`}</h2>
@@ -119,5 +123,16 @@
   .close { border: 0; background: transparent; color: inherit; padding: 4px 8px;
     font-size: 22px; cursor: pointer; }
   .content { padding: 16px; }
+  /* MOR-6204: the Memory window body — wide enough for the desktop rail and
+     table, with a bounded height so the channel rows scroll inside it. */
+  .frequency-entry-dialog.wide {
+    width: min(1080px, 100%);
+  }
+  .frequency-entry-dialog.wide .content {
+    display: flex;
+    flex-direction: column;
+    height: min(72dvh, 760px);
+    padding: 0;
+  }
   .status { margin: 0; padding: 0 16px 16px; color: var(--v2-text-muted, #aeb5c2); }
 </style>

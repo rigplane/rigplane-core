@@ -42,7 +42,10 @@
   import { getFieldStatus } from '$lib/state/field-status';
   import { getCommandLifecycle } from '$lib/stores/commands.svelte';
   import { getScopeSource, hasCapability } from '$lib/stores/capabilities.svelte';
-  import { MemoryListController } from '$lib/runtime/memory-list.svelte';
+  import { MemoryBookController } from '$lib/runtime/memory-list.svelte';
+  import {
+    closeMemoryWindow, isMemoryWindowOpen, openMemoryWindow,
+  } from '$lib/runtime/memory-window-state.svelte';
   import { presentationResources, runtime } from '$lib/runtime';
   import * as componentKitActivation from '../../component-kits/activation';
   import type { ScopeStream } from '$lib/runtime/scope-stream';
@@ -155,8 +158,7 @@
   import CwKeyerInstrumentHost, {
     type CwKeyerInstrumentHandles,
   } from '../../semantic/CwKeyerInstrumentHost.svelte';
-  import MemorySurface from '../../semantic/MemorySurface.svelte';
-  import MemoryListHost from './MemoryListHost.svelte';
+  import MemoryWindow, { type MemoryWindowRadio } from '../../semantic/MemoryWindow.svelte';
   import RepeaterSurface, { repeaterReceiver } from '../../semantic/RepeaterSurface.svelte';
   import ScopeControlsSurface, {
     type ScopeChoiceField, type ScopeToggleField,
@@ -736,29 +738,70 @@
    * sent as chosen. */
   let rfPowerBandScale = $derived(rfPowerScale(runtime.state, runtime.caps));
   /**
-   * MOR-2425 (Memory lane, phase B2). Memory channels are not in the
-   * MOR-1262 RadioViewModel vocabulary (the local catalogue is browser-side;
-   * the radio's own stored channels come from `radioMemories` below), so
-   * `memorySurface` below reads `deriveMemoryPanelProps()` /
-   * `getMemoryHandlers()` directly — the SAME panel-adapters singleton the
-   * legacy `MemoryPanel.svelte` wires to, not a second instance.
+   * MOR-6204 (Memory window). Memory channels are not in the MOR-1262
+   * RadioViewModel vocabulary (the local catalogue is browser-side; the
+   * radio's own stored channels come from `memoryRadio`/`memoryBook` below),
+   * so the window reads `deriveMemoryPanelProps()` / `getMemoryHandlers()`
+   * directly — the SAME panel-adapters singleton the old panel wired to, not
+   * a second instance.
    */
   let memoryFacts = $derived(deriveMemoryPanelProps());
-  /** MOR-4220: the memory list opens in a dialog from the Memory button. */
-  let memoryDialogOpen = $state(false);
   const memoryHandlers = getMemoryHandlers();
-  /** MOR-3627: the radio's stored channels, read-only. */
-  const radioMemoryList = new MemoryListController(memoryHandlers.fetchPage);
+  /** MOR-6204: the whole memory book of the radio, read for the new window. */
+  const memoryBook = new MemoryBookController(memoryHandlers.fetchPage);
   let memoryReadable = $derived(runtime.caps?.capabilities?.includes('memory_read') ?? false);
-  let radioMemories = $derived(memoryReadable ? {
-    status: radioMemoryList.status, error: radioMemoryList.error, entries: radioMemoryList.entries,
-    group: radioMemoryList.group, groups: radioMemoryList.groups, recall: radioMemoryList.recall,
-    hasMore: radioMemoryList.hasMore,
-    onGroupChange: (group: number) => void radioMemoryList.load(group),
-    onReload: () => void radioMemoryList.load(radioMemoryList.group ?? undefined),
-    onLoadMore: () => void radioMemoryList.loadMore(),
-    onRecall: memoryHandlers.onRecallListed,
-  } : undefined);
+  /**
+   * MOR-6204: the radio place of the new Memory window — observed state only.
+   * Null when the radio has no memory features at all. The number grid covers
+   * a channel-addressed radio the listing cannot read; its bounds stay inside
+   * the 1-99 range the `onRecall` number intent actually serves.
+   */
+  let memoryRadio = $derived.by<MemoryWindowRadio | null>(() => {
+    const caps = runtime.caps;
+    if (!caps) return null;
+    const memory = caps.memory;
+    const readable = memoryReadable;
+    let numberSelect: MemoryWindowRadio['numberSelect'] = null;
+    if (!readable && memory?.addressing === 'channel') {
+      const first = Math.max(1, memory.firstChannel);
+      const last = Math.min(99, memory.lastChannel);
+      if (first <= last) numberSelect = { first, last };
+    }
+    if (!readable && numberSelect === null) return null;
+    return {
+      name: caps.model,
+      readable,
+      numberSelect,
+      book: memoryBook,
+      onTune: memoryHandlers.onRecallListed,
+      onTuneNumber: memoryHandlers.onRecall,
+    };
+  });
+  /** The radio's observed memory channel; the group is unreported, never guessed. */
+  let memoryRx = $derived.by(() => {
+    const state = runtime.state;
+    if (state?.tuningSource !== 'memory') return null;
+    const channel = state.memoryChannel;
+    return typeof channel === 'number' && Number.isSafeInteger(channel) ? { group: null, channel } : null;
+  });
+  /** The observed VFO for the local place's mark; unknown identity tunes nothing. */
+  let memoryVfo = $derived.by(() => memoryFacts.vfoIdentityKnown
+    ? { frequencyHz: memoryFacts.activeFreqHz, mode: memoryFacts.activeMode }
+    : null);
+  /**
+   * MOR-6204: tuning the VFO to a local catalogue channel through the shipped
+   * absolute VFO + mode intents (the same `tuneFrequency` every digit path
+   * funnels through). The active receiver gates it, exactly like `selectBand`.
+   */
+  function tuneLocalChannel(frequencyHz: number, mode: string): boolean {
+    if (!Number.isFinite(frequencyHz) || typeof mode !== 'string' || mode.length === 0) return false;
+    const model = toRadioViewModel(runtime.state, runtime.caps);
+    const active = model?.activeReceiver;
+    if (active?.status !== 'known') return false;
+    tuneFrequency(active.receiver, frequencyHz, 'jump');
+    vfo.onModeChange(mode, active.receiver === 'MAIN' ? 0 : 1);
+    return true;
+  }
   /**
    * MOR-1310 (slice 9B). The CW intent vocabulary, composed from the SHIPPED
    * `makeCwPanelHandlers` rather than forked. MOR-1606 wires its existing
@@ -2047,6 +2090,26 @@
 </script>
 
 <div class="semantic-surfaces" class:hosted={hostedChildren !== undefined || externalPresentation !== null} data-testid="semantic-radio-surfaces">
+  <!-- MOR-6204: the one Memory window dialog, outside every zone — every
+       opener (zone button, sidebar panels, phone chip) reaches this same
+       instance through the shared open state. -->
+  <FrequencyEntryDialog
+    open={isMemoryWindowOpen()}
+    wide
+    title={t('core.memory.open')}
+    closeLabel={t('common.action.close')}
+    onclose={closeMemoryWindow}
+  >
+    {#snippet children()}
+      <MemoryWindow
+        radio={memoryRadio}
+        local={{ onTune: tuneLocalChannel }}
+        rx={memoryRx}
+        vfo={memoryVfo}
+        onClose={closeMemoryWindow}
+      />
+    {/snippet}
+  </FrequencyEntryDialog>
   <StationMeterInstrumentHost {subscribeStationMeterAuthority}>
   {#snippet children(stationMeters: StationMeterInstrumentHandles)}
   {#snippet receiverVfoOperations(appearance: ReceiverVfoAppearance)}
@@ -2782,45 +2845,26 @@
   {/snippet}
 
   <!--
-    MOR-2425 (Memory lane, phase B2). Unlike every surface above, `memory`
-    carries no MOR-1262 RadioViewModel group — its local catalogue is
-    browser-side (`MemorySurface.svelte`'s own header) —
-    so there is no `view?.memory` to structurally gate on, and the surface
-    mounts unconditionally, exactly as the legacy `MemoryPanel` always has.
-    `facts`/`onRecall`/`onStore`/`onClear` route through the SAME
-    `deriveMemoryPanelProps()` / `getMemoryHandlers()` singleton the legacy
-    panel uses (declared above); `onRename` is left unwired, same as the
-    legacy panel — nothing in `panel-commands.ts` owns a rename intent.
+    MOR-6204 (Memory window). Unlike every surface above, `memory` carries no
+    MOR-1262 RadioViewModel group — the radio place is fed from observed
+    runtime state (`memoryRadio`/`memoryRx`), the local place from the
+    browser catalogue, and tuning rides the existing `makeMemoryHandlers()`
+    intents plus the shipped absolute VFO/mode intents. The dialog lives at
+    the composition root below, outside every zone, so the zone button, the
+    sidebar panels and the phone chip all open the same window. Nothing in
+    the handlers' behaviour changes.
   -->
   {#snippet memorySurface()}
-    <!-- MOR-4220 (owner): the memory list is not shown inline; the Memory
-         button opens it in the shared dialog. The list host stays outside
-         the dialog, so the radio's list loads exactly as before. -->
-    <MemoryListHost controller={radioMemoryList} readable={memoryReadable}>
-      <button
-        type="button" class="memory-open" data-testid="memory-open"
-        aria-haspopup="dialog" aria-expanded={memoryDialogOpen}
-        onclick={() => { memoryDialogOpen = true; }}
-      >
-        {t('core.memory.open')}
-      </button>
-      <FrequencyEntryDialog
-        open={memoryDialogOpen}
-        title={t('core.memory.open')}
-        closeLabel={t('common.action.close')}
-        onclose={() => { memoryDialogOpen = false; }}
-      >
-        {#snippet children()}
-          <MemorySurface
-            facts={memoryFacts}
-            onRecall={memoryHandlers.onRecall}
-            onStore={memoryHandlers.onStore}
-            onClear={memoryHandlers.onClear}
-            {radioMemories}
-          />
-        {/snippet}
-      </FrequencyEntryDialog>
-    </MemoryListHost>
+    <!-- MOR-6204: the window opens from this button; the dialog itself lives
+         at the composition root below, so the sidebar panels and the phone
+         chip open the same window and its single book. -->
+    <button
+      type="button" class="memory-open" data-testid="memory-open"
+      aria-haspopup="dialog" aria-expanded={isMemoryWindowOpen()}
+      onclick={openMemoryWindow}
+    >
+      {t('core.memory.open')}
+    </button>
   {/snippet}
 
   {#snippet repeaterSurface()}
