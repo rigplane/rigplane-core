@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from pathlib import Path
 
 import pytest
@@ -495,7 +494,7 @@ async def test_probe_reads_dump_state_header_without_waiting_for_the_tail() -> N
     assert len(results) == 1
     assert len(results[0].candidates) == 1
     candidate = results[0].candidates[0]
-    assert candidate.suggested_model == "2037 TS-590SG"
+    assert candidate.suggested_model == "2037 Kenwood TS-590SG"
     assert candidate.confidence == "high"
     assert candidate.safe_next_action == "read_only_probe_confirmed"
     assert {(record.operation, record.status) for record in results[0].audit} >= {
@@ -570,22 +569,22 @@ def _recorded_catalog() -> HamlibModelCatalog:
     )
 
 
-_RECORDED_REPLIES = Path(__file__).parent / "fixtures" / "rigctld_recorded_replies.json"
-
-
 def _recorded_rigctld_state(model_id: int, hamlib_version: str) -> FakeRigctldState:
-    """Replay real ``rigctld`` recordings for *model_id* and Hamlib version.
+    """Replay a real ``rigctld`` recording for *model_id* and Hamlib version.
 
-    One fixture holds every recorded reply, keyed by Hamlib version, then
-    model number, then command. The ``\\dump_state`` block is served byte for
-    byte instead of the hand-written one.
+    The ``\\get_info`` fixture carries the reply line; the ``\\dump_state``
+    fixture is served byte for byte instead of the hand-written block.
     """
-    replies = json.loads(_RECORDED_REPLIES.read_text(encoding="ascii"))
-    recorded = replies[hamlib_version][str(model_id)]
-    return FakeRigctldState(
-        info=recorded["get_info"].splitlines()[0],
-        dump_state_raw=recorded["dump_state"].encode("ascii"),
+    fixture_dir = Path(__file__).parent / "fixtures"
+    info = (
+        (fixture_dir / f"rigctld_get_info_{model_id}_{hamlib_version}.txt")
+        .read_text(encoding="ascii")
+        .splitlines()[0]
     )
+    dump_raw = (
+        fixture_dir / f"rigctld_dump_state_{model_id}_{hamlib_version}.txt"
+    ).read_bytes()
+    return FakeRigctldState(info=info, dump_state_raw=dump_raw)
 
 
 @pytest.mark.parametrize(
