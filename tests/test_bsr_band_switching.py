@@ -231,7 +231,9 @@ class TestSetBandBSRRecall:
         ]
         snapshot = poller._state_store.snapshot()  # noqa: SLF001
         assert snapshot.field("receiver.1.active.freq_mode.freq_hz").value == 14264000
-        assert [f for f in snapshot.fields if str(f.path).startswith("receiver.0.")] == []
+        assert [
+            f for f in snapshot.fields if str(f.path).startswith("receiver.0.")
+        ] == []
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(30)
@@ -912,7 +914,14 @@ class TestSetBandProductionComposition:
             _post_json(
                 srv,
                 "/api/v1/commands",
-                {"id": "bsr-miss", "name": "set_band", "params": {"band": band, **({"receiver": receiver} if receiver else {})}},
+                {
+                    "id": "bsr-miss",
+                    "name": "set_band",
+                    "params": {
+                        "band": band,
+                        **({"receiver": receiver} if receiver else {}),
+                    },
+                },
             )
         )
         try:
@@ -943,7 +952,9 @@ class TestSetBandProductionComposition:
             # What the radio itself reports afterwards: its echo of the new
             # frequency and mode went through the real CI-V receive path.
             def _settled_on_fallback() -> bool:
-                vfo = (radio.radio_state.sub if receiver else radio.radio_state.main).vfo_a  # type: ignore[union-attr]
+                vfo = (
+                    radio.radio_state.sub if receiver else radio.radio_state.main
+                ).vfo_a  # type: ignore[union-attr]
                 return bool(vfo.freq_hz == expected_hz and vfo.mode == expected_mode)
 
             await await_until(
@@ -972,7 +983,9 @@ class TestSetBandProductionComposition:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("receiver", [0, 1])
-    async def test_ftx1_uses_native_band_recall_not_the_profile_default(self, receiver: int) -> None:
+    async def test_ftx1_uses_native_band_recall_not_the_profile_default(
+        self, receiver: int
+    ) -> None:
         """The FTX-1 recalls the band natively: ``BS013;``, no default freq/mode."""
         profile = load_rig(Path(__file__).parents[1] / "rigs" / "ftx1.toml")
         radio = YaesuCatRadio("/dev/null", profile=profile)
@@ -998,7 +1011,11 @@ class TestSetBandProductionComposition:
                 _post_json(
                     srv,
                     "/api/v1/commands",
-                    {"id": "ftx1-band", "name": "set_band", "params": {"band": 0x0D, "receiver": receiver}},
+                    {
+                        "id": "ftx1-band",
+                        "name": "set_band",
+                        "params": {"band": 0x0D, "receiver": receiver},
+                    },
                 ),
                 timeout=10.0,
             )
