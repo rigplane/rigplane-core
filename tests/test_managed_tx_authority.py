@@ -16,7 +16,10 @@ from rigplane.runtime.managed_tx_authority import (
     ShutdownResult,
 )
 from rigplane.runtime.managed_tx_config import ManagedTxTotConfig
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_effect_lane import (
+    ATTEMPT_EXPIRED_ERROR,
+    ManagedTxEffectLane,
+)
 from rigplane.runtime.managed_tx_fence import TxAbortFence
 from rigplane.runtime.managed_tx_state import (
     AbortFailed,
@@ -117,6 +120,8 @@ class FakeLane:
         self.gates: deque[asyncio.Event | None] = deque()
         self.started: asyncio.Queue[ManagedTxEffect] = asyncio.Queue()
         self.log: FenceOrderLog = log if log is not None else []
+        #: The settlement error of the next attempts, when not the result's.
+        self.error: str | None = None
 
     def block_next(self) -> asyncio.Event:
         gate = asyncio.Event()
@@ -148,7 +153,7 @@ class FakeLane:
             token,
             effect.operation,
             result,
-            None if result is ActuationResult.ACCEPTED else result.value,
+            None if result is ActuationResult.ACCEPTED else self.error or result.value,
         )
 
     async def settle_abort(
@@ -237,10 +242,12 @@ def _force_receives(lane: FakeLane) -> int:
 
 async def _owed_release(
     probe: _Answering,
+    error: str | None = None,
 ) -> tuple[ManagedTxAuthority, FakeClock, FakeWakeup, FakeLane]:
     """A key and its release, no attempt of which is ever confirmed."""
     managed, clock, wakeup, _, _, lane = authority(seconds=None, radio_tx=probe)
     probe.clock = clock
+    lane.error = error
     lane.results.append(ActuationResult.ACCEPTED)
     lane.results.extend([ActuationResult.UNCERTAIN] * 60)
     # Silent until the over has ended: a radio reporting TX before the key
@@ -314,6 +321,22 @@ async def test_giving_up_does_not_admit_a_key_over_a_reported_transmission() -> 
 
 
 @pytest.mark.asyncio
+async def test_the_bound_starts_only_once_a_release_reached_the_radio() -> None:
+    """An attempt that expired in the lane may never have been written."""
+    managed, clock, wakeup, lane = await _owed_release(
+        _Answering(True), error=ATTEMPT_EXPIRED_ERROR
+    )
+    await _retry_ticks(clock, wakeup, 10)
+    assert (await managed.snapshot()).state.release_required
+    lane.error = None
+    await _retry_ticks(clock, wakeup, 2)
+    assert (await managed.snapshot()).state.release_required
+    await _retry_ticks(clock, wakeup, 4)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
 async def test_a_new_stop_starts_the_release_bound_over() -> None:
     managed, clock, wakeup, lane = await _owed_release(_Answering(True))
     await _retry_ticks(clock, wakeup, 2)
@@ -329,7 +352,7 @@ async def test_a_new_stop_starts_the_release_bound_over() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_key_over_an_unconfirmed_release_ends_its_repeats() -> None:
+async def test_a_missing_confirmation_alone_never_blocks_a_key() -> None:
     managed, clock, wakeup, _, _, lane = authority(seconds=None)
     lane.results.append(ActuationResult.UNCERTAIN)
     await managed.force_off()

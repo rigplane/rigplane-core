@@ -21,7 +21,11 @@ from rigplane.runtime.managed_tx_config import (
     ManagedTxTotConfig,
     ManagedTxTotConfigStore,
 )
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_effect_lane import (
+    ATTEMPT_EXPIRED_ERROR,
+    STALE_BEFORE_DISPATCH_ERROR,
+    ManagedTxEffectLane,
+)
 from rigplane.runtime.managed_tx_fence import TxAbortFence, TxAbortResult
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -186,8 +190,10 @@ TOT_EXPIRED_LAST_ERROR = "tot_expired"
 RELEASE_CONFIRM_BOUND_S: float = 5.0
 
 #: A radio that has reported no PTT reading for this long is silent. Longer
-#: than the slowest PTT poll (rigctld, 2 s plus the read itself).
-RELEASE_SILENCE_S: float = 3.0
+#: than a slow poll cycle (rigctld: 2 s of pause plus every read before ``t``).
+#: It only decides when the bound starts over; giving up always takes a
+#: reading newer than the whole bound.
+RELEASE_SILENCE_S: float = 5.0
 
 #: Delay after an accepted key before the accepted-but-silent verdict reads
 #: the existing readback (MOR-5433). Long enough for the regular TX-state
@@ -1720,6 +1726,12 @@ class ManagedTxAuthority:
             self._release_answering_since = None
             return False
         if self._release_answering_since is None:
+            # The bound counts only from a release that reached the radio.
+            if self._state.last_error in (
+                ATTEMPT_EXPIRED_ERROR,
+                STALE_BEFORE_DISPATCH_ERROR,
+            ):
+                return False
             self._release_answering_since = now
         return self._radio_answered_since(
             self._release_answering_since + RELEASE_CONFIRM_BOUND_S
