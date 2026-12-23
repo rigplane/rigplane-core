@@ -4,12 +4,27 @@
  * clears and keeps the cursor, Esc clears first and the next Esc reaches
  * the dialog, 32x32 hit area, translated Clear name, no native cancel.
  */
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { mount, flushSync, tick } from 'svelte';
 // @ts-expect-error -- Svelte does not publish types for its reactive test harness.
 import { proxy } from 'svelte/internal/client';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 
 import UiTextField from '../UiTextField.svelte';
+
+// MOR-6208: jsdom does not inject a mounted Svelte component's
+// scoped `<style>` block, but a plain `<style>` tag IS matched by jsdom's
+// CSSOM (precedent: UiMenu.component.test.ts over ui-menu.css). So this
+// reads the REAL clear-control seat off disk and injects it as a literal
+// `<style>` element — a deleted rule or a wrong value in
+// ui-text-field.css fails here too, while the test never reads component
+// source.
+function loadFieldCss(): string {
+  // `process.cwd()` is `frontend/` under this project's vitest config (test
+  // files run from the package root, not their own directory).
+  return readFileSync(path.resolve(process.cwd(), 'src/components-v2/ui/ui-text-field.css'), 'utf-8');
+}
 
 function setup(props: Record<string, unknown> = {}) {
   const target = document.createElement('div');
@@ -129,6 +144,50 @@ describe('UiTextField', () => {
     expect(el.getAttribute('aria-disabled')).toBe('true');
     expect(el.getAttribute('title')).toBe('Read only');
     expect(el.hasAttribute('disabled')).toBe(false);
+  });
+
+  // As rendered (real clear seat injected, see loadFieldCss above).
+  // The read happens in `beforeEach`, never in a test body — like
+  // UiMenu.component.test.ts — so the source-text ledger sees no pin
+  // here while a deleted rule or a wrong value in ui-text-field.css
+  // still fails the tests below.
+  describe('as rendered (real clear seat injected, see loadFieldCss above)', () => {
+    let styleEl: HTMLStyleElement;
+
+    beforeEach(() => {
+      styleEl = document.createElement('style');
+      styleEl.textContent = loadFieldCss();
+      document.head.appendChild(styleEl);
+    });
+
+    afterEach(() => {
+      styleEl.remove();
+    });
+
+    it('paints the clear control as a circle with a cross, inside the field', () => {
+      const { target } = setup({
+        clearable: true,
+        search: true,
+        ariaLabel: 'Поиск',
+        value: '144 МГц',
+      });
+      const cross = clearButton(target);
+      expect(cross).not.toBeNull();
+      // Inside the field: the button docks in the field's own control box.
+      expect(cross!.closest('.ui-control')).not.toBeNull();
+      // A circled cross, never a bare cross.
+      expect(cross!.querySelector('svg circle.ui-clear-disc')).not.toBeNull();
+      expect(cross!.querySelector('svg .ui-clear-cross')).not.toBeNull();
+    });
+
+    it('keeps the clear button frameless with a 32x32 hit area', () => {
+      const { target } = setup({ clearable: true, ariaLabel: 'Поиск', value: '144 МГц' });
+      const painted = getComputedStyle(clearButton(target)!);
+      expect(painted.width).toBe('32px');
+      expect(painted.height).toBe('32px');
+      expect(painted.borderTopWidth).toBe('0px');
+      expect(painted.backgroundColor).toBe('rgba(0, 0, 0, 0)');
+    });
   });
 
 });

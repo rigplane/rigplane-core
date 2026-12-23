@@ -144,7 +144,7 @@
     gap: var(--ui-gap);
     width: 100%;
     min-height: 40px;
-    padding: 0 10px;
+    padding: 8px 10px;
     border: 0;
     border-radius: var(--ui-radius);
     background: transparent;
