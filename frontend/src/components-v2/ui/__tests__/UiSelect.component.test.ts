@@ -73,6 +73,31 @@ describe('UiSelect', () => {
     expect(select(target).getAttribute('aria-label')).toBe('Sort order');
   });
 
+  it('draws exactly one thin chevron, never a filled triangle', () => {
+    const { target } = setup({ label: 'Mode' });
+    const chevrons = target.querySelectorAll('svg');
+    expect(chevrons).toHaveLength(1);
+    const chevron = chevrons[0];
+    expect(chevron.getAttribute('viewBox')).toBe('0 0 12 7');
+    expect(chevron.getAttribute('aria-hidden')).toBe('true');
+    const paths = chevron.querySelectorAll('path');
+    expect(paths).toHaveLength(1);
+    expect(paths[0].getAttribute('d')).toBe('M1 1l5 5 5-5');
+    expect(paths[0].getAttribute('fill')).toBe('none');
+    expect(paths[0].getAttribute('stroke-width')).toBe('1.5');
+    // The chevron sits inside the field next to the select, so it stays
+    // centred on the field with or without a visible label.
+    expect(chevron.previousElementSibling?.tagName).toBe('SELECT');
+  });
+
+  it('disabled dims the chevron with the control', () => {
+    const { target } = setup({ label: 'Mode', disabled: true });
+    expect(target.querySelector('.ui-select')?.classList.contains('is-disabled')).toBe(true);
+    expect(target.querySelectorAll('svg')).toHaveLength(1);
+    const enabled = setup({ label: 'Mode' });
+    expect(enabled.target.querySelector('.ui-select')?.classList.contains('is-disabled')).toBe(false);
+  });
+
   it('stays a native select: popup and keyboard are never custom', () => {
     const { target } = setup({ label: 'Mode' });
     const el = select(target);

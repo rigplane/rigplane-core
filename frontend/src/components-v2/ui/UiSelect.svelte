@@ -46,23 +46,38 @@
   }
 </script>
 
-<div class="ui-select">
+<div class="ui-select" class:is-disabled={disabled}>
   {#if label}<label for={id}>{label}</label>{/if}
-  <select
-    {id}
-    value={value}
-    onchange={handleChange}
-    onpointerdown={guard}
-    onmousedown={guard}
-    onkeydown={guard}
-    aria-label={name}
-    aria-disabled={disabled ? 'true' : undefined}
-    {title}
-  >
-    {#each options as option (option.value)}
-      <option value={option.value}>{option.label}</option>
-    {/each}
-  </select>
+  <div class="ui-control">
+    <select
+      {id}
+      value={value}
+      onchange={handleChange}
+      onpointerdown={guard}
+      onmousedown={guard}
+      onkeydown={guard}
+      aria-label={name}
+      aria-disabled={disabled ? 'true' : undefined}
+      {title}
+    >
+      {#each options as option (option.value)}
+        <option value={option.value}>{option.label}</option>
+      {/each}
+    </select>
+    <svg
+      class="ui-chevron"
+      viewBox="0 0 12 7"
+      aria-hidden="true"
+      ><path
+        d="M1 1l5 5 5-5"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      /></svg
+    >
+  </div>
 </div>
 
 <style>
@@ -80,25 +95,26 @@
     color: var(--ui-text);
   }
 
+  .ui-control {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
   .ui-select select {
     width: 100%;
     min-width: 0;
     /* The token is the total height (spec: 36px desktop, 44px touch):
        say so explicitly instead of relying on the app-wide reset. The
        native control is styled as a field in every engine (the popup
-       and keyboard stay native); the chevron is drawn by the field. */
+       and keyboard stay native); the one chevron is the field's own
+       inline SVG below, so the native arrow must stay hidden. */
     box-sizing: border-box;
     height: var(--ui-field-height);
     padding: 6px 28px 6px 10px;
     border: 1px solid var(--ui-edge);
     border-radius: var(--ui-radius);
     background-color: var(--ui-field);
-    background-image:
-      linear-gradient(45deg, transparent 50%, currentColor 50%),
-      linear-gradient(135deg, currentColor 50%, transparent 50%);
-    background-position: calc(100% - 17px) 50%, calc(100% - 12px) 50%;
-    background-size: 5px 5px;
-    background-repeat: no-repeat;
     color: var(--ui-text);
     font: inherit;
     font-size: 14px;
@@ -107,9 +123,32 @@
     -webkit-appearance: none;
   }
 
+  .ui-select select::-ms-expand {
+    display: none;
+  }
+
+  /* The one arrow: the approved thin chevron (~10x5px), soft colour,
+     ~14px from the right edge, vertically centred on the field. It is
+     decorative (the accessible name lives on the select) and lets
+     pointer gestures through to the native popup. */
+  .ui-chevron {
+    position: absolute;
+    right: 14px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 10px;
+    height: auto;
+    color: var(--ui-text-soft);
+    pointer-events: none;
+  }
+
   .ui-select select[aria-disabled='true'] {
     opacity: 0.45;
     cursor: default;
+  }
+
+  .ui-select.is-disabled .ui-chevron {
+    opacity: 0.45;
   }
 
   .ui-select select:focus-visible {
