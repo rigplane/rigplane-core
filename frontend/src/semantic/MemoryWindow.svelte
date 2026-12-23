@@ -113,20 +113,22 @@
   const localChannels = loadMemoryChannels();
 
   // Start the radio read when the radio place shows a readable book. Closing
-  // the window PAUSES the read (handleClose) — the rows stay and a reopen
-  // continues where it stopped (MOR-6204); a radio or connection change is
-  // what drops the book (the wiring resets it there).
-  // A REOPENED window whose book is fully read reads again in the background
-  // — channels changed on the radio's front panel appear — while the shown
-  // rows stay until each page replaces them. Only this mount's first run
-  // refreshes: a read finishing under an open window must not loop.
+  // the window PAUSES the read (handleClose) — the rows stay; a radio or
+  // connection change is what drops the book (the wiring resets it there).
+  // A REOPENED window re-reads the book from the start, the shown group
+  // first — pages read before the close are asked again, so channels stored
+  // or cleared on the radio while the window was closed appear — while the
+  // shown rows stay until each page replaces them (MOR-6204). Only this
+  // mount's first run refreshes: a read finishing under an open window must
+  // not loop.
   let mountRefreshPending = true;
   $effect(() => {
     if (place !== 'radio' || !radio?.readable) return;
     const status = radio.book.status;
     if (status === 'idle') radio.book.load();
-    else if (status === 'paused') radio.book.resume();
-    else if (mountRefreshPending && status === 'ready') radio.book.refresh();
+    else if (mountRefreshPending && (status === 'ready' || status === 'paused')) {
+      radio.book.refresh(groupFilter === 'all' ? undefined : groupFilter);
+    }
     mountRefreshPending = false;
   });
   onDestroy(() => radio?.book.pause());

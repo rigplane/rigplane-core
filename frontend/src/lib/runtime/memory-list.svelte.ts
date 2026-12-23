@@ -55,10 +55,15 @@ export class MemoryBookController {
    * front panel appear without the list ever blanking.
    */
   #refreshing = false;
-  /** Keys the current refresh pass re-read in `#refreshGroup` so far. */
-  #refreshSeen = new Set<string>();
-  /** The group the current refresh pass is re-reading. */
-  #refreshGroup: number | null = null;
+  /**
+   * The keys the current refresh pass re-read so far, PER GROUP. A group
+   * switch must not clear another group's keys: when a re-read takes a
+   * group's first page, fails on its continuation (the read moves on to the
+   * next group) and the retry re-asks the continuation later, the first
+   * page's rows are still covered — the group-complete filter drops only
+   * rows the re-read actually replaced.
+   */
+  #refreshSeen = new Map<number, Set<string>>();
   readonly #fetchPage: FetchPage;
 
   constructor(fetchPage: FetchPage) {
@@ -68,6 +73,7 @@ export class MemoryBookController {
   load(): void {
     this.#abort?.abort();
     this.#refreshing = false;
+    this.#refreshSeen.clear();
     this.entries = [];
     this.fields = undefined;
     this.recall = false;
@@ -96,7 +102,9 @@ export class MemoryBookController {
 
   /**
    * MOR-6204: the window closes — stop asking but keep the rows and the
-   * queue, so a reopen continues where the read stopped.
+   * queue. The reopen decides through `refresh()`: a paused re-read
+   * continues, any other paused book re-reads from the start so pages read
+   * before the close are asked again.
    */
   pause(): void {
     if (this.status !== 'loading') return;
@@ -112,30 +120,33 @@ export class MemoryBookController {
   }
 
   /**
-   * MOR-6204: a fully read list is read AGAIN in the background — channels
-   * changed on the radio's own front panel must appear on reopen. The shown
-   * rows stay until each page replaces them (upsert by group/channel, and a
-   * group whose re-read finished drops the rows the radio no longer
-   * reports); closing still stops the asking through `pause()`. A paused
-   * first read simply continues instead.
+   * MOR-6204: the window REOPENED — the book is read again from the start,
+   * the group the window shows first. Pages read before the close are asked
+   * again: a channel stored or cleared on the radio's own front panel while
+   * the window was closed must appear. The shown rows stay until each page
+   * replaces them (upsert by group/channel, and a group whose re-read
+   * finished drops the rows the radio no longer reports). A re-read already
+   * in progress when the window closed (paused mid-refresh) simply
+   * continues — it IS a from-the-start pass. A read still running under the
+   * open window is left alone: no loop.
    */
-  refresh(): void {
-    if (this.status === 'paused' && this.#queue.length > 0) {
+  refresh(firstGroup?: number): void {
+    if (this.status === 'paused' && this.#refreshing && this.#queue.length > 0) {
       this.resume();
       return;
     }
-    if (this.status !== 'ready') return;
+    if (this.status !== 'ready' && this.status !== 'paused') return;
     this.#abort?.abort();
+    this.#abort = null;
     this.error = null;
     this.#refreshing = true;
     this.#refreshSeen.clear();
-    this.#refreshGroup = null;
     this.#readGroups.clear();
     this.#pendingGroup = null;
     this.#failedRequests = [];
     this.failedGroups = [];
     this.readSlots = 0;
-    this.#queue = [{}];
+    this.#queue = [firstGroup === undefined ? {} : { group: firstGroup }];
     void this.#run();
   }
 
@@ -158,6 +169,7 @@ export class MemoryBookController {
     this.#failedRequests = [];
     this.failedGroups = [];
     this.#refreshing = false;
+    this.#refreshSeen.clear();
     this.status = 'idle';
     this.error = null;
     this.partial = false;
@@ -235,15 +247,16 @@ export class MemoryBookController {
     if (this.#refreshing) {
       // A background re-read REPLACES the page's rows: the shown rows stay
       // until their page arrives, then the radio's fresh answer wins.
-      if (this.#refreshGroup !== page.group) {
-        this.#refreshGroup = page.group;
-        this.#refreshSeen.clear();
+      let seen = this.#refreshSeen.get(page.group);
+      if (seen === undefined) {
+        seen = new Set();
+        this.#refreshSeen.set(page.group, seen);
       }
       const byKey = new Map(this.entries.map((entry) => [`${entry.group}/${entry.channel}`, entry]));
       for (const entry of page.entries) {
         const key = `${entry.group}/${entry.channel}`;
         byKey.set(key, entry);
-        this.#refreshSeen.add(key);
+        seen.add(key);
       }
       this.entries = [...byKey.values()];
       this.readSlots += page.entries.length;
@@ -343,15 +356,17 @@ export class MemoryBookController {
     // The group is done — also when a continuation came back empty. Move to
     // the next group exactly once; the queue never holds more than one
     // group's pages, so nothing can be enqueued twice.
-    if (this.#refreshing && this.#refreshGroup === page.group) {
+    const refreshSeen = this.#refreshing ? this.#refreshSeen.get(page.group) : undefined;
+    if (refreshSeen !== undefined) {
       // A re-read group replaces the old rows wholesale: channels the radio
-      // no longer reports (cleared on its front panel) disappear here.
-      const seen = this.#refreshSeen;
+      // no longer reports (cleared on its front panel) disappear here. A
+      // group whose continuation failed keeps its first page's keys in this
+      // set, so the completion after a later retry drops nothing the
+      // re-read already covered.
       this.entries = this.entries.filter(
-        (entry) => entry.group !== page.group || seen.has(`${entry.group}/${entry.channel}`),
+        (entry) => entry.group !== page.group || refreshSeen.has(`${entry.group}/${entry.channel}`),
       );
-      this.#refreshSeen.clear();
-      this.#refreshGroup = null;
+      this.#refreshSeen.delete(page.group);
     }
     this.#readGroups.add(page.group);
     this.#enqueueNextGroup(page.group);

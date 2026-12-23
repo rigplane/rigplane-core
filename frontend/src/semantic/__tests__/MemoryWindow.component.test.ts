@@ -516,6 +516,57 @@ describe('MemoryWindow — the radio place', () => {
     expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull();
   });
 
+  it('a reopen while the read is paused re-reads the book from the start (MOR-6204)', async () => {
+    // The window closed mid-read; a channel stored while it was closed sits
+    // on a page the first read already asked. The reopen must re-ask that
+    // page — a plain resume would serve the stale copy forever (this is the
+    // journey "RECALL in the dialog puts the radio on the listed channel").
+    const stored = new Map<string, string>([['0/0', 'Pine Ridge']]);
+    let gate: Promise<void> | null = null;
+    let openGate: (() => void) | undefined;
+    const fetchPage = vi.fn(async (request: { group?: number; start?: number; count?: number }): Promise<MemoryPageDto> => {
+      if (gate && request.start !== undefined) await gate;
+      const group = request.group ?? 0;
+      const start = request.start ?? 0;
+      const count = request.count ?? 25;
+      const entries: MemoryPageDto['entries'] = [];
+      for (let channel = start; channel <= Math.min(start + count - 1, 30); channel += 1) {
+        const name = stored.get(`${group}/${channel}`);
+        entries.push(name === undefined
+          ? { group, channel, empty: true, status: 'empty' as const }
+          : { group, channel, empty: false, status: 'stored' as const, name, frequencyHz: 145_250_000, mode: 'FM' });
+      }
+      return {
+        addressing: 'group_channel' as const, group,
+        groups: { first: 0, last: 0 }, channels: { first: 0, last: 30 },
+        recall: true, fields: FIELDS, entries,
+      };
+    });
+    const book = new MemoryBookController(fetchPage);
+    gate = new Promise<void>((resolve) => { openGate = resolve; });
+    book.load();
+    // The first page is in; the read stops on the gated continuation, and
+    // the window closes there.
+    for (let turn = 0; turn < 1_000 && fetchPage.mock.calls.length < 2; turn++) await Promise.resolve();
+    book.pause();
+    expect(book.status).toBe('paused');
+
+    // Stored while the window was closed — on the page the first read
+    // already asked.
+    stored.set('0/5', 'Stored While Closed');
+    openGate!();
+
+    const root = render({ radio: radioOf({ book }) });
+    // The reopen re-reads, and the rows the first read had never blank.
+    expect(book.status).toBe('loading');
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull();
+    await untilStatus(book, 'ready');
+    // The channel stored while closed is listed.
+    expect(root.querySelector('[data-testid="mw-row-radio/0/5"]')?.textContent).toContain('Stored While Closed');
+    // The book was re-asked from the very first page, not resumed.
+    expect(fetchPage.mock.calls.slice(2).map(([request]) => request.start)).toEqual([undefined, 25]);
+  });
+
   it('a read finishing under an open window does not read again (MOR-6204)', async () => {
     const fetchPage = vi.fn(async (request: { group?: number; start?: number; count?: number }) =>
       pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, FIELDS));

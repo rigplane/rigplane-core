@@ -409,8 +409,102 @@ describe('MemoryBookController — the background re-read (MOR-6204)', () => {
     book.pause();
     expect(book.status).toBe('paused');
     const callsAtPause = radio.fetchPage.mock.calls.length;
-    book.refresh(); // a paused read continues, never restarts from scratch
+    book.refresh(); // a paused re-read continues, never restarts from scratch
     await untilStatus(book, 'ready');
     expect(radio.fetchPage.mock.calls.length).toBeGreaterThan(callsAtPause);
+  });
+
+  it('a reopen after a paused FIRST read re-asks the pages read before the close (MOR-6204)', async () => {
+    // The window closed mid-read; while it was closed the operator stored a
+    // channel that sits on a page the first read already asked. A plain
+    // resume never asks that page again (the channel stays invisible) — the
+    // reopen re-reads from the start and keeps the shown rows meanwhile.
+    const radio = frontPanel(60, 0);
+    radio.store(0, 2, 'CH2');
+    let gate: Promise<void> | null = null;
+    let openGate: (() => void) | undefined;
+    const fetchPage = vi.fn(async (request: { group?: number; start?: number; count?: number }): Promise<MemoryPageDto> => {
+      if (gate && request.start !== undefined) await gate;
+      return radio.fetchPage(request);
+    });
+    const book = new MemoryBookController(fetchPage);
+    gate = new Promise<void>((resolve) => { openGate = resolve; });
+    book.load();
+    // The first page is in; the read stops on the gated continuation.
+    for (let turn = 0; turn < 1_000 && fetchPage.mock.calls.length < 2; turn++) await Promise.resolve();
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+    book.pause();
+    expect(book.status).toBe('paused');
+    expect(book.entries).toHaveLength(25);
+
+    // Stored on the radio's front panel while the window was closed — on a
+    // page the first read already asked.
+    radio.store(0, 5, 'CH5');
+    openGate!();
+
+    book.refresh(); // the reopen
+    expect(book.status).toBe('loading');
+    expect(book.entries).toHaveLength(25); // no blanking
+    expect(book.entries.find((entry) => entry.channel === 2)?.name).toBe('CH2');
+    await untilStatus(book, 'ready');
+
+    expect(book.entries.find((entry) => entry.channel === 5)?.name).toBe('CH5');
+    expect(book.entries).toHaveLength(61);
+    expect(book.partial).toBe(false);
+    // The book was re-asked from the very first page, not resumed.
+    expect(fetchPage.mock.calls.slice(2).map(([request]) => request)).toEqual([
+      { count: 25 },
+      { group: 0, start: 25, count: 25 },
+      { group: 0, start: 50, count: 25 },
+    ]);
+  });
+
+  it('a retried refresh continuation keeps the rows its first page re-read (MOR-6204)', async () => {
+    // The re-read takes group 0's first page, its continuation fails, the
+    // read moves on to group 1 and ends in error. The retry re-asks the
+    // continuation only — the completion must not drop the first page's
+    // rows (the seen keys are per group, never cleared by the other
+    // group's pages).
+    const radio = frontPanel(60, 1);
+    radio.store(0, 2, 'CH2');
+    let failing = false; // only the RE-READ's continuation fails
+    const fetchPage = vi.fn(async (request: { group?: number; start?: number; count?: number }): Promise<MemoryPageDto> => {
+      if (failing && request.group === 0 && request.start === 25) throw new Error('timeout');
+      return radio.fetchPage(request);
+    });
+    const book = new MemoryBookController(fetchPage);
+    book.load();
+    await untilStatus(book, 'ready');
+    expect(book.entries).toHaveLength(122);
+
+    failing = true;
+    book.refresh();
+    await untilStatus(book, 'error');
+    expect(book.partial).toBe(true);
+    expect(book.failedGroups).toEqual([0]);
+    expect(book.entries.filter((entry) => entry.group === 0)).toHaveLength(61);
+
+    failing = false;
+    book.retry();
+    await untilStatus(book, 'ready');
+    // Nothing the first page covered was dropped by the retried completion.
+    expect(book.entries.filter((entry) => entry.group === 0)).toHaveLength(61);
+    expect(book.entries.find((entry) => entry.group === 0 && entry.channel === 2)?.name).toBe('CH2');
+    expect(book.entries.filter((entry) => entry.group === 1)).toHaveLength(61);
+    expect(book.partial).toBe(false);
+    expect(book.failedGroups).toEqual([]);
+  });
+
+  it('a reopen re-reads the group the window shows first (MOR-6204)', async () => {
+    const radio = frontPanel(3, 2);
+    const book = new MemoryBookController(radio.fetchPage);
+    book.load();
+    await untilStatus(book, 'ready');
+    radio.fetchPage.mockClear();
+
+    book.refresh(2);
+    await untilStatus(book, 'ready');
+    expect(radio.fetchPage.mock.calls.map(([request]) => request.group ?? 0)).toEqual([2, 0, 1]);
+    expect(book.entries).toHaveLength(12);
   });
 });
