@@ -333,12 +333,9 @@ async function importWorkspaceJson(page: Page, json: string) {
   await page.evaluate(() => window.waterfallSweepBuffer.hold());
   try {
     await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout: 10_000 });
-    const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
-    // MOR-5791 (C1): the section that holds the workspace controls is titled 'Appearance and tuning'.
-    const workspace = settings.getByRole('button', { name: 'Appearance and tuning', exact: true });
-    if (await workspace.getAttribute('aria-expanded') === 'false') {
-      await workspace.click({ timeout: 10_000 });
-    }
+    const settings = page.getByRole('dialog', { name: 'RigPlane / Settings', exact: true });
+    // MOR-6325: the workspace controls live on the 'Appearance and tuning' page of the section menu.
+    await settings.getByRole('button', { name: 'Appearance and tuning', exact: true }).click({ timeout: 10_000 });
 
     const textarea = settings.getByTestId('workspace-import-textarea');
     const importButton = settings.getByTestId('workspace-import-button');

@@ -32,8 +32,12 @@ test('Standard Broadcast tunes both preset groups and keeps presets out of Setti
     }
 
     await page.getByRole('button', { name: 'Radio Controls', exact: true }).click({ timeout });
-    const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'RigPlane / Settings', exact: true });
     await expect(dialog).toBeVisible({ timeout });
+    // MOR-6325: a section page mounts when it is first chosen; open the one that
+    // holds the display preferences so the absence check below covers it.
+    await dialog.getByRole('button', { name: 'Appearance and tuning', exact: true }).click({ timeout });
+    await expect(dialog.getByTestId('settings-page-appearance')).toBeVisible({ timeout });
     await expect(dialog.locator('.band-tabs')).toHaveCount(0, { timeout });
     for (const { name } of [...BROADCAST_LW_MW_BANDS, ...BROADCAST_SW_BANDS]) {
       await expect(dialog.getByRole('button', { name, exact: true, includeHidden: true }))
