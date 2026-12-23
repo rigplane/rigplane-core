@@ -3,8 +3,9 @@ import type { MemoryEntryDto, MemorySlotStatus } from '../lib/types/memory-list'
 /**
  * One slot's read state (MOR-6209): the server's `status` when present, the
  * `empty` flag for older servers that send none, and `unreadable` for a
- * status the window does not know. Only `stored` entries render as rows,
- * so an unreadable slot is never offered as a free slot for Store.
+ * status the window does not know. A `stored` entry renders as a channel with
+ * Recall; an `unreadable` one as a row marked Unreadable that offers no
+ * action, so it is never offered as a free slot for Store.
  */
 export function slotStatus(entry: MemoryEntryDto): MemorySlotStatus {
   if (entry.status === 'stored' || entry.status === 'empty' || entry.status === 'unreadable') {

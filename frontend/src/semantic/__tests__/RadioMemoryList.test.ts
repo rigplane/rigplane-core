@@ -58,20 +58,38 @@ describe('RadioMemoryList', () => {
     expect(root.querySelector('[data-testid="radio-memories-status"]')?.textContent).toContain('1 stored');
   });
 
-  it('an unreadable entry without a frequency neither crashes nor counts as stored or free', () => {
-    // A2 (new Core, older window): a slot the radio answered but that cannot
-    // be decoded carries no frequency. The window must not crash on it, must
-    // not list it as stored, and must not offer it as a free slot for Store
-    // (RadioMemoryList has no Store affordance; the stored list is the only
-    // place a slot can be picked up from, so staying out of it is the offer
-    // refused). A legacy entry without `status` still derives it from `empty`.
-    const unreadable = { group: 0, channel: 6, empty: false, status: 'unreadable' } as MemoryEntryDto;
+  it('an unreadable slot keeps its row in channel order, marked Unreadable: not stored, no values, no Recall', () => {
+    // MOR-6209: a slot the radio answered but whose record cannot be decoded
+    // must neither vanish from the list (the user's channel would disappear
+    // with no sign) nor pass for a stored or a free one. It renders where it
+    // sits in channel order: its number and the word `Unreadable`, nothing
+    // else — no frequency, mode, shift or tone, no Recall. A status the window
+    // does not know renders the same way. It is not counted in "N stored", and
+    // since the row offers no action at all it is never offered as a free slot
+    // either. A legacy entry without `status` still derives it from `empty`.
+    const unreadable: MemoryEntryDto = { group: 0, channel: 6, empty: false, status: 'unreadable' };
     const unknown = { group: 0, channel: 8, empty: false, status: 'bogus' } as unknown as MemoryEntryDto;
+    // The contract sends an unreadable slot with its address only; should values
+    // arrive anyway, the row still shows none of them.
+    const tainted: MemoryEntryDto = { ...stored, channel: 9, status: 'unreadable' };
     const legacy: MemoryEntryDto = { group: 0, channel: 7, empty: false, name: 'OLD', frequencyHz: 145_500_000, mode: 'FM' };
-    const root = render({ entries: [stored, empty, unreadable, unknown, legacy] });
-    expect(root.querySelector('[data-testid="radio-memory-6"]')).toBeNull();
-    expect(root.querySelector('[data-testid="radio-memory-8"]')).toBeNull();
-    expect(root.querySelector('[data-testid="radio-memory-7"]')).not.toBeNull();
+    const onRecall = vi.fn(() => true);
+    const root = render({ entries: [stored, empty, unreadable, legacy, unknown, tainted], onRecall });
+    expect([...root.querySelectorAll('[role="listitem"]')].map((row) => row.getAttribute('data-testid'))).toEqual([
+      'radio-memory-4', 'radio-memory-6', 'radio-memory-7', 'radio-memory-8', 'radio-memory-9',
+    ]);
+    for (const channel of [6, 8, 9]) {
+      const row = root.querySelector(`[data-testid="radio-memory-${channel}"]`) as HTMLElement;
+      const number = String(channel).padStart(2, '0');
+      expect(row.dataset.slotStatus).toBe('unreadable');
+      expect(row.querySelector('.rm-channel')?.textContent).toBe(number);
+      expect(row.querySelector('.rm-unreadable')?.textContent).toBe('Unreadable');
+      // The row is exactly that: no name, frequency, mode, shift or tone, and no control at all.
+      expect(row.textContent?.replace(/\s+/g, ' ').trim()).toBe(`${number} Unreadable`);
+      expect(row.querySelector('button, input')).toBeNull();
+    }
+    expect(root.querySelector('[data-testid="radio-memory-5"]')).toBeNull();
+    expect(root.querySelector('[data-testid="radio-memory-7"] .rm-freq')?.textContent).toBe('145.500.000');
     expect(root.querySelector('[data-testid="radio-memories-status"]')?.textContent).toContain('2 stored');
   });
 
