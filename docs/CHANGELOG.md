@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Noise reduction is now an **RNN** key in the DSP panel instead of a switch in RX AUDIO. It works in SSB, AM and FM; with a provider that supports them, its arrow opens Strength and Pause suppression sliders. The knob of horizontal, bipolar and dual sliders is no longer cut off at the two ends. (MOR-6132)
+
 ### Fixed
 
 - Changing the mode of a radio used through Hamlib no longer breaks the connection. (MOR-5466)
