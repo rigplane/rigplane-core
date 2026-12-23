@@ -278,7 +278,17 @@ for (const id of CASES) {
     else await expectCommand('a click', click);
     await expectCommand('an arrow key', () => page.keyboard.press('ArrowLeft'));
     await expectCommand('the wheel', () => page.mouse.wheel(0, -120));
-    await expectCommand('a drag', () => drag(page, track));
+    // The press and the movement are counted apart: on a linear slider the
+    // press alone already sends a command.
+    const [from, to] = [track.at(0.15, 0.8), track.at(0.9, 0.2)];
+    await page.mouse.move(from.x, from.y);
+    await page.mouse.down();
+    await frame(page);
+    const pressed = await sent();
+    await page.mouse.move(to.x, to.y, { steps: 5 });
+    await expect.poll(sent, { message: 'moving the pressed pointer sends a command' })
+      .toBeGreaterThan(pressed);
+    await page.mouse.up();
 
     await expect(slider, 'away from the default before the reset')
       .not.toHaveAttribute('aria-valuenow', atReset);
@@ -295,18 +305,24 @@ for (const id of CASES) {
 test.describe('touch', () => {
   test.use({ hasTouch: true });
 
-  /** A tap near the right end of the track, then a finger swipe up from it.
-   *  Answers how far the panel scrolled. */
-  async function tapAndSwipe(page: Page, caseId: string): Promise<number> {
+  /** A tap near the right end of the track, then a finger swipe from it, up
+   *  and to the left. `tapped` runs between the two. Answers how far the
+   *  swipe scrolled the panel. */
+  async function tapAndSwipe(
+    page: Page, caseId: string, tapped: () => Promise<void> = async () => {},
+  ): Promise<number> {
     const slider = page.locator(`[data-case="${caseId}"] [role="slider"]`);
     await slider.evaluate((element) => { element.scrollIntoView({ block: 'center' }); });
     const panel = page.locator('#app');
     const before = await panel.evaluate((element) => element.scrollTop);
     const { x, y } = (await trackOf(slider)).at(0.85);
     await page.touchscreen.tap(x, y);
+    await frame(page);
+    await tapped();
     const session = await page.context().newCDPSession(page);
     await session.send('Input.synthesizeScrollGesture', {
-      x: Math.round(x), y: Math.round(y), yDistance: -120, gestureSourceType: 'touch',
+      x: Math.round(x), y: Math.round(y), xDistance: -80, yDistance: -120,
+      gestureSourceType: 'touch',
     });
     await frame(page);
     return (await panel.evaluate((element) => element.scrollTop)) - before;
@@ -321,8 +337,11 @@ test.describe('touch', () => {
 
     test(`${id}: enabled twin — the same tap and swipe reach the slider`, async ({ page }) => {
       await open(page, WITNESS);
-      expect(await tapAndSwipe(page, `${id}--enabled`), 'the panel stayed').toBe(0);
-      expect(await page.evaluate(commandsOf, `${id}--enabled`), 'commands sent').not.toEqual([]);
+      const sent = async () => (await page.evaluate(commandsOf, `${id}--enabled`)).length;
+      let afterTap = 0;
+      const scrolled = await tapAndSwipe(page, `${id}--enabled`, async () => { afterTap = await sent(); });
+      expect(scrolled, 'the panel stayed').toBe(0);
+      await expect.poll(sent, { message: 'the swipe sends a command' }).toBeGreaterThan(afterTap);
     });
   }
 });
