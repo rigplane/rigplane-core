@@ -118,6 +118,35 @@ def test_convert_unknown_name_exits_2(tmp_path, monkeypatch, capsys) -> None:
     assert "unknown model" in capsys.readouterr().err.lower()
 
 
+def test_convert_profile_without_hamlib_model_exits_2(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """MOR-6242: a known rigplane model whose profile declares no
+    hamlib_model_id (G7250 — no Hamlib entry) is refused with a clear
+    message; no dump_caps lookup is attempted with an invented number.
+
+    Driven through the real ``main()`` entry point (tests/cli_main_harness.py):
+    parsing, dispatch and the refusal all run as shipped.
+    """
+    from cli_main_harness import run_main
+
+    out = tmp_path / "g7250.draft.toml"
+    monkeypatch.setattr("logging.basicConfig", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        convert_mod,
+        "load_hamlib_caps",
+        lambda model_id, **kw: pytest.fail(
+            "must not load Hamlib caps for a profile with no declared id"
+        ),
+    )
+
+    run = run_main(["convert", "G7250", "--draft-out", str(out)], monkeypatch, capsys)
+
+    assert run.exit_code == 2
+    assert "no [radio].hamlib_model_id" in run.stderr
+    assert not out.exists()
+
+
 # ---------------------------------------------------------------------------
 # 3. degraded caps -> exit 3, no file written
 # ---------------------------------------------------------------------------

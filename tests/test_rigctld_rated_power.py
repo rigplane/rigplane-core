@@ -79,7 +79,9 @@ class _WattsPowerRadio:
         self.power_writes.append(watts)
 
     def rigctld_routing(self, max_power_w: float) -> YaesuRouting:
-        return YaesuRouting(self, max_power_w)
+        return YaesuRouting(
+            self, max_power_w, hamlib_model_id=self.profile.hamlib_model_id
+        )
 
 
 # ---------------------------------------------------------------------------

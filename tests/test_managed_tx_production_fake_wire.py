@@ -176,10 +176,11 @@ class _RigctldActuator(_DelayedWire):
         *,
         is_current: Callable[[], bool] | None = None,
         urgent: bool = False,
+        unanswered_cancel_demotes: bool = False,
     ) -> bool:
         # MOR-2862: answer the in-actuation confirming read the way the
         # daemon would — the PTT state this fake last wrote.
-        del is_current, urgent
+        del is_current, urgent, unanswered_cancel_demotes
         return self.wire[-1] if self.wire else False
 
 

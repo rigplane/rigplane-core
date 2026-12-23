@@ -203,6 +203,47 @@ def selects_web_python_subset(paths: Sequence[str]) -> bool:
     return any(is_frontend_source(path) for path in dict.fromkeys(paths))
 
 
+def _rev_parse(repo: Path, rev: str) -> str:
+    completed = subprocess.run(
+        ["git", "rev-parse", rev],
+        cwd=repo,
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    sha = completed.stdout.strip() if completed.returncode == 0 else ""
+    if completed.returncode != 0 or not SHA_RE.fullmatch(sha):
+        raise ClassificationError(f"cannot resolve {rev}")
+    return sha
+
+
+def merge_checkout_endpoints(repo: Path, *, expect_head: str) -> tuple[str, str]:
+    """Resolve a pull-request merge checkout to (base, head) SHAs.
+
+    The checkout is the merge commit GitHub made, so HEAD^1 is the base
+    branch tip and HEAD^2 is the PR head. Fails closed unless HEAD has
+    exactly two parents and HEAD^2 matches the expected PR head.
+    """
+    if not isinstance(expect_head, str) or not SHA_RE.fullmatch(expect_head):
+        raise ClassificationError("expect-head must be an exact lowercase commit SHA")
+    completed = subprocess.run(
+        ["git", "rev-list", "--parents", "-n", "1", "HEAD"],
+        cwd=repo,
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if completed.returncode != 0 or len(completed.stdout.split()) != 3:
+        raise ClassificationError("HEAD is not a merge commit with two parents")
+    base = _rev_parse(repo, "HEAD^1")
+    head = _rev_parse(repo, "HEAD")
+    if _rev_parse(repo, "HEAD^2") != expect_head:
+        raise ClassificationError("HEAD^2 does not match the PR head")
+    return base, head
+
+
 def _ensure_commit(repo: Path, sha: str) -> None:
     present = subprocess.run(
         ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
@@ -254,15 +295,34 @@ def _write_outputs(result: dict[str, bool]) -> None:
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, required=True)
-    parser.add_argument("--base", required=True)
-    parser.add_argument("--head", required=True)
-    return parser.parse_args(argv)
+    parser.add_argument("--base", default=None)
+    parser.add_argument("--head", default=None)
+    parser.add_argument("--merge-checkout", action="store_true")
+    parser.add_argument("--expect-head", default=None)
+    args = parser.parse_args(argv)
+    if args.merge_checkout:
+        if args.base is not None or args.head is not None:
+            parser.error("--merge-checkout cannot be used with --base/--head")
+        if args.expect_head is None:
+            parser.error("--merge-checkout requires --expect-head")
+    else:
+        if args.base is None or args.head is None:
+            parser.error("--base and --head are required without --merge-checkout")
+        if args.expect_head is not None:
+            parser.error("--expect-head requires --merge-checkout")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv or sys.argv[1:])
     try:
-        paths = changed_paths(args.repo, base=args.base, head=args.head)
+        if args.merge_checkout:
+            base, head = merge_checkout_endpoints(
+                args.repo, expect_head=args.expect_head
+            )
+        else:
+            base, head = args.base, args.head
+        paths = changed_paths(args.repo, base=base, head=head)
         result = {**classify(paths), "web": selects_web_python_subset(paths)}
     except ClassificationError as exc:
         print(f"quick path classification failed: {exc}", file=sys.stderr)

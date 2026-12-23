@@ -979,10 +979,11 @@ class RigConfig:
     antenna_tx_count: int = 1
     antenna_has_rx_ant: bool = False
     transceiver_count: int = 1
-    # Hamlib rig_model integer (from rigs_list.h). Used by rigctld Yaesu
-    # dump_state responses. Default 2028 = RIG_MODEL_FTX1. Icom radios
-    # are served by the built-in Icom routing path and don't use this.
-    hamlib_model_id: int = 2028
+    # Hamlib rig_model integer (from rigs_list.h), declared per rig TOML.
+    # Used by rigctld Yaesu dump_state responses and the validate
+    # ``--provider hamlib`` path. ``None`` when the TOML declares none —
+    # no number is ever invented (MOR-6242).
+    hamlib_model_id: int | None = None
     scope_ref_min_db: float | None = None
     scope_ref_max_db: float | None = None
     scope_ref_step_db: float | None = None
@@ -4922,7 +4923,10 @@ def load_rig(path: Path) -> RigConfig:
         xiegu_model_id=xiegu_model_id,
         receiver_count=receiver_count,
         transceiver_count=int(radio.get("transceiver_count", 1)),
-        hamlib_model_id=int(radio.get("hamlib_model_id", 2028)),
+        hamlib_model_id=(
+            # MOR-6242: declared per rig TOML or None — never a default.
+            int(radio["hamlib_model_id"]) if "hamlib_model_id" in radio else None
+        ),
         has_lan=radio["has_lan"],
         has_wifi=radio["has_wifi"],
         default_baud=radio.get("default_baud", 19200),
