@@ -495,13 +495,33 @@ class AudioSession:
             )
             sub = RxSubscription(self, self._bus.subscribe(name=name))
             self._rx_subs.append(sub)
+            # MOR-6056: RECOVERING while the radio TRANSMITS — the new
+            # listener only joins the held demand. The recover converge
+            # would close the dead capture on the spot — both legs of the
+            # device on a shared codec — and stop the transmit leg under a
+            # running transmission, which then goes out without sound. The
+            # repair, offered on every watchdog tick, does the work once
+            # the release comes, and this listener gets the frames with the
+            # rest. No close, no stop, no open, no error to the subscriber,
+            # no ``rx_reopened``: the state stays RECOVERING and is
+            # reported so. The transmitting fact is the repair's own
+            # (``rx_repair_transmitting``), and only a radio with the typed
+            # dead-capture surface takes this path — a network radio keeps
+            # the path of before.
+            holds_demand_only = (
+                recover
+                and self._rx_repair is not None
+                and self._dead_capture_closable()
+                and self._rx_repair.radio_transmitting()
+            )
             try:
-                await self._apply(recover=recover)
+                if not holds_demand_only:
+                    await self._apply(recover=recover)
             except BaseException:
                 self._rx_subs.remove(sub)
                 await sub._inner.aclose()
                 raise
-            if recover:
+            if recover and not holds_demand_only:
                 self._emit("rx_reopened")
             return sub
 
@@ -550,6 +570,21 @@ class AudioSession:
         one whose stream a push can re-open. A network radio does not, and
         keeps its path of before MOR-6056."""
         return isinstance(self._radio, DeadAudioCaptureClosable)
+
+    def _rx_arm_in_startup_grace(self) -> bool:
+        """The receive leg was re-armed within the liveness window and the
+        state machine already left RECOVERING (MOR-6056): a stream was just
+        opened — by the reconnect tail that won the lock race against a
+        waiting repair round — and no frame has had the time to prove it
+        yet. Tearing it down now would burn a repair attempt closing a
+        healthy stream; if frames still do not come, the watchdog declares
+        the silence again once the window has passed and the repair is
+        offered once more, the episode budget intact.
+        """
+        return self._state in (
+            AudioSessionState.RX_ONLY,
+            AudioSessionState.RX_TX,
+        ) and self._monotonic() - self._rx_armed_at < self._rx_liveness_timeout
 
     def _note_tx_audio_while_restoring(self, owner: str) -> bool:
         """Note a :meth:`TxLease.push` while the sound is being restored;
@@ -825,6 +860,22 @@ class AudioSession:
             # while frames are fresh; a radio without the typed close keeps
             # the path of today.
             closed = await self._bus.close_dead_rx()
+            if not closed and self._dead_capture_closable() and self._tx_leg_live():
+                # MOR-6056: nothing was closed because the frames are
+                # fresh, and the transmit leg is live — the stream under
+                # them is healthy (the silence repair already opened it;
+                # this is the backend's own reconnect tail, late to the
+                # lock). The stop_tx / re-arm / start_tx of the branch
+                # below would close and re-open that stream — twice on a
+                # shared codec — and cut the transmission on the way. The
+                # frames-decide re-arm alone asks the driver itself: an
+                # already-started driver with fresh frames is left as it
+                # is (nothing opens), a driver STOPPED by the link loss is
+                # started (one open) — ``bus.rx_active`` is stale then, so
+                # it cannot be the test.
+                await self._rearm_rx()
+                self._state = AudioSessionState.RX_TX
+                return
         else:
             closed = False
         # Derive the entry sub-case from OBSERVED liveness (not self._state),

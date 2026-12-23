@@ -300,6 +300,12 @@ class RxSilenceRepair:
         """
         return self._session._bus.last_rx_frame_monotonic
 
+    def radio_transmitting(self) -> bool:
+        """The transmitting fact the repair itself waits on (MOR-6056) —
+        the radio's ``rx_repair_transmitting``, read by the session for
+        the join-only subscribe of a listener arriving mid-transmission."""
+        return self._radio.rx_repair_transmitting()
+
     def _silence_repair_silence_over(self) -> bool:
         """RX frames resumed and are still flowing: stop without teardown.
 
@@ -384,6 +390,7 @@ class RxSilenceRepair:
         from owner ``disconnect()`` propagates so the stop takes effect.
         """
         try:
+            own_rounds = 0
             while not self._silence_repair_budget_spent():
                 if self._audio_silence_repair_attempts:
                     await asyncio.sleep(self._silence_repair_backoff_s())
@@ -425,6 +432,19 @@ class RxSilenceRepair:
                     await asyncio.sleep(0.05)
                 try:
                     async with self._session._lock:
+                        # MOR-6056: a reconnect tail that won the lock race
+                        # has just re-armed the session itself — the state
+                        # left RECOVERING and the arm is still inside the
+                        # liveness window, so the stream it opened has had
+                        # no time to prove itself with a frame. Tearing it
+                        # down here would burn an attempt closing a healthy
+                        # stream; the watchdog re-offers the repair if
+                        # frames still do not come. Only the FIRST round of
+                        # this task yields — a later fresh arm is this
+                        # task's own re-establish, and the backoff between
+                        # its rounds is unchanged.
+                        if own_rounds == 0 and self._session._rx_arm_in_startup_grace():
+                            return
                         async with self._radio.rx_repair_tx_admission():
                             if not self._silence_repair_preconditions_ok(
                                 civ_epoch,
@@ -447,6 +467,7 @@ class RxSilenceRepair:
                             ):
                                 continue
                             await self._session._reestablish_locked()
+                            own_rounds += 1
                 except asyncio.CancelledError:
                     raise
                 except Exception:

@@ -32,6 +32,7 @@ from test_audio_session_health import (
     _stamp_heartbeat,
 )
 from test_mor6056_real_power_cycle import (
+    _block,
     _expect_block,
     _inject,
     _newest_tx_stream,
@@ -679,6 +680,196 @@ async def test_recover_edge_with_a_dead_stream_opens_exactly_one_stream(lease) -
     assert len(radio.opens) == 1, radio.opens
     assert session.bus.rx_active and not radio.tx_running
     await sub.release()
+
+
+class _RepairableDeadDuplexRadio(_DeadDuplexRadio):
+    """``_DeadDuplexRadio`` plus the ``RxRepairRadio`` surface, so the
+    session owns a silence-repair loop whose rounds are counted."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.link_up = True
+        self.transmitting = False
+        self.teardowns = 0
+        self.rebuilds = 0
+        self.failed = 0
+        self._admission = asyncio.Lock()
+
+    def rx_repair_link_up(self) -> bool:
+        return self.link_up
+
+    def rx_repair_connection_generation(self) -> tuple[int, int]:
+        return (0, 0)
+
+    def rx_repair_transmitting(self) -> bool:
+        return self.transmitting
+
+    async def rx_repair_teardown_transport(self) -> None:
+        self.teardowns += 1
+
+    async def rx_repair_rebuild_transport(self) -> None:
+        self.rebuilds += 1
+
+    def rx_repair_tx_admission(self) -> asyncio.Lock:
+        return self._admission
+
+    def rx_repair_report_failed(self) -> None:
+        self.failed += 1
+
+    async def rx_repair_wait_device_list(self) -> None:
+        return None
+
+
+async def test_repair_round_yields_to_a_just_rearmed_session() -> None:
+    """A2, correction 1 in the reverse order: the reconnect tail opened
+    the stream FIRST, and the repair task that waited for the session
+    lock must not close this just-opened stream.
+
+    No frame of the new stream has come yet, so the frame verdict alone
+    would call it dead; the facts that decide already exist — the session
+    left RECOVERING and the arm is younger than the liveness window
+    (``_state``, ``_rx_armed_at``). The round returns without a teardown
+    and without a close; if frames still do not come, the watchdog
+    declares the silence again and the repair runs — the yield parks
+    nothing for good.
+    """
+    radio = _RepairableDeadDuplexRadio()
+    radio.link_up = False  # the outage: every repair offer is refused
+    clock = _ManualClock()
+    session = _clocked_session(radio, clock)
+    sub = await session.subscribe_rx("listener")
+    lease = await session.acquire_tx("audio-bridge")
+    assert radio.opens == ["rx", "duplex"]
+    clock.advance(2 * _TIMEOUT)
+    assert await await_until(lambda: session.state is AudioSessionState.RECOVERING)
+    repair = session._rx_repair
+    assert repair is not None
+
+    # The link returns; the watchdog's per-tick offer starts the repair
+    # task, and the reconnect tail wins the race for the session lock: it
+    # re-arms the held demand (its own dead-stream close and ONE fresh
+    # open), leaving the session in RX_TX inside the startup window.
+    radio.link_up = True
+    async with session._lock:
+        repair.offer_repair()
+        task = repair._audio_silence_repair_task
+        assert task is not None
+        await session._reestablish_locked()  # the reconnect tail
+        assert session.state is AudioSessionState.RX_TX
+        opens_after_tail = len(radio.opens)
+        teardowns_after_tail = radio.teardowns
+
+    await asyncio.wait_for(task, timeout=5.0)
+    assert radio.teardowns == teardowns_after_tail
+    assert len(radio.opens) == opens_after_tail
+    assert session.state is AudioSessionState.RX_TX
+
+    # No frame ever comes: the watchdog declares the silence again and
+    # the repair really runs — the yield parked nothing. (The repair's
+    # round flips the state back to RX_TX at once, so the re-declaration
+    # is pinned on the rx_silent event and the round, not the state.)
+    events: list[str] = []
+    session.add_listener(lambda event: events.append(event.reason))
+    clock.advance(2 * _TIMEOUT)
+    assert await await_until(lambda: radio.teardowns > 0 or None)
+    assert "rx_silent" in events
+    await repair.cancel()
+    await lease.release()
+    await sub.release()
+
+
+def _newest_running_capture(backend):
+    """The capture that carries frames now: the duplex stream after a
+    transmit arm on the shared macOS codec, the plain one elsewhere."""
+    running = [
+        stream
+        for stream in (*backend.rx_streams, *backend.duplex_streams)
+        if stream.running
+    ]
+    return running[-1] if running else None
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_reconnect_tail_keeps_the_healthy_duplex(
+    clock, monkeypatch, personality
+):
+    """A2, correction 1: a late reconnect tail must not tear down a
+    stream that already lives.
+
+    The radio is back, the repair has already opened the duplex and
+    frames flow; NOW the backend's own reconnect tail gets the session
+    lock (the recover edge, ``session.reestablish()``). Nothing was
+    closed — the frames are fresh — and the transmit leg is live, so the
+    healthy stream stays: no stop_tx, no stop_rx, no device open, the
+    state is RX_TX. Before the correction the edge ran
+    stop_tx / re-arm / start_tx on it: two device opens on the shared
+    macOS codec, one on the Windows pair, and a cut transmission on the
+    way.
+    """
+    _patch_serial_monotonic(clock, monkeypatch)
+    rig = _power_cycle_rig(personality, clock, monkeypatch)
+    radio, backend, pump = rig.radio, rig.backend, rig.pump
+    session = radio.audio_session
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    writers = []
+    stop, keepalive = None, None
+    try:
+        stop, keepalive = await _start_rig(rig, monkeypatch)
+        server._server = await asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer = await _ws_audio_start(server, pump)
+        writers.append(writer)
+        await _inject(backend, pump, 1)
+        await _expect_block(reader, pump, 1)
+
+        lease = await pump.finish(
+            session.acquire_tx("audio-bridge"), "the TX lease"
+        )
+        await pump.wait_for(
+            lambda: rig.driver.tx_running or None,
+            description="the TX leg armed",
+            timeout=60.0,
+        )
+        # A fresh frame of the stream the late tail is about to meet.
+        _newest_running_capture(backend).inject_frame(_block(2))
+        await pump.elapse(0.05, "block 2 delivery")
+        await _expect_block(reader, pump, 2)
+
+        opens_before = backend.open_attempts
+        stops: list[str] = []
+        real_stop_tx = rig.driver.stop_tx
+        real_stop_rx = rig.driver.stop_rx
+
+        async def counted_stop_tx(*args, **kwargs):
+            stops.append("tx")
+            await real_stop_tx(*args, **kwargs)
+
+        async def counted_stop_rx(*args, **kwargs):
+            stops.append("rx")
+            await real_stop_rx(*args, **kwargs)
+
+        monkeypatch.setattr(rig.driver, "stop_tx", counted_stop_tx)
+        monkeypatch.setattr(rig.driver, "stop_rx", counted_stop_rx)
+
+        # The backend's own reconnect tail, arriving after the repair.
+        await pump.finish(session.reestablish(), "the late reconnect tail")
+
+        assert stops == [], stops
+        assert backend.open_attempts == opens_before, (
+            f"{backend.open_attempts - opens_before} device opens by the tail"
+        )
+        assert rig.driver.tx_running and session.bus.rx_active
+        assert session.state is AudioSessionState.RX_TX
+
+        # The stream really lives on: the next block reaches the listener.
+        _newest_running_capture(backend).inject_frame(_block(3))
+        await pump.elapse(0.05, "block 3 delivery")
+        await _expect_block(reader, pump, 3)
+        await pump.finish(lease.release(), "the lease release")
+    finally:
+        await _teardown(rig, server, writers, stop, keepalive)
 
 
 @virtual_clock(real_timeout_s=300)
