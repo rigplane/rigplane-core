@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { snapshotOpener } from './dialog-behaviour';
+  import './ui-menu.css';
 
   export interface UiMenuItem {
     id: string;
