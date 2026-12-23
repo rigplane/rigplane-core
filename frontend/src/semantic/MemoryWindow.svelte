@@ -314,6 +314,7 @@
         <nav class="mw-rail" aria-label={t('core.memory.window.groups')}>
           <button
             type="button"
+            class="ui-focus-ring"
             class:is-chosen={groupFilter === 'all'}
             data-testid="mw-group-all"
             title={t('core.memory.window.showAllTooltip')}
@@ -327,6 +328,7 @@
             {#each groupList as group (group)}
               <button
                 type="button"
+                class="ui-focus-ring"
                 class:is-chosen={groupFilter === group}
                 data-testid="mw-group-{group}"
                 title={t('core.memory.window.showGroupTooltip', { number: group })}
@@ -528,11 +530,6 @@
 
   .mw-rail button:hover {
     background: var(--ui-hover);
-  }
-
-  .mw-rail button:focus-visible {
-    outline: 2px solid var(--ui-accent);
-    outline-offset: -2px;
   }
 
   .mw-rail button.is-chosen {

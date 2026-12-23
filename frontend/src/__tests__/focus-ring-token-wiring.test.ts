@@ -281,6 +281,7 @@ describe('MOR-2522: no focus frames', () => {
       'components-v2/ui/UiMenu.svelte',
       'components-v2/ui/UiSelect.svelte',
       'components-v2/ui/UiTextField.svelte',
+      'components-v2/ui/ui-focus-ring.css',
     ]);
 
     // The MOR-6208 primary exemption is a pin too: the outside ring must

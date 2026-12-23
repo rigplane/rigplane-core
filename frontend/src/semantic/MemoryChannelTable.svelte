@@ -69,7 +69,7 @@
     {#each columns as column (column)}
       <button
         type="button"
-        class="mw-col mw-col-{column}"
+        class="mw-col mw-col-{column} ui-focus-ring"
         role="columnheader"
         aria-sort={sort === column ? (dir === 1 ? 'ascending' : 'descending') : undefined}
         data-testid="mw-sort-{column}"
@@ -101,7 +101,7 @@
         <div class="mw-line" class:is-observed={observed} role="row" data-testid="mw-row-{row.key}">
           <button
             type="button"
-            class="mw-face"
+            class="mw-face ui-focus-ring"
             style:--mw-cols={template}
             disabled={!row.tunable}
             aria-label={label(row)}
@@ -173,11 +173,6 @@
     background: var(--ui-hover);
   }
 
-  .mw-col:focus-visible {
-    outline: 2px solid var(--ui-accent);
-    outline-offset: -2px;
-  }
-
   .mw-col svg {
     width: 13px;
     height: 13px;
@@ -202,8 +197,7 @@
     border-bottom: 1px solid var(--ui-line-thin);
   }
 
-  .mw-line:hover,
-  .mw-line:focus-within {
+  .mw-line:hover {
     background: var(--ui-hover);
   }
 
@@ -237,11 +231,6 @@
 
   .mw-face:disabled {
     cursor: default;
-  }
-
-  .mw-face:focus-visible {
-    outline: 2px solid var(--ui-accent);
-    outline-offset: -2px;
   }
 
   .mw-num {

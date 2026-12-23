@@ -59,7 +59,7 @@
     {#each channels as channel (channel)}
       <button
         type="button"
-        class="mw-slot"
+        class="mw-slot ui-focus-ring"
         aria-label="{t('core.memory.window.tune')} · {String(channel).padStart(2, '0')}"
         title="{t('core.memory.window.tune')} · {String(channel).padStart(2, '0')}"
         data-testid="mw-slot-{channel}"
@@ -136,11 +136,6 @@
   .mw-slot:hover {
     background: var(--ui-hover);
     border-color: var(--ui-text-soft);
-  }
-
-  .mw-slot:focus-visible {
-    outline: 2px solid var(--ui-accent);
-    outline-offset: -2px;
   }
 
   @container (max-width: 710px) {
