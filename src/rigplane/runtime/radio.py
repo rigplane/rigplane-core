@@ -230,6 +230,7 @@ from rigplane.core.tx_safety import (
 from rigplane.runtime.meter_cal import interpolate_swr
 from rigplane.commands.bound import BoundCommands
 from rigplane.commands.command_map import CommandMap
+from rigplane.commands.memory import _encode_memory_address
 from rigplane.profiles import (
     CwTextUnsupportedError,
     RadioProfile,
@@ -6399,9 +6400,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         One read per channel at background priority, in order, so polls and
         PTT stay ahead of a sweep. ``group`` is the memory group (IC-705) or
         band code (IC-9700) per the profile's ``[memory]`` section; an empty
-        slot comes back as an empty entry. Raises :class:`CommandError` when
-        the profile declares no memory channels or the radio answers a
-        different slot than asked.
+        slot comes back as an empty entry. A slot the radio answered but
+        whose record cannot be decoded comes back ``unreadable`` and the
+        rest of the page is still read (MOR-6209). Raises
+        :class:`CommandError` when the profile declares no memory channels
+        or the radio answers a different slot than asked.
         """
         self._check_connected()
         memory = self._profile.memory
@@ -6429,9 +6432,22 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 try:
                     entry = parse_memory_entry(resp.data, memory)
                 except ValueError as exc:
-                    raise CommandError(
-                        f"unreadable memory slot {group}/{channel}: {exc}"
-                    ) from exc
+                    # The parser raises the same ValueError for a corrupt
+                    # record and for an address outside the profile: only a
+                    # reply that carries the requested slot's own address
+                    # proves the slot is unreadable (MOR-6209). Anything
+                    # else -- another slot, or no address at all -- fails
+                    # the request, as before.
+                    expected = _encode_memory_address(memory, group, channel)
+                    if resp.data[: len(expected)] != expected:
+                        raise CommandError(
+                            f"radio answered another memory slot "
+                            f"to a read of {group}/{channel}"
+                        ) from exc
+                    entries.append(
+                        MemoryEntry(group=group, channel=channel, unreadable=True)
+                    )
+                    continue
                 if (entry.group, entry.channel) != (group, channel):
                     raise CommandError(
                         f"radio answered memory slot {entry.group}/{entry.channel} "

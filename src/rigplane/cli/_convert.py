@@ -268,7 +268,9 @@ def _resolve_model_id(model: str) -> tuple[int, str]:
 
     Tries ``int(model)`` first; on ``ValueError`` resolves a rigplane profile
     by name via :func:`rigplane.profiles.get_radio_profile`. Raises ``KeyError``
-    when the name is unknown.
+    when the name is unknown, and ``ValueError`` when the profile declares no
+    ``hamlib_model_id`` (MOR-6242: no number is ever invented for a radio
+    Hamlib does not know).
     """
     try:
         model_id = int(model)
@@ -276,6 +278,11 @@ def _resolve_model_id(model: str) -> tuple[int, str]:
         from rigplane.profiles import get_radio_profile
 
         profile = get_radio_profile(model)  # may raise KeyError
+        if profile.hamlib_model_id is None:
+            raise ValueError(
+                f"{profile.model} has no Hamlib model (its profile declares "
+                f"no [radio].hamlib_model_id)"
+            ) from None
         return profile.hamlib_model_id, profile.model
     return model_id, str(model_id)
 
@@ -283,8 +290,9 @@ def _resolve_model_id(model: str) -> tuple[int, str]:
 def run(args: argparse.Namespace) -> int:
     """Driver for ``rigplane convert``. Returns a process exit code.
 
-    Exit codes: ``0`` success; ``2`` unknown model name; ``3`` Hamlib
-    ``dump_caps`` unavailable / degraded (cannot bootstrap a draft).
+    Exit codes: ``0`` success; ``2`` unknown model name or a profile with no
+    Hamlib model; ``3`` Hamlib ``dump_caps`` unavailable / degraded (cannot
+    bootstrap a draft).
     """
     model_arg = str(getattr(args, "convert_model"))
 
@@ -292,6 +300,9 @@ def run(args: argparse.Namespace) -> int:
         model_id, display_name = _resolve_model_id(model_arg)
     except KeyError as exc:
         print(f"Error: unknown model {model_arg!r}: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 2
 
     caps = load_hamlib_caps(model_id)

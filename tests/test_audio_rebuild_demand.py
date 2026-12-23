@@ -191,6 +191,17 @@ async def demanded_radio(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[IcomR
         await radio.disconnect()
 
 
+async def _elapse_session_silence(clock: VirtualClock, session: AudioSession) -> None:
+    """Run timers until the session's own subtraction reaches the threshold.
+
+    ``clock.elapse(RX_LIVENESS_TIMEOUT_S)`` is not that moment: for some start
+    times ``(start + 3.0) - start`` is just under 3.0 and RX is not yet silent.
+    """
+    heartbeat = session.bus.last_rx_frame_monotonic
+    assert heartbeat is not None
+    await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
+
+
 @pytest.mark.parametrize("reference", [1.0 - 2**-52, 1022.082370445, 1030.082370445])
 def test_fake_silence_decision_crosses_threshold_at_first_representable_time(
     reference: float,
@@ -361,9 +372,7 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
         monkeypatch.setattr(session, "_reestablish_locked", record_reestablish)
         try:
             await initial_transport.disconnect()
-            heartbeat = session.bus.last_rx_frame_monotonic
-            assert heartbeat is not None
-            await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
+            await _elapse_session_silence(clock, session)
             session._check_liveness_locked()
             repair = radio.audio_session._rx_repair._audio_silence_repair_task
             assert repair is not None
@@ -435,9 +444,7 @@ async def test_audio_cut_returns_with_one_retry_after_failed(
             assert session.last_event.reason == "rx_resumed"
 
             # A subsequent silence starts a new episode with all three attempts.
-            heartbeat = session.bus.last_rx_frame_monotonic
-            assert heartbeat is not None
-            await elapse_rx_silence(clock, max(session._rx_armed_at, heartbeat))
+            await _elapse_session_silence(clock, session)
             session._check_liveness_locked()
             next_episode = radio.audio_session._rx_repair._audio_silence_repair_task
             assert next_episode is not None
@@ -867,7 +874,7 @@ async def test_direct_tx_release_resumes_silence_repair_with_existing_budget(
             session.bus.last_rx_frame_monotonic
         )
     try:
-        await clock.elapse(RX_LIVENESS_TIMEOUT_S)
+        await _elapse_session_silence(clock, session)
         await radio.push_tx(b"active-direct-transmission")
         session._check_liveness_locked()
         assert session.state is AudioSessionState.RECOVERING
@@ -1274,7 +1281,7 @@ async def test_idle_bridge_repair_waits_for_transmission_to_end(
         assert reader is not None
         transport._handle_packet(_make_audio_bytes(b"before-key", send_seq=1))
         assert await sub.get(timeout=2.0) is not None
-        await clock.elapse(RX_LIVENESS_TIMEOUT_S)
+        await _elapse_session_silence(clock, session)
 
         def observe_ptt(value: ObservedPtt) -> None:
             monkeypatch.setattr(

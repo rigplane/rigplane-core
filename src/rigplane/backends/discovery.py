@@ -17,6 +17,9 @@ from rigplane.profiles import get_radio_profile, preferred_serial_bauds
 from rigplane.usb_audio_resolve import AudioDeviceMapping, resolve_audio_for_serial_port
 
 from .hamlib_probe import (
+    AuditOperation,
+    AuditStatus,
+    SAFE_PROBE_OPERATIONS,
     DiscoveryCandidate,
     DiscoveryEvidence,
     HamlibProbeTarget,
@@ -1951,40 +1954,61 @@ def _build_hamlib_serial_candidate(
     )
 
 
-def _hamlib_audit_payload(audit: object) -> dict[str, object]:
-    payload = {
-        "targetRef": getattr(audit, "target_ref"),
-        "operation": getattr(audit, "operation"),
-        "status": getattr(audit, "status"),
-        "durationMs": getattr(audit, "duration_ms"),
-        "detail": getattr(audit, "detail"),
+class HamlibAuditPayload(TypedDict):
+    """Serialized ``validation.audit`` entry, owned by the probe producer."""
+
+    targetRef: str
+    operation: AuditOperation
+    status: AuditStatus
+    durationMs: int
+    detail: NotRequired[str]
+
+
+class HamlibValidationPayload(TypedDict):
+    """Serialized ``validation`` block of the Hamlib discovery payload."""
+
+    status: str
+    readOnly: bool
+    safeOperations: list[AuditOperation]
+    targetRefs: list[str]
+    frequencyReadable: bool
+    modeReadable: bool
+    identityEvidence: str
+    audit: list[HamlibAuditPayload]
+
+
+def _hamlib_audit_payload(audit: ProbeAuditRecord) -> HamlibAuditPayload:
+    payload: HamlibAuditPayload = {
+        "targetRef": audit.target_ref,
+        "operation": audit.operation,
+        "status": audit.status,
+        "durationMs": audit.duration_ms,
     }
-    return {key: value for key, value in payload.items() if value is not None}
+    if audit.detail is not None:
+        payload["detail"] = audit.detail
+    return payload
 
 
-def _hamlib_validation_payload(results: list[object]) -> dict[str, object]:
-    audit_records = [
-        record for result in results for record in getattr(result, "audit", [])
-    ]
-    frequency_readable = any(
-        getattr(record, "operation") == "read_frequency"
-        and getattr(record, "status") == "ok"
-        for record in audit_records
-    )
-    mode_readable = any(
-        getattr(record, "operation") == "read_mode"
-        and getattr(record, "status") == "ok"
-        for record in audit_records
-    )
-    identity_readable = any(
-        getattr(record, "operation") == "read_info"
-        and getattr(record, "status") == "ok"
-        for record in audit_records
-    )
+def _hamlib_validation_payload(
+    results: list[ProbeResult],
+) -> HamlibValidationPayload:
+    audit_records = [record for result in results for record in result.audit]
+
+    def read_succeeded(operation: AuditOperation) -> bool:
+        return any(
+            record.operation == operation and record.status == "ok"
+            for record in audit_records
+        )
+
+    frequency_readable = read_succeeded("read_frequency")
+    mode_readable = read_succeeded("read_mode")
+    # A parsed model number is identity evidence too: an endpoint may refuse
+    # ``\get_info`` and still report its model.
+    identity_readable = read_succeeded("read_info") or read_succeeded("read_model")
     high_confidence = any(
-        getattr(candidate, "confidence") == "high"
+        candidate.confidence == "high"
         for result in results
-        for candidate in getattr(result, "candidates", [])
+        for candidate in result.candidates
     )
     if high_confidence and frequency_readable and mode_readable:
         status = "confirmed"
@@ -1993,16 +2017,17 @@ def _hamlib_validation_payload(results: list[object]) -> dict[str, object]:
     else:
         status = "unconfirmed"
 
-    return {
+    payload: HamlibValidationPayload = {
         "status": status,
         "readOnly": True,
-        "safeOperations": ["read_info", "read_frequency", "read_mode"],
-        "targetRefs": [getattr(result, "target_ref") for result in results],
+        "safeOperations": list(SAFE_PROBE_OPERATIONS),
+        "targetRefs": [result.target_ref for result in results],
         "frequencyReadable": frequency_readable,
         "modeReadable": mode_readable,
         "identityEvidence": "available" if identity_readable else "unconfirmed",
         "audit": [_hamlib_audit_payload(record) for record in audit_records],
     }
+    return payload
 
 
 def build_hamlib_discovery_payload(
@@ -2011,7 +2036,7 @@ def build_hamlib_discovery_payload(
     serial_radios: list[dict[str, object]],
     serial_scan_enabled: bool,
     candidates_requested: bool,
-    validation_results: list[object],
+    validation_results: list[ProbeResult],
 ) -> dict[str, object]:
     """Build the stable Hamlib-assisted discovery JSON payload.
 
@@ -2025,7 +2050,7 @@ def build_hamlib_discovery_payload(
         serial_radios: List of serial radio dicts from discovery.
         serial_scan_enabled: Whether serial scanning was active.
         candidates_requested: Whether to include candidate entries in the payload.
-        validation_results: Probe/validation result objects.
+        validation_results: Typed probe result objects.
 
     Returns:
         A dict conforming to the ``rigplane.discovery.hamlib.v1`` schema.
@@ -2069,10 +2094,7 @@ def build_hamlib_discovery_payload(
             )
 
     for result_index, result in enumerate(validation_results, start=1):
-        for candidate_index, candidate in enumerate(
-            getattr(result, "candidates", []),
-            start=1,
-        ):
+        for candidate_index, candidate in enumerate(result.candidates, start=1):
             candidates.append(
                 _hamlib_candidate_payload(
                     candidate,

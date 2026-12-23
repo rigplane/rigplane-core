@@ -12,6 +12,10 @@ import { parseScopeWriteReceipt } from './panorama-receipt';
 import { expectPanoramaSettled, watchPanoramaErrors } from './panorama-guards';
 import { tuningBurstProblems } from './tuning-burst';
 
+// Every test starts its own server and page, so `--shard` may cut inside this
+// file. The config keeps workers: 1, so nothing runs concurrently.
+test.describe.configure({ mode: 'parallel' });
+
 // The tune command's parameters as the producer declares them.
 type SetFreqParams = Extract<RadioIntent, { name: 'set_freq' }>['params'];
 
@@ -299,7 +303,7 @@ for (const [index, [model, zoomMode]] of ([['IC-705', 0], ['IC-7300', 0], ['IC-7
         // frame gap past SCOPE_FRAME_SILENCE_MS (500 ms, common on a starved
         // runner): it suspends the passband tuple as `frame-unavailable` and
         // restores it on the next frame, and each transition changes a static
-        // key of the spectrum renderer (tuneHz / passbandHz /
+        // key of the spectrum renderer (tuneHz /
         // showTuneIndicator), i.e. repaints the frequency axis once. Every
         // paint is attributed to a recorded transition (the probe logs both in
         // execution order): none may be unexplained, and the total must be

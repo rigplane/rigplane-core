@@ -1,4 +1,5 @@
 import { ScopeStream } from '$lib/runtime/scope-stream';
+import { getPassbandEdgesHz } from '$lib/radio/passband';
 import { scopeWire } from '$lib/runtime/__tests__/scope-wire-fixture';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, beforeEach, vi } from 'vitest';
@@ -12,6 +13,9 @@ import LcdRfPanadapter, {
 
 let component: ReturnType<typeof mount> | null = null;
 let renderedStream: ReturnType<typeof lcdStreamFixture> = null;
+const usbPassband = {
+  mode: 'USB', widthHz: 2_400, shiftHz: 0, shift: { kind: 'none' },
+} as const satisfies LcdRfPanadapterPassband;
 
 afterEach(() => {
   if (component) unmount(component);
@@ -75,9 +79,7 @@ describe('LcdRfPanadapter', () => {
     ['invalid', hardwareFrame({ pixels: null })],
     ['invalid', { state: 'unsupported' }],
   ] as const)('fails closed for a %s frame', (reason, frame) => {
-    const target = render(frame, 'MAIN', 14_250_000, {
-      mode: 'USB', widthHz: 2_400, shiftHz: 0,
-    });
+    const target = render(frame, 'MAIN', 14_250_000, usbPassband);
     const scope = target.querySelector('[data-testid="lcd-rf-panadapter"]');
 
     expect(scope?.getAttribute('data-rf-mode')).toBe('ghost');
@@ -125,42 +127,36 @@ describe('LcdRfPanadapter', () => {
   });
 
   it('does not clamp an out-of-frame carrier into a false edge marker', () => {
-    const target = render(hardwareFrame(), 'MAIN', 14_350_000, {
-      mode: 'USB', widthHz: 2_400, shiftHz: 0,
-    });
+    const target = render(hardwareFrame(), 'MAIN', 14_350_000, usbPassband);
 
     expect(target.querySelector('.rf-carrier')).toBeNull();
     expect(target.querySelector('.rf-passband')).toBeNull();
   });
 
   it.each([
-    ['USB', 300, 14.4],
-    ['LSB', 285.6, 14.4],
-    ['AM', 292.8, 14.4],
-    ['FM', 292.8, 14.4],
-  ] as const)('uses canonical %s passband geometry', (mode, expectedX, expectedWidth) => {
-    const target = render(hardwareFrame(), 'MAIN', 14_250_000, {
-      mode, widthHz: 2_400, shiftHz: 0,
-    });
+    usbPassband,
+    { mode: 'LSB', widthHz: 2_400, shiftHz: 1_000, shift: { kind: 'if-shift', hz: 1_000 } },
+    { mode: 'LSB', widthHz: 2_400, shiftHz: 200, shift: { kind: 'twin-pbt', innerHz: -200, outerHz: 600 } },
+    { mode: 'CW', widthHz: 500, shiftHz: 50, shift: { kind: 'if-shift', hz: 50 } },
+    { mode: 'AM', widthHz: 6_000, shiftHz: 0, shift: { kind: 'none' } },
+    { mode: 'FM', widthHz: 2_400, shiftHz: 0, shift: { kind: 'none' } },
+  ] satisfies LcdRfPanadapterPassband[])('projects $mode ($shift.kind) from the shared RF edges', (passband) => {
+    const target = render(hardwareFrame(), 'MAIN', 14_250_000, passband);
+    const { mode, widthHz, shift } = passband;
+    const edges = getPassbandEdgesHz(mode, widthHz, shift)!;
+    const hzToPx = 600 / 100_000;
 
-    expect(numberAttribute(target, '.rf-passband', 'x')).toBeCloseTo(expectedX, 6);
-    expect(numberAttribute(target, '.rf-passband', 'width')).toBeCloseTo(expectedWidth, 6);
-  });
-
-  it('applies a known passband shift on the live frame scale', () => {
-    const target = render(hardwareFrame(), 'MAIN', 14_250_000, {
-      mode: 'USB', widthHz: 2_400, shiftHz: 1_000,
-    });
-
-    expect(numberAttribute(target, '.rf-passband', 'x')).toBeCloseTo(306, 6);
-    expect(numberAttribute(target, '.rf-passband', 'width')).toBeCloseTo(14.4, 6);
+    expect(numberAttribute(target, '.rf-passband', 'x')).toBeCloseTo(300 + edges.lowHz * hzToPx, 6);
+    expect(numberAttribute(target, '.rf-passband', 'width')).toBeCloseTo((edges.highHz - edges.lowHz) * hzToPx, 6);
   });
 
   it.each([
     undefined,
-    { mode: 'USB', widthHz: Number.NaN, shiftHz: 0 },
-    { mode: 'USB', widthHz: 2_400, shiftHz: Number.NaN },
-  ])('shows no passband without completely known finite geometry', (passband) => {
+    { ...usbPassband, mode: '' },
+    { ...usbPassband, widthHz: Number.NaN },
+    { ...usbPassband, shiftHz: Number.NaN, shift: { kind: 'if-shift', hz: Number.NaN } },
+    { ...usbPassband, shift: { kind: 'twin-pbt', innerHz: -1_200, outerHz: 1_200 } },
+  ] satisfies (LcdRfPanadapterPassband | undefined)[])('shows no passband without a usable window', (passband) => {
     const target = render(hardwareFrame(), 'MAIN', 14_250_000, passband);
 
     expect(target.querySelector('.rf-carrier')).not.toBeNull();

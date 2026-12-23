@@ -816,9 +816,11 @@ class RadioProfile:
     # the unchanged 0x06 path for every rig that does not declare it.
     set_mode_via_selected: bool = False
     protocol_type: str = "civ"
-    # Hamlib rig_model integer (from rigs_list.h). Used by the validate
-    # ``--provider hamlib`` path to launch stock rigctld with ``-m <id>``.
-    hamlib_model_id: int = 2028
+    # Hamlib rig_model integer (from rigs_list.h), declared per rig TOML
+    # (``[radio].hamlib_model_id``). Used by the validate ``--provider
+    # hamlib`` path to launch stock rigctld with ``-m <id>``. ``None`` when
+    # the profile declares none — no number is ever invented (MOR-6242).
+    hamlib_model_id: int | None = None
     controls: dict[str, ControlSpec | ControlDomainSpec] | None = None
     meter_calibrations: dict[str, list[MeterCalibrationPoint]] | None = None
     meter_redlines: dict[str, int] | None = None

@@ -194,8 +194,8 @@ function inspect(input: ScopePassbandDisplayInput): Inspection {
   // without accepting a width write, and its overlay is just as drawable.
   // `filter_width` stays the write-side tag and is not consulted here.
   // Passband shift is a KNOWN zero for a radio with neither `if_shift` nor
-  // `pbt` (it cannot displace the band), exactly the known-zero the audio
-  // scope already assumes (panel-props.ts toAudioSpectrumProps: ifShift 0).
+  // `pbt` (it cannot displace the band), matching the audio scope's
+  // `observedAudioShift` in scope-adapter.ts.
   if ((source === 'radio' && !scope.hardwareScopeAvailable) || !has('filter_width_readback') || !caps.filters?.length
     || (!native && pbtMechanism && !validScale)) {
     result.unsupported = true; return result;

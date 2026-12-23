@@ -1159,13 +1159,14 @@ describe('MOR-5750 SDR passband replay', () => {
 
       const gates = () => JSON.parse(target.querySelector('[data-passband-gates]')!.getAttribute('data-passband-gates')!);
       const expectFixedView = () => expect(gates()).toMatchObject({ viewStartHz: 1_775_000, viewEndHz: 1_900_000 });
+      // USB spans dial + 300 Hz to dial + 2700 Hz, or 1.92% of the 125 kHz view.
       const expectPassband = (left: number) => {
         expect(overlay()).not.toBeNull();
         expect(parseFloat(overlay()!.style.left)).toBeCloseTo(left);
         expect(parseFloat(overlay()!.style.width)).toBeCloseTo(1.92);
       };
       expectFixedView();
-      expectPassband(40);
+      expectPassband(40.24);
       expect(gates()).toMatchObject({ overlay: true, tupleState: 'current', tupleReason: null });
 
       const surface = target.querySelector<HTMLElement>('.spectrum-area')!;
@@ -1194,15 +1195,15 @@ describe('MOR-5750 SDR passband replay', () => {
       expect(radio.current?.main.freqHz).toBe(1_826_000);
       expect(getPendingFrequencyHz(0)).toBeNull();
       expectFixedView();
-      expectPassband(40.8);
+      expectPassband(41.04);
 
       pointer('pointerdown', 100);
       pointer('pointermove', 110);
       expectFixedView();
-      expectPassband(36.8);
+      expectPassband(37.04);
       pointer('pointermove', 120);
       expectFixedView();
-      expectPassband(32.8);
+      expectPassband(33.04);
       pointer('pointerup', 120);
       expect(frequencies().at(-1)?.params).toEqual({ freq: 1_816_000, receiver: 0 });
       expectFixedView();

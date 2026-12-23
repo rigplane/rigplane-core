@@ -1,14 +1,13 @@
 <script module lang="ts">
-  export interface LcdRfPanadapterPassband {
-    readonly mode: string;
-    readonly widthHz: number;
-    readonly shiftHz: number;
-  }
+  import type { ScopePassbandTuple } from '$lib/runtime/adapters/scope-passband-display';
+
+  export type LcdRfPanadapterPassband = Pick<ScopePassbandTuple, 'mode' | 'widthHz' | 'shiftHz' | 'shift'>;
 </script>
 
 <script lang="ts">
   import { untrack } from 'svelte';
   import { CanvasSurface } from '$lib/canvas/canvas-surface.svelte';
+  import { getPassbandEdgesHz } from '$lib/radio/passband';
   import { getStageScale } from '../../primitives/stage/stage-scale';
   import { getPassbandGeometry } from '../../components/spectrum/passband-geometry';
   import { spectrumDisplayAmplitude } from '../../lib/renderers/spectrum-renderer';
@@ -100,17 +99,9 @@
     return ((carrierHz - liveFrame.startHz) / spanHz) * PLOT_WIDTH;
   });
   const passbandGeometry = $derived.by(() => {
-    if (carrierX === null || passband === undefined
-      || !Number.isFinite(passband.widthHz) || passband.widthHz <= 0
-      || !Number.isFinite(passband.shiftHz)) return null;
-    return getPassbandGeometry(
-      passband.mode,
-      passband.widthHz,
-      passband.shiftHz,
-      spanHz,
-      PLOT_WIDTH,
-      carrierX,
-    );
+    if (carrierX === null || passband === undefined) return null;
+    const edges = getPassbandEdgesHz(passband.mode, passband.widthHz, passband.shift);
+    return getPassbandGeometry(edges, spanHz, PLOT_WIDTH, carrierX);
   });
 </script>
 

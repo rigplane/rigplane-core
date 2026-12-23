@@ -488,7 +488,8 @@ test.describe('memory seam, IC-705 simulator (group-addressed, verified write la
     // A client that does send the group clears the channel for real.
     const reply = await sendRawCommand(page, 'memory_clear', { channel: 5, group: 0 });
     expect(reply).toMatchObject({ ok: true, result: { channel: 5 } });
-    await expect.poll(() => readMemoryEntry(page, 5)).toEqual({ group: 0, channel: 5, empty: true });
+    await expect.poll(() => readMemoryEntry(page, 5))
+      .toEqual({ group: 0, channel: 5, empty: true, status: 'empty' });
   });
 });
 

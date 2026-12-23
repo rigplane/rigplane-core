@@ -491,3 +491,11 @@ class ScopeSourcePlugin(Protocol):
     def on_frame(
         self, callback: Callable[[NativeFrame], None]
     ) -> Callable[[], None]: ...
+
+
+@runtime_checkable
+class ResumableScopeSource(Protocol):
+    async def resume_view(self, view: ViewRequest, receiver: int | None = None) -> None:
+        """Re-apply a remembered span for a returning web follow
+        subscription; a source with nothing remembered does nothing."""
+        ...

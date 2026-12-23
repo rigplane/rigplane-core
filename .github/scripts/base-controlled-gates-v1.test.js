@@ -201,7 +201,7 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   assert.deepEqual(observer.evaluateJobTopology(run, [...valid, upload], routes, false), ok);
   assert.equal(observer.evaluateJobTopology(run, [...valid, upload, upload], routes, false).code, 'route_mismatch');
   // A frontend run selects quick-frontend AND its e2e matrix in full
-  // (MOR-4685: the journey leg is itself three --shard legs).
+  // (MOR-4685: the journey leg is itself seven --shard legs).
   const both = structuredClone(valid);
   both[1] = ran('quick-frontend', frontendPool, 'mini-server-build-core-1');
   // The visual leg runs on the ARM64 queue-arm64 lane (2026-11-25).
@@ -210,7 +210,11 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   both.splice(3, 0,
     ran('quick-frontend-e2e (journey-1)', frontendPool, 'mini-server-build-core-3'),
     ran('quick-frontend-e2e (journey-2)', frontendPool, 'mini-server-build-core-4'),
-    ran('quick-frontend-e2e (journey-3)', frontendPool, 'mini-server-build-core-5'));
+    ran('quick-frontend-e2e (journey-3)', frontendPool, 'mini-server-build-core-5'),
+    ran('quick-frontend-e2e (journey-4)', frontendPool, 'mini-server-build-core-6'),
+    ran('quick-frontend-e2e (journey-5)', frontendPool, 'mini-server-build-core-7'),
+    ran('quick-frontend-e2e (journey-6)', frontendPool, 'mini-server-build-core-8'),
+    ran('quick-frontend-e2e (journey-7)', frontendPool, 'mini-server-build-core-9'));
   assert.deepEqual(observer.evaluateJobTopology(run, both, {...routes, frontend: true}, false), ok);
   const lowercase = structuredClone(both);
   for (const job of lowercase) job.labels = job.labels.map((label) => label.toLowerCase());
@@ -299,7 +303,7 @@ test('terminal topology refuses skipped success and injected or incomplete jobs'
   const failedReleasePythonLeg = structuredClone(valid);
   failedReleasePythonLeg.find((job) => job.name === 'quick-python-tests (1-py3.13)').conclusion = 'failure';
   assert.equal(observer.evaluateJobTopology(run, failedReleasePythonLeg, routes, false).code, 'terminal_failure');
-  // MOR-4685: the journey tier is three shard legs, so a frontend run
+  // MOR-4685: the journey tier is seven shard legs, so a frontend run
   // missing ONE journey shard is exactly as incomplete as a missing python
   // shard leg.
   const missingJourneyShard = both.filter((job) => job.name !== 'quick-frontend-e2e (journey-2)');
