@@ -927,7 +927,29 @@ async def test_soak_multi_session_tx_keeps_both_leases_alive_while_the_pair_wait
     and the cycle would report a violation for a release that did clear.
     The margins are wide on purpose: the holder's last beat is at most 0.8 s old when
     it stops, so its lease still has about 1.6 s left for a hold of 0.2 s.
+
+    MOR-6285: the lease here counts only the time the event loop was running. A CI
+    runner that stood still for longer than this short lease expired the waiting
+    session and failed a later cycle, which says nothing about the pair's wait.
     """
+    loop = asyncio.get_running_loop()
+    running_s = 0.0
+    tick_s = 0.05
+
+    def tick() -> None:
+        # One step per turn of the timer, however late it fires: a stalled
+        # loop adds one step, not the length of the stall.
+        nonlocal running_s, ticker
+        running_s += tick_s
+        ticker = loop.call_later(tick_s, tick)
+
+    ticker = loop.call_later(tick_s, tick)
+    real_init = soak_driver.ControllerAuthority.__init__
+
+    def init(self: Any, **kwargs: Any) -> None:
+        real_init(self, clock=lambda: running_s, **kwargs)
+
+    monkeypatch.setattr(soak_driver.ControllerAuthority, "__init__", init)
     monkeypatch.setattr(soak_driver.ControllerAuthority, "TTL_MS", 2400)
     monkeypatch.setattr(soak_driver.ControllerAuthority, "HEARTBEAT_MS", 800)
     monkeypatch.setattr(soak_driver, "TX_HOLD_S", 0.2)
@@ -948,9 +970,12 @@ async def test_soak_multi_session_tx_keeps_both_leases_alive_while_the_pair_wait
         return await real_command(self, name, timeout_s, params=params)
 
     monkeypatch.setattr(soak_driver._TxSessionClient, "command", command)
-    report = await soak_driver.run_soak(
-        _smoke_config(duration_s=10.0, tx_sessions_interval_s=100.0)
-    )
+    try:
+        report = await soak_driver.run_soak(
+            _smoke_config(duration_s=10.0, tx_sessions_interval_s=100.0)
+        )
+    finally:
+        ticker.cancel()
     assert len(refused) == 32, refused
     tx = report["criteria"]["txSessions"]
     assert tx["violations"] == [] and tx["status"] == "PASS", tx
