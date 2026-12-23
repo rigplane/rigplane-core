@@ -1,0 +1,696 @@
+<!--
+  The new Memory window (MOR-6203): browse, search, tune. Two places —
+  "In radio · <model>" (the radio's own stored channels, read page by page
+  through `MemoryBookController`) and "In RigPlane" (the browser catalogue,
+  `memory-channels.ts`, same storage key). A click or Enter tunes through the
+  callbacks the wiring connects to the existing `makeMemoryHandlers()` /
+  `makeVfoHandlers()` intents; the speaker/RX mark follows only the radio's
+  observed state, never the row merely clicked.
+
+  Not wired into the app yet (MOR-6204 switches over); the old window stays
+  untouched. Presentation and local UI state only — no radio state, no
+  transport. Colour comes from the shared `--ui-*` window tokens.
+-->
+<script module lang="ts">
+  import type { MemoryBookController } from '../lib/runtime/memory-list.svelte';
+
+  export interface MemoryWindowRadio {
+    /** Radio model for the place tab ("In radio · IC-705"). */
+    name: string;
+    /** `memory_read`: the radio's channels can be listed. */
+    readable: boolean;
+    /** Channel bounds when the radio selects by number; null when it cannot. */
+    numberSelect: { first: number; last: number } | null;
+    book: MemoryBookController;
+    /** Recall a listed channel (the existing `onRecallListed`). */
+    onTune: (group: number, channel: number) => boolean;
+    /** Select a channel by number (the existing `onRecall`). */
+    onTuneNumber: (channel: number) => boolean;
+  }
+
+  export interface MemoryWindowLocal {
+    /** Tune the VFO to a local channel (the existing frequency/mode intents). */
+    onTune: (frequencyHz: number, mode: string) => boolean;
+  }
+
+  export interface MemoryWindowProps {
+    /** Null when the connected radio has no memory features at all. */
+    radio: MemoryWindowRadio | null;
+    local: MemoryWindowLocal;
+    /** The observed memory channel (radio place); group null = unreported. */
+    rx?: { group: number | null; channel: number } | null;
+    /** The observed VFO reading (local place mark), VFO mode only. */
+    vfo?: { frequencyHz: number; mode: string } | null;
+    onClose: () => void;
+  }
+</script>
+
+<script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
+  import { t } from '$lib/i18n';
+  import UiButton from '../components-v2/ui/UiButton.svelte';
+  import UiSelect, { type UiSelectOption } from '../components-v2/ui/UiSelect.svelte';
+  import UiTextField from '../components-v2/ui/UiTextField.svelte';
+  import { loadMemoryChannels } from './memory-channels';
+  import MemoryChannelTable from './MemoryChannelTable.svelte';
+  import MemoryNumberGrid from './MemoryNumberGrid.svelte';
+  import {
+    columnsFor,
+    groupCounts,
+    localRow,
+    observedLocalKey,
+    observedRadioKey,
+    rowFromEntry,
+    rowMatches,
+    sortRows,
+    type MemoryColumnId,
+    type MemoryRow,
+  } from './memory-window-model';
+
+  let { radio, local, rx = null, vfo = null, onClose }: MemoryWindowProps = $props();
+
+  type Place = 'radio' | 'local';
+  // Read once, deliberately: the initial place is chosen at mount and the
+  // prop is not expected to change under an open window.
+  const hasRadioPlace = untrack(() => radio !== null && (radio.readable || radio.numberSelect !== null));
+  let place = $state<Place>(hasRadioPlace ? 'radio' : 'local');
+  let groupFilter = $state<number | 'all'>('all');
+  let sort = $state<MemoryColumnId>('number');
+  let dir = $state<1 | -1>(1);
+  let query = $state('');
+  let rootEl: HTMLElement | undefined = $state();
+
+  // The local catalogue lives in the browser under the shared storage key;
+  // the window reads it through the one owner module, no second storage.
+  const localChannels = loadMemoryChannels();
+
+  // Start the radio read when the radio place shows a readable book; the
+  // read stops when the window closes (handleClose) or unmounts (onDestroy).
+  $effect(() => {
+    if (place === 'radio' && radio?.readable && radio.book.status === 'idle') radio.book.load();
+  });
+  onDestroy(() => radio?.book.reset());
+
+  let radioRows = $derived(
+    radio?.readable
+      ? radio.book.entries.map((entry) => rowFromEntry(entry, radio.book.recall))
+        .filter((row): row is MemoryRow => row !== null)
+      : [],
+  );
+  let localRows = $derived(
+    [...localChannels.entries()].map(([channel, entry]) => localRow(channel, entry)),
+  );
+  let rows = $derived(place === 'radio' ? radioRows : localRows);
+  let groups = $derived(place === 'radio' ? (radio?.book.groups ?? null) : null);
+  let hasGroups = $derived(
+    place === 'radio' && radio?.book.addressing === 'group_channel'
+      && groups !== null && groups.last > groups.first,
+  );
+  let columns = $derived<MemoryColumnId[]>(
+    place === 'radio' && radio
+      ? columnsFor(radio.book.fields, radio.book.entries, hasGroups)
+      : ['number', 'name', 'frequency', 'mode'],
+  );
+  let counts = $derived(groupCounts(rows));
+  let storedTotal = $derived(rows.filter((row) => row.status === 'stored').length);
+  let visible = $derived(
+    sortRows(
+      rows.filter((row) => (groupFilter === 'all' || row.group === groupFilter) && rowMatches(row, query)),
+      sort,
+      dir,
+    ),
+  );
+  let shownStored = $derived(visible.filter((row) => row.status === 'stored').length);
+  let rxKey = $derived(
+    place === 'radio' ? observedRadioKey(rx, radioRows) : observedLocalKey(vfo, localRows),
+  );
+  let groupList = $derived(
+    hasGroups && groups
+      ? Array.from({ length: groups.last - groups.first + 1 }, (_, i) => groups.first + i)
+      : [],
+  );
+  /** The radio place as a plain number grid: selects by number, cannot be read. */
+  let numberGrid = $derived(place === 'radio' && radio !== null && !radio.readable && radio.numberSelect !== null);
+  let book = $derived(place === 'radio' ? radio?.book : undefined);
+
+  function groupLabel(group: number): string {
+    return t('core.memory.window.groupLabel', { number: group });
+  }
+
+  function switchPlace(next: Place): void {
+    if (place === next) return;
+    place = next;
+    groupFilter = 'all';
+    query = '';
+  }
+
+  function handleSort(column: MemoryColumnId): void {
+    if (sort === column) {
+      dir = dir === 1 ? -1 : 1;
+    } else {
+      sort = column;
+      dir = 1;
+    }
+  }
+
+  function handleGroupSelect(value: string): void {
+    groupFilter = value === 'all' ? 'all' : Number(value);
+  }
+
+  function tune(row: MemoryRow): void {
+    if (!row.tunable) return;
+    if (place === 'radio') {
+      radio?.onTune(row.group, row.channel);
+    } else if (row.frequencyHz !== null) {
+      local.onTune(row.frequencyHz, row.mode);
+    }
+  }
+
+  function handleClose(): void {
+    radio?.book.reset(); // closing the window stops the asking
+    onClose();
+  }
+
+  function rowButtons(): HTMLElement[] {
+    return [...(rootEl?.querySelectorAll<HTMLElement>('[data-mw-row]:not([disabled])') ?? [])];
+  }
+
+  function handleKeydown(event: KeyboardEvent): void {
+    if (event.isComposing || event.metaKey || event.altKey || event.ctrlKey) return;
+    const target = event.target as HTMLElement;
+    if (event.key === 'Escape') {
+      // The search field claims Esc first while it has text (UiTextField).
+      if (query === '') {
+        event.preventDefault();
+        event.stopPropagation();
+        handleClose();
+      }
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (target.closest('select')) return;
+      const buttons = rowButtons();
+      if (buttons.length === 0) return;
+      event.preventDefault();
+      const index = buttons.indexOf(target);
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      const next = index < 0 ? 0 : Math.max(0, Math.min(buttons.length - 1, index + step));
+      buttons[next].focus();
+      buttons[next].scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (event.key === 'Enter' && target.tagName === 'INPUT' && !event.repeat) {
+      const first = visible.find((row) => row.tunable);
+      if (first) tune(first);
+      return;
+    }
+    // Typing outside a field searches: focus the search field and take the key.
+    if (!target.closest('input, select, textarea') && /^[\p{L}\d]$/u.test(event.key)) {
+      const input = rootEl?.querySelector<HTMLInputElement>('.mw-find input');
+      if (!input) return;
+      event.preventDefault();
+      query += event.key;
+      input.focus();
+    }
+  }
+
+  let groupOptions = $derived<UiSelectOption[]>([
+    { value: 'all', label: t('core.memory.window.allChannels') },
+    ...groupList.map((group) => ({
+      value: String(group),
+      label: `${groupLabel(group)} · ${counts.get(group) ?? 0}`,
+    })),
+  ]);
+
+  const SORT_ARROWS: Record<string, string> = { up: '↑', down: '↓' };
+  let sortOptions = $derived<UiSelectOption[]>(
+    columns.flatMap((column) => {
+      const label = t(`core.memory.window.column.${column}`);
+      return [
+        { value: `+${column}`, label: `${label} ${SORT_ARROWS.up}` },
+        { value: `-${column}`, label: `${label} ${SORT_ARROWS.down}` },
+      ];
+    }),
+  );
+  let sortValue = $derived(`${dir === 1 ? '+' : '-'}${sort}`);
+
+  function handleSortSelect(value: string): void {
+    dir = value.startsWith('-') ? -1 : 1;
+    sort = value.slice(1) as MemoryColumnId;
+  }
+</script>
+
+<!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions -->
+<section
+  class="memory-window"
+  data-testid="memory-window"
+  aria-label={t('core.memory.open')}
+  bind:this={rootEl}
+  onkeydown={handleKeydown}
+>
+  <header class="mw-header">
+    <h1>{t('core.memory.open')}</h1>
+    <UiButton variant="quiet" icon label={t('common.action.close')} testid="mw-close" onclick={handleClose}>
+      {#snippet children()}<span aria-hidden="true" class="mw-cross">×</span>{/snippet}
+    </UiButton>
+  </header>
+
+  <div class="mw-toolbar">
+    {#if hasRadioPlace && radio}
+      <div class="mw-tabs">
+        <UiButton
+          chosen={place === 'radio'}
+          testid="mw-place-radio"
+          onclick={() => switchPlace('radio')}
+        >{#snippet children()}{t('core.memory.window.inRadio', { model: radio.name })}{/snippet}</UiButton>
+        <UiButton
+          chosen={place === 'local'}
+          testid="mw-place-local"
+          onclick={() => switchPlace('local')}
+        >{#snippet children()}{t('core.memory.window.inRigPlane')}{/snippet}</UiButton>
+      </div>
+    {:else}
+      <strong class="mw-place-label">{t('core.memory.window.inRigPlane')}</strong>
+    {/if}
+    {#if !numberGrid}
+      <div class="mw-find">
+        <UiTextField
+          bind:value={query}
+          search
+          clearable
+          ariaLabel={t('core.memory.window.search')}
+          placeholder={t('core.memory.window.searchPlaceholder')}
+        />
+      </div>
+    {/if}
+  </div>
+
+  {#if !numberGrid && hasGroups}
+    <div class="mw-filters">
+      <UiSelect
+        ariaLabel={t('core.memory.window.column.group')}
+        options={groupOptions}
+        value={groupFilter === 'all' ? 'all' : String(groupFilter)}
+        onchange={handleGroupSelect}
+      />
+      <UiSelect
+        ariaLabel={t('core.memory.window.sort')}
+        options={sortOptions}
+        value={sortValue}
+        onchange={handleSortSelect}
+      />
+    </div>
+  {/if}
+
+  {#if numberGrid && radio?.numberSelect}
+    <MemoryNumberGrid
+      first={radio.numberSelect.first}
+      last={radio.numberSelect.last}
+      onTune={radio.onTuneNumber}
+    />
+  {:else}
+    <div class="mw-layout">
+      {#if hasGroups || place === 'radio'}
+        <nav class="mw-rail" aria-label={t('core.memory.window.groups')}>
+          <button
+            type="button"
+            class:is-chosen={groupFilter === 'all'}
+            data-testid="mw-group-all"
+            onclick={() => handleGroupSelect('all')}
+          >
+            {t('core.memory.window.allChannels')}
+            <small>{storedTotal}</small>
+          </button>
+          {#if groupList.length > 0}
+            <h2>{t('core.memory.window.groups')}</h2>
+            {#each groupList as group (group)}
+              <button
+                type="button"
+                class:is-chosen={groupFilter === group}
+                data-testid="mw-group-{group}"
+                onclick={() => handleGroupSelect(String(group))}
+              >
+                {groupLabel(group)}
+                <small>{counts.get(group) ?? 0}</small>
+              </button>
+            {/each}
+          {/if}
+        </nav>
+      {/if}
+      <div class="mw-content">
+        {#if book?.status === 'error' && (book?.entries.length ?? 0) === 0}
+          <div class="mw-error" role="alert" data-testid="mw-error">
+            <span>{t('core.memory.window.loadError')} {book?.error}</span>
+            <div class="mw-error-actions">
+              <UiButton testid="mw-retry" onclick={() => book?.retry()}>
+                {#snippet children()}{t('common.action.retry')}{/snippet}
+              </UiButton>
+              <UiButton variant="quiet" testid="mw-error-close" onclick={handleClose}>
+                {#snippet children()}{t('common.action.close')}{/snippet}
+              </UiButton>
+            </div>
+          </div>
+        {:else}
+          {#if book?.status === 'loading' && (book?.entries.length ?? 0) === 0}
+            <p class="mw-empty" data-testid="mw-reading">{t('core.memory.window.reading')}</p>
+          {:else if visible.length === 0}
+            <p class="mw-empty" data-testid="mw-empty">{t('core.memory.window.noMatches')}</p>
+          {:else}
+            <MemoryChannelTable
+              rows={visible}
+              {columns}
+              {sort}
+              {dir}
+              {rxKey}
+              {groupLabel}
+              onSort={handleSort}
+              onTune={tune}
+            />
+          {/if}
+          {#if book?.status === 'error'}
+            <!-- A failed page keeps the rows already read, marked as partial. -->
+            <div class="mw-error" role="alert" data-testid="mw-error">
+              <span>{t('core.memory.window.loadError')} {book?.error}</span>
+              <div class="mw-error-actions">
+                <UiButton testid="mw-retry" onclick={() => book?.retry()}>
+                  {#snippet children()}{t('common.action.retry')}{/snippet}
+                </UiButton>
+                <UiButton variant="quiet" testid="mw-error-close" onclick={handleClose}>
+                  {#snippet children()}{t('common.action.close')}{/snippet}
+                </UiButton>
+              </div>
+            </div>
+          {/if}
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  <footer class="mw-footer">
+    <span class="mw-hint mw-hint-click">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" /></svg>
+      {t('core.memory.window.hintClick')}
+    </span>
+    <span class="mw-hint mw-hint-tap">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" /></svg>
+      {t('core.memory.window.hintTap')}
+    </span>
+    {#if book?.status === 'loading'}
+      <span class="mw-progress" data-testid="mw-progress">
+        {t('core.memory.window.reading')} {book?.readSlots ?? 0} / {book?.totalSlots ?? 0}
+      </span>
+    {/if}
+    {#if !numberGrid}
+      <span class="mw-count" data-testid="mw-count">
+        {#if book?.partial}{t('core.memory.window.partial')} · {/if}{shownStored} / {storedTotal}
+      </span>
+    {/if}
+  </footer>
+</section>
+
+<style>
+  .memory-window {
+    container-type: inline-size;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    height: 100%;
+    border: 1px solid var(--ui-line);
+    border-radius: var(--ui-radius-window);
+    background: var(--ui-surface);
+    color: var(--ui-text);
+    box-shadow: var(--ui-shadow);
+    overflow: hidden;
+    font-size: 14px;
+    line-height: 1.4;
+  }
+
+  .mw-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px var(--ui-pad);
+    background: var(--ui-surface-soft);
+    border-bottom: 1px solid var(--ui-line);
+    flex: none;
+  }
+
+  .mw-header h1 {
+    margin: 0;
+    font-size: 19px;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+  }
+
+  .mw-cross {
+    font-size: 22px;
+    line-height: 1;
+  }
+
+  .mw-toolbar {
+    display: flex;
+    align-items: center;
+    gap: var(--ui-gap);
+    padding: 12px var(--ui-pad);
+    border-bottom: 1px solid var(--ui-line);
+    flex: none;
+  }
+
+  .mw-tabs {
+    display: flex;
+    gap: var(--ui-gap);
+    margin-right: auto;
+  }
+
+  .mw-place-label {
+    margin-right: auto;
+    font-size: 13px;
+  }
+
+  .mw-find {
+    flex: 1;
+    max-width: 390px;
+  }
+
+  .mw-filters {
+    display: none;
+  }
+
+  .mw-layout {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+  }
+
+  .mw-rail {
+    display: flex;
+    flex-direction: column;
+    width: 188px;
+    flex: none;
+    padding: 12px 10px;
+    border-right: 1px solid var(--ui-line);
+    background: var(--ui-surface-soft);
+    overflow: auto;
+  }
+
+  .mw-rail h2 {
+    margin: 22px 12px 8px;
+    font-size: 12px;
+    font-weight: 650;
+    letter-spacing: 0.45px;
+    text-transform: uppercase;
+    color: var(--ui-text-soft);
+  }
+
+  .mw-rail button {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    height: 37px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--ui-radius);
+    background: transparent;
+    color: var(--ui-text);
+    font: inherit;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .mw-rail button:hover {
+    background: var(--ui-hover);
+  }
+
+  .mw-rail button:focus-visible {
+    outline: 2px solid var(--ui-accent);
+    outline-offset: -2px;
+  }
+
+  .mw-rail button.is-chosen {
+    background: var(--ui-selected);
+    color: var(--ui-accent);
+    font-weight: 650;
+  }
+
+  .mw-rail small {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--ui-text-soft);
+  }
+
+  .mw-rail button.is-chosen small {
+    color: inherit;
+  }
+
+  .mw-content {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    flex: 1;
+  }
+
+  .mw-empty {
+    margin: 0;
+    padding: 40px var(--ui-pad);
+    text-align: center;
+    color: var(--ui-text-soft);
+  }
+
+  .mw-error {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px var(--ui-gap);
+    padding: 10px var(--ui-pad);
+    color: var(--ui-danger);
+    font-size: 13px;
+  }
+
+  .mw-error span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .mw-error-actions {
+    display: flex;
+    gap: var(--ui-gap);
+    margin-left: auto;
+  }
+
+  .mw-footer {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px var(--ui-gap);
+    min-height: 46px;
+    padding: 10px var(--ui-pad);
+    border-top: 1px solid var(--ui-line);
+    background: var(--ui-surface-soft);
+    font-size: 13px;
+    color: var(--ui-text-soft);
+    flex: none;
+  }
+
+  .mw-hint {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .mw-hint svg {
+    width: 13px;
+    height: 13px;
+    fill: currentColor;
+    stroke: none;
+  }
+
+  .mw-hint-tap {
+    display: none;
+  }
+
+  .mw-progress {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mw-count {
+    margin-left: auto;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  @container (max-width: 950px) {
+    .mw-layout {
+      flex-direction: column;
+    }
+
+    .mw-rail {
+      display: none;
+    }
+
+    .mw-filters {
+      display: flex;
+      gap: var(--ui-gap);
+      padding: 8px var(--ui-pad);
+      border-bottom: 1px solid var(--ui-line);
+      flex: none;
+    }
+  }
+
+  @container (max-width: 710px) {
+    .memory-window {
+      border-radius: var(--ui-radius-window) var(--ui-radius-window) 0 0;
+      border-bottom: 0;
+      box-shadow: none;
+    }
+
+    .mw-header {
+      padding-block: 8px;
+    }
+
+    .mw-header h1 {
+      font-size: 17px;
+    }
+
+    .mw-toolbar {
+      flex-wrap: wrap;
+      padding: 8px 12px;
+    }
+
+    .mw-tabs {
+      width: 100%;
+    }
+
+    .mw-tabs > :global(*) {
+      flex: 1;
+    }
+
+    .mw-find {
+      max-width: none;
+    }
+
+    .mw-hint-click {
+      display: none;
+    }
+
+    .mw-hint-tap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .mw-hint-tap svg {
+      width: 12px;
+      height: 12px;
+    }
+
+    .mw-footer {
+      min-height: 38px;
+      padding-block: 6px;
+      font-size: 12px;
+    }
+  }
+</style>

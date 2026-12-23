@@ -1,0 +1,382 @@
+<!--
+  The channel table of the new Memory window (MOR-6203): sticky sortable
+  columns on the desktop, two lines per channel on the phone (container
+  queries — the window is the query container, so the layout follows the
+  window, not the screen). Presentation only: rows, columns and the observed
+  key arrive as props; a click on a tunable row reports it through `onTune`.
+  Colour comes from the shared `--ui-*` window tokens, structure lives here.
+-->
+<script module lang="ts">
+  import type { MemoryColumnId, MemoryRow } from './memory-window-model';
+
+  export interface MemoryChannelTableProps {
+    rows: readonly MemoryRow[];
+    columns: readonly MemoryColumnId[];
+    sort: MemoryColumnId;
+    dir: 1 | -1;
+    /** Key of the row the radio's observed state reports; the only RX mark. */
+    rxKey: string | null;
+    groupLabel: (group: number) => string;
+    onSort: (column: MemoryColumnId) => void;
+    onTune: (row: MemoryRow) => void;
+  }
+</script>
+
+<script lang="ts">
+  import { t } from '$lib/i18n';
+
+  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune }: MemoryChannelTableProps = $props();
+
+  const COL_WIDTH: Record<MemoryColumnId, string> = {
+    number: '3.75rem',
+    name: 'minmax(9rem, 1fr)',
+    frequency: '8.5rem',
+    mode: '4.5rem',
+    tone: '5.5rem',
+    shift: '5.5rem',
+    group: '6.5rem',
+  };
+
+  const COL_LABEL: Record<MemoryColumnId, string> = {
+    number: 'core.memory.window.column.number',
+    name: 'core.memory.window.column.name',
+    frequency: 'core.memory.window.column.frequency',
+    mode: 'core.memory.window.column.mode',
+    tone: 'core.memory.window.column.tone',
+    shift: 'core.memory.window.column.shift',
+    group: 'core.memory.window.column.group',
+  };
+
+  let template = $derived(columns.map((column) => COL_WIDTH[column]).join(' '));
+
+  function label(row: MemoryRow): string {
+    // One spoken description per row, the picture's aria-label shape.
+    return [
+      t('core.memory.window.tune'),
+      groupLabel(row.group),
+      String(row.channel).padStart(2, '0'),
+      row.name,
+      row.frequencyText,
+      row.mode,
+      row.tone,
+      row.shift,
+    ].filter(Boolean).join(' ');
+  }
+</script>
+
+<div class="mw-table" role="table" aria-label={t('core.memory.open')}>
+  <div class="mw-head" role="row" style:--mw-cols={template}>
+    {#each columns as column (column)}
+      <button
+        type="button"
+        class="mw-col mw-col-{column}"
+        role="columnheader"
+        aria-sort={sort === column ? (dir === 1 ? 'ascending' : 'descending') : undefined}
+        data-testid="mw-sort-{column}"
+        onclick={() => onSort(column)}
+      >
+        {t(COL_LABEL[column])}
+        {#if sort === column}
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d={dir === 1 ? 'M6 14l6-6 6 6' : 'M6 10l6 6 6-6'} />
+          </svg>
+        {/if}
+      </button>
+    {/each}
+  </div>
+  <div class="mw-rows" role="rowgroup">
+    {#each rows as row (row.key)}
+      {@const observed = row.key === rxKey}
+      {#if row.status === 'unreadable'}
+        <!-- A slot the radio answered but whose record cannot be decoded:
+             it keeps its place in channel order and offers no action. -->
+        <div class="mw-line" role="row" data-testid="mw-row-{row.key}">
+          <div class="mw-face is-unreadable" style:--mw-cols={template}>
+            <span class="mw-num">{String(row.channel).padStart(2, '0')}</span>
+            <span class="mw-name">{t('core.memory.window.unreadable')}</span>
+          </div>
+        </div>
+      {:else}
+        <div class="mw-line" class:is-observed={observed} role="row" data-testid="mw-row-{row.key}">
+          <button
+            type="button"
+            class="mw-face"
+            style:--mw-cols={template}
+            disabled={!row.tunable}
+            aria-label={label(row)}
+            aria-current={observed ? 'true' : undefined}
+            data-mw-row
+            onclick={() => onTune(row)}
+          >
+            <span class="mw-num">
+              {#if observed}
+                <svg class="mw-speaker" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M3 9h4l5-4v14l-5-4H3zM16 8q4 4 0 8M19 5q7 7 0 14" />
+                </svg>
+              {/if}
+              {String(row.channel).padStart(2, '0')}
+            </span>
+            <span class="mw-name">
+              {row.name}
+              {#if observed}<em class="mw-rx">RX</em>{/if}
+            </span>
+            {#if columns.includes('frequency')}<span class="mw-freq">{row.frequencyText}</span>{/if}
+            {#if columns.includes('mode')}<span class="mw-mode">{row.mode}</span>{/if}
+            {#if columns.includes('tone')}<span class="mw-tone">{row.tone}</span>{/if}
+            {#if columns.includes('shift')}<span class="mw-shift">{row.shift}</span>{/if}
+            {#if columns.includes('group')}<span class="mw-group">{groupLabel(row.group)}</span>{/if}
+          </button>
+        </div>
+      {/if}
+    {/each}
+  </div>
+</div>
+
+<style>
+  .mw-table {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+  }
+
+  .mw-head {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: var(--mw-cols);
+    background: var(--ui-surface-soft);
+    border-bottom: 1px solid var(--ui-line);
+  }
+
+  .mw-col {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 34px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--ui-text-soft);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 550;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .mw-col:hover {
+    color: var(--ui-text);
+    background: var(--ui-hover);
+  }
+
+  .mw-col:focus-visible {
+    outline: 2px solid var(--ui-accent);
+    outline-offset: -2px;
+  }
+
+  .mw-col svg {
+    width: 13px;
+    height: 13px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .mw-col-number {
+    padding-left: 26px;
+  }
+
+  .mw-rows {
+    overflow-y: auto;
+    min-height: 0;
+    overscroll-behavior: contain;
+  }
+
+  .mw-line {
+    border-bottom: 1px solid var(--ui-line-thin);
+  }
+
+  .mw-line:hover,
+  .mw-line:focus-within {
+    background: var(--ui-hover);
+  }
+
+  .mw-line.is-observed {
+    background: var(--ui-selected);
+    box-shadow: inset 3px 0 var(--ui-accent);
+  }
+
+  .mw-face {
+    display: grid;
+    grid-template-columns: var(--mw-cols);
+    align-items: center;
+    gap: 0;
+    width: 100%;
+    min-height: 40px;
+    padding: 5px 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--ui-text);
+    font: inherit;
+    font-size: 14px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .mw-face:hover,
+  .mw-face:active {
+    background: transparent;
+  }
+
+  .mw-face:disabled {
+    cursor: default;
+  }
+
+  .mw-face:focus-visible {
+    outline: 2px solid var(--ui-accent);
+    outline-offset: -2px;
+  }
+
+  .mw-num {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-left: 9px;
+    font-size: 13px;
+    color: var(--ui-text-soft);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .is-observed .mw-num,
+  .is-observed .mw-name,
+  .is-observed .mw-freq {
+    color: var(--ui-accent);
+  }
+
+  .mw-speaker {
+    width: 15px;
+    height: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .mw-name {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+    padding-right: 8px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .is-unreadable .mw-name {
+    color: var(--ui-text-soft);
+    font-weight: 450;
+  }
+
+  .mw-rx {
+    padding: 0 4px;
+    border-radius: 4px;
+    background: var(--ui-solid);
+    color: var(--ui-on-solid);
+    font-size: 10px;
+    font-weight: 700;
+    font-style: normal;
+    line-height: 16px;
+    letter-spacing: 0.3px;
+  }
+
+  .mw-freq {
+    font-family: ui-monospace, Menlo, monospace;
+    font-weight: 550;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mw-mode {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ui-text-soft);
+  }
+
+  .mw-tone,
+  .mw-shift,
+  .mw-group {
+    font-size: 13px;
+    color: var(--ui-text-soft);
+    font-variant-numeric: tabular-nums;
+  }
+
+  @container (max-width: 710px) {
+    .mw-head {
+      display: none;
+    }
+
+    .mw-face {
+      grid-template-columns: 2.75rem minmax(0, 1fr) 6rem;
+      grid-template-rows: auto auto;
+      gap: 3px 0;
+      min-height: 55px;
+      padding: 7px 0;
+    }
+
+    .mw-num {
+      grid-row: 1 / 3;
+      padding-left: 4px;
+      gap: 2px;
+      font-size: 12px;
+    }
+
+    .mw-speaker {
+      width: 13px;
+      height: 13px;
+    }
+
+    .mw-name {
+      font-size: 13px;
+      padding-right: 2px;
+      gap: 4px;
+    }
+
+    .mw-freq {
+      grid-column: 3;
+      justify-self: end;
+      font-size: 12px;
+    }
+
+    .mw-group {
+      grid-column: 2;
+      grid-row: 2;
+      max-width: 72px;
+      font-size: 11px;
+    }
+
+    .mw-mode,
+    .mw-tone,
+    .mw-shift {
+      grid-column: 3;
+      grid-row: 2;
+      justify-self: end;
+      font-size: 11px;
+    }
+
+    .mw-tone {
+      margin-right: 2.7rem;
+      white-space: nowrap;
+    }
+
+    .mw-mode {
+      margin-right: 6rem;
+    }
+  }
+</style>

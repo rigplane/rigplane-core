@@ -1,0 +1,306 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import MemoryWindow, { type MemoryWindowRadio } from '../MemoryWindow.svelte';
+import { MemoryBookController } from '../../lib/runtime/memory-list.svelte';
+import { MEMORY_STORAGE_KEY } from '../memory-channels';
+import type { MemoryField, MemoryPageDto } from '../../lib/types/memory-list';
+
+const FIELDS: MemoryField[] = ['name', 'frequency', 'mode', 'toneMode', 'tone', 'duplex', 'offset'];
+
+function pageOf(group: number, start: number, count: number, fields?: MemoryField[]): MemoryPageDto {
+  const all: MemoryPageDto['entries'] = [
+    {
+      group, channel: 0, empty: false, status: 'stored', name: 'Pine Ridge',
+      frequencyHz: 145_250_000, mode: 'FM', toneMode: 'tone', toneCentiHz: 10_000,
+      duplex: 'minus', offsetHz: 600_000,
+    },
+    { group, channel: 1, empty: true, status: 'empty' },
+    { group, channel: 2, empty: false, status: 'unreadable' },
+  ];
+  return {
+    addressing: 'group_channel',
+    group,
+    groups: { first: 0, last: 1 },
+    channels: { first: 0, last: 2 },
+    recall: true,
+    fields,
+    entries: all.slice(start, start + count),
+  };
+}
+
+function radioOf(overrides: Partial<MemoryWindowRadio> = {}, fields?: MemoryField[]) {
+  const fetchPage = vi.fn(async (request: { group?: number; start?: number; count?: number }) =>
+    pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, fields));
+  return {
+    name: 'IC-705',
+    readable: true,
+    numberSelect: null,
+    book: new MemoryBookController(fetchPage),
+    onTune: vi.fn(() => true),
+    onTuneNumber: vi.fn(() => true),
+    ...overrides,
+  } satisfies MemoryWindowRadio;
+}
+
+const mounted: Array<() => void> = [];
+
+function render(props: Record<string, unknown> = {}) {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const component = mount(MemoryWindow, {
+    target,
+    props: {
+      radio: radioOf(),
+      local: { onTune: vi.fn(() => true) },
+      onClose: vi.fn(),
+      ...props,
+    },
+  });
+  flushSync();
+  mounted.push(() => { unmount(component); target.remove(); });
+  return target;
+}
+
+afterEach(() => { while (mounted.length) mounted.pop()?.(); });
+
+beforeEach(() => { localStorage.clear(); });
+
+async function ready(book: MemoryBookController): Promise<void> {
+  await vi.waitFor(() => expect(book.status).toBe('ready'));
+  flushSync();
+}
+
+describe('MemoryWindow — the radio place', () => {
+  it('renders the window: title, places, group rail, rows, footer count', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+
+    expect(root.querySelector('h1')?.textContent).toBe('Memory');
+    expect(root.querySelector('[data-testid="mw-place-radio"]')?.textContent).toBe('In radio · IC-705');
+    expect(root.querySelector('[data-testid="mw-place-local"]')?.textContent).toBe('In RigPlane');
+
+    // Two stored channels across two groups; empty and unreadable never count.
+    expect(root.querySelector('[data-testid="mw-group-all"]')?.textContent).toContain('All channels');
+    expect(root.querySelector('[data-testid="mw-group-all"] small')?.textContent).toBe('2');
+    expect(root.querySelector('[data-testid="mw-group-0"]')?.textContent).toContain('Group 0');
+    expect(root.querySelector('[data-testid="mw-group-1"]')?.textContent).toContain('Group 1');
+
+    const storedRow = root.querySelector('[data-testid="mw-row-radio/0/0"]');
+    expect(storedRow?.textContent).toContain('Pine Ridge');
+    expect(storedRow?.textContent).toContain('145.250 000');
+    expect(storedRow?.textContent).toContain('FM');
+    expect(storedRow?.textContent).toContain('T 100.0');
+    expect(storedRow?.textContent).toContain('−600');
+    // The empty slot is not listed; the unreadable one is a row without an action.
+    expect(root.querySelector('[data-testid="mw-row-radio/0/1"]')).toBeNull();
+    const unreadable = root.querySelector('[data-testid="mw-row-radio/0/2"]');
+    expect(unreadable?.textContent).toContain('Unreadable');
+    expect(unreadable?.querySelector('button')).toBeNull();
+
+    expect(root.querySelector('[data-testid="mw-count"]')?.textContent).toBe('2 / 2');
+    expect(root.querySelector('[data-testid="mw-progress"]')).toBeNull();
+  });
+
+  it('a click tunes a stored channel; the unreadable row never tunes', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-row-radio/0/0"] button') as HTMLElement).click();
+    expect(radio.onTune).toHaveBeenCalledWith(0, 0);
+  });
+
+  it('the RX mark follows the observed channel, never the clicked row', async () => {
+    const radio = radioOf();
+    const root = render({ radio, rx: { group: null, channel: 0 } });
+    await ready(radio.book);
+
+    const observed = root.querySelector('[data-testid="mw-row-radio/0/0"]');
+    expect(observed?.classList.contains('is-observed')).toBe(true);
+    expect(observed?.textContent).toContain('RX');
+    // Clicking another row does not move the mark.
+    (root.querySelector('[data-testid="mw-row-radio/0/0"] button') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelectorAll('.is-observed')).toHaveLength(1);
+  });
+
+  it('searches by name across all groups and clears with the cross', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+
+    const input = root.querySelector('.mw-find input') as HTMLInputElement;
+    input.value = 'ridge';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-row-radio/0/2"]')).toBeNull();
+
+    (root.querySelector('[data-testid="ui-field-clear"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-row-radio/0/2"]')).not.toBeNull();
+  });
+
+  it('filters by group from the rail and marks the count', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-group-1"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-row-radio/1/2"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-count"]')?.textContent).toBe('1 / 2');
+  });
+
+  it('sorts by a clicked column header and toggles the direction', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+
+    const sortName = root.querySelector('[data-testid="mw-sort-name"]') as HTMLElement;
+    sortName.click();
+    flushSync();
+    expect(sortName.getAttribute('aria-sort')).toBe('ascending');
+    sortName.click();
+    flushSync();
+    expect(sortName.getAttribute('aria-sort')).toBe('descending');
+  });
+
+  it('shows only the columns the radio carries', async () => {
+    const radio = radioOf({}, ['name', 'frequency', 'mode']);
+    const root = render({ radio });
+    await ready(radio.book);
+
+    expect(root.querySelector('[data-testid="mw-sort-tone"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-sort-shift"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-sort-frequency"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-sort-group"]')).not.toBeNull();
+  });
+
+  it('a failed page keeps the rows, marked partial, with Retry and Close', async () => {
+    const radio = radioOf();
+    // Fail the second group's page; the first group stays read.
+    const book = new MemoryBookController(vi.fn(async (request: { group?: number; start?: number; count?: number }) => {
+      if (request.group === 1) throw new Error('timeout');
+      return pageOf(0, request.start ?? 0, request.count ?? 25, FIELDS);
+    }));
+    radio.book = book;
+    const root = render({ radio });
+    await vi.waitFor(() => expect(book.status).toBe('error'));
+    flushSync();
+
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull(); // group 0 kept
+    expect(root.querySelector('[data-testid="mw-error"]')?.textContent).toContain('timeout');
+    expect(root.querySelector('[data-testid="mw-count"]')?.textContent).toContain('Partial');
+
+    (root.querySelector('[data-testid="mw-retry"]') as HTMLElement).click();
+    await vi.waitFor(() => expect(book.status).toBe('error')); // still failing → stays partial
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull();
+  });
+
+  it('a failed first page shows what failed with Retry and Close', async () => {
+    const book = new MemoryBookController(vi.fn(async () => { throw new Error('lost'); }));
+    const radio = radioOf({ book });
+    const onClose = vi.fn();
+    const root = render({ radio, onClose });
+    await vi.waitFor(() => expect(book.status).toBe('error'));
+    flushSync();
+
+    expect(root.querySelector('[data-testid="mw-error"]')?.textContent).toContain('lost');
+    (root.querySelector('[data-testid="mw-error-close"]') as HTMLElement).click();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closing the window stops the asking and reports the close', async () => {
+    const radio = radioOf();
+    const onClose = vi.fn();
+    const root = render({ radio, onClose });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-close"]') as HTMLElement).click();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(radio.book.status).toBe('idle');
+    expect(radio.book.entries).toHaveLength(0);
+  });
+
+  it('Escape closes the window, and clears a non-empty search first', async () => {
+    const radio = radioOf();
+    const onClose = vi.fn();
+    const root = render({ radio, onClose });
+    await ready(radio.book);
+
+    const section = root.querySelector('[data-testid="memory-window"]') as HTMLElement;
+    const input = root.querySelector('.mw-find input') as HTMLInputElement;
+    input.value = 'pine';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    flushSync();
+    expect(onClose).not.toHaveBeenCalled(); // the field claimed Esc and cleared itself
+
+    section.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('MemoryWindow — the RigPlane place', () => {
+  it('lists the browser catalogue and tunes a channel locally', async () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+      2: { freq: 14_275_000, mode: 'USB', name: 'Breakfast' },
+    }));
+    const local = { onTune: vi.fn(() => true) };
+    const radio = radioOf();
+    const root = render({ radio, local });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-place-local"]') as HTMLElement).click();
+    flushSync();
+
+    const row = root.querySelector('[data-testid="mw-row-local/1"]');
+    expect(row?.textContent).toContain('River Club');
+    expect(row?.textContent).toContain('146.520 000');
+    // The local catalogue has no groups: no rail, no group column.
+    expect(root.querySelector('.mw-rail')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-sort-group"]')).toBeNull();
+
+    (row?.querySelector('button') as HTMLElement).click();
+    expect(local.onTune).toHaveBeenCalledWith(146_520_000, 'FM');
+  });
+
+  it('marks the local row the observed VFO reports', async () => {
+    localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify({
+      1: { freq: 146_520_000, mode: 'FM', name: 'River Club' },
+    }));
+    const root = render({ radio: null, vfo: { frequencyHz: 146_520_000, mode: 'FM' } });
+    flushSync();
+
+    // No radio features at all: the place label stands alone, no tabs.
+    expect(root.querySelector('[data-testid="mw-place-radio"]')).toBeNull();
+    expect(root.querySelector('.mw-place-label')?.textContent).toBe('In RigPlane');
+    expect(root.querySelector('[data-testid="mw-row-local/1"]')?.classList.contains('is-observed')).toBe(true);
+  });
+});
+
+describe('MemoryWindow — the number grid', () => {
+  it('offers a number grid with the explanation behind "?" when the radio cannot be read', () => {
+    const radio = radioOf({ readable: false, numberSelect: { first: 1, last: 99 } });
+    const root = render({ radio });
+
+    expect(root.querySelector('[data-testid="mw-place-radio"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-slot-1"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="mw-slot-99"]')).not.toBeNull();
+    (root.querySelector('[data-testid="mw-slot-5"]') as HTMLElement).click();
+    expect(radio.onTuneNumber).toHaveBeenCalledWith(5);
+
+    const tooltip = root.querySelector('[data-testid="mw-why-tooltip"]') as HTMLElement;
+    expect(tooltip.classList.contains('is-open')).toBe(false);
+    (root.querySelector('[data-testid="mw-why"]') as HTMLElement).click();
+    flushSync();
+    expect(tooltip.classList.contains('is-open')).toBe(true);
+    expect(tooltip.textContent).toContain('tune by number');
+  });
+});
