@@ -73,6 +73,17 @@ class RadioScopeWriter(Protocol):
         write would flip it away.
         """
 
+    async def resume_span(self, span_hz: float, receiver: int) -> None:
+        """Re-apply a remembered span once after a reconnect, if valid.
+
+        ``span_hz`` is the profile preset value, like ``set_span``'s.
+        The writer remembered (user span, restored span) when its own
+        grace restore wrote the radio's original span back; the first
+        returning web follow subscription consumes that memory whether
+        it matches or not, live-reads the receiver, and writes only
+        when the radio still sits on the restored span.
+        """
+
     async def set_center(self, center_hz: float, span_hz: float, receiver: int) -> None:
         """Tune the center-mode viewport.
 
@@ -364,6 +375,19 @@ class RadioScopeSource:
                 raise
             return self._follow_grant(view, selected)
         return GrantedView(resolved, coverage)
+
+    async def resume_view(self, view: ViewRequest, receiver: int | None = None) -> None:
+        """Re-apply a remembered span for the first returning web follow
+        subscription. Only a follow view carries the width to re-apply;
+        a failed write is a failed follow write."""
+        if not isinstance(view, FollowView):
+            return
+        selected = self._receiver(receiver)
+        _, preset = self._center_span(view, selected)
+        try:
+            await self._writer.resume_span(preset, selected)
+        except (CommandError, TimeoutError, asyncio.TimeoutError):
+            pass
 
     def _follow_grant(self, view: FollowView, receiver: int) -> GrantedView:
         """A follow grant from the radio's last streamed window, no write."""
