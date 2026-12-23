@@ -196,7 +196,7 @@ describe('MemoryBookController', () => {
       ],
     };
     let calls = 0;
-    const fetchPage = vi.fn(async (): Promise<MemoryPageDto> => {
+    const fetchPage = vi.fn(async (_request: Request): Promise<MemoryPageDto> => {
       calls += 1;
       if (calls > 10) throw new Error('runaway: the loader asked past the bound');
       return stuck;
@@ -228,7 +228,7 @@ describe('MemoryBookController', () => {
       })),
     };
     let calls = 0;
-    const fetchPage = vi.fn(async (): Promise<MemoryPageDto> => {
+    const fetchPage = vi.fn(async (_request: Request): Promise<MemoryPageDto> => {
       calls += 1;
       if (calls > 10) throw new Error('runaway: the loader asked past the bound');
       return first;
