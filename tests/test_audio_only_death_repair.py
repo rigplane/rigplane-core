@@ -1182,7 +1182,9 @@ async def test_two_rx_silent_start_one_repair_task(
         await stack.aclose()
 
 
-async def test_serial_backend_runs_the_repair_without_the_lan_transport(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+async def test_serial_backend_runs_the_repair_without_the_lan_transport(
+    monkeypatch,
+) -> None:  # type: ignore[no-untyped-def]
     """A serial Icom backend runs the SAME session-owned repair, through its
     own surface (MOR-6056 A2): an ``rx_silent`` starts the shared repair
     loop, but the LAN ``_teardown_audio_transport`` is never touched — the
