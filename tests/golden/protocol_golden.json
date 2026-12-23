@@ -339,15 +339,6 @@
     "extended_output": "set_ptt:\nRPRT -22\n"
   },
   {
-    "id": "set_ptt_off_read_only",
-    "description": "set_ptt off (T 0) in read-only mode reaches the radio → RPRT 0",
-    "input": "T 0",
-    "read_only": true,
-    "mock": {},
-    "expected_output": "RPRT 0\n",
-    "extended_output": "set_ptt:\nRPRT 0\n"
-  },
-  {
     "id": "set_vfo_read_only",
     "description": "set_vfo in read-only mode → RPRT -22 (EACCESS)",
     "input": "V VFOA",

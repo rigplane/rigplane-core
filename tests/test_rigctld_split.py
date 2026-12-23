@@ -106,29 +106,11 @@ async def test_stale_cached_read_refuses_then_live_split_read_recovers(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", MODELS)
-@pytest.mark.parametrize("command", [b"s\n", b"i\n", b"x\n", b"f\n", b"F 14074000\n"])
-async def test_link_down_refuses_split_reads_cached_reads_and_ordinary_writes(
-    model, command
-):
+@pytest.mark.parametrize("command", [b"s\n", b"i\n", b"x\n", b"f\n", b"T 0\n"])
+async def test_link_down_refuses_split_and_cached_reads_and_unkey(model, command):
     async with _peer(model) as (radio, peer, _server, reader, writer):
         radio._connected = False
         assert await _exchange(writer, reader, command) == b"RPRT -5\n"
-        assert not peer.requests
-        assert not peer.ptt_writes
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("model", MODELS)
-async def test_link_down_unkey_is_attempted_and_answers_the_radio_result(model):
-    """MOR-1814: the link-loss gate no longer answers ``T 0`` itself.
-
-    The release takes the normal path and the radio reports its own outcome:
-    here the backend is disconnected, so it refuses the write before the wire
-    and the client sees that (``EIO``), not the gate's ``ETIMEOUT``.
-    """
-    async with _peer(model) as (radio, peer, _server, reader, writer):
-        radio._connected = False
-        assert await _exchange(writer, reader, b"T 0\n") == b"RPRT -6\n"
         assert not peer.requests
         assert not peer.ptt_writes
 

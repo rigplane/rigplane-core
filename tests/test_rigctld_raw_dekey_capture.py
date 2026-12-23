@@ -6,8 +6,7 @@ for it).  These rows pin that the raw frames that end a transmission —
 PTT off (``1C 00 00``) and the voice TX memory stop (``28 00 00``),
 bare or 0x29-wrapped — reach the radio's raw send the same way, while
 every other raw payload, the raw tuner-off included, still requires the
-controller seat.  The read-only gate still refuses the raw unkey and lets
-the typed ``T 0`` through (MOR-1814).  In
+controller seat.  The read-only gate still refuses the raw unkey.  In
 managed mode the payload refusal still answers the raw PTT off with
 ``ERJCTED``, while the raw tuner-off is answered with ``EACCESS`` at
 the ingress capture gate.
@@ -173,38 +172,15 @@ async def test_unmanaged_non_transmission_end_raw_still_requires_the_controller_
     radio._send_civ_raw.assert_not_awaited()
 
 
-async def test_read_only_still_refuses_the_raw_unkey(
-    held_controller,
-    virtual_clock: VirtualClock,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """The raw unkey is still a raw frame to ``--read-only`` (MOR-1814 left
-    only the typed ``T 0`` through); the typed one has its own row below."""
-    virtual_clock.scope_to(monkeypatch, rigctld_handler_module)
-    handler, radio = _unmanaged_handler(
-        held_controller, virtual_clock.now, read_only=True
-    )
-
-    response = await handler.execute(parse_line(b"w FE FE 98 E0 1C 00 00 FD"))
-
-    assert response.error is HamlibError.EACCESS
-    radio._send_civ_raw.assert_not_awaited()
-    radio.set_ptt.assert_not_awaited()
-
-
-@pytest.mark.parametrize("wire", [b"T 0", b"\\set_ptt 0"])
-async def test_read_only_lets_the_typed_unkey_through(
+@pytest.mark.parametrize(
+    "wire", [b"T 0", b"w FE FE 98 E0 1C 00 00 FD"], ids=["typed-unkey", "raw-dekey"]
+)
+async def test_read_only_still_refuses_both_unkeys(
     held_controller,
     virtual_clock: VirtualClock,
     monkeypatch: pytest.MonkeyPatch,
     wire,
 ):
-    """MOR-1814: ``--read-only`` stops writes, never a release of transmit.
-
-    RED on the old gate: it answered ``EACCESS`` before any attempt on the
-    radio, stranding a keyed transmitter behind a mode that exists to stop
-    writes. The reply is the write's real result: ``RPRT 0`` here.
-    """
     virtual_clock.scope_to(monkeypatch, rigctld_handler_module)
     handler, radio = _unmanaged_handler(
         held_controller, virtual_clock.now, read_only=True
@@ -212,9 +188,9 @@ async def test_read_only_lets_the_typed_unkey_through(
 
     response = await handler.execute(parse_line(wire))
 
-    assert response.ok
-    radio.set_ptt.assert_awaited_once_with(False)
+    assert response.error is HamlibError.EACCESS
     radio._send_civ_raw.assert_not_awaited()
+    radio.set_ptt.assert_not_awaited()
 
 
 async def test_managed_non_controller_raw_dekey_is_refused_by_payload(

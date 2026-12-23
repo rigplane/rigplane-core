@@ -43,7 +43,7 @@ Options:
 |------|---------|-------------|
 | `--listen ADDR` | `0.0.0.0` | Listen address |
 | `--port PORT` | `4532` | TCP port |
-| `--read-only` | off | Reject all set commands and all raw `w` / `send_raw` frames (including reads) with `RPRT -22`. The release of transmit (`T 0`) is the exception: it always reaches the radio |
+| `--read-only` | off | Reject all set commands and all raw `w` / `send_raw` frames (including reads) with `RPRT -22` |
 | `--max-clients N` | `10` | Maximum concurrent clients |
 | `--cache-ttl S` | `0.2` | Frequency/mode cache TTL (seconds) |
 | `--wsjtx-compat` | off | Auto-enable DATA mode on first client connect |
@@ -188,27 +188,6 @@ async def serve_forever(self) -> None
 
 Call `start()` then block until cancelled or `stop()` is called.
 
-#### Releasing transmit (`T 0`)
-
-The release of transmit (`T 0` / `\set_ptt 0`) is never refused, rate-limited,
-delayed or dropped by the server, with or without a managed TX authority
-(MOR-1814):
-
-- it takes no `--rate-limit` slot;
-- it does not wait behind the connection's earlier commands. On a standalone
-  server it waits for one thing only: a `T 1` of the same connection that has
-  not run yet, which it must not overtake (a managed `T 1` that has not run is
-  revoked by its unkey instead). Its reply still takes its wire turn;
-- it survives the client's departure: a disconnect or a close at response
-  capacity drops every other pending reply, but an unkey already read runs to
-  the radio, and a `T 0` already delivered behind the command that closed the
-  connection is taken on the way out;
-- no handler gate refuses it: `--read-only` and a lost link (`link_down`) let
-  it through, and the reply is the write's real result (`RPRT 0` when the
-  radio took it, its own error otherwise).
-
-`T 1` and every other command keep their limits, their order and their gates.
-
 ### Properties
 
 #### `circuit_breaker_state`
@@ -258,7 +237,7 @@ RigctldConfig(
 |-------|------|---------|-------------|
 | `host` | `str` | `"0.0.0.0"` | TCP listen address |
 | `port` | `int` | `4532` | TCP port |
-| `read_only` | `bool` | `False` | Reject all set commands and all raw `w` / `send_raw` frames (including reads) with `RPRT -22`. `T 0` (PTT off) is the exception: it always reaches the radio |
+| `read_only` | `bool` | `False` | Reject all set commands and all raw `w` / `send_raw` frames (including reads) with `RPRT -22` |
 | `max_clients` | `int` | `10` | Maximum concurrent TCP connections |
 | `client_timeout` | `float` | `300.0` | Seconds of inactivity before idle disconnect |
 | `command_timeout` | `float` | `2.0` | Per-command CI-V timeout in seconds |
@@ -318,8 +297,8 @@ async def execute(self, cmd: RigctldCommand) -> RigctldResponse
 
 Execute a parsed rigctld command and return the response.
 
-Applies the read-only gate for set commands and all `send_raw` frames (never to
-`T 0`), looks up the handler in the dispatch table, and translates exceptions:
+Applies the read-only gate for set commands and all `send_raw` frames, looks up
+the handler in the dispatch table, and translates exceptions:
 
 | Exception | Hamlib code |
 |-----------|-------------|
@@ -466,8 +445,7 @@ advertised set is refused with `RPRT -1`; `PKTRTTY` is not a Hamlib mode, so
 Send raw CI-V bytes and return raw response bytes (space-separated uppercase hex).
 
 With `--read-only`, all `w` / `send_raw` frames are refused with `RPRT -22`,
-including raw read requests and a raw PTT-off frame (only the typed `T 0` passes
-the gate, see *Releasing transmit*); use structured read commands instead. The gate in
+including raw read requests; use structured read commands instead. The gate in
 `src/rigplane/rigctld/handler.py: RigctldHandler.execute` does not inspect frame
 contents. Covered by `tests/test_rigctld_handler.py: test_read_only_raw_passthrough`.
 

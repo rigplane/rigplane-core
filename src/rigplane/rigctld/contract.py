@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 from ..core.hamlib_modes import HAMLIB_MODE_MASKS
 
@@ -174,23 +174,6 @@ class RigctldCommand:
     args: tuple[str, ...] = ()
     is_set: bool = False
     vfo_arg: str | None = None
-
-
-def is_ptt_off(cmd: Any) -> bool:
-    """``T 0`` / ``\\set_ptt 0`` — the release of transmit (MOR-1814).
-
-    One predicate for the server's scheduling and every gate of the handler,
-    so they never disagree about which command is an unkey. It parses the
-    argument the way ``_cmd_set_ptt`` executes it (``int`` of the argument),
-    and takes any object shaped like a parsed command: the server's protocol
-    is injectable.
-    """
-    if cmd.long_cmd != "set_ptt" or not cmd.args:
-        return False
-    try:
-        return int(cmd.args[0]) == 0
-    except ValueError:
-        return False
 
 
 @dataclass(slots=True)

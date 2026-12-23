@@ -495,22 +495,6 @@ class TestReadOnlyMode:
         assert data == b"RPRT -22\n"
         await _close(w)
 
-    async def test_set_ptt_off_read_only_still_reaches_the_radio(
-        self, ro_wire_server: RigctldServer
-    ) -> None:
-        """MOR-1814: ``--read-only`` stops the key, never the release.
-
-        RED on the old gate: ``T 0`` was answered ``RPRT -22`` and the rig
-        stayed keyed.
-        """
-        r, w = await _connect(ro_wire_server)
-        w.write(b"T 0\n")
-        await w.drain()
-
-        data = await _read(r)
-        assert data == b"RPRT 0\n"
-        await _close(w)
-
     async def test_set_vfo_read_only(self, ro_wire_server: RigctldServer) -> None:
         r, w = await _connect(ro_wire_server)
         w.write(b"V VFOA\n")
