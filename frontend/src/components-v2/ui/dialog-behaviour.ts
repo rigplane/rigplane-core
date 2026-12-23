@@ -40,9 +40,12 @@ export function queryFocusable(
 }
 
 /**
- * Wrap Tab around inside `container`. Returns true when the key was Tab
- * and the trap handled it (callers then stop there); Escape and other
- * keys are left to the caller.
+ * Wrap Tab around inside `container`. Returns true only when the trap
+ * moved focus (callers then stop there); false means the browser's own
+ * Tab step applies and the caller must NOT preventDefault — otherwise
+ * focus freezes on the control it already holds (MOR-6205: Tab did
+ * nothing in the middle of the cycle). Escape and other keys are left
+ * to the caller.
  *
  * MOR-6204 SAFETY: `extras` appends focusable controls that live OUTSIDE
  * the container but must stay reachable while the dialog is modal (the
@@ -69,18 +72,42 @@ export function trapTab(
   if (event.shiftKey && document.activeElement === first) {
     event.preventDefault();
     last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
+    return true;
+  }
+  if (!event.shiftKey && document.activeElement === last) {
     event.preventDefault();
     first.focus();
-  } else if (extras.length > 0) {
+    return true;
+  }
+  if (extras.length > 0) {
     const index = nodes.indexOf(document.activeElement as HTMLElement);
     if (index >= 0) {
       event.preventDefault();
       const step = event.shiftKey ? -1 : 1;
       nodes[(index + step + nodes.length) % nodes.length].focus();
+      return true;
     }
   }
-  return true;
+  return false;
+}
+
+/**
+ * True when an Escape keypress already belongs to an overlay sitting on
+ * top of the dialog (MOR-6205): a `UiMenu` list (`role="menu"`) or a
+ * confirm popup (`ConfirmDialog`, `role="alertdialog"`). The dialog
+ * must not close underneath: Escape closes only the topmost thing.
+ * Same ask-the-control-first shape as `fieldClaimsEscape`.
+ *
+ * A closed native select must NOT claim Escape: `UiSelect` renders a
+ * plain `<select>`, and an open select popup handles Escape inside the
+ * browser — no keydown reaches the page — so any Escape keydown the
+ * page sees from a select comes from a closed one and must close the
+ * dialog (MOR-6205: the Store dialog opens with its channel select
+ * focused, and Escape did nothing).
+ */
+export function topOverlayClaimsEscape(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.closest('[role="menu"], [role="alertdialog"]') !== null;
 }
 
 /**
