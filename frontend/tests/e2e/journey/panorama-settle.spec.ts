@@ -9,7 +9,7 @@ import { installSampler, stopSampler, expectPassbandProbeReady, readPassbandDiag
 import { awaitRenderPipeline, clickPanorama, expectPanoramaFrequency, installPanoramaWorkProbe, observePanorama, openPanorama, staticAxisRedraws } from './panorama-ready';
 import { journeyPort, startJourneyServer } from './server-process';
 import { parseScopeWriteReceipt } from './panorama-receipt';
-import { expectPanoramaSettled, watchPanoramaErrors } from './panorama-guards';
+import { expectPanoramaSettled, watchPanoramaErrors, watchRadioFrequency } from './panorama-guards';
 import { tuningBurstProblems } from './tuning-burst';
 
 // Every test starts its own server and page, so `--shard` may cut inside this
@@ -342,6 +342,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       ['--model', model, '--evidence', info.outputPath('radio.jsonl')], 'tests/e2e/panorama_web_server.py');
     const wsCommands: WsCommand[] = [];
     const watch = watchPanoramaErrors(page);
+    const expectRadioAt = watchRadioFrequency(page, port);
     try {
       const state = { sent: 0, frames: 0 };
       page.on('websocket', socket => {
@@ -400,7 +401,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       // the steps sum to exactly +12 kHz from the clicked frequency, the last
       // write is clicked + 12 kHz, and 12 presses never leave more than 12
       // writes. A lost step (sum < 12 kHz) or a stray one still fails.
-      await expect.poll(radioState, { timeout: 15_000 }).toMatchObject({ main: { freqHz: clickedHz + 12_000 } });
+      await expectRadioAt(clickedHz + 12_000, 15_000);
       expect(tuningBurstProblems(arrowSteps(), clickedHz), 'tuning accumulator contract').toEqual([]);
       await expectPanoramaFrequency(page, clickedHz + 12_000);
       await expect(marker).toBeVisible();
@@ -425,6 +426,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
     const port = journeyPort(18890 + index);
     const server = await startJourneyServer(port, 14_250_000,
       ['--model', model, '--response-delay', '0.3', '--evidence', info.outputPath('radio.jsonl')], 'tests/e2e/panorama_web_server.py');
+    const expectRadioAt = watchRadioFrequency(page, port);
     try {
       const frames = { count: 0 };
       page.on('websocket', socket => {
@@ -462,7 +464,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       for (let i = 0; i < 12; i++) {
         await page.keyboard.press('ArrowRight', { delay: 150 });
       }
-      await expect.poll(async () => (await radioState()).main?.freqHz, { timeout: 10_000 }).toBe(clickedHz + 12_000);
+      await expectRadioAt(clickedHz + 12_000);
       await expectPanoramaFrequency(page, clickedHz + 12_000);
     } finally {
       await server.kill();
@@ -474,6 +476,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
     const server = await startJourneyServer(port, 14_250_000,
       ['--model', model, '--evidence', info.outputPath('radio.jsonl')], 'tests/e2e/panorama_web_server.py');
     const watch = watchPanoramaErrors(page);
+    const expectRadioAt = watchRadioFrequency(page, port);
     try {
       const sent: Array<ScopeSubscription & { type: string }> = [];
       const frames = { count: 0 };
@@ -497,8 +500,7 @@ for (const [index, model] of ['IC-705', 'IC-7300'].entries()) {
       await expect(marker).toBeVisible();
       const sentBefore = sent.length;
       for (let i = 0; i < 40; i++) await page.keyboard.press('ArrowRight');
-      await expect.poll(async () => (await page.request.get(`http://127.0.0.1:${port}/api/v1/state`)).json())
-        .toMatchObject({ main: { freqHz: 14_290_000 } });
+      await expectRadioAt(14_290_000);
       await expectPanoramaFrequency(page, 14_290_000);
       await expect(marker).toBeVisible();
       expect(sent.filter(request => 'follow' in request.view)).toHaveLength(sent.length);
