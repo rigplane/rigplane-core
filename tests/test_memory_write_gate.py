@@ -1441,3 +1441,54 @@ class TestGroupedSelectAndConfirmedWrite:
         handler, queue = self._handler("IC-7610")
         assert await handler._enqueue_command("memory_write", {}, source="http") == {}
         assert queue.drain() == [MemoryWrite()]
+
+
+# ---------------------------------------------------------------------------
+# Capability tags: the window's Store/Clear buttons follow these (MOR-6205)
+# ---------------------------------------------------------------------------
+
+
+class TestWriteTagMatrix:
+    """``projected_memory_write_tags`` per radio (MOR-6205).
+
+    The new Memory window offers Store exactly where the old window writes
+    (``set_memory_mode`` + ``memory_write``) and Clear where the profile
+    additionally passes the write-layout gate — derived from what the
+    radio admits, never from the model name. The FTX-1 (no channel write
+    at all) and the layout-less Xiegu pair publish nothing; the IC-905
+    (write, no clear) publishes ``memory_write`` only.
+    """
+
+    def _tags(self, model: str) -> frozenset[str]:
+        from rigplane.web.runtime_helpers import projected_memory_write_tags
+
+        if model == "FTX-1":
+            from rigplane.backends.yaesu_cat.radio import YaesuCatRadio
+
+            radio = YaesuCatRadio("/dev/null", profile="ftx1")
+        else:
+            # Clock-free like ``_radio`` but without its ``time.monotonic``
+            # stamp (the realtime guard): the tags never touch the
+            # transport, so no liveness stamp is needed.
+            radio = IcomRadio("192.168.1.100", timeout=2.0, model=model)
+            radio._civ_transport = radio._ctrl_transport = MockTransport()
+            radio._connected = True
+            radio._civ_stream_ready = True
+            radio._last_civ_data_received = 0.0
+        try:
+            return projected_memory_write_tags(radio)
+        finally:
+            radio._connected = False
+
+    @pytest.mark.parametrize(
+        "model", ["IC-705", "IC-7300", "IC-7300MK2", "IC-7610", "IC-9700"]
+    )
+    def test_store_and_clear_radios_publish_both_tags(self, model: str) -> None:
+        assert self._tags(model) == frozenset({"memory_write", "memory_clear"})
+
+    def test_ic905_publishes_store_only(self) -> None:
+        assert self._tags("IC-905") == frozenset({"memory_write"})
+
+    @pytest.mark.parametrize("model", ["FTX-1", "X6100", "X6200"])
+    def test_radios_without_the_write_publish_no_tag(self, model: str) -> None:
+        assert self._tags(model) == frozenset()

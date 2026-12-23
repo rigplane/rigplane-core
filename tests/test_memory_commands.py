@@ -405,10 +405,17 @@ class TestIcomRadioMemoryMethods:
             await bound(0)
 
     def _make_grouped_radio(self, model: str) -> MagicMock:
+        from rigplane.radio import IcomRadio
+
         rig = load_rig(RIG_DIR / f"{model}.toml")
         radio = MagicMock()
         radio._radio_addr = RADIO_ADDR
         radio._profile = rig.to_profile()
+        # MOR-6205: the paths under test dispatch to real async helpers on
+        # the instance — bind them like the exercised ``set_memory_mode``,
+        # or the mock's own child mocks stand in and cannot be awaited.
+        radio._select_memory_slot = IcomRadio._select_memory_slot.__get__(radio)
+        radio._expect_memory_ack = IcomRadio._expect_memory_ack.__get__(radio)
         radio._send_fire_and_forget = AsyncMock()
         radio._send_civ_expect = AsyncMock(
             return_value=CivFrame(0xE0, RADIO_ADDR, 0xFB, None, b"", 0x00)

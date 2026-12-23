@@ -6238,14 +6238,17 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         landed — on ``band_channel`` (IC-9700) no CI-V group select exists,
         so the channel rides alone and the bank follows the radio.
         """
+        # The addressing pin first: on a channel-addressed radio any named
+        # group is a wrong-kind address ("must be 0"), not merely a number
+        # outside the span.
+        if memory.addressing == "channel":
+            if group != memory.first_group:
+                raise ValueError(f"memory group must be {memory.first_group}, got {group}")
         if not memory.first_group <= group <= memory.last_group:
             raise ValueError(f"memory group out of range: {group}")
         if not memory.first_channel <= channel <= memory.last_channel:
             raise ValueError(f"memory channel out of range: {channel}")
-        if memory.addressing == "channel":
-            if group != memory.first_group:
-                raise ValueError(f"memory group must be {memory.first_group}, got {group}")
-        elif memory.addressing == "group_channel" and not self.supports_command(
+        if memory.addressing == "group_channel" and not self.supports_command(
             "set_memory_group"
         ):
             raise CommandError(
