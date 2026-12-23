@@ -18,12 +18,17 @@ import asyncio
 import contextlib
 import functools
 import json
+import logging
+import re
 import struct
 import sys
 from types import SimpleNamespace
 
 import pytest
-from _order_sensitive_radios import LanLikeRadio
+from _audio_rx_heartbeat import advance_rx_silence
+from _order_sensitive_radios import ExclusiveUsbRadio, LanLikeRadio
+from test_audio import _make_audio_bytes
+from test_audio_reconnect_rearm import _connect_fd_only, _reserve_audio_socket
 from test_audio_session_health import _fast_session
 from test_mor6056_real_power_cycle import (
     _CABLE,
@@ -48,16 +53,20 @@ from test_mor6056_real_power_cycle import (
 from test_serial_link_health import _patch_serial_monotonic
 from test_web_server import _ws_recv_frame, _ws_send_text
 
+from rigplane.audio import AudioState
+from rigplane.audio import session as session_module
 from rigplane.audio.backend import FakeAudioBackend
 from rigplane.audio.bridge import AudioBridge
-from rigplane.audio.session import AudioSessionState
+from rigplane.audio.session import AudioSession, AudioSessionState, RxSubscription
 from rigplane.audio.usb_driver import AudioCaptureOpenTimeoutError
 from rigplane.core.state_store import StateStore
+from rigplane.core.transport import IcomTransport
+from rigplane.runtime.radio import IcomRadio
 from rigplane.runtime.managed_tx_composition import (
     ManagedTxComposition,
     install_managed_tx_composition,
 )
-from rigplane.testing.timing import await_until, virtual_clock
+from rigplane.testing.timing import ManualClock, await_until, virtual_clock
 from rigplane.web.protocol import (
     AUDIO_CODEC_PCM16,
     MSG_TYPE_AUDIO_TX,
@@ -178,12 +187,7 @@ async def _dead_capture(rig, rounds: str) -> None:
 
 async def _mic_on_the_output(rig, lease, frame: bytes) -> None:
     await rig.pump.finish(lease.push(frame), "the microphone frame")
-    await rig.pump.wait_for(
-        lambda: (frame in _newest_tx_stream(rig).written_frames) or None,
-        description="the microphone on the radio's output",
-        timeout=30.0,
-    )
-    assert rig.driver.tx_running, "the transmit leg is not up"
+    await _on_the_output(rig, frame)
 
 
 async def _released(rig) -> None:
@@ -193,6 +197,267 @@ async def _released(rig) -> None:
         timeout=30.0,
     )
     assert rig.session._tx_leases == []
+
+
+async def _on_the_output(rig, frame: bytes) -> None:
+    """*frame* is written to a stream of the radio codec (any kind)."""
+    streams = rig.backend.capture_log
+
+    def carried():
+        return (
+            any(frame in getattr(stream, "written_frames", ()) for stream in streams)
+            or None
+        )
+
+    await rig.pump.wait_for(
+        carried,
+        description="the microphone on the radio's output",
+        timeout=30.0,
+    )
+    assert rig.driver.tx_running, "the transmit leg is not up"
+
+
+async def _next_text(reader, pump, what):
+    """The next text message on *reader*, the pump running while it waits."""
+
+    async def collect():
+        while True:
+            opcode, payload = await _ws_recv_frame(reader, timeout=3600.0)
+            if opcode == WS_OP_TEXT:
+                return json.loads(payload)
+
+    task = asyncio.create_task(collect())
+    try:
+        await pump.wait_for(lambda: task.done() or None, description=what)
+        return task.result()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _ws_tx_start(reader, writer, pump):
+    """``audio_start`` (tx) over the real socket and its ``audio_tx_format``."""
+    await _ws_send_text(writer, _TX_START)
+    message = await _next_text(reader, pump, "the answer to audio_start tx")
+    assert message["type"] == "audio_tx_format", message
+    return message
+
+
+def _ws_tx_frame(writer, seq: int, data: bytes) -> None:
+    """A masked binary PCM16 microphone frame from the browser."""
+    payload = (
+        bytes([MSG_TYPE_AUDIO_TX, AUDIO_CODEC_PCM16, seq & 0xFF, seq >> 8]) + b"\0" * 4
+    ) + data
+    mask = b"\xde\xad\xbe\xef"
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    header = struct.pack("!BBH", 0x82, 0x80 | 126, len(payload)) + mask
+    writer.write(header + masked)
+
+
+async def _round_in_its_open(rig, read: float = 20.0) -> None:
+    """A repair round holds the session lock inside a slow device open."""
+    rig.pump.read_duration = read
+    rig.pump.slow = True
+    await rig.pump.wait_for(
+        lambda: (
+            (rig.session._lock.locked() and rig.pump._live_record() is not None) or None
+        ),
+        description="the round inside its device open, lock held",
+        timeout=120.0,
+    )
+
+
+async def _no_lock(rig) -> None:
+    await rig.pump.wait_for(
+        lambda: (not rig.session._lock.locked()) or None,
+        description="no round holding the lock",
+        timeout=60.0,
+    )
+
+
+def _long_backoff(monkeypatch, repair, seconds: float) -> None:
+    monkeypatch.setattr(type(repair), "_silence_repair_backoff_s", lambda self: seconds)
+
+
+async def _press(rig, owner="test-owner") -> None:
+    on = await rig.pump.finish(
+        rig.composition.authority.submit_ptt(True, owner), "PTT pressed"
+    )
+    await rig.pump.finish(on.wait_settlement(), "PTT pressed settled")
+
+
+async def _unpress(rig, owner="test-owner") -> None:
+    off = await rig.pump.finish(
+        rig.composition.authority.submit_ptt(False, owner), "PTT released"
+    )
+    await rig.pump.finish(off.wait_settlement(), "PTT release settled")
+
+
+def _spy_renewal(monkeypatch, repair) -> list[str]:
+    """Every renewal of the episode budget, with the name of the function
+    that asked for it (``connect`` — the full connect of
+    ``runtime/radio.py``; ``_try_reconnect`` — the poller's)."""
+    callers: list[str] = []
+    original = repair.on_new_connection
+
+    def spy():
+        callers.append(sys._getframe(1).f_code.co_name)
+        original()
+
+    monkeypatch.setattr(repair, "on_new_connection", spy)
+    return callers
+
+
+def _spies(monkeypatch, repair, session, facts) -> None:
+    """Who opened a new episode, who started a repair task, how often the
+    session was re-established by a reconnect tail."""
+    events = facts.setdefault("events", [])
+    original_event = repair.handle_session_event
+
+    def handle_session_event(reason, *args, **kwargs):
+        events.append(reason)
+        return original_event(reason, *args, **kwargs)
+
+    monkeypatch.setattr(repair, "handle_session_event", handle_session_event)
+    for name in ("_reset_audio_silence_repair_episode", "_start_audio_silence_repair"):
+        original = getattr(repair, name)
+
+        def wrapped(*args, _name=name, _original=original, **kwargs):
+            facts.setdefault(_name, []).append(sys._getframe(1).f_code.co_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(repair, name, wrapped)
+    original = session.reestablish
+
+    async def reestablish(*args, **kwargs):
+        facts["reestablish"] = facts.get("reestablish", 0) + 1
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(session, "reestablish", reestablish)
+
+
+def radio_writer(rig):
+    return rig.radio._transport._writer
+
+
+def _gated(monkeypatch, target, name) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold ``target.name`` until the gate opens; ``(entered, gate)``."""
+    entered, gate = asyncio.Event(), asyncio.Event()
+    original = getattr(target, name)
+
+    @functools.wraps(original)
+    async def held(*args, **kwargs):
+        entered.set()
+        await gate.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, held)
+    return entered, gate
+
+
+def _lock_holder(session):
+    """A task holding the session lock until its gate opens.
+
+    Returns ``(task, entered, gate)``."""
+    entered, gate = asyncio.Event(), asyncio.Event()
+
+    async def hold():
+        async with session._exclusive():
+            entered.set()
+            await gate.wait()
+
+    return asyncio.create_task(hold()), entered, gate
+
+
+async def _lan_recovering():
+    """A ``LanLikeRadio`` session in RECOVERING with one listener."""
+    radio = LanLikeRadio()
+    session = _fast_session(radio)
+    sub = await session.subscribe_rx("web")
+    assert await await_until(lambda: session.state is AudioSessionState.RECOVERING)
+    return radio, session, sub
+
+
+def _late_sub(session) -> RxSubscription:
+    """A listener registered with the session but not yet started."""
+    late = RxSubscription(session, session.bus.subscribe(name="late"))
+    session._rx_subs.append(late)
+    return late
+
+
+class _ClosableUsbRadio(ExclusiveUsbRadio):
+    """Exclusive USB radio whose dead-capture close is counted."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_calls = 0
+
+    async def close_dead_audio_capture(self) -> None:
+        self.close_calls += 1
+        self.rx_running = False
+        self.tx_running = False
+
+
+class _WarningLines(logging.Handler):
+    """Every WARNING the session logger writes while attached."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.lines: list[str] = []
+        session_module.logger.addHandler(self)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(record.getMessage())
+
+    def detach(self) -> None:
+        session_module.logger.removeHandler(self)
+
+
+async def _real_lan_radio(monkeypatch):
+    """The real runtime ``IcomRadio`` and its reconnect machinery, on an
+    FD-only fake audio transport (the ``demanded_radio`` build of
+    ``tests/test_audio_rebuild_demand.py``)."""
+
+    async def connect(transport, host, port, **kwargs):
+        sock, _ = _reserve_audio_socket()
+        await _connect_fd_only(transport, host, port, sock=sock)
+
+    async def open_close(*, open_stream: bool) -> None:
+        return None
+
+    radio = IcomRadio("127.0.0.1", model="IC-7610")
+    radio._connected = True
+    radio._civ_transport = IcomTransport()
+    radio._audio_port = 50001
+    clock = ManualClock(start=asyncio.get_running_loop().time())
+    session = AudioSession(radio, monotonic=clock)
+    radio._audio_session = session
+    session.bus._monotonic = clock
+    session.bus._jitter_depth = 0
+    session.add_listener(radio._on_audio_session_event)
+    monkeypatch.setattr(session, "_watchdog_loop", asyncio.Event().wait)
+    monkeypatch.setattr(IcomTransport, "connect", connect)
+    monkeypatch.setattr(radio, "_send_audio_open_close", open_close)
+    monkeypatch.setattr(radio, "_start_audio_watchdog", lambda: None)
+    return radio, session, clock
+
+
+async def _close_lan_radio(radio, session) -> None:
+    repair = session._rx_repair
+    task = repair._audio_silence_repair_task if repair is not None else None
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    for lease in list(session._tx_leases):
+        with contextlib.suppress(Exception):
+            await lease.release()
+    for sub in list(session._rx_subs):
+        with contextlib.suppress(Exception):
+            await sub.release()
+    with contextlib.suppress(Exception):
+        await radio._teardown_audio_transport()
+    with contextlib.suppress(Exception):
+        await radio.disconnect()
 
 
 @virtual_clock(real_timeout_s=300)
@@ -402,100 +667,6 @@ async def test_d3_power_cycle_renews_the_spent_budget(clock, monkeypatch, person
 
 
 # -- Second round -----------------------------------------------------------
-
-
-async def _next_text(reader, pump, what):
-    """The next text message on *reader*, the pump running while it waits."""
-
-    async def collect():
-        while True:
-            opcode, payload = await _ws_recv_frame(reader, timeout=3600.0)
-            if opcode == WS_OP_TEXT:
-                return json.loads(payload)
-
-    task = asyncio.create_task(collect())
-    try:
-        await pump.wait_for(lambda: task.done() or None, description=what)
-        return task.result()
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-
-async def _ws_tx_start(reader, writer, pump):
-    """``audio_start`` (tx) over the real socket and its ``audio_tx_format``."""
-    await _ws_send_text(writer, _TX_START)
-    message = await _next_text(reader, pump, "the answer to audio_start tx")
-    assert message["type"] == "audio_tx_format", message
-    return message
-
-
-def _ws_tx_frame(writer, seq: int, data: bytes) -> None:
-    """A masked binary PCM16 microphone frame from the browser."""
-    payload = (
-        bytes([MSG_TYPE_AUDIO_TX, AUDIO_CODEC_PCM16, seq & 0xFF, seq >> 8]) + b"\0" * 4
-    ) + data
-    mask = b"\xde\xad\xbe\xef"
-    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-    header = struct.pack("!BBH", 0x82, 0x80 | 126, len(payload)) + mask
-    writer.write(header + masked)
-
-
-async def _on_the_output(rig, frame: bytes) -> None:
-    """*frame* is written to a stream of the radio codec (any kind)."""
-    streams = rig.backend.capture_log
-
-    def carried():
-        return (
-            any(frame in getattr(stream, "written_frames", ()) for stream in streams)
-            or None
-        )
-
-    await rig.pump.wait_for(
-        carried,
-        description="the microphone on the radio's output",
-        timeout=30.0,
-    )
-    assert rig.driver.tx_running, "the transmit leg is not up"
-
-
-async def _round_in_its_open(rig, read: float = 20.0) -> None:
-    """A repair round holds the session lock inside a slow device open."""
-    rig.pump.read_duration = read
-    rig.pump.slow = True
-    await rig.pump.wait_for(
-        lambda: (
-            (rig.session._lock.locked() and rig.pump._live_record() is not None) or None
-        ),
-        description="the round inside its device open, lock held",
-        timeout=120.0,
-    )
-
-
-async def _no_lock(rig) -> None:
-    await rig.pump.wait_for(
-        lambda: (not rig.session._lock.locked()) or None,
-        description="no round holding the lock",
-        timeout=60.0,
-    )
-
-
-def _long_backoff(monkeypatch, repair, seconds: float) -> None:
-    monkeypatch.setattr(type(repair), "_silence_repair_backoff_s", lambda self: seconds)
-
-
-async def _press(rig, owner="test-owner") -> None:
-    on = await rig.pump.finish(
-        rig.composition.authority.submit_ptt(True, owner), "PTT pressed"
-    )
-    await rig.pump.finish(on.wait_settlement(), "PTT pressed settled")
-
-
-async def _unpress(rig, owner="test-owner") -> None:
-    off = await rig.pump.finish(
-        rig.composition.authority.submit_ptt(False, owner), "PTT released"
-    )
-    await rig.pump.finish(off.wait_settlement(), "PTT release settled")
 
 
 @virtual_clock(real_timeout_s=300)
@@ -728,21 +899,6 @@ async def test_lan_transmit_has_sound_while_receive_is_down():
     await sub.release()
 
 
-def _spy_renewal(monkeypatch, repair) -> list[str]:
-    """Every renewal of the episode budget, with the name of the function
-    that asked for it (``connect`` — the full connect of
-    ``runtime/radio.py``; ``_try_reconnect`` — the poller's)."""
-    callers: list[str] = []
-    original = repair.on_new_connection
-
-    def spy():
-        callers.append(sys._getframe(1).f_code.co_name)
-        original()
-
-    monkeypatch.setattr(repair, "on_new_connection", spy)
-    return callers
-
-
 @virtual_clock(real_timeout_s=300)
 @pytest.mark.parametrize("personality", ["yaesu", "icom"])
 async def test_d3_the_power_cycle_renews_the_budget_in_the_full_connect(
@@ -841,34 +997,6 @@ async def test_d3_a_silent_link_back_on_the_same_port_renews_the_spent_budget(
         await _close(rig)
 
 
-def _spies(monkeypatch, repair, session, facts) -> None:
-    """Who opened a new episode, who started a repair task, how often the
-    session was re-established by a reconnect tail."""
-    events = facts.setdefault("events", [])
-    original_event = repair.handle_session_event
-
-    def handle_session_event(reason, *args, **kwargs):
-        events.append(reason)
-        return original_event(reason, *args, **kwargs)
-
-    monkeypatch.setattr(repair, "handle_session_event", handle_session_event)
-    for name in ("_reset_audio_silence_repair_episode", "_start_audio_silence_repair"):
-        original = getattr(repair, name)
-
-        def wrapped(*args, _name=name, _original=original, **kwargs):
-            facts.setdefault(_name, []).append(sys._getframe(1).f_code.co_name)
-            return _original(*args, **kwargs)
-
-        monkeypatch.setattr(repair, name, wrapped)
-    original = session.reestablish
-
-    async def reestablish(*args, **kwargs):
-        facts["reestablish"] = facts.get("reestablish", 0) + 1
-        return await original(*args, **kwargs)
-
-    monkeypatch.setattr(session, "reestablish", reestablish)
-
-
 @virtual_clock(real_timeout_s=300)
 @pytest.mark.parametrize("personality", ["yaesu", "icom"])
 @pytest.mark.parametrize("rounds", ["one", "all"])
@@ -898,10 +1026,6 @@ async def test_d1_over_the_real_socket(
         assert session.reported_state is AudioSessionState.RECOVERING
     finally:
         await _close(rig)
-
-
-def radio_writer(rig):
-    return rig.radio._transport._writer
 
 
 @virtual_clock(real_timeout_s=300)
@@ -1042,21 +1166,6 @@ async def test_a_press_with_sound_beside_a_round(
         await _close(rig)
 
 
-def _gated(monkeypatch, target, name) -> tuple[asyncio.Event, asyncio.Event]:
-    """Hold ``target.name`` until the gate opens; ``(entered, gate)``."""
-    entered, gate = asyncio.Event(), asyncio.Event()
-    original = getattr(target, name)
-
-    @functools.wraps(original)
-    async def held(*args, **kwargs):
-        entered.set()
-        await gate.wait()
-        return await original(*args, **kwargs)
-
-    monkeypatch.setattr(target, name, held)
-    return entered, gate
-
-
 @virtual_clock(real_timeout_s=300)
 @pytest.mark.parametrize("personality", ["yaesu", "icom"])
 @pytest.mark.parametrize("edge", ["press", "release"])
@@ -1128,7 +1237,271 @@ async def test_a_press_beside_a_round_ends_while_its_leg_opens(
         await _no_lock(rig)
         assert lease.released and not session.tx_demand
         assert not rig.driver.tx_running, "a leg without a lease"
+        if ends == "refused":
+            # Pt 1: the failed settling already dropped this lease; its
+            # release now must not raise on the missing list entry.
+            await pump.finish(lease.release(), "the release after the refusal")
         with pytest.raises(RuntimeError):
             await pump.finish(lease.push(_MIC_FRAME), "a frame after the end")
     finally:
+        await _close(rig)
+
+
+async def test_two_presses_beside_a_holder_survive_a_receive_only_failure(
+    monkeypatch,
+):
+    """Pt 2: the settling after a holder fails on RECEIVE alone (a late
+    listener's arm is refused). Both pending presses keep their leases:
+    their own leg opens by itself and frames reach the radio."""
+    radio, session, sub = await _lan_recovering()
+    late = _late_sub(session)
+    session.bus._rx_active = False
+    radio.state = "idle"
+
+    async def fail_rx(callback, *, jitter_depth=None):
+        raise RuntimeError("receive gone")
+
+    monkeypatch.setattr(radio, "start_rx", fail_rx)
+    holder, entered, gate = _lock_holder(session)
+    try:
+        await entered.wait()
+        first = await session.acquire_tx("web")
+        second = await session.acquire_tx("bridge")
+        assert session.tx_demand == 2 and radio.state == "idle"
+        gate.set()
+        await asyncio.gather(holder)
+        assert not first.released and not second.released
+        assert session.tx_demand == 2, "a receive failure dropped a TX lease"
+        assert radio.state == "transmitting", "the TX leg did not open alone"
+        await first.push(_MIC_FRAME)
+        with contextlib.suppress(Exception):
+            await second.release()
+        assert radio.state == "transmitting"
+        with contextlib.suppress(Exception):
+            await first.release()
+    finally:
+        gate.set()
+        await asyncio.gather(holder, return_exceptions=True)
+        for handle in list(session._tx_leases):
+            with contextlib.suppress(Exception):
+                await handle.release()
+        with contextlib.suppress(Exception):
+            await late.release()
+        with contextlib.suppress(Exception):
+            await sub.release()
+
+
+@pytest.mark.parametrize("edge", ["press", "release"])
+async def test_an_edge_beside_a_cancelled_holder_is_applied_on_the_next_tick(edge):
+    """Pt 3: a press, and a release, beside a lock holder that is then
+    cancelled. The cancelled task opens no device; the demand is applied
+    by the next holder — here the watchdog's next tick."""
+    radio, session, sub = await _lan_recovering()
+    lease = None
+    if edge == "release":
+        lease = await session.acquire_tx("web")
+        assert radio.state == "transmitting"
+    watchdog = session._watchdog_task
+    assert watchdog is not None
+    watchdog.cancel()
+    await asyncio.gather(watchdog, return_exceptions=True)
+    session._watchdog_task = None
+    holder, entered, gate = _lock_holder(session)
+    tick = None
+    try:
+        await entered.wait()
+        if edge == "press":
+            lease = await session.acquire_tx("web")
+            assert radio.state == "receiving"
+        else:
+            assert lease is not None
+            await lease.release()
+            assert radio.state == "transmitting", "the leg closed at once"
+        calls_before = list(radio.calls)
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+        assert radio.calls == calls_before, "the cancelled holder opened a device"
+        assert radio.state == ("receiving" if edge == "press" else "transmitting")
+        tick = asyncio.create_task(session._watchdog_loop())
+        expected = "transmitting" if edge == "press" else "receiving"
+        assert await await_until(lambda: radio.state == expected)
+        if edge == "press":
+            assert lease is not None and not lease.released
+            await lease.push(_MIC_FRAME)
+    finally:
+        gate.set()
+        await asyncio.gather(holder, return_exceptions=True)
+        if tick is not None:
+            tick.cancel()
+            await asyncio.gather(tick, return_exceptions=True)
+        if lease is not None and not lease.released:
+            await lease.release()
+        await sub.release()
+
+
+async def test_recover_closes_nothing_when_only_the_tx_leg_is_up():
+    """Pt 6: the recover branch with a late listener and only the TX leg
+    up — the dead-capture close is skipped and the leg stays."""
+    radio = _ClosableUsbRadio()
+    session = _fast_session(radio)
+    sub = await session.subscribe_rx("web")
+    lease = await session.acquire_tx("web")
+    assert radio.tx_running and radio.rx_running
+    radio.rx_running = False
+    session.bus._rx_active = False
+    late = _late_sub(session)
+    try:
+        await session.reestablish()
+        assert radio.close_calls == 0, "the working TX leg was closed"
+        assert radio.tx_running and radio.rx_running
+        assert session.state is AudioSessionState.RX_TX
+    finally:
+        with contextlib.suppress(Exception):
+            await lease.release()
+        with contextlib.suppress(Exception):
+            await late.release()
+        with contextlib.suppress(Exception):
+            await sub.release()
+
+
+async def test_a_failed_receive_arm_during_restoration_keeps_the_tx_leg(
+    monkeypatch,
+):
+    """Pt 6: both legs down while restoring, on an atomic radio — TX goes
+    up first, the receive arm fails, and the leg is not disarmed."""
+    radio = _ClosableUsbRadio()
+    session = _fast_session(radio)
+    sub = await session.subscribe_rx("web")
+    lease = await session.acquire_tx("web")
+    assert await await_until(lambda: session.state is AudioSessionState.RECOVERING)
+    radio.tx_running = False
+    radio.rx_running = False
+    session.bus._rx_active = False
+    late = _late_sub(session)
+
+    async def fail_rx(callback, *, jitter_depth=None):
+        raise RuntimeError("receive gone")
+
+    monkeypatch.setattr(radio, "start_rx", fail_rx)
+    try:
+        with pytest.raises(RuntimeError):
+            await session.acquire_tx("second")
+        assert radio.tx_running, "the failed receive arm disarmed TX"
+        assert session.tx_demand == 1 and not lease.released
+    finally:
+        with contextlib.suppress(Exception):
+            await lease.release()
+        with contextlib.suppress(Exception):
+            await late.release()
+        with contextlib.suppress(Exception):
+            await sub.release()
+
+
+async def test_lan_press_and_release_beside_a_real_reconnect_tail(monkeypatch):
+    """Pt 4: a press and a release beside the REAL reconnect tail of the
+    network radio (the runtime ``IcomRadio`` rebuilding its audio
+    transport and re-establishing through ``_ensure_audio_transport``,
+    not ``LanLikeRadio``). Receive is back after the tail, transmit then
+    works, and no leg is opened twice."""
+    radio, session, clock = await _real_lan_radio(monkeypatch)
+    try:
+        sub = await session.subscribe_rx("web")
+        assert radio._audio_stream is not None
+        radio._audio_transport._handle_packet(
+            _make_audio_bytes(b"before-cut", send_seq=1)
+        )
+        packet = await sub.get(timeout=2.0)
+        assert packet is not None and packet.data == b"before-cut"
+        advance_rx_silence(clock)
+        session._check_liveness_locked()
+        assert session.state is AudioSessionState.RECOVERING
+        repair = session._rx_repair
+        repair_task = repair._audio_silence_repair_task if repair else None
+        if repair_task is not None:
+            repair_task.cancel()
+            await asyncio.gather(repair_task, return_exceptions=True)
+
+        await radio._teardown_audio_transport()
+        starts = {"rx": 0, "tx": 0}
+        for name in ("start_rx", "start_tx"):
+            original = getattr(radio, name)
+
+            async def counted(*args, _name=name, _original=original, **kwargs):
+                starts[_name.removeprefix("start_")] += 1
+                return await _original(*args, **kwargs)
+
+            monkeypatch.setattr(radio, name, counted)
+        entered, gate = _gated(monkeypatch, session, "_rearm_rx")
+        tail = asyncio.create_task(radio._ensure_audio_transport())
+        await await_until(lambda: entered.is_set())
+        assert session._lock.locked()
+        lease = await session.acquire_tx("web")
+        await lease.release()
+        gate.set()
+        await asyncio.wait_for(tail, timeout=5.0)
+
+        stream = radio._audio_stream
+        assert stream is not None and stream.state is AudioState.RECEIVING
+        assert session.bus.rx_active and starts["tx"] == 0
+        radio._audio_transport._handle_packet(
+            _make_audio_bytes(b"after-tail", send_seq=2)
+        )
+        packet = await sub.get(timeout=2.0)
+        assert packet is not None and packet.data == b"after-tail"
+
+        lease = await session.acquire_tx("web")
+        assert stream.state is AudioState.TRANSMITTING and starts["tx"] == 1
+        await lease.push(b"\x00" * 1920)
+        await lease.release()
+        assert stream.state is AudioState.RECEIVING
+        assert radio._audio_stream is stream, "a leg was opened twice"
+        await sub.release()
+    finally:
+        await _close_lan_radio(radio, session)
+
+
+@virtual_clock(real_timeout_s=300)
+@pytest.mark.parametrize("personality", ["yaesu", "icom"])
+async def test_a_transmission_inside_a_round_without_its_output_is_logged(
+    clock, monkeypatch, tmp_path, personality
+):
+    """Pt 5b: a round already running closes the held output; a
+    transmission that begins inside it (PTT beside the round's slow 6 s
+    device-list read) has no sound until the round ends. One warning
+    line names the time: ``tx_without_audio_during_rx_repair``."""
+    rig = await _listening(
+        clock, monkeypatch, personality, managed=True, tmp_path=tmp_path
+    )
+    rig.refused = _refuse_opens(rig, monkeypatch)
+    pump, session = rig.pump, rig.session
+    caught = _WarningLines()
+    try:
+        if rig.poller is not None:
+            await pump.finish(
+                rig.composition.transport_ready(radio_writer(rig)),
+                "the composition told the live transport",
+            )
+        lease = await pump.finish(session.acquire_tx("web"), "the TX demand")
+        assert rig.driver.tx_running
+        rig.refused.add("open_rx")
+        await _round_in_its_open(rig, read=6.0)
+        assert not rig.driver.tx_running, "the round did not close the output"
+        await _press(rig)
+        assert rig.radio.rx_repair_transmitting()
+        await _no_lock(rig)
+        assert rig.driver.tx_running, "the leg did not come back with the round"
+        lines = [
+            line
+            for line in caught.lines
+            if "event=tx_without_audio_during_rx_repair" in line
+        ]
+        assert len(lines) == 1, caught.lines
+        match = re.search(r"seconds=(\d+\.\d)", lines[0])
+        assert match is not None, lines
+        assert float(match.group(1)) >= 5.0, lines
+        await _unpress(rig)
+        await pump.finish(lease.release(), "the release")
+        await _released(rig)
+    finally:
+        caught.detach()
         await _close(rig)
