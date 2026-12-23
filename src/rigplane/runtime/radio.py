@@ -170,6 +170,7 @@ from rigplane.commands import (
     parse_memory_entry,
     parse_data_mode_response,
     parse_frequency_response,
+    parse_memory_layout_entry,
     parse_freq_offset_response,
     parse_level_response,
     parse_meter_response,
@@ -185,6 +186,7 @@ from rigplane.commands import (
     parse_powerstat,
     set_vfo,
 )
+from rigplane.commands import layout_decode_available
 from rigplane.commands import get_main_sub_tracking as _get_main_sub_tracking_cmd
 from rigplane.commands import get_repeater_tone as _get_repeater_tone_cmd
 from rigplane.commands import get_repeater_tsql as _get_repeater_tsql_cmd
@@ -6463,23 +6465,25 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         band code (IC-9700) per the profile's ``[memory]`` section; an empty
         slot comes back as an empty entry. A slot the radio answered but
         whose record cannot be decoded comes back ``unreadable`` and the
-        rest of the page is still read (MOR-6209). Raises
-        :class:`CommandError` when the profile declares no memory channels
+        rest of the page is still read (MOR-6209). A channel-addressed
+        profile (IC-7300/MK2, IC-7610) decodes the reply from its own
+        write layout instead (MOR-6205). Raises :class:`CommandError` when
+        the profile declares no memory channels, no decodable read shape,
         or the radio answers a different slot than asked.
         """
         self._check_connected()
         memory = self._profile.memory
         if memory is None:
             raise CommandError(f"{self._profile.model} declares no memory channels")
-        if memory.addressing not in ("group_channel", "band_channel"):
-            # A channel-list profile (IC-7300, IC-7610) declares write-side
-            # data only: its 1A 00 read reply is not in the sourced
-            # manuals (MOR-3644), so the listing stays off rather than
-            # guessed.
+        grouped = memory.addressing in ("group_channel", "band_channel")
+        if not grouped and not layout_decode_available(memory):
+            # A channel-list profile (IC-7300, IC-7610) whose write record
+            # is not declared decodes nothing: no list, no single read.
             raise CommandError(
                 f"{self._profile.model} has no verified CI-V memory read layout"
             )
         entries: list[MemoryEntry] = []
+        data_mode_count = self._profile.data_mode_count
         for channel in channels:
             async with memory_slot_operation(self):
                 civ = self._commands.build_memory_entry_read(
@@ -6491,7 +6495,15 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                     priority=Priority.BACKGROUND,
                 )
                 try:
-                    entry = parse_memory_entry(resp.data, memory)
+                    if grouped:
+                        entry = parse_memory_entry(resp.data, memory)
+                    else:
+                        # The channel-listed reply carries the profile's
+                        # own write record -- decode it from that layout,
+                        # with the profile's data-mode bound.
+                        entry = parse_memory_layout_entry(
+                            resp.data, memory, data_mode_count=data_mode_count
+                        )
                 except ValueError as exc:
                     # The parser raises the same ValueError for a corrupt
                     # record and for an address outside the profile: only a

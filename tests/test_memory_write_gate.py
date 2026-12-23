@@ -109,29 +109,22 @@ async def test_layoutless_profiles_refuse_memory_clear(model: str) -> None:
     assert transport.sent_packets == []
 
 
+@pytest.mark.realtime(reason="serves the route over a real localhost HTTP server")
 @pytest.mark.asyncio
-async def test_ic7300_write_side_memory_section_does_not_enable_the_read() -> None:
-    """IC-7300 declares ``[memory]`` for the WRITE layout only (MOR-3644
-    part 2): the 1A 00 read reply is not in the sourced manuals, so the
-    radio method refuses and the listing endpoint stays 404 (no
-    ``memory_read`` capability was added)."""
-    from rigplane.core.exceptions import CommandError
-
+async def test_ic7300_write_side_memory_section_does_not_enable_the_listing() -> None:
+    """IC-7300 declares ``[memory]`` for the WRITE layout (MOR-3644 part
+    2): one channel decodes from that record (MOR-6205), but the listing
+    endpoint stays 404 -- no ``memory_read`` capability was added."""
     transport = MockTransport()
     radio = _radio("IC-7300", transport)
+    web = await _serve(radio)
     try:
-        with pytest.raises(CommandError, match="no verified CI-V memory read layout"):
-            await radio.read_memory_entries(0, [1])
-        web = await _serve(radio)
-        try:
-            host, port = _addr(web)
-            status, _headers, _body = await _http_get(
-                host, port, "/api/v1/memories?group=0&start=1&count=3"
-            )
-        finally:
-            await _shutdown(web, radio)
+        host, port = _addr(web)
+        status, _headers, _body = await _http_get(
+            host, port, "/api/v1/memories?group=0&start=1&count=3"
+        )
     finally:
-        radio._connected = False
+        await _shutdown(web, radio)
     assert status == 404
     assert transport.sent_packets == []
 

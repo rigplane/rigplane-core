@@ -1591,7 +1591,8 @@ tx_state_map = { "0" = "rx" }
 # deliberately deferred to MOR-2055, the owner decides whether to switch.
 # The read-side listing stays OFF for this radio: the memory_read
 # capability is deliberately not declared (the 47-byte 1A 00 read record
-# is not proven here; see runtime/radio.py get_memory_contents).
+# is not proven here; see runtime/radio.py get_memory_contents). Only a
+# single-channel read decodes, from this same write record (MOR-6205).
 addressing = "channel"
 first_group = 0
 last_group = 0

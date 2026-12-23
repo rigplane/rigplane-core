@@ -701,9 +701,8 @@ max_watts = 100
 # The IC-7300 addresses a memory channel by number alone: channels
 # 0001-0099 (01-99) plus the programmed scan edges 0100/0101 (P1/P2),
 # which the bounds below leave out (Advanced Manual 11a p.19-11). The
-# read listing stays OFF: the 1A 00 read reply is not documented in the
-# provided extracts, so no memory_read capability is declared and
-# read_memory_entries refuses.
+# read listing stays OFF (no memory_read capability): only a
+# single-channel read decodes, from this same write record (MOR-6205).
 [memory]
 addressing = "channel"
 first_group = 0

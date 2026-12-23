@@ -364,6 +364,7 @@ from .memory import (
     build_memory_contents_set,
     build_memory_entry_read,
     build_memory_group_set,
+    layout_decode_available,
     build_memory_mode_get,
     build_memory_mode_select,
     build_memory_mode_set,
@@ -373,6 +374,7 @@ from .memory import (
     parse_band_stack_response,
     parse_memory_contents_response,
     parse_memory_entry,
+    parse_memory_layout_entry,
     parse_memory_mode_response,
     set_bsr,
 )
@@ -776,9 +778,11 @@ __all__ = [
     "build_memory_mode_set",
     "build_memory_to_vfo",
     "build_memory_write",
+    "layout_decode_available",
     "parse_memory_mode_response",
     "parse_memory_contents_response",
     "parse_memory_entry",
+    "parse_memory_layout_entry",
     "parse_band_stack_response",
     # Levels extras
     "get_af_level",

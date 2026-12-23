@@ -68,7 +68,7 @@ from ._frame import (
     expose_command_key,
     require_cmd_map,
 )
-from .tone import _encode_tone_freq, _require_profile_tone
+from .tone import _decode_tone_freq, _encode_tone_freq, _require_profile_tone
 
 if TYPE_CHECKING:
     from ..command_map import CommandMap
@@ -1027,3 +1027,215 @@ def parse_memory_entry(data: bytes, memory: MemoryProfile) -> MemoryEntry:
         tx_block=MemoryBlock(**tx_fields),
         **fields,
     )
+
+
+# --- Write-layout record decode (MOR-6205) ----------------------------------
+#
+# A ``1A 00`` reply shaped like the profile's own write record: the
+# channel-addressed radios (IC-7300/MK2, IC-7610) answer a single-channel
+# read with the address, then the write record ``_write_record`` builds
+# (select byte, the channel-data block ``copies`` times, the name) -- or
+# the address plus ``FF`` for an empty slot. Table-driven over
+# ``[memory].write_layout``: every offset, length and meaning comes from
+# the profile's field table, never from per-model constants. The grouped
+# radios keep the 47-byte-block decoder above; this one covers only the
+# write-record shape.
+#
+# Only the first channel-data copy is decoded: the span cannot fill a
+# 47-byte ``MemoryBlock``, so a split entry's TX copy is not kept (the
+# entry's RX values still name the slot for the overwrite question).
+# ``MemoryEntry`` exposes no ``scan`` and no fixed bytes, so those fields
+# are validated and dropped. Encodings no channel-addressed layout declares
+# (``duplex_tone``, ``dtcs``, ``duplex_offset``) have no decoder here and
+# refuse -- the slot reads back ``unreadable``, never a guess.
+
+
+def layout_decode_available(memory: MemoryProfile) -> bool:
+    """Whether one channel of this profile decodes from its write layout.
+
+    The structural check the write builder applies
+    (:func:`_require_write_layout`), without raising: the read side needs
+    no CTCSS domain, only a buildable record shape.
+    """
+    try:
+        _require_write_layout(memory)
+    except ValueError:
+        return False
+    return True
+
+
+def parse_memory_layout_entry(
+    data: bytes, memory: MemoryProfile, *, data_mode_count: int
+) -> MemoryEntry:
+    """Decode a ``1A 00`` reply in the profile's write-record shape.
+
+    ``data`` is the reply body (the bytes after ``1A 00``):
+    the slot address, then the write record, or the address plus ``FF``
+    for an empty slot. ``data_mode_count`` is the profile's ``[data_mode]``
+    count -- the same bound the write encoder admits the data nibble
+    through. Any structural surprise (short reply, wrong record length,
+    out-of-range address, unknown select byte, bad digits, an encoding
+    with no decoder here) raises ``ValueError``; the caller reports the
+    slot ``unreadable``.
+    """
+    layout = _require_write_layout(memory)
+    if memory.addressing == "channel":
+        address_len = 2
+    elif memory.addressing in _ADDRESS_LEN:
+        address_len = _ADDRESS_LEN[memory.addressing]
+    else:
+        raise ValueError(f"{memory.addressing} is not a CI-V memory layout")
+    group_len = address_len - 2
+    if len(data) < address_len + 1:
+        raise ValueError(f"memory reply too short: {len(data)} bytes")
+    group = _bcd_decode_value(data[:group_len])
+    channel = _bcd_decode_value(data[group_len:address_len])
+    if not (
+        memory.first_group <= group <= memory.last_group
+        and memory.first_channel <= channel <= memory.last_channel
+    ):
+        raise ValueError(
+            f"memory reply address {group}/{channel} is outside the profile"
+        )
+    record = data[address_len:]
+    if record == b"\xff":
+        return MemoryEntry(group=group, channel=channel, empty=True)
+    if len(record) != layout.wire_record_length():
+        raise ValueError(
+            f"memory reply is {len(data)} bytes, "
+            f"expected {address_len + layout.wire_record_length()}"
+        )
+    span = layout.data_block_span()
+    shift = (layout.copies - 1) * (span[1] - span[0]) if span is not None else 0
+
+    name = ""
+    frequency_hz: int | None = None
+    mode: str | None = None
+    filter_num: int | None = None
+    data_mode = False
+    tone_mode: ToneSquelchType | None = None
+    tone_centihz: int | None = None
+    tsql_centihz: int | None = None
+    split = False
+    for field in layout.fields:
+        offset = field.offset
+        if span is not None and field.offset >= span[1]:
+            offset += shift  # trailing fields land after the last copy
+        chunk = record[offset : offset + field.length]
+        if len(chunk) != field.length:
+            raise ValueError(f"memory {field.field} field runs past the record")
+        match field.encoding:
+            case "select":
+                if field.length != 1 or chunk[0] & 0x0F > 3:
+                    raise ValueError(f"unknown select/split byte {chunk[0]:02X}")
+                max_split = 1 if memory.addressing == "group_channel" else 0
+                if chunk[0] >> 4 > max_split:
+                    raise ValueError(f"unknown select/split byte {chunk[0]:02X}")
+                split = bool(chunk[0] >> 4)
+            case "frequency":
+                frequency_hz = bcd_decode(chunk)
+                _check_record_frequency(frequency_hz, memory, field.max_hz, group)
+            case "mode":
+                if field.length != 1:
+                    raise ValueError(f"memory mode field is {field.length} bytes")
+                mode = _decode_record_mode(chunk[0], memory, group)
+            case "mode_bcd":
+                if field.length != 1:
+                    raise ValueError(f"memory mode field is {field.length} bytes")
+                mode = _decode_record_mode(_bcd_decode_value(chunk), memory, group)
+            case "filter":
+                if field.length != 1:
+                    raise ValueError(f"memory filter field is {field.length} bytes")
+                filter_num = chunk[0]
+            case "data_mode":
+                if field.length != 1 or not 0 <= chunk[0] <= data_mode_count:
+                    raise ValueError(f"data mode byte {chunk[0]:02X} does not fit")
+                data_mode = chunk[0] != 0
+            case "data_tone":
+                if field.length != 1 or not 0 <= chunk[0] >> 4 <= data_mode_count:
+                    raise ValueError(f"data mode nibble {chunk[0] >> 4} does not fit")
+                nibble = chunk[0] & 0x0F
+                if nibble > layout.tone_max:
+                    raise ValueError(f"unknown tone mode nibble {nibble}")
+                tone_mode = _TONE_MODE_BY_NIBBLE.get(nibble)
+                if tone_mode is None:
+                    raise ValueError(f"unknown tone mode nibble {nibble}")
+                data_mode = chunk[0] >> 4 != 0
+            case "tone" | "tsql" | "tone_hz_bcd" | "tsql_hz_bcd":
+                if field.length != 3:
+                    raise ValueError(
+                        f"memory {field.field} field is {field.length} bytes"
+                    )
+                centihz: int | None
+                if field.encoding in ("tone", "tsql"):
+                    centihz = _decode_tone_freq(chunk)
+                elif chunk == b"\x00\x00\x00":
+                    centihz = None  # the legacy record's unset Hz field
+                else:
+                    centihz = _bcd_decode_value(chunk) * 100
+                if field.encoding in ("tone", "tone_hz_bcd"):
+                    tone_centihz = centihz
+                else:
+                    tsql_centihz = centihz
+            case "name" | "name_nul":
+                pad = 0x20 if field.encoding == "name" else 0x00
+                text = chunk.rstrip(bytes([pad]))
+                if any(not 0x20 <= byte <= 0x7E for byte in text):
+                    raise ValueError("memory name is not printable ASCII")
+                name = text.decode("ascii")
+            case "scan":
+                if field.length != 1 or chunk[0] not in (0, 1):
+                    raise ValueError(f"scan flag must be 00 or 01, got {chunk!r}")
+            case "fixed":
+                pass  # a declared constant run: nothing the read model exposes
+            case _:
+                raise ValueError(
+                    f"memory layout encoding {field.encoding!r} "
+                    "has no channel-record decoder"
+                )
+    return MemoryEntry(
+        group=group,
+        channel=channel,
+        name=name,
+        split=split,
+        frequency_hz=frequency_hz,
+        mode=mode,
+        filter=filter_num,
+        data_mode=data_mode,
+        tone_mode=tone_mode,
+        tone_centihz=tone_centihz,
+        tsql_centihz=tsql_centihz,
+    )
+
+
+def _check_record_frequency(
+    frequency_hz: int, memory: MemoryProfile, max_hz: int | None, group: int
+) -> None:
+    """The write encoder's own frequency rules, applied to a decoded record.
+
+    A stored record the write path built always passes -- it was admitted
+    through the same checks -- so a failure here means the slot does not
+    hold this profile's record.
+    """
+    if frequency_hz <= 0:
+        raise ValueError(f"frequency must be positive, got {frequency_hz}")
+    if max_hz is not None and frequency_hz > max_hz:
+        raise ValueError(f"frequency {frequency_hz} exceeds the layout limit {max_hz}")
+    if memory.frequency_ranges and not any(
+        band == group and low <= frequency_hz <= high
+        for band, low, high in memory.frequency_ranges
+    ):
+        raise ValueError(
+            f"frequency {frequency_hz} is outside memory group {group} ranges"
+        )
+    _check_frequency_digits(frequency_hz, memory)
+
+
+def _decode_record_mode(mode_code: int, memory: MemoryProfile, group: int) -> str:
+    """The read block's own mode rule: the raw CI-V code, DD in the DD
+    groups, a hex string where the profile names nothing."""
+    dd = _dd_memory_mode(mode_code, memory, group)
+    try:
+        return Mode(mode_code).name.replace("_R", "-R")
+    except ValueError:
+        return "DD" if dd else f"0x{mode_code:02X}"
