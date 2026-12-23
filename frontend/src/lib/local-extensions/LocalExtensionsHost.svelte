@@ -183,7 +183,7 @@
     }
 
     container.replaceChildren();
-    const dispose = extension.render(container, api);
+    const dispose = extension.render(container, keyboardGatedApi(() => modeFor(extension.id) !== 'collapsed'));
     if (typeof dispose !== 'function') {
       return;
     }
@@ -459,6 +459,16 @@
     setDockMode(id, 'floating');
   }
 
+  /** Focus left in a hidden field would swallow the radio's hotkeys. */
+  function releaseFocus(id: string): void {
+    const panel = document.querySelector(`[data-local-extension-container="${escapeCssIdentifier(id)}"]`)
+      ?.closest('section');
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && panel?.contains(focused)) {
+      focused.blur();
+    }
+  }
+
   function setDockMode(id: string, mode: LocalExtensionDockMode): void {
     // Headers persist across mode changes, so end an active gesture here.
     if (dragSession?.id === id) {
@@ -468,6 +478,9 @@
     if (resizeSession?.id === id) {
       resizeSession = null;
       dragSize = null;
+    }
+    if (mode === 'collapsed') {
+      releaseFocus(id);
     }
     dockLayout = setLocalExtensionDockMode(dockLayout, id, mode);
     saveLocalExtensionDockLayout(dockLayout);
@@ -481,7 +494,21 @@
     }
   }
 
-  const api = createDefaultLocalExtensionHostApi(registerExtension);
+  const hostApi = createDefaultLocalExtensionHostApi(registerExtension);
+
+  /** A hidden panel never takes the keyboard: the radio's keys must reach Core. */
+  function keyboardGatedApi(isOpen: () => boolean): typeof hostApi {
+    return {
+      ...hostApi,
+      setKeyboardScope: (scope) => {
+        if (scope === null || isOpen()) hostApi.setKeyboardScope(scope);
+      },
+    };
+  }
+
+  // The window-wide handle cannot name its caller: refuse while nothing is open.
+  const api = keyboardGatedApi(() => renderedExtensions.length === 0
+    || renderedExtensions.some((extension) => modeFor(extension.id) !== 'collapsed'));
 
   async function loadExtensionAssets(list: LocalExtensionDescriptor[]): Promise<void> {
     await tick();

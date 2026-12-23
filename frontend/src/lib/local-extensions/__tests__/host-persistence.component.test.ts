@@ -3,6 +3,8 @@ import { flushSync, mount, unmount } from 'svelte';
 import LocalExtensionsHost from '../LocalExtensionsHost.svelte';
 import { LOCAL_SUPERVISOR_META_NAME } from '../manifest';
 import { LOCAL_EXTENSION_DOCK_LAYOUT_STORAGE_KEY } from '../dock-layout';
+import { isLocalExtensionKeyboardScopeActive, resetLocalExtensionKeyboardScope } from '../keyboard-scope';
+import { shouldIgnoreEvent } from '../../../components-v2/layout/keyboard-map';
 import type { LocalExtensionHostApiV3, LocalExtensionHostWindow, LocalExtensionRegistration } from '../host-api';
 
 const manifest = {
@@ -192,5 +194,48 @@ describe('local extension panels keep their place and content (MOR-6341)', () =>
     await vi.waitFor(() => expect(renderSpies.alpha).toHaveBeenCalledTimes(1));
     flushSync();
     expect(replaced).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the keyboard back to the radio when a panel is collapsed', async () => {
+    await start();
+    resetLocalExtensionKeyboardScope();
+    const draft = container('alpha').querySelector('input')!;
+    draft.focus();
+    expect(shouldIgnoreEvent(document.activeElement)).toBe(true);
+
+    headerButton('alpha', 'Collapse alpha').click();
+    flushSync();
+
+    expect(document.activeElement).toBe(document.body);
+    expect(shouldIgnoreEvent(document.activeElement)).toBe(false);
+  });
+
+  it('refuses a keyboard scope from a collapsed extension', async () => {
+    await start();
+    resetLocalExtensionKeyboardScope();
+    const alphaApi = renderSpies.alpha.mock.calls.at(-1)![1];
+    headerButton('alpha', 'Collapse alpha').click();
+    flushSync();
+
+    alphaApi.setKeyboardScope('alpha');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+
+    document.querySelector<HTMLButtonElement>('button[aria-label="Restore alpha"]')!.click();
+    flushSync();
+    alphaApi.setKeyboardScope('alpha');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(true);
+    alphaApi.setKeyboardScope(null);
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
+  });
+
+  it('refuses the window-wide keyboard scope while every panel is collapsed', async () => {
+    await start();
+    resetLocalExtensionKeyboardScope();
+    headerButton('alpha', 'Collapse alpha').click();
+    headerButton('beta', 'Collapse beta').click();
+    flushSync();
+
+    (window as LocalExtensionHostWindow).rigplaneExtensionHost!.setKeyboardScope('alpha');
+    expect(isLocalExtensionKeyboardScopeActive()).toBe(false);
   });
 });
