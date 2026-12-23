@@ -3,8 +3,8 @@
 A radio used through an external rigctld has no RigPlane profile, so the
 capabilities document carried no mode list and the browser drew no mode
 buttons. The client now asks the daemon ``M ?`` -- read-only, answered by
-rigctld from its own mode table -- once after an explicit connect, as one
-ordinary read of the poll cycle, and states the list
+rigctld from its own mode table -- once after an explicit connect (at its
+end, or by the first poll cycle that can), and states the list
 through :class:`ModeCatalogCapable`; the web capabilities take ``modes``
 from it when no profile resolves.
 
@@ -35,6 +35,7 @@ import pytest
 import rigplane.core.radio_protocol as canonical_radio_protocol
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer
 from rigplane.backends.rigctld_client import RigctldClientRadio
+from rigplane.backends.rigctld_client.radio import RigctldClientObservationPoller
 from rigplane.cli import _ManagedTxRadioSession
 from rigplane.core.command_service import (
     CommandExecutionResult,
@@ -145,22 +146,15 @@ async def _poll_once(radio: RigctldClientRadio, observed: list[Any] | None = Non
     return poller
 
 
-async def test_the_first_poll_reads_the_mode_list_once_and_keeps_the_daemon_tokens() -> (
-    None
-):
-    """``M ?`` is one ordinary read of the poll cycle: asked once after an
-    explicit connect, its tokens kept exactly as the daemon named them. The
-    ``RPRT`` status that closes its reply is consumed with it, so the next
-    command is answered in step."""
+async def test_connect_reads_the_mode_list_once_and_keeps_the_daemon_tokens() -> None:
+    """``M ?`` is asked once per explicit connect and its tokens are kept
+    exactly as the daemon named them. The ``RPRT`` status that closes its
+    reply is consumed with it, so the next command is answered in step."""
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
         try:
             assert isinstance(radio, ModeCatalogCapable)
-            assert radio.provider_modes == ()
-            assert "M ?" not in fake.commands_seen
-
-            await _poll_once(radio)
             assert provider_mode_catalog(radio) == _MEASURED
             assert radio.provider_modes == _MEASURED
             # Read-only: the radio's mode and passband are as they were.
@@ -181,6 +175,29 @@ async def test_the_first_poll_reads_the_mode_list_once_and_keeps_the_daemon_toke
 
     # The list stays while disconnected.
     assert radio.provider_modes == _MEASURED
+
+
+async def test_a_page_that_asks_before_the_first_poll_gets_the_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A normal start: the window opens as soon as the server is up and
+    fetches the capabilities once. No poll cycle has run here at all."""
+    async with FakeRigctldServer() as fake:
+        radio = RigctldClientRadio(host=fake.host, port=fake.port)
+        await radio.connect()
+        never = asyncio.Event()
+
+        async def no_cycle(_self: object) -> None:
+            await never.wait()
+
+        monkeypatch.setattr(RigctldClientObservationPoller, "_poll_medium", no_cycle)
+        web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
+        try:
+            await web.start()
+            assert await _modes(web.port) == list(_MEASURED)
+        finally:
+            await web.stop()
+            await radio.disconnect()
 
 
 def test_provider_mode_catalog_is_the_one_typed_lookup() -> None:
@@ -298,6 +315,8 @@ async def test_the_mode_list_waits_for_a_stop_and_for_a_queued_command(
     async with FakeRigctldServer() as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
         await radio.connect()
+        fake.commands_seen.clear()
+        radio._modes_asked = False  # noqa: SLF001  (connect() has not read it)
         try:
             queue = CommandQueue()
             poller = radio.create_observation_poller(
@@ -327,16 +346,15 @@ async def test_an_operator_disconnect_during_the_mode_read_stays_disconnected() 
         behavior=FakeRigctldBehavior(command_delays={"M ?": 1.0})
     ) as fake:
         radio = RigctldClientRadio(host=fake.host, port=fake.port)
-        await radio.connect()
+        connecting = asyncio.ensure_future(radio.connect())
         try:
-            cycle = asyncio.ensure_future(_poll_once(radio))
             await await_until(
                 lambda: "M ?" in fake.commands_seen,
                 timeout=10.0,
-                description="the poll cycle asking for the mode list",
+                description="connect() asking for the mode list",
             )
             await radio.disconnect()
-            await cycle
+            await connecting
 
             assert not radio.connected
             assert radio.provider_modes == ()

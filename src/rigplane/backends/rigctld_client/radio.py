@@ -355,8 +355,9 @@ class RigctldClientObservationPoller:
                 self._stamp_provider_generation(observations, provider_generation)
             )
         )
-        # MOR-6175: the mode list is one ordinary read, made when the link
-        # is up and nothing is owed -- never ahead of a queued command.
+        # MOR-6175: the mode list, if connect() has not read it: one
+        # ordinary read, made when the link is up and nothing is owed --
+        # never ahead of a queued command.
         queue = self._command_queue
         if not (self._stop_requested or (queue is not None and queue.has_commands)):
             await self._radio._read_modes_once()  # noqa: SLF001
@@ -930,11 +931,14 @@ class RigctldClientRadio:
         # answerability, one reset.
         self._ptt_read_demoted = False
         self._ptt_read_refused = False
-        # MOR-6175: the operator asked back in, so the next poll cycle asks
-        # the daemon for its mode list again.
+        # MOR-6175: the operator asked back in, so the daemon is asked for
+        # its mode list again.
         self._modes_asked = False
         await self._probe_vfo_support()
         await self._publish_managed_tx_command_path()
+        # A page fetches the capabilities once per connection epoch, so the
+        # list must be there before connect() returns, not one poll later.
+        await self._read_modes_once()
 
     async def _publish_managed_tx_command_path(self) -> None:
         """Publish the live command path to the managed-TX composition.
