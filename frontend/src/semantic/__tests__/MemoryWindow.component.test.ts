@@ -374,6 +374,8 @@ describe('MemoryWindow — the radio place', () => {
 
     expect(root.querySelector('[data-testid="mw-readonly"]')?.textContent).toBe('Read only');
     expect(root.querySelector('[data-testid="mw-row-radio/0/0"] button')?.hasAttribute('disabled')).toBe(true);
+    // MOR-6204: the footer never says both "click to tune" and "read only".
+    expect(root.querySelector('.mw-footer')?.textContent).not.toContain('Click a channel');
   });
 
   it('rows of a lost connection are view-only: no recall, read-only note (MOR-6204)', async () => {
@@ -390,6 +392,16 @@ describe('MemoryWindow — the radio place', () => {
     button.click();
     expect(radio.onTune).not.toHaveBeenCalled();
     expect(root.querySelector('[data-testid="mw-readonly"]')).not.toBeNull();
+    // MOR-6204: no "click to tune" next to the read-only note.
+    expect(root.querySelector('.mw-footer')?.textContent).not.toContain('Click a channel');
+  });
+
+  it('a tunable book keeps the tune hint in the footer (MOR-6204)', async () => {
+    const radio = radioOf();
+    const root = render({ radio });
+    await ready(radio.book);
+    expect(root.querySelector('.mw-footer')?.textContent).toContain('Click a channel');
+    expect(root.querySelector('[data-testid="mw-readonly"]')).toBeNull();
   });
 
   it('a lost connection says so in plain words, also mid-read (MOR-6204)', async () => {

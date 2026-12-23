@@ -156,6 +156,9 @@
       : ['number', 'name', 'frequency', 'mode'],
   );
   let counts = $derived(groupCounts(rows));
+  /** The radio place as a plain number grid: selects by number, cannot be read. */
+  let numberGrid = $derived(place === 'radio' && radio !== null && !radio.readable && radio.numberSelect !== null);
+  let book = $derived(place === 'radio' ? radio?.book : undefined);
   let storedTotal = $derived(rows.filter((row) => row.status === 'stored').length);
   let visible = $derived(
     sortRows(
@@ -183,14 +186,22 @@
       ? Array.from({ length: groups.last - groups.first + 1 }, (_, i) => groups.first + i)
       : [],
   );
-  /** The radio place as a plain number grid: selects by number, cannot be read. */
-  let numberGrid = $derived(place === 'radio' && radio !== null && !radio.readable && radio.numberSelect !== null);
-  let book = $derived(place === 'radio' ? radio?.book : undefined);
 
   // MOR-6204: nothing fails silently — while the connection the book was
   // read on is lost, the window says so in plain words (whatever the read
   // state is) and every tune control is visibly unavailable, not just inert.
   let lostConnection = $derived(place === 'radio' && radio !== null && !radio.live);
+
+  // MOR-6204: a view-only list (a lost connection, or a profile that cannot
+  // recall) never pairs "click to tune" with "read only" in the footer —
+  // the tune hints only show when a click can actually tune.
+  let readOnlyNote = $derived(
+    place === 'radio' && radio !== null && book?.status === 'ready' && (!book.recall || !radio.live),
+  );
+  let tuneHints = $derived(
+    place !== 'radio'
+      || (radio !== null && radio.live && (book === undefined || book.status !== 'ready' || book.recall)),
+  );
 
   function groupLabel(group: number): string {
     return t('core.memory.window.groupLabel', { number: group });
@@ -330,7 +341,7 @@
   }
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions -->
+<!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
 <section
   class="memory-window"
   data-testid="memory-window"
@@ -510,22 +521,25 @@
   {/if}
 
   <footer class="mw-footer">
-    <span class="mw-hint mw-hint-click">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" /></svg>
-      {t('core.memory.window.hintClick')}
-    </span>
-    <span class="mw-hint mw-hint-tap">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" /></svg>
-      {t('core.memory.window.hintTap')}
-    </span>
+    {#if tuneHints}
+      <span class="mw-hint mw-hint-click">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" /></svg>
+        {t('core.memory.window.hintClick')}
+      </span>
+      <span class="mw-hint mw-hint-tap">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" /></svg>
+        {t('core.memory.window.hintTap')}
+      </span>
+    {/if}
     {#if book?.status === 'loading'}
       <span class="mw-progress" data-testid="mw-progress">
         {t('core.memory.window.reading')} {book?.readSlots ?? 0} / {book?.totalSlots ?? 0}
       </span>
     {/if}
-    {#if place === 'radio' && book?.status === 'ready' && radio && (!book?.recall || !radio.live)}
+    {#if readOnlyNote}
       <!-- The profile cannot recall — or the book's connection is lost, so
-           the rows are view-only: the list is a reference either way. -->
+           the rows are view-only: the list is a reference either way. The
+           tune hints are gone then; the footer never says both. -->
       <span class="mw-soft" data-testid="mw-readonly">{t('core.memory.window.readOnly')}</span>
     {/if}
     {#if !numberGrid}
