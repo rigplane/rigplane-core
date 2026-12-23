@@ -175,7 +175,7 @@ async function listAttemptJobs(github, owner, repo, runId, runAttempt) { const j
 // halves run on build pools (MOR-4214), not on the 2 GiB gate pool.
 // MOR-4373: each half additionally has a sharded matrix tier —
 // `quick-python-tests (1)`..`(6)` (MOR-5314) beside quick-python and
-// `quick-frontend-e2e (visual|journey-N)` beside quick-frontend
+// `quick-frontend-e2e (visual|ui-i18n|ui-guards|journey-N)` beside quick-frontend
 // (MOR-4685: the journey leg is itself QUICK_JOURNEY_SHARDS
 // `playwright --shard=i/n` legs). MOR-5174: the python tier also carries
 // shard 1 once on each interpreter the release validate uses, as the
@@ -218,7 +218,7 @@ const PYTHON_TEST_LEGS = Object.freeze([
   'quick-python-tests (1-py3.12)',
   'quick-python-tests (1-py3.13)',
 ]);
-const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)', 'quick-frontend-e2e (journey-4)', 'quick-frontend-e2e (journey-5)', 'quick-frontend-e2e (journey-6)', 'quick-frontend-e2e (journey-7)']);
+const FRONTEND_E2E_LEGS = Object.freeze(['quick-frontend-e2e (visual)', 'quick-frontend-e2e (ui-i18n)', 'quick-frontend-e2e (ui-guards)', 'quick-frontend-e2e (journey-1)', 'quick-frontend-e2e (journey-2)', 'quick-frontend-e2e (journey-3)', 'quick-frontend-e2e (journey-4)', 'quick-frontend-e2e (journey-5)', 'quick-frontend-e2e (journey-6)', 'quick-frontend-e2e (journey-7)']);
 function hasLabels(job, labels) { return Array.isArray(job?.labels) && labels.every((label) => job.labels.some((actual) => typeof actual === 'string' && actual.toLowerCase() === label)); }
 // Neutral or ARM64 build request (the pre-2026-11-20 frontend shape) is
 // valid; an X64 request on a frontend worker is not.
