@@ -42,6 +42,8 @@ export interface LocalExtensionFloatingSize {
 
 export interface LocalExtensionDockPlacement {
   mode: LocalExtensionDockMode;
+  /** Open mode Restore returns to; stored only while collapsed. Absent on older records. */
+  lastOpenMode?: LocalExtensionDockMode;
   /** Present only after the user dragged the panel; absent means the default stack place. */
   position?: LocalExtensionFloatingPosition;
   /** Present only after the user resized the panel; absent means the default size. */
@@ -179,6 +181,9 @@ export function normalizeLocalExtensionDockLayout(
     const position = parsePosition(placement.position);
     const size = parseSize(placement.size);
     const kept: LocalExtensionDockPlacement = { mode: placement.mode };
+    if (isLocalExtensionDockMode(placement.lastOpenMode) && placement.lastOpenMode !== 'collapsed') {
+      kept.lastOpenMode = placement.lastOpenMode;
+    }
     if (position) kept.position = position;
     if (size) kept.size = size;
     extensions[id] = kept;
@@ -240,14 +245,40 @@ export function setLocalExtensionDockMode(
     return normalizeLocalExtensionDockLayout(state);
   }
   const current = normalizeLocalExtensionDockLayout(state).extensions;
+  const previous = current[id];
+  const placement: LocalExtensionDockPlacement = { ...previous, mode };
+  if (mode === 'collapsed') {
+    // Remember where Restore returns to; records from before MOR-6341 have no
+    // memory and restore to the default floating mode.
+    const restore = previous && previous.mode !== 'collapsed' ? previous.mode : previous?.lastOpenMode;
+    if (restore && restore !== 'collapsed') {
+      placement.lastOpenMode = restore;
+    } else {
+      delete placement.lastOpenMode;
+    }
+  } else {
+    delete placement.lastOpenMode;
+  }
 
   return {
     version: LOCAL_EXTENSION_DOCK_LAYOUT_VERSION,
     extensions: {
       ...current,
-      [id]: { ...current[id], mode },
+      [id]: placement,
     },
   };
+}
+
+/** Mode the Restore action returns a panel to; an open panel restores to itself. */
+export function getLocalExtensionRestoreMode(
+  state: LocalExtensionDockLayoutState,
+  id: string,
+): LocalExtensionDockMode {
+  const placement = state.extensions[id];
+  const restore = placement?.mode === 'collapsed' ? placement.lastOpenMode : placement?.mode;
+  return restore && restore !== 'collapsed' && isLocalExtensionDockMode(restore)
+    ? restore
+    : DEFAULT_LOCAL_EXTENSION_DOCK_MODE;
 }
 
 export function getLocalExtensionPosition(
@@ -269,7 +300,9 @@ export function setLocalExtensionPosition(
   }
   const mode = current[id]?.mode ?? DEFAULT_LOCAL_EXTENSION_DOCK_MODE;
   const size = current[id]?.size;
+  const lastOpenMode = current[id]?.lastOpenMode;
   const placement: LocalExtensionDockPlacement = { mode };
+  if (lastOpenMode) placement.lastOpenMode = lastOpenMode;
   if (size) placement.size = size;
   if (position && Number.isFinite(position.x) && Number.isFinite(position.y)) {
     placement.position = { x: Math.round(position.x), y: Math.round(position.y) };
@@ -299,7 +332,9 @@ export function setLocalExtensionSize(
   }
   const mode = current[id]?.mode ?? DEFAULT_LOCAL_EXTENSION_DOCK_MODE;
   const position = current[id]?.position;
+  const lastOpenMode = current[id]?.lastOpenMode;
   const placement: LocalExtensionDockPlacement = { mode };
+  if (lastOpenMode) placement.lastOpenMode = lastOpenMode;
   if (position) placement.position = position;
   if (size && Number.isFinite(size.width) && Number.isFinite(size.height)
     && size.width > 0 && size.height > 0) {
@@ -309,4 +344,155 @@ export function setLocalExtensionSize(
     version: LOCAL_EXTENSION_DOCK_LAYOUT_VERSION,
     extensions: { ...current, [id]: placement },
   };
+}
+
+/** Host-area margin and inter-panel gap used by every placement branch. */
+export const LOCAL_EXTENSION_LAYOUT_MARGIN = 12;
+export const LOCAL_EXTENSION_LAYOUT_GAP = 8;
+/** At or below this host width panels form a full-width bottom sheet; free placement is off. */
+export const LOCAL_EXTENSION_SHEET_MAX_WIDTH = 760;
+const LOCAL_EXTENSION_SHEET_MARGIN = 8;
+const LOCAL_EXTENSION_DOCK_SIDE_MAX_WIDTH = 440;
+const LOCAL_EXTENSION_DOCK_SIDE_WIDTH_RATIO = 0.34;
+const LOCAL_EXTENSION_DOCK_BOTTOM_MAX_HEIGHT = 360;
+const LOCAL_EXTENSION_DOCK_BOTTOM_HEIGHT_RATIO = 0.45;
+/** Offset between never-moved floating panels that cannot all fit apart. */
+const LOCAL_EXTENSION_FLOATING_CASCADE_STEP = LOCAL_EXTENSION_HEADER_HEIGHT;
+
+/** One panel as the placement function sees it. */
+export interface LocalExtensionLayoutPanel {
+  id: string;
+  /** Mode to lay out in; a collapsed panel passes the mode it restores to. */
+  mode: LocalExtensionDockMode;
+  /** A collapsed panel stays laid out alone (hidden) so its content keeps its size. */
+  collapsed?: boolean;
+  position?: LocalExtensionFloatingPosition;
+  size?: LocalExtensionFloatingSize;
+  preferredSize?: LocalExtensionFloatingSize | null;
+}
+
+/** Rectangle of one panel in px inside the host area (below the app chrome). */
+export interface LocalExtensionPanelRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Pure placement: one rectangle per panel id inside the host area. Docked
+ * panels share their side in input order; floating panels keep a dragged
+ * position or cascade from the bottom right; a narrow viewport stacks every
+ * open panel in the full-width bottom sheet (MOR-6343 adds per-mode sizes).
+ */
+export function layoutLocalExtensionPanels(
+  panels: LocalExtensionLayoutPanel[],
+  viewport: LocalExtensionViewport,
+): Record<string, LocalExtensionPanelRect> {
+  const rects: Record<string, LocalExtensionPanelRect> = {};
+  const open = panels.filter((panel) => !panel.collapsed && panel.mode !== 'collapsed');
+  // Collapsed panels keep a full-size rect in their restore mode, alone.
+  for (const panel of panels.filter((candidate) => candidate.collapsed || candidate.mode === 'collapsed')) {
+    const mode = panel.mode === 'collapsed' ? DEFAULT_LOCAL_EXTENSION_DOCK_MODE : panel.mode;
+    Object.assign(rects, layoutLocalExtensionPanels([{ ...panel, mode, collapsed: false }], viewport));
+  }
+
+  if (viewport.width <= LOCAL_EXTENSION_SHEET_MAX_WIDTH) {
+    const width = Math.max(0, viewport.width - 2 * LOCAL_EXTENSION_SHEET_MARGIN);
+    const total = Math.max(0, Math.min(420, Math.round(0.52 * viewport.height),
+      viewport.height - 2 * LOCAL_EXTENSION_SHEET_MARGIN));
+    const share = open.length > 0
+      ? Math.max(Math.min(180, total), Math.floor((total - LOCAL_EXTENSION_LAYOUT_GAP * (open.length - 1)) / open.length))
+      : 0;
+    let y = viewport.height - LOCAL_EXTENSION_SHEET_MARGIN;
+    for (const panel of [...open].reverse()) {
+      y -= share;
+      rects[panel.id] = { x: LOCAL_EXTENSION_SHEET_MARGIN, y, width, height: share };
+      y -= LOCAL_EXTENSION_LAYOUT_GAP;
+    }
+    return rects;
+  }
+
+  for (const side of ['dock-left', 'dock-right'] as const) {
+    const docked = open.filter((panel) => panel.mode === side);
+    if (docked.length === 0) continue;
+    const width = Math.min(LOCAL_EXTENSION_DOCK_SIDE_MAX_WIDTH,
+      Math.round(LOCAL_EXTENSION_DOCK_SIDE_WIDTH_RATIO * viewport.width),
+      Math.max(0, viewport.width - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN));
+    const x = side === 'dock-left' ? LOCAL_EXTENSION_LAYOUT_MARGIN
+      : viewport.width - LOCAL_EXTENSION_LAYOUT_MARGIN - width;
+    const total = viewport.height - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN;
+    const share = Math.floor((total - LOCAL_EXTENSION_LAYOUT_GAP * (docked.length - 1)) / docked.length);
+    let y = LOCAL_EXTENSION_LAYOUT_MARGIN;
+    for (const panel of docked) {
+      rects[panel.id] = { x, y, width, height: share };
+      y += share + LOCAL_EXTENSION_LAYOUT_GAP;
+    }
+  }
+
+  const dockedBottom = open.filter((panel) => panel.mode === 'dock-bottom');
+  if (dockedBottom.length > 0) {
+    const height = Math.min(LOCAL_EXTENSION_DOCK_BOTTOM_MAX_HEIGHT,
+      Math.round(LOCAL_EXTENSION_DOCK_BOTTOM_HEIGHT_RATIO * viewport.height),
+      Math.max(0, viewport.height - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN));
+    const y = viewport.height - LOCAL_EXTENSION_LAYOUT_MARGIN - height;
+    const total = viewport.width - 2 * LOCAL_EXTENSION_LAYOUT_MARGIN;
+    const share = Math.floor((total - LOCAL_EXTENSION_LAYOUT_GAP * (dockedBottom.length - 1)) / dockedBottom.length);
+    let x = LOCAL_EXTENSION_LAYOUT_MARGIN;
+    for (const panel of dockedBottom) {
+      rects[panel.id] = { x, y, width: share, height };
+      x += share + LOCAL_EXTENSION_LAYOUT_GAP;
+    }
+  }
+
+  const floating = open.filter((panel) => panel.mode === 'floating');
+  const unmoved = floating.filter((panel) => !panel.position);
+  const floatingSize = (panel: LocalExtensionLayoutPanel): LocalExtensionFloatingSize => panel.size
+    ? clampLocalExtensionSize(panel.size, viewport)
+    : defaultLocalExtensionSize(viewport, panel.preferredSize);
+  for (const panel of floating) {
+    const size = floatingSize(panel);
+    if (!panel.position) continue;
+    rects[panel.id] = { ...clampLocalExtensionPosition(panel.position, viewport, size.width), ...size };
+  }
+  const sizes = unmoved.map(floatingSize);
+  const apart = placeApart(sizes, viewport);
+  unmoved.forEach((panel, index) => {
+    const size = sizes[index];
+    const offset = (unmoved.length - 1 - index) * LOCAL_EXTENSION_FLOATING_CASCADE_STEP;
+    const spot = apart ? apart[index] : {
+      x: Math.max(LOCAL_EXTENSION_LAYOUT_MARGIN, viewport.width - LOCAL_EXTENSION_LAYOUT_MARGIN - size.width - offset),
+      y: Math.max(LOCAL_EXTENSION_LAYOUT_MARGIN, viewport.height - LOCAL_EXTENSION_LAYOUT_MARGIN - size.height - offset),
+    };
+    rects[panel.id] = { ...spot, ...size };
+  });
+  return rects;
+}
+
+/**
+ * Top-left corners that keep panels from covering each other: upwards from the
+ * bottom right, then another column to the left. Null when they do not all fit.
+ */
+function placeApart(
+  sizes: LocalExtensionFloatingSize[],
+  viewport: LocalExtensionViewport,
+): LocalExtensionFloatingPosition[] | null {
+  const spots: LocalExtensionFloatingPosition[] = [];
+  let right = viewport.width - LOCAL_EXTENSION_LAYOUT_MARGIN;
+  let bottom = viewport.height - LOCAL_EXTENSION_LAYOUT_MARGIN;
+  let columnWidth = 0;
+  for (let index = sizes.length - 1; index >= 0; index -= 1) {
+    const { width, height } = sizes[index];
+    if (columnWidth > 0 && bottom - height < LOCAL_EXTENSION_LAYOUT_MARGIN) {
+      right -= columnWidth + LOCAL_EXTENSION_LAYOUT_GAP;
+      bottom = viewport.height - LOCAL_EXTENSION_LAYOUT_MARGIN;
+      columnWidth = 0;
+    }
+    spots[index] = { x: right - width, y: bottom - height };
+    bottom -= height + LOCAL_EXTENSION_LAYOUT_GAP;
+    columnWidth = Math.max(columnWidth, width);
+  }
+  return spots.every((spot) => spot.x >= LOCAL_EXTENSION_LAYOUT_MARGIN && spot.y >= LOCAL_EXTENSION_LAYOUT_MARGIN)
+    ? spots
+    : null;
 }
