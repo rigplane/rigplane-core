@@ -227,3 +227,19 @@
 [data-design-language='studioline'] {
   --vc-focus-ring-shadow: 0 0 0 var(--vc-focus-ring-width, 2px) var(--dl-studioline-focus, #00819f);
 }
+
+/* ── Disabled sliders (MOR-6188) ────────────────────────────────────────── */
+
+/* Every renderer puts `vc-inert` on its wrapper while the control is not
+ * editable. The wrapper carries `title` (the disabled reason) and stays under
+ * the pointer, so the tooltip shows. Nothing inside it does: no hover, cursor,
+ * press, focus, drag, wheel or touch gesture can land on the slider itself.
+ * The keyboard is refused by `tabindex="-1"` and by the lease.
+ * Pinned in a real browser by tests/e2e/visual/disabled-sliders.spec.ts. */
+.vc-inert {
+  user-select: none;
+}
+
+.vc-inert * {
+  pointer-events: none !important;
+}
