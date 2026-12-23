@@ -245,7 +245,7 @@
     height: 20px;
     margin-inline-end: 8px;
     vertical-align: middle;
-    background-color: currentColor;
+    background-color: var(--ui-accent);
     mask: url('/brand/mark-mono.svg') center / contain no-repeat;
   }
 
