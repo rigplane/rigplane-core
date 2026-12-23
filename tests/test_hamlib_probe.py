@@ -9,8 +9,6 @@ import pytest
 
 from fake_rigctld import FakeRigctldBehavior, FakeRigctldServer, FakeRigctldState
 from rigplane.backends.hamlib_models import HamlibModelCatalog, HamlibModelMetadata
-from rigplane.backends.hamlib_probe import parse_dump_state_level_lists
-from rigplane.backends.rigctld_client import DumpStateBlock, RigctldTransport
 from rigplane.discovery import (
     HamlibProbeTarget,
     ProbeOptions,
@@ -612,76 +610,6 @@ async def test_probe_replays_recorded_rigctld_replies(
     assert candidate.confidence == "high"
     assert candidate.safe_next_action == "read_only_probe_confirmed"
     assert server.commands_seen[-1] == r"\dump_state"
-
-
-_RECORDED_LEVEL_LISTS = {
-    1: ((10,), (10, 20, 30)),
-    1036: ((10,), (12,)),
-    2037: ((12,), (12,)),
-}
-
-
-@pytest.mark.parametrize(
-    ("model_id", "model_name", "hamlib_version"), _RECORDED_RIGCTLD_CASES
-)
-async def test_dump_state_block_carries_the_preamp_ahead_of_the_attenuator(
-    model_id: int, model_name: str, hamlib_version: str
-) -> None:
-    """MOR-6232: the preamp line is the fixed-tail line before the att line.
-
-    Every recorded reply parses to its pinned value lists, and the
-    connection sits exactly at the next command afterwards: a ``f``
-    read right after the block answers in step, so no tail is left
-    behind to desynchronize the link.
-    """
-    del model_name
-    async with FakeRigctldServer(
-        state=_recorded_rigctld_state(model_id, hamlib_version)
-    ) as server:
-        transport = RigctldTransport(host=server.host, port=server.port)
-        await transport.connect()
-        try:
-            block = await transport.query_dump_state()
-            assert await transport.query("f", response_lines=1) == ["14074000"]
-        finally:
-            await transport.close()
-
-    assert block.preamp_index > 0
-    assert block.lines[block.preamp_index + 1].split() != []
-    lists = parse_dump_state_level_lists(block)
-    assert lists is not None
-    expected_preamp, expected_attenuator = _RECORDED_LEVEL_LISTS[model_id]
-    assert lists.preamp_db == expected_preamp
-    assert lists.attenuator_db == expected_attenuator
-
-
-def test_dump_state_level_lists_empty_and_malformed_lines() -> None:
-    """MOR-6232: a bare ``0`` line is an empty list; anything else
-    non-integer (or a missing line) is not a list."""
-    empty = DumpStateBlock(lines=("1", "1", "0", "0", "0"), preamp_index=3)
-    parsed = parse_dump_state_level_lists(empty)
-    assert parsed is not None
-    assert parsed.preamp_db == ()
-    assert parsed.attenuator_db == ()
-
-    assert (
-        parse_dump_state_level_lists(
-            DumpStateBlock(lines=("1", "1", "0", "xx", "12 "), preamp_index=3)
-        )
-        is None
-    )
-    assert (
-        parse_dump_state_level_lists(
-            DumpStateBlock(lines=("1", "1", "0", "10 ", ""), preamp_index=3)
-        )
-        is None
-    )
-    assert (
-        parse_dump_state_level_lists(
-            DumpStateBlock(lines=("1", "1", "0", "10 "), preamp_index=3)
-        )
-        is None
-    )
 
 
 async def test_probe_refused_get_info_with_number_present_is_high() -> None:

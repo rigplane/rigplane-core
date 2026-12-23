@@ -16,17 +16,15 @@ from rigplane.exceptions import TimeoutError as RadioTimeoutError
 
 from .hamlib_models import HamlibModelCatalog, HamlibModelMetadata
 from .rigctld_client import RigctldTransport
-from .rigctld_client.transport import _MODE_NAME, DumpStateBlock
+from .rigctld_client.transport import _MODE_NAME
 
 __all__ = [
     "DiscoveryCandidate",
     "DiscoveryEvidence",
-    "DumpStateLevelLists",
     "HamlibProbeTarget",
     "ProbeAuditRecord",
     "ProbeOptions",
     "ProbeResult",
-    "parse_dump_state_level_lists",
     "probe_hamlib_rigctld_targets",
     "rank_hamlib_probe",
 ]
@@ -430,56 +428,6 @@ def _parse_dump_state_model(lines: list[str]) -> int | None:
     if not _INTEGER_LINE.fullmatch(version) or not _INTEGER_LINE.fullmatch(number):
         return None
     return int(number)
-
-
-@dataclass(frozen=True, slots=True)
-class DumpStateLevelLists:
-    """Preamp/attenuator value lists of a ``\\dump_state`` reply.
-
-    Values are the daemon's own units in daemon order. RigPlane preamp
-    level ``i`` selects ``preamp_db[i - 1]``; level 0 is off.
-    """
-
-    preamp_db: tuple[int, ...]
-    attenuator_db: tuple[int, ...]
-
-
-def parse_dump_state_level_lists(block: DumpStateBlock) -> DumpStateLevelLists | None:
-    """Return the preamp + attenuator dB lists of a capability block.
-
-    MOR-6232. The preamp line is the fixed-tail line the block carries
-    before the attenuator line (four scalar lines after the filter
-    section end, then preamp, then attenuator; Hamlib 4.6/4.7 — the
-    recorded replies in ``tests/fixtures/rigctld_dump_state_*`` pin
-    every shape). The attenuator line is read by this same function so
-    MOR-3879 needs no second reader for it.
-
-    A bare ``0`` line is an empty list (a radio with no such step); a
-    blank line or any non-integer token is not a list.
-    """
-    if block.preamp_index < 0 or block.preamp_index + 1 >= len(block.lines):
-        return None
-    preamp = _parse_dump_state_db_list(block.lines[block.preamp_index])
-    attenuator = _parse_dump_state_db_list(block.lines[block.preamp_index + 1])
-    if preamp is None or attenuator is None:
-        return None
-    return DumpStateLevelLists(preamp_db=preamp, attenuator_db=attenuator)
-
-
-def _parse_dump_state_db_list(line: str) -> tuple[int, ...] | None:
-    """Parse one ``\\dump_state`` preamp/attenuator line into dB values."""
-    tokens = line.split()
-    if not tokens:
-        return None
-    values: list[int] = []
-    for token in tokens:
-        try:
-            value = int(token)
-        except ValueError:
-            return None
-        if value != 0:
-            values.append(value)
-    return tuple(values)
 
 
 async def _query_read(

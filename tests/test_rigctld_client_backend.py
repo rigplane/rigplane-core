@@ -26,6 +26,10 @@ from rigplane.backends.rigctld_client.radio import (
     _preamp_db_to_level,
     _preamp_level_to_db,
 )
+from rigplane.backends.rigctld_client.transport import (
+    DumpStateBlock,
+    parse_dump_state_preamp_values,
+)
 from rigplane.core.capabilities import CAP_FILTER_WIDTH_READBACK
 from rigplane.core.state_pipeline_contracts import FieldPath
 from rigplane.exceptions import CommandError
@@ -1808,6 +1812,92 @@ async def test_rigctld_preamp_single_value_daemon_refuses_level_two() -> None:
                 await radio.set_preamp(2)
         finally:
             await radio.disconnect()
+
+
+_RECORDED_DUMP_STATE_CASES = [
+    (1, "Dummy", "4_6_2", (10,)),
+    (1, "Dummy", "4_7_2", (10,)),
+    (2037, "TS-590SG", "4_6_2", (12,)),
+    (2037, "TS-590SG", "4_7_2", (12,)),
+    (1036, "FT-891", "4_6_2", (10,)),
+    (1036, "FT-891", "4_7_2", (10,)),
+]
+
+
+def _recorded_dump_state(model_id: int, hamlib_version: str) -> FakeRigctldState:
+    """Replay a real ``rigctld`` recording for *model_id* and Hamlib version.
+
+    The ``\\get_info`` fixture carries the reply line; the ``\\dump_state``
+    fixture is served byte for byte instead of the hand-written block.
+    """
+    fixture_dir = Path(__file__).parent / "fixtures"
+    info = (
+        (fixture_dir / f"rigctld_get_info_{model_id}_{hamlib_version}.txt")
+        .read_text(encoding="ascii")
+        .splitlines()[0]
+    )
+    dump_raw = (
+        fixture_dir / f"rigctld_dump_state_{model_id}_{hamlib_version}.txt"
+    ).read_bytes()
+    return FakeRigctldState(info=info, dump_state_raw=dump_raw)
+
+
+@pytest.mark.parametrize(
+    ("model_id", "model_name", "hamlib_version", "expected_preamp"),
+    _RECORDED_DUMP_STATE_CASES,
+)
+async def test_dump_state_block_parses_recorded_preamp_values(
+    model_id: int,
+    model_name: str,
+    hamlib_version: str,
+    expected_preamp: tuple[int, ...],
+) -> None:
+    """MOR-6232: every recorded reply parses to its pinned preamp values.
+
+    The connection sits exactly at the next command afterwards: a ``f``
+    read right after the block answers in step, so no tail is left
+    behind to desynchronize the link.
+    """
+    del model_name
+    async with FakeRigctldServer(
+        state=_recorded_dump_state(model_id, hamlib_version)
+    ) as server:
+        transport = RigctldTransport(host=server.host, port=server.port)
+        await transport.connect()
+        try:
+            block = await transport.query_dump_state()
+            assert await transport.query("f", response_lines=1) == ["14074000"]
+        finally:
+            await transport.close()
+
+    assert block.preamp_index > 0
+    assert parse_dump_state_preamp_values(block) == expected_preamp
+
+
+def test_dump_state_preamp_values_empty_and_malformed_lines() -> None:
+    """MOR-6232: a bare ``0`` line is an empty list; a blank line or any
+    non-integer token (or a missing line) is not a list."""
+    empty = DumpStateBlock(lines=("1", "1", "0", "0", "0"), preamp_index=3)
+    assert parse_dump_state_preamp_values(empty) == ()
+
+    assert (
+        parse_dump_state_preamp_values(
+            DumpStateBlock(lines=("1", "1", "0", "xx", "12 "), preamp_index=3)
+        )
+        is None
+    )
+    assert (
+        parse_dump_state_preamp_values(
+            DumpStateBlock(lines=("1", "1", "0", "", "12 "), preamp_index=3)
+        )
+        is None
+    )
+    assert (
+        parse_dump_state_preamp_values(
+            DumpStateBlock(lines=("1", "1", "0", "10 "), preamp_index=3)
+        )
+        is None
+    )
 
 
 async def test_rigctld_preamp_accepts_a_version_zero_dump_state() -> None:
