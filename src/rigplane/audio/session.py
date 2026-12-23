@@ -249,11 +249,11 @@ class TxLease:
             first_of_episode = restoring and session._note_tx_audio_while_restoring(
                 self.owner
             )
+            # A pending lease's frame never waits for the lock.
             if self._pending or (
                 restoring and not first_of_episode and session._dead_capture_closable()
             ):
                 if not session._tx_leg_live():
-                    session._mark_tx_without_audio()
                     return
             else:
                 # A held lease IS TX demand: converge the session to its armed
@@ -265,6 +265,7 @@ class TxLease:
                 # instead of failing. The converge stays OUTSIDE the admission
                 # critical section.
                 await session._converge_for_push()
+                session._flush_tx_without_audio()
             if submission_guard is not None:
                 try:
                     if await submission_guard() is not True:
@@ -325,7 +326,7 @@ class AudioSession:
         ) or AudioBus(radio)
         self._lock = asyncio.Lock()
         self._tx_unsettled = False
-        self._tx_without_audio_since: float | None = None
+        self._tx_without_audio_since, self._tx_without_audio_until = None, None
         self._state = AudioSessionState.IDLE
         self._rx_subs: list[RxSubscription] = []
         self._tx_leases: list[TxLease] = []
@@ -547,11 +548,11 @@ class AudioSession:
         converges to RX_TX in the transport-declared order. Exclusive/atomic
         USB transports keep deferring tx-only demand (their TX leg requires the
         co-armed duplex stream) — ``_desired()`` maps that demand shape to IDLE.
-        A TX start failure unwinds the lease and re-raises.
-
+        A TX start failure unwinds the lease and re-raises. A press beside
+        a repair round never waits for it: it registers and returns.
         """
         lease = TxLease(self, owner)
-        if self._beside_restoration():
+        if self._restoring() and self._lock.locked():
             self._tx_leases.append(lease)
             lease._pending = self._tx_unsettled = True
             return lease
@@ -567,12 +568,16 @@ class AudioSession:
 
     @contextlib.asynccontextmanager
     async def _exclusive(self) -> AsyncIterator[None]:
+        """The one way to take the session lock. Transmit demand changed
+        beside the holder is applied before the lock frees, after a failed
+        holder too. A press whose leg cannot open loses its lease, so its
+        next frame raises; a cancelled holder opens nothing — the next
+        holder, at the latest the watchdog tick, applies the demand."""
         async with self._lock:
             try:
                 yield
             finally:
-                task = asyncio.current_task()
-                while self._tx_unsettled and not (task and task.cancelling()):
+                while self._tx_unsettled and not asyncio.current_task().cancelling():
                     self._tx_unsettled = False
                     try:
                         await self._apply()
@@ -581,16 +586,16 @@ class AudioSession:
                             "audio-session: transmit demand not applied", exc_info=True
                         )
                         with contextlib.suppress(Exception):
-                            await self._ensure_tx_live()
+                            if self._tx_leases:
+                                await self._ensure_tx_live()
+                            else:
+                                await self._disarm_tx()
                         if not self._tx_leg_live():
                             for lease in [x for x in self._tx_leases if x._pending]:
                                 self._tx_leases.remove(lease)
                                 lease._released = True
                     for lease in self._tx_leases:
                         lease._pending = False
-
-    def _beside_restoration(self) -> bool:
-        return self._restoring() and self._lock.locked()
 
     def _restoring(self) -> bool:
         """Whether the receive audio is being restored (MOR-6056): a
@@ -653,6 +658,7 @@ class AudioSession:
         episode ends (an event that no longer reports RECOVERING) or a new
         one begins (``rx_silent``).
         """
+        self._mark_tx_without_audio()
         if self._tx_audio_while_restoring_noted:
             return False
         self._tx_audio_while_restoring_noted = True
@@ -666,19 +672,26 @@ class AudioSession:
         return True
 
     def _mark_tx_without_audio(self) -> None:
-        if self._tx_without_audio_since is None and self._tx_leases:
-            self._tx_without_audio_since = self._monotonic()
+        if self._rx_repair is None or not self._restoring() or self._tx_leg_live():
+            return
+        if not self._rx_repair.radio_transmitting():
+            return
+        self._tx_without_audio_since = self._tx_without_audio_since or self._monotonic()
+        self._tx_without_audio_until = self._monotonic()
 
     def _flush_tx_without_audio(self) -> None:
         since, repair = self._tx_without_audio_since, self._rx_repair
-        if since is None or repair is None or not self._tx_leg_live():
+        if since is None or repair is None:
             return
-        self._tx_without_audio_since = None
+        until = self._tx_without_audio_until
         if repair.radio_transmitting():
-            logger.warning(
-                "event=tx_without_audio_during_rx_repair seconds=%.1f",
-                self._monotonic() - since,
-            )
+            until = self._monotonic()
+        if until is None or (self._tx_leases and not self._tx_leg_live()):
+            return
+        self._tx_without_audio_since = self._tx_without_audio_until = None
+        logger.warning(
+            "event=tx_without_audio_during_rx_repair seconds=%.1f", until - since
+        )
 
     async def _converge_for_push(self) -> None:
         """Converge the TX leg for a held-lease :meth:`TxLease.push`.
@@ -723,7 +736,7 @@ class AudioSession:
     async def _release_tx(self, lease: TxLease) -> None:
         if lease._released:
             return
-        if self._beside_restoration():
+        if self._restoring() and self._lock.locked():
             self._tx_leases.remove(lease)
             lease._released = True
             self._tx_unsettled = True
@@ -927,6 +940,8 @@ class AudioSession:
         arm_rx = self._rearm_rx if recover else self._arm_rx
         restoring = self._restoring()
         newcomer = any(not sub._inner.active for sub in self._rx_subs)
+        # A failed or missing receive leg never stops, delays or closes a
+        # transmit leg that can work by itself — one rule for every radio.
         if restoring and not (recover or rx_live or newcomer):
             await self._ensure_tx_live()
             return
@@ -940,10 +955,11 @@ class AudioSession:
             # temporary stream reading as restored sound. Nothing is closed
             # while frames are fresh; a radio without the typed close keeps
             # the path of today.
+            # A late listener closes nothing then: only the TX leg is up.
             tx_alone = self._tx_leg_live() and not self._bus.rx_active
+            # Known limitation (MOR-6267): a round may close a held output.
             closed = not (newcomer and tx_alone) and await self._bus.close_dead_rx()
-            if closed:
-                self._mark_tx_without_audio()
+            self._mark_tx_without_audio()
             if not closed and self._dead_capture_closable() and self._tx_leg_live():
                 # MOR-6056: nothing was closed because the frames are
                 # fresh, and the transmit leg is live — the stream under

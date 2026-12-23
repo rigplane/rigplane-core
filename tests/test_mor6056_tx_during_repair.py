@@ -1488,7 +1488,14 @@ async def test_a_transmission_inside_a_round_without_its_output_is_logged(
         assert not rig.driver.tx_running, "the round did not close the output"
         await _press(rig)
         assert rig.radio.rx_repair_transmitting()
+        pressed_at = clock()
+        frame = asyncio.create_task(lease.push(_MIC_FRAME))
         await _no_lock(rig)
+        await pump.wait_for(
+            lambda: frame.done() or None, "the waited frame delivered", timeout=60.0
+        )
+        frame.result()
+        back_at = clock()
         assert rig.driver.tx_running, "the leg did not come back with the round"
         lines = [
             line
@@ -1498,7 +1505,14 @@ async def test_a_transmission_inside_a_round_without_its_output_is_logged(
         assert len(lines) == 1, caught.lines
         match = re.search(r"seconds=(\d+\.\d)", lines[0])
         assert match is not None, lines
-        assert float(match.group(1)) >= 5.0, lines
+        reported = float(match.group(1))
+        # Only the transmission counts: from the press, not from the close
+        # of the output at the start of the round.
+        assert back_at - pressed_at - 0.3 <= reported <= back_at - pressed_at + 0.1, (
+            lines,
+            pressed_at,
+            back_at,
+        )
         await _unpress(rig)
         await pump.finish(lease.release(), "the release")
         await _released(rig)
