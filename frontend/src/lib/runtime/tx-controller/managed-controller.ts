@@ -90,12 +90,15 @@ export class ManagedTxController {
     this.#publish();
   }
 
-  pttOn(): void {
+  pttOn(): () => void {
     const generation = ++this.#generation;
     this.#flow = 'ptt';
     this.#pttAttempted = false;
     this.#onCycle = { pending: true };
     void this.#sendPttOn(generation);
+    return () => {
+      if (generation === this.#generation && this.#flow === 'ptt' && !this.#pttAttempted) void this.pttOff();
+    };
   }
 
   async pttOff(options: { automatic?: boolean } = {}): Promise<void> {

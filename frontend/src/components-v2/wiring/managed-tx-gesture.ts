@@ -1,5 +1,5 @@
 export interface ManagedTxGestureCommands {
-  pttOn(): void;
+  pttOn(): (() => void) | void;
   /** User release by default; { automatic: true } for teardown-owned cleanup. */
   pttOff(options?: { automatic?: boolean }): void;
   transmitOn(): void;
@@ -33,6 +33,7 @@ export function createManagedTxGesture(
 ): ManagedTxGesture {
   let pending: unknown | null = null;
   let pressed = false;
+  let cancelUnsentPtt: (() => void) | void;
   let destroyed = false;
   let token = 0;
   const delay = deps.doubleTapMs ?? 300;
@@ -58,17 +59,20 @@ export function createManagedTxGesture(
       return;
     }
     pressed = true;
-    commands.pttOn();
+    cancelUnsentPtt = commands.pttOn();
   };
 
   const up = () => {
     if (destroyed || !pressed) return;
     pressed = false;
+    const cancelUnsent = cancelUnsentPtt;
+    cancelUnsentPtt = undefined;
     if (view.latchAllowed?.() === false) {
       clearPending();
       commands.pttOff();
       return;
     }
+    if (typeof cancelUnsent === 'function') cancelUnsent();
     const myToken = token;
     pending = deps.schedule(() => {
       if (destroyed || myToken !== token) return;
@@ -82,6 +86,7 @@ export function createManagedTxGesture(
     const releasePtt = pressed || pending !== null;
     clearPending();
     pressed = false;
+    cancelUnsentPtt = undefined;
     // Teardown and page loss are not a user release: they must preserve a
     // latched failure instead of acknowledging it (MOR-3753).
     if (releasePtt) commands.pttOff({ automatic: true });

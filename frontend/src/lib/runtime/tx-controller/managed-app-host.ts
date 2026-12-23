@@ -7,7 +7,7 @@ type Listener = (state: Readonly<ManagedTxState>) => void;
 export type ManagedAppTxController = Readonly<{
   snapshot(): Readonly<ManagedTxState>;
   subscribe(listener: Listener): () => void;
-  pttOn(): void;
+  pttOn(): (() => void) | void;
   /** User release by default (acknowledges a latched failure);
    *  { automatic: true } is teardown-owned cleanup and preserves it. */
   pttOff(options?: { automatic?: boolean }): void;
@@ -84,7 +84,7 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
   const facade = Object.freeze<ManagedAppTxController>({
     snapshot: () => controller.snapshot(),
     subscribe: (listener) => disposed ? noop : controller.subscribe(listener),
-    pttOn: () => { if (!disposed) controller.pttOn(); },
+    pttOn: () => { if (!disposed) return controller.pttOn(); },
     pttOff: (options) => { if (!disposed) void controller.pttOff(options); },
     transmitOn: () => { if (!disposed) controller.transmitOn(); },
     forceOff: () => { if (!disposed) void controller.forceOff(); },
