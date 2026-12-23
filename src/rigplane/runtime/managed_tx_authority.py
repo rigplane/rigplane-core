@@ -185,6 +185,10 @@ TOT_EXPIRED_LAST_ERROR = "tot_expired"
 #: spend it: it is retried until it answers (MOR-2860).
 RELEASE_CONFIRM_BOUND_S: float = 5.0
 
+#: A radio that has reported no PTT reading for this long is silent. Longer
+#: than the slowest PTT poll (rigctld, 2 s plus the read itself).
+RELEASE_SILENCE_S: float = 3.0
+
 #: Delay after an accepted key before the accepted-but-silent verdict reads
 #: the existing readback (MOR-5433). Long enough for the regular TX-state
 #: observation (Yaesu polls PTT at 5 Hz; Icom answers 0x1C and transceive
@@ -281,9 +285,7 @@ class ManagedTxAuthority:
         # every TX start; it never blocks force_off.
         self._radio_tx = radio_tx
         self._idle_since = float("-inf")
-        # MOR-6189: the last repeat of the owed release, and since when the
-        # radio has answered between repeats.
-        self._release_retried_at: float | None = None
+        # MOR-6189: since when the radio has answered while a release is owed.
         self._release_answering_since: float | None = None
         self._scheduler_task = asyncio.create_task(self._scheduler())
 
@@ -1533,7 +1535,7 @@ class ManagedTxAuthority:
             self._transmit_owner = None
         # A new stop, a new key and a finished release each start the bound over.
         if isinstance(event, ForceOff) or not self._release_is_owed_locked():
-            self._release_retried_at = self._release_answering_since = None
+            self._release_answering_since = None
         if (
             changed
             and isinstance(event, (PttDown, TransmitOn))
@@ -1542,7 +1544,9 @@ class ManagedTxAuthority:
             self._retry_due = None
             self._not_transmitting_due = None
         if self._state_is_clean_locked():
-            if not was_clean:
+            # A release given up on did not end the transmission: a reading
+            # that says transmit still refuses the next key (MOR-3537).
+            if not was_clean and not isinstance(event, ReleaseGivenUp):
                 self._idle_since = self._clock()
             self._release_drained.set()
         else:
@@ -1709,19 +1713,25 @@ class ManagedTxAuthority:
         )
 
     def _release_bound_spent_locked(self, now: float) -> bool:
-        """Whether the radio has answered for the whole bound, unconfirmed."""
-        previous, self._release_retried_at = self._release_retried_at, now
-        answered = previous is not None and any(
-            probe(previous)
-            for name in ("radio_tx_since", "radio_rx_since")
-            if callable(probe := getattr(self._radio_tx, name, None))
-        )
-        if not answered:
+        """Whether the radio still answers a whole bound after it began to."""
+        if self._shutting_down:  # the shutdown drain reports what was confirmed
+            return False
+        if not self._radio_answered_since(now - RELEASE_SILENCE_S):
             self._release_answering_since = None
             return False
         if self._release_answering_since is None:
-            self._release_answering_since = previous
-        return now - self._release_answering_since >= RELEASE_CONFIRM_BOUND_S
+            self._release_answering_since = now
+        return self._radio_answered_since(
+            self._release_answering_since + RELEASE_CONFIRM_BOUND_S
+        )
+
+    def _radio_answered_since(self, since: float) -> bool:
+        """Whether the radio reported its PTT, either way, after ``since``."""
+        return any(
+            probe(since)
+            for name in ("radio_tx_since", "radio_rx_since")
+            if callable(probe := getattr(self._radio_tx, name, None))
+        )
 
     def _release_is_retryable_locked(self) -> bool:
         return (

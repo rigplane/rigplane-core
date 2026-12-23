@@ -9,6 +9,7 @@ import pytest
 
 from rigplane.core.exceptions import CommandError
 from rigplane.core.transport import IcomTransport
+from rigplane.runtime.controller_authority import ControllerError
 from rigplane.runtime.managed_tx_authority import (
     TOT_EXPIRED_LAST_ERROR,
     ManagedTxAuthority,
@@ -196,12 +197,25 @@ def authority(
 
 @dataclass
 class _Answering:
-    """A radio that keeps reporting transmit (``answers``) or says nothing."""
+    """A radio that reports transmit every ``period`` seconds while ``answers``.
+
+    The producer of these two legs is ``ManagedTxComposition``: a reading
+    counts when its observation time is newer than ``since``.
+    """
 
     answers: bool
+    clock: FakeClock | None = None
+    period: float = 0.0
+    last: float = float("-inf")
+
+    def _read(self) -> None:
+        assert self.clock is not None
+        if self.answers and self.clock.now - self.last >= self.period:
+            self.last = self.clock.now
 
     def radio_tx_since(self, since: float) -> bool:
-        return self.answers
+        self._read()
+        return self.last > since
 
     def radio_rx_since(self, since: float) -> bool:
         return False
@@ -226,6 +240,7 @@ async def _owed_release(
 ) -> tuple[ManagedTxAuthority, FakeClock, FakeWakeup, FakeLane]:
     """A key and its release, no attempt of which is ever confirmed."""
     managed, clock, wakeup, _, _, lane = authority(seconds=None, radio_tx=probe)
+    probe.clock = clock
     lane.results.append(ActuationResult.ACCEPTED)
     lane.results.extend([ActuationResult.UNCERTAIN] * 60)
     # Silent until the over has ended: a radio reporting TX before the key
@@ -246,12 +261,12 @@ async def test_release_repeats_end_when_an_answering_radio_never_confirms() -> N
     assert not state.release_required
     assert state.last_error == "release_unconfirmed"
     sent = _force_receives(lane)
-    # The release itself and the repeats of 5 s at one per 2 s.
-    assert 2 <= sent <= 4
+    # The release itself and the repeats until a reading 5 s after the first.
+    assert 3 <= sent <= 5
     await _retry_ticks(clock, wakeup, 5)
     assert _force_receives(lane) == sent
     lane.results.clear()
-    probe.answers = False  # the radio is in receive
+    probe.answers, probe.last = False, float("-inf")  # it reads receive now
     assert await managed.ptt_down("next") is ManagedTxOutcome.ACCEPTED
     await managed.force_off()
     await managed.close()
@@ -266,12 +281,35 @@ async def test_release_is_repeated_without_limit_while_the_radio_is_silent() -> 
     assert (await managed.snapshot()).state.release_required
     assert _force_receives(lane) == 31
     probe.answers = True
-    await _retry_ticks(clock, wakeup, 2)
-    # It answers again: the release is sent again before the bound can pass.
+    await _retry_ticks(clock, wakeup, 3)
+    # It answers again: the bound starts at the first answer, not before it.
     assert (await managed.snapshot()).state.release_required
-    assert _force_receives(lane) == 33
-    await _retry_ticks(clock, wakeup, 4)
+    assert _force_receives(lane) == 34
+    await _retry_ticks(clock, wakeup, 3)
     assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_a_radio_polled_less_often_than_the_repeats_still_ends_them() -> None:
+    """rigctld reads PTT every 2 s; a repeat tick without a new reading is not
+    silence."""
+    probe = _Answering(True, period=2.5)
+    managed, clock, wakeup, lane = await _owed_release(probe)
+    await _retry_ticks(clock, wakeup, 10)
+    assert not (await managed.snapshot()).state.release_required
+    await managed.close()
+
+
+@pytest.mark.asyncio
+async def test_giving_up_does_not_admit_a_key_over_a_reported_transmission() -> None:
+    managed, clock, wakeup, lane = await _owed_release(_Answering(True))
+    await _retry_ticks(clock, wakeup, 10)
+    assert not (await managed.snapshot()).state.release_required
+    sent = len(lane.effects)
+    with pytest.raises(ControllerError, match="radio_tx_unowned"):
+        await managed.ptt_down("over-the-transmission")
+    assert len(lane.effects) == sent
     await managed.close()
 
 
