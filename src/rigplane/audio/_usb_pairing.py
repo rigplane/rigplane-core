@@ -569,6 +569,20 @@ def pair(
             ) or declared.get(key, set()) == {"capture", "render"}:
                 codecs.append(node)
                 one_way = next(iter(flows))
+        if (
+            len(codecs) == 1
+            and not (identity and identity.audio_codec)
+            and sum(
+                1
+                for owner, flows in snapshot.card_directions
+                if set(flows) == {"capture", "render"}
+                and owner.casefold() in devices
+                and owner.casefold() != codecs[0].id.casefold()
+            )
+        ):
+            # Card-word-only guess, another two-way hub card, listed or
+            # not: a headset on the hub forbids it (codec_ambiguous).
+            return refuse("codec_ambiguous")
     if not codecs:
         return serial_refusal or refuse(
             "no_codec", "no_usb_owner_for_both_flows_in_hub"
@@ -586,7 +600,6 @@ def pair(
         )
     ):
         return refuse("codec_identity_mismatch")
-
     ownership = {}
     for api in snapshot.portaudio.hostapis:
         for record in snapshot.portaudio.devices:

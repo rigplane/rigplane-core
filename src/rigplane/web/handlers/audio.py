@@ -4002,7 +4002,14 @@ class AudioHandler:
                         self._tx_frame_count,
                         tx_data_desc,
                     )
-            except Exception:
+            except Exception as exc:
+                refusal = tx_device_refusal(exc)
+                if refusal is not None:
+                    # MOR-6241: the lease was granted with no device; the
+                    # first frame proved it. Same ending as a refused start.
+                    await self._send_json(refusal)
+                    await self._abort_tx_start(self._tx_facts, True)
+                    return
                 self._warn_tx_throttled(
                     "push_tx_error", "audio: push TX error", exc_info=True
                 )

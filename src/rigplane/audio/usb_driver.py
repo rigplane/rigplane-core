@@ -1494,13 +1494,13 @@ def _select_usb_audio_devices(
         if not candidates and direction not in refusals:
             refusals[direction] = _no_device(direction)
     pick = _auto_pick(duplex_candidates, direction="rx") if duplex_candidates else None
-    for index, (direction, override, candidates, _) in enumerate(plans):
-        other, other_override, _, other_supports = plans[1 - index]
+    for index, (direction, override, candidates, supports) in enumerate(plans):
+        other, other_override, _, _ = plans[1 - index]
         if override is not None or direction in found or direction in refusals:
             continue
         if other_override is None:
             found[direction] = pick or _auto_pick(candidates, direction=direction)
-        elif other in found and other_supports(found[other]):
+        elif other in found and supports(found[other]):
             found[direction] = found[other]
         elif other in found:
             found[direction] = _auto_pick(candidates, direction=direction)
@@ -2449,51 +2449,24 @@ class UsbAudioDriver:
                 _mapped_device(devices, mapping.tx_index, "tx"),
             )
         candidates = [d for d in devices if _name_score(d.name) < 99]
-
-        def identity(device: UsbAudioDevice) -> tuple[str, object]:
-            # The UID where the OS gives one, the index otherwise.
-            return (
-                ("uid", device.platform_uid)
-                if device.platform_uid
-                else ("index", device.index)
-            )
-
-        def by_name(
-            direction: AudioDirection,
-        ) -> UsbAudioDevice | SelectionRefusal:
-            """The English name fallback, one direction on its own (MOR-6241)."""
-            supporting = [
-                d
+        for direction in ("rx", "tx"):
+            identities = {
+                ("uid", d.platform_uid) if d.platform_uid else ("index", d.index)
                 for d in candidates
                 if (d.supports_rx if direction == "rx" else d.supports_tx)
-            ]
-            identities = {identity(d) for d in supporting}
-            if len(identities) == 1:
-                wanted = next(iter(identities))
-                return _auto_pick(
-                    [d for d in supporting if identity(d) == wanted],
-                    direction=direction,
+            }
+            if len(identities) != 1:
+                from ._usb_pairing import _candidates
+
+                snapshot = _snapshot_from_records(
+                    records, _read_portaudio_enumeration(sd_module)
                 )
-            if not identities:
-                return _no_device(direction)
-            from ._usb_pairing import _candidates
-
-            snapshot = _snapshot_from_records(
-                records, _read_portaudio_enumeration(sd_module)
-            )
-            return AudioTopologyUnavailableError(
-                "Windows USB audio selection is ambiguous or unavailable; "
-                "select explicit RX/TX devices for the serial radio.",
-                candidates=_candidates(snapshot, None, {}, include_unmatched=True),
-                missing_direction=direction,
-            )
-
-        rx, tx = by_name("rx"), by_name("tx")
-        if not isinstance(rx, Exception) and not isinstance(tx, Exception):
-            # Both directions name one device: the answer made before, where a
-            # device carrying both directions is taken for both.
-            return _select_usb_audio_devices(candidates, rx_device=None, tx_device=None)
-        return UsbAudioSelection(rx, tx)
+                raise AudioTopologyUnavailableError(
+                    "Windows USB audio selection is ambiguous or unavailable; "
+                    "select explicit RX/TX devices for the serial radio.",
+                    candidates=_candidates(snapshot, None, {}, include_unmatched=True),
+                )
+        return _select_usb_audio_devices(candidates, rx_device=None, tx_device=None)
 
     def list_devices(self) -> list[UsbAudioDevice]:
         """List normalized devices from the active audio backend."""

@@ -61,7 +61,7 @@ from .backend import (
 )
 from .loop_handoff import CoalescedLoopHandoff
 from .session import AudioSession, AudioSessionState, RxSubscription, TxLease
-from .usb_driver import bounded_portaudio_pool
+from .usb_driver import bounded_portaudio_pool, classify_audio_start_failure
 
 if TYPE_CHECKING:
     from concurrent.futures import Executor
@@ -761,7 +761,16 @@ class AudioBridge:
                     getattr(tx_codec, "name", tx_codec),
                 )
             elif start_tx is not None:
-                self._tx_lease = await session.acquire_tx("audio-bridge")
+                try:
+                    self._tx_lease = await session.acquire_tx("audio-bridge")
+                except Exception as exc:
+                    # MOR-6241: no playback device → RX-only, like below.
+                    if classify_audio_start_failure(exc).missing_direction != "tx":
+                        raise
+                    self._tx_enabled = self._tx_started = False
+                    logger.warning(
+                        "%s: radio rejected TX start; running RX-only", self._label
+                    )
 
         self._rx_sub = await session.subscribe_rx("audio-bridge")
         if device_scan_generation() != scan:

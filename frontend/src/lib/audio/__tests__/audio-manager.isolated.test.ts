@@ -680,6 +680,37 @@ describe('remote TX audio admission before managed PTT', () => {
     expect(r.audioManager.txEnabled).toBe(false);
     expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
   });
+
+  it('ends the transmission when the station reports its TX device missing mid-stream', async () => {
+    // MOR-6241: the acknowledgement named Opus, the radio keyed, then the
+    // first microphone frame found no playback device on the station
+    // computer. The server refuses on the open socket; the page ends this
+    // transmission (PTT off through the managed force_off) with the
+    // station-device text, and receive is untouched.
+    const r = await rig();
+    const notify = vi.fn();
+    r.audioManager.setOperatorNotifier(notify);
+    r.controller.pttOn();
+    await vi.advanceTimersByTimeAsync(0);
+    serverText(r.socket, ack);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.sendPtt).toHaveBeenCalledExactlyOnceWith('ptt_on');
+    serverText(r.socket, {
+      type: 'error',
+      message: 'audio_start: TX audio failed to start: other',
+      reason: 'no_tx_device',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.audioManager.txEnabled).toBe(false);
+    expect(txStop).toHaveBeenCalled();
+    expect(r.sendPtt).not.toHaveBeenCalledWith('ptt_off');
+    expect(r.submit).toHaveBeenCalledExactlyOnceWith('force_off');
+    expect(notify).toHaveBeenCalledWith(
+      'error',
+      expect.stringContaining('transmit sound device was not found'),
+      'txAudioStationDeviceMissing',
+    );
+  });
 });
 
 function rxStartMessages(ws: FakeWebSocket): Array<Record<string, unknown>> {

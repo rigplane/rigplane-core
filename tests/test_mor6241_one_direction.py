@@ -27,6 +27,7 @@ from rigplane.audio.usb_driver import (
     AudioDeviceSelectionError,
     AudioTopologyUnavailableError,
     UsbAudioDriver,
+    _select_usb_audio_devices,
     classify_audio_start_failure,
     select_usb_audio_devices,
 )
@@ -876,3 +877,306 @@ def test_public_resolver_refuses_a_codec_listing_one_direction(monkeypatch):
     assert raised.value.reason == "endpoint_names"
     assert raised.value.refusal.wire_reason == "usb_topology_unavailable"
     assert raised.value.refusal.pairing_check == "no_unique_same_host_api_pair"
+
+
+# --- 10. A saved device serves only the direction it supports (MOR-6241 round 4)
+#
+# Windows-like separate endpoints: capture-only index 7, playback-only
+# index 8. Saving one direction must not lend its device to the other.
+
+CAPTURE_ONLY_7 = _info(7, "USB Audio CODEC", 2, 0)
+PLAYBACK_ONLY_8 = _info(8, "USB Audio CODEC", 0, 2)
+
+
+def test_saved_capture_only_never_serves_transmit():
+    """Synthetic separate endpoints; not hardware-verified."""
+    selection = _select_usb_audio_devices(
+        [_usb(CAPTURE_ONLY_7), _usb(PLAYBACK_ONLY_8)],
+        rx_device="7",
+        tx_device=None,
+    )
+    assert selection.device("rx").index == 7
+    assert selection.device("tx").index == 8
+
+
+def test_saved_playback_only_never_serves_receive():
+    """Synthetic separate endpoints; not hardware-verified."""
+    selection = _select_usb_audio_devices(
+        [_usb(CAPTURE_ONLY_7), _usb(PLAYBACK_ONLY_8)],
+        rx_device=None,
+        tx_device="8",
+    )
+    assert selection.device("rx").index == 7
+    assert selection.device("tx").index == 8
+
+
+def test_device_with_both_directions_saved_for_one_serves_both():
+    """Synthetic duplex device; not hardware-verified."""
+    duplex = _usb(_info(7, "USB Audio CODEC", 2, 2))
+    other = _usb(_info(8, "Other", 2, 0))
+    selection = _select_usb_audio_devices(
+        [duplex, other], rx_device="7", tx_device=None
+    )
+    assert (selection.device("rx").index, selection.device("tx").index) == (7, 7)
+
+
+# --- 11. The Windows name fallback needs both directions named (round 4) ------
+
+
+async def test_windows_name_fallback_lone_playback_refuses_both_directions(
+    monkeypatch,
+):
+    """Synthetic lone playback with no Windows device tree; not hardware-verified."""
+    backend = _windows_names(monkeypatch, [PLAYBACK])
+    driver = UsbAudioDriver(backend=backend, serial_port="COM3")
+    try:
+        with pytest.raises(AudioTopologyUnavailableError) as raised_tx:
+            await driver.start_tx()
+        assert classify_audio_start_failure(raised_tx.value).reason == (
+            "usb_topology_unavailable"
+        )
+        with pytest.raises(AudioTopologyUnavailableError):
+            await driver.start_rx(lambda _frame: None)
+        assert driver.selected_rx_device is None
+        assert driver.selected_tx_device is None
+    finally:
+        await driver.stop_tx()
+        await driver.stop_rx()
+
+
+# --- 12. A headset card on the radio's hub forbids the one-way guess (round 4)
+
+
+def test_unlisted_headset_card_with_both_directions_makes_choice_ambiguous():
+    """Synthetic IC-7610 (no declared codec VID:PID) with a headset card the
+    OS says has both directions while PortAudio lists nothing for it; not
+    hardware-verified."""
+    result = _paired(
+        "IC-7610",
+        [
+            ("codec", "1234", "5678", "USB Audio CODEC", BOTH),
+            ("headset", "046D", "0825", "USB Headset", ("pcmC2D0c", "pcmC2D0p")),
+        ],
+        (("capture", True, 3, "USB Audio CODEC: - (hw:1,0)"),) + L2[1:],
+    )
+    assert isinstance(result, PairRefused), result
+    assert result.reason == "codec_ambiguous"
+
+
+def test_declared_vid_pid_survives_an_unlisted_headset_card():
+    """Synthetic FTX-1 (declared codec VID:PID) with the same unlisted
+    headset card: the declared identity stays sufficient; not
+    hardware-verified."""
+    vid, pid = _declared("FTX-1")
+    result = _paired(
+        "FTX-1",
+        [
+            ("codec", vid, pid, "USB Audio Device", BOTH),
+            ("headset", "046D", "0825", "USB Headset", ("pcmC2D0c", "pcmC2D0p")),
+        ],
+        (
+            ("capture", True, 5, "USB Audio Device: - (hw:1,0)"),
+            ("capture+render", False, 0, "HDA Intel PCH: Analog (hw:0,0)"),
+        ),
+    )
+    assert isinstance(result, PairOk), result
+    assert (result.rx_index, result.tx_index) == (5, None)
+
+
+# --- 13. A push-time TX refusal ends the transmission on the socket (round 4) -
+
+
+def _ws_send_binary(writer, payload: bytes) -> None:
+    """Send a masked binary frame (client→server)."""
+    import struct
+
+    mask = b"\xde\xad\xbe\xef"
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    length = len(payload)
+    if length <= 125:
+        header = bytes([0x82, 0x80 | length]) + mask
+    elif length <= 65535:
+        header = struct.pack("!BBH", 0x82, 0x80 | 126, length) + mask
+    else:
+        header = struct.pack("!BBQ", 0x82, 0x80 | 127, length) + mask
+    writer.write(header + masked)
+
+
+async def test_web_socket_tx_push_refusal_ends_transmission(monkeypatch):
+    """Real server and socket, session-path radio double whose TX arm raises
+    the typed tx-only refusal; not hardware-verified."""
+    import asyncio as _asyncio
+    import json
+
+    from test_managed_tx_web_projection import _GatePort, _gate_authority
+    from test_web_audio_tx_session import _SessionLanRadio
+    from test_web_server import (
+        _close_ws,
+        _ws_connect,
+        _ws_recv_frame,
+        _ws_send_text,
+    )
+
+    from rigplane.audio.usb_driver import AudioDeviceSelectionError
+    from rigplane.web.protocol import (
+        AUDIO_CODEC_PCM16,
+        AUDIO_HEADER_SIZE,
+        MSG_TYPE_AUDIO_TX,
+    )
+    from rigplane.web.server import WebConfig, WebServer
+    from rigplane.ws import WS_OP_TEXT
+
+    class _NoPlaybackRadio(_SessionLanRadio):
+        tx_missing = True
+
+        async def start_tx(self) -> None:
+            if self.tx_missing:
+                raise AudioDeviceSelectionError(
+                    "No suitable TX USB audio device was found.",
+                    detail_reason="no_tx_device",
+                    missing_direction="tx",
+                )
+            await super().start_tx()
+
+    radio = _NoPlaybackRadio()
+    server = WebServer(radio, WebConfig(host="127.0.0.1", port=0))
+    managed = _gate_authority()
+    server._production_managed_tx_port = _GatePort(managed)  # type: ignore[assignment]
+    writer = None
+    try:
+        server._server = await _asyncio.start_server(
+            server._accept_client, "127.0.0.1", 0
+        )
+        reader, writer, _ = await _ws_connect("127.0.0.1", server.port, "/api/v1/audio")
+        # The managed key is what opens the web TX gate (MOR-2870): without
+        # it the frame never reaches the push it must test.
+        await managed.ptt_down("web")
+
+        async def text_of(kind, timeout=5.0):
+            while True:
+                opcode, payload = await _ws_recv_frame(reader, timeout=timeout)
+                if opcode == WS_OP_TEXT:
+                    message = json.loads(payload)
+                    if message["type"] == kind:
+                        return message
+
+        async def no_frame(timeout=0.5):
+            try:
+                await _ws_recv_frame(reader, timeout=timeout)
+            except TimeoutError:
+                return True
+            return False
+
+        def mic_frame():
+            return (
+                bytes([MSG_TYPE_AUDIO_TX, AUDIO_CODEC_PCM16])
+                + b"\x00" * (AUDIO_HEADER_SIZE - 2)
+                + b"\x01\x00" * 480
+            )
+
+        # Receive stays off: transmit starts on the lease alone.
+        await _ws_send_text(
+            writer, json.dumps({"type": "audio_start", "direction": "tx"})
+        )
+        assert (await text_of("audio_tx_format"))["type"] == "audio_tx_format"
+        assert radio.audio_session.tx_demand == 1
+
+        # The first microphone frame names the missing playback device once.
+        _ws_send_binary(writer, mic_frame())
+        assert await text_of("error") == {
+            "type": "error",
+            "message": "audio_start: TX audio failed to start: other",
+            "reason": "no_tx_device",
+        }
+        assert radio.audio_session.tx_demand == 0
+        assert not writer.is_closing()
+
+        # Further frames do not repeat it: the transmission is over.
+        _ws_send_binary(writer, mic_frame())
+        assert await no_frame()
+
+        # The next start works when the device is back.
+        radio.tx_missing = False
+        await _ws_send_text(
+            writer, json.dumps({"type": "audio_start", "direction": "tx"})
+        )
+        assert (await text_of("audio_tx_format"))["type"] == "audio_tx_format"
+        _ws_send_binary(writer, mic_frame())
+        assert await no_frame()
+        assert radio.audio_session.tx_demand == 1
+        assert radio.pushed == [b"\x01\x00" * 480]
+    finally:
+        try:
+            if writer is not None:
+                await _close_ws(writer)
+        finally:
+            try:
+                await server.stop()
+            finally:
+                await managed.ptt_up("web")
+                await managed.close()
+
+
+# --- 14. The digital-mode bridge degrades to RX-only without TX (round 4) -----
+
+
+async def test_bridge_missing_playback_goes_rx_only_while_browser_receives(
+    monkeypatch,
+):
+    """Session-path radio double whose TX arm raises the typed tx-only
+    refusal while the browser already receives; not hardware-verified."""
+    from test_audio_bridge import _split_cable_backend
+
+    from rigplane.audio.bridge import AudioBridge
+    from rigplane.audio.session import AudioSession
+    from rigplane.audio.usb_driver import AudioDeviceSelectionError
+    from rigplane.audio_bus import AudioBus
+    from rigplane.core.types import AudioCodec
+
+    class _TxRefusedRadio:
+        audio_codec = AudioCodec.PCM_1CH_16BIT
+        audio_tx_codec = AudioCodec.PCM_1CH_16BIT
+        audio_sample_rate = 16_000
+        connected = True
+
+        def __init__(self) -> None:
+            self._audio_bus = AudioBus(self)
+            self._audio_session = AudioSession(self)
+            self.callback = None
+
+        @property
+        def audio_bus(self):
+            return self._audio_bus
+
+        @property
+        def audio_session(self):
+            return self._audio_session
+
+        async def start_rx(self, callback):
+            self.callback = callback
+
+        async def stop_rx(self):
+            self.callback = None
+
+        async def start_tx(self):
+            raise AudioDeviceSelectionError(
+                "No suitable TX USB audio device was found.",
+                detail_reason="no_tx_device",
+                missing_direction="tx",
+            )
+
+        async def stop_tx(self):
+            pass
+
+    radio = _TxRefusedRadio()
+    browser_rx = await radio.audio_session.subscribe_rx("web-audio")
+    bridge = AudioBridge(radio, backend=_split_cable_backend())
+    await bridge.start()
+    try:
+        assert bridge.direction == "RX only"
+        assert radio.callback is not None
+        assert radio.audio_session.rx_demand == 2
+        assert radio.audio_session.tx_demand == 0
+    finally:
+        await bridge.stop()
+        await browser_rx.release()
