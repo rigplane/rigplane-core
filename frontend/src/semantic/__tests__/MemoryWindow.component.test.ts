@@ -1209,3 +1209,219 @@ describe('MemoryWindow — the number grid', () => {
     expect(radio.onTuneNumber).not.toHaveBeenCalled();
   });
 });
+
+describe('MemoryWindow — MOR-6205 store into the radio / clear a channel', () => {
+  const VFO = { frequencyHz: 145_250_000, mode: 'FM' };
+
+  function storeResult(channel: number, group = 0) {
+    return {
+      outcome: 'stored' as const,
+      group,
+      channel,
+      entry: {
+        group, channel, empty: false, status: 'stored' as const,
+        name: 'Pine Ridge', frequencyHz: 145_250_000, mode: 'FM',
+      },
+      frequencyHz: 145_250_000,
+      mode: 'FM',
+      message: null,
+    };
+  }
+
+  function writeRadio(overrides: Partial<MemoryWindowRadio> = {}) {
+    return radioOf({
+      canStore: true,
+      canClear: true,
+      onStore: vi.fn(async () => storeResult(1)),
+      onClear: vi.fn(async () => ({
+        outcome: 'cleared' as const,
+        group: 0,
+        channel: 0,
+        entry: { group: 0, channel: 0, empty: true, status: 'empty' as const },
+        frequencyHz: null,
+        mode: null,
+        message: null,
+      })),
+      ...overrides,
+    });
+  }
+
+  /** Pump microtasks until the stubbed write settles and the notice renders. */
+  async function settle(): Promise<void> {
+    for (let turn = 0; turn < 50; turn += 1) await Promise.resolve();
+    flushSync();
+  }
+
+  function channelSelect(root: HTMLElement, testid: string): HTMLSelectElement {
+    const select = root.querySelector(`[data-testid="${testid}"]`);
+    expect(select).not.toBeNull();
+    return select as HTMLSelectElement;
+  }
+
+  function choose(select: HTMLSelectElement, value: string): void {
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+  }
+
+  it('offers no Store or Clear button on a radio without the write (FTX-1)', async () => {
+    const radio = radioOf();
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    expect(root.querySelector('[data-testid="mw-store"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-clear-open"]')).toBeNull();
+    expect(root.querySelector('[data-testid^="mw-clear-radio/"]')).toBeNull();
+  });
+
+  it('the Store picker never offers a stored or unreadable slot as free, and suggests an empty one', async () => {
+    const radio = writeRadio();
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    const select = channelSelect(root, 'mw-store-channel');
+    const labels = [...select.options].map((option) => option.text);
+    expect(labels).toEqual(['00 · Pine Ridge', '01 · Empty', '02 · Unreadable']);
+    for (const label of labels) expect(label.toLowerCase()).not.toContain('free');
+    // The suggestion is the genuinely empty channel.
+    expect(select.value).toBe('1');
+  });
+
+  it('stores into an empty channel without a question and reports the read-back', async () => {
+    const radio = writeRadio();
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
+      group: 0, channel: 1, frequencyHz: 145_250_000, mode: 'FM',
+    });
+    // No overwrite question for the empty channel.
+    expect(root.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Stored in Group 0 · 01.');
+  });
+
+  it('storing into a stored channel asks once, naming what is there', async () => {
+    const radio = writeRadio();
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '0');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    flushSync();
+
+    // The question — not a send.
+    expect(radio.onStore).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-store-ask"]')?.textContent).toContain('Pine Ridge');
+    // The one question answered: the write goes out.
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+    expect(radio.onStore).toHaveBeenCalledExactlyOnceWith({
+      group: 0, channel: 0, frequencyHz: 145_250_000, mode: 'FM',
+    });
+  });
+
+  it('the unreadable question says its content cannot be read', async () => {
+    const radio = writeRadio();
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    choose(channelSelect(root, 'mw-store-channel'), '2');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    flushSync();
+
+    expect(radio.onStore).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-testid="mw-store-ask"]')?.textContent).toContain('cannot report');
+  });
+
+  it('every Store/Clear dialog carries its own Cancel and Close', async () => {
+    const radio = writeRadio();
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-store-cancel"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="ui-dialog-close"]')).not.toBeNull();
+    (root.querySelector('[data-testid="mw-store-cancel"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-store-channel"]')).toBeNull();
+
+    (root.querySelector('[data-testid="mw-clear-radio/0/0"]') as HTMLElement).click();
+    flushSync();
+    expect(root.querySelector('[data-testid="mw-clear-ask"]')?.textContent).toContain('Pine Ridge');
+    expect(root.querySelector('[data-testid="mw-clear-cancel"]')).not.toBeNull();
+    (root.querySelector('[data-testid="mw-clear-cancel"]') as HTMLElement).click();
+    flushSync();
+    expect(radio.onClear).not.toHaveBeenCalled();
+  });
+
+  it('clears a listed channel after one question and drops its row', async () => {
+    const radio = writeRadio();
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-clear-radio/0/0"]') as HTMLElement).click();
+    flushSync();
+    (root.querySelector('[data-testid="mw-clear-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(radio.onClear).toHaveBeenCalledExactlyOnceWith({ group: 0, channel: 0 });
+    expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).toBeNull();
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Cleared Group 0 · 00.');
+  });
+
+  it('the number grid lists bare numbers and stores without a question', async () => {
+    const onStore = vi.fn(async () => ({
+      outcome: 'sent' as const, group: null, channel: 2,
+      entry: null, frequencyHz: 145_250_000, mode: 'FM', message: null,
+    }));
+    const radio = radioOf({
+      readable: false, numberSelect: { first: 1, last: 3 }, canStore: true, onStore,
+    });
+    const root = render({ radio, vfo: VFO });
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    const select = channelSelect(root, 'mw-store-channel');
+    expect([...select.options].map((option) => option.text)).toEqual(['01', '02', '03']);
+    choose(select, '2');
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    // Unknown contents: stored without a question.
+    expect(root.querySelector('[data-testid="mw-store-ask"]')).toBeNull();
+    expect(onStore).toHaveBeenCalledExactlyOnceWith({
+      group: null, channel: 2, frequencyHz: 145_250_000, mode: 'FM',
+    });
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('Sent to 02.');
+  });
+
+  it('a refused write is shown, not silent', async () => {
+    const onStore = vi.fn(async () => ({
+      outcome: 'refused' as const, group: 0, channel: 1,
+      entry: null, frequencyHz: 145_250_000, mode: 'FM',
+      message: 'the radio refused the write',
+    }));
+    const radio = writeRadio({ onStore });
+    const root = render({ radio, vfo: VFO });
+    await ready(radio.book);
+
+    (root.querySelector('[data-testid="mw-store"]') as HTMLElement).click();
+    flushSync();
+    (root.querySelector('[data-testid="mw-store-go"]') as HTMLElement).click();
+    await settle();
+
+    expect(root.querySelector('[data-testid="mw-write-notice"]')?.textContent).toContain('the radio refused the write');
+  });
+});

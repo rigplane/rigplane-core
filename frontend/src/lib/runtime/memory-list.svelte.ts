@@ -30,6 +30,11 @@ export class MemoryBookController {
   addressing = $state<MemoryAddressing>('channel');
   recall = $state(false);
   groups = $state<{ first: number; last: number } | null>(null);
+  /**
+   * MOR-6205: the channel span of THIS radio (uniform across groups, like
+   * the group span) — the Store picker's range. Null until the first page.
+   */
+  channels = $state<{ first: number; last: number } | null>(null);
   /** Slots read / slot span, for the progress line. */
   readSlots = $state(0);
   totalSlots = $state(0);
@@ -78,6 +83,7 @@ export class MemoryBookController {
     this.fields = undefined;
     this.recall = false;
     this.groups = null;
+    this.channels = null;
     this.readSlots = 0;
     this.totalSlots = 0;
     this.partial = false;
@@ -173,10 +179,11 @@ export class MemoryBookController {
     this.status = 'idle';
     this.error = null;
     this.partial = false;
+    this.channels = null;
+    this.groups = null;
     this.entries = [];
     this.fields = undefined;
     this.recall = false;
-    this.groups = null;
     this.readSlots = 0;
     this.totalSlots = 0;
   }
@@ -280,6 +287,7 @@ export class MemoryBookController {
   #recordSpans(page: MemoryPageDto): void {
     this.addressing = page.addressing;
     this.groups = page.groups;
+    this.channels = page.channels;
     this.recall = page.recall;
     if (page.fields !== undefined) this.fields = page.fields;
     // The span is uniform across groups on the shipped profiles (the record

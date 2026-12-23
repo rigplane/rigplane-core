@@ -77,6 +77,7 @@
     getFilterShapeControlFeedback,
     deriveMemoryPanelProps, getMemoryHandlers,
   } from '$lib/runtime/adapters/panel-adapters';
+  import { requestRadioClear, requestRadioStore } from '$lib/runtime/commands/panel-commands';
   import { rfPowerScale, singleReadoutAbSelection, toRitXitProps } from '$lib/runtime/props/panel-props';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
   import {
@@ -782,11 +783,22 @@
     }
     const memory = caps.memory;
     const readable = memoryReadable;
+    // MOR-6205: the window's Store/Clear follow what the server publishes —
+    // the same `memory_write` / `memory_clear` tags the old window's verbs
+    // need — never the model name.
+    const canStore = caps.capabilities.includes('memory_write');
+    const canClear = caps.capabilities.includes('memory_clear');
     let numberSelect: MemoryWindowRadio['numberSelect'] = null;
     if (!readable && memory?.addressing === 'channel') {
       const first = Math.max(1, memory.firstChannel);
       const last = Math.min(99, memory.lastChannel);
       if (first <= last) numberSelect = { first, last };
+    }
+    // MOR-6205: a channel write with no memory section at all (the IC-905:
+    // write, no read, no section) still gets the number grid — over the
+    // old window's 1-99 range, the same bare select + write it sends.
+    if (!readable && numberSelect === null && canStore) {
+      numberSelect = { first: 1, last: 99 };
     }
     if (!readable && numberSelect === null) {
       if (memoryRadioKey !== null) {
@@ -813,6 +825,13 @@
       memoryBook.reset(); // a radio or connection change drops the book
       memoryRadioKey = key;
     }
+    // MOR-6205: the Store/Clear verdicts resolve after the read-back of
+    // the chosen slot (fetchPage for that group and channel) — or `null`
+    // for a radio the program cannot read back.
+    const readSlot = async (group: number, channel: number) => {
+      const page = await memoryHandlers.fetchPage({ group, start: channel, count: 1 });
+      return page.entries[0] ?? null;
+    };
     memoryRadio = {
       name: caps.model,
       readable,
@@ -821,6 +840,10 @@
       live: true,
       onTune: memoryHandlers.onRecallListed,
       onTuneNumber: memoryHandlers.onRecall,
+      canStore,
+      canClear,
+      onStore: (request) => requestRadioStore(request, readSlot, readable),
+      onClear: (request) => requestRadioClear(request, readSlot, readable),
     };
   });
   /** The radio's observed memory channel; the group is unreported, never guessed. */

@@ -26,6 +26,17 @@
      */
     onRename?: (row: MemoryRow) => void;
     onDelete?: (row: MemoryRow) => void;
+    /**
+     * MOR-6205: Clear a stored radio channel (the radio place only).
+     * Unreadable rows keep no action, like with tune. Never combined with
+     * rename/delete — those belong to the local catalogue.
+     */
+    onClear?: (row: MemoryRow) => void;
+    /**
+     * MOR-6205: why Clear is unavailable (a lost connection) — the buttons
+     * render visibly off, never silently dead.
+     */
+    clearDisabledReason?: string;
   }
 </script>
 
@@ -33,7 +44,7 @@
   import { t } from '$lib/i18n';
   import UiButton from '../components-v2/ui/UiButton.svelte';
 
-  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune, onRename, onDelete }: MemoryChannelTableProps = $props();
+  let { rows, columns, sort, dir, rxKey, groupLabel, onSort, onTune, onRename, onDelete, onClear, clearDisabledReason }: MemoryChannelTableProps = $props();
 
   const COL_WIDTH: Record<MemoryColumnId, string> = {
     number: '3.75rem',
@@ -56,7 +67,8 @@
   };
 
   let template = $derived(columns.map((column) => COL_WIDTH[column]).join(' '));
-  let hasActions = $derived(onRename !== undefined && onDelete !== undefined);
+  let hasActions = $derived((onRename !== undefined && onDelete !== undefined) || onClear !== undefined);
+  let clearDisabled = $derived(clearDisabledReason !== undefined);
 
   function label(row: MemoryRow): string {
     // One spoken description per row, the picture's aria-label shape.
@@ -148,7 +160,22 @@
             </span>
             {#if columns.includes('group')}<span class="mw-group">{groupLabel(row.group)}</span>{/if}
           </button>
-          {#if hasActions}
+          {#if onClear !== undefined}
+            <!-- MOR-6205: the radio place's Clear sits OUTSIDE the tune face
+                 for the same reason (never a button inside a button). -->
+            <span class="mw-actions">
+              <UiButton
+                icon
+                label={t('core.memory.window.clear')}
+                title={clearDisabledReason ?? t('core.memory.window.clear')}
+                testid="mw-clear-{row.key}"
+                disabled={clearDisabled}
+                onclick={() => onClear?.(row)}
+              >
+                {#snippet children()}<svg viewBox="0 0 24 24" aria-hidden="true" class="mw-action-icon"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" /></svg>{/snippet}
+              </UiButton>
+            </span>
+          {:else if hasActions}
             <!-- MOR-6204: the local catalogue's row actions sit OUTSIDE the
                  tune face — a button inside a button is not valid HTML, and
                  the face stays a single "tune" target. -->

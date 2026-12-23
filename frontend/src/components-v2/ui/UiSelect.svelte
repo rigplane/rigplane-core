@@ -12,6 +12,8 @@
     options: UiSelectOption[];
     /** Guarded (aria-disabled), never native disabled: stays under the pointer so its title shows. */
     disabled?: boolean;
+    /** Test hook (`data-testid`), the repo convention for component tests. */
+    testid?: string;
     title?: string;
     id?: string;
     onchange?: (value: string) => void;
@@ -24,6 +26,7 @@
     ariaLabel,
     options,
     disabled = false,
+    testid,
     title,
     id = autoId,
     onchange,
@@ -51,6 +54,7 @@
   <div class="ui-control">
     <select
       {id}
+      data-testid={testid}
       value={value}
       onchange={handleChange}
       onpointerdown={guard}

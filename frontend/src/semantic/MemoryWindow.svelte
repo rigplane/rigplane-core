@@ -13,6 +13,11 @@
 -->
 <script module lang="ts">
   import type { MemoryBookController } from '../lib/runtime/memory-list.svelte';
+  import type {
+    RadioClearRequest,
+    RadioMemoryResult,
+    RadioStoreRequest,
+  } from '../lib/runtime/commands/panel-commands';
 
   export interface MemoryWindowRadio {
     /** Radio model for the place tab ("In radio · IC-705"). */
@@ -34,6 +39,23 @@
     onTune: (group: number, channel: number) => boolean;
     /** Select a channel by number (the existing `onRecall`). */
     onTuneNumber: (channel: number) => boolean;
+    /**
+     * MOR-6205: the `memory_write` tag. Store into the radio — without it
+     * (the FTX-1 has no channel write) no Store button is offered.
+     */
+    canStore?: boolean;
+    /**
+     * MOR-6205: the `memory_clear` tag. Clear a channel — without it (the
+     * IC-905) no Clear button is offered.
+     */
+    canClear?: boolean;
+    /**
+     * MOR-6205: store the VFO snapshot into the chosen slot; resolves with
+     * the read-back verdict for the window to report and apply to the row.
+     */
+    onStore?: (request: RadioStoreRequest) => Promise<RadioMemoryResult>;
+    /** MOR-6205: clear the chosen slot; resolves like `onStore`. */
+    onClear?: (request: RadioClearRequest) => Promise<RadioMemoryResult>;
   }
 
   export interface MemoryWindowLocal {
@@ -83,6 +105,7 @@
     type MemoryColumnId,
     type MemoryRow,
   } from './memory-window-model';
+  import { slotStatus } from './memory-list-format';
 
   let { radio, local, rx = null, vfo = null, onClose }: MemoryWindowProps = $props();
 
@@ -113,6 +136,10 @@
     place = untrack(() => hasRadioPlace) ? 'radio' : 'local';
     groupFilter = 'all';
     query = '';
+    // A pending write belongs to the old identity.
+    storeDialog = null;
+    clearDialog = null;
+    writeNotice = null;
   });
 
   // The local catalogue lives in the browser under the shared storage key;
@@ -331,6 +358,9 @@
     place = next;
     groupFilter = 'all';
     query = '';
+    storeDialog = null;
+    clearDialog = null;
+    writeNotice = null;
   }
 
   function handleSort(column: MemoryColumnId): void {
@@ -361,6 +391,307 @@
   function tuneNumber(channel: number): boolean {
     return radio?.live === true && radio.onTuneNumber(channel);
   }
+
+  // ── MOR-6205: Store into the radio / Clear a channel ──
+  // The buttons appear exactly where the server publishes the
+  // `memory_write` / `memory_clear` tags — the same set of radios the old
+  // window writes. The select carries the group and channel the window
+  // shows (never whatever group the radio happens to have selected); an
+  // occupied channel asks once before anything is sent, Clear asks once,
+  // and the read-back after the write lands reports plainly what happened
+  // and updates the row. Where the radio cannot report back, the window
+  // says only what was sent.
+
+  /** The current frequency and mode are known — the same rule as "Save
+   *  frequency" above: never a fabricated 0 Hz / '' or the UNKNOWN
+   *  stand-in for an unread mode. */
+  let storeKnown = $derived(
+    vfo !== null && Number.isFinite(vfo.frequencyHz) && vfo.mode !== '' && vfo.mode !== 'UNKNOWN',
+  );
+  let writable = $derived(radio !== null && radio.live);
+  let showStore = $derived(
+    place === 'radio' && radio !== null && radio.canStore === true && radio.onStore !== undefined,
+  );
+  let showClearPicker = $derived(
+    place === 'radio' && radio !== null && numberGrid && radio.canClear === true && radio.onClear !== undefined,
+  );
+  let showClearRow = $derived(
+    place === 'radio' && radio !== null && !numberGrid && radio.canClear === true && radio.onClear !== undefined,
+  );
+  /** The channel range the Store picker lists: the book's span on a
+   *  readable radio, the profile bounds on the number grid; null while the
+   *  book is unread. */
+  let storeSpan = $derived(
+    place === 'radio' && radio !== null
+      ? numberGrid && radio.numberSelect !== null
+        ? { first: radio.numberSelect.first, last: radio.numberSelect.last }
+        : radio.readable ? radio.book.channels : null
+      : null,
+  );
+  /** The group Store writes to: the window's chosen group, else the first. */
+  let storeDefaultGroup = $derived(
+    place === 'radio' && radio !== null && !numberGrid && groups !== null
+      ? groupFilter === 'all' ? groups.first : groupFilter
+      : null,
+  );
+
+  type StoreConfirm = {
+    status: 'stored' | 'unreadable';
+    name: string;
+    frequencyHz: number | null;
+    mode: string;
+  };
+  type StoreDialogState = {
+    group: number | null;
+    channel: number;
+    snapshot: { frequencyHz: number; mode: string };
+    confirm: StoreConfirm | null;
+  };
+  let storeDialog = $state<StoreDialogState | null>(null);
+
+  type ClearDialogState = { group: number | null; channel: number; name: string | null; pick: boolean };
+  let clearDialog = $state<ClearDialogState | null>(null);
+
+  /** The last write's plain-words outcome (working, then the verdict). */
+  let writeNotice = $state<string | null>(null);
+
+  /** `Group 0 · 05` on a grouped radio, `05` elsewhere. */
+  function slotLabel(group: number | null, channel: number): string {
+    const num = String(channel).padStart(2, '0');
+    return group !== null && hasGroups ? `${groupLabel(group)} · ${num}` : num;
+  }
+
+  /** One picker row per channel: stored shows its name, empty says Empty,
+   *  unreadable says Unreadable — and a slot the radio did not report is
+   *  the bare number, never a guess about stored or free. */
+  function channelOptions(group: number | null, span: { first: number; last: number }): UiSelectOption[] {
+    const options: UiSelectOption[] = [];
+    for (let channel = span.first; channel <= span.last; channel += 1) {
+      const num = String(channel).padStart(2, '0');
+      const entry = group === null
+        ? undefined
+        : radio?.book.entries.find((candidate) => candidate.group === group && candidate.channel === channel);
+      if (entry === undefined) {
+        options.push({ value: String(channel), label: num });
+        continue;
+      }
+      switch (slotStatus(entry)) {
+        case 'stored': {
+          const name = entry.name?.trim() !== '' && entry.name !== undefined ? entry.name
+            : entry.frequencyHz != null ? formatFrequencyText(entry.frequencyHz) : '';
+          options.push({ value: String(channel), label: name !== '' ? `${num} · ${name}` : num });
+          break;
+        }
+        case 'empty':
+          options.push({ value: String(channel), label: `${num} · ${t('core.memory.window.channelEmpty')}` });
+          break;
+        default:
+          options.push({ value: String(channel), label: `${num} · ${t('core.memory.window.unreadable')}` });
+          break;
+      }
+    }
+    return options;
+  }
+
+  /** The suggested channel is a genuinely empty one — a stored or
+   *  unreadable slot is never offered as free, and with no empty slot the
+   *  first channel (whose question the Store press then asks). */
+  function suggestedChannel(group: number | null, span: { first: number; last: number }): number {
+    if (group !== null && radio !== null) {
+      for (let channel = span.first; channel <= span.last; channel += 1) {
+        const entry = radio.book.entries.find(
+          (candidate) => candidate.group === group && candidate.channel === channel,
+        );
+        if (entry !== undefined && slotStatus(entry) === 'empty') return channel;
+      }
+    }
+    return span.first;
+  }
+
+  function openStoreDialog(): void {
+    if (!showStore || !writable || !storeKnown || vfo === null || storeSpan === null) return;
+    const group = storeDefaultGroup;
+    // A readable radio without the book's groups cannot name a slot yet.
+    if (!numberGrid && group === null) return;
+    storeDialog = {
+      group,
+      channel: suggestedChannel(group, storeSpan),
+      snapshot: { frequencyHz: vfo.frequencyHz, mode: vfo.mode },
+      confirm: null,
+    };
+    writeNotice = null;
+  }
+
+  function closeStoreDialog(): void {
+    storeDialog = null;
+  }
+
+  function handleStoreGroup(value: string): void {
+    if (storeDialog === null || storeSpan === null) return;
+    const group = Number(value);
+    storeDialog = { ...storeDialog, group, channel: suggestedChannel(group, storeSpan), confirm: null };
+  }
+
+  function handleStoreChannel(value: string): void {
+    if (storeDialog === null) return;
+    storeDialog = { ...storeDialog, channel: Number(value) };
+  }
+
+  /** The Store press: a known-occupied slot asks once (the unreadable
+   *  question says its content cannot be read) — the press answering that
+   *  question sends; an empty or unknown slot is stored without a question. */
+  function confirmStoreDialog(): void {
+    const dialog = storeDialog;
+    if (dialog === null || radio === null) return;
+    if (dialog.confirm !== null) {
+      void sendStore(dialog);
+      return;
+    }
+    if (dialog.group !== null) {
+      const entry = radio.book.entries.find(
+        (candidate) => candidate.group === dialog.group && candidate.channel === dialog.channel,
+      );
+      if (entry !== undefined) {
+        const status = slotStatus(entry);
+        if (status === 'stored' || status === 'unreadable') {
+          storeDialog = {
+            ...dialog,
+            confirm: {
+              status,
+              name: entry.name?.trim() ? (entry.name as string) : '',
+              frequencyHz: entry.frequencyHz ?? null,
+              mode: entry.mode ?? '',
+            },
+          };
+          return;
+        }
+      }
+    }
+    void sendStore(dialog);
+  }
+
+  async function sendStore(dialog: StoreDialogState): Promise<void> {
+    const send = radio?.onStore;
+    if (send === undefined) return;
+    const slot = slotLabel(dialog.group, dialog.channel);
+    storeDialog = null;
+    writeNotice = t('core.memory.window.writeWorkingStore', { slot });
+    const result = await send({
+      group: dialog.group,
+      channel: dialog.channel,
+      frequencyHz: dialog.snapshot.frequencyHz,
+      mode: dialog.snapshot.mode,
+    });
+    applyWriteResult(result, slot);
+  }
+
+  function openClearRow(row: MemoryRow): void {
+    if (!showClearRow || !writable) return;
+    clearDialog = {
+      group: row.group,
+      channel: row.channel,
+      name: row.name.trim() !== '' ? row.name : null,
+      pick: false,
+    };
+    writeNotice = null;
+  }
+
+  function openClearPicker(): void {
+    if (!showClearPicker || !writable || storeSpan === null) return;
+    clearDialog = { group: null, channel: suggestedChannel(null, storeSpan), name: null, pick: true };
+    writeNotice = null;
+  }
+
+  function closeClearDialog(): void {
+    clearDialog = null;
+  }
+
+  function handleClearChannel(value: string): void {
+    if (clearDialog === null) return;
+    clearDialog = { ...clearDialog, channel: Number(value) };
+  }
+
+  /** Clear asks once: the dialog itself is the question. */
+  async function confirmClearDialog(): Promise<void> {
+    const dialog = clearDialog;
+    const send = radio?.onClear;
+    if (dialog === null || send === undefined) return;
+    const slot = slotLabel(dialog.group, dialog.channel);
+    clearDialog = null;
+    writeNotice = t('core.memory.window.writeWorkingClear', { slot });
+    applyWriteResult(await send({ group: dialog.group, channel: dialog.channel }), slot);
+  }
+
+  /** The read-back entry replaces its row (a cleared slot drops it); the
+   *  notice says plainly what happened — never silence. */
+  function applyWriteResult(result: RadioMemoryResult, slot: string): void {
+    const entry = result.entry;
+    if (entry !== null) {
+      const book = radio?.book;
+      if (book !== undefined) {
+        const key = `${entry.group}/${entry.channel}`;
+        const rest = book.entries.filter((candidate) => `${candidate.group}/${candidate.channel}` !== key);
+        book.entries = rowFromEntry(entry, book.recall) === null ? rest : [...rest, entry];
+      }
+    }
+    const landed = entry !== null ? slotLabel(entry.group, entry.channel) : slot;
+    switch (result.outcome) {
+      case 'stored': writeNotice = t('core.memory.window.storeOk', { slot: landed }); break;
+      case 'not-stored': writeNotice = t('core.memory.window.storeNotStored', { slot }); break;
+      case 'mismatch':
+        writeNotice = t('core.memory.window.storeMismatch', {
+          slot,
+          frequency: entry?.frequencyHz != null ? formatFrequencyText(entry.frequencyHz) : '',
+          mode: entry?.mode ?? '',
+        });
+        break;
+      case 'cleared': writeNotice = t('core.memory.window.clearOk', { slot: landed }); break;
+      case 'still-stored': writeNotice = t('core.memory.window.clearStillStored', { slot }); break;
+      case 'unread': writeNotice = t('core.memory.window.readBackFailed', { slot }); break;
+      case 'sent': writeNotice = t('core.memory.window.writeSent', { slot }); break;
+      case 'refused': writeNotice = result.message ?? t('core.memory.window.writeFailed'); break;
+    }
+  }
+
+  let storeGroupOptions = $derived<UiSelectOption[]>(
+    groups !== null
+      ? Array.from({ length: groups.last - groups.first + 1 }, (_, i) => {
+        const group = groups.first + i;
+        return { value: String(group), label: groupLabel(group) };
+      })
+      : [],
+  );
+
+  let storeConfirmText = $derived.by(() => {
+    const dialog = storeDialog;
+    if (dialog?.confirm == null) return null;
+    const slot = slotLabel(dialog.group, dialog.channel);
+    if (dialog.confirm.status === 'unreadable') {
+      return t('core.memory.window.storeConfirmUnknown', {
+        slot,
+        frequency: formatFrequencyText(dialog.snapshot.frequencyHz),
+        mode: dialog.snapshot.mode,
+      });
+    }
+    const name = dialog.confirm.name !== ''
+      ? dialog.confirm.name
+      : dialog.confirm.frequencyHz != null ? formatFrequencyText(dialog.confirm.frequencyHz) : '';
+    return t('core.memory.window.storeConfirmOverwrite', {
+      slot,
+      name,
+      frequency: dialog.confirm.frequencyHz != null ? formatFrequencyText(dialog.confirm.frequencyHz) : '',
+      mode: dialog.confirm.mode,
+    });
+  });
+
+  let clearConfirmText = $derived.by(() => {
+    const dialog = clearDialog;
+    if (dialog === null) return '';
+    const slot = slotLabel(dialog.group, dialog.channel);
+    return dialog.name !== null
+      ? t('core.memory.window.clearConfirmNamed', { slot, name: dialog.name })
+      : t('core.memory.window.clearConfirm', { slot });
+  });
 
   function handleClose(): void {
     radio?.book.pause(); // closing the window stops the asking, keeps the rows
@@ -520,6 +851,37 @@
         />
       </div>
     {/if}
+    {#if place === 'radio' && showStore}
+      <!-- MOR-6205: the current frequency and mode into the radio's chosen
+           channel. Unavailable it says WHY in a floating tooltip (unknown
+           reading, unread book, lost connection), never a text block. -->
+      <div class="mw-write">
+        <UiButton
+          testid="mw-store"
+          disabled={!writable || !storeKnown || storeSpan === null}
+          title={!writable
+            ? t('core.memory.window.connectionLost')
+            : !storeKnown ? saveDisabledReason : storeSpan === null ? t('core.memory.window.reading') : undefined}
+          haspopupDialog
+          expanded={storeDialog !== null}
+          onclick={openStoreDialog}
+        >{#snippet children()}{t('core.memory.window.storeButton')}{/snippet}</UiButton>
+      </div>
+    {/if}
+    {#if place === 'radio' && showClearPicker}
+      <!-- MOR-6205: the number grid's channels cannot be read back, so both
+           the target and the question live in one dialog. -->
+      <div class="mw-write">
+        <UiButton
+          testid="mw-clear-open"
+          disabled={!writable}
+          title={!writable ? t('core.memory.window.connectionLost') : undefined}
+          haspopupDialog
+          expanded={clearDialog !== null}
+          onclick={openClearPicker}
+        >{#snippet children()}{t('core.memory.window.clearButton')}{/snippet}</UiButton>
+      </div>
+    {/if}
   </div>
 
   {#if !numberGrid && hasGroups}
@@ -541,6 +903,12 @@
 
   {#if lostConnection}
     <p class="mw-notice" role="status" data-testid="mw-lost">{t('core.memory.window.connectionLost')}</p>
+  {/if}
+
+  {#if writeNotice !== null}
+    <!-- MOR-6205: the last Store/Clear's plain-words outcome — working,
+         then the read-back verdict. Never silence, success or failure. -->
+    <p class="mw-write-notice" role="status" data-testid="mw-write-notice">{writeNotice}</p>
   {/if}
 
   {#if numberGrid && radio?.numberSelect}
@@ -648,6 +1016,10 @@
               onTune={tune}
               onRename={place === 'local' ? openRenameDialog : undefined}
               onDelete={place === 'local' ? deleteLocal : undefined}
+              onClear={showClearRow ? openClearRow : undefined}
+              clearDisabledReason={showClearRow && !writable
+                ? t('core.memory.window.connectionLost')
+                : undefined}
             />
           {/if}
           {#if book?.status === 'error'}
@@ -754,6 +1126,98 @@
       disabled={nameDialog?.kind === 'rename' && nameDraft.trim() === ''}
       onclick={confirmNameDialog}
     >{#snippet children()}{t('common.action.save')}{/snippet}</UiButton>
+  {/snippet}
+</UiDialog>
+</div>
+
+<!-- MOR-6205: Store into the radio — the group and channel the write goes
+     to. A known-occupied slot swaps the pickers for one question (the
+     unreadable question says its content cannot be read); an empty or
+     unknown slot is stored on the Store press, no second question. -->
+<div class="mw-dialog-host">
+<UiDialog
+  open={storeDialog !== null}
+  title={t('core.memory.window.storeTitle')}
+  onClose={closeStoreDialog}
+>
+  {#snippet meta()}
+    {#if storeDialog !== null}
+      {formatFrequencyText(storeDialog.snapshot.frequencyHz)} {storeDialog.snapshot.mode}
+    {/if}
+  {/snippet}
+  {#snippet children()}
+    {#if storeDialog !== null}
+      {#if storeDialog.confirm !== null}
+        <p class="mw-ask" data-testid="mw-store-ask">{storeConfirmText}</p>
+      {:else if storeSpan !== null}
+        <div class="mw-pick">
+          {#if storeDialog.group !== null && storeGroupOptions.length > 1}
+            <UiSelect
+              label={t('core.memory.window.column.group')}
+              options={storeGroupOptions}
+              value={String(storeDialog.group)}
+              testid="mw-store-group"
+              onchange={handleStoreGroup}
+            />
+          {/if}
+          <UiSelect
+            label={t('core.memory.window.column.number')}
+            options={channelOptions(storeDialog.group, storeSpan)}
+            value={String(storeDialog.channel)}
+            testid="mw-store-channel"
+            onchange={handleStoreChannel}
+          />
+        </div>
+      {/if}
+    {/if}
+  {/snippet}
+  {#snippet footer()}
+    <UiButton testid="mw-store-cancel" onclick={closeStoreDialog}>
+      {#snippet children()}{t('common.action.cancel')}{/snippet}
+    </UiButton>
+    <UiButton
+      variant="primary"
+      testid="mw-store-go"
+      onclick={confirmStoreDialog}
+    >{#snippet children()}{t('core.memory.window.store')}{/snippet}</UiButton>
+  {/snippet}
+</UiDialog>
+</div>
+
+<!-- MOR-6205: Clear a channel — the dialog itself is the one question. On
+     the number grid it also carries the channel picker (the bare number:
+     what the radio holds there cannot be read, so nothing is claimed). -->
+<div class="mw-dialog-host">
+<UiDialog
+  open={clearDialog !== null}
+  title={t('core.memory.window.clearTitle')}
+  onClose={closeClearDialog}
+>
+  {#snippet children()}
+    {#if clearDialog !== null}
+      {#if clearDialog.pick && storeSpan !== null}
+        <div class="mw-pick">
+          <UiSelect
+            label={t('core.memory.window.column.number')}
+            options={channelOptions(null, storeSpan)}
+            value={String(clearDialog.channel)}
+            testid="mw-clear-channel"
+            onchange={handleClearChannel}
+          />
+        </div>
+      {/if}
+      <p class="mw-ask" data-testid="mw-clear-ask">{clearConfirmText}</p>
+    {/if}
+  {/snippet}
+  {#snippet footer()}
+    <UiButton testid="mw-clear-cancel" onclick={closeClearDialog}>
+      {#snippet children()}{t('common.action.cancel')}{/snippet}
+    </UiButton>
+    <UiButton
+      variant="danger"
+      testid="mw-clear-go"
+      onclick={() => void confirmClearDialog()}
+    >{#snippet children()}{t('core.memory.window.clear')}{/snippet}</UiButton>
   {/snippet}
 </UiDialog>
 </div>
@@ -942,6 +1406,37 @@
     display: contents;
   }
 
+  /* MOR-6205: the Store/Clear toolbar wrappers — transparent on the
+     desktop, their own full-width row on the phone, like .mw-save. */
+  .mw-write {
+    display: contents;
+  }
+
+  /* MOR-6205: the last Store/Clear's plain-words outcome — working, then
+     the read-back verdict. The full-width strip above the kept list, the
+     lost-connection sentence's seat without its danger colour (a success
+     is not an error). */
+  .mw-write-notice {
+    margin: 0;
+    padding: 8px var(--ui-pad);
+    border-bottom: 1px solid var(--ui-line);
+    font-size: 13px;
+    flex: none;
+  }
+
+  /* MOR-6205: the Store/Clear question in the dialog — plain 14px body
+     text, never an explanation block. */
+  .mw-ask {
+    margin: 0;
+    font-size: 14px;
+  }
+
+  /* MOR-6205: the Store/Clear pickers stack with the dialog's own gap. */
+  .mw-pick {
+    display: grid;
+    gap: var(--ui-gap);
+  }
+
   /* MOR-6204: the lost-connection sentence — plain words, full width, above
      the kept rows so nothing reads as silently dead. */
   .mw-notice {
@@ -1074,6 +1569,16 @@
     }
 
     .mw-save :global(.ui-button) {
+      width: 100%;
+    }
+
+    /* MOR-6205: Store/Clear join them — one button per row on the phone. */
+    .mw-write {
+      display: block;
+      width: 100%;
+    }
+
+    .mw-write :global(.ui-button) {
       width: 100%;
     }
 
