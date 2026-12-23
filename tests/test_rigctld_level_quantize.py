@@ -190,7 +190,7 @@ class _NoDomainRadio:
 
 
 def _routing(radio: object) -> YaesuRouting:
-    return YaesuRouting(radio, max_power_w=100.0)
+    return YaesuRouting(radio, max_power_w=100.0, hamlib_model_id=None)
 
 
 def test_domain_double_satisfies_protocol() -> None:
