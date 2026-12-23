@@ -53,6 +53,13 @@ pytestmark = [
 ]
 
 
+class _ForeignTxCut(AssertionError):
+    """PTT-off was written under the operator's transmission.
+
+    The only failure an xfail row expects: a setup step that fails stays red.
+    """
+
+
 @pytest.fixture
 async def stack(tmp_path: Path) -> AsyncIterator[_Stack]:
     built = await _stand_up_stack(
@@ -78,14 +85,35 @@ def _ptt_off_writes(stack: _Stack, since: float) -> list[tuple[float, bool]]:
     return [w for w in stack.sim.ptt_set_writes if w[0] > since and not w[1]]
 
 
+def _expect_left_alone(stack: _Stack, since: float) -> None:
+    offs = _ptt_off_writes(stack, since)
+    if offs:
+        raise _ForeignTxCut(f"PTT-off written under the operator's TX: {offs}")
+
+
 async def _reconnect(stack: _Stack) -> None:
+    """Drop the radio link and wait until managed TX has the new session.
+
+    The LAN link is back before the managed-TX provider is; only the new
+    provider can write the release, so waiting for less would let a row pass
+    without ever giving it the chance.
+    """
     token = stack.sim.token
+    before = stack.composition.authority.snapshot_nowait().provider_generation
+    assert before is not None
     stack.sim.drop_session(at=0.05, notice=True)
     await _wait_recovered(stack.sim, stack.radio, token, _BUDGETS["drop_notice"])
+    end = time.monotonic() + _GATE_TIMEOUT_S
+    while True:
+        now = stack.composition.authority.snapshot_nowait().provider_generation
+        if now is not None and now != before:
+            return
+        assert time.monotonic() < end, "managed TX did not re-arm after the reconnect"
+        await asyncio.sleep(0.05)
 
 
 @pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="MOR-6200: a reconnect releases it"
+    strict=True, raises=_ForeignTxCut, reason="MOR-6200: a reconnect releases it"
 )
 async def test_a_reconnect_leaves_the_operators_transmission_alone(
     stack: _Stack,
@@ -94,7 +122,7 @@ async def test_a_reconnect_leaves_the_operators_transmission_alone(
     since = time.monotonic()
     await _reconnect(stack)
     await asyncio.sleep(_SETTLE_S)
-    assert _ptt_off_writes(stack, since) == []
+    _expect_left_alone(stack, since)
 
 
 async def test_a_reconnect_still_releases_our_own_transmission(
@@ -114,7 +142,7 @@ async def test_a_reconnect_still_releases_our_own_transmission(
 
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
+    raises=_ForeignTxCut,
     reason="MOR-6200: stopping remote audio releases it",
 )
 async def test_stopping_remote_audio_leaves_the_operators_transmission_alone(
@@ -139,13 +167,16 @@ async def test_stopping_remote_audio_leaves_the_operators_transmission_alone(
 
     try:
         await audio.send({"type": "audio_start", "direction": "tx"})
+        await audio._until(lambda m: m.get("type") == "audio_tx_format")  # noqa: SLF001
         await hold(2.0)
         _front_panel_key(stack)
         await hold(2.0)
+        # The claim must still be there, or the stop has nothing to release.
+        assert stack.web._controller._audio is not None  # noqa: SLF001
         since = time.monotonic()
         await audio.send({"type": "audio_stop", "direction": "tx"})
         await hold(_SETTLE_S)
-        assert _ptt_off_writes(stack, since) == []
+        _expect_left_alone(stack, since)
     finally:
         await audio.close()
         await control.close()
