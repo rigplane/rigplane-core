@@ -207,12 +207,16 @@ export function observedRadioKey(
   rows: readonly MemoryRow[],
 ): string | null {
   if (rx === null) return null;
-  // The radio's report carries no group on every profile; match it when known.
-  const row = rows.find(
+  const matches = rows.filter(
     (candidate) => candidate.status === 'stored' && candidate.channel === rx.channel
       && (rx.group === null || candidate.group === rx.group),
   );
-  return row?.key ?? null;
+  // The radio's report carries no group on every profile. When the group is
+  // unknown, the channel number alone must name exactly one row: two groups
+  // holding the same channel number makes the mark a guess, and a wrong mark
+  // on another group's station is worse than none.
+  if (matches.length !== 1) return null;
+  return matches[0].key;
 }
 
 /**

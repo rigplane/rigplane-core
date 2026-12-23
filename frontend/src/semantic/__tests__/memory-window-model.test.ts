@@ -150,11 +150,16 @@ describe('observed keys', () => {
   ];
 
   it('marks only the observed channel, matching the group when it is known', () => {
-    expect(observedRadioKey({ group: null, channel: 3 }, rows)).toBe('radio/0/3');
+    // Group unknown (no profile reports it) and two groups hold channel 3:
+    // the mark would be a guess — no mark (MOR-6204).
+    expect(observedRadioKey({ group: null, channel: 3 }, rows)).toBeNull();
     expect(observedRadioKey({ group: 1, channel: 3 }, rows)).toBe('radio/1/3');
     expect(observedRadioKey({ group: null, channel: 4 }, rows)).toBeNull(); // unreadable
     expect(observedRadioKey({ group: null, channel: 9 }, rows)).toBeNull();
     expect(observedRadioKey(null, rows)).toBeNull();
+    // A group-less report still marks the row the number names unambiguously.
+    const unique = [...rows, rowFromEntry({ ...stored, channel: 7 }, true)!];
+    expect(observedRadioKey({ group: null, channel: 7 }, unique)).toBe('radio/0/7');
   });
 
   it('marks a local row only when the observed VFO matches frequency and mode', () => {
