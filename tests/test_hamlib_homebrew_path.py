@@ -9,6 +9,7 @@ back to those prefixes on macOS.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -265,34 +266,34 @@ def test_cli_discover_hamlib_candidates_from_homebrew(
 ) -> None:
     """``discover --hamlib-candidates`` reports Homebrew's catalog on a Finder PATH.
 
-    Neither the catalog loader nor the tool resolver is replaced: the real
-    lookup finds the fake executable ``rigctld`` in the patched prefix.
+    The real lookup finds the fake ``rigctld`` in the patched prefix; the
+    ``-l`` query it would run answers with a recorded catalog.
     """
     from cli_main_harness import run_main
 
+    monkeypatch.setattr("logging.basicConfig", lambda **_kwargs: None)
     homebrew = tmp_path / "opt-homebrew" / "bin"
-    homebrew.mkdir(parents=True)
-    args_file = tmp_path / "rigctld-args.txt"
-    # A real executable: it records its arguments, then prints the recorded
-    # ``rigctld -l`` table.
-    rigctld = homebrew / "rigctld"
-    rigctld.write_text(
-        f'#!/bin/sh\necho "$@" > "{args_file}"\nexec /bin/cat "{_FIXTURE}"\n',
-        encoding="utf-8",
-    )
-    rigctld.chmod(0o755)
+    rigctld = _tool(homebrew, "rigctld")
     # A controlled PATH holding no Hamlib tools: a machine Hamlib must not
     # change what the fallback finds.
-    empty_bin = tmp_path / "empty-bin"
-    empty_bin.mkdir()
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setenv("PATH", str(empty_bin))
-    monkeypatch.setattr(hamlib_models, "_MACOS_HOMEBREW_TOOL_DIRS", (str(homebrew),))
+    _pin_homebrew_fallback(monkeypatch, tmp_path, homebrew)
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        # Like ``exec``: a tool that is nowhere raises, so ``rigctl`` cannot
+        # answer for a prefix that holds only ``rigctld``.
+        if not Path(args[0]).is_file():
+            raise FileNotFoundError(args[0])
+        calls.append(list(args))
+        return subprocess.CompletedProcess(
+            args, 0, stdout=_FIXTURE.read_text(encoding="utf-8"), stderr=""
+        )
+
+    monkeypatch.setattr(hamlib_models.subprocess, "run", fake_run)
     monkeypatch.setattr(
         "rigplane.discovery.discover_serial_radios", AsyncMock(return_value=[])
     )
 
-    _patient_hamlib_tools(monkeypatch)
     run = run_main(
         ["--json", "discover", "--serial-only", "--hamlib-candidates"],
         monkeypatch,
@@ -306,7 +307,7 @@ def test_cli_discover_hamlib_candidates_from_homebrew(
     assert catalog["sourceTool"] == "rigctld"
     assert catalog["modelCount"] > 0
     assert catalog["degradedReason"] is None
-    assert args_file.read_text(encoding="utf-8").strip() == "-l"
+    assert calls == [[str(rigctld), "-l"]]
 
 
 def test_bridge_keeps_absolute_path_found_on_path(monkeypatch, tmp_path: Path) -> None:
@@ -378,16 +379,26 @@ def _recorded_argv(args_file: Path) -> list[str]:
     return args_file.read_text(encoding="utf-8").split("\0")[:-1]
 
 
-def _patient_hamlib_tools(monkeypatch) -> None:
-    """Keep the real loaders, with a timeout a loaded CI machine can meet.
+def _fake_caps_query(monkeypatch) -> list[list[str]]:
+    """Answer the Hamlib ``--dump-caps`` query without a child process.
 
-    The fakes are shell scripts; the loaders' 2 s default is for a local
-    binary and expired under load, which turned a launch into a degraded
-    result.
+    The resolver stays real; only the synchronous query is faked, so a loaded
+    machine cannot run it past the loader's own deadline. Other programs run
+    as usual.
     """
-    for loader in (load_hamlib_caps, load_hamlib_model_catalog):
-        first, _timeout = loader.__defaults__
-        monkeypatch.setattr(loader, "__defaults__", (first, 60.0))
+    calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def fake_run(args, *rest, **kwargs):
+        if Path(str(args[0])).name not in ("rigctl", "rigctld"):
+            return real_run(args, *rest, **kwargs)
+        calls.append(list(args))
+        return subprocess.CompletedProcess(
+            args, 0, stdout=_DUMP_CAPS_FIXTURE.read_text(encoding="utf-8"), stderr=""
+        )
+
+    monkeypatch.setattr(hamlib_models.subprocess, "run", fake_run)
+    return calls
 
 
 def _pin_homebrew_fallback(monkeypatch, tmp_path: Path, homebrew: Path) -> None:
@@ -404,20 +415,16 @@ def test_cli_convert_writes_draft_from_homebrew_rigctl(
 ) -> None:
     """``convert`` through the shipped CLI resolves a Homebrew ``rigctl``.
 
-    Neither the resolver nor the caps loader is replaced: the real lookup
-    finds the fake ``rigctl`` in the patched prefix, the fake answers
-    ``--dump-caps`` with a recorded fixture, and the draft reflects it.
+    The real lookup finds the fake ``rigctl`` in the patched prefix; the
+    ``--dump-caps`` query it would run answers with a recorded fixture.
     """
     from cli_main_harness import run_main
 
     monkeypatch.setattr("logging.basicConfig", lambda **_kwargs: None)
     homebrew = tmp_path / "homebrew" / "bin"
-    args_file = tmp_path / "rigctl-args.txt"
-    _write_homebrew_tool(
-        homebrew, "rigctl", f'exec /bin/cat "{_DUMP_CAPS_FIXTURE}"', args_file
-    )
+    rigctl = _tool(homebrew, "rigctl")
     _pin_homebrew_fallback(monkeypatch, tmp_path, homebrew)
-    _patient_hamlib_tools(monkeypatch)
+    calls = _fake_caps_query(monkeypatch)
 
     out = tmp_path / "ts480.draft.toml"
     run = run_main(["convert", "2028", "--draft-out", str(out)], monkeypatch, capsys)
@@ -428,7 +435,7 @@ def test_cli_convert_writes_draft_from_homebrew_rigctl(
     assert "hamlib_model_id = 2028" in text
     assert '"USB"' in text
     assert '"CW-R"' in text
-    assert _recorded_argv(args_file)[1:] == ["-m", "2028", "--dump-caps"]
+    assert calls == [[str(rigctl), "-m", "2028", "--dump-caps"]]
 
 
 class _FakeCivRadio:
@@ -480,10 +487,10 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
 ) -> None:
     """``validate --provider hamlib`` through the shipped CLI uses the fallback.
 
-    Neither the resolver, the caps loader nor ``HamlibBridge`` is replaced:
-    the real bridge spawns the fake ``rigctld`` from the patched prefix, and
-    the read-only hardware check completes against a fake radio. Only the
-    radio constructors and the TCP-ready poll are faked.
+    Neither the resolver nor ``HamlibBridge`` is replaced: the real bridge
+    spawns the fake ``rigctld`` from the patched prefix, and the read-only
+    hardware check completes against a fake radio. The caps query, the radio
+    constructors and the TCP-ready poll are faked.
     """
     from cli_main_harness import run_main
 
@@ -499,24 +506,31 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
     expected_rigctld = _write_homebrew_tool(
         homebrew, "rigctld", "exec /bin/sleep 300", args_file
     )
-    rigctl_args_file = tmp_path / "rigctl-args.txt"
-    _write_homebrew_tool(
-        homebrew, "rigctl", f'exec /bin/cat "{_DUMP_CAPS_FIXTURE}"', rigctl_args_file
-    )
+    rigctl = _tool(homebrew, "rigctl")
     _pin_homebrew_fallback(monkeypatch, tmp_path, homebrew)
-    _patient_hamlib_tools(monkeypatch)
+    caps_calls = _fake_caps_query(monkeypatch)
+    client_ports: list[int] = []
+    ready_ports: list[int] = []
 
     def fake_create_radio(config: object) -> object:
         if isinstance(config, RigctldBackendConfig):
+            client_ports.append(config.port)
             return _FakeHamlibCheckRadio()
         return _FakeCivRadio()
 
     monkeypatch.setattr("rigplane.backends.factory.create_radio", fake_create_radio)
 
     async def fake_tcp_ready(host: str, port: int, *, timeout: float = 10.0) -> bool:
+        ready_ports.append(port)
         await await_until(
             args_file.exists, timeout=10.0, description="the fake rigctld's record"
         )
+        # ``-r`` must name the bridge's live back-side listener.
+        arguments = _recorded_argv(args_file)[1:]
+        back_host, _, back_port = arguments[arguments.index("-r") + 1].rpartition(":")
+        _reader, writer = await asyncio.open_connection(back_host, int(back_port))
+        writer.close()
+        await writer.wait_closed()
         return True
 
     monkeypatch.setattr(_validate, "_await_tcp_ready", fake_tcp_ready)
@@ -549,13 +563,23 @@ def test_cli_validate_hamlib_spawns_fallback_rigctld(
     assert payload["mode"] == "hardware"
     assert payload["metadata"]["provider"] == "hamlib"
     artifact = validate_artifact_dict(payload)
-    checks = {c.check_id: c for level in artifact.levels for c in level.checks}
-    assert checks["meters.read"].status is CheckStatus.PASS, checks["meters.read"]
-    assert _recorded_argv(rigctl_args_file)[1:] == ["-m", "3091", "--dump-caps"]
+    meters = [
+        check
+        for level in artifact.levels
+        for check in level.checks
+        if check.check_id == "meters.read"
+    ]
+    assert len(meters) == 1
+    assert meters[0].status is CheckStatus.PASS, meters[0]
+    assert meters[0].evidence["value"] == 57
+    assert caps_calls == [[str(rigctl), "-m", "3091", "--dump-caps"]]
     launched, *arguments = _recorded_argv(args_file)
     assert launched == str(expected_rigctld)
     assert Path(launched).is_absolute()
-    flags = dict(zip(arguments[::2], arguments[1::2], strict=True))
-    assert sorted(flags) == ["-C", "-c", "-m", "-r", "-t"]
+    pairs = list(zip(arguments[::2], arguments[1::2], strict=True))
+    assert sorted(flag for flag, _ in pairs) == ["-C", "-T", "-c", "-m", "-r", "-t"]
+    flags = dict(pairs)
+    assert flags["-T"] == "127.0.0.1"
     assert flags["-m"] == "3091"
     assert flags["-r"].startswith("127.0.0.1:")
+    assert [int(flags["-t"])] == ready_ports == client_ports

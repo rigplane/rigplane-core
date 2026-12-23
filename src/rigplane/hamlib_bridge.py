@@ -171,6 +171,10 @@ class HamlibBridge:
             self.model,
             "-r",
             f"{self.host}:{self.back_port}",
+            # rigctld listens on 0.0.0.0 unless told otherwise, and it has no
+            # authentication: anyone on the LAN could key the radio (MOR-6225).
+            "-T",
+            self.host,
             "-t",
             str(self.front_port),
         ]
