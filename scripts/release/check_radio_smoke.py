@@ -267,9 +267,9 @@ def _prove_version_only(
     """Checks 1-4: prove FINAL differs from the candidate only in the version."""
     candidate_version, candidate_sha = candidate
     tag = f"v{candidate_version}"
-    code, resolved, err = _git(
-        repo, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"
-    )
+    # ``^0`` peels the tag like ``^{commit}``; MSYS git on Windows expands braces in an
+    # argv built by a non-MSYS parent (MOR-6142).
+    code, resolved, err = _git(repo, "rev-parse", "--verify", f"refs/tags/{tag}^0")
     resolved_sha = resolved.decode("ascii", errors="replace").strip()
     if code != 0 or not _is_hex_sha(resolved_sha):
         return [f"rc: tag {tag!r} does not resolve to a commit in {repo}"]
