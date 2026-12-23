@@ -95,6 +95,10 @@ vi.mock('$lib/stores/audio.svelte', () => ({
 vi.mock('$lib/transport/ws-client', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/transport/ws-client')>(),
   sendCommand: vi.fn<(typeof import('$lib/transport/ws-client'))['sendCommand']>(() => true),
+  // MOR-6204: the radio book is bound to the control session — the window
+  // reads only while a session is connected, so these tests drive one.
+  getControlSession: () => ({ state: 'connected', epoch: 1 }),
+  onControlSessionTransition: () => () => {},
 }));
 vi.mock('$lib/utils/tx-permit', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/utils/tx-permit')>(),

@@ -310,7 +310,8 @@ describe('MemoryWindow — the radio place', () => {
   });
 
   it('a radio that cannot recall shows the read-only note and untunable rows', async () => {
-    const book = new MemoryBookController(vi.fn(async () => ({ ...pageOf(0, 0, 25, FIELDS), recall: false })));
+    const book = new MemoryBookController(vi.fn(async (request: { group?: number; start?: number; count?: number }) =>
+      ({ ...pageOf(request.group ?? 0, request.start ?? 0, request.count ?? 25, FIELDS), recall: false })));
     const radio = radioOf({ book });
     const root = render({ radio });
     await untilStatus(book, 'ready');
