@@ -170,6 +170,21 @@ async function settleList(): Promise<void> {
   for (let turn = 0; turn < 50; turn++) { await Promise.resolve(); flushSync(); }
 }
 
+/**
+ * MOR-6204: `vi.waitFor` polls on a 1 s wall clock, which the full suite
+ * under load starves while the book's reply is still a few microtasks away
+ * (the MOR-5212 pattern). Drive the microtask queue instead: the wait ends
+ * when `check` holds, not when a wall-clock budget does.
+ */
+async function untilSettled(check: () => boolean, what: string): Promise<void> {
+  for (let turn = 0; turn < 1_000; turn++) {
+    await Promise.resolve();
+    flushSync();
+    if (check()) return;
+  }
+  expect(check(), `${what} (1_000 microtask turns)`).toBe(true);
+}
+
 beforeEach(() => {
   components = [];
   closeMemoryWindow();
@@ -255,11 +270,12 @@ describe('MOR-6204 — the Memory window is reachable in the phone layout', () =
     // then reads on through the same seam (panel-commands
     // `makeMemoryHandlers().fetchPage` → `runtime.fetchMemoryPage` →
     // http-client — the desktop's exact path).
-    await vi.waitFor(() => expect(requests.length).toBeGreaterThan(0));
+    await untilSettled(() => requests.length > 0, 'the first page request');
     expect(Object.fromEntries(requests[0].searchParams)).toEqual({ count: '25' });
-    await vi.waitFor(() => expect(
-      dialog!.querySelector('[data-testid="mw-row-radio/0/4"]'),
-    ).not.toBeNull());
+    await untilSettled(
+      () => dialog!.querySelector('[data-testid="mw-row-radio/0/4"]') !== null,
+      'the TEST RPT row',
+    );
   });
 });
 

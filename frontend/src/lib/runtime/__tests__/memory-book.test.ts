@@ -1,6 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
-import { MemoryBookController } from '../memory-list.svelte';
+import { MemoryBookController, type MemoryBookStatus } from '../memory-list.svelte';
 import type { MemoryEntryDto, MemoryField, MemoryPageDto } from '$lib/types/memory-list';
+
+/**
+ * MOR-6204: `vi.waitFor` polls on a 1 s wall clock, which the full suite
+ * under load starves while the page's reply is still a few microtasks away
+ * (the MOR-5212 pattern). Drive the microtask queue instead — the wait ends
+ * when the read ends, not when a clock budget does.
+ */
+async function untilStatus(book: MemoryBookController, status: MemoryBookStatus): Promise<void> {
+  for (let turn = 0; turn < 1_000 && book.status !== status; turn++) await Promise.resolve();
+  expect(book.status).toBe(status);
+}
 
 const FIELDS: MemoryField[] = ['name', 'frequency', 'mode', 'toneMode', 'tone', 'duplex', 'offset'];
 
@@ -41,7 +52,7 @@ describe('MemoryBookController', () => {
     const fetchPage = fetchOf(60, 1, FIELDS);
     const book = new MemoryBookController(fetchPage);
     book.load();
-    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    await untilStatus(book, 'ready');
 
     expect(fetchPage.mock.calls.map(([request]) => request)).toEqual([
       { count: 25 },
@@ -64,7 +75,7 @@ describe('MemoryBookController', () => {
     const fetchPage = fetchOf(3, 0);
     const book = new MemoryBookController(fetchPage);
     book.load();
-    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    await untilStatus(book, 'ready');
 
     expect(fetchPage.mock.calls.map(([request]) => request)).toEqual([{ count: 25 }]);
     expect(book.entries).toHaveLength(4);
@@ -98,14 +109,14 @@ describe('MemoryBookController', () => {
     fetchPage.mockImplementationOnce(() => Promise.reject(new Error('timeout')));
     const book = new MemoryBookController(fetchPage);
     book.load();
-    await vi.waitFor(() => expect(book.status).toBe('error'));
+    await untilStatus(book, 'error');
 
     expect(book.error).toBe('timeout');
     expect(book.partial).toBe(true);
     expect(book.entries).toHaveLength(25);
 
     book.retry();
-    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    await untilStatus(book, 'ready');
     expect(fetchPage.mock.calls.map(([request]) => request)).toEqual([
       { count: 25 },
       { group: 0, start: 25, count: 25 },
@@ -120,7 +131,7 @@ describe('MemoryBookController', () => {
     const fetchPage = vi.fn(async () => { throw new Error('lost'); });
     const book = new MemoryBookController(fetchPage);
     book.load();
-    await vi.waitFor(() => expect(book.status).toBe('error'));
+    await untilStatus(book, 'error');
 
     expect(book.partial).toBe(false);
     expect(book.entries).toHaveLength(0);
@@ -150,7 +161,7 @@ describe('MemoryBookController', () => {
     });
     const book = new MemoryBookController(fetchPage);
     book.load();
-    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    await untilStatus(book, 'ready');
 
     const group1Calls = fetchPage.mock.calls.filter(([request]) => request.group === 1);
     expect(group1Calls).toHaveLength(1);
@@ -180,7 +191,7 @@ describe('MemoryBookController', () => {
     });
     const book = new MemoryBookController(fetchPage);
     book.load();
-    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    await untilStatus(book, 'ready');
 
     // The first page, then one attempt at the next group — then the read ends.
     expect(fetchPage).toHaveBeenCalledTimes(2);
@@ -191,9 +202,9 @@ describe('MemoryBookController', () => {
     const fetchPage = fetchOf(3, 0);
     const book = new MemoryBookController(fetchPage);
     book.load();
-    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    await untilStatus(book, 'ready');
     book.load();
-    await vi.waitFor(() => expect(book.status).toBe('ready'));
+    await untilStatus(book, 'ready');
     expect(fetchPage).toHaveBeenCalledTimes(2);
     expect(book.entries).toHaveLength(4);
     expect(book.readSlots).toBe(4);

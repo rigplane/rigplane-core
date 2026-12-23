@@ -221,6 +221,24 @@ async function settleList(): Promise<void> {
   for (let turn = 0; turn < 50; turn++) { await Promise.resolve(); flushSync(); }
 }
 
+/**
+ * MOR-6204: `vi.waitFor` polls on a 1 s wall clock, which the full suite
+ * under load starves while the book's reply is still a few microtasks away
+ * (the MOR-5212 pattern) — the poll's clock runs out, never the read. Drive
+ * the microtask queue instead: every turn settles the pending promises and
+ * flushes the render, so the wait ends when `check` holds, not when a
+ * wall-clock budget does. The turn bound only keeps a broken read from
+ * hanging the file; a passing run never waits on it.
+ */
+async function untilSettled(check: () => boolean, what: string): Promise<void> {
+  for (let turn = 0; turn < 1_000; turn++) {
+    await Promise.resolve();
+    flushSync();
+    if (check()) return;
+  }
+  expect(check(), `${what} (1_000 microtask turns)`).toBe(true);
+}
+
 /** MOR-4220: the list lives in a dialog the zone's Memory button opens. */
 function openMemory(): HTMLElement {
   const button = q<HTMLButtonElement>('[data-testid="memory-open"]');
@@ -353,10 +371,10 @@ describe('Recall sends the frame the server recalls with (MOR-5724)', () => {
       renderHosted();
       const dialog = openMemory();
       const testid = `mw-row-radio/${click.group}/${click.channel}`;
-      await vi.waitFor(() => expect(
-        dialog.querySelector(`[data-testid="${testid}"]`),
+      await untilSettled(
+        () => dialog.querySelector(`[data-testid="${testid}"]`) !== null,
         `${click.id}: the radio row`,
-      ).not.toBeNull());
+      );
       const recall = dialog.querySelector(`[data-testid="${testid}"] button`);
       expect(recall, `${click.id}: the Recall button`).not.toBeNull();
       expect((recall as HTMLButtonElement).disabled).toBe(false);
@@ -396,7 +414,7 @@ it('fetches nothing until the window opens, refetches on reopen, and cancels the
   expect(fetchMock).toHaveBeenCalledTimes(0);
 
   openMemory();
-  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  await untilSettled(() => fetchMock.mock.calls.length === 1, 'the first page request');
   expect(signals[0]?.aborted).toBe(false);
   expect(q('[data-testid="mw-reading"]') ?? q('[data-testid="mw-progress"]')).not.toBeNull();
 
@@ -406,7 +424,7 @@ it('fetches nothing until the window opens, refetches on reopen, and cancels the
   await settleList();
   expect(fetchMock).toHaveBeenCalledTimes(1);
   openMemory();
-  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  await untilSettled(() => fetchMock.mock.calls.length === 2, 'the reopen refetch');
 
   // Unmounting mid-flight aborts the page; its late reply reads nothing.
   await unmount(component!);
@@ -486,15 +504,16 @@ it('acquires IC-705 radio memories only with memory_read, renders them, and reca
   // Mounted but closed: the book does not read.
   expect(fetchMock).not.toHaveBeenCalled();
   const dialog2 = openMemory();
-  await vi.waitFor(() => expect(requests.length).toBeGreaterThan(0));
+  await untilSettled(() => requests.length > 0, 'the first page request');
   expect(Object.fromEntries(requests[0].searchParams)).toEqual({ count: '25' });
   // The whole small book reads itself: group 0, then the empty group 1.
-  await vi.waitFor(() => expect(requests.map((url) => Object.fromEntries(url.searchParams))).toEqual([
+  await untilSettled(() => requests.length === 2, 'the empty group 1 page');
+  expect(requests.map((url) => Object.fromEntries(url.searchParams))).toEqual([
     { count: '25' },
     { group: '1', count: '25' },
-  ]));
+  ]);
   const testid = 'mw-row-radio/0/4';
-  await vi.waitFor(() => expect(dialog2.querySelector(`[data-testid="${testid}"]`)).not.toBeNull());
+  await untilSettled(() => dialog2.querySelector(`[data-testid="${testid}"]`) !== null, 'the TEST RPT row');
   const row = dialog2.querySelector(`[data-testid="${testid}"]`);
   expect(row?.textContent).toContain('TEST RPT');
   expect(row?.textContent).toContain('146.940 000');

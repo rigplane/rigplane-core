@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import MemoryWindow, { type MemoryWindowRadio } from '../MemoryWindow.svelte';
-import { MemoryBookController } from '../../lib/runtime/memory-list.svelte';
+import { MemoryBookController, type MemoryBookStatus } from '../../lib/runtime/memory-list.svelte';
 import { MEMORY_STORAGE_KEY } from '../memory-channels';
 import type { MemoryField, MemoryPageDto } from '../../lib/types/memory-list';
 
@@ -65,9 +65,20 @@ afterEach(() => { while (mounted.length) mounted.pop()?.(); });
 
 beforeEach(() => { localStorage.clear(); });
 
-async function ready(book: MemoryBookController): Promise<void> {
-  await vi.waitFor(() => expect(book.status).toBe('ready'));
+/**
+ * MOR-6204: `vi.waitFor` polls on a 1 s wall clock, which the full suite
+ * under load starves while the page's reply is still a few microtasks away
+ * (the MOR-5212 pattern). Drive the microtask queue instead — the wait ends
+ * when the read ends, not when a clock budget does.
+ */
+async function untilStatus(book: MemoryBookController, status: MemoryBookStatus): Promise<void> {
+  for (let turn = 0; turn < 1_000 && book.status !== status; turn++) await Promise.resolve();
   flushSync();
+  expect(book.status).toBe(status);
+}
+
+async function ready(book: MemoryBookController): Promise<void> {
+  await untilStatus(book, 'ready');
 }
 
 describe('MemoryWindow — the radio place', () => {
@@ -188,15 +199,15 @@ describe('MemoryWindow — the radio place', () => {
     }));
     radio.book = book;
     const root = render({ radio });
-    await vi.waitFor(() => expect(book.status).toBe('error'));
-    flushSync();
+    await untilStatus(book, 'error');
 
     expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull(); // group 0 kept
     expect(root.querySelector('[data-testid="mw-error"]')?.textContent).toContain('timeout');
     expect(root.querySelector('[data-testid="mw-count"]')?.textContent).toContain('Partial');
 
     (root.querySelector('[data-testid="mw-retry"]') as HTMLElement).click();
-    await vi.waitFor(() => expect(book.status).toBe('error')); // still failing → stays partial
+    // retry() restarts the read synchronously (loading), then it fails again.
+    await untilStatus(book, 'error'); // still failing → stays partial
     expect(root.querySelector('[data-testid="mw-row-radio/0/0"]')).not.toBeNull();
   });
 
@@ -205,8 +216,7 @@ describe('MemoryWindow — the radio place', () => {
     const radio = radioOf({ book });
     const onClose = vi.fn();
     const root = render({ radio, onClose });
-    await vi.waitFor(() => expect(book.status).toBe('error'));
-    flushSync();
+    await untilStatus(book, 'error');
 
     expect(root.querySelector('[data-testid="mw-error"]')?.textContent).toContain('lost');
     (root.querySelector('[data-testid="mw-error-close"]') as HTMLElement).click();
@@ -217,8 +227,7 @@ describe('MemoryWindow — the radio place', () => {
     const book = new MemoryBookController(vi.fn(async () => ({ ...pageOf(0, 0, 25, FIELDS), recall: false })));
     const radio = radioOf({ book });
     const root = render({ radio });
-    await vi.waitFor(() => expect(book.status).toBe('ready'));
-    flushSync();
+    await untilStatus(book, 'ready');
 
     expect(root.querySelector('[data-testid="mw-readonly"]')?.textContent).toBe('Read only');
     expect(root.querySelector('[data-testid="mw-row-radio/0/0"] button')?.hasAttribute('disabled')).toBe(true);
