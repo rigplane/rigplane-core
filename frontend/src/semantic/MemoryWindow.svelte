@@ -855,10 +855,8 @@
 
   .mw-rail h2 {
     margin: 22px 12px 8px;
-    font-size: 12px;
-    font-weight: 650;
-    letter-spacing: 0.45px;
-    text-transform: uppercase;
+    font-size: 16px;
+    font-weight: 700;
     color: var(--ui-text-soft);
   }
 
@@ -922,7 +920,7 @@
   .mw-undo {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: var(--ui-gap);
     min-width: 0;
     flex-wrap: wrap;
   }

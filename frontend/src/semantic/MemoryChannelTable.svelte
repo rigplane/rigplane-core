@@ -378,7 +378,7 @@
     border-radius: 4px;
     background: var(--ui-solid);
     color: var(--ui-on-solid);
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 700;
     font-style: normal;
     line-height: 16px;
@@ -431,7 +431,7 @@
       grid-row: 1 / 3;
       padding-left: 4px;
       gap: 2px;
-      font-size: 12px;
+      font-size: 13px;
     }
 
     .mw-speaker {
@@ -440,15 +440,20 @@
     }
 
     .mw-name {
-      font-size: 13px;
+      display: block;
+      min-width: 0;
       padding-right: 2px;
-      gap: 4px;
+      overflow: hidden;
+      font-size: 16px;
+      font-weight: 650;
+      white-space: nowrap;
+      text-overflow: ellipsis;
     }
 
     .mw-freq {
       grid-column: 3;
       justify-self: end;
-      font-size: 12px;
+      font-size: 13px;
       /* The phone uses the normal UI font, not the desktop's monospace. */
       font-family: inherit;
     }
@@ -457,7 +462,11 @@
       grid-column: 2;
       grid-row: 2;
       max-width: 72px;
-      font-size: 11px;
+      min-width: 0;
+      overflow: hidden;
+      font-size: 12px;
+      white-space: nowrap;
+      text-overflow: ellipsis;
     }
 
     /* One flex row for the tags: the mode badge gets its own width and can
@@ -475,7 +484,7 @@
     .mw-mode,
     .mw-tone,
     .mw-shift {
-      font-size: 11px;
+      font-size: 12px;
       white-space: nowrap;
     }
   }
