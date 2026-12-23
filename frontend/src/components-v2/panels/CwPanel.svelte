@@ -5,6 +5,11 @@
   import { HardwareButton } from '$lib/Button';
   import { ValueControl } from '../controls/value-control';
   import { clamp, rawToPercentDisplay, snapToStep } from '../../primitives/scalar/value-control-core';
+  import {
+    breakInDelayMsForRaw,
+    breakInDelayMsText,
+    breakInDelayRawForMs,
+  } from '$lib/radio/break-in-delay';
   import { finiteValue, valueText } from '../../primitives/reading-text';
   import { getLocale, t } from '$lib/i18n';
   import type { PresentationPhase } from '../../primitives/control-feedback/control-feedback-presentation';
@@ -51,8 +56,23 @@
   let apfActive = $derived(isApfActive(apfMode));
   const BUSY_DELAY_PHASES = new Set(['submitted', 'queued', 'dispatched', 'awaiting-confirmation']);
   const TERMINAL_DELAY_PHASES = new Set(['confirmed', 'failed', 'timed-out', 'cancelled', 'superseded']);
+  // MOR-6253: the published break-in delay table (FTX-1 raw codes 0..33 to
+  // ms); null keeps the legacy 0..255 percent behaviour (every Icom).
+  let breakInDelayTable = $derived(p.breakInDelayDomain ?? null);
   const validDelay = (value: unknown): value is number =>
-    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 255;
+    typeof value === 'number' && Number.isSafeInteger(value)
+      && (breakInDelayTable === null
+        ? value >= 0 && value <= 255
+        : breakInDelayRawForMs(breakInDelayTable, value) !== null);
+  /** The slider position: the raw code in table mode, the value itself otherwise. */
+  const delaySliderValue = (ms: number | null): number | null => {
+    if (ms === null) return null;
+    if (breakInDelayTable === null) return ms;
+    return breakInDelayRawForMs(breakInDelayTable, ms);
+  };
+  /** The reserved output slot widens for the table's longest text (`3000 ms`). */
+  let delaySlotMinWidth = $derived(breakInDelayTable === null
+    ? undefined : `${breakInDelayTable.display_max} ms`.length + 'ch');
   function validDelayFeedback(feedback: ReturnType<typeof getBreakInDelayControlFeedback>): boolean {
     if (feedback.availability === 'unavailable') return feedback.phase === 'unavailable'
       && feedback.confirmed === null && feedback.target === null && feedback.requestedTarget === null
@@ -90,9 +110,12 @@
     }),
     {
       accepts: validDelay,
-      normalize: (value) => snapToStep(clamp(value, 0, 255), 1, 0),
+      normalize: (value) => breakInDelayTable === null
+        ? snapToStep(clamp(value, 0, 255), 1, 0)
+        : (breakInDelayRawForMs(breakInDelayTable, value) === null ? null : value),
       draftPolicy: 'normalize',
-      describeTarget: rawToPercentDisplay,
+      describeTarget: (value) => breakInDelayTable === null
+        ? rawToPercentDisplay(value) : breakInDelayMsText(value),
     },
     onBreakInDelayChange,
   );
@@ -102,7 +125,8 @@
   // MOR-2658: unread is an empty reserved slot — never the '—' placeholder,
   // and never a '%' without its number.
   const delayText = (value: number | null): string =>
-    value === null ? '' : rawToPercentDisplay(value);
+    value === null ? ''
+      : breakInDelayTable === null ? rawToPercentDisplay(value) : breakInDelayMsText(value);
   const delayLabel = (): string =>
     getLocale() === 'ru-RU' ? 'Задержка break-in' : 'Break-in Delay';
   const DELAY_PHASE_COPY: Record<'en' | 'ru', Record<PresentationPhase, string>> = {
@@ -147,17 +171,36 @@
         ),
   );
   function updateBreakInDelayDraft(event: Event): void {
-    breakInDelayLease.input((event.currentTarget as HTMLInputElement).valueAsNumber);
+    const raw = (event.currentTarget as HTMLInputElement).valueAsNumber;
+    if (breakInDelayTable === null) {
+      breakInDelayLease.input(raw);
+      return;
+    }
+    const ms = breakInDelayMsForRaw(breakInDelayTable, raw);
+    if (ms !== null) breakInDelayLease.input(ms);
   }
   function commitBreakInDelay(event: Event): void {
     const target = event.currentTarget as HTMLInputElement;
-    const restored = breakInDelayLease.commit(target.valueAsNumber);
-    if (restored !== null) target.value = String(restored);
+    if (breakInDelayTable === null) {
+      const restored = breakInDelayLease.commit(target.valueAsNumber);
+      if (restored !== null) target.value = String(restored);
+      return;
+    }
+    const ms = breakInDelayMsForRaw(breakInDelayTable, target.valueAsNumber);
+    if (ms === null) return;
+    const restored = breakInDelayLease.commit(ms);
+    if (restored !== null) {
+      target.value = String(breakInDelayRawForMs(breakInDelayTable, restored)
+        ?? target.valueAsNumber);
+    }
   }
   function cancelBreakInDelay(event?: Event): void {
     const restored = breakInDelayLease.cancel();
     if (event?.currentTarget instanceof HTMLInputElement) {
-      if (restored !== null) event.currentTarget.value = String(restored);
+      if (restored !== null) {
+        event.currentTarget.value = String(breakInDelayTable === null ? restored
+          : (breakInDelayRawForMs(breakInDelayTable, restored) ?? restored));
+      }
     }
   }
   function handleBreakInDelayKeydown(event: KeyboardEvent): void {
@@ -305,18 +348,22 @@
           <span>{delayLabel()}</span>
           <!-- MOR-2658: an unread delay renders EMPTY in the reserved output
                slot below — never a '—' placeholder. -->
-          <output data-testid="cw-break-in-delay-value">
+          <output data-testid="cw-break-in-delay-value" style:min-width={delaySlotMinWidth}>
             {breakInDelayView.editable ? delayText(breakInDelayView.displayed) : ''}
           </output>
         </span>
         <input
           data-testid="cw-break-in-delay"
           {...{ [CAPABILITY_ATTRIBUTE]: TRANSMIT_CAPABILITIES.cwBreakIn.id }}
-          type="range" min="0" max="255" step="1" value={breakInDelayView.displayed ?? undefined}
+          type="range"
+          min={breakInDelayTable?.raw_min ?? 0}
+          max={breakInDelayTable?.raw_max ?? 255}
+          step={breakInDelayTable?.raw_step ?? 1}
+          value={delaySliderValue(breakInDelayView.displayed) ?? undefined}
           {...feedbackIntegratedRange}
           disabled={!breakInDelayView.editable}
           aria-label={delayLabel()}
-          aria-valuenow={breakInDelayView.displayed ?? undefined}
+          aria-valuenow={delaySliderValue(breakInDelayView.displayed) ?? undefined}
           aria-valuetext={breakInDelayValueText}
           aria-busy={breakInDelayView.presentation.attributes['aria-busy']}
           data-command-phase={breakInDelayView.presentation.attributes['data-command-phase']}

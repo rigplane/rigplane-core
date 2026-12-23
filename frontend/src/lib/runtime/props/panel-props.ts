@@ -25,6 +25,7 @@ import {
 } from '$lib/radio/filter-controls';
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
 import { decodeControlDomain, encodeControlDomain } from '$lib/radio/control-domain';
+import { breakInDelayDomainFromCaps } from '$lib/radio/break-in-delay';
 import { preampChoicesFor } from '$lib/radio/preamp-band-groups';
 import { isFieldAvailable, isFieldFreshlyObserved, isFieldRead } from '$lib/state/field-status';
 import { finiteValue } from '../../../primitives/reading-text';
@@ -1266,6 +1267,13 @@ export interface CwProps {
    * usable — `CwPanel.svelte` keeps its own 6/48/1 constants for that case.
    */
   keySpeedDomain: ControlDisplayDomain | null;
+  /**
+   * The break-in delay table from the profile's `controls.break_in_delay`
+   * entry (MOR-6253): the exact `lookup` domain (raw codes 0..33 to
+   * milliseconds), or null when the radio publishes nothing usable —
+   * `CwPanel.svelte` keeps its own 0..255 percent behaviour for that case.
+   */
+  breakInDelayDomain: ControlDomain | null;
 }
 
 export function toCwProps(
@@ -1310,6 +1318,7 @@ export function toCwProps(
       && caps?.audioFftAvailable === true,
     cwPitchDomain: controlDisplayDomain(caps?.controls?.cw_pitch, 5),
     keySpeedDomain: controlDisplayDomain(caps?.controls?.key_speed, 1),
+    breakInDelayDomain: breakInDelayDomainFromCaps(caps),
   };
 }
 

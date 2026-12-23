@@ -67,7 +67,7 @@ _CAT_ANSWERS = {
     "KS;": "KS020",
     "KP;": "KP00",
     "BI;": "BI0",
-    "SD;": "SD0100",
+    "SD;": "SD04",
 }
 
 # Gate completion must beat this even under CI load; at origin/main the

@@ -79,6 +79,7 @@
     compositionSurfaces, useSurfacePlan, zoneShowsSurface,
   } from '../../presentation/workspace/resolution';
   import { LAN_MOD_INPUT_SOURCE } from '$lib/radio/mod-input';
+  import { breakInDelayDomainFromCaps } from '$lib/radio/break-in-delay';
   import AntennaSurface from '../../semantic/AntennaSurface.svelte';
   import AntennaInstrumentHost from '../../semantic/AntennaInstrumentHost.svelte';
   import BandSurface from '../../semantic/BandSurface.svelte';
@@ -768,6 +769,9 @@
    */
   const cwIntents = semanticHandlers.cw;
   let breakInDelayFeedback = $derived(getBreakInDelayControlFeedback());
+  /** MOR-6253: the published break-in delay table for the semantic CW
+   *  surface — same caps seam as `breakInChoices` above. */
+  let breakInDelayDomain = $derived(breakInDelayDomainFromCaps(runtime.caps));
   let autoTuneAvailable = $derived(
     runtime.caps?.capabilities.includes('cw') === true
       && runtime.caps?.capabilities.includes('audio') === true
@@ -2771,6 +2775,7 @@
         {breakInDelayFeedback}
         {autoTuneAvailable}
         {breakInChoices}
+        {breakInDelayDomain}
         onBreakInMode={(mode) => cwIntents.onBreakInModeChange(mode)}
         onLevelChange={(field, value) => CW_LEVEL_INTENT[field](value)}
         onApfOn={(on) => cwIntents.onApfChange(on ? 1 : 0)}

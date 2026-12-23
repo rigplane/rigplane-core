@@ -100,6 +100,12 @@
 <script lang="ts">
   import { disabledFieldReasonText } from './disabled-reason';
   import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import {
+    breakInDelayMsForRaw,
+    breakInDelayMsText,
+    breakInDelayRawForMs,
+  } from '$lib/radio/break-in-delay';
+  import type { ControlDomain } from '$lib/types/capabilities';
   import { onDestroy, untrack } from 'svelte';
   import {
     type ControlFeedbackPresentationInput,
@@ -137,6 +143,9 @@
      *  (X6100, X6200). Absent (`undefined`) means no break-in control,
      *  the same no-choice treatment `notchWidthChoices` takes. */
     breakInChoices?: readonly BreakInChoice[];
+    /** MOR-6253: the published break-in delay table (raw codes to ms);
+     *  `null`/`undefined` keeps the legacy 0..255 wire-unit behaviour. */
+    breakInDelayDomain?: ControlDomain | null;
     autoTuneAvailable?: boolean;
     onAutoTune?: () => void;
   }
@@ -145,6 +154,7 @@
     onBreakInMode, onLevelChange, onApfOn, onTwinPeakToggle, onReversePaddleToggle,
     breakInDelayFeedback,
     breakInChoices,
+    breakInDelayDomain,
     autoTuneAvailable = false, onAutoTune,
   }: Props = $props();
 
@@ -237,11 +247,22 @@
     confirmed: null, target: null, requestedTarget: null, phase: 'unavailable',
     transitionId: null, outcome: null,
   });
-  const breakInDelayDomain = CW_LEVELS.find(([field]) => field === 'breakInDelay')!;
+  const breakInDelayRange = CW_LEVELS.find(([field]) => field === 'breakInDelay')!;
+  // MOR-6253: the published break-in delay table (FTX-1 raw codes 0..33 to
+  // ms); null keeps the legacy 0..255 wire-unit behaviour (every Icom).
+  let delayTable = $derived(breakInDelayDomain ?? null);
   const validLevel = (value: unknown): value is number =>
     typeof value === 'number' && Number.isSafeInteger(value)
-      && value >= breakInDelayDomain[2] && value <= breakInDelayDomain[3]
-      && (value - breakInDelayDomain[2]) % breakInDelayDomain[4] === 0;
+      && (delayTable === null
+        ? value >= breakInDelayRange[2] && value <= breakInDelayRange[3]
+          && (value - breakInDelayRange[2]) % breakInDelayRange[4] === 0
+        : breakInDelayRawForMs(delayTable, value) !== null);
+  /** The slider position: the raw code in table mode, the value itself otherwise. */
+  const delaySliderValue = (ms: number | null): number | null => {
+    if (ms === null) return null;
+    if (delayTable === null) return ms;
+    return breakInDelayRawForMs(delayTable, ms);
+  };
   function validFeedback(value: Readonly<ControlFeedbackPresentationInput<number>>): boolean {
     const { confirmed, target, requestedTarget, phase, transitionId, outcome } = value;
     if (!BREAK_IN_DELAY_PHASES.has(phase)) return false;
@@ -294,11 +315,14 @@
     }),
     {
       accepts: validLevel,
-      normalize: (value) => snapToStep(clamp(
-        value, breakInDelayDomain[2], breakInDelayDomain[3],
-      ), breakInDelayDomain[4], breakInDelayDomain[2]),
+      normalize: (value) => delayTable === null
+        ? snapToStep(clamp(
+          value, breakInDelayRange[2], breakInDelayRange[3],
+        ), breakInDelayRange[4], breakInDelayRange[2])
+        : (breakInDelayRawForMs(delayTable, value) === null ? null : value),
       draftPolicy: 'reject-invalid',
-      describeTarget: String,
+      describeTarget: (value) => delayTable === null
+        ? String(value) : breakInDelayMsText(value),
     },
     (value) => setLevel('breakInDelay', value),
   );
@@ -318,40 +342,54 @@
     if (confirmed === null) {
       return t('core.cwKeyer.breakInDelay.valueText.unavailable');
     }
+    // MOR-6253: table-mode numbers read in milliseconds.
+    const fmt = (value: number): string | number =>
+      delayTable === null ? value : breakInDelayMsText(value);
     const draft = breakInDelayView.draft;
     if (draft !== null) {
       return t('core.cwKeyer.breakInDelay.valueText.draft', {
-        draft,
-        confirmed,
+        draft: fmt(draft),
+        confirmed: fmt(confirmed),
       });
     }
     if (breakInDelayBusy) {
       return t('core.cwKeyer.breakInDelay.valueText.requested', {
-        displayed: breakInDelayView.displayed ?? confirmed,
-        confirmed,
+        displayed: fmt(breakInDelayView.displayed ?? confirmed),
+        confirmed: fmt(confirmed),
       });
     }
     const requested = breakInDelayView.feedback.requestedTarget;
     if (breakInDelayView.feedback.outcome !== null && requested !== null
       && breakInDelayView.feedback.outcome.phase !== 'confirmed') {
       return t('core.cwKeyer.breakInDelay.valueText.outcome', {
-        confirmed,
-        requested,
+        confirmed: fmt(confirmed),
+        requested: fmt(requested),
         phase: breakInDelayView.feedback.outcome.phase,
       });
     }
-    return t('core.cwKeyer.breakInDelay.valueText.confirmed', { confirmed });
+    return t('core.cwKeyer.breakInDelay.valueText.confirmed', { confirmed: fmt(confirmed) });
   });
+  /** The slider carries raw codes in table mode; the scalar carries ms. */
+  function delayInputMs(raw: number): number | null {
+    return delayTable === null ? raw : breakInDelayMsForRaw(delayTable, raw);
+  }
+  function delayRestoreRaw(restored: number, fallback: number): number {
+    return delayTable === null ? restored
+      : (breakInDelayRawForMs(delayTable, restored) ?? fallback);
+  }
   function noteBreakInDelayInput(target: HTMLInputElement): void {
-    breakInDelayLease.input(target.valueAsNumber);
+    const ms = delayInputMs(target.valueAsNumber);
+    if (ms !== null) breakInDelayLease.input(ms);
   }
   function commitBreakInDelay(target: HTMLInputElement): void {
-    const restored = breakInDelayLease.commit(target.valueAsNumber);
-    if (restored !== null) target.value = String(restored);
+    const ms = delayInputMs(target.valueAsNumber);
+    if (ms === null) return;
+    const restored = breakInDelayLease.commit(ms);
+    if (restored !== null) target.value = String(delayRestoreRaw(restored, target.valueAsNumber));
   }
   function cancelBreakInDelay(target: HTMLInputElement): void {
     const restored = breakInDelayLease.cancel();
-    if (restored !== null) target.value = String(restored);
+    if (restored !== null) target.value = String(delayRestoreRaw(restored, restored));
   }
   function keyBreakInDelay(event: KeyboardEvent & { currentTarget: HTMLInputElement }): void {
     if (event.key !== 'Escape') return;
@@ -455,16 +493,19 @@
           <span class="cw-keyer-name">{label}</span>
           {#if field === 'breakInDelay'}
             <input
-              {...INTEGRATED_RANGE_POLICY} type="range" {min} {max} {step}
-              value={breakInDelayView.displayed ?? (hasBreakInDelayFeedback ? undefined : min)}
+              {...INTEGRATED_RANGE_POLICY} type="range"
+              min={delayTable?.raw_min ?? min} max={delayTable?.raw_max ?? max}
+              step={delayTable?.raw_step ?? step}
+              value={delaySliderValue(breakInDelayView.displayed)
+                ?? (hasBreakInDelayFeedback ? undefined : (delayTable?.raw_min ?? min))}
               title={disabledFieldReasonText(f)}
               disabled={hasBreakInDelayFeedback ? !breakInDelayView.editable : !usable(f)}
               data-command-phase={hasBreakInDelayFeedback
                 ? breakInDelayView.presentation.attributes['data-command-phase'] : undefined}
               aria-busy={hasBreakInDelayFeedback
                 ? breakInDelayView.presentation.attributes['aria-busy'] : undefined}
-              aria-valuenow={hasBreakInDelayFeedback && breakInDelayView.displayed !== null
-                ? breakInDelayView.displayed : undefined}
+              aria-valuenow={hasBreakInDelayFeedback
+                ? (delaySliderValue(breakInDelayView.displayed) ?? undefined) : undefined}
               aria-valuetext={hasBreakInDelayFeedback ? breakInDelayValueText : undefined}
               oninput={(event) => noteBreakInDelayInput(event.currentTarget)}
               onchange={(event) => commitBreakInDelay(event.currentTarget)}
@@ -476,7 +517,9 @@
               class="cw-keyer-readout"
               data-testid="cw-keyer-breakInDelay-value"
               data-command-phase={breakInDelayView.feedback.phase}
-            >{breakInDelayView.displayed === null ? '' : breakInDelayView.displayed}
+            >{breakInDelayView.displayed === null ? ''
+                : delayTable === null ? breakInDelayView.displayed
+                : breakInDelayMsText(breakInDelayView.displayed)}
               <span class:command-pending={breakInDelayBusy}>{breakInDelayPhaseLabel}</span>
             </output>
             {#if breakInDelayView.announcement !== null}
@@ -494,7 +537,9 @@
               <output
                 class="cw-keyer-readout"
                 data-testid="cw-keyer-breakInDelay-value"
-              >{rawDelayText}{rawDelayText !== '' && unit !== '' ? ` ${unit}` : ''}</output>
+              >{delayTable === null
+                ? `${rawDelayText}${rawDelayText !== '' && unit !== '' ? ` ${unit}` : ''}`
+                : (rawDelayText === '' ? '' : `${rawDelayText} ms`)}</output>
             {/if}
           {/if}
         </label>

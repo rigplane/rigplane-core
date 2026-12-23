@@ -4,7 +4,8 @@ import { mount, unmount, flushSync } from 'svelte';
 import type { ControlFeedback } from '$lib/runtime/adapters/panel-adapters';
 import type { ControlDisplayDomain } from '$lib/radio/filter-controls';
 import { toCwProps } from '$lib/runtime/props/panel-props';
-import type { Capabilities } from '$lib/types/capabilities';
+import type { Capabilities, ControlDomain } from '$lib/types/capabilities';
+import { exactDecimalInteger } from '$lib/types/exact-decimal';
 
 const LEGACY_BREAK_IN: { value: number; label: string }[] = [
   { value: 0, label: 'OFF' }, { value: 1, label: 'SEMI' }, { value: 2, label: 'FULL' },
@@ -27,6 +28,7 @@ const mockProps = {
   autoTuneAvailable: false,
   cwPitchDomain: null as ControlDisplayDomain | null,
   keySpeedDomain: null as ControlDisplayDomain | null,
+  breakInDelayDomain: null as ControlDomain | null,
 };
 
 const mockHandlers = {
@@ -90,6 +92,7 @@ function mountPanel(overrides?: Partial<typeof mockProps>) {
       apfDisabled: false, tpfDisabled: false,
       hasCw: true, hasBreakIn: true, hasApf: true, hasTwinPeak: true,
       autoTuneAvailable: false, cwPitchDomain: null, keySpeedDomain: null,
+      breakInDelayDomain: null,
     });
   Object.values(mockHandlers).forEach((fn) => fn.mockClear());
   Object.assign(mockFeedback, {
@@ -370,6 +373,71 @@ describe('CwPanel key-speed domain (MOR-2475 F1)', () => {
     vi.advanceTimersByTime(50);
     expect(mockHandlers.onKeySpeedChange).toHaveBeenCalledExactlyOnceWith(48);
     vi.useRealTimers();
+  });
+});
+
+describe('CwPanel break-in delay table (MOR-6253)', () => {
+  /** The FTX-1 `controls.break_in_delay` lookup domain, in caps shape. */
+  const tableDomain = (): ControlDomain => ({
+    mapping: 'lookup',
+    raw_min: 0, raw_max: 33, raw_step: 1, raw_origin: 0,
+    display_min: exactDecimalInteger(30), display_max: exactDecimalInteger(3000),
+    display_step: exactDecimalInteger(10), display_origin: exactDecimalInteger(30),
+    display_unit: 'ms', quantization: 'reject', restoration: 'exact',
+    lookup: [
+      { raw: 0, display: exactDecimalInteger(30) },
+      { raw: 1, display: exactDecimalInteger(50) },
+      { raw: 2, display: exactDecimalInteger(100) },
+      { raw: 3, display: exactDecimalInteger(150) },
+      { raw: 4, display: exactDecimalInteger(200) },
+      { raw: 5, display: exactDecimalInteger(250) },
+      ...Array.from({ length: 28 }, (_, i) => ({
+        raw: 6 + i, display: exactDecimalInteger((6 + i - 3) * 100),
+      })),
+    ],
+  });
+  const delayInput = (t: HTMLElement) =>
+    t.querySelector<HTMLInputElement>('[data-testid="cw-break-in-delay"]')!;
+  const mountTable = (confirmedMs: number) => {
+    Object.assign(mockFeedback, {
+      confirmed: confirmedMs, target: null, requestedTarget: null,
+      phase: 'idle', busy: false, availability: 'available', outcome: null,
+    });
+    return mountPanel({ breakIn: 1, breakInDelayDomain: tableDomain() });
+  };
+
+  it('offers only the table codes on the slider and reads milliseconds', () => {
+    const t = mountTable(200);
+    const input = delayInput(t);
+    expect(input.min).toBe('0');
+    expect(input.max).toBe('33');
+    expect(input.value).toBe('4');
+    expect(input.getAttribute('aria-valuenow')).toBe('4');
+    expect(input.getAttribute('aria-valuetext')).toContain('200 ms');
+    expect(t.querySelector('[data-testid="cw-break-in-delay-value"]')?.textContent)
+      .toContain('200 ms');
+  });
+
+  it('dispatches table milliseconds, so the confirmed state equals the request', () => {
+    const t = mountTable(200);
+    const input = delayInput(t);
+    input.value = '8';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(mockHandlers.onBreakInDelayChange).not.toHaveBeenCalled();
+    expect(t.querySelector('[data-testid="cw-break-in-delay-value"]')?.textContent)
+      .toContain('500 ms');
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(mockHandlers.onBreakInDelayChange).toHaveBeenCalledExactlyOnceWith(500);
+  });
+
+  it('keeps the 0..255 percent slider without a published domain', () => {
+    const t = mountPanel({ breakIn: 1 });
+    const input = delayInput(t);
+    expect(input.min).toBe('0');
+    expect(input.max).toBe('255');
+    expect(t.querySelector('[data-testid="cw-break-in-delay-value"]')?.textContent)
+      .toContain('%');
   });
 });
 

@@ -17,6 +17,7 @@ from rigplane.core.acquisition_scheduler import (
     StateFreshnessService,
     adaptive_cadence_limit,
     provider_uses_civ_acquisition,
+    resolve_available_when,
 )
 from rigplane.core.observation_adapter import ProviderObservationAdapter
 from rigplane.core.state_acquisition_policy import (
@@ -41,10 +42,12 @@ from rigplane.core.state_pipeline_contracts import (
     DEFAULT_FIELD_REGISTRY,
     FieldPath,
     FieldScope,
+    Observation,
+    SourceMetadata,
     acquisition_class_for_path,
     demoted_acquisition_class,
 )
-from rigplane.core.state_store import FreshnessState, StateStore
+from rigplane.core.state_store import FreshnessState, StateSnapshot, StateStore
 from rigplane.profiles import get_radio_profile
 from rigplane.rig_loader import RigLoadError, discover_rigs, load_rig
 from rigplane.runtime._civ_rx import _observation_max_age
@@ -2247,7 +2250,47 @@ def test_ftx1_att_declares_its_unavailable_reason() -> None:
     assert acquisition is not None
     att = FieldPath.receiver("main", "operator_controls", "att")
     assert acquisition.policy_for(att).unavailable_reason == UnavailableReason(
-        code="aboveFrequency", limit_hz=60000000
+        code="aboveFrequency", limit_hz=75000000
+    )
+
+
+def test_ftx1_att_availability_edge_is_75_mhz() -> None:
+    """MOR-6253: bench 2026-12-23 — `RA0;` answers below 75 MHz, refused at it.
+
+    The `max` clause is inclusive (`<=`): 74999999 Hz keeps the read, while
+    75000000 Hz excludes it with the profile's `aboveFrequency` reason.
+    """
+
+    acquisition = get_radio_profile("FTX-1").state_acquisition
+    assert acquisition is not None
+    att = FieldPath.receiver("main", "operator_controls", "att")
+    freq = FieldPath.active("main", "freq_mode", "freq_hz")
+    active = FieldPath.global_("slow_state", "active")
+
+    def _snapshot(freq_hz: int) -> StateSnapshot:
+        store = StateStore()
+        source = SourceMetadata(
+            source="poll_response", provider="test", transport="fake"
+        )
+        for path, value in ((freq, freq_hz), (active, "MAIN")):
+            store.apply(
+                Observation(
+                    path=path,
+                    value=value,
+                    source=source,
+                    timestamp_monotonic=1.0,
+                )
+            )
+        return store.snapshot()
+
+    assert resolve_available_when(acquisition, _snapshot(74999999))[att] is True
+    reasons: dict[FieldPath, UnavailableReason] = {}
+    resolved = resolve_available_when(
+        acquisition, _snapshot(75000000), unavailable_reasons=reasons
+    )
+    assert resolved[att] is False
+    assert reasons[att] == UnavailableReason(
+        code="aboveFrequency", limit_hz=75000000
     )
 
 
@@ -2286,7 +2329,7 @@ def test_ftx1_declares_when_manual_notch_and_attenuator_exist() -> None:
         AvailabilityClause(
             field=FieldPath.active("main", "freq_mode", "freq_hz"),
             operator="max",
-            value=60000000.0,
+            value=74999999.0,
         ),
         # MOR-2581 (stand 2026-09-24): `RA0;` was refused exactly while SUB
         # was the active receiver, so the read exists only with MAIN active.
