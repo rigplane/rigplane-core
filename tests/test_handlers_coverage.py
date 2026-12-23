@@ -3803,12 +3803,13 @@ def _degraded_server() -> SimpleNamespace:
         *,
         ready: asyncio.Future[None],
         expires_at_monotonic: float,
+        request_provider_generation: int | None = None,
     ) -> asyncio.Task[object]:
         async def complete() -> object:
             await ready
             return await authority.submit_ptt(on, owner)
 
-        del expires_at_monotonic
+        del expires_at_monotonic, request_provider_generation
         return asyncio.create_task(complete())
 
     authority.start_ptt_submission = start_ptt_submission

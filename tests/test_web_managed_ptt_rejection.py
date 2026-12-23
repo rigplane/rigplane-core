@@ -495,11 +495,18 @@ async def test_queue_exception_translates_only_the_admission_rejection(
 
     class _Authority:
         def start_ptt_submission(
-            self, on: bool, owner: str, *, ready: Any, expires_at_monotonic: Any
+            self,
+            on: bool,
+            owner: str,
+            *,
+            ready: Any,
+            expires_at_monotonic: Any,
+            request_provider_generation: int | None = None,
         ) -> Any:
             async def deliver() -> ManagedTxSubmission:
                 return receipt
 
+            del request_provider_generation
             return asyncio.create_task(deliver())
 
     async def enqueue(*, ready: asyncio.Future[None], submission: Any, **_: Any) -> Any:

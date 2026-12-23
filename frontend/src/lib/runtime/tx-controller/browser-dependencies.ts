@@ -66,9 +66,15 @@ export function createManagedBrowserDependencies() {
     cleanups.add(remove);
     return remove;
   };
-  const sendPtt = (operation: PttOperation): Promise<'accepted' | 'rejected'> => {
+  // MOR-6111: the press-time generation rides only on a positive request;
+  // releases never carry it, and an unknown generation sends no field.
+  const pressGenerationParam = (value: number | null | undefined) => (
+    Number.isSafeInteger(value) && (value as number) >= 0 ? { providerGeneration: value as number } : {}
+  );
+  const sendPtt = (operation: PttOperation, providerGeneration?: number | null): Promise<'accepted' | 'rejected'> => {
     if (disposed) return Promise.resolve('rejected');
     const commandId = makeCommandId();
+    const params = operation === 'ptt_on' ? pressGenerationParam(providerGeneration) : {};
     return new Promise((resolve) => {
       let settled = false;
       const finish = (outcome: 'accepted' | 'rejected') => {
@@ -87,7 +93,7 @@ export function createManagedBrowserDependencies() {
         finish(outcome);
         void refreshManagedTransmit().catch(() => invalidateManagedTransmit());
       }));
-      if (!sendCommand(operation, {}, commandId)) {
+      if (!sendCommand(operation, params, commandId)) {
         remove();
         finish('rejected');
         if (operation === 'ptt_on') {
@@ -146,9 +152,14 @@ export function createManagedBrowserDependencies() {
     invalidate: invalidateManagedTransmit,
     snapshotRevision: managedTransmitAppliedRevision,
     sendPtt,
-    submit: async (operation) => {
+    submit: async (operation, providerGeneration) => {
       if (operation === 'transmit_on') latchRefusal = undefined;
-      try { return await submitManagedTransmit(operation); }
+      try {
+        const field = operation === 'transmit_on' ? pressGenerationParam(providerGeneration) : {};
+        return await ('providerGeneration' in field
+          ? submitManagedTransmit(operation, field.providerGeneration)
+          : submitManagedTransmit(operation));
+      }
       catch (error) {
         if (!(error instanceof ManagedTransmitError) || error.status !== 409) throw error;
         if (operation === 'transmit_on') latchRefusal = error;

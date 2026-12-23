@@ -228,6 +228,7 @@ async def test_tracker_forwards_before_on_only_when_set() -> None:
             "ready",
             "expires_at_monotonic",
             "before_on",
+            "request_provider_generation",
         ]
         forwarded: list[bool] = []
 

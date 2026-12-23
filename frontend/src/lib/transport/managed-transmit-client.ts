@@ -10,20 +10,29 @@ export class ManagedTransmitError extends Error {
   }
 }
 
+/** `POST /api/v1/managed-transmit/command` request (MOR-6111): the
+ * press-time provider generation rides only on `transmit_on`. */
+export interface ManagedTransmitCommandBody {
+  operation: 'transmit_on' | 'force_off';
+  providerGeneration?: number;
+}
 export class ManagedTransmitClient {
   async snapshot(): Promise<ManagedTransmitDocument> { const response = await apiFetch(BASE, { headers: getAuthHeaders() }); if (!response.ok) throw new Error(`managed transmit snapshot: ${response.status}`); return validateManagedTransmitDocument(await response.json()); }
-  async command(operation: 'transmit_on' | 'force_off'): Promise<'accepted' | 'rejected'> {
+  async command(operation: 'transmit_on' | 'force_off', providerGeneration?: number | null): Promise<'accepted' | 'rejected'> {
     if (operation === 'transmit_on') {
       controllerClient.assertHostAction();
       if (controllerClient.pttStyle === 'momentary') {
         throw new ManagedTransmitError('controller_tx_unsupported', 403);
       }
     }
+    const requestBody: ManagedTransmitCommandBody = Number.isSafeInteger(providerGeneration) && (providerGeneration as number) >= 0
+      ? { operation, providerGeneration: providerGeneration as number }
+      : { operation };
     const response = await apiFetch(`${BASE}/command`, {
       method: 'POST',
       headers: { ...getAuthHeaders(), ...controllerClient.headers(), 'Content-Type': 'application/json' },
       redirect: 'error',
-      body: JSON.stringify({ operation }),
+      body: JSON.stringify(requestBody),
     });
     if (response.status === 202) return 'accepted';
     const body: unknown = await response.json().catch(() => null);

@@ -262,6 +262,15 @@ class ManagedTxAuthority:
         self._generation_high_water = (
             provider_generation if provider_generation is not None else -1
         )
+        # MOR-6111: the store generation reader for press-time checks.
+        # The authority's own generation is the composition's publication
+        # counter; the page reports the store generation, so admission
+        # compares the request against this capture, not against
+        # ``_provider_generation``. Bound by the composition with the
+        # store; ``None`` (standalone authorities, rigctld/TCI seats)
+        # keeps the legacy start-time capture and fails a press-time
+        # check closed.
+        self._store_generation_capture: Callable[[], int | None] | None = None
         self._attempt = 0
         self._retry_due: float | None = None
         # MOR-5433: one-shot due for the accepted-but-silent verdict, armed
@@ -300,6 +309,12 @@ class ManagedTxAuthority:
             raise RuntimeError("managed TX controller is already bound")
         self._controller = controller
 
+    def bind_store_generation_capture(
+        self, capture: Callable[[], int | None] | None
+    ) -> None:
+        """Bind the store generation reader for press-time checks (MOR-6111)."""
+        self._store_generation_capture = capture
+
     def controller_quiescent(self) -> bool:
         """Positive safety proof for a controlling-seat handoff, without awaits."""
         return bool(
@@ -337,6 +352,7 @@ class ManagedTxAuthority:
         *,
         ready: asyncio.Future[Any] | None = None,
         expires_at_monotonic: float | None = None,
+        request_provider_generation: int | None = None,
     ) -> ManagedTxSubmission:
         """Return admission after starting the authority-owned submission."""
         return await self.start_ptt_submission(
@@ -344,6 +360,7 @@ class ManagedTxAuthority:
             owner,
             ready=ready,
             expires_at_monotonic=expires_at_monotonic,
+            request_provider_generation=request_provider_generation,
         )
 
     def start_ptt_submission(
@@ -354,6 +371,7 @@ class ManagedTxAuthority:
         ready: asyncio.Future[Any] | None = None,
         expires_at_monotonic: float | None = None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
+        request_provider_generation: int | None = None,
     ) -> asyncio.Task[ManagedTxSubmission]:
         """Start a managed-ingress submission with membership installed.
 
@@ -369,6 +387,12 @@ class ManagedTxAuthority:
         scheduled ``force_receive``), with no RF effect and a rejection
         for the requester. Only a key-down takes it: an unkey with a hook
         is a programming error (``ValueError``).
+
+        ``request_provider_generation`` (MOR-6111) is the store
+        provider generation the requester knew when the request was made;
+        admission compares it, through the bound store capture, against
+        the current store generation. ``None`` keeps the legacy
+        start-time capture. Releases never carry it.
         """
         if before_on is not None and not on:
             raise ValueError("before_on applies only to a key-down")
@@ -381,6 +405,7 @@ class ManagedTxAuthority:
                 started=started,
                 expires_at_monotonic=expires_at_monotonic,
                 before_on=before_on,
+                request_provider_generation=request_provider_generation,
             )
             if on
             else self._begin_ptt_operation(False, owner, ready=ready, _started=started)
@@ -426,8 +451,17 @@ class ManagedTxAuthority:
         started: asyncio.Future[None] | None = None,
         expires_at_monotonic: float | None = None,
         before_on: Callable[[], Awaitable[bool]] | None = None,
+        request_provider_generation: int | None = None,
     ) -> tuple[_SubmissionCompletion, asyncio.Future[ManagedTxTransition]]:
-        """Register one cancellable positive transition before it can admit."""
+        """Register one cancellable positive transition before it can admit.
+
+        ``request_provider_generation`` (MOR-6111) is the store provider
+        generation the request belonged to when it was made; admission --
+        atomically with itself, with no await between the comparison and
+        the state transition -- refuses it when the bound store capture
+        no longer reports it. ``None`` keeps the legacy start-time
+        capture.
+        """
         if action not in ("ptt_down", "transmit_on"):
             raise ValueError("positive managed TX action is invalid")
         controller_ticket = None
@@ -471,6 +505,23 @@ class ManagedTxAuthority:
                 async with self._tx_admission_lock:
                     async with self._lock:
                         self._require_ingress_open_locked()
+                        if request_provider_generation is not None and (
+                            self._store_generation_capture is None
+                            or self._store_generation_capture()
+                            != request_provider_generation
+                        ):
+                            # MOR-6111: the request belongs to the radio
+                            # connection it was made under. A press-time
+                            # store generation the bound capture no longer
+                            # reports (the radio went away and returned
+                            # while the request was in flight, or currency
+                            # cannot be verified) is refused with no RF
+                            # effect, reusing the missing-provider refusal.
+                            return ManagedTxTransition(
+                                self._state,
+                                ManagedTxOutcome.REJECTED,
+                                reason=ManagedTxRefusalReason.AUTHORITY_UNAVAILABLE,
+                            ), None
                         if self._provider_retiring:
                             raise RuntimeError("managed TX provider is retiring")
                         if controller_ticket is not None:
@@ -829,10 +880,13 @@ class ManagedTxAuthority:
         *,
         ready: asyncio.Future[Any] | None = None,
         expires_at_monotonic: float | None = None,
+        request_provider_generation: int | None = None,
     ) -> ManagedTxSubmission:
         """Return the latched-ON admission separately from provider settlement."""
         return await self.start_transmit_on_submission(
-            ready=ready, expires_at_monotonic=expires_at_monotonic
+            ready=ready,
+            expires_at_monotonic=expires_at_monotonic,
+            request_provider_generation=request_provider_generation,
         )
 
     def start_transmit_on_submission(
@@ -840,8 +894,14 @@ class ManagedTxAuthority:
         *,
         ready: asyncio.Future[Any] | None = None,
         expires_at_monotonic: float | None = None,
+        request_provider_generation: int | None = None,
     ) -> asyncio.Task[ManagedTxSubmission]:
-        """Install cancellable TRANSMIT_ON membership before queue insertion."""
+        """Install cancellable TRANSMIT_ON membership before queue insertion.
+
+        ``request_provider_generation`` (MOR-6111) is the provider
+        generation the request belonged to when it was made; ``None``
+        keeps the legacy start-time capture.
+        """
         started = asyncio.get_running_loop().create_future()
         worker, admitted = self._begin_positive_operation(
             "transmit_on",
@@ -849,6 +909,7 @@ class ManagedTxAuthority:
             ready=ready,
             started=started,
             expires_at_monotonic=expires_at_monotonic,
+            request_provider_generation=request_provider_generation,
         )
         return self._publish_started_submission(worker, admitted, started)
 

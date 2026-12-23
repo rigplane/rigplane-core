@@ -39,7 +39,11 @@ export function provideManagedAppTxHost(bindings: ManagedAppTxHostBindings): Man
     throw new Error('Managed App TX host is already provided');
   }
   const browser = createManagedBrowserDependencies();
-  const controller = new ManagedTxController(browser.dependencies);
+  // MOR-6111: the controller captures this generation at the press, before
+  // the microphone opens, and sends it with the request.
+  const controller = new ManagedTxController({
+    ...browser.dependencies, pressProviderGeneration: () => providerGeneration,
+  });
   let disposed = false;
   let controlSessionEpoch: number | null = null;
   let providerGeneration: number | null = null;

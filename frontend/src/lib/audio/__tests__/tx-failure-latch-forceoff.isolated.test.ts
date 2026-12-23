@@ -187,7 +187,7 @@ describe('TX failure latch across automatic ForceOff (MOR-3753)', () => {
    *  automatic ForceOff parked at its deferred submit. */
   async function driveLatchedFailure(r: Awaited<ReturnType<typeof rig>>) {
     r.controller.transmitOn();
-    await vi.waitFor(() => expect(r.submit).toHaveBeenCalledWith('transmit_on'));
+    await vi.waitFor(() => expect(r.submit).toHaveBeenCalledWith('transmit_on', null));
     const socket = FakeWebSocket.instances.at(-1)!;
     socket.open();
     socket.onmessage?.({
@@ -309,7 +309,7 @@ describe('TX failure latch across automatic ForceOff (MOR-3753)', () => {
       socket.onmessage?.({
         data: JSON.stringify({ type: 'audio_tx_format', codec: 'opus', sample_rate: 48000 }),
       });
-      await vi.waitFor(() => expect(r.sendPtt).toHaveBeenCalledWith('ptt_on'));
+      await vi.waitFor(() => expect(r.sendPtt).toHaveBeenCalledWith('ptt_on', null));
       await vi.waitFor(() => expect(r.controller.snapshot()).toMatchObject({
         phase: 'active', intent: 'momentary', radioTx: 'on', releaseRequired: true,
       }));

@@ -2015,6 +2015,30 @@ The shared golden `tests/fixtures/managed-tx-refusal-wire.json` is replayed by
 `frontend/src/lib/transport/__tests__/managed-tx-refusal.isolated.test.ts`
 through the browser WS consumer.
 
+### Press-time provider generation (MOR-6111)
+
+A transmit request belongs to the radio connection it was made under. The
+page sends the provider generation it knew at the press, before the
+microphone opens, as an optional integer `providerGeneration`: in the
+`POST /api/v1/managed-transmit/command` body for `transmit_on`
+
+```json
+{"operation":"transmit_on","providerGeneration":7}
+```
+
+and in the params of the control-WebSocket `ptt_on`
+
+```json
+{"type":"cmd","name":"ptt_on","params":{"providerGeneration":7},"id":"42"}
+```
+
+The server refuses a positive request whose generation is no longer
+current with `authority_unavailable` (`409`), atomically with admission.
+A request without the field keeps the previous behaviour: HTTP judges it
+by the generation captured when the request arrived, before its body was
+read. `force_off` and `ptt_off` never carry or check the field. The SDK
+request record is `web/api_contract.py: ManagedTransmitCommandRequest`.
+
 ### Pushed fact records (`/api/v1/ws`, MOR-4279)
 
 Three fact groups that `GET /api/v1/managed-transmit` and `GET /api/v1/info`

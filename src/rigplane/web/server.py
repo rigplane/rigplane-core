@@ -6734,16 +6734,22 @@ class WebServer:
         if authority is None:
             await self._managed_tx_unavailable(writer)
             return
+        # MOR-6111: the arrival-time generation for a request without the
+        # press-time field, captured before the body is read.
+        arrival_generation = self.command_state_store.provider_generation
         payload = await self._read_json_object(writer, headers, reader)
         if payload is None:
             return
 
         if path == "/api/v1/managed-transmit/command":
             operation = payload.get("operation")
+            press_generation = payload.get("providerGeneration", arrival_generation)
             if (
-                set(payload) != {"operation"}
+                set(payload) - {"operation", "providerGeneration"} != set()
                 or type(operation) is not str
                 or operation not in {"transmit_on", "force_off"}
+                or type(press_generation) is not int
+                or press_generation < 0
             ):
                 await self._send_json(
                     writer,
@@ -6791,6 +6797,7 @@ class WebServer:
                     pending_submission = authority.start_transmit_on_submission(
                         ready=ready,
                         expires_at_monotonic=expires_at,
+                        request_provider_generation=press_generation,
                     )
                     submission = await self.enqueue_managed_positive_tx(
                         ready=ready,

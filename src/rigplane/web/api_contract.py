@@ -462,6 +462,21 @@ class ManagedTransmitDocument(TypedDict):
     txObservation: TxObservationRecord
 
 
+class ManagedTransmitCommandRequest(TypedDict, total=False):
+    """Managed command request body (``POST /api/v1/managed-transmit/command``).
+
+    ``operation`` is required; ``providerGeneration`` is the optional
+    provider generation the page knew at the press, before the microphone
+    opened (MOR-6111). A positive request whose generation is no longer
+    current is refused with ``authority_unavailable``; a request without
+    the field is judged by the generation captured when it arrived,
+    before its body was read. Releases never carry nor check it.
+    """
+
+    operation: Literal["transmit_on", "force_off"]
+    providerGeneration: int
+
+
 class ManagedTransmitCommandReply(TypedDict):
     """Managed command admission body; rejected replies add ``code``.
 

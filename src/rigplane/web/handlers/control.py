@@ -246,6 +246,22 @@ class _ManagedPttRefused(CommandRejectedError):
         self.reason = reason
 
 
+def _press_provider_generation(params: dict[str, Any]) -> int | None:
+    """Optional press-time provider generation of a positive TX request (MOR-6111).
+
+    The page sends the generation it knew at the press, before the
+    microphone opens. A malformed value reads as absent (the legacy
+    arrival-time behaviour); only a well-formed non-negative integer
+    constrains admission.
+    """
+    generation = params.get("providerGeneration")
+    if generation is None:
+        return None
+    if type(generation) is not int or generation < 0:
+        return None
+    return generation
+
+
 class ControlHello(TypedDict):
     """The control-channel ``hello`` (server -> client) as ONE typed
     producer output: the handler sends it, and the api-channel payload
@@ -2121,6 +2137,7 @@ class ControlHandler:
                     self._tx_owner,
                     ready=ready,
                     expires_at_monotonic=expires_at,
+                    request_provider_generation=_press_provider_generation(params),
                 )
                 submission = await self._server.enqueue_managed_positive_tx(
                     ready=ready,

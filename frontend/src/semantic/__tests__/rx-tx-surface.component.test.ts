@@ -734,7 +734,7 @@ describe('key intent gating', () => {
       s.key().click();
       flushSync();
       if (keyEnabled) {
-        await vi.waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith('transmit_on'));
+        await vi.waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith('transmit_on', null));
       } else {
         expect(submit).not.toHaveBeenCalled();
       }

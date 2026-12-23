@@ -312,7 +312,7 @@ describe('AudioManager consumes the server TX codec ack', () => {
       });
       try {
         tx.transmitOn();
-        await vi.waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith('transmit_on'));
+        await vi.waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith('transmit_on', null));
         FakeWebSocket.instances[0].open();
         if (failure === 'opus-ended' || failure === 'pcm-ended') media.track.dispatchEvent(new Event('ended'));
         else if (failure === 'encode-throws') {
@@ -324,7 +324,7 @@ describe('AudioManager consumes the server TX codec ack', () => {
           media.eof();
         }
         await vi.waitFor(() => expect(died).toHaveBeenCalledOnce());
-        expect(submit.mock.calls).toEqual([['transmit_on'], ['force_off']]);
+        expect(submit.mock.calls).toEqual([['transmit_on', null], ['force_off']]);
         expect(audioManager.txEnabled).toBe(false);
         expect(audioManager.txCodec).toBeNull();
         expect(media.track.stop).toHaveBeenCalledOnce();
