@@ -34,6 +34,7 @@ from ...runtime._poller_types import (
     validate_command_queue_entry_currency,
 )
 from ...runtime.callable_support import supports_explicit_callable
+from ...runtime.managed_tx_effect_lane import attempt_cancellation
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -1225,7 +1226,13 @@ class RigctldClientRadio:
             # ``t`` in flight — a shutdown, a read cancelled before it was
             # sent, the poll cycle stopped mid-read — demotes nothing.
             unanswered = self._transport.take_unanswered_read("t")
-            if unanswered and unanswered_cancel_demotes:
+            cancellation = attempt_cancellation.get()
+            if (
+                unanswered
+                and unanswered_cancel_demotes
+                and cancellation is not None
+                and cancellation.deadline_expired
+            ):
                 self._demote_ptt_read_after_timeout(cause="attempt cancelled")
             raise
         except RigctldCommandError:
