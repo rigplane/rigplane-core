@@ -20,6 +20,7 @@ import {
   SAMPLE_RATE,
   parseRxHeader,
 } from './constants';
+import { isWebKitGtkEngine } from './audio-engine';
 
 export type RxAudioFocus = 'main' | 'sub' | 'both';
 
@@ -74,6 +75,19 @@ const BACKGROUND_CEILING_SEC = 4.0;
 const STALL_MIN_SEC = 0.25;
 const STALL_MAX_SEC = 2.0;
 const STALL_CEILING_MARGIN_SEC = 0.25;
+
+// WebKitGTK context renewal (MOR-6243). WebKitGTK 2.54.4+ paces web-audio
+// chunks by the system clock with sound-card clock correction off; a sound
+// card running faster than the system clock eats the ~36 ms playback margin
+// until every chunk lands too late and is dropped while the AudioContext
+// still reports "running". One suspend()+resume() renewal rebuilds the
+// margin (a 60-110 ms gap). Interval derivation: 36 ms margin / 100 ppm
+// worst-case drift = 360 s to silence, halved for headroom → 180 s. Only
+// WebKitGTK renews; every other engine behaves byte for byte as before.
+const WEBKITGTK_RENEWAL_INTERVAL_MS = 180_000;
+// The first renewal runs a few seconds after the first scheduled chunk, so a
+// player that never starts playing is never suspended.
+const WEBKITGTK_FIRST_RENEWAL_MS = 3_000;
 
 // A scheduled buffer source and its slot on the context clock — the pending
 // backlog _trimToForegroundBounds() walks on the hidden→visible transition.
@@ -202,6 +216,12 @@ export class RxPlayer {
   private _scheduledSrcs: ScheduledSource[] = [];
   private _playback = emptyPlayback();
   private _resumeAttempt = 0;
+  // WebKitGTK context renewal (MOR-6243): start() sets _renewalEngine for
+  // WebKitGTK on Linux; the chained timer is armed on the first scheduled
+  // chunk (playback actually started) and cleared by stop().
+  private _renewalEngine = false;
+  private _renewalStarted = false;
+  private _renewalTimer: ReturnType<typeof setTimeout> | null = null;
   private _decodedObservation: DecodedObservation | null = null;
   private _decodedObservedAt: number | null = null;
 
@@ -327,11 +347,20 @@ export class RxPlayer {
     this._applyGraphState();
     this.nextPlayTime = 0;
     this._attachResumeListeners();
+    this._renewalEngine = isWebKitGtkEngine(
+      typeof navigator !== 'undefined' ? navigator.userAgent : '',
+    );
     this._resume();
   }
 
   stop(): void {
     this._resumeAttempt++;
+    this._renewalEngine = false;
+    this._renewalStarted = false;
+    if (this._renewalTimer !== null) {
+      clearTimeout(this._renewalTimer);
+      this._renewalTimer = null;
+    }
     this._playback = emptyPlayback();
     this._decodedObservation = null;
     this._decodedObservedAt = null;
@@ -403,6 +432,30 @@ export class RxPlayer {
           ? name : 'UnknownError';
       });
     }
+  }
+
+  /** One WebKitGTK renewal (MOR-6243): suspend()+resume() rebuilds the
+   *  playback margin the system-clock pacing eats. The resume goes through
+   *  _resume() — the same path start()/focus recovery use — so a rejected
+   *  resume lands in the existing resume-failure reporting and a renewal
+   *  never leaves the context suspended. */
+  private async _renewContext(): Promise<void> {
+    const context = this.ctx;
+    if (!context) return;
+    if (context.state === 'running') {
+      try { await context.suspend(); } catch { /* resume below either way */ }
+    }
+    if (this.ctx !== context) return;  // stop() ran while suspended
+    this._resume();
+    this._armRenewal(WEBKITGTK_RENEWAL_INTERVAL_MS);
+  }
+
+  private _armRenewal(delayMs: number): void {
+    if (this._renewalTimer !== null) clearTimeout(this._renewalTimer);
+    this._renewalTimer = setTimeout(() => {
+      this._renewalTimer = null;
+      void this._renewContext();
+    }, delayMs);
   }
 
   /** Resume-on-regain-focus handler: WKWebView re-suspends an AudioContext
@@ -720,6 +773,11 @@ export class RxPlayer {
     this._scheduledSrcs.push(entry);
     this._playback.scheduledFrames = Math.min(MAX_COUNTER, this._playback.scheduledFrames + 1);
     this.nextPlayTime += buf.duration;
+    if (this._renewalEngine && !this._renewalStarted) {
+      // First scheduled chunk: LIVE audio is actually playing (MOR-6243).
+      this._renewalStarted = true;
+      this._armRenewal(WEBKITGTK_FIRST_RENEWAL_MS);
+    }
   }
 
   /** Stop not-yet-started sources beyond the foreground jitter ceiling and

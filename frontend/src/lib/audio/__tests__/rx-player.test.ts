@@ -1152,3 +1152,87 @@ describe('RxPlayer mono routing (MOR-239)', () => {
     p.stop();
   });
 });
+
+// WebKitGTK AudioContext renewal (MOR-6243): one suspend()+resume() soon
+// after playback starts, then every 180 s; only on WebKitGTK, only while
+// playing, never after stop(). The engine is stubbed via navigator.userAgent
+// (own property; delete restores the prototype getter).
+describe('RxPlayer WebKitGTK context renewal (MOR-6243)', () => {
+  const WEBKITGTK_UA =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15';
+  const MACOS_WKWEBVIEW_UA =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)';
+
+  function stubUserAgent(ua: string): void {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, get: () => ua });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    ctx.suspend = vi.fn().mockImplementation(() => {
+      ctx.state = 'suspended';
+      return Promise.resolve();
+    });
+    ctx.resume = vi.fn().mockImplementation(() => {
+      ctx.state = 'running';
+      return Promise.resolve();
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (navigator as any).userAgent;
+  });
+
+  it('renews soon after playback starts and then every 180 s', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(ctx.suspend).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    expect(ctx.resume).toHaveBeenCalledTimes(1);
+    expect(p.stats().playback.resumeOutcome).toBe('resolved');
+    await vi.advanceTimersByTimeAsync(179_999);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ctx.suspend).toHaveBeenCalledTimes(2);
+    expect(ctx.resume).toHaveBeenCalledTimes(2);
+    p.stop();
+  });
+
+  it('reports a rejected renewal resume through the existing resume diagnostics', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    ctx.resume = vi.fn().mockRejectedValue(Object.assign(new Error('denied'), { name: 'NotAllowedError' }));
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(ctx.suspend).toHaveBeenCalledTimes(1);
+    expect(p.stats().playback).toMatchObject({
+      contextState: 'suspended', resumeOutcome: 'rejected', lastResumeError: 'NotAllowedError',
+    });
+    p.stop();
+  });
+
+  it('does not renew on a non-WebKitGTK engine', async () => {
+    stubUserAgent(MACOS_WKWEBVIEW_UA);
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    await vi.advanceTimersByTimeAsync(400_000);
+    expect(ctx.suspend).not.toHaveBeenCalled();
+    p.stop();
+  });
+
+  it('does not renew after stop()', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    const p = new RxPlayer(); p.start(); p.feed(pcm16(480));
+    p.stop();
+    await vi.advanceTimersByTimeAsync(400_000);
+    expect(ctx.suspend).not.toHaveBeenCalled();
+  });
+
+  it('does not renew when nothing is playing', async () => {
+    stubUserAgent(WEBKITGTK_UA);
+    const p = new RxPlayer(); p.start();
+    await vi.advanceTimersByTimeAsync(400_000);
+    expect(ctx.suspend).not.toHaveBeenCalled();
+    p.stop();
+  });
+});
