@@ -51,38 +51,36 @@ _ERROR_HINTS = {
 #: status has stopped speaking the protocol.
 _CHOICE_LINES_MAX = 64
 
-#: Hard cap on the lines of one ``\dump_state`` reply. The recorded
-#: real-daemon replies (``tests/fixtures/rigctld_dump_state_*``) run
-#: 41-81 lines; a peer past four times that has stopped speaking the
+#: Hard cap on the block lines of one ``+\dump_state`` reply. The
+#: recorded real-daemon blocks (``tests/fixtures/rigctld_dump_state_*``)
+#: run 41-81 lines; a peer past four times that has stopped speaking the
 #: protocol and the connection goes, as for an overlong choice reply.
 _DUMP_STATE_LINES_MAX = 256
 
-#: Line 1 of a ``\dump_state`` reply is the integer protocol version the
+#: Line 1 of a ``+\dump_state`` block is the integer protocol version the
 #: daemon reports. Every recorded reply (Hamlib 4.6/4.7) and the live
 #: 4.7.2 daemon say ``"1"``; older replies say ``"0"`` and carry the same
-#: fields up to the six mask lines. Any integer version parses: a
-#: capability read must never cost the connection its link.
+#: fields up to the six mask lines. Any integer version parses.
 _INTEGER_LINE = re.compile(r"[0-9]+")
 
 #: Scalar lines between the filter section end and the preamp line
 #: (max_rit, max_xit, max_ifshift, announces) in every recorded reply.
 _DUMP_STATE_SCALARS_AFTER_FILTERS = 4
 
-#: Mask lines after the attenuator line (has_get/set_func,
-#: has_get/set_level, has_get/set_parm) that close the capability block.
-_DUMP_STATE_MASK_LINES_AFTER_LISTS = 6
-
 
 @dataclass(frozen=True, slots=True)
 class DumpStateBlock:
-    """A complete ``\\dump_state`` reply and its preamp position.
+    """A complete ``+\\dump_state`` block and its preamp position.
 
-    The preamp list is the fixed-tail line before the attenuator list:
-    four scalar lines after the filter section end, then preamp, then
-    attenuator (the recorded replies in
-    ``tests/fixtures/rigctld_dump_state_*`` pin every shape). The
-    attenuator line is ``lines[preamp_index + 1]`` by construction
-    (MOR-3879): a documented position, with no code reading it.
+    The framing (the ``dump_state:`` echo and the closing ``RPRT``) is
+    stripped: ``lines`` is the same block as before, and the preamp list
+    is the fixed-tail line before the attenuator list: four scalar
+    lines after the filter section end, then preamp, then attenuator
+    (the recorded replies in ``tests/fixtures/rigctld_dump_state_*`` pin
+    every shape). The attenuator line is ``lines[preamp_index + 1]`` by
+    construction (MOR-3879): a documented position, with no code
+    reading it. ``preamp_index`` is ``-1`` when the block's sections
+    never close: not a list.
     """
 
     lines: tuple[str, ...]
@@ -119,13 +117,12 @@ def _parse_dump_state_db_list(line: str) -> tuple[int, ...] | None:
 
 
 def _dump_state_preamp_index(lines: list[str]) -> int | None:
-    """Index of the preamp line in a partial ``\\dump_state`` reply.
+    """Index of the preamp line in a complete ``+\\dump_state`` block.
 
     Skips the two range sections (each closed by a seven-field zero
     line) and the tuning-step and filter sections (each closed by
-    ``"0 0"``), then steps over the four scalar lines. ``None`` while
-    a closing line is still missing. Callers check the tail length
-    themselves: the attenuator line and the six mask lines after it.
+    ``"0 0"``), then steps over the four scalar lines. ``None`` when the
+    sections never close: the block carries no preamp line.
     """
     index = 3  # protocol version, rig model, ITU region
     for end in (
@@ -437,80 +434,74 @@ class RigctldTransport:
             )
 
     async def query_dump_state(self) -> DumpStateBlock:
-        """Send ``\\dump_state`` and read the whole capability block.
+        """Send ``+\\dump_state`` and read the whole capability block.
 
-        Unlike every other rigctld reply the block carries no closing
-        status line, so its length cannot be asked for up front: lines
-        are read one at a time until the sections ahead of the preamp
-        line have closed and the attenuator line plus the six mask
-        lines behind it have arrived. The connection then sits exactly
-        at the next command, as after any other read.
+        Extended response mode: the daemon echoes ``dump_state:``,
+        then the same block as before, closed by ``RPRT x``. Plain
+        commands that follow work as usual, so the connection sits
+        exactly at the next command afterwards, as after any other
+        read.
 
-        The read never costs the connection, whatever the peer answers
-        (a short block, garbage, a refusal, silence): an unreadable or
-        incomplete reply raises :class:`CommandError` and leaves the
-        socket open, so control and transmit release keep their link.
-        A buffered tail is discarded by the next command's stale drain;
-        a tail arriving later is indistinguishable from any late daemon
-        line and surfaces through the ordinary per-command read errors.
-        Any integer version parses -- older daemons report ``0`` with
-        the same fields. Callers apply the usual read tolerance (a
-        daemon that cannot answer must not break connecting or control).
+        A peer that does not speak the extended form ends the read at
+        once: its first line is not the echo (a lone ``0``, a refusal),
+        so nothing is waited for -- a refusal raises as usual,
+        anything else raises :class:`CommandError` -- and the
+        connection is kept. Inside the block the normal failure
+        handling applies: a truncated reply retires the connection, as
+        any other read does. Any integer version parses -- older
+        daemons report ``0`` with the same fields. Callers apply the
+        usual read tolerance (a daemon that cannot answer must not
+        break connecting or control).
         """
-        command = r"\dump_state"
+        command = r"+\dump_state"
         async with self._exchange() as (reader, writer):
             await self._drain_stale(command, reader, writer)
             await self._write_line(command, reader, writer)
+            first = await self._read_line(
+                command, reader, writer, require_trailing_newline=True
+            )
+            if first != "dump_state:":
+                # No block behind the reply: a refusal raises as usual,
+                # anything else is a peer that does not speak the
+                # extended form. Either way the connection stays synced.
+                if first.startswith("RPRT "):
+                    code = _parse_rprt(first, command)
+                    if code != 0:
+                        _raise_rprt(command, code)
+                raise CommandError(
+                    f"External rigctld returned no capability block for {command!r}."
+                )
             lines: list[str] = []
             for _ in range(_DUMP_STATE_LINES_MAX):
-                try:
-                    line = await self._read_line(
-                        command,
-                        reader,
-                        writer,
-                        require_trailing_newline=True,
-                        close_on_error=False,
-                    )
-                except (
-                    CommandError,
-                    RadioConnectionError,
-                    RadioTimeoutError,
-                    ValueError,
-                ) as exc:
-                    # Unreadable or incomplete: the rest of the reply is
-                    # unknown, but the link stays up for the next command.
-                    raise CommandError(
-                        f"External rigctld returned an unreadable reply to {command!r}."
-                    ) from exc
+                line = await self._read_line(
+                    command, reader, writer, require_trailing_newline=True
+                )
                 if line.startswith("RPRT "):
-                    # The reply ended cleanly with no block behind it: a
-                    # refusal raises as usual, an empty ``RPRT 0`` is no
-                    # list. Either way the connection stays synced.
                     code = _parse_rprt(line, command)
                     if code != 0:
                         _raise_rprt(command, code)
-                    raise CommandError(
-                        f"External rigctld returned no capability block for {command!r}."
+                    if not lines:
+                        raise CommandError(
+                            f"External rigctld returned no capability block "
+                            f"for {command!r}."
+                        )
+                    if not _INTEGER_LINE.fullmatch(lines[0].strip()):
+                        raise CommandError(
+                            f"External rigctld returned malformed dump_state "
+                            f"version line {lines[0]!r}."
+                        )
+                    preamp_index = _dump_state_preamp_index(lines)
+                    return DumpStateBlock(
+                        lines=tuple(lines),
+                        preamp_index=preamp_index if preamp_index is not None else -1,
                     )
                 lines.append(line)
-                if len(lines) == 1 and not _INTEGER_LINE.fullmatch(line.strip()):
-                    raise CommandError(
-                        f"External rigctld returned malformed dump_state "
-                        f"version line {line!r}."
-                    )
-                preamp_index = _dump_state_preamp_index(lines)
-                if preamp_index is not None and len(lines) >= (
-                    preamp_index + 2 + _DUMP_STATE_MASK_LINES_AFTER_LISTS
-                ):
-                    return DumpStateBlock(lines=tuple(lines), preamp_index=preamp_index)
-            # No complete block behind a whole page of lines: the reply has
-            # no end the next command could be synced to, but the link
-            # stays up all the same -- the caller treats the block as
-            # unreadable and the next command re-syncs with its stale drain.
+            # No status behind a whole page of lines: the reply has no end
+            # the next command could be synced to, so the connection goes.
+            await self._close_connection(reader, writer)
             raise CommandError(
                 f"External rigctld returned more than {_DUMP_STATE_LINES_MAX} "
-                f"lines for query {command!r} without completing its "
-                f"capability block."
+                f"lines for query {command!r} without a status line."
             )
 
     async def query_decoded(
@@ -688,15 +679,8 @@ class RigctldTransport:
         writer: asyncio.StreamWriter | None,
         *,
         require_trailing_newline: bool = False,
-        close_on_error: bool = True,
     ) -> str:
-        """Read one reply line, retiring the connection on failure by default.
-
-        With ``close_on_error=False`` a timeout, a transport error, or a
-        closed peer raises without retiring: the caller keeps the link
-        (``query_dump_state`` reads a block with no closing line, so an
-        incomplete reply must not cost the connection its control path).
-        """
+        """Read one reply line, retiring the connection on failure."""
         if reader is None:
             raise RadioConnectionError("External rigctld connection is closed.")
         try:
@@ -708,22 +692,19 @@ class RigctldTransport:
             self._unanswered_read = command
             raise
         except TimeoutError as exc:
-            if close_on_error:
-                await self._close_connection(reader, writer)
+            await self._close_connection(reader, writer)
             raise RadioTimeoutError(
                 f"External rigctld command {command!r} timed out after "
                 f"{self.timeout:.3g}s."
             ) from exc
         except OSError as exc:
-            if close_on_error:
-                await self._close_connection(reader, writer)
+            await self._close_connection(reader, writer)
             raise RadioConnectionError(
                 f"Connection to external rigctld at {self.host}:{self.port} "
                 f"failed while reading response to {command!r}: {exc}"
             ) from exc
         if raw == b"" or (require_trailing_newline and not raw.endswith(b"\n")):
-            if close_on_error:
-                await self._close_connection(reader, writer)
+            await self._close_connection(reader, writer)
             raise RadioConnectionError(
                 f"External rigctld at {self.host}:{self.port} closed the "
                 f"connection while handling {command!r}."

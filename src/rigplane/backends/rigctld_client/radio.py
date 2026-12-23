@@ -89,14 +89,6 @@ _SUPPORTED_COMMANDS = {
 #: width in Hz, and no passband is 1..3 Hz wide.
 _FILTER_NUMBER_MAX = 3
 
-#: MOR-6232. The preamp shape served before the daemon list was read: a
-#: daemon that refuses ``\dump_state`` outright (no capability block at
-#: all, e.g. an older or minimal rigctld) keeps this legacy two-step
-#: list, so control keeps working as it did before the list was read.
-#: A daemon that answers the block -- short, empty, or garbled -- is
-#: taken at its word instead: with no list only level 0 is allowed.
-_LEGACY_PREAMP_DB_VALUES: tuple[int, ...] = (10, 20)
-
 
 @dataclass(frozen=True, slots=True)
 class _ReadbackCorrelation:
@@ -904,7 +896,7 @@ class RigctldClientRadio:
         self._modes: tuple[str, ...] = ()
         self._modes_asked = False
         # MOR-6232: the daemon's preamp values in daemon order, read with
-        # ``\dump_state`` once per explicit connect, next to the mode
+        # ``+\dump_state`` once per explicit connect, next to the mode
         # list. RigPlane level ``i`` selects ``values[i - 1]``; level 0
         # is off. Empty until the daemon answered; kept while
         # disconnected.
@@ -1050,7 +1042,7 @@ class RigctldClientRadio:
     def provider_preamp_values(self) -> tuple[int, ...]:
         """The daemon's preamp values in daemon order.
 
-        MOR-6232. Read with ``\\dump_state`` and kept exactly as the
+        MOR-6232. Read with ``+\\dump_state`` and kept exactly as the
         daemon listed them: the values ``l PREAMP`` answers and
         ``L PREAMP <value>`` accepts back. Empty until the daemon
         answered; kept while disconnected.
@@ -1609,17 +1601,15 @@ class RigctldClientRadio:
     async def _read_preamp_lists_once(self) -> None:
         """Ask the daemon for its preamp values, once per explicit connect.
 
-        MOR-6232. ``\\dump_state`` is read-only: rigctld answers it from
+        MOR-6232. ``+\\dump_state`` is read-only: rigctld answers it from
         its own capability block and touches nothing on the radio. Like
-        the mode list it waits while a transmit release is owed. The
-        block read never costs the main connection -- whatever the peer
-        answers, control and transmit release keep their link -- and the
-        wait is bounded by the transport's own read timeout. No answer
-        or an unparsable block leaves the values as they were (an empty
-        list then allows only level 0); a daemon that refuses the
-        command outright keeps the legacy list instead. A lost
-        connection is healed by the ordinary reconnect. Transports
-        without the capability read (test doubles) are simply skipped.
+        the mode list it waits while a transmit release is owed, and the
+        wait is bounded by the transport's own read timeout. A refusal,
+        an unsupported command or an unparsable block leaves the values
+        as they were (an empty list then allows only level 0); a
+        truncated reply retires the connection like any other failed
+        read and the ordinary reconnect heals it. Transports without the
+        capability read (test doubles) are simply skipped.
         """
         composition = getattr(self, "_managed_tx_composition", None)
         if (
@@ -1636,13 +1626,6 @@ class RigctldClientRadio:
         try:
             block = await query_dump_state()
             values = parse_dump_state_preamp_values(block)
-        except RigctldCommandError as exc:
-            # The daemon refuses the command: no capability block to take
-            # at its word, so the legacy list stands (a wrong value fails
-            # loud at the daemon with RPRT -1, as before MOR-6232).
-            logger.info("rigctld-client preamp list refused: %s", exc)
-            self._preamp_db_values = _LEGACY_PREAMP_DB_VALUES
-            return
         except (CommandError, RadioConnectionError, RadioTimeoutError) as exc:
             logger.info("rigctld-client preamp list unavailable: %s", exc)
             return
@@ -1760,7 +1743,7 @@ def _preamp_level_to_db(level: int, values: Sequence[int]) -> str:
     """Map a RigPlane preamp level to the daemon value it selects.
 
     Level 0 is off; level ``i`` sends ``values[i - 1]`` -- the daemon's
-    own ``\\dump_state`` list in daemon order, never a hardcoded dB
+    own ``+\\dump_state`` list in daemon order, never a hardcoded dB
     number (MOR-6232: an IC-7300 daemon rejects the old ``10``/``20``
     with ``RPRT -1`` and accepts ``1``/``2``).
 

@@ -17,6 +17,7 @@ _GET_VFO = {"v", r"\get_vfo"}
 _SET_VFO = {"V", r"\set_vfo"}
 _GET_INFO = {r"\get_info"}
 _DUMP_STATE = {r"\dump_state"}
+_DUMP_STATE_EXTENDED = {r"+\dump_state"}
 _GET_LEVEL = {"l", r"\get_level"}
 _SET_LEVEL = {"L", r"\set_level"}
 _GET_FUNC = {"u", r"\get_func"}
@@ -51,7 +52,11 @@ class FakeRigctldState:
         "RTTYR",
     )
     # Hamlib model number reported as line 2 of ``\dump_state``. ``None``
-    # keeps the historical behavior: the endpoint refuses the command.
+    # keeps the historical behavior for the plain form: the endpoint
+    # refuses the command. The extended ``+\dump_state`` form is always
+    # answered the way the real daemon answers it -- the block carrying
+    # the state's preamp values, under the dummy model number when no
+    # model was configured -- so the client reads its list from it.
     dump_state_model_id: int | None = None
     # Protocol version reported as line 1 of the generated ``\dump_state``
     # block (MOR-6232: older daemons report ``"0"`` with the same fields).
@@ -320,16 +325,25 @@ class FakeRigctldServer:
         if key in _GET_INFO:
             return f"{self.state.info}\n".encode("ascii")
 
-        if key in _DUMP_STATE:
+        if key in _DUMP_STATE or key in _DUMP_STATE_EXTENDED:
             if self.state.dump_state_raw is not None:
-                return self.state.dump_state_raw
-            if self.state.dump_state_model_id is None:
-                return _error(HamlibError.ENIMPL)
-            return _dump_state_block(
-                self.state.dump_state_model_id,
-                self.state.preamp_db_values,
-                version=self.state.dump_state_version,
-            )
+                block = self.state.dump_state_raw
+            else:
+                model_id = self.state.dump_state_model_id
+                if model_id is None and key not in _DUMP_STATE_EXTENDED:
+                    return _error(HamlibError.ENIMPL)
+                block = _dump_state_block(
+                    model_id if model_id is not None else 1,
+                    self.state.preamp_db_values,
+                    version=self.state.dump_state_version,
+                )
+            if key in _DUMP_STATE_EXTENDED:
+                # Extended response mode: the daemon echoes
+                # ``dump_state:``, then the block, closed by ``RPRT 0``.
+                if not block.endswith(b"\n"):
+                    block += b"\n"
+                return b"dump_state:\n" + block + _ok()
+            return block
 
         return _error(HamlibError.ENIMPL)
 

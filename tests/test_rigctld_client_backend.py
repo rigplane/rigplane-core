@@ -1421,7 +1421,7 @@ async def test_radio_core_frequency_mode_ptt_and_vfo() -> None:
     assert server.commands_seen == [
         "v",
         "M ?",
-        r"\dump_state",
+        r"+\dump_state",
         "f",
         "F 7050000",
         "f",
@@ -1458,7 +1458,7 @@ async def test_set_mode_without_width_sends_nochange_passband() -> None:
 
     # MOR-6175: the connect also read the daemon's mode list once.
     # MOR-6232: and its preamp values.
-    assert server.commands_seen == ["v", "M ?", r"\dump_state", "m", "M LSB -1", "m"]
+    assert server.commands_seen == ["v", "M ?", r"+\dump_state", "m", "M LSB -1", "m"]
 
 
 async def test_capabilities_report_the_filter_width_an_answering_daemon_reads() -> None:
@@ -1579,11 +1579,12 @@ async def test_failed_core_setters_leave_radio_state_unchanged() -> None:
 
     # ``M`` in the unsupported set refuses the connect-time ``M ?`` too
     # (MOR-6175): an empty mode list, and the connect still succeeds.
-    # MOR-6232: a refused ``\dump_state`` the same way: no preamp values.
+    # MOR-6232: the capability block answers normally here; a refused
+    # one is covered by the dedicated preamp tests below.
     assert server.commands_seen == [
         "v",
         "M ?",
-        r"\dump_state",
+        r"+\dump_state",
         "f",
         "m",
         "t",
@@ -1832,19 +1833,19 @@ async def test_rigctld_preamp_accepts_a_version_zero_dump_state() -> None:
         finally:
             await radio.disconnect()
 
-    assert r"\dump_state" in server.commands_seen
+    assert r"+\dump_state" in server.commands_seen
 
 
 async def test_rigctld_short_dump_state_keeps_the_main_connection() -> None:
-    """MOR-6232: a peer that answers ``\\dump_state`` with ``0`` and
-    nothing more keeps its main connection, and ``connect()`` returns.
+    """MOR-6232: a peer that does not speak the extended form keeps its
+    main connection, and ``connect()`` returns.
 
-    The lone ``0`` is a plausible version line of a block that never
-    completes. The capability read waits it out within the usual read
-    tolerance, then gives up on the list -- without retiring the link
-    that carries control and transmit release.
+    The lone ``0`` is not the ``dump_state:`` echo, so the capability
+    read stops at once -- nothing is waited for, the link that carries
+    control and transmit release stays up -- and with no list only
+    level 0 is allowed.
     """
-    behavior = FakeRigctldBehavior(malformed_responses={r"\dump_state": b"0\n"})
+    behavior = FakeRigctldBehavior(malformed_responses={r"+\dump_state": b"0\n"})
     async with FakeRigctldServer(behavior=behavior) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port, timeout=0.5)
         await radio.connect()
@@ -1862,42 +1863,67 @@ async def test_rigctld_short_dump_state_keeps_the_main_connection() -> None:
         finally:
             await radio.disconnect()
 
-    assert r"\dump_state" in server.commands_seen
+    assert r"+\dump_state" in server.commands_seen
+
+
+async def test_rigctld_garbled_dump_state_block_leaves_no_list() -> None:
+    """MOR-6232: a block that is not a list leaves no list.
+
+    The peer speaks the extended form (the echo and the closing
+    ``RPRT`` arrive), but the block has no version line: unparsable,
+    so with no list only level 0 is allowed. The reply was read to its
+    end, so the connection stays up for the commands behind it.
+    """
+    behavior = FakeRigctldBehavior(
+        malformed_responses={r"+\dump_state": b"dump_state:\nxx\nRPRT 0\n"}
+    )
+    async with FakeRigctldServer(behavior=behavior) as server:
+        radio = RigctldClientRadio(host=server.host, port=server.port, timeout=0.5)
+        await radio.connect()
+        try:
+            assert radio.connected
+            assert radio.provider_preamp_values == ()
+
+            assert await radio.get_freq() == 14_074_000
+            assert await radio.get_preamp() == 0
+            await radio.set_preamp(0)
+            with pytest.raises(ValueError, match=r"preamp level must be one of"):
+                await radio.set_preamp(1)
+        finally:
+            await radio.disconnect()
+
+    assert r"+\dump_state" in server.commands_seen
 
 
 @pytest.mark.parametrize("refusal", ["unsupported", "silent"])
 async def test_rigctld_preamp_without_a_list_allows_only_off(refusal: str) -> None:
-    """MOR-6232: a daemon that cannot answer ``\\dump_state`` must not
+    """MOR-6232: a daemon that cannot answer ``+\\dump_state`` must not
     break connecting or control.
 
-    ``unsupported`` refuses the command outright: no capability block to
-    take at its word, so the legacy list stands and levels 1-2 keep
-    working. ``silent`` never answers it: with no list only off is
-    allowed. Either way the main connection stays up -- the block read
-    never retires the link -- so the poll cycle below is a plain read
-    cycle, not a heal, and control works.
+    ``unsupported`` refuses the command outright; ``silent`` never
+    answers it. Either way there is no list to take at its word, so
+    only level 0 is allowed. The refusal keeps the main connection; a
+    truncated (silent) block retires it like any other failed read and
+    the ordinary reconnect heals it -- control works after the poll
+    cycle below either way.
     """
     if refusal == "unsupported":
-        behavior = FakeRigctldBehavior(unsupported_commands={r"\dump_state"})
+        behavior = FakeRigctldBehavior(unsupported_commands={r"+\dump_state"})
         timeout = 5.0
     else:
         # True silence: the peer takes the command and never answers,
-        # but keeps reading the connection (like a silent ``t``), so the
-        # link stays usable for the commands behind it.
-        behavior = FakeRigctldBehavior(silent_commands={r"\dump_state"})
+        # but keeps reading the connection (like a silent ``t``). The
+        # read times out and retires the link; the poll cycle below
+        # reconnects it.
+        behavior = FakeRigctldBehavior(silent_commands={r"+\dump_state"})
         timeout = 0.5
     async with FakeRigctldServer(behavior=behavior) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port, timeout=timeout)
         await radio.connect()
         try:
             assert radio.provider_modes != ()
-            if refusal == "unsupported":
-                assert radio.provider_preamp_values == (10, 20)
-            else:
-                assert radio.provider_preamp_values == ()
+            assert radio.provider_preamp_values == ()
 
-            # The list read costs no connection: the link is still the
-            # one connect() opened, and the poll cycle just reads on it.
             batch: list[Any] = []
             poller = radio.create_observation_poller(callback=batch.extend)
             await poller._reconnect_transport()  # noqa: SLF001
@@ -1908,15 +1934,8 @@ async def test_rigctld_preamp_without_a_list_allows_only_off(refusal: str) -> No
             await radio.set_preamp(0)
 
             server.commands_seen.clear()
-            if refusal == "unsupported":
+            with pytest.raises(ValueError, match=r"preamp level must be one of"):
                 await radio.set_preamp(1)
-                assert "L PREAMP 10" in server.commands_seen
-                server.commands_seen.clear()
-                with pytest.raises(ValueError, match=r"preamp level must be one of"):
-                    await radio.set_preamp(3)
-            else:
-                with pytest.raises(ValueError, match=r"preamp level must be one of"):
-                    await radio.set_preamp(1)
             assert not [cmd for cmd in server.commands_seen if "PREAMP" in cmd]
         finally:
             await radio.disconnect()
@@ -1952,7 +1971,7 @@ async def test_web_capabilities_carry_the_daemon_preamp_levels() -> None:
 
     Through the real server, with no profile: a two-value daemon offers
     levels ``[0, 1, 2]`` on both capability documents, and a daemon that
-    refuses the capability command keeps the legacy ``[0, 1, 2]`` shape.
+    refuses the capability command offers only off.
     """
     state = FakeRigctldState(dump_state_model_id=3073, preamp_db_values=(1, 2))
     async with FakeRigctldServer(state=state) as server:
@@ -1973,7 +1992,8 @@ async def test_web_capabilities_carry_the_daemon_preamp_levels() -> None:
             await web.stop()
             await radio.disconnect()
 
-    async with FakeRigctldServer() as server:
+    refusing = FakeRigctldBehavior(unsupported_commands={r"+\dump_state"})
+    async with FakeRigctldServer(behavior=refusing) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)
         await radio.connect()
         web = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
@@ -1983,7 +2003,7 @@ async def test_web_capabilities_carry_the_daemon_preamp_levels() -> None:
                 web.port, "GET", "/api/v1/capabilities"
             )
             assert status == 200, capabilities
-            assert capabilities["preValues"] == [0, 1, 2]
+            assert capabilities["preValues"] == [0]
         finally:
             await web.stop()
             await radio.disconnect()
