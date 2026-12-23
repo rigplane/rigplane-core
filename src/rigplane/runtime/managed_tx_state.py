@@ -31,6 +31,7 @@ class ManagedTxRefusalReason(StrEnum):
     """
 
     TX_HELD_BY_OTHER = "tx_held_by_other"
+    # Part of the refusal wire contract; nothing refuses with it since MOR-6189.
     RELEASE_IN_PROGRESS = "release_in_progress"
     AUTHORITY_UNAVAILABLE = "authority_unavailable"
     READ_ONLY = "read_only"
@@ -63,9 +64,18 @@ RADIO_NOT_TRANSMITTING_LAST_ERROR = "radio_not_transmitting"
 #: or blocks anything.
 TX_STATE_UNKNOWN_LAST_ERROR = "tx_state_unknown"
 
-#: Every MOR-5433 notice code (kept name for existing importers).
+#: What ``ManagedTxState.notice`` holds after the repeats of an owed release
+#: ended unconfirmed (MOR-6189). Same notice-only lifecycle as the two above:
+#: it is not a failed state and the next accepted key clears it.
+RELEASE_UNCONFIRMED_NOTICE = "release_unconfirmed"
+
+#: Every notice code (kept name for existing importers).
 NOTICE_LAST_ERRORS = frozenset(
-    {RADIO_NOT_TRANSMITTING_LAST_ERROR, TX_STATE_UNKNOWN_LAST_ERROR}
+    {
+        RADIO_NOT_TRANSMITTING_LAST_ERROR,
+        TX_STATE_UNKNOWN_LAST_ERROR,
+        RELEASE_UNCONFIRMED_NOTICE,
+    }
 )
 
 
@@ -226,6 +236,11 @@ class ActuationSettled:
 
 
 @dataclass(frozen=True, slots=True)
+class ReleaseGivenUp:
+    """MOR-6189: the bounded repeats of an owed release ended unconfirmed."""
+
+
+@dataclass(frozen=True, slots=True)
 class AbortFailed:
     token: EffectToken
     operation: AbortOperation
@@ -238,6 +253,7 @@ ManagedTxEvent: TypeAlias = (
     | TransmitOn
     | ForceOff
     | RetryForceReceive
+    | ReleaseGivenUp
     | ActuationSettled
     | AbortFailed
 )
@@ -283,17 +299,6 @@ def _token(
         state.effect_epoch if effect_epoch is None else effect_epoch,
         attempt_id,
     )
-
-
-def _refuse_for_force_release_debt(state: ManagedTxState) -> bool:
-    """Whether a key must wait for a non-ordinary release debt (MOR-5576).
-
-    Only the debt an ordinary release leaves behind (``PTT_RELEASE``)
-    admits a rapid re-key. A ``FORCE_RELEASE`` debt — the startup unkey,
-    a failed key, a link loss — refuses exactly as before. The release
-    plan already tells the two apart, so no new flag is needed.
-    """
-    return state.release_required and state.release_plan is not ReleasePlan.PTT_RELEASE
 
 
 def _on(
@@ -389,16 +394,6 @@ def reduce_managed_tx(
                     else ManagedTxRefusalReason.OTHER
                 ),
             )
-        # MOR-5576: only the debt of an ordinary release admits a rapid
-        # re-key. A FORCE_RELEASE debt (startup unkey, failed key, link
-        # loss) still refuses exactly as before; the release plan already
-        # tells the two apart, so no new flag is needed.
-        if _refuse_for_force_release_debt(state):
-            return ManagedTxTransition(
-                state,
-                ManagedTxOutcome.REJECTED,
-                reason=ManagedTxRefusalReason.RELEASE_IN_PROGRESS,
-            )
         return _on(
             state,
             event,
@@ -414,12 +409,6 @@ def reduce_managed_tx(
                 state,
                 ManagedTxOutcome.REJECTED,
                 reason=ManagedTxRefusalReason.TX_HELD_BY_OTHER,
-            )
-        if _refuse_for_force_release_debt(state):
-            return ManagedTxTransition(
-                state,
-                ManagedTxOutcome.REJECTED,
-                reason=ManagedTxRefusalReason.RELEASE_IN_PROGRESS,
             )
         return _on(
             state,
@@ -462,6 +451,24 @@ def reduce_managed_tx(
             pending_effect=effect,
         )
         return ManagedTxTransition(next_state, ManagedTxOutcome.ACCEPTED, (effect,))
+
+    if isinstance(event, ReleaseGivenUp):
+        if (
+            state.intent.kind is not ManagedTxIntentKind.RX
+            or state.release_plan is None
+            or state.pending_effect is not None
+        ):
+            return ManagedTxTransition(state, ManagedTxOutcome.REJECTED)
+        return ManagedTxTransition(
+            replace(
+                state,
+                release_plan=None,
+                current_abort_token=None,
+                last_error=None,
+                notice=RELEASE_UNCONFIRMED_NOTICE,
+            ),
+            ManagedTxOutcome.APPLIED,
+        )
 
     if isinstance(event, ForceOff):
         epoch = state.effect_epoch + 1

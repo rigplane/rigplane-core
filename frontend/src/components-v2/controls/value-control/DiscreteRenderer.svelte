@@ -236,6 +236,7 @@
   class="vc-hbar vc-discrete"
   class:compact
   class:interaction-disabled={!view.editable}
+  class:vc-inert={!view.editable}
   class:dimmed={effectiveDimmed}
   class:hardware={variant === 'hardware'}
   class:hw-illum={variant === 'hardware-illuminated'}
@@ -481,10 +482,6 @@
 
   .dimmed {
     opacity: 0.4;
-  }
-
-  .interaction-disabled {
-    pointer-events: none;
   }
 
   .vc-track-container {

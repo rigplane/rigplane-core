@@ -283,7 +283,9 @@ class ManagedTxComposition:
 
     async def transport_ready(self, identity: object) -> None:
         async with self._transition_lock:
-            if self._shutdown_task is not None:
+            if self._shutdown_task is not None and (
+                self._shutdown_task.done() or not self.release_required
+            ):
                 return
             if any(identity is stale for stale in self._stale_transport_identities):
                 return
@@ -678,6 +680,7 @@ class ManagedTxComposition:
         async with self._transition_lock:
             task = self._shutdown_task
             if task is None:
+                self._authority.close_ingress_for_shutdown()
                 task = asyncio.create_task(self._complete_shutdown(termination))
                 self._shutdown_task = task
         return await asyncio.shield(task)

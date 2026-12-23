@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MOR-6188 — disabled sliders witness</title>
+    <style>
+      /* A plain page: nothing behind the sliders carries a cursor, a title or
+         a focus, so every hit, tooltip and focus the spec reads belongs to a
+         slider or to nothing. */
+      html, body { margin: 0; }
+      body { padding: 16px; }
+      /* The grid is its own scrolling panel, with room below the last row, so a
+         swipe that the slider under the finger does not take has somewhere to
+         go. */
+      #app {
+        box-sizing: border-box;
+        height: calc(100vh - 32px);
+        overflow: auto;
+        padding-bottom: 100vh;
+        align-content: start;
+        display: grid;
+        grid-template-columns: repeat(4, minmax(160px, 1fr));
+        gap: 20px 28px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="./disabled-sliders.ts"></script>
+  </body>
+</html>

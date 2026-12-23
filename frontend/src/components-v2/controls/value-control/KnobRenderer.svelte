@@ -204,6 +204,7 @@
   class="vc-knob"
   class:compact
   class:disabled={!view.editable}
+  class:vc-inert={!view.editable}
   class:hardware={variant === 'hardware'}
   data-shortcut-hint={shortcutHint ?? undefined}
   title={title ?? shortcutHint ?? undefined}
@@ -380,7 +381,6 @@
 
   .disabled {
     opacity: 0.4;
-    pointer-events: none;
   }
 
   .sr-only {

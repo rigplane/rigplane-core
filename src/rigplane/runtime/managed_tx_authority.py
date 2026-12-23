@@ -21,7 +21,11 @@ from rigplane.runtime.managed_tx_config import (
     ManagedTxTotConfig,
     ManagedTxTotConfigStore,
 )
-from rigplane.runtime.managed_tx_effect_lane import ManagedTxEffectLane
+from rigplane.runtime.managed_tx_effect_lane import (
+    ATTEMPT_EXPIRED_ERROR,
+    STALE_BEFORE_DISPATCH_ERROR,
+    ManagedTxEffectLane,
+)
 from rigplane.runtime.managed_tx_fence import TxAbortFence, TxAbortResult
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -29,6 +33,7 @@ from rigplane.runtime.managed_tx_state import (
     ActuationResult,
     ActuationSettled,
     EffectToken,
+    RELEASE_UNCONFIRMED_NOTICE,
     ForceOff,
     ManagedTxEffect,
     ManagedTxEvent,
@@ -42,6 +47,7 @@ from rigplane.runtime.managed_tx_state import (
     PttUp,
     RADIO_NOT_TRANSMITTING_LAST_ERROR,
     TX_STATE_UNKNOWN_LAST_ERROR,
+    ReleaseGivenUp,
     RetryForceReceive,
     TransmitOn,
     reduce_managed_tx,
@@ -178,6 +184,17 @@ TX_SUBMISSION_BUDGET_S: float = 0.25
 #: and the UI already renders a non-null one as the TX fault.
 TOT_EXPIRED_LAST_ERROR = "tot_expired"
 
+#: MOR-6189: how long a radio that answers reads is sent PTT-off without any
+#: attempt being confirmed before the repeats end. A silent radio does not
+#: spend it: it is retried until it answers (MOR-2860).
+RELEASE_CONFIRM_BOUND_S: float = 5.0
+
+#: A radio that has reported no PTT reading for this long is silent. Longer
+#: than a slow poll cycle (rigctld: 2 s of pause plus every read before ``t``).
+#: It only decides when the bound starts over; giving up always takes a
+#: reading newer than the whole bound.
+RELEASE_SILENCE_S: float = 5.0
+
 #: Delay after an accepted key before the accepted-but-silent verdict reads
 #: the existing readback (MOR-5433). Long enough for the regular TX-state
 #: observation (Yaesu polls PTT at 5 Hz; Icom answers 0x1C and transceive
@@ -274,6 +291,8 @@ class ManagedTxAuthority:
         # every TX start; it never blocks force_off.
         self._radio_tx = radio_tx
         self._idle_since = float("-inf")
+        # MOR-6189: since when the radio has answered while a release is owed.
+        self._release_answering_since: float | None = None
         self._scheduler_task = asyncio.create_task(self._scheduler())
 
     def bind_controller(self, controller: ControllerAuthority) -> None:
@@ -1520,6 +1539,9 @@ class ManagedTxAuthority:
         self._state = transition.state
         if self._state.intent.kind is not ManagedTxIntentKind.TRANSMIT:
             self._transmit_owner = None
+        # A new stop, a new key and a finished release each start the bound over.
+        if isinstance(event, ForceOff) or not self._release_is_owed_locked():
+            self._release_answering_since = None
         if (
             changed
             and isinstance(event, (PttDown, TransmitOn))
@@ -1528,7 +1550,9 @@ class ManagedTxAuthority:
             self._retry_due = None
             self._not_transmitting_due = None
         if self._state_is_clean_locked():
-            if not was_clean:
+            # A release given up on did not end the transmission: a reading
+            # that says transmit still refuses the next key (MOR-3537).
+            if not was_clean and not isinstance(event, ReleaseGivenUp):
                 self._idle_since = self._clock()
             self._release_drained.set()
         else:
@@ -1643,9 +1667,18 @@ class ManagedTxAuthority:
                 generation = self._provider_generation
                 self._retry_due = None
                 if generation is not None and self._release_is_retryable_locked():
-                    transition = self._reduce_locked(
-                        RetryForceReceive(generation, self._attempt_id_locked())
-                    )
+                    if self._release_bound_spent_locked(now):
+                        logger.warning(
+                            "managed TX release not confirmed in %.0f s of an "
+                            "answering radio: PTT-off is no longer repeated (%s)",
+                            RELEASE_CONFIRM_BOUND_S,
+                            RELEASE_UNCONFIRMED_NOTICE,
+                        )
+                        self._reduce_locked(ReleaseGivenUp())
+                    else:
+                        transition = self._reduce_locked(
+                            RetryForceReceive(generation, self._attempt_id_locked())
+                        )
             elif (
                 self._not_transmitting_due is not None
                 and self._not_transmitting_due <= now
@@ -1678,6 +1711,39 @@ class ManagedTxAuthority:
             if item is not None
         ]
         return min(due, default=None)
+
+    def _release_is_owed_locked(self) -> bool:
+        return (
+            self._state.intent.kind is ManagedTxIntentKind.RX
+            and self._state.release_required
+        )
+
+    def _release_bound_spent_locked(self, now: float) -> bool:
+        """Whether the radio still answers a whole bound after it began to."""
+        if self._shutting_down:  # the shutdown drain reports what was confirmed
+            return False
+        if not self._radio_answered_since(now - RELEASE_SILENCE_S):
+            self._release_answering_since = None
+            return False
+        if self._release_answering_since is None:
+            # The bound counts only from a release that reached the radio.
+            if self._state.last_error in (
+                ATTEMPT_EXPIRED_ERROR,
+                STALE_BEFORE_DISPATCH_ERROR,
+            ):
+                return False
+            self._release_answering_since = now
+        return self._radio_answered_since(
+            self._release_answering_since + RELEASE_CONFIRM_BOUND_S
+        )
+
+    def _radio_answered_since(self, since: float) -> bool:
+        """Whether the radio reported its PTT, either way, after ``since``."""
+        return any(
+            probe(since)
+            for name in ("radio_tx_since", "radio_rx_since")
+            if callable(probe := getattr(self._radio_tx, name, None))
+        )
 
     def _release_is_retryable_locked(self) -> bool:
         return (

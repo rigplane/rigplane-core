@@ -62,10 +62,9 @@ def _personality(model: str) -> MockIcomRadio:
     return build_lan_personality(
         resolve_radio_profile(model=model),
         single_owner=True,
-        # The serve hold (85 s): the production client renews its token only
-        # every 60 s, and the constructor default (0.5 s) would free the
-        # session — and with it the scope output — long before the first
-        # renewal (the C19 "no flapping" scenario needs the real hold).
+        # The serve hold (85 s, now also the constructor default): the
+        # production client renews its token only every 60 s (the C19 "no
+        # flapping" scenario needs the real hold).
         keepalive_hold_s=DEFAULT_KEEPALIVE_HOLD_S,
         enable_audio=True,
         scope_stream=True,

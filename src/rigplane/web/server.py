@@ -4633,6 +4633,11 @@ class WebServer:
 
         try:
             await stop_event.wait()
+            # MOR-6249: a release owed at shutdown needs the radio link, and
+            # stop() ends the pollers that bring a lost link back. Let the
+            # releases finish first, within their own bounds.
+            if before_cancel_all is not None:
+                await before_cancel_all()
         finally:
             # Shield stop() from CancelledError so server.close() always runs
             try:

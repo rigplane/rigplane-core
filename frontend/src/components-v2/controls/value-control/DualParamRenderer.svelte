@@ -183,6 +183,7 @@
 <div
   class="vc-dual"
   class:disabled={!view.editable}
+  class:vc-inert={!view.editable}
   class:hw-illum={variant === 'hardware-illuminated'}
   class:hardware={variant === 'hardware'}
   bind:this={containerEl}
@@ -332,7 +333,6 @@
 
   .disabled {
     opacity: 0.4;
-    pointer-events: none;
   }
 
   .vc-track-container {

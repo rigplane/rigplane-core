@@ -69,4 +69,20 @@ export const UNKNOWN_TX_STATE_FAULT = 'tx_state_unknown';
 /** True for the unknown-TX-state notice rather than a blocking fault. */
 export const isUnknownTxStateNotice = (fault: string | null | undefined): boolean =>
   fault === UNKNOWN_TX_STATE_FAULT;
+
+/**
+ * MOR-6189 — the release-unconfirmed notice code.
+ *
+ * The authority gave up waiting for the radio to confirm the end of the
+ * transmission: the release is no longer owed (`releaseRequired: false`),
+ * the key is admitted at once, and the confirmation debt is reported as
+ * this notice — never a fault, never key-blocking (a missing confirmation
+ * of a release must never block a key). Surfaces that classify notices
+ * read this predicate — never a second `=== 'release_unconfirmed'` table
+ * elsewhere.
+ */
+export const RELEASE_UNCONFIRMED_NOTICE = 'release_unconfirmed';
+/** True for the release-unconfirmed notice rather than a blocking fault. */
+export const isReleaseUnconfirmedNotice = (fault: string | null | undefined): boolean =>
+  fault === RELEASE_UNCONFIRMED_NOTICE;
 export type FaultReasonCode = (typeof FAULT_REASON_CODES)[number];
