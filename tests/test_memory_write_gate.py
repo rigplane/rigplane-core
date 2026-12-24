@@ -163,11 +163,14 @@ async def test_ic7610_set_memory_contents_still_writes_the_record() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_clear_form_the_guide_contradicts_is_refused() -> None:
+async def test_a_clear_form_the_guide_contradicts_is_refused(
+    monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
+) -> None:
     """The IC-7610 profile declares the 0x0B clear (MOR-2055): an SDK call
     is refused like the page's button, and nothing is sent."""
+    _store_clock(monkeypatch, virtual_clock)
     transport = MockTransport()
-    radio = _radio("IC-7610", transport)
+    radio = _store_radio("IC-7610", transport, virtual_clock)
     try:
         with pytest.raises(MemoryWriteUnverifiedError, match="memory clear"):
             await radio.memory_clear(10)
@@ -272,12 +275,15 @@ async def test_sdk_supplied_junk_layout_members_refuse_not_crash(
 
 class TestHandlerWriteGate:
     def _handler(self, model: str) -> tuple[Any, Any]:
+        radio = _radio(model, MockTransport())
+        return self._handler_for(radio, model)
+
+    def _handler_for(self, radio: IcomRadio, model: str) -> tuple[Any, Any]:
         from rigplane.web.handlers import ControlHandler
         from rigplane.web.radio_poller import CommandQueue
 
         ws = MagicMock(outbound_progress=0)
         ws.send_text = AsyncMock()
-        radio = _radio(model, MockTransport())
         radio._connected = False  # refused before enqueue; never touched
         server = MagicMock()
         server.command_queue = CommandQueue()
@@ -343,9 +349,11 @@ class TestHandlerWriteGate:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("source", ["http", "websocket"])
     async def test_a_contradicted_clear_form_is_refused_and_not_enqueued(
-        self, source: str
+        self, source: str, monkeypatch: pytest.MonkeyPatch, virtual_clock: VirtualClock
     ) -> None:
-        handler, queue = self._handler("IC-7610")
+        _store_clock(monkeypatch, virtual_clock)
+        radio = _store_radio("IC-7610", MockTransport(), virtual_clock)
+        handler, queue = self._handler_for(radio, "IC-7610")
         with pytest.raises(MemoryWriteUnverifiedError):
             await handler._enqueue_command(
                 "memory_clear", {"channel": 10}, source=source
