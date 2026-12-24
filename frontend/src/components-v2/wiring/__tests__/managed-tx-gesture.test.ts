@@ -153,6 +153,110 @@ describe('managed PTT gesture release cause (MOR-3753)', () => {
   });
 });
 
+describe('managed PTT gesture slow second tap by event time (MOR-5766)', () => {
+  function timedFixture() {
+    let isLatched = false;
+    const order: string[] = [];
+    const commands = {
+      pttOn: vi.fn(() => { order.push('pttOn'); return true; }),
+      pttOff: vi.fn(() => { order.push('pttOff'); }),
+      transmitOn: vi.fn(() => { order.push('transmitOn'); }),
+      forceOff: vi.fn(() => { order.push('forceOff'); }),
+    };
+    let pending: (() => void) | null = null;
+    const gesture = createManagedTxGesture(
+      { latched: () => isLatched, transmitAvailable: () => true, latchAllowed: () => true },
+      commands,
+      {
+        schedule: vi.fn((callback: () => void) => { pending = callback; return callback; }),
+        cancel: vi.fn(() => { pending = null; }),
+      },
+    );
+    return {
+      gesture, commands, order,
+      setLatched: (value: boolean) => { isLatched = value; },
+      flush: () => { const next = pending; pending = null; next?.(); },
+    };
+  }
+
+  it.each([300, 500])('gap of %i ms with the timer pending: pttOff, then pttOn, no latch', (gap) => {
+    const f = timedFixture();
+    f.gesture.down();
+    f.gesture.up(1000);
+    f.gesture.down(1000 + gap);
+    expect(f.order).toEqual(['pttOn', 'pttOff', 'pttOn']);
+    expect(f.commands.transmitOn).not.toHaveBeenCalled();
+    expect(f.commands.forceOff).not.toHaveBeenCalled();
+    // The new hold still ends with the finger.
+    f.gesture.up();
+    f.flush();
+    expect(f.order).toEqual(['pttOn', 'pttOff', 'pttOn', 'pttOff']);
+    f.gesture.destroy();
+  });
+
+  it('gap of 300 ms or more while latched: pttOff, then forceOff', () => {
+    const f = timedFixture();
+    f.gesture.down();
+    f.gesture.up(1000);
+    f.setLatched(true);
+    f.gesture.down(1500);
+    expect(f.order).toEqual(['pttOn', 'pttOff', 'forceOff']);
+    expect(f.commands.pttOn).toHaveBeenCalledOnce();
+    expect(f.commands.transmitOn).not.toHaveBeenCalled();
+    f.gesture.destroy();
+  });
+
+  it('gap of 299 ms: a real double tap, transmitOn as today', () => {
+    const f = timedFixture();
+    f.gesture.down();
+    f.gesture.up(1000);
+    f.gesture.down(1299);
+    expect(f.order).toEqual(['pttOn', 'transmitOn']);
+    f.gesture.up();
+    f.flush();
+    expect(f.order).toEqual(['pttOn', 'transmitOn']);
+    f.gesture.destroy();
+  });
+
+  it('no event time: a pending release reads as a double tap, as today', () => {
+    const f = timedFixture();
+    f.gesture.down();
+    f.gesture.up();
+    f.gesture.down();
+    expect(f.order).toEqual(['pttOn', 'transmitOn']);
+    f.gesture.destroy();
+  });
+
+  it('release time but no press time: a pending release reads as a double tap, as today', () => {
+    const f = timedFixture();
+    f.gesture.down();
+    f.gesture.up(1000);
+    f.gesture.down();
+    expect(f.order).toEqual(['pttOn', 'transmitOn']);
+    f.gesture.destroy();
+  });
+
+  it('press time but no release time: a pending release reads as a double tap, as today', () => {
+    const f = timedFixture();
+    f.gesture.down();
+    f.gesture.up();
+    f.gesture.down(1500);
+    expect(f.order).toEqual(['pttOn', 'transmitOn']);
+    f.gesture.destroy();
+  });
+
+  it('a press after the fired timer is fresh even with a far event time', () => {
+    const f = timedFixture();
+    f.gesture.down();
+    f.gesture.up(1000);
+    f.flush();
+    f.gesture.down(5000);
+    expect(f.order).toEqual(['pttOn', 'pttOff', 'pttOn']);
+    expect(f.commands.transmitOn).not.toHaveBeenCalled();
+    f.gesture.destroy();
+  });
+});
+
 describe('shared PTT hold (MOR-3817)', () => {
   let nodes: HTMLElement[] = [];
   let holds: ReturnType<typeof createPttHold>[] = [];
@@ -605,5 +709,130 @@ describe('shared UNKEY press ownership window (MOR-5766)', () => {
     now += 600;
     voiceClick(node);
     expect(target.stop).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('slow second tap through the real createPttHold (MOR-5766)', () => {
+  let nodes: HTMLElement[] = [];
+  let holds: ReturnType<typeof createPttHold>[] = [];
+  let gestures: ReturnType<typeof createManagedTxGesture>[] = [];
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    for (const hold of holds) hold.destroy();
+    for (const gesture of gestures) gesture.destroy();
+    for (const node of nodes) node.remove();
+    nodes = []; holds = []; gestures = [];
+    vi.useRealTimers();
+  });
+
+  function setup(guard?: () => { delayMs: number; moveCancelPx: number } | null) {
+    let isLatched = false;
+    const order: string[] = [];
+    const commands = {
+      pttOn: vi.fn(() => { order.push('pttOn'); return true; }),
+      pttOff: vi.fn(() => { order.push('pttOff'); }),
+      transmitOn: vi.fn(() => { order.push('transmitOn'); }),
+      forceOff: vi.fn(() => { order.push('forceOff'); }),
+    };
+    const gesture = createManagedTxGesture(
+      { latched: () => isLatched, transmitAvailable: () => true, latchAllowed: () => true },
+      commands,
+      {
+        schedule: (callback: () => void, ms: number) => setTimeout(callback, ms),
+        cancel: (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+      },
+    );
+    gestures.push(gesture);
+    const hold = createPttHold({
+      press: (at?: number) => gesture.down(at),
+      release: (at?: number) => gesture.up(at),
+      abort: () => gesture.abort(),
+    });
+    holds.push(hold);
+    const node = document.createElement('button');
+    document.body.appendChild(node);
+    nodes.push(node);
+    hold.attach(node, guard ? { guard } : undefined);
+    return { order, commands, node, setLatched: (value: boolean) => { isLatched = value; } };
+  }
+
+  const pointerAt = (el: EventTarget, type: string, timeStamp: number, init: PointerEventInit = {}) => {
+    const event = new PointerEvent(type, { bubbles: true, pointerId: 1, button: 0, ...init });
+    Object.defineProperty(event, 'timeStamp', { value: timeStamp });
+    el.dispatchEvent(event);
+  };
+  const keyAt = (el: EventTarget, type: string, timeStamp: number, init: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent(type, { bubbles: true, key: ' ', ...init });
+    Object.defineProperty(event, 'timeStamp', { value: timeStamp });
+    el.dispatchEvent(event);
+  };
+
+  it('pointer: a 300 ms gap with the timer unfired ends the old hold and starts a fresh one', () => {
+    const { order, commands, node } = setup();
+    pointerAt(node, 'pointerdown', 1000);
+    pointerAt(document.body, 'pointerup', 1200);
+    pointerAt(node, 'pointerdown', 1500);
+    expect(order).toEqual(['pttOn', 'pttOff', 'pttOn']);
+    expect(commands.transmitOn).not.toHaveBeenCalled();
+    pointerAt(document.body, 'pointerup', 1600);
+    vi.advanceTimersByTime(300);
+    expect(order).toEqual(['pttOn', 'pttOff', 'pttOn', 'pttOff']);
+  });
+
+  it('pointer: a 299 ms gap is a real double tap, as today', () => {
+    const { order, commands, node } = setup();
+    pointerAt(node, 'pointerdown', 1000);
+    pointerAt(document.body, 'pointerup', 1200);
+    pointerAt(node, 'pointerdown', 1499);
+    expect(order).toEqual(['pttOn', 'transmitOn']);
+    expect(commands.pttOff).not.toHaveBeenCalled();
+  });
+
+  it("guard: the press time is the pointerdown's, not the engagement's", () => {
+    const { order, node } = setup(() => ({ delayMs: 50, moveCancelPx: 8 }));
+    pointerAt(node, 'pointerdown', 1000);
+    vi.advanceTimersByTime(50);
+    pointerAt(document.body, 'pointerup', 1400);
+    pointerAt(node, 'pointerdown', 1700);
+    expect(order).toEqual(['pttOn', 'pttOff', 'pttOn']);
+  });
+
+  it('keyboard: a 300 ms gap by key event time ends the old hold and starts a fresh one', () => {
+    const { order, commands, node } = setup();
+    keyAt(node, 'keydown', 1000);
+    keyAt(node, 'keyup', 1200);
+    keyAt(node, 'keydown', 1500);
+    expect(order).toEqual(['pttOn', 'pttOff', 'pttOn']);
+    expect(commands.transmitOn).not.toHaveBeenCalled();
+    keyAt(node, 'keyup', 1600);
+    vi.advanceTimersByTime(300);
+    expect(order).toEqual(['pttOn', 'pttOff', 'pttOn', 'pttOff']);
+  });
+
+  it('keyboard: a 299 ms gap is a real double tap, as today', () => {
+    const { order, node } = setup();
+    keyAt(node, 'keydown', 1000);
+    keyAt(node, 'keyup', 1200);
+    keyAt(node, 'keydown', 1499);
+    expect(order).toEqual(['pttOn', 'transmitOn']);
+  });
+
+  it('keyboard: a 500 ms gap ends the old hold and starts a fresh one', () => {
+    const { order, commands, node } = setup();
+    keyAt(node, 'keydown', 1000);
+    keyAt(node, 'keyup', 1200);
+    keyAt(node, 'keydown', 1700);
+    expect(order).toEqual(['pttOn', 'pttOff', 'pttOn']);
+    expect(commands.transmitOn).not.toHaveBeenCalled();
+  });
+
+  it('keyboard: a slow second tap while latched ends the release, then forces off', () => {
+    const { order, commands, node, setLatched } = setup();
+    keyAt(node, 'keydown', 1000);
+    keyAt(node, 'keyup', 1200);
+    setLatched(true);
+    keyAt(node, 'keydown', 1500);
+    expect(order).toEqual(['pttOn', 'pttOff', 'forceOff']);
+    expect(commands.transmitOn).not.toHaveBeenCalled();
   });
 });

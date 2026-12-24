@@ -208,7 +208,7 @@
     },
   );
   const pttHold = createPttHold({
-    press: () => ptt.down(), release: () => ptt.up(), abort: () => ptt.abort(),
+    press: (at?: number) => ptt.down(at), release: (at?: number) => ptt.up(at), abort: () => ptt.abort(),
   });
   const pttButton = pttHold.attach;
 

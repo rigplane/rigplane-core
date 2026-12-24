@@ -570,8 +570,8 @@
     cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   });
   const pttHold = createPttHold({
-    press: () => { vibrate('tap'); pttGesture.down(); },
-    release: () => pttGesture.up(),
+    press: (at?: number) => { vibrate('tap'); pttGesture.down(at); },
+    release: (at?: number) => pttGesture.up(at),
     abort: () => pttGesture.abort(),
   });
   const pttButton = pttHold.attach;
