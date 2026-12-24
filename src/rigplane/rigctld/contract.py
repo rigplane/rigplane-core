@@ -12,7 +12,6 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..core.hamlib_modes import HAMLIB_MODE_MASKS
-from ..core.radio_transport import RadioTransport
 
 if TYPE_CHECKING:
     from ..profiles import RadioProfile
@@ -94,15 +93,8 @@ def selected_mode_data_capable(profile: RadioProfile) -> bool:
     )
 
 
-def profile_mode_table(
-    profile: RadioProfile | None,
-    transport: RadioTransport = RadioTransport.UNKNOWN,
-) -> dict[str, RigctldMode]:
-    """Resolve the names that rigctld can advertise and set on *transport*.
-
-    A link on which the profile withholds DATA offers no packet modes, so a
-    client gets the same refusal as on a radio without DATA.
-    """
+def profile_mode_table(profile: RadioProfile | None) -> dict[str, RigctldMode]:
+    """Resolve the names that rigctld can advertise and set."""
     if profile is None:
         table = {
             name: RigctldMode(name, HAMLIB_MODE_MASKS[name])
@@ -129,17 +121,12 @@ def profile_mode_table(
         partner = entry.data_partner if entry else None
         table[name] = RigctldMode(partner or native, mask, packet=partner is not None)
 
-    if (
-        profile.data_mode_count
-        and "data_mode"
-        not in profile.transport_capability_gaps.for_transport(transport)
-        and (
-            (
-                profile.supports_command("set_data_mode")
-                and profile.supports_command("get_data_mode")
-            )
-            or selected_mode_data_capable(profile)
+    if profile.data_mode_count and (
+        (
+            profile.supports_command("set_data_mode")
+            and profile.supports_command("get_data_mode")
         )
+        or selected_mode_data_capable(profile)
     ):
         paired = {mode.native for mode in table.values() if mode.packet}
         for plain, packet in HAMLIB_PACKET_MODES.items():

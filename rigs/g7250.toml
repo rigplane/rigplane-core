@@ -128,9 +128,9 @@ codec_preference = ["PCM_1CH_16BIT", "ULAW_1CH"]
 #     a tune transmits.
 #   - ``data_mode`` IS declared: 0x1A 0x06 NAKed on firmware before 1.0.1
 #     (LIVE 2026-11-09) and reads and writes since (LIVE G7250 2026-12-24,
-#     LAN and USB). Offered over USB only, where DATA on shows as USB-D
-#     and is what puts USB sound on the air; see
-#     [capabilities.transport_gaps] for the LAN link.
+#     LAN and USB). Over USB, DATA on shows as USB-D and is what puts USB
+#     sound on the air. Over LAN the same command shows as DV in USB and
+#     LSB-D in LSB; network sound goes on the air with DATA on and off.
 #   - ``scope`` IS declared: over LAN in wfview mode the scope answers
 #     (LIVE G7250 LAN 2026-11-13, MOR-4436). Over USB serial 0x27
 #     0x10/0x11/0x14/0x15 got NO reply (LIVE pre-1.0.1; the reference
@@ -180,11 +180,6 @@ features = [
 # answers 0x27 on USB is a data edit here.
 [capabilities.transport_gaps]
 serial = ["scope"]
-# LIVE G7250 LAN 2026-12-24: 1A 06 01 01 and 26 00 with DATA 01 put the radio
-# into a mode its screen calls "DV", in which no sound goes on the air. Over
-# USB the same 1A 06 01 01 gives USB-D and the sound does. With USB-D switched
-# on by hand the LAN read still answers 00, so it says nothing either.
-lan = ["data_mode"]
 
 # LIVE 2026-12-07: writes were acknowledged and echoed within the session,
 # but a new session read the old value. AGC over LAN read raw 2 in every mode.

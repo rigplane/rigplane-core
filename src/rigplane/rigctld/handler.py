@@ -45,7 +45,6 @@ from ..core.radio_protocol import (
     RelativeVfoReadbackCapable,
 )
 from ..audio.route import apply_wsjtx_data_mod_input, profile_data_mode_count
-from ..core.radio_transport import control_transport_of
 from ..core.state_diagnostics import StateDiagnosticsRecorder, UNKNOWN_STATUS
 from ..core.state_pipeline_contracts import (
     CommandIntent,
@@ -1006,7 +1005,7 @@ class RigctldHandler:
             )
         )
         self._mode_profiled = mode_profile is not None
-        self._mode_table = profile_mode_table(mode_profile, control_transport_of(radio))
+        self._mode_table = profile_mode_table(mode_profile)
         self._native_mode_names = {
             native: entry.hamlib
             for native, entry in (

@@ -331,13 +331,6 @@ def _relation_supported(
     return bool(profile.protocol_type == relation.protocol)
 
 
-#: Operations that go away with a capability the profile withholds on one
-#: transport (``[capabilities.transport_gaps]``).
-_GAPPED_OPERATIONS: Mapping[str, str] = MappingProxyType(
-    {"get_data_mode": "data_mode", "set_data_mode": "data_mode"}
-)
-
-
 def supports_callable(
     profile: RadioProfile,
     operation: str,
@@ -349,10 +342,6 @@ def supports_callable(
     radio (MOR-5463); without it the profile-level facts decide, as before.
     """
     if operation in profile.absent_command_names:
-        return False
-    if transport is not None and _GAPPED_OPERATIONS.get(
-        operation
-    ) in profile.transport_capability_gaps.for_transport(transport):
         return False
     # MOR-3678: typed CW text needs the profile's cw_text, not just send_cw.
     if operation == "send_cw_text" and not profile.cw_text.supported:
