@@ -11,7 +11,7 @@
   ("render safety/status overlays outside the selected layout").
 -->
 <script lang="ts">
-  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES } from '$lib/transmit-capabilities';
+  import { CAPABILITY_ATTRIBUTE, TRANSMIT_CAPABILITIES, UNKEY_ATTRIBUTE } from '$lib/transmit-capabilities';
   import { onDestroy } from 'svelte';
   import Toast from './components/shared/Toast.svelte';
   import { getHostUi, powerRequestAllowed } from '$lib/local-extensions/host-ui';
@@ -178,6 +178,7 @@
     {#if retainedClaim && (claim === 'owed' || claim === 'owed-on-air')}
       <!-- Unkey is never gated: the retained claim's release action. -->
       <button
+        {...{ [UNKEY_ATTRIBUTE]: '' }}
         type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
         aria-label="Unkey transmitter" title="Unkey transmitter"
         onclick={() => tx.forceOff()}
