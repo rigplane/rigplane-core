@@ -18,7 +18,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -68,6 +68,7 @@ from rigplane.testing.timing import VirtualClock, await_until
 from rigplane.web import server as server_module
 from rigplane.web.api_channel import api_channel_golden_documents_from_json
 from rigplane.web.channel_attach import (
+    AudioStartHook,
     RIGCTL_MAX_FRAME_BYTES,
     ChannelAttachedAck,
     ClientChannelParams,
@@ -1453,7 +1454,7 @@ async def test_close_dispatches_no_channel_arriving_during_teardown(
         *,
         transport: str,
         track_owners: set[str] | None = None,
-        on_rx_start: Callable[[str | None], Awaitable[None]] | None = None,
+        on_audio_start: AudioStartHook | None = None,
     ) -> None:
         attached.append(kind)
         try:
@@ -2238,6 +2239,48 @@ async def test_remote_webrtc_closing_one_consumer_leaves_the_other_alone(
     await window.fresh_frame()
     assert all(channel.readyState == "open" for channel in window.channels)
     assert len(_live_audio_senders()) == 1
+    assert stack.web._controller._audio == claim  # noqa: SLF001
+
+
+@_webrtc
+@pytest.mark.parametrize("comeback", ["rx", "tx"])
+async def test_remote_webrtc_audio_replaces_a_tx_only_window(
+    remote_audio_peer: tuple[_Stack, _ChannelSetPeer, str], comeback: str
+) -> None:
+    stack, peer, key = remote_audio_peer
+    await _attach_audio_pair(peer, key)
+    stale = _consumer(peer)
+    stale.text.send(_TX_START)
+    assert (await stale.reply())["type"] == "audio_tx_format"
+
+    await _open_audio_pair(peer)
+    await _attach_audio_pair(peer, key)
+    fresh = _consumer(peer)
+    if comeback == "rx":
+        fresh.text.send(_rx_start_text("reloaded-window"))
+        assert (await fresh.reply())["type"] == "audio_format"
+    fresh.text.send(_TX_START)
+    assert (await fresh.reply())["type"] == "audio_tx_format"
+    assert _registered(stack, "audio") == 1
+    await _channel_closed(stale.text)
+
+
+@_webrtc
+async def test_remote_webrtc_bridge_rx_leaves_a_tx_only_window(
+    remote_audio_peer: tuple[_Stack, _ChannelSetPeer, str],
+) -> None:
+    stack, peer, key = remote_audio_peer
+    await _attach_audio_pair(peer, key)
+    window = _consumer(peer)
+    window.text.send(_TX_START)
+    assert (await window.reply())["type"] == "audio_tx_format"
+    claim = stack.web._controller._audio  # noqa: SLF001
+
+    await _open_audio_pair(peer)
+    await _attach_and_serve_audio_rx(peer, key)
+    await _consumer(peer).fresh_frame()
+    assert _registered(stack, "audio") == 2
+    assert all(channel.readyState == "open" for channel in window.channels)
     assert stack.web._controller._audio == claim  # noqa: SLF001
 
 

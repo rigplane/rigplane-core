@@ -48,7 +48,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from ...runtime.controller_authority import ControllerError  # noqa: TID251
 from ...ws import WS_OP_TEXT  # noqa: TID251
@@ -110,8 +110,9 @@ class WebRtcSessionError(RuntimeError):
 @dataclass
 class _AudioAttachment:
     task: asyncio.Task[None]
-    # None until RX starts; then whether that start carried a ``client_id``.
-    rx_named: bool | None = None
+    # Consumer slot, None until an ``audio_start`` places it: True for the
+    # browser window, False for the companion's audio bridge.
+    window: bool | None = None
     superseded: bool = False
 
 
@@ -162,25 +163,31 @@ class _Session:
         # ONE per (kind, carriage); it already queues its frames.
         self.unpaired: dict[tuple[str, str], WebRtcDataChannelConnection] = {}
 
-    async def start_audio_rx(
-        self, conn: WebRtcDataChannelConnection, identity: str | None
+    async def start_audio(
+        self,
+        conn: WebRtcDataChannelConnection,
+        direction: Literal["rx", "tx"],
+        identity: str | None,
     ) -> None:
-        """Retire this peer's earlier RX attachments in the same consumer slot.
+        """Place an attachment in its consumer slot and retire earlier ones there.
 
-        A peer has two slots: RX starts that carry a ``client_id`` (the
-        browser window) and RX starts that carry none (the companion's audio
-        bridge). The id's value is not compared: a reloaded window sends a new
-        one, and its earlier attachment may still hold the TX audio claim.
+        The window sends a ``client_id`` with its RX start; the companion's
+        audio bridge sends none, and it starts RX before TX. So a TX start on
+        an attachment with no slot yet is the window's. The id's value is not
+        compared: a reloaded window sends a new one, and its earlier
+        attachment may still hold the TX audio claim.
         """
         current = self.audio_attachments[conn]
-        # An aborted channel can still have a queued RX start to read.
+        # An aborted channel can still have a queued start to read.
         if current.superseded:
             raise EOFError("audio attachment superseded")
-        named = identity is not None
-        current.rx_named = named
+        if direction == "rx":
+            current.window = identity is not None
+        elif current.window is None:
+            current.window = True
         retiring: list[asyncio.Task[None]] = []
         for old_conn, old in self.audio_attachments.items():
-            if old_conn is conn or old.rx_named is not named:
+            if old_conn is conn or old.window is not current.window:
                 continue
             # Include attachments already retiring: an overlapping restart
             # must wait for the earlier TX claim too.
@@ -189,9 +196,16 @@ class _Session:
                 old.superseded = True
                 old_conn.abort()
         if retiring:
-            # Let normal teardown release the RX subscription and TX claim
-            # before this reader handles a queued TX start.
-            await asyncio.wait(retiring, timeout=_AUDIO_SUPERSESSION_TIMEOUT_S)
+            # Normal teardown releases the RX subscription and the TX claim;
+            # wait for it before this reader handles its next message.
+            _, pending = await asyncio.wait(
+                retiring, timeout=_AUDIO_SUPERSESSION_TIMEOUT_S
+            )
+            if pending:
+                logger.warning(
+                    "WebRTC: superseded audio attachment still running after %.0f s",
+                    _AUDIO_SUPERSESSION_TIMEOUT_S,
+                )
         if current.superseded:
             raise EOFError("audio attachment superseded")
 
@@ -730,12 +744,12 @@ class WebRtcSessionManager:
             conn.serving = True  # past the attach: the handler reads freely
             attachment_owners: set[str] = set()
             session.controller_owners[conn] = attachment_owners
-            on_rx_start = None
+            on_audio_start = None
             if kind == "audio":
                 task = asyncio.current_task()
                 assert task is not None
                 session.audio_attachments[conn] = _AudioAttachment(task)
-                on_rx_start = partial(session.start_audio_rx, conn)
+                on_audio_start = partial(session.start_audio, conn)
             if kind == "control" and params.controller_role == "primary":
                 session.primary_controls.add(conn)
             try:
@@ -746,7 +760,7 @@ class WebRtcSessionManager:
                     (session_id, 0),
                     transport="datachannel",
                     track_owners=attachment_owners,
-                    on_rx_start=on_rx_start,
+                    on_audio_start=on_audio_start,
                 )
             except ControllerError as exc:
                 if (
