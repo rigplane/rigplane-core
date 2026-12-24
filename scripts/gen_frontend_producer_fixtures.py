@@ -1,10 +1,10 @@
 """Regenerate the frontend producer fixtures consumed by vitest suites.
 
-Three vitest suites need documents built by Core's own producers (the
-``EiBiStation`` serializer and the web server's public-state builder). They
+Four vitest suites need documents built by Core's own producers (the
+``EiBiStation`` serializer and the web server's public-state builder). Three
 used to spawn ``uv run python`` synchronously at test time; on a saturated
 4-CPU CI slot the interpreter start alone outlasts the subprocess wall budget
-(MOR-4214, run 44869233407: all three failed with ``spawnSync uv
+(MOR-4214, run 44869233407: all failed with ``spawnSync uv
 ETIMEDOUT``). The suites now import committed fixtures instead — same pattern
 as ``gen_state_wire_goldens.py`` — and this script regenerates them:
 
@@ -37,6 +37,8 @@ _FIXTURES = {
     / "frontend/src/components-v2/layout/__tests__/fixtures/eibi-identify-replies.json",
     "host-api-v3-documents": _REPO_ROOT
     / "frontend/src/lib/local-extensions/__tests__/fixtures/host-api-v3-documents.json",
+    "outage-ws-trace": _REPO_ROOT
+    / "frontend/src/lib/transport/__tests__/fixtures/outage-ws-trace.json",
 }
 
 # Fields the liveness trace derives from the real wall/monotonic clock; the
@@ -111,10 +113,26 @@ def _render_host_api_v3_documents() -> Any:
     }
 
 
+def _render_outage_ws_trace() -> Any:
+    from outage_ws_trace import FAMILIES, capture_outage
+
+    documents = {}
+    for family in FAMILIES:
+        outage = capture_outage(family)
+        first = outage["away"][0]
+        documents[family] = {
+            "capabilities": first["capabilities"],
+            "away": first["envelope"],
+            "back": outage["back"]["envelope"],
+        }
+    return _mask_volatile(documents)
+
+
 _RENDERERS = {
     "liveness-ws-trace": _render_liveness_ws_trace,
     "eibi-identify-replies": _render_eibi_identify_replies,
     "host-api-v3-documents": _render_host_api_v3_documents,
+    "outage-ws-trace": _render_outage_ws_trace,
 }
 
 

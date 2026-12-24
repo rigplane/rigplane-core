@@ -1,6 +1,6 @@
 """The committed frontend producer fixtures are current against the producers.
 
-Three vitest suites import committed JSON documents built by Core's own
+Four vitest suites import committed JSON documents built by Core's own
 producers instead of spawning ``uv run python`` at test time (MOR-4214: on a
 saturated 4-CPU slot the interpreter start alone outlasted the subprocess
 wall budget — run 44869233407 failed all three suites with ``spawnSync uv
@@ -18,7 +18,11 @@ ETIMEDOUT``):
   — the station reply plus the web server's ``build_public_state``
   ``main.freqHz`` field status.
 
-``scripts/gen_frontend_producer_fixtures.py`` writes all three. A producer
+* ``frontend/src/lib/transport/__tests__/fixtures/outage-ws-trace.json`` — what
+  a station publishes while its radio is away, captured by
+  ``tests/outage_ws_trace.py`` (MOR-6363).
+
+``scripts/gen_frontend_producer_fixtures.py`` writes all four. A producer
 change fails these tests until the fixtures are regenerated and the diff
 reviewed:
 
