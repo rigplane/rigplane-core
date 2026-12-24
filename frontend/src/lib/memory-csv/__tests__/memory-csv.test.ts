@@ -176,18 +176,50 @@ describe('exportMemoryCsv', () => {
 
   it('never takes the repeater shift of a radio record for its split transmit frequency', () => {
     const result = exportMemoryCsv([{ ...simplex(), split: true, offsetHz: 600_000, txBlock: null }]);
-    expect(result.csv.split('\n')[1]?.split(',').slice(3, 5)).toEqual(['split', '']);
+    expect(written(result.csv)).toMatchObject({
+      Duplex: '', Offset: '', Comment: 'split on; values not reported by the radio',
+    });
     expect(result.rows[0]?.notes.map((note) => note.code)).toEqual(['value-unknown']);
   });
 
-  it('leaves a shift or tone the radio does not report blank and says so (FTX-1)', () => {
+  // CHIRP opens a blank Offset as 0 and a tone type without its value as 88.5
+  // or 023 NN, without a warning: neither may reach the file.
+  it('writes no shift and no tone type whose value the radio does not report (FTX-1)', () => {
     const result = exportMemoryCsv([{ ...repeater(), offsetHz: null, toneCentiHz: null }]);
-    expect(written(result.csv)).toMatchObject({ Duplex: '-', Offset: '', Tone: 'Tone' });
+    expect(written(result.csv)).toMatchObject({
+      Duplex: '', Offset: '', Tone: '', Comment: 'shift -, tone on; values not reported by the radio',
+    });
     expect(written(result.csv)).not.toHaveProperty('rToneFreq');
     expect(result.rows[0]?.notes.map((note) => [note.code, note.column])).toEqual([
       ['value-unknown', 'Offset'],
       ['value-unknown', 'rToneFreq'],
     ]);
+  });
+
+  it.each([
+    ['tone', { toneCentiHz: null, tsqlCentiHz: 8_850 }, 'tone on', 'rToneFreq'],
+    ['tsql', { toneCentiHz: 8_850, tsqlCentiHz: null }, 'tone squelch on', 'cToneFreq'],
+    ['dtcs', { toneCentiHz: 8_850, dtcsCode: null, dtcsPolarity: null }, 'DTCS on', 'DtcsCode'],
+    ['dtcs', { dtcsCode: 23, dtcsPolarity: null }, 'DTCS on', 'DtcsPolarity'],
+  ] as const)('blanks the tone type %s without the value it needs: %o', (toneMode, values, words, column) => {
+    const result = exportMemoryCsv([{ ...simplex(), toneMode, ...values }]);
+    expect(written(result.csv)).toMatchObject({ Tone: '', Comment: `${words}; values not reported by the radio` });
+    expect(result.rows[0]?.notes.map((note) => [note.code, note.column])).toEqual([['value-unknown', column]]);
+  });
+
+  it('keeps the known half, and the comment the caller gave', () => {
+    const result = exportMemoryCsv(
+      [{ ...repeater(), duplex: 'plus', offsetHz: null }, { ...repeater(), toneCentiHz: null }],
+      { commentFor: (_, index) => `Group 1, channel ${index}` },
+    );
+    expect(written(result.csv, 1)).toMatchObject({
+      Duplex: '', Tone: 'Tone', rToneFreq: '88.5',
+      Comment: 'Group 1, channel 0; shift +; values not reported by the radio',
+    });
+    expect(written(result.csv, 2)).toMatchObject({
+      Duplex: '-', Offset: '0.600000', Tone: '',
+      Comment: 'Group 1, channel 1; tone on; values not reported by the radio',
+    });
   });
 
   it('blanks an unrepresentable tone mode and reports it', () => {
@@ -235,6 +267,7 @@ describe('exportMemoryCsv', () => {
     (dtcsPolarity) => {
       const result = exportMemoryCsv([{ ...dtcsSimplex(), dtcsPolarity }]);
       expect(written(result.csv).DtcsPolarity ?? '').toBe('');
+      expect(written(result.csv).Tone).toBe('');
       expect(result.rows[0]).toMatchObject({ ok: true, error: null });
       expect(result.rows[0]?.notes).toEqual([
         {
@@ -668,6 +701,6 @@ describe('round trip', () => {
       { row: 0, column: 'DtcsPolarity', field: 'dtcsPolarity', code: 'value-dropped', from: '3', to: null },
     ]);
     const imported = importMemoryCsv(exported.csv);
-    expect(imported.channels).toEqual([{ ...dtcsSimplex(), dtcsPolarity: null }]);
+    expect(imported.channels).toEqual([{ ...dtcsSimplex(), toneMode: null, dtcsPolarity: null }]);
   });
 });
