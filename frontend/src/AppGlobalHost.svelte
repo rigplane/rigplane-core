@@ -51,41 +51,6 @@
   let txIndication = $derived(
     claim === 'on-air' || claim === 'owed-on-air' ? 'on' : claim === 'unconfirmed' || claim === 'owed' ? 'uncertain' : null,
   );
-  // MOR-5457: while the claim is retained through a control-socket gap
-  // (`fresh: false`), this App-owned host is the warning and release
-  // surface of last resort — it reads the shared claim alone, never the
-  // live capability view (a real socket close clears capabilities, the
-  // mobile UNKEY and the desktop RX/TX surface, and desktop-v2 suppresses
-  // this lamp in favour of its own). The release stays reachable here
-  // until the claim clears or verifies.
-  let retainedClaim = $derived(!txState.fresh && (claim === 'owed' || claim === 'owed-on-air' || claim === 'unconfirmed'));
-  let showLamp = $derived(txIndication !== null && (showTxIndication || retainedClaim));
-
-  // MOR-6352: on a narrow phone the centred top stack (lamp, UNKEY,
-  // fault badge — all `position: fixed` at the top centre, z-index 10001)
-  // covers the right-anchored toast stack (z-index 9999). The host publishes
-  // the lower edge of whatever is shown as `--rp-global-tx-bottom` on this
-  // wrapper; `display: contents` still passes custom properties to the
-  // children, so `Toast.svelte` consumes it in `top` inside one narrow
-  // `@media` rule. Pure CSS contract — the host measures nothing (no
-  // observer, no readback): each edge is that element's own CSS `top` plus
-  // its stacked height from the existing sizes (lamp ~24px: 6px padding +
-  // 1px border + the 12px line box; UNKEY ~64px: 30px top + 12px padding +
-  // 3px border + the 13px line box; fault ~50px: 28px top + 6px padding +
-  // the 11px line box — all rounded up). Nothing shown publishes nothing,
-  // so the toast fallback keeps today's position.
-  let hasUnkey = $derived(showLamp && retainedClaim && (claim === 'owed' || claim === 'owed-on-air'));
-  let hasFault = $derived(!!(txState.fault || txState.notice));
-  let txBottomEdge = $derived(
-    hasUnkey
-      ? 'calc(var(--rp-chrome-top, 0px) + 64px)'
-      : hasFault
-        ? 'calc(var(--rp-chrome-top, 0px) + 50px)'
-        : showLamp
-          ? 'calc(var(--rp-chrome-top, 0px) + 24px)'
-          : undefined,
-  );
-
   // MOR-1240: while powered off, the overlay's top edge follows the
   // layout's real status bar through CSS alone: StatusBar publishes its
   // bottom edge as a document-level custom property
@@ -135,6 +100,48 @@
         ? 'core.overlay.poweredOff.notAnsweringLabel'
         : 'core.overlay.poweredOff.label',
   );
+  // This App-owned host is the warning and release surface of last resort
+  // while the layout's own one cannot serve:
+  //  - MOR-5457: the claim is retained through a control-socket gap
+  //    (`fresh: false`). It reads the shared claim alone, never the live
+  //    capability view (a real socket close clears capabilities, the
+  //    mobile UNKEY and the desktop RX/TX surface, and desktop-v2
+  //    suppresses this lamp in favour of its own);
+  //  - MOR-5777: the overlay below covers the whole layout, its PTT and
+  //    UNKEY included, while the control socket is open.
+  // Every claim that lights the lamp counts. `unconfirmed` is the usual one
+  // under the overlay: a radio that refuses every request also refuses the
+  // transmit-state read, so our held key loses its readback within seconds.
+  // The release stays reachable here until the claim clears or verifies.
+  let hasUnkey = $derived(txIndication !== null && (!txState.fresh || overlayVisible));
+  let showLamp = $derived(txIndication !== null && (showTxIndication || hasUnkey));
+
+  // MOR-6352: on a narrow phone the centred top stack (lamp, UNKEY,
+  // fault badge — all `position: fixed` at the top centre, z-index 10001)
+  // covers the right-anchored toast stack (z-index 9999). The host publishes
+  // the lower edge of whatever is shown as `--rp-global-tx-bottom` on this
+  // wrapper; `display: contents` still passes custom properties to the
+  // children, so `Toast.svelte` consumes it in `top` inside one narrow
+  // `@media` rule. Pure CSS contract — the host measures nothing (no
+  // observer, no readback): each edge is that element's own CSS `top` plus
+  // its stacked height from the existing sizes (lamp ~24px: 6px padding +
+  // 1px border + the 12px line box; UNKEY ~64px: 30px top + 12px padding +
+  // 3px border + the 13px line box; fault ~50px: 28px top + 6px padding +
+  // the 11px line box — all rounded up). When both show, the fault
+  // badge sits below UNKEY (68px top, edge ~90px), so its words never cover
+  // the button. Nothing shown publishes nothing, so the toast fallback keeps
+  // today's position.
+  let hasFault = $derived(!!(txState.fault || txState.notice));
+  let txBottomEdge = $derived(
+    hasUnkey
+      ? `calc(var(--rp-chrome-top, 0px) + ${hasFault ? 90 : 64}px)`
+      : hasFault
+        ? 'calc(var(--rp-chrome-top, 0px) + 50px)'
+        : showLamp
+          ? 'calc(var(--rp-chrome-top, 0px) + 24px)'
+          : undefined,
+  );
+
   // The Power ON action exists only where the profile binds a CI-V
   // power-on command (`power_on` in rigs/*.toml, published as
   // capabilities.powerOnCommand). Elsewhere the operator gets the plain
@@ -181,8 +188,8 @@
       <span class="global-tx-lamp" class:hollow={txIndication === 'uncertain'} aria-hidden="true"></span>
       <span>TX</span>
     </div>
-    {#if retainedClaim && (claim === 'owed' || claim === 'owed-on-air')}
-      <!-- Unkey is never gated: the retained claim's release action. -->
+    {#if hasUnkey}
+      <!-- Unkey is never gated: the release action of last resort. -->
       <button
         type="button" class="global-tx-unkey" data-testid="global-tx-unkey"
         aria-label="Unkey transmitter" title="Unkey transmitter"
@@ -196,17 +203,19 @@
          TX panel (`faultMessage`) — a named cut in its own words, an unknown
          code in the generic fault text — never the bare wire code. `data-fault`
          stays the machine channel for support. -->
-    <div class="global-tx-fault" role="alert" data-testid="global-tx-fault" data-fault={txState.fault ?? txState.notice}>
+    <div class="global-tx-fault" class:below-unkey={hasUnkey} role="alert" data-testid="global-tx-fault" data-fault={txState.fault ?? txState.notice}>
       {faultMessage(txState)}
     </div>
   {/if}
 
   {#if overlayVisible}
+    <!-- Not modal while UNKEY shows: a modal dialog hides everything outside
+         it from assistive technology, and UNKEY is outside. -->
     <div
       class="power-off-overlay"
       style:top="max(var(--rp-status-bar-bottom, 0px), var(--rp-chrome-top, 0px))"
       role="dialog"
-      aria-modal="true"
+      aria-modal={hasUnkey ? undefined : 'true'}
       data-testid="global-power-off"
       data-state={radioNotConnected ? 'not-connected' : radioNotAnswering ? 'not-answering' : 'powered-off'}
       aria-label={t(overlayLabel)}
@@ -340,6 +349,8 @@
     color: #fff;
     background: var(--danger, #b91c1c);
   }
+
+  .global-tx-fault.below-unkey { top: calc(var(--rp-chrome-top, 0px) + 68px); }
 
   /* `inset: 0` keeps the overlay full-screen; the inline `top` (the only
      MOR-1240 edge) starts it below a mounted status bar via the

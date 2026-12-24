@@ -1041,6 +1041,7 @@ describe('MOR-6352 — the host publishes the top-centre stack lower edge for na
   const LAMP_EDGE = 'calc(var(--rp-chrome-top, 0px) + 24px)';
   const UNKEY_EDGE = 'calc(var(--rp-chrome-top, 0px) + 64px)';
   const FAULT_EDGE = 'calc(var(--rp-chrome-top, 0px) + 50px)';
+  const UNKEY_AND_FAULT_EDGE = 'calc(var(--rp-chrome-top, 0px) + 90px)';
   const edge = () => (hostEl() as HTMLElement | null)?.style.getPropertyValue(PROP) ?? '';
 
   it('publishes the lamp edge for lamp only', () => {
@@ -1056,15 +1057,21 @@ describe('MOR-6352 — the host publishes the top-centre stack lower edge for na
     }
   });
 
-  it('publishes the UNKEY edge for lamp plus UNKEY', () => {
-    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError: 'release failed' });
+  // MOR-5777: the fault badge used to lie on the UNKEY label (28px against
+  // 30px top); it now sits below the button and the edge follows it.
+  it.each([
+    ['no fault', null, UNKEY_EDGE],
+    ['a fault below it', 'release failed', UNKEY_AND_FAULT_EDGE],
+  ])('publishes the UNKEY edge for lamp plus UNKEY with %s', (_name, lastError, expected) => {
+    txHarness.emitServerSnapshot({ intent: 'rx', observedPtt: 'on', releaseRequired: true, lastError });
     const instance = mountAt(AppGlobalHost);
     try {
       txHarness.emitStale();
       flushSync();
       expect(txEl()).not.toBeNull();
       expect(document.querySelector('[data-testid="global-tx-unkey"]')).not.toBeNull();
-      expect(edge()).toBe(UNKEY_EDGE);
+      expect(faultEl()?.classList.contains('below-unkey') ?? false).toBe(lastError !== null);
+      expect(edge()).toBe(expected);
     } finally {
       unmount(instance);
     }
@@ -1092,6 +1099,84 @@ describe('MOR-6352 — the host publishes the top-centre stack lower edge for na
       unmount(instance);
     }
   });
+});
+
+// ── MOR-5777: the overlay covers the layout's PTT and UNKEY ─────────────────
+//
+// The control socket is open and the data are fresh, so only the overlay
+// itself makes this host the last resort. What lies under the pointer is
+// measured in the browser row (radio-switched-off.spec.ts): jsdom has no
+// layout.
+describe('TX lamp and UNKEY while the power overlay covers the layout (MOR-5777)', () => {
+  const unkeyEl = () => document.querySelector<HTMLButtonElement>('[data-testid="global-tx-unkey"]');
+  const OVERLAYS = {
+    'switched off by its button': () => {
+      h.radioPowerOn = true;
+      h.radioHealth = { radioLink: 'connected', likelyCause: 'radio_powered_off_likely' };
+    },
+    'reported off': () => { h.radioPowerOn = false; },
+  };
+  const CLAIMS: ReadonlyArray<[string, ManagedAppTxServerSnapshot, string]> = [
+    ['on-air', { intent: 'transmit', observedPtt: 'on' }, 'on'],
+    ['owed', { intent: 'rx', observedPtt: 'unknown', releaseRequired: true }, 'uncertain'],
+    ['owed-on-air', { intent: 'rx', observedPtt: 'on', releaseRequired: true }, 'on'],
+    // The held key whose readback the refusing radio no longer gives.
+    ['unconfirmed', { intent: 'transmit', observedPtt: 'unknown' }, 'uncertain'],
+  ];
+  const mountHost = (showTxIndication: boolean) => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const instance = mount(AppGlobalHost, { target, props: { showTxIndication } });
+    flushSync();
+    return instance;
+  };
+
+  for (const [cause, cover] of Object.entries(OVERLAYS)) {
+    for (const showTxIndication of [false, true]) {
+      it.each(CLAIMS)(
+        `${cause}, layout lamp ${showTxIndication ? 'here' : 'its own'}: %s shows the lamp and one press on UNKEY releases`,
+        (_claim, snapshot, look) => {
+          emitTx(snapshot);
+          const instance = mountHost(showTxIndication);
+          try {
+            // Before the overlay the layout's own UNKEY serves.
+            expect(powerEl()).toBeNull();
+            expect(unkeyEl()).toBeNull();
+
+            cover();
+            h.notifyRuntime();
+            flushSync();
+            expect(powerEl()).not.toBeNull();
+            expect(txEl()?.getAttribute('data-tx')).toBe(look);
+            const unkey = unkeyEl()!;
+            expect(unkey).not.toBeNull();
+            // Outside the dialog, so the dialog must not claim to be modal.
+            expect(powerEl()!.contains(unkey)).toBe(false);
+            expect(powerEl()!.hasAttribute('aria-modal')).toBe(false);
+            unkey.focus();
+            expect(document.activeElement).toBe(unkey);
+            unkey.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1 }));
+            expect(txHarness.trace()).toEqual([{ transport: 'http', operation: 'force_off' }]);
+          } finally {
+            unmount(instance);
+          }
+        },
+      );
+
+      it(`${cause}, layout lamp ${showTxIndication ? 'here' : 'its own'}: plain receive shows no lamp and no UNKEY`, () => {
+        emitTx({ observedPtt: 'off' });
+        cover();
+        const instance = mountHost(showTxIndication);
+        try {
+          expect(powerEl()?.getAttribute('aria-modal')).toBe('true');
+          expect(txEl()).toBeNull();
+          expect(unkeyEl()).toBeNull();
+        } finally {
+          unmount(instance);
+        }
+      });
+    }
+  }
 });
 
 // ── MOR-5766: the stop leaves on the pointer's way down ─────────────────────
