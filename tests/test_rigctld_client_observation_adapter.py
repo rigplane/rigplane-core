@@ -365,7 +365,11 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
             assert all(future.result() is None for future in futures)
             # MOR-4456: the answered freq/mode batch is published before
             # `t` is asked (a silent `t` must not starve it), so it leads
-            # the cycle and the ptt readback follows it.
+            # the cycle and the ptt readback follows it. MOR-6177: the
+            # daemon lists RFPOWER_METER and SWR, so with PTT on the TX
+            # meters ride behind the transmit-state read; and it lists
+            # RFPOWER for both directions, so the slow lane closes with
+            # the power setting readback.
             assert [str(item.path) for item in observations] == [
                 "receiver.main.active.freq_mode.freq_hz",
                 "receiver.main.active.freq_mode.mode",
@@ -374,6 +378,8 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
                 "receiver.main.operator_controls.af_level",
                 "global.tx_state.observed_ptt",
                 "global.tx_state.ptt",
+                "global.meters.power",
+                "global.meters.swr",
                 "receiver.main.vfo.active_slot",
                 "receiver.main.operator_controls.preamp",
                 "receiver.main.operator_controls.att",
@@ -385,6 +391,7 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
                 "receiver.main.operator_controls.att",
                 "receiver.main.operator_toggles.nb",
                 "receiver.main.operator_toggles.nr",
+                "global.operator_controls.power_level",
             ]
             assert [item.value for item in observations] == [
                 7_050_000,
@@ -394,6 +401,8 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
                 pytest.approx(51 / 255),
                 ObservedPtt.ON,
                 True,
+                128,
+                1.2,
                 "A",
                 2,
                 18,
@@ -405,6 +414,7 @@ async def test_observation_poller_drains_web_commands_before_readback() -> None:
                 18,
                 True,
                 True,
+                pytest.approx(128 / 255),
             ]
             assert all(item.source.source == "hamlib_response" for item in observations)
         finally:
@@ -1129,7 +1139,9 @@ async def test_radio_observation_poller_emits_adapter_covered_reads() -> None:
 
             # MOR-4456: the answered freq/mode batch is published before
             # `t` is asked (a silent `t` must not starve it), so it leads
-            # the cycle and the ptt readback follows it.
+            # the cycle and the ptt readback follows it. MOR-6177: the
+            # daemon lists STRENGTH, so the S-meter read rides the medium
+            # tier behind the transmit-state read, ahead of the VFO.
             assert [str(item.path) for item in observations] == [
                 "receiver.main.active.freq_mode.freq_hz",
                 "receiver.main.active.freq_mode.mode",
@@ -1138,6 +1150,7 @@ async def test_radio_observation_poller_emits_adapter_covered_reads() -> None:
                 "receiver.main.operator_controls.af_level",
                 "global.tx_state.observed_ptt",
                 "global.tx_state.ptt",
+                "receiver.main.meters.s_meter",
                 "receiver.main.vfo.active_slot",
             ]
             assert [item.value for item in observations] == [
@@ -1148,6 +1161,7 @@ async def test_radio_observation_poller_emits_adapter_covered_reads() -> None:
                 pytest.approx(76 / 255),
                 ObservedPtt.OFF,
                 False,
+                -40,
                 "A",
             ]
             assert all(item.source.source == "hamlib_response" for item in observations)
@@ -1949,6 +1963,11 @@ async def test_read_only_rf_power_publishes_no_power_level() -> None:
     state = FakeRigctldState(
         dump_state_get_level=hex((1 << 12) | (1 << 30)),
         dump_state_set_level="0x0",
+        # A daemon that lists no funcs either: the slow lane then holds
+        # nothing at all, so the ``commands_seen == []`` pin below keeps
+        # its whole strength (NB/NR ride the func masks, MOR-181).
+        dump_state_get_func="0x0",
+        dump_state_set_func="0x0",
     )
     async with FakeRigctldServer(state=state) as server:
         radio = RigctldClientRadio(host=server.host, port=server.port)

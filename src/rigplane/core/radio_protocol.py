@@ -1663,7 +1663,11 @@ def provider_meter_calibrations(
         for key, value in stated.items()
     ):
         return None
-    return cast(dict[str, list[MeterCalibrationPoint]], stated)
+    # No ``cast`` on the way out: ``MeterCalibrationPoint`` is imported
+    # under ``TYPE_CHECKING``, and ``cast`` evaluates a subscripted
+    # generic at run time. The isinstance checks above are the contract;
+    # ``provider_preamp_values`` returns its validated value the same way.
+    return stated
 
 
 @runtime_checkable

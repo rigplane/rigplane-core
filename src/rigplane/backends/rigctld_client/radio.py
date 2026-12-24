@@ -51,6 +51,7 @@ from .transport import (
     parse_dump_state_level_support,
     parse_dump_state_preamp_values,
 )
+from ...profiles import MeterCalibrationPoint
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
 
@@ -58,7 +59,6 @@ if TYPE_CHECKING:
     from ..._poller_types import CommandQueue, CommandQueueEntry
     from ...core.command_service import CommandService
     from ...core.state_acquisition_policy import RadioAcquisitionProfile
-    from ...profiles import MeterCalibrationPoint
     from .observations import RigctldClientObservationAdapter
 
 logger = logging.getLogger(__name__)

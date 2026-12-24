@@ -74,6 +74,12 @@ class FakeRigctldState:
     # STRENGTH, SWR, RFPOWER_METER and RFPOWER for both directions.
     dump_state_get_level: str = "0xfffffffff7ffffff"
     dump_state_set_level: str = "0xfffeff7083ffffff"
+    # The has_get_func / has_set_func mask lines of the generated block.
+    # The defaults are the dummy rig's recorded masks (all funcs, NB and
+    # NR among them); a test that needs a daemon listing no funcs states
+    # "0x0" here (MOR-6177).
+    dump_state_get_func: str = "0xffffffffffffffff"
+    dump_state_set_func: str = "0xffffffffffffffff"
     rf_gain: float = 0.5
     af: float = 0.3
     preamp_db: int = 0
@@ -350,6 +356,8 @@ class FakeRigctldServer:
                     version=self.state.dump_state_version,
                     get_level=self.state.dump_state_get_level,
                     set_level=self.state.dump_state_set_level,
+                    get_func=self.state.dump_state_get_func,
+                    set_func=self.state.dump_state_set_func,
                 )
             if key in _DUMP_STATE_EXTENDED:
                 # Extended response mode: the daemon echoes
@@ -441,6 +449,8 @@ def _dump_state_block(
     version: str = "1",
     get_level: str = "0xfffffffff7ffffff",
     set_level: str = "0xfffeff7083ffffff",
+    get_func: str = "0xffffffffffffffff",
+    set_func: str = "0xffffffffffffffff",
 ) -> bytes:
     """Structural ``\\dump_state`` reply shape (Hamlib 4.6/4.7 ``rigctld``).
 
@@ -469,8 +479,8 @@ def _dump_state_block(
         "0",
         f"{preamp_line} " if preamp_line else "0",
         "6 12 18 ",
-        "0xffffffffffffffff",
-        "0xffffffffffffffff",
+        get_func,
+        set_func,
         get_level,
         set_level,
         "0xffffffffffffffff",
