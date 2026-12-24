@@ -405,11 +405,51 @@ async def test_running_lan_radio_returns_to_ready_after_udp_blackhole_blocks_rec
         civ_to_client=FaultRule(drop_probability=1.0),
     )
     run.sim.fault_plan = plan
-    degraded = await run.observe(50.0)
+    # Longer than the 90 s for which recovery resumes the same session.
+    degraded = await run.observe(110.0)
     assert plan.control_to_client.dropped > 0 and plan.civ_to_client.dropped > 0
     assert any(row[1] == "reconnecting" for row in degraded), run.diagnostic()
     await run.assert_ready_after_link_restored()
     assert run.sim.login_count > initial_logins, run.diagnostic()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    ("cut_s", "new_logins", "back_within_s"),
+    [(45.0, 0, 3.0), (60.0, 0, 3.0), (80.0, 0, 3.0), (110.0, 1, 15.0)],
+)
+async def test_a_cut_link_resumes_the_session_the_radio_still_holds(
+    running_radio: _RunningRadio, cut_s: float, new_logins: int, back_within_s: float
+) -> None:
+    """MOR-6378: no login while the radio may still hold ours.
+
+    The radio keeps a session 85 s after its last packet. Until 90 s without
+    a packet, recovery resumes that session, so a link that returns earlier
+    is usable at once; only a longer cut costs one fresh login.
+    """
+    run = running_radio
+    run.sim.keepalive_hold_s = 85.0
+    await run.observe(2.0)
+    logins, busy_rejects = run.sim.login_count, run.sim.busy_rejects
+    run.sim.fault_plan = FaultPlan(
+        control_to_client=FaultRule(drop_probability=1.0),
+        control_from_client=FaultRule(drop_probability=1.0),
+        civ_to_client=FaultRule(drop_probability=1.0),
+        civ_from_client=FaultRule(drop_probability=1.0),
+    )
+    await run.observe(cut_s)
+
+    restored_hz = run.frequency + 1_000
+    run.sim.set_frequency(restored_hz)
+    run.sim.fault_plan = None
+    with run.failure_diagnostics():
+        await run.clock.elapse_until(
+            lambda: run.radio.radio_ready and run.last_read_hz == restored_hz,
+            limit=back_within_s,
+            description=f"usable radio after a {cut_s:.0f} s cut",
+        )
+    assert run.sim.login_count == logins + new_logins, run.diagnostic()
+    assert run.sim.busy_rejects == busy_rejects, run.diagnostic()
 
 
 @pytest.mark.parametrize("radio_model", ["IC-705"])
@@ -576,7 +616,8 @@ async def test_waiting_get_freq_recovers_during_resident_reconnect_audio_tail(
             assert watchdog_recovery is not None
             await run.clock.elapse_until(
                 watchdog_recovery.done,
-                limit=90.0,
+                # 90 s without a packet, plus the discovery then under way.
+                limit=110.0,
                 description="data watchdog exhausting its recovery attempts",
             )
             watchdog_recovery.result()

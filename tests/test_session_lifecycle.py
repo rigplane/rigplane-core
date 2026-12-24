@@ -73,6 +73,8 @@ class FakeMechanism:
         # Configurable scan result and soft-reconnect behaviour.
         self._scan_result: list[RadioPresence] = []
         self._soft_reconnect_failures = 0
+        # Last packet of a kept control session; None: no session is kept.
+        self.last_packet_at: float | None = None
         # Records the order of mechanism operations for ordering assertions.
         self.ops: list[str] = []
 
@@ -144,6 +146,9 @@ class FakeMechanism:
         self.release_calls += 1
         self.ops.append("release")
         self.claimed = False
+
+    def last_control_packet_at(self) -> float | None:
+        return self.last_packet_at
 
     async def soft_reconnect_once(self) -> None:
         self.soft_reconnect_calls += 1
@@ -1616,6 +1621,72 @@ async def test_recovery_busy_refusals_wait_the_busy_cooldown(
     assert third_at - second_at == pytest.approx(30.0)
     assert lc.startup_busy_hold_event.is_set() is False
     assert lc.startup_busy_hold_retry_in_seconds is None
+
+
+async def test_recovery_holds_a_silent_session_for_the_radio_hold_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A silent link is retried until 90 s after its last packet.
+
+    Every attempt here fails instantly (a local interface that is down), so
+    this also pins the pace: one attempt a second, never a tight loop.
+    """
+    clock = _VirtualClock()
+    lc, mech, _events = _mor6378_lifecycle(clock, monkeypatch, max_recovery_attempts=3)
+    mech.set_soft_reconnect_failures(10_000)
+    mech.last_packet_at = clock.now - 8.0
+    started = clock.now
+
+    with pytest.raises(ConnectionError, match="Soft reconnect exhausted"):
+        await lc.soft_reconnect()
+
+    assert clock.now - started == pytest.approx(82.0)
+    assert mech.soft_reconnect_calls == 83
+    assert mech.release_calls == 1
+
+
+async def test_recovery_resumes_the_held_session_when_the_link_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _VirtualClock()
+    lc, mech, events = _mor6378_lifecycle(clock, monkeypatch, max_recovery_attempts=3)
+    mech.set_soft_reconnect_failures(60)
+    mech.last_packet_at = clock.now - 8.0
+
+    await lc.soft_reconnect()
+
+    assert lc.state is LifecycleState.CONNECTED
+    assert (mech.connect_calls, mech.release_calls) == (0, 0)
+    recovering = [e for e in events if e.to_state is LifecycleState.RECOVERING]
+    assert [e.recovery_attempt for e in recovering] == list(range(1, 62))
+    assert all(
+        e.recovery_attempt is not None
+        and e.recovery_max is not None
+        and e.recovery_attempt <= e.recovery_max
+        for e in recovering
+    )
+
+
+async def test_recovery_attempts_the_radio_answers_stay_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Control answers, only CI-V is dead: the link is not cut.
+
+    The last packet keeps moving, so a time bound alone would never end.
+    """
+    clock = _VirtualClock()
+    lc, mech, _events = _mor6378_lifecycle(clock, monkeypatch, max_recovery_attempts=3)
+
+    async def _civ_dead() -> None:
+        mech.soft_reconnect_calls += 1
+        await clock.sleep(10.0)
+        mech.last_packet_at = clock.now
+        raise ConnectionError("Failed to reconnect CI-V")
+
+    mech.soft_reconnect_once = _civ_dead  # type: ignore[method-assign]
+    with pytest.raises(ConnectionError, match="exhausted after 3 attempts"):
+        await lc.soft_reconnect()
+    assert mech.soft_reconnect_calls == 3
 
 
 async def _parked_busy_wait(
