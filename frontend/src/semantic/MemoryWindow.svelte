@@ -20,6 +20,7 @@
     RadioStoreRequest,
   } from '../lib/runtime/commands/panel-commands';
   import type { MemoryEntryDto } from '../lib/types/memory-list';
+  import type { MemoryChannelTag } from '$lib/types/state';
 
   export interface MemoryWindowRadio {
     /** Radio model for the place tab ("In radio · IC-705"). */
@@ -96,6 +97,8 @@
      * proven to come from memory mode, so the notice does not claim it.
      */
     lastCommandedSource?: string | null;
+    /** MOR-5861: the memory channel the radio is on; the header shows it with the way back to the VFO. */
+    memoryTag?: MemoryChannelTag | null;
     onClose: () => void;
   }
 </script>
@@ -118,6 +121,7 @@
   } from './memory-channels';
   import MemoryChannelTable from './MemoryChannelTable.svelte';
   import MemoryNumberGrid from './MemoryNumberGrid.svelte';
+  import MemoryReturn from './MemoryReturn.svelte';
   import {
     columnsFor,
     formatFrequencyText,
@@ -135,7 +139,7 @@
   } from './memory-window-model';
   import { slotStatus } from './memory-list-format';
 
-  let { radio, radioActions, local, rx = null, vfo = null, radioKey = null, lastCommandedSource = null, onClose }: MemoryWindowProps = $props();
+  let { radio, radioActions, local, rx = null, vfo = null, radioKey = null, lastCommandedSource = null, memoryTag = null, onClose }: MemoryWindowProps = $props();
 
   type Place = 'radio' | 'local';
   let hasRadioPlace = $derived(radio !== null && (radio.readable || radio.numberSelect !== null));
@@ -1155,6 +1159,7 @@
 >
   <header class="mw-header">
     <h1>{t('core.memory.open')}</h1>
+    <MemoryReturn tag={memoryTag} />
     <UiButton icon label={t('common.action.close')} testid="mw-close" onclick={handleClose}>
       {#snippet children()}<span aria-hidden="true" class="mw-cross">×</span>{/snippet}
     </UiButton>
