@@ -124,5 +124,11 @@
       "count": 1,
       "reason": "Menu row: the visible label names the action"
     }
+  },
+  "../../semantic/MemoryEditDialog.svelte": {
+    "summary {t('core.memory.edit.more')}": {
+      "count": 1,
+      "reason": "Unfolds the rest of the fields; the word says it."
+    }
   }
 }

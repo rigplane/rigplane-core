@@ -2221,7 +2221,7 @@
         radio={memoryRadio}
         radioActions={controlSession.state === 'connected' ? getMemoryActionState() : undefined}
         radioKey={memoryRadioKey}
-        local={{ onTune: tuneLocalChannel }}
+        local={{ onTune: tuneLocalChannel, modes: runtime.caps?.modes }}
         rx={memoryRx}
         vfo={memoryVfo}
         lastCommandedSource={runtime.state?.lastCommandedSource}

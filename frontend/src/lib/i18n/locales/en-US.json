@@ -447,8 +447,6 @@
   "core.memory.window.readBackFailed": "{slot} could not be read back.",
   "core.memory.window.readOnly": "Read only",
   "core.memory.window.reading": "Reading…",
-  "core.memory.window.rename": "Rename",
-  "core.memory.window.renameTitle": "Rename channel",
   "core.memory.window.saveDisabledFull": "The list is full — delete a channel first.",
   "core.memory.window.saveDisabledUnknown": "The radio has not reported its frequency yet.",
   "core.memory.window.saveFrequency": "Save frequency",

@@ -447,8 +447,6 @@
   "core.memory.window.readBackFailed": "{slot}: не удалось прочитать.",
   "core.memory.window.readOnly": "Только чтение",
   "core.memory.window.reading": "Чтение…",
-  "core.memory.window.rename": "Переименовать",
-  "core.memory.window.renameTitle": "Переименовать канал",
   "core.memory.window.saveDisabledFull": "Список заполнен — сначала удалите канал.",
   "core.memory.window.saveDisabledUnknown": "Радио ещё не сообщило частоту.",
   "core.memory.window.saveFrequency": "Сохранить частоту",
