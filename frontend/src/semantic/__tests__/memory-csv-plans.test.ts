@@ -22,10 +22,10 @@ const entry = (group: number, channel: number, extra: Partial<MemoryEntryDto> = 
 const rowsOf = (entries: MemoryEntryDto[]): MemoryRow[] =>
   entries.map((item) => rowFromEntry(item, true)).filter((row): row is MemoryRow => row !== null);
 /** The plan against the list as stored, the way the window makes it. */
-const plan = (text: string) => planCsvImport(importMemoryCsv(text), loadMemoryChannels(), occupiedNumbers());
+const plan = (text: string) => planCsvImport(importMemoryCsv(text), loadMemoryChannels(), occupiedNumbers(), []);
 /** Choose lines (default: what the window chooses) and import them. */
 const run = (rows: ReturnType<typeof plan>, chosen = defaultChoice(rows, occupiedNumbers()), mode: string | null = null) =>
-  applyCsvImport(rows, assignNumbers(rows, chosen, occupiedNumbers()), mode);
+  applyCsvImport(rows, assignNumbers(rows, chosen, occupiedNumbers()), (row) => row.mode ?? mode);
 const fill = (count: number): Map<number, MemoryEntry> =>
   new Map(Array.from({ length: count }, (_, i) => [i + 1, { freq: 7_000_000 + i, mode: 'LSB', name: `L${i}` }]));
 
@@ -127,14 +127,14 @@ describe('CSV import plan', () => {
     const numbers = assignNumbers(rows, defaultChoice(rows, occupiedNumbers()), occupiedNumbers());
     const other = new Map([[2, { freq: 7_100_000, mode: 'LSB', name: 'Other tab' }]]);
     persistMemoryChannels(other);
-    expect(applyCsvImport(rows, numbers, null)).toEqual({ status: 'list-changed' });
+    expect(applyCsvImport(rows, numbers, (row) => row.mode)).toEqual({ status: 'list-changed' });
     expect(loadMemoryChannels()).toEqual(other);
   });
 
   it('numbers a file without a number column freely instead of skipping its rows', () => {
     persistMemoryChannels(fill(1));
     const result = importMemoryCsv('Name,MHz,Mode\nA,145.5,FM', { mapping: { 0: 'name', 1: 'frequencyHz', 2: 'mode' } });
-    const rows = planCsvImport(result, loadMemoryChannels(), occupiedNumbers());
+    const rows = planCsvImport(result, loadMemoryChannels(), occupiedNumbers(), []);
     expect(rows.rows[0].kind).toBe('new');
     expect(run(rows)).toMatchObject({ status: 'saved', count: 1 });
     expect(loadMemoryChannels().get(2)?.name).toBe('A');

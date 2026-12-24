@@ -581,6 +581,7 @@
   "core.memory.csv.matchTwice": "2 つの列に同じ項目が選択されています。",
   "core.memory.csv.modeChoose": "選択…",
   "core.memory.csv.modeMissing": "モードのないチャンネルに使うモード",
+  "core.memory.csv.modeUnsupported": "この無線機に {mode} はありません（{count} 件）。代わりに使うモード",
   "core.memory.csv.next": "次へ",
   "core.memory.csv.numberInUse": "番号が使用中: {count}。これらのチャンネルはスキップします。空き番号で追加するにはチェックを付けてください。",
   "core.memory.csv.problem.badFormat": "読み取れません: {value}",

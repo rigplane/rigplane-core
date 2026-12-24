@@ -16,15 +16,17 @@
     entries: readonly MemoryEntryDto[] | null;
     radioName: string | null;
     partial: boolean;
+    /** The connected radio's modes; none without a radio. */
+    modes?: readonly string[];
     onImported: (channels: Map<number, MemoryEntry>) => void;
   }
 
-  let { open = $bindable(), shown, entries, radioName, partial, onImported }: Props = $props();
+  let { open = $bindable(), shown, entries, radioName, partial, modes = [], onImported }: Props = $props();
   const close = (): void => { open = null; };
 </script>
 
 {#if open === 'import'}
-  <MemoryCsvImportDialog {onImported} onClose={close} />
+  <MemoryCsvImportDialog {modes} {onImported} onClose={close} />
 {:else if open === 'export'}
   <MemoryCsvExportDialog {shown} {entries} {radioName} {partial} onClose={close} />
 {/if}

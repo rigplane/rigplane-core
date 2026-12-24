@@ -554,6 +554,7 @@
   "core.memory.csv.matchTwice": "Два столбца отмечены одинаково.",
   "core.memory.csv.modeChoose": "Выберите…",
   "core.memory.csv.modeMissing": "Режим для каналов, где он не указан",
+  "core.memory.csv.modeUnsupported": "На этом радио нет режима {mode}, каналов: {count}. Вместо него",
   "core.memory.csv.next": "Далее",
   "core.memory.csv.numberInUse": "Номер уже занят: {count}. Эти каналы пропускаются. Отметьте канал, чтобы добавить его под свободным номером.",
   "core.memory.csv.problem.badFormat": "не удалось разобрать: {value}",

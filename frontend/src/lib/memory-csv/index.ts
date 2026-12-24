@@ -65,6 +65,7 @@ export {
 export { importMemoryCsv, sampleMemoryCsv, type MemoryCsvImportOptions } from './import';
 export { exportMemoryCsv, type MemoryCsvExportOptions } from './export';
 export {
+  formatCsvMode,
   MEMORY_CSV_COLUMNS,
   suggestMemoryCsvMapping,
   type MemoryCsvCanonicalColumn,
