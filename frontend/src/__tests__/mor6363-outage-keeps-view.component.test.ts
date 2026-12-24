@@ -89,6 +89,7 @@ let app: ReturnType<typeof mount> | undefined;
 let served: Capabilities;
 let revision = 0;
 let holdCapabilities: Promise<void> | null = null;
+let capabilityRequests = 0;
 const transmitPosts: string[] = [];
 /** Times the page showed no radio view after having shown one. */
 let emptied = 0;
@@ -191,6 +192,7 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
     const path = new URL(input, 'http://x').pathname;
     if (path.endsWith('/capabilities')) {
+      capabilityRequests += 1;
       const answer = served;
       if (holdCapabilities) await holdCapabilities;
       return text(answer);
@@ -259,7 +261,9 @@ describe.each(RADIOS)('MOR-6363 %s away', (radio) => {
     await openPage(outage, 'away');
     await publish(outage, 'away', 2);
     const others = { ...outage.capabilities, antennas: (outage.capabilities.antennas ?? 0) + 1 };
+    const asked = capabilityRequests;
     await publish(outage, 'away', 3, others);
+    expect(capabilityRequests - asked).toBe(1);
     expect({ emptied, scopeCloses }).toEqual({ emptied: 1, scopeCloses: 1 });
     expect(getRadioState()?.providerGeneration).toBe(3);
 

@@ -1228,16 +1228,17 @@ function refreshCapabilities(generation: number): void {
     && _hasReceivedFullState && _fullState !== null;
   if (!isCurrent() || refresh.inFlight || refresh.completed || refresh.timer !== null) return;
   refresh.inFlight = true;
-  void fetchCapabilities().then((caps) => {
+  void fetchCapabilities().then(async (caps) => {
     if (!isCurrent()) return;
     const record = caps as unknown as Record<string, unknown>;
     if (record.stateContractVersion !== 1 || record.providerGeneration !== generation) return;
     const shown = isViewKept() ? getCapabilities() : null;
     if (shown !== null && !describesSameRadio(shown, caps)) {
-      // Another radio, or the same one with other abilities.
-      cancelCapabilitiesRefresh();
-      renewRadioView(generation);
-      return;
+      // Another radio, or the same one with other abilities: the surfaces of
+      // the kept view unmount first, then the new description builds its own.
+      clearRadioView();
+      await tick();
+      if (!isCurrent()) return;
     }
     if (setCapabilities(caps)) {
       refresh.completed = true;
