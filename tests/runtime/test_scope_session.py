@@ -958,3 +958,65 @@ async def test_shutdown_flush_restores_a_pending_grace(virtual_clock):
     writes = list(writer.views)
     await session.flush_pending_restore()
     assert writer.views == writes
+
+
+def user_choice_session(writer: Writer) -> ScopeSession:
+    return ScopeSession(
+        writer.read,
+        writer.write,
+        writer.read_fixed,
+        ready=True,
+        spans=(2500, 5000, 10000, 25000),
+        disable_grace_seconds=0,
+    )
+
+
+async def test_user_choice_equal_to_the_display_value_is_kept():
+    writer = Writer()
+    session = user_choice_session(writer)
+    await session.set_demand(ScopeDemand(1, 1))
+    await session.set_fixed(ScopeFixedEdge(7, 1, 14050000, 14150000), 0)
+    await session.configure(user_choice=True, mode=1)
+    await session.set_demand(ScopeDemand(0, 0))
+    assert writer.state.mode == 1
+
+
+async def test_display_change_after_a_user_choice_restores_the_choice():
+    writer = Writer()
+    session = user_choice_session(writer)
+    await session.set_demand(ScopeDemand(1, 1))
+    await session.configure(user_choice=True, mode=2)
+    await session.set_center(14100000, 10000, 0)
+    assert writer.state.mode == 0
+    await session.set_demand(ScopeDemand(0, 0))
+    assert writer.state.mode == 2
+
+
+async def test_user_choice_deferred_by_transmit_is_kept():
+    writer = Writer()
+    session = user_choice_session(writer)
+    await session.set_demand(ScopeDemand(1, 1))
+    await session.set_tx(True)
+    await session.configure(user_choice=True, mode=1)
+    assert writer.views == []
+    await session.set_tx(False)
+    await session.set_demand(ScopeDemand(0, 0))
+    assert writer.state.mode == 1
+
+
+async def test_refused_user_choice_keeps_the_display_restore():
+    writer = Writer()
+    session = user_choice_session(writer)
+    await session.set_demand(ScopeDemand(1, 1))
+    await session.set_fixed(ScopeFixedEdge(7, 1, 14050000, 14150000), 0)
+    write = session._write
+
+    async def refuse(name, value, receiver):
+        raise CommandRejectedError("NAK")
+
+    session._write = refuse
+    with pytest.raises(CommandRejectedError):
+        await session.configure(user_choice=True, mode=2)
+    session._write = write
+    await session.set_demand(ScopeDemand(0, 0))
+    assert writer.state.mode == 0

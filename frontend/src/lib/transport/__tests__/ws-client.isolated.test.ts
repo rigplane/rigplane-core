@@ -2723,9 +2723,9 @@ describe('WsChannel send queue', () => {
 // The RC stand observed six ws-only reconnects from one tab, each closed
 // client-side within 0-1s at 13-37s growing intervals. Root cause: when the
 // browser's WS handshake never reaches onopen (background-tab throttling),
-// `attempt` keeps growing and `calcBackoff` climbs toward the 30s cap —
-// exactly the churn signature seen. Test (c) below promotes that diagnosis
-// (scratch repro test "4b") into permanent coverage.
+// `attempt` keeps growing and `calcBackoff` climbs toward the cap (4 s since
+// MOR-6378; 30 s before) — exactly the churn signature seen. Test (c) below
+// promotes that diagnosis (scratch repro test "4b") into permanent coverage.
 
 function setVisibility(state: 'visible' | 'hidden') {
   Object.defineProperty(document, 'visibilityState', {
@@ -2822,7 +2822,7 @@ describe('WsChannel visibility-aware reconnect + close observability', () => {
     ch.disconnect();
   });
 
-  it('(c) regression: sockets that error out of CONNECTING grow the backoff toward the 30s cap while visible', async () => {
+  it('(c) regression: sockets that error out of CONNECTING grow the backoff toward the 4s cap while visible', async () => {
     // Fix jitter (calcBackoff mixes in Math.random()) so the growth curve is
     // exact instead of a wide, occasionally-boundary-flaky band.
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5); // multiplier = 0.8 + 0.5*0.4 = 1.0
@@ -2851,15 +2851,50 @@ describe('WsChannel visibility-aware reconnect + close observability', () => {
     randomSpy.mockRestore();
 
     // Deterministic backoff bases (attempt 0..6, cap at BACKOFF_MAX_MS):
-    // 1s, 2s, 4s, 8s, 16s, 30s, 30s. Last 3 land squarely in the observed
-    // 13-37s churn band (measured with 100ms polling granularity).
+    // 1s, 2s, 4s, 4s, 4s, 4s, 4s. The 13-37s churn band quoted above came
+    // from the old 30s cap; since MOR-6378 the retries flatten at the 4s
+    // cap instead (measured with 100ms polling granularity).
     const last3 = delays.slice(-3);
-    expect(last3[0]).toBeGreaterThanOrEqual(16_000);
-    expect(last3[0]).toBeLessThan(16_100);
-    expect(last3[1]).toBeGreaterThanOrEqual(30_000);
-    expect(last3[1]).toBeLessThan(30_100);
-    expect(last3[2]).toBeGreaterThanOrEqual(30_000);
-    expect(last3[2]).toBeLessThan(30_100);
+    for (const delay of last3) {
+      expect(delay).toBeGreaterThanOrEqual(4_000);
+      expect(delay).toBeLessThan(4_100);
+    }
+  });
+
+  it('MOR-6378: after a long outage the next retry is scheduled within 6 s', async () => {
+    // Fixed jitter (calcBackoff mixes in Math.random()) so the bound is
+    // exact: multiplier = 0.8 + 0.5*0.4 = 1.0.
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const { WsChannel } = await import('../ws-client');
+    const ch = new WsChannel();
+    ch.connect('ws://test');
+    // A long outage: every attempt fails before open, so `attempt` climbs
+    // past the old 30 s cap.
+    for (let cycle = 0; cycle < 6; cycle++) {
+      const ws = instances[instances.length - 1];
+      // No simulateOpen() — the handshake never completes, so `attempt` is
+      // never reset to 0 and calcBackoff keeps climbing.
+      ws.simulateError();
+      const before = instances.length;
+      let waited = 0;
+      while (instances.length === before && waited < 60_000) {
+        await vi.advanceTimersByTimeAsync(100);
+        waited += 100;
+      }
+    }
+    // The next retry after all those failures: 4 s with the new cap, 30 s
+    // with the old one.
+    const failed = instances[instances.length - 1];
+    failed.simulateError();
+    const before = instances.length;
+    const started = Date.now();
+    while (instances.length === before && Date.now() - started <= 10_000) {
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    const delay = Date.now() - started;
+    ch.disconnect();
+    randomSpy.mockRestore();
+    expect(delay).toBeLessThanOrEqual(6_000);
   });
 
   it('(b3) a fresh connect() clears a stale hidden-pending flag — no spurious extra reconnect on later visibilitychange', async () => {

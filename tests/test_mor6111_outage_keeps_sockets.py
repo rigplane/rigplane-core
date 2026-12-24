@@ -189,7 +189,7 @@ def _icom_serial_rig(
     return _rig(server, lose, recover, close)
 
 
-def _icom_lan_rig(monkeypatch, virtual_clock):
+def _icom_network_rig(monkeypatch, virtual_clock):
     radio = IcomRadio("test.invalid", model="IC-7300")
     server = WebServer(radio, WebConfig(host="127.0.0.1", port=0, discovery=False))
     radio._state_store = server.command_state_store  # noqa: SLF001
@@ -220,7 +220,7 @@ def _icom_lan_rig(monkeypatch, virtual_clock):
     return _rig(server, lose, recover)
 
 
-@pytest.fixture(params=["yaesu", "icom-serial", "icom-lan"])
+@pytest.fixture(params=["yaesu", "icom-serial", "icom-network"])
 async def rig(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
@@ -228,8 +228,8 @@ async def rig(
 ) -> SimpleNamespace:
     if request.param == "icom-serial":
         built = _icom_serial_rig(monkeypatch, virtual_clock)
-    elif request.param == "icom-lan":
-        built = _icom_lan_rig(monkeypatch, virtual_clock)
+    elif request.param == "icom-network":
+        built = _icom_network_rig(monkeypatch, virtual_clock)
     else:
         built = _yaesu_rig()
     built.family = request.param

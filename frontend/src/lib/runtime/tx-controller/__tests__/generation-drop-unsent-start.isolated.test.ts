@@ -172,7 +172,7 @@ describe('MOR-6111 generation change drops a start still waiting for the microph
     expect(posts).toEqual([]);
     expect(h.stop).toHaveBeenCalledTimes(1);
     expect(facade.snapshot()).toMatchObject({ phase: 'idle' });
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
 
     // Letting go later sends nothing wrong.
     await facade.pttOff();
@@ -209,7 +209,7 @@ describe('MOR-6111 generation change drops a start still waiting for the microph
     expect(posts).toEqual([]);
     expect(h.stop).toHaveBeenCalledTimes(1);
     expect(facade.snapshot()).toMatchObject({ phase: 'idle' });
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
 
     // Letting go later sends nothing wrong.
     await facade.pttOff();
@@ -247,7 +247,7 @@ describe('MOR-6111 generation change drops a start still waiting for the microph
     expect(posts).toEqual([]);
     expect(h.stop).toHaveBeenCalledTimes(1);
     expect(facade.snapshot()).toMatchObject({ phase: 'idle' });
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
 
     await facade.pttOff();
     await settle();
@@ -287,7 +287,7 @@ describe('MOR-6111 generation change drops a start still waiting for the microph
     expect(countFrames(socket, 'ptt_on')).toBe(0);
     expect(h.stop).toHaveBeenCalledTimes(1);
     expect(facade.snapshot()).toMatchObject({ phase: 'idle' });
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
 
     host.dispose();
     offNotes();

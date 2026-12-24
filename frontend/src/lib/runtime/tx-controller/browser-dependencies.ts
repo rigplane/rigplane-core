@@ -11,7 +11,8 @@ import { managedTxRefusalToastCode } from '$lib/types/managed-transmit';
 import { messageFromReasonCode } from '$lib/i18n';
 import { makeCommandId } from '$lib/types/protocol';
 import {
-  emitLocalNotification, getControlSession, onCommandDelivery, onControlSessionTransition, onMessage, sendCommand,
+  emitLocalNotification, getControlSession, onCommandDelivery, onControlSessionTransition, onMessage,
+  reportRadioLinkRefusal, sendCommand,
   type CommandDeliveryEvent, type ControlSessionTransition,
 } from '$lib/transport/ws-client';
 import { LocalTxRefusal, type ManagedTxDependencies, type PttOperation } from './managed-controller';
@@ -209,6 +210,7 @@ export function createManagedBrowserDependencies() {
       console.warn(`[tx] Stop request failed: ${code}`);
       emitLocalNotification('error', messageFromReasonCode('txStopFailed'), 'txStopFailed');
     },
+    onRadioLinkRefusal: (operation) => reportRadioLinkRefusal(operation),
     setTot: setManagedTransmitTot,
     onPresentationTick,
     onAuthorityChanged: (handler) => disposed
