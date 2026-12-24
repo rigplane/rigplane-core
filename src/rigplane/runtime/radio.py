@@ -1714,10 +1714,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             # after our own link died (MOR-6378): the lifecycle paces its
             # busy refusals and never gives up. Cleared below whatever happens.
             self._session_lifecycle._reconnect_loop_caller = on_reconnect_task
+            # MOR-6437: the owner stopped this radio before, so this connect
+            # is one login on request, not the start of another busy wait.
+            self._session_lifecycle._after_owner_stop = (
+                owner_stop_epoch > 0 and not on_reconnect_task
+            )
             try:
                 await self._session_lifecycle.connect()
             finally:
                 self._session_lifecycle._reconnect_loop_caller = False
+                self._session_lifecycle._after_owner_stop = False
             await self._complete_connect()
             # An owner connect re-establishes session audio demand that
             # survived its teardown (MOR-3415). The resident reconnect loop

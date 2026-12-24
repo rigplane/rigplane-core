@@ -751,6 +751,10 @@ class CoreRadioSessionLifecycle:
         # its busy refusals wait the busy cooldown and never count against
         # ``max_connect_attempts``.
         self._reconnect_loop_caller = False
+        # Set by ``CoreRadio.connect`` while it runs after an owner stop
+        # (MOR-6437): a busy or unanswered login ends that connect instead of
+        # starting another wait, so the owner's stop stays in force.
+        self._after_owner_stop = False
 
         self._state: LifecycleState = LifecycleState.DISCONNECTED
         self._last_error: LifecycleErrorReason = LifecycleErrorReason.NONE
@@ -956,6 +960,8 @@ class CoreRadioSessionLifecycle:
             try:
                 outcome = await self._attempt_with_release()
             except DiscoveryTimeout:
+                if self._after_owner_stop:
+                    raise
                 # MOR-3391 round 2: after at least one busy reject on the
                 # first connect, an unanswered discovery is one more busy
                 # pass — the radio is holding a session and not answering
@@ -1027,6 +1033,19 @@ class CoreRadioSessionLifecycle:
                 self._emit(LifecycleState.DISCONNECTED)
                 raise AuthenticationError(
                     "Authentication failed (error=0xFEFFFFFF); credentials rejected"
+                )
+
+            if outcome is AttemptOutcome.SESSION_BUSY_REJECT and self._after_owner_stop:
+                # The refused login was already released inside
+                # ``_attempt_with_release``.
+                self._connecting_started = None
+                self._emit(
+                    LifecycleState.DISCONNECTED,
+                    reason=LifecycleErrorReason.SESSION_BUSY_REJECT,
+                )
+                raise RadioSessionHeldError(
+                    "radio busy: it refused the login, and RigPlane does not "
+                    "log in again until asked"
                 )
 
             if (

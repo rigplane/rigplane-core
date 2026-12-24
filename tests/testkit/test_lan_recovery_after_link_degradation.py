@@ -533,7 +533,8 @@ async def test_disconnect_ends_the_hold_at_once(
     """MOR-6378: Disconnect during the hold stops it for good.
 
     With the control channel still up (only CI-V dead) the session is also
-    given back to the radio.
+    given back to the radio. Disconnect is also the "Stop trying" of
+    MOR-6437: "Try again" after it logs in once.
     """
     run = running_radio
     run.sim.keepalive_hold_s = 85.0
@@ -556,6 +557,25 @@ async def test_disconnect_ends_the_hold_at_once(
     await run.clock.elapse(120.0)
     assert run.radio.conn_state.value == "disconnected"
     assert run.sim.login_count == logins, run.diagnostic()
+    assert _operator_stop(server) == "stopped"
+
+    writer = _FakeWriter()
+    retry = asyncio.create_task(
+        server._handle_radio_control("/api/v1/radio/connect", writer)  # type: ignore[arg-type]
+    )
+    await run.clock.elapse_until(retry.done, limit=30.0, description="Try again")
+    retry.result()
+    assert _response_json(writer) == (200, {"status": "connecting"})
+    await run.observe(30.0)
+    assert run.radio.conn_state.value == "connected", run.diagnostic()
+    assert run.sim.login_count == logins + 1, run.diagnostic()
+    assert _operator_stop(server) is None
+
+
+def _operator_stop(server: WebServer) -> str | None:
+    """``connection.session.operatorStop`` of the state every page reads."""
+    state = server._build_public_state_for_delivery()[1]
+    return state["connection"]["session"]["operatorStop"]
 
 
 @pytest.mark.parametrize("radio_model", ["IC-705"])

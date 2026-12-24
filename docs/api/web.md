@@ -1602,7 +1602,7 @@ error frame does not change. This is additive; the schema version remains 1
     "rigConnected": true,
     "radioReady": true,
     "controlConnected": true,
-    "session": { "busy": false, "retryInSeconds": null },
+    "session": { "busy": false, "retryInSeconds": null, "operatorStop": null },
     "wsClients": 2
   }
 }
@@ -1611,10 +1611,23 @@ error frame does not change. This is additive; the schema version remains 1
 `connection.session` is always present: it reports a start-up busy hold
 (`busy` with the hold's retry number in `retryInSeconds` — the live
 cooldown remainder while a re-login waits, else the hold's cooldown
-between attempts) and reads `{"busy": false, "retryInSeconds": null}`
+between attempts) and reads `busy` false with `retryInSeconds` null
 otherwise (pinned by
 `test_web_serves_session_busy_during_startup_busy_hold` and
 `test_granted_busy_hold_becomes_ready_and_marks_transport_once`).
+
+`connection.session.operatorStop` reports an operator's stop of the radio
+connection, the same to every client (pinned by `tests/test_operator_stop.py`):
+
+| Value | Meaning |
+|---|---|
+| `null` | No operator stop is in force. |
+| `"stopped"` | `POST /api/v1/radio/disconnect` ended the connection and its retries; the server does not connect by itself. |
+| `"connecting"` | `POST /api/v1/radio/connect` was sent after a stop and that connect is running. |
+| `"still_busy"` | The radio refused that connect as busy; the server is stopped again. |
+
+A connect after a stop that fails for another reason returns to `"stopped"`.
+Servers older than this field omit it.
 
 ## `GET /api/v1/state`
 

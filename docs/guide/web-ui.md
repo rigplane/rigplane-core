@@ -213,6 +213,10 @@ connection it has not dropped yet, the request returns HTTP 409 at once:
 {"error":"radio_session_busy","message":"The radio reports that it is in use. ..."}
 ```
 
+After a disconnect the server does not connect by itself. A connect that the
+radio then refuses as busy returns HTTP 409 with `"error": "radio_session_busy"`
+and is not retried.
+
 ### Common commands
 
 - Tuning/control: `set_freq`, `set_mode`, `set_filter`, `set_band`, `ptt`

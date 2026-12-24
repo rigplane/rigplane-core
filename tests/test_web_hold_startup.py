@@ -592,6 +592,7 @@ async def test_web_serves_session_busy_during_startup_busy_hold() -> None:
         assert payload["connection"]["session"] == {
             "busy": True,
             "retryInSeconds": 30.0,
+            "operatorStop": None,
         }
 
         status, payload = await _get_json(server, "/api/v1/runtime")
@@ -650,6 +651,7 @@ async def test_runtime_reports_busy_session_during_startup_busy_hold() -> None:
         assert payload["connection"]["session"] == {
             "busy": True,
             "retryInSeconds": 30.0,
+            "operatorStop": None,
         }
     finally:
         await server.stop()
@@ -1316,6 +1318,7 @@ async def test_granted_busy_hold_becomes_ready_and_marks_transport_once(
         assert payload["connection"]["session"] == {
             "busy": False,
             "retryInSeconds": None,
+            "operatorStop": None,
         }
 
         assert await _rigctld_line(rig, b"f\n") == b"14074000\n"
@@ -1375,6 +1378,7 @@ async def test_busy_grant_identity_hold_and_answer_walk(
         assert payload["connection"]["session"] == {
             "busy": True,
             "retryInSeconds": 30.0,
+            "operatorStop": None,
         }
         assert payload["connection"]["identity"]["status"] == "checking"
 
@@ -1395,6 +1399,7 @@ async def test_busy_grant_identity_hold_and_answer_walk(
         assert payload["connection"]["session"] == {
             "busy": False,
             "retryInSeconds": None,
+            "operatorStop": None,
         }
 
         radio.connected = False
@@ -1411,6 +1416,7 @@ async def test_busy_grant_identity_hold_and_answer_walk(
         assert payload["connection"]["session"] == {
             "busy": False,
             "retryInSeconds": None,
+            "operatorStop": None,
         }
         assert payload["connection"]["identity"]["status"] == "no_response"
 
