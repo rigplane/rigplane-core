@@ -8,12 +8,19 @@ state store. The default FB mode is pinned unchanged.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 
 from rigplane import IC_7610_ADDR
 from rigplane.commands import CONTROLLER_ADDR, build_civ_frame, parse_ack_nak
 from rigplane.profiles import get_radio_profile
 from rigplane.radio import IcomRadio
+from rigplane.runtime.managed_tx_state import (
+    ActuationOperation,
+    ActuationResult,
+    EffectToken,
+)
 from rigplane.testing.timing import await_until
 from rigplane_testkit.icom import MockIcomRadio
 
@@ -169,3 +176,55 @@ async def test_blocking_write_still_acks_with_fb() -> None:
     finally:
         await sim.stop()
     assert result.status == "ack"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["IC-7610", "G7250"])
+@pytest.mark.parametrize("confirmation", ["ack", "echo"])
+async def test_a_confirmed_unkey_is_accepted_while_the_radio_keeps_transmitting(
+    confirmation: Literal["ack", "echo"], model: str
+) -> None:
+    """A confirmed PTT-off says the write arrived, not that TX ended (MOR-6459).
+
+    The radio confirms the unkey, by FB or by its echo, and stays keyed. The
+    actuator reports ACCEPTED, which clears the owed release; only the TX-state
+    read tells the truth. This records today's behaviour; a release that is
+    read back must change it.
+    """
+    profile = get_radio_profile(model)
+    sim = MockIcomRadio(
+        write_confirmation=confirmation,
+        radio_addr=profile.civ_addr,
+        stateful_ptt=True,
+    )
+    honour = sim._set_simulated_ptt  # noqa: SLF001
+    unkeys: list[bool] = []
+
+    def confirmed_but_kept(on: bool, *, wire_set: bool) -> None:
+        if wire_set and not on:
+            unkeys.append(on)
+            return
+        honour(on, wire_set=wire_set)
+
+    sim._set_simulated_ptt = confirmed_but_kept  # type: ignore[method-assign]  # noqa: SLF001
+    await sim.start()
+    try:
+        radio = await _connect(sim, model=model)
+        try:
+            for attempt, operation in enumerate(
+                (ActuationOperation.PTT_ON, ActuationOperation.FORCE_RECEIVE)
+            ):
+                result = await radio.actuate(
+                    EffectToken(1, 1, str(attempt)), operation, is_current=lambda: True
+                )
+                assert result is ActuationResult.ACCEPTED
+            assert unkeys == [False]
+            assert sim.ptt_on
+
+            reply = await radio.send_civ(0x1C, 0x00, wait_response=True)
+            assert reply is not None
+            assert (reply.command, reply.sub, reply.data) == (0x1C, 0x00, b"\x01")
+        finally:
+            await radio.disconnect()
+    finally:
+        await sim.stop()
