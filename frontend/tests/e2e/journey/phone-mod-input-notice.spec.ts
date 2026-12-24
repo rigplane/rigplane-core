@@ -165,7 +165,7 @@ for (const { orientation, viewport, transmitKeys } of [
         expect.soft(await hittable(page.getByTestId(id)), `${id} is not under the finger`).toBe(true);
       }
 
-      await page.getByTestId('mod-input-dismiss').click();
+      await page.getByTestId('mod-input-dismiss').click({ timeout: 10_000 });
       await expect(notice).toHaveCount(0);
     });
   });
@@ -178,8 +178,8 @@ test.describe('portrait 390x844, TX settings sheet open', () => {
 
   test('a press on PTT in the sheet shows the one readable MOD-input notice', async ({ page }) => {
     await open(page, 'ru-RU');
-    await page.locator('.m-chip[aria-controls="m-chip-panel-tx"]').click();
-    await page.locator('.m-tx-settings-btn').click();
+    await page.locator('.m-chip[aria-controls="m-chip-panel-tx"]').click({ timeout: 10_000 });
+    await page.locator('.m-tx-settings-btn').click({ timeout: 10_000 });
     const ptt = page.locator('.m-sheet .ptt-button');
     await expect(ptt).toBeVisible();
     const notice = page.getByTestId('mod-input-tx-warning');
@@ -231,7 +231,7 @@ test.describe('portrait 390x844 with collapsed panels', () => {
     for (const control of [pill, page.getByTestId('mod-input-set-lan'), page.getByTestId('mod-input-dismiss')]) {
       expect(await hittable(control)).toBe(true);
     }
-    await page.getByTestId('mod-input-dismiss').click();
+    await page.getByTestId('mod-input-dismiss').click({ timeout: 10_000 });
     await expect.poll(async () => pill.boundingBox()).toEqual(home);
   });
 });
