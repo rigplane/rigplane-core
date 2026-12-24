@@ -121,10 +121,11 @@
     getRadioReady,
     getRadioHealth,
   } from '$lib/stores/connection.svelte';
-  import { getActiveFrequencyHz } from '$lib/runtime/adapters/panel-adapters';
+  import { getActiveFrequencyHz, getActiveMode } from '$lib/runtime/adapters/panel-adapters';
   import { deriveRadioHealthLabel } from '$lib/runtime/adapters/radio-health-label';
   import { getAudioState } from '$lib/stores/audio.svelte';
   import { isRxRestoring } from '$lib/stores/rx-silence.svelte';
+  import { getBandPlanRegion } from '$lib/stores/band-plan-region.svelte';
   import { hasAnyScope, hasAudio, hasSpectrum, hasCapability } from '$lib/stores/capabilities.svelte';
   import { getLayoutMode, setLayoutMode, type LayoutMode } from '$lib/stores/layout.svelte';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
@@ -314,12 +315,25 @@
   let reportOpen = $state(false);
 
   // ── Now Playing (EiBi identification) ──
-  let nowPlaying = $state<EibiStation | null>(null);
+  let identified = $state<EibiStation | null>(null);
   /** When the shown entry leaves the schedule (`Date.now()` ms), if it says so. */
-  let nowPlayingEndsAt = $state<number | null>(null);
+  let identifiedEndsAt = $state<number | null>(null);
+  let identifiedAmateur = $state(false);
   let nowPlayingExpanded = $state(false);
   let identifyTimer: ReturnType<typeof setTimeout> | null = null;
   let lastIdentifiedFreq = 0;
+  let lastIdentifiedRegion: string | null = null;
+
+  /** AM names: the radio profiles' own, then Hamlib's (external rigctld). */
+  const AM_MODES: ReadonlySet<string> = new Set(['AM', 'AM-N', 'AMN', 'AMS', 'SAM', 'SAL', 'SAH']);
+  // MOR-6492: on an amateur segment the timetable names a station only in AM.
+  let nowPlaying = $derived(
+    identified && (!identifiedAmateur || AM_MODES.has(getActiveMode() ?? '')) ? identified : null,
+  );
+  // A popup that went away with its hint must not keep the lookups paused.
+  $effect(() => {
+    if (!nowPlaying) nowPlayingExpanded = false;
+  });
 
   // MOR-4213: a derived number, so the effect below re-runs only when the
   // active frequency changes. Read directly, every state delivery re-ran the
@@ -329,20 +343,22 @@
 
   async function identifyStation(freq: number): Promise<void> {
     lastIdentifiedFreq = freq;
+    lastIdentifiedRegion = getBandPlanRegion();
     const result = await runtime.system.identifyFrequency(freq);
     if (freq !== lastIdentifiedFreq) return; // a later lookup owns the hint
-    nowPlaying = result?.stations?.[0] ?? null;
-    nowPlayingEndsAt = nowPlaying?.on_air_for_s === undefined
-      ? null : Date.now() + nowPlaying.on_air_for_s * 1000;
+    identified = result?.stations?.[0] ?? null;
+    identifiedAmateur = result?.amateur ?? false;
+    identifiedEndsAt = identified?.on_air_for_s === undefined
+      ? null : Date.now() + identified.on_air_for_s * 1000;
   }
 
   // MOR-6492: ask again when the shown entry ends. An open popup keeps its
   // entry; closing it re-runs this effect.
   $effect(() => {
-    if (nowPlayingExpanded || nowPlayingEndsAt === null) return;
+    if (nowPlayingExpanded || identifiedEndsAt === null) return;
     const timer = setTimeout(
       () => void identifyStation(lastIdentifiedFreq),
-      Math.max(0, nowPlayingEndsAt - Date.now()),
+      Math.max(0, identifiedEndsAt - Date.now()),
     );
     return () => clearTimeout(timer);
   });
@@ -357,7 +373,9 @@
     // `null` is "not observed"; `0` was never a real tuned frequency. Both
     // mean "nothing to identify" — the same short-circuit this guard applied
     // before A15 replaced the store read, so the idle render is unchanged.
-    if (!freq || Math.abs(freq - lastIdentifiedFreq) < 500) return;
+    // The reply's `amateur` follows the band-plan region.
+    const sameRegion = getBandPlanRegion() === lastIdentifiedRegion;
+    if (!freq || (sameRegion && Math.abs(freq - lastIdentifiedFreq) < 500)) return;
 
     // Debounce: wait 800ms after freq stops changing
     if (identifyTimer) clearTimeout(identifyTimer);

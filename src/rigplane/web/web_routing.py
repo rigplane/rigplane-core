@@ -628,7 +628,11 @@ async def _handle_route_eibi_identify(
             logger.debug("fcc identify fallback failed")
 
     body = json.dumps(
-        {"stations": matches, "freq_hz": freq},
+        {
+            "stations": matches,
+            "freq_hz": freq,
+            "amateur": server._band_plan.in_amateur_segment(freq),
+        },
         separators=(",", ":"),
     ).encode()
     await _server_mod._send_response(

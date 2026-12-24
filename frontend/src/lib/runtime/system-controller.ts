@@ -41,6 +41,8 @@ export interface EibiStation {
 
 export interface EibiResult {
   stations: EibiStation[];
+  /** The frequency is in an amateur segment of the band-plan region. */
+  amateur?: boolean;
 }
 
 export class SystemController {

@@ -293,8 +293,16 @@ export function getRepeaterHandlers() { return _repeaterHandlers; }
  * to remove. Callers must treat `null` as "unknown", not as "zero".
  */
 export function getActiveFrequencyHz(): number | null {
-  const view = toRadioViewModel(runtime.state, runtime.caps);
-  return view?.vfos.find((candidate) => candidate.isActive)?.frequencyHz ?? null;
+  return activeVfo()?.frequencyHz ?? null;
+}
+
+/** The active VFO's observed mode, or `null` when it has not been observed. */
+export function getActiveMode(): string | null {
+  return activeVfo()?.mode ?? null;
+}
+
+function activeVfo() {
+  return toRadioViewModel(runtime.state, runtime.caps)?.vfos.find((candidate) => candidate.isActive);
 }
 
 const readRuntimeState = (): ServerState | null => runtime.state;
