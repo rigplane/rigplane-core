@@ -32,6 +32,8 @@ while `Tone` is blank. Import reads files with or without these columns.
 
 - The filter, the data mode mark, and the transmit mode and tone of a split
   channel have no column.
+- Importing the file back gives the written mode, not the one in `Comment`: a
+  `DATA-U` channel comes back as `USB`. The window says so before you save.
 - When two groups hold the same channel number, the channels are numbered from 1.
 - The FTX-1 does not report the shift size or the tone frequency of a channel.
   CHIRP would fill a missing value with its own default, so `Duplex` and `Tone`
