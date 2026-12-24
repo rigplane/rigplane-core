@@ -362,7 +362,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         # the docs-only fast path (MOR-2580).
         for path in (
             "docs/internals/ui-radio-control-contract.toml",
-            "docs/parity/ic7610_command_matrix.json",
             "docs/validation/templates/x6200.json",
             "docs/validation/templates/future-radio.json",
             "docs/internals/future-contract.yaml",
@@ -390,7 +389,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
         # docs-only fast path.
         test_input_paths = (
             "docs/internals/ui-radio-control-contract.toml",
-            "docs/parity/ic7610_command_matrix.json",
             "docs/PROJECT.md",
             "docs/parity/README.md",
             "docs/operations/managed-runtime-packaging.md",
@@ -1275,7 +1273,7 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
                 {
                     "files": [
                         {"filename": "docs/guide.md"},
-                        {"filename": "docs/parity/ic7610_command_matrix.json"},
+                        {"filename": "docs/validation/templates/x6200.json"},
                     ]
                 },
                 "docs-mixed-data",
@@ -1350,7 +1348,6 @@ new AsyncFunction('github', 'context', 'core', script)(github, context, core)
             # Test-read Markdown under docs/ is re-included the same way by
             # exact "!<path>" negations (MOR-2589).
             "docs/internals/ui-radio-control-contract.toml",
-            "docs/parity/ic7610_command_matrix.json",
             "docs/validation/templates/x6200.json",
             "docs/internals/future-contract.yaml",
             "docs/PROJECT.md",

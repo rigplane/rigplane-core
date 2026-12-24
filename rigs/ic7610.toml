@@ -875,7 +875,6 @@ bsr_code = 0x0A
 #   on dual-RX — a real functional limitation.
 # Ambiguous — PDF 29-glyph present, wfview disagrees or absent (left out):
 #   0x1A 0x0A per-Rx OVF status.
-# See docs/parity/ic7610_command_matrix.json for per-row rationale (issue #725).
 
 [cmd29]
 routes = [

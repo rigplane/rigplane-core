@@ -194,7 +194,7 @@ Each UDP packet has a fixed-format header (see `packettypes.h` in wfview):
 ### Phase 9 — IC-7610 wfview Command Parity (M4) ✅ COMPLETE
 **Goal:** Close the remaining IC-7610 command parity gap against wfview using a maintained command matrix and regression gate.
 
-- [x] `#139` parity matrix + regression gate (`docs/parity/ic7610_command_matrix.json`)
+- [x] `#139` parity matrix + regression gate
 - [x] `#130` DSP / level command family
 - [x] `#131` operator toggles / status family
 - [x] `#132` VFO / dual-watch / scanning family (10 commands)

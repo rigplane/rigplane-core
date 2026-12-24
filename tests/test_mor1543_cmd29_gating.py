@@ -26,8 +26,8 @@ Notch filter (0x14/0x0D) deserves special note: ic7610.toml's route comment
 records a PDF-vs-wfview disagreement (wfview's IC-7610.rig records
 Command29=false, but the IC-7610 CI-V Reference Guide Rev.4 p.3 shows the
 Command29 glyph) — already adjudicated in favor of the PDF, with rationale,
-in a prior review (issue #708; see ``docs/parity/ic7610_command_matrix.json``
-"cmd29_rationale" for sub 0x0D). There is no in-repo evidence of a live NAK
+in a prior review (issue #708), which kept the route in favor of the PDF.
+There is no in-repo evidence of a live NAK
 against the wrapped frame — the disagreement is source-provenance only, and
 it was already resolved by keeping the route. So this fix converts
 ``get_notch_filter``/``set_notch_filter`` exactly like the other three

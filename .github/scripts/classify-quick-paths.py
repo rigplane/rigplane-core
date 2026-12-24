@@ -50,7 +50,6 @@ CORE_EXACT = {
 # tests/architecture/test_ui_radio_control_contract.py and
 # tests/test_mor1408_registry_projection.py read
 # docs/internals/ui-radio-control-contract.toml,
-# tests/test_ic7610_parity_matrix.py reads docs/parity/ic7610_command_matrix.json,
 # and tests/test_validation_templates.py globs docs/validation/templates/*.json.
 # A diff touching one must select the core checks. quick.yml's paths-ignore
 # re-includes the same suffixes ("!docs/**/*.toml" etc.), so such a diff now
@@ -76,8 +75,8 @@ DOCS_DATA_SUFFIXES = {".json", ".toml", ".yaml", ".yml"}
 # repository_python_paths, are not listed — grepping for literal path
 # strings cannot see either.
 CORE_DOCS_TEST_INPUT_EXACT = {
-    "docs/PROJECT.md",  # tests/test_ic7610_parity_matrix.py
-    "docs/parity/README.md",  # tests/test_ic7610_parity_matrix.py
+    "docs/PROJECT.md",
+    "docs/parity/README.md",
     "docs/operations/managed-runtime-packaging.md",  # tests/test_managed_runtime_packaging_doc.py
     "docs/api/web.md",  # tests/test_web_api_contract.py
     "docs/guide/web-ui.md",  # tests/test_web_api_contract.py, tests/test_docs_runtime_sync.py

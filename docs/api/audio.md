@@ -294,11 +294,7 @@ rigplane.audio.MAX_AUDIO_PAYLOAD: int = 1364
 Maximum audio payload in bytes per TX UDP packet.
 
 The IC-7610 silently drops TX audio UDP packets whose payload exceeds **1364 bytes**. This
-limit is undocumented but observed empirically and matches the wfview source:
-
-```cpp
-// wfview: audio.data.mid(len, 1364)
-```
+limit is undocumented but observed empirically.
 
 `push_tx()` automatically chunks oversized payloads:
 
