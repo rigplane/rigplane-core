@@ -1052,10 +1052,18 @@ def _serialize_max_power(profile: "RadioProfile", radio: object) -> dict[str, ob
     rated maximum (``raw_255``, Icom) from one that is a fraction of the flat
     maximum (``watts``, Yaesu CAT). Absent when the radio does not declare it:
     nothing is guessed.
+
+    MOR-6177: a radio whose state is provider-owned (an external rigctld)
+    never states a ``powerUnit``. Hamlib reports RFPOWER only as a fraction
+    0..1 and does not say what 1.0 is in watts on a band, so a watts label
+    would be a guess; the configured model only lends its catalogs to the
+    document, and ``powerUnit`` is not a catalog. ``maxPowerW`` stays.
     """
     if profile.max_watts is None:
         return {}
     payload: dict[str, object] = {"maxPowerW": profile.max_watts}
+    if isinstance(radio, ProviderOwnedStateCapable):
+        return payload
     unit = getattr(radio, "native_power_unit", None)
     if unit in ("raw_255", "watts"):
         payload["powerUnit"] = unit
