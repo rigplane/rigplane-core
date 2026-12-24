@@ -85,6 +85,111 @@ from integration.test_tx_under_fault_matrix import (  # noqa: E402
 )
 from test_web_server import _ws_recv_frame  # noqa: E402
 
+# --- DIAGNOSTICS (scratch branch only) -------------------------------------
+import time as _time  # noqa: E402
+
+from rigplane.audio import bus as _bus  # noqa: E402
+from rigplane.audio import lan_stream as _lan  # noqa: E402
+from rigplane.audio.lan_stream import parse_audio_packet as _parse  # noqa: E402
+from rigplane.web.handlers import audio as _webaudio  # noqa: E402
+
+_TRACE: list[tuple[float, float, str, str]] = []
+_SOUND: dict[str, set[int]] = {}
+_T0 = [0.0]
+
+
+def _log(stage: str, text: str) -> None:
+    real = _time.monotonic() - _T0[0]  # real-time: trace stamps only
+    _TRACE.append((asyncio.get_running_loop().time(), real, stage, text))
+
+
+def _sound(stage: str, key: int, data: bytes) -> str:
+    if any(data):
+        _SOUND.setdefault(stage, set()).add(key)
+        return "SOUND"
+    return "quiet"
+
+
+@pytest.fixture(autouse=True)
+def _traced(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    _TRACE.clear()
+    _SOUND.clear()
+    _T0[0] = _time.monotonic()  # real-time: trace stamps only
+    emit = MockIcomRadio._audio_emit_prebuilt
+
+    def t_emit(self: Any, pkt: bytes, addr: Any, generation: int) -> None:
+        p = _parse(pkt)
+        _log("1 sim-sent", f"seq={p.send_seq} {_sound('1 sim-sent', p.send_seq, p.data)}")
+        emit(self, pkt, addr, generation)
+
+    monkeypatch.setattr(MockIcomRadio, "_audio_emit_prebuilt", t_emit)
+    buf = _lan._RxPlayoutBuffer
+    push, pop = buf.push, buf.pop
+
+    def counters(b: Any) -> tuple[int, ...]:
+        return (b.stale_count, b.gap_count, b.overrun_count, b.underrun_count, b.duplicate_count, b.late_playout_count)
+
+    def t_push(self: Any, packet: Any, now: float) -> None:
+        before = counters(self)
+        push(self, packet, now)
+        after = counters(self)
+        verdict = "buffered" if before == after else f"REFUSED stale/gap/over/under/dup/late {before}->{after}"
+        _log("2 core-received", f"seq={packet.send_seq} {_sound('2 core-received', packet.send_seq, packet.data)} next={self._next_seq} pending={self.pending} delay={self.delay:.3f} {verdict}")
+
+    def t_pop(self: Any, now: float) -> Any:
+        before, seq, deadline = counters(self), self._next_seq, self.deadline
+        held = self._buffer.get(seq)
+        got = pop(self, now)
+        after = counters(self)
+        if got is None:
+            what = "nothing"
+        elif got.concealed:
+            what = "CONCEALED (silence in place of the frame)"
+        else:
+            what = f"delivered seq={got.send_seq} {_sound('3 core-played', got.send_seq, got.data)}"
+        arrived = "never" if held is None else f"{held.packet.received_at:.4f}"
+        _log("3 core-playout", f"want={seq} deadline={deadline:.4f} now={now:.4f} late_by={now - deadline:.4f} arrived={arrived} delay={self.delay:.3f} pending={self.pending} -> {what} counters {before}->{after}")
+        return got
+
+    read = WavSource.read_burst
+
+    def t_read(self: Any) -> bytes:
+        burst = read(self)
+        _log("0 sim-source", f"read burst ending at frame {self._pos} {'SOUND' if any(burst) else 'quiet'}")
+        return burst
+
+    monkeypatch.setattr(WavSource, "read_burst", t_read)
+    monkeypatch.setattr(buf, "push", t_push)
+    monkeypatch.setattr(buf, "pop", t_pop)
+    deliver = _bus.AudioSubscription.deliver
+
+    def t_deliver(self: Any, packet: Any) -> None:
+        before = self._dropped
+        deliver(self, packet)
+        if self._dropped != before:
+            _log("4 core-bus", f"DROPPED oldest, queue full ({self._queue.maxsize})")
+
+    monkeypatch.setattr(_bus.AudioSubscription, "deliver", t_deliver)
+    enc = _webaudio.AudioBroadcaster._encode_client_rx_frame
+
+    def t_enc(self: Any, client_id: int, pcm: bytes, frame_ms: int) -> Any:
+        q = self._clients[client_id]
+        full = " QUEUE FULL, oldest frame DROPPED" if q.full() else ""
+        _log("5 web-queue", f"ws_seq={self._seq} {_sound('5 web-queue', self._seq, pcm)} qsize={q.qsize()}/{q.maxsize}{full}")
+        return enc(self, client_id, pcm, frame_ms)
+
+    monkeypatch.setattr(_webaudio.AudioBroadcaster, "_encode_client_rx_frame", t_enc)
+
+
+def _dump_trace() -> None:
+    print("SOUND FRAMES PER STAGE", {k: len(v) for k, v in sorted(_SOUND.items())})
+    first = next((i for i, e in enumerate(_TRACE) if "SOUND" in e[3]), 0)
+    last = max((i for i, e in enumerate(_TRACE) if "SOUND" in e[3]), default=0)
+    print("columns: loop clock, real seconds since test start, stage, facts")
+    for loop_t, real_t, stage, text in _TRACE[max(0, first - 40) : last + 60]:
+        print(f"{loop_t:.4f} {real_t:.4f} {stage}: {text}")
+
+
 # ``sim serve --radio`` ids.
 _RADIOS = ("ic7610", "ic7300", "ftx1")
 
@@ -157,6 +262,7 @@ class _LanAudio:
         # is given this one too: its timers and its deadlines must agree.
         loop = asyncio.get_running_loop()
         clock = VirtualClock(start=loop.time())
+        _log("0 clock", "virtual clock INSTALLED")
         clock.install(loop)
         playout = self.playout()
         real_clock, playout.clock = playout.clock, clock
@@ -170,7 +276,9 @@ class _LanAudio:
                 )
         finally:
             playout.clock = real_clock
+            _log("0 clock", "virtual clock about to be removed")
             clock.uninstall(loop)
+            _log("0 clock", "real clock back")
 
     def on_air(self) -> bytes:
         return b"".join(f.payload for f in self._sim.audio_tx_frames if f.ptt)
@@ -321,6 +429,7 @@ class _Client:
             assert codec == AUDIO_CODEC_PCM16, codec
             samples = np.frombuffer(payload[AUDIO_HEADER_SIZE:], dtype="<i2")
             self.rx_pcm += samples[::channels].tobytes()
+            _log("6 client", f"ws_seq={seq} {_sound('6 client', seq, samples.tobytes())}")
             self.rx_seq = seq
 
     async def send_tx(self, seq: int, pcm: bytes) -> None:
@@ -541,11 +650,14 @@ async def _run_scenario(
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize("radio_id", _RADIOS)
+@pytest.mark.parametrize("radio_id", _RADIOS + ("ic7610",) * 59)
 async def test_ptt_with_marked_audio_both_ways(
     radio_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert await _run_scenario(radio_id, None, tmp_path, monkeypatch) == {}
+    problems = await _run_scenario(radio_id, None, tmp_path, monkeypatch)
+    if problems:
+        _dump_trace()
+    assert problems == {}
 
 
 @pytest.mark.timeout(120)
