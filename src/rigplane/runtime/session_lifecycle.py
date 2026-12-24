@@ -1287,6 +1287,11 @@ class CoreRadioSessionLifecycle:
             and self._recovery_waiters.get(task) is recovery
         )
 
+    def connect_in_flight(self) -> bool:
+        """Return whether the lifecycle's connect task is still running."""
+        connect = self._connect_task
+        return connect is not None and not connect.done()
+
     def recovery_in_flight(self) -> bool:
         """A recovery run is under way: a caller coalesces onto it, never starts one."""
         recovery = self._recover_task
