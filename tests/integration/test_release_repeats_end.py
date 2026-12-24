@@ -133,6 +133,7 @@ async def test_repeats_end_and_the_operators_transmission_is_not_cut(
         )
         await await_until(lost.is_set, timeout=_GATE_TIMEOUT_S)
         await _unkey(client)
+        __import__("logging").getLogger("rigplane.probe").warning("RELPROBE unkey at %.3f", time.monotonic())
         await _wait_ptt(sim, False, _LEASE_BUDGET_S)
         await _wait_released(stack.composition)
         state = (await stack.composition.authority.snapshot()).state
@@ -160,6 +161,7 @@ async def test_repeats_end_and_the_operators_transmission_is_not_cut(
         assert offs == []
         await _unkey(client)
         await _wait_ptt(sim, False, _LEASE_BUDGET_S)
+    pytest.fail("temporary probe: read the RELPROBE lines")
 
 
 @pytest.mark.parametrize("ambiguous", [False, True], ids=["plain", "ambiguous"])

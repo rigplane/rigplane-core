@@ -1719,6 +1719,29 @@ class ManagedTxAuthority:
         )
 
     def _release_bound_spent_locked(self, now: float) -> bool:
+        before = self._release_answering_since
+        spent = self._release_bound_spent_inner(now)
+        heard = [
+            back
+            for back in (0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 8.0, 30.0)
+            if self._radio_answered_since(now - back)
+        ]
+        store = getattr(self._radio_tx, "_state_store", None)
+        seen = None
+        if store is not None:
+            field = store.snapshot().field(
+                __import__("rigplane.core.state_pipeline_contracts", fromlist=["FieldPath"])
+                .FieldPath.global_("tx_state", "ptt")
+            )
+            seen = (round(now - field.last_observed_monotonic, 3), field.freshness.name, field.value)
+        logger.warning(
+            "RELPROBE now=%.3f attempt=%s since=%s heard_within=%s ptt(age,fresh,value)=%s err=%s spent=%s",
+            now, self._attempt, before and round(now - before, 3), heard[:1], seen,
+            self._state.last_error, spent,
+        )
+        return spent
+
+    def _release_bound_spent_inner(self, now: float) -> bool:
         """Whether the radio still answers a whole bound after it began to."""
         if self._shutting_down:  # the shutdown drain reports what was confirmed
             return False
