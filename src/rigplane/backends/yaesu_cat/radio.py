@@ -57,9 +57,11 @@ from ...runtime._connection_state import RadioConnectionState
 from ...runtime.frequency_readback import FrequencyReadback
 from ...runtime.local_tx_work import LocalTxWorkRunner
 from ...runtime.memory_slot_lock import memory_slot_operation
+from ...runtime.reconnect_pause import ReconnectPause
 from ...runtime.managed_tx_fence import TxAbortFence
 from ...runtime.startup_steps import startup_step
 from ...runtime.managed_tx_composition import release_managed_tx_before_retirement
+from ...runtime.managed_tx_effect_lane import ReleaseLinkTiming
 from ...runtime.managed_tx_state import (
     AbortOperation,
     ActuationOperation,
@@ -350,6 +352,8 @@ class YaesuCatRadio:
             reply_heads=frozenset(reply_heads),
             on_link_retired=self._invalidate_usb_tree,
         )
+        #: The wait between the poller's reconnect tries.
+        self.reconnect_pause = ReconnectPause()
         self._state = RadioState()
         # MOR-5759 A2: the memory-tag (MT) read rides the tuning-state poll
         # only when the selected channel changes — this caches the channel
@@ -658,6 +662,17 @@ class YaesuCatRadio:
     @property
     def control_connected(self) -> bool:
         return self._transport.connected
+
+    release_link_timing = ReleaseLinkTiming(retry_s=0.25, attempt_s=1.0)
+
+    @property
+    def release_link_up(self) -> bool:
+        return self._transport.connected
+
+    async def reopen_release_link(self) -> None:
+        """Have the poller, which owns the reconnect, try now (MOR-6465)."""
+        self._transport.end_reconnect_cooldown()
+        self.reconnect_pause.cut()
 
     @property
     def serial_no_reply(self) -> bool:

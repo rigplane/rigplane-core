@@ -75,6 +75,7 @@ from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
+from rigplane.runtime.managed_tx_effect_lane import ReleaseLinkTiming
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.managed_tx_state import (
     AbortOperation,
@@ -1133,6 +1134,16 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             and epoch == self._civ_epoch
             and generation == runtime.tx_snapshot.provider_generation
         )
+
+    release_link_timing = ReleaseLinkTiming(retry_s=0.25, attempt_s=1.0)
+
+    @property
+    def release_link_up(self) -> bool:
+        return self.connected
+
+    async def reopen_release_link(self) -> None:
+        """Have the running reconnect loop try now, over LAN or serial (MOR-6465)."""
+        self._session_lifecycle.reconnect_pause.cut()
 
     async def rearm_managed_tx(self) -> None:
         """Re-arm managed TX after a repaired CI-V path. The sole re-arm path.
