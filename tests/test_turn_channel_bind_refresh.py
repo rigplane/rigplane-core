@@ -20,9 +20,10 @@ from rigplane.web.transport.ice_gathering import (  # noqa: E402
     TURN_ALLOCATION_LOST,
     TURN_CREDENTIALS_EXPIRED,
     TURN_RECOVERY_TIMEOUT_S,
-    IceServer,
     TurnAllocationError,
+    IceServer,
     TurnFailureReason,
+    _TurnPeerRefused,
     apply_ice_gathering_policy,
     install_ice_gathering_policy,
 )
@@ -74,6 +75,7 @@ class _TurnDouble(asyncio.DatagramProtocol):
         self.deletions = 0
         self.refresh_errors: list[int] = []
         self.drop_binds = False
+        self.drop_refreshes = False
         self.held_bind_response: (
             asyncio.Future[tuple[bytes, tuple[str, int]]] | None
         ) = None
@@ -162,6 +164,8 @@ class _TurnDouble(asyncio.DatagramProtocol):
                     transaction_id=request.transaction_id,
                     attributes={},
                 )
+        elif attrs["LIFETIME"] and self.drop_refreshes:
+            return
         elif attrs["LIFETIME"] and self.refresh_errors:
             code = self.refresh_errors.pop(0)
             response = _error(
@@ -456,7 +460,7 @@ async def test_silent_queued_binds_share_one_deadline(
             return result
 
         async def bind_queued_peer() -> None:
-            with pytest.raises(TurnAllocationError, match=TURN_ALLOCATION_LOST):
+            with pytest.raises(_TurnPeerRefused):
                 await client.channel_bind(0x4001, queued_peer)
 
         monkeypatch.setattr(client, "request", delay_first_response)
@@ -476,9 +480,12 @@ async def test_silent_queued_binds_share_one_deadline(
         await virtual_clock.elapse(0.25)
         assert queued.done()
         queued.result()
-        await await_until(lambda: double.deletions == 1)
+        assert double.deletions == 0
         assert not client.transactions
         assert double.channel_data == []
+        double.drop_binds = False
+        await client.channel_bind(0x4001, queued_peer)
+        assert double.bound_peers.count(queued_peer) == 2
 
 
 @pytest.mark.timeout(15)
@@ -534,16 +541,6 @@ async def test_channel_bind_refusal_keeps_direct_session_open(
         return apply_ice_gathering_policy(policy, on_turn_failure=record_failure)
 
     monkeypatch.setattr(ice_gathering, "apply_ice_gathering_policy", observe_policy)
-    allocation_closed = asyncio.Event()
-    connection_lost = aioice_turn.TurnClientUdpProtocol.connection_lost
-
-    def observe_close(client: Any, exc: Exception | None) -> None:
-        connection_lost(client, exc)
-        allocation_closed.set()
-
-    monkeypatch.setattr(
-        aioice_turn.TurnClientUdpProtocol, "connection_lost", observe_close
-    )
     double = await _double_with([401])
     double.drop_nonce_on_error = {1}
     bind_response = asyncio.get_running_loop().create_future()
@@ -581,14 +578,15 @@ async def test_channel_bind_refusal_keeps_direct_session_open(
                 await connected.wait()
                 assert connection._nominated[1].local_candidate.type == "host"  # noqa: SLF001
 
-            assert not allocation_closed.is_set()
             assert double.transport is not None
             double.transport.sendto(packet, addr)
-            await allocation_closed.wait()
+            refusal = await await_until(
+                lambda: _diagnostic_lines(caplog, "webrtc.turn.peer_refused")
+            )
             assert callbacks == []
-            assert double.deletions == 1
-            assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
-                "webrtc.turn.allocation_lost method=CHANNEL_BIND error_code=401"
+            assert double.deletions == 0
+            assert refusal == [
+                "webrtc.turn.peer_refused method=CHANNEL_BIND error_code=401"
             ]
 
             if not late:
@@ -597,6 +595,7 @@ async def test_channel_bind_refusal_keeps_direct_session_open(
             assert connection._nominated[1].local_candidate.type == "host"  # noqa: SLF001
             assert answerer.connectionState == "connected"
             assert manager.active_session_ids == [session_id]
+            assert double.deletions == 0
             assert _diagnostic_lines(caplog, "webrtc.turn.allocate") == [
                 f"webrtc.turn.allocate transport=udp port={port}"
             ]
@@ -638,23 +637,24 @@ async def test_relay_only_bind_refusal_leaves_dial_to_its_deadline(
         ]
         connection.remote_username = "remote"
         connection.remote_password = "password"
-        # Trickle is still open, so aioice can wait for more candidates
-        # until the dial deadline even when this allocation closes.
         await connection.add_remote_candidate(_remote_candidate())
         task = asyncio.create_task(dial())
         try:
             await started.wait()
-            await await_until(lambda: double.deletions == 1)
+            refusal = await await_until(
+                lambda: _diagnostic_lines(caplog, "webrtc.turn.peer_refused")
+            )
             assert not connection._nominated  # noqa: SLF001
             assert not task.done()
             assert failures == []
-            assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
-                "webrtc.turn.allocation_lost method=CHANNEL_BIND error_code=401"
+            assert refusal == [
+                "webrtc.turn.peer_refused method=CHANNEL_BIND error_code=401"
             ]
             await virtual_clock.elapse(1)
             with pytest.raises(TimeoutError):
                 await task
             assert _diagnostic_lines(caplog, "webrtc.ice.selected") == []
+            assert double.deletions == 0
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -851,34 +851,79 @@ async def test_turn_pop_move_ends_correlated_session(
         double.transport.close()
 
 
-async def test_channel_bind_403_is_not_retried() -> None:
-    """A non-recoverable error passes straight through: no refresh, no loop."""
+async def test_channel_bind_403_is_not_retried(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A forbidden peer: no refresh, no second bind, the allocation stays."""
     install_ice_gathering_policy()
     double = await _double_with([403])
     async with _allocated(double) as client:
-        with pytest.raises(aioice_stun.TransactionFailed):
-            async with asyncio.timeout(_OP_TIMEOUT_S):
-                await client.channel_bind(0x4000, _PEER)
+        async with asyncio.timeout(_OP_TIMEOUT_S):
+            await client.send_data(b"refused", _PEER)
+            await client.send_data(b"later", _PEER)
+        assert double.deletions == 0
     assert len(double.binds()) == 1
+    assert _diagnostic_lines(caplog, "webrtc.turn.peer_refused") == [
+        "webrtc.turn.peer_refused method=CHANNEL_BIND error_code=403"
+    ]
 
 
-async def test_channel_bind_401_without_nonce_is_not_retried(
+async def test_channel_bind_437_loses_the_allocation_for_any_peer(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A 401 without NONCE ends an unowned allocation and only logs its loss."""
+    """Allocation Mismatch is about the allocation, not about the peer bound."""
     install_ice_gathering_policy()
-    double = await _double_with([401])
-    double.drop_nonce_on_error = {1}
+    double = await _double_with([437])
+    async with _allocated(double) as client:
+        with pytest.raises(TurnAllocationError, match=TURN_ALLOCATION_LOST):
+            async with asyncio.timeout(_OP_TIMEOUT_S):
+                await client.channel_bind(0x4000, _PEER)
+        await await_until(lambda: double.deletions == 1)
+    assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
+        "webrtc.turn.allocation_lost method=CHANNEL_BIND error_code=437"
+    ]
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [[401], [401, 401], [438, 438]],
+    ids=["bare-401", "repeated-401", "repeated-438"],
+)
+async def test_channel_bind_refusal_drops_queued_and_later_sends(
+    caplog: pytest.LogCaptureFixture, errors: list[int]
+) -> None:
+    install_ice_gathering_policy()
+    double = await _double_with(list(errors))
+    if len(errors) == 1:
+        double.drop_nonce_on_error = {1}
+    bind_response = asyncio.get_running_loop().create_future()
+    double.held_bind_response = bind_response
     failures: list[TurnFailureReason] = []
     with apply_ice_gathering_policy(on_turn_failure=failures.append):
         async with _allocated(double) as client:
-            with pytest.raises(TurnAllocationError, match=TURN_ALLOCATION_LOST):
-                async with asyncio.timeout(_OP_TIMEOUT_S):
-                    await client.channel_bind(0x4000, _PEER)
-    assert len(double.binds()) == 1
+            async with asyncio.timeout(_OP_TIMEOUT_S), asyncio.TaskGroup() as group:
+                binding = group.create_task(client.send_data(b"binding", _PEER))
+                packet, addr = await bind_response
+                cancelled = group.create_task(client.send_data(b"cancelled", _PEER))
+                await await_until(lambda: client.peer_connect_waiters.get(_PEER))
+                cancelled.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+                queued = group.create_task(client.send_data(b"queued", _PEER))
+                await await_until(lambda: len(client.peer_connect_waiters[_PEER]) == 2)
+                assert double.transport is not None
+                double.held_bind_response = None
+                double.transport.sendto(packet, addr)
+            assert binding.result() is None
+            assert queued.result() is None
+            await client.send_data(b"later", _PEER)
+            assert _PEER not in client.peer_connect_waiters
+            assert double.bound_peers == [_PEER] * len(errors)
+            assert double.channel_data == []
+            assert double.deletions == 0
     assert failures == []
-    assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
-        "webrtc.turn.allocation_lost method=CHANNEL_BIND error_code=401"
+    assert _diagnostic_lines(caplog, "webrtc.turn.peer_refused") == [
+        f"webrtc.turn.peer_refused method=CHANNEL_BIND error_code={errors[0]}"
     ]
 
 
@@ -921,6 +966,72 @@ async def test_relay_loss_without_gather_policy(
             double.transport.close()
 
 
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("silent", [False, True], ids=["refused", "silent"])
+async def test_bind_refusal_closes_relay_only_for_its_nominated_peer(
+    virtual_clock: VirtualClock,
+    caplog: pytest.LogCaptureFixture,
+    silent: bool,
+) -> None:
+    install_ice_gathering_policy()
+    double = await _double_with([])
+    double.drop_nonce_on_error = {1, 2}
+    connection = _relay_only_connection(double)
+    failures: list[TurnFailureReason] = []
+    try:
+        with apply_ice_gathering_policy(on_turn_failure=failures.append):
+            await connection.gather_candidates()
+        (local,) = connection.local_candidates
+        remote = _remote_candidate()
+        await connection.add_remote_candidate(remote)
+        connection.set_selected_pair(1, local.foundation, remote.foundation)
+        pair = connection._nominated[1]  # noqa: SLF001
+        client = pair.protocol.transport._TurnTransport__inner_protocol  # noqa: SLF001
+
+        await connection.send(b"first payload")
+        await await_until(lambda: double.channel_data == [b"first payload"])
+        double._bind_errors.append(401)  # noqa: SLF001
+
+        other_peer = (_PEER[0], _PEER[1] + 1)
+        await client.send_data(b"other peer", other_peer)
+        await client.send_data(b"other peer again", other_peer)
+        assert double.bound_peers == [_PEER, other_peer]
+        assert double.deletions == 0
+        assert failures == []
+
+        if silent:
+            double.drop_binds = True
+        else:
+            double._bind_errors.append(401)  # noqa: SLF001
+        client.channel_refresh_at[client.peer_to_channel[_PEER]] = 0
+        await connection.send(b"nominated peer")
+        if silent:
+            await await_until(lambda: double.bound_peers == [_PEER, other_peer, _PEER])
+            assert failures == []
+            await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
+        await await_until(client.transport.is_closing)
+        # The deletion datagram can still be on its way when the socket closes.
+        await await_until(lambda: double.deletions == 1)
+        assert double.bound_peers[:3] == [_PEER, other_peer, _PEER]
+        if silent:
+            assert all(peer == _PEER for peer in double.bound_peers[3:])
+        else:
+            assert len(double.bound_peers) == 3
+        assert _diagnostic_lines(caplog, "webrtc.turn.peer_refused") == [
+            "webrtc.turn.peer_refused method=CHANNEL_BIND error_code=401"
+        ]
+        error_code = None if silent else 401
+        assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
+            f"webrtc.turn.allocation_lost method=CHANNEL_BIND error_code={error_code}"
+        ]
+    finally:
+        await connection.close()
+        if double.transport is not None:
+            double.transport.close()
+    assert double.deletions == 1
+    assert failures == [TURN_ALLOCATION_LOST]
+
+
 async def test_teardown_closes_both_endpoint_transports() -> None:
     """MOR-4704: leaving the block closes the client's and the responder's
     transports instead of leaving them to garbage collection."""
@@ -930,3 +1041,39 @@ async def test_teardown_closes_both_endpoint_transports() -> None:
     assert double.transport is not None
     assert double.transport.is_closing()
     assert client_transport.is_closing()
+
+
+@pytest.mark.timeout(15)
+async def test_silent_refresh_reports_the_selected_relay_lost_once(
+    virtual_clock: VirtualClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """core#5372: an unanswered Refresh ends the link within the recovery limit."""
+    install_ice_gathering_policy()
+    double = await _double_with([])
+    connection = _relay_only_connection(double)
+    failures: list[TurnFailureReason] = []
+    try:
+        with apply_ice_gathering_policy(on_turn_failure=failures.append):
+            await connection.gather_candidates()
+        (local,) = connection.local_candidates
+        remote = _remote_candidate()
+        await connection.add_remote_candidate(remote)
+        connection.set_selected_pair(1, local.foundation, remote.foundation)
+        double.drop_refreshes = True
+
+        await virtual_clock.elapse(500)
+        await await_until(
+            lambda: any(name == "REFRESH" for name, *_ in double.requests)
+        )
+        assert failures == []
+        await virtual_clock.elapse(TURN_RECOVERY_TIMEOUT_S)
+        await await_until(lambda: double.deletions == 1)
+        assert failures == [TURN_ALLOCATION_LOST]
+        assert _diagnostic_lines(caplog, "webrtc.turn.allocation_lost") == [
+            "webrtc.turn.allocation_lost method=REFRESH error_code=None"
+        ]
+    finally:
+        await connection.close()
+        if double.transport is not None:
+            double.transport.close()
