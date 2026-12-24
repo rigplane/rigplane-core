@@ -29,7 +29,7 @@
   "core.app.radioStopped": "RigPlaneは無線機に接続していません。接続の試行も停止しています。",
   "core.app.radioTryAgain": "再試行",
   "core.app.radioConnecting": "無線機に接続しています…",
-  "core.app.radioStillBusy": "無線機はまだ使用中です。別のプログラムが使用しているか、以前の接続がまだ終了していない可能性があります。接続の試行は停止しています。",
+  "core.app.radioStillBusy": "無線機はまだ使用中です。別のプログラムが使用しているか、以前の接続がまだ終了していない可能性があります。RigPlaneは接続の試行を停止しています。",
   "core.app.presentationError": "このレイアウトを読み込めませんでした。無線機との接続には影響ありません。ページを再読み込みして再試行してください。",
   "core.rxTx.rf.unconfirmed": "送信が確認されていません",
   "core.rxTx.rf.unconfirmedTx": "TX（無線機で未確認）",
