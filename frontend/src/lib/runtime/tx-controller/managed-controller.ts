@@ -18,6 +18,10 @@ export interface ManagedTxDependencies {
   sendPtt(operation: PttOperation): Promise<Outcome>;
   submit(operation: ManagedOperation): Promise<Outcome>;
   onLatchRefusal?(error?: unknown): void;
+  /** MOR-6111: page-known radio-link liveness — the same `isLiveRadioAvailable`
+   * check `sendCommand` applies to a hold, wired in browser-dependencies to
+   * stay inert while the control session is down. Absent in unit fakes. */
+  isLiveRadioAvailable?: () => boolean;
   /** Persists TOT and owns canonical projection invalidation on failure. */
   setTot(configuredSeconds: number | null): Promise<void>;
   /** Browser-only presentation clock; never a TX or transport authority. */
@@ -92,6 +96,10 @@ export class ManagedTxController {
   }
 
   pttOn(): void {
+    if (this.dependencies.isLiveRadioAvailable && !this.dependencies.isLiveRadioAvailable()) {
+      this.#refuseLocalStart();
+      return;
+    }
     const generation = ++this.#generation;
     this.#flow = 'ptt';
     this.#pttAttempted = false;
@@ -116,9 +124,9 @@ export class ManagedTxController {
   }
 
   transmitOn(): void {
-    if (!this.dependencies.snapshot().fresh) {
-      this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
-      void this.refresh();
+    if ((this.dependencies.isLiveRadioAvailable && !this.dependencies.isLiveRadioAvailable())
+      || !this.dependencies.snapshot().fresh) {
+      this.#refuseLocalStart();
       return;
     }
     const generation = ++this.#generation;
@@ -185,6 +193,20 @@ export class ManagedTxController {
   }
 
   /**
+   * MOR-6111: a local start refused before anything new was sent (link not
+   * live, or snapshot not fresh). A held first tap owns the keyed radio,
+   * so it is released through the existing automatic hold release — which
+   * sends `ptt_off` when `ptt_on` was sent, closes the microphone and goes
+   * idle — before the one established latch-refusal notice. A latched
+   * transmission that is on (flow 'transmit') is not touched.
+   */
+  #refuseLocalStart(): void {
+    if (this.#flow === 'ptt') void this.pttOff({ automatic: true });
+    this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
+    void this.refresh();
+  }
+
+  /**
    * MOR-6111: the provider generation changed while a start was still
    * waiting for the microphone and nothing was sent yet. Drop it the way
    * an unsent abandon does — the microphone closes, the flow goes idle, a
@@ -194,7 +216,10 @@ export class ManagedTxController {
    */
   dropUnsentStart(): void {
     if (this.#flow === 'idle' || this.#onCycle === null || !('pending' in this.#onCycle)) return;
-    if (this.#pttAttempted || this.#submitInFlight) return;
+    if (this.#audioPreparation === null) return;
+    if (this.#flow === 'transmit') {
+      if (this.#submitInFlight) return;
+    } else if (this.#pttAttempted || this.#submitInFlight) return;
     this.abandonSession();
     this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
   }
