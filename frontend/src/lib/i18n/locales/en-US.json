@@ -455,6 +455,7 @@
   "core.agcPanel.pendingAnnouncement": "Pending, not yet confirmed",
   "core.rfFrontEnd.att.pendingAnnouncement": "Pending, not yet confirmed",
   "core.dsp.notch.pendingAnnouncement": "Pending, not yet confirmed",
+  "core.meters.sMeterStopped.agcOff": "AGC off. With AGC off, this radio's S-meter can stay at zero.",
   "core.vfo.groupLabel": "VFOs",
   "core.vfo.receiverGroupLabel": "Receiver {receiver}",
   "core.vfo.radioWideGroupLabel": "Radio-wide controls",

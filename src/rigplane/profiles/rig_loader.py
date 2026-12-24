@@ -904,6 +904,7 @@ class RigConfig:
     agc_readback_modes: tuple[int, ...] | None
     agc_auto_mode: int | None
     agc_auto_speed_labels: dict[str, str] | None
+    agc_s_meter_stops_mode: int | None
     break_in_modes: tuple[int, ...] | None = None
     break_in_labels: dict[str, str] | None = None
     notch_width_values: tuple[int, ...] | None = None
@@ -1238,6 +1239,7 @@ class RigConfig:
             agc_readback_modes=self.agc_readback_modes,
             agc_auto_mode=self.agc_auto_mode,
             agc_auto_speed_labels=self.agc_auto_speed_labels,
+            agc_s_meter_stops_mode=self.agc_s_meter_stops_mode,
             ctcss_tones_centihz=self.ctcss_tones_centihz,
             tone_squelch_types=(
                 None
@@ -4305,6 +4307,7 @@ def load_rig(path: Path) -> RigConfig:
                     "readback_modes",
                     "auto_mode",
                     "auto_speed_labels",
+                    "s_meter_stops_mode",
                 }
             ),
         )
@@ -4351,6 +4354,15 @@ def load_rig(path: Path) -> RigConfig:
     ):
         raise RigLoadError(
             f"{filename}: [agc].auto_mode must match an entry in [agc].modes"
+        )
+    agc_s_meter_stops_mode = agc_section.get("s_meter_stops_mode")
+    if agc_s_meter_stops_mode is not None and (
+        type(agc_s_meter_stops_mode) is not int
+        or agc_modes is None
+        or agc_s_meter_stops_mode not in agc_modes
+    ):
+        raise RigLoadError(
+            f"{filename}: [agc].s_meter_stops_mode must match an entry in [agc].modes"
         )
     raw_agc_auto_speed_labels = agc_section.get("auto_speed_labels")
     if raw_agc_auto_speed_labels is not None and not isinstance(
@@ -4973,6 +4985,7 @@ def load_rig(path: Path) -> RigConfig:
         agc_readback_modes=agc_readback_modes,
         agc_auto_mode=agc_auto_mode,
         agc_auto_speed_labels=agc_auto_speed_labels,
+        agc_s_meter_stops_mode=agc_s_meter_stops_mode,
         ctcss_tones_centihz=ctcss_tones_centihz,
         tone_squelch_types=tone_squelch_types,
         break_in_modes=break_in_modes,

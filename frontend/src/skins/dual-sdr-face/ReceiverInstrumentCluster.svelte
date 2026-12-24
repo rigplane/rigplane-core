@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { RadioViewModel, DisplayObservation } from '../../semantic/radio-view-model';
   import { slotMemoryTag } from '../../semantic/radio-display-model';
+  import { sMeterStopTitle } from '../../semantic/s-meter-stop-text';
   import { observationValue, readingValue, valueText } from '../../primitives/reading-text';
   import type { ScopeFrameSource } from './DualSdrFace.svelte';
   import { formatBandwidth } from '../segmentline/lcd-display-helpers';
@@ -97,7 +98,7 @@
     {/if}
     <span class="bw" data-bandwidth style:min-width={`${bandwidthCh}ch`}>BW {valueText(bwRaw, (v) => formatBandwidth({ state: 'known', value: v }))}</span>
   </header>
-  <ReceiverNeedleSMeter value={meterValue} />
+  <div title={sMeterStopTitle(indicator?.sMeter.stoppedBy)}><ReceiverNeedleSMeter value={meterValue} /></div>
   <output class="frequency" data-frequency data-state={obsState(vfo?.display?.frequencyHz, vfo?.frequencyHz)} style:min-height="1em" style:min-width={`${frequencyCh}ch`}>{frequencyText}</output>
   <div class="secondary">{vfo?.label ?? ''} · {modeText} · {filterText}</div>
   <ReceiverScopeWaterfall {scopeSource} {receiver} slotKey={scopeSource.slotKeys[receiver]} />

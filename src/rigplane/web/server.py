@@ -925,6 +925,12 @@ def _serialize_agc_readback(profile: "RadioProfile") -> dict[str, object] | None
     }
 
 
+def _serialize_agc_s_meter_stop(profile: "RadioProfile") -> dict[str, int]:
+    """The AGC mode that can stop the S-meter, only for radios that declare it."""
+    mode = profile.agc_s_meter_stops_mode
+    return {} if mode is None else {"agcSMeterStopsMode": mode}
+
+
 def _serialize_scan_domains(profile: "RadioProfile") -> dict[str, object]:
     payload: dict[str, object] = {
         "scanTypeValues": list(profile.scan_type_values or ()),
@@ -4955,6 +4961,7 @@ class WebServer:
                     ),
                     "agcLabels": profile.agc_labels,
                     "agcReadback": _serialize_agc_readback(profile),
+                    **_serialize_agc_s_meter_stop(profile),
                     **_serialize_scan_domains(profile),
                     "notchWidthChoices": _serialize_choices(
                         profile.notch_width_values, profile.notch_width_labels
@@ -5920,6 +5927,7 @@ class WebServer:
                     "agcModes": (list(profile.agc_modes) if profile.agc_modes else []),
                     "agcLabels": profile.agc_labels if profile.agc_labels else {},
                     "agcReadback": _serialize_agc_readback(profile),
+                    **_serialize_agc_s_meter_stop(profile),
                     **_serialize_scan_domains(profile),
                     "notchWidthChoices": _serialize_choices(
                         profile.notch_width_values, profile.notch_width_labels

@@ -82,6 +82,7 @@
 
 <script lang="ts">
   import LinearSMeter from '../components-v2/meters/LinearSMeter.svelte';
+  import { sMeterStopTitle } from './s-meter-stop-text';
   import {
     calibratedToDbm, calibratedToSUnit, formatDbm, getCalibrationPoints, isSmeterCalibrated,
   } from '../components-v2/meters/smeter-scale';
@@ -210,6 +211,7 @@
           class="meter-tile" data-meter-tile data-meter={present(field) ? "signal" : "swr"} data-testid={present(field) ? "meter-signal" : "meter-swr"}
           data-relevant={field.relevant} data-observed={observed(field)}
           role="group" aria-label={present(field) ? "S meter" : "SWR meter"}
+          title={sMeterStopTitle(field.stoppedBy)}
           {...signalDisplay?.attributes ?? {}}
         >
           {#if present(field)}

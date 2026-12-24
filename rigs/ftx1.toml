@@ -1539,6 +1539,9 @@ modes = [0, 1, 2, 3, 4]
 readback_modes = [0, 1, 2, 3, 4, 5, 6]
 auto_mode = 4
 auto_speed_labels = { "4" = "FAST", "5" = "MID", "6" = "SLOW" }
+# Bench 2026-12-22: with GT00 the radio answers SM0000 for a signal it reads as
+# 174 (162.475 FM) or 034-055 (7435 AM) with AGC on; its own S bar stops too.
+s_meter_stops_mode = 0
 
 [agc.labels]
 "0" = "OFF"

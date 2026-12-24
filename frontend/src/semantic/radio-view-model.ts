@@ -18,6 +18,7 @@
 import type { VfoScheme } from '$lib/types/capabilities';
 import type { FieldStatusPublic, MemoryChannelTag } from '$lib/types/state';
 import type { NrLevelProjection, ControlDisplayDomain } from '$lib/radio/filter-controls';
+import type { SMeterStop } from '$lib/radio/s-meter-stop';
 import type { FrequencyPermit, TxPermit } from '$lib/utils/tx-permit';
 import type { MeterSourceIdentity as PrimitiveMeterSourceIdentity } from '../primitives/meters/meter-ballistics.svelte';
 import { invalid, record, exactKeys, str } from './validator-primitives';
@@ -303,6 +304,8 @@ export interface MeterField {
    */
   domain?: MeterValueDomain;
   source?: MeterSourceIdentity | null;
+  /** MOR-6252: set on an S-meter that stands still for a known reason. */
+  stoppedBy?: SMeterStop;
 }
 
 export interface DisplayObservedMeterField extends MeterField {
@@ -1310,6 +1313,8 @@ export interface ReceiverSMeterField extends ReceiverIndicatorField<number> {
   /** Same compatibility rule as `MeterField.domain`. */
   domain?: MeterValueDomain;
   source?: MeterSourceIdentity | null;
+  /** Same fact as `MeterField.stoppedBy`. */
+  stoppedBy?: SMeterStop;
 }
 export interface ReceiverIndicatorViewModel {
   receiver: ReceiverId;
@@ -1740,11 +1745,15 @@ function validateMeterSource(
   return source;
 }
 
+const S_METER_STOPS = ['agc-off'] as const satisfies readonly SMeterStop[];
+
 function validateMeterField(
   value: unknown, path: string, expectedSource: MeterSourceExpectation,
 ): MeterField {
   const v = record(value, path);
-  exactKeys(v, ['reading', 'availability', 'relevant', 'domain', 'source', 'presence'], path);
+  exactKeys(v, [
+    'reading', 'availability', 'relevant', 'domain', 'source', 'presence', 'stoppedBy',
+  ], path);
   const r = record(v.reading, `${path}.reading`);
   let reading: MeterReading;
   if (r.status === 'known') {
@@ -1762,6 +1771,8 @@ function validateMeterField(
       ['present', 'unavailable', 'absent'] as const, `${path}.presence`) } : {}),
     availability: validateAvailability(v.availability, `${path}.availability`),
     relevant: bool(v.relevant, `${path}.relevant`),
+    ...(v.stoppedBy !== undefined
+      ? { stoppedBy: oneOf(v.stoppedBy, S_METER_STOPS, `${path}.stoppedBy`) } : {}),
     ...(v.domain !== undefined
       ? { domain: validateMeterValueDomain(v.domain, `${path}.domain`, expectedSource) }
       : {}),
@@ -1890,10 +1901,14 @@ function validateReceiverSMeterField(
   value: unknown, path: string, receiver: ReceiverId,
 ): ReceiverSMeterField {
   const v = record(value, path);
-  exactKeys(v, ['reading', 'availability', 'domain', 'source'], path);
-  const strict = validateTxAuxField(
-    { reading: v.reading, availability: v.availability }, path, num,
-  );
+  exactKeys(v, ['reading', 'availability', 'domain', 'source', 'stoppedBy'], path);
+  const strict = {
+    ...validateTxAuxField(
+      { reading: v.reading, availability: v.availability }, path, num,
+    ),
+    ...(v.stoppedBy !== undefined
+      ? { stoppedBy: oneOf(v.stoppedBy, S_METER_STOPS, `${path}.stoppedBy`) } : {}),
+  };
   const domain = v.domain === undefined
     ? {} : { domain: validateMeterValueDomain(v.domain, `${path}.domain`, 'signal') };
   if (v.source === undefined) return { ...strict, ...domain };
