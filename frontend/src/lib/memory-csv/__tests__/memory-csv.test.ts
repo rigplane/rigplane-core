@@ -1,0 +1,505 @@
+import { describe, expect, it } from 'vitest';
+import { exportMemoryCsv } from '../export';
+import { importMemoryCsv } from '../import';
+import { suggestMemoryCsvMapping } from '../mapping';
+import type { MemoryCsvChannel } from '../types';
+
+/**
+ * Fixtures are invented (MOR-3647): generic test channels, no real-world
+ * lists copied from anywhere.
+ */
+const simplex = (): MemoryCsvChannel => ({
+  group: 0,
+  channel: 1,
+  empty: false,
+  name: 'Testville Call',
+  frequencyHz: 145_500_000,
+  mode: 'FM',
+  duplex: null,
+  offsetHz: null,
+  toneMode: null,
+  toneCentiHz: null,
+  tsqlCentiHz: null,
+  dtcsCode: null,
+  dtcsPolarity: null,
+});
+
+const repeater = (): MemoryCsvChannel => ({
+  group: 0,
+  channel: 2,
+  empty: false,
+  name: 'Testville RPT',
+  frequencyHz: 145_600_000,
+  mode: 'FM',
+  duplex: 'minus',
+  offsetHz: 600_000,
+  toneMode: 'tone',
+  toneCentiHz: 8_850,
+  tsqlCentiHz: null,
+  dtcsCode: null,
+  dtcsPolarity: null,
+});
+
+const dtcsSimplex = (): MemoryCsvChannel => ({
+  group: 0,
+  channel: 3,
+  empty: false,
+  name: 'North Ridge',
+  frequencyHz: 433_200_000,
+  mode: 'FM',
+  duplex: null,
+  offsetHz: null,
+  toneMode: 'dtcs',
+  toneCentiHz: null,
+  tsqlCentiHz: null,
+  dtcsCode: 23,
+  dtcsPolarity: 0,
+});
+
+const HEADER =
+  'Location,Name,Frequency,Duplex,Offset,Tone,rToneFreq,cToneFreq,DtcsCode,' +
+  'DtcsPolarity,RxDtcsCode,CrossMode,Mode,TStep,Skip,Power,Comment,URCALL,RPT1CALL,RPT2CALL,DVCODE';
+
+describe('exportMemoryCsv', () => {
+  it('writes the canonical CHIRP header and one exact row', () => {
+    const result = exportMemoryCsv([repeater()]);
+    expect(result.fileNotes).toEqual([]);
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({ row: 0, ok: true, error: null });
+    expect(result.rows[0]?.notes).toEqual([]);
+    const [header, line] = result.csv.split('\n');
+    expect(header).toBe(HEADER);
+    expect(line?.split(',')).toHaveLength(21);
+    expect(line).toBe('2,Testville RPT,145.600000,-,0.600000,Tone,88.5,,,,,,FM,,,,,,,,');
+  });
+
+  it('writes a simplex channel with blank duplex, zero offset and blank polarity', () => {
+    const result = exportMemoryCsv([simplex()]);
+    const line = result.csv.split('\n')[1];
+    expect(line).toBe('1,Testville Call,145.500000,,0.000000,,,,,,,,FM,,,,,,,,');
+  });
+
+  it('skips empty entries with a machine-readable note instead of dropping them silently', () => {
+    const result = exportMemoryCsv([{ group: 0, channel: 9, empty: true }]);
+    expect(result.csv.split('\n')).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({ row: 0, ok: true, error: null });
+    expect(result.rows[0]?.notes).toEqual([
+      { row: 0, column: null, field: 'empty', code: 'skipped-empty', from: 'true', to: null },
+    ]);
+  });
+
+  it('reports a non-zero group that has no CSV column', () => {
+    const result = exportMemoryCsv([{ ...simplex(), group: 5 }]);
+    expect(result.rows[0]?.notes).toEqual([
+      { row: 0, column: null, field: 'group', code: 'value-dropped', from: '5', to: null },
+    ]);
+  });
+
+  it('makes a formula-looking name inert and keeps duplex +/- intact', () => {
+    const result = exportMemoryCsv([
+      { ...repeater(), name: '=2+2', duplex: 'plus' },
+      { ...simplex(), name: '+5 net' },
+    ]);
+    const [, first, second] = result.csv.split('\n');
+    expect(first).toContain(`,'=2+2,`);
+    expect(first).toContain(',+,');
+    expect(second).toContain(`,'+5 net,`);
+    expect(result.rows[0]?.notes).toEqual([
+      { row: 0, column: 'Name', field: 'name', code: 'value-changed', from: '=2+2', to: "'=2+2" },
+    ]);
+  });
+
+  it('writes split duplex as an absolute TX frequency in Offset', () => {
+    const result = exportMemoryCsv([
+      { ...simplex(), duplex: null, split: true, offsetHz: -600_000 },
+    ]);
+    const line = result.csv.split('\n')[1];
+    expect(line?.split(',')[3]).toBe('split');
+    expect(line?.split(',')[4]).toBe('144.900000');
+  });
+
+  it('blanks an unrepresentable tone mode and reports it', () => {
+    const result = exportMemoryCsv([{ ...simplex(), toneMode: 'pr_freq' }]);
+    expect(result.csv.split('\n')[1]?.split(',')[6]).toBe('');
+    expect(result.rows[0]?.notes).toEqual([
+      { row: 0, column: 'Tone', field: 'toneMode', code: 'value-dropped', from: 'pr_freq', to: null },
+    ]);
+  });
+
+  it('writes a comment from commentFor and guards it like a name', () => {
+    const result = exportMemoryCsv([simplex()], { commentFor: () => '@watch' });
+    const cells = result.csv.split('\n')[1]?.split(',');
+    expect(cells).toHaveLength(21);
+    expect(cells?.[16]).toBe(`'@watch`);
+  });
+
+  it('fails a row that has no frequency instead of inventing one', () => {
+    const result = exportMemoryCsv([{ group: 0, channel: 4, empty: false }]);
+    expect(result.rows[0]).toMatchObject({
+      row: 0,
+      ok: false,
+      error: { code: 'empty-value', column: 'Frequency', value: null },
+    });
+    expect(result.csv.split('\n')).toHaveLength(1);
+  });
+
+  it('exports a DTCS channel with a zero-padded code and NN polarity', () => {
+    const result = exportMemoryCsv([dtcsSimplex()]);
+    const line = result.csv.split('\n')[1];
+    expect(line?.split(',').slice(5, 13)).toEqual(['DTCS', '', '', '023', 'NN', '', '', 'FM']);
+  });
+
+  it.each([
+    [0, 'NN'],
+    [1, 'NR'],
+    [16, 'RN'],
+    [17, 'RR'],
+  ])('writes polarity byte %i as %s with no note', (dtcsPolarity, spelling) => {
+    const result = exportMemoryCsv([{ ...dtcsSimplex(), dtcsPolarity }]);
+    expect(result.csv.split('\n')[1]?.split(',')[9]).toBe(spelling);
+    expect(result.rows[0]).toMatchObject({ ok: true, error: null });
+    expect(result.rows[0]?.notes).toEqual([]);
+  });
+
+  it.each([2, 3, 15, 18, 255, -1])(
+    'never writes polarity byte %i, which is not one of the four, as NN: the cell is blank and the loss is reported',
+    (dtcsPolarity) => {
+      const result = exportMemoryCsv([{ ...dtcsSimplex(), dtcsPolarity }]);
+      expect(result.csv.split('\n')[1]?.split(',')[9]).toBe('');
+      expect(result.rows[0]).toMatchObject({ ok: true, error: null });
+      expect(result.rows[0]?.notes).toEqual([
+        {
+          row: 0,
+          column: 'DtcsPolarity',
+          field: 'dtcsPolarity',
+          code: 'value-dropped',
+          from: String(dtcsPolarity),
+          to: null,
+        },
+      ]);
+    },
+  );
+
+  it('still fails a polarity that is not an integer', () => {
+    const result = exportMemoryCsv([{ ...dtcsSimplex(), dtcsPolarity: 1.5 }]);
+    expect(result.rows[0]).toMatchObject({
+      ok: false,
+      error: { code: 'bad-format', column: 'DtcsPolarity', value: '1.5' },
+    });
+  });
+});
+
+describe('importMemoryCsv', () => {
+  const canonical = [
+    HEADER,
+    '1,Testville Call,145.500000,,0.000000,,,,,,,,FM,,,,,,,,',
+    '2,Testville RPT,145.600000,-,0.600000,Tone,88.5,,,,,,FM,,,,,,,,',
+    '3,North Ridge,433.200000,,0.000000,DTCS,,,023,NN,,,FM,,,,,,,,',
+  ].join('\n');
+
+  it('reads canonical CHIRP rows into channels', () => {
+    const result = importMemoryCsv(canonical);
+    expect(result.fileError).toBeNull();
+    expect(result.channels).toEqual([simplex(), repeater(), dtcsSimplex()]);
+    expect(result.rows.map((row) => ({ row: row.row, ok: row.ok }))).toEqual([
+      { row: 2, ok: true },
+      { row: 3, ok: true },
+      { row: 4, ok: true },
+    ]);
+  });
+
+  it('tolerates semicolons, reordered columns, quotes, a BOM and CRLF', () => {
+    const text =
+      String.fromCharCode(0xfeff) +
+      'Location;Name;Frequency;Tone;rToneFreq;Duplex;Offset;Mode\r\n' +
+      '2;"Testville, RPT";145.600000;Tone;88.5;-;0.600000;FM\r\n';
+    const result = importMemoryCsv(text);
+    expect(result.fileError).toBeNull();
+    expect(result.channels).toEqual([{ ...repeater(), name: 'Testville, RPT' }]);
+    expect(result.dialect.delimiter).toBe(';');
+  });
+
+  it('tolerates tab separators', () => {
+    const text = 'Location\tName\tFrequency\n1\tTabbed\t145.500000';
+    const result = importMemoryCsv(text);
+    expect(result.fileError).toBeNull();
+    expect(result.channels).toEqual([
+      {
+        group: 0,
+        channel: 1,
+        empty: false,
+        name: 'Tabbed',
+        frequencyHz: 145_500_000,
+        duplex: null,
+        offsetHz: null,
+        toneMode: null,
+        toneCentiHz: null,
+        tsqlCentiHz: null,
+        dtcsCode: null,
+        dtcsPolarity: null,
+      },
+    ]);
+  });
+
+  it('rejects an unknown layout without a mapping', () => {
+    const result = importMemoryCsv('Name,Frequency\nTestville Call,145.500000\n');
+    expect(result.fileError).toMatchObject({ code: 'unknown-layout' });
+    expect(result.channels).toEqual([]);
+  });
+
+  it('reads an unknown layout through an explicit column mapping', () => {
+    const text = 'Nr;Bezeichnung;QRG\n2;Testville RPT;145.600000\n';
+    const result = importMemoryCsv(text, { mapping: { 0: 'channel', 1: 'name', 2: 'frequencyHz' } });
+    expect(result.fileError).toBeNull();
+    expect(result.channels).toEqual([
+      {
+        group: 0,
+        channel: 2,
+        empty: false,
+        name: 'Testville RPT',
+        frequencyHz: 145_600_000,
+        duplex: null,
+        offsetHz: null,
+        toneMode: null,
+        toneCentiHz: null,
+        tsqlCentiHz: null,
+        dtcsCode: null,
+        dtcsPolarity: null,
+      },
+    ]);
+  });
+
+  it('reads data without a header row when told there is none', () => {
+    const text = '2;Testville RPT;145.600000\n';
+    const result = importMemoryCsv(text, {
+      mapping: { 0: 'channel', 1: 'name', 2: 'frequencyHz' },
+      hasHeader: false,
+    });
+    expect(result.fileError).toBeNull();
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({ row: 1, ok: true });
+    expect(result.channels[0]).toMatchObject({ channel: 2, frequencyHz: 145_600_000 });
+  });
+
+  it('applies a suggested mapping exactly as a hand-written one', () => {
+    const headers = HEADER.split(',');
+    const suggested = suggestMemoryCsvMapping(headers);
+    const asRecord: Record<number, (typeof suggested)[number]> = {};
+    suggested.forEach((target, index) => {
+      asRecord[index] = target;
+    });
+    const viaSuggested = importMemoryCsv(canonical, { mapping: asRecord });
+    const viaRules = importMemoryCsv(canonical);
+    expect(viaSuggested.channels).toEqual(viaRules.channels);
+  });
+
+  it('refuses an explicit mapping without channel and frequency', () => {
+    const result = importMemoryCsv('A;B\n1;145.600000\n', { mapping: { 0: 'channel' } });
+    expect(result.fileError).toMatchObject({ code: 'mapping-incomplete' });
+  });
+
+  it('flags a row whose frequency does not parse, and keeps the good rows', () => {
+    const text = [
+      HEADER,
+      '1,Bad Row,abcd,,,,,,,,,,,,,,,,',
+      '2,Testville RPT,145.600000,,,,,,,,,FM,,,,,,,,',
+    ].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.channels).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({
+      row: 2,
+      ok: false,
+      error: { code: 'bad-format', column: 'Frequency', value: 'abcd' },
+    });
+    expect(result.rows[1]).toMatchObject({ row: 3, ok: true });
+  });
+
+  it('flags blank locations, unknown duplex spellings and out-of-range offsets', () => {
+    const text = [
+      HEADER,
+      ',No Location,145.500000,,,,,,,,,,,,,,,,',
+      '5,Bad Duplex,145.500000,dup,,,,,,,,,,,,,,,',
+      '6,Big Offset,145.500000,+,99999.000000,,,,,,,,,,,,,,',
+    ].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.channels).toEqual([]);
+    expect(result.rows.map((row) => row.error)).toEqual([
+      { code: 'empty-value', column: 'Location', value: null },
+      { code: 'unsupported-value', column: 'Duplex', value: 'dup' },
+      { code: 'out-of-range', column: 'Offset', value: '99999.000000' },
+    ]);
+  });
+
+  it('imports Cross and RX-only rows with notes instead of losing them silently', () => {
+    const text = [
+      HEADER,
+      '7,Crossed,145.500000,,0.000000,,88.5,88.5,023,NN,023,Tone->Tone,FM,,,,,,,,',
+      '8,Listen Only,145.500000,off,0.000000,,,,,,,,FM,,,,,,,,',
+    ].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.fileError).toBeNull();
+    expect(result.channels).toHaveLength(2);
+    expect(result.channels[0]).toMatchObject({ channel: 7, toneMode: null, toneCentiHz: 8_850 });
+    expect(result.channels[1]).toMatchObject({ channel: 8, duplex: null, toneMode: null });
+    expect(result.rows[1]?.notes).toContainEqual({
+      row: 3,
+      column: 'Duplex',
+      field: 'duplex',
+      code: 'value-changed',
+      from: 'off',
+      to: null,
+    });
+    const codes = result.rows.flatMap((row) => row.notes.map((note) => note.code));
+    expect(codes).toContain('value-changed');
+  });
+
+  it('reports non-blank cells in columns the channel has no field for', () => {
+    const text = [HEADER, '1,Noted,145.500000,,0.000000,,,,,,,,FM,,S,50W,hello,,,,'].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.fileError).toBeNull();
+    expect(result.channels).toHaveLength(1);
+    const dropped = result.rows[0]?.notes.filter((note) => note.code === 'value-dropped') ?? [];
+    expect(dropped.map((note) => note.column).sort()).toEqual(['Comment', 'Power', 'Skip']);
+  });
+
+  it('strips control characters from text and notes the change', () => {
+    const dirty = 'AB\x01CD';
+    const result = importMemoryCsv([HEADER, `1,${dirty},145.500000,,,,,,,,,,,,,,,,`].join('\n'));
+    expect(result.channels[0]?.name).toBe('ABCD');
+    expect(result.rows[0]?.notes).toEqual([
+      { row: 2, column: 'Name', field: 'name', code: 'value-changed', from: dirty, to: 'ABCD' },
+    ]);
+  });
+
+  it('normalises a zero offset to null so the round trip is exact', () => {
+    const text = [HEADER, '1,Testville Call,145.500000,,0.000000,,,,,,,,FM,,,,,,,,'].join('\n');
+    expect(importMemoryCsv(text).channels[0]?.offsetHz).toBeNull();
+  });
+
+  it('reads all four DTCS polarities into the radio polarity byte, transmit letter first', () => {
+    const row = (location: number, polarity: string): string =>
+      `${location},Polarity ${polarity},433.200000,,0.000000,DTCS,,,023,${polarity},,,FM,,,,,,,,`;
+    const text = [HEADER, row(1, 'NN'), row(2, 'NR'), row(3, 'RN'), row(4, 'RR')].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.fileError).toBeNull();
+    expect(result.rows.map((row) => row.ok)).toEqual([true, true, true, true]);
+    expect(result.channels.map((channel) => channel.dtcsPolarity)).toEqual([0, 1, 16, 17]);
+    expect(result.channels.map((channel) => channel.dtcsCode)).toEqual([23, 23, 23, 23]);
+    expect(result.channels.map((channel) => channel.toneMode)).toEqual(['dtcs', 'dtcs', 'dtcs', 'dtcs']);
+  });
+
+  it('reads a DTCS polarity regardless of letter case', () => {
+    const text = [
+      HEADER,
+      '1,Lower,433.200000,,0.000000,DTCS,,,023,nr,,,FM,,,,,,,,',
+      '2,Mixed,433.200000,,0.000000,DTCS,,,023,rN,,,FM,,,,,,,,',
+    ].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.rows.map((row) => row.ok)).toEqual([true, true]);
+    expect(result.channels.map((channel) => channel.dtcsPolarity)).toEqual([1, 16]);
+  });
+
+  it('still fails a polarity cell that is not one of the four spellings', () => {
+    const row = (location: number, polarity: string): string =>
+      `${location},Bad ${polarity},433.200000,,0.000000,DTCS,,,023,${polarity},,,FM,,,,,,,,`;
+    const text = [HEADER, row(1, 'FF'), row(2, 'NNN'), row(3, 'N'), row(4, '01')].join('\n');
+    const result = importMemoryCsv(text);
+    expect(result.channels).toEqual([]);
+    expect(result.rows.map((row) => row.error)).toEqual([
+      { code: 'bad-format', column: 'DtcsPolarity', value: 'FF' },
+      { code: 'bad-format', column: 'DtcsPolarity', value: 'NNN' },
+      { code: 'bad-format', column: 'DtcsPolarity', value: 'N' },
+      { code: 'bad-format', column: 'DtcsPolarity', value: '01' },
+    ]);
+  });
+
+  it('reads the DTCS polarity byte through an explicit column mapping too', () => {
+    const text = '2;Testville RPT;433.200000;RR\n';
+    const result = importMemoryCsv(text, {
+      mapping: { 0: 'channel', 1: 'name', 2: 'frequencyHz', 3: 'dtcsPolarity' },
+      hasHeader: false,
+    });
+    expect(result.fileError).toBeNull();
+    expect(result.rows).toHaveLength(1);
+    expect(result.channels[0]?.dtcsPolarity).toBe(17);
+  });
+
+  it('caps file size and row count', () => {
+    const big = `${HEADER}\n${'1,x,1.000000,,,,,,,,,,,,,,,,,,\n'.repeat(11_000)}`;
+    const rows = importMemoryCsv(big);
+    expect(rows.fileError).toMatchObject({ code: 'too-many-rows' });
+    const large = importMemoryCsv(`Location\n${' '.repeat(3_000_000)}`);
+    expect(large.fileError).toMatchObject({ code: 'file-too-large' });
+  });
+});
+
+describe('suggestMemoryCsvMapping', () => {
+  it('proposes the known fields for the canonical header and not-used for the rest', () => {
+    const mapping = suggestMemoryCsvMapping(HEADER.split(','));
+    expect(mapping.slice(0, 12)).toEqual([
+      'channel',
+      'name',
+      'frequencyHz',
+      'duplex',
+      'offsetHz',
+      'toneMode',
+      'toneCentiHz',
+      'tsqlCentiHz',
+      'dtcsCode',
+      'dtcsPolarity',
+      'not-used',
+      'not-used',
+    ]);
+    expect(mapping[12]).toBe('mode');
+  });
+
+  it('marks unknown headers as not-used', () => {
+    expect(suggestMemoryCsvMapping(['Nr', 'Bezeichnung', 'QRG'])).toEqual([
+      'not-used',
+      'not-used',
+      'not-used',
+    ]);
+  });
+});
+
+describe('round trip', () => {
+  it('compares all fields through export and back', () => {
+    const channels = [simplex(), repeater(), dtcsSimplex()];
+    const exported = exportMemoryCsv(channels);
+    expect(exported.rows.every((row) => row.ok)).toBe(true);
+    const imported = importMemoryCsv(exported.csv);
+    expect(imported.fileError).toBeNull();
+    expect(imported.channels).toEqual(channels);
+  });
+
+  it('keeps each of the four DTCS polarity bytes through export and back', () => {
+    const channels = [0, 1, 16, 17].map((dtcsPolarity, at) => ({
+      ...dtcsSimplex(),
+      channel: at + 1,
+      name: `Polarity ${dtcsPolarity}`,
+      dtcsPolarity,
+    }));
+    const exported = exportMemoryCsv(channels);
+    expect(exported.rows.map((row) => row.ok)).toEqual([true, true, true, true]);
+    expect(exported.rows.flatMap((row) => row.notes)).toEqual([]);
+    expect(exported.csv.split('\n').slice(1).map((line) => line.split(',')[9])).toEqual([
+      'NN',
+      'NR',
+      'RN',
+      'RR',
+    ]);
+    const imported = importMemoryCsv(exported.csv);
+    expect(imported.fileError).toBeNull();
+    expect(imported.channels).toEqual(channels);
+  });
+
+  it('reports a polarity byte outside the four as a loss instead of turning it into NN', () => {
+    const channels = [{ ...dtcsSimplex(), dtcsPolarity: 3 }];
+    const exported = exportMemoryCsv(channels);
+    expect(exported.rows[0]?.notes).toEqual([
+      { row: 0, column: 'DtcsPolarity', field: 'dtcsPolarity', code: 'value-dropped', from: '3', to: null },
+    ]);
+    const imported = importMemoryCsv(exported.csv);
+    expect(imported.channels).toEqual([{ ...dtcsSimplex(), dtcsPolarity: null }]);
+  });
+});
