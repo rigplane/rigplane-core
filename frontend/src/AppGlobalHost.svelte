@@ -138,7 +138,7 @@
 
   {#if sessionRetrySeconds !== null}
     <div class="session-hold-status" data-testid="session-hold-status" role="status">
-      {t('core.app.previousSessionHold', { seconds: sessionRetrySeconds })}
+      {t('core.app.radioBusyHold', { seconds: sessionRetrySeconds })}
     </div>
   {/if}
 

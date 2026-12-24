@@ -2008,28 +2008,39 @@ class TestStartupBusyHoldBudget:
 
     @pytest.mark.asyncio
     async def test_reconnect_busy_reject_relogs_in_with_fresh_token(self) -> None:
-        """MOR-6378: a reconnect takes the first-connect path on a busy refusal.
+        """MOR-6378: the reconnect task waits out a busy radio, uncapped.
 
         A login refused as busy is never granted later (measured on a real
-        IC-7610 and on the simulator), so a reconnect no longer re-sends
-        conninfo on the refused login three times ~30 s apart: each busy
-        reject RELEASES the busy-issued token and the retry logs in again —
-        conninfo exactly once per attempt, on that attempt's fresh token.
-        The start-up-only rules stay start-up only: three busy passes
-        spanning 105 virtual seconds cross the 90 s live-holder threshold
-        without the stop firing, and the start-up hold signal never sets.
+        IC-7610 and on the simulator), so the automatic reconnect no
+        longer re-sends conninfo on the refused login: each busy reject
+        RELEASES the busy-issued token and the retry logs in again, one
+        busy cooldown (30 s) apart — conninfo exactly once per attempt,
+        on that attempt's fresh token. Five busy passes cross the
+        four-attempt cap without counting against it. Through every wait
+        the radio reads RECONNECTING (never the release's DISCONNECTED),
+        so the web guard refuses a user Connect instead of opening a
+        second login loop on the same link, and the hold signal carries
+        the retry countdown until the grant clears it.
         """
+        from types import SimpleNamespace
+
+        from rigplane.web.handlers.control import ControlHandler
+
         radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
         radio._has_connected_once = True
         radio._session_lifecycle._connected_once = True
+        # The connect below runs "on the reconnect task": automatic recovery.
+        radio._reconnect_task = asyncio.current_task()
         mt = ConnectMockTransport()
         radio._ctrl_transport = mt
         clock = _VirtualMonotonic()
         tokens = [0x6000 + i for i in range(8)]
         logins = [_build_login_response(token=t) for t in tokens]
-        busy_left = [3]
+        busy_left = [5]
         conninfo_tokens: list[int] = []
         hold_samples: list[bool] = []
+        wait_probes: list[tuple[RadioConnectionState, bool, float | None]] = []
+        second_connect: asyncio.Task[None] | None = None
 
         async def _status_flow() -> int:
             hold_samples.append(radio.startup_busy_hold_event.is_set())
@@ -2044,6 +2055,24 @@ class TestStartupBusyHoldBudget:
         async def _capture_conninfo(*_args: object, **_kwargs: object) -> None:
             conninfo_tokens.append(radio._token)
 
+        async def _wait_probe(_seconds: float) -> None:
+            nonlocal second_connect
+            stub = SimpleNamespace(_radio=radio)
+            guard = ControlHandler._backend_recovering(stub)  # noqa: SLF001
+            wait_probes.append(
+                (
+                    radio.conn_state,
+                    guard,
+                    radio.startup_busy_hold_retry_in_seconds,
+                )
+            )
+            if second_connect is None:
+                # A user Connect pressed during the wait does exactly what
+                # the HTTP route does: the guard refuses it, so no second
+                # login is ever sent on the link.
+                if not guard:
+                    second_connect = asyncio.ensure_future(radio.connect())
+
         send_mock = AsyncMock(side_effect=_capture_conninfo)
         with _busy_hold_patch_stack(
             radio,
@@ -2053,31 +2082,98 @@ class TestStartupBusyHoldBudget:
             send_mock=send_mock,
         ):
             with patch(
-                "rigplane.runtime.session_lifecycle.asyncio.sleep", new=AsyncMock()
+                "rigplane.runtime.session_lifecycle.asyncio.sleep",
+                new=AsyncMock(side_effect=_wait_probe),
             ) as pauses:
                 await radio.connect()
+        if second_connect is not None:
+            # A regression of the guard let the user Connect through; it
+            # parked on the connect lock behind the reconnect task and
+            # must never have sent a login of its own.
+            await second_connect
 
         assert radio._civ_port == 50001
         # Every refused login is followed by the busy cooldown before the
-        # next one: fresh logins are never fired back to back.
-        assert [c.args[0] for c in pauses.await_args_list] == [30.0] * 3
-        # Four attempts (+0/+35/+70/+105 virtual seconds): one conninfo
-        # each, every one on a fresh token — never a re-send on a refused
-        # login. The 90 s live-holder threshold was crossed without the
-        # stop, and the start-up hold signal never rose.
-        assert conninfo_tokens == tokens[:4]
-        assert hold_samples == [False] * 4
+        # next one: fresh logins are never fired back to back, and the
+        # five busy passes never counted against the four-attempt cap.
+        assert [c.args[0] for c in pauses.await_args_list] == [30.0] * 5
+        # Six attempts: one conninfo each, every one on a fresh token —
+        # never a re-send on a refused login.
+        assert conninfo_tokens == tokens[:6]
+        assert hold_samples == [False] + [True] * 5
+        # Through every wait the radio read RECONNECTING with the hold
+        # countdown live, so the web guard refused the user Connect.
+        assert wait_probes == [(RadioConnectionState.RECONNECTING, True, 30.0)] * 5
         # On the wire: login / token-remove alternation ending with the
         # granting login — every busy-issued token is removed BEFORE the
-        # next login.
+        # next login, and the refused user Connect added no login.
         kinds = ["login" if len(p) == 0x80 else "remove" for p in mt.sent_packets]
-        assert kinds == ["login", "remove"] * 3 + ["login"]
+        assert kinds == ["login", "remove"] * 5 + ["login"]
         removes = _token_remove_tokens([p for p in mt.sent_packets if len(p) == 0x40])
-        assert removes == tokens[:3]
+        assert removes == tokens[:5]
+        # The profile-selected stereo codec is preserved untouched.
+        assert radio._audio_codec == AudioCodec.PCM_2CH_16BIT
+        assert radio.conn_state is RadioConnectionState.CONNECTED
+        assert radio.startup_busy_hold_event.is_set() is False
+        assert radio.startup_busy_hold_retry_in_seconds is None
+        await radio.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_user_connect_busy_reject_keeps_base_behaviour(self) -> None:
+        """MOR-6378: a user Connect on a busy radio answers as at c15c4b6afd.
+
+        The base answer, read from the base code: ONE login; conninfo
+        re-sent on the busy-issued token up to three times by the
+        within-attempt retry loop (its pauses patched to zero here);
+        then ConnectionError("after retries"). No fresh login, no
+        lifecycle busy cooldown, no hold signal — the
+        release-and-fresh-login path is automatic-reconnect-only.
+        """
+        radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
+        radio._has_connected_once = True
+        radio._session_lifecycle._connected_once = True
+        mt = ConnectMockTransport()
+        radio._ctrl_transport = mt
+        clock = _VirtualMonotonic()
+        tokens = [0x7000 + i for i in range(4)]
+        logins = [_build_login_response(token=t) for t in tokens]
+        conninfo_tokens: list[int] = []
+
+        async def _always_busy() -> int:
+            radio._last_status_error = 0xFFFFFFFF
+            return 0
+
+        async def _capture_conninfo(*_args: object, **_kwargs: object) -> None:
+            conninfo_tokens.append(radio._token)
+
+        send_mock = AsyncMock(side_effect=_capture_conninfo)
+        with (
+            _busy_hold_patch_stack(
+                radio,
+                clock,
+                login_responses=logins,
+                status_flow=_always_busy,
+                send_mock=send_mock,
+            ),
+            patch(
+                "rigplane.runtime.session_lifecycle.asyncio.sleep", new=AsyncMock()
+            ) as pauses,
+        ):
+            with pytest.raises(ConnectionError, match="after retries"):
+                await radio.connect()
+
+        # One login, four conninfo sends on the SAME busy-issued token,
+        # then the hard failure: exactly the base behaviour.
+        assert conninfo_tokens == [tokens[0]] * 4
+        assert pauses.await_count == 0
+        logins_sent = [p for p in mt.sent_packets if len(p) == 0x80]
+        assert len(logins_sent) == 1
+        removes = _token_remove_tokens([p for p in mt.sent_packets if len(p) == 0x40])
+        assert removes == tokens[:1]
         # The profile-selected stereo codec is preserved untouched.
         assert radio._audio_codec == AudioCodec.PCM_2CH_16BIT
         assert radio.startup_busy_hold_event.is_set() is False
-        await radio.disconnect()
+        assert mt.disconnected is True
 
 
 class TestSoftReconnectFullConnectBusy:
@@ -2086,16 +2182,21 @@ class TestSoftReconnectFullConnectBusy:
     ``soft_reconnect``'s "control session not established" branch calls
     ``_connect_once`` directly, not through ``connect_attempt``. A busy
     refusal there raises the private ``_StatusBusyReject``; the route must
-    release the refused login, sockets and token and fail the attempt the
-    way a connection error does — never leak the private signal and never
-    hold the refused login. The lifecycle's recovery loop then retries
-    with a fresh login per attempt.
+    release the refused login, sockets and token and fail the attempt
+    with the busy-reject error — never leak the private signal and never
+    hold the refused login. The lifecycle's recovery loop then paces each
+    fresh login with the busy cooldown, the radio reads RECONNECTING
+    through the wait, and the hold signal carries the retry countdown.
     """
 
     @pytest.mark.asyncio
     async def test_busy_reject_releases_token_and_retries_with_fresh_login(
         self,
     ) -> None:
+        from types import SimpleNamespace
+
+        from rigplane.web.handlers.control import ControlHandler
+
         radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
         mt = ConnectMockTransport()
         radio._ctrl_transport = mt
@@ -2104,6 +2205,8 @@ class TestSoftReconnectFullConnectBusy:
         logins = [_build_login_response(token=t) for t in tokens]
         granted = [False]
         conninfo_tokens: list[int] = []
+        wait_probes: list[tuple[RadioConnectionState, bool, float | None]] = []
+        second_connect: asyncio.Task[None] | None = None
 
         async def _status_flow() -> int:
             if not granted[0]:
@@ -2119,6 +2222,23 @@ class TestSoftReconnectFullConnectBusy:
         async def _capture_conninfo(*_args: object, **_kwargs: object) -> None:
             conninfo_tokens.append(radio._token)
 
+        async def _wait_probe(_seconds: float) -> None:
+            nonlocal second_connect
+            stub = SimpleNamespace(_radio=radio)
+            guard = ControlHandler._backend_recovering(stub)  # noqa: SLF001
+            wait_probes.append(
+                (
+                    radio.conn_state,
+                    guard,
+                    radio.startup_busy_hold_retry_in_seconds,
+                )
+            )
+            if second_connect is None and not guard:
+                # A user Connect pressed during the wait does exactly what
+                # the HTTP route does when the guard does not refuse: it
+                # opens a second login loop on the same link.
+                second_connect = asyncio.ensure_future(radio.connect())
+
         send_mock = AsyncMock(side_effect=_capture_conninfo)
         with _busy_hold_patch_stack(
             radio,
@@ -2133,19 +2253,35 @@ class TestSoftReconnectFullConnectBusy:
             # soft_reconnect takes the full-connect route.
             mt.state = ConnectionState.DISCONNECTED
             radio._civ_transport = None
-            with pytest.raises(ConnectionError, match="Soft reconnect exhausted"):
-                await radio.soft_reconnect()
+            with patch(
+                "rigplane.runtime.session_lifecycle.asyncio.sleep",
+                new=AsyncMock(side_effect=_wait_probe),
+            ) as pauses:
+                with pytest.raises(ConnectionError, match="Soft reconnect exhausted"):
+                    await radio.soft_reconnect()
+        if second_connect is not None:
+            await second_connect
 
         # Three recovery attempts, each a fresh login busy-rejected once:
         # conninfo is sent exactly once per attempt, on that attempt's
         # fresh token — never re-sent on a refused login.
         assert conninfo_tokens == tokens[:4]
+        # Every busy pass waited the busy cooldown — never the recovery
+        # backoff — with the radio reading RECONNECTING and the hold
+        # countdown live, so the web guard refused a user Connect instead
+        # of opening a second login loop.
+        assert [c.args[0] for c in pauses.await_args_list] == [30.0] * 3
+        assert wait_probes == [(RadioConnectionState.RECONNECTING, True, 30.0)] * 3
         # Every refused login is released: a token-remove for each of the
         # three recovery attempts' tokens went out before the next login.
         removes = _token_remove_tokens([p for p in mt.sent_packets if len(p) == 0x40])
         assert removes[:3] == tokens[1:4]
+        logins_sent = [p for p in mt.sent_packets if len(p) == 0x80]
+        assert len(logins_sent) == 4
         assert mt.disconnected is True
         assert radio.conn_state is RadioConnectionState.DISCONNECTED
+        assert radio.startup_busy_hold_event.is_set() is False
+        assert radio.startup_busy_hold_retry_in_seconds is None
         await radio.disconnect()
 
 

@@ -96,8 +96,8 @@ vi.mock('$lib/i18n', async () => {
     // Resolve the hold notice from the real catalogs; existing unrelated
     // surfaces keep their key-based assertions.
     t: (key: string, params?: Record<string, string | number>) =>
-      key === 'core.app.previousSessionHold'
-        ? catalogs[h.locale as keyof typeof catalogs]['core.app.previousSessionHold'].replace('{seconds}', String(params?.seconds))
+      key === 'core.app.radioBusyHold'
+        ? catalogs[h.locale as keyof typeof catalogs]['core.app.radioBusyHold'].replace('{seconds}', String(params?.seconds))
         : params?.detail !== undefined
           ? `${key}: ${params.detail}`
           : key === 'core.rxTx.rf.unconfirmed'
@@ -951,11 +951,11 @@ describe('MOR-2997 — the phone power overlay label is centred with a side marg
   });
 });
 
-describe('previous session waiting message (MOR-4884)', () => {
+describe('radio busy hold message (MOR-4884)', () => {
   it.each([
-    ['en-US', 'The radio is still releasing its previous session. Retrying in 13 s.'],
-    ['ru-RU', 'Радио ещё освобождает предыдущий сеанс. Повторная попытка через 13 с.'],
-    ['ja-JP', '無線機は前のセッションを解放中です。13 秒後に再試行します。'],
+    ['en-US', 'The radio reports that it is in use. This can be another program or an earlier connection that has not ended yet. Trying again in 13 s.'],
+    ['ru-RU', 'Радио отвечает, что занято. Возможно, с ним работает другая программа или ещё не закрылось прежнее соединение. Повторю через 13 с.'],
+    ['ja-JP', '無線機は使用中と応答しています。別のプログラムが使用中か、以前の接続がまだ終了していない可能性があります。13 秒後に再試行します。'],
   ])('renders the live hold countdown in %s without a layout', (locale, expected) => {
     h.locale = locale;
     h.session = { busy: true, retryInSeconds: 12.5 };

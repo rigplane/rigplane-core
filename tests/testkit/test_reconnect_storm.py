@@ -551,6 +551,7 @@ async def test_long_civ_silence_with_live_control_never_reconnects(
             await asyncio.wait_for(radio.disconnect(), 10.0)
 
 
+@pytest.mark.realtime(reason="real UDP sockets and reboot timers of the simulator")
 async def test_power_off_with_notice_recovers_with_fresh_logins(
     sim: MockIcomRadio,
     caplog: pytest.LogCaptureFixture,
@@ -568,9 +569,9 @@ async def test_power_off_with_notice_recovers_with_fresh_logins(
     session. The window spans seconds so the busy path is exercised
     whatever runner load does to a single attempt's position in it.
 
-    The busy cooldown is shortened to 1 s before the radio is built (the
-    lifecycle binds it at construction); it paces the fresh logins, so the
-    4 s window cannot hold more than a handful of them.
+    The busy cooldown is shortened to 1 s before the radio is built (it
+    paces the fresh logins), so the 4 s window cannot hold more than a
+    handful of them.
     """
     monkeypatch.setattr(
         "rigplane.runtime._control_phase.ControlPhaseRuntime._STATUS_REJECT_COOLDOWN",
