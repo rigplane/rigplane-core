@@ -250,3 +250,48 @@ def test_serial_symlink_maps_to_same_lock(tmp_path: Path) -> None:
     assert radio_lock_identity(SerialBackendConfig(device=str(link))) == (
         radio_lock_identity(SerialBackendConfig(device=str(target)))
     )
+
+
+def test_only_a_cleared_hint_reports_a_clean_previous_exit(tmp_path: Path) -> None:
+    """MOR-6200: no file and a left pid are both "not known to be clean"."""
+    identity = "lan:192.0.2.1:50001"
+
+    def take() -> ResidentLock:
+        lock = acquire_resident_lock(identity, cache_dir=tmp_path)
+        assert lock is not None
+        return lock
+
+    first = take()
+    assert not first.previous_exit_clean  # first start of this version
+    first.close()
+
+    second = take()
+    assert not second.previous_exit_clean  # the first left its pid
+    second.mark_clean_exit()
+    second.close()
+
+    third = take()
+    assert third.previous_exit_clean
+    assert _read_holder_pid(third.path) == os.getpid()
+    third.close()
+
+    assert not take().previous_exit_clean  # the third never said it was clean
+    held = take()
+    held.mark_clean_exit()
+    assert take() is held and held.previous_exit_clean
+    held.close()
+
+
+def test_a_clean_exit_belongs_to_its_own_radio(tmp_path: Path) -> None:
+    one = acquire_resident_lock("lan:192.0.2.1:50001", cache_dir=tmp_path)
+    two = acquire_resident_lock("lan:192.0.2.2:50001", cache_dir=tmp_path)
+    assert one is not None and two is not None
+    one.mark_clean_exit()
+    one.close()
+    two.close()
+    one = acquire_resident_lock("lan:192.0.2.1:50001", cache_dir=tmp_path)
+    two = acquire_resident_lock("lan:192.0.2.2:50001", cache_dir=tmp_path)
+    assert one is not None and two is not None
+    assert one.previous_exit_clean and not two.previous_exit_clean
+    one.close()
+    two.close()

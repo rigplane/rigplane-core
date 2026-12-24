@@ -146,6 +146,7 @@ class ManagedTxComposition:
         prepare_provider: _ProviderHook = _no_provider_hook,
         retire_provider: _ProviderHook = _no_provider_hook,
         tx_readback_supported: bool | None = None,
+        previous_exit_clean: bool = False,
     ) -> None:
         if not isinstance(actuator, ManagedTxActuator):
             raise TypeError("production managed TX requires a normalized actuator")
@@ -183,8 +184,9 @@ class ManagedTxComposition:
         self._retired_generations: set[int] = set()
         self._next_provider_generation = 0
         #: Whether a key left by a previous process is ruled out or released.
-        #: Asked once per process: a later one is not ours (MOR-6200).
-        self._startup_settled = False
+        #: Asked once per process: a later one is not ours (MOR-6200). A
+        #: previous process that ended cleanly left none.
+        self.startup_settled = previous_exit_clean
         self._transition_lock = asyncio.Lock()
         self._transition_task: asyncio.Task[None] | None = None
         self._recovery_task: asyncio.Task[None] | None = None
@@ -322,7 +324,7 @@ class ManagedTxComposition:
 
     async def _submit_automatic_release(self) -> ManagedTxSubmission:
         """Release our own transmission; any one until the start is settled."""
-        if self._startup_settled:
+        if self.startup_settled:
             return await self._authority.submit_release_ours()
         return await self._authority.submit_force_off()
 
@@ -528,11 +530,11 @@ class ManagedTxComposition:
         rig untouched and logs at WARNING. Never raises: this is part
         of the connect path.
         """
-        if self._startup_settled:
+        if self.startup_settled:
             return None
         actuator = self._actuator
         if not isinstance(actuator, TransmitStateReadable):
-            self._startup_settled = True
+            self.startup_settled = True
             return None
         backend = getattr(actuator, "backend_id", None)
         backend_label = (
@@ -553,7 +555,7 @@ class ManagedTxComposition:
                 # A managed-TX owner or a release this process already
                 # owes covers the rig; the startup release is only for
                 # a key nothing in this process made.
-                self._startup_settled = True
+                self.startup_settled = True
                 return None
             reading = await actuator.read_transmit_state()
         except Exception:
@@ -567,7 +569,7 @@ class ManagedTxComposition:
             return None
         if reading.value is not True:
             if reading.value is False:
-                self._startup_settled = True
+                self.startup_settled = True
             if reading.value is None:
                 logger.info(
                     "managed_tx.startup_unkey: PTT unreadable at connect "
@@ -602,7 +604,7 @@ class ManagedTxComposition:
                 exc_info=True,
             )
             return None
-        self._startup_settled = True
+        self.startup_settled = True
         return _StartupRelease(backend_label, model_label)
 
     async def _log_startup_release(self, release: _StartupRelease) -> None:
@@ -726,7 +728,7 @@ class ManagedTxComposition:
                     raise RuntimeError("managed TX retirement lost provider event")
                 await self._retire_once(event)
 
-            if not self._startup_settled:
+            if not self.startup_settled:
                 await self._submit_automatic_release()
             result = await self._authority.shutdown(
                 retire_provider=retire, termination=termination

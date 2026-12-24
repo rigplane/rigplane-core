@@ -1,0 +1,183 @@
+"""MOR-6200: a start answers only for a key the previous process may have left.
+
+Real ``rigplane web`` child processes, one after another, over one LAN radio
+simulator in this process that keeps transmitting when a session ends. The only
+thing the children share is the per-radio lock file of the instance guard.
+
+A reconnect inside one process is ``tests/test_managed_tx_releases_only_ours``.
+
+FAKE RADIO ONLY: the simulator; nothing here can key a real radio.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import socket
+import sys
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+
+# Make tests/integration/ importable.
+sys.path.insert(0, str(Path(__file__).parent))
+
+from rigplane.testing.timing import await_until  # noqa: E402
+from rigplane_testkit.icom import MockIcomRadio  # noqa: E402
+from test_tx_under_fault_matrix import _http_json  # noqa: E402
+
+pytestmark = [
+    pytest.mark.mock_integration,
+    pytest.mark.realtime(reason="real child processes, real UDP simulator"),
+    pytest.mark.timeout(240),
+    pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals"),
+]
+
+_START_BUDGET_S = 90.0
+_EXIT_BUDGET_S = 45.0
+_PTT_OFF = b"\x00\x00"
+
+
+class _Station:
+    """Starts ``rigplane web`` children that share one home directory."""
+
+    def __init__(self, sim: MockIcomRadio, home: Path) -> None:
+        self.sim = sim
+        self.home = home
+        self.port = 0
+        self.child: asyncio.subprocess.Process | None = None
+
+    async def start(self) -> None:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.home / "config"),
+            "XDG_CACHE_HOME": str(self.home / "cache"),
+        }
+        with open(self.home / "child.log", "ab") as log:
+            self.child = await asyncio.create_subprocess_exec(
+                *(sys.executable, "-m", "rigplane", "--host", "127.0.0.1"),
+                *("--control-port", str(self.sim.control_port)),
+                *("--user", "testuser", "--pass", "testpass", "--model", "IC-7610"),
+                *("web", "--listen", "127.0.0.1", "--port", str(self.port)),
+                *("--no-rigctld", "--no-discovery"),
+                stdout=log,
+                stderr=log,
+                env=env,
+            )
+        end = asyncio.get_running_loop().time() + _START_BUDGET_S
+        # The provider is published after the start decided about a keyed radio.
+        while not await self._managed_tx_available():
+            assert self.child.returncode is None, self.log()
+            assert asyncio.get_running_loop().time() < end, self.log()
+            await asyncio.sleep(0.1)
+
+    async def _managed_tx_available(self) -> bool:
+        try:
+            status, body = await _http_json(
+                self.port, "GET", "/api/v1/managed-transmit"
+            )
+        except (OSError, asyncio.IncompleteReadError, TimeoutError):
+            return False
+        return status == 200 and body["managedTransmit"]["status"] == "available"
+
+    async def key(self) -> None:
+        status, body = await _http_json(
+            self.port,
+            "POST",
+            "/api/v1/managed-transmit/command",
+            {"operation": "transmit_on"},
+        )
+        assert status == 202, body
+        await await_until(lambda: self.sim.ptt_on, timeout=10)
+
+    async def quit(self) -> None:
+        assert self.child is not None
+        self.child.terminate()
+        await asyncio.wait_for(self.child.wait(), _EXIT_BUDGET_S)
+
+    async def kill(self) -> None:
+        assert self.child is not None
+        self.child.kill()
+        await self.child.wait()
+
+    def offs(self) -> int:
+        return sum(1 for _, on in self.sim.ptt_set_writes if not on)
+
+    def log(self) -> str:
+        return (self.home / "child.log").read_text(errors="replace")[-4000:]
+
+
+@pytest.fixture
+async def station(tmp_path: Path) -> AsyncIterator[_Station]:
+    sim = MockIcomRadio(stateful_ptt=True, ptt_on_session_loss="hold")
+    await sim.start()
+    built = _Station(sim, tmp_path)
+    try:
+        yield built
+    finally:
+        if built.child is not None and built.child.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                built.child.kill()
+            await built.child.wait()
+        await sim.stop()
+
+
+async def test_after_a_clean_exit_a_keyed_radio_is_left_alone(
+    station: _Station,
+) -> None:
+    await station.start()
+    await station.quit()
+    station.sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
+    before = station.offs()
+    await station.start()
+    assert station.offs() == before, station.log()
+    assert station.sim.ptt_on
+    # Nor does the quit cut it, and that quit is clean again.
+    await station.quit()
+    await station.start()
+    assert station.offs() == before, station.log()
+    assert station.sim.ptt_on
+
+
+async def test_after_a_kill_the_key_it_left_is_released(station: _Station) -> None:
+    await station.start()
+    await station.quit()  # a clean record from before must not survive
+    await station.start()
+    await station.key()
+    await station.kill()
+    assert station.sim.ptt_on
+    await station.start()
+    await await_until(lambda: not station.sim.ptt_on, timeout=15)
+
+
+async def test_after_an_unconfirmed_release_at_quit_it_is_released(
+    station: _Station, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = station.sim
+    await station.start()
+    await station.key()
+    dispatch = sim._dispatch_civ  # noqa: SLF001
+
+    def deaf_to_ptt_off(cmd: int, payload: bytes, sender: int) -> bytes | None:
+        if cmd == 0x1C and payload == _PTT_OFF:
+            return None
+        return dispatch(cmd, payload, sender)
+
+    with monkeypatch.context() as lost:
+        lost.setattr(sim, "_dispatch_civ", deaf_to_ptt_off)
+        await station.quit()
+    assert sim.ptt_on
+    await station.start()
+    await await_until(lambda: not sim.ptt_on, timeout=15)
+
+
+async def test_the_first_start_ever_releases_a_keyed_radio(station: _Station) -> None:
+    station.sim._set_simulated_ptt(True, wire_set=False)  # noqa: SLF001
+    await station.start()
+    await await_until(lambda: not station.sim.ptt_on, timeout=15)
