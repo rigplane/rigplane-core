@@ -1235,10 +1235,19 @@
     return t('core.scope.hatch.widerThanCoverage');
   }
   const spectrumSurface = new CanvasSurface({ stageScale: getStageScale() });
-  let spectrumFacts = $derived(spectrumSurface.facts);
+  // MOR-5711: a phone scrolls the spectrum out while the waterfall below it is
+  // still on screen; either one in view keeps the frames coming.
+  const waterfallSurface = new CanvasSurface();
+  let spectrumFacts = $derived({
+    ...spectrumSurface.facts, visible: spectrumSurface.visible || waterfallSurface.visible,
+  });
   $effect(() => {
     const host = spectrumArea;
     if (host) return untrack(() => spectrumSurface.attach(host));
+  });
+  $effect(() => {
+    const host = waterfallContent;
+    if (host) return untrack(() => waterfallSurface.attach(host));
   });
   let scopeSubscriptionValue = $derived.by(() => {
     const stream = runtime.scope.stream(audioFft ? 'audio_fft' : 'hardware');
