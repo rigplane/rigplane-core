@@ -503,6 +503,7 @@
   "core.memory.change.slotChanged": "This channel has changed in the radio since it was read. Nothing was changed — check it and try again.",
   "core.memory.change.unreadable": "This channel cannot be read completely, so it can only be viewed.",
   "core.memory.change.notStorable": "The radio's memory cannot hold this value. Nothing was changed.",
+  "core.memory.change.notSaved": "The browser could not save the list. Nothing was changed.",
   "core.memory.change.radioRefused": "The radio refused the change. The channel is as it was.",
   "core.memory.change.uncertain": "It is not known whether the radio stored this. Check the channel before trying again.",
   "core.memory.edit.title": "Edit channel",

@@ -28,6 +28,8 @@
     tones?: readonly number[];
     /** "Group 1 · 07". */
     slotText: string;
+    /** The confirm button; "Write to radio" unless the channel lives elsewhere. */
+    saveLabel?: string;
     /** Why nothing can be written now (no connection, transmitting). */
     disabledReason?: string;
     send: SendMemoryChange;
@@ -36,7 +38,7 @@
   }
 
   let {
-    entry, revision, editable, modes, tones = [], slotText, disabledReason, send, onDone, onClose,
+    entry, revision, editable, modes, tones = [], slotText, saveLabel, disabledReason, send, onDone, onClose,
   }: Props = $props();
 
   let draft = $state(untrack(() => draftFromEntry(entry)));
@@ -227,7 +229,7 @@
       disabled={settled || disabledReason !== undefined}
       title={disabledReason}
       onclick={() => void save()}
-    >{#snippet children()}{t('core.memory.edit.save')}{/snippet}</UiButton>
+    >{#snippet children()}{saveLabel ?? t('core.memory.edit.save')}{/snippet}</UiButton>
   {/snippet}
 </UiDialog>
 </div>
