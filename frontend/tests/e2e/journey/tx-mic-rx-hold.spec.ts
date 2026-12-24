@@ -37,7 +37,7 @@ import { expectControlLink, simNowMs, simState, simUnkeyLatencyMs, STATION_ORIGI
  *  3. A start that waits says for what (MOR-6408): the microphone never
  *     answers, so the page names the permission or the transmit sound after a
  *     second, clear of the frequency and the transmit keys, and the release
- *     takes the text away with nothing keyed. Each row attaches a picture.
+ *     takes the text away with nothing keyed. Each row saves a picture.
  *
  * The rows fail on the 3.2.2 build: its encoder rejects the 44.1 kHz stereo
  * and 16 kHz microphones (PTT never keys), and it keeps playing receive
@@ -456,6 +456,9 @@ for (const layout of WAIT_LAYOUTS) for (const { wait, permission, text } of WAIT
     rxTest.use({ permissions: ['microphone'], viewport: layout.viewport });
 
     rxTest('says so while the press waits, covers no key, and goes with the release', async ({ page }, testInfo) => {
+      // installWitness routes getUserMedia to the pending microphone; without
+      // it Chromium's fake device answers at once and nothing waits.
+      await installWitness(page);
       await pendingMicrophone(page);
       await page.addInitScript(([state, language]) => {
         localStorage.setItem('rigplane.i18n.locale', language);
@@ -466,6 +469,8 @@ for (const layout of WAIT_LAYOUTS) for (const { wait, permission, text } of WAIT
       await expect(notice).toHaveCount(0);
 
       await layout.key(page);
+      // The page asked for the microphone, and it is the one that stays silent.
+      await expect.poll(async () => (await witnessOf(page)).queuedAtMic).not.toBeNull();
       await expect(notice).toBeVisible();
       await expect(notice).toContainText(text[locale]);
       await expect(notice, 'the text would take presses').toHaveCSS('pointer-events', 'none');
@@ -478,9 +483,10 @@ for (const layout of WAIT_LAYOUTS) for (const { wait, permission, text } of WAIT
           || box.y + box.height <= rect.y + 0.5 || box.y >= rect.y + rect.height - 0.5,
         `the text covers ${selector}`).toBe(true);
       }
-      await testInfo.attach(`tx-wait-${layout.name}-${wait}-${locale}`.replaceAll(' ', '-'), {
-        body: await page.screenshot(), contentType: 'image/png',
-      });
+      const picture = `tx-wait-${layout.name}-${wait}-${locale}`.replaceAll(' ', '-');
+      const path = testInfo.outputPath(`${picture}.png`);
+      await page.screenshot({ path });
+      await testInfo.attach(picture, { path, contentType: 'image/png' });
       expect((await simState()).ptt_on).toBe(false);
 
       await layout.unkey(page);
