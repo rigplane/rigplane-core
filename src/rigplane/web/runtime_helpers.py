@@ -75,7 +75,7 @@ _SNAPSHOT_RECEIVER_IDS = {
 # ``global.vfo.*`` store paths projected to the top-level camelCase leaves, in
 # wire order with their unobserved value. ``tuning_source`` /
 # ``memory_channel`` / ``memory_channel_name`` are only what the radio itself
-# reported; ``last_commanded_source`` / ``last_recalled_channel`` are what we
+# reported; ``last_commanded_source`` / ``last_recalled_*`` are what we
 # last commanded (ACKed), never the radio's mode. The leaves live in the
 # StateStore only: no ``RadioState`` attribute backs them, so their null
 # defaults are pinned here rather than read off a default ``RadioState``.
@@ -84,6 +84,7 @@ _GLOBAL_VFO_STATE_DEFAULTS: dict[str, object] = {
     "memory_channel": None,
     "memory_channel_name": None,
     "last_commanded_source": None,
+    "last_recalled_group": None,
     "last_recalled_channel": None,
 }
 _GLOBAL_VFO_FIELDS = frozenset(_GLOBAL_VFO_STATE_DEFAULTS)

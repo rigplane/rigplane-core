@@ -68,7 +68,11 @@ from ._frame import (
     expose_command_key,
     require_cmd_map,
 )
-from ._memory_layout import memory_address_len, require_write_layout
+from ._memory_layout import (
+    memory_address_len,
+    record_field_offset,
+    require_write_layout,
+)
 from .tone import _decode_tone_freq, _encode_tone_freq, _require_profile_tone
 
 if TYPE_CHECKING:
@@ -279,6 +283,7 @@ def build_memory_contents_set(
     modes: tuple[str, ...],
     ctcss_tones_centihz: tuple[int, ...] | None = None,
     data_mode_count: int = 1,
+    stored_record: bytes | None = None,
 ) -> bytes:
     """Build the ``1A 00`` SET frame from the profile's declared layout.
 
@@ -303,6 +308,10 @@ def build_memory_contents_set(
     A grouped memory (IC-705 groups, IC-9700 band codes) requires an
     explicit ``group``: ``MemoryChannel.group`` left at ``None`` refuses
     rather than silently writing group 0.
+
+    ``stored_record`` is what the slot holds now (the bytes after the
+    address, MOR-6402): its name and select-memory mark are carried over
+    byte for byte instead of ``mem.name`` and an unset mark.
     """
     from ..types import MemoryChannel as MC
 
@@ -323,6 +332,8 @@ def build_memory_contents_set(
     _check_tone_representation(mem, layout, ctcss_tones_centihz)
     _check_field_storage(mem, layout)
     record = _write_record(mem, memory, layout, ctcss_tones_centihz, data_mode_count)
+    if stored_record is not None:
+        record = _keep_name_and_mark(record, stored_record, layout)
     return _build_from_map(
         cmd_map,
         "set_memory_contents",
@@ -330,6 +341,25 @@ def build_memory_contents_set(
         from_addr=from_addr,
         data=address + record,
     )
+
+
+def _keep_name_and_mark(
+    record: bytes, stored: bytes, layout: MemoryWriteLayout
+) -> bytes:
+    """``record`` with the stored slot's own name and select-memory mark."""
+    if len(stored) != len(record):
+        raise ValueError(
+            f"stored memory record is {len(stored)} bytes, expected {len(record)}"
+        )
+    merged = bytearray(record)
+    for field in layout.fields:
+        start = record_field_offset(layout, field)
+        end = start + field.length
+        if field.encoding in ("name", "name_nul"):
+            merged[start:end] = stored[start:end]
+        elif field.encoding == "select":  # split (high nibble) | mark (low)
+            merged[start] = (merged[start] & 0xF0) | (stored[start] & 0x0F)
+    return bytes(merged)
 
 
 def _required_memory_group(group: int | None, memory: MemoryProfile, verb: str) -> int:
@@ -716,9 +746,7 @@ def _write_record(
         encoded = _encode_write_field(
             field, mem, memory, layout, ctcss_tones_centihz, data_mode_count
         )
-        offset = field.offset
-        if span is not None and field.offset >= span[1]:
-            offset += shift  # trailing fields land after the last copy
+        offset = record_field_offset(layout, field)
         record[offset : offset + field.length] = encoded
         if span is not None and span[0] <= field.offset < span[1]:
             for copy in range(1, layout.copies):
@@ -1066,9 +1094,6 @@ def parse_memory_layout_entry(
             f"memory reply is {len(data)} bytes, "
             f"expected {address_len + layout.wire_record_length()}"
         )
-    span = layout.data_block_span()
-    shift = (layout.copies - 1) * (span[1] - span[0]) if span is not None else 0
-
     name = ""
     frequency_hz: int | None = None
     mode: str | None = None
@@ -1079,9 +1104,7 @@ def parse_memory_layout_entry(
     tsql_centihz: int | None = None
     split = False
     for field in layout.fields:
-        offset = field.offset
-        if span is not None and field.offset >= span[1]:
-            offset += shift  # trailing fields land after the last copy
+        offset = record_field_offset(layout, field)
         chunk = record[offset : offset + field.length]
         if len(chunk) != field.length:
             raise ValueError(f"memory {field.field} field runs past the record")

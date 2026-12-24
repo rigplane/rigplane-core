@@ -74,6 +74,7 @@ from rigplane.runtime._scope_runtime import ScopeRuntimeMixin
 from rigplane.runtime.callable_support import supports_callable
 from rigplane.runtime.managed_radio_runtime import ManagedRadioRuntime
 from rigplane.runtime.memory_slot_lock import memory_slot_operation
+from rigplane.runtime.commanded_memory import CommandedMemoryWatch
 from rigplane.runtime.selected_read_fallback import SelectedReadFallback
 from rigplane.runtime.managed_tx_effect_service import managed_tx_effect_service
 from rigplane.runtime.managed_tx_state import (
@@ -186,7 +187,11 @@ from rigplane.commands import (
     parse_powerstat,
     set_vfo,
 )
-from rigplane.commands._memory_layout import layout_decode_available
+from rigplane.commands._memory_layout import (
+    layout_decode_available,
+    memory_address_len,
+    record_built_from_reads,
+)
 from rigplane.commands import get_main_sub_tracking as _get_main_sub_tracking_cmd
 from rigplane.commands import get_repeater_tone as _get_repeater_tone_cmd
 from rigplane.commands import get_repeater_tsql as _get_repeater_tsql_cmd
@@ -605,6 +610,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         self._absolute_frequency_lock = asyncio.Lock()
         # MOR-5004: the plain 03/04 read when 25 00/26 00 stay silent.
         self._selected_read_fallback = SelectedReadFallback(self)
+        # MOR-5861: recognises a panel change that ends our memory claim.
+        self._commanded_memory = CommandedMemoryWatch()
         self._token_task: asyncio.Task[None] | None = None
         self._auto_reconnect = auto_reconnect
         self._reconnect_delay = reconnect_delay
@@ -4735,6 +4742,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         finally:
             self._receiver_select_inflight -= 1
         self._record_selection(vfo.upper())
+        if self._commanded_memory.active:
+            # The memory belongs to the receiver that was selected before.
+            self._forget_commanded_tuning_state()
 
     async def set_split(self, on: bool) -> None:
         """Enable or disable split mode (CI-V ``0x0F``)."""
@@ -6166,12 +6176,42 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 TuningSourceState.VFO.value
                 if source is TuningSource.VFO
                 else TuningSourceState.MEMORY.value,
-                None,
                 ack,
             )
 
+    def _note_vfo_slot_selected(self, ack: CivFrame | None) -> None:
+        """A VFO A/B select left memory mode (MOR-5861).
+
+        ``ack`` is the radio's acknowledgement. Without one the outcome is
+        unknown, so a standing memory claim is withdrawn and nothing is
+        claimed in its place.
+        """
+        self._last_memory_recall = None
+        if ack is None:
+            self._forget_commanded_tuning_state()
+        elif self.supports_command("select_tuning_source"):
+            self._publish_commanded_tuning_state(TuningSourceState.VFO.value, ack)
+
+    def _forget_commanded_tuning_state(self) -> None:
+        """Withdraw the commanded VFO/memory state: it may no longer hold."""
+        self._commanded_memory.stop()
+        changeset = self._state_store.discard(
+            FieldPath.global_("vfo", name)
+            for name in (
+                "last_commanded_source",
+                "last_recalled_group",
+                "last_recalled_channel",
+            )
+        )
+        self._civ_runtime._notify_state_store_changed(changeset)
+
     def _publish_commanded_tuning_state(
-        self, source: str, channel: int | None, frame: CivFrame
+        self,
+        source: str,
+        frame: CivFrame,
+        *,
+        group: int | None = None,
+        channel: int | None = None,
     ) -> None:
         """Retain the last VFO/memory state WE commanded (MOR-5759 A2).
 
@@ -6182,20 +6222,36 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         ``memory_channel_name`` stay unknown on this backend family. What
         the radio DID answer is the ACK of our select/recall, published as
         ``command_response`` observations of the clearly separate
-        ``last_commanded_source`` / ``last_recalled_channel`` fields. A
-        front-panel V/M change we cannot see can silently invalidate them;
-        they are dropped on every provider-generation advance (reconnect,
-        watchdog recovery, power cycle) and aged stale by the freshness
-        service after the profile's TTL.
+        ``last_commanded_source`` / ``last_recalled_group`` /
+        ``last_recalled_channel`` fields. They are dropped on every
+        provider-generation advance (reconnect, watchdog recovery, power
+        cycle), on a panel change :class:`CommandedMemoryWatch` recognises,
+        and aged stale by the freshness service after the profile's TTL. A
+        panel change it cannot see leaves them standing.
 
-        Both leaves enter the store as one batch with one timestamp and one
+        On a profile whose other-VFO read is wrong in memory mode the
+        retained other-VFO readings are dropped as the claim starts.
+
+        The leaves enter the store as one batch with one timestamp and one
         provider generation, and one notification follows, so a synchronous
         listener never sees the new source next to the old channel
         (``tests/test_memory_recall.py::test_commanded_tuning_state_reaches_listeners_as_one_change``).
         """
+        if source == TuningSourceState.MEMORY.value:
+            self._commanded_memory.start()
+            memory = self._profile.memory
+            if memory is not None and not memory.other_vfo_readable:
+                self._civ_runtime._notify_state_store_changed(
+                    self._state_store.discard_unselected_vfo("0")
+                )
+        else:
+            self._commanded_memory.stop()
         generation = self._state_store.provider_generation
         source_observation = self._civ_runtime._observation(
             FieldPath.global_("vfo", "last_commanded_source"), source, frame=frame
+        )
+        group_observation = self._civ_runtime._observation(
+            FieldPath.global_("vfo", "last_recalled_group"), group, frame=frame
         )
         channel_observation = self._civ_runtime._observation(
             FieldPath.global_("vfo", "last_recalled_channel"), channel, frame=frame
@@ -6206,7 +6262,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 provider_generation=generation,
                 timestamp_monotonic=source_observation.timestamp_monotonic,
             )
-            for observation in (source_observation, channel_observation)
+            for observation in (
+                source_observation,
+                group_observation,
+                channel_observation,
+            )
         )
         changeset = self._state_store.apply_batch(observations)
         self._civ_runtime._notify_state_store_changed(changeset)
@@ -6263,6 +6323,9 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                         channel, to_addr=self._radio_addr
                     )
                 )
+                if self._commanded_memory.active:
+                    # In memory mode this select moves the radio, unconfirmed.
+                    self._forget_commanded_tuning_state()
             return
         memory = self._profile.memory
         if memory is None or not memory.recall:
@@ -6283,7 +6346,7 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
             if generation == self._state_store.provider_generation:
                 self._last_memory_recall = (generation, group, channel)
                 self._publish_commanded_tuning_state(
-                    TuningSourceState.MEMORY.value, channel, ack
+                    TuningSourceState.MEMORY.value, ack, group=group, channel=channel
                 )
 
     def _memory_slot_select_frames(
@@ -6401,6 +6464,11 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         A refused Store re-selects the last ACKed recall on this connection
         when available, within the same lock. A refused select stops before
         Store and does not trigger restoration.
+
+        Where fresh reads supply the profile's whole record (MOR-6402),
+        the record is written by number instead (``1A 00``): nothing is
+        selected, so the Store also works while the radio is in memory
+        mode and the dial and mode stay as they are.
         """
         if channel is None and group is None:
             async with memory_slot_operation(self):
@@ -6443,13 +6511,114 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
         operation = f"memory write {address}"
         async with memory_slot_operation(self):
             generation = self._state_store.provider_generation
+            record_frame = await self._operating_state_record(memory, group, channel)
+            if record_frame is not None:
+                if generation != self._state_store.provider_generation:
+                    raise ConnectionError(f"Connection changed during {operation}")
+                await self._expect_memory_ack(record_frame, operation)
+                return
             for frame in frames:
                 await self._expect_memory_ack(frame, operation)
             try:
-                await self._expect_memory_ack(write, operation)
+                ack = await self._expect_memory_ack(write, operation)
             except CommandRejectedError as exc:
                 outcome = await self._restore_memory_recall(memory, group, generation)
+                if outcome != "restored" and self._commanded_memory.active:
+                    self._forget_commanded_tuning_state()
                 raise MemoryStoreRejectedError(str(exc), outcome=outcome) from exc
+            if (
+                self._commanded_memory.active
+                and generation == self._state_store.provider_generation
+            ):
+                # The select above moved a radio in memory mode to this slot.
+                self._publish_commanded_tuning_state(
+                    TuningSourceState.MEMORY.value, ack, group=group, channel=channel
+                )
+
+    async def _operating_state_record(
+        self, memory: MemoryProfile | None, group: int | None, channel: int
+    ) -> bytes | None:
+        """The ``1A 00`` SET frame storing what the radio is set to now.
+
+        Every value is read from the radio here, never from a cache, and
+        the slot's own name and select-memory mark are kept (MOR-6402).
+        ``None`` sends the caller to the select + ``09`` Store, which lets
+        the radio copy its own state: the layout has a field no read
+        supplies, the slot's record cannot be decoded, a value does not
+        fit the record, or split is on -- the transmit half would need the
+        other VFO, and Icom radios answer that read wrongly while in
+        memory mode (MOR-5861). A read that gets no answer raises; nothing
+        has been written then. The caller holds the memory-slot lock.
+        """
+        command_map = self._profile.command_map
+        if (
+            memory is None
+            or group is None
+            or command_map is None
+            or not record_built_from_reads(memory, command_map.has)
+        ):
+            return None
+        to_addr = self._radio_addr
+        try:
+            stored, stored_record = await self._read_memory_slot(memory, group, channel)
+            if stored.unreadable:
+                return None
+            split = await self._send_civ_expect(
+                self._commands.get_split(to_addr=to_addr), label="get_split"
+            )
+            if split.data != b"\x00":
+                return None
+            frequency_hz = parse_frequency_response(
+                await self._send_civ_expect(
+                    self._commands.get_freq(to_addr=to_addr), label="get_freq"
+                )
+            )
+            mode, filter_num = parse_mode_response(
+                await self._send_civ_expect(
+                    self._commands.get_mode(to_addr=to_addr), label="get_mode"
+                )
+            )
+            if filter_num is None:
+                return None
+            data = await self._send_civ_expect(
+                self._commands.get_data_mode(to_addr=to_addr), label="get_data_mode"
+            )
+            parse_data_mode_response(data)  # refuses any other answer
+            tone_on = await self.get_repeater_tone()
+            tsql_on = await self.get_repeater_tsql()
+            tone_centihz = await self.get_tone_freq()
+            tsql_centihz = await self.get_tsql_freq()
+            if tone_on and tsql_on:
+                return None  # the record has one tone mode; do not pick for the user
+            return self._commands.build_memory_contents_set(
+                MemoryChannel(
+                    channel=channel,
+                    frequency_hz=frequency_hz,
+                    mode=int(mode),
+                    filter=filter_num,
+                    scan=0,
+                    datamode=data.data[0],
+                    tonemode=1 if tone_on else 2 if tsql_on else 0,
+                    tone_centihz=tone_centihz,
+                    tsql_centihz=tsql_centihz,
+                    group=group,
+                ),
+                memory,
+                to_addr=to_addr,
+                ctcss_tones_centihz=self._profile.ctcss_tones_centihz,
+                modes=self._profile.modes,
+                data_mode_count=self._profile.data_mode_count,
+                stored_record=stored_record,
+            )
+        except ValueError as exc:
+            logger.info(
+                "memory store %s/%s: the record cannot be built from fresh reads "
+                "(%s); using select + write",
+                group,
+                channel,
+                exc,
+            )
+            return None
 
     async def memory_to_vfo(self, channel: int) -> None:
         """Load memory channel to VFO."""
@@ -6573,51 +6742,64 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
                 f"{self._profile.model} has no verified CI-V memory read layout"
             )
         entries: list[MemoryEntry] = []
-        data_mode_count = self._profile.data_mode_count
         for channel in channels:
             async with memory_slot_operation(self):
-                civ = self._commands.build_memory_entry_read(
-                    memory, group, channel, to_addr=self._radio_addr
+                entry, _record = await self._read_memory_slot(
+                    memory, group, channel, priority=Priority.BACKGROUND
                 )
-                resp = await self._send_civ_expect(
-                    civ,
-                    label=f"read_memory_entry {group}/{channel}",
-                    priority=Priority.BACKGROUND,
-                )
-                try:
-                    if grouped:
-                        entry = parse_memory_entry(resp.data, memory)
-                    else:
-                        # The channel-listed reply carries the profile's
-                        # own write record -- decode it from that layout,
-                        # with the profile's data-mode bound.
-                        entry = parse_memory_layout_entry(
-                            resp.data, memory, data_mode_count=data_mode_count
-                        )
-                except ValueError as exc:
-                    # The parser raises the same ValueError for a corrupt
-                    # record and for an address outside the profile: only a
-                    # reply that carries the requested slot's own address
-                    # proves the slot is unreadable (MOR-6209). Anything
-                    # else -- another slot, or no address at all -- fails
-                    # the request, as before.
-                    expected = _encode_memory_address(memory, group, channel)
-                    if resp.data[: len(expected)] != expected:
-                        raise CommandError(
-                            f"radio answered another memory slot "
-                            f"to a read of {group}/{channel}"
-                        ) from exc
-                    entries.append(
-                        MemoryEntry(group=group, channel=channel, unreadable=True)
-                    )
-                    continue
-                if (entry.group, entry.channel) != (group, channel):
-                    raise CommandError(
-                        f"radio answered memory slot {entry.group}/{entry.channel} "
-                        f"to a read of {group}/{channel}"
-                    )
-                entries.append(entry)
+            entries.append(entry)
         return entries
+
+    async def _read_memory_slot(
+        self,
+        memory: MemoryProfile,
+        group: int,
+        channel: int,
+        *,
+        priority: Priority = Priority.NORMAL,
+    ) -> tuple[MemoryEntry, bytes | None]:
+        """One ``1A 00`` read: the decoded slot and its record bytes.
+
+        The bytes are those after the address; ``None`` for an empty slot.
+        A record that cannot be decoded comes back ``unreadable`` with its
+        bytes. The caller holds the memory-slot lock and has checked that
+        the profile has a readable record shape.
+        """
+        civ = self._commands.build_memory_entry_read(
+            memory, group, channel, to_addr=self._radio_addr
+        )
+        resp = await self._send_civ_expect(
+            civ, label=f"read_memory_entry {group}/{channel}", priority=priority
+        )
+        record = resp.data[memory_address_len(memory) :]
+        try:
+            if memory.addressing == "channel":
+                # The channel-listed reply carries the profile's own write
+                # record -- decode it from that layout, with the profile's
+                # data-mode bound.
+                entry = parse_memory_layout_entry(
+                    resp.data, memory, data_mode_count=self._profile.data_mode_count
+                )
+            else:
+                entry = parse_memory_entry(resp.data, memory)
+        except ValueError as exc:
+            # The parser raises the same ValueError for a corrupt record and
+            # for an address outside the profile: only a reply that carries
+            # the requested slot's own address proves the slot is unreadable
+            # (MOR-6209). Anything else -- another slot, or no address at
+            # all -- fails the request.
+            expected = _encode_memory_address(memory, group, channel)
+            if resp.data[: len(expected)] != expected:
+                raise CommandError(
+                    f"radio answered another memory slot to a read of {group}/{channel}"
+                ) from exc
+            return MemoryEntry(group=group, channel=channel, unreadable=True), record
+        if (entry.group, entry.channel) != (group, channel):
+            raise CommandError(
+                f"radio answered memory slot {entry.group}/{entry.channel} "
+                f"to a read of {group}/{channel}"
+            )
+        return entry, None if entry.empty else record
 
     async def get_bsr(self, band: int, register: int) -> BandStackRegister:
         """Read band stacking register (band 0-24, register 1-3).
