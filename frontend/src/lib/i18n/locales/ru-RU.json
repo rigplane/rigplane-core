@@ -543,7 +543,7 @@
   "core.memory.csv.loss.polarity": "Полярность DTCS: {count}",
   "core.memory.csv.loss.renumbered": "Каналы получат новые номера, прежние записаны в Comment: {count}",
   "core.memory.csv.loss.shiftUnknown": "Сдвиг, который радио не сообщает: {count}",
-  "core.memory.csv.loss.splitDetails": "Режим и тон передачи у каналов со сплитом: {count}",
+  "core.memory.csv.loss.splitDetails": "Режим и тон передачи у каналов split: {count}",
   "core.memory.csv.loss.toneMode": "Типы тона, которых нет в формате: {count}",
   "core.memory.csv.loss.toneUnknown": "Тон, который радио не сообщает: {count}",
   "core.memory.csv.loss.unreadable": "Нечитаемых каналов пропущено: {count}",
