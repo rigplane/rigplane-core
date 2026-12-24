@@ -28,6 +28,7 @@
     const { channels, unreadable } = csvChannels(shown, entries);
     return planCsvExport(channels, unreadable);
   });
+  let pairs = $derived(plan.modePairs.map((pair) => t('core.memory.csv.modePair', pair)).join(', '));
   let file = $derived(csvFileName(radioName ?? 'channels'));
   let notice = $state<string | null>(null);
 
@@ -69,7 +70,7 @@
           <p>{t('core.memory.csv.exportLost')}</p>
           <ul>
             {#each plan.losses as loss (loss.kind)}
-              <li>{t(`core.memory.csv.loss.${loss.kind}`, { count: loss.count })}</li>
+              <li>{t(`core.memory.csv.loss.${loss.kind}`, { count: loss.count, pairs })}</li>
             {/each}
           </ul>
         </div>

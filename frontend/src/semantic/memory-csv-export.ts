@@ -27,6 +27,8 @@ export interface CsvExportPlan {
   /** Channels written into the file. */
   count: number;
   losses: { kind: CsvExportLoss; count: number }[];
+  /** Modes written as another one, each pair once; an import of the file gives `written`. */
+  modePairs: { real: string; written: string }[];
 }
 
 const NOTE_LOSS: Readonly<Record<string, CsvExportLoss>> = {
@@ -92,6 +94,7 @@ export function planCsvExport(channels: readonly MemoryCsvChannel[], unreadable:
   };
   add('unreadable', unreadable);
   if (renumber) add('renumbered', ordered.length);
+  const modePairs = new Map<string, string>();
   let count = 0;
   for (const row of result.rows) {
     if (!row.ok) {
@@ -99,11 +102,19 @@ export function planCsvExport(channels: readonly MemoryCsvChannel[], unreadable:
       continue;
     }
     count += 1;
+    for (const note of row.notes) {
+      if (note.field === 'mode' && note.to !== null) modePairs.set(note.from || '?', note.to);
+    }
     for (const kind of new Set(row.notes.map((note) => NOTE_LOSS[note.field ?? '']))) {
       if (kind !== undefined) add(kind);
     }
   }
-  return { csv: result.csv, count, losses: [...counts].map(([kind, n]) => ({ kind, count: n })) };
+  return {
+    csv: result.csv,
+    count,
+    losses: [...counts].map(([kind, n]) => ({ kind, count: n })),
+    modePairs: [...modePairs].map(([real, written]) => ({ real, written })),
+  };
 }
 
 /** `rigplane-IC-705.csv`: letters, digits and dashes only. */
