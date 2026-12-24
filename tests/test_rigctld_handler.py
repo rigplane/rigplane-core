@@ -4038,8 +4038,7 @@ async def test_yaesu_preamp_read_after_write_preserves_native_index(
 
     assert resp.ok
     assert resp.values == [str(index)]
-    # MOR-6307: the write names its receiver explicitly (MAIN here).
-    yaesu_radio.set_preamp.assert_awaited_once_with(index, receiver=0)
+    yaesu_radio.set_preamp.assert_awaited_once_with(index)
     yaesu_radio.get_preamp.assert_not_awaited()
 
 
@@ -5299,35 +5298,120 @@ async def test_yaesu_tsql_no_vfo_arg_sub_active_names_sub_stored_or_live() -> No
     assert resp_live.values == ["1"]
 
 
+_PER_RECEIVER_READS = [
+    ("level", "STRENGTH", "get_s_meter", 128),
+    ("level", "RAWSTR", "get_s_meter", 128),
+    ("level", "AF", "get_af_level", 128),
+    ("level", "RF", "get_rf_gain", 128),
+    ("level", "SQL", "get_squelch", 128),
+    ("level", "NB", "get_nb_level", 5),
+    ("level", "NR", "get_nr_level", 3),
+    ("level", "NOTCHF", "get_manual_notch", (True, 100)),
+    ("level", "IFSHIFT", "get_if_shift", 200),
+    ("level", "PREAMP", "get_preamp", 1),
+    ("func", "NB", "get_nb_level", 5),
+    ("func", "NR", "get_nr_level", 3),
+    ("func", "AGC", "get_agc", 1),
+]
+_PER_RECEIVER_WRITES = [
+    ("level", "AF", 0.5, "set_af_level", 128),
+    ("level", "RF", 0.5, "set_rf_gain", 128),
+    ("level", "SQL", 0.5, "set_squelch", 128),
+    ("level", "NB", 0.5, "set_nb_level", 5),
+    ("level", "NR", 0.2, "set_nr_level", 3),
+    ("level", "NOTCHF", 150, "set_notch_filter", 150),
+    ("level", "IFSHIFT", -200, "set_if_shift", -200),
+    ("level", "PREAMP", 1, "set_preamp", 1),
+    ("func", "NB", True, "set_nb", True),
+    ("func", "NR", False, "set_nr", False),
+    ("func", "AGC", True, "set_agc", 1),
+]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("kind", "name", "getter", "raw", "expected"),
-    [
-        ("func", "NB", "get_nb_level", 5, ["1"]),
-        ("func", "NR", "get_nr_level", 3, ["1"]),
-        ("level", "SQL", "get_squelch", 128, ["0.501961"]),
-    ],
+    ("vfo", "kwargs"),
+    [(None, {}), ("VFOA", {}), ("currVFO", {}), ("VFOB", {"receiver": 1})],
 )
-async def test_yaesu_routing_ignores_vfo_for_nb_nr_and_levels(
+@pytest.mark.parametrize(("kind", "name", "getter", "raw"), _PER_RECEIVER_READS)
+async def test_yaesu_routing_reads_the_named_receiver(
     yaesu_radio: AsyncMock,
     kind: str,
     name: str,
     getter: str,
-    raw: int,
-    expected: list[str],
+    raw: object,
+    vfo: str | None,
+    kwargs: dict[str, int],
 ) -> None:
-    """YaesuRouting ignores ``vfo`` for NB, NR and levels: a VFOB label
-    reads the radio-global value with no receiver kwarg (MOR-2111 R4)."""
-
+    """MOR-6250: a level or function each receiver has of its own is read from
+    the receiver the label names, and its sample lands on that receiver."""
     live_getter = getattr(yaesu_radio, getter)
     live_getter.return_value = raw
-    routing = YaesuRouting(
-        yaesu_radio, 100.0, hamlib_model_id=yaesu_radio.hamlib_model_id
+    routing = YaesuRouting(yaesu_radio, 100.0, hamlib_model_id=None)
+    observed: list[FieldPath] = []
+    routing.set_state_observer(lambda path, value: observed.append(path))
+    assert (await getattr(routing, f"get_{kind}")(name, vfo=vfo)).ok
+    live_getter.assert_awaited_once_with(**kwargs)
+    side = "sub" if kwargs else "main"
+    assert all(str(path).startswith(f"receiver.{side}.") for path in observed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("vfo", "kwargs"), [(None, {}), ("VFOA", {}), ("VFOB", {"receiver": 1})]
+)
+@pytest.mark.parametrize(
+    ("kind", "name", "value", "setter", "raw"), _PER_RECEIVER_WRITES
+)
+async def test_yaesu_routing_writes_the_named_receiver(
+    yaesu_radio: AsyncMock,
+    kind: str,
+    name: str,
+    value: float,
+    setter: str,
+    raw: object,
+    vfo: str | None,
+    kwargs: dict[str, int],
+) -> None:
+    """MOR-6250: a write addressed to SUB no longer lands on MAIN."""
+    routing = YaesuRouting(yaesu_radio, 100.0, hamlib_model_id=None)
+    assert (await getattr(routing, f"set_{kind}")(name, value, vfo=vfo)).ok
+    getattr(yaesu_radio, setter).assert_awaited_once_with(raw, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_yaesu_attenuator_is_shared_by_both_receivers(
+    yaesu_radio: AsyncMock,
+) -> None:
+    """``RA`` has no receiver digit: VFOB reads and writes the one there is,
+    and its state stays on the path the poller publishes."""
+    yaesu_radio.get_attenuator.return_value = True
+    routing = YaesuRouting(yaesu_radio, 100.0, hamlib_model_id=None)
+    assert (await routing.get_level("ATT", vfo="VFOB")).values == ["1"]
+    assert (await routing.set_level("ATT", 1, vfo="VFOB")).ok
+    yaesu_radio.get_attenuator.assert_awaited_once_with()
+    yaesu_radio.set_attenuator.assert_awaited_once_with(1)
+    assert str(routing.state_path_for_level("ATT", receiver=1)) == (
+        "receiver.main.operator_controls.att"
     )
-    resp = await getattr(routing, f"get_{kind}")(name, vfo="VFOB")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("active", "vfo_arg", "frame"),
+    [("SUB", None, "AG1128;"), ("MAIN", "VFOB", "AG1128;"), ("MAIN", None, "AG0128;")],
+)
+async def test_ftx1_af_level_write_reaches_the_selected_or_named_receiver(
+    active: str, vfo_arg: str | None, frame: str
+) -> None:
+    """The real FTX-1 radio behind the handler: ``L AF`` sends SUB's ``AG1``."""
+    radio = _real_ftx1_preamp_radio({})
+    store = StateStore()
+    _seed_store_current(store, "global.slow_state.active", active)
+    handler = RigctldHandler(radio, RigctldConfig(), state_store=store)
+    resp = await handler.execute(_vfo_func_cmd("set_level", vfo_arg, "AF", "0.5"))
     assert resp.ok
-    assert resp.values == expected
-    live_getter.assert_awaited_once_with()
+    radio._transport.write.assert_awaited_once_with(frame)  # noqa: SLF001
 
 
 @pytest.mark.asyncio

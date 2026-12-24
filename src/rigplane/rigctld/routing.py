@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -205,12 +206,24 @@ def _receiver_for_vfo(vfo: str | None) -> int:
     forwards only the labels it validates (``VFOA`` / ``VFOB`` /
     ``currVFO``, :data:`~rigplane.rigctld.protocol.VFO_LABELS`) or ``None``.
     ``VFOB`` maps to receiver 1 on the dual-RX FTX-1; everything else stays
-    on receiver 0 (MAIN). TONE/TSQL and PREAMP route through it.
+    on receiver 0 (MAIN).
     """
 
     if vfo is None:
         return 0
     return 1 if vfo.upper() == "VFOB" else 0
+
+
+def _receiver_kwargs(receiver: int) -> dict[str, int]:
+    """Radio-call keywords for *receiver*; MAIN is every method's default."""
+    return {"receiver": receiver} if receiver == 1 else {}
+
+
+def _path_on_receiver(path: FieldPath, receiver: int) -> FieldPath:
+    """The SUB twin of a MAIN receiver path when *receiver* is SUB."""
+    if receiver != 1:
+        return path
+    return FieldPath.receiver("sub", path.family, path.name)
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +279,8 @@ class YaesuRouting:
         "PREAMP": FieldPath.receiver("main", "operator_controls", "preamp"),
         "ATT": FieldPath.receiver("main", "operator_controls", "att"),
     }
+    # One attenuator for both receivers: ``RA`` has no receiver digit.
+    _SHARED_LEVELS = frozenset({"ATT"})
     _FUNC_PATHS: dict[str, FieldPath] = {
         "NB": FieldPath.receiver("main", "operator_toggles", "nb"),
         "NR": FieldPath.receiver("main", "operator_toggles", "nr"),
@@ -300,26 +315,16 @@ class YaesuRouting:
     ) -> FieldPath | None:
         """Return the StateStore path that can satisfy a Yaesu rigctl level."""
 
-        if level == "PREAMP":
-            # Per-receiver like TONE/TSQL: on the FTX-1 the preamp command
-            # addresses the band group of a receiver's tuned frequency
-            # (MOR-6247), so SUB's preamp lives on SUB's path (MOR-6307).
-            receiver_id = "sub" if receiver == 1 else "main"
-            return FieldPath.receiver(receiver_id, "operator_controls", "preamp")
-        del receiver
-        return self._LEVEL_PATHS.get(level)
+        path = self._LEVEL_PATHS.get(level)
+        if path is None or level in self._SHARED_LEVELS:
+            return path
+        return _path_on_receiver(path, receiver)
 
     def state_path_for_func(self, func: str, *, receiver: int = 0) -> FieldPath | None:
         """Return the StateStore path that can satisfy a Yaesu rigctl function."""
 
-        if func in ("TONE", "TSQL"):
-            # Per-receiver on the dual-RX FTX-1: the poller publishes MAIN
-            # and SUB tone state separately (observations.py).
-            receiver_id = "sub" if receiver == 1 else "main"
-            name = "repeater_tone" if func == "TONE" else "repeater_tsql"
-            return FieldPath.receiver(receiver_id, "operator_toggles", name)
-        del receiver
-        return self._FUNC_PATHS.get(func)
+        path = self._FUNC_PATHS.get(func)
+        return None if path is None else _path_on_receiver(path, receiver)
 
     def format_state_level(self, level: str, value: Any) -> RigctldResponse | None:
         """Format a projected StateStore value with Yaesu rigctl scaling."""
@@ -381,14 +386,15 @@ class YaesuRouting:
     # -- levels --------------------------------------------------------------
 
     async def get_level(self, level: str, *, vfo: str | None = None) -> RigctldResponse:
-        # ``vfo`` accepted for protocol conformance (issue #1345). Every
-        # level but PREAMP is radio-global on Yaesu CAT and ignores it;
-        # PREAMP routes per receiver like TONE/TSQL (MOR-6307).
+        # ``vfo`` names the receiver of the levels each receiver has of its
+        # own; the radio-global ones and the shared attenuator ignore it.
         radio = self._radio
+        receiver = _receiver_for_vfo(vfo)
+        side = _receiver_kwargs(receiver)
 
         if level in ("STRENGTH", "RAWSTR"):
-            raw = await radio.get_s_meter()
-            self._observe(self.state_path_for_level(level), raw)
+            raw = await radio.get_s_meter(**side)
+            self._observe(self.state_path_for_level(level, receiver=receiver), raw)
             if level == "STRENGTH":
                 return RigctldResponse(
                     values=[str(round((raw / 255.0) * 114.0 - 54.0))]
@@ -406,13 +412,13 @@ class YaesuRouting:
 
         # 0–255 → 0.0–1.0
         if level == "SQL":
-            raw = await radio.get_squelch()
-            self._observe(self.state_path_for_level(level), raw)
+            raw = await radio.get_squelch(**side)
+            self._observe(self.state_path_for_level(level, receiver=receiver), raw)
             return RigctldResponse(values=[f"{raw / 255.0:.6f}"])
         if level in ("AF", "RF"):
             m = {"AF": "get_af_level", "RF": "get_rf_gain"}[level]
-            raw = await getattr(radio, m)()
-            self._observe(self.state_path_for_level(level), raw)
+            raw = await getattr(radio, m)(**side)
+            self._observe(self.state_path_for_level(level, receiver=receiver), raw)
             return RigctldResponse(values=[f"{raw / 255.0:.6f}"])
 
         # 0–100 → 0.0–1.0
@@ -425,28 +431,28 @@ class YaesuRouting:
             return RigctldResponse(values=[f"{await getattr(radio, m)() / 100.0:.6f}"])
 
         if level == "NB":
-            raw = await radio.get_nb_level()
-            self._observe(self.state_path_for_level(level), raw)
+            raw = await radio.get_nb_level(**side)
+            self._observe(self.state_path_for_level(level, receiver=receiver), raw)
             fraction = _domain_level_fraction(radio, "nb_level", raw)
             if fraction is not None:
                 return RigctldResponse(values=[f"{fraction:.6f}"])
             return RigctldResponse(values=[f"{raw / 10.0:.6f}"])
         if level == "NR":
-            raw = await radio.get_nr_level()
-            self._observe(self.state_path_for_level(level), raw)
+            raw = await radio.get_nr_level(**side)
+            self._observe(self.state_path_for_level(level, receiver=receiver), raw)
             fraction = _domain_level_fraction(radio, "nr_level", raw)
             if fraction is not None:
                 return RigctldResponse(values=[f"{fraction:.6f}"])
             return RigctldResponse(values=[f"{raw / 15.0:.6f}"])
         if level == "NOTCHF":
-            _, freq_idx = await radio.get_manual_notch()
+            _, freq_idx = await radio.get_manual_notch(**side)
             if isinstance(radio, ControlDomainCapable):
                 display = radio.decode_control_raw("manual_notch_freq", freq_idx)
                 if isinstance(display, str):
                     return RigctldResponse(values=[display])
             return RigctldResponse(values=[str(freq_idx)])
         if level == "IFSHIFT":
-            return RigctldResponse(values=[str(await radio.get_if_shift())])
+            return RigctldResponse(values=[str(await radio.get_if_shift(**side))])
         if level == "CWPITCH":
             # radio.get_cw_pitch returns Hz directly (Yaesu backend converts
             # idx → Hz internally per CwControlCapable contract).
@@ -464,8 +470,7 @@ class YaesuRouting:
             return RigctldResponse(values=[f"{float(await getattr(radio, m)()):.6f}"])
 
         if level == "PREAMP":
-            receiver = _receiver_for_vfo(vfo)
-            value = await radio.get_preamp(receiver=receiver)
+            value = await radio.get_preamp(**side)
             self._observe(self.state_path_for_level(level, receiver=receiver), value)
             return RigctldResponse(values=[str(value)])
         if level == "ATT":
@@ -478,10 +483,11 @@ class YaesuRouting:
     async def set_level(
         self, level: str, value: float, *, vfo: str | None = None
     ) -> RigctldResponse:
-        # ``vfo`` accepted for protocol conformance (issue #1345). Every
-        # level but PREAMP is radio-global on Yaesu CAT and ignores it;
-        # PREAMP routes per receiver like TONE/TSQL (MOR-6307).
+        # ``vfo`` names the receiver of the levels each receiver has of its
+        # own; the radio-global ones and the shared attenuator ignore it.
         radio = self._radio
+        receiver = _receiver_for_vfo(vfo)
+        side = _receiver_kwargs(receiver)
 
         if level == "RFPOWER":
             await radio.set_power(round(value * self._max_power_w))
@@ -489,7 +495,7 @@ class YaesuRouting:
 
         if level in ("AF", "RF", "SQL"):
             m = {"AF": "set_af_level", "RF": "set_rf_gain", "SQL": "set_squelch"}[level]
-            await getattr(radio, m)(max(0, min(255, round(value * 255))))
+            await getattr(radio, m)(max(0, min(255, round(value * 255))), **side)
             return _ok()
 
         if level in ("MICGAIN", "MONITOR_GAIN", "COMP"):
@@ -511,11 +517,11 @@ class YaesuRouting:
                         radio,
                         "nb_level",
                         band[0] + value * (band[1] - band[0]),
-                        radio.set_nb_level,
+                        partial(radio.set_nb_level, **side),
                     )
                     if snapped is not None:
                         return snapped
-            await radio.set_nb_level(max(0, min(10, round(value * 10))))
+            await radio.set_nb_level(max(0, min(10, round(value * 10))), **side)
             return _ok()
         if level == "NR":
             # hamlib carries NR as a 0.0–1.0 fraction; the radio's own
@@ -528,27 +534,30 @@ class YaesuRouting:
                         radio,
                         "nr_level",
                         band[0] + value * (band[1] - band[0]),
-                        radio.set_nr_level,
+                        partial(radio.set_nr_level, **side),
                     )
                     if snapped is not None:
                         return snapped
-            await radio.set_nr_level(max(0, min(15, round(value * 15))))
+            await radio.set_nr_level(max(0, min(15, round(value * 15))), **side)
             return _ok()
         if level == "NOTCHF":
             snapped = await _set_snapped_level(
-                radio, "manual_notch_freq", value, radio.set_notch_filter
+                radio,
+                "manual_notch_freq",
+                value,
+                partial(radio.set_notch_filter, **side),
             )
             if snapped is not None:
                 return snapped
-            await radio.set_notch_filter(round(value))
+            await radio.set_notch_filter(round(value), **side)
             return _ok()
         if level == "IFSHIFT":
             snapped = await _set_snapped_level(
-                radio, "if_shift", value, radio.set_if_shift
+                radio, "if_shift", value, partial(radio.set_if_shift, **side)
             )
             if snapped is not None:
                 return snapped
-            await radio.set_if_shift(round(value))
+            await radio.set_if_shift(round(value), **side)
             return _ok()
         if level == "CWPITCH":
             snapped = await _set_snapped_level(
@@ -562,7 +571,7 @@ class YaesuRouting:
             await radio.set_key_speed(round(value))
             return _ok()
         if level == "PREAMP":
-            await radio.set_preamp(round(value), receiver=_receiver_for_vfo(vfo))
+            await radio.set_preamp(round(value), **side)
             return _ok()
         if level == "ATT":
             await radio.set_attenuator(round(value))
@@ -573,9 +582,11 @@ class YaesuRouting:
     # -- funcs ---------------------------------------------------------------
 
     async def get_func(self, func: str, *, vfo: str | None = None) -> RigctldResponse:
-        # ``vfo`` accepted for protocol conformance (issue #1345); TONE/TSQL
-        # derive their per-receiver routing from it below.
+        # ``vfo`` names the receiver of the functions each receiver has of its
+        # own (NB, NR, AGC, TONE, TSQL); the radio-global ones ignore it.
         radio = self._radio
+        receiver = _receiver_for_vfo(vfo)
+        side = _receiver_kwargs(receiver)
 
         if func == "VOX":
             return RigctldResponse(values=[str(int(await radio.get_vox()))])
@@ -586,15 +597,14 @@ class YaesuRouting:
         if func == "COMP":
             return RigctldResponse(values=[str(int(await radio.get_processor()))])
         if func == "NB":
-            value = await radio.get_nb_level() > 0
-            self._observe(self.state_path_for_func(func), value)
+            value = await radio.get_nb_level(**side) > 0
+            self._observe(self.state_path_for_func(func, receiver=receiver), value)
             return RigctldResponse(values=[str(int(value))])
         if func == "NR":
-            value = await radio.get_nr_level() > 0
-            self._observe(self.state_path_for_func(func), value)
+            value = await radio.get_nr_level(**side) > 0
+            self._observe(self.state_path_for_func(func, receiver=receiver), value)
             return RigctldResponse(values=[str(int(value))])
         if func in ("TONE", "TSQL"):
-            receiver = _receiver_for_vfo(vfo)
             getter = (
                 radio.get_repeater_tone if func == "TONE" else radio.get_repeater_tsql
             )
@@ -615,15 +625,17 @@ class YaesuRouting:
         if func == "SPLIT":
             return RigctldResponse(values=[str(int(await radio.get_split()))])
         if func == "AGC":
-            return RigctldResponse(values=[str(int(await radio.get_agc() > 0))])
+            return RigctldResponse(values=[str(int(await radio.get_agc(**side) > 0))])
         return _err(HamlibError.EINVAL)
 
     async def set_func(
         self, func: str, on: bool, *, vfo: str | None = None
     ) -> RigctldResponse:
-        # ``vfo`` accepted for protocol conformance (issue #1345); TONE/TSQL
-        # derive their per-receiver routing from it below.
+        # ``vfo`` names the receiver of the functions each receiver has of its
+        # own (NB, NR, AGC, TONE, TSQL); the radio-global ones ignore it.
         radio = self._radio
+        receiver = _receiver_for_vfo(vfo)
+        side = _receiver_kwargs(receiver)
 
         if func == "VOX":
             await radio.set_vox(on)
@@ -635,13 +647,12 @@ class YaesuRouting:
             await radio.set_processor(on)
             return _ok()
         if func == "NB":
-            await radio.set_nb(on)
+            await radio.set_nb(on, **side)
             return _ok()
         if func == "NR":
-            await radio.set_nr(on)
+            await radio.set_nr(on, **side)
             return _ok()
         if func in ("TONE", "TSQL"):
-            receiver = _receiver_for_vfo(vfo)
             setter = (
                 radio.set_repeater_tone if func == "TONE" else radio.set_repeater_tsql
             )
@@ -662,7 +673,7 @@ class YaesuRouting:
             await radio.set_split(on)
             return _ok()
         if func == "AGC":
-            await radio.set_agc(1 if on else 0)
+            await radio.set_agc(1 if on else 0, **side)
             return _ok()
 
         return _err(HamlibError.EINVAL)
