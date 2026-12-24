@@ -165,10 +165,10 @@ async def _icom_serial_rig(
         )
 
     async def drop() -> None:
-        fake.usb_vanish()
+        fake._vanish_now()
 
     async def restore() -> None:
-        fake.usb_reappear()
+        fake._reappear_now()  # by the time this returns, not a loop turn later
 
     async def close() -> None:
         return None
