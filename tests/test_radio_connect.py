@@ -2305,7 +2305,8 @@ class TestSoftReconnectControlGate:
     """
 
     @pytest.mark.asyncio
-    async def test_noop_requires_live_control_session(self) -> None:
+    @pytest.mark.parametrize("control_loss", ["socket-closed", "not-connected"])
+    async def test_noop_requires_live_control_session(self, control_loss: str) -> None:
         radio = IcomRadio("192.168.1.100", username="u", password="p", model="IC-7610")
         mt = ConnectMockTransport()
         radio._ctrl_transport = mt
@@ -2333,10 +2334,17 @@ class TestSoftReconnectControlGate:
             civ_before = radio._civ_transport
             assert civ_before is not None
             # The CI-V transport looks healthy — open and receiving — but
-            # the control session is gone (never marked CONNECTED).
+            # the control session is gone: its socket is closed while the
+            # state still reads CONNECTED (``IcomTransport.disconnect``
+            # drops the socket first), or it is not CONNECTED at all.
             civ_before._udp_transport = object()  # type: ignore[attr-defined]
             radio._last_civ_data_received = clock.monotonic()
-            mt.state = ConnectionState.DISCONNECTED
+            if control_loss == "socket-closed":
+                mt.state = ConnectionState.CONNECTED
+                mt._udp_transport = None  # type: ignore[attr-defined]
+            else:
+                mt._udp_transport = object()  # type: ignore[attr-defined]
+                mt.state = ConnectionState.DISCONNECTED
             with (
                 patch.object(radio, "_start_identity_read"),
                 patch.object(radio, "rearm_managed_tx", new=AsyncMock()),
