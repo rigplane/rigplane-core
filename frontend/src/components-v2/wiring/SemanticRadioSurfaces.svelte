@@ -2230,9 +2230,11 @@
         radio={memoryRadio}
         radioActions={controlSession.state === 'connected' ? getMemoryActionState() : undefined}
         radioKey={memoryRadioKey}
-        local={{ onTune: tuneLocalChannel, tuneBlockedReason: localTuneBlockedReason }}
+        local={{ onTune: tuneLocalChannel, modes: runtime.caps?.modes, tuneBlockedReason: localTuneBlockedReason }}
         rx={memoryRx}
         vfo={memoryVfo}
+        lastCommandedSource={runtime.state?.lastCommandedSource}
+        memoryTag={view?.memoryTag}
         onClose={closeMemoryWindow}
       />
     {/snippet}

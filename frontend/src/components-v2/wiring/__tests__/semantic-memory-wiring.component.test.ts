@@ -130,6 +130,8 @@ import { closeMemoryWindow } from '$lib/runtime/memory-window-state.svelte';
 import { resetRadioState, setRadioState } from '$lib/stores/radio.svelte';
 import { getCapabilities, setCapabilities } from '$lib/stores/capabilities.svelte';
 import { setControlConnected, setRadioHealth, setRadioReady, setRigConnected } from '$lib/stores/connection.svelte';
+import { memoryTagLeave } from '$lib/runtime/adapters/panel-adapters';
+import { MEMORY_TAG_LEAVE_CONTEXT_KEY } from '../../../primitives/memory-tag/memory-tag';
 import { persistMemoryChannels } from '../../../semantic/memory-channels';
 import HostedRadioLayoutFixture from '../../layout/__tests__/fixtures/HostedRadioLayoutFixture.svelte';
 import { desktopV2Layout, sdrTestLayout } from '../../../presentation/layouts/declarations';
@@ -207,13 +209,15 @@ function useState(state: ServerState, caps: Capabilities): void {
 /** Mounts the REAL `RadioLayout` behind a reactive `skinId`, with a resolved
  *  `SurfacePlan` in context so `zoneOwning()` can answer for real — same
  *  shape as `semantic-cw-keyer-wiring.component.test.ts`'s `renderHosted`. */
-function renderHosted(skinId: 'desktop-v2' | 'sdr-test' = 'desktop-v2') {
+function renderHosted(
+  skinId: 'desktop-v2' | 'sdr-test' = 'desktop-v2', provided: [unknown, unknown][] = [],
+) {
   target = document.createElement('div');
   document.body.appendChild(target);
   const props = proxy({ skinId });
   const context = new Map<unknown, unknown>([[SURFACE_PLAN_CONTEXT_KEY, () =>
     resolveSurfacePlan(props.skinId === 'desktop-v2' ? desktopV2Layout : sdrTestLayout,
-      readWorkspace({ version: 1 }).workspace)]]);
+      readWorkspace({ version: 1 }).workspace)], ...provided]);
   component = mount(HostedRadioLayoutFixture, { target, props, context });
   flushSync();
   return props;
@@ -915,4 +919,21 @@ describe('MOR-6388 dual receivers without an A/B slot, through the page', () => 
     press(row); flushSync();
     expect(commands()).toHaveLength(reason === null ? 2 : 0);
   });
+});
+
+// The FTX-1 reports its memory mode; the Icom radios only acknowledge ours.
+it.each([
+  ['IC-705', { lastCommandedSource: 'memory', lastRecalledGroup: 12, lastRecalledChannel: 4 }, 'MEM 4'],
+  ['IC-7300', { lastCommandedSource: 'memory', lastRecalledGroup: 0, lastRecalledChannel: 7 }, 'MEM 7'],
+  ['FTX-1', { tuningSource: 'memory', memoryChannel: 25, memoryChannelName: 'Cape Coral' }, 'MEM 25 · Cape Coral'],
+])('%s: the open window shows the channel and its button returns to the VFO (MOR-5861)', (model, tuning, text) => {
+  useState({ ...liveState(), ...tuning } as ServerState, {
+    ...liveCaps(), model, capabilities: ['dual_rx', 'select_tuning_source'],
+  });
+  renderHosted('desktop-v2', [[MEMORY_TAG_LEAVE_CONTEXT_KEY, memoryTagLeave]]);
+  const dialog = openMemory();
+  expect(dialog.querySelector('[data-testid="memory-return"] [data-memory-tag]')?.textContent).toBe(text);
+  press(dialog.querySelector<HTMLElement>('[data-testid="memory-return-vfo"]')!);
+  flushSync();
+  expect(commands()).toEqual([{ name: 'set_memory_mode', params: { source: 'vfo' } }]);
 });
