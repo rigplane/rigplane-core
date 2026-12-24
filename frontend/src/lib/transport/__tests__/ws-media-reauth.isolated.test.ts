@@ -561,7 +561,7 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
     control.disconnect(); scope.disconnect();
   });
 
-  it('MOR-6378: a station that stays silent is not given up on sooner — still ~11 unanswered probes over ~94 s of virtual time', async () => {
+  it('MOR-6378: a station that stays silent is not given up on sooner — 17 unanswered probes before the one notice', async () => {
     // Fixed jitter so the virtual-time bound is exact: multiplier 1.0, one
     // backoff ladder (1, 2, then 4 s) and a 5 s deadline per probe.
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
@@ -584,11 +584,38 @@ describe('media channel keyed-refusal re-auth (MOR-5728), remote mode', () => {
     randomSpy.mockRestore();
     expect(refusal).toHaveBeenCalledTimes(1);
     expect(refusal.mock.calls[0][1]).toBe('unanswered');
-    // The old 30 s cap gave up after 6 probes / ~91 s; the new 4 s cap must
-    // not give up sooner: 11 probes, ~39 s of backoff + 11 × 5 s deadlines.
-    expect(probes).toBe(11);
+    // The old 30 s cap gave up after 6 probes: about 91 s with probes that run
+    // to their deadline. The new ladder must not give up sooner than that.
+    expect(probes).toBe(17);
     expect(elapsed).toBeGreaterThanOrEqual(93_000);
     log.mockRestore();
+    control.disconnect(); scope.disconnect();
+  });
+
+  it('MOR-6378: a proxy that refuses at once and recovers after 45 s is not given up on', async () => {
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const control = new WsChannel();
+    const scope = new WsChannel(false);
+    const refusal = vi.fn(); scope.onKeyedRefusal(refusal);
+    await controllerClient.prepare();
+    control.connect('wss://station.test/api/v1/ws'); await vi.advanceTimersByTimeAsync(0);
+    const primary = instances.at(-1)! as ControllerSocket; primary.simulateOpen();
+    scope.connect('wss://station.test/api/v1/scope'); await vi.advanceTimersByTimeAsync(0);
+    const first = instances.at(-1)! as ControllerSocket; first.simulateOpen();
+    outage = 502;
+    first.simulateClose();
+    // The old 30 s cap still had probes left at 45 s (its sixth came at 61 s).
+    await stationTime(primary, 1, 45_000);
+    expect(refusal).not.toHaveBeenCalled();
+    outage = null;
+    await stationTime(primary, 1, 6_000);
+    const again = instances.at(-1)! as ControllerSocket;
+    expect(again).not.toBe(first);
+    expect(again).not.toBe(primary);
+    again.simulateOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(scope.state).toBe('connected');
+    randomSpy.mockRestore();
     control.disconnect(); scope.disconnect();
   });
 
