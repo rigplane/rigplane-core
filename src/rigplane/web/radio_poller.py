@@ -107,6 +107,7 @@ from ..core.radio_protocol import (
     ManagedTxApi,
     RelativeVfoFrequencyWritable,
     RelativeVfoReadbackCapable,
+    TuningSource,
 )
 from ..core.radio_transport import RadioTransport, control_transport_of
 from ..core.state_diagnostics import StateDiagnosticsRecorder
@@ -3209,6 +3210,16 @@ class RadioPoller:
                     else:
                         await radio.set_rx_antenna_ant2(on)
             case SetMemoryMode(channel=channel, group=group):
+                if channel is TuningSource.VFO:
+                    slot = self._vfo_slot_before_memory()
+                    if slot is not None:
+                        return await self._execute(
+                            SelectVfo(slot),
+                            command_id=command_id,
+                            source=command_source,
+                            session_id=session_id,
+                            command_service=command_service,
+                        )
                 if isinstance(radio, MemoryCapable):
                     if group is None:
                         await radio.set_memory_mode(channel)
@@ -3713,6 +3724,27 @@ class RadioPoller:
                 for name in self._relative_vfo_fields()
             )
         return tuple(paths)
+
+    def _vfo_slot_before_memory(self) -> str | None:
+        """The A/B slot a return from memory mode goes back to (MOR-5861).
+
+        A recall leaves the selected slot's identity in place. ``None`` when
+        it was never observed on this connection, or on a radio whose
+        selected VFO this poller does not bind: the profile's own VFO select
+        is sent there.
+        """
+        if (
+            self._profile.receiver_count != 1
+            or self._vfo_readback() != "selected_unselected"
+        ):
+            return None
+        try:
+            field = self._state_store.field(FieldPath.active_slot("0"))
+        except KeyError:
+            return None
+        if field.freshness is not FreshnessState.FRESH or field.value not in ("A", "B"):
+            return None
+        return str(field.value)
 
     def _vfo_connection_generation(self) -> tuple[int, object]:
         return self._provider_generation(), self._connection_generation_capture()
