@@ -970,6 +970,18 @@
     pointer-events: auto;
   }
 
+  /* MOR-6379: the collapsed pills sit above the phone bottom bar (PTT)
+     instead of over it; without a bar the offset is exactly as before. */
+  :global(:root:has(.m-tuning-strip)) .local-extension-pills {
+    bottom: calc(var(--rp-bottom-bar-height, 0px) + 12px);
+  }
+
+  /* MOR-6379: while a modal bottom sheet (TX settings) is open the
+     collapsed pills hide so they cannot cover the sheet's controls. */
+  :global(:root:has(.m-sheet-backdrop)) .local-extension-pills {
+    visibility: hidden;
+  }
+
   .local-extension-resize {
     position: absolute;
     z-index: 3;
@@ -1132,6 +1144,11 @@
       bottom: 8px;
       left: 8px;
       justify-content: flex-end;
+    }
+
+    /* MOR-6379: same bar clearance as above, with the narrow 8px offset. */
+    :global(:root:has(.m-tuning-strip)) .local-extension-pills {
+      bottom: calc(var(--rp-bottom-bar-height, 0px) + 8px);
     }
 
     /* Touch and narrow layouts keep the sheet behavior: no mouse resize. */

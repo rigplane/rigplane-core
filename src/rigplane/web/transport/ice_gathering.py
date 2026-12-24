@@ -920,12 +920,18 @@ class TurnAllocationError(ConnectionError):
         self.reason = reason
 
 
+class _TurnPeerRefused(Exception):
+    pass
+
+
 @dataclass
 class _TurnAllocation:
     on_failure: Callable[[TurnFailureReason], None] | None
     connection: Any
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     sends: set[asyncio.Task[Any]] = field(default_factory=set)
+    refused_peers: set[tuple[str, int]] = field(default_factory=set)
+    logged_peer_failures: set[tuple[str, int]] = field(default_factory=set)
     connection_lost: asyncio.Event = field(default_factory=asyncio.Event)
     close_task: asyncio.Task[None] | None = None
     deadline: float = 0.0
@@ -963,14 +969,21 @@ def _log_selected_pair(connection: Any) -> None:
         logger.info("webrtc.ice.selected local=%s remote=%s", local, remote)
 
 
-def _uses_turn_allocation(connection: Any, client: Any) -> bool:
-    """Check aioice's live pairs for the ICE protocol attached to this relay."""
+def _uses_turn_allocation(
+    connection: Any, client: Any, peer: tuple[str, int] | None = None
+) -> bool:
+    """Check aioice's live pairs for this relay, optionally for a specific peer."""
     if connection is None:
         return False
     try:
         receiver = client.receiver
         return receiver is not None and any(
-            pair.protocol is receiver and pair.local_candidate.type == "relay"
+            pair.protocol is receiver
+            and (
+                pair.local_candidate.type == "relay"
+                if peer is None
+                else pair.remote_addr == peer
+            )
             for pair in _nominated_pairs(connection).values()
         )
     except Exception:
@@ -1274,13 +1287,15 @@ def install_ice_gathering_policy() -> None:
         if allocation is None:
             await original_send_data(self, data, addr)
             return
-        if allocation.close_task is not None:
+        if allocation.close_task is not None or addr in allocation.refused_peers:
             return
         task = asyncio.current_task()
         assert task is not None
         allocation.sends.add(task)
         try:
             await original_send_data(self, data, addr)
+        except _TurnPeerRefused:
+            pass
         finally:
             allocation.sends.discard(task)
 
@@ -1340,14 +1355,32 @@ def install_ice_gathering_policy() -> None:
     async def _locked_turn_request(
         client: Any, request: Any, allocation: _TurnAllocation
     ) -> Any:
+        peer = (
+            request.attributes["XOR-PEER-ADDRESS"]
+            if request.message_method == aioice_stun.Method.CHANNEL_BIND
+            else None
+        )
+        if peer in allocation.refused_peers:
+            raise _TurnPeerRefused
+        now = asyncio.get_running_loop().time()
+        deadline = allocation.deadline
+        connection = allocation.connection
+        # ICE checks need a send budget even after waiting behind a silent peer.
+        if (
+            peer is not None
+            and connection is not None
+            and not _uses_turn_allocation(connection, client, peer)
+        ):
+            deadline = now + TURN_RECOVERY_TIMEOUT_S
         method = request.message_method.name
         failure: TurnFailureReason = TURN_ALLOCATION_LOST
         error_code = None
         retrying = False
+        transient = False
         try:
-            if asyncio.get_running_loop().time() >= allocation.deadline:
+            if now >= deadline:
                 raise TimeoutError
-            async with asyncio.timeout_at(allocation.deadline):
+            async with asyncio.timeout_at(deadline):
                 try:
                     return await client.request(request)
                 except aioice_stun.TransactionFailed as exc:
@@ -1362,12 +1395,33 @@ def install_ice_gathering_policy() -> None:
                 return await client.request(request)
         except aioice_stun.TransactionFailed as exc:
             error_code = exc.response.error_code
-            if error_code not in _TURN_LOSS_ERRORS:
+            if peer is None and error_code not in _TURN_LOSS_ERRORS:
                 raise
-            if retrying and error_code == 401:
-                failure = TURN_CREDENTIALS_EXPIRED
         except (aioice_stun.TransactionError, OSError):
-            pass
+            transient = True
+
+        if (
+            peer is not None
+            and error_code != 437
+            and not _uses_turn_allocation(connection, client, peer)
+        ):
+            # Cache explicit refusals only, so ICE can retry a silent bind.
+            if not transient:
+                allocation.refused_peers.add(peer)
+            waiters = client.peer_connect_waiters.get(peer)
+            if waiters is not None:
+                # aioice forwards the exception to every waiter, including cancelled ones.
+                waiters[:] = [waiter for waiter in waiters if not waiter.done()]
+            if peer not in allocation.logged_peer_failures:
+                allocation.logged_peer_failures.add(peer)
+                logger.warning(
+                    "webrtc.turn.peer_refused method=%s error_code=%s",
+                    method,
+                    error_code,
+                )
+            raise _TurnPeerRefused from None
+        if retrying and error_code == 401:
+            failure = TURN_CREDENTIALS_EXPIRED
 
         logger.warning(
             "webrtc.turn.allocation_lost method=%s error_code=%s",
@@ -1377,7 +1431,7 @@ def install_ice_gathering_policy() -> None:
         )
         _start_turn_close(client, allocation)
         if allocation.on_failure is not None and _uses_turn_allocation(
-            allocation.connection, client
+            connection, client
         ):
             allocation.on_failure(failure)
         if request.message_method == aioice_stun.Method.REFRESH:

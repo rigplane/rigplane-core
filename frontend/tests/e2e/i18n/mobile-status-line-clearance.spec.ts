@@ -198,7 +198,8 @@ interface Box {
 interface Prepared {
   setState: (next: ServerState) => void;
   setManaged: (next: unknown) => void;
-  sendControl: (frame: unknown) => void;
+  /** Sends on the control socket of the current page, once it has subscribed. */
+  sendControl: (frame: unknown) => Promise<void>;
   commands: string[];
   /** Sends the audio_retry responses held back by { holdRetry: true }. */
   releaseRetries: () => void;
@@ -210,7 +211,13 @@ async function prepare(page: Page, options: { locale?: string; holdRetry?: boole
   let servedState: ServerState = mockState;
   let managedDoc: unknown = managedRx;
   const commands: string[] = [];
+  // The control socket of the current document: forgotten on a navigation,
+  // known again once the new page has subscribed. An event written to the
+  // socket of the page before is lost (MOR-6380).
   let control: { send: (msg: string) => void } | null = null;
+  page.on('request', (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) control = null;
+  });
   // With holdRetry the mock acks an audio_retry only when the test calls
   // releaseRetries() — the pending state (Retry disabled, response still
   // out) becomes a certain state instead of a clock race.
@@ -270,6 +277,10 @@ async function prepare(page: Page, options: { locale?: string; holdRetry?: boole
       const frame = JSON.parse(message) as { id?: string; name?: string; type?: string };
       // Real Core acks session heartbeats (`controller_authority.py:
       // heartbeat`); they are keepalive, not a radio command.
+      if (frame.type === 'subscribe') {
+        control = socket;
+        return;
+      }
       if (frame.type === 'controller_heartbeat') {
         socket.send(JSON.stringify(mockControllerHeartbeatAck));
         return;
@@ -287,7 +298,6 @@ async function prepare(page: Page, options: { locale?: string; holdRetry?: boole
       setTimeout(respond, 0);
     });
     if (pathname === '/api/v1/ws') {
-      control = socket;
       socket.send(JSON.stringify({
         type: 'state_update',
         data: { ...servedState, type: 'full', data: servedState },
@@ -298,7 +308,12 @@ async function prepare(page: Page, options: { locale?: string; holdRetry?: boole
   return {
     setState: (next) => { servedState = next; },
     setManaged: (next) => { managedDoc = next; },
-    sendControl: (frame) => control?.send(JSON.stringify(frame)),
+    sendControl: async (frame) => {
+      await expect
+        .poll(() => control !== null, { message: 'the current page has no subscribed control socket' })
+        .toBe(true);
+      control!.send(JSON.stringify(frame));
+    },
     commands,
     releaseRetries: () => {
       for (const respond of heldResponses.splice(0)) respond();
@@ -828,7 +843,7 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
   // Restoring: the line is driven by the audio_session event and becomes
   // visible only after its 1 s delayed appearance; nothing moves. The delay
   // is sampled on the paused CSS animation, not against the wall clock.
-  prepared.sendControl(RECOVERING_EVENT);
+  await prepared.sendControl(RECOVERING_EVENT);
   const restoring = page.getByTestId('rx-audio-restoring');
   await expect(restoring).toBeAttached();
   const probe = await probeRestoringDelay(restoring, { host: '.m-line-host', hitScope: '.m-content' });
@@ -842,7 +857,7 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
   expect(probe.hostPointerEvents, 'portrait: the line host catches taps').toBe('none');
   await expect(restoring, 'restoring line never appeared').toBeVisible({ timeout: 5_000 });
   expectBoxesUnmoved(baseline, await measureKeys(page, PORTRAIT_KEYS), 'portrait/restoring');
-  prepared.sendControl(LIVE_EVENT);
+  await prepared.sendControl(LIVE_EVENT);
   await expect(restoring).toHaveCount(0);
 
   // Failure: audioReceive.failure in the state. Retry stays clickable and
@@ -867,7 +882,7 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
   await settled(page);
   await expect(page.getByTestId('radio-link-line')).toBeVisible();
   await expect(page.getByTestId('rx-audio-restore-failed')).toHaveCount(0);
-  prepared.sendControl(RECOVERING_EVENT);
+  await prepared.sendControl(RECOVERING_EVENT);
   await page.waitForTimeout(1_300);
   await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
   await expect(page.getByTestId('radio-link-line')).toBeVisible();
@@ -897,10 +912,10 @@ test('portrait: the status lines never move the keys', async ({ page }) => {
       tuneDown: '.m-tuning-strip .m-tune-btn >> nth=1',
     };
     const variantBaseline = await measureKeys(page, variantKeys);
-    prepared.sendControl(RECOVERING_EVENT);
+    await prepared.sendControl(RECOVERING_EVENT);
     await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
     expectBoxesUnmoved(variantBaseline, await measureKeys(page, variantKeys), `portrait/${owed.name}-restoring`);
-    prepared.sendControl(LIVE_EVENT);
+    await prepared.sendControl(LIVE_EVENT);
     await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
   }
 });
@@ -922,7 +937,7 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
   // delayed appearance; the bar and its keys never move and the line sits
   // directly under the bar, never on top of a key. The delay is sampled on
   // the paused CSS animation, not against the wall clock.
-  prepared.sendControl(RECOVERING_EVENT);
+  await prepared.sendControl(RECOVERING_EVENT);
   const restoring = page.getByTestId('rx-audio-restoring');
   await expect(restoring).toBeAttached();
   const probe = await probeRestoringDelay(restoring, {
@@ -949,7 +964,7 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
   expect(restoringBox.y, 'landscape: restoring line overlaps the bar')
     .toBeGreaterThanOrEqual(bar.y + bar.height - 0.5);
   await expectScopeMessageClear(page, restoring, 'rx-audio-restoring', 'landscape/restoring');
-  prepared.sendControl(LIVE_EVENT);
+  await prepared.sendControl(LIVE_EVENT);
   await expect(restoring).toHaveCount(0);
 
   // Failure with Retry and its wrapping refusal text.
@@ -978,7 +993,7 @@ test('landscape: the status lines never move the bar or its keys', async ({ page
   const linkLine = page.getByTestId('radio-link-line');
   await expect(linkLine).toBeVisible();
   await expect(page.getByTestId('rx-audio-restore-failed')).toHaveCount(0);
-  prepared.sendControl(RECOVERING_EVENT);
+  await prepared.sendControl(RECOVERING_EVENT);
   await page.waitForTimeout(1_300);
   await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
   await expect(linkLine).toBeVisible();
@@ -1056,11 +1071,11 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
     await expect(page.locator('.m-layout')).toBeVisible();
 
     // Restoring.
-    prepared.sendControl(RECOVERING_EVENT);
+    await prepared.sendControl(RECOVERING_EVENT);
     const restoring = page.getByTestId('rx-audio-restoring');
     await expect(restoring).toBeVisible({ timeout: 5_000 });
     await expectLineAtLowerEdge(page, restoring, `portrait ${viewport.width}/restoring`);
-    prepared.sendControl(LIVE_EVENT);
+    await prepared.sendControl(LIVE_EVENT);
     await expect(restoring).toHaveCount(0);
 
     // Failure with Retry, then the refusal state (which may wrap and grow
@@ -1103,11 +1118,11 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
       if (divider !== 'default') await dragDividerTo(page, divider);
       await expect(page.locator('.spectrum-area .scope-disconnected-overlay, .scope-message-layer .scope-disconnected-overlay').first(),
         `${at}: the no-button panorama message is missing`).toBeVisible();
-      prepared.sendControl(RECOVERING_EVENT);
+      await prepared.sendControl(RECOVERING_EVENT);
       const restoring = page.getByTestId('rx-audio-restoring');
       await expect(restoring).toBeVisible({ timeout: 5_000 });
       await expectScopeMessageClearPortrait(page, restoring, 'rx-audio-restoring', `${at}/restoring`);
-      prepared.sendControl(LIVE_EVENT);
+      await prepared.sendControl(LIVE_EVENT);
       await expect(restoring).toHaveCount(0);
 
       prepared.setState(failureState);
@@ -1130,11 +1145,11 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
       await page.goto('/');
       await settled(page);
       await expect(page.getByTestId('scope-hidden-overlay')).toBeVisible();
-      prepared.sendControl(RECOVERING_EVENT);
+      await prepared.sendControl(RECOVERING_EVENT);
       await expect(restoring).toBeVisible({ timeout: 5_000 });
       await expectScopeMessageClearPortrait(page, restoring, 'rx-audio-restoring', `${at}/button-restoring`);
       await expectTurnOnClear(page, 'rx-audio-restoring', `${at}/button-restoring`);
-      prepared.sendControl(LIVE_EVENT);
+      await prepared.sendControl(LIVE_EVENT);
 
       prepared.setState(hiddenScopeWithFailureState);
       await page.goto('/');
@@ -1177,10 +1192,10 @@ test('portrait: no status line covers a button or the frequency', async ({ page 
     'portrait: the frequency display was not collected').toBe(true);
 
   // Restoring.
-  prepared.sendControl(RECOVERING_EVENT);
+  await prepared.sendControl(RECOVERING_EVENT);
   await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
   await expectNoControlCovered(page, 'rx-audio-restoring', baseline, 'portrait/restoring');
-  prepared.sendControl(LIVE_EVENT);
+  await prepared.sendControl(LIVE_EVENT);
   await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
 
   // Failure with Retry, then the longer refusal text after Retry.
@@ -1219,10 +1234,10 @@ test('portrait: no status line covers a button or the frequency', async ({ page 
     const variantBaseline = await collectControls(page);
     expect(variantBaseline.length, `portrait/${owed.name}: the collected control list is suspiciously short`)
       .toBeGreaterThanOrEqual(8);
-    prepared.sendControl(RECOVERING_EVENT);
+    await prepared.sendControl(RECOVERING_EVENT);
     await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
     await expectNoControlCovered(page, 'rx-audio-restoring', variantBaseline, `portrait/${owed.name}-restoring`);
-    prepared.sendControl(LIVE_EVENT);
+    await prepared.sendControl(LIVE_EVENT);
     await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
   }
 });
@@ -1244,10 +1259,10 @@ test('landscape: no status line covers a button or the frequency', async ({ page
     'landscape: the frequency display was not collected').toBe(true);
 
   // Restoring.
-  prepared.sendControl(RECOVERING_EVENT);
+  await prepared.sendControl(RECOVERING_EVENT);
   await expect(page.getByTestId('rx-audio-restoring')).toBeVisible({ timeout: 5_000 });
   await expectNoControlCovered(page, 'rx-audio-restoring', baseline, 'landscape/restoring');
-  prepared.sendControl(LIVE_EVENT);
+  await prepared.sendControl(LIVE_EVENT);
   await expect(page.getByTestId('rx-audio-restoring')).toHaveCount(0);
 
   // Failure with Retry, then the longer refusal text after Retry.
@@ -1428,7 +1443,7 @@ for (const [locale, catalog] of REFUSAL_LOCALES) {
         prepared.setState(mockState);
         await page.goto('/');
         await settled(page);
-        prepared.sendControl(RECOVERING_EVENT);
+        await prepared.sendControl(RECOVERING_EVENT);
         await measureLine('rx-audio-restoring', `${locale} ${viewport.label}/restoring`);
         prepared.setState(disconnectedWithFailureState);
         await page.goto('/');
@@ -1589,7 +1604,7 @@ for (const viewport of PORTRAIT_VIEWPORTS) {
 
     // The fault arrives with the page left scrolled.
     prepared.setManaged(managedFault);
-    prepared.sendControl({ type: 'event', name: 'managed_transmit_changed' });
+    await prepared.sendControl({ type: 'event', name: 'managed_transmit_changed' });
     const warning = page.getByTestId('tx-fault-recovery');
     await expect(warning).toBeVisible();
     const note = page.getByTestId('tx-fault-reset-blocked');
@@ -1765,7 +1780,7 @@ for (const viewport of LANDSCAPE_VIEWPORTS) {
             prepared.setState(hiddenScopeState);
             await page.goto('/');
             await settled(page);
-            prepared.sendControl(RECOVERING_EVENT);
+            await prepared.sendControl(RECOVERING_EVENT);
             await expect(restoring).toBeVisible({ timeout: 5_000 });
           } },
       ];
@@ -1903,14 +1918,14 @@ test('landscape 844x390, divider at minimum: a recovery shorter than the restori
 
   // The event arrives: the line is in the DOM, still hidden — and it keeps
   // its layout space, which must not move Resume.
-  prepared.sendControl(RECOVERING_EVENT);
+  await prepared.sendControl(RECOVERING_EVENT);
   await expect(restoring).toBeAttached();
   await hidden('landscape: the restoring line is not hidden under the hold');
   const whileHidden = await resumeBox();
 
   // The recovery ends with the line never shown: still hidden, then gone.
   await hidden('landscape: the restoring line appeared before the recovery ended');
-  prepared.sendControl(LIVE_EVENT);
+  await prepared.sendControl(LIVE_EVENT);
   await expect(restoring).toHaveCount(0);
   const after = await resumeBox();
 
@@ -1923,7 +1938,7 @@ test('landscape 844x390, divider at minimum: a recovery shorter than the restori
 
   // A longer recovery: the line mounts under the hold, the hold is
   // released, the line appears, and Resume ends below it.
-  prepared.sendControl(RECOVERING_EVENT);
+  await prepared.sendControl(RECOVERING_EVENT);
   await expect(restoring).toBeAttached();
   await hidden('landscape: the restoring line of the longer recovery is not hidden under the hold');
   await release();
@@ -1968,7 +1983,7 @@ test('landscape 844x390, divider at minimum: a link loss during the restoring li
   await holdRestoringDelay(page);
 
   // The event arrives: the line is in the DOM, still hidden.
-  prepared.sendControl(RECOVERING_EVENT);
+  await prepared.sendControl(RECOVERING_EVENT);
   await expect(restoring).toBeAttached();
   await expect(restoring, 'landscape: the restoring line is not hidden under the hold').toHaveCSS('visibility', 'hidden');
 
@@ -1979,7 +1994,7 @@ test('landscape 844x390, divider at minimum: a link loss during the restoring li
     ...disconnectedHiddenScopeState, revision: 2, stateRevision: 2, freshnessRevision: 2,
   };
   prepared.setState(linkLost);
-  prepared.sendControl({ type: 'state_update', data: { ...linkLost, type: 'full', data: linkLost } });
+  await prepared.sendControl({ type: 'state_update', data: { ...linkLost, type: 'full', data: linkLost } });
   await expect(restoring).toHaveCount(0);
   await expect(linkLine).toBeVisible();
 
