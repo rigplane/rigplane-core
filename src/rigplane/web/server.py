@@ -66,6 +66,7 @@ from ..core.acquisition_scheduler import (
 from ..core.state_diagnostics import StateDiagnosticsRecorder
 from ..core.command_service import (
     COMMAND_OUTCOME_INVALIDATED,
+    FrequencyRefusal,
     CommandExecutionResult,
     CommandService,
     command_intent_from_request,
@@ -3593,13 +3594,23 @@ class WebServer:
             if outcome == COMMAND_OUTCOME_INVALIDATED
             else "commandExecutionFailed"
         )
+        params = {"reason": reason}
+        refusal = FrequencyRefusal.from_details(event.details)
+        if refusal is not None:
+            # MOR-6250: no ``reason`` here -- the toast would append its
+            # English text to the translated line.
+            code = "frequencyRefused"
+            params = {
+                "requested": f"{refusal.requested_hz / 1e6:.6f}",
+                "kept": f"{refusal.kept_hz / 1e6:.6f}",
+            }
         self.send_notification_to_session(
             session_id,
             "error",
             f"Command failed: {reason}",
             "command",
             code=code,
-            params={"reason": reason},
+            params=params,
         )
         self._send_lifecycle(event)
 
@@ -3706,6 +3717,17 @@ class WebServer:
             if details.get("outcome") != COMMAND_OUTCOME_INVALIDATED:
                 return False
             public_details = {"outcome": COMMAND_OUTCOME_INVALIDATED}
+        elif event.state == "failed" and set(details) == {
+            "session_id",
+            "outcome",
+            "requestedHz",
+            "keptHz",
+        }:
+            # MOR-6250: the frequencies ride on the notification; the
+            # lifecycle frame only names the outcome.
+            if FrequencyRefusal.from_details(details) is None:
+                return False
+            public_details = {"outcome": FrequencyRefusal.OUTCOME}
         elif set(details) != {"session_id"}:
             return False
         acknowledged = any(

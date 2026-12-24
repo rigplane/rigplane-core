@@ -364,6 +364,7 @@
   "core.toast.commandNotSentReconnecting": "コマンドは送信されませんでした — 再接続中です",
   "core.toast.commandExecutionFailed": "コマンドを実行できませんでした: {reason}",
   "core.toast.commandLinkLost": "無線機への接続が中断されたため、コマンドはキャンセルされました。もう一度お試しください。",
+  "core.toast.frequencyRefused": "無線機は {requested} MHz を受け付けず、{kept} MHz のままです。",
   "core.toast.memoryChannelUnknown": "無線機はメモリモードですが、選択中のチャンネルを報告していないため、矢印でチャンネルを送れません。メモリーの一覧でチャンネルを選んでください。",
   "core.toast.memoryStepUnsupported": "この無線機では矢印でメモリチャンネルを送れません。メモリーの一覧でチャンネルを選んでください。",
   "core.toast.controllerBusy": "リモート制御は別のクライアントが使用中です。解放されてから接続してください。",

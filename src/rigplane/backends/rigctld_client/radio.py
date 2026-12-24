@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Sequence
 
@@ -14,6 +14,7 @@ from ...exceptions import ConnectionError as RadioConnectionError
 from ...exceptions import TimeoutError as RadioTimeoutError
 from ...core.capabilities import CAP_FILTER_WIDTH_READBACK
 from ...core.command_dispatch import ManagedWriteAdmission, execute_command_intent
+from ...core.command_service import FrequencyRefusal
 from ...core.radio_protocol import (
     PhysicalWriteReadbackResult,
     PhysicalWriteReadbackStatus,
@@ -584,12 +585,11 @@ class RigctldClientObservationPoller:
             self._frequency_check = replace(check, seen_unchanged=True)
             return
         self._frequency_check = None
-        refusal = CommandError(
-            f"The radio did not accept {check.requested / 1e6:.6f} MHz "
-            f"and stayed on {observed / 1e6:.6f} MHz."
-        )
+        refusal = FrequencyRefusal(requested_hz=check.requested, kept_hz=observed)
         logger.warning("rigctld-client frequency refused: %s", refusal)
-        self._mark_queued_command_failed(check.entry, refusal)
+        self._mark_queued_command_failed(
+            check.entry, CommandError(str(refusal)), details=refusal.to_details()
+        )
 
     def _track_readback_entry(
         self, command: Any, correlation: _ReadbackCorrelation | None
@@ -741,12 +741,15 @@ class RigctldClientObservationPoller:
     def _mark_queued_command_failed(
         entry: "CommandQueueEntry",
         exc: BaseException,
+        *,
+        details: Mapping[str, Any] | None = None,
     ) -> None:
         if entry.command_service is None or entry.command_id is None:
             return
         params: dict[str, Any] = {
             "message": str(exc) or None,
             "session_id": entry.session_id,
+            "details": details,
         }
         if entry.source is not None:
             params["source"] = entry.source

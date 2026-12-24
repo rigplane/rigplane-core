@@ -13,6 +13,7 @@ from rigplane.backends.rigctld_client import RigctldClientRadio
 from rigplane.core.command_service import (
     CommandExecutionResult,
     CommandService,
+    FrequencyRefusal,
     command_intent_from_request,
 )
 from rigplane.core.state_pipeline_contracts import CommandIntent, CommandLifecycleEvent
@@ -79,7 +80,10 @@ async def test_a_frequency_the_radio_refused_is_reported_to_its_sender() -> None
             await rig.poll()
             (failure,) = rig.failures()
             assert failure.command_id == "refused"
-            assert failure.details == {"session_id": "page"}
+            assert failure.details == {
+                "session_id": "page",
+                **FrequencyRefusal(_REFUSED, _START).to_details(),
+            }
             assert failure.message == (
                 "The radio did not accept 175.000000 MHz and stayed on 145.500000 MHz."
             )

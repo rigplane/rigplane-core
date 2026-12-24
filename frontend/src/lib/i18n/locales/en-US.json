@@ -337,6 +337,7 @@
   "core.toast.commandNotSentReconnecting": "Command not sent — reconnecting",
   "core.toast.commandExecutionFailed": "Command failed: {reason}",
   "core.toast.commandLinkLost": "Connection to the radio was interrupted; the command was cancelled. Try again.",
+  "core.toast.frequencyRefused": "The radio did not accept {requested} MHz and stayed on {kept} MHz.",
   "core.toast.memoryChannelUnknown": "The radio is in memory mode but did not report the selected channel, so the arrows cannot step channels. Select the channel in the Memory list.",
   "core.toast.memoryStepUnsupported": "The arrows cannot step memory channels on this radio. Select the channel in the Memory list.",
   "core.toast.controllerBusy": "Remote control is held by another client. Connect once it is released.",
