@@ -123,6 +123,13 @@ describe('MemoryWindow — the radio place', () => {
     expect(root.querySelector('[data-testid="mw-progress"]')).toBeNull();
   });
 
+  it('the header shows the memory channel the radio is on, and nothing outside memory mode (MOR-5861)', () => {
+    const tag = { channel: 25, name: null, text: 'MEM 25', forms: ['MEM 25', 'M25'] };
+    const root = render({ memoryTag: tag });
+    expect(root.querySelector('.mw-header [data-testid="memory-return"]')?.textContent).toContain('MEM 25');
+    expect(render().querySelector('[data-testid="memory-return"]')).toBeNull();
+  });
+
   it('a click tunes a stored channel; the unreadable row never tunes', async () => {
     const radio = radioOf();
     const root = render({ radio });
