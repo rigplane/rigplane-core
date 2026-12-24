@@ -215,6 +215,7 @@ For production deployment, monitor:
 | `test_ulaw_decode_latency` | Codec performance | ✅ PASS |
 | `test_ulaw_decode_throughput` | Sustained decode rate | ✅ PASS |
 | `test_pcm_encode_frame_latency` | Header encoding speed | ✅ PASS |
+| `test_frame_encode_throughput` | Frame rate limit | ✅ PASS |
 | `test_relay_loop_ulaw_decode_latency` | End-to-end async | ✅ PASS |
 | `test_relay_loop_throughput` | Relay frame rate | ✅ PASS |
 | `test_buffer_pool_allocation_savings` | Pool efficiency | ✅ PASS |

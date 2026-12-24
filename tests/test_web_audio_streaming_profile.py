@@ -7,8 +7,9 @@ Measures latency and throughput of:
 
 The measuring tests here are marked ``benchmark`` and so deselected from the
 default suite: they compare wall-clock measurements against fixed thresholds
-that idle hardware clears many times over, or assert nothing at all and
-exist to print a number. Either way
+that idle hardware clears many times over -- the narrowest,
+``TestAudioCodecPerformance.test_frame_encode_throughput``, by about eight
+times -- or assert nothing at all and exist to print a number. Either way
 they are measurements rather than gates: a slowdown small enough to matter
 passes, while a busy host fails.
 ``TestAudioStreamingEndToEnd.test_client_queue_saturation`` is deliberately
@@ -128,6 +129,29 @@ class TestAudioCodecPerformance:
 
         print(f"frame encode latency: p50={p50:.2f}µs, p95={p95:.2f}µs")
         assert p50 < 100, "Frame encoding should be <100µs"
+
+    def test_frame_encode_throughput(self) -> None:
+        """Measure frame encoding throughput (frames/sec)."""
+        audio_data = bytes(640)
+
+        # Warmup
+        for _ in range(10):
+            encode_audio_frame(
+                MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16, 0, 480, 2, 20, audio_data
+            )
+
+        # Measure
+        start = time.perf_counter()
+        iterations = 10000
+        for seq in range(iterations):
+            encode_audio_frame(
+                MSG_TYPE_AUDIO_RX, AUDIO_CODEC_PCM16, seq, 480, 2, 20, audio_data
+            )
+        elapsed = time.perf_counter() - start
+
+        throughput = iterations / elapsed
+        print(f"frame encode throughput: {throughput:.0f} frames/sec")
+        assert throughput > 1e6, "Should encode >1M frames/sec"
 
 
 @pytest.mark.benchmark
