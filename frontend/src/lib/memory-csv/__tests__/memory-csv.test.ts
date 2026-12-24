@@ -86,8 +86,29 @@ describe('exportMemoryCsv', () => {
     expect(header).toBe('Location,Name,Frequency,Duplex,Offset,Tone,Mode,Skip,Comment,URCALL,RPT1CALL,RPT2CALL,DVCODE');
     const both = exportMemoryCsv([simplex(), repeater()]).csv;
     expect(both.split('\n')[0]).toContain(',rToneFreq,Mode,');
-    expect(written(both, 1).rToneFreq).toBe('');
     expect(written(both, 2).rToneFreq).toBe('88.5');
+  });
+
+  // CHIRP refuses a row with a blank cell in a tone or DTCS column that is
+  // present, and does not show the value where Tone is blank.
+  it('fills every tone and DTCS cell of a mixed list: the channel value, else the neutral one', () => {
+    const toned = { ...repeater(), toneCentiHz: 10_000, tsqlCentiHz: 12_300 };
+    const { csv, rows } = exportMemoryCsv([simplex(), toned, { ...dtcsSimplex(), dtcsCode: 754, dtcsPolarity: 0x10 }]);
+    const values = (row: number): string[] => {
+      const cell = written(csv, row);
+      return [cell.Tone, cell.rToneFreq, cell.cToneFreq, cell.DtcsCode, cell.DtcsPolarity];
+    };
+    expect(values(1)).toEqual(['', '88.5', '88.5', '023', 'NN']);
+    expect(values(2)).toEqual(['Tone', '100.0', '123.0', '023', 'NN']);
+    expect(values(3)).toEqual(['DTCS', '88.5', '88.5', '754', 'RN']);
+    expect(rows.flatMap((row) => row.notes)).toEqual([]);
+  });
+
+  it('gives a channel whose tone is unknown neutral values too, with Tone blank', () => {
+    const { csv } = exportMemoryCsv([{ ...repeater(), toneCentiHz: null }, repeater()]);
+    expect(written(csv, 1)).toMatchObject({
+      Tone: '', rToneFreq: '88.5', Comment: 'tone on; values not reported by the radio',
+    });
   });
 
   it('writes one exact row under its header', () => {
@@ -670,7 +691,13 @@ describe('round trip', () => {
     expect(exported.rows.every((row) => row.ok)).toBe(true);
     const imported = importMemoryCsv(exported.csv);
     expect(imported.fileError).toBeNull();
-    expect(imported.channels).toEqual(channels);
+    // The neutral values come back with a blank Tone, so no channel gains a tone.
+    const neutral = { toneCentiHz: 8_850, dtcsCode: 23, dtcsPolarity: 0 };
+    expect(imported.channels).toEqual([
+      { ...simplex(), ...neutral },
+      { ...repeater(), ...neutral },
+      { ...dtcsSimplex(), ...neutral },
+    ]);
   });
 
   it('keeps each of the four DTCS polarity bytes through export and back', () => {
