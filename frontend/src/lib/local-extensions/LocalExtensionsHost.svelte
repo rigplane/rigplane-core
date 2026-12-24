@@ -1063,12 +1063,16 @@
     white-space: nowrap;
   }
 
+  /* Above the resize handles so every button takes its own click; the 8px top
+     and right margin stays the handles'. */
   .local-extension-tools {
+    position: relative;
+    z-index: 4;
     display: flex;
     flex: 0 0 auto;
     align-items: center;
     gap: 2px;
-    padding: 4px;
+    margin: 8px 8px 4px 4px;
   }
 
   .local-extension-tools button,

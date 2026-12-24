@@ -460,4 +460,57 @@ for (const inset of [0, 48]) {
       await fits(surface, inset + margin, height - margin);
     });
   }
+
+  for (const mode of ['floating', 'dock-left', 'dock-right', 'dock-bottom']) {
+    test(`${mode} header buttons stay clickable under resize handles with ${inset}px chrome`, async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.route('**/api/local/v1/ui/manifest', (route) => route.fulfill({ json: {
+        version: 1, host_api: '2.0', extensions: [
+          { id: 'geometry', title: 'Geometry', mount: 'floating-overlay', entry: '/geometry-extension.js' },
+        ],
+      } }));
+      await page.route('**/geometry-extension.js', (route) => route.fulfill({
+        contentType: 'text/javascript',
+        body: 'window.rigplaneExtensionHost.register({id:"geometry",render(node){node.textContent="Geometry";}});',
+      }));
+      await open(page, '/fixtures/spectrum-witness.html', inset);
+      await page.evaluate(async (dockMode) => {
+        const meta = document.createElement('meta');
+        meta.name = 'rigplane-local-supervisor';
+        document.head.append(meta);
+        localStorage.setItem('rigplane:local-extension-dock-layout:v1', JSON.stringify({
+          version: 1, extensions: { geometry: { mode: dockMode } },
+        }));
+        const sveltePath = '/node_modules/.vite/deps/svelte.js';
+        const hostPath = '/src/lib/local-extensions/LocalExtensionsHost.svelte';
+        const { mount } = await import(sveltePath);
+        const { default: Host } = await import(hostPath);
+        mount(Host, { target: document.body });
+      }, mode);
+      await expect(page.locator('.local-extension-panel')).toBeVisible();
+      // Every corner of every header button hits that button, and every
+      // handle keeps a point of its own to grab.
+      const report = await page.locator('.local-extension-panel').evaluate((panel) => {
+        const covered: string[] = [];
+        for (const button of panel.querySelectorAll('.local-extension-tools button')) {
+          const r = button.getBoundingClientRect();
+          // 3px in: the button's rounded corner itself is not clickable.
+          for (const [x, y] of [[r.left + 3, r.top + 3], [r.right - 3, r.top + 3], [r.left + 3, r.bottom - 3], [r.right - 3, r.bottom - 3]]) {
+            if (!button.contains(document.elementFromPoint(x, y))) covered.push(`${button.getAttribute('aria-label')} at ${x},${y}`);
+          }
+        }
+        const unreachable: string[] = [];
+        for (const handle of panel.querySelectorAll('[data-local-extension-resize]')) {
+          const r = handle.getBoundingClientRect();
+          const xs = [r.left + 2, r.left + r.width / 2, r.right - 2];
+          const ys = [r.top + 2, r.top + r.height / 2, r.bottom - 2];
+          if (!xs.some((x) => ys.some((y) => document.elementFromPoint(x, y) === handle))) {
+            unreachable.push(handle.getAttribute('data-local-extension-resize')!);
+          }
+        }
+        return { covered, unreachable };
+      });
+      expect(report).toEqual({ covered: [], unreachable: [] });
+    });
+  }
 }
