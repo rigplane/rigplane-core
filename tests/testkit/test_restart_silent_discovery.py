@@ -33,6 +33,7 @@ def _client(sim: MockIcomRadio) -> IcomRadio:
     )
 
 
+@pytest.mark.realtime(reason="real UDP sockets and dark window of the simulator")
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_restart_connects_as_soon_as_discovery_is_answered(

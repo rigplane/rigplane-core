@@ -212,7 +212,7 @@ class _BusyRadio:
     model = "IC-7610"
     capabilities: set[str] = set()
 
-    def __init__(self, *, retry_in_seconds: float = 30.0) -> None:
+    def __init__(self, *, retry_in_seconds: float | None = 30.0) -> None:
         self.connected = False
         self.control_connected = False
         self.radio_ready = False
@@ -651,6 +651,35 @@ async def test_runtime_reports_busy_session_during_startup_busy_hold() -> None:
             "busy": True,
             "retryInSeconds": 30.0,
         }
+    finally:
+        await server.stop()
+        await rig.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_silent_radio_is_not_reported_in_use() -> None:
+    """MOR-6463: the hold without a retry number is unanswered discovery.
+
+    Nothing answered "busy", so no surface may say the radio is in use;
+    it is only not ready yet.
+    """
+    radio = _BusyRadio(retry_in_seconds=None)
+    rig, server, _rig_port = await _start_busy_stack(radio, _busy_poller())
+    try:
+        status, payload = await _get_json(server, "/readyz")
+        assert status == 503
+        assert payload == {"status": "not_ready", "radioReady": False}
+
+        _status, payload = await _get_json(server, "/api/v1/info")
+        assert payload["connection"]["session"] == {
+            "busy": False,
+            "retryInSeconds": None,
+        }
+
+        _status, payload = await _get_json(server, "/api/v1/runtime")
+        station = payload["station"]
+        assert station["readiness"] != "radio_session_busy"
+        assert station["health"]["likelyCause"] != "radio_session_busy"
     finally:
         await server.stop()
         await rig.stop()

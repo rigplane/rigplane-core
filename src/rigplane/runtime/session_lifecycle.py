@@ -777,10 +777,9 @@ class CoreRadioSessionLifecycle:
         self._connecting_started: float | None = None
         self._recovery_attempt: int | None = None
         # Start-up busy-hold signal (MOR-3391 part 2): set while a
-        # first-connect busy or silent-discovery cooldown owns the loop,
-        # cleared on
-        # CONNECTED/DISCONNECTED. Upper layers (CLI start-up, the web
-        # wire) wait on / read this instead of the private lifecycle, so a
+        # first-connect busy cooldown or a silent-discovery retry owns the
+        # loop, cleared on CONNECTED/DISCONNECTED. Upper layers (CLI
+        # start-up, the web wire) wait on / read this instead of the private lifecycle, so a
         # start-up hold can serve not-ready while the same connect keeps
         # running. An automatic reconnect's busy wait sets it too
         # (MOR-6378); a user Connect's busy retries never set it.
@@ -974,12 +973,14 @@ class CoreRadioSessionLifecycle:
                     )
                     continue
                 # MOR-3391 part 1b(c): on the FIRST connect (policy on) a
-                # discovery timeout before any busy reject retries at the
-                # first-connect busy cadence — at most
-                # ``_first_connect_discovery_retries`` retries — then stays
-                # fatal with today's message.  A busy reject on any retry
-                # hands back to the busy rules above; reconnects (or the
-                # policy off) stay fatal, exactly as before.
+                # discovery timeout before any busy reject is retried at
+                # most ``_first_connect_discovery_retries`` times, then stays
+                # fatal with today's message.  The radio refused nothing and
+                # no login was sent, so no busy cooldown applies (MOR-6463):
+                # each discovery already listens for ten seconds.  A busy
+                # reject on any retry hands back to the busy rules above;
+                # reconnects (or the policy off) stay fatal, exactly as
+                # before.
                 if (
                     first_busy_started_at is None
                     and not self._connected_once
@@ -996,21 +997,9 @@ class CoreRadioSessionLifecycle:
                         silent_discovery_attempts
                         <= self._first_connect_discovery_retries
                     ):
-                        cooldown = self._first_connect_busy_cooldown_s
-                        if cooldown is None:
-                            cooldown = self._reject_cooldown_s
-                        self._connecting_started = None
-                        self._cooldown_total_s = cooldown
-                        self._cooldown_deadline = time.monotonic() + cooldown
+                        # Upper layers serve not-ready while this connect
+                        # keeps trying; no cooldown, so no countdown.
                         self.startup_busy_hold_event.set()
-                        self._emit(
-                            LifecycleState.COOLDOWN,
-                            cooldown_remaining_s=cooldown,
-                        )
-                        try:
-                            await asyncio.sleep(cooldown)
-                        finally:
-                            self._cooldown_deadline = None
                         continue
                 raise
 

@@ -476,9 +476,9 @@ def _serve_with_startup_busy_hold(server: WebServer) -> None:
         return
     server._served_with_startup_busy_hold = True
     logger.warning(
-        "startup gate: another session holds the radio (start-up busy "
-        "hold); serving not-ready while the first connect keeps retrying "
-        "in the background."
+        "startup gate: the radio has granted no session yet (busy, or not "
+        "answering discovery); serving not-ready while the first connect "
+        "keeps retrying in the background."
     )
 
 

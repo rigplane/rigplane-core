@@ -954,7 +954,8 @@ class CoreRadio(ScopeRuntimeMixin, AudioRuntimeMixin, DualRxRuntimeMixin):
 
         Read-only for consumers: wait on it or probe ``is_set()``, never
         set or clear it. The session lifecycle sets it when the first
-        connect enters one of these cooldowns, and when an automatic
+        connect enters one of these cooldowns or retries an unanswered
+        discovery (no cooldown, so no retry countdown), and when an automatic
         reconnect waits out a busy refusal (MOR-6378), and clears it on
         CONNECTED/DISCONNECTED; a user Connect's busy retries never set it.
         Lets start-up serve not-ready while the same connect keeps running.

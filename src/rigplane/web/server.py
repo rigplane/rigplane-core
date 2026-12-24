@@ -2054,14 +2054,16 @@ class WebServer:
         Read through the radio's public busy surface only; a radio
         without it is never busy. The retry number is the live cooldown
         remainder while one runs, else the hold's cooldown between two
-        busy passes.
+        busy passes. A hold without a number is a radio that has not
+        answered discovery yet (MOR-6463): nothing said "in use", so it is
+        not reported as busy.
         """
         event = getattr(self._radio, "startup_busy_hold_event", None)
         if not isinstance(event, asyncio.Event) or not event.is_set():
             return False, None
         retry = getattr(self._radio, "startup_busy_hold_retry_in_seconds", None)
         if isinstance(retry, bool) or not isinstance(retry, (int, float)):
-            return True, None
+            return False, None
         return True, float(retry)
 
     def _connection_identity_payload(self) -> ConnectionIdentityRecord | None:
@@ -5027,20 +5029,17 @@ class WebServer:
         self, writer: asyncio.StreamWriter, headers: dict[str, str] | None = None
     ) -> None:
         ready = self._radio_ready()
-        busy, retry = self._startup_busy_hold()
-        if busy and not ready:
+        _busy, retry = self._startup_busy_hold()
+        if retry is not None and not ready:
             # MOR-3391 part 2: the first connect is waiting out a busy
             # reject while HTTP already serves. Every other not-ready body
             # stays exactly {"status": "not_ready", "radioReady": false}.
-            # The 0.0 is unreachable with the production radio (its event
-            # is set only with a live cooldown); it guards doubles that
-            # set the event without a retry number.
             body = json.dumps(
                 {
                     "status": "not_ready",
                     "radioReady": False,
                     "reason": "session_busy",
-                    "retryInSeconds": retry if retry is not None else 0.0,
+                    "retryInSeconds": retry,
                 },
                 separators=(",", ":"),
             ).encode()
@@ -5107,19 +5106,13 @@ class WebServer:
         backend = getattr(radio, "backend_id", None) if radio is not None else None
         radio_payload = self._radio_runtime_payload()
         health = self._build_radio_health()
-        busy, retry = self._startup_busy_hold()
-        if busy:
+        _busy, retry = self._startup_busy_hold()
+        if retry is not None:
             readiness = "radio_session_busy"
-            if retry is not None:
-                message = (
-                    "The radio may still be closing the previous session; "
-                    f"reconnecting in {retry:.0f} s."
-                )
-            else:
-                message = (
-                    "The radio may still be closing the previous session; "
-                    "reconnecting automatically."
-                )
+            message = (
+                "The radio may still be closing the previous session; "
+                f"reconnecting in {retry:.0f} s."
+            )
         elif self._operator_disconnect_active():
             readiness = "operator_disconnected"
             message = "Disconnected by the operator."
