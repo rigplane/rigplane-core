@@ -79,7 +79,8 @@
     deriveMemoryPanelProps, getMemoryHandlers,
     getMemoryActionState, requestRadioClear, requestRadioStore,
   } from '$lib/runtime/adapters/panel-adapters';
-  import { rfPowerScale, singleReadoutAbSelection, toRitXitProps } from '$lib/runtime/props/panel-props';
+  import { publishMemoryNames } from '$lib/runtime/memory-names.svelte';
+  import { rfPowerScale, singleReadoutAbSelection, toRitXitProps, tuningSourceView } from '$lib/runtime/props/panel-props';
   import type { SemanticSurfaceName } from '../../presentation/layouts/contract';
   import {
     compositionSurfaces, useSurfacePlan, zoneShowsSurface,
@@ -885,6 +886,8 @@
       onClear: (request) => requestRadioClear(request, readSlot),
     };
   });
+  // MOR-5861: the memory tag names a recalled channel from the list it came from.
+  $effect(() => publishMemoryNames(memoryBook.entries));
   /** The radio's observed memory channel; the group is unreported, never guessed. */
   let memoryRx = $derived.by(() => {
     const state = runtime.state;
@@ -2186,7 +2189,7 @@
       tuner: view.radioWideIndicators?.atu,
       vox: view.txAux?.vox,
       dialLock: view.radioWideIndicators?.dialLock,
-      vfoMemory: hasTuningSource ? vfoMemoryField(runtime.state?.tuningSource) : undefined,
+      vfoMemory: hasTuningSource ? vfoMemoryField(tuningSourceView(runtime.state)?.source) : undefined,
       onToggleTuner: txAuxIntents.onAtuToggle,
       onToggleVox: txAuxIntents.onVoxToggle,
       onToggleDialLock: toggleDialLock,
