@@ -492,4 +492,134 @@ describe('controller protocol v1 client', () => {
     await client.prepare();
     expect(client.protocols()).toEqual([`rigplane-controller-v1.${key}`]);
   });
+
+  // MOR-4646: the load-time session request may fail in a way that can pass
+  // (no answer, a timeout, a 5xx in the station's place). The page goes on
+  // sessionless and the client's own heartbeat tick asks again, until one
+  // request succeeds or the client is disposed.
+  it('asks the failed load-time session request again on the next heartbeat tick (MOR-4646)', async () => {
+    let posts = 0;
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        posts += 1;
+        if (posts === 1) throw new TypeError('Failed to fetch');
+        return response(grant, 201);
+      }
+      return response({ ...status, mode: 'local' });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { ControllerClient } = await import('../controller-client');
+    const client = new ControllerClient();
+    await client.prepare();
+    expect(posts).toBe(1);
+    expect(client.session).toBe(false);
+    expect(client.active).toBe(true); // the page goes on, sessionless, as today
+    const reauth = vi.fn();
+    client.onReauth(reauth);
+    // The retried claim runs inside the tick; vi.waitFor advances the fake
+    // timers until it settles (the same pattern the refusal tests above use).
+    await vi.waitFor(() => expect(posts).toBe(2));
+    await vi.waitFor(() => expect(client.session).toBe(true));
+    expect(client.headers()).toEqual({ 'X-RigPlane-Controller': key });
+    expect(client.protocols()).toEqual([`rigplane-controller-v1.${key}`]);
+    // The channels that opened sessionless re-attach with the fresh key.
+    expect(reauth).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(posts).toBe(2); // the retry ended with the session
+    await client.release();
+    expect(fetcher.mock.calls.at(-1)?.[1]).toMatchObject({
+      method: 'DELETE', headers: { 'X-RigPlane-Controller': key }, redirect: 'error',
+    });
+  });
+
+  it.each([
+    { flavour: 'no answer', fail: () => Promise.reject(new TypeError('Failed to fetch')) },
+    { flavour: 'a 503 in the station\'s place', fail: () => Promise.resolve(response({}, 503)) },
+  ])('keeps asking once per tick while the failure can pass ($flavour)', async ({ fail }) => {
+    let posts = 0;
+    const fetcher = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        posts += 1;
+        return posts <= 3 ? fail() : Promise.resolve(response(grant, 201));
+      }
+      return Promise.resolve(response({ ...status, mode: 'local' }));
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { ControllerClient } = await import('../controller-client');
+    const client = new ControllerClient();
+    await client.prepare();
+    await vi.waitFor(() => expect(posts).toBe(3));
+    expect(client.session).toBe(false);
+    expect(client.active).toBe(true); // still no refusal, no delay for the user
+    await vi.waitFor(() => expect(client.session).toBe(true));
+    expect(posts).toBe(4);
+    expect(client.headers()).toEqual({ 'X-RigPlane-Controller': key });
+    await client.release();
+  });
+
+  it.each([
+    { error: 'controller_busy', code: 403 },
+    { error: 'remote_disabled', code: 403 },
+    { error: 'controller_invalid', code: 401 },
+  ])('never retries a real refusal ($error $code); the page stays sessionless as today', async (refusal) => {
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) =>
+      init?.method === 'POST' ? response({ error: refusal.error }, refusal.code)
+        : response({ ...status, mode: 'local' }));
+    vi.stubGlobal('fetch', fetcher);
+    const { ControllerClient } = await import('../controller-client');
+    const client = new ControllerClient();
+    await client.prepare();
+    expect(client.session).toBe(false);
+    expect(client.active).toBe(true);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    await client.release();
+    expect(fetcher.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+  });
+
+  it('stops asking once the client is disposed', async () => {
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') throw new TypeError('Failed to fetch');
+      return response({ ...status, mode: 'local' });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { ControllerClient } = await import('../controller-client');
+    const client = new ControllerClient();
+    await client.prepare();
+    await vi.waitFor(() =>
+      expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(3));
+    await client.release();
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(3);
+    expect(fetcher.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+  });
+
+  it('carries the late session token on a lock taken after the retry, never before it (MOR-4646)', async () => {
+    let posts = 0;
+    const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/controller') {
+        if (init?.method === 'POST') {
+          posts += 1;
+          if (posts === 1) throw new TypeError('Failed to fetch');
+          return response(grant, 201);
+        }
+        return response({ ...status, mode: 'local' });
+      }
+      return response({}, 202);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { controllerClient } = await import('../controller-client');
+    const { ManagedTransmitClient } = await import('../managed-transmit-client');
+    await controllerClient.prepare();
+    expect(controllerClient.session).toBe(false);
+    const managed = new ManagedTransmitClient();
+    // A lock taken while sessionless goes out without a token, as today.
+    await expect(managed.command('transmit_on')).resolves.toBe('accepted');
+    expect(new Headers(fetcher.mock.calls.at(-1)?.[1]?.headers).get('X-RigPlane-Controller')).toBeNull();
+    await vi.waitFor(() => expect(controllerClient.session).toBe(true));
+    // A lock taken after the late session carries its token from then on.
+    await expect(managed.command('transmit_on')).resolves.toBe('accepted');
+    expect(new Headers(fetcher.mock.calls.at(-1)?.[1]?.headers).get('X-RigPlane-Controller')).toBe(key);
+    await controllerClient.release();
+  });
 });

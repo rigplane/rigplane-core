@@ -126,6 +126,8 @@ export class ControllerClient {
   private sender: Sender | null = null;
   private lastAck = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** MOR-4646: the epoch whose load-time session request failed in a way that can pass; retried on the heartbeat tick. */
+  private sessionRetry: number | null = null;
   private losses = new Set<() => void>();
   private reauths = new Set<() => void>();
   private changes = new Set<() => void>();
@@ -415,6 +417,18 @@ export class ControllerClient {
         const code = record(value) && typeof value.error === 'string' && Object.hasOwn(messages, value.error)
           ? value.error as Code : 'controller_not_ready';
         throw new ControllerClientError(code);
+      } else if (granted === null || granted.status >= 500) {
+        // MOR-4646: a failure that can pass — no answer, a timeout, a 5xx in
+        // the station's place — is asked again on the client's own heartbeat
+        // tick, until it succeeds or the client is disposed. A real refusal
+        // (401/403, "another controller holds it") keeps today's sessionless
+        // behaviour for good, silent as before: one console line per failed
+        // request, never a notice to the user.
+        console.error(`[controller] session request failed (${
+          granted === null ? 'no answer' : `HTTP ${granted.status}`
+        }) — asking again on the heartbeat tick`);
+        this.sessionRetry = epoch;
+        if (this.timer === null) this.timer = setInterval(() => this.tick(), 2000);
       }
       this.prepared = true;
       this.changed();
@@ -454,11 +468,40 @@ export class ControllerClient {
     this.prepared = true;
     this.primaryReady = this.role === 'auxiliary';
     this.lastAck = this.clock();
-    if (this.role === 'primary') this.timer = setInterval(() => {
+    // A retry tick armed for a late session (MOR-4646) never becomes a second
+    // interval: the heartbeat tick is the same timer.
+    if (this.timer !== null) clearInterval(this.timer);
+    this.timer = this.role === 'primary' ? setInterval(() => this.tick(), 2000) : null;
+    return true;
+  }
+
+  /**
+   * The heartbeat tick. With a grant it is the watchdog and the heartbeat.
+   * Without one it owes the retry of a session request whose failure can pass
+   * (MOR-4646): one fresh claim per tick until it succeeds or the client is
+   * disposed — `invalidate()` clears the timer and the owed retry with it.
+   */
+  private tick(): void {
+    if (this.#grant !== null) {
       if (this.clock() - this.lastAck >= 6000) this.lose();
       else if (this.primaryReady) this.sendHeartbeat();
-    }, 2000);
-    return true;
+      return;
+    }
+    const epoch = this.sessionRetry;
+    this.sessionRetry = null;
+    if (epoch === null || epoch !== this._epoch || this.pending !== null) {
+      // Nothing is owed — a timer without a grant has no other work. A claim
+      // still in flight arms it again on its own outcome.
+      if (this.timer !== null) { clearInterval(this.timer); this.timer = null; }
+      return;
+    }
+    void this.prepare().then(() => {
+      // MOR-4646: the channels that opened sessionless fenced the old epoch,
+      // so the late session re-attaches them with the fresh key exactly as a
+      // re-claim does — owner token, audio leg and heartbeat from then on.
+      if (this.#grant === null) return;
+      for (const callback of [...this.reauths]) { try { callback(); } catch { /* isolate subscribers */ } }
+    }, () => { /* a refusal ends the retry; a failure that can pass re-armed it */ });
   }
 
   waitForPrimary(): Promise<void> {
@@ -494,6 +537,7 @@ export class ControllerClient {
     this.prepared = false;
     this.primaryReady = false;
     this.sender = null;
+    this.sessionRetry = null;
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
     if (!preserveWaiters) {
