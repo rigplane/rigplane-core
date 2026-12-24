@@ -74,7 +74,9 @@ type TrackedLifecycleCommand = {
 };
 
 const BACKOFF_BASE_MS = 1_000;
-const BACKOFF_MAX_MS = 30_000;
+// MOR-6378: after a long outage the next attempt must come within about 5 s
+// (plus jitter), not after up to 36 s — the cap is the whole fix.
+const BACKOFF_MAX_MS = 4_000;
 const HEARTBEAT_TIMEOUT_MS = 30_000;  // server may be idle on control WS
 const KEEPALIVE_INTERVAL_MS = 15_000; // send ping to prevent idle timeout
 const MAX_QUEUE_SIZE = 20;
@@ -1427,6 +1429,21 @@ const REFUSAL_NOTICE_DEBOUNCE_MS = 3_000;
 let lastRefusalNoticeAt = -Infinity;
 let lastNotSentNoticeAt = -Infinity;
 
+/**
+ * Says that `name` was refused because the radio link is down. The one owner
+ * of this notice and its debounce: `sendCommand` and a transmit start refused
+ * before it reaches `sendCommand` (MOR-6111) both report here.
+ */
+export function reportRadioLinkRefusal(name: string): void {
+  console.warn('[cmd] blocked while radio health is degraded', name);
+  const now = Date.now();
+  if (now - lastRefusalNoticeAt < REFUSAL_NOTICE_DEBOUNCE_MS) return;
+  lastRefusalNoticeAt = now;
+  _ctrl.emitLocalNotification(
+    'warning', 'Command not sent — link to the radio is degraded', 'commandRefusedLinkDegraded',
+  );
+}
+
 export function sendCommand(
   name: string,
   params: Record<string, unknown> = {},
@@ -1451,17 +1468,10 @@ export function sendCommand(
   // guard is what keeps the two policies from double-judging the same
   // command.)
   if (_ctrl.isConnected() && !isLiveRadioAvailable() && pttIntent(name, params) !== 'off') {
-    console.warn('[cmd] blocked while radio health is degraded', name);
     if (pttIntent(name, params) === null) {
       _ctrl.rejectNonPtt(commandId, 'radio health is degraded');
     }
-    const now = Date.now();
-    if (now - lastRefusalNoticeAt >= REFUSAL_NOTICE_DEBOUNCE_MS) {
-      lastRefusalNoticeAt = now;
-      _ctrl.emitLocalNotification(
-        'warning', 'Command not sent — link to the radio is degraded', 'commandRefusedLinkDegraded',
-      );
-    }
+    reportRadioLinkRefusal(name);
     return false;
   }
   return _ctrl.send({

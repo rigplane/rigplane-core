@@ -2510,6 +2510,15 @@
     color: var(--v2-bg-darkest, #000);
   }
 
+  /* MOR-6352: on the narrowest phones the four tuning keys at their 44px
+     floor, UNKEY and PTT do not fit side by side, and PTT would stand
+     half outside the screen. The fast keys give way while UNKEY shows. */
+  @media (max-width: 359px) {
+    .m-tuning-strip:has(.m-strip-unkey) .m-tune-fast {
+      display: none;
+    }
+  }
+
   .m-tune-step {
     flex: 1.2;
     display: flex;

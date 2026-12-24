@@ -2361,6 +2361,12 @@ for (const viewport of NOTICE_VIEWPORTS) {
       expect(await lamp.getAttribute('data-tx'), `${label}/owed: not the unconfirmed lamp`).toBe('uncertain');
       const unkey = page.locator(orientation === 'portrait' ? '[data-testid="ptt-strip-unkey"]' : '.m-ls-unkey');
       await expect(unkey, `${label}/owed: no UNKEY on the page — the test proves nothing`).toBeVisible();
+      // Both stand on the screen whole: 320 px has no room for all strip keys.
+      for (const key of [unkey, page.locator(orientation === 'portrait' ? '.ptt-fab' : '.m-ls-unkey')]) {
+        const box = (await key.boundingBox())!;
+        expect(box.x, `${label}/owed: a key starts outside the screen`).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width, `${label}/owed: a key ends outside the screen`).toBeLessThanOrEqual(viewport.width);
+      }
       await showTxNotices(prepared);
       await expectTxNotices(page, `${label}/owed`, locale);
       const foundB = await expectNoticeKeysClear(page, `${label}/owed`);

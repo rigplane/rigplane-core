@@ -3,6 +3,7 @@ import { setTxError } from '../../stores/audio.svelte';
 
 export type ManagedOperation = 'transmit_on' | 'force_off';
 export type PttOperation = 'ptt_on' | 'ptt_off';
+type StartOperation = 'ptt_on' | 'transmit_on';
 type Outcome = 'accepted' | 'rejected';
 
 export class LocalTxRefusal extends Error {
@@ -18,6 +19,8 @@ export interface ManagedTxDependencies {
   sendPtt(operation: PttOperation): Promise<Outcome>;
   submit(operation: ManagedOperation): Promise<Outcome>;
   onLatchRefusal?(error?: unknown): void;
+  /** MOR-6111: a start was refused or dropped because of the radio link. */
+  onRadioLinkRefusal?(operation: StartOperation): void;
   /** MOR-6111: page-known radio-link liveness — the same `isLiveRadioAvailable`
    * check `sendCommand` applies to a hold, wired in browser-dependencies to
    * stay inert while the control session is down. Absent in unit fakes. */
@@ -163,8 +166,8 @@ export class ManagedTxController {
       return true;
     }
     this.#stopPress = false;
-    if (this.dependencies.isLiveRadioAvailable && !this.dependencies.isLiveRadioAvailable()) {
-      this.#refuseLocalStart();
+    if (this.#radioLinkDown()) {
+      this.#refuseLocalStart('ptt_on');
       return false;
     }
     const generation = ++this.#generation;
@@ -205,9 +208,8 @@ export class ManagedTxController {
       if (this.#hasOwnLatch()) void this.forceOff({ repeat: true });
       return;
     }
-    if ((this.dependencies.isLiveRadioAvailable && !this.dependencies.isLiveRadioAvailable())
-      || !this.dependencies.snapshot().fresh) {
-      this.#refuseLocalStart();
+    if (this.#radioLinkDown() || !this.dependencies.snapshot().fresh) {
+      this.#refuseLocalStart('transmit_on');
       return;
     }
     const generation = ++this.#generation;
@@ -352,13 +354,20 @@ export class ManagedTxController {
    * live, or snapshot not fresh). A held first tap owns the keyed radio,
    * so it is released through the existing automatic hold release — which
    * sends `ptt_off` when `ptt_on` was sent, closes the microphone and goes
-   * idle — before the one established latch-refusal notice. A latched
-   * transmission that is on (flow 'transmit') is not touched.
+   * idle — before the one notice: the radio-link one when the link is
+   * down, the latch-refusal one when only the snapshot is not fresh. A
+   * latched transmission that is on (flow 'transmit') is not touched.
    */
-  #refuseLocalStart(): void {
+  #refuseLocalStart(operation: StartOperation): void {
+    const linkDown = this.#radioLinkDown();
     if (this.#flow === 'ptt') void this.pttOff({ automatic: true });
-    this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
+    if (linkDown) this.dependencies.onRadioLinkRefusal?.(operation);
+    else this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
     void this.refresh();
+  }
+
+  #radioLinkDown(): boolean {
+    return this.dependencies.isLiveRadioAvailable?.() === false;
   }
 
   /**
@@ -366,8 +375,9 @@ export class ManagedTxController {
    * waiting for the microphone and nothing was sent yet. Drop it the way
    * an unsent abandon does — the microphone closes, the flow goes idle, a
    * later release sends nothing and a new press works — and say so once
-   * through the established latch-refusal notice. A start that was
-   * already sent, and a transmission that is on, are not touched.
+   * through the radio-link notice: the radio connection was replaced, the
+   * control link is fine and the user has nothing to reconnect. A start that
+   * was already sent, and a transmission that is on, are not touched.
    */
   dropUnsentStart(): void {
     if (this.#flow === 'idle' || this.#onCycle === null || !('pending' in this.#onCycle)) return;
@@ -383,13 +393,14 @@ export class ManagedTxController {
     // marks or the unconfirmed-stop debts. The attempt flag is reset as
     // `abandonSession` does, or the next latch would send `ptt_off` for an
     // attempt that never went out (mor6111-press-link-drop-followup).
+    const operation = this.#flow === 'transmit' ? 'transmit_on' : 'ptt_on';
     ++this.#generation;
     this.#flow = 'idle';
     this.#pttAttempted = false;
     this.#onCycle = null;
     this.#stopAudio();
     this.invalidate();
-    this.dependencies.onLatchRefusal?.(new LocalTxRefusal('authority_unavailable'));
+    this.dependencies.onRadioLinkRefusal?.(operation);
   }
 
   dispose(): void {

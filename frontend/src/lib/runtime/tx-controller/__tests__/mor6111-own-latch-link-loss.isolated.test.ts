@@ -269,7 +269,7 @@ describe('MOR-6111 pass 9: own latch and link loss in ManagedTxController', () =
     await settle();
 
     expect(sentOps).toEqual([]);
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
 
     host.dispose();
     offNotes();
@@ -291,7 +291,7 @@ describe('MOR-6111 pass 9: own latch and link loss in ManagedTxController', () =
     await settle();
 
     expect(sentOps).toEqual(['ptt_on', 'ptt_off']);
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
     await vi.waitFor(() => expect(facade.snapshot()).toMatchObject({ phase: 'idle' }));
     expect(sentOps).toEqual(['ptt_on', 'ptt_off']);
 
@@ -349,7 +349,7 @@ describe('MOR-6111 pass 9: own latch and link loss in ManagedTxController', () =
     gesture.up();
     await settle();
     expect(sentOps).toEqual([]);
-    expect(notes.map((note) => [note.level, note.code])).toEqual([['error', 'txAuthorityUnavailable']]);
+    expect(notes.map((note) => [note.level, note.code])).toEqual([['warning', 'commandRefusedLinkDegraded']]);
 
     connection.setRadioReady(true);
     await vi.waitFor(() => expect(facade.snapshot().fresh).toBe(true));
