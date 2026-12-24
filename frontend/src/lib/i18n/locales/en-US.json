@@ -76,6 +76,7 @@
   "core.statusbar.skin.srLabel": "Skin",
   "core.statusbar.nowPlaying.dialogLabel": "Station details",
   "core.statusbar.nowPlaying.bySchedule": "By schedule",
+  "core.statusbar.nowPlaying.probably": "Probably: {station}",
   "core.statusbar.nowPlaying.frequency": "Frequency:",
   "core.statusbar.nowPlaying.location": "Location:",
   "core.statusbar.nowPlaying.language": "Language:",

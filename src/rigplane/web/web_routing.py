@@ -616,7 +616,7 @@ async def _handle_route_eibi_identify(
 
     freq = int((query or {}).get("freq", ["0"])[0])
     tol = int((query or {}).get("tolerance", [IDENTIFY_TOLERANCE_HZ])[0])
-    matches = server._eibi.identify(freq, tol)
+    matches = server._eibi.identify(freq, tol, server._band_plan.region)
 
     # Fallback to FCC for US AM stations if no EiBi match
     if not matches and 530_000 <= freq <= 1_700_000:

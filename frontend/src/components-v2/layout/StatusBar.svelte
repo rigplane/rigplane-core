@@ -110,6 +110,8 @@
   import RxAudioRestoreStatus from '../controls/RxAudioRestoreStatus.svelte';
   import SendReportDialog from '../dialogs/SendReportDialog.svelte';
   import { runtime, type EibiStation } from '$lib/runtime';
+  import { watchCarrier } from '$lib/runtime/carrier-watch';
+  import { getManagedAppTxController } from '$lib/runtime/tx-controller/managed-app-host';
   import { t } from '$lib/i18n';
   import {
     getRadioLinkState,
@@ -326,10 +328,30 @@
 
   /** AM names: the radio profiles' own, then Hamlib's (external rigctld). */
   const AM_MODES: ReadonlySet<string> = new Set(['AM', 'AM-N', 'AMN', 'AMS', 'SAM', 'SAL', 'SAH']);
-  // MOR-6492: on an amateur segment the timetable names a station only in AM.
-  let nowPlaying = $derived(
-    identified && (!identifiedAmateur || AM_MODES.has(getActiveMode() ?? '')) ? identified : null,
+  // MOR-6492: on an amateur segment outside AM the timetable alone names no
+  // station; the hint needs the station's carrier in the panorama.
+  let carrierChannelHz = $derived(
+    identified && identifiedAmateur && !AM_MODES.has(getActiveMode() ?? '') ? identified.freq_khz * 1000 : null,
   );
+  let carrierPresent = $state(false);
+  let nowPlaying = $derived(carrierChannelHz === null || carrierPresent ? identified : null);
+  let txController: ReturnType<typeof getManagedAppTxController> | null = null;
+  try {
+    txController = getManagedAppTxController();
+  } catch {
+    // Mounted without the provider: no transmission of ours to leave out.
+  }
+  $effect(() => {
+    if (carrierChannelHz === null) return;
+    const stop = watchCarrier(runtime.scope.stream('hardware'), carrierChannelHz, {
+      transmitting: () => {
+        const tx = txController?.snapshot();
+        return tx?.radioTx === 'on' || tx?.txRisk === 'confirmed-on';
+      },
+      onChange: (present) => { carrierPresent = present; },
+    });
+    return () => { stop(); carrierPresent = false; };
+  });
   // A popup that went away with its hint must not keep the lookups paused.
   $effect(() => {
     if (!nowPlaying) nowPlayingExpanded = false;
@@ -507,7 +529,7 @@
     {#if nowPlaying}
       <button type="button" class="now-playing" onclick={() => (nowPlayingExpanded = !nowPlayingExpanded)} onkeydown={(e) => { if (e.key === 'Escape') nowPlayingExpanded = false; }} aria-expanded={nowPlayingExpanded} aria-haspopup="dialog">
         <span class="np-icon">📻</span>
-        <span class="np-station">{nowPlaying.station}</span>
+        <span class="np-station">{carrierChannelHz === null ? nowPlaying.station : t('core.statusbar.nowPlaying.probably', { station: nowPlaying.station })}</span>
         <span class="np-lang">{nowPlaying.city ? `${nowPlaying.city}, ${nowPlaying.state}` : nowPlaying.language_name}</span>
         {#if nowPlaying.on_air && nowPlaying.time_str !== 'local'}<span class="np-live">{t('core.statusbar.nowPlaying.bySchedule')}</span>{/if}
       </button>

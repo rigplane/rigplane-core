@@ -36,6 +36,27 @@ _CACHE_TTL = 7 * 86400  # 7 days
 # How far from the tuned frequency a scheduled channel may be (MOR-6492).
 IDENTIFY_TOLERANCE_HZ = 2000
 
+# EiBi target-area and country codes that lie in a band-plan region, for the
+# regions of ``band_plan.py`` (codes: README.TXT, "Target-area codes").
+_NORTH_AMERICA = frozenset("Glo Am NAm CNA ENA WNA USA CAN MEX".split())
+_REGION_TARGETS: dict[str, frozenset[str]] = {
+    "US": _NORTH_AMERICA,
+    "IARU-R1": frozenset(
+        "Glo Eu CEu EEu NEu SEu WEu SEE Af CAf EAf NAf SAf WAf ME CIS Cau CAs Sib "
+        "D F G I E S HOL POL ROU RUS UKR BLR BUL FIN GRC TUR ISR EGY NIG ETH "
+        "SDN SSD TUN MRC ALG AFS MNG AGL COD MDG MOZ SEY IRL".split()
+    ),
+    "IARU-R2": _NORTH_AMERICA
+    | frozenset(
+        "LAm CAm SAm Car B BER ARG BOL CHL CLM CUB EQA GTM HND PRG PRU URG VEN".split()
+    ),
+    "IARU-R3": frozenset(
+        "Glo As EAs FE NAs SAs SEA In NIn SIn Tib Oc EOc NOc SOc WOc Tas "
+        "AFG AUS BGD BTN CHN CLN HNG IND INS SLM "
+        "IRN J KOR KRE LAO MLA MYA NPL NZL PAK PHL SNG THA TWN VTN VUT".split()
+    ),
+}
+
 # Season naming: A=Summer (Mar-Oct), B=Winter (Oct-Mar), followed by 2-digit year
 # Current file is always lowercase: sked-b25.csv
 
@@ -779,11 +800,15 @@ class EiBiProvider:
         return result
 
     def identify(
-        self, freq_hz: int, tolerance_hz: int = IDENTIFY_TOLERANCE_HZ
+        self,
+        freq_hz: int,
+        tolerance_hz: int = IDENTIFY_TOLERANCE_HZ,
+        region: str | None = None,
     ) -> list[dict[str, Any]]:
         """Name the stations scheduled now on the channel at a frequency.
 
-        Returns entries within tolerance, sorted by distance from freq; each
+        Returns entries within tolerance, sorted by distance from freq, on one
+        channel those aimed at the band-plan *region* first; each
         carries ``on_air_for_s``, the seconds until it leaves the schedule.
         """
         if not self._loaded:
@@ -793,7 +818,8 @@ class EiBiProvider:
         freq_khz = freq_hz / 1000
         tol_khz = tolerance_hz / 1000
 
-        candidates: list[tuple[float, EiBiStation]] = []
+        targets = _REGION_TARGETS.get(region or "", frozenset())
+        candidates: list[tuple[float, bool, EiBiStation]] = []
         lo = freq_khz - tol_khz
         hi = freq_khz + tol_khz
         start_idx = bisect.bisect_left(self._by_freq, lo, key=lambda s: s.freq_khz)
@@ -802,12 +828,12 @@ class EiBiProvider:
                 break
             if s.is_on_air(utc_now):
                 dist = abs(s.freq_khz - freq_khz)
-                candidates.append((dist, s))
+                candidates.append((dist, s.target not in targets, s))
 
-        candidates.sort(key=lambda x: x[0])
+        candidates.sort(key=lambda x: x[:2])
         return [
             {**s.to_dict(), "on_air_for_s": s.on_air_for_s(utc_now)}
-            for _, s in candidates[:5]
+            for _, _, s in candidates[:5]
         ]
 
     def get_bands(self) -> list[dict[str, Any]]:

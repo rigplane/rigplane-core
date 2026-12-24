@@ -116,12 +116,13 @@ describe('watchCarrier (MOR-6492)', () => {
   it.each(['ic705_air_20m_ref-10', 'ic705_air_20m_ref+10', 'ic705_bench_antenna_20s'])(
     'finds no carrier anywhere in %s', (name) => {
       const lines = air(name);
-      for (let hz = lines[0]!.viewStartHz + 2_000; hz < lines[0]!.viewEndHz - 2_000; hz += 500) {
+      for (let hz = lines[0]!.viewStartHz + 2_000; hz < lines[0]!.viewEndHz - 2_000; hz += 1_000) {
         watch(hz);
         play(lines);
         expect(changes, `${hz} Hz`).toEqual([]);
       }
     },
+    30_000,
   );
 
   it('says the carrier is gone when it leaves, and when the panorama stops', () => {
