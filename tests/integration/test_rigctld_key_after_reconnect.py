@@ -79,10 +79,13 @@ async def test_first_key_after_an_outage_is_carried_out_and_no_earlier_one(
             description="the outage to be noticed",
         )
         assert not await client.key(), "a key was accepted while the radio was away"
+        # The reconnect uses up part of the pause that follows a probe (about
+        # 1.7 s here), so the pause has to be well over the key's timeout: at
+        # 1.5 times it, the rest still fitted into the timeout.
         await await_until(
-            lambda: len(probes) > 1 and probes[-1] - probes[-2] > 1.5 * _KEY_TIMEOUT_S,
+            lambda: len(probes) > 1 and probes[-1] - probes[-2] > 2.0 * _KEY_TIMEOUT_S,
             timeout=40.0,
-            description="the pause between probes to outgrow the key's timeout",
+            description="the pause between probes to reach twice the key's timeout",
         )
         assert not await client.key(), "a key was accepted while the radio was away"
 
